@@ -1,0 +1,329 @@
+"""Which stage reads which profile key, and which run mode refuses which sentinel.
+
+Data, not logic: `READ_RULES` maps key-path patterns to stages (derived from the stage documents under
+docs/stages/, one row per key group), `MODES` maps a run mode to its stages (docs/execution.md#run-modes). A
+mode refuses a sentinel only in a key one of its stages reads. `tests/profile/test_config_key_effect.py` fails
+when a profile key has no owner stage or when changing a key does not change its stage's view, so the table
+cannot silently fall behind the schema.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cache
+from typing import Any
+
+from .sentinels import FIT_SENTINELS, Sentinel
+
+PIPELINE_STAGES: tuple[str, ...] = (
+    "S0",
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6",
+    "S7",
+    "S8",
+    "S9",
+    "G",  # ground-truth builder (docs/stages/G-ground-truth.md)
+    "FIT",  # `fit` mode experiments
+    "RX",  # `review-export` mode
+    "APPLY",  # separate apply script
+)
+ALL_STAGES: tuple[str, ...] = (*PIPELINE_STAGES, "CORE", "GUIDE")
+
+# docs/execution.md#run-modes. `G` has no run mode yet (its build command is named by T-003b), so its keys
+# are never refused by a mode today; adding its mode is a change to this table only. `GUIDE` is the run-guide
+# writer (T-013a): it reads the deployment keys and refuses nothing.
+MODES: dict[str, tuple[str, ...]] = {
+    "score": ("CORE", "S0", "S1", "S2", "S3", "S4", "S5"),
+    "fit": ("CORE", "FIT"),
+    "route": ("CORE", "S6", "S7"),
+    "review-export": ("CORE", "RX"),
+    "decide": ("CORE", "S8", "S9"),
+    "apply": ("CORE", "APPLY"),
+}
+
+# The three documented VLM role identities and the stage that calls each (docs/stages/S3, S7, G).
+ROLE_STAGE: dict[str, str] = {"scorer": "S7", "teacher": "G", "relation_labeler": "S3"}
+
+
+@dataclass(frozen=True)
+class ReadRule:
+    """`pattern`: dotted path, `*` one segment, trailing `**` any depth, `[]` a list item.
+
+    `bound`: a backend key, read by the stages of the roles bound to that backend.
+    `when`: (key path, value) the rule applies only when that key has that value.
+    `tolerant_in`: modes that tolerate a `fit_from_*` sentinel here although a stage of the mode reads the key.
+    `pending`: a stage document and docs/execution.md disagree; the row follows execution.md until the PM decides.
+    """
+
+    pattern: str
+    stages: tuple[str, ...] = ()
+    bound: bool = False
+    when: tuple[str, str] | None = None
+    tolerant_in: tuple[str, ...] = ()
+    pending: str = ""
+
+
+_P = "PENDING (PM): docs/stages/{doc} applies this value in a stage of `score`, docs/execution.md says `score` tolerates fit_from_* thresholds"
+_PEND_S1 = _P.format(doc="S1-features.md")
+_PEND_S3 = _P.format(doc="S3-concept-scores.md")
+_PEND_S4 = _P.format(doc="S4-dedup.md")
+_PEND_S5 = _P.format(doc="S5-soft-flags.md")
+
+_FILTER_THRESHOLDS = ("flag_below", "flag_above", "threshold", "thresholds", "level_map")
+
+READ_RULES: tuple[ReadRule, ...] = (
+    ReadRule("schema_version", ("CORE",)),
+    ReadRule("status", ("CORE",)),
+    ReadRule("purpose", ("CORE",)),
+    ReadRule("deployment.**", ("GUIDE",)),
+    ReadRule("pvc.**", ("GUIDE",)),
+    # input
+    ReadRule("input.sources[].root", ("S0", "S1")),
+    ReadRule("input.sources[].id", ("S0", "S3", "S6", "S8", "S9")),
+    ReadRule("input.sources[].mode", ("S0", "S3", "S6", "S8", "S9")),
+    ReadRule("input.sources[].concept_csv", ("S0", "S3")),
+    ReadRule("input.folder_mode.concept_text_file.**", ("S0", "S3")),
+    ReadRule("input.folder_mode.concept_csv.**", ("S0", "S3")),
+    ReadRule("input.folder_mode.keyword_separator", ("S3",)),
+    ReadRule("input.folder_mode.keyword_compare.**", ("S3", "S8")),
+    ReadRule("input.folder_mode.csv_match.**", ("S3",)),
+    ReadRule("input.folder_mode.precedence", ("S3",)),
+    ReadRule("input.folder_mode.root_level_images", ("S3",)),
+    ReadRule("input.listing.**", ("S0",)),
+    # paths, runtime
+    ReadRule("paths.models_dir", ("S2", "S3")),
+    ReadRule("paths.thumb_long_side", ("S1",)),
+    ReadRule("paths.thumb_jpeg_quality", ("S1",)),
+    ReadRule("runtime.gpus", ("S2", "S3", "S4")),
+    ReadRule("runtime.vram_budget_gb", ("S2", "S3", "S4")),
+    ReadRule("runtime.vram_check.**", ("S2", "S3", "S4")),
+    ReadRule("runtime.cpu_workers", ("S0", "S1", "S5")),
+    ReadRule("runtime.parallel_stages", PIPELINE_STAGES),
+    ReadRule("runtime.resume", PIPELINE_STAGES),
+    ReadRule("runtime.shard_size", ("S0", "S1", "S2", "S3", "S5", "G")),
+    ReadRule("runtime.retry_limit", PIPELINE_STAGES),
+    # storage
+    ReadRule("storage.data_root", PIPELINE_STAGES),
+    ReadRule("storage.backend", PIPELINE_STAGES),
+    ReadRule("storage.capabilities", PIPELINE_STAGES),
+    ReadRule("storage.object.**", PIPELINE_STAGES, when=("storage.backend", "object")),
+    ReadRule("storage.scratch.**", ("S0", "S1", "S2", "S3", "S4")),
+    ReadRule("storage.read.**", ("S0", "S1", "S2", "S3", "S4")),
+    ReadRule("storage.write.commit", PIPELINE_STAGES),
+    ReadRule("storage.write.shard_target_mb", ("S1",)),
+    ReadRule("storage.write.key_prefix_spread", ("S1",)),
+    # integrity, features
+    ReadRule("integrity.max_image_pixels", ("S0",)),
+    ReadRule("integrity.decode_fallbacks", ("S0",)),
+    ReadRule("integrity.animated_formats", ("S0",)),
+    ReadRule("integrity.other_multi_frame", ("S0",)),
+    ReadRule("integrity.min_side_px", ("S1", "S8"), tolerant_in=("score",), pending=_PEND_S1),
+    ReadRule("features.phash_bits", ("S1", "S4")),
+    ReadRule("features.working_size_long_side", ("S1",)),
+    # embedding, concepts
+    ReadRule("embedding.main_model.**", ("S2", "S3")),
+    ReadRule("embedding.concept_queries", ("S2", "S3")),
+    ReadRule("embedding.query_pooling", ("S3",)),
+    ReadRule("embedding.copy_descriptor.**", ("S2", "S4")),
+    ReadRule("concepts.top_k", ("S3", "S6")),
+    ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score",), pending=_PEND_S3),
+    ReadRule("concepts.tree.**", ("S3",)),
+    ReadRule("concepts.max_tags", ("S8",)),
+    ReadRule("concepts.add_parent_tag", ("S8",)),
+    # dedup
+    ReadRule("dedup.candidate_search.**", ("S4",)),
+    ReadRule("dedup.near_dup.phash_hamming_max", ("S4",), tolerant_in=("score",), pending=_PEND_S4),
+    ReadRule("dedup.near_dup.sscd_cosine_min", ("S4",), tolerant_in=("score",), pending=_PEND_S4),
+    ReadRule("dedup.near_dup.start.**", ("FIT",)),
+    ReadRule("dedup.possible_dup_band.**", ("S4",), tolerant_in=("score",), pending=_PEND_S4),
+    ReadRule("dedup.max_cluster_size", ("S4",), tolerant_in=("score",), pending=_PEND_S4),
+    ReadRule("dedup.representative_order", ("S4",)),
+    # filters
+    ReadRule("filters.*.enabled", ("S5", "S8")),
+    ReadRule("filters.*.actions.**", ("S5", "S8")),
+    ReadRule("filters.*.signals", ("S5",)),
+    ReadRule("filters.*.start", ("FIT",)),
+    ReadRule("filters.nsfw.uncertain", ("S5", "S8")),
+    ReadRule("filters.nsfw.reject_requires_two_models", ("S5", "S8")),
+    *(
+        ReadRule(f"filters.*.{key}.**", ("S5", "S8"), tolerant_in=("score",), pending=_PEND_S5)
+        for key in _FILTER_THRESHOLDS
+    ),
+    # router
+    ReadRule("router.calibrator.**", ("S6", "FIT")),
+    ReadRule("router.present_p_min", ("S6", "S8")),
+    ReadRule("router.absent_p_max", ("S6", "S8")),
+    ReadRule("router.candidate_p_min", ("S6", "S8")),
+    ReadRule("router.keyword_present_p_min", ("S6", "S8")),
+    ReadRule("router.precision_target", ("S6", "FIT")),
+    # vlm
+    ReadRule("vlm.backends.*.**", bound=True),
+    ReadRule("vlm.budget_calls.*", bound=True),
+    ReadRule("vlm.image_max_side", ("S7", "G")),
+    ReadRule("vlm.image_resample", ("S7", "G")),
+    ReadRule("vlm.max_calls_per_cluster", ("S7",)),
+    ReadRule("vlm.keyword_verification.**", ("S7",)),
+    ReadRule("vlm.roles.scorer.**", (ROLE_STAGE["scorer"],)),
+    ReadRule("vlm.roles.teacher.**", (ROLE_STAGE["teacher"],)),
+    ReadRule("vlm.roles.relation_labeler.**", (ROLE_STAGE["relation_labeler"],)),
+    # review, decision, export, apply, ground truth
+    ReadRule("review.**", ("RX", "S8")),
+    ReadRule("decision.**", ("S8", "S9", "FIT")),
+    ReadRule("export.tag_separator", ("S3", "S8", "S9", "APPLY")),
+    ReadRule("export.untagged_folder", ("S9", "APPLY")),
+    ReadRule("export.format", ("S9",)),
+    ReadRule("export.extra_columns", ("S9",)),
+    ReadRule("export.remove.**", ("S9",)),
+    ReadRule("apply.**", ("APPLY",)),
+    ReadRule("ground_truth.**", ("G", "FIT")),
+)
+
+_INDEX = re.compile(r"\[\d+\]")
+
+
+@cache
+def normalize(path: str) -> str:
+    """`input.sources[0].root` -> `input.sources[].root`."""
+    return _INDEX.sub("[]", path)
+
+
+@cache
+def _parts(dotted: str) -> tuple[str, ...]:
+    return tuple(dotted.split("."))
+
+
+def _matches(pattern: str, path: str) -> bool:
+    pat, got = _parts(pattern), _parts(path)
+    last = len(got) - 1
+    for i, seg in enumerate(pat):
+        if seg == "**":
+            return True
+        if i >= len(got):
+            return False
+        item = got[i]
+        if i == last and item.endswith("[]") and seg == item[:-2]:
+            continue  # the items of a list are read together with the list key
+        if seg != "*" and seg != item:
+            return False
+    return len(pat) == len(got)
+
+
+def get_path(values: Mapping[str, Any], dotted: str) -> Any:
+    cur: Any = values
+    for part in dotted.split("."):
+        if not isinstance(cur, Mapping) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _bound_stages(norm_path: str, values: Mapping[str, Any]) -> set[str]:
+    """Stages of the roles bound to the backend named in `vlm.backends.<name>...` or `vlm.budget_calls.<name>`."""
+    name = norm_path.split(".")[2]
+    roles = get_path(values, "vlm.roles") or {}
+    return {
+        ROLE_STAGE[r]
+        for r, body in roles.items()
+        if r in ROLE_STAGE and isinstance(body, Mapping) and body.get("backend") == name
+    }
+
+
+def matching_rules(path: str, values: Mapping[str, Any]) -> list[ReadRule]:
+    norm = normalize(path)
+    out = []
+    for rule in READ_RULES:
+        if not _matches(rule.pattern, norm):
+            continue
+        if rule.when is not None and get_path(values, rule.when[0]) != rule.when[1]:
+            continue
+        out.append(rule)
+    return out
+
+
+def static_owners(path: str) -> set[str]:
+    """Owner stages of a key independent of any binding: for backend keys, every role's stage."""
+    norm = normalize(path)
+    owners: set[str] = set()
+    for rule in READ_RULES:
+        if _matches(rule.pattern, norm):
+            owners.update(ROLE_STAGE.values() if rule.bound else rule.stages)
+    return owners
+
+
+def readers(path: str, values: Mapping[str, Any]) -> set[str]:
+    """Stages that read this key in this configuration."""
+    out: set[str] = set()
+    for rule in matching_rules(path, values):
+        out.update(_bound_stages(normalize(path), values) if rule.bound else rule.stages)
+    return out
+
+
+def iter_leaves(value: Any, path: str = "") -> Iterator[tuple[str, Any]]:
+    """Every leaf of a value tree with its key path; an empty map or list is itself a leaf."""
+    if isinstance(value, Mapping):
+        if not value:
+            yield path, value
+        for key, item in value.items():
+            yield from iter_leaves(item, f"{path}.{key}" if path else str(key))
+    elif isinstance(value, Sequence) and not isinstance(value, str):
+        if not value:
+            yield path, value
+        for i, item in enumerate(value):
+            yield from iter_leaves(item, f"{path}[{i}]")
+    else:
+        yield path, value
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    path: str
+    sentinel: str
+    stages: tuple[str, ...]
+    pending: str
+
+
+def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
+    """Sentinels a run mode refuses: those in keys read by one of its stages (tolerated ones excepted)."""
+    mode_stages = set(MODES[mode])
+    out: list[Refusal] = []
+    for path, leaf in iter_leaves(values):
+        if not isinstance(leaf, Sentinel):
+            continue
+        hit = [
+            (rule, tuple(sorted(_stages_of(rule, path, values) & mode_stages)))
+            for rule in matching_rules(path, values)
+        ]
+        hit = [(rule, st) for rule, st in hit if st]
+        if not hit:
+            continue
+        if mode == "fit" and leaf.name in FIT_SENTINELS:
+            continue  # the `fit` mode produces these values
+        if leaf.name in FIT_SENTINELS and all(mode in rule.tolerant_in for rule, _ in hit):
+            continue
+        stages = tuple(sorted({s for _, st in hit for s in st}))
+        out.append(Refusal(path, leaf.name, stages, next((r.pending for r, _ in hit if r.pending), "")))
+    return out
+
+
+def _stages_of(rule: ReadRule, path: str, values: Mapping[str, Any]) -> set[str]:
+    return _bound_stages(normalize(path), values) if rule.bound else set(rule.stages)
+
+
+def stage_view(values: Mapping[str, Any], stage: str) -> dict[str, Any]:
+    """The keys a stage reads, as {path: value}: exactly what `docs/execution.md#stage-hash` hashes."""
+    return {path: leaf for path, leaf in iter_leaves(values) if stage in readers(path, values)}
+
+
+def stage_views(values: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """`stage_view` of every stage in one pass over the keys."""
+    out: dict[str, dict[str, Any]] = {stage: {} for stage in ALL_STAGES}
+    for path, leaf in iter_leaves(values):
+        for stage in readers(path, values):
+            out.setdefault(stage, {})[path] = leaf
+    return out

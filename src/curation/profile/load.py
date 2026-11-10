@@ -1,0 +1,190 @@
+"""Profile loading: file chain (`extends`, `overlay_of`), merge with provenance, validation, optional run mode.
+
+Merge rule: maps merge by key, scalars and lists replace (a child list is the whole list). A parent path is
+relative to the file that names it. `extends` and `overlay_of` are mutually exclusive; an overlay may only
+carry the blocks the contract allows. The project root is always an argument: nothing here reads the current
+directory, so the same files give the same configuration anywhere.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .config import Config, FrozenDict, SourceFile
+from .model import PROFILE_SPEC
+from .paths import schema_dir
+from .problems import Ctx, Problem, ProfileError
+from .rules import run_rules
+from .yamlio import Entry, MapNode, Mark, Node, Scalar, YamlProblem, parse_yaml
+
+# protocol-bound: contracts/README.md#profile-contract (overlays may override only these blocks).
+OVERLAY_BLOCKS: frozenset[str] = frozenset({"deployment", "storage", "runtime", "paths", "pvc"})
+OVERLAY_META: frozenset[str] = frozenset({"schema_version", "overlay_of", "status"})
+PARENT_KEYS: tuple[str, str] = ("extends", "overlay_of")
+
+
+@dataclass(frozen=True)
+class _File:
+    name: str
+    node: MapNode
+    sha256: str
+
+
+def merge_nodes(base: Node, over: Node) -> Node:
+    """Maps merge by key; anything else in `over` replaces `base` (lists are replaced whole)."""
+    if isinstance(base, MapNode) and isinstance(over, MapNode):
+        entries = dict(base.entries)
+        for key, entry in over.entries.items():
+            if key in entries:
+                entries[key] = Entry(entry.key_mark, merge_nodes(entries[key].value, entry.value))
+            else:
+                entries[key] = entry
+        return MapNode(entries, over.mark)
+    return over
+
+
+def _display(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _read_chain(start: Path, root: Path, problems: list[Problem]) -> list[_File]:
+    """The files of the chain, root-most first. Stops at the first unreadable file."""
+    chain: list[_File] = []
+    seen: set[Path] = set()
+    current: Path | None = start
+    while current is not None:
+        resolved = current.resolve()
+        name = _display(current, root)
+        if resolved in seen:
+            problems.append(
+                Problem("parent_cycle", "", f"the parent chain loops back to {name}", Mark(name, 1, 1))
+            )
+            break
+        seen.add(resolved)
+        try:
+            raw = current.read_bytes()
+            text = raw.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            problems.append(Problem("file", "", f"cannot read the profile file: {exc}", Mark(name, 1, 1)))
+            break
+        try:
+            node = parse_yaml(text, name)
+        except YamlProblem as exc:
+            problems.append(Problem("yaml", "", exc.message, exc.mark))
+            break
+        if not isinstance(node, MapNode):
+            problems.append(
+                Problem("yaml", "", "a profile file must be a mapping at the top level", node.mark)
+            )
+            break
+        node, parent_key, parent_text = _split_parent(node, name, problems)
+        chain.append(_File(name, node, hashlib.sha256(raw).hexdigest()))
+        if parent_text is None:
+            break
+        parent = Path(parent_text)
+        current = parent if parent.is_absolute() else current.parent / parent
+        if not current.is_file():
+            entry_mark = node.mark
+            problems.append(
+                Problem(
+                    "parent_missing",
+                    parent_key or "",
+                    f"parent profile {parent_text!r} does not exist",
+                    entry_mark,
+                )
+            )
+            break
+    chain.reverse()
+    return chain
+
+
+def _split_parent(
+    node: MapNode, name: str, problems: list[Problem]
+) -> tuple[MapNode, str | None, str | None]:
+    entries = dict(node.entries)
+    present = [k for k in PARENT_KEYS if k in entries]
+    if len(present) == 2:
+        problems.append(
+            Problem(
+                "parent",
+                "",
+                "`extends` and `overlay_of` are mutually exclusive",
+                entries[present[1]].key_mark,
+            )
+        )
+    parent_key: str | None = present[0] if present else None
+    parent_text: str | None = None
+    if parent_key is not None:
+        value = entries[parent_key].value
+        if isinstance(value, Scalar) and value.text:
+            parent_text = value.text
+        else:
+            problems.append(
+                Problem(
+                    "parent",
+                    parent_key,
+                    f"`{parent_key}` must name one profile file",
+                    entries[parent_key].value.mark,
+                )
+            )
+    for key in present:
+        del entries[key]
+    if "overlay_of" in present:
+        for key, entry in entries.items():
+            if key not in OVERLAY_BLOCKS | OVERLAY_META:
+                problems.append(
+                    Problem(
+                        "overlay",
+                        key,
+                        f"an overlay may only carry {', '.join(sorted(OVERLAY_BLOCKS))}, never a model, "
+                        "threshold or prompt block",
+                        entry.key_mark,
+                    )
+                )
+    return MapNode(entries, node.mark), parent_key, parent_text
+
+
+def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None = None) -> Config:
+    """Load `path` (relative paths are relative to `project_root`) into one validated, immutable `Config`.
+
+    `mode=None` is the inspect level: structure, types, ranges, cross-field rules and paths are checked and
+    sentinels are only listed (`Config.sentinels`). With a run mode, sentinels in keys that mode reads, a
+    `template` status and missing schema files refuse the load as well. Every problem is reported together.
+    """
+    root_in = Path(project_root)
+    if not root_in.is_dir():
+        raise ProfileError([Problem("root", "", f"project root {str(root_in)!r} is not a directory")])
+    root = root_in.resolve()
+    start = Path(path)
+    if not start.is_absolute():
+        start = root / start
+    problems: list[Problem] = []
+    chain = _read_chain(start, root, problems)
+    if problems or not chain:
+        raise ProfileError(problems or [Problem("file", "", "no profile file was read")])
+    merged: Node = chain[0].node
+    for later in chain[1:]:
+        merged = merge_nodes(merged, later.node)
+    ctx = Ctx(schema_dir=schema_dir(root))
+    values: Any = PROFILE_SPEC.check(merged, "", ctx)
+    if isinstance(values, dict):
+        run_rules(values, ctx, root)
+    if ctx.problems:
+        raise ProfileError(ctx.problems)
+    origins = {p: str(m) for p, m in ctx.marks.items() if p}
+    config = Config(
+        values=FrozenDict(values),
+        origins=FrozenDict(origins),
+        files=tuple(SourceFile(f.name, f.sha256) for f in chain),
+    )
+    if mode is not None:
+        run_problems = config.check_mode(mode, root)
+        if run_problems:
+            raise ProfileError(run_problems)
+    return config

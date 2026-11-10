@@ -1,0 +1,237 @@
+"""The generated JSON Schema files: no drift, valid, and consistent with what the loader accepts."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
+
+from curation.profile import SENTINEL_NAMES, ProfileError, export
+from curation.profile.enums import FLAGS, OUTCOMES, REASON_CODES
+from curation.profile.rules import RULE_INDEX
+from profile_helpers import READY_VALUES, REPO, deep_merge, load_data, problems_of, read_yaml, set_path
+from test_validation import OVERRIDES, REFUSALS, _apply, _prepare_override
+
+SCHEMAS = REPO / "contracts" / "schemas"
+GENERATED = ("profile.v0", "decision.v0", "manifest.v0")
+# problem classes JSON Schema cannot express (rules across keys, paths on disk, names, URLs)
+LOADER_ONLY = {"cross", "path", "name", "url", "schema_ref", "status", "sentinel"}
+
+
+def _load(name: str) -> dict[str, Any]:
+    schema: dict[str, Any] = json.loads((SCHEMAS / f"{name}.schema.json").read_text(encoding="utf-8"))
+    return schema
+
+
+def validator(name: str) -> Draft202012Validator:
+    registry: Registry[Any] = Registry().with_resources(
+        [(sid, Resource.from_contents(_load(sid))) for sid in ("vlm_role.v0", *GENERATED)]
+    )
+    return Draft202012Validator(_load(name), registry=registry)
+
+
+@pytest.mark.parametrize("name", GENERATED)
+def test_generated_schema_files_have_no_drift_and_are_valid(name: str) -> None:
+    assert export.drift(SCHEMAS) == []
+    schema = _load(name)
+    Draft202012Validator.check_schema(schema)
+    assert schema["$id"] == name
+    assert (SCHEMAS / f"{name}.schema.json").read_text(encoding="utf-8").endswith("}\n")
+
+
+def test_drift_is_detected(tmp_path: Path) -> None:
+    for name in GENERATED:
+        (tmp_path / f"{name}.schema.json").write_text(
+            (SCHEMAS / f"{name}.schema.json").read_text("utf-8"), "utf-8"
+        )
+    assert export.drift(tmp_path) == []
+    (tmp_path / "decision.v0.schema.json").write_text("{}\n", "utf-8")
+    (tmp_path / "manifest.v0.schema.json").unlink()
+    assert export.drift(tmp_path) == ["decision.v0", "manifest.v0"]
+
+
+def test_export_cli_writes_then_checks(tmp_path: Path) -> None:
+    assert export.main(["--dir", str(tmp_path), "--check"]) == 1  # nothing there yet
+    assert export.main(["--dir", str(tmp_path), "--write"]) == 0
+    assert export.main(["--dir", str(tmp_path), "--check"]) == 0
+    assert (tmp_path / "profile.v0.schema.json").read_bytes() == (
+        SCHEMAS / "profile.v0.schema.json"
+    ).read_bytes()
+
+
+def test_cross_field_rules_are_listed_in_the_profile_schema() -> None:
+    listed = [(r["id"], r["rule"]) for r in _load("profile.v0")["x-cross-field-rules"]]
+    assert listed == list(RULE_INDEX)
+    assert len({rid for rid, _ in listed}) == len(listed)
+    assert _load("profile.v0")["x-sentinels"] == list(SENTINEL_NAMES)
+
+
+def test_the_profile_schema_refers_to_the_one_role_definition() -> None:
+    text = (SCHEMAS / "profile.v0.schema.json").read_text(encoding="utf-8")
+    assert (
+        text.count('"$ref": "vlm_role.v0"') == 3
+    )  # scorer, teacher, relation_labeler: no second copy of a role
+
+
+def test_the_ready_profile_is_valid_and_a_template_with_sentinels_is_valid(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    check = validator("profile.v0")
+    assert list(check.iter_errors(ready)) == []
+    template = deep_merge(read_yaml(root, "configs/curation.example.yaml"), {})
+    dev = read_yaml(root, "configs/curation.dev.example.yaml")
+    dev.pop("extends")
+    template = deep_merge(template, dev)
+    template["vlm"]["roles"] = ready["vlm"][
+        "roles"
+    ]  # a role with sentinels is loader-only (documented asymmetry)
+    errors = [e.message for e in check.iter_errors(template)]
+    assert errors == []
+
+
+def test_a_sentinel_is_rejected_by_the_schema_where_a_key_does_not_list_it(ready: dict[str, Any]) -> None:
+    check = validator("profile.v0")
+    for path in ("decision.recall_target", "export.format", "vlm.budget_calls.main.x"):
+        data = json.loads(json.dumps(ready))
+        if path.endswith(".x"):
+            path = path[:-2]
+            set_path(data, path, "deploy_required")
+        else:
+            set_path(data, path, "fit_from_gt")
+        assert not check.is_valid(data), path
+
+
+@pytest.mark.parametrize(("path", "value"), OVERRIDES)
+def test_every_override_the_loader_accepts_is_valid_for_the_schema(
+    root: Path, ready: dict[str, Any], path: str, value: Any
+) -> None:
+    _prepare_override(ready, path, value)
+    set_path(ready, path, value)
+    assert problems_of(root, ready) == []
+    errors = [e.message for e in validator("profile.v0").iter_errors(ready)]
+    assert errors == []
+
+
+@pytest.mark.parametrize(("path", "value"), REFUSALS)
+def test_every_refusal_that_is_a_structure_error_is_also_a_schema_error(
+    root: Path, ready: dict[str, Any], path: str, value: Any
+) -> None:
+    _apply(ready, path, value)
+    codes = {p.code for p in problems_of(root, ready)}
+    assert codes
+    if codes <= LOADER_ONLY:
+        return  # a rule JSON Schema cannot express (across keys, on disk, a name or URL form): loader only
+    assert not validator("profile.v0").is_valid(ready), codes
+
+
+# --- property: the loader never accepts what the schema rejects -------------------------------------------
+
+POOL = st.one_of(
+    st.integers(-3, 300),
+    st.floats(-2, 2, allow_nan=False),
+    st.booleans(),
+    st.none(),
+    st.sampled_from(["", "x", "auto", "keep", *SENTINEL_NAMES]),
+    st.lists(st.integers(0, 3), max_size=3),
+)
+
+
+@given(st.data())
+def test_property_the_loader_never_accepts_what_the_profile_schema_rejects(
+    root_factory: Any, data: st.DataObject
+) -> None:
+    root, ready = root_factory
+    leaves = _scalar_paths(ready)
+    path = data.draw(st.sampled_from(leaves))
+    value = data.draw(POOL)
+    changed = json.loads(json.dumps(ready))
+    set_path(changed, path, value)
+    if "vlm.roles" in path:
+        return  # a role may carry sentinels in the loader; the schema asymmetry is documented
+    try:
+        load_data(root, changed)
+    except ProfileError:
+        return
+    errors = [e.message for e in validator("profile.v0").iter_errors(changed)]
+    assert errors == [], (path, value)
+
+
+def _scalar_paths(data: Any, prefix: str = "") -> list[str]:
+    if isinstance(data, dict):
+        return [p for k, v in data.items() for p in _scalar_paths(v, f"{prefix}.{k}" if prefix else k)]
+    if isinstance(data, list):
+        return [p for i, v in enumerate(data) for p in _scalar_paths(v, f"{prefix}[{i}]")]
+    return [prefix]
+
+
+@pytest.fixture(scope="module")
+def root_factory(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, Any]]:
+    from profile_helpers import make_root, ready_data
+
+    root = make_root(tmp_path_factory.mktemp("prop") / "project")
+    return root, ready_data(root)
+
+
+# --- decision and manifest rows ----------------------------------------------------------------------------
+
+DECISION = {
+    "source_id": "dataset",
+    "relative_path": "Áo bà ba/1.jpg",
+    "run_id": "run-1",
+    "outcome": "keep",
+    "tags": ["Áo bà ba"],
+    "flags": ["blur"],
+    "reasons": ["LOW_QUALITY"],
+    "config_hash": "sha256:" + "a" * 64,
+}
+MANIFEST = {"relative_path": "Áo bà ba/1.jpg", "remove": False, "tags": "Áo bà ba,Nón lá"}
+
+
+def test_decision_rows_validate() -> None:
+    check = validator("decision.v0")
+    assert check.is_valid(DECISION)
+    for key, bad in [
+        ("outcome", "maybe"),
+        ("flags", ["blurry"]),
+        ("reasons", ["NOPE"]),
+        ("config_hash", "md5:abc"),
+        ("tags", "a,b"),
+        ("source_id", ""),
+        ("relative_path", ""),
+    ]:
+        assert not check.is_valid({**DECISION, key: bad}), key
+    assert not check.is_valid({**DECISION, "extra": 1})
+    assert not check.is_valid({k: v for k, v in DECISION.items() if k != "reasons"})
+
+
+def test_manifest_rows_validate_with_the_three_required_columns_and_the_optional_ones() -> None:
+    check = validator("manifest.v0")
+    assert check.is_valid(MANIFEST)
+    assert check.is_valid(
+        {
+            **MANIFEST,
+            "tags": "",
+            "outcome": "no_match",
+            "reasons": ["NO_MATCH"],
+            "content_id": "sha256:" + "0" * 64,
+            "run_id": "r",
+            "config_hash": "sha256:" + "f" * 64,
+        }
+    )
+    for key, bad in [("remove", "false"), ("tags", ["a"]), ("outcome", "gone"), ("content_id", "abc")]:
+        assert not check.is_valid({**MANIFEST, key: bad}), key
+    assert not check.is_valid({"relative_path": "a.jpg", "remove": False})  # tags is required
+    assert not check.is_valid({**MANIFEST, "stray_column": 1})
+
+
+def test_the_enums_are_the_ones_the_contract_lists() -> None:
+    text = (REPO / "contracts" / "README.md").read_text(encoding="utf-8")
+    for name in (*OUTCOMES, *REASON_CODES, *FLAGS):
+        assert f"`{name}`" in text, f"{name} is not documented in contracts/README.md"
+    assert set(READY_VALUES) and "keep" in OUTCOMES

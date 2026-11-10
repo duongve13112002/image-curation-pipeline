@@ -1,8 +1,9 @@
-# Overlay for the Kubernetes deployment: MinIO (durable), RWX PVC (shared scratch), GPU Jobs. Documentation only.
+# Overlay for the Kubernetes deployment: MinIO (durable), RWX PVC (shared scratch), GPU Jobs.
 # Applied over configs/curation.example.yaml (decision 60): the merged profile is what is validated and hashed.
+# An overlay may carry only deployment, storage, runtime, paths and pvc (contracts/README.md#profile-contract).
 # Decisions 17 to 22 and 57 (the user sets up and runs the deployment); facts N089 to N092.
 schema_version: 1
-overlay_of: curation.example.yaml
+overlay_of: ../curation.example.yaml    # relative to this file; one parent, mutually exclusive with `extends`
 status: template
 
 deployment:

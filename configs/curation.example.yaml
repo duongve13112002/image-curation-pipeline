@@ -1,15 +1,22 @@
-# Example full profile. Documentation only: the loader does not exist yet (T-005). Contract: contracts/README.md.
+# Example full profile, loaded by src/curation/profile (T-005): `python -m curation.profile configs/curation.example.yaml --project-root .`
+# accepts it at inspect level and lists its sentinels; a run mode refuses the sentinels its stages read. Contract: contracts/README.md.
+# Absent value = YAML null (never the word `none`). Relative paths are relative to the project root.
 # Sentinels (contracts/README.md#profile-contract): fit_from_gt / fit_from_bench / fit_from_pilot / fit_from_audit
 # are produced by the `fit` mode from an experiment (never typed by hand, decision 71); `start` values are only the
 # experiment's starting point, from the cited note. pin_required = exact model revision; deploy_required = set per
 # machine or deployment; design_required = decided by the implementing task with evidence; ask_user = the PM asks.
 schema_version: 1
-status: template
+status: template                         # template | ready; a run needs ready (every sentinel its mode reads replaced)
 purpose: production                      # production | smoke (dev runs cannot calibrate the production verifier)
+
+deployment:                              # read by the run guide (T-013a); overlays set it (configs/overlays/)
+  where: deploy_required                 # k8s_job | server | local ; the same code runs in all three
+  gpu_pods: deploy_required              # how GPU pods are provided; the Kubernetes overlay sets separate_jobs
+  agent_runs_kubectl: false              # decision 57: the user deploys and runs
 
 input:                                   # R-011, R-013, docs/execution.md
   sources:
-    - {id: main, root: deploy_required, mode: folder, concept_csv: auto}   # mode: folder | free_style; concept_csv: auto | none | path relative to root
+    - {id: main, root: deploy_required, mode: folder, concept_csv: auto}   # mode: folder | free_style; concept_csv: auto | null (no CSV) | path relative to root
   folder_mode:
     concept_text_file: {enabled: true, names: [info.txt], encoding: utf-8}   # names in order of precedence; BOM tolerated
     concept_csv: {auto_name: mapping.csv, encoding: utf-8, header: true, folder_column: 1, name_column: 2, description_column: 3, name_column_enabled: true}   # the name column holds one or more keywords (keyword_separator)
@@ -43,7 +50,7 @@ storage:                                 # decision 60, docs/storage-backends.md
     region: deploy_required
     url_style: deploy_required
     credentials: {key_file: deploy_required}   # a file under .secrets/ (decision 59)
-    tls: {verify: true, ca_bundle: none}
+    tls: {verify: true, ca_bundle: null}   # null = the system trust store; else a CA bundle file
     probes: {range_get: true, multipart_copy: true, list_v2: true, read_after_write: true}   # N090
     multipart: {threshold_mb: 100, part_mb: fit_from_bench}   # 100 MB is the provider's documented advice, N059
     request_retries: {max: design_required, backoff_s: design_required}
@@ -109,8 +116,8 @@ vlm:
     main:
       provider: openai_compatible        # openai_compatible (user backend, llama-server) | anthropic | gemini
       base_urls: [deploy_required]       # one or several endpoints; requests are spread over them
-      api_key_file: none                 # a file under .secrets/ when needed (decision 59)
-      model: {id: deploy_required, revision: deploy_required}   # decision 52: no production VLM named here
+      api_key_file: null                 # a file under .secrets/ when needed (decision 59); null = no key
+      model: {id: deploy_required, revision: deploy_required}   # decision 52: no production VLM named here; optional source, file, mmproj_file name a GGUF artifact (dev profile)
       extra_headers: {}
       extra_body: {}
       max_concurrency: fit_from_bench
@@ -122,7 +129,9 @@ vlm:
     cloud_claude:
       provider: anthropic
       api_key_file: .secrets/anthropic.key
-      model: {id: claude-haiku-5-5, revision: none}
+      model: {id: claude-haiku-5-5, revision: null}   # a cloud API has no revision to pin
+      extra_headers: {}
+      extra_body: {}
       max_concurrency: design_required
       timeout_s: design_required
       retries: {max: design_required, backoff_s: design_required}
@@ -132,7 +141,9 @@ vlm:
     cloud_gemini:
       provider: gemini
       api_key_file: .secrets/gemini.key
-      model: {id: gemini-3.1-flash-lite, revision: none}
+      model: {id: gemini-3.1-flash-lite, revision: null}
+      extra_headers: {}
+      extra_body: {}
       max_concurrency: design_required
       timeout_s: design_required
       retries: {max: design_required, backoff_s: design_required}
@@ -155,7 +166,7 @@ vlm:
       logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: true}   # dropped with a warning where unsupported
       reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}
       output: {format: none, schema_id: structured_answer.v0, strict: true, transport: response_format, validate_response: true}   # schema used only in structured_answer
-      options_order_check: {swap_fraction: fit_from_pilot}   # position-bias check on a sample (A3)
+      # position-bias check on a sample (A3, docs/stages/S7-vlm.md failure modes): no key defined yet, S7's task decides
     teacher:                             # G silver labels; decision 55: test model first, cloud if it fails the gold check
       backend: main                      # switch to cloud_claude or cloud_gemini after the gold check fails
       mode: generate
@@ -166,12 +177,12 @@ vlm:
       logprobs: {enabled: false, top_n: 0, mode: raw, answer_tokens_only: false}
       reasoning: {mode: "on", effort: design_required, budget_tokens: design_required, template_kwargs_key: enable_thinking}
       output: {format: json_schema, schema_id: teacher_label.v0, strict: true, transport: response_format, validate_response: true}
-      accept_if: meets_target_on_gold
+      # acceptance of teacher labels (decision 55: must meet the target on gold): no key defined yet, T-003b decides
     relation_labeler:                    # S3 concept tree, text only
       backend: main
       mode: generate
       prompt_id: concept_relation_v0     # written in T-010
-      image: none
+      image: null                        # text only: no image is sent
       max_tokens: design_required
       sampling: {temperature: design_required, top_p: design_required, top_k: design_required, min_p: design_required, presence_penalty: design_required, frequency_penalty: design_required, repetition_penalty: design_required, seed: design_required, stop: []}
       logprobs: {enabled: false, top_n: 0, mode: raw, answer_tokens_only: false}

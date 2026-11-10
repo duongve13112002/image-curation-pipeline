@@ -1,0 +1,209 @@
+"""VLM roles: validated against contracts/schemas/vlm_role.v0.schema.json, the one definition (no second copy).
+
+The role is a JSON-Schema-typed object, but a template profile carries sentinels in it. The sentinels are taken
+out before the schema runs (and `required` errors for exactly those keys are dropped), so an inspect-level load
+of a template validates everything that is already known. Scalars are typed by the schema itself (a key the
+schema declares as a string keeps its exact text), never by YAML 1.1 rules.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator
+
+from .problems import Ctx
+from .sentinels import SENTINEL_NAMES, Sentinel
+from .spec import INVALID, Spec
+from .yamlio import MapNode, Node, Scalar, Seq, plain_value, walk
+
+_DROP: Any = object()
+# Keys that select a conditional branch of the schema cannot be left open: a sentinel there would silently
+# change which rules apply. (Schema-bound: they are the `if` discriminators of vlm_role.v0.)
+NO_SENTINEL: frozenset[tuple[str, ...]] = frozenset({("mode",), ("backend",), ("output", "format")})
+ROLE_SENTINELS: tuple[str, ...] = tuple(n for n in SENTINEL_NAMES if n != "ask_user")
+
+
+def _dotted(path: str, jpath: tuple[str | int, ...]) -> str:
+    out = path
+    for part in jpath:
+        out = f"{out}[{part}]" if isinstance(part, int) else (f"{out}.{part}" if out else str(part))
+    return out
+
+
+def _json_type(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    return "object" if isinstance(value, dict) else "array"
+
+
+def _types(sub: dict[str, Any]) -> set[str]:
+    out: set[str] = set()
+    t = sub.get("type")
+    if isinstance(t, str):
+        out.add(t)
+    elif isinstance(t, list):
+        out.update(t)
+    for v in sub.get("enum", []):
+        out.add(_json_type(v))
+    if "const" in sub:
+        out.add(_json_type(sub["const"]))
+    for key in ("anyOf", "oneOf"):
+        for branch in sub.get(key, []):
+            out |= _types(branch)
+    return out
+
+
+def _branch(sub: dict[str, Any], kind: str) -> dict[str, Any]:
+    if (
+        sub.get("type") == kind
+        or (kind == "object" and "properties" in sub)
+        or (kind == "array" and "items" in sub)
+    ):
+        return sub
+    for key in ("anyOf", "oneOf"):
+        for b in sub.get(key, []):
+            found = _branch(b, kind)
+            if found:
+                return found
+    return {}
+
+
+@dataclass
+class _State:
+    path: str
+    ctx: Ctx
+    sentinels: dict[tuple[str | int, ...], str]
+    failed: bool = False
+
+
+def _coerce(node: Node, sub: dict[str, Any], jpath: tuple[str | int, ...], st: _State) -> Any:
+    if isinstance(node, MapNode):
+        props = _branch(sub, "object").get("properties", {})
+        out: dict[str, Any] = {}
+        for key, entry in node.entries.items():
+            val = _coerce(entry.value, props.get(key, {}), (*jpath, key), st)
+            if val is not _DROP:
+                out[key] = val
+        return out
+    if isinstance(node, Seq):
+        items = _branch(sub, "array").get("items", {})
+        return [_coerce(n, items, (*jpath, i), st) for i, n in enumerate(node.items)]
+    text = node.text
+    if node.plain and text in SENTINEL_NAMES:  # a quoted sentinel word is ordinary text
+        if jpath in NO_SENTINEL or text not in ROLE_SENTINELS or any(isinstance(p, int) for p in jpath):
+            st.ctx.error(
+                "sentinel_not_allowed",
+                _dotted(st.path, jpath),
+                node.mark,
+                f"the sentinel {text!r} is not allowed in this role key",
+            )
+            st.failed = True
+        else:
+            st.sentinels[jpath] = text
+        return _DROP
+    if not node.plain:
+        return text
+    typed = plain_value(text)
+    want = _types(sub)
+    got = _json_type(typed)
+    if got == "integer" and "number" in want and "integer" not in want:
+        return float(typed)  # type: ignore[arg-type]
+    if got in want or (got == "integer" and "number" in want):
+        return typed
+    if got == "number":
+        return text  # 1.0 is not the value of an integer key: hand the schema text so it refuses it
+    return typed  # null, booleans and numbers are never read as text; the schema refuses them
+
+
+@lru_cache(maxsize=8)
+def _load_schema(path: str, mtime_ns: int, size: int) -> tuple[dict[str, Any], Draft202012Validator]:
+    schema = json.loads(Path(path).read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema)
+    return schema, Draft202012Validator(schema)
+
+
+def _set(data: Any, jpath: tuple[str | int, ...], value: object) -> None:
+    cur = data
+    for part in jpath[:-1]:
+        cur = cur[part]
+    cur[jpath[-1]] = value
+
+
+def _find_mark(node: Node, jpath: tuple[str | int, ...]) -> Node:
+    cur = node
+    for part in jpath:
+        if isinstance(cur, MapNode) and isinstance(part, str) and part in cur.entries:
+            cur = cur.entries[part].value
+        elif isinstance(cur, Seq) and isinstance(part, int) and part < len(cur.items):
+            cur = cur.items[part]
+        else:
+            break
+    return cur
+
+
+@dataclass(frozen=True, kw_only=True)
+class RoleSpec(Spec):
+    """`vlm.roles.<name>`: an object validated by the schema file named `schema_name`."""
+
+    schema_name: str = "vlm_role.v0"
+
+    def describe(self) -> str:
+        return f"a role object ({self.schema_name})"
+
+    def _check(self, node: Node, path: str, ctx: Ctx) -> Any:
+        if not isinstance(node, MapNode):
+            return self.type_error(node, path, ctx)
+        for sub_path, sub_node in walk(node, path):
+            ctx.marks[sub_path] = sub_node.mark
+        if ctx.schema_dir is None:
+            ctx.error("schema", path, node.mark, "no schema directory was given to the loader")
+            return INVALID
+        file = Path(ctx.schema_dir) / f"{self.schema_name}.schema.json"
+        try:
+            stat = file.stat()
+            schema, validator = _load_schema(str(file), stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValueError) as exc:
+            ctx.error("schema", path, node.mark, f"cannot load {file.name}: {exc}")
+            return INVALID
+        st = _State(path, ctx, {})
+        data = _coerce(node, schema, (), st)
+        bad = st.failed
+        for err in sorted(validator.iter_errors(data), key=lambda e: [str(p) for p in e.absolute_path]):
+            jpath = tuple(err.absolute_path)
+            if err.validator == "required" and isinstance(err.instance, dict):
+                missing = [p for p in err.validator_value if p not in err.instance]
+                if missing and all((*jpath, p) in st.sentinels for p in missing):
+                    continue
+            ctx.error(
+                "role_schema",
+                _dotted(path, jpath),
+                _find_mark(node, jpath).mark,
+                f"{err.message} (by {self.schema_name})",
+            )
+            bad = True
+        if bad:
+            return data  # partial: the cross-field rules still read `backend`
+        for jpath, name in st.sentinels.items():
+            _set(data, jpath, Sentinel(name))
+            ctx.sentinels.append((_dotted(path, jpath), name, _find_mark(node, jpath).mark))
+        return data
+
+    def _json(self) -> dict[str, Any]:
+        return {"$ref": self.schema_name}
+
+
+def scalar_text(node: Node) -> str | None:
+    return node.text if isinstance(node, Scalar) else None

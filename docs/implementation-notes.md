@@ -2,7 +2,22 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
-## 2026-11-11 ground-truth scenarios, documentation part (latest)
+## 2026-11-11 T-005 profile schema and loader (latest)
+
+- **User input and PM answers:** decisions 79, 83, 88, 89, 92; PM answers to Step 0 (overlay keys and `pvc`, `status`, path and URI rules, the explicit project root, the three generated schemas).
+- **Decided by the implementer (PM review welcome, none is a user decision):**
+  1. YAML is read from the event stream, not `safe_load`: duplicate keys, anchors, aliases, tags and extra documents are refused; a sentinel is recognised only in a plain scalar, and a plain `null`, boolean or number never reads as text ([N103](note/N103-pyyaml-events-and-duplicates.md)).
+  2. The schema language (`spec.py`) is one definition for validation and JSON Schema export; the three schema files are generated and checked for drift, `vlm_role.v0` stays hand-written and is referenced.
+  3. Which run mode reads which key is a table (`reads.py`) tested against the schema: every leaf has an owner and every row matches a key. The per-stage hash input comes from the same table.
+  4. `fit` never refuses `fit_from_*`; the other modes refuse a sentinel in a key their stages read. A role bound to a backend makes that backend's keys read by the role's stage (`scorer` S7, `teacher` G, `relation_labeler` S3).
+  5. The config object holds values, origins and file names only; canonical JSON sorts keys and tags sentinels ([N105](note/N105-canonical-json-for-hashing.md)).
+  6. Rules across keys (11) live in `rules.py` and are listed in `profile.v0` as `x-cross-field-rules`; JSON Schema cannot express them, so the loader alone enforces them.
+- **Pending PM question:** stage documents S1, S3, S4 and S5 apply `integrity.min_side_px`, `concepts.health.*`, `dedup.near_dup.*`, `possible_dup_band`, `max_cluster_size` and the filter thresholds inside `score`, while [execution.md](execution.md#run-modes) says `score` tolerates `fit_from_*` there. The rows follow execution.md (`tolerant_in`) and carry a "PENDING (PM)" text in the refusal message of the other modes.
+- **Single-value enums kept, classified `protocol-bound`:** `storage.write.commit` (`manifest_last`, the commit protocol), `storage.capabilities` (`probed_at_start`). `ground_truth.gold_source.layout` (`folder`) is classified in the task file's audit.
+- **Known asymmetries and gaps:** `profile.v0` rejects a sentinel inside a role while the loader accepts it at inspect level; `options_order_check` and `accept_if` appeared in no document and became comments in the example; keys that are type-only for now (`root_level_images`, `other_multi_frame`, `copy_descriptor.input`, `candidate_search.method`, `scoring_fallback`, `unsupported_param_policy`, `image_resample`, `key_prefix_spread`, `evict`, `nsfw.level_map`, `contact_sheet.grid`, `gpu_pods`) are validated by their owning stage tasks.
+- **Not done:** no stage code, no storage backend, no `curate` command; `python.package` in `.agents/project.json` and the CI wiring are the PM's. `ruff format` was not applied to the new package (a PM one-liner: `ruff format src/curation tests/profile`).
+
+## 2026-11-11 ground-truth scenarios, documentation part
 
 - **User input:** decisions 80 and 81 (the gold set and its all-keywords labels), S36, R-004; PM answers to Step 0 of T-003.
 - **PM proposals, pending the user's review (none is approved):**

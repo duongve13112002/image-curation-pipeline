@@ -1,0 +1,161 @@
+"""Every profile key has an owner stage, and changing it changes that stage's hash input (and no other's).
+
+`reads.py` is a table maintained by hand from the stage documents; this test fails when a key is added to the
+schema without an owner row, or a row names the wrong stage, so the per-stage hash (docs/execution.md#stage-hash)
+cannot silently ignore a key. The variant profile binds every backend to a role and uses the object backend and
+the PVC tier, so keys that are read only under those settings are covered too.
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from curation.profile import MODES, Config, FrozenDict, reads, thaw
+from profile_helpers import load_data, set_path
+
+STAGES = tuple(sorted({s for stages in MODES.values() for s in stages} | set(reads.PIPELINE_STAGES)))
+
+
+@pytest.fixture
+def variant(root: Path, ready: dict[str, Any]) -> Config:
+    set_path(ready, "storage.backend", "object")
+    set_path(ready, "storage.data_root", "s3://bucket/prefix")
+    set_path(ready, "storage.scratch.tier", "pvc_rwx")
+    set_path(
+        ready,
+        "pvc",
+        {
+            "access_mode": "ReadWriteMany",
+            "mount_path": "/mnt/shared",
+            "backend_fs": "nfs",
+            "shared_with": ["pod-a"],
+        },
+    )
+    set_path(ready, "vlm.roles.teacher.backend", "cloud_claude")
+    set_path(ready, "vlm.roles.relation_labeler.backend", "cloud_gemini")
+    return load_data(root, ready)
+
+
+def _changed(value: Any) -> Any:
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, int):
+        return value + 1
+    if isinstance(value, float):
+        return value + 0.5
+    if isinstance(value, str):
+        return value + "x"
+    if value is None:
+        return "x"
+    if isinstance(value, (list, tuple)):
+        return ["x"]
+    return {"x": 1}  # an empty map
+
+
+def _with_leaf(config: Config, path: str, new: Any) -> Config:
+    data = thaw(config.values)
+    cur: Any = data
+    parts = _split(path)
+    for part in parts[:-1]:
+        cur = cur[part]
+    cur[parts[-1]] = new
+    return Config(values=FrozenDict(data), origins=config.origins, files=config.files)
+
+
+def _split(path: str) -> list[str | int]:
+    out: list[str | int] = []
+    for chunk in path.split("."):
+        name, *indexes = chunk.split("[")
+        out.append(name)
+        out.extend(int(i.rstrip("]")) for i in indexes)
+    return out
+
+
+def _leaves(config: Config) -> list[tuple[str, Any]]:
+    return list(reads.iter_leaves(config.values))
+
+
+@pytest.mark.parametrize(
+    ("pattern", "path", "expected"),
+    [
+        ("a.b", "a.b", True),
+        ("a.b", "a.b.c", False),  # a rule for a leaf never claims a deeper key
+        ("a.b.c", "a.b", False),
+        ("a.*", "a.x", True),
+        ("a.*", "a.x.y", False),
+        ("a.*.c", "a.x.c", True),
+        ("a.**", "a.x.y.z", True),
+        ("a.**", "b.x", False),
+        ("a.b", "a.b[]", True),  # the items of a list are read with the list key
+        ("a.b", "a.c[]", False),
+    ],
+)
+def test_a_read_rule_pattern_matches_exactly_the_keys_it_names(
+    pattern: str, path: str, expected: bool
+) -> None:
+    assert reads._matches(pattern, path) is expected
+
+
+def test_every_leaf_of_the_profile_has_an_owner_stage(variant: Config) -> None:
+    unowned = [p for p, _ in _leaves(variant) if not reads.readers(p, variant.values)]
+    assert not unowned, f"keys no stage reads (add a READ_RULES row): {unowned}"
+
+
+def test_every_read_rule_matches_some_key_of_the_profile(variant: Config) -> None:
+    paths = [p for p, _ in _leaves(variant)]
+    dead = [
+        r.pattern
+        for r in reads.READ_RULES
+        if not any(reads._matches(r.pattern, reads.normalize(p)) for p in paths)
+    ]
+    assert dead == [], f"rows matching no key (stale after a schema change): {dead}"
+
+
+def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant: Config) -> None:
+    leaves = _leaves(variant)
+    baseline = variant.stage_hash_inputs()
+    assert baseline == {stage: variant.stage_hash_input(stage) for stage in baseline}  # both forms agree
+    assert set(STAGES) <= set(baseline)
+    failures: list[str] = []
+    for path, value in leaves:
+        owners = reads.readers(path, variant.values)
+        after = _with_leaf(variant, path, _changed(value)).stage_hash_inputs()
+        for stage in STAGES:
+            moved = after[stage] != baseline[stage]
+            if stage in owners and not moved:
+                failures.append(f"{path}: owner {stage} input did not change")
+            if stage not in owners and moved and not _rebinds(path):
+                failures.append(f"{path}: {stage} input changed but it is not an owner")
+    assert not failures, "\n".join(failures[:40])
+
+
+def _rebinds(path: str) -> bool:
+    """Changing which backend a role uses (or the storage backend) legitimately moves other keys between stages."""
+    return path.endswith(".backend") or path == "storage.backend"
+
+
+def test_stage_inputs_are_independent_of_unrelated_keys(variant: Config) -> None:
+    far = _with_leaf(variant, "ground_truth.seed", 12345)
+    assert far.stage_hash_input("S4") == variant.stage_hash_input("S4")
+    assert far.stage_hash_input("G") != variant.stage_hash_input("G")
+
+
+def test_stage_hash_input_names_the_stage_and_its_keys(variant: Config) -> None:
+    text = variant.stage_hash_input("S6").decode("utf-8")
+    assert text.startswith('{"keys":{') and '"stage":"S6"' in text
+    assert "router.present_p_min" in text and "ground_truth" not in text
+
+
+def test_the_stage_hash_input_does_not_depend_on_dict_order(root: Path, ready: dict[str, Any]) -> None:
+    first = load_data(root, ready)
+    shuffled = copy.deepcopy(ready)
+    shuffled["vlm"] = dict(reversed(list(shuffled["vlm"].items())))
+    shuffled["router"] = dict(reversed(list(shuffled["router"].items())))
+    second = load_data(root, shuffled)
+    assert first.canonical_json() == second.canonical_json()
+    assert first.stage_hash_input("S7") == second.stage_hash_input("S7")
+    assert first.config_hash() == second.config_hash()

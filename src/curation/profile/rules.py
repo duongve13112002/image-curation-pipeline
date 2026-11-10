@@ -1,0 +1,242 @@
+"""Cross-field rules and path containment: what one key's schema cannot say.
+
+Each rule reads the typed values (failed leaves are skipped, so a problem elsewhere never hides these) and
+reports into the context. The registry `RULES` (id and one-line meaning) is copied into the generated
+`profile.v0` schema (`x-cross-field-rules`) and a test keeps the two equal, because JSON Schema cannot express
+them and they must still be discoverable from the schema file.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from . import paths as P
+from .enums import STORAGE_BACKENDS
+from .problems import Ctx
+from .sentinels import Sentinel
+from .spec import INVALID
+
+Rule = Callable[[dict[str, Any], Ctx, Path], None]
+RULES: list[tuple[str, str, Rule]] = []
+
+
+def rule(rule_id: str, description: str) -> Callable[[Rule], Rule]:
+    def register(fn: Rule) -> Rule:
+        RULES.append((rule_id, description, fn))
+        return fn
+
+    return register
+
+
+def g(values: Any, dotted: str) -> Any:
+    """Value at a dotted path, or None when absent, failed or still a sentinel."""
+    cur = values
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return None if cur is INVALID or isinstance(cur, Sentinel) else cur
+
+
+def _err(ctx: Ctx, code: str, path: str, message: str) -> None:
+    ctx.error(code, path, ctx.marks.get(path), message)
+
+
+@rule(
+    "separators_differ",
+    "input.folder_mode.keyword_separator must differ from export.tag_separator (decision 79)",
+)
+def _separators(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    a, b = g(v, "input.folder_mode.keyword_separator"), g(v, "export.tag_separator")
+    if isinstance(a, str) and a == b:
+        _err(
+            ctx,
+            "cross",
+            "input.folder_mode.keyword_separator",
+            f"equals export.tag_separator ({b!r}); a keyword could not be told from the tag list",
+        )
+
+
+@rule("source_ids_unique", "input.sources[].id values are unique (they name export folders)")
+def _source_ids(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    sources = g(v, "input.sources") or []
+    seen: dict[str, int] = {}
+    for i, src in enumerate(sources):
+        sid = src.get("id") if isinstance(src, dict) else None
+        if isinstance(sid, str):
+            if sid in seen:
+                _err(ctx, "cross", f"input.sources[{i}].id", f"repeats the id of input.sources[{seen[sid]}]")
+            seen.setdefault(sid, i)
+
+
+@rule("pvc_matches_tier", "the pvc block exists exactly when storage.scratch.tier is pvc_rwx")
+def _pvc(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    tier = g(v, "storage.scratch.tier")
+    if tier is None:
+        return
+    if tier == "pvc_rwx" and "pvc" not in v:
+        _err(
+            ctx, "cross", "storage.scratch.tier", "pvc_rwx needs the pvc block (access_mode, mount_path, ...)"
+        )
+    if tier != "pvc_rwx" and "pvc" in v:
+        _err(
+            ctx,
+            "cross",
+            "pvc",
+            f"the pvc block is only valid with storage.scratch.tier: pvc_rwx, not {tier!r}",
+        )
+
+
+@rule(
+    "roles_bound_to_backends", "every vlm.roles.<role>.backend and concepts.tree.role names an existing entry"
+)
+def _roles(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    backends = g(v, "vlm.backends")
+    roles = g(v, "vlm.roles")
+    if isinstance(backends, dict) and isinstance(roles, dict):
+        for name, role in roles.items():
+            b = role.get("backend") if isinstance(role, dict) else None
+            if isinstance(b, str) and b not in backends:
+                _err(ctx, "cross", f"vlm.roles.{name}.backend", f"{b!r} is not a key of vlm.backends")
+    tree_role = g(v, "concepts.tree.role")
+    if isinstance(tree_role, str) and isinstance(roles, dict) and tree_role not in roles:
+        _err(ctx, "cross", "concepts.tree.role", f"{tree_role!r} is not a key of vlm.roles")
+
+
+@rule(
+    "budget_matches_backends", "vlm.budget_calls has exactly one entry per vlm.backends entry (decision 88)"
+)
+def _budget(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    backends, budget = g(v, "vlm.backends"), g(v, "vlm.budget_calls")
+    if isinstance(backends, dict) and isinstance(budget, dict):
+        for name in backends:
+            if name not in budget:
+                _err(ctx, "cross", "vlm.budget_calls", f"no budget for backend {name!r}")
+        for name in budget:
+            if name not in backends:
+                _err(ctx, "cross", f"vlm.budget_calls.{name}", f"{name!r} is not a key of vlm.backends")
+
+
+@rule(
+    "provider_fields",
+    "openai_compatible backends need base_urls; cloud providers need api_key_file (decision 59)",
+)
+def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    backends = g(v, "vlm.backends")
+    if not isinstance(backends, dict):
+        return
+    for name, b in backends.items():
+        if not isinstance(b, dict):
+            continue
+        provider = b.get("provider")
+        if provider == "openai_compatible" and "base_urls" not in b:
+            _err(ctx, "cross", f"vlm.backends.{name}", "an openai_compatible backend needs base_urls")
+        if provider in ("anthropic", "gemini") and b.get("api_key_file") is None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.api_key_file",
+                f"the {provider} provider needs a key file under .secrets/",
+            )
+
+
+@rule("chosen_in_candidates", "embedding.main_model.chosen is one of embedding.main_model.candidates")
+def _chosen(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    chosen, cands = g(v, "embedding.main_model.chosen"), g(v, "embedding.main_model.candidates")
+    if isinstance(chosen, str) and isinstance(cands, list) and chosen not in cands:
+        _err(ctx, "cross", "embedding.main_model.chosen", f"{chosen!r} is not in candidates")
+
+
+@rule("router_bands", "router.absent_p_max is below router.present_p_min (the bands must not overlap)")
+def _bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    lo, hi = g(v, "router.absent_p_max"), g(v, "router.present_p_min")
+    if isinstance(lo, float) and isinstance(hi, float) and lo >= hi:
+        _err(ctx, "cross", "router.absent_p_max", f"{lo} is not below router.present_p_min ({hi})")
+
+
+@rule("hamming_within_bits", "dedup.near_dup hamming values do not exceed features.phash_bits")
+def _hamming(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    bits = g(v, "features.phash_bits")
+    if not isinstance(bits, int):
+        return
+    for key in ("dedup.near_dup.phash_hamming_max", "dedup.near_dup.start.phash_hamming_max"):
+        val = g(v, key)
+        if isinstance(val, int) and val > bits:
+            _err(ctx, "cross", key, f"{val} exceeds features.phash_bits ({bits})")
+
+
+@rule("watermark_cuts", "filters.watermark.thresholds are exactly two ascending cut points")
+def _watermark(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    cuts = g(v, "filters.watermark.thresholds")
+    if isinstance(cuts, list) and all(isinstance(c, float) for c in cuts):
+        if len(cuts) != 2 or cuts[0] >= cuts[1]:
+            _err(ctx, "cross", "filters.watermark.thresholds", "needs exactly two ascending cut points")
+
+
+def _check_location(kind: str, text: str, backend: str, root: Path) -> str | None:
+    schemes = STORAGE_BACKENDS[backend]
+    parts = P.uri_parts(text)
+    if kind == "location_data":
+        if schemes:
+            if parts is None or parts[0] not in schemes or not parts[1]:
+                return f"storage.backend {backend!r} needs a URI with scheme {' or '.join(schemes)} (scheme://bucket/prefix)"
+            return None
+        if parts is not None:
+            return f"{text!r} is a URI but storage.backend {backend!r} stores at a path; set storage.backend to an object backend"
+        return P.check_data_path(root, text)
+    # location_input: a registered URI is allowed only where the backend has schemes; otherwise a path
+    if parts is not None:
+        if parts[0] not in schemes:
+            return f"scheme {parts[0]!r} is not registered for storage.backend {backend!r}"
+        return None
+    return P.check_data_path(root, text)
+
+
+@rule(
+    "paths_contained",
+    "configured paths resolve (links included) inside the project unless the key may point anywhere; credentials only under .secrets/",
+)
+def _paths(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    backend = g(v, "storage.backend")
+    inputs: list[tuple[str, Path]] = []
+    writes: list[tuple[str, Path]] = []
+    for use in ctx.path_uses:
+        message: str | None
+        if use.kind == "project_dir":
+            message = P.check_project_dir(root, use.text)
+        elif use.kind == "data_path":
+            message = P.check_data_path(root, use.text)
+            if message is None:
+                writes.append((use.path, P.resolve_location(root, use.text)))
+        elif use.kind == "secret_path":
+            message = P.check_secret_path(root, use.text)
+        elif use.kind == "relative":
+            message = P.check_relative(use.text)
+        elif backend in STORAGE_BACKENDS:
+            message = _check_location(use.kind, use.text, str(backend), root)
+            if message is None and P.uri_parts(use.text) is None:
+                target = (use.path, P.resolve_location(root, use.text))
+                (inputs if use.kind == "location_input" else writes).append(target)
+        else:
+            message = None  # the backend itself failed validation
+        if message:
+            ctx.error("path", use.path, use.mark, message)
+    for wpath, wloc in writes:
+        for ipath, iloc in inputs:
+            if P.is_under(wloc, iloc):
+                ctx.error(
+                    "path",
+                    wpath,
+                    ctx.marks.get(wpath),
+                    f"is a writable location inside the read-only input root {ipath} (inputs are never written)",
+                )
+
+
+RULE_INDEX: tuple[tuple[str, str], ...] = tuple((rid, desc) for rid, desc, _ in RULES)
+
+
+def run_rules(values: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    for _, _, fn in RULES:
+        fn(values, ctx, root)

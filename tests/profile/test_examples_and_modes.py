@@ -1,0 +1,248 @@
+"""The three shipped example files: inspect level accepts them, run modes refuse the sentinels they read."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from curation.profile import MODES, SENTINEL_NAMES, ProfileError, load_profile
+from profile_helpers import (
+    ALL_EXAMPLES,
+    DEV_EXAMPLE,
+    EXAMPLE,
+    OVERLAY,
+    SENTINELS,
+    has_problem,
+    load_data,
+    problems_of,
+    text_of,
+)
+
+STATUS_MESSAGE = "set `status: ready`"
+
+
+def test_sentinel_names_match_the_contract() -> None:
+    assert tuple(SENTINEL_NAMES) == SENTINELS
+
+
+@pytest.mark.parametrize("name", ALL_EXAMPLES)
+def test_inspect_level_accepts_example_and_lists_sentinels_by_key_path(root: Path, name: str) -> None:
+    config = load_profile(name, project_root=root)
+    assert config.sentinels, "a template example carries sentinels"
+    for use in config.sentinels:
+        assert use.name in SENTINELS
+        assert use.path and not use.path.startswith("."), use
+        assert use.origin.startswith("configs/") and ":" in use.origin, use  # file:line of the value
+
+
+def test_base_example_lists_known_sentinels_by_path(root: Path) -> None:
+    uses = {u.path: u.name for u in load_profile(EXAMPLE, project_root=root).sentinels}
+    assert uses["integrity.min_side_px"] == "fit_from_gt"
+    assert uses["embedding.main_model.revision"] == "pin_required"
+    assert uses["apply.output_root"] == "deploy_required"
+    assert uses["vlm.roles.teacher.max_tokens"] == "design_required"
+    assert uses["vlm.roles.scorer.sampling.seed"] == "design_required"
+
+
+def test_sentinel_origin_names_the_file_that_set_the_value(root: Path) -> None:
+    uses = {u.path: u for u in load_profile(DEV_EXAMPLE, project_root=root).sentinels}
+    assert uses["vlm.backends.main.base_urls[0]"].origin.startswith("configs/curation.dev.example.yaml:")
+    assert uses["integrity.min_side_px"].origin.startswith("configs/curation.example.yaml:")
+
+
+def test_overlay_merges_over_its_parent(root: Path) -> None:
+    config = load_profile(OVERLAY, project_root=root)
+    assert config["storage"]["backend"] == "object"
+    assert config["storage"]["scratch"]["tier"] == "pvc_rwx"
+    assert "pvc" in config.values
+    assert [f.name for f in config.files] == [EXAMPLE, OVERLAY]
+
+
+@pytest.mark.parametrize("name", ALL_EXAMPLES)
+@pytest.mark.parametrize("mode", sorted(MODES))
+def test_run_level_refuses_each_example_and_names_every_sentinel_the_mode_reads(
+    root: Path, name: str, mode: str
+) -> None:
+    inspect = load_profile(name, project_root=root)
+    with pytest.raises(ProfileError) as info:
+        load_profile(name, project_root=root, mode=mode)
+    refused = {p.path for p in info.value.problems if p.code == "sentinel"}
+    assert any(p.code == "status" for p in info.value.problems), "template status is refused"
+    for path in refused:
+        assert path in {u.path for u in inspect.sentinels}
+    # `refusals()` is the single source: the problem list is exactly what the mode reads
+    from curation.profile import reads
+
+    expected = {r.path for r in reads.refusals(inspect.values, mode)}
+    assert refused == expected
+
+
+def test_template_status_message_says_how_a_profile_becomes_ready(root: Path) -> None:
+    with pytest.raises(ProfileError) as info:
+        load_profile(EXAMPLE, project_root=root, mode="decide")
+    status = [p for p in info.value.problems if p.code == "status"]
+    assert len(status) == 1
+    assert STATUS_MESSAGE in status[0].message and "copy it" in status[0].message
+    assert "status" == status[0].path
+
+
+def test_ready_profile_loads_at_inspect_level_without_sentinels(root: Path, ready: dict[str, Any]) -> None:
+    config = load_data(root, ready)
+    assert config.sentinels == ()
+    assert config["status"] == "ready"
+
+
+@pytest.mark.parametrize("mode", sorted(MODES))
+def test_ready_profile_runs_every_mode(root: Path, ready: dict[str, Any], mode: str) -> None:
+    assert problems_of(root, ready, mode) == []
+
+
+def test_template_status_is_refused_even_when_no_sentinel_is_left(root: Path, ready: dict[str, Any]) -> None:
+    ready["status"] = "template"
+    assert problems_of(root, ready) == []
+    problems = problems_of(root, ready, "score")
+    assert [p.code for p in problems] == ["status"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "path", "sentinel"),
+    [
+        ("score", "paths.thumb_long_side", "fit_from_bench"),
+        ("score", "storage.read.parallel_reads", "fit_from_bench"),
+        ("route", "vlm.roles.scorer.sampling.seed", "design_required"),
+        ("route", "vlm.backends.main.base_urls", "deploy_required"),
+        ("route", "router.present_p_min", "fit_from_gt"),
+        ("decide", "router.present_p_min", "fit_from_gt"),
+        ("review-export", "review.batch_size", "fit_from_pilot"),
+        ("apply", "apply.output_root", "deploy_required"),
+    ],
+)
+def test_a_mode_refuses_a_sentinel_in_a_key_it_reads(
+    root: Path, ready: dict[str, Any], mode: str, path: str, sentinel: str
+) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, path, [sentinel] if path.endswith("base_urls") else sentinel)
+    assert problems_of(root, ready) == []  # inspect level always accepts a sentinel here
+    problems = problems_of(root, ready, mode)
+    found = [p for p in problems if p.code == "sentinel" and p.path.split("[")[0] == path]
+    assert found, text_of(problems)
+    assert sentinel in found[0].message
+
+
+@pytest.mark.parametrize(
+    ("mode", "path", "sentinel"),
+    [
+        ("score", "router.present_p_min", "fit_from_gt"),  # read by S6 and S8 only
+        ("route", "apply.output_root", "deploy_required"),
+        ("decide", "paths.thumb_long_side", "fit_from_bench"),
+        ("apply", "vlm.roles.teacher.max_tokens", "design_required"),
+        ("review-export", "storage.read.parallel_reads", "fit_from_bench"),
+    ],
+)
+def test_a_mode_ignores_a_sentinel_in_a_key_it_does_not_read(
+    root: Path, ready: dict[str, Any], mode: str, path: str, sentinel: str
+) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, path, sentinel)
+    assert problems_of(root, ready, mode) == []
+
+
+def test_fit_mode_never_refuses_a_fit_sentinel_but_refuses_other_sentinels(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, "router.present_p_min", "fit_from_gt")
+    set_path(ready, "decision.recall_target", 0.98)
+    assert problems_of(root, ready, "fit") == []
+    set_path(ready, "ground_truth.min_items_per_class", "design_required")
+    problems = problems_of(root, ready, "fit")
+    assert has_problem(problems, "ground_truth.min_items_per_class", "sentinel")
+
+
+def test_score_tolerates_fit_sentinels_in_pending_rows_but_labels_them(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """The execution.md rows: `score` tolerates a fit_from_* threshold (the stage-doc conflict is a PM question)."""
+    from profile_helpers import set_path
+
+    set_path(ready, "filters.blur.threshold", "fit_from_gt")
+    set_path(ready, "dedup.near_dup.phash_hamming_max", "fit_from_audit")
+    assert problems_of(root, ready, "score") == []
+    # `decide` (S8) applies the same keys, so it refuses them, and the message carries the pending question
+    set_path(ready, "integrity.min_side_px", "fit_from_gt")
+    found = [p for p in problems_of(root, ready, "decide") if p.path == "integrity.min_side_px"]
+    assert found and "PENDING (PM)" in found[0].message
+
+
+def test_the_fit_mode_accepts_the_fit_sentinels_it_produces_and_other_modes_refuse_them(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, "router.calibrator.kind", "fit_from_gt")
+    set_path(ready, "router.precision_target", "fit_from_gt")
+    assert problems_of(root, ready, "fit") == []
+    refused = {p.path for p in problems_of(root, ready, "route") if p.code == "sentinel"}
+    assert {"router.calibrator.kind", "router.precision_target"} <= refused
+
+
+def test_a_fit_sentinel_is_tolerated_only_when_every_rule_that_reads_the_key_tolerates_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test double: a synthetic rule table (no shipped key has two rules), so the all-rules condition is exercised."""
+    from curation.profile import Sentinel, reads
+
+    values = {"x": {"y": Sentinel("fit_from_gt")}}
+    lenient = reads.ReadRule("x.y", ("S5",), tolerant_in=("score",))
+    strict = reads.ReadRule("x.*", ("S4",))
+    monkeypatch.setattr(reads, "READ_RULES", (lenient,))
+    assert reads.refusals(values, "score") == []
+    monkeypatch.setattr(reads, "READ_RULES", (lenient, strict))
+    assert [r.path for r in reads.refusals(values, "score")] == ["x.y"]
+    assert reads.refusals(values, "fit") == []  # the fit mode produces the value
+
+
+def test_object_storage_sentinels_are_read_only_when_the_backend_is_object(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, "storage.object.region", "deploy_required")
+    assert problems_of(root, ready, "score") == []  # backend posix: the object block is not read
+    set_path(ready, "storage.backend", "object")
+    set_path(ready, "storage.data_root", "s3://bucket/prefix")
+    problems = problems_of(root, ready, "score")
+    assert has_problem(problems, "storage.object.region", "sentinel")
+
+
+def test_decide_refuses_a_missing_verdict_schema_file(root: Path, ready: dict[str, Any]) -> None:
+    (root / "contracts" / "schemas" / "agent_review.v0.schema.json").unlink()
+    problems = problems_of(root, ready, "decide")
+    assert has_problem(problems, "review.verdict_schema", "schema_ref")
+    assert problems_of(root, ready, "score") == []  # `score` does not read it
+
+
+def test_decide_refuses_an_invalid_verdict_schema_file(root: Path, ready: dict[str, Any]) -> None:
+    (root / "contracts" / "schemas" / "agent_review.v0.schema.json").write_text('{"type": 12}', "utf-8")
+    assert has_problem(problems_of(root, ready, "decide"), "review.verdict_schema", "schema_ref")
+
+
+def test_unknown_mode_is_a_programming_error(root: Path) -> None:
+    config = load_profile(EXAMPLE, project_root=root)
+    with pytest.raises(ValueError, match="unknown run mode"):
+        config.check_mode("nonsense", root)
+
+
+def test_all_problems_are_listed_not_only_the_first(root: Path, ready: dict[str, Any]) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, "decision.recall_target", 7)
+    set_path(ready, "export.format", "csv")
+    set_path(ready, "features.phash_bits", "many")
+    problems = problems_of(root, ready)
+    assert {p.path for p in problems} >= {"decision.recall_target", "export.format", "features.phash_bits"}

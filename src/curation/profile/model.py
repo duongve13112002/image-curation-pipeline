@@ -1,0 +1,385 @@
+"""The profile schema: every key of a full profile, its type, range and the sentinels it may carry.
+
+Source of key names for the whole system (contracts/README.md#profile-contract). Where no document states a
+rule for a key, only type and presence are validated (`Opaque` or a plain `Str`) and the gap is listed in the
+task file; no range is invented. A key's owner stages are in `reads.py`, cross-field rules in `rules.py`.
+"""
+
+from __future__ import annotations
+
+from .enums import ACTIONS, FLAGS, MANIFEST_EXTRA_COLUMNS, OUTCOMES, RELATIONS, STORAGE_BACKENDS
+from .roles import RoleSpec
+from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec, Str, Tagged, Union
+
+FG, FB, FP, FA = "fit_from_gt", "fit_from_bench", "fit_from_pilot", "fit_from_audit"
+PIN, DEP, DES, ASK = "pin_required", "deploy_required", "design_required", "ask_user"
+
+
+def obj(optional: tuple[str, ...] = (), **fields: Spec) -> Obj:
+    return Obj(fields=dict(fields), optional=frozenset(optional))
+
+
+def text(*sentinels: str, nullable: bool = False) -> Str:
+    return Str(sentinels=sentinels, nullable=nullable)
+
+
+def integer(*sentinels: str, min: int | None = None, max: int | None = None, nullable: bool = False) -> Int:
+    return Int(sentinels=sentinels, min=min, max=max, nullable=nullable)
+
+
+def number(
+    *sentinels: str,
+    min: float | None = None,
+    max: float | None = None,
+    min_open: bool = False,
+    max_open: bool = False,
+) -> Num:
+    return Num(sentinels=sentinels, min=min, max=max, min_open=min_open, max_open=max_open)
+
+
+def fraction(*sentinels: str, lo_open: bool = False) -> Num:
+    """A share in [0, 1] (or (0, 1] when `lo_open`)."""
+    return number(*sentinels, min=0, max=1, min_open=lo_open)
+
+
+def enum(*values: str, sentinels: tuple[str, ...] = (), nullable: bool = False) -> Enum:
+    return Enum(values=values, sentinels=sentinels, nullable=nullable)
+
+
+def names(item: Spec, min_items: int = 1) -> ListOf:
+    return ListOf(item=item, min_items=min_items, unique=True)
+
+
+def action() -> Enum:
+    return enum(*ACTIONS)
+
+
+def _filter(
+    *, thresholds: dict[str, Spec] | None = None, actions: tuple[str, ...] = (), **extra: Spec
+) -> Obj:
+    fields: dict[str, Spec] = {"enabled": Bool()}
+    fields.update(thresholds or {})
+    fields.update(extra)
+    if actions:
+        fields["actions"] = Obj(fields={a: action() for a in actions})
+    return Obj(fields=fields)
+
+
+def _backend() -> Obj:
+    return obj(
+        optional=("base_urls", "source", "file", "mmproj_file"),
+        provider=enum("openai_compatible", "anthropic", "gemini"),
+        base_urls=ListOf(item=Str(kind="url", sentinels=(DEP,)), min_items=1),
+        api_key_file=Str(kind="secret_path", nullable=True),
+        model=Obj(
+            fields={
+                "id": text(DEP),
+                "revision": text(PIN, DEP, nullable=True),
+                "source": text(),
+                "file": text(),
+                "mmproj_file": text(),
+            },
+            optional=frozenset({"source", "file", "mmproj_file"}),
+        ),
+        extra_headers=MapOf(value=text()),
+        extra_body=MapOf(value=Opaque()),
+        max_concurrency=integer(FB, DES, min=1),
+        timeout_s=number(DES, min=0, min_open=True),
+        retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0)),
+        capability_probe=Bool(),
+        scoring_fallback=text(),
+        unsupported_param_policy=text(),
+    )
+
+
+def _near_dup_transform_variants() -> dict[str, Obj]:
+    return {
+        "resize": obj(op=enum("resize"), scale=number(min=0, max=1, min_open=True, max_open=True)),
+        "reencode": obj(op=enum("reencode"), format=text(), quality=integer(min=1, max=100)),
+        "crop": obj(op=enum("crop"), keep_fraction=number(min=0, max=1, min_open=True, max_open=True)),
+    }
+
+
+def _scenarios() -> Obj:
+    inst = integer(min=1)
+    frac = fraction(lo_open=True)
+    return obj(
+        merged_folders=obj(enabled=Bool(), instances=inst, folders_per_merge=integer(min=2)),
+        wrong_folder=obj(enabled=Bool(), instances=inst, images_moved_fraction=frac),
+        split_folder=obj(enabled=Bool(), instances=inst, parts=integer(min=2)),
+        near_duplicates=obj(
+            enabled=Bool(),
+            instances=inst,
+            copies_fraction=frac,
+            copies_per_image=integer(min=1),
+            transforms=ListOf(item=Tagged(tag="op", variants=_near_dup_transform_variants()), min_items=1),
+        ),
+        no_text_file=obj(enabled=Bool(), instances=inst, folders_fraction=frac),
+        csv_mapping=obj(enabled=Bool(), instances=inst, folders_fraction=frac, write_text_files=Bool()),
+        free_style_mix=obj(enabled=Bool(), instances=inst, folders_fraction=frac),
+        composite_receives_single=obj(enabled=Bool(), instances=inst, images_moved_fraction=frac),
+        composite_split_by_keyword=obj(enabled=Bool(), instances=inst),
+        shared_keyword_folders=obj(enabled=Bool(), instances=inst),
+    )
+
+
+def build_profile_spec() -> Obj:
+    """The full-profile schema. `extends` and `overlay_of` are consumed by the loader and are not keys here."""
+    posix_or_object = tuple(STORAGE_BACKENDS)
+    return obj(
+        optional=("pvc",),
+        schema_version=Const(value=1),  # artifact-bound: the schema generation this file describes
+        status=enum("template", "ready"),
+        purpose=enum("production", "smoke"),
+        deployment=obj(
+            where=enum("k8s_job", "server", "local", sentinels=(DEP,)),
+            gpu_pods=text(DEP),
+            agent_runs_kubectl=Bool(),
+        ),
+        input=obj(
+            sources=ListOf(
+                min_items=1,
+                item=obj(
+                    id=Str(kind="filename"),
+                    root=Str(kind="location_input", sentinels=(DEP,)),
+                    mode=enum("folder", "free_style"),
+                    concept_csv=Union(
+                        options=(enum("auto"), Str(kind="relative")),
+                        nullable=True,
+                    ),
+                ),
+            ),
+            folder_mode=obj(
+                concept_text_file=obj(
+                    enabled=Bool(),
+                    names=ListOf(item=Str(kind="filename"), min_items=1, unique=True),
+                    encoding=text(),
+                ),
+                concept_csv=obj(
+                    auto_name=Str(kind="filename"),
+                    encoding=text(),
+                    header=Bool(),
+                    folder_column=integer(min=1),
+                    name_column=integer(min=1),
+                    description_column=integer(min=1),
+                    name_column_enabled=Bool(),
+                ),
+                keyword_separator=text(),
+                keyword_compare=obj(
+                    unicode_normalization=enum("NFC", "NFD", "NFKC", "NFKD"),
+                    case_fold=Bool(),
+                ),
+                csv_match=obj(
+                    by=names(enum("relative_folder_path", "leaf_name")),
+                    unicode_normalization=enum("NFC", "NFD", "NFKC", "NFKD"),
+                    trim=Bool(),
+                ),
+                precedence=names(enum("text_file", "csv", "folder_name")),
+                root_level_images=text(),
+            ),
+            listing=obj(decode_to_detect=Bool(), exclude_concept_files=Bool()),
+        ),
+        paths=obj(
+            models_dir=Str(kind="project_dir"),
+            thumb_long_side=integer(FB, min=1),
+            thumb_jpeg_quality=integer(FB, min=1, max=100),
+        ),
+        runtime=obj(
+            gpus=Union(options=(enum("auto"), ListOf(item=integer(min=0), min_items=1, unique=True))),
+            vram_budget_gb=number(DEP, min=0, min_open=True),
+            vram_check=obj(before=Bool(), after_must_match_baseline=Bool()),
+            cpu_workers=Union(options=(enum("auto"), integer(min=1)), sentinels=(FB,)),
+            parallel_stages=Bool(),
+            resume=Bool(),
+            shard_size=integer(FB, min=1),
+            retry_limit=integer(DES, min=0),
+        ),
+        storage=obj(
+            data_root=Str(kind="location_data", sentinels=(DEP,)),
+            backend=enum(*posix_or_object),
+            object=obj(
+                endpoint_url=Str(kind="url", sentinels=(DEP,)),
+                region=text(DEP),
+                url_style=enum("path", "virtual", sentinels=(DEP,)),
+                credentials=obj(key_file=Str(kind="secret_path", sentinels=(DEP,))),
+                tls=obj(verify=Bool(), ca_bundle=Str(kind="any_path", sentinels=(DEP,), nullable=True)),
+                probes=obj(range_get=Bool(), multipart_copy=Bool(), list_v2=Bool(), read_after_write=Bool()),
+                multipart=obj(threshold_mb=integer(min=1), part_mb=integer(FB, min=1)),
+                request_retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0)),
+            ),
+            scratch=obj(
+                tier=enum("node_local", "pvc_rwx", sentinels=(FB,)),
+                path=Str(kind="data_path", sentinels=(DEP,)),
+                max_gb=number(DEP, min=0, min_open=True),
+                evict=text(),
+                one_writer_per_file=Bool(),
+            ),
+            read=obj(
+                parallel_reads=integer(FB, min=1),
+                prefetch_shards=integer(FB, min=1),
+                range_read_mb=integer(FB, min=1),
+                cache=enum("scratch", "direct"),
+            ),
+            write=obj(
+                commit=enum("manifest_last"),  # protocol-bound: contracts/README.md commit protocol
+                shard_target_mb=integer(FB, min=1),
+                key_prefix_spread=text(),
+            ),
+            capabilities=enum("probed_at_start"),  # protocol-bound: docs/storage-backends.md section 2
+        ),
+        pvc=obj(
+            access_mode=enum("ReadWriteOnce", "ReadOnlyMany", "ReadWriteMany", "ReadWriteOncePod"),
+            mount_path=Str(kind="any_path", sentinels=(DEP,)),
+            backend_fs=enum("probed_at_start", "nfs", "cephfs", "other"),
+            shared_with=ListOf(item=text(), min_items=1, unique=True),
+        ),
+        integrity=obj(
+            max_image_pixels=integer(min=1),
+            decode_fallbacks=ListOf(item=enum("vips", "opencv"), unique=True),
+            animated_formats=names(enum("gif", "apng", "webp")),
+            other_multi_frame=text(),
+            min_side_px=integer(FG, min=1),
+        ),
+        features=obj(phash_bits=integer(min=1), working_size_long_side=integer(FG, min=1)),
+        embedding=obj(
+            main_model=obj(
+                candidates=names(text()),
+                chosen=text(FG),
+                revision=text(PIN),
+            ),
+            concept_queries=names(text()),
+            query_pooling=enum("max", "mean", sentinels=(FG,)),
+            copy_descriptor=obj(model=text(), revision=text(PIN), input=text()),
+        ),
+        concepts=obj(
+            top_k=integer(DES, min=1),
+            health=obj(coherence_rank_fraction=fraction(FG, lo_open=True), min_coherence=fraction(FG)),
+            tree=obj(
+                neighbors=integer(DES, min=1),
+                relations=names(enum(*RELATIONS)),
+                role=Str(kind="filename"),
+                agent_review=Bool(),
+            ),
+            max_tags=integer(min=1, nullable=True),
+            add_parent_tag=Bool(),
+        ),
+        dedup=obj(
+            candidate_search=obj(
+                method=text(),
+                k=integer(FB, min=1),
+                exact_below_occurrences=integer(FB, min=0),
+            ),
+            near_dup=obj(
+                phash_hamming_max=integer(FA, min=0),
+                sscd_cosine_min=number(FA, min=-1, max=1),
+                start=obj(phash_hamming_max=integer(min=0), sscd_cosine_min=number(min=-1, max=1)),
+            ),
+            possible_dup_band=Opaque(sentinels=(FA,)),
+            max_cluster_size=integer(FA, min=1),
+            representative_order=names(
+                enum("folder_mode_first", "not_rejected", "resolution", "iqa", "file_bytes")
+            ),
+        ),
+        filters=obj(
+            min_side=_filter(thresholds={"flag_below": integer(FG, min=1), "start": integer(min=1)}),
+            aspect=_filter(
+                thresholds={
+                    "flag_above": number(FG, min=0, min_open=True),
+                    "start": number(min=0, min_open=True),
+                }
+            ),
+            file_bytes=_filter(thresholds={"flag_below": integer(FG, min=1), "start": integer(min=1)}),
+            blur=_filter(
+                signals=names(enum("lap_fixed", "iqa")),
+                threshold=number(FG),
+                actions=("blur",),
+            ),
+            compression=_filter(threshold=number(FG), actions=("over_compressed",)),
+            aesthetic=_filter(),
+            watermark=_filter(
+                thresholds={"thresholds": ListOf(item=number(), min_items=2, sentinels=(FG,))},
+                actions=("watermark_slight", "watermark_medium", "watermark_obvious"),
+            ),
+            text_heavy=_filter(threshold=number(FG), actions=("text_heavy", "screenshot_document")),
+            nsfw=_filter(
+                level_map=Opaque(sentinels=(FG,)),
+                actions=("nsfw_suggestive", "nsfw_explicit"),
+                uncertain=action(),
+                reject_requires_two_models=Bool(),
+            ),
+            ai_metadata=_filter(actions=("ai_metadata",)),
+            ai_detected=_filter(threshold=number(FG), actions=("ai_detected",)),
+        ),
+        router=obj(
+            calibrator=obj(
+                kind=text(FG),
+                features=names(enum("rank_fraction", "z", "margin", "proto_cos", "is_own")),
+            ),
+            present_p_min=fraction(FG),
+            absent_p_max=fraction(FG),
+            candidate_p_min=fraction(FG),
+            precision_target=fraction(FG, lo_open=True),
+            keyword_present_p_min=fraction(FG),
+        ),
+        vlm=obj(
+            backends=MapOf(value=_backend(), min_items=1),
+            image_max_side=integer(min=1, nullable=True),  # decision 89: null or a positive integer
+            image_resample=text(DES),
+            max_calls_per_cluster=integer(FP, min=1),
+            keyword_verification=obj(
+                form=enum("subset_call", "per_keyword_calls", sentinels=(FG,)),
+                p_min=fraction(FG),
+            ),
+            budget_calls=MapOf(value=integer(ASK, FP, min=0), min_items=1),  # decision 88
+            roles=obj(scorer=RoleSpec(), teacher=RoleSpec(), relation_labeler=RoleSpec()),
+        ),
+        review=obj(
+            batch_size=integer(FP, min=1),
+            contact_sheet=obj(grid=Opaque(sentinels=(FP,)), thumb_long_side=integer(FP, min=1)),
+            verdict_schema=Str(kind="filename"),
+            cross_family_check_fraction=fraction(FP),
+        ),
+        decision=obj(recall_target=fraction(lo_open=True), review_budget_fraction=fraction()),
+        export=obj(
+            format=enum("parquet", "arrow"),
+            tag_separator=text(),
+            untagged_folder=Str(kind="filename"),
+            extra_columns=ListOf(item=enum(*MANIFEST_EXTRA_COLUMNS), unique=True),
+            remove=obj(
+                outcomes=ListOf(item=enum(*OUTCOMES), unique=True),
+                no_match=Bool(),
+                unresolved_review=Bool(),
+                flags=ListOf(item=enum(*FLAGS), unique=True),
+            ),
+        ),
+        apply=obj(
+            mode=enum("copy", "move"),
+            output_root=Str(kind="data_path", sentinels=(DEP,)),
+            remove_mode=enum("quarantine", "delete"),
+            quarantine_root=Str(kind="data_path", sentinels=(DEP,)),
+            workers=Union(options=(enum("auto"), integer(min=1))),
+            journal=Str(kind="data_path"),
+            unsafe_char_replacement=Str(kind="filename"),
+        ),
+        ground_truth=obj(
+            gold_source=obj(
+                root=Str(kind="project_dir"),
+                layout=enum("folder"),
+                exclude=ListOf(item=text()),
+            ),
+            output=obj(root=Str(kind="relative"), materialise=enum("copies", "manifests")),
+            seed=integer(min=0),
+            scenarios=_scenarios(),
+            split=obj(
+                strategy=enum("keyword_components", "per_folder"),
+                dev_fraction=number(min=0, max=1, min_open=True, max_open=True),
+            ),
+            intervals=obj(
+                method=enum("wilson", "normal"), confidence=number(min=0, max=1, min_open=True, max_open=True)
+            ),
+            min_items_per_class=integer(DES, min=1),
+        ),
+    )
+
+
+PROFILE_SPEC: Obj = build_profile_spec()

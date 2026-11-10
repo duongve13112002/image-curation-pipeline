@@ -1,0 +1,446 @@
+"""Per-key validation: one accepted non-default value and one refusal per profile block (the audit rows).
+
+`OVERRIDES` proves a value other than the example's is accepted and reaches the config object; `REFUSALS` proves
+an invalid value is refused with the key path named. The generic tests walk the schema itself: every required key
+refused when missing, every map refusing an unknown key, so no key escapes the checks.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from curation.profile import Sentinel, thaw
+from curation.profile.model import PROFILE_SPEC
+from curation.profile.spec import ListOf, MapOf, Obj, Spec
+from profile_helpers import (
+    DEV_EXAMPLE,
+    del_path,
+    get_path,
+    has_problem,
+    load_data,
+    problems_of,
+    set_path,
+    text_of,
+    write_profile,
+)
+
+PVC = {
+    "access_mode": "ReadWriteMany",
+    "mount_path": "/mnt/shared",
+    "backend_fs": "nfs",
+    "shared_with": ["pod-a"],
+}
+DELETE = object()  # marks a key to remove instead of set
+
+
+def case(path: str, value: Any, label: str) -> Any:
+    return pytest.param(path, value, id=f"{path}={label}")
+
+
+# (path, accepted non-default value, label). A value differs from the example or ready profile.
+OVERRIDES = [
+    case("purpose", "production", "production"),
+    case("deployment.where", "server", "server"),
+    case("deployment.agent_runs_kubectl", True, "true"),
+    case("input.sources[0].mode", "free_style", "free_style"),
+    case("input.folder_mode.keyword_separator", ";", "semicolon"),
+    case("input.folder_mode.keyword_compare.unicode_normalization", "NFKC", "NFKC"),
+    case("input.folder_mode.precedence", ["csv", "folder_name"], "two"),
+    case("input.listing.decode_to_detect", False, "false"),
+    case("paths.thumb_long_side", 512, "512"),
+    case("paths.models_dir", "models/alt", "inside"),
+    case("runtime.gpus", [0, 1], "two"),
+    case("runtime.gpus", "auto", "auto"),
+    case("runtime.vram_budget_gb", 24, "24"),
+    case("runtime.cpu_workers", 8, "8"),
+    case("runtime.shard_size", 500, "500"),
+    case("storage.read.cache", "direct", "direct"),
+    case("storage.scratch.max_gb", 5, "5"),
+    case("integrity.min_side_px", 64, "64"),
+    case("integrity.animated_formats", ["gif"], "gif"),
+    case("features.phash_bits", 128, "128"),
+    case("features.working_size_long_side", 384, "384"),
+    case("embedding.main_model.chosen", "meta-clip-2-h14", "other candidate"),
+    case("embedding.query_pooling", "mean", "mean"),
+    case("embedding.concept_queries", ["name"], "one"),
+    case("concepts.top_k", 7, "7"),
+    case("concepts.max_tags", 3, "3"),
+    case("concepts.max_tags", None, "null"),
+    case("dedup.near_dup.phash_hamming_max", 4, "4"),
+    case("dedup.max_cluster_size", 20, "20"),
+    case("dedup.representative_order", ["resolution"], "one"),
+    case("filters.blur.threshold", 20.0, "20"),
+    case("filters.blur.enabled", False, "disabled"),
+    case("filters.watermark.thresholds", [0.2, 0.6], "0.2-0.6"),
+    case("filters.nsfw.uncertain", "flag", "flag"),
+    case("router.present_p_min", 0.95, "0.95"),
+    case("vlm.image_max_side", None, "null"),
+    case("vlm.image_max_side", 2048, "2048"),
+    case("vlm.budget_calls.main", 10, "10"),
+    case("vlm.budget_calls.main", "ask_user", "ask_user"),
+    case("vlm.backends.main.max_concurrency", 4, "4"),
+    case("vlm.backends.main.model.id", "another-model", "other id"),
+    case("vlm.roles.teacher.sampling.temperature", 0.7, "0.7"),
+    case("vlm.roles.teacher.output.format", "json_object", "json_object"),
+    case("vlm.roles.relation_labeler.image", None, "null"),
+    case("vlm.roles.scorer.mode", "structured_answer", "structured_answer"),
+    case("review.batch_size", 40, "40"),
+    case("review.cross_family_check_fraction", 0.2, "0.2"),
+    case("decision.recall_target", 0.9, "0.9"),
+    case("decision.review_budget_fraction", 0.0, "0"),
+    case("export.format", "arrow", "arrow"),
+    case("export.extra_columns", ["outcome"], "one"),
+    case("export.remove.outcomes", ["reject"], "one"),
+    case("apply.mode", "move", "move"),
+    case("apply.workers", 4, "4"),
+    case("apply.remove_mode", "delete", "delete"),
+    case("ground_truth.seed", 7, "7"),
+    case("ground_truth.scenarios.wrong_folder.instances", 5, "5"),
+    case("ground_truth.split.strategy", "per_folder", "per_folder"),
+]
+
+# (path, invalid value or DELETE, label). The loader must name `path` (or a key below it).
+REFUSALS = [
+    case("status", "draft", "unknown status"),
+    case("purpose", "staging", "unknown purpose"),
+    case("schema_version", 2, "other version"),
+    case("deployment.where", "cloud", "unknown place"),
+    case("deployment.agent_runs_kubectl", "yes", "text for bool"),
+    case("input.sources", [], "no source"),
+    case("input.sources[0].mode", "both", "unknown mode"),
+    case("input.sources[0].root", "../outside", "dotdot root"),
+    case("input.folder_mode.keyword_separator", "", "empty separator"),
+    case("input.folder_mode.keyword_separator", ",", "equals tag separator"),
+    case("input.folder_mode.precedence", [], "empty precedence"),
+    case("input.listing.decode_to_detect", 1, "int for bool"),
+    case("paths.thumb_jpeg_quality", 101, "quality 101"),
+    case("paths.models_dir", "../outside", "dotdot"),
+    case("paths.models_dir", "models\\..\\..\\x", "backslash dotdot"),
+    case("runtime.gpus", [], "empty list"),
+    case("runtime.gpus", [-1], "negative id"),
+    case("runtime.gpus", [0, 0], "repeated id"),
+    case("runtime.gpus", "all", "unknown word"),
+    case("runtime.vram_budget_gb", 0, "zero"),
+    case("runtime.cpu_workers", "many", "text"),
+    case("runtime.shard_size", 0, "zero"),
+    case("runtime.shard_size", 1.5, "float for int"),
+    case("runtime.retry_limit", -1, "negative"),
+    case("storage.backend", "ftp", "unknown backend"),
+    case("storage.data_root", "s3://bucket/prefix", "uri with posix backend"),
+    case("storage.scratch.tier", "ramdisk", "unknown tier"),
+    case("storage.scratch.tier", "pvc_rwx", "pvc_rwx without pvc block"),
+    case("storage.scratch.path", "../scratch", "dotdot"),
+    case("storage.read.cache", "memory", "unknown cache"),
+    case("storage.write.commit", "eager", "unknown commit"),
+    case("integrity.min_side_px", 0, "zero"),
+    case("integrity.animated_formats", ["tiff"], "unknown format"),
+    case("integrity.decode_fallbacks", ["vips", "vips"], "repeated"),
+    case("features.phash_bits", 0, "zero"),
+    case("dedup.near_dup.phash_hamming_max", 200, "above phash_bits"),
+    case("embedding.main_model.chosen", "not-a-candidate", "not in candidates"),
+    case("embedding.main_model.candidates", [], "empty"),
+    case("embedding.query_pooling", "sum", "unknown pooling"),
+    case("concepts.top_k", 0, "zero"),
+    case("concepts.health.min_coherence", 1.5, "above 1"),
+    case("concepts.tree.relations", ["friend"], "unknown relation"),
+    case("concepts.max_tags", 0, "zero"),
+    case("dedup.near_dup.sscd_cosine_min", 2.0, "above 1"),
+    case("dedup.max_cluster_size", 0, "zero"),
+    case("dedup.representative_order", ["alphabet"], "unknown order"),
+    case("filters.blur.threshold", "high", "text"),
+    case("filters.blur.actions.blur", "delete", "unknown action"),
+    case("filters.watermark.thresholds", [0.7, 0.3], "descending"),
+    case("filters.watermark.thresholds", [0.5], "one cut point"),
+    case("filters.nsfw.uncertain", "maybe", "unknown action"),
+    case("router.present_p_min", 1.5, "above 1"),
+    case("router.absent_p_max", 0.95, "not below present_p_min"),
+    case(
+        "router.absent_p_max", 0.9, "not below present_p_min"
+    ),  # equal bands overlap too (present_p_min is 0.9)
+    case("vlm.image_max_side", 0, "zero"),
+    case("vlm.image_max_side", -5, "negative"),
+    case("vlm.image_max_side", 1.5, "float"),
+    case("vlm.image_max_side", "big", "text"),
+    case("vlm.budget_calls.main", -1, "negative"),
+    case("vlm.budget_calls.main", "unlimited", "unknown word"),
+    case("vlm.budget_calls.cloud_gemini", DELETE, "backend without budget"),
+    case("vlm.budget_calls.ghost", 3, "budget for no backend"),
+    case("vlm.backends.main.provider", "other", "unknown provider"),
+    case("vlm.backends.main.timeout_s", 0, "zero"),
+    case("vlm.backends.main.base_urls", ["not a url"], "bad url"),
+    case("vlm.backends.main.base_urls", DELETE, "openai_compatible without url"),
+    case("vlm.backends.cloud_claude.api_key_file", None, "cloud without key file"),
+    case("vlm.backends.cloud_claude.api_key_file", "../.secrets/k", "dotdot key path"),
+    case("vlm.backends.cloud_claude.api_key_file", "keys/k.json", "key path outside .secrets"),
+    case("vlm.roles.scorer.backend", "ghost", "unknown backend"),
+    case("vlm.roles.scorer.max_tokens", 2, "score_first_token needs 1"),
+    case("vlm.roles.scorer.mode", "chat", "unknown mode"),
+    case("vlm.roles.scorer.image", None, "score_first_token without image"),
+    case("vlm.roles.scorer.output.format", "json_schema", "scorer with structured output"),
+    case("vlm.roles.teacher.sampling.top_p", 0, "top_p zero"),
+    case("vlm.roles.teacher.output.validate_response", False, "json without validation"),
+    case("vlm.roles.teacher.extra", 1, "unknown role key"),
+    case("vlm.roles.teacher.image.long_side", 1024, "per-role long side"),
+    case("vlm.roles.scorer.sampling", DELETE, "role without sampling"),
+    case("review.batch_size", 0, "zero"),
+    case("review.cross_family_check_fraction", 2, "above 1"),
+    case("review.verdict_schema", "a/b", "path in schema id"),
+    case("decision.recall_target", 0, "zero"),
+    case("decision.review_budget_fraction", -0.1, "negative"),
+    case("export.format", "csv", "unknown format"),
+    case("export.tag_separator", "|", "equals keyword separator"),
+    case("export.extra_columns", ["bogus"], "unknown column"),
+    case("export.remove.outcomes", ["maybe"], "unknown outcome"),
+    case("apply.mode", "link", "unknown mode"),
+    case("apply.remove_mode", "shred", "unknown remove mode"),
+    case("apply.workers", 0, "zero"),
+    case("apply.journal", "../journal", "dotdot"),
+    case("apply.output_root", "dataset/real_dataset/out", "inside the read-only input root"),
+    case("ground_truth.seed", -1, "negative"),
+    case("ground_truth.scenarios.wrong_folder.images_moved_fraction", 0, "zero"),
+    case("ground_truth.scenarios.invented", {"enabled": True}, "unknown scenario"),
+    case("ground_truth.split.dev_fraction", 1, "one"),
+]
+
+
+# (path, repr(value)) -> the key the cross-field rule names (it reports once, at the first key of the pair)
+REPORTED_AT = {("export.tag_separator", "'|'"): "input.folder_mode.keyword_separator"}
+
+
+def blocks_of(params: list[Any]) -> set[str]:
+    return {p.values[0].split(".")[0].split("[")[0] for p in params}
+
+
+def _apply(data: dict[str, Any], path: str, value: Any) -> None:
+    if value is DELETE:
+        del_path(data, path)
+    else:
+        set_path(data, path, value)
+
+
+def _prepare_override(data: dict[str, Any], path: str, value: Any) -> None:
+    if path == "vlm.roles.scorer.mode":
+        set_path(data, "vlm.roles.scorer.max_tokens", 64)
+        set_path(data, "vlm.roles.scorer.output.format", "json_schema")
+    if path == "vlm.roles.teacher.output.format":
+        set_path(data, "vlm.roles.teacher.output.schema_id", "teacher_label.v0")
+    if path == "export.format":
+        pass
+
+
+@pytest.mark.parametrize(("path", "value"), OVERRIDES)
+def test_a_non_default_value_is_accepted_and_reaches_the_config(
+    root: Path, ready: dict[str, Any], path: str, value: Any
+) -> None:
+    _prepare_override(ready, path, value)
+    set_path(ready, path, value)
+    config = load_data(root, ready)
+    got = get_path(thaw(config.values), path)
+    assert (got.name if isinstance(got, Sentinel) else got) == value
+
+
+@pytest.mark.parametrize(("path", "value"), REFUSALS)
+def test_an_invalid_value_is_refused_naming_the_key(
+    root: Path, ready: dict[str, Any], path: str, value: Any
+) -> None:
+    if path == "storage.scratch.tier" and value == "pvc_rwx":
+        pass  # the pvc block is absent from the example: that is the refusal
+    _apply(ready, path, value)
+    problems = problems_of(root, ready)
+    named = REPORTED_AT.get((path, repr(value)), path)  # a cross-field rule may report at the other key
+    assert any(
+        p.path == named or p.path.startswith((named + ".", named + "[")) or named.startswith(p.path + ".")
+        for p in problems
+    ), f"no problem names {named}:\n{text_of(problems)}"
+    assert all(p.mark is not None and p.mark.file == "profile.yaml" for p in problems if p.code != "cross"), (
+        text_of(problems)
+    )
+
+
+def test_every_block_has_an_override_and_a_refusal_row() -> None:
+    blocks = {name for name in PROFILE_SPEC.fields} - {"schema_version", "status", "pvc"}
+    assert blocks <= blocks_of(REFUSALS), blocks - blocks_of(REFUSALS)
+    assert blocks <= blocks_of(OVERRIDES), blocks - blocks_of(OVERRIDES)
+
+
+def test_the_pvc_block_is_accepted_exactly_with_the_pvc_tier(root: Path, ready: dict[str, Any]) -> None:
+    set_path(ready, "storage.scratch.tier", "pvc_rwx")
+    set_path(ready, "pvc", dict(PVC))
+    config = load_data(root, ready)
+    assert config["pvc"]["mount_path"] == "/mnt/shared"
+    del ready["pvc"]
+    assert has_problem(problems_of(root, ready), "storage.scratch.tier", "cross")
+    set_path(ready, "storage.scratch.tier", "node_local")
+    set_path(ready, "pvc", dict(PVC))
+    assert has_problem(problems_of(root, ready), "pvc", "cross")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("access_mode", "ReadWriteSometimes"),
+        ("mount_path", ""),
+        ("backend_fs", "ext4"),
+        ("shared_with", []),
+        ("shared_with", ["a", "a"]),
+    ],
+)
+def test_pvc_values_are_validated(root: Path, ready: dict[str, Any], key: str, value: Any) -> None:
+    set_path(ready, "storage.scratch.tier", "pvc_rwx")
+    set_path(ready, "pvc", {**PVC, key: value})
+    assert has_problem(problems_of(root, ready), f"pvc.{key}")
+
+
+def test_object_backend_needs_a_uri_and_posix_a_path(root: Path, ready: dict[str, Any]) -> None:
+    set_path(ready, "storage.backend", "object")
+    assert has_problem(problems_of(root, ready), "storage.data_root", "path")  # `data` is not a URI
+    set_path(ready, "storage.data_root", "s3://bucket/prefix")
+    assert problems_of(root, ready) == []
+    set_path(ready, "storage.data_root", "gs://bucket/prefix")  # scheme not registered
+    assert has_problem(problems_of(root, ready), "storage.data_root", "path")
+    set_path(ready, "storage.data_root", "s3://")
+    assert has_problem(problems_of(root, ready), "storage.data_root", "path")
+
+
+def test_an_input_root_may_be_an_object_uri_only_with_an_object_backend(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    set_path(ready, "input.sources[0].root", "s3://bucket/images")
+    assert has_problem(problems_of(root, ready), "input.sources[0].root", "path")
+    set_path(ready, "storage.backend", "object")
+    set_path(ready, "storage.data_root", "s3://bucket/work")
+    assert problems_of(root, ready) == []
+
+
+# --- generic walks over the schema ------------------------------------------------------------------------
+
+
+def _objs(spec: Spec, data: Any, path: str = "") -> Iterator[tuple[str, Obj, dict[str, Any]]]:
+    """Every `Obj` of the schema that has a counterpart in `data`, with its key path."""
+    if isinstance(spec, Obj) and isinstance(data, dict):
+        yield path, spec, data
+        for name, sub in spec.fields.items():
+            if name in data:
+                yield from _objs(sub, data[name], f"{path}.{name}" if path else name)
+    elif isinstance(spec, MapOf) and isinstance(data, dict):
+        for name, value in data.items():
+            yield from _objs(spec.value, value, f"{path}.{name}")
+    elif isinstance(spec, ListOf) and isinstance(data, list):
+        for i, item in enumerate(data):
+            yield from _objs(spec.item, item, f"{path}[{i}]")
+
+
+def _required_keys(ready: dict[str, Any]) -> list[tuple[str, str]]:
+    return [
+        (path, name)
+        for path, obj, data in _objs(PROFILE_SPEC, ready)
+        for name in obj.fields
+        if name in data and name not in obj.optional
+    ]
+
+
+def test_the_walk_reaches_the_whole_profile(ready: dict[str, Any]) -> None:
+    paths = {p for p, _, _ in _objs(PROFILE_SPEC, ready)}
+    assert {
+        "",
+        "vlm.backends.main",
+        "vlm.backends.main.model",
+        "input.sources[0]",
+        "filters.blur.actions",
+    } <= paths
+    assert len(_required_keys(ready)) > 150
+
+
+def test_every_required_key_is_refused_when_missing(root: Path, ready: dict[str, Any]) -> None:
+    failures = []
+    for path, name in _required_keys(ready):
+        data = _copy(ready)
+        parent = get_path(data, path) if path else data
+        del parent[name]
+        full = f"{path}.{name}" if path else name
+        problems = problems_of(root, data)
+        if not has_problem(problems, full, "missing_key"):
+            failures.append(full)
+    assert not failures, failures
+
+
+def test_every_map_refuses_an_unknown_key(root: Path, ready: dict[str, Any]) -> None:
+    failures = []
+    for path, _, _ in _objs(PROFILE_SPEC, ready):
+        data = _copy(ready)
+        (get_path(data, path) if path else data)["zz_unknown"] = 1
+        full = f"{path}.zz_unknown" if path else "zz_unknown"
+        if not has_problem(problems_of(root, data), full, "unknown_key"):
+            failures.append(full)
+    assert not failures, failures
+
+
+def _copy(data: dict[str, Any]) -> dict[str, Any]:
+    import copy
+
+    return copy.deepcopy(data)
+
+
+def test_a_sentinel_is_refused_where_the_key_does_not_list_it(root: Path, ready: dict[str, Any]) -> None:
+    for path, sentinel in [
+        ("decision.recall_target", "fit_from_gt"),
+        ("export.format", "design_required"),
+        ("vlm.roles.scorer.mode", "design_required"),
+        ("vlm.roles.scorer.backend", "deploy_required"),
+        ("vlm.roles.scorer.output.format", "design_required"),
+        ("vlm.budget_calls.main", "deploy_required"),
+        ("input.folder_mode.keyword_separator", "design_required"),
+    ]:
+        data = _copy(ready)
+        set_path(data, path, sentinel)
+        problems = problems_of(root, data)
+        assert any(p.path == path and p.code in ("sentinel_not_allowed", "role") for p in problems), (
+            path,
+            text_of(problems),
+        )
+
+
+def test_a_quoted_sentinel_word_is_text_and_a_plain_one_is_a_sentinel(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from curation.profile import load_profile
+
+    ready["input"]["folder_mode"]["keyword_separator"] = "design_required"
+    file = write_profile(root, ready)
+    plain = file.read_text(encoding="utf-8")
+    assert "keyword_separator: design_required" in plain  # the dumper leaves the word plain
+    assert has_problem(
+        problems_of(root, ready), "input.folder_mode.keyword_separator", "sentinel_not_allowed"
+    )
+    file.write_text(
+        plain.replace("keyword_separator: design_required", 'keyword_separator: "design_required"'), "utf-8"
+    )
+    config = load_profile(file.name, project_root=root)
+    assert config["input"]["folder_mode"]["keyword_separator"] == "design_required"
+    assert config.sentinels == ()
+
+
+def test_a_quoted_sentinel_word_inside_a_role_is_text(root: Path, ready: dict[str, Any]) -> None:
+    from curation.profile import load_profile
+
+    ready["vlm"]["roles"]["teacher"]["prompt_id"] = "design_required"
+    file = write_profile(root, ready)
+    file.write_text(
+        file.read_text("utf-8").replace("prompt_id: design_required", 'prompt_id: "design_required"'), "utf-8"
+    )
+    config = load_profile(file.name, project_root=root)
+    assert config["vlm"]["roles"]["teacher"]["prompt_id"] == "design_required"
+    assert config.sentinels == ()
+
+
+def test_the_dev_example_is_a_valid_overlay_of_the_base_example(root: Path) -> None:
+    from curation.profile import load_profile
+
+    config = load_profile(DEV_EXAMPLE, project_root=root)
+    assert config["runtime"]["gpus"] == (0,)
+    assert config["vlm"]["image_max_side"] == 1024
+    assert config["vlm"]["budget_calls"]["main"] == 200

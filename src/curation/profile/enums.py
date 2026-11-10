@@ -1,0 +1,61 @@
+"""Contract enumerations shared by the profile spec and the record schemas (contracts/README.md#enums).
+
+One place, so the decision record, the manifest and the profile cannot disagree about a name.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+OUTCOMES: tuple[str, ...] = ("keep", "no_match", "review", "reject", "duplicate", "non_image", "invalid")
+
+FLAGS: tuple[str, ...] = (
+    "watermark_slight",
+    "watermark_medium",
+    "watermark_obvious",
+    "text_heavy",
+    "screenshot_document",
+    "nsfw_suggestive",
+    "nsfw_explicit",
+    "ai_metadata",
+    "ai_detected",
+    "low_quality",
+    "blur",
+    "over_compressed",
+    "too_large",
+    "multi_frame",
+    "possible_dup",
+)
+
+REASON_CODES: tuple[str, ...] = (
+    "NON_IMAGE",
+    "CORRUPT",
+    "TRUNCATED",
+    "ANIMATED",
+    "ZERO_VARIANCE",
+    "TOO_SMALL",
+    "EXACT_DUP",
+    "NEAR_DUP",
+    "NO_MATCH",
+    "RETAGGED",
+    "KEYWORD_SUBSET",
+    "MULTI_CONCEPT",
+    "UNCERTAIN_CONCEPT",
+    "FOLDER_UNHEALTHY",
+    "WATERMARK",
+    "TEXT_HEAVY",
+    "NSFW",
+    "AI_METADATA",
+    "AI_DETECTED",
+    "LOW_QUALITY",
+    "REVIEW_REJECT",
+    "UNRESOLVED_REVIEW",
+)
+
+ACTIONS: tuple[str, ...] = ("flag", "review", "reject")
+RELATIONS: tuple[str, ...] = ("same", "parent", "child", "sibling", "related", "unrelated")
+MANIFEST_EXTRA_COLUMNS: tuple[str, ...] = ("outcome", "reasons", "content_id", "run_id", "config_hash")
+
+# protocol-bound: storage backend -> object-store URI schemes it accepts. The one registry: a new backend adds
+# its scheme here and nowhere else. A backend without schemes stores data at a path.
+STORAGE_BACKENDS: Mapping[str, tuple[str, ...]] = {"posix": (), "object": ("s3",)}

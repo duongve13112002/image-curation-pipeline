@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts: assumption 9, documented 84, source-verified 8.
+Counts: assumption 9, documented 84, source-verified 9, experiment 3.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -109,3 +109,7 @@ Counts: assumption 9, documented 84, source-verified 8.
 | N099 | [GitHub Actions CI and the `gh` commands behind the visibility window](N099-github-actions-ci.md) | source-verified | .github/workflows/ci.yml, tools/ci |
 | N100 | [Consequences of switching repository visibility, and forking control](N100-repository-visibility-consequences.md) | documented | tools/ci/README.md, decision 75 |
 | N101 | [Claude Code SessionStart hook output and parallel hooks](N101-claude-code-sessionstart-output.md) | documented | hooks/ci_visibility.py |
+| N102 | [`jsonschema` (Python): draft 2020-12 validation, registry, licence, wheels](N102-jsonschema-python.md) | source-verified | src/curation/profile, requirements-cpu.txt |
+| N103 | [PyYAML: duplicate keys, YAML 1.1 coercion, event API](N103-pyyaml-events-and-duplicates.md) | experiment | src/curation/profile/yamlio.py |
+| N104 | [Path containment: resolving links, Windows drive-less paths, junctions](N104-path-containment-and-links.md) | experiment | src/curation/profile/paths.py |
+| N105 | [Canonical JSON for the config hash](N105-canonical-json-for-hashing.md) | experiment | src/curation/profile/config.py |

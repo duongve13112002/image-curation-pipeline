@@ -1,6 +1,7 @@
 # Dev-machine profile: extends the full profile and overrides only what differs (contracts/README.md#profile-contract).
 # Everything must work here first (decision 61). purpose: smoke = this VLM never calibrates the production verifier;
-# its teacher labels count only if they pass the gold check (decision 55). Documentation only; loader in T-005.
+# its teacher labels count only if they pass the gold check (decision 55). Loaded by src/curation/profile (T-005):
+# accepted at inspect level, refused by a run mode while sentinels remain in keys that mode reads.
 schema_version: 1
 extends: curation.example.yaml
 status: template
@@ -9,6 +10,9 @@ purpose: smoke
 input:
   sources:
     - {id: dataset, root: dataset/real_dataset, mode: folder, concept_csv: auto}   # the user's gold subset (read only; decisions 80, 90); scenarios are copies under data/
+
+deployment:
+  where: local
 
 runtime:
   gpus: [0]
@@ -23,8 +27,8 @@ vlm:
   backends:
     main:
       provider: openai_compatible        # llama-server speaks the OpenAI style, N055
-      base_urls: ["http://127.0.0.1:deploy_required/v1"]
-      api_key_file: none
+      base_urls: [deploy_required]       # the llama-server address, for example http://127.0.0.1:<port>/v1; the port is a deployment value
+      api_key_file: null
       model:
         id: Qwen3.5-4B
         source: unsloth/Qwen3.5-4B-GGUF  # N056
