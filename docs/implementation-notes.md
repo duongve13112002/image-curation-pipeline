@@ -2,20 +2,35 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
-## 2026-11-11 multi-keyword concepts (latest)
+## 2026-11-11 ground-truth scenarios, documentation part (latest)
+
+- **User input:** decisions 80 and 81 (the gold set and its all-keywords labels), S36, R-004; PM answers to Step 0 of T-003.
+- **PM proposals, pending the user's review (none is approved):**
+  1. Answer keys separate `expected_tags`, `known_present_tags` and `unknown_tags`; `expected_outcome` is null unless gold supports one; `forbidden_outcomes` (`reject`, `no_match`) apply only when a moved image's gold keywords intersect the receiving folder's keywords (PM limit on the Step 0 proposal).
+  2. Split strategy is a profile value, `keyword_components` (default; no keyword leaks between dev and test) or `per_folder`; thresholds are fitted on dev and confirmed on test, and each reported number states its strategy. Scenario materialisation is a profile value, `copies` (default) or `manifests`.
+  3. Scenario set: the seven of `dataset/README.md` plus `gold_baseline`, `composite_receives_single`, `composite_split_by_keyword` and `shared_keyword_folders`; instance counts, fractions and the near-duplicate transforms in the example profile are example values, not thresholds.
+  4. `merged_folders` keeps A's `info.txt`, so B's images are known only as showing `K(B)`; a merged folder is labelled `mixed_folder`.
+  5. In `composite_split_by_keyword` each part keeps the composite's description verbatim, because no per-keyword description exists and none may be written by rule.
+  6. Wilson interval as the default (`normal` selectable); evaluation excludes rows with a hard technical reason from the concept score and reports them.
+  7. Agent reviewers are blind to scenarios and keys; a keyword shown only partly or tiny is left out of `tags` (the user's visibility rule from S7).
+  8. Prompt contract: `concept_visibility_abcd_v0` keeps its id (no calibration exists) with `keywords` and `sibling_keywords`; new `keyword_visibility_abcd_v0` for the per-keyword form.
+- **Tests the code part must add:** override and refusal tests per key of the `ground_truth` block (see [G-ground-truth](stages/G-ground-truth.md#configuration-ground_truth-block-validated-at-load-example-profile) and the test-plan row), including same seed byte-identical output, moves inside one split side, no keyword across sides under `keyword_components`, and `csv_mapping` equals `gold_baseline` decisions.
+- **Not done:** no code, no scenario built, nothing under `dataset/` read except listings and `info.txt` as stated in the facts; no threshold.
+
+## 2026-11-11 multi-keyword concepts
 
 - **User input:** decisions 79 and 81 and standing rule S36 ([DECISIONS_INDEX](../tasks/DECISIONS_INDEX.md)). The specs now describe an ordered keyword list per concept; the work is documentation only, no code.
+- **Approved (decision 84, 2026-11-11):** an image of a multi-keyword folder that shows none of its keywords goes to review, not reject; an empty keyword piece is dropped and a duplicate keeps its first occurrence, both reported while the run continues; a keyword containing `export.tag_separator` refuses the run before it starts, with the list; a folder name is never split.
+- **Decision 83 (2026-11-11):** letter case does not distinguish keywords. Comparison is Unicode NFC then Unicode case folding (script-independent, not a per-language rule); accents still distinguish keywords (the user spoke only of case). Profile key `input.folder_mode.keyword_compare: {unicode_normalization, case_fold}`. This replaces the earlier "NFC only" proposal.
 - **PM proposals, pending the user's review (none is approved):**
-  1. Folder-name fallback is one keyword, never split.
-  2. Data problems never stop a run: an empty piece is dropped, an exact duplicate (after NFC and trimming) keeps its first occurrence, both listed in `concepts.keyword_problems`; with no keyword left the next source applies (CSV, then folder name).
-  3. Configuration problems are refused: separator missing, empty, or equal to `export.tag_separator` at profile load; a keyword containing `export.tag_separator` when concepts are loaded (S3), before any GPU work, listing every offender.
-  4. Keywords compare after NFC only (no case or accent folding: a language rule, S36); `Áo bà ba` and `áo bà ba` are two tags.
-  5. Per-keyword scores live in a new S3 table `keyword_scores`; S6 gets a band `partial` for multi-keyword concepts whose composite check did not pass; a composite-absent image is never rejected on the composite alone, it goes through keyword evidence, then review. This raises the review rate of multi-keyword folders; measure it in A6.
-  6. S7 per-keyword verification, partial band only, inside the call budget; two forms, `per_keyword_calls` and `subset_call`, chosen by new experiment A16 on ground truth, not by assertion. A one-token logprob distribution gives no per-keyword probability from a single generated subset, hence the two forms. A16 is not yet in the proposal's A1 to A15 list: the PM adds it to the plan.
-  7. New reason code `KEYWORD_SUBSET` (an image kept with a subset of its own keywords); `RETAGGED` stays for another concept. `concepts.max_tags` counts distinct keyword texts.
-  8. Gold gives positives only: no negative label exists for one keyword of a multi-keyword folder, so partial-match scenarios carry silver negatives.
+  1. Manifest tag text of a folded group (several spellings differing in case): the most frequent spelling among the concept files of the run, ties broken by the first in sorted order; the concept report lists every folded group with its spellings.
+  2. Configuration problems at profile load: separator missing, empty, or equal to `export.tag_separator` (the keyword-with-separator refusal is approved above).
+  3. Per-keyword scores live in a new S3 table `keyword_scores`; S6 gets a band `partial` for multi-keyword concepts whose composite check did not pass; a composite-absent image is never rejected on the composite alone, it goes through keyword evidence, then review (approved as to review). This raises the review rate of multi-keyword folders; measure it in A6.
+  4. S7 per-keyword verification, partial band only, inside the call budget; two forms, `per_keyword_calls` and `subset_call`, chosen by new experiment A16 on ground truth, not by assertion. A one-token logprob distribution gives no per-keyword probability from a single generated subset, hence the two forms. A16 is added to the plan's experiment list by T-003.
+  5. New reason code `KEYWORD_SUBSET` (an image kept with a subset of its own keywords); `RETAGGED` stays for another concept. `concepts.max_tags` counts distinct keyword texts.
+  6. Gold gives positives only: no negative label exists for one keyword of a multi-keyword folder, so partial-match scenarios carry silver negatives.
 - **Profile keys added to the example (values `fit_from_gt` or default):** `input.folder_mode.keyword_separator: "|"`, `router.keyword_present_p_min`, `vlm.keyword_verification: {form, p_min}`.
-- **Tests T-005 must add:** override (separator `;` splits line 1 and the CSV name column the same way; a non-default `export.tag_separator`), refusal (separator missing, empty, equal to `export.tag_separator`; keyword containing `export.tag_separator`, with the offender list and before any GPU stage), data-problem tests (empty piece, duplicate, nothing left falls to CSV then folder name, folder name `A | B` stays one keyword), a shared keyword across folders is one tag, and Hypothesis property tests for the splitter (NFC, trimming, order, idempotence).
+- **Tests T-005 must add:** override (separator `;` splits line 1 and the CSV name column the same way; a non-default `export.tag_separator`), refusal (separator missing, empty, equal to `export.tag_separator`; keyword containing `export.tag_separator`, with the offender list and before any GPU stage), data-problem tests (empty piece, duplicate after folding, nothing left falls to CSV then folder name, folder name `A | B` stays one keyword), a shared keyword across folders is one tag, two spellings that differ only in case give one tag (manifest spelling by the most-frequent rule, tie by sorted order), spellings that differ in accents give two tags, `case_fold: false` gives two tags for case variants, an unknown `unicode_normalization` is refused, and Hypothesis property tests for the splitter and comparer (NFC, case folding, trimming, order, idempotence).
 - **Not done:** no code, no experiment; thresholds stay `fit_from_gt`.
 
 ## 2026-11-09 MinIO, RWX PVC and the Kubernetes layout

@@ -59,10 +59,57 @@ A new ground-truth scenario block in the example profile (seeds, proportions, ne
 
 ## Step 0
 
-(worker fills: unknowns and failure modes, at most 5 ranked questions with proposed answers, plan with finish checks)
+**Read so far:** `docs/stages/G-ground-truth.md`, `dataset/README.md`, `contracts/README.md` (`labels_gt` row, identifiers, enums), the `ground_truth` block of `configs/curation.example.yaml` (gold_source, a 7-name scenario list, `min_items_per_class`, `split_by`), `prompts/README.md` (the `{name}` placeholder), the T-003 row of `tasks/IMPLEMENTATION_PLAN.md`, the test-plan table. Not yet read: `info.txt` files of the real folders (needed only for examples), `docs/gpu-execution.md` line 28. Existing facts: `labels_gt` already has the columns `occurrence_id`, `scenario_id`, `task`, `expected_outcome`, `expected_tags[]`, `label`, `tier`, `annotator`, `split`; no `seed`, no certainty column, no scenario table, no multi-keyword scenario in the profile list.
+
+**Unknowns and failure modes**
+- Gold knows only "this image shows all keywords of its own folder". It never says an image lacks a keyword of another folder, so any scenario that moves an image must not claim a negative that gold cannot support.
+- The same keyword text lives in several folders; a scenario that merges or moves between such folders can make the "wrong" folder actually right. Dev/test split by folder then leaks keyword evidence across the split.
+- The 438 `*.ideogram.json` side files are non-image rows (`non_image`, `remove=true`, decision 67); a scenario that drops them hides a tested outcome.
+- Near-duplicate copies are not independent evidence: they must inherit their original's label and be split with it.
+- A scenario built from outputs of the pipeline's own models would break independence (R-007); every key row must come only from gold, the seed and the construction record.
+
+**Ranked questions (proposed answers; per decision 78 I proceed with the proposal unless you correct it)**
+1. **Honest keys for moved images.** Proposed: the answer key states per row `known_present_tags[]` (from gold: the keywords of the image's source folder) and `unknown_tags[]` (keywords of the destination folder it is not known to show), plus a column `label_certainty` (`gold_exact`, `gold_partial`, `construction_only`). Metrics are scored only on known parts: recall of known tags, and for the destination's keywords only "not auto-rejected" (an image moved into a composite folder must reach `keep` with its source keywords, `review`, or `KEYWORD_SUBSET`, never `reject`/`no_match`), no precision claim. Narrow alternative dropped: claiming `expected_outcome=no_match` for every moved image, which exceeds gold.
+2. **Multi-keyword scenarios.** Proposed set: `composite_receives_single` (a composite folder gets images from a single-keyword folder that shares one of its keywords; known present: that one keyword), `composite_split_by_keyword` (one composite folder split into several one-keyword folders, each image keeping the full gold keyword list; tests that the pipeline retags to the folder's own keyword and keeps the rest of the evidence), `shared_keyword_folders` (folders sharing a keyword, one tag in the manifest). Selection is by structure (keyword-list relations from the `info.txt` files), never by keyword text rules.
+3. **Duplicates and side files.** Proposed: near-duplicate copies (resized, re-encoded, cropped; parameters, counts and seeds are profile values) inherit the original's gold row (`label_certainty=gold_exact`), expected outcome `duplicate` for the non-representative member and the original's outcome for the representative; the ideogram side files stay in every scenario as expected `non_image` rows.
+4. **No text file, CSV and free-style.** Proposed: `no_text_file` removes `info.txt` in the copy, so the concept is the folder name as one keyword (R-013) and `expected_tags` is that folder name; the metric is whether the pipeline still keeps the folder's images, not tag-text agreement with gold. `csv_mapping` writes the same keywords and descriptions into a mapping CSV (name column with the separator) and must produce the same decisions as the text-file baseline (an equivalence test). `free_style_mix` ignores folders: expected tags empty, and only integrity, duplicate and filter outcomes are scored.
+5. **Split and materialisation.** Proposed: scenarios are materialised as real file copies (never links) under `data_root/ground_truth/<scenario_id>/` with the answer key in `labels_gt`, a new `ground_truth_scenarios` table (scenario, seed, config hash, construction steps) and the split `dev`/`test` assigned by connected components of folders that share a keyword, so a keyword never sits on both sides (stricter than "by folder", decision 61 style rule kept). Alternative: plain by-folder split, which leaks shared keywords; the choice is yours because it changes how many folders remain in the test set.
+
+**Plan (finish line: `setup_project.py check` shows 0 fail; each scenario of `dataset/README.md` rule 2 plus the multi-keyword ones has a section with inputs, construction, answer-key columns and the feeding metric; every table and column is in `contracts/README.md`; every tunable is a named key in the example profile with its validation; commands and output listed in this file)**
+1. Specification in `docs/stages/G-ground-truth.md`: one section per scenario (inputs, construction steps with seed use, known versus unknown from gold, key columns, metric and experiment A6/A10/A16), independence rule, intervals, labelling instructions for agent reviewers (what to look at, verdict vocabulary `keep`/`reject`/`unsure`/`refused`, when unsure choose `unsure`, never judge own key).
+2. Contracts: extend `labels_gt` (`seed`, `known_present_tags[]`, `unknown_tags[]`, `label_certainty`, `source_occurrence_id`) and add `ground_truth_scenarios`.
+3. Profile: expand the `ground_truth` block (seeds, per-scenario selection and proportions, near-duplicate transformation parameters, output root under `data_root`, split mode, `min_items_per_class`) with validation notes; name the override and refusal tests in `docs/implementation-notes.md`; `dataset/README.md` rule 2 and `docs/test-plan.md` ground-truth part.
+4. Stale passages in scope: `docs/gpu-execution.md` middle-band share (uncertain plus partial), `prompts/README.md` placeholders (`keywords`, with the folder description), plan split of T-003 into docs and code rows plus experiment A16 (the plan file is PM-owned; edited because the brief names that edit).
+5. Notes (PM proposals), run the done check, completion report.
+
+Step budget: about 40 tool calls; no code, nothing under `dataset/` touched, no threshold values.
 
 ## Steps
 
+PM answers applied (Q1 limit, Q5 split as profile value). Progress: done = `G-ground-truth.md` (rewritten: vocabulary, 11 scenarios, split, config table, labelling instructions), `contracts/README.md` (`labels_gt` extended, `ground_truth_scenarios`), example profile `ground_truth` block, `dataset/README.md` rule 2, `docs/test-plan.md` row, `docs/gpu-execution.md` middle bands, `prompts/README.md` (keywords, new `keyword_visibility_abcd_v0`). Left: IMPLEMENTATION_PLAN split row + A16, implementation-notes, PM scope addition (decisions 83 and 84: NFC + case folding; relabel approved proposals) across T-KW passages, done check, report.
+
 ## Completion report
 
+**Result:** documentation only; no code, no scenario built, nothing under `dataset/` touched, no threshold set.
+
+**Changed files:** `docs/stages/G-ground-truth.md` (rewritten: vocabulary, 11 scenarios, split, config table, labelling instructions), `contracts/README.md` (`labels_gt` extended, new `ground_truth_scenarios`, decisions 83/84 wording), `configs/curation.example.yaml` (`ground_truth` block, `input.folder_mode.keyword_compare`), `dataset/README.md`, `docs/test-plan.md`, `docs/gpu-execution.md`, `prompts/README.md`, `docs/implementation-notes.md`, `tasks/IMPLEMENTATION_PLAN.md` (T-003 split into T-003 docs and T-003b code; A16 added), `tasks/REQUIREMENTS.md` R-013.
+
+**PM scope addition (decisions 83 and 84), applied also to T-KW passages:** `docs/stages/S3-concept-scores.md`, `docs/stages/S7-vlm.md`, `tasks/REQUIREMENTS.md` R-013 and the T-KW section of `docs/implementation-notes.md` (case folding replaces "NFC only"; the review-not-reject, data-problem and separator-refusal items are relabelled approved; the manifest spelling rule and the two S7 forms stay PM proposals). Reason: T-003 builds keyword indexes and must use the same comparison.
+
+**Checks:**
+- `.venv/Scripts/python.exe -B -I tools/agent-workflow/setup_project.py check`: 18 ok, 1 warn, **1 fail** (`settings`: hooks.SessionStart 4 example vs 3 live). Cause: `tools/agent-workflow/settings.example.json` is modified by another task (T-CI, uncommitted); not touched by T-003. Fix is `setup_project.py apply --force-settings`, left to the PM. Warn: no local codex profile (environment). Links check: no dead relative links.
+- Coverage grep: all 11 scenario names are in G; the 10 configurable ones are in the example profile (`gold_baseline` is always built, no key); every new answer-key column is in `contracts/README.md`.
+- Grep for "NFC only": only the intentional replacement note remains.
+
+**Not run:** any test (no code); the A10 and A16 experiments.
+
+**Noticed, not done:** `configs/curation.dev.example.yaml` still has `root: dataset` as the source (should be `dataset/real_dataset`); out of scope. The `kind` values of `ground_truth_scenarios` are defined in G, not repeated in contracts.
+
+**Open PM proposals (pending user review):** see the T-003 section of `docs/implementation-notes.md` (split strategy, copies vs manifests, Wilson default, example counts).
+
 ## Handoff
+
+- **Current status:** documentation complete; one environmental `check` fail not caused by this task.
+- **What was already done:** full scenario specification, contracts, profile block, test-plan row, plan split, decisions 83/84 propagation.
+- **What the next agent must do:** code task T-003b after an explicit implementation command: builder, writers, override and refusal tests per `ground_truth` key (list in implementation-notes).
+- **What must not be repeated:** do not re-ask settled points (Q1 limit, split as profile value); do not invent per-keyword descriptions or keyword text rules (S36).

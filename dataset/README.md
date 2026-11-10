@@ -26,12 +26,12 @@ dataset/
 ```
 
 - Concept text comes from `info.txt` if present, else the `mapping.csv` row, else the folder name as one keyword (R-013). See `_example/` for both files, including a folder with two keywords.
-- Keywords and descriptions may be in any language; keep them verbatim. A keyword is trimmed and compared after NFC only.
+- Keywords and descriptions may be in any language; keep them verbatim. A keyword is trimmed and compared after NFC and Unicode case folding (decision 83): case does not distinguish keywords, accents do.
 
 ## Rules for agents
 
 1. **Read only.** Never rename, move, edit or delete anything here. Scenarios are built as copies or as manifests under `data_root` or `.tmp/`, never in place.
-2. **Scenarios** (T-003): merged folders, an image placed in a wrong folder, a split folder, added near-duplicates (resized, re-encoded, cropped copies), folders without `info.txt`, a mapping CSV instead of text files, a free-style mix with no folder names, and partial-match images for multi-keyword folders. Each scenario writes a Parquet answer key generated from the gold folder labels (the full keyword list per image).
+2. **Scenarios** (T-003): merged folders, an image placed in a wrong folder, a split folder, added near-duplicates (resized, re-encoded, cropped copies), folders without `info.txt`, a mapping CSV instead of text files, a free-style mix with no folder names, and the multi-keyword cases (a composite folder receiving single-keyword images, a composite split into its keywords, shared keywords). Each scenario writes a Parquet answer key generated from the gold folder labels (full keyword list per image; what gold cannot judge stays unknown). Definitions, construction, split and configuration: [G-ground-truth](../docs/stages/G-ground-truth.md#scenario-builder).
 3. **Independence.** A model never scores labels it produced; agent reviewers never judge scenario items whose answer key they wrote.
 4. **Small sample.** Results are reported with confidence intervals; thresholds fitted here are confirmed on a larger sample before a production run.
 5. `_example/` is documentation, not data: exclude it from every scenario and run.

@@ -4,11 +4,11 @@ Runtime prompts used by the pipeline. They are English (AGENTS.md section 1) and
 
 ## `concept_visibility_abcd_v0` (S7), status: unvalidated
 
-Placeholders: `name` and `description` are the concept's text verbatim (any language; an empty description drops that sentence); `sibling_names` come from the concept tree and the line is dropped when there are none. No translation. A PM proposal built on the VQAScore idea ([N019](../docs/note/N019-vqascore.md)); the four-option form has no external evidence and is tested in experiment A3 against a Yes/No question. Image first, then:
+Placeholders: `keywords` (the concept's keywords verbatim, in order, joined with `" | "` for display; one keyword for a single-keyword concept) and `description` are the concept's text verbatim (any language; an empty description drops that sentence); `sibling_keywords` come from the concept tree and the line is dropped when there are none. The id stays `v0` because no calibration exists yet; once one does, any wording change is a new id. No translation. A PM proposal built on the VQAScore idea ([N019](../docs/note/N019-vqascore.md)); the four-option form has no external evidence and is tested in experiment A3 against a Yes/No question. Image first, then:
 
 ```text
-Concept: "{name}". {description}
-Do not confuse with: {sibling_names}.
+Concept: "{keywords}". {description}
+Do not confuse with: {sibling_keywords}.
 Which option best describes this concept in the image?
 A) Not present
 B) Present but too small or unclear for a person to recognize
@@ -18,6 +18,23 @@ Answer with one letter.
 ```
 
 Contract: thinking off; one generated token; read logprobs of A, B, C, D; normalise over the four letters and also record the probability mass outside them; `P_present = p_C + p_D`, prominence `p_D`; a second pass with the option order swapped on a sample to measure position bias. Variants to test: with or without the concept description (text file or CSV), with or without the sibling line, four options versus Yes/No.
+
+## `keyword_visibility_abcd_v0` (S7 partial band, form `per_keyword_calls`), status: unvalidated
+
+For one keyword of a multi-keyword concept (decisions 79, 81; [S7](../docs/stages/S7-vlm.md)). Same placeholders plus `keyword` (the one keyword being checked, verbatim); the full keyword list and the description stay as context. A PM proposal tested in experiment A16 against the `subset_call` form. Image first, then:
+
+```text
+Concept: "{keywords}". {description}
+Question about one part of this concept: "{keyword}".
+Which option best describes "{keyword}" in the image?
+A) Not present
+B) Present but too small or unclear for a person to recognize
+C) Clearly visible but not the main subject
+D) Clearly visible and the main subject
+Answer with one letter.
+```
+
+Contract: as `concept_visibility_abcd_v0` (one generated token, logprobs of A to D, swapped-order sample), calibrated on its own per (mode, provider, model, prompt id). The `subset_call` form has no prompt yet; it needs a schema-validated `structured_answer` contract written with the code task if A16 selects it.
 
 ## `concept_relation_v0` (S3 concept tree), status: not written
 

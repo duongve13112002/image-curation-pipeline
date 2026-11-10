@@ -128,3 +128,25 @@ Done check rerun: `setup_project.py check` -> `19 ok, 1 warn, 0 fail`.
 - **What was already done:** see Steps.
 - **What the next agent must do:** PM reviews the eight proposals in `docs/implementation-notes.md` with the user; T-005 implements the key, loader and tests; update `prompts/README.md` and the plan (A16).
 - **What must not be repeated:** inventing a keyword list or per-language rule; choosing the S7 form without experiment A16.
+
+## AUTO PROGRESS 2026-11-11T00:49:55+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline):
+  - `## main...origin/main [ahead 8]`
+  - `M configs/curation.example.yaml`
+  - `M contracts/README.md`
+  - `M dataset/README.md`
+  - `M docs/gpu-execution.md`
+  - `M docs/implementation-notes.md`
+  - `M docs/stages/G-ground-truth.md`
+  - `M docs/stages/S3-concept-scores.md`
+  - `M docs/stages/S7-vlm.md`
+  - `M docs/test-plan.md`
+  - `M prompts/README.md`
+  - `M tasks/REQUIREMENTS.md`
+  - `M tasks/active/T-003-ground-truth-scenarios.md`
+  - `M tasks/active/T-CI-github-actions.md`
+  - `M tools/agent-workflow/settings.example.json`
+  - `... 4 more lines`
+- last changed files: `D:\Project_github\image-curation-pipeline\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\configs\curation.example.yaml`; `D:\Project_github\image-curation-pipeline\docs\stages\G-ground-truth.md`; `D:\Project_github\image-curation-pipeline\dataset\README.md`; `D:\Project_github\image-curation-pipeline\tasks\REQUIREMENTS.md`; `D:\Project_github\image-curation-pipeline\docs\stages\S7-vlm.md`; `D:\Project_github\image-curation-pipeline\docs\stages\S3-concept-scores.md`; `D:\Project_github\image-curation-pipeline\contracts\README.md`; `D:\Project_github\image-curation-pipeline\tasks\active\T-003-ground-truth-scenarios.md`; `D:\Project_github\image-curation-pipeline\prompts\README.md`
+- last assistant text: Rewriting this section's proposals to reflect decisions 83 and 84, and adding the T-003 section above it.

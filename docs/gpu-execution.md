@@ -25,7 +25,7 @@ Design and estimates only; nothing here was measured (AGENTS.md section 8, R-033
 | S4 | approximate kNN index build and query, 512-d | minutes per GPU (to measure) |
 | S7 | 2.2e13 FLOP per request / (989 TFLOPS x 10 to 35%) | 17 to 60 GPU-hours per million requests |
 
-S7 sensitivity: only clusters in the middle band reach the VLM; if 5%, 15% or 30% of a million clusters do, that is 50K, 150K or 450K requests (about 0.9 to 3, 2.6 to 9 or 8 to 27 GPU-hours). The middle-band share, the CPU workers and the storage throughput dominate the uncertainty. 989 TFLOPS is a dense BF16 peak used only to scale the estimate; the real GPU's figure replaces it.
+S7 sensitivity: only clusters in the middle bands (`uncertain`, and `partial` for multi-keyword concepts) reach the VLM, a partial cluster costing up to one call per keyword under `per_keyword_calls` ([S7](stages/S7-vlm.md)); if 5%, 15% or 30% of a million clusters do, that is 50K, 150K or 450K requests (about 0.9 to 3, 2.6 to 9 or 8 to 27 GPU-hours). The middle-band shares (and the keyword count of partial clusters), the CPU workers and the storage throughput dominate the uncertainty. 989 TFLOPS is a dense BF16 peak used only to scale the estimate; the real GPU's figure replaces it.
 
 ## Bottlenecks and mitigations
 
