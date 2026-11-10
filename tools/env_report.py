@@ -2,11 +2,15 @@
 """Read-only environment report (T-002). Standard library only.
 
 Reads CPU, RAM, OS, Python and pip configuration, disk space and filesystem
-types, process limits, one `nvidia-smi` call and the installed torch and
+types, process limits, one `nvidia-smi` query and the installed torch and
 transformers versions (package metadata, no import). It installs nothing,
 makes no network probe and loads no model. A fact that cannot be read is
 `unknown` with the reason; a fact that needs a GPU run or a model import is
 `not_run` with the reason.
+
+Parsers read machine-readable output where the tool offers it (CSV, key
+lists, `--output=` columns). A parser accepts a value only when the shape and
+the count match what was expected; otherwise the item is `unknown`.
 
 Usage, from the project root with the project venv:
     .venv/Scripts/python.exe -B -I tools/env_report.py --out .tmp/T-002/environment-report.md
@@ -15,7 +19,9 @@ Usage, from the project root with the project venv:
 from __future__ import annotations
 
 import argparse
+import csv
 import importlib.metadata as importlib_metadata
+import io
 import os
 import platform
 import re
@@ -27,22 +33,28 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_VERSION = "2"
+SCRIPT_VERSION = "3"
 TIMEOUT_S = 30
 MAX_OUTPUT_LINES = 200
 IS_WINDOWS = os.name == "nt"
 GIB = 1024**3
+# Fields of `nvidia-smi --query-gpu`, in the order the CSV rows carry them.
+GPU_QUERY_FIELDS = ["index", "name", "driver_version", "memory.used", "memory.total"]
 
 _USERINFO = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
 
 
 @dataclass
 class Evidence:
-    """One command (or in-process read) and its raw output."""
+    """One command (or in-process read) and its raw output.
+
+    `output` is stdout plus stderr for display; `stdout` alone is what parsers read.
+    """
 
     command: str
     output: str
     exit_code: int | None
+    stdout: str = ""
 
 
 @dataclass
@@ -80,7 +92,7 @@ def run(argv: list[str]) -> Evidence:
     except OSError as exc:
         return Evidence(shown, f"OS error: {exc}", None)
     out = redact((proc.stdout + proc.stderr).strip())
-    return Evidence(shown, out or "(no output)", proc.returncode)
+    return Evidence(shown, out or "(no output)", proc.returncode, proc.stdout)
 
 
 def ps(script: str) -> Evidence:
@@ -90,7 +102,7 @@ def ps(script: str) -> Evidence:
 
 def local(label: str, text: str) -> Evidence:
     """Record a value read in-process; the label names the call."""
-    return Evidence(f"in-process: {label}", text, 0)
+    return Evidence(f"in-process: {label}", text, 0, text)
 
 
 def read_file(path: str, keep: re.Pattern[str] | None = None) -> Evidence:
@@ -101,11 +113,60 @@ def read_file(path: str, keep: re.Pattern[str] | None = None) -> Evidence:
         return Evidence(f"read {path}", f"{type(exc).__name__}: {exc}", None)
     if keep is not None:
         text = "\n".join(line for line in text.splitlines() if keep.search(line))
-    return Evidence(f"read {path}", text.strip() or "(empty)", 0)
+    if not text.strip():
+        return Evidence(f"read {path}", "(empty)", None)
+    return Evidence(f"read {path}", text.strip(), 0, text)
 
 
-def sum_ints(pattern: str, text: str) -> int:
-    return sum(int(x) for x in re.findall(pattern, text, re.MULTILINE))
+def unique_match(pattern: str, text: str) -> str | None:
+    """The stripped single capture of `pattern`; None when absent or ambiguous."""
+    hits = re.findall(pattern, text, re.MULTILINE)
+    if len(hits) != 1:
+        return None
+    value = hits[0].strip()
+    return value or None
+
+
+def field_value(text: str, name: str) -> str | None:
+    """Value of one `Format-List` field; None unless the field appears exactly once."""
+    return unique_match(rf"^{re.escape(name)}\s*:(.*)$", text)
+
+
+def csv_table(text: str, columns: list[str]) -> list[dict[str, str]] | None:
+    """Rows of a CSV table whose header is exactly `columns`; None on any mismatch."""
+    records = [r for r in csv.reader(io.StringIO(text)) if r]
+    if not records or records[0] != columns:
+        return None
+    rows = []
+    for raw in records[1:]:
+        if len(raw) != len(columns):
+            return None
+        rows.append(dict(zip(columns, (c.strip() for c in raw), strict=True)))
+    return rows or None
+
+
+def lscpu_topology(text: str) -> tuple[int, int] | None:
+    """(physical cores, logical CPUs) from `lscpu -p=CPU,CORE,SOCKET`; None if malformed.
+
+    Physical cores are the distinct (socket, core) pairs, which stays right on
+    hybrid CPUs where the socket and core counts multiply to the wrong number.
+    """
+    cpus: set[str] = set()
+    cores: set[tuple[str, str]] = set()
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 3 or not parts[0].isdigit():
+            return None
+        cpus.add(parts[0])
+        if parts[1] or parts[2]:  # offline CPUs have empty CORE and SOCKET
+            if not (parts[1].isdigit() and parts[2].isdigit()):
+                return None
+            cores.add((parts[2], parts[1]))
+    if not cpus or not cores:
+        return None
+    return len(cores), len(cpus)
 
 
 def nearest_existing(path: Path) -> Path:
@@ -128,25 +189,33 @@ def cpu_items() -> list[Item]:
         )
     )
     if IS_WINDOWS:
+        columns = ["Name", "NumberOfCores", "NumberOfLogicalProcessors"]
         ev = ps(
-            "Get-CimInstance Win32_Processor | Select-Object Name,"
-            "NumberOfCores,NumberOfLogicalProcessors | Format-List"
+            "Get-CimInstance Win32_Processor | Select-Object "
+            + ",".join(columns)
+            + " | ConvertTo-Csv -NoTypeInformation"
         )
-        names = [
-            n.strip() for n in re.findall(r"^Name\s*:\s*(.+)$", ev.output, re.MULTILINE)
-        ]
-        cores = sum_ints(r"^NumberOfCores\s*:\s*(\d+)", ev.output)
-        logical_cim = sum_ints(r"^NumberOfLogicalProcessors\s*:\s*(\d+)", ev.output)
-        ok = cores > 0
-        value = ""
-        if ok:
-            value = f"{'; '.join(names)}; physical cores {cores}; logical {logical_cim}"
+        rows = csv_table(ev.stdout, columns)
+        usable = rows is not None and all(
+            r["NumberOfCores"].isdigit()
+            and int(r["NumberOfCores"]) > 0
+            and r["NumberOfLogicalProcessors"].isdigit()
+            for r in rows
+        )
+        value, reason = "", ""
+        if rows is not None and usable:
+            cores = sum(int(r["NumberOfCores"]) for r in rows)
+            logical_cim = sum(int(r["NumberOfLogicalProcessors"]) for r in rows)
+            names = "; ".join(r["Name"] for r in rows)
+            value = f"{names}; physical cores {cores}; logical {logical_cim}"
+        else:
+            reason = "Win32_Processor CSV did not have the expected columns; see output"
         items.append(
             Item(
                 "CPU model and physical or logical core counts",
-                "value" if ok else "unknown",
+                "value" if value else "unknown",
                 value,
-                "" if ok else "Win32_Processor query gave no NumberOfCores; see output",
+                reason,
                 [ev],
             )
         )
@@ -160,27 +229,25 @@ def cpu_items() -> list[Item]:
         return items
     ev = run(["lscpu"])
     if ev.exit_code == 0:
-        model = re.search(r"^Model name:\s*(.+)$", ev.output, re.MULTILINE)
-        sockets = re.search(r"^Socket\(s\):\s*(\d+)", ev.output, re.MULTILINE)
-        per_socket = re.search(
-            r"^Core\(s\) per socket:\s*(\d+)", ev.output, re.MULTILINE
-        )
-        cpus = re.search(r"^CPU\(s\):\s*(\d+)", ev.output, re.MULTILINE)
-        parts = []
-        if model:
-            parts.append(model.group(1).strip())
-        if sockets and per_socket:
-            cores = int(sockets.group(1)) * int(per_socket.group(1))
-            parts.append(f"physical cores {cores}")
-        if cpus:
-            parts.append(f"logical {cpus.group(1)}")
+        model = unique_match(r"^Model name:(.*)$", ev.stdout)
+        topo_ev = run(["lscpu", "-p=CPU,CORE,SOCKET"])
+        topo = lscpu_topology(topo_ev.stdout) if topo_ev.exit_code == 0 else None
+        if model and topo and topo[0] > 0:
+            value = f"{model}; physical cores {topo[0]}; logical {topo[1]}"
+            reason = ""
+        else:
+            value = ""
+            reason = (
+                "lscpu did not give one model name and a CPU,CORE,SOCKET table "
+                "in the expected form"
+            )
         items.append(
             Item(
                 "CPU model and physical or logical core counts",
-                "value" if parts else "unknown",
-                "; ".join(parts),
-                "" if parts else "lscpu output had none of the expected fields",
-                [ev],
+                "value" if value else "unknown",
+                value,
+                reason,
+                [ev, topo_ev],
             )
         )
     else:
@@ -193,13 +260,13 @@ def cpu_items() -> list[Item]:
             )
         )
     if hasattr(os, "sched_getaffinity"):
-        usable = len(os.sched_getaffinity(0))
+        usable_cpus = len(os.sched_getaffinity(0))
         items.append(
             Item(
                 "CPU cores this process may use (affinity)",
                 "value",
-                str(usable),
-                evidence=[local("len(os.sched_getaffinity(0))", str(usable))],
+                str(usable_cpus),
+                evidence=[local("len(os.sched_getaffinity(0))", str(usable_cpus))],
             )
         )
     else:
@@ -223,40 +290,36 @@ def ram_items() -> list[Item]:
             "Get-CimInstance Win32_OperatingSystem | "
             "Select-Object FreePhysicalMemory,TotalVisibleMemorySize | Format-List"
         )
-        total = re.search(
-            r"^TotalPhysicalMemory\s*:\s*(\d+)", total_ev.output, re.MULTILINE
-        )
-        free_kib = re.search(
-            r"^FreePhysicalMemory\s*:\s*(\d+)", free_ev.output, re.MULTILINE
-        )
-        if total is None:
+        total = field_value(total_ev.stdout, "TotalPhysicalMemory")
+        free_kib = field_value(free_ev.stdout, "FreePhysicalMemory")
+        if total is None or not total.isdigit():
             return [
                 Item(
                     "RAM (physical)",
                     "unknown",
-                    reason="TotalPhysicalMemory not returned",
+                    reason="TotalPhysicalMemory not returned exactly once",
                     evidence=[total_ev, free_ev],
                 )
             ]
-        txt = f"{int(total.group(1)) / GIB:.2f} GiB total"
-        if free_kib:
-            txt += f"; {int(free_kib.group(1)) / 1024**2:.2f} GiB free now"
+        txt = f"{int(total) / GIB:.2f} GiB total"
+        if free_kib and free_kib.isdigit():
+            txt += f"; {int(free_kib) / 1024**2:.2f} GiB free now"
         return [Item("RAM (physical)", "value", txt, evidence=[total_ev, free_ev])]
     ev = read_file("/proc/meminfo", re.compile(r"^(MemTotal|MemAvailable):"))
-    total = re.search(r"MemTotal:\s*(\d+)\s*kB", ev.output)
-    avail = re.search(r"MemAvailable:\s*(\d+)\s*kB", ev.output)
-    if total is None:
+    total_kib = unique_match(r"^MemTotal:\s*(\d+)\s*kB", ev.stdout)
+    avail_kib = unique_match(r"^MemAvailable:\s*(\d+)\s*kB", ev.stdout)
+    if total_kib is None:
         return [
             Item(
                 "RAM (physical)",
                 "unknown",
-                reason="/proc/meminfo not readable",
+                reason="/proc/meminfo not readable or MemTotal not present once",
                 evidence=[ev],
             )
         ]
-    txt = f"{int(total.group(1)) / 1024**2:.2f} GiB total"
-    if avail:
-        txt += f"; {int(avail.group(1)) / 1024**2:.2f} GiB available now"
+    txt = f"{int(total_kib) / 1024**2:.2f} GiB total"
+    if avail_kib:
+        txt += f"; {int(avail_kib) / 1024**2:.2f} GiB available now"
     return [Item("RAM (physical)", "value", txt, evidence=[ev])]
 
 
@@ -279,13 +342,13 @@ def os_items() -> list[Item]:
             "Get-CimInstance Win32_OperatingSystem | "
             "Select-Object Caption,Version,OSArchitecture | Format-List"
         )
-        caption = re.search(r"^Caption\s*:\s*(.+)$", ev.output, re.MULTILINE)
+        caption = field_value(ev.stdout, "Caption")
         items.append(
             Item(
                 "OS edition and build",
                 "value" if caption else "unknown",
-                caption.group(1).strip() if caption else "",
-                "" if caption else "Win32_OperatingSystem query gave no Caption",
+                caption or "",
+                "" if caption else "Win32_OperatingSystem query gave no Caption once",
                 [ev],
             )
         )
@@ -323,12 +386,19 @@ def python_items() -> list[Item]:
 def pip_items(wheelhouse: Path) -> list[Item]:
     items = []
     ver = run([sys.executable, "-m", "pip", "--version"])
+    first_line = ver.stdout.strip().splitlines()[:1]
+    ver_ok = (
+        ver.exit_code == 0 and bool(first_line) and first_line[0].startswith("pip ")
+    )
     items.append(
         Item(
             "pip version",
-            "value" if ver.exit_code == 0 else "unknown",
-            ver.output.splitlines()[0] if ver.exit_code == 0 else "",
-            "" if ver.exit_code == 0 else f"pip did not run (exit {ver.exit_code})",
+            "value" if ver_ok else "unknown",
+            first_line[0] if ver_ok else "",
+            ""
+            if ver_ok
+            else f"pip --version did not print a 'pip <version>' line "
+            f"(exit {ver.exit_code})",
             [ver],
         )
     )
@@ -391,53 +461,90 @@ def gpu_items(skip_gpu: bool) -> list[Item]:
             Item(name, "unknown", reason="nvidia-smi not found on PATH")
             for name in names_list
         ]
-    # One read-only call (allowed once by the PM note of 2026-11-11).
-    ev = run(["nvidia-smi"])
-    text = ev.output
-    # Newer drivers print "KMD Version" and "CUDA UMD Version" in the header.
-    driver = re.search(r"(?:Driver|KMD) Version:\s*([\d.]+)", text)
-    cuda = re.search(r"CUDA (?:UMD )?Version:\s*([\d.]+)", text)
-    names = [
-        re.sub(r"\s+(WDDM|TCC)$", "", m.group(2).strip())
-        for m in re.finditer(
-            r"^\|\s+(\d+)\s+(?!N/A\b)([A-Za-z][^|]*?)\s*\|", text, re.MULTILINE
+    # One read-only query call: machine-readable CSV, one row per GPU, no units.
+    ev = run(
+        [
+            "nvidia-smi",
+            f"--query-gpu={','.join(GPU_QUERY_FIELDS)}",
+            "--format=csv,noheader,nounits",
+        ]
+    )
+    rows = csv_table_rows(ev.stdout) if ev.exit_code == 0 else None
+    if rows is None:
+        reason = (
+            f"nvidia-smi query output was not {len(GPU_QUERY_FIELDS)}-column CSV "
+            f"with unique GPU indexes (exit {ev.exit_code})"
         )
-    ]
-    mem = re.findall(r"(\d+)MiB\s*/\s*(\d+)MiB", text)
-    gpu_ok = ev.exit_code == 0 and bool(names)
+        return [
+            Item(name, "unknown", reason=reason, evidence=[ev]) for name in names_list
+        ]
+
+    names = "; ".join(f"GPU{r['index']} {r['name']}" for r in rows)
     gpu_item = Item(
         "GPU model and count",
-        "value" if gpu_ok else "unknown",
-        f"{len(names)} GPU(s): " + "; ".join(names) if gpu_ok else "",
-        "" if gpu_ok else f"no GPU row parsed (nvidia-smi exit {ev.exit_code})",
-        [ev],
+        "value",
+        f"{len(rows)} GPU(s): {names}",
+        evidence=[ev],
     )
-    cuda_ok = bool(driver and cuda)
+    drivers = sorted({r["driver_version"] for r in rows})
+    driver_txt = (
+        f"driver {drivers[0]}" if len(drivers) == 1 else f"drivers {', '.join(drivers)}"
+    )
     cuda_item = Item(
         "GPU driver and CUDA version",
-        "value" if cuda_ok else "unknown",
-        (
-            f"driver {driver.group(1)}; CUDA {cuda.group(1)} "
-            "(as reported by nvidia-smi)"
-            if cuda_ok
-            else ""
+        "unknown",
+        reason=(
+            f"{driver_txt} read from the query; CUDA version is not a --query-gpu "
+            "field and this report does not parse the plain nvidia-smi header"
         ),
-        "" if cuda_ok else "version fields not found in nvidia-smi output",
-        [ev],
+        evidence=[ev],
     )
-    vram_item = Item(
-        "VRAM in use per GPU",
-        "value" if mem else "unknown",
-        "; ".join(f"GPU{i}: {u} MiB used of {t} MiB" for i, (u, t) in enumerate(mem)),
-        "" if mem else "no used/total MiB pair parsed",
-        [ev],
-    )
+    bad = [
+        r["index"]
+        for r in rows
+        if not (r["memory.used"].isdigit() and r["memory.total"].isdigit())
+    ]
+    if bad:
+        vram_item = Item(
+            "VRAM in use per GPU",
+            "unknown",
+            reason=f"memory.used or memory.total not numeric for GPU(s) {', '.join(bad)}",
+            evidence=[ev],
+        )
+    else:
+        vram_item = Item(
+            "VRAM in use per GPU",
+            "value",
+            "; ".join(
+                f"GPU{r['index']}: {r['memory.used']} MiB used of "
+                f"{r['memory.total']} MiB"
+                for r in rows
+            ),
+            evidence=[ev],
+        )
     torch_item = Item(
         "torch.cuda availability and device properties",
         "not_run",
         reason="needs importing torch; deferred to T-002b (GPU measurements)",
     )
     return [gpu_item, cuda_item, vram_item, torch_item]
+
+
+def csv_table_rows(text: str) -> list[dict[str, str]] | None:
+    """Parse headerless `nvidia-smi --query-gpu` CSV rows; None unless the shape fits."""
+    rows = []
+    for raw in csv.reader(io.StringIO(text)):
+        if not raw:
+            continue
+        if len(raw) != len(GPU_QUERY_FIELDS):
+            return None
+        rows.append(dict(zip(GPU_QUERY_FIELDS, (c.strip() for c in raw), strict=True)))
+    if not rows:
+        return None
+    indexes = [r["index"] for r in rows]
+    if not all(i.isdigit() for i in indexes) or len(set(indexes)) != len(indexes):
+        return None
+    return rows
 
 
 def library_items() -> list[Item]:
@@ -458,61 +565,90 @@ def library_items() -> list[Item]:
 
 
 def disk_items(label: str, path: Path) -> list[Item]:
-    anchor = nearest_existing(path)
-    note = ""
-    if anchor != path:
-        note = f"; path does not exist yet, nearest existing ancestor {anchor} measured"
-    usage = shutil.disk_usage(str(anchor))
-    items = [
-        Item(
-            f"free disk on {label}",
-            "value",
-            f"{usage.free / GIB:.2f} GiB free of {usage.total / GIB:.2f} GiB "
-            f"({path}{note})",
-            evidence=[local(f"shutil.disk_usage({str(anchor)!r})", repr(usage))],
+    items: list[Item] = []
+    anchor: Path | None = None
+    try:
+        anchor = nearest_existing(path)
+        usage = shutil.disk_usage(str(anchor))
+    except (OSError, ValueError) as exc:
+        reason = f"cannot measure {path}: {type(exc).__name__}: {exc}"
+        items.append(
+            Item(
+                f"free disk on {label}",
+                "unknown",
+                reason=reason,
+                evidence=[local(f"shutil.disk_usage({str(path)!r})", reason)],
+            )
         )
-    ]
-    if shutil.which("df"):
-        df_ev = run(["df", "-T", str(anchor)])
     else:
-        df_ev = Evidence("df -T", "df not found on PATH", None)
+        note = ""
+        if anchor != path:
+            note = f"; path does not exist yet, nearest existing ancestor {anchor} measured"
+        items.append(
+            Item(
+                f"free disk on {label}",
+                "value",
+                f"{usage.free / GIB:.2f} GiB free of {usage.total / GIB:.2f} GiB "
+                f"({path}{note})",
+                evidence=[local(f"shutil.disk_usage({str(anchor)!r})", repr(usage))],
+            )
+        )
+    if anchor is None:
+        items.append(
+            Item(
+                f"file system type of {label}",
+                "unknown",
+                reason="no existing ancestor could be measured",
+            )
+        )
+        return items
     if IS_WINDOWS:
-        drive = Path(os.path.abspath(anchor)).drive.rstrip(":")
-        if not drive:
+        drive = os.path.splitdrive(os.path.abspath(anchor))[0]
+        if not re.fullmatch(r"[A-Za-z]:", drive):
             items.append(
                 Item(
                     f"file system type of {label}",
                     "unknown",
-                    reason="path has no drive letter (UNC or relative)",
-                    evidence=[df_ev],
+                    reason=f"not a drive-letter path (got {drive or 'no drive'!r}; "
+                    "UNC or relative)",
                 )
             )
             return items
         vol = ps(
-            f"Get-Volume -DriveLetter {drive} | "
+            f"Get-Volume -DriveLetter {drive[0]} | "
             "Format-List DriveLetter,FileSystemType,FileSystemLabel,Size,SizeRemaining"
         )
-        fs = re.search(r"^FileSystemType\s*:\s*(.+)$", vol.output, re.MULTILINE)
+        fs_type = field_value(vol.stdout, "FileSystemType")
         items.append(
             Item(
                 f"file system type of {label}",
-                "value" if fs else "unknown",
-                fs.group(1).strip() if fs else "",
-                "" if fs else "Get-Volume gave no FileSystemType",
-                [vol, df_ev],
+                "value" if fs_type else "unknown",
+                fs_type or "",
+                "" if fs_type else "Get-Volume gave no FileSystemType exactly once",
+                [vol],
             )
         )
         return items
-    lines = df_ev.output.splitlines()
-    fs_type = None
-    if df_ev.exit_code == 0 and len(lines) >= 2 and len(lines[1].split()) >= 2:
-        fs_type = lines[1].split()[1]
+    if shutil.which("df"):
+        df_ev = run(["df", "--output=fstype", str(anchor)])
+    else:
+        df_ev = Evidence("df --output=fstype", "df not found on PATH", None)
+    # `--output=fstype` prints a header line "Type" and one value line.
+    lines = [line.strip() for line in df_ev.stdout.splitlines() if line.strip()]
+    fs_type = (
+        lines[1]
+        if df_ev.exit_code == 0 and len(lines) == 2 and lines[0] == "Type"
+        else None
+    )
     items.append(
         Item(
             f"file system type of {label}",
             "value" if fs_type else "unknown",
             fs_type or "",
-            "" if fs_type else f"df -T gave no type (exit {df_ev.exit_code})",
+            ""
+            if fs_type
+            else f"df --output=fstype did not give a Type header and one value "
+            f"(exit {df_ev.exit_code})",
             [df_ev],
         )
     )
