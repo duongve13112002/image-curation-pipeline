@@ -66,8 +66,9 @@ def _filter(
 
 
 def _backend() -> Obj:
+    # base_urls: contracts/vlm-request.md makes it optional for the cloud providers (T-012a decides)
     return obj(
-        optional=("base_urls", "source", "file", "mmproj_file"),
+        optional=("base_urls",),
         provider=enum("openai_compatible", "anthropic", "gemini"),
         base_urls=ListOf(item=Str(kind="url", sentinels=(DEP,)), min_items=1),
         api_key_file=Str(kind="secret_path", nullable=True),
@@ -79,6 +80,7 @@ def _backend() -> Obj:
                 "file": text(),
                 "mmproj_file": text(),
             },
+            # contracts/vlm-request.md: a local artifact is named only by a backend that loads one
             optional=frozenset({"source", "file", "mmproj_file"}),
         ),
         extra_headers=MapOf(value=text()),
@@ -364,6 +366,7 @@ def build_profile_spec() -> Obj:
         ground_truth=obj(
             gold_source=obj(
                 root=Str(kind="project_dir"),
+                # layout is protocol-bound: the gold set is folders of images (R-007, docs/stages/G-ground-truth.md)
                 layout=enum("folder"),
                 exclude=ListOf(item=text()),
             ),

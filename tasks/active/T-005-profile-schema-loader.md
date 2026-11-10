@@ -172,7 +172,7 @@ Tests named below are in `tests/profile/`. "Override" and "refusal" rows are par
 | Decision | `decision.{recall_target, review_budget_fraction}` | (0,1] and [0,1] | base example | `recall_target=0.9`, `review_budget_fraction=0`; `zero`, `negative` | configurable; no numeric default in source |
 | Export | `export.{format, tag_separator, untagged_folder, extra_columns, remove.*}` | enums; separator non-empty and different from the keyword separator; outcome/flag vocabularies | base example | `format=arrow`, `extra_columns=one`, ...; `unknown format`, `tag_separator=equals keyword separator`, ... | outcomes, flags, reason codes: protocol-bound (`contracts/README.md`); `sha256:` hash pattern: protocol-bound |
 | Apply | `apply.{mode, output_root, remove_mode, quarantine_root, workers, journal, unsafe_char_replacement}` | enums; contained paths; writable locations never inside a read-only input root | base example | `mode=move`, `workers=4`, ...; `unknown mode`, `unknown remove mode`, `test_writable_locations_inside_a_read_only_input_root_are_refused` | configurable |
-| Ground truth | `ground_truth.{gold_source, output, seed, scenarios.*, split, intervals, min_items_per_class}` | per-scenario fields, fractions in range, `parts` >= 2, `design_required` for `min_items_per_class` | base example | `seed=7`, `scenarios.wrong_folder.instances=5`, ...; `seed=negative`, `images_moved_fraction=zero`, ... | `gold_source.layout=folder`: artifact-bound (the labelled `dataset/` layout, R-007), a single-value enum the PM may want widened; scenario and transform names: protocol-bound |
+| Ground truth | `ground_truth.{gold_source, output, seed, scenarios.*, split, intervals, min_items_per_class}` | per-scenario fields, fractions in range, `parts` >= 2, `design_required` for `min_items_per_class` | base example | `seed=7`, `scenarios.wrong_folder.instances=5`, ...; `seed=negative`, `images_moved_fraction=zero`, ... | `gold_source.layout=folder`: protocol-bound (the labelled `dataset/` layout, R-007; round 1 F8), a single-value enum the PM may want widened; scenario and transform names: protocol-bound |
 | Cross-cutting | loader behaviour | strict YAML; sentinels only from plain scalars and only where the key lists them; every problem reported together; byte-identical canonical form | all | `test_yaml_strict.py`, `test_canonical_and_cli.py`, differential tests in `test_schema_export.py`; refusals `test_a_sentinel_is_refused_where_the_key_does_not_list_it` | test fixtures `READY_VALUES` and the synthetic profiles: test-only |
 
 Retained literals in the changed path (all classified): none is a `defect`; none is a hidden default of an operational value. `config.py`/`reads.py` tables (`MODES`, `ROLE_STAGE`, `READ_RULES`) are protocol-bound data derived from the stage documents.
@@ -191,22 +191,81 @@ Retained literals in the changed path (all classified): none is a `defect`; none
 - Cloud-provider `base_urls` are optional; the adapter (T-012a) decides endpoints. Roles are bound by the fixed names `scorer`, `teacher`, `relation_labeler`. `gold_source.root` existence is checked at use, not at load. `budget_calls` accepts both `ask_user` and `fit_from_pilot`.
 - The `ground_truth` build mode is absent from `MODES` (T-003b adds it).
 - `score` includes S3 and `relation_labeler` is bound to `main`, so `score` refuses the `design_required` values and the `main` backend sentinels: by design.
-- `profile.v0` rejects a sentinel inside a role while the loader accepts it at inspect level (documented in the schema's `$comment` and the README).
+- (Closed in round 1, F7: `profile.v0` now derives `$defs.role_template` from `vlm_role.v0`, so it accepts the same role sentinels as the loader.)
 - PM question (S1, S3, S4, S5 versus `execution.md`): do thresholds applied inside `score` tolerate `fit_from_*`? Rows follow execution.md until answered.
 
-## AUTO PROGRESS 2026-11-11T01:50:33+07:00 (PreCompact, trigger=auto)
+## Round 1
+
+QA FEEDBACK round 1 (15 items: F1-F9, P4, G1-G3, CI-1, CI-2, pyproject comment). Progress lines (newest last):
+
+- Plan/decisions (at the 220K nudge): CI-1 = the committed schema file is CRLF in a Windows checkout (autocrlf) while the writer writes LF: compare against `render()` bytes, never the checked-out file. CI-2 = same root as F9 (a backslash is one file name on Linux): rule "a relative configured path is written with `/`; a backslash in a relative path is refused on every platform; an absolute path is native". F5: `extends`/`overlay_of` resolved and contained (`paths.check_parent_profile`, `is_under`) in `load.py`. F1/F3/F4 in `spec.py`/`roles.py`/`yamlio.py`: reserved words refused inside Opaque (plain or quoted, keys too), quoted reserved word refused on keys that list a sentinel, empty value refused for nullable keys (`null`/`~` only), depth/digit/non-finite limits become ProfileError. F7: `x-curation-sentinels` annotation in `vlm_role.v0`, read by the loader; the exporter derives a template role into `profile.v0` `$defs`. Done so far: pyproject comment (item 15), `load.py` parent containment (still needs `paths.check_parent_profile`).
+- Progress 2: F8, G1-G3 decided and edited; `profile.v0` regenerated (derived `$defs.role_template`, three `$ref`s, `max_tokens` pinned in the score_first_token branch also accepts `design_required`); 19 old tests adjusted to the new rules; new `tests/profile/test_reserved_words.py` (class sweep); `ruff check`, `ruff format --check` (7 files re-wrapped by hand: `ruff format` on tracked files is not allowed for a worker), `mypy`, drift check clean; 849 -> 855 tests pass.
+- Progress 3: 13 mutants run on a scratch copy (`.tmp/T-005/mutate.py`); docs (README, vlm-request, test-plan, implementation-notes, N106) written.
+
+### Where each finding is fixed
+
+| Item | Fix | Test |
+|---|---|---|
+| F1 (P2) | `spec.py` `Opaque._check` walks the node: refuses any reserved word (plain or quoted) as a value or map key, a bare empty value at any depth and a top-level `null`; `MapOf` refuses a reserved word as a key | `test_reserved_words.py::test_a_reserved_word_or_an_empty_value_nested_in_an_opaque_value_is_refused_in_every_mode` (4 opaque keys x 3 modes x 9 shapes), `..._ordinary_data_is_still_accepted`, `..._top_level_null_or_empty...` |
+| F2 | `yamlio.py`: `MAX_NUMBER_CHARS = 100`, finite check, `MAX_DEPTH = 64`, `RecursionError` converted; every hostile scalar becomes a `YamlProblem` with file and line. Research row below, [N106](../../docs/note/N106-hostile-scalars-and-int-limit.md) | `test_a_hostile_scalar_is_a_profile_error_naming_the_file_never_an_uncaught_exception` (7 scalars x 6 value kinds), `test_a_number_at_the_parser_limit_is_still_read` |
+| F3 | `spec.py` scalar branch refuses a quoted reserved word on a key that lists sentinels (message says "in any quoting"); `roles.py` the same on role keys that list them; `contracts/README.md` Sentinels sentence | `test_a_quoted_reserved_word_is_not_a_real_value_on_a_key_that_lists_sentinels` (6 keys x 2 quotes x 2 modes), `test_a_quoted_reserved_word_stays_text_on_a_key_that_lists_none`, `test_validation.py::test_a_quoted_sentinel_word_is_refused_on_a_role_key...` |
+| F4 | `yamlio.NULL_TEXTS` no longer holds the empty string; `spec.py` and `roles.py` refuse an empty plain value ("write `null` explicitly"); all 9 nullable keys covered | `test_an_empty_value_is_refused_on_a_nullable_key_and_null_is_accepted_when_written` (9 keys), `..._not_nullable` (5 keys) |
+| F5 | `load.py` `_read_chain`: parent path resolved inside the project root (links resolved) else a `parent` problem; backslash refused (`paths.check_parent_profile`) | `test_a_parent_profile_outside_the_project_root_is_refused` (extends/overlay_of x `..`/absolute), `..._inside_the_project_is_still_accepted`, `..._with_a_backslash_is_refused` |
+| F6 | `config.py` `Config.get(dotted)` raises `KeyError`, no default parameter; `None` only for a real `null` | `test_config_get_raises_for_a_missing_path...`, `test_config_get_has_no_default_parameter` |
+| F7 | `x-curation-sentinels` annotations in `vlm_role.v0` (one place); `roles.SENTINEL_KEY` read by the loader; `export.template_role` derives `profile.v0` `$defs.role_template` (including the score_first_token pin of `max_tokens`) | `test_schema_export.py::test_the_loader_and_profile_v0_agree_on_which_role_keys_take_a_sentinel`, `..._derived_role_definition`, `..._listed_in_one_place...`, `..._score_first_token_role_may_leave_max_tokens_unfitted...`; the Hypothesis differential test now covers roles too; `test_roles.py` rows for `logprobs.top_n`, `image.jpeg_quality`, `output.schema_id`, `template_kwargs_key`, `temperature` with `deploy_required` |
+| F8 | Decision: keep all three single-value enums as `protocol-bound` (below); comment added for `layout` in `model.py`; `implementation-notes.md` records it | existing refusal rows (`test_gt_layout_unknown_refused` equivalent in `REFUSALS`) |
+| F9 (+P4) | `paths.py`: `_backslash` rule on every relative-path check, `check_relative(root, text)` applies link resolution (so `ground_truth.output.root` is contained); `rules.py`: empty remainder after `s3://` refused for the input root and the data root | `test_paths.py::test_a_backslash_in_a_relative_path_is_refused_by_every_check_on_every_platform`, `test_on_linux_a_backslash_never_becomes_one_file_name_inside_the_project` (skipped on Windows, runs on the Linux runner), `test_reserved_words.py::test_the_ground_truth_output_root_is_contained_after_resolving_links`, the two `s3://` tests |
+| G1 | `contracts/vlm-request.md` backend table: `revision` is a pinned string, `null`, `pin_required` or `deploy_required` (user's own backend); example and `model.py` already said so | `OVERRIDES` rows for `model.revision` unchanged |
+| G2 | one statement in `vlm-request.md` and `vlm_role.v0`: `validate_response` is always present in a profile role and must be `true` when the format is not `none` | `test_roles.py` (existing) |
+| G3 | `model.py` `_backend`: `optional=("base_urls",)` (the three artifact keys are fields of `model`, which already lists them); every `optional=` reviewed: `base_urls` (vlm-request.md: optional for cloud providers), `model.{source,file,mmproj_file}` (vlm-request.md: optional local artifact), `pvc` (README: exists exactly with the pvc tier), manifest extra columns (`export.extra_columns`); README sentence lists them | `test_every_required_key_is_refused_when_missing` (existing generic walk) |
+| CI-1 | `export.py`: `--write` writes LF bytes; `drift` compares after `\r\n` -> `\n`; the CLI test compares against `render(build_schemas(role))`, never the checked-out file; every other file the package writes is none (the loader only reads; `export` is the sole writer) | `test_export_cli_writes_lf_bytes_then_checks_whatever_the_checkout_line_endings`, `test_the_committed_generated_files_equal_the_generator_up_to_line_endings` |
+| CI-2 | root cause = F9 (backslash is one file name on Linux); the test now uses `/` for containment and asserts the backslash form is refused | `test_writable_locations_inside_a_read_only_input_root_are_refused` |
+| 15 | `pyproject.toml` line 2 comment corrected; `[tool.ruff]` line length and first-party list unchanged | - |
+
+### Round 1 audit additions
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Parser bounds | none (not deployment choices) | number text <= 100 characters and finite; nesting <= 64 | all | `test_a_number_at_the_parser_limit_is_still_read`; `test_a_hostile_scalar_is_a_profile_error...` | `MAX_NUMBER_CHARS = 100`, `MAX_DEPTH = 64`: protocol-bound (bounded parser limits; far above any profile value, far below the interpreter's 4300-digit limit, N106) |
+| Role sentinel keys | `vlm_role.v0` property annotation `x-curation-sentinels` | listed words accepted on that key only | `curation.example.yaml` roles (`design_required`) | `test_the_loader_and_profile_v0_agree...` (3 accepted) | `design_required` on the annotated keys: protocol-bound (the reserved-word vocabulary); `SENTINEL_KEY`, `ROLE_TEMPLATE_DEF`: protocol-bound (schema vocabulary) |
+| Single-value enums | `storage.write.commit`, `storage.capabilities`, `ground_truth.gold_source.layout` | enum with one member | all examples | the existing refusal rows (an unknown value is refused) | all three `protocol-bound`: commit protocol (`contracts/README.md`), capabilities probed at start (`docs/storage-backends.md` section 2), folder layout of the gold set (R-007, `docs/stages/G-ground-truth.md`). They are format and protocol markers, not deployment choices; removing one would edit stage documents this task does not own. The previous audit row calling `layout` "artifact-bound" is superseded: `protocol-bound`. Open for the PM: drop any of them |
+| Relative path rule | every `relative`, `project_dir`, `data_path`, `secret_path` key; `extends`, `overlay_of` | `/` only; no `..`; contained after links; absolute is native | all | `test_a_backslash_in_a_relative_path_is_refused...`, `test_parent_profile...` | none retained |
+
+### Research evidence (round 1)
+
+| Question | Source | Read raw or summary | Finding | Class |
+|---|---|---|---|---|
+| Interpreter limit on integer string conversion; `float("1e999")`; `allow_nan=False` | Python 3.12.10 in `.venv`, `.tmp/T-005/int_limit.py` ([N106](../../docs/note/N106-hostile-scalars-and-int-limit.md)) | raw (own run) | `int("9"*4301)` raises `ValueError` (limit 4300 digits); `float("1e999")` is `inf`; `json.dumps(inf, allow_nan=False)` raises `ValueError` | experiment |
+
+### Round 1 checks and mutants
+
+- `tests/profile` through `test_slot.py` (`-n 2`): **855 passed, 2 skipped** on Windows (a POSIX-only drive-less path case; the Linux-only backslash file-name test). `ruff check src tests`: clean. `ruff format --check src tests`: 28 files already formatted. `mypy src/curation tests/profile`: no issues (28 files). `export --check`: no drift. `ruff check tools/agent-workflow` and `tools/ci`: pass (the earlier 4 I001 in `tools/ci` are gone; not touched by me). `eol_check`: clean (it converted `model.py` from CRLF to LF, which my edit tool had produced).
+- Mutants (13, scratch copy, `.tmp/T-005/mutate.py`): **11 killed, 1 survived as an equivalent, 1 survived and was fixed by a new test then killed.** M1 depth limit off, M2 number bound off by one, M3 finite check dropped, M5 quoted word allowed on a listed key, M6 opaque scalar sentinel, M7 opaque map-key sentinel, M8 backslash on absolute only, M9 parent containment off, M10 `Config.get` returns None, M12 role quoted word is text, M13 drift compares raw bytes: all killed. M11 (empty `s3://` remainder accepted for an input root) survived because the posix backend refused every URI first; new `..._on_an_object_backend_too` tests kill it. M4 (`plain_value("")` no longer null) survives: `Str` then refuses the empty text through its minimum length, so the outcome (a refusal) is the same and only the message differs; treated as equivalent, not tested further.
+- **Could not verify locally:** Linux. `test_on_linux_a_backslash_never_becomes_one_file_name_inside_the_project` and the Linux half of F9/CI-2 were not run (Windows host); CI-1 (CRLF) was reproduced by construction in the test (it rewrites the files with CRLF and checks), not on a real autocrlf checkout. The next CI run on `ubuntu-latest` and `windows-latest` is the proof. Not verified either: Python 3.11 (only 3.12.10 is installed).
+- Scratch: `.tmp/T-005/gen` and `mut` removed; `mutate.py` and `int_limit.py` kept (small, cited by this file and N106); `.tmp/T-005-review/` is the reviewer's.
+
+### Round 1 handoff
+
+- **Current status:** all 15 items fixed in one attempt, checks above green on Windows, not re-reviewed. Nothing committed (the PM commits).
+- **What was already done:** the table "Where each finding is fixed"; schema regenerated and hand-written into `contracts/schemas/profile.v0.schema.json` (drift check clean); docs and N106.
+- **What the next agent must do:** (PM) commit; let CI run both runners (proof for the Linux items and CI-1); decide whether to drop a single-value enum (F8); re-review the delta only (round 1 scope: `spec.py` Opaque and scalar branches, `roles.py`, `yamlio.py`, `paths.py`, `load.py` parent containment, `export.py`, `config.py`, the role annotations, `test_reserved_words.py`).
+- **What must not be repeated:** the class sweep (it is `test_reserved_words.py`); the CRLF analysis (compare against `render()`, never the checkout); running `ruff format` on tracked files from a worker (re-wrap by hand or let the PM run it).
+
+## AUTO PROGRESS 2026-11-11T02:39:39+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline):
-  - `## main...origin/main`
-  - `M configs/curation.dev.example.yaml`
-  - `M configs/curation.example.yaml`
-  - `M configs/overlays/k8s-minio-pvc.example.yaml`
+  - `## main...origin/main [ahead 1]`
   - `M contracts/schemas/vlm_role.v0.schema.json`
+  - `M pyproject.toml`
+  - `M src/curation/profile/config.py`
+  - `M src/curation/profile/export.py`
+  - `M src/curation/profile/load.py`
+  - `M src/curation/profile/paths.py`
+  - `M src/curation/profile/roles.py`
+  - `M src/curation/profile/rules.py`
+  - `M src/curation/profile/spec.py`
+  - `M src/curation/profile/yamlio.py`
   - `M tasks/STATUS.md`
   - `M tasks/active/T-005-profile-schema-loader.md`
-  - `?? pyproject.toml`
-  - `?? requirements-cpu.txt`
-  - `?? src/`
-  - `?? tests/`
-- last changed files: `D:\Project_github\image-curation-pipeline\src\curation\profile\export.py`; `D:\Project_github\image-curation-pipeline\tests\profile\test_schema_export.py`; `D:\Project_github\image-curation-pipeline\tests\profile\test_canonical_and_cli.py`; `D:\Project_github\image-curation-pipeline\tests\profile\test_validation.py`; `D:\Project_github\image-curation-pipeline\tests\profile\profile_helpers.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\model.py`; `D:\Project_github\image-curation-pipeline\pyproject.toml`; `D:\Project_github\image-curation-pipeline\tests\profile\test_yaml_strict.py`; `D:\Project_github\image-curation-pipeline\tests\profile\test_config_key_effect.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\reads.py`
-- last assistant text: Down to four. Fixing each at its line.
+- last changed files: `D:\Project_github\image-curation-pipeline\src\curation\profile\config.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\export.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\roles.py`; `D:\Project_github\image-curation-pipeline\contracts\schemas\vlm_role.v0.schema.json`; `D:\Project_github\image-curation-pipeline\src\curation\profile\spec.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\yamlio.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\rules.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\load.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\paths.py`; `D:\Project_github\image-curation-pipeline\tasks\active\T-005-profile-schema-loader.md`
+- last assistant text: Spec-side fixes (F1, F3, F4) are in. Adding the 'walk' import, then reading 'roles.py' for the F7 role-sentinel rework.

@@ -156,7 +156,13 @@ def test_the_example_role_sentinels_are_listed_by_key_path_at_inspect_level(root
         ("vlm.roles.teacher.output.format", "design_required"),
         ("vlm.roles.teacher.max_tokens", "ask_user"),
         ("vlm.roles.teacher.sampling.stop", ["design_required"]),
-        ("vlm.roles.teacher.sampling.temperature", "deploy_required"),
+        ("vlm.roles.teacher.sampling.temperature", "deploy_required"),  # listed key, but only design_required
+        ("vlm.roles.teacher.sampling.temperature", "fit_from_gt"),
+        ("vlm.roles.teacher.logprobs.top_n", "design_required"),  # a key that lists no sentinel
+        ("vlm.roles.teacher.logprobs.enabled", "design_required"),
+        ("vlm.roles.teacher.output.schema_id", "design_required"),
+        ("vlm.roles.teacher.image.jpeg_quality", "design_required"),
+        ("vlm.roles.teacher.reasoning.template_kwargs_key", "design_required"),
     ],
 )
 def test_a_sentinel_is_refused_on_a_discriminator_key_in_a_list_or_when_it_is_ask_user(
@@ -164,9 +170,6 @@ def test_a_sentinel_is_refused_on_a_discriminator_key_in_a_list_or_when_it_is_as
 ) -> None:
     set_path(ready, path, sentinel)
     problems = problems_of(root, ready)
-    if path.endswith("temperature"):
-        assert problems == []  # deploy_required is an allowed leaf sentinel in a role
-        return
     assert has_problem(
         problems, path if not path.endswith("stop") else path + "[0]", "sentinel_not_allowed"
     ), text_of(problems)

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "vlm_role.v0",
   "title": "VLM role in a non-template profile",
-  "$comment": "Describes the final form of vlm.roles.<name> (contracts/vlm-request.md). The loader (curation.profile) validates every role against this file and nothing else: template sentinels such as design_required are taken out of the role before this schema applies and the keys they stand for are exempt from `required`. `backend` names an entry of vlm.backends (checked by the loader, a cross-field rule). `image` is null for a text-only role; the size of the sent image is vlm.image_max_side (decision 89), so there is no per-role long side. Ranges are the schema's own bounds, not engine limits.",
+  "$comment": "Describes the final form of vlm.roles.<name> (contracts/vlm-request.md). The loader (curation.profile) validates every role against this file and nothing else: template sentinels such as design_required are taken out of the role before this schema applies and the keys they stand for are exempt from `required`. `backend` names an entry of vlm.backends (checked by the loader, a cross-field rule). `image` is null for a text-only role; `x-curation-sentinels` on a property lists the sentinels that key may carry in a template (the one place both the loader and the generated profile.v0 read; a key without it takes none, and `mode`, `backend` and `output.format` select branches of this schema, so they never carry one); the size of the sent image is vlm.image_max_side (decision 89), so there is no per-role long side. Ranges are the schema's own bounds, not engine limits.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -30,7 +30,8 @@
     },
     "prompt_id": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "x-curation-sentinels": ["design_required"]
     },
     "image": {
       "anyOf": [
@@ -70,7 +71,8 @@
     },
     "max_tokens": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "x-curation-sentinels": ["design_required"]
     },
     "sampling": {
       "type": "object",
@@ -89,37 +91,45 @@
       "properties": {
         "temperature": {
           "type": "number",
-          "minimum": 0
+          "minimum": 0,
+          "x-curation-sentinels": ["design_required"]
         },
         "top_p": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "maximum": 1
+          "maximum": 1,
+          "x-curation-sentinels": ["design_required"]
         },
         "top_k": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "x-curation-sentinels": ["design_required"]
         },
         "min_p": {
           "type": "number",
           "minimum": 0,
-          "maximum": 1
+          "maximum": 1,
+          "x-curation-sentinels": ["design_required"]
         },
         "presence_penalty": {
-          "type": "number"
+          "type": "number",
+          "x-curation-sentinels": ["design_required"]
         },
         "frequency_penalty": {
-          "type": "number"
+          "type": "number",
+          "x-curation-sentinels": ["design_required"]
         },
         "repetition_penalty": {
           "type": "number",
-          "exclusiveMinimum": 0
+          "exclusiveMinimum": 0,
+          "x-curation-sentinels": ["design_required"]
         },
         "seed": {
           "type": [
             "integer",
             "null"
-          ]
+          ],
+          "x-curation-sentinels": ["design_required"]
         },
         "stop": {
           "type": "array",
@@ -172,7 +182,8 @@
             "off",
             "on",
             "auto"
-          ]
+          ],
+          "x-curation-sentinels": ["design_required"]
         },
         "effort": {
           "enum": [
@@ -184,14 +195,16 @@
             "xhigh",
             "max",
             "backend_default"
-          ]
+          ],
+          "x-curation-sentinels": ["design_required"]
         },
         "budget_tokens": {
           "type": [
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "x-curation-sentinels": ["design_required"]
         },
         "template_kwargs_key": {
           "type": "string",

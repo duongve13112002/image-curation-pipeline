@@ -22,10 +22,10 @@ from .spec import INVALID, Spec
 from .yamlio import MapNode, Node, Scalar, Seq, plain_value, walk
 
 _DROP: Any = object()
-# Keys that select a conditional branch of the schema cannot be left open: a sentinel there would silently
-# change which rules apply. (Schema-bound: they are the `if` discriminators of vlm_role.v0.)
-NO_SENTINEL: frozenset[tuple[str, ...]] = frozenset({("mode",), ("backend",), ("output", "format")})
-ROLE_SENTINELS: tuple[str, ...] = tuple(n for n in SENTINEL_NAMES if n != "ask_user")
+# The keys of a role that may carry a sentinel are listed in vlm_role.v0 itself (annotation on the property);
+# the exporter derives the template form of the role for profile.v0 from the same annotations.
+SENTINEL_KEY = "x-curation-sentinels"
+ROLE_TEMPLATE_DEF = "role_template"  # name of the derived definition inside profile.v0 ($defs)
 
 
 def _dotted(path: str, jpath: tuple[str | int, ...]) -> str:
@@ -102,19 +102,33 @@ def _coerce(node: Node, sub: dict[str, Any], jpath: tuple[str | int, ...], st: _
         items = _branch(sub, "array").get("items", {})
         return [_coerce(n, items, (*jpath, i), st) for i, n in enumerate(node.items)]
     text = node.text
-    if node.plain and text in SENTINEL_NAMES:  # a quoted sentinel word is ordinary text
-        if jpath in NO_SENTINEL or text not in ROLE_SENTINELS or any(isinstance(p, int) for p in jpath):
+    allowed: list[str] = sub.get(SENTINEL_KEY, [])
+    if text in SENTINEL_NAMES and (node.plain or allowed):
+        # Only a key that lists the sentinel in the role schema may carry it. A quoted reserved word is text,
+        # except on a key that lists sentinels (there it would stand in for a real value, as in the profile).
+        if node.plain and text in allowed:
+            st.sentinels[jpath] = text
+        else:
+            hint = f"; allowed here: {', '.join(allowed)}" if allowed else ""
+            quoted = "" if node.plain else " in any quoting"
             st.ctx.error(
                 "sentinel_not_allowed",
                 _dotted(st.path, jpath),
                 node.mark,
-                f"the sentinel {text!r} is not allowed in this role key",
+                f"the reserved word {text!r} is not allowed in this role key{quoted}{hint}",
             )
             st.failed = True
-        else:
-            st.sentinels[jpath] = text
         return _DROP
     if not node.plain:
+        return text
+    if text == "":
+        st.ctx.error(
+            "type",
+            _dotted(st.path, jpath),
+            node.mark,
+            "the value is empty; an empty value is not read as null, write `null` explicitly",
+        )
+        st.failed = True
         return text
     typed = plain_value(text)
     want = _types(sub)
@@ -202,7 +216,7 @@ class RoleSpec(Spec):
         return data
 
     def _json(self) -> dict[str, Any]:
-        return {"$ref": self.schema_name}
+        return {"$ref": f"#/$defs/{ROLE_TEMPLATE_DEF}"}  # derived from the schema file by export.py
 
 
 def scalar_text(node: Node) -> str | None:

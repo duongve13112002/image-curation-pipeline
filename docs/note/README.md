@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts: assumption 9, documented 84, source-verified 9, experiment 3.
+Counts: assumption 9, documented 84, source-verified 9, experiment 4.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -113,3 +113,4 @@ Counts: assumption 9, documented 84, source-verified 9, experiment 3.
 | N103 | [PyYAML: duplicate keys, YAML 1.1 coercion, event API](N103-pyyaml-events-and-duplicates.md) | experiment | src/curation/profile/yamlio.py |
 | N104 | [Path containment: resolving links, Windows drive-less paths, junctions](N104-path-containment-and-links.md) | experiment | src/curation/profile/paths.py |
 | N105 | [Canonical JSON for the config hash](N105-canonical-json-for-hashing.md) | experiment | src/curation/profile/config.py |
+| N106 | [Hostile scalars: the integer string limit, non-finite floats, nesting](N106-hostile-scalars-and-int-limit.md) | experiment | src/curation/profile/yamlio.py |

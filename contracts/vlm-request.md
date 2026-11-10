@@ -24,7 +24,7 @@ Every VLM call is built from a **role** in the profile (`vlm.roles.<name>`) plus
 | `max_tokens`, `sampling.{temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repetition_penalty, seed, stop}` | Generation limits and sampling |
 | `logprobs.{enabled, top_n, mode, answer_tokens_only}` | Token logprobs; `mode` is `raw` or `processed`; `answer_tokens_only` restricts generation to the answer letters where the engine supports it |
 | `reasoning.{mode, effort, budget_tokens, template_kwargs_key}` | Thinking control |
-| `output.{format, schema_id, strict, transport, validate_response}` | `format` is `none`, `json_object` or `json_schema`; `schema_id` names a file in `contracts/schemas/`; `strict` asks the engine for strict schema adherence; `transport` is `response_format` (the OpenAI field) or `engine_native` (for example vLLM `structured_outputs`); `validate_response` is required when the format is not `none` |
+| `output.{format, schema_id, strict, transport, validate_response}` | `format` is `none`, `json_object` or `json_schema`; `schema_id` names a file in `contracts/schemas/`; `strict` asks the engine for strict schema adherence; `transport` is `response_format` (the OpenAI field) or `engine_native` (for example vLLM `structured_outputs`); `validate_response` is always present in a profile role and must be `true` when the format is not `none` |
 
 A role carries `backend`, the name of an entry in `vlm.backends` (the loader refuses an unknown name); `image` has no `long_side` (the size is the one profile value `vlm.image_max_side`, decision 89); a `structured_answer` role names its `output.schema_id`, a file in `contracts/schemas/` that the loader checks is a valid draft 2020-12 schema. A role is validated against [vlm_role.v0](schemas/vlm_role.v0.schema.json); at inspect level a role of a template may still hold sentinels.
 
@@ -35,7 +35,7 @@ A role carries `backend`, the name of an entry in `vlm.backends` (the loader ref
 | `provider` | `openai_compatible`, `anthropic` or `gemini` |
 | `base_urls` | list of endpoints; required for `openai_compatible`, optional for the cloud providers (their adapter decides, T-012a) |
 | `api_key_file` | a file under `.secrets/` (required for the cloud providers); `null` when the backend needs none. Never opened by the loader |
-| `model.{id, revision}` | model identity; `revision` is a pinned string, `null` for a cloud model that has none, or the sentinel `pin_required` |
+| `model.{id, revision}` | model identity; `revision` is a pinned string, `null` for a cloud model that has none, or a sentinel: `pin_required` (a revision this project pins) or `deploy_required` (a model on the user's own backend, whose revision the user states) |
 | `model.{source, file, mmproj_file}` | optional: where a local artifact comes from (for example a GGUF file and its projector) |
 | `extra_headers`, `extra_body` | provider-specific additions, merged last (rule 2); `{}` when none |
 | `max_concurrency`, `timeout_s`, `retries.{max, backoff_s}` | request limits, all profile values |

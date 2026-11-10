@@ -424,17 +424,22 @@ def test_a_quoted_sentinel_word_is_text_and_a_plain_one_is_a_sentinel(
     assert config.sentinels == ()
 
 
-def test_a_quoted_sentinel_word_inside_a_role_is_text(root: Path, ready: dict[str, Any]) -> None:
-    from curation.profile import load_profile
+def test_a_quoted_sentinel_word_is_refused_on_a_role_key_that_lists_sentinels_and_is_text_elsewhere(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from curation.profile import ProfileError, load_profile
 
     ready["vlm"]["roles"]["teacher"]["prompt_id"] = "design_required"
     file = write_profile(root, ready)
     file.write_text(
         file.read_text("utf-8").replace("prompt_id: design_required", 'prompt_id: "design_required"'), "utf-8"
     )
-    config = load_profile(file.name, project_root=root)
-    assert config["vlm"]["roles"]["teacher"]["prompt_id"] == "design_required"
-    assert config.sentinels == ()
+    with pytest.raises(ProfileError) as raised:
+        load_profile(file.name, project_root=root)
+    assert "in any quoting" in str(raised.value)
+    ready["vlm"]["roles"]["teacher"]["prompt_id"] = "p_teacher"
+    file = write_profile(root, ready)
+    assert load_profile(file.name, project_root=root).sentinels == ()
 
 
 def test_the_dev_example_is_a_valid_overlay_of_the_base_example(root: Path) -> None:

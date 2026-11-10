@@ -104,7 +104,15 @@ class Config:
         return self.values[key]
 
     def get(self, dotted: str) -> Any:
-        return reads.get_path(self.values, dotted)
+        """The value at a dotted key path. A path that does not exist raises `KeyError` (a mistyped key in stage
+        code must fail loudly); there is no default parameter on purpose. A key whose value is `null` returns
+        None, and an unfitted key returns its `Sentinel`."""
+        cur: Any = self.values
+        for part in dotted.split("."):
+            if not isinstance(cur, Mapping) or part not in cur:
+                raise KeyError(f"the profile has no key {dotted!r} (nothing at {part!r})")
+            cur = cur[part]
+        return cur
 
     @property
     def sentinels(self) -> tuple[SentinelUse, ...]:

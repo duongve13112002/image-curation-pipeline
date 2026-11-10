@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import paths as P
 from .config import Config, FrozenDict, SourceFile
 from .model import PROFILE_SPEC
 from .paths import schema_dir
@@ -88,7 +89,13 @@ def _read_chain(start: Path, root: Path, problems: list[Problem]) -> list[_File]
         if parent_text is None:
             break
         parent = Path(parent_text)
+        outside = P.check_parent_profile(parent_text)
         current = parent if parent.is_absolute() else current.parent / parent
+        if outside is None and not P.is_under(current.resolve(strict=False), root):
+            outside = f"parent profile {parent_text!r} resolves (links included) to a location outside the project root"
+        if outside is not None:
+            problems.append(Problem("parent", parent_key or "", outside, node.mark))
+            break
         if not current.is_file():
             entry_mark = node.mark
             problems.append(

@@ -33,16 +33,39 @@ def make_dir_link(link: Path, target: Path) -> bool:
     return False
 
 
-@pytest.mark.parametrize("text", ["a/b", "a\\b", "x.txt", "./a"])
-def test_relative_paths_are_accepted(text: str) -> None:
-    assert P.check_relative(text) is None
+@pytest.mark.parametrize("text", ["a/b", "x.txt", "./a"])
+def test_relative_paths_are_accepted(tmp_path: Path, text: str) -> None:
+    assert P.check_relative(tmp_path, text) is None
 
 
 @pytest.mark.parametrize(
     "text", ["/abs/x", "C:\\x", "C:/x", "\\\\host\\share\\x", "..", "a/../b", "a\\..\\b", "../a"]
 )
-def test_relative_kind_refuses_absolute_and_parent_segments(text: str) -> None:
-    assert P.check_relative(text)
+def test_relative_kind_refuses_absolute_and_parent_segments(tmp_path: Path, text: str) -> None:
+    assert P.check_relative(tmp_path, text)
+
+
+@pytest.mark.parametrize("text", ["a\\b", "sub\\file.txt", ".\\a", "a/b\\c"])
+def test_a_backslash_in_a_relative_path_is_refused_by_every_check_on_every_platform(
+    tmp_path: Path, text: str
+) -> None:
+    """The same text must name the same place on Windows and Linux, so a backslash is never a separator."""
+    for check in (P.check_relative, P.check_project_dir, P.check_data_path, P.check_secret_path):
+        message = check(tmp_path, text)
+        assert message and "backslash" in message, (check.__name__, text)
+    assert "backslash" in (P.check_parent_profile(text) or "")
+    assert P.check_parent_profile("../a.yaml") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a backslash is a path separator on Windows")
+def test_on_linux_a_backslash_never_becomes_one_file_name_inside_the_project(tmp_path: Path) -> None:
+    """On Linux `a\\b` is a single file name; the rule refuses it rather than letting it slip past the segment checks."""
+    (tmp_path / "a\\b").mkdir()
+    # the odd name really exists here, so a `Path` based check would see one segment
+    assert (tmp_path / "a\\b").is_dir()
+    assert "backslash" in (P.check_data_path(tmp_path, "a\\b") or "")
+    # the parent segment is refused in backslash form too
+    assert P.check_project_dir(tmp_path, "a\\..\\..\\x")
 
 
 @pytest.mark.parametrize("text", ["a/..b", "a/b..", "..a", "a/.../b", "a/b.c"])
@@ -96,7 +119,7 @@ def test_a_posix_absolute_path_is_refused_on_windows(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "text",
-    [".secrets/k.json", ".secrets/sub/k.json", ".secrets\\k.json", "./.secrets/k.json", ".secrets//k.json"],
+    [".secrets/k.json", ".secrets/sub/k.json", "./.secrets/k.json", ".secrets//k.json"],
 )
 def test_credential_paths_under_secrets_are_accepted(tmp_path: Path, text: str) -> None:
     assert P.check_secret_path(tmp_path, text) is None
@@ -189,10 +212,17 @@ def test_the_credential_file_is_never_opened_stat_ed_listed_or_read(
 
 def test_credential_keys_are_checked_through_the_loader(root: Path, ready: dict[str, Any]) -> None:
     key = "vlm.backends.cloud_claude.api_key_file"
-    for good in (".secrets/anything.json", ".secrets\\a\\b.txt"):
+    for good in (".secrets/anything.json", ".secrets/a/b.txt"):
         set_path(ready, key, good)
         assert problems_of(root, ready) == [], good
-    for bad in ("keys/x.json", "../.secrets/x.json", ".secrets/../x.json", "/etc/passwd", ".secrets"):
+    for bad in (
+        "keys/x.json",
+        "../.secrets/x.json",
+        ".secrets/../x.json",
+        "/etc/passwd",
+        ".secrets",
+        ".secrets\\a\\b.txt",
+    ):
         set_path(ready, key, bad)
         assert has_problem(problems_of(root, ready), key, "path"), bad
 
@@ -206,8 +236,11 @@ def test_writable_locations_inside_a_read_only_input_root_are_refused(
     assert has_problem(problems, "storage.data_root", "path")
     assert any("read-only input root" in p.message for p in problems)
     set_path(ready, "storage.data_root", "data")
-    set_path(ready, "storage.scratch.path", f"{root_of_input}\\scratch")  # a backslash form is the same place
+    set_path(ready, "storage.scratch.path", f"{root_of_input}/scratch")
     assert has_problem(problems_of(root, ready), "storage.scratch.path", "path")
+    # a backslash form is refused outright (it would be a file name on Linux), never read as the same place
+    set_path(ready, "storage.scratch.path", f"{root_of_input}\\scratch")
+    assert any("backslash" in p.message for p in problems_of(root, ready) if p.path == "storage.scratch.path")
 
 
 def test_an_input_root_may_sit_beside_the_data_root(root: Path, ready: dict[str, Any]) -> None:

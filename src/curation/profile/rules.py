@@ -180,7 +180,7 @@ def _check_location(kind: str, text: str, backend: str, root: Path) -> str | Non
     parts = P.uri_parts(text)
     if kind == "location_data":
         if schemes:
-            if parts is None or parts[0] not in schemes or not parts[1]:
+            if parts is None or parts[0] not in schemes or not parts[1].strip("/"):
                 return f"storage.backend {backend!r} needs a URI with scheme {' or '.join(schemes)} (scheme://bucket/prefix)"
             return None
         if parts is not None:
@@ -190,6 +190,8 @@ def _check_location(kind: str, text: str, backend: str, root: Path) -> str | Non
     if parts is not None:
         if parts[0] not in schemes:
             return f"scheme {parts[0]!r} is not registered for storage.backend {backend!r}"
+        if not parts[1].strip("/"):
+            return f"{text!r} names no bucket or prefix after the scheme"
         return None
     return P.check_data_path(root, text)
 
@@ -213,7 +215,7 @@ def _paths(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         elif use.kind == "secret_path":
             message = P.check_secret_path(root, use.text)
         elif use.kind == "relative":
-            message = P.check_relative(use.text)
+            message = P.check_relative(root, use.text)
         elif backend in STORAGE_BACKENDS:
             message = _check_location(use.kind, use.text, str(backend), root)
             if message is None and P.uri_parts(use.text) is None:

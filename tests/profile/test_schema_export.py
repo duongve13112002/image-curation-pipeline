@@ -45,7 +45,12 @@ def test_generated_schema_files_have_no_drift_and_are_valid(name: str) -> None:
     assert (SCHEMAS / f"{name}.schema.json").read_text(encoding="utf-8").endswith("}\n")
 
 
+def _copy_role_schema(into: Path) -> None:
+    (into / "vlm_role.v0.schema.json").write_bytes((SCHEMAS / "vlm_role.v0.schema.json").read_bytes())
+
+
 def test_drift_is_detected(tmp_path: Path) -> None:
+    _copy_role_schema(tmp_path)
     for name in GENERATED:
         (tmp_path / f"{name}.schema.json").write_text(
             (SCHEMAS / f"{name}.schema.json").read_text("utf-8"), "utf-8"
@@ -56,13 +61,30 @@ def test_drift_is_detected(tmp_path: Path) -> None:
     assert export.drift(tmp_path) == ["decision.v0", "manifest.v0"]
 
 
-def test_export_cli_writes_then_checks(tmp_path: Path) -> None:
-    assert export.main(["--dir", str(tmp_path), "--check"]) == 1  # nothing there yet
+def test_export_cli_writes_lf_bytes_then_checks_whatever_the_checkout_line_endings(tmp_path: Path) -> None:
+    """A Windows checkout may hold the committed files with CRLF; the writer always writes LF (CI-1)."""
+    _copy_role_schema(tmp_path)
+    assert export.main(["--dir", str(tmp_path), "--check"]) == 1  # nothing generated yet
     assert export.main(["--dir", str(tmp_path), "--write"]) == 0
     assert export.main(["--dir", str(tmp_path), "--check"]) == 0
-    assert (tmp_path / "profile.v0.schema.json").read_bytes() == (
-        SCHEMAS / "profile.v0.schema.json"
-    ).read_bytes()
+    expected = export.build_schemas(export.load_role_schema(tmp_path))
+    for name, schema in expected.items():
+        written = (tmp_path / f"{name}.schema.json").read_bytes()
+        assert written == export.render(schema).encode("utf-8")
+        assert b"\r" not in written
+        crlf = written.replace(b"\n", b"\r\n")  # what an autocrlf checkout holds
+        (tmp_path / f"{name}.schema.json").write_bytes(crlf)
+    assert export.main(["--dir", str(tmp_path), "--check"]) == 0
+    assert export.drift(tmp_path) == []
+    (tmp_path / "vlm_role.v0.schema.json").unlink()
+    assert export.main(["--dir", str(tmp_path), "--check"]) == 2  # the role schema it derives from is missing
+
+
+def test_the_committed_generated_files_equal_the_generator_up_to_line_endings() -> None:
+    expected = export.build_schemas(export.load_role_schema(SCHEMAS))
+    for name, schema in expected.items():
+        committed = (SCHEMAS / f"{name}.schema.json").read_bytes().replace(b"\r\n", b"\n")
+        assert committed == export.render(schema).encode("utf-8"), name
 
 
 def test_cross_field_rules_are_listed_in_the_profile_schema() -> None:
@@ -72,11 +94,62 @@ def test_cross_field_rules_are_listed_in_the_profile_schema() -> None:
     assert _load("profile.v0")["x-sentinels"] == list(SENTINEL_NAMES)
 
 
-def test_the_profile_schema_refers_to_the_one_role_definition() -> None:
+def test_the_profile_schema_refers_to_the_one_derived_role_definition() -> None:
+    profile = _load("profile.v0")
     text = (SCHEMAS / "profile.v0.schema.json").read_text(encoding="utf-8")
-    assert (
-        text.count('"$ref": "vlm_role.v0"') == 3
-    )  # scorer, teacher, relation_labeler: no second copy of a role
+    assert text.count('"$ref": "#/$defs/role_template"') == 3  # scorer, teacher, relation_labeler
+    assert list(profile["$defs"]) == ["role_template"]
+    assert profile["$defs"]["role_template"] == export.template_role(export.load_role_schema(SCHEMAS))
+
+
+def test_role_sentinels_are_listed_in_one_place_the_role_schema_and_both_readers_agree() -> None:
+    """F7: the loader reads `x-curation-sentinels`; the exported template role is derived from the same lists."""
+    role = _load("vlm_role.v0")
+    listed = {
+        "prompt_id": role["properties"]["prompt_id"],
+        "max_tokens": role["properties"]["max_tokens"],
+        "sampling.temperature": role["properties"]["sampling"]["properties"]["temperature"],
+        "reasoning.budget_tokens": role["properties"]["reasoning"]["properties"]["budget_tokens"],
+    }
+    for name, prop in listed.items():
+        assert prop["x-curation-sentinels"] == ["design_required"], name
+    template = _load("profile.v0")["$defs"]["role_template"]
+    assert "x-curation-sentinels" not in json.dumps(template)
+    for key in ("mode", "backend"):
+        assert template["properties"][key] == role["properties"][key]  # branch selectors carry none
+    assert template["properties"]["logprobs"] == role["properties"]["logprobs"]
+
+
+@pytest.mark.parametrize(
+    ("path", "word", "loader_accepts"),
+    [
+        ("vlm.roles.teacher.prompt_id", "design_required", True),
+        ("vlm.roles.teacher.sampling.seed", "design_required", True),
+        ("vlm.roles.teacher.reasoning.mode", "design_required", True),
+        ("vlm.roles.teacher.sampling.temperature", "deploy_required", False),
+        ("vlm.roles.teacher.logprobs.top_n", "design_required", False),
+        ("vlm.roles.teacher.image.jpeg_quality", "design_required", False),
+        # (a string key such as output.schema_id is not listed here: the schema cannot tell the reserved word
+        # from text, so only the loader refuses it; the property test below covers the loader-accepts direction)
+    ],
+)
+def test_the_loader_and_profile_v0_agree_on_which_role_keys_take_a_sentinel(
+    root: Path, ready: dict[str, Any], path: str, word: str, loader_accepts: bool
+) -> None:
+    set_path(ready, path, word)
+    assert (problems_of(root, ready) == []) is loader_accepts
+    assert validator("profile.v0").is_valid(ready) is loader_accepts
+
+
+def test_a_score_first_token_role_may_leave_max_tokens_unfitted_in_the_template_schema(
+    ready: dict[str, Any],
+) -> None:
+    scorer = ready["vlm"]["roles"]["scorer"]
+    assert scorer["mode"] == "score_first_token"
+    scorer["max_tokens"] = "design_required"
+    assert validator("profile.v0").is_valid(ready)
+    scorer["max_tokens"] = 2
+    assert not validator("profile.v0").is_valid(ready)
 
 
 def test_the_ready_profile_is_valid_and_a_template_with_sentinels_is_valid(
@@ -88,9 +161,6 @@ def test_the_ready_profile_is_valid_and_a_template_with_sentinels_is_valid(
     dev = read_yaml(root, "configs/curation.dev.example.yaml")
     dev.pop("extends")
     template = deep_merge(template, dev)
-    template["vlm"]["roles"] = ready["vlm"][
-        "roles"
-    ]  # a role with sentinels is loader-only (documented asymmetry)
     errors = [e.message for e in check.iter_errors(template)]
     assert errors == []
 
@@ -152,8 +222,6 @@ def test_property_the_loader_never_accepts_what_the_profile_schema_rejects(
     value = data.draw(POOL)
     changed = json.loads(json.dumps(ready))
     set_path(changed, path, value)
-    if "vlm.roles" in path:
-        return  # a role may carry sentinels in the loader; the schema asymmetry is documented
     try:
         load_data(root, changed)
     except ProfileError:

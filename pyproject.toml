@@ -1,5 +1,5 @@
 # Root project settings: package metadata, ruff, mypy and pytest for src/curation and tests/.
-# tools/agent-workflow/ruff.toml extends this file; tools/ci/ruff.toml is self-contained and does not.
+# The ruff.toml files under tools/ are self-contained and do not extend this file.
 # Exact tested versions live in requirements-cpu.txt (not a lockfile); the ranges below are only compatibility bounds.
 
 [build-system]

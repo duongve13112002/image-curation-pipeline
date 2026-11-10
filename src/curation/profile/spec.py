@@ -15,7 +15,18 @@ from urllib.parse import urlsplit
 
 from .problems import Ctx, PathUse
 from .sentinels import SENTINEL_NAMES, Sentinel
-from .yamlio import NULL_TEXTS, MapNode, Node, Scalar, Seq, is_int_text, is_number_text, plain_value, to_plain
+from .yamlio import (
+    NULL_TEXTS,
+    MapNode,
+    Node,
+    Scalar,
+    Seq,
+    is_int_text,
+    is_number_text,
+    plain_value,
+    to_plain,
+    walk,
+)
 
 INVALID: Any = object()  # marks a value that failed validation (its problem is already recorded)
 
@@ -61,20 +72,44 @@ class Spec:
         ctx.marks[path] = node.mark
         if isinstance(node, Scalar):
             text = node.text
-            if node.plain and text in SENTINEL_NAMES:  # a quoted sentinel word is ordinary text
-                if text in self.sentinels:
+            if text in SENTINEL_NAMES:
+                if not node.plain:
+                    # A quoted reserved word is ordinary text, except on a key that lists sentinels: there it
+                    # would stand in for a real value (a revision, a data root) and pass every run mode.
+                    if self.sentinels:
+                        ctx.error(
+                            "sentinel_not_allowed",
+                            path,
+                            node.mark,
+                            f"the reserved word {text!r} is refused as a value of this key in any quoting; "
+                            f"write it unquoted to leave the key unfitted ({', '.join(self.sentinels)}), "
+                            "or give a real value",
+                        )
+                        return INVALID
+                elif text in self.sentinels:
                     ctx.sentinels.append((path, text, node.mark))
                     return Sentinel(text)
-                allowed = f"; allowed here: {', '.join(self.sentinels)}" if self.sentinels else ""
-                ctx.error(
-                    "sentinel_not_allowed",
-                    path,
-                    node.mark,
-                    f"the sentinel {text!r} is not allowed in this key{allowed} (quote the word to use it as text)",
-                )
-                return INVALID
-            if node.plain and text in NULL_TEXTS and self.nullable:
-                return None
+                else:
+                    allowed = f"; allowed here: {', '.join(self.sentinels)}" if self.sentinels else ""
+                    ctx.error(
+                        "sentinel_not_allowed",
+                        path,
+                        node.mark,
+                        f"the sentinel {text!r} is not allowed in this key{allowed} "
+                        "(quote the word to use it as text)",
+                    )
+                    return INVALID
+            if node.plain and self.nullable:
+                if text in NULL_TEXTS:
+                    return None
+                if text == "":
+                    ctx.error(
+                        "type",
+                        path,
+                        node.mark,
+                        "the value is empty; an empty value is not read as null, write `null` explicitly",
+                    )
+                    return INVALID
         return self._check(node, path, ctx)
 
     def _check(self, node: Node, path: str, ctx: Ctx) -> Any:  # pragma: no cover - abstract
@@ -383,7 +418,7 @@ class MapOf(Spec):
             return self.type_error(node, path, ctx)
         out: dict[str, Any] = {}
         for key, entry in node.entries.items():
-            if _KEY.fullmatch(key) is None:
+            if _KEY.fullmatch(key) is None or key in SENTINEL_NAMES:
                 ctx.error(
                     "name",
                     join(path, key),
@@ -457,13 +492,43 @@ class Tagged(Spec):
 
 @dataclass(frozen=True, kw_only=True)
 class Opaque(Spec):
-    """A key whose shape no document states yet: any plain data is accepted (recorded as a gap in the task)."""
+    """A key whose shape no document states yet: plain data is accepted (recorded as a gap in the task).
+
+    No reserved word (plain or quoted, as a value or as a map key) and no bare empty value may appear anywhere
+    inside: nothing says that text is data, and a word that still means "not known yet" must never reach a
+    stage as a string. A top-level `null` is refused too (no document allows an unset opaque key).
+    """
 
     def describe(self) -> str:
         return "a value"
 
     def _check(self, node: Node, path: str, ctx: Ctx) -> Any:
-        return to_plain(node)
+        clean = True
+        for sub_path, sub in walk(node, path):
+            if isinstance(sub, Scalar):
+                if sub.text in SENTINEL_NAMES:
+                    ctx.error(
+                        "sentinel_not_allowed",
+                        sub_path,
+                        sub.mark,
+                        f"the reserved word {sub.text!r} is not allowed inside a value whose shape no document "
+                        "states (plain or quoted)",
+                    )
+                    clean = False
+                elif sub.plain and (sub.text == "" or (sub_path == path and sub.text in NULL_TEXTS)):
+                    ctx.error("type", sub_path, sub.mark, "an empty or null value is not allowed here")
+                    clean = False
+            elif isinstance(sub, MapNode):
+                for key, entry in sub.entries.items():
+                    if key in SENTINEL_NAMES:
+                        ctx.error(
+                            "sentinel_not_allowed",
+                            join(sub_path, key),
+                            entry.key_mark,
+                            f"the reserved word {key!r} cannot be a key here",
+                        )
+                        clean = False
+        return to_plain(node) if clean else INVALID
 
     def _json(self) -> dict[str, Any]:
         return {}

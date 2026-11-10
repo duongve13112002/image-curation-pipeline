@@ -9,6 +9,7 @@ beyond plain data can be constructed. Every node carries file, line and column f
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -79,7 +80,11 @@ class YamlProblem(Exception):
 # protocol-bound: the scalar grammar of the profile format (JSON-like numbers, `true`/`false`, `null`).
 _INT = re.compile(r"[-+]?(0|[1-9][0-9]*)")
 _FLOAT = re.compile(r"[-+]?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?")
-NULL_TEXTS = ("", "~", "null")
+NULL_TEXTS = ("~", "null")  # the explicit nulls; a bare empty value is not one (spec.py refuses it)
+# protocol-bound parser limits: far above any real profile value, below the interpreter's own digit limit, and
+# the same on every machine (the interpreter limit is configurable), so a hostile file ends as one refusal.
+MAX_NUMBER_CHARS = 100
+MAX_DEPTH = 64
 
 
 def is_int_text(text: str) -> bool:
@@ -92,7 +97,7 @@ def is_number_text(text: str) -> bool:
 
 def plain_value(text: str) -> object:
     """Type a plain scalar by the strict grammar (no octal, no sexagesimal, no `yes`/`no`); else the text."""
-    if text in NULL_TEXTS:
+    if text == "" or text in NULL_TEXTS:
         return None
     if text == "true":
         return True
@@ -129,7 +134,7 @@ class _Builder:
             raise YamlProblem("the file is empty", Mark(self._file, 1, 1))
         if not isinstance(ev, DocumentStartEvent):
             raise YamlProblem("not a YAML document", self._mark(ev))
-        node = self._node()
+        node = self._node(1)
         ev = self._next()
         if not isinstance(ev, DocumentEndEvent):
             raise YamlProblem("unexpected content after the document", self._mark(ev))
@@ -138,9 +143,23 @@ class _Builder:
             raise YamlProblem("several YAML documents in one file are not supported", self._mark(ev))
         return node
 
-    def _node(self) -> Node:
+    def _scalar(self, ev: ScalarEvent, mark: Mark) -> Scalar:
+        text, plain = ev.value, ev.style is None
+        if plain and _FLOAT.fullmatch(text):
+            # a plain number is bounded and finite once it is read, so `int()` and `float()` are safe everywhere
+            if len(text) > MAX_NUMBER_CHARS:
+                raise YamlProblem(
+                    f"a number longer than {MAX_NUMBER_CHARS} characters is not supported", mark
+                )
+            if not math.isfinite(float(text)):
+                raise YamlProblem(f"the number {text!r} is not finite", mark)
+        return Scalar(text=text, plain=plain, mark=mark)
+
+    def _node(self, depth: int) -> Node:
         ev = self._next()
         mark = self._mark(ev)
+        if depth > MAX_DEPTH:
+            raise YamlProblem(f"nested deeper than {MAX_DEPTH} levels", mark)
         if isinstance(ev, AliasEvent):
             raise YamlProblem("aliases are not supported", mark)
         if getattr(ev, "anchor", None) is not None:
@@ -148,11 +167,11 @@ class _Builder:
         if getattr(ev, "tag", None) is not None:
             raise YamlProblem(f"explicit tag {ev.tag!r} is not supported", mark)
         if isinstance(ev, ScalarEvent):
-            return Scalar(text=ev.value, plain=ev.style is None, mark=mark)
+            return self._scalar(ev, mark)
         if isinstance(ev, SequenceStartEvent):
             items: list[Node] = []
             while not isinstance(self._events[self._pos], SequenceEndEvent):
-                items.append(self._node())
+                items.append(self._node(depth + 1))
             self._next()
             return Seq(tuple(items), mark)
         if isinstance(ev, MappingStartEvent):
@@ -161,12 +180,12 @@ class _Builder:
                 key_ev = self._events[self._pos]
                 if not isinstance(key_ev, ScalarEvent):
                     raise YamlProblem("a mapping key must be a scalar", self._mark(key_ev))
-                key = self._node()
+                key = self._node(depth + 1)
                 assert isinstance(key, Scalar)
                 if key.text in entries:
                     first = entries[key.text].key_mark
                     raise YamlProblem(f"duplicate key {key.text!r} (first at line {first.line})", key.mark)
-                entries[key.text] = Entry(key.mark, self._node())
+                entries[key.text] = Entry(key.mark, self._node(depth + 1))
             self._next()
             return MapNode(entries, mark)
         raise YamlProblem("unsupported YAML construct", mark)
@@ -181,6 +200,8 @@ def parse_yaml(text: str, file: str) -> Node:
         mark = Mark(file, pm.line + 1, pm.column + 1) if pm is not None else Mark(file, 1, 1)
         problem = getattr(exc, "problem", None) or str(exc)
         raise YamlProblem(f"invalid YAML: {problem}", mark) from None
+    except RecursionError:  # the parser itself, on a hostile nesting
+        raise YamlProblem(f"nested deeper than {MAX_DEPTH} levels", Mark(file, 1, 1)) from None
     return _Builder(events, file).build()
 
 

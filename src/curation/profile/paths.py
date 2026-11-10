@@ -1,10 +1,12 @@
 """Path and location checks for configured paths (AGENTS.md section 6, decision 56, decision 59).
 
-Rules, shared by Windows and Linux (both `/` and `\\` separate segments in a profile; nothing here depends on
-the current directory: the project root is always an argument):
+Rules, shared by Windows and Linux (nothing here depends on the current directory: the project root is always
+an argument):
 
-* a relative path is joined to the project root; any `..` segment is refused; after resolving links the result
-  must stay under the root (a link that leaves the project is refused);
+* a relative path is written with `/`; a backslash in a relative path is refused on every platform (it would
+  be a separator on Windows and part of a file name on Linux); `..` is refused (also with `\\`, to be strict);
+* a relative path is joined to the project root; after resolving links the result must stay under the root
+  (a link that leaves the project is refused);
 * an absolute path is allowed only where the profile may point anywhere (`data_path`, `location_*`), and an
   absolute path of another operating system is refused;
 * a credential path is only ever examined as text plus the resolved directory part: the file itself is never
@@ -67,12 +69,32 @@ def _foreign_absolute(text: str) -> str | None:
     return None
 
 
-def check_relative(text: str) -> str | None:
+def _backslash(text: str) -> str | None:
+    """A relative path is written with `/` on every platform: `\\` is one file name on Linux and a separator on
+    Windows, so the same text would name two places. Absolute paths are native and are not examined here."""
+    if "\\" in text and not looks_absolute(text):
+        return (
+            f"{text!r} is a relative path with a backslash; write relative paths with '/' on every platform"
+        )
+    return None
+
+
+def check_relative(root: Path, text: str) -> str | None:
+    """A relative path under the project (links resolved)."""
     if looks_absolute(text):
         return f"{text!r} must be a relative path"
     if has_parent_segment(text):
         return f"{text!r} must not contain a '..' segment"
+    if (message := _backslash(text)) is not None:
+        return message
+    if not is_under(resolve_location(root, text), root.resolve()):
+        return f"{text!r} resolves (links included) to a location outside the project root"
     return None
+
+
+def check_parent_profile(text: str) -> str | None:
+    """`extends` / `overlay_of`: relative to the naming file (`..` allowed), never a backslash, contained later."""
+    return _backslash(text)
 
 
 def check_project_dir(root: Path, text: str) -> str | None:
@@ -82,6 +104,8 @@ def check_project_dir(root: Path, text: str) -> str | None:
         return foreign
     if not looks_absolute(text) and has_parent_segment(text):
         return f"{text!r} must not contain a '..' segment"
+    if (message := _backslash(text)) is not None:
+        return message
     if not is_under(resolve_location(root, text), root.resolve()):
         return f"{text!r} resolves (links included) to a location outside the project root"
     return None
@@ -96,6 +120,8 @@ def check_data_path(root: Path, text: str) -> str | None:
         return None
     if has_parent_segment(text):
         return f"{text!r} must not contain a '..' segment"
+    if (message := _backslash(text)) is not None:
+        return message
     if not is_under(resolve_location(root, text), root.resolve()):
         return f"{text!r} resolves (links included) to a location outside the project root; use an absolute path to leave it"
     return None
@@ -110,6 +136,8 @@ def check_secret_path(root: Path, text: str) -> str | None:
     foreign = _foreign_absolute(text)
     if foreign:
         return foreign
+    if (message := _backslash(text)) is not None:
+        return message
     secrets = root.resolve() / SECRETS_DIR
     if looks_absolute(text):
         parent = Path(text).parent.resolve(strict=False)  # the directory part only, never the file
