@@ -1031,16 +1031,29 @@ def failure_line(path: object, exc: BaseException) -> str:
 
 
 def isolated_step(
-    failed: list[str], what: str, subject: object, call: Callable[[], list[Any]]
+    failed: list[str], what: str, subject: object, call: Callable[[list[Any]], list[Any]]
 ) -> list[Any]:
     """One independent cleanup step of `retire`: whatever it raises (an inspection error that escaped, a refusal) is
     appended to `failed` as `<what> aborted: <subject>: <Type>: <message>` and the next step and the report still
-    run. `SystemExit` is caught on purpose: a refusal deep in a helper must not hide the other steps' results."""
+    run. `SystemExit` is caught on purpose: a refusal deep in a helper must not hide the other steps' results.
+    `call` receives a `removed` list to fill as it deletes; when the step raises, that list (what was already
+    deleted) is returned, never dropped."""
+    removed: list[Any] = []
     try:
-        return call()
+        return call(removed)
     except (Exception, SystemExit) as exc:
         failed.append(f"{what} aborted: {failure_line(subject, exc)}")
-        return []
+        return removed
+
+
+def print_purge_result(deleted: list[Any], step_failed: bool, none_found: str) -> None:
+    """`deleted <path>` per removed path. The "nothing found" text is printed only when the step recorded no failure:
+    after an error it could not know that nothing was there, and the `NOT removed` lines say what happened."""
+    lines = [f"deleted {path}" for path in deleted]
+    if not lines and not step_failed:
+        lines = [none_found]
+    if lines:
+        print("\n".join(lines))
 
 
 def entry_kind(path: Path) -> str:
@@ -1095,7 +1108,10 @@ def protected_project_slugs() -> set[str]:
 
 
 def purge_transcript(
-    session_id: str, projects: Path | None = None, failed: list[str] | None = None
+    session_id: str,
+    projects: Path | None = None,
+    failed: list[str] | None = None,
+    removed: list[Path] | None = None,
 ) -> list[Path]:
     """Delete the Claude transcript `<session_id>.jsonl` of a retired worker, its `<session_id>/` directory
     (tool results, subagents) and then its project folder when that is empty (decision 501).
@@ -1104,16 +1120,17 @@ def purge_transcript(
     directly inside one project folder of `projects` is removed, and links inside the directory are never
     followed. The project folder of the main repository and `memory/` stay. Turn logs under `.tmp/cli-jobs`
     (cache_check.py input) stay. Returns every removed path; an entry that cannot be removed does not stop the
-    purge and is appended to `failed` (the caller reports it).
+    purge and is appended to `failed` (the caller reports it). A caller that passes `removed` keeps what was deleted
+    even when an unexpected error ends the purge (`isolated_step`).
     """
     failed = failed if failed is not None else []
+    removed = removed if removed is not None else []
     try:
         canonical = str(uuid.UUID(session_id))
     except (ValueError, TypeError, AttributeError):
         canonical = ""
     if not session_id or canonical != session_id:
         raise SystemExit(f"session id {session_id!r} is not a canonical UUID; nothing deleted")
-    removed: list[Path] = []
     protected = protected_project_slugs()
     # An entry that cannot be inspected is recorded in `failed` under its own path, left untouched, and the scan
     # goes on. `Path.glob` and `os.walk` drop a listing error themselves, so the folders come from `os.scandir`;
@@ -1951,11 +1968,14 @@ def main() -> int:
                         failed,
                         "scratch cleanup",
                         entry["codex"].get("scratch"),
-                        lambda: clean_scratch(
+                        lambda _removed: clean_scratch(
                             entry["codex"], str(entry["cwd"]), drop_directory=True
                         ),
                     )
             if a.purge_transcript:
+                mark = len(
+                    failed
+                )  # "no ... found" is printed only when the step recorded no failure
                 if entry.get("backend") == "codex":
                     thread = entry.get("thread_id")
                     deleted = (
@@ -1963,27 +1983,29 @@ def main() -> int:
                             failed,
                             "Codex session purge",
                             Path(entry["codex"]["home"]) / "sessions",
-                            lambda: sibling("codex_backend").purge_session(
-                                Path(entry["codex"]["home"]), thread, failed
+                            lambda removed: sibling("codex_backend").purge_session(
+                                Path(entry["codex"]["home"]), thread, failed, removed
                             ),
                         )
                         if thread and not problem
                         else []
                     )
-                    print(
-                        "Codex session purge skipped: incompatible stored configuration"
-                        if problem
-                        else "\n".join(f"deleted {p}" for p in deleted)
-                        or "no Codex session file found"
-                    )
+                    if problem:
+                        print("Codex session purge skipped: incompatible stored configuration")
+                    else:
+                        print_purge_result(
+                            deleted, len(failed) > mark, "no Codex session file found"
+                        )
                 else:
                     deleted = isolated_step(
                         failed,
                         "transcript purge",
                         CLAUDE_PROJECTS,
-                        lambda: purge_transcript(str(entry.get("session_id", "")), failed=failed),
+                        lambda removed: purge_transcript(
+                            str(entry.get("session_id", "")), failed=failed, removed=removed
+                        ),
                     )
-                    print("\n".join(f"deleted {p}" for p in deleted) or "no transcript found")
+                    print_purge_result(deleted, len(failed) > mark, "no transcript found")
             if failed:
                 print("\n".join(f"NOT removed {line}" for line in failed))
                 print(f"worker {a.name} is retired; {len(failed)} path(s) could not be removed")

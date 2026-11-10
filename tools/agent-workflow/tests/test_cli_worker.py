@@ -602,6 +602,28 @@ def test_purge_transcript_records_a_projects_folder_that_cannot_be_resolved(
     assert len(failed) == 1 and failed[0].startswith(f"{projects}: {type(error).__name__}")
 
 
+@pytest.mark.parametrize("error", [PermissionError(13, "denied by test"), RuntimeError("loop")])
+def test_purge_transcript_records_a_folder_that_cannot_be_resolved_and_purges_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """R4: a folder whose `Path.resolve` raises RuntimeError (symlink loop) was only covered for OSError."""
+    projects = (tmp_path / "projects").resolve()
+    bad_folder, bad_dir = make_session(projects, "D--wt-a")
+    ok_folder, ok_dir = make_session(projects, "D--wt-b")
+    real = Path.resolve
+
+    def resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        if self == bad_folder:  # only this folder; the base and the sibling resolve normally
+            raise error
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    failed: list[str] = []
+    removed = cw.purge_transcript(SID, projects, failed)
+    assert len(failed) == 1 and failed[0].startswith(f"{bad_folder}: {type(error).__name__}")
+    assert bad_dir.exists() and ok_dir in removed and not ok_folder.exists()
+
+
 def test_retire_reports_an_unlistable_projects_folder_and_exits_non_zero(
     registry: tuple[Path, list[dict]],
     tmp_path: Path,
@@ -628,6 +650,7 @@ def test_retire_reports_an_unlistable_projects_folder_and_exits_non_zero(
     )
     assert cw.main() == 1
     out = capsys.readouterr().out
+    assert "no transcript found" not in out  # R3: it could not know, and said so
     assert (
         f"NOT removed {projects}: PermissionError" in out
         and "1 path(s) could not be removed" in out

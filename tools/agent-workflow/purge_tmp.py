@@ -11,6 +11,12 @@ refusal is reported. An unreadable worker registry refuses every deletion. Never
 a `.secrets` directory: only the entry names of a nested `.secrets` are counted (never printed) to tell the checked-out
 placeholder `README.md` from real credentials. Links (symlinks, junctions) are never followed; deleting one removes
 only the link.
+
+Protection must be complete or nothing is removed: a directory that may hold a candidate manifest cannot be listed, or
+a manifest cannot be read or parsed -> `refusing: ...` naming the path, exit 1, before any removal. A target that
+cannot be listed or inspected is kept and reported with its path while the others are handled, and the command exits
+1; a refusal for a protected tree or a busy worker and a removal that left something behind are reported on their
+line and keep exit 0 (`archive-remove` exits 1 on any refusal).
 """
 
 from __future__ import annotations
@@ -83,12 +89,13 @@ def _inside_project(path: Path, allow_tmp_root: bool = False) -> Path:
     return resolved
 
 
-def _protected_paths(path: Path, problems: list[str] | None = None) -> set[Path]:
+def _protected_paths(path: Path) -> set[Path]:
     """Return files listed in any candidate manifest of the enclosing worktree or project.
 
     Frozen candidate manifests may bind small evidence files under `.tmp/`; deleting
-    them breaks the freeze, so purge commands skip any tree that contains one. Directories that could not be listed
-    are appended to `problems`.
+    them breaks the freeze, so purge commands skip any tree that contains one. The set must be complete or the purge
+    does not start: a directory that cannot be listed, a manifest that cannot be read or parsed, or a binding that
+    cannot be resolved raises `SystemExit("refusing: ...")` naming the path.
     """
     root = path
     try:
@@ -97,13 +104,13 @@ def _protected_paths(path: Path, problems: list[str] | None = None) -> set[Path]
     except OSError as error:
         raise SystemExit(f"refusing: cannot inspect {_error_line(root, error)}") from None
     protected: set[Path] = set()
-    for manifest in _manifest_files(root, problems):
+    for manifest in _manifest_files(root):
         try:
             data = json.loads(manifest.read_text(encoding="utf-8"))
         except OSError as error:  # an unreadable manifest binds files we cannot see: refuse
             raise SystemExit(f"refusing: cannot read {_error_line(manifest, error)}") from None
-        except ValueError:
-            continue
+        except ValueError as error:  # so does one that is not JSON (`UnicodeDecodeError` included)
+            raise SystemExit(f"refusing: cannot parse {_error_line(manifest, error)}") from None
         entries = data.get("files", []) if isinstance(data, dict) else []
         for entry in entries:
             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
@@ -119,11 +126,10 @@ def _protected_paths(path: Path, problems: list[str] | None = None) -> set[Path]
     return protected
 
 
-def _manifest_files(root: Path, problems: list[str] | None = None) -> list[Path]:
+def _manifest_files(root: Path) -> list[Path]:
     """`.tmp/<directory>/candidate-manifest*.json` (the former `Path.glob` patterns; `.tmp/review` is one of the
-    directories). `Path.glob` drops a listing error silently. Here `.tmp` itself that cannot be listed refuses the
-    purge (fail closed, like an unreadable worker registry); a child directory that cannot be listed is reported
-    and appended to `problems`."""
+    directories). `Path.glob` drops a listing error silently. Here `.tmp` or any of its directories that cannot be
+    listed refuses the whole purge before any removal (fail closed, like an unreadable worker registry)."""
     tmp = root / ".tmp"
     found: list[Path] = []
     try:
@@ -144,12 +150,9 @@ def _manifest_files(root: Path, problems: list[str] | None = None) -> list[Path]
                     if fnmatch.fnmatch(entry.name, "candidate-manifest*.json")
                 ]
         except OSError as error:
-            # One unreadable sibling does not stop the purge of the others: it is reported, the exit code is 1, and
-            # the directory itself is never deleted (its own listing or inspection fails the same way).
-            line = _error_line(child, error)
-            print(f"  warning: cannot list {line}; a manifest there cannot protect its files")
-            if problems is not None:
-                problems.append(line)
+            # A manifest in this directory binds files in OTHER trees; without it the protection set is incomplete
+            # and a removal that follows would be fail-open: nothing is removed.
+            raise SystemExit(f"refusing: cannot list {_error_line(child, error)}") from None
     return found
 
 
@@ -275,17 +278,23 @@ def _find_protected(target: Path, errors: list[str] | None = None) -> Path | Non
     return None
 
 
-def _refusal(target: Path, busy: list[Path]) -> str | None:
+def _refusal(target: Path, busy: list[Path], problems: list[str] | None = None) -> str | None:
     """Why `target` must not be deleted, or None. A link outside protected trees is never refused: removing it touches
     nothing behind it. A check that cannot run (an inspection error, a symlink loop) is a refusal that names its
-    path, so one bad target never stops the others."""
+    path, so one bad target never stops the others; such a refusal is also appended to `problems` (the command line
+    exits 1), unlike a refusal for a protected tree or a busy worker, which is a policy decision."""
     try:
-        return _checked_refusal(target, busy)
+        return _checked_refusal(target, busy, problems)
     except (OSError, RuntimeError) as error:
-        return f"cannot inspect {_error_line(target, error)}"
+        line = _error_line(target, error)
+        if problems is not None:
+            problems.append(line)
+        return f"cannot inspect {line}"
 
 
-def _checked_refusal(target: Path, busy: list[Path]) -> str | None:
+def _checked_refusal(
+    target: Path, busy: list[Path], problems: list[str] | None = None
+) -> str | None:
     ancestor = _protected_ancestor(target)
     if ancestor is not None:
         return f"protected tree {ancestor}"
@@ -296,6 +305,8 @@ def _checked_refusal(target: Path, busy: list[Path]) -> str | None:
     if protected is not None:
         return f"protected tree {protected}"
     if unlistable:  # fail closed: a protected directory may sit behind it
+        if problems is not None:
+            problems.append(unlistable[0])
         return f"cannot list {unlistable[0]}"
     cwd = _busy_conflict(target, busy)
     if cwd is not None:
@@ -425,7 +436,7 @@ def purge_children(directory: str, patterns: list[str], problems: list[str] | No
     parent = _inside_project(Path(directory), allow_tmp_root=True)
     _refuse_protected_parent(parent)
     busy = _busy_cwds()
-    protected = _protected_paths(parent, problems)
+    protected = _protected_paths(parent)
     freed = kept = 0
     try:
         with os.scandir(parent) as entries:
@@ -450,7 +461,7 @@ def purge_children(directory: str, patterns: list[str], problems: list[str] | No
             print(f"  kept {child.name} (holds a manifest-bound file)")
             kept += 1
             continue
-        reason = _refusal(child, busy)
+        reason = _refusal(child, busy, problems)
         if reason:
             print(f"  refused {child.name}: {reason}")
             kept += 1
@@ -476,7 +487,7 @@ def purge_older(directory: str, hours: float, problems: list[str] | None = None)
     _refuse_protected_parent(parent)
     cutoff = time.time() - hours * 3600
     busy = _busy_cwds()
-    protected = _protected_paths(parent, problems)
+    protected = _protected_paths(parent)
     removed = kept = refused = 0
     try:
         with os.scandir(parent) as entries:
@@ -497,7 +508,7 @@ def purge_older(directory: str, hours: float, problems: list[str] | None = None)
             print(f"  kept {child.name}: cannot inspect {problems[-1]}")
             refused += 1
             continue
-        reason = _refusal(child, busy)
+        reason = _refusal(child, busy, problems)
         if reason:
             print(f"  refused {child.name}: {reason}")
             refused += 1

@@ -192,7 +192,12 @@ def codex_snapshot(
         if best is None or seen > best[0]:
             best = (seen, basis, row)
     if best is None:
-        return unknown("no token_count row in the newest sessions", source=str(sessions), **extra)
+        reason = "no token_count row in the newest sessions"
+        if skipped:  # it cannot say "none exists" about paths it could not read
+            reason = (
+                f"no token_count row in the readable sessions ({len(skipped)} path(s) not read)"
+            )
+        return unknown(reason, source=str(sessions), **extra)
     seen, basis, row = best
     age = max(0.0, now - seen) / 60
     payload = row["payload"]

@@ -510,28 +510,28 @@ def make_children(tmp: Path, *names: str) -> None:
 def test_purge_children_keeps_an_uninspectable_child_reports_it_and_purges_the_others(
     pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    tmp = pt.PROJECT / ".tmp"
-    make_children(tmp, "pytest-a", "pytest-b", "pytest-c")
-    deny_os("stat", tmp / "pytest-b")  # type: ignore[operator]  # `child.is_dir()` raised: a traceback, exit 0
-    assert pt.main(["purge-children", str(tmp), "pytest-*"]) == 1
+    # `box` is not a direct child of `.tmp`'s manifest scan level for its own children: only its candidates fail.
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    make_children(box, "pytest-a", "pytest-b", "pytest-c")
+    deny_os("stat", box / "pytest-b")  # type: ignore[operator]  # `child.is_dir()` raised: a traceback, exit 0
+    assert pt.main(["purge-children", str(box), "pytest-*"]) == 1
     out = capsys.readouterr().out
-    assert (
-        os.path.lexists(tmp / "pytest-b") and not (tmp / "pytest-a").exists()
-    )  # `stat` is denied: lstat
-    assert not (tmp / "pytest-c").exists()  # the sibling after the failure is still purged
-    assert f"{tmp / 'pytest-b'}: PermissionError" in out
+    assert os.path.lexists(box / "pytest-b") and not (box / "pytest-a").exists()  # `stat` is denied
+    assert not (box / "pytest-c").exists()  # the sibling after the failure is still purged
+    assert f"{box / 'pytest-b'}: PermissionError" in out
 
 
 def test_purge_children_reports_an_unlistable_directory_and_exits_non_zero(
     pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    box = pt.PROJECT / ".tmp" / "box"
-    box.mkdir()
-    make_children(box, "pytest-a")
-    deny_os("scandir", box)  # type: ignore[operator]
-    assert pt.main(["purge-children", str(box), "pytest-*"]) == 1
-    assert f"{box}: PermissionError" in capsys.readouterr().out
-    assert (box / "pytest-a").exists()
+    inner = pt.PROJECT / ".tmp" / "box" / "inner"
+    inner.mkdir(parents=True)
+    make_children(inner, "pytest-a")
+    deny_os("scandir", inner)  # type: ignore[operator]  # two levels below `.tmp`: not a manifest directory
+    assert pt.main(["purge-children", str(inner), "pytest-*"]) == 1
+    assert f"{inner}: PermissionError" in capsys.readouterr().out
+    assert (inner / "pytest-a").exists()
 
 
 def test_an_unlistable_tmp_root_refuses_the_purge_naming_the_path(
@@ -546,16 +546,116 @@ def test_an_unlistable_tmp_root_refuses_the_purge_naming_the_path(
     assert (box / "pytest-a").exists()
 
 
-def test_a_manifest_directory_that_cannot_be_listed_is_reported_and_the_rest_is_purged(
-    pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
-) -> None:
+def bind_evidence(pt: ModuleType) -> tuple[Path, Path]:
+    """`.tmp/review/candidate-manifest.json` binds `.tmp/pytest-evidence/bound.json`, a sibling tree to purge."""
     tmp = pt.PROJECT / ".tmp"
     (tmp / "review").mkdir()
-    make_children(tmp, "pytest-a")
-    deny_os("scandir", tmp / "review")  # type: ignore[operator]
-    assert pt.main(["purge-children", str(tmp), "pytest-*"]) == 1
-    assert f"{tmp / 'review'}: PermissionError" in capsys.readouterr().out
-    assert not (tmp / "pytest-a").exists()
+    make_children(tmp, "pytest-evidence", "pytest-other")
+    bound = tmp / "pytest-evidence" / "bound.json"
+    bound.write_text("{}", encoding="utf-8")
+    manifest = tmp / "review" / "candidate-manifest.json"
+    manifest.write_text(
+        json.dumps({"files": [{"path": ".tmp/pytest-evidence/bound.json"}]}), encoding="utf-8"
+    )
+    return bound, manifest
+
+
+@pytest.mark.parametrize(
+    "command", [["purge-children", "{}", "pytest-*"], ["purge-older", "{}/worktrees", "0"]]
+)
+def test_a_manifest_directory_that_cannot_be_listed_refuses_the_whole_purge(
+    pt: ModuleType, deny_os: object, command: list[str]
+) -> None:
+    """R1: the warning-and-go-on version deleted the file the hidden manifest binds (probe, exit 1)."""
+    bound, _manifest = bind_evidence(pt)
+    tmp = pt.PROJECT / ".tmp"
+    deny_os("scandir", tmp / "review")  # type: ignore[operator]  # only the listing: the manifest stays readable
+    with pytest.raises(SystemExit) as refused:
+        pt.main([part.replace("{}", str(tmp)) for part in command])
+    assert isinstance(refused.value.code, str)  # a message: the process exits 1
+    assert refused.value.code.startswith("refusing: cannot list ")
+    assert f"{tmp / 'review'}: PermissionError" in refused.value.code
+    assert (
+        bound.exists() and (tmp / "pytest-other" / "f.txt").exists()
+    )  # nothing at all was removed
+
+
+def test_a_manifest_directory_that_cannot_be_inspected_refuses_the_whole_purge(
+    pt: ModuleType, deny_os: object
+) -> None:
+    bind_evidence(pt)
+    tmp = pt.PROJECT / ".tmp"
+    deny_os("stat", tmp / "review")  # type: ignore[operator]  # `is_dir()` of the manifest directory raises
+    with pytest.raises(SystemExit, match=r"refusing: cannot list .*review: PermissionError"):
+        pt.purge_children(str(tmp), ["pytest-*"])
+    assert (tmp / "pytest-other" / "f.txt").exists() and (tmp / "pytest-evidence").exists()
+
+
+def test_a_manifest_that_is_not_json_refuses_the_purge(pt: ModuleType) -> None:
+    """A manifest that cannot be parsed binds files we cannot see: it used to be skipped."""
+    _bound, manifest = bind_evidence(pt)
+    manifest.write_text("{not json", encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"refusing: cannot parse .*candidate-manifest\.json"):
+        pt.purge_children(str(pt.PROJECT / ".tmp"), ["pytest-*"])
+    assert (pt.PROJECT / ".tmp" / "pytest-other" / "f.txt").exists()
+
+
+@pytest.mark.parametrize("command", ["purge-children", "purge-older"])
+def test_a_refusal_for_a_nested_directory_that_cannot_be_listed_exits_non_zero(
+    pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    """R2: the tree was kept (right) but the command exited 0 although the README promises 1."""
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    make_children(box, "pytest-a", "pytest-z")
+    (box / "pytest-a" / "inner").mkdir()
+    for name in ("pytest-a", "pytest-z"):
+        os.utime(box / name, (1, 1))
+    deny_os("scandir", box / "pytest-a" / "inner")  # type: ignore[operator]
+    argument = "pytest-*" if command == "purge-children" else "24"
+    assert pt.main([command, str(box), argument]) == 1
+    out = capsys.readouterr().out
+    assert f"cannot list {box / 'pytest-a' / 'inner'}: PermissionError" in out
+    assert (box / "pytest-a").exists() and not (box / "pytest-z").exists()  # the sibling is purged
+
+
+def test_a_refusal_for_a_protected_tree_alone_keeps_exit_zero(pt: ModuleType) -> None:
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    make_children(box, "pytest-a")
+    (
+        box / "pytest-a" / "pm-state"
+    ).mkdir()  # a protected name at depth: a policy refusal, not an error
+    assert pt.main(["purge-children", str(box), "pytest-*"]) == 0
+    assert (box / "pytest-a").exists()
+
+
+def test_a_check_that_cannot_run_is_a_refusal_naming_the_path_and_the_rest_goes_on(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R4: `_holds_protected` already resolved the child once; the second `resolve` (the busy-cwd check inside
+    `_refusal`) is the one that fails, so only the per-target boundary of `_refusal` can catch it."""
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    make_children(box, "a-old", "b-old")
+    for name in ("a-old", "b-old"):
+        os.utime(box / name, (1, 1))
+    target = box / "a-old"
+    real = Path.resolve
+    calls: list[int] = []
+
+    def resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        if self == target:
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError(f"Symlink loop from {str(target)!r}")
+        return real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert pt.main(["purge-older", str(box), "24"]) == 1
+    out = capsys.readouterr().out
+    assert f"refused a-old: cannot inspect {target}: RuntimeError" in out
+    assert target.exists() and not (box / "b-old").exists()
 
 
 def test_a_tree_with_a_nested_directory_that_cannot_be_listed_is_refused_not_deleted(

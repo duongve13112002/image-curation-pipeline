@@ -1344,16 +1344,22 @@ def session_files(home: Path, thread_id: str, failed: list[str] | None = None) -
     return sorted(found)
 
 
-def purge_session(home: Path, thread_id: str, failed: list[str] | None = None) -> list[Path]:
-    """Delete only the exact session file(s) of this thread id (no directory, no other session, no app data)."""
+def purge_session(
+    home: Path,
+    thread_id: str,
+    failed: list[str] | None = None,
+    removed: list[Path] | None = None,
+) -> list[Path]:
+    """Delete only the exact session file(s) of this thread id (no directory, no other session, no app data). A
+    caller that passes `removed` keeps what was deleted even when an unexpected error ends the purge."""
     failed = failed if failed is not None else []
+    removed = removed if removed is not None else []
     try:
         canonical = str(uuid.UUID(thread_id))
     except (ValueError, TypeError, AttributeError):
         canonical = ""
     if not thread_id or canonical != thread_id:
         refuse(f"thread id {thread_id!r} is not a canonical UUID; nothing deleted")
-    removed: list[Path] = []
     for path in session_files(home, thread_id, failed):
         try:
             path.unlink()

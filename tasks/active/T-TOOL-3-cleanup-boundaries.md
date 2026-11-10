@@ -124,3 +124,71 @@ CI-4: `deny_lstat` of `test_cli_worker.py` is replaced by the shared fixture `de
 **Behaviour changes to review (PM decision pending user review):** `purge_tmp` now fails closed where it failed open (nested unlistable dir, unarchivable report: the tree is kept, exit 1; `.tmp` itself unlistable or an unreadable manifest/registry: SystemExit refusal naming the path); an unlistable sibling manifest directory only warns and exits 1; `purge-children`/`purge-older` exit 1 when a listing or inspection error was reported; `retire` catches `SystemExit` of a purge step (bad stored id) and reports it as `<step> aborted`; the usage snapshot gains an `unreadable` list when a path could not be read.
 **Noticed, not done:** `hooks/tool_monitor.py` import order (ruff I001); `cli_worker.py` log-number `job_dir.glob` swallows a listing error; `purge_tmp._is_link` returns False on an `lstat` error (justified in the sweep); `prepare_scratch` and `_marked_directory` inspections (creation path).
 **What the next agent must do:** review once (two reviewers are not required: no guard changed); confirm the CI-4 test on `ubuntu-latest`. **What must not be repeated:** replacing `glob`/`os.walk` or a helper with a raising double; calling `resolve` inside an `os.lstat` double.
+
+## Round 1 (QA feedback on `8f4ef9f`: R1 to R5)
+
+Sweep lists, written BEFORE the change (line numbers of `8f4ef9f`).
+
+**(a) Protection sets in `purge_tmp.py`: can a recorded error leave the set incomplete while a removal still follows in the same run?**
+
+| # | Site | On an error | Removal follows? | Verdict |
+|---|---|---|---|---|
+| a1 | `_manifest_files` `.tmp` `scandir` (~134) | `SystemExit` refusal | no | closed, ok |
+| a2 | `_manifest_files` child `is_dir`/`scandir` (~146-153) | warning + `problems`, goes on | **yes** (R1) | **fix: `SystemExit` refusal** |
+| a3 | `_protected_paths` `.git` `exists` (~92) | `SystemExit` | no | ok |
+| a4 | manifest `read_text` `OSError` (~101) | `SystemExit` | no | ok |
+| a5 | manifest not JSON (`ValueError`, ~105) | skipped, binds nothing | **yes** | **fix: `SystemExit` refusal** (a manifest that cannot be parsed binds files we cannot see). A JSON object without a usable `files` list still binds nothing: unchanged |
+| a6 | manifest entry `resolve` (~113) | `SystemExit` | no | ok |
+| a7 | `_busy_cwds` registry `exists`/read/`resolve` (~184-210) | `SystemExit` | no | ok |
+| a8 | `_find_protected` -> `_walk(errors)` -> `_refusal` "cannot list" (~298) | target refused | no (that target) | closed; exit code gap = (b) |
+| a9 | `_is_placeholder` `scandir` `OSError` (~230) | False = not a placeholder = protected | no | closed |
+| a10 | `_walk` ignores `NotADirectoryError`/`FileNotFoundError` | nothing to list there | n/a | justified: a plain file or a vanished entry has no content to protect |
+| a11 | `_refusal` catch `(OSError, RuntimeError)` (~284) | target refused "cannot inspect" | no (that target) | closed; exit code gap = (b); untested = R4 |
+| a12 | `_holds_protected` in both loops | child kept + `problems` | no | ok |
+| a13 | `_archive_reports` `problems` (~328) | tree refused | no | ok |
+| a14 | `_is_link` returns False on `lstat` error | entered, then listing/`stat` fails and is recorded | no | justified (unchanged) |
+| a15 | `_size` suppress | informational GB only | n/a | justified |
+
+**(b) Refusals, kept trees and reported problems: do they reach the exit code?** (`main`: `1 if problems else 0`; `archive_remove` returns its refusal count.)
+
+| # | Case | Exit before | Verdict |
+|---|---|---|---|
+| b1 | `archive_remove` any refusal (protected, busy, cannot list/inspect, reports not archived) | 1 | ok |
+| b2 | `purge_children`/`purge_older`: parent cannot be listed | 1 | ok |
+| b3 | per-child inspection error (loop `try`) | 1 | ok |
+| b4 | `_refusal` reason "cannot list <nested>" / "cannot inspect <path>" (R2) | **0** | **fix: reaches `problems`** |
+| b5 | `_refusal` reason "protected tree" / "busy worker cwd", "holds a manifest-bound file", recent entries | 0 | policy refusal, not an error: **kept at 0**; README states it |
+| b6 | `_remove` failed: "left partially" / "could not remove" | 0 | unchanged, reported on the line; README states it (not an inspection or listing error) |
+| b7 | manifest or `.tmp` listing, registry, `.git`: `SystemExit` | 1 | ok |
+
+**(c) "no ... found" / "nothing to ..." texts: printable after a failure of the same step?**
+
+| # | Site | Verdict |
+|---|---|---|
+| c1 | `cli_worker.py` ~1986 `no transcript found` | **fix (R3): only when the step added no failure** |
+| c2 | `cli_worker.py` ~1977 `no Codex session file found` | **fix (R3)** (also covers a thread-less worker: printed, nothing recorded, no failure) |
+| c3 | `cli_worker.py` ~1127 missing projects dir -> `return removed` (comment "nothing to purge") | legit: `FileNotFoundError` is the only error treated as "nothing" |
+| c4 | `clean_scratch` `not exists and not is_link` -> `return failed` | legit (a real "absent") |
+| c5 | `usage_snapshot` `no sessions directory` | `is_dir` False only; an error raises into `guarded` ("failed: ...") |
+| c6 | `usage_snapshot` `no token_count row in the newest sessions` | **fix: says "readable sessions" and keeps `unreadable` when paths were skipped** |
+| c7 | `purge_tmp.py` | no such text; summaries ("removed N entries", "freed ~X GB") are not printed after a listing failure (early `return 1`) |
+
+Plan: (1) `_manifest_files`/`_protected_paths` fail closed (a2, a5); (2) `_refusal` feeds `problems` (b4); (3) `retire` prints "no ... found" only without a new failure, `isolated_step` keeps partial deletions via a `removed` list the purge helpers fill (R3, R5); (4) usage reason (c6); (5) tests for R1 to R5, 3 to 6 mutants.
+
+**Fixes, finding by finding**
+
+| Finding | Where fixed | Test that fails without it |
+|---|---|---|
+| R1 P2 | `purge_tmp._manifest_files`: a `.tmp/<dir>` that cannot be listed or inspected raises `SystemExit("refusing: cannot list <path>...")` before any removal; `_protected_paths`: a manifest that is not JSON refuses too (a5). `problems` parameter of both removed. Module docstring and README updated | `test_a_manifest_directory_that_cannot_be_listed_refuses_the_whole_purge[purge-children, purge-older]` (real `os.scandir` denial of `.tmp/review`; message with the exact path; nothing removed, the bound file survives), `..._cannot_be_inspected_...` (`os.stat`), `test_a_manifest_that_is_not_json_refuses_the_purge`. The earlier test that locked in the warning is replaced |
+| R3 P2 | `cli_worker.print_purge_result`; `retire` counts `failed` before each purge step and prints "no ... found" only when the step added no failure | `"no transcript found" not in out` in `test_retire_reports_an_unlistable_projects_folder_and_exits_non_zero`, `"no Codex session file found" not in out` in its Codex twin; positive twin `test_retire_says_nothing_found_only_when_no_step_failed` |
+| R2 P3 | `_refusal(target, busy, problems)` and `_checked_refusal` append "cannot list"/"cannot inspect" reasons to `problems`; both purge commands pass it. Chosen: a refusal for a protected name or a busy worker, "holds a manifest-bound file" and a removal that left something behind keep exit 0 (policy or reported-on-its-line, not an inspection/listing error); README and docstring say so | `test_a_refusal_for_a_nested_directory_that_cannot_be_listed_exits_non_zero[purge-children, purge-older]` (exit 1, sibling purged), `test_a_refusal_for_a_protected_tree_alone_keeps_exit_zero` |
+| R4 P4 | no code change; three boundaries now tested | `test_purge_transcript_records_a_folder_that_cannot_be_resolved_and_purges_the_others[OSError, RuntimeError]`; `test_a_check_that_cannot_run_is_a_refusal_naming_the_path_and_the_rest_goes_on` (the 2nd `resolve` of one target raises, so only `_refusal`'s own boundary can catch it; sibling purged, exit 1); `test_scratch_problem_names_the_worker_path_when_only_its_resolution_fails` |
+| R5 P4 | `isolated_step(call(removed))` returns the `removed` list when the step raises; `purge_transcript` and `purge_session` take an optional `removed` list they fill | `test_isolated_step_keeps_what_the_step_deleted_before_it_raised`; `test_retire_reports_the_session_file_it_deleted_before_a_later_one_aborted_the_step` (two rollout files, `Path.unlink` of the second raises `RuntimeError`: `deleted <first>`, `NOT removed Codex session purge aborted: ... RuntimeError: boom`, exit 1) |
+| c6 | `usage_snapshot`: the unknown reason says "readable sessions (N path(s) not read)" when paths were skipped | covered by the existing `unreadable` assertion (reason not asserted: wording only) |
+
+**Checks (final bytes, once):** `test_slot.py` + pytest on `test_purge_tmp.py`, `test_fs_links.py`, `test_cli_worker.py`, `test_cli_worker_codex.py`: 582 passed, 3 skipped (Windows, Python 3.12.10). `ruff format --check`: "84 files already formatted". `ruff check`: 1 error, `hooks/tool_monitor.py:28` I001, a hook file out of scope and untouched (same as round 0). `hooks/`, `fs_links.py`, `codex_hooks.py`: no change.
+**Mutants (8, scratch copy, relevant test files each):** N1 manifest directory skipped again (R1), N2 "no ... found" after a failure (R3), N3 nested refusal not fed to the exit code (R2), N4 `isolated_step` drops partial deletions (R5), N5 folder boundary loses `RuntimeError` (R4), N6 `_refusal` boundary catches the wrong errors (R4), N7 `scratch_problem` names the root (R4), N8 non-JSON manifest skipped again: all 8 killed, none survived. As before, the probe runs `test_slot.py` from the scratch copy (its own slot directory).
+**not_run:** Linux, Python 3.11 (proven by next CI run); real ACL denial; the full suite (not run in worktrees, by rule).
+**Behaviour changes to review (PM decision pending user review):** protection discovery now refuses the whole run for an unlistable or uninspectable `.tmp/<dir>` and for a manifest that is not JSON (the latter was skipped before: stricter, nothing newly deletable); nothing else became deletable. **Noticed, not done:** unchanged from round 0, plus: a JSON manifest without a usable `files` list still binds nothing (kept).
+
+Other tests adapted because they relied on the fail-open behaviour: the purge-children child-inspection and parent-listing tests now use a directory that is not a manifest-scan directory (`.tmp/box`, `.tmp/box/inner`), as a purge of a direct child of `.tmp` is now refused earlier when that child is unlistable.
