@@ -16,6 +16,11 @@ from typing import Any
 SCHEMA_VERSION = 1
 # A free-text documentation key that carries no setting (protocol-bound).
 COMMENT_KEY = "_comment"
+# Git long-form pathspec magic for an exclusion (protocol-bound, gitglossary "pathspec", git 2.55); the only
+# magic accepted in forbidden_tracked_paths, so every other entry is a literal root-relative path.
+EXCLUDE_MAGIC = ":(exclude)"
+# Characters git would read as pathspec wildcards (protocol-bound); refused so an entry means one literal path.
+PATHSPEC_WILDCARDS = frozenset("*?[")
 
 
 class ConfigError(ValueError):
@@ -95,6 +100,36 @@ def contained_path(raw: Any, key: str, root: Path) -> Path:
     return resolved
 
 
+def forbidden_paths(raw: Any, root: Path) -> tuple[str, ...]:
+    """Pathspecs for `git ls-files`/`git log --all`: literal paths inside the root, plus `:(exclude)<path>`
+    entries for files tracked on purpose. Each exclusion must lie under an included path: git applies an
+    exclusion with no other pathspec to every file ("as if invoked without any pathspec"), which would refuse
+    every repository, and an exclusion outside every included path would be dead configuration."""
+    key = "forbidden_tracked_paths"
+    if not isinstance(raw, list) or not raw or not all(isinstance(p, str) and p.strip() for p in raw):
+        raise ConfigError(f"{key}: expected a non-empty list of non-empty strings")
+    included: list[Path] = []
+    excluded: list[tuple[str, Path]] = []
+    for entry in raw:
+        body = entry[len(EXCLUDE_MAGIC) :] if entry.startswith(EXCLUDE_MAGIC) else entry
+        if body != body.strip() or body.startswith(":") or "\\" in body or PATHSPEC_WILDCARDS & set(body):
+            raise ConfigError(
+                f"{key}: {entry!r} must be a literal path with forward slashes, optionally prefixed by "
+                f"{EXCLUDE_MAGIC} (no other pathspec magic, wildcard or surrounding space)"
+            )
+        resolved = contained_path(body, key, root)  # an exclusion is held to the same containment rule
+        if entry.startswith(EXCLUDE_MAGIC):
+            excluded.append((entry, resolved))
+        else:
+            included.append(resolved)
+    if not included:
+        raise ConfigError(f"{key}: needs at least one path that is not an exclusion")
+    for entry, resolved in excluded:
+        if not any(base in resolved.parents for base in included):
+            raise ConfigError(f"{key}: {entry!r} is not inside any listed path")
+    return tuple(raw)
+
+
 FIELDS = (
     "schema_version",
     "gh_command",
@@ -136,9 +171,7 @@ def parse(data: Any, root: Path) -> CiConfig:
     ref = data["ref"]
     if ref is not None:
         ref = _name(ref, "ref")
-    forbidden = data["forbidden_tracked_paths"]
-    if not isinstance(forbidden, list) or not all(isinstance(p, str) and p.strip() for p in forbidden):
-        raise ConfigError("forbidden_tracked_paths: expected a list of non-empty strings")
+    forbidden = forbidden_paths(data["forbidden_tracked_paths"], root)
     workflow_file = _name(data["workflow_file"], "workflow_file")
     if "/" in workflow_file or "\\" in workflow_file:
         raise ConfigError("workflow_file: expected a file name in .github/workflows, not a path")
@@ -163,7 +196,7 @@ def parse(data: Any, root: Path) -> CiConfig:
         workflow_file=workflow_file,
         ref=ref,
         correlation_input=_name(data["correlation_input"], "correlation_input"),
-        forbidden_tracked_paths=tuple(forbidden),
+        forbidden_tracked_paths=forbidden,
         command_timeout_seconds=_number(
             data["command_timeout_seconds"], "command_timeout_seconds", minimum=0
         ),

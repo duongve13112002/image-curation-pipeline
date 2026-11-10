@@ -58,6 +58,20 @@ def test_missing_key_is_refused(key: str, tmp_path: Path) -> None:
         ("correlation_input", None),
         ("forbidden_tracked_paths", ".secrets"),
         ("forbidden_tracked_paths", [""]),
+        ("forbidden_tracked_paths", []),
+        ("forbidden_tracked_paths", ["."]),
+        ("forbidden_tracked_paths", ["../outside"]),
+        ("forbidden_tracked_paths", ["/abs"]),
+        ("forbidden_tracked_paths", ["keys", ":(exclude)../outside"]),
+        ("forbidden_tracked_paths", ["keys", ":(exclude)/abs"]),
+        ("forbidden_tracked_paths", [":(exclude)keys/README.md"]),
+        ("forbidden_tracked_paths", ["keys", ":(exclude)other/README.md"]),
+        ("forbidden_tracked_paths", ["keys", ":(exclude)keys"]),
+        ("forbidden_tracked_paths", [":(top)keys"]),
+        ("forbidden_tracked_paths", ["keys", ":!keys/README.md"]),
+        ("forbidden_tracked_paths", ["keys*"]),
+        ("forbidden_tracked_paths", ["keys\\a"]),
+        ("forbidden_tracked_paths", ["keys", ":(exclude) keys/README.md"]),
         ("state_file", "../outside.json"),
         ("state_file", "/abs/state.json"),
         ("lock_file", "."),
@@ -126,6 +140,26 @@ def test_every_value_overrides(tmp_path: Path) -> None:
     assert cfg.command_timeout_seconds == 7.5 and cfg.run_wait_timeout_seconds == 7.5
     assert cfg.session_check_timeout_seconds == 7.5 and cfg.cancel_wait_timeout_seconds == 7.5
     assert (cfg.restore_retries, cfg.run_list_limit, cfg.restore_backoff_seconds) == (9, 3, 2)
+
+
+def test_exclusion_of_a_file_tracked_on_purpose_is_accepted(tmp_path: Path) -> None:
+    paths = ["keys", ":(exclude)keys/README.md", "store/raw"]
+    assert ci_config.parse(
+        {**shipped(), "forbidden_tracked_paths": paths}, tmp_path
+    ).forbidden_tracked_paths == (
+        "keys",
+        ":(exclude)keys/README.md",
+        "store/raw",
+    )
+
+
+@given(depth=st.integers(min_value=1, max_value=6), tail=st.sampled_from(["s", "x/y", ""]))
+def test_property_escaping_exclusions_are_refused(depth: int, tail: str) -> None:
+    escape = "/".join(["keys"] + [".."] * (depth + 1) + ([tail] if tail else []))
+    with pytest.raises(ci_config.ConfigError, match="forbidden_tracked_paths"):
+        ci_config.parse(
+            {**base_config(), "forbidden_tracked_paths": ["keys", f":(exclude){escape}"]}, Path.cwd()
+        )
 
 
 def test_null_ref_reads_the_integration_branch(tmp_path: Path) -> None:

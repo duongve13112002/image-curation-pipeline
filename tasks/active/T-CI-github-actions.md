@@ -192,7 +192,7 @@ Every key lives in `tools/ci/ci_config.json` (example profile = the shipped file
 | `workflow_file` | file name, no separator | same (other.yml) | bad value (path, "") |
 | `ref` | null → integration_branch, or name | same (release); `test_green_run…` (null→main); `test_null_ref_reads_the_integration_branch` | bad value (5, ""); missing integration_branch |
 | `correlation_input` | trimmed non-empty | same (nonce); workflow test ties it to the input | bad value (None) |
-| `forbidden_tracked_paths` | list of non-empty strings | same (private-dir) | bad value (str, [""]); preflight `tracked-secret` |
+| `forbidden_tracked_paths` | non-empty list; literal root-relative paths inside the root, plus `:(exclude)<path>` under a listed path (round 2) | same (private-dir); `test_exclusion_of_a_file_tracked_on_purpose_is_accepted`; real checkout `test_real_checkout.py` | bad value (str, [""], [], ".", escaping/absolute plain or exclusion, exclusion-only, exclusion outside, other magic, wildcard, backslash); property `test_property_escaping_exclusions_are_refused`; preflight `tracked-secret` |
 | `command_timeout_seconds` | finite > 0 | `test_slow_gh_call_is_bounded_by_command_timeout` | bad value (0, -1, True, "5", nan); property |
 | `poll_interval_seconds` | finite > 0, ≤ wait | `test_wait_timeout_override…`; `test_every_value_overrides` | bad value; `test_interval_above_its_limit_is_refused` |
 | `run_appearance_timeout_seconds` | finite > 0 | `test_run_that_never_appears_ends_private` | bad value |
@@ -302,6 +302,33 @@ Progress (fix round of `T-CI-review-claude.md` F1-F8):
 | `OWNER/REPO`, `FIRST_RUN_ID`, `999_999_999`, hang `seconds` 60 | tests | test-only |
 
 No `defect` literal found.
+
+## Round 2
+
+Fix round of `T-CI-review-claude.md` Retest round 1 (R1-1, P2) plus the PM's wider list, the class sweep and two documented residuals.
+
+| Item | Fix | Tests |
+| --- | --- | --- |
+| 1. R1-1 | `ci_config.forbidden_paths`: entries are literal root-relative paths (same `contained_path` rule as before for plain entries, now also enforced: earlier any non-empty string passed) or `:(exclude)<path>`; at least one plain path; every exclusion inside the root and under a listed path (git applies an exclusion-only pathspec to every file, R34); other magic (`:(top)`, `:!`), wildcards `*?[`, backslashes and surrounding space refused; empty list refused (the guard cannot be switched off silently: safety-bound). New protocol-bound literals `EXCLUDE_MAGIC`, `PATHSPEC_WILDCARDS`. | `test_ci_config.py::test_bad_value_is_refused` (14 new cases), `test_exclusion_of_a_file_tracked_on_purpose_is_accepted`, `test_property_escaping_exclusions_are_refused` (Hypothesis) |
+| 2. Wider list | Shipped: `.secrets` + `:(exclude).secrets/README.md`, `models` + `:(exclude)models/README.md`, `dataset/real_dataset`, `data`, `runs`, `.venv`, `.tmp`. Read-only check (git 2.55.0.windows.3), per path `git ls-files -- <p>` and `git log --all --format= --name-only -- <p>`: `models` → `models/README.md` only (tracked and in history); `dataset/real_dataset`, `data`, `runs`, `.venv`, `.tmp` → nothing; `.secrets` checked by counts only with its exclusion (tracked 0, history 0; no file names printed). No unexpected tracked file, so nothing to stop for. Full list: `git ls-files` 0 lines, `git log --all -1` 0 lines. | `test_real_checkout.py` |
+| 3. Class sweep | `tools/ci/tests/test_real_checkout.py`, read-only, through `Tool.git` with the shipped config (same argv as preflight): tracked paths, reachable history, each exclusion still names a tracked file, `git_remote` URL names one repository (URL not printed), shipped ref is a valid branch name, the clean-tree command runs. Skipped with a reason when there is no git, no Git metadata, or the root is not the work-tree top level (a nested copy). Not covered (network): `ls-remote` head equality and the `gh` side of the binding; clean tree and pushed HEAD depend on the moment, so only the command is exercised. | 6 tests, all ran here (none skipped) |
+| 4. Residuals | `tools/ci/README.md` residual risks: lock-takeover millisecond window and Ctrl-C just before the restore, each with what the operator sees and `python tools/ci/gh_ci.py ensure-private`. | n/a |
+
+Research: R34 | `:(exclude)` long-form pathspec magic; "After a path matches any non-exclude pathspec, it will be run through all exclude pathspecs (magic signature: ! or its synonym ^). If it matches, the path is ignored. When there is no non-exclude pathspec, the exclusion is applied to the result set as if invoked without any pathspec" | git 2.55 `gitglossary.html` (local doc, pathspec) plus the live read-only runs above | source-verified. N099 updated.
+
+Checks (real output):
+- `test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 -rs --basetemp .tmp/T-CI/basetemp tools/ci/tests` → `205 passed in 38.93s` (before the top-level skip guard was added); after it, in place `tools/ci/tests/test_real_checkout.py` → `6 passed in 0.18s` (none skipped), and the scratch baseline below skips them as intended.
+- `ruff check --config tools/ci/ruff.toml tools/ci` → `All checks passed!`; `ruff format --check` → `12 files already formatted`.
+- Mutants (`.tmp/T-CI/mutate2.py`, result `.tmp/T-CI/mutants-r2.txt`); unmutated scratch baseline `199 passed, 6 skipped` (real-checkout tests skip in a nested copy, by design):
+
+| # | Mutant | Result |
+| --- | --- | --- |
+| S01 | shipped list without `:(exclude).secrets/README.md` | killed (in place the real-checkout tests also fail: verified by the reviewer's reproduction) |
+| S02 | exclusions skip `contained_path` | survived: equivalent; an exclusion must resolve under a contained listed path, so an escaping one is still refused (by the inclusion rule) |
+| S03 | exclusion outside every listed path accepted | killed |
+| S04 | other pathspec magic accepted | killed |
+
+- `python tools/ci/gh_ci.py run --dry-run` (last step) → `[gh_ci] refused: the working tree is not clean: commit and push first (nothing was changed)`, exit 2. The remaining refusal is the clean-tree check (other workers' uncommitted `src/`, `pyproject.toml`, `requirements-cpu.txt`, `contracts/` changes and this round's files); it runs before the forbidden-path checks, which `test_real_checkout.py` exercises with the same argv and shipped config: both return nothing, so no refusal comes from them. The remote-head check is not reached (the PM has not pushed).
 
 ## Handoff
 

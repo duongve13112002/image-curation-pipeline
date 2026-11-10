@@ -7,7 +7,17 @@
   "workflow_file": "ci.yml",
   "ref": null,
   "correlation_input": "correlation_id",
-  "forbidden_tracked_paths": [".secrets"],
+  "forbidden_tracked_paths": [
+    ".secrets",
+    ":(exclude).secrets/README.md",
+    "models",
+    ":(exclude)models/README.md",
+    "dataset/real_dataset",
+    "data",
+    "runs",
+    ".venv",
+    ".tmp"
+  ],
   "command_timeout_seconds": 60,
   "poll_interval_seconds": 15,
   "run_appearance_timeout_seconds": 180,

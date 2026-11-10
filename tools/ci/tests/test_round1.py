@@ -216,7 +216,9 @@ def test_forbidden_path_anywhere_in_history_is_refused(make_env: Make) -> None:
     assert main(env, "run") == gh_ci.EXIT_REFUSED
     assert env.edits() == []
     log = [e["argv"] for e in env.transcript() if e["tool"] == "git" and e["argv"][:1] == ["log"]]
-    assert log == [["log", "--all", "--format=%H", "-1", "--", ".secrets"]]
+    paths = list(ci_config.load(env.config, env.root).forbidden_tracked_paths)
+    assert ":(exclude).secrets/README.md" in paths  # exclusions reach git unchanged
+    assert log == [["log", "--all", "--format=%H", "-1", "--", *paths]]
 
 
 def test_session_line_is_accurate_when_the_repository_is_private(make_env: Make) -> None:
