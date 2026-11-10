@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .. import fspath
 from . import paths as P
 from .config import Config, FrozenDict, SourceFile
 from .model import PROFILE_SPEC
@@ -49,7 +50,7 @@ def merge_nodes(base: Node, over: Node) -> Node:
 
 def _display(path: Path, root: Path) -> str:
     try:
-        return path.resolve().relative_to(root).as_posix()
+        return fspath.resolve(path).relative_to(root).as_posix()
     except ValueError:
         return path.as_posix()
 
@@ -60,7 +61,7 @@ def _read_chain(start: Path, root: Path, problems: list[Problem]) -> list[_File]
     seen: set[Path] = set()
     current: Path | None = start
     while current is not None:
-        resolved = current.resolve()
+        resolved = fspath.resolve(current)
         name = _display(current, root)
         if resolved in seen:
             problems.append(
@@ -91,7 +92,7 @@ def _read_chain(start: Path, root: Path, problems: list[Problem]) -> list[_File]
         parent = Path(parent_text)
         outside = P.check_parent_profile(parent_text)
         current = parent if parent.is_absolute() else current.parent / parent
-        if outside is None and not P.is_under(current.resolve(strict=False), root):
+        if outside is None and not P.is_under(fspath.resolve(current), root):
             outside = f"parent profile {parent_text!r} resolves (links included) to a location outside the project root"
         if outside is not None:
             problems.append(Problem("parent", parent_key or "", outside, node.mark))
@@ -167,7 +168,7 @@ def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None
     root_in = Path(project_root)
     if not root_in.is_dir():
         raise ProfileError([Problem("root", "", f"project root {str(root_in)!r} is not a directory")])
-    root = root_in.resolve()
+    root = fspath.resolve(root_in)
     start = Path(path)
     if not start.is_absolute():
         start = root / start

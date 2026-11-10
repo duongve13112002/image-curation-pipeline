@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from curation.storage.pool import Counters
-from curation.storage.scratch import ScratchCache
+from curation.storage.scratch import ScratchCache, mark_progress
 from storage_helpers import scratch_settings
 
 
@@ -26,7 +26,10 @@ def main() -> None:
     def fill(part: Path) -> None:
         with open(log, "a", encoding="utf-8") as f:
             f.write("fill\n")
-        time.sleep(fill_seconds)  # long enough for the other processes to queue behind the claim
+        end = time.time() + fill_seconds  # long enough for the other processes to queue behind the claim
+        while time.time() < end:
+            time.sleep(0.05)
+            mark_progress(part)  # a slow fill that progresses keeps its claim
         part.write_bytes(data)
 
     with cache.lease("shared-entry", len(data), fill) as lease:

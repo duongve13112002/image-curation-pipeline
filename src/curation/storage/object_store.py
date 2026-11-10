@@ -70,7 +70,7 @@ def read_key_file(path: Path) -> tuple[str, str, str | None]:
 def isolated_session() -> boto3.session.Session:
     """A boto3 session that reads nothing from the machine.
 
-    Every entry of botocore's session-variable table (36 in 1.44.0, `BOTOCORE_DEFAUT_SESSION_VARIABLES`) loses its
+    Every entry of botocore's session-variable table (37 in 1.44.0, `BOTOCORE_DEFAUT_SESSION_VARIABLES`) loses its
     environment name and its config-file name, keeping its default and converter; a variable added by a later
     version is covered by the same loop. The profile is `None`, the two AWS files are the null device. The data
     loader searches only the libraries' own `data` folders (no `~/.aws/models`, no `AWS_DATA_PATH`), so a model

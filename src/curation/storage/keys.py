@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .. import fspath
 from .errors import StorageKeyError
 
 # Limits, each from the platform that sets it (class protocol-bound / artifact-bound in the Configuration audit):
@@ -127,11 +128,6 @@ def parse_location(text: str, *, schemes: tuple[str, ...] = ("s3",)) -> Location
     return Location(kind="uri", scheme=scheme, bucket=bucket, prefix=prefix)
 
 
-def _under(child: Path, parent: Path) -> bool:
-    c, p = Path(os.path.normcase(str(child))), Path(os.path.normcase(str(parent)))
-    return c == p or p in c.parents
-
-
 def check_windows_length(path_text: str, reserve: int, key: str) -> None:
     """Refuse a path that Windows without long-path support cannot open (applied on Windows only)."""
     if len(path_text) + reserve > WINDOWS_MAX_PATH_CHARS:
@@ -149,8 +145,8 @@ def local_path(root: Path, key: str, *, reserve: int = 0) -> Path:
     """
     validate_key(key)
     path = root.joinpath(*key.split("/"))
-    resolved = path.resolve(strict=False)
-    if not _under(resolved, root.resolve(strict=False)):
+    resolved = fspath.resolve(path)  # one plain form on both sides: a sibling may create the parent now
+    if not fspath.is_under(resolved, fspath.resolve(root)):
         raise StorageKeyError(f"key {key!r} resolves (links included) outside the storage root")
     if os.name == "nt":
         check_windows_length(str(resolved), reserve, key)

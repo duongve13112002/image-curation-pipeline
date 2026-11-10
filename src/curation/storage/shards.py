@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -60,6 +61,7 @@ class ShardWriter:
         self.attempt_id = uuid.uuid4().hex
         self._dir = f"{shard_dir(stage, shard, store.settings.write.key_prefix_spread)}/{self.attempt_id}"
         self._results: dict[str, WriteResult] = {}
+        self._last_landed: float | None = None  # monotonic time of the newest landed file of this attempt
         self.state: ShardState | None = None
 
     @property
@@ -84,6 +86,15 @@ class ShardWriter:
             writer.abort()
             raise
         self._results[key] = result
+        self._note_landing()
+
+    def _note_landing(self) -> None:
+        """Record the gap since the previous landing of this attempt (and, after the state write, since the last
+        file): the sweep needs `orphan_min_age_s` above the longest such gap, so the run record shows it."""
+        now = time.monotonic()
+        if self._last_landed is not None:
+            self._store.counters.maximum("commit.max_gap_ms", round((now - self._last_landed) * 1000))
+        self._last_landed = now
 
     def write_bytes(self, name: str, data: bytes) -> None:
         with self.open(name) as writer:
@@ -135,6 +146,7 @@ class ShardWriter:
         with store.backend.open_writer(state_key(self.stage, self.shard)) as writer:
             writer.write(dumps(state))  # the commit point: one atomic replace or PUT
             writer.commit()
+        self._note_landing()  # the gap between the last file and the state write counts too
         store.counters.inc("shards.committed")
         self.state = state
         return state
@@ -336,6 +348,11 @@ def sweep_orphans(store: Storage, stage: str, shard: str) -> SweepReport:
             for depth in range(1, len(rel)):  # the attempt directory and every sub-directory above the file
                 emptied.add("/".join([base, *rel[:depth]]))
     _remove_empty(store, emptied)
+    for page in store.backend.list_pages(CLOCK_DIR):  # markers of a process that died inside `store_time`
+        for info in page.items:
+            if now - info.modified >= min_age:
+                store.backend.delete(info.key)
+                store.counters.inc("sweep.clock_markers_removed")
     temp = re.compile(rf"{re.escape(shard)}\.json\.[0-9a-f]{{32}}\.tmp")
     state_dir = f"{REGISTRY}/state/{stage}"
     for page in store.backend.list_pages(state_dir):

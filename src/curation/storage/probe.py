@@ -131,16 +131,17 @@ def probe_posix(backend: PosixBackend, run_id: str, process_id: str) -> dict[str
         _expect(path.read_bytes() == b"0123XY6789", "an in-place write did not land")
         return "seek and write in place"
 
-    caps = {
-        name: _run(fn)
-        for name, fn in (
-            ("atomic_replace", atomic_replace),
-            ("append", append),
-            ("random_write", random_write),
-        )
-    }
-    _cleanup(backend, base)
-    return caps
+    try:
+        return {
+            name: _run(fn)
+            for name, fn in (
+                ("atomic_replace", atomic_replace),
+                ("append", append),
+                ("random_write", random_write),
+            )
+        }
+    finally:
+        _cleanup(backend, base)  # also when a probe raises something `_run` does not catch
 
 
 def probe_object(
@@ -238,9 +239,15 @@ def probe_object(
             server_side_copy,
         ),  # no profile switch: always probed (docs/storage-backends.md)
     )
-    for name, enabled, fn in plan:
-        caps[name] = _run(fn) if enabled else Capability(NOT_PROBED, "switched off by storage.object.probes")
-    _cleanup(backend, base)
+    try:
+        for name, enabled, fn in plan:
+            caps[name] = (
+                _run(fn) if enabled else Capability(NOT_PROBED, "switched off by storage.object.probes")
+            )
+    finally:
+        _cleanup(
+            backend, base
+        )  # also on a KeyboardInterrupt; a killed process leaves its prefix (documented)
     return caps
 
 

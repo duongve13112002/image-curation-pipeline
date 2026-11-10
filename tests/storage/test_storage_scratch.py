@@ -6,8 +6,6 @@ Scratch is a one-node cache; none of these tests (and nothing in the module) mak
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -20,7 +18,7 @@ from hypothesis import strategies as st
 from curation.storage import QuotaError, Storage, shard_id_for
 from curation.storage.pool import Counters
 from curation.storage.scratch import ScratchCache, entry_name
-from storage_helpers import override, scratch_settings, settings_of
+from storage_helpers import Children, override, scratch_settings, settings_of
 
 GIB = 2**30
 
@@ -235,18 +233,9 @@ def test_several_processes_share_one_scratch_and_fill_a_file_once(tmp_path: Path
     log = tmp_path / "fills.log"
     scratch = tmp_path / "shared-scratch"
     child = Path(__file__).with_name("scratch_child.py")
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[2] / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
-    procs = [
-        subprocess.Popen(
-            [sys.executable, "-X", "faulthandler", "-B", str(child), str(scratch), str(log), str(payload)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(3)
-    ]
-    results = [p.communicate(timeout=120) for p in procs]
+    with Children() as children:
+        procs = [children.start(child, scratch, log, payload) for _ in range(3)]
+        results = children.finish(timeout=120)
     assert [p.returncode for p in procs] == [0, 0, 0], results
     assert [out.strip() for out, _ in results] == ["4096"] * 3
     assert log.read_text(encoding="utf-8").splitlines() == [

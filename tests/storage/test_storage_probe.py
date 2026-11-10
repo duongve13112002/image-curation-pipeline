@@ -12,7 +12,7 @@ import pytest
 from curation.storage import CapabilityError, Storage, shard_id_for
 from curation.storage.object_store import ObjectBackend
 from curation.storage.probe import record_key
-from storage_helpers import override, settings_of, storage_values
+from storage_helpers import Children, override, settings_of, storage_values
 
 OBJECT_ALL = {"range_get", "multipart_copy", "list_v2", "read_after_write", "server_side_copy"}
 POSIX_ALL = {"atomic_replace", "append", "random_write"}
@@ -190,45 +190,19 @@ def test_many_processes_of_one_run_open_at_once_and_all_record_the_same_capabili
     root: Path, tmp_path: Path
 ) -> None:
     """Decision 92: several processes share a run id. Each probes under its own prefix and owns one record."""
-    import os
-    import subprocess
-    import sys
     import time
 
     run_id = "run-shared"
     ready_dir, start = tmp_path / "ready", tmp_path / "start"
     ready_dir.mkdir()
     child = Path(__file__).with_name("open_child.py")
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join([str(Path(__file__).parents[2] / "src"), str(Path(__file__).parent)]),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
-    procs = [
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-X",
-                "faulthandler",
-                "-B",
-                str(child),
-                str(root),
-                run_id,
-                str(ready_dir),
-                str(start),
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(30)
-    ]
-    deadline = time.time() + 120
-    while len(list(ready_dir.iterdir())) < 30 and time.time() < deadline:
-        time.sleep(0.05)
-    start.write_text("go")  # all thirty open in the same moment
-    results = [p.communicate(timeout=120) for p in procs]
+    with Children() as children:
+        procs = [children.start(child, root, run_id, ready_dir, start) for _ in range(30)]
+        deadline = time.time() + 120
+        while len(list(ready_dir.iterdir())) < 30 and time.time() < deadline:
+            time.sleep(0.05)
+        start.write_text("go")  # all thirty open in the same moment
+        results = children.finish(timeout=120)
     assert [p.returncode for p in procs] == [0] * 30, [r for r in results if r[0].count("{") != 1][:3]
     statuses = {out.strip() for out, _ in results}
     assert len(statuses) == 1, statuses  # every process recorded the same capabilities
@@ -258,3 +232,26 @@ def test_the_run_record_names_the_tls_mode_and_the_process(root: Path, object_va
         assert json.loads(other.backend.read(record_key("run-tls2", other.process_id)))["tls"] == "disabled"
     finally:
         other.close()
+
+
+def test_the_probe_objects_are_removed_when_a_probe_is_interrupted(
+    posix_store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N4: a raise that `_run` does not catch (an interrupt) must not leave the probe prefix behind. A killed
+    process cannot clean up; that bounded leftover is documented in docs/storage-backends.md."""
+    from curation.storage import probe as probe_module
+    from storage_helpers import SimulatedKill
+
+    calls: list[int] = []
+    real = probe_module._run
+
+    def interrupted(fn: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 2:
+            raise SimulatedKill
+        return real(fn)
+
+    monkeypatch.setattr(probe_module, "_run", interrupted)
+    with pytest.raises(SimulatedKill):
+        probe_module.run_probes(posix_store.backend, None, "run-int", "p" * 32)
+    assert [i for p in posix_store.backend.list_pages("registry/probes/run-int") for i in p.items] == []

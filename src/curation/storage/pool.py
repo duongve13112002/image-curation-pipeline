@@ -25,6 +25,11 @@ class Counters:
         with self._lock:
             self._data[name] += n
 
+    def maximum(self, name: str, value: int) -> None:
+        """Keep the largest value seen under `name` (a high-water mark, not a sum)."""
+        with self._lock:
+            self._data[name] = max(self._data[name], value)
+
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return dict(sorted(self._data.items()))

@@ -165,3 +165,33 @@ def test_an_oversize_state_file_is_refused_before_any_byte_of_it_is_read(
     monkeypatch.setattr(store.backend, "read", must_not_read)
     with pytest.raises(StateFileError, match="larger than"):
         store.read_state(STAGE, shard)
+
+
+def test_a_clock_marker_of_a_process_that_died_is_removed_when_old_and_kept_when_young(
+    store: Storage,
+) -> None:
+    shard = shard_id_for("clk")
+    commit(store, shard)
+    young = "registry/clock/" + "a" * 32
+    write_bytes(store.backend, young, b"")
+    sweep_at(store, STAGE, shard, AGE // 6)
+    assert store.backend.stat(young) is not None
+    sweep_at(store, STAGE, shard, AGE * 2)
+    assert store.backend.stat(young) is None
+    assert store.counters.snapshot()["sweep.clock_markers_removed"] == 1
+
+
+def test_the_longest_gap_inside_an_attempt_is_recorded_for_the_run(
+    store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N6: the operator checks the `orphan_min_age_s` rule from the run record (`commit.max_gap_ms`)."""
+    from types import SimpleNamespace
+
+    ticks = iter(
+        [100.0, 100.5, 102.0]
+    )  # first file lands, second 0.5 s later, the state is written 1.5 s later
+    monkeypatch.setattr(shards_module, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    with store.shard_writer(STAGE, shard_id_for("gap"), "h", "d") as writer:
+        writer.write_bytes("a.bin", b"1")
+        writer.write_bytes("b.bin", b"2")
+    assert store.counters.snapshot()["commit.max_gap_ms"] == 1500

@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +126,54 @@ def make_file_link(link: Path, target: Path) -> bool:
     except (OSError, NotImplementedError):
         return False
     return True
+
+
+def child_env() -> dict[str, str]:
+    """The environment of a child test process: the repository's `src` and this folder on the import path."""
+    return {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([str(Path(__file__).parents[2] / "src"), str(Path(__file__).parent)]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+class Children:
+    """Real child processes of a test, reaped on every exit path (a timeout, a failed assertion, an error).
+
+    Without this a failing run leaves children behind until their own deadlines expire. Only the processes
+    started here are killed, by their `Popen` handle, never by name.
+    """
+
+    def __init__(self) -> None:
+        self.procs: list[subprocess.Popen[str]] = []
+
+    def start(self, script: Path, *args: object) -> subprocess.Popen[str]:
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "faulthandler", "-B", str(script), *map(str, args)],
+            env=child_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.procs.append(proc)
+        return proc
+
+    def finish(self, timeout: float) -> list[tuple[str, str]]:
+        """Wait for every child; (stdout, stderr) per child in start order."""
+        return [p.communicate(timeout=timeout) for p in self.procs]
+
+    def __enter__(self) -> Children:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+        for proc in self.procs:
+            try:
+                proc.communicate(timeout=30)  # also closes the pipes
+            except Exception:  # a child that will not die is reported by the pytest run itself
+                pass
 
 
 class SimulatedKill(BaseException):

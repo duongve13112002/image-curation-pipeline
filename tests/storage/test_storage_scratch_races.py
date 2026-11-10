@@ -7,8 +7,6 @@ processes run real separate processes.
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -19,18 +17,10 @@ from test_storage_scratch import filler, make_cache
 from curation.storage import QuotaError, StorageConfigError
 from curation.storage import scratch as scratch_module
 from curation.storage.pool import Counters
-from curation.storage.scratch import ScratchCache
-from storage_helpers import scratch_settings
+from curation.storage.scratch import ScratchCache, mark_progress
+from storage_helpers import Children, scratch_settings
 
 GIB = 2**30
-
-
-def child_env() -> dict[str, str]:
-    return {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join([str(Path(__file__).parents[2] / "src"), str(Path(__file__).parent)]),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
 
 
 # ---- F2: the limit holds for staged uploads ---------------------------------------------------------------------------
@@ -96,38 +86,19 @@ def test_staged_writers_in_separate_processes_never_pass_the_limit(tmp_path: Pat
     scratch = tmp_path / "shared"
     release = tmp_path / "release"
     child = Path(__file__).with_name("stage_child.py")
-    procs = [
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-X",
-                "faulthandler",
-                "-B",
-                str(child),
-                str(scratch),
-                "1000",
-                "6",
-                "100",
-                str(release),
-            ],
-            env=child_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(3)
-    ]
-    # a second view of the shared folder, same limit
-    watcher_cache = ScratchCache(scratch, scratch_settings(max_gb=1000 / GIB), Counters())
-    peak = 0
-    deadline = time.time() + 90
-    while any(p.poll() is None for p in procs) and time.time() < deadline:
-        peak = max(peak, watcher_cache.used_bytes())
-        if peak >= 600 and not release.exists():
-            time.sleep(1.0)  # let the slower processes run into the limit while the first holds its bytes
-            release.write_text("go")
-        time.sleep(0.02)
-    results = [p.communicate(timeout=60) for p in procs]
+    with Children() as children:
+        procs = [children.start(child, scratch, 1000, 6, 100, release) for _ in range(3)]
+        # a second view of the shared folder, same limit
+        watcher_cache = ScratchCache(scratch, scratch_settings(max_gb=1000 / GIB), Counters())
+        peak = 0
+        deadline = time.time() + 90
+        while any(p.poll() is None for p in procs) and time.time() < deadline:
+            peak = max(peak, watcher_cache.used_bytes())
+            if peak >= 600 and not release.exists():
+                time.sleep(1.0)  # let the slower processes run into the limit while the first holds its bytes
+                release.write_text("go")
+            time.sleep(0.02)
+        results = children.finish(timeout=60)
     assert [p.returncode for p in procs] == [0, 0, 0], results
     outcomes = [out.strip() for out, _ in results]
     assert outcomes.count("OK") <= 1 and set(outcomes) <= {"OK", "QUOTA"}, outcomes
@@ -145,7 +116,9 @@ def test_a_fill_slower_than_the_stale_age_with_three_contenders_fills_once(tmp_p
 
         def fill(part: Path) -> None:
             fills.append(1)
-            time.sleep(2.0)  # more than three times the stale age: only the heartbeat keeps the claim alive
+            for _ in range(20):  # 2 s, more than three times the stale age, but always progressing
+                time.sleep(0.1)
+                mark_progress(part)
             part.write_bytes(b"d" * 100)
 
         with cache.lease("slow", 100, fill) as lease:
@@ -164,29 +137,9 @@ def test_three_processes_and_a_slow_fill_give_exactly_one_fill(tmp_path: Path) -
     payload.write_bytes(os.urandom(2048))
     log = tmp_path / "fills.log"
     child = Path(__file__).with_name("scratch_child.py")
-    procs = [
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-X",
-                "faulthandler",
-                "-B",
-                str(child),
-                str(tmp_path / "s"),
-                str(log),
-                str(payload),
-                "2.5",
-                "0.8",
-                "0.1",
-            ],
-            env=child_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(3)
-    ]
-    results = [p.communicate(timeout=120) for p in procs]
+    with Children() as children:
+        procs = [children.start(child, tmp_path / "s", log, payload, 2.5, 0.8, 0.1) for _ in range(3)]
+        results = children.finish(timeout=120)
     assert [p.returncode for p in procs] == [0, 0, 0], results
     assert [out.strip() for out, _ in results] == ["2048"] * 3
     assert log.read_text(encoding="utf-8").splitlines() == ["fill"]  # fill took 3x the stale age
@@ -224,6 +177,130 @@ def test_claim_ages_come_from_the_folder_clock_not_the_local_clock(
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + 10_000)  # this machine's clock is far ahead
     assert cache._claim_state("a") == (False, "t")  # still a fresh claim on the folder's clock
+
+
+# ---- N3: a stalled owner cannot hold a claim without bound ----------------------------------------------------------
+def test_a_blocked_fill_loses_its_claim_and_never_publishes_over_the_new_owner(tmp_path: Path) -> None:
+    """The reviewer's probe C3: process A is alive but its fill makes no progress; a waiter must get the entry."""
+    release = threading.Event()
+    started = threading.Event()
+    a_cache = make_cache(tmp_path, 100_000, claim_stale_s=0.3, claim_poll_s=0.05, sleep=time.sleep)
+    b_cache = make_cache(tmp_path, 100_000, claim_stale_s=0.3, claim_poll_s=0.05, sleep=time.sleep)
+    a_result: list[bytes] = []
+
+    def a_fill(part: Path) -> None:
+        started.set()
+        assert release.wait(30)  # no progress at all: no write, no mark_progress
+        part.write_bytes(b"A" * 100)
+
+    def a_run() -> None:
+        with a_cache.lease("stalled", 100, a_fill) as lease:
+            a_result.append(lease.file.read())
+
+    thread = threading.Thread(target=a_run)
+    thread.start()
+    try:
+        assert started.wait(10)
+        started_at = time.time()
+        with b_cache.lease("stalled", 100, filler(b"B" * 100)) as lease:  # must not wait for A
+            assert lease.file.read() == b"B" * 100
+        assert time.time() - started_at < 5, "the waiter was held up by a stalled owner"
+        release.set()  # A wakes up after B published
+        thread.join(30)
+        assert not thread.is_alive()
+    finally:
+        release.set()
+        thread.join(30)
+    assert a_result == [b"B" * 100]  # A noticed it lost the claim and used the new owner's result
+    assert (b_cache.cache_dir / ("stalled.data")).read_bytes() == b"B" * 100
+    assert a_cache.counters.snapshot()["scratch.claims_lost"] == 1
+    assert not list(a_cache.cache_dir.glob("*.part")) and not list(a_cache.cache_dir.glob("*.claim"))
+
+
+def test_a_slow_owner_that_keeps_progressing_is_never_taken_over(tmp_path: Path) -> None:
+    fills: list[int] = []
+    taken: list[int] = []
+    done = threading.Event()
+
+    def owner() -> None:
+        cache = make_cache(tmp_path, 100_000, claim_stale_s=0.6, claim_poll_s=0.05, sleep=time.sleep)
+
+        def fill(part: Path) -> None:
+            fills.append(1)
+            for _ in range(30):  # 3 s: five stale ages, progress every 0.1 s
+                time.sleep(0.1)
+                mark_progress(part)
+            part.write_bytes(b"p" * 100)
+
+        with cache.lease("slow", 100, fill):
+            pass
+        done.set()
+
+    thread = threading.Thread(target=owner)
+    thread.start()
+    time.sleep(0.5)
+    waiter = make_cache(tmp_path, 100_000, claim_stale_s=0.6, claim_poll_s=0.05, sleep=time.sleep)
+    with waiter.lease("slow", 100, filler(b"x" * 100)):
+        pass
+    thread.join(30)
+    taken.append(waiter.counters.snapshot().get("scratch.claims_taken_over", 0))
+    assert fills == [1] and taken == [0] and done.is_set()
+
+
+def test_an_exclusive_publish_never_replaces_a_complete_entry(tmp_path: Path) -> None:
+    cache = make_cache(tmp_path, 10_000)
+    entry = cache.cache_dir / "e.data"
+    entry.write_bytes(b"first-owner" + b"." * 9)  # 20 bytes, complete
+    part = cache.cache_dir / ("e." + "0" * 32 + ".part")
+    part.write_bytes(b"x" * 20)
+    cache._publish(part, entry, 20)
+    assert entry.read_bytes().startswith(b"first-owner")  # not replaced
+    wrong = cache.cache_dir / "w.data"
+    wrong.write_bytes(b"short")  # a broken entry of another size is replaced
+    part2 = cache.cache_dir / ("w." + "1" * 32 + ".part")
+    part2.write_bytes(b"y" * 20)
+    cache._publish(part2, wrong, 20)
+    assert wrong.read_bytes() == b"y" * 20
+
+
+def test_a_published_part_is_not_counted_twice(tmp_path: Path) -> None:
+    cache = make_cache(tmp_path, 10_000)
+    part = cache.cache_dir / ("e." + "0" * 32 + ".part")
+    part.write_bytes(b"x" * 500)
+    os.link(part, cache.cache_dir / "e.data")  # between the link and the unlink of a publish
+    assert cache.used_bytes() == 500
+
+
+def test_a_killed_taker_leaves_a_claim_copy_that_is_removed_when_old(tmp_path: Path) -> None:
+    cache = make_cache(tmp_path, 1000, claim_stale_s=5)
+    left = cache.cache_dir / ("a.stale-" + "2" * 32)
+    left.write_text("{}")
+    cache._reclaim_dead()
+    assert left.exists()  # young: a taker may still be checking it
+    old = time.time() - 1000
+    os.utime(left, (old, old))
+    cache._reclaim_dead()
+    assert not left.exists() and cache.counters.snapshot()["scratch.taker_leftovers_removed"] == 1
+
+
+# ---- N2: a staged upload is protected through its whole life -----------------------------------------------------------------
+def test_a_finished_staged_file_is_not_reclaimed_by_another_process_while_it_waits_for_its_upload(
+    tmp_path: Path,
+) -> None:
+    cache = make_cache(tmp_path, 100_000, claim_stale_s=5)
+    staged = cache.staging_file()
+    try:
+        staged.write(memoryview(b"u" * 500))
+        staged.finish()  # what a commit does just before the upload starts
+        child = Path(__file__).with_name("reclaim_child.py")
+        with Children() as children:
+            children.start(child, cache.root, 5, 10_000)  # its clock says every file is 10,000 s old
+            ((out, err),) = children.finish(timeout=60)
+        assert "reclaimed=False staged_left=1" in out, (out, err)
+        assert staged.path.exists()
+    finally:
+        staged.discard()
+    assert not staged.path.exists()
 
 
 # ---- F7: the concurrent-reservation rollback ----------------------------------------------------------------------------

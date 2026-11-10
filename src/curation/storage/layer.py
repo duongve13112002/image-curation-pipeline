@@ -8,7 +8,6 @@ stops the caller with its name and the backend, and nothing falls back.
 from __future__ import annotations
 
 import hashlib
-import os
 import time
 import uuid
 from collections import deque
@@ -18,6 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
+from .. import fspath
 from . import probe as probe_mod
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
 from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
@@ -26,7 +26,7 @@ from .object_store import ObjectBackend, build_client
 from .pool import BoundedPool, Counters
 from .posix import PosixBackend
 from .probe import CapabilityRecord
-from .scratch import ScratchCache, entry_name
+from .scratch import ScratchCache, entry_name, mark_progress
 from .settings import StorageSettings
 from .shards import (
     ResumeVerdict,
@@ -49,11 +49,11 @@ def _resolve_dir(project_root: Path, text: str, what: str) -> Path:
     """A configured directory: relative paths must stay inside the project root after links are resolved;
     an absolute path may point anywhere (decision 56)."""
     path = Path(text)
-    root = project_root.resolve()
+    root = fspath.resolve(project_root)
     if path.is_absolute():
-        return path.resolve(strict=False)
-    resolved = (root / path).resolve(strict=False)
-    if resolved != root and root not in resolved.parents:
+        return fspath.resolve(path)
+    resolved = fspath.resolve(root / path)
+    if not fspath.is_under(resolved, root):
         raise StorageConfigError(
             f"{what} {text!r} resolves (links included) outside the project root; use an absolute path to leave it"
         )
@@ -69,8 +69,7 @@ def _tls_mode(settings: Any) -> str:
 
 
 def _nested(a: Path, b: Path) -> bool:
-    na, nb = Path(os.path.normcase(a)), Path(os.path.normcase(b))
-    return na == nb or na in nb.parents or nb in na.parents
+    return fspath.is_nested(a, b)
 
 
 class ReadOnlyView:
@@ -290,6 +289,7 @@ class Storage:
         with open(part, "rb") as f:
             while chunk := f.read(block):
                 h.update(chunk)
+                mark_progress(part)  # the checksum pass is progress too
         if h.hexdigest() != entry.sha256:
             raise StorageError(
                 f"{entry.key!r} downloaded for scratch does not match the checksum in its state file"
@@ -348,7 +348,7 @@ class Storage:
                 raise StorageConfigError(
                     f"input root {location!r} must be a filesystem path for the posix backend"
                 )
-            backend = PosixBackend(Path(location).resolve(strict=False), self.settings.posix, self.counters)
+            backend = PosixBackend(fspath.resolve(Path(location)), self.settings.posix, self.counters)
         else:
             if (
                 loc.kind != "uri"

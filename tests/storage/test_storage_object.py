@@ -22,7 +22,7 @@ from storage_fixtures import start_moto, stop_moto
 
 from curation.storage import ObjectNotFound, Storage, StorageConfigError, StorageError, shard_id_for
 from curation.storage.object_store import MIB, build_client, isolated_session, read_key_file
-from storage_helpers import KEY_FILE, override, settings_of, write_key_file
+from storage_helpers import KEY_FILE, Children, override, settings_of, write_key_file
 
 
 def open_store(root: Path, values: dict[str, Any], sleep: Any = lambda s: None) -> Storage:
@@ -484,3 +484,35 @@ def test_a_key_log_file_in_the_environment_is_refused_not_honoured(
     assert settings.object is not None
     with pytest.raises(StorageConfigError, match="SSLKEYLOGFILE"):
         build_client(settings.object, root, pool_connections=1)
+
+
+def test_a_staged_upload_survives_a_reclaimer_in_another_process_through_the_retry_backoff(
+    root: Path, object_values: dict[str, Any]
+) -> None:
+    """N2: between two upload attempts (backoff) the staged file is the only copy; a process whose clock says it is
+    ancient must not reclaim it. A retry that finds the file gone would fail the commit."""
+    reclaimer = Path(__file__).with_name("reclaim_child.py")
+    verdicts: list[str] = []
+    holder: dict[str, Any] = {}
+
+    def backoff(seconds: float) -> None:
+        scratch = holder["store"].scratch
+        with Children() as children:
+            children.start(reclaimer, scratch.root, scratch.settings.claim_stale_s, 100_000)
+            ((out, _err),) = children.finish(timeout=60)
+        verdicts.append(out.strip())
+
+    values = override(
+        override(object_values, "object.request_retries.max", 2), "object.request_retries.backoff_s", 0.01
+    )
+    store = open_store(root, values, sleep=backoff)
+    holder["store"] = store
+    try:
+        calls = flaky(store.backend, "upload_file", 1, client_error(503, "SlowDown", "PutObject"))
+        put_one(store, "x/retried", b"payload-after-retry")
+        assert len(calls) == 2
+        assert verdicts == ["reclaimed=False staged_left=1"], verdicts
+        assert store.backend.read("x/retried") == b"payload-after-retry"
+        assert not list(store.scratch.staging_dir.iterdir())  # discarded after the commit
+    finally:
+        store.close()

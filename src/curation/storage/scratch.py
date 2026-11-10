@@ -7,19 +7,23 @@ only costs a refill. Multi-machine safety therefore never rests on anything in t
 How several processes on one node share it without a hidden in-memory lock (everything a decision rests on is a
 file in the scratch folder, visible to every process):
 - an entry is complete or absent: it is filled under a private temporary name and atomically renamed;
-- one writer per file: an exclusive-create `.claim` file (`O_CREAT|O_EXCL`) holding a random token. While it fills,
-  the owner refreshes the claim's modification time at an interval below `storage.scratch.claim_stale_s`, so a
-  claim is stale only when its owner stopped. A taker renames a stale claim away, checks that it holds the token
-  it judged stale and that the claim is still stale, and puts it back otherwise; the owner removes its claim
-  only while the token is its own;
+- one writer per file: an exclusive-create `.claim` file (`O_CREAT|O_EXCL`) holding a random token. While the
+  owner's fill PROGRESSES (the part file's modification time moves; the fill touches it after every block it
+  writes or checks) a timer refreshes the claim's modification time at an interval below
+  `storage.scratch.claim_stale_s`, so a claim is stale when its owner died or stalled. A taker renames a stale
+  claim away, checks that it holds the token it judged stale and that the claim is still stale, and puts it back
+  otherwise; the owner removes its claim only while the token is its own. An owner whose claim was taken
+  notices before it publishes (token check) and publishes with an exclusive hard link, so it can never replace
+  the result of the new owner; the cost of a takeover is one repeated download;
 - a lease is an open handle plus, on Linux, a shared `flock`; the kernel drops it when the process dies, so no
   stale lease marker exists. An evictor needs the exclusive lock, so it skips held files. On Windows an open
   handle blocks deleting the file, so the evictor's delete fails and the file is skipped (never forced);
 - the used size is measured by `os.stat` of every file (a directory entry's size is stale on Windows for a file
   that is open for writing). A new file or a growth is reserved (the file is extended) before bytes are written,
   and a second scan rolls the reservation back when concurrent admissions overshoot the limit;
-- `.part` and `.stage` files of dead processes (not refreshed for `claim_stale_s`; a staged file also not held
-  open) are reclaimed when room is needed, and reported separately in the quota message.
+- `.part` and `.stage` files of dead processes (not written for `claim_stale_s`; a staged file also not held
+  open, which includes the whole upload and its retries) are reclaimed when room is needed, and reported
+  separately in the quota message, as are `.stale-*` files that a killed taker left.
 
 Ages come from the scratch folder's own clock: the modification time of a file touched with `os.utime(path, None)`,
 so a shared (NFS) folder compares server times with server times.
@@ -110,22 +114,60 @@ class Usage:
         return self.entries + self.unfinished
 
 
-class _Heartbeat:
-    """Touches files at a fixed interval while a fill runs; the shared state is the files' modification times."""
+class _ClaimLost(Exception):
+    """The claim this fill ran under now belongs to another process (it was judged stale and taken over)."""
 
-    def __init__(self, paths: list[Path], interval: float) -> None:
-        self._paths = paths
+
+def mark_progress(path: Path) -> None:
+    """A fill calls this after each block it writes or checks: the part file's modification time is the progress
+    signal that keeps the owner's claim alive (a write moves it by itself; a read-only step must call this)."""
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass  # the part file was reclaimed or replaced: the fill's own checks report that
+
+
+class _Heartbeat:
+    """Vouches for a fill's claim while the fill makes progress, and only then.
+
+    Every `interval` it looks at the part file's modification time. If it moved since the last look, the claim's
+    modification time is refreshed (when the claim still holds the owner's token); if not, nothing is refreshed,
+    so a stalled owner's claim goes stale after `claim_stale_s` and a waiter takes over. All the shared state is
+    in the files' modification times; `lost` only tells the owner's own thread that the token changed."""
+
+    def __init__(
+        self, progress: Path, claim: Path | None, still_ours: Callable[[], bool] | None, interval: float
+    ) -> None:
+        self._progress = progress
+        self._claim = claim
+        self._still_ours = still_ours
         self._interval = interval
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="scratch-heartbeat", daemon=True)
+        self.lost = False
+
+    def _moved(self) -> int | None:
+        try:
+            return os.stat(self._progress).st_mtime_ns
+        except OSError:
+            return None
 
     def _run(self) -> None:
+        seen = self._moved()
         while not self._stop.wait(self._interval):
-            for path in self._paths:
-                try:
-                    os.utime(path, None)
-                except OSError:
-                    continue  # removed or taken over: nothing to refresh
+            now = self._moved()
+            if now == seen:
+                continue  # no progress since the last look: do not vouch for the owner
+            seen = now
+            if self._claim is None or self._still_ours is None:
+                continue
+            if not self._still_ours():
+                self.lost = True  # taken over: never refresh another owner's claim
+                return
+            try:
+                os.utime(self._claim, None)
+            except OSError:
+                continue  # removed or taken over: the next look finds out
 
     def __enter__(self) -> _Heartbeat:
         self._thread.start()
@@ -184,9 +226,12 @@ class ScratchCache:
                 if not entry.name.endswith(suffixes) or entry.is_symlink():
                     continue
                 try:
-                    size = os.stat(entry.path).st_size
+                    info = os.stat(entry.path)
                 except FileNotFoundError:
                     continue
+                size = info.st_size
+                if entry.name.endswith(".part") and info.st_nlink > 1:
+                    continue  # already published as an entry (a hard link): the entry is the one that counts
                 if entry.name.endswith(".data"):
                     entries += size
                 else:
@@ -230,6 +275,7 @@ class ScratchCache:
         staged upload, not held open by any process. True when something was removed."""
         now, stale = self.now(), self.settings.claim_stale_s
         removed = False
+        self._remove_taker_leftovers(now, stale)
         for folder, suffix in ((self.cache_dir, ".part"), (self.staging_dir, ".stage")):
             for entry in os.scandir(folder):
                 if not entry.name.endswith(suffix) or entry.is_symlink():
@@ -248,6 +294,18 @@ class ScratchCache:
                     self.counters.inc("scratch.dead_reclaimed")
                     removed = True
         return removed
+
+    def _remove_taker_leftovers(self, now: float, stale: float) -> None:
+        """`<name>.stale-<hex>` is a claim a taker renamed away; a killed taker never removes it."""
+        for entry in os.scandir(self.cache_dir):
+            if ".stale-" not in entry.name or entry.is_symlink():
+                continue
+            try:
+                if now - os.stat(entry.path).st_mtime > stale:
+                    os.unlink(entry.path)
+                    self.counters.inc("scratch.taker_leftovers_removed")
+            except (FileNotFoundError, PermissionError):
+                continue
 
     def make_room(self, extra: int) -> None:
         """Reclaim dead partial files and evict least recently used unheld entries until `extra` more bytes fit,
@@ -392,9 +450,14 @@ class ScratchCache:
             try:
                 if self._open_ok(entry, size):  # filled by another process while we claimed
                     continue
-                self._fill(entry, name, size, fill, self._claim_path(name) if token else None)
+                self._fill(entry, name, size, fill, token)
                 filled_here = True
                 self.counters.inc("scratch.fills")
+            except _ClaimLost:
+                self.counters.inc(
+                    "scratch.claims_lost"
+                )  # another owner took over: its result is the one used
+                continue
             finally:
                 if token is not None:
                     self._release_claim(name, token)
@@ -406,8 +469,9 @@ class ScratchCache:
             return False
 
     def _fill(
-        self, entry: Path, name: str, size: int, fill: Callable[[Path], None], claim: Path | None
+        self, entry: Path, name: str, size: int, fill: Callable[[Path], None], token: str | None
     ) -> None:
+        claim = self._claim_path(name) if token is not None else None
         part = self.cache_dir / f"{name}.{uuid.uuid4().hex}.part"
         reserved = False
         try:
@@ -426,15 +490,23 @@ class ScratchCache:
                         "raise storage.scratch.max_gb or run fewer readers per node"
                     )
             interval = self.settings.claim_stale_s / HEARTBEAT_DIVISOR
-            with _Heartbeat([part] if claim is None else [part, claim], interval):
+
+            def ours() -> bool:
+                return claim is not None and self._read_token(claim) == token
+
+            with _Heartbeat(part, claim, ours, interval) as beat:
                 fill(part)
+            if claim is not None and (beat.lost or not ours()):
+                raise _ClaimLost(name)  # noticed before anything is published
             if os.stat(part).st_size != size:
                 raise StorageError(
                     f"scratch fill of {name} produced {os.stat(part).st_size} bytes, expected {size}"
                 )
-            with open(part, "r+b") as f:  # Windows fsync needs a writable handle
-                os.fsync(f.fileno())  # content before the name, like every commit in this layer
-            os.replace(part, entry)
+            with open(part, "r+b") as synced:  # Windows fsync needs a writable handle
+                os.fsync(synced.fileno())  # content before the name, like every commit in this layer
+            if claim is not None and not ours():
+                raise _ClaimLost(name)
+            self._publish(part, entry, size)
             reserved = False
         finally:
             if reserved or part.exists():
@@ -442,6 +514,17 @@ class ScratchCache:
                     os.unlink(part)
                 except FileNotFoundError:
                     pass
+
+    def _publish(self, part: Path, entry: Path, size: int) -> None:
+        """Make the finished part file the entry without ever replacing a complete entry somebody else published
+        (a hard link fails when the name exists); a missing or wrong-sized entry is replaced."""
+        try:
+            os.link(part, entry)
+        except FileExistsError:
+            if not self._open_ok(entry, size):
+                os.replace(part, entry)  # a broken entry of another size
+        except OSError:
+            os.replace(part, entry)  # a file system without hard links: the token check above is the guard
 
     # ---- staging for uploads ---------------------------------------------------------------------------
     def staging_file(self) -> StagedFile:
@@ -453,7 +536,8 @@ class StagedFile:
 
     Every write first extends the file (a reservation every process's scan sees), then writes into the reserved
     bytes, so the limit holds for many small writes and for several writers at once. The file is held open (and
-    flocked on Linux) for its whole life, which is how a reclaiming process tells a live upload from a dead one.
+    flocked on Linux) from its creation until `discard()`, through the whole upload with its retries and backoff
+    (`finish()` only makes the bytes durable), which is how a reclaiming process tells a live upload from a dead one.
     """
 
     def __init__(self, cache: ScratchCache) -> None:
@@ -475,8 +559,10 @@ class StagedFile:
         self._size += len(view)
 
     def finish(self) -> Path:
+        """Make the staged bytes durable and return the path to upload from. The handle stays open: the upload
+        reads the file through another handle (sharing allows it), and this one keeps the file protected from
+        reclaiming until `discard()`."""
         os.fsync(self.file.fileno())
-        self.file.close()
         return self.path
 
     def discard(self) -> None:

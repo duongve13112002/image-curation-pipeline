@@ -19,6 +19,8 @@ import os
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from .. import fspath
+
 _SEPARATORS = re.compile(r"[\\/]+")
 _URI = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(.*)", re.DOTALL)
 SECRETS_DIR = ".secrets"  # protocol-bound: AGENTS.md section 6 and .secrets/README.md
@@ -48,19 +50,14 @@ def uri_parts(text: str) -> tuple[str, str] | None:
     return (m.group(1), m.group(2)) if m else None
 
 
-def _norm(path: Path) -> Path:
-    return Path(os.path.normcase(str(path)))
-
-
 def is_under(child: Path, parent: Path) -> bool:
-    c, p = _norm(child), _norm(parent)
-    return c == p or p in c.parents
+    return fspath.is_under(child, parent)  # one plain form on both sides, see curation.fspath
 
 
 def resolve_location(root: Path, text: str) -> Path:
     """The absolute location of a configured path: relative to the project root, links resolved."""
     p = Path(text)
-    return (p if p.is_absolute() else root / p).resolve(strict=False)
+    return fspath.resolve(p if p.is_absolute() else root / p)
 
 
 def _foreign_absolute(text: str) -> str | None:
@@ -87,7 +84,7 @@ def check_relative(root: Path, text: str) -> str | None:
         return f"{text!r} must not contain a '..' segment"
     if (message := _backslash(text)) is not None:
         return message
-    if not is_under(resolve_location(root, text), root.resolve()):
+    if not is_under(resolve_location(root, text), fspath.resolve(root)):
         return f"{text!r} resolves (links included) to a location outside the project root"
     return None
 
@@ -106,7 +103,7 @@ def check_project_dir(root: Path, text: str) -> str | None:
         return f"{text!r} must not contain a '..' segment"
     if (message := _backslash(text)) is not None:
         return message
-    if not is_under(resolve_location(root, text), root.resolve()):
+    if not is_under(resolve_location(root, text), fspath.resolve(root)):
         return f"{text!r} resolves (links included) to a location outside the project root"
     return None
 
@@ -122,7 +119,7 @@ def check_data_path(root: Path, text: str) -> str | None:
         return f"{text!r} must not contain a '..' segment"
     if (message := _backslash(text)) is not None:
         return message
-    if not is_under(resolve_location(root, text), root.resolve()):
+    if not is_under(resolve_location(root, text), fspath.resolve(root)):
         return f"{text!r} resolves (links included) to a location outside the project root; use an absolute path to leave it"
     return None
 
@@ -138,15 +135,15 @@ def check_secret_path(root: Path, text: str) -> str | None:
         return foreign
     if (message := _backslash(text)) is not None:
         return message
-    secrets = root.resolve() / SECRETS_DIR
+    secrets = fspath.resolve(root) / SECRETS_DIR
     if looks_absolute(text):
-        parent = Path(text).parent.resolve(strict=False)  # the directory part only, never the file
+        parent = fspath.resolve(Path(text).parent)  # the directory part only, never the file
         ok = is_under(parent, secrets)
     else:
         segs = segments(text)
         ok = len(segs) >= 2 and os.path.normcase(segs[0]) == os.path.normcase(SECRETS_DIR)
         if ok:
-            parent = (root / Path(*segs[:-1])).resolve(strict=False)
+            parent = fspath.resolve(root / Path(*segs[:-1]))
             ok = is_under(parent, secrets)
     if not ok:
         return f"{text!r} is not a file under the project's {SECRETS_DIR}/ folder"
