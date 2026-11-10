@@ -10,7 +10,8 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
 - **Not run:** no live Claude, Codex or agy worker was started in this layout; the hooks were rendered but not exercised in an interactive session; Codex and agy are not installed in the container that did the refactor.
 - **Done 2026-11-10 (spec pass):** [contracts](../contracts/README.md) is now the single data spec (occurrence vs content id, tables, outcome/flag/reason enums, `remove` computed only at export, manifest); [docs/execution.md](../docs/execution.md) defines run modes, shards, stage hash, resume, agent-review hand-off and the apply script; profiles rewritten (named VLM backends bound per role, export/apply/review blocks, no pending-user sentinels); decisions 61 to 74 recorded; finished agents are cleaned up (worktree, junk files, chat history).
 - **Next:** T-002 (a read-only environment script, run by the agent on the dev machine and by the user on the server; starts when the user approves its Step 0); T-003 (ground-truth scenarios) once `dataset/` is supplied.
-- **T-CI (GitHub Actions, decisions 75-77): not started.** No `.github/` exists. PM decision pending user review: the toggle runs from the dev machine with the user's `gh` login (public, push, watch the run, private in a `finally` step) because the PM is the only pusher and no new credential is needed; a toggle inside the workflow needs a user-created admin token secret.
+- **T-CI (GitHub Actions, decisions 75-77): not started.** No `.github/` exists. The toggle runs from the dev machine with the user's `gh` login (public, push, watch the run, private in a `finally` step) confirmed by the user (decision 80).
+- **Ground truth supplied 2026-11-11 (decision 80):** `dataset/real_dataset/`, Git-ignored: 43 concept folders, 936 images (jpg, webp, png), every folder has `info.txt`, 9 folders have several keywords on line 1, 4 folders hold 438 `*.ideogram.json` side files. T-003 waits for its Step 0 approval.
 - **Known gap:** no known-content hash list exists, so the pipeline has no CSAM hash screening (R-009); reports must say so.
 
 ## PM defaults in force, awaiting the user's explicit confirmation
@@ -23,5 +24,5 @@ Settled by experiments or by the implementing task, never asked: every profile v
 
 ## Questions waiting for the user
 
-1. Supply the real `dataset/` (layout in `dataset/README.md`) when ready; T-003 starts with it.
+1. Multi-keyword concepts (decision 79, not applied yet): how keywords map to tags and to verification, asked in chat 2026-11-11.
 2. Before any paid cloud call (VLM or teacher), the PM asks for the number of calls allowed and the API key file in `.secrets/` (decision 55).
