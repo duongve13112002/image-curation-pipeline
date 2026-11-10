@@ -29,7 +29,7 @@ import errno
 import ntpath
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import ExitStack
 
 IS_WINDOWS = os.name == "nt"
@@ -206,19 +206,37 @@ else:
             ) from exc
 
 
-def require_platform() -> None:
-    """Refuse where the anchored operations are not available."""
-    if IS_WINDOWS:
-        return
-    needed = (os.open, os.stat, os.unlink, os.rmdir, os.mkdir)
-    ok = (
-        hasattr(os, "O_NOFOLLOW")
-        and hasattr(os, "O_DIRECTORY")
-        and all(fn in os.supports_dir_fd for fn in needed)
-        and os.stat in os.supports_follow_symlinks
-        and os.listdir in os.supports_fd
+# The capability is a fact about the interpreter and the system, so it is read from the functions that `os` held
+# when this module loaded (the objects `os.supports_*` contain), never from the current `os` attributes: a caller
+# or test that replaces `os.unlink` and the like must still reach the operations, not flip the platform check.
+_DIR_FD_OPS = (os.open, os.stat, os.unlink, os.rmdir, os.mkdir)
+_FOLLOW_OP = os.stat
+_FD_OP = os.listdir
+
+
+def operations_listed(
+    supports_dir_fd: Collection[object],
+    supports_follow_symlinks: Collection[object],
+    supports_fd: Collection[object],
+) -> bool:
+    """True when the three `os.supports_*` collections list every descriptor-relative operation used below."""
+    return (
+        all(fn in supports_dir_fd for fn in _DIR_FD_OPS)
+        and _FOLLOW_OP in supports_follow_symlinks
+        and _FD_OP in supports_fd
     )
-    if not ok:
+
+
+_PLATFORM_READY = IS_WINDOWS or (
+    hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and operations_listed(os.supports_dir_fd, os.supports_follow_symlinks, os.supports_fd)
+)
+
+
+def require_platform() -> None:
+    """Refuse where the anchored operations are not available; there is no path-based fallback."""
+    if not _PLATFORM_READY:
         raise Unsafe("this platform lacks descriptor-relative file operations; nothing was touched")
 
 

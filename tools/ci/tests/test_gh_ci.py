@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import types
 from collections.abc import Callable
 from pathlib import Path
 
@@ -187,16 +188,30 @@ def test_interrupt_during_wait_cancels_our_run_and_ends_private(
 ) -> None:
     env = make_env({"run_never_completes": True})
     real_sleep = time.sleep
-    calls = {"n": 0}
+    fired: list[int] = []
+
+    def run_is_bound_and_polled() -> bool:
+        # State, not call order: the tool wrote phase "running" with the run id when the dispatch bound the run,
+        # so the next sleep it makes is the completion poll. Earlier sleeps (visibility read-back, run lookup)
+        # see no run id; the restore phase is "restoring".
+        try:
+            state = json.loads(env.state_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return state.get("phase") == "running" and state.get("run_id") == 1001
 
     def interrupting_sleep(seconds: float) -> None:
-        calls["n"] += 1
-        if calls["n"] == 1:
+        if not fired and run_is_bound_and_polled():
+            fired.append(1)
             raise KeyboardInterrupt
         real_sleep(seconds)
 
-    monkeypatch.setattr(gh_ci.time, "sleep", interrupting_sleep)
+    # `gh_ci.time` is the process-wide `time` module and POSIX `subprocess` sleeps through it while it waits for
+    # a child, so patch only the name `gh_ci` uses: a namespace with its own `sleep`.
+    patched_time = types.SimpleNamespace(monotonic=time.monotonic, sleep=interrupting_sleep)
+    monkeypatch.setattr(gh_ci, "time", patched_time)
     assert run(env) == gh_ci.EXIT_INTERRUPTED
+    assert fired == [1]
     assert cancelled_ids(env) == ["1001"]
     assert_private_and_clean(env)
 

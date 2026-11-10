@@ -86,6 +86,91 @@ def test_only_a_true_missing_entry_is_absent(
         assert str(tmp_path / "f.txt") in str(raised.value)
 
 
+def full_sets() -> tuple[set[Any], set[Any], set[Any]]:
+    """The three `os.supports_*` collections of a platform that has every operation (built from the functions
+    `anchored_fs` bound when it loaded)."""
+    return set(af._DIR_FD_OPS), {af._FOLLOW_OP}, {af._FD_OP}
+
+
+def test_operations_listed_accepts_a_full_platform() -> None:
+    assert af.operations_listed(*full_sets()) is True
+
+
+@pytest.mark.parametrize(
+    "missing", ["open", "stat", "unlink", "rmdir", "mkdir", "follow", "listdir"]
+)
+def test_operations_listed_refuses_when_one_operation_is_absent(missing: str) -> None:
+    dir_fd, follow, fd = full_sets()
+    if missing == "follow":
+        follow.clear()
+    elif missing == "listdir":
+        fd.clear()
+    else:
+        dir_fd.discard(getattr(os, missing))
+    assert af.operations_listed(dir_fd, follow, fd) is False
+    assert af.operations_listed(set(), set(), set()) is False
+
+
+def test_replacing_os_functions_does_not_change_the_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The sets hold the original built-ins; a test double must not flip the decision (CI-5).
+    sets = (
+        {os.open, os.stat, os.unlink, os.rmdir, os.mkdir},
+        {os.stat},
+        {os.listdir},
+    )
+    with monkeypatch.context() as patched:  # undone before pytest itself needs the real functions
+        for name in ("open", "stat", "unlink", "rmdir", "mkdir", "listdir"):
+            patched.setattr(os, name, lambda *a, **k: None)
+        decision = af.operations_listed(*sets)
+    assert decision is True
+
+
+def test_a_platform_without_the_capability_is_refused_and_nothing_is_touched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(tmp_path / "keep.txt")
+    before = sorted(p.name for p in tmp_path.iterdir())
+    opened: list[object] = []
+
+    def counting_open(path: Any, *a: Any, **k: Any) -> int:
+        opened.append(path)
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(af, "_PLATFORM_READY", False)
+    monkeypatch.setattr(os, "open", counting_open)
+    with pytest.raises(
+        af.Unsafe, match="lacks descriptor-relative file operations; nothing was touched"
+    ):
+        af.open_root(str(tmp_path))
+    with pytest.raises(af.Unsafe, match="lacks descriptor-relative"):
+        af.open_chain(ExitStack(), str(tmp_path), ["keep.txt"])
+    assert opened == []  # no path-based fallback: not even a directory was opened
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="not_run on Windows: `require_platform` accepts the platform before it reads os.supports_*",
+)
+def test_emptied_os_supports_sets_make_a_fresh_load_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # POSIX only: the capability is established when the module loads, so load a private copy with the real
+    # `os.supports_dir_fd` emptied (never registered as `anchored_fs`).
+    put(tmp_path / "keep.txt")
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    spec = importlib.util.spec_from_file_location("anchored_fs_probe", TOOLS / "anchored_fs.py")
+    assert spec is not None and spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    assert probe._PLATFORM_READY is False
+    with pytest.raises(probe.Unsafe, match="lacks descriptor-relative file operations"):
+        probe.open_root(str(tmp_path))
+    assert (tmp_path / "keep.txt").read_text(encoding="utf-8") == "x"
+
+
 def test_enoent_alone_is_absent(tmp_path: Path) -> None:
     with af.open_root(str(tmp_path)) as root:
         assert root.kind("nothing-here") == "absent"
