@@ -191,4 +191,13 @@ Plan: (1) `_manifest_files`/`_protected_paths` fail closed (a2, a5); (2) `_refus
 **not_run:** Linux, Python 3.11 (proven by next CI run); real ACL denial; the full suite (not run in worktrees, by rule).
 **Behaviour changes to review (PM decision pending user review):** protection discovery now refuses the whole run for an unlistable or uninspectable `.tmp/<dir>` and for a manifest that is not JSON (the latter was skipped before: stricter, nothing newly deletable); nothing else became deletable. **Noticed, not done:** unchanged from round 0, plus: a JSON manifest without a usable `files` list still binds nothing (kept).
 
+## Review record (PM, 2026-11-11)
+
+High-risk (deletion paths): two reviewers of different families, neither wrote the change.
+
+- **Review of `8f4ef9f`: FAIL by both.** Claude Opus 5.5 high (probes) and Gemini 3.8 Flash high (reading). R1 P2: an unlistable manifest directory only warned and the purge went on (a probe deleted a manifest-bound file). R3 P2: "no ... found" printed after a listing error. R2 P3: exit 0 when a nested unlistable tree was refused. R4 P4: three untested boundaries (three surviving mutants). R5 P4: `isolated_step` dropped the paths already deleted. All accepted; fix round 1 of 3 = `d1a9caa`.
+- **Delta retest `8f4ef9f..d1a9caa`: PASS by both.** Claude Opus: R1 to R5 fixed, proven by probes for `purge-children` and `purge-older`; the three changed test files 511 passed, 1 skipped; `ruff check` and `ruff format --check` clean on the changed files; its three mutants killed; `hooks/`, `fs_links.py`, `codex_hooks.py` unchanged. Gemini: R1 to R5 fixed by reading, no new finding.
+- **Residuals (not blocking, on the T-TOOL-4 list):** P4, older than this task: a manifest whose `files` value is a number or `null` ends in a `TypeError` traceback at `purge_tmp.py:114-115` (before any removal, nothing is deleted). P4 note: a manifest caught half-written blocks purges until it is complete.
+- **Accepted at `d1a9caa`.** `not_run`: Linux and Python 3.11 (proven by next CI run), real ACL denial. PM decision pending the user's review: protection discovery refuses the whole run for an unlistable or uninspectable `.tmp/<dir>` and for a non-JSON manifest (stricter than before, nothing newly deletable).
+
 Other tests adapted because they relied on the fail-open behaviour: the purge-children child-inspection and parent-listing tests now use a directory that is not a manifest-scan directory (`.tmp/box`, `.tmp/box/inner`), as a purge of a direct child of `.tmp` is now refused earlier when that child is unlistable.
