@@ -35,7 +35,7 @@ Each stage declares the profile keys it reads. `stage_hash = hash(values of thos
 
 ## Resume
 
-State lives in `data_root/registry/state/<stage>/<shard>.json` (`stage_hash`, input digest, output manifest, status), written last after the outputs (commit protocol). A rerun skips every (stage, shard) whose state matches the current `stage_hash` and input digest and redoes the rest; a half-written shard has no state file and is redone. Independent shards and stages run in parallel (R-033).
+State lives in `data_root/registry/state/<stage>/<shard>.json` (`storage_state.v1`: `stage_hash`, input digest, attempt id, status and the list of output files with size and sha256), written last after the outputs (commit protocol, [contracts](../contracts/README.md#profile-contract)). A rerun (`runtime.resume: true`) skips every (stage, shard) whose state matches the current `stage_hash` and input digest and whose listed files all exist with the listed size, and redoes the rest; a half-written shard has no state file and is redone. The size check does not see a same-size corruption: `verify_shard` re-hashes and is run on demand (audits, before apply), not on resume. `runtime.resume: false` redoes everything. Two writers of one shard end with one complete result ([storage-backends](storage-backends.md#two-writers-of-one-shard-decision-92)); a stage calls `Storage.resume_check`, never its own file test. Independent shards and stages run in parallel (R-033).
 
 ## Free-style sources
 

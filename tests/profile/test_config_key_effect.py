@@ -100,8 +100,21 @@ def test_a_read_rule_pattern_matches_exactly_the_keys_it_names(
     assert reads._matches(pattern, path) is expected
 
 
+def _inactive_by_condition(path: str, values: Any) -> bool:
+    """A key that only a conditional rule (`when`) governs, whose condition is false here: for example
+    `storage.posix.**` while `storage.backend` is `object`. No stage reads it in this configuration."""
+    for rule in reads.READ_RULES:
+        if rule.when is not None and reads._matches(rule.pattern, reads.normalize(path)):
+            return not any(r is rule for r in reads.matching_rules(path, values))
+    return False
+
+
 def test_every_leaf_of_the_profile_has_an_owner_stage(variant: Config) -> None:
-    unowned = [p for p, _ in _leaves(variant) if not reads.readers(p, variant.values)]
+    unowned = [
+        p
+        for p, _ in _leaves(variant)
+        if not reads.readers(p, variant.values) and not _inactive_by_condition(p, variant.values)
+    ]
     assert not unowned, f"keys no stage reads (add a READ_RULES row): {unowned}"
 
 

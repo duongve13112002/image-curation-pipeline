@@ -115,7 +115,10 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("storage.object.**", PIPELINE_STAGES, when=("storage.backend", "object")),
     ReadRule("storage.scratch.**", ("S0", "S1", "S2", "S3", "S4")),
     ReadRule("storage.read.**", ("S0", "S1", "S2", "S3", "S4")),
+    ReadRule("storage.posix.**", PIPELINE_STAGES, when=("storage.backend", "posix")),
     ReadRule("storage.write.commit", PIPELINE_STAGES),
+    ReadRule("storage.write.parallel_writes", PIPELINE_STAGES),
+    ReadRule("storage.write.orphan_min_age_s", PIPELINE_STAGES),
     ReadRule("storage.write.shard_target_mb", ("S1",)),
     ReadRule("storage.write.key_prefix_spread", ("S1",)),
     # integrity, features
