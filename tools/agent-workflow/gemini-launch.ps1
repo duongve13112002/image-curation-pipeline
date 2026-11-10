@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 # Project root = two levels above this script (tools/agent-workflow/).
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 . (Join-Path $root 'scripts\agy-runner\agy-lib.ps1')
+. (Join-Path $PSScriptRoot 'agy-record.ps1')
 Assert-AgyExpectFile -ExpectFile $ExpectFile
 $notice = Get-AgyExpectFileNotice -ExpectFile $ExpectFile -Explicit $PSBoundParameters.ContainsKey('ExpectFile')
 if ($notice) { Write-Host $notice }
@@ -50,10 +51,11 @@ try {
 }
 # Decision 91: one ledger line per finished job for agy_purge.py (an unfinished job has no result to record).
 if (Test-Path -LiteralPath (Join-Path $root ".tmp\agy-work\_results\$JobId.done")) {
-    & (Join-Path $root '.venv\Scripts\python.exe') -B -I (Join-Path $PSScriptRoot 'agy_purge.py') record --job-id $JobId --workspace $Workspace --started $started | Out-Null
+    Record-AgyJob -Python (Join-Path $root '.venv\Scripts\python.exe') -JobId $JobId -Workspace $Workspace -Started $started
 }
 if ($code) {
     $quota = Get-AgyQuotaNotice -StderrPath (Join-Path $root ".tmp\agy-work\_results\$JobId.stderr.txt")
     if ($quota) { Write-Host $quota }
     exit $code
 }
+exit 0

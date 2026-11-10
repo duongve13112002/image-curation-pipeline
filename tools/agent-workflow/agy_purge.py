@@ -8,8 +8,11 @@ Documentation: tools/agent-workflow/README.md. The orchestrator runs it; the she
 `purge` removes, for one conversation ID, only these entries of the Antigravity CLI store:
 `brain/<id>/` (a tree), `conversations/<id>.db` with its SQLite side files, and `presence/<id>.lock`. The default
 is a dry run. Exit codes: 0 done (a dry run lists what would go), 1 nothing to do, 2 refused, 3 failed.
-`record` appends the finished job to the ledger `.tmp/pm-state/agy-jobs.jsonl` (called by gemini-review.ps1 and
-gemini-launch.ps1).
+`record` writes one event file per finished job below `.tmp/pm-state/agy-ledger/` (called by gemini-review.ps1
+and gemini-launch.ps1).
+
+Every file system step goes through `anchored_fs.py` (directories held open from the account home or the project
+root down, no link followed, no path string re-resolved between a check and its operation).
 """
 
 from __future__ import annotations
@@ -19,37 +22,49 @@ import importlib.util
 import json
 import os
 import re
-import stat
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-RESULTS_REL = (
+RESULTS_PARTS = (
     ".tmp",
     "agy-work",
     "_results",
 )  # artifact-bound: where the agy scripts write a job's result
-LEDGER_REL = (".tmp", "pm-state", "agy-jobs.jsonl")
+LEDGER_PARTS = (".tmp", "pm-state", "agy-ledger")  # one exclusive-create file per event below it
 STORE_PARTS = (
     ".gemini",
     "antigravity-cli",
-)  # artifact-bound: the Antigravity CLI store under the home
+)  # artifact-bound: the Antigravity CLI store under the account home
 STORE_FOLDERS = (
     "brain",
     "conversations",
     "presence",
 )  # artifact-bound: the three folders the tool may touch
 SQLITE_SIDE_SUFFIXES = ("-wal", "-shm", "-journal")  # protocol-bound: SQLite side-file names
-# The same worker marker the hooks use: cli_worker.py sets it for the workers it starts.
+# The worker marker the hooks use: cli_worker.py sets it for the workers it starts. A courtesy against accidental
+# use by a worker, not an authorization boundary (README).
 WORKER_ENV_FLAG = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
 JOB_ID = re.compile(
     r"^[A-Za-z0-9._-]{1,64}$"
 )  # protocol-bound: the -JobId pattern of the agy scripts
+WORKSPACE = re.compile(
+    r"^[A-Za-z0-9._-]{1,64}$"
+)  # protocol-bound: the workspace-name pattern of agy-job.ps1
+STATUS = re.compile(
+    r"^[A-Za-z0-9_.-]{1,32}$"
+)  # bound: an agy status word; anything else is recorded INVALID
+STARTED = re.compile(
+    r"^[0-9T:.+Z-]{10,40}$"
+)  # bound: an ISO 8601 time as `ToString('o')` writes it
+DONE_CODE = re.compile(r"^(?:exit\s+)?(-?\d{1,9})$")  # the two `.done` spellings of the agy scripts
+MAX_RECORD_BYTES = 16 * 1024 * 1024  # bound: a result file larger than this is refused unread
 EXIT_DONE, EXIT_NOTHING, EXIT_REFUSED, EXIT_FAILED = 0, 1, 2, 3
 
 
@@ -72,9 +87,13 @@ def load_sibling(name: str) -> Any:
     return module
 
 
-def store_root() -> Path:
-    """The Antigravity CLI store. One function so tests replace it; no option or variable of the tool redirects it."""
-    return Path.home().joinpath(*STORE_PARTS)
+anchored = load_sibling("anchored_fs")
+
+
+def account_home() -> Path:
+    """The account home from the operating system's account record, never from `HOME` or `USERPROFILE`. One
+    function so tests replace it; no option or variable of the tool redirects it."""
+    return Path(anchored.os_account_home())
 
 
 def canonical_uuid(text: object) -> str:
@@ -88,62 +107,63 @@ def canonical_uuid(text: object) -> str:
     return canonical
 
 
-def kind_of(path: Path) -> str:
-    """`absent`, `link` (symlink or junction), `dir`, `file` or `other`. An entry that cannot be inspected is a
-    refusal naming the path, never `absent`."""
-    fs_links = load_sibling("fs_links")
-    try:
-        if fs_links.is_link(path):
-            return "link"
-        info = os.lstat(path)
-    except OSError as exc:
-        if getattr(exc, "errno", None) in fs_links.MISSING_ERRNOS or (
-            getattr(exc, "winerror", None) in fs_links.MISSING_WINERRORS
-        ):
-            return "absent"
-        raise Refused(f"{path}: cannot be inspected: {exc.__class__.__name__}: {exc}") from exc
-    if stat.S_ISDIR(info.st_mode):
-        return "dir"
-    return "file" if stat.S_ISREG(info.st_mode) else "other"
-
-
-def read_record(root: Path, job_id: str) -> tuple[dict[str, Any], str]:
-    """The result record of a finished job of this checkout: (parsed JSON, `.done` text); refused otherwise."""
+def check_job_id(job_id: str) -> None:
     if not JOB_ID.fullmatch(job_id) or set(job_id) <= {"."}:
         raise Refused(f"job id {job_id!r} is not a valid job id; nothing deleted")
-    results = root.joinpath(*RESULTS_REL)
-    for folder in (root / ".tmp", root / ".tmp" / "agy-work", results):
-        if kind_of(folder) == "link":
-            raise Refused(f"{folder}: is a link; nothing deleted")
-    # Exact name: a case-insensitive file system must not let `JOB` reach the record of `job`.
+
+
+def open_results(stack: ExitStack, root: Path) -> Any:
+    """The held `_results` folder of this checkout; a link anywhere below the project root refuses."""
     try:
-        with os.scandir(results) as it:
-            names = {e.name for e in it}
-    except FileNotFoundError:
-        names = set()
-    except OSError as exc:
-        raise Refused(f"{results}: cannot be listed: {exc.__class__.__name__}: {exc}") from exc
-    paths = {suffix: results / f"{job_id}{suffix}" for suffix in (".json", ".done")}
-    for suffix, label in (
-        (".done", "is not finished (no .done marker)"),
-        (".json", "has no result file"),
-    ):
-        if paths[suffix].name not in names or kind_of(paths[suffix]) != "file":
-            raise Refused(f"job {job_id} {label}: {paths[suffix]}")
+        return anchored.open_chain(stack, str(root), RESULTS_PARTS)
+    except anchored.NotFound as exc:
+        raise Refused(f"{exc}: no result folder; nothing deleted") from exc
+
+
+def read_member(results: Any, job_id: str, suffix: str, names: set[str], missing: str) -> bytes:
+    name = f"{job_id}{suffix}"
+    if (
+        name not in names
+    ):  # exact name: a case-insensitive file system must not let `JOB` reach `job`
+        raise Refused(f"job {job_id} {missing}: {results.child(name)}")
     try:
-        data = json.loads(paths[".json"].read_text(encoding="utf-8-sig"))
-        done = paths[".done"].read_text(encoding="utf-8-sig")
-    except (OSError, ValueError) as exc:
-        raise Refused(
-            f"{paths['.json']}: unreadable result: {exc.__class__.__name__}: {exc}"
-        ) from exc
+        return results.read_file(name, MAX_RECORD_BYTES)
+    except anchored.NotFound as exc:
+        raise Refused(f"job {job_id} {missing}: {exc}") from exc
+    except anchored.Unsafe as exc:
+        raise Refused(str(exc)) from exc  # names the exact file that failed
+
+
+def list_results(results: Any) -> set[str]:
+    try:
+        return set(results.names())
+    except anchored.Unsafe as exc:
+        raise Refused(str(exc)) from exc
+
+
+def read_done(results: Any, job_id: str) -> str:
+    """The `.done` marker text of a finished job; refused when the job never finished."""
+    check_job_id(job_id)
+    raw = read_member(
+        results, job_id, ".done", list_results(results), "is not finished (no .done marker)"
+    )
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+def read_result(results: Any, job_id: str) -> dict[str, Any]:
+    check_job_id(job_id)
+    raw = read_member(results, job_id, ".json", list_results(results), "has no result file")
+    path = results.child(f"{job_id}.json")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except ValueError as exc:  # includes UnicodeDecodeError
+        raise Refused(f"{path}: unreadable result: {exc.__class__.__name__}: {exc}") from exc
     if not isinstance(data, dict):
-        raise Refused(f"{paths['.json']}: the result is not a JSON object")
-    return data, done
+        raise Refused(f"{path}: the result is not a JSON object")
+    return data
 
 
-def check_ownership(root: Path, job_id: str, conversation_id: str) -> None:
-    data, _ = read_record(root, job_id)
+def check_ownership(data: Mapping[str, Any], job_id: str, conversation_id: str) -> None:
     recorded = data.get("conversation_id")
     if not isinstance(recorded, str) or not recorded:
         raise Refused(f"job {job_id} recorded no conversation_id; nothing deleted")
@@ -153,147 +173,185 @@ def check_ownership(root: Path, job_id: str, conversation_id: str) -> None:
 
 @dataclass(frozen=True)
 class Artifact:
-    path: Path
+    path: str
+    parent: Any  # the held folder that contains the entry
+    name: str
     tree: bool
     entries: int  # files and links below a tree (0 for a file)
 
 
-def count_tree(path: Path) -> int:
-    """Entries below a directory without entering a link; an entry that cannot be listed or inspected refuses."""
-    total, stack = 0, [path]
-    while stack:
-        folder = stack.pop()
+def build_plan(
+    store: Any, conversation_id: str, stack: ExitStack
+) -> tuple[list[Artifact], list[str]]:
+    """Hold the three store folders, then inspect every artifact of this one ID through them; refuse on a link,
+    an unexpected type or any inspection error before anything is removed. Returns (artifacts, absent paths)."""
+    folders: dict[str, Any] = {}
+    for name in STORE_FOLDERS:
         try:
-            with os.scandir(folder) as it:
-                children = [Path(e.path) for e in it]
-        except OSError as exc:
-            raise Refused(f"{folder}: cannot be listed: {exc.__class__.__name__}: {exc}") from exc
-        for child in children:
-            total += 1
-            if kind_of(child) == "dir":  # a link is counted, never entered
-                stack.append(child)
-    return total
-
-
-def build_plan(store: Path, conversation_id: str) -> list[Artifact]:
-    """Inspect the store root and the three folders, then every artifact of this one ID; refuse on any link,
-    unexpected type or inspection error before anything is removed."""
-    for folder in (store, *(store / name for name in STORE_FOLDERS)):
-        kind = kind_of(folder)
-        if kind == "link":
-            raise Refused(f"{folder}: is a link or junction; nothing deleted")
-        if kind not in ("absent", "dir"):
-            raise Refused(f"{folder}: is not a directory; nothing deleted")
+            folders[name] = stack.enter_context(store.open_dir(name))
+        except anchored.NotFound:
+            folders[name] = None
     plan: list[Artifact] = []
-    brain = store / "brain" / conversation_id
-    db = store / "conversations" / f"{conversation_id}.db"
-    files = [db, *(db.with_name(db.name + s) for s in SQLITE_SIDE_SUFFIXES)]
-    files.append(store / "presence" / f"{conversation_id}.lock")
-    kind = kind_of(brain)
-    if kind == "dir":
-        plan.append(Artifact(brain, True, count_tree(brain)))
-    elif kind != "absent":
-        raise Refused(f"{brain}: is a {kind}, not a plain directory; nothing deleted")
-    for path in files:
-        kind = kind_of(path)
-        if kind == "file":
-            plan.append(Artifact(path, False, 0))
-        elif kind != "absent":
-            raise Refused(f"{path}: is a {kind}, not a plain file; nothing deleted")
-    return plan
+    absent: list[str] = []
+    db = f"{conversation_id}.db"
+    wanted = [
+        ("brain", conversation_id, True),
+        *(("conversations", db + s, False) for s in ("",) + SQLITE_SIDE_SUFFIXES),
+    ]
+    wanted.append(("presence", f"{conversation_id}.lock", False))
+    for folder_name, entry, tree in wanted:
+        folder = folders[folder_name]
+        path = os.path.join(store.path, folder_name, entry)
+        kind = "absent" if folder is None else folder.kind(entry)
+        if kind == "absent":
+            absent.append(path)
+            continue
+        if kind != ("dir" if tree else "file"):
+            raise Refused(
+                f"{path}: is a {kind}, not a plain {'directory' if tree else 'file'}; nothing deleted"
+            )
+        count = 0
+        if tree:
+            try:
+                with folder.open_dir(entry) as sub:
+                    count = sub.count_entries()
+            except anchored.NotFound as exc:
+                raise Refused(f"{exc}: vanished while it was being planned") from exc
+        plan.append(Artifact(path, folder, entry, tree, count))
+    return plan, absent
 
 
-def delete_plan(plan: Sequence[Artifact]) -> tuple[list[Path], list[str]]:
-    """Remove each artifact after inspecting it again; trees go through cli_worker.remove_tree_no_follow (a nested
-    link is removed itself, its target stays). Returns (removed, failures); a failure does not stop the others."""
-    remove_tree = load_sibling("cli_worker").remove_tree_no_follow
-    removed: list[Path] = []
+def delete_plan(plan: Sequence[Artifact]) -> tuple[list[str], list[str]]:
+    """Remove each artifact through its held folder after looking at it again. A directory is entered only through
+    its own held handle; a link inside is removed as an entry and its target is never entered. Returns
+    (removed, failures); a failure does not stop the others."""
+    removed: list[str] = []
     failed: list[str] = []
     for item in plan:
         try:
-            if kind_of(item.path) != ("dir" if item.tree else "file"):
-                failed.append(f"{item.path}: changed after planning; not removed")
-                continue
-        except Refused as exc:
+            kind = item.parent.kind(item.name)
+        except anchored.Unsafe as exc:
             failed.append(str(exc))
             continue
-        if item.tree:
-            remove_tree(item.path, removed, failed)
+        if kind != ("dir" if item.tree else "file"):
+            failed.append(f"{item.path}: changed after planning; not removed")
             continue
-        try:
-            item.path.unlink()
-        except OSError as exc:
-            failed.append(f"{item.path}: {exc.__class__.__name__}: {exc}")
-        else:
-            removed.append(item.path)
+        item.parent.remove_tree(item.name, removed, failed)
     return removed, failed
-
-
-def ledger_path(root: Path) -> Path:
-    return root.joinpath(*LEDGER_REL)
-
-
-def append_ledger(root: Path, row: Mapping[str, Any]) -> None:
-    path = ledger_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def now_text() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def new_event_name(event: str) -> str:
+    """A unique file name per event; tests replace it to provoke a collision."""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    return f"{stamp}-{event}-{uuid.uuid4().hex}.json"
+
+
+def write_event(root: Path, row: Mapping[str, Any]) -> str:
+    """One small file per event, created exclusively below a held chain with no link (no lock needed, no line can
+    be torn). Returns its path."""
+    data = (json.dumps(row, ensure_ascii=True, sort_keys=True) + "\n").encode("ascii")
+    with ExitStack() as stack:
+        folder = anchored.open_chain(stack, str(root), LEDGER_PARTS, create=True)
+        name = new_event_name(str(row["event"]))
+        try:
+            return str(folder.create_file(name, data))
+        except FileExistsError as exc:
+            raise Refused(f"{folder.child(name)}: already exists; nothing written") from exc
+
+
 def purge(
-    job_id: str, conversation_id: str, *, delete: bool, root: Path, store: Path, out: list[str]
+    job_id: str, conversation_id: str, *, delete: bool, root: Path, home: Path, out: list[str]
 ) -> int:
     canonical = canonical_uuid(conversation_id)
-    check_ownership(root, job_id, canonical)
-    plan = build_plan(store, canonical)
-    if not plan:
-        out.append(f"nothing to do: no stored data of {canonical} under {store}")
-        return EXIT_NOTHING
-    verb = "deleted" if delete else "would delete"
-    if not delete:
-        out.extend(
-            f"would delete {a.path}" + (f" (directory tree, {a.entries} entries)" if a.tree else "")
-            for a in plan
-        )
-        out.append("dry run: nothing deleted; pass --delete to delete")
-        return EXIT_DONE
-    removed, failed = delete_plan(plan)
-    out.extend(f"{verb} {p}" for p in removed)
+    with ExitStack() as stack:
+        results = open_results(stack, root)
+        read_done(results, job_id)  # unfinished first: its result is not even parsed
+        check_ownership(read_result(results, job_id), job_id, canonical)
+        try:
+            store = anchored.open_chain(stack, str(home), STORE_PARTS)
+        except anchored.NotFound as exc:
+            out.append(f"nothing to do: the store {exc} does not exist")
+            return EXIT_NOTHING
+        plan, absent = build_plan(store, canonical, stack)
+        out.extend(f"absent {p}" for p in absent)
+        if not plan:
+            out.append(f"nothing to do: no stored data of {canonical} under {store.path}")
+            return EXIT_NOTHING
+        if not delete:
+            out.extend(
+                f"would delete {a.path}"
+                + (f" (directory tree, {a.entries} entries)" if a.tree else "")
+                for a in plan
+            )
+            out.append("dry run: nothing deleted; pass --delete to delete")
+            return EXIT_DONE
+        anchored.checkpoint("planned", store.path)
+        removed, failed = delete_plan(plan)
+    out.extend(f"deleted {p}" for p in removed)
     out.extend(f"NOT removed {line}" for line in failed)
     if failed:
         return EXIT_FAILED
-    append_ledger(
-        root,
-        {"event": "purged", "job_id": job_id, "conversation_id": canonical, "time": now_text()},
-    )
+    try:
+        write_event(
+            root,
+            {"event": "purged", "job_id": job_id, "conversation_id": canonical, "time": now_text()},
+        )
+    except (Refused, anchored.Unsafe, OSError) as exc:
+        out.append(f"deleted, but the ledger event was not written: {exc}")
+        return EXIT_FAILED
     return EXIT_DONE
+
+
+def check_pattern(label: str, value: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise Refused(f"{label} {value!r} does not match {pattern.pattern}; nothing recorded")
+    return value
 
 
 def record(job_id: str, workspace: str, started: str, *, root: Path, out: list[str]) -> int:
-    """Append the finished job to the ledger: job, conversation, workspace, start, end, status."""
-    try:
-        data, done = read_record(root, job_id)
-    except Refused as exc:
-        # The launcher still logs the job; an unreadable result is a status, not a crash.
-        data, done = {}, f"unreadable: {exc}"
+    """Write the event of a finished job: job, conversation, workspace, start, end, status. Every field is
+    validated and bounded; a job without its `.done` marker is refused, an unreadable result gets its own event."""
+    check_job_id(job_id)
+    check_pattern("workspace", workspace, WORKSPACE)
+    check_pattern("started", started, STARTED)
+    with ExitStack() as stack:
+        results = open_results(stack, root)
+        done = read_done(results, job_id)
+        try:
+            data, event = read_result(results, job_id), "finished"
+        except Refused:
+            data, event = {}, "result_unreadable"
     conversation = data.get("conversation_id")
+    status = data.get("status")
+    code = DONE_CODE.fullmatch(done.strip())
     row = {
-        "event": "finished",
+        "event": event,
         "job_id": job_id,
-        "conversation_id": conversation if isinstance(conversation, str) else "",
+        "conversation_id": conversation
+        if isinstance(conversation, str) and is_canonical_uuid(conversation)
+        else "",
         "workspace": workspace,
         "started": started,
         "ended": now_text(),
-        "status": str(data.get("status", "UNKNOWN")),
-        "done": done.strip(),
+        "status": status if isinstance(status, str) and STATUS.fullmatch(status) else "INVALID",
+        "done_code": int(code.group(1)) if code else None,
     }
-    append_ledger(root, row)
-    out.append(f"recorded {job_id} in {ledger_path(root)}")
+    if event == "result_unreadable":
+        row["status"] = "UNREADABLE"
+    out.append(f"recorded {job_id}: {write_event(root, row)}")
     return EXIT_DONE
+
+
+def is_canonical_uuid(text: str) -> bool:
+    try:
+        canonical_uuid(text)
+    except Refused:
+        return False
+    return True
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -303,7 +361,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--job-id", required=True)
     p.add_argument("--conversation-id", required=True)
     p.add_argument("--delete", action="store_true", help="really delete; without it only list")
-    r = sub.add_parser("record", help="append a finished job to the ledger")
+    r = sub.add_parser("record", help="write the event file of a finished job")
     r.add_argument("--job-id", required=True)
     r.add_argument("--workspace", required=True)
     r.add_argument("--started", required=True)
@@ -324,11 +382,16 @@ def main(
             if env.get(WORKER_ENV_FLAG) == "1":
                 raise Refused("a worker session may not delete conversation data; nothing deleted")
             code = purge(
-                a.job_id, a.conversation_id, delete=a.delete, root=root, store=store_root(), out=out
+                a.job_id,
+                a.conversation_id,
+                delete=a.delete,
+                root=root,
+                home=account_home(),
+                out=out,
             )
         else:
             code = record(a.job_id, a.workspace, a.started, root=root, out=out)
-    except Refused as exc:
+    except (Refused, anchored.Unsafe) as exc:
         out.append(f"REFUSED: {exc}")
         code = EXIT_REFUSED
     except OSError as exc:
@@ -339,4 +402,9 @@ def main(
 
 
 if __name__ == "__main__":
+    # A path or name that the console encoding cannot show must not turn a result into a traceback.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
     raise SystemExit(main())

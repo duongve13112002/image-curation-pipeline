@@ -105,3 +105,83 @@ A non-UUID, an upper-case or braced UUID that is not canonical, a prefix of a re
 - **What was already done:** module, 61 tests, 2 guard cases, 11 mutants all killed, two `.ps1` hooks, README section, ORCHESTRATION sec. 4 step 3 and sec. 13.
 - **What the next agent must do:** review; then the PM runs `agy_purge.py purge` (dry run, then `--delete`) with the logged job IDs; older jobs have a result file but no ledger line (the tool does not need one).
 - **What must not be repeated:** do not loosen `tool_guard`; do not list the real store; do not add a prefix or glob form of the ID.
+
+## Round 1
+
+### Class sweep (written before any code change; lines are of `82a7c72`)
+
+Classes: (a) path from the environment or an unchecked ancestor; (b) check on a path, then an operation on the same path string; (c) a file under `.tmp/` opened for writing by path; (d) an `OSError` mapped to "absent".
+
+| Site | Class | Fix |
+|---|---|---|
+| `agy_purge.py:77` `store_root` = `Path.home()` (env `HOME`/`USERPROFILE`), `.gemini` never inspected | a | account home from the OS account record (`pwd` / `SHGetKnownFolderPath`), chain opened from it with every component no-follow |
+| `agy_purge.py:91-107` `kind_of` (check) and its users at `116`, `131`, `182`, `192`, `198`, `214` (operation later on the path string) | b | replaced by `anchored_fs.Dir.kind(name)` on a held directory |
+| `agy_purge.py:99-103` `kind_of` maps `MISSING_ERRNOS` (ELOOP, EBADF, ENOTDIR) and winerror 21/123/1921 to "absent" | d | `anchored_fs`: only `ENOENT` is absent, every other error is `Unsafe` with the path |
+| `agy_purge.py:120-125` `os.scandir(results)`, `134-135` `read_text` after `131` kind check | b | results folder held by handle; `Dir.read_file` opens no-follow and checks identity |
+| `agy_purge.py:161-175` `count_tree` (scandir + `kind_of` per path, recursion by path) | b | `Dir.count_entries` through held directories |
+| `agy_purge.py:206-226` `delete_plan` (`kind_of` then `remove_tree_no_follow(path)`, `unlink(path)`) | b | `Dir.remove_tree` / `Dir.unlink` relative to held directories (descriptor on POSIX, handle without delete-share on Windows) |
+| `agy_purge.py:236-240` `append_ledger`: `mkdir(parents)` + `open("a")` by path, shared file, no link check | b, c | one exclusive-create file per event below a held chain `.tmp`, `pm-state`, `agy-ledger` (no links) |
+| `agy_purge.py:133-139` `.done` read error labelled with the `.json` path | diagnostics (F7) | each file read in its own boundary |
+| `cli_worker.py:1042-1068` `remove_tree_no_follow`, `1084-1144` `purge_transcript`; `codex_backend.py:1294-1329` `session_files`, `purge_session` (`unlink(path)`) | b (reported, not fixed: out of scope) | next task can reuse `anchored_fs` |
+| `fs_links.py:28-29` `MISSING_*` used as "absent" by callers that delete | d (reported, not fixed) | deletion callers need their own policy |
+
+### Findings table (fix round 1)
+
+| Finding | Where fixed | Test |
+|---|---|---|
+| F1 store identity | `anchored_fs.os_account_home` (`pwd.getpwuid` / `SHGetKnownFolderPath`), `agy_purge.account_home`, chain `home > .gemini > antigravity-cli > folder` opened no-follow (`open_chain`) | `test_environment_variables_do_not_move_the_store`, `test_home_function_reads_the_account_record_not_the_environment`, `test_account_home_does_not_follow_the_environment`, `test_store_ancestors_and_folders_must_not_be_links[.gemini]` |
+| F2 swaps | new `anchored_fs.py` (`Dir`: held descriptor / handle, `remove_tree`, `count_entries`, `read_file`), `agy_purge.build_plan` and `delete_plan` use it | `test_parent_swapped_after_the_plan_never_reaches_the_victim`, `test_parent_swapped_before_it_is_opened_is_refused`, `test_leaf_swapped_after_the_last_check_is_never_followed`, `test_tree_entry_swapped_during_the_plan_is_refused`, `test_an_entry_that_changed_after_planning_is_not_removed`, `test_windows_held_chain_cannot_be_renamed_or_replaced`, `test_remove_tree_*`, `test_count_entries_never_enters_a_link_and_refuses_a_swap` (POSIX twin `test_posix_held_descriptor_keeps_the_original_after_a_swap`: proven by next CI run) |
+| F3 ledger links | `agy_purge.write_event` (chain `.tmp > pm-state > agy-ledger` no-follow, exclusive create) | `test_ledger_folders_that_are_links_are_refused_and_nothing_is_written_outside[pm-state, agy-ledger]`, `test_tmp_that_is_a_link_is_refused_for_the_ledger`, `test_event_file_that_is_a_link_is_refused`, `test_purge_whose_ledger_cannot_be_written_...`, bounds: `test_record_refuses_unbounded_or_malformed_fields`, `test_record_bounds_what_a_result_may_put_in_an_event`, `test_property_record_writes_only_bounded_valid_events` |
+| F5 ledger concurrency | one exclusive-create file per event (no shared file, no lock) | `test_many_processes_recording_at_once_leave_one_valid_file_per_event` (6 processes x 12 events of 40 sizes; same test on Linux in CI) |
+| F4 absence | `anchored_fs.Dir.kind`: only `ENOENT` is absent | `test_inspection_errors_other_than_missing_are_a_refusal_with_the_path[ELOOP, EBADF, ENOTDIR, EACCES, EIO, EINVAL]`, `test_a_true_enoent_is_absent_for_that_artifact_only`, `test_only_a_true_missing_entry_is_absent`, `test_denied_listing_...`, `test_denied_inspection_...` |
+| F6 record needs `.done` | `agy_purge.record` (`read_done` first; `result_unreadable` event) | `test_record_of_a_job_that_never_ran_is_refused` (replaces the ghost-succeeds test), `..._without_done_marker_is_refused`, `test_unreadable_result_of_a_finished_job_gets_its_own_event` |
+| F7 `.done` path | `read_member` reads each file in its own boundary and the message names the file | `test_done_read_error_names_the_done_file` (full path asserted) |
+| F8 ps1 exit code | new `agy-record.ps1` (`Record-AgyJob`: restores `$LASTEXITCODE`, catches, one `Write-Warning`), `exit 0` or the job code on every path of both scripts | hand run (below); no PowerShell harness exists in the repository |
+| result file link (M3) | `anchored_fs.Dir.read_file` | `test_result_file_that_is_a_directory_link_is_refused`, `test_result_file_that_is_a_file_symlink_is_refused` (skipped here: no symlink privilege; runs in CI), `test_read_file_refuses_a_link_a_swap_and_an_oversized_file` |
+| partial absence reported | `build_plan` returns absent paths, printed as `absent <path>` | `test_absent_artifacts_are_reported_one_by_one` |
+| docs | README section, ORCHESTRATION section 4 step 3 and section 13 | n/a |
+
+### Design of the anchored removal and what it guarantees
+
+- **POSIX (not run here, proven by next CI run):** descriptors, `O_NOFOLLOW | O_DIRECTORY` relative to the parent descriptor, `os.stat/unlink/rmdir/mkdir` with `dir_fd`, `os.listdir(fd)`, `fstat` identity against the entry chosen, identity re-checked before the `rmdir` of an emptied directory. `require_platform()` refuses when the `os.supports_*` sets lack these functions.
+- **Windows (run here):** each directory from the account home (or the project root) down is a handle from `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)` asking `FILE_LIST_DIRECTORY`, sharing read and write only. Verified by handle: a directory, no reparse point (any kind), final path = parent's final path + name. Held directories and ancestors cannot be renamed or deleted (experiment: winerror 32 and 5). A leaf not yet held can be swapped before its open; the open then refuses it. Operations name an entry inside a held directory and never follow a final link.
+- **Guaranteed:** only the three artifacts of the recorded conversation are removed; a link entry is removed as an entry; a swap at any moment gives a refusal or a recorded failure, never a removal outside the bound store. **Not guaranteed / residual:** the account home itself is trusted (from the OS record); a process that can write `.tmp/agy-work/_results/` can make the tool remove that one conversation; the worker marker is an environment variable. On Windows an entry between the final `kind` look and the `DeleteFileW` of a plain file can be replaced by another entry of the same folder; the call removes that entry (never follows it). Where handles or descriptors cannot be opened (a share, a file system without them) the tool refuses.
+
+### Research evidence (round 1)
+
+| Question | Source | Read raw or summary | Finding | Class |
+|---|---|---|---|---|
+| Account home independent of the environment, Windows | `.tmp/tool2/exp1.py` run in an isolated child with `USERPROFILE`, `HOME` set to a fake folder; learn.microsoft.com `SHGetKnownFolderPath`, `FOLDERID_Profile` | experiment + summary | `Path.home()` followed the variables (True); `SHGetKnownFolderPath(FOLDERID_Profile)` did not (False) and returned an existing directory | experiment |
+| Account home, POSIX | docs.python.org/3/library/pwd.html (`pwd.getpwuid(os.getuid()).pw_dir` reads the account database) | summary | independent of `$HOME`; not run here | documented (run by next CI) |
+| Open a directory without following a reparse point, and what sharing prevents (Windows) | `CreateFileW` docs (`FILE_FLAG_OPEN_REPARSE_POINT`, `FILE_FLAG_BACKUP_SEMANTICS`, share modes); `.tmp/tool2/exp1.py` | summary + experiment | with `FILE_LIST_DIRECTORY` and no `FILE_SHARE_DELETE`, `os.rename` of the held directory and of its parent failed (winerror 32, 5) and `rmdir` was blocked; an attribute-only handle (`FILE_READ_ATTRIBUTES`) did NOT block the rename, so the access mask matters | experiment |
+| Descriptor-relative removal (POSIX) | docs.python.org/3/library/os.html (`os.supports_dir_fd`, `os.supports_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `dir_fd`) | summary | the functions the module needs; the module checks the sets at run time and refuses otherwise | documented; not run here |
+| Exclusive creation | docs.python.org (`os.open` `O_CREAT | O_EXCL`; `O_NOFOLLOW`) and the tests | summary + experiment | create fails when the name exists, a directory junction included (Windows answers `PermissionError`, mapped to `FileExistsError` by `lexists`) | experiment (Windows), documented (POSIX) |
+| Concurrent mkdir of the ledger chain | the failing first concurrency run (a recorder exited 3) | experiment | `os.mkdir` of an existing folder raises `FileExistsError`; `open_chain` now tolerates it and still verifies the folder | experiment |
+
+### Configuration audit (corrections and additions, round 1)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Account home / store root (replaces the round-0 row that claimed no environment redirection) | `anchored_fs.os_account_home()` via `agy_purge.account_home()`; no option, no variable | OS account record; every component below it opened no-follow | n/a | override: `world` replaces `os_account_home`; refusal: `test_environment_variables_do_not_move_the_store`, `test_store_ancestors_and_folders_must_not_be_links` | `.gemini/antigravity-cli` artifact-bound |
+| Ledger location and format | `LEDGER_PARTS` under the project root; `new_event_name` | links refused, exclusive create | n/a | override: `test_event_file_that_is_a_link_is_refused` (name replaced); refusal: link tests above | artifact-bound |
+| Ledger field bounds: job and workspace 1-64 `[A-Za-z0-9._-]`; start 10-40 chars `[0-9T:.+Z-]`; status 1-32 `[A-Za-z0-9_.-]` else `INVALID`; `.done` code 1-9 digits; result file at most 16 MiB | `JOB_ID`, `WORKSPACE`, `STARTED`, `STATUS`, `DONE_CODE`, `MAX_RECORD_BYTES` | fullmatch, refused or `INVALID` | n/a | `test_record_refuses_unbounded_or_malformed_fields`, `test_record_bounds_what_a_result_may_put_in_an_event`, `test_read_file_refuses_a_link_a_swap_and_an_oversized_file` | protocol-bound (patterns of the agy scripts) and bound (limits keep one event below 1 KiB; stated, not a deployment choice) |
+| Absence policy | `anchored_fs.Dir.kind` | only `ENOENT` is absent | n/a | `test_a_true_enoent_is_absent_for_that_artifact_only`; refusal: the six-errno test | safety-bound |
+| Windows handle access/share masks, reparse and attribute constants | `_ACCESS`, `_SHARE`, `_OPEN_REPARSE`, `_BACKUP`, `_REPARSE_ATTR`, `_DIRECTORY_ATTR` | fixed Win32 values | n/a | mutant F2-b (share delete) killed; `test_windows_held_chain_cannot_be_renamed_or_replaced` | artifact-bound (Win32 documented values) |
+| Scheduling hook `anchored_fs.checkpoint` | none (does nothing in production) | n/a | n/a | the F2 tests replace it | test-only seam |
+
+### Mutants (round 1, on a scratch copy `.tmp/tool2/mut`, removed after; script `.tmp/tool2/mutate2.py`)
+
+10 mutants, all killed: F1-a account home read from `HOME`/`USERPROFILE` (killed by the two environment tests); F1-b `.gemini` not inspected (store opened from `.gemini`; killed); F2-a leaf reparse refusal dropped and links classed as directories (killed); F2-b held handles share delete (killed); F2-c entry kind not re-checked before removal (killed); F3-a event file not exclusive (`O_TRUNC` instead of `O_EXCL`; killed); F3-b workspace not validated (killed); F4 every inspection error read as absent (killed); F6 `.done` not required (killed); result-file-link read accepts a link (killed via the message assertion). Not run: POSIX-only mutants (no Linux host here). Equivalent-by-design note: dropping only one of the two link barriers (kind check or reparse refusal at open) survives by construction, since the other still refuses; F2-a drops both.
+
+### Checks run
+
+- `ruff format --check` (four changed Python files): `4 files already formatted`; `ruff check`: `All checks passed!` (with `tools/agent-workflow/ruff.toml`).
+- pytest through `test_slot.py`, `-n 2`: `test_anchored_fs.py`, `test_agy_purge.py`, `test_tool_guard.py`, `test_agy_lib.py`: `685 passed, 3 skipped` (skips: POSIX twin on Windows; two file-symlink tests, no symlink privilege here).
+- PowerShell by hand (`.tmp/tool2/handtest.ps1`, `powershell -File`, `$ErrorActionPreference='Stop'`, the real helper with the real recorder): failed record after an ok job: warning printed, `LASTEXITCODE` 0, process exit 0; failed record after a failed job (exit 5): warning, exit 5; missing interpreter: warning, exit 0; success: event file written (checked, then removed). `not_run`: the two real scripts end to end (they need `agy`, a workspace and a provider call); `test_agy_lib.py` passed.
+- `not_run`: any Linux or Python 3.11 run (POSIX descriptor code, symlink-file tests: proven by next CI run), the full suite (worktree rule), the real home and store.
+
+### Noticed, not done
+
+- Same class in `cli_worker.py` (`remove_tree_no_follow`, `purge_transcript`: `unlink(path)` after `is_link(path)`, `glob`/`resolve` on the projects folder) and `codex_backend.py` (`session_files`, `purge_session`): path-based check then operation. `anchored_fs` is written to be reused for the next task; `fs_links.MISSING_*` includes ELOOP/EBADF, wrong for any deletion caller.
+- Pre-existing `ruff check` I001 in `hooks/tool_monitor.py:28` (not touched).
+- `invoke-job.ps1` (out of scope) still writes no ledger line itself; `gemini-launch.ps1` records after it.
