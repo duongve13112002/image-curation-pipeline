@@ -2,7 +2,7 @@
 
 **Purpose.** Decide whether a concept is clearly visible to a person, merging the visibility check into one call. Rules for changing this stage: [VLM_VERIFIER_RULES](../rules/VLM_VERIFIER_RULES.md).
 
-**Input and output.** Representative thumbnail plus concept (`name`, `description`, sibling names from the tree when available), then `vlm_calls` with `p_a`, `p_b`, `p_c`, `p_d`, the scoring mode used and any warning.
+**Input and output.** Representative thumbnail plus concept (`keywords`, `description`, sibling keywords from the tree when available), then `vlm_calls` with `p_a`, `p_b`, `p_c`, `p_d`, the scoring mode used and any warning.
 
 **Model.** Whatever the bound backend names (`vlm.backends.<name>.model`); the repository fixes no production VLM (decision 52). The dev profile uses Qwen3.5-4B 2-bit GGUF through `llama-server` ([dev-machine](../dev-machine.md)). Thinking is off for scoring when the backend allows it.
 
@@ -26,12 +26,18 @@ A cloud provider is used only when the profile selects it and the user has set a
 
 **Decisions.** Never threshold at 0.5: models over-answer yes ([N020](../note/N020-pope.md)); calibrate on ground truth. At most `vlm.max_calls_per_cluster` calls (own concept plus at most two candidates). The four-option prompt is a PM proposal; if it does not beat a Yes/No question in experiment A3, fall back to Yes/No and a separate visibility step.
 
+**Keyword verification (decisions 79, 81; PM proposal [P], pending the user's review).** The folder is the unit of verification: the prompt carries the whole description and all keywords, and a composite `present` gives the image every keyword. Only images in band `partial` (S6; composite check not passed, multi-keyword concepts) get per-keyword verification, inside `vlm.budget_calls` and `vlm.max_calls_per_cluster`; keywords are queued by S3 keyword score, and a keyword left unverified when a cap or the budget is spent leaves the image in review, never rejected. Every per-keyword probability must be calibrated exactly like the existing output (R-006, [VLM_VERIFIER_RULES](../rules/VLM_VERIFIER_RULES.md) 3 and 6): per (mode, provider, model, prompt), on ground truth, never at 0.5. A first-token distribution is a single choice, so one generated subset cannot give a calibrated probability per keyword. Two forms are specified; `vlm.keyword_verification.form` stays `fit_from_gt` until experiment A16 chooses:
+1. `per_keyword_calls`: one call per keyword with the same four-option prompt (the keyword as the subject, the folder description as context). Calibrated with the existing machinery (`score_first_token` or `structured_answer`). Cost: up to one call per keyword per partial image.
+2. `subset_call`: one call per image, `structured_answer` returning, for each keyword, an option and a confidence, schema-validated; calibrated as its own mode with its own fit (`SCORING_FALLBACK` applies where logprobs are absent). Cost: one call, but verbal confidences are the weakest calibrated signal ([N020](../note/N020-pope.md)).
+
+A16 (on ground truth, per backend and model) compares calibration quality (reliability and the recall of gold keywords at the precision target, with intervals), call count and position bias, and picks by those numbers, not by assertion. Result: the verified keywords become the image's tags (`RETAGGED` when another concept, `KEYWORD_SUBSET` when a subset of the own keywords), and no verified keyword sends the image to review (`UNCERTAIN_CONCEPT`). Thresholds: `vlm.keyword_verification.p_min`, `fit_from_gt`. No keyword list, regular expression or per-language rule decides anything (R-032).
+
 **Compute.** Depends on the backend, which the user deploys; the client keeps up to `max_concurrency` requests in flight per backend and spreads them over the endpoints in `base_urls`. Image tokens are about one per 32x32 pixels, so thumbnails are resized to about 448 to 768 px (200 to 600 tokens) before sending.
 
 **Depends on.** S6.
 
 **Failure modes.** Yes bias and option-position bias (check by swapping the A to D order on a sample); ambiguous boundaries between B, C and D; cultural items the model does not know; reasoning left on by a backend default; a first token that is not an answer letter; verbal confidences in `structured_answer` are poorly calibrated and need their own fit; cloud quota or rate limits.
 
-**Experiments.** A2 (smoke test on the dev profile), A3 (A to D versus Yes/No), A11 (throughput against the user's backend).
+**Experiments.** A2 (smoke test on the dev profile), A3 (A to D versus Yes/No), A11 (throughput against the user's backend), A16 (per-keyword calls versus one subset call).
 
 **References.** N017, N019, N020, N049, N055, N057.

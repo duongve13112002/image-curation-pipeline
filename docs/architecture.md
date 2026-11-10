@@ -26,9 +26,9 @@ Each configured source has a root path (or URI) and a mode.
 | Mode | Grouping | Concepts | Stages that run |
 | --- | --- | --- | --- |
 | `free_style` | none; folder names ignored | none from names | S0, S1, S2, S4, S5, S8, S9 (quality, duplicates, safety); S3, S6 and S7 skip concept checks |
-| `folder` | the folder that directly holds images is one concept | text file in the folder (optional; line 1 name, then description), else the mapping CSV row, else the folder name | all stages |
+| `folder` | the folder that directly holds images is one concept | text file in the folder (optional; line 1 one or more keywords split on `input.folder_mode.keyword_separator`, default `\|`; then one description covering all of them), else the mapping CSV row, else the folder name (one keyword, never split) | all stages |
 
-Mapping CSV (folder mode): UTF-8; column 1 folder name, column 2 proper name (optional, `input.folder_mode.concept_csv.name_column_enabled`), column 3 detailed description; any language; matched after Unicode NFC and trimming; unmatched folders fall back to their name and appear in the report. When a text file and a CSV row disagree, the text file wins and the conflict is reported. Sources of different modes can be mixed in one run; duplicates are found across all of them.
+Mapping CSV (folder mode): UTF-8; column 1 folder name, column 2 keywords (optional, `input.folder_mode.concept_csv.name_column_enabled`; one or more, split on the same separator as the text file), column 3 detailed description; any language; matched after Unicode NFC and trimming; unmatched folders fall back to their name and appear in the report. A concept with several keywords is one composite concept: the folder stays the unit of verification against the whole description, a kept image gets every keyword it shows as its own tag, and the same keyword text in several folders is one tag (decisions 79, 81; [contracts](../contracts/README.md#tags)). When a text file and a CSV row disagree, the text file wins and the conflict is reported. Sources of different modes can be mixed in one run; duplicates are found across all of them.
 
 ## Flow
 
@@ -80,7 +80,7 @@ Decode once and reuse thumbnails (decode is the costliest CPU step). Hash, SSCD 
 
 ## Outcomes
 
-Every occurrence ends with one outcome (`keep`, `no_match`, `review`, `reject`, `duplicate`, `non_image`, `invalid`), tags, flags and reason codes; the full enums and the outcome-to-`remove` table are in [contracts](../contracts/README.md#enums), the decision logic in [S8](stages/S8-policy.md). Tags are concept names verbatim (decision 68); free-style rows have none.
+Every occurrence ends with one outcome (`keep`, `no_match`, `review`, `reject`, `duplicate`, `non_image`, `invalid`), tags, flags and reason codes; the full enums and the outcome-to-`remove` table are in [contracts](../contracts/README.md#enums), the decision logic in [S8](stages/S8-policy.md). A tag is one keyword verbatim (decisions 68, 79); free-style rows have none.
 
 Two tracks stay separate: the concept track and the suitability track (watermark, text, NSFW, quality, AI). An **export profile** (S9) decides which flags set `remove`, so a policy change needs no rerun.
 

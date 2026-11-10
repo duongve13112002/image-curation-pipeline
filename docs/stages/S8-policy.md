@@ -13,10 +13,11 @@
 
 | Own concept | Other concepts | Outcome, tags, reason |
 | --- | --- | --- |
-| present | none present, or only parent-child or related ones | `keep`, tags = {own} |
-| present | other present concepts that the tree allows together | `keep`, tags = own plus others (up to `concepts.max_tags`, highest `p_present` first), `MULTI_CONCEPT` |
+| present | none present, or only parent-child or related ones | `keep`, tags = every keyword of the own concept |
+| present | other present concepts that the tree allows together | `keep`, tags = the own concept's keywords plus the others' (distinct keyword texts, up to `concepts.max_tags`, highest `p_present` first), `MULTI_CONCEPT` |
 | absent | one or more others present (strong evidence and VLM yes) | `keep`, tags = the present ones, `RETAGGED` |
 | absent | none present | `no_match`, empty tags, `NO_MATCH` |
+| partial (several keywords, composite not present) | per-keyword evidence (S6 scores, S7 verifier) | `keep`, tags = the keywords verified present, `KEYWORD_SUBSET`; a verified keyword of another concept gives `RETAGGED`; none verified, or budget spent: review (`UNCERTAIN_CONCEPT`), never `reject` or `no_match` |
 | uncertain | any | to the review queue (`UNCERTAIN_CONCEPT`) |
 
 5. **Free-style:** steps 1 to 3 only; no tags.
@@ -30,7 +31,7 @@
 
 **Hand-off.** `review-export` writes batches; the orchestrator gives each batch to an agent CLI (PM_POLICY sections 1 and 2); verdicts come back as Parquet and `decide` imports them ([execution](../execution.md#agent-review-hand-off-decision-72)).
 
-**Verdicts.** `keep` (with tags chosen from the run's concept names; a verdict is final evidence, the strong-evidence rule does not apply), `reject` (`REVIEW_REJECT`), `unsure`, `refused` (the provider declined the image, warning `PROVIDER_REFUSED`). `unsure`, `refused` and items left when every provider's quota is out stay `review` with `UNRESOLVED_REVIEW`; the export profile keeps them by default (decision 65).
+**Verdicts.** `keep` (with tags chosen from the run's keywords; a verdict is final evidence, the strong-evidence rule does not apply), `reject` (`REVIEW_REJECT`), `unsure`, `refused` (the provider declined the image, warning `PROVIDER_REFUSED`). `unsure`, `refused` and items left when every provider's quota is out stay `review` with `UNRESOLVED_REVIEW`; the export profile keeps them by default (decision 65).
 
 **Rules.** A batch with verdicts is never re-sent; an agent never judges a scenario item whose answer key it wrote (R-007); a sample of batches goes to a second agent of another family (`review.cross_family_check_fraction`).
 

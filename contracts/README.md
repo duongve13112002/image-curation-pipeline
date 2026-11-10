@@ -7,7 +7,7 @@ The single specification of identities, tables, enums and the manifest. No schem
 | Name | Meaning |
 | --- | --- |
 | `source_id` | id of a configured input source (`input.sources[].id`) |
-| `relative_path` | path of the file relative to its source root, forward slashes, kept byte for byte (no Unicode normalisation; NFC is used only to match concept names) |
+| `relative_path` | path of the file relative to its source root, forward slashes, kept byte for byte (no Unicode normalisation; NFC is used only to match concept names and keywords) |
 | `occurrence_id` | `(source_id, relative_path)`: one file at one place. Key of `files`, `decisions`, `review_queue`, `agent_reviews` and the manifest |
 | `content_id` | `sha256:<hex>` of the file bytes. Key of everything computed from pixels (`features`, embeddings, `scores`, `concept_scores`, `vlm_calls`): identical files are processed once |
 | `concept_id` | in folder mode, `(source_id, folder relative path)` of the folder that directly holds the images; files directly in a source root belong to the concept named by the root folder |
@@ -23,13 +23,14 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 | `files` | `occurrence_id` | `content_id`, `folder`, `size_bytes`, `format`, `status` (`ok`, `non_image`, `corrupt`, `truncated`, `animated`, `too_large`), `mime_declared`, `magic`, `width`, `height`, `mode`, `n_frames`, `exif_orientation` | S0/S1 |
 | `features` | `content_id` | `phash144`, `blur_lap`, `tenengrad`, `brightness_mean`, `brightness_std`, `entropy`, `zero_variance`, `jpeg_q_est`, `bytes_per_pixel`, `aspect`, `ai_meta_source`, `thumb_shard`, `thumb_offset` | S0/S1 |
 | `scores` (long) | `content_id`, `signal`, `model_id` | `value`, `extra` (JSON); signals `iqa`, `nsfw_level`, `nudenet`, `watermark_p`, `text_area_ratio`, `image_type`, `ai_detected_p` | S2c |
-| `concepts` | `concept_id` | `name` (the tag text), `name_source` (`text_file`, `csv`, `folder_name`), `description`, `text_hash`, `health` (`coherence`, `healthy`) | S3 |
+| `concepts` | `concept_id` | `keywords[]` (ordered, one or more; each is one tag text), `keywords_source` (`text_file`, `csv`, `folder_name`), `keyword_problems[]` (dropped empty or duplicate pieces, fallbacks taken), `description`, `text_hash`, `health` (`coherence`, `healthy`) | S3 |
 | `concept_stats` | `concept_id`, `model_id` | `median`, `mad` of image-to-concept similarity over all images (for z-scores of any concept) | S3 |
 | `concept_scores` | `content_id`, `model_id` | `topk_concept_ids[]`, `topk_scores[]`, `topk_z[]` (K = min(`concepts.top_k`, number of concepts)), `proto_cos_own` | S3 |
+| `keyword_scores` | `content_id`, `concept_id`, `keyword_index`, `model_id` | `score`, `z`, `rank` of the keyword's own text embedding against the image, for the keywords of the own concept and of each top-K concept that has several keywords; `z` uses that keyword's own statistics over all images | S3 |
 | `concept_relations` | `a`, `b` | `relation` (`same`, `parent`, `child`, `sibling`, `related`, `unrelated`), `source` (`model`, `agent`, `user`), `confidence` | S3 |
 | `dup_edges`, `clusters` | `a`, `b` / `content_id` | `kind` (`exact`, `near`, `possible`), `phash_dist`, `sscd_cos`; `cluster_id`, `is_rep`, `rep_occurrence_id` | S4 |
 | `flags` | `content_id`, `flag` | `level`, `action` (`flag`, `review`, `reject`), `signal_value` | S5 |
-| `routing` | `cluster_id` | `band` (`present`, `absent`, `uncertain`, `general_only`), `candidates[]` with `p_present` per (concept) | S6 |
+| `routing` | `cluster_id` | `band` (`present`, `absent`, `uncertain`, `partial`, `general_only`), `candidates[]` with `p_present` per (concept), `keyword_p[]` per keyword for the own concept in band `partial` | S6 |
 | `vlm_calls` | `call_id` | `content_id`, `concept_id`, `prompt_id`, `provider`, `model_id`, `scoring_mode` (`score_first_token`, `structured_answer`), `p_a`..`p_d`, `incomplete_letters`, `warnings[]`, `request_hash`, `latency_ms` | S7 |
 | `decisions` | `occurrence_id`, `run_id` | `outcome`, `tags[]`, `flags[]`, `reasons[]`, `config_hash` | S8 |
 | `review_queue`, `agent_reviews` | `occurrence_id`, `batch_id` | `queue_reason`; per verdict `agent`, `model`, `effort`, `prompt_id`, `verdict`, `tags[]`, `reason`, `reviewed_at` | S8, agent review |
@@ -42,7 +43,7 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 
 | Outcome | Meaning | `remove` (export profile defaults) |
 | --- | --- | --- |
-| `keep` | kept; `tags` may hold one or several concepts (none in free-style) | `false` |
+| `keep` | kept; `tags` may hold one or several keywords (none in free-style) | `false` |
 | `no_match` | folder mode: no concept is present | `export.remove.no_match`, default `false` (kept with empty tags, decision 66) |
 | `review` | still unresolved after agent review (`unsure`, `refused`, or not reviewed because quota ran out) | `export.remove.unresolved_review`, default `false` (decision 65) |
 | `reject` | a soft filter at action `reject`, a reviewed reject, or an absent concept with two independent signals and no other concept | `true` |
@@ -54,7 +55,7 @@ Only the export profile computes `remove` (S9), from the outcome and optionally 
 
 **Flags** (`flags.flag`): `watermark_slight`, `watermark_medium`, `watermark_obvious`, `text_heavy`, `screenshot_document`, `nsfw_suggestive`, `nsfw_explicit`, `ai_metadata`, `ai_detected`, `low_quality`, `blur`, `over_compressed`, `too_large`, `multi_frame` (non-animated multi-frame formats: first frame used), `possible_dup`. Each filter maps its levels to an action in the profile (`filters.<name>.actions`).
 
-**Reason codes** (`decisions.reasons`): `NON_IMAGE`, `CORRUPT`, `TRUNCATED`, `ANIMATED`, `ZERO_VARIANCE`, `TOO_SMALL`, `EXACT_DUP`, `NEAR_DUP`, `NO_MATCH`, `RETAGGED`, `MULTI_CONCEPT`, `UNCERTAIN_CONCEPT`, `FOLDER_UNHEALTHY`, `WATERMARK`, `TEXT_HEAVY`, `NSFW`, `AI_METADATA`, `AI_DETECTED`, `LOW_QUALITY`, `REVIEW_REJECT`, `UNRESOLVED_REVIEW`.
+**Reason codes** (`decisions.reasons`): `NON_IMAGE`, `CORRUPT`, `TRUNCATED`, `ANIMATED`, `ZERO_VARIANCE`, `TOO_SMALL`, `EXACT_DUP`, `NEAR_DUP`, `NO_MATCH`, `RETAGGED`, `KEYWORD_SUBSET`, `MULTI_CONCEPT`, `UNCERTAIN_CONCEPT`, `FOLDER_UNHEALTHY`, `WATERMARK`, `TEXT_HEAVY`, `NSFW`, `AI_METADATA`, `AI_DETECTED`, `LOW_QUALITY`, `REVIEW_REJECT`, `UNRESOLVED_REVIEW`.
 
 **Warnings** (`vlm_calls.warnings`, run reports): `SCORING_FALLBACK`, `PARAM_UNSUPPORTED`, `PROVIDER_REFUSED`, `QUOTA_EXHAUSTED`.
 
@@ -62,7 +63,13 @@ Only the export profile computes `remove` (S9), from the outcome and optionally 
 
 ## Tags
 
-The tag of a concept is its `name`, verbatim: line 1 of the concept text file, else the CSV name column (when `name_column_enabled`), else the folder name (decision 68). No translation, no parent added (a present child does not add its parent). Tags of `same` concepts stay separate names. Free-style occurrences have no tags. A tag containing `export.tag_separator` is refused when the manifest is built, naming the concept.
+A concept has an ordered list of one or more **keywords**; a tag is one keyword, verbatim (decisions 68, 79, 81). Sources, in order (R-013): line 1 of the concept text file, else the CSV name column (when `name_column_enabled`), else the folder name. Text-file line 1 and the CSV name column are split on `input.folder_mode.keyword_separator` (default `|`, one value for both); each piece is trimmed and otherwise kept verbatim; the folder name is one keyword and is never split. Keywords are compared after Unicode NFC only (no case or accent folding, which would be a per-language rule). The same keyword text in several folders is one tag; each folder keeps its own description and its own verification. No translation, no parent added (a present child does not add its parent). Tags of `same` concepts stay separate names. Free-style occurrences have no tags.
+
+Example: `info.txt` line 1 `Áo bà ba | Nón lá | Khăn rằn` gives keywords `["Áo bà ba", "Nón lá", "Khăn rằn"]`; a kept image of that folder that shows all three has `decisions.tags` = those three, and the manifest `tags` = `Áo bà ba,Nón lá,Khăn rằn` with the default `export.tag_separator`.
+
+**Data problems** in one concept file never stop a run (PM proposal, pending the user's review): an empty piece (two separators in a row, or a trailing one) is dropped; an exact duplicate (after NFC and trimming) keeps its first occurrence; both are listed in `concepts.keyword_problems` and the concept report. When no keyword remains, the next source applies (CSV row, then folder name) and the report says so.
+
+**Configuration problems** are refused: `input.folder_mode.keyword_separator` missing or empty, or equal to `export.tag_separator`, is refused when the profile is loaded. A keyword that contains `export.tag_separator` is refused when concepts are loaded (S3 concept loading, before any GPU work), with the list of every offending concept and keyword, so the manifest could not be corrupted later.
 
 ## Manifest (S9)
 
@@ -72,7 +79,7 @@ The tag of a concept is its `name`, verbatim: line 1 of the concept text file, e
 | --- | --- | --- |
 | `relative_path` | string | as in Identity |
 | `remove` | bool | from the export profile |
-| `tags` | string | tags joined by `export.tag_separator` (default `,`), empty when none |
+| `tags` | string | the kept keywords of the occurrence, joined by `export.tag_separator` (default `,`) in the order of `decisions.tags`, empty when none |
 | `outcome`, `reasons`, `content_id`, `run_id`, `config_hash` | string, list | optional (`export.extra_columns`) |
 
 ## Schemas

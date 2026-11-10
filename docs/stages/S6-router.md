@@ -10,13 +10,14 @@
 - *present:* own concept `p_present >= router.present_p_min`, chosen so the precision of "present" on ground truth meets `router.precision_target`.
 - *absent:* own concept `p_present <= router.absent_p_max` **and** the prototype signal agrees (two independent signals).
 - *uncertain:* everything else.
+- *partial (concepts with several keywords only, decisions 79, 81):* the composite check did not give `present`. An absent band from the composite alone would lose an image that shows only some keywords (R-001), so the per-keyword evidence decides first: the same calibrator, fitted per keyword on the S3 `keyword_scores` features, gives a per-keyword `p_present`; a keyword with `p_present >= router.keyword_present_p_min` is present, and the image is routed with that verified-by-score subset. If no keyword is present by score the cluster still goes to S7 in this band, under the call budget; the cluster is never absent by the composite alone. Concepts with one keyword keep the three bands above.
 - *candidates:* other concepts with `p_present >= router.candidate_p_min`, after removing parent-child and related pairs; they go to S7 with the cluster.
 
 **Budget.** The VLM queue is ordered by uncertainty and served by concurrent requests; when `vlm.budget_calls` is spent the rest goes to agent review. A cluster of an unhealthy folder skips per-image VLM calls and goes to folder review.
 
 **Compute.** CPU.
 
-**Depends on.** S3, S4, S5. All thresholds are `fit_from_gt`.
+**Depends on.** S3, S4, S5. All thresholds, including `router.keyword_present_p_min`, are `fit_from_gt`.
 
 **Failure modes.** Thresholds fitted on a small ground truth are biased; the likely-absent band is inflated when the embedding is weak for local keywords, which pushes more images to the VLM (cheaper than wrong rejects); the share of clusters in the middle band is currently unknown.
 
