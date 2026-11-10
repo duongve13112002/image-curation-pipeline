@@ -19,7 +19,7 @@ Release 0.2, 2026-11-10. **This file is the single rule source** for Claude Code
 - Analyse behaviour, inputs/outputs, constraints, acceptance criteria, risks and missing information first; give a short analysis and a plan with reasons.
 - Never silently guess product semantics, edit permissions, model identity, API behaviour or deployment settings; ask, and meanwhile do only independent, clear work.
 - **Step 0:** every task not marked `trivial` starts with the template's Step 0 (unknowns, at most 5 ranked questions, a plan with a checkable finish line). A file-changing task then stops until its plan is read; read-only roles continue.
-- **User away: never block.** Take the conservative reversible choice, log it in `tasks/STATUS.md` as "PM decision pending user review", ask in chat, continue. Only a plan the user must read waits.
+- **User away (the default, decision 78): never block.** Take the conservative reversible choice, log it in `tasks/STATUS.md` as "PM decision pending user review", ask in chat, continue. Only a plan the user must read waits.
 - **Check settled points first:** before asking, search `tasks/DECISIONS_INDEX.md`, `tasks/STATUS.md` and `recall.py search`; never re-ask a settled point.
 
 ## 3. Research and evidence
@@ -34,7 +34,7 @@ Release 0.2, 2026-11-10. **This file is the single rule source** for Claude Code
 - **Install nothing outside the project.** Python packages go only into the project `.venv` (`python -m pip` there); never system, user-site, global (`pip --user`, `npm -g`, `pipx`) or another project's packages, and never system tools (`apt`, `winget`, `choco`, `brew`, installers, drivers). A missing tool or runtime is reported to the user, never installed outside the root. Production model servers are not part of this repository: the VLM runs on the user's own backend or a cloud provider (decision 51). CPU and GPU dependency profiles stay separate; never fabricate a lockfile ([docs/dependencies-and-environments.md](docs/dependencies-and-environments.md)).
 - **Windows and Linux are supported.** Shared logic embeds no OS-specific separators, shell syntax, signals or temp behaviour; native artifacts name their platform.
 - Worktrees, builds, CI, temp cleanup, GPU scaling: read [docs/rules/PLATFORM_GPU_RULES.md](docs/rules/PLATFORM_GPU_RULES.md) first.
-- CI: Ubuntu on every code push; Windows plus Ubuntu by manual dispatch at feature completion and before release; hardware-specific tests are `not_run` where unavailable.
+- CI (decisions 75-77): every run covers `ubuntu-latest` and `windows-latest` and the whole suite; the repository is public only while a run is in progress and private again after it, green or red; defects CI reveals in this repository's code are fixed unasked; hardware-specific tests are `not_run` where unavailable.
 
 ## 5. Complete, configurable behaviour
 
@@ -100,7 +100,7 @@ Release 0.2, 2026-11-10. **This file is the single rule source** for Claude Code
 ## 11. Commit and push
 
 - The orchestrator commits and pushes (workers never do). Before committing: inspect the diff, confirm no secrets or model files; push to the configured remote and branch (`git.integration_branch` in [.agents/project.json](.agents/project.json)). With no remote configured, commit locally and say so; never claim a push.
-- Never guess the remote, create a public repository, change visibility, force-push, rewrite shared history or bypass protection. Missing destination or permission: ask, record the blocker.
+- Never guess the remote, create a public repository, change visibility (except the CI toggle of decision 75, which always ends private), force-push, rewrite shared history or bypass protection. Missing destination or permission: ask, record the blocker.
 - Commit messages are English with no `Co-Authored-By:` trailer or automatic agent attribution; never falsify the author.
 
 ## 12. Start and finish
