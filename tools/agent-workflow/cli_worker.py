@@ -1020,27 +1020,47 @@ def remove_entry(
     try:
         action()
     except OSError as exc:
-        failed.append(f"{path}: {exc.__class__.__name__}: {exc}")
+        failed.append(failure_line(path, exc))
         return False
     removed.append(path)
     return True
 
 
+def failure_line(path: object, exc: BaseException) -> str:
+    return f"{path}: {exc.__class__.__name__}: {exc}"
+
+
+def entry_kind(path: Path) -> str:
+    """`link` (symlink or junction), `dir` or `file`. Cleanup and scan code only: an inspection error (permission,
+    I/O) propagates from here and the caller records that entry as failed, leaves it untouched and goes on. A guard
+    does the opposite: it refuses on the same error (`codex_hooks.no_links`)."""
+    if is_link(path):
+        return "link"
+    return "dir" if path.is_dir() else "file"
+
+
 def remove_tree_no_follow(path: Path, removed: list[Path], failed: list[str]) -> bool:
     """Delete a directory tree; a nested link or junction is removed itself, its target is never entered.
-    Failures are collected in `failed`; a directory with a failed child is kept. True when `path` is gone."""
+    Failures are collected in `failed` (an entry that cannot be inspected is one of them and is never entered or
+    removed); a directory with a failed child is kept. True when `path` is gone."""
     try:
         with os.scandir(path) as it:
             children = [Path(e.path) for e in it]
     except OSError as exc:
-        failed.append(f"{path}: {exc.__class__.__name__}: {exc}")
+        failed.append(failure_line(path, exc))
         return False
     clean = True
     for child in children:
-        if is_link(child):
+        try:
+            kind = entry_kind(child)
+        except OSError as exc:
+            failed.append(failure_line(child, exc))
+            clean = False
+            continue
+        if kind == "link":
             # a junction is dropped as a directory entry, its target stays
             ok = remove_entry(child, lambda child=child: remove_link(child), removed, failed)
-        elif child.is_dir():
+        elif kind == "dir":
             ok = remove_tree_no_follow(child, removed, failed)
         else:
             ok = remove_entry(child, child.unlink, removed, failed)
@@ -1083,22 +1103,43 @@ def purge_transcript(
     base = (projects if projects is not None else CLAUDE_PROJECTS).resolve()
     removed: list[Path] = []
     protected = protected_project_slugs()
-    for folder in sorted(p for p in base.glob("*") if p.is_dir() and not is_link(p)):
-        if folder.resolve().parent != base:
+    # An entry that cannot be inspected is recorded in `failed`, left untouched, and the scan goes on.
+    try:
+        candidates = sorted(base.glob("*"))
+    except OSError as exc:
+        failed.append(failure_line(base, exc))
+        return removed
+    for folder in candidates:
+        try:
+            if not folder.is_dir() or is_link(folder) or folder.resolve().parent != base:
+                continue
+        except OSError as exc:
+            failed.append(failure_line(folder, exc))
             continue
         before = len(removed)
         log = folder / f"{canonical}.jsonl"
-        if log.is_file() and not is_link(log):
+        try:
+            is_log = log.is_file() and not is_link(log)
+            session_dir = folder / canonical
+            is_session_dir = session_dir.is_dir() and not is_link(session_dir)
+        except OSError as exc:
+            failed.append(failure_line(folder, exc))
+            continue
+        if is_log:
             remove_entry(log.resolve(), log.unlink, removed, failed)
-        session_dir = folder / canonical
-        if session_dir.is_dir() and not is_link(session_dir):
+        if is_session_dir:
             remove_tree_no_follow(session_dir, removed, failed)
-        if (
-            len(removed) > before
-            and folder.name.lower() not in protected
-            and folder.name != "memory"
-            and not any(folder.iterdir())
-        ):
+        try:
+            emptied = (
+                len(removed) > before
+                and folder.name.lower() not in protected
+                and folder.name != "memory"
+                and not any(folder.iterdir())
+            )
+        except OSError as exc:
+            failed.append(failure_line(folder, exc))
+            continue
+        if emptied:
             remove_entry(folder, folder.rmdir, removed, failed)
     return removed
 
@@ -1398,15 +1439,25 @@ def clean_scratch(cx: dict[str, Any], cwd: str, drop_directory: bool = False) ->
         return [f"{problem}; not removed"]
     scratch = Path(cx["scratch"])
     failed: list[str] = []
-    if not scratch.exists() and not is_link(scratch):
-        return failed
     marker = sibling("codex_backend").SCRATCH_WORKER_MARKER
-    for entry in sorted(scratch.iterdir()):
+    # An entry that cannot be inspected is recorded in `failed`, never entered or removed; the others are cleaned.
+    try:
+        if not scratch.exists() and not is_link(scratch):
+            return failed
+        entries = sorted(scratch.iterdir())
+    except OSError as exc:
+        return [failure_line(scratch, exc)]
+    for entry in entries:
         if entry.name == marker:
             continue
-        if is_link(entry):  # dropped as an entry, its target is never entered
+        try:
+            kind = entry_kind(entry)
+        except OSError as exc:
+            failed.append(failure_line(entry, exc))
+            continue
+        if kind == "link":  # dropped as an entry, its target is never entered
             remove_entry(entry, lambda entry=entry: remove_link(entry), [], failed)
-        elif entry.is_dir():
+        elif kind == "dir":
             remove_tree_no_follow(entry, [], failed)
         else:
             remove_entry(entry, entry.unlink, [], failed)
@@ -1452,7 +1503,11 @@ def run_codex_turn(
     started = time.monotonic()
     rc = launch_turn(name, worker, cmd, env, log, timeout_minutes, stdin_file=prompt_file)
     seconds = time.monotonic() - started
-    leftovers = clean_scratch(cx, worker["cwd"])
+    try:
+        leftovers = clean_scratch(cx, worker["cwd"])
+    except Exception as exc:
+        # Whatever cleanup does, the result, usage, registry and ledger below still run; the abort is reported.
+        leftovers = [f"scratch cleanup aborted: {failure_line(cx.get('scratch'), exc)}"]
     if leftovers:
         print("WARNING: scratch not fully removed: " + "; ".join(leftovers), file=sys.stderr)
     parsed = backend.parse_log(log.read_text(encoding="utf-8", errors="replace"))

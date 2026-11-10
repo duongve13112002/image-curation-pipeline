@@ -2385,3 +2385,136 @@ def test_the_fake_codex_double_is_labelled_and_never_real() -> None:
         [sys.executable, "-B", str(FAKE)], capture_output=True, text=True, check=False
     )
     assert done.returncode != 0  # without a plan it cannot do anything
+
+
+# ---- cleanup and scans: an entry that cannot be inspected is recorded, never aborts (F5) ----------------------------
+
+REAL_LSTAT = os.lstat
+
+
+def deny_lstat(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    """Inject a PermissionError into `lstat` of the entries with these names (a double, not a real ACL)."""
+
+    def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path).name in names:
+            raise PermissionError(13, "denied by test")
+        return REAL_LSTAT(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def test_clean_scratch_records_an_uninspectable_entry_and_cleans_the_others(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cx = scratch_of(world)
+    scratch = cb.prepare_scratch(cx, world.cwd)
+    (scratch / "a-denied.txt").write_text("x", encoding="utf-8")
+    (scratch / "m-dir").mkdir()
+    (scratch / "m-dir" / "inner.txt").write_text("x", encoding="utf-8")
+    (scratch / "z-ok.txt").write_text("x", encoding="utf-8")
+    deny_lstat(monkeypatch, "a-denied.txt")
+    failed = cw.clean_scratch(cx, str(world.cwd))
+    assert len(failed) == 1 and "a-denied.txt" in failed[0] and "PermissionError" in failed[0]
+    assert (scratch / "a-denied.txt").exists()  # never touched
+    assert not (scratch / "z-ok.txt").exists() and not (scratch / "m-dir").exists()
+    # A retire keeps the directory while something is left in it.
+    assert cw.clean_scratch(cx, str(world.cwd), drop_directory=True)
+    assert scratch.is_dir()
+
+
+def test_clean_scratch_records_an_unreadable_scratch_directory(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cx = scratch_of(world)
+    scratch = cb.prepare_scratch(cx, world.cwd)
+
+    def no_iterdir(self: Path) -> Any:
+        raise PermissionError(13, "denied by test")
+
+    monkeypatch.setattr(Path, "iterdir", no_iterdir)
+    failed = cw.clean_scratch(cx, str(world.cwd))
+    assert len(failed) == 1 and str(scratch) in failed[0]
+
+
+def test_the_recursive_removal_records_an_uninspectable_child_and_keeps_its_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    for name in ("a-denied.txt", "z-ok.txt"):
+        (tree / name).write_text("x", encoding="utf-8")
+    (tree / "sub" / "b-denied.txt").write_text("x", encoding="utf-8")
+    (tree / "sub" / "c-ok.txt").write_text("x", encoding="utf-8")
+    deny_lstat(monkeypatch, "a-denied.txt", "b-denied.txt")
+    removed: list[Path] = []
+    failed: list[str] = []
+    assert cw.remove_tree_no_follow(tree, removed, failed) is False
+    assert sorted(Path(line.split(": ")[0]).name for line in failed) == [
+        "a-denied.txt",
+        "b-denied.txt",
+    ]
+    assert (tree / "a-denied.txt").exists() and (tree / "sub" / "b-denied.txt").exists()
+    assert not (tree / "z-ok.txt").exists() and not (tree / "sub" / "c-ok.txt").exists()
+    assert tree.is_dir() and (tree / "sub").is_dir()  # a directory with a failed child is kept
+
+
+def test_a_finished_turn_is_recorded_when_scratch_cleanup_cannot_inspect_an_entry(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.plan(turns=[{"thread_id": THREAD_A, "usage": USAGE_1, "mode": "leave_scratch"}])
+    deny_lstat(monkeypatch, "left-behind.txt")
+    assert world.start() == 0
+    entry = world.entry()
+    assert entry["status"] == "idle" and entry["turns"] == 1  # not left busy
+    assert world.ledger()[0]["result"] == "ok"
+    assert (cw.JOBS / "w1" / "001.result.md").is_file()
+    err = capsys.readouterr().err
+    assert (
+        "scratch not fully removed" in err and "left-behind.txt" in err
+    )  # reported, not swallowed
+    left = Path(entry["codex"]["scratch"])
+    assert (
+        left / "tmp" / "left-behind.txt"
+    ).exists()  # the fake's TEMP is `<scratch>/tmp`; never touched
+
+
+def test_a_finished_turn_is_recorded_even_when_scratch_cleanup_raises(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.plan(turns=[{"thread_id": THREAD_A, "usage": USAGE_1}])
+
+    def aborts(*_args: Any, **_kwargs: Any) -> list[str]:
+        raise OSError(5, "cleanup aborted by test")
+
+    monkeypatch.setattr(cw, "clean_scratch", aborts)
+    assert world.start() == 0
+    assert world.entry()["status"] == "idle" and len(world.ledger()) == 1
+    assert (cw.JOBS / "w1" / "001.result.md").is_file()
+    assert "scratch cleanup aborted" in capsys.readouterr().err
+
+
+def test_the_codex_session_scan_records_an_uninspectable_directory_and_goes_on(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine = put_session(world.home, ["x"], THREAD_A)
+    hidden = world.home / "sessions" / "2026" / "11" / "06"
+    hidden.mkdir(parents=True)
+    behind = hidden / f"rollout-2026-11-06T09-00-00-{THREAD_A}.jsonl"
+    behind.write_text("x", encoding="utf-8")
+    deny_lstat(monkeypatch, "06")
+    failed: list[str] = []
+    assert cb.purge_session(world.home, THREAD_A, failed) == [mine]
+    assert len(failed) == 1 and failed[0].startswith(str(hidden)) and "PermissionError" in failed[0]
+    assert behind.exists()  # never entered, never removed
+    with pytest.raises(PermissionError):  # without a report list the error is not hidden
+        cb.session_files(world.home, THREAD_A)
+
+
+def test_the_codex_session_scan_records_an_uninspectable_sessions_root(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put_session(world.home, ["x"], THREAD_A)
+    deny_lstat(monkeypatch, "sessions")
+    failed: list[str] = []
+    assert cb.purge_session(world.home, THREAD_A, failed) == []
+    assert len(failed) == 1 and "sessions" in failed[0]

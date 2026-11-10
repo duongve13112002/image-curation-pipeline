@@ -1283,21 +1283,35 @@ def attribute_usage(
     return delta, "aggregate", unreported_turns
 
 
-def session_files(home: Path, thread_id: str) -> list[Path]:
-    """The rollout file(s) `sessions/**/rollout-<timestamp>-<thread id>.jsonl` of exactly this thread id."""
+def session_files(home: Path, thread_id: str, failed: list[str] | None = None) -> list[Path]:
+    """The rollout file(s) `sessions/**/rollout-<timestamp>-<thread id>.jsonl` of exactly this thread id.
+    An entry that cannot be inspected (permission, I/O) is appended to `failed` and skipped, never entered or
+    listed; the scan goes on. With `failed` None such an error propagates."""
+
+    def inspect(path: Path, test: Callable[[Path], bool]) -> bool:
+        try:
+            return test(path)
+        except OSError as exc:
+            if failed is None:
+                raise
+            failed.append(f"{path}: {exc.__class__.__name__}: {exc}")
+            return False
+
     if not THREAD_ID.fullmatch(thread_id):
         return []
     sessions = home / "sessions"
-    if not sessions.is_dir() or is_link(sessions):
+    if not inspect(sessions, lambda p: p.is_dir() and not is_link(p)):
         return []
     found: list[Path] = []
     for folder, dirs, files in os.walk(sessions, followlinks=False):
-        dirs[:] = [d for d in dirs if not is_link(Path(folder, d))]
+        # `inspect` is False for a link and for an uninspectable directory alike: neither is entered.
+        dirs[:] = [d for d in dirs if inspect(Path(folder, d), lambda p: not is_link(p))]
         for file in files:
             match = ROLLOUT.fullmatch(file)
             path = Path(folder, file)
-            if match and match["id"] == thread_id and path.is_file() and not path.is_symlink():
-                found.append(path)
+            if match and match["id"] == thread_id:
+                if inspect(path, lambda p: p.is_file() and not p.is_symlink()):
+                    found.append(path)
     return sorted(found)
 
 
@@ -1311,7 +1325,7 @@ def purge_session(home: Path, thread_id: str, failed: list[str] | None = None) -
     if not thread_id or canonical != thread_id:
         refuse(f"thread id {thread_id!r} is not a canonical UUID; nothing deleted")
     removed: list[Path] = []
-    for path in session_files(home, thread_id):
+    for path in session_files(home, thread_id, failed):
         try:
             path.unlink()
         except OSError as exc:

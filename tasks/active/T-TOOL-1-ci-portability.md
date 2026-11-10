@@ -209,3 +209,54 @@ X1 drop the symlink-mode branch; X2 any tag is a junction; X3 unreported tag is 
 - `purge_tmp._is_link` still answers "any reparse point" (not part of this task's call sites; its `_remove_link` tries `rmdir` then `unlink`, so a file is removed). Aligning it with `fs_links` is a separate change to a guard.
 - The pre-existing gaps the reviewer lists (session-root ancestor links, `usage_snapshot` root not checked) are unchanged.
 - Scratch: `.tmp/T-TOOL-1/bt*` still present (same reason as above); `.tmp/T-TOOL-1/mutate.py` and `probe.py` kept. No process left running; no Git write.
+
+## Round 2 (QA feedback: F5, `.tmp/T-TOOL-1-review/retest1.md`)
+
+### F5 P2: an inspection error aborted cleanup and the turn bookkeeping
+
+Rule applied: the helper `fs_links.is_link` and `codex_hooks.no_links` are untouched (a guard refuses on an inspection error). Every cleanup or scan boundary records the entry as failed (`path: PermissionError: ...`), never enters or removes it, and goes on. The post-turn bookkeeping of `run_codex_turn` runs whatever cleanup does.
+
+Fixes:
+- `cli_worker.py`: `failure_line`, `entry_kind` (link, dir or file; may raise). `remove_tree_no_follow` and `clean_scratch` classify each entry inside `try/except OSError` (failure recorded, entry skipped, loop continues; the directory with a failed child is kept; a retire keeps the scratch directory while anything failed). `clean_scratch` also records an unreadable scratch directory. `purge_transcript` checks folder, log and session directory per entry (and the folder iteration) the same way and records an unlistable projects folder.
+- `codex_backend.session_files(home, thread_id, failed=None)`: an uninspectable root, directory or file is appended to `failed` and skipped (a directory is not entered); `purge_session` passes its list. With `failed=None` the error still propagates (documented in the docstring).
+- `cli_worker.run_codex_turn`: `clean_scratch` sits in `try/except Exception`; an abort becomes a `leftovers` line, printed as the existing `WARNING: scratch not fully removed`, and the result, usage, registry, ledger and status code after it run.
+
+### Call-site table (every `is_link`, `remove_link`, pinned copy)
+
+| Call site | Kind | Inspection error | Bookkeeping after it |
+|---|---|---|---|
+| `fs_links.is_link`, `codex_hooks.is_link` | helper | propagates (unchanged) | n/a |
+| `codex_hooks.no_links` (+ `trusted_paths`, `fingerprint`, image and receipt paths, probe) | guard | `ValueError` refusal (unchanged) | n/a |
+| `codex_backend.prepare_scratch` (root and worker admission) | guard | propagates before the worker starts; `run_codex_turn` marks the worker `error refused` and re-raises (existing `except (SystemExit, OSError, ValueError)`) | status written |
+| `codex_backend` rollback identity check (`is_link(path)` in the `except BaseException` handler) | guard inside a handler | caught by its own `except OSError`, noted on the original exception, which is re-raised | n/a |
+| `cli_worker.entry_kind` in `remove_tree_no_follow` | cleanup | recorded, entry skipped, loop continues (new) | caller records |
+| `cli_worker.entry_kind` in `clean_scratch`; `scratch.exists()`, `is_link(scratch)`, `iterdir()` | cleanup | recorded, entry skipped, loop continues; unreadable scratch returned as one failure (new) | `run_codex_turn` and `retire` report the list |
+| `cli_worker.remove_link` (both removal sites) | cleanup action | inside `remove_entry`'s `except OSError` (already) | unchanged |
+| `cli_worker.purge_transcript`: folder filter, log, session directory, `iterdir`, glob | scan | recorded in `failed`, entry skipped (new) | `retire` prints `NOT removed` and exits 1 after saving the retired status (the status is saved before cleanup) |
+| `codex_backend.session_files` (root, subdirectories, files) | scan | recorded in `failed`, not entered (new); `failed=None` propagates | `retire` as above |
+| `usage_snapshot.is_link_or_unreadable` | scan | pruned (round 1) | snapshot continues |
+
+Cleanup calls that sit before bookkeeping: `run_codex_turn` (`clean_scratch`, before result, usage, registry, ledger: now guarded). `retire` runs cleanup after `status = retired` is saved (checked, no change). The Claude `run_turn` path has no cleanup call. No other cleanup precedes bookkeeping (grep of `clean_scratch`, `purge_session`, `purge_transcript`: lines in `run_codex_turn` and `retire` only).
+
+### Tests (an injected `lstat` denial, a double and not a real ACL)
+
+`test_cli_worker_codex.py`: `clean_scratch` with `a-denied.txt`, `m-dir/inner.txt`, `z-ok.txt` (failure reported, the others removed, the denied one untouched, retire keeps the directory); unreadable scratch; recursive removal with denied children at two depths; end-to-end turn with the fake leaving a file that is denied (worker `idle`, turn 1, ledger row `ok`, result file written, warning names the file, file untouched); end-to-end turn whose cleanup raises `OSError` (same bookkeeping, `scratch cleanup aborted` on stderr); Codex session scan with a denied directory (the other session purged, directory not entered, `failed` names it, `failed=None` propagates) and a denied sessions root. `test_cli_worker.py`: transcript purge with a denied folder, log and session directory (the healthy folder purged, 3 failures, denied entries untouched) and an unlistable projects folder.
+
+### Checks
+
+- `test_cli_worker, test_cli_worker_codex, test_fs_links, test_cli_worker_live, test_cli_worker_identity, test_codex_hooks`: 761 passed, 3 skipped; after the last comment edit `test_cli_worker_codex`: 330 passed, 1 skipped.
+- `ruff check --config ruff.toml .` (from `tools/agent-workflow`): `All checks passed!`; `ruff format --check --config ruff.toml .`: `84 files already formatted`.
+- `not_run`: Linux, Python 3.11, a real ACL denial (only an `lstat` double), a real cleanup abort.
+
+### Mutants (scratch copy, `.tmp/T-TOOL-1/mutate2.py`): 8 run, 8 killed
+
+Y1 recursion raises on an inspection error; Y2 `clean_scratch` entry raises; Y3 `run_codex_turn` cleanup not guarded; Y4 transcript folder error raises; Y5 session scan always raises; Y6 unreadable scratch raises; Y7 unlistable projects folder raises; Y8 `entry_kind` reads an error as a plain file.
+
+### Guard logic changed
+
+None: no hook, guard, `no_links`, `purge_tmp` or `recall` code changed in round 2. The scan and cleanup code now records instead of raising; it never removes an entry it could not inspect.
+
+### Noticed, not done
+
+- A cleanup exception that is not an `OSError` is also reported rather than raised in `run_codex_turn` (deliberate: the worker must be finalized); it is not hidden, the type and message are printed.
+- Same as before: `purge_tmp._is_link` alignment; session-root ancestor links; scratch `bt*` folders under `.tmp/T-TOOL-1`.
