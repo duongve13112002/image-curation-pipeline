@@ -34,7 +34,8 @@ A non-UUID, an upper-case or braced UUID that is not canonical, a prefix of a re
 
 ## Rules
 
-- You work in the worktree `.tmp/worktrees/tool-fix` on branch `tool-fix`; never edit the main checkout, whose hooks are live. Run only the tests of the files you touch, through `tools/agent-workflow/test_slot.py` with `<main checkout>/.venv/Scripts/python.exe` (the main checkout is the repository root two levels above `.tmp/worktrees/`) and a `--basetemp` under your worktree's `.tmp/`.
+- You work in the worktree `.tmp/worktrees/tool2` on branch `tool2`; never edit the main checkout, whose hooks are live. Run only the tests of the files you touch, through `tools/agent-workflow/test_slot.py` with `<main checkout>/.venv/Scripts/python.exe` (the main checkout is the repository root two levels above `.tmp/worktrees/`) and a `--basetemp` under your worktree's `.tmp/`.
+- The link test is `fs_links.is_link` (merged with T-TOOL-1): it raises when an entry cannot be inspected. In this tool an entry or a folder that cannot be inspected or listed is a refusal for that conversation, reported with its exact path and a non-zero exit, never "absent" and never a traceback (the open findings F6 to F8 in `tasks/active/T-TOOL-1-review.md` show the class: a listing or inspection error must not read as nothing to delete). Add a test that denies the real listing and one that denies the real inspection.
 - Tests build their own store under `tmp_path` and never touch the real home; the tool takes the store root from one function that tests replace.
 - Mutation testing: 3 to 10 mutants on the checks of items 2 to 5; list them with killed or survived.
 - Research evidence: one row for `uuid.UUID` canonical form and one for removing a junction or link without following it on Windows and Linux in the installed Python (documented or experiment).
