@@ -8,7 +8,7 @@ purpose: smoke
 
 input:
   sources:
-    - {id: dataset, root: dataset, mode: folder, concept_csv: auto}   # the user's gold subset (read only); scenarios are copies under data/
+    - {id: dataset, root: dataset/real_dataset, mode: folder, concept_csv: auto}   # the user's gold subset (read only; decisions 80, 90); scenarios are copies under data/
 
 runtime:
   gpus: [0]
@@ -32,11 +32,12 @@ vlm:
         mmproj_file: mmproj-F16.gguf
         revision: pin_required
       max_concurrency: 1
+  image_max_side: 1024                   # decision 89: the dev machine currently sends images no larger than 1024 on the longest side
   max_calls_per_cluster: 1
-  budget_calls: {main: 200, cloud_claude: ask_user, cloud_gemini: ask_user}
+  budget_calls: {main: 200, cloud_claude: 2000, cloud_gemini: 5}   # decision 88: totals the user set for testing that the pipeline works
   roles:
     scorer:
-      image: {long_side: 448, format: jpeg, jpeg_quality: 90, transport: data_uri}   # small image tokens on a small GPU
+      image: {format: jpeg, jpeg_quality: 90, transport: data_uri}   # format and quality apply only to a downscaled copy
       # llama.cpp server defaults are not neutral (temperature 0.8, top_k 40, top_p 0.95, min_p 0.05, repeat_penalty 1.1), so every value is explicit
       logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: false}   # llama.cpp has no allowed-token restriction
 

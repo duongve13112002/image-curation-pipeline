@@ -139,6 +139,8 @@ vlm:
       capability_probe: true
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
+  image_max_side: null                   # decision 89: null sends the original image untouched; N sends it unchanged when its longest side is at most N, else a copy downscaled to longest side N, aspect kept, never upscaled; every provider and request form; null or a positive integer; part of the S7 config hash
+  image_resample: design_required        # PM proposal pending review: resampling filter of the downscaled copy (a profile value, never a source constant)
   max_calls_per_cluster: fit_from_pilot
   keyword_verification: {form: fit_from_gt, p_min: fit_from_gt}   # partial band only, inside the call budget; form: subset_call | per_keyword_calls, chosen by experiment (S7)
   budget_calls: {main: fit_from_pilot, cloud_claude: ask_user, cloud_gemini: ask_user}
@@ -147,7 +149,7 @@ vlm:
       backend: main
       mode: score_first_token            # structured_answer when the probe finds no logprobs
       prompt_id: concept_visibility_abcd_v0   # unvalidated, experiment A3
-      image: {long_side: fit_from_gt, format: jpeg, jpeg_quality: 90, transport: data_uri}
+      image: {format: jpeg, jpeg_quality: 90, transport: data_uri}   # format and quality apply only to a downscaled copy (vlm.image_max_side)
       max_tokens: 1
       sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: design_required, stop: []}
       logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: true}   # dropped with a warning where unsupported
@@ -158,7 +160,7 @@ vlm:
       backend: main                      # switch to cloud_claude or cloud_gemini after the gold check fails
       mode: generate
       prompt_id: design_required
-      image: {long_side: design_required, format: jpeg, jpeg_quality: 95, transport: data_uri}
+      image: {format: jpeg, jpeg_quality: 95, transport: data_uri}   # format and quality apply only to a downscaled copy (vlm.image_max_side)
       max_tokens: design_required
       sampling: {temperature: design_required, top_p: design_required, top_k: design_required, min_p: design_required, presence_penalty: design_required, frequency_penalty: design_required, repetition_penalty: design_required, seed: design_required, stop: []}
       logprobs: {enabled: false, top_n: 0, mode: raw, answer_tokens_only: false}

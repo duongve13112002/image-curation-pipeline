@@ -113,3 +113,19 @@ PM answers applied (Q1 limit, Q5 split as profile value). Progress: done = `G-gr
 - **What was already done:** full scenario specification, contracts, profile block, test-plan row, plan split, decisions 83/84 propagation.
 - **What the next agent must do:** code task T-003b after an explicit implementation command: builder, writers, override and refusal tests per `ground_truth` key (list in implementation-notes).
 - **What must not be repeated:** do not re-ask settled points (Q1 limit, split as profile value); do not invent per-keyword descriptions or keyword text rules (S36).
+
+## Round 1
+
+QA findings (fixed at the root, swept):
+1. P2 contracts `relative_path` row: now "concept names after NFC, keywords after NFC and case folding (decision 83)". Sweep: no other "NFC only" about keywords remains (only history in the T-KW task file and the replacement note).
+2. P2 per-key tests: the G configuration table has `Override test` and `Refusal test` columns with one named test per key; the test plan and implementation notes link to it.
+3. P3 `dup_group` is equal bytes (SHA-256, scored on S4); new column `near_dup_group` holds an original and its transformed copies (scored on pHash and SSCD), because the two stages are scored differently. The G `near_duplicates` row uses it.
+4. P3 every scenario row in G names its experiment or fit (A1, A4, A5, A6, A7, S6/S8 fit, A10, A16).
+5. P3 S3 and the notes: "a duplicate (equal after trimming, NFC and case folding) keeps its first occurrence".
+
+Additions:
+- A (decision 89): `vlm.image_max_side` (null default; dev 1024) in S7 "Image preparation" with validation, config hash, per-value calibration and six named tests; `contracts/vlm-request.md`; both profiles; the per-role `image.long_side` is removed as superseded (format and quality apply to the downscaled copy only); `VLM_VERIFIER_RULES.md` rule 10 links to it. Labelled PM proposals: `vlm.image_resample`, copy format and quality, copy location.
+- B (decision 86): G section "Pilot input (T-014, decision 86)" and the T-014 plan row; test `test_gt_pilot_requires_copies`.
+- C: the dev profile source root is `dataset/real_dataset`.
+
+Check: `setup_project.py check` 18 ok, 1 warn, 1 fail (settings hooks, from T-CI's change of `settings.example.json`; same as the first report). Not run: tests (docs only).

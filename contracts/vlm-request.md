@@ -19,7 +19,8 @@ Every VLM call is built from a **role** in the profile (`vlm.roles.<name>`) plus
 | Key | Meaning |
 | --- | --- |
 | `mode` | `score_first_token` (S7 with logprobs), `structured_answer` (S7 fallback) or `generate` (teacher, concept tree) |
-| `prompt_id`, `image.{long_side, format, jpeg_quality, transport}` | Prompt contract id; resize and encoding of the image (`transport: data_uri` or `file_url`) |
+| `prompt_id`, `image.{format, jpeg_quality, transport}` | Prompt contract id; encoding of a downscaled copy and the transport (`data_uri` or `file_url`); an unchanged image keeps its original bytes |
+| `vlm.image_max_side` (one value for every role, provider and request form; decision 89) | `null`: the original image is sent untouched. A positive integer N: an image whose longest side is at most N is sent unchanged; otherwise a copy is downscaled, aspect ratio kept, so that the longest side is N (never upscaled). Anything else is refused. The value is in the S7 config hash and in `request_hash`, so resume and calibration are bound to it. PM proposal pending review: the resampling filter (`vlm.image_resample`) and the format and quality of the copy are profile values; the original file is never modified (the copy lives in memory or under `data_root`) |
 | `max_tokens`, `sampling.{temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repetition_penalty, seed, stop}` | Generation limits and sampling |
 | `logprobs.{enabled, top_n, mode, answer_tokens_only}` | Token logprobs; `mode` is `raw` or `processed`; `answer_tokens_only` restricts generation to the answer letters where the engine supports it |
 | `reasoning.{mode, effort, budget_tokens, template_kwargs_key}` | Thinking control |

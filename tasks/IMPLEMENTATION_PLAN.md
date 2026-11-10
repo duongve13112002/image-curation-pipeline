@@ -26,7 +26,7 @@ Plan only. **Implementation (T-005 onward) starts only after an explicit user co
 | T-013b | Separate apply script: copy by tag or remove, parallel, dry-run default, resumable journal, undo journal for removals | feature | R-029, R-031 | T-013 | yes |
 | T-013c | Agent review stage: review-queue batches, contact sheets, agent CLI jobs within quota, `agent_reviews` table | feature | R-034 | T-012 | yes |
 | T-013a | Command-line entry points (`curate <mode>`) and a run guide for the user's server (commands, profile overlay, VRAM checks, resume, expected outputs); no Kubernetes manifests (decision 57) | feature | R-028, R-040 | T-013 | yes |
-| T-014 | Pilot: every `dataset/` scenario, then a larger sample of the user's real data | run | R-001 | T-013, T-003 | yes |
+| T-014 | Pilot: a simulated crawl, never the gold folders themselves (decision 86): a shuffled copy of the gold set built by the scenarios (mixed and merged folders, wrong images, duplicates, transformed copies; `output.materialise: copies`) with its answer key, per [G](../docs/stages/G-ground-truth.md#pilot-input-t-014-decision-86); then a larger sample of the user's real data | run | R-001 | T-013, T-003 | yes |
 
 **Gate 1:** recall retained meets the target on dev ground truth, review rate at most 5% (R-036), measured on the `dataset/` scenarios.
 
