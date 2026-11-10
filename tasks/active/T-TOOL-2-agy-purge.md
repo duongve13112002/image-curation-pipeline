@@ -34,11 +34,11 @@ A non-UUID, an upper-case or braced UUID that is not canonical, a prefix of a re
 
 ## Rules
 
-- You work in the worktree `.tmp/worktrees/tool-fix` on branch `tool-fix`; never edit the main checkout, whose hooks are live. Run only the tests of the files you touch, through `tools/agent-workflow/test_slot.py` with `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe` and a `--basetemp` under your worktree's `.tmp/`.
+- You work in the worktree `.tmp/worktrees/tool-fix` on branch `tool-fix`; never edit the main checkout, whose hooks are live. Run only the tests of the files you touch, through `tools/agent-workflow/test_slot.py` with `<main checkout>/.venv/Scripts/python.exe` (the main checkout is the repository root two levels above `.tmp/worktrees/`) and a `--basetemp` under your worktree's `.tmp/`.
 - Tests build their own store under `tmp_path` and never touch the real home; the tool takes the store root from one function that tests replace.
 - Mutation testing: 3 to 10 mutants on the checks of items 2 to 5; list them with killed or survived.
 - Research evidence: one row for `uuid.UUID` canonical form and one for removing a junction or link without following it on Windows and Linux in the installed Python (documented or experiment).
-- The approach note is advice from a read-only pre-mortem (main checkout: `D:/Project_github/image-curation-pipeline/.tmp/T-D91/premortem.md`); where it and this brief differ, the brief wins.
+- The approach note is advice from a read-only pre-mortem (`<main checkout>/.tmp/T-D91/premortem.md`); where it and this brief differ, the brief wins.
 
 ## Step 0
 

@@ -125,3 +125,11 @@ Severity: P2 = proven hole in a refusal class; P3 = real but narrow or documente
 Noticed, not done: `tools/` and `.github/` (out of scope); the implementer's "Noticed, not done" list not re-read beyond its audit tables.
 
 **FAIL** (one proven P2: F1; F2 to F9 are P3 and do not block).
+
+## Round 1 and retest (PM record, 2026-11-11)
+
+- Accepted findings sent as one fix round: F1 to F9 and the P4 note (this review), G1 to G3 (Gemini review, verdict PASS), CI-1 and CI-2 (the two `tests/profile` failures of CI run 42885233242) and one stale comment. Fix round committed as `318a42e`.
+- PM checks on that commit, once: `tests/profile` 855 passed, 2 skipped (both Linux-only); `ruff check` and `ruff format --check` on `src` and `tests`; `mypy`; the schema drift check; `eol_check`: all clean. The probe scripts of this review were rerun: the reproductions of F1, F2, F3, F6 and F7 are refused or raise as expected.
+- Delta retest by a fresh reviewer of another family (Antigravity, Gemini 3.8 Flash high, read-only, `retest-t005-01`): all 15 items FIXED with file, line and the test that fails without the fix; no new finding; the three single-value enums kept by the implementer (`storage.write.commit`, `storage.capabilities`, `ground_truth.gold_source.layout`) judged protocol-bound, each with its contract citation; verdict **PASS**. The Claude reviewer was not resumed (its cache was cold and the Claude quota window was at 86 %); the PM ran its probes instead.
+- `not_run`: Linux and Python 3.11 (CI-1, CI-2, the Linux halves of F9): proven only by the next CI run.
+- **T-005 accepted by the PM**, subject to that CI run.

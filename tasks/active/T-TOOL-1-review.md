@@ -19,7 +19,7 @@ The first CI run (run 42885233242) was red in `tools/agent-workflow/tests`: abou
 
 ## Rules
 
-- Read-only: no file changes except your own review file, no Git writes, no installs, no network. You may run only the tests of the changed files, through `tools/agent-workflow/test_slot.py` with the interpreter `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe` and a `--basetemp` under `.tmp/T-TOOL-1-review/`; at most 3 mutants of your own. Linux and Python 3.11 cannot run here: reason from the code and mark such points "proven by next CI run".
+- Read-only: no file changes except your own review file, no Git writes, no installs, no network. You may run only the tests of the changed files, through `tools/agent-workflow/test_slot.py` with the interpreter `<main checkout>/.venv/Scripts/python.exe` and a `--basetemp` under `.tmp/T-TOOL-1-review/`; at most 3 mutants of your own. Linux and Python 3.11 cannot run here: reason from the code and mark such points "proven by next CI run".
 - Findings carry severity (P0 to P4), file:line, reproduction or reasoning, observed versus expected and a minimal fix. Only proven P0 to P2 defects block. Verdict PASS or FAIL on the last line.
 - Write the whole review to `.tmp/T-TOOL-1-review/review.md` in your working directory and repeat the verdict and the finding titles in your reply (under 15 lines).
 
