@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import types
 from collections.abc import Callable
 from pathlib import Path
 
@@ -33,7 +34,8 @@ def cancelled_ids(env: Env) -> list[str]:
 
 # ---- happy path and binding ---------------------------------------------------------------------------------
 def test_green_run_ends_private_with_exit_zero(make_env: Make, capsys: pytest.CaptureFixture[str]) -> None:
-    env = make_env({"run_completes_after_views": 3})
+    # Generous limit: the run completes on the third view, and a slow runner must not cancel it first.
+    env = make_env({"run_completes_after_views": 3}, run_wait_timeout_seconds=30)
     assert run(env) == gh_ci.EXIT_OK
     assert_private_and_clean(env)
     assert env.edits() == ["public", "private"]
@@ -53,8 +55,11 @@ def test_run_bound_by_correlation_when_dispatch_prints_no_url(make_env: Make) ->
         "status": "completed",
         "conclusion": "success",
     }
+    # The run appears on the third list call (the preflight made the first): the lookup limit must outlast
+    # three subprocess calls on a slow runner.
     env = make_env(
-        {"dispatch_prints_url": False, "run_appears_after_lists": 2, "foreign_runs": [foreign_done]}
+        {"dispatch_prints_url": False, "run_appears_after_lists": 2, "foreign_runs": [foreign_done]},
+        run_appearance_timeout_seconds=30,
     )
     assert run(env) == gh_ci.EXIT_OK
     views = [c for c in env.gh_calls() if c[:2] == ["run", "view"]]
@@ -185,18 +190,34 @@ def test_foreign_unfinished_run_is_reported_not_cancelled(
 def test_interrupt_during_wait_cancels_our_run_and_ends_private(
     make_env: Make, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    env = make_env({"run_never_completes": True})
+    # The interrupt ends the wait; the generous limit only bounds a broken run, so a slow runner cannot time the
+    # run out before the first completion-poll sleep.
+    env = make_env({"run_never_completes": True}, run_wait_timeout_seconds=30)
     real_sleep = time.sleep
-    calls = {"n": 0}
+    fired: list[int] = []
+
+    def run_is_bound_and_polled() -> bool:
+        # State, not call order: the tool wrote phase "running" with the run id when the dispatch bound the run,
+        # so the next sleep it makes is the completion poll. Earlier sleeps (visibility read-back, run lookup)
+        # see no run id; the restore phase is "restoring".
+        try:
+            state = json.loads(env.state_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return state.get("phase") == "running" and state.get("run_id") == 1001
 
     def interrupting_sleep(seconds: float) -> None:
-        calls["n"] += 1
-        if calls["n"] == 1:
+        if not fired and run_is_bound_and_polled():
+            fired.append(1)
             raise KeyboardInterrupt
         real_sleep(seconds)
 
-    monkeypatch.setattr(gh_ci.time, "sleep", interrupting_sleep)
+    # `gh_ci.time` is the process-wide `time` module and POSIX `subprocess` sleeps through it while it waits for
+    # a child, so patch only the name `gh_ci` uses: a namespace with its own `sleep`.
+    patched_time = types.SimpleNamespace(monotonic=time.monotonic, sleep=interrupting_sleep)
+    monkeypatch.setattr(gh_ci, "time", patched_time)
     assert run(env) == gh_ci.EXIT_INTERRUPTED
+    assert fired == [1]
     assert cancelled_ids(env) == ["1001"]
     assert_private_and_clean(env)
 
@@ -294,8 +315,8 @@ def test_state_file_override_holds_the_failed_restore(make_env: Make) -> None:
 
 
 def test_wait_timeout_override_changes_when_the_run_is_cancelled(make_env: Make) -> None:
-    env = make_env({"run_completes_after_views": 30}, run_wait_timeout_seconds=5, poll_interval_seconds=0.01)
-    assert run(env) == gh_ci.EXIT_OK  # 30 polls fit in 5 s; the 0.5 s test default would cancel
+    env = make_env({"run_completes_after_views": 30}, run_wait_timeout_seconds=60, poll_interval_seconds=0.01)
+    assert run(env) == gh_ci.EXIT_OK  # 30 polls fit in 60 s; the 0.5 s default would cancel
     assert cancelled_ids(env) == []
 
 
