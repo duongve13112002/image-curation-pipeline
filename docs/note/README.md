@@ -1,0 +1,108 @@
+# Research notes index
+
+Purpose: one note per external reference or research finding, so an agent can cite a claim and see how far it was verified. Usage: before using an external number, API behaviour or threshold, find its note here; if none exists, research it from the primary source and add one in the same change (AGENTS.md sections 2 and 3, requirement R-008). Update this index on every note change: purpose, usage, verification status.
+
+Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
+
+Counts: assumption 9, documented 82, source-verified 7.
+
+| ID | Note | Class | Used in |
+| --- | --- | --- | --- |
+| N000 | [Origin of this repository's pipeline design](N000-proposal-provenance.md) | assumption | all stages |
+| N001 | [Institutional Books: Visual Elements (arXiv 2608.18957)](N001-institutional-books-ve.md) | source-verified | S1, S2b, S4 |
+| N002 | [SSCD: self-supervised descriptor for copy detection (CVPR 2022)](N002-sscd.md) | documented | S2b, S4 |
+| N003 | [SemDeDup (arXiv 2303.09540)](N003-semdedup.md) | documented | S4 (explicitly not used to merge) |
+| N004 | [Z-Image technical report (arXiv 2511.22699)](N004-z-image.md) | documented | S1, S4, S5 |
+| N005 | [Qwen-Image technical report (arXiv 2508.02324)](N005-qwen-image.md) | documented | S1, S5 |
+| N006 | [HunyuanImage 3.0 technical report (arXiv 2509.23951)](N006-hunyuanimage-3.md) | documented | S1, S4, S5 |
+| N007 | [Seedream 3.0 technical report (arXiv 2504.11346)](N007-seedream-3.md) | documented | S5 |
+| N008 | [SigLIP 2 (arXiv 2502.14786) and transformers documentation](N008-siglip2.md) | documented | S2a, S3 |
+| N009 | [Meta CLIP 2 (arXiv 2507.22062)](N009-meta-clip-2.md) | documented | S2a |
+| N010 | [Qwen3-VL-Embedding (arXiv 2601.04720)](N010-qwen3-vl-embedding.md) | documented | S2a, S3 |
+| N011 | [Perception Encoder (arXiv 2504.13181)](N011-perception-encoder.md) | documented | S2a candidate, AIGC probe |
+| N012 | [jina-clip-v2 model card](N012-jina-clip-v2.md) | documented | S2a candidate (not planned) |
+| N013 | [DINOv3 repository](N013-dinov3.md) | documented | S4 candidate, AIGC probe |
+| N014 | [Qwen3.8-27B model card and Hugging Face API record](N014-qwen3-8-27b.md) | source-verified | background only: the repository names no production VLM (decision 52) |
+| N015 | [Qwen3.8-Flash-Next model card](N015-qwen3-8-flash-next.md) | documented | background only: the repository names no production VLM (decision 52) |
+| N016 | [vLLM 0.33.0 requirements on PyPI](N016-vllm-torch-pin.md) | source-verified | background only: the repository names no production VLM (decision 52) |
+| N017 | [vLLM SamplingParams and V1 guide](N017-vllm-sampling-params.md) | documented | background only: the repository names no production VLM (decision 52) |
+| N018 | [vLLM recipe for Qwen3.5](N018-vllm-qwen35-recipe.md) | documented | background only: the repository names no production VLM (decision 52) |
+| N019 | [VQAScore (arXiv 2404.01291, ECCV 2024)](N019-vqascore.md) | documented | S7 |
+| N020 | [POPE: object hallucination in vision-language models (arXiv 2305.10355)](N020-pope.md) | documented | S7 calibration |
+| N021 | [SAM 3 repository](N021-sam3.md) | documented | S7 optional |
+| N022 | [OWLv2 (arXiv 2306.09683)](N022-owlv2.md) | documented | S7 fallback detector |
+| N023 | [pyiqa / IQA-PyTorch benchmark tables](N023-pyiqa.md) | documented | S2c, S5 |
+| N024 | [Q-ReAlign repository](N024-q-realign.md) | documented | S2c optional |
+| N025 | [LAION improved-aesthetic-predictor](N025-laion-aesthetic-predictor.md) | documented | S2c optional |
+| N026 | [aesthetic-predictor-v2.5](N026-aesthetic-predictor-v2-5.md) | documented | rejected default |
+| N027 | [Audit of the LAION-Aesthetics Predictor (arXiv 2601.09896)](N027-laion-aesthetics-audit.md) | documented | S5 aesthetic default off |
+| N028 | [DataComp (arXiv 2304.14108)](N028-datacomp.md) | documented | S5 size flags |
+| N029 | [COYO-700M repository](N029-coyo-700m.md) | documented | S5 size flags |
+| N030 | [LAION-5B (arXiv 2210.08402) and blog](N030-laion-5b.md) | documented | S5 |
+| N031 | [UnsafeBench (arXiv 2405.03486)](N031-unsafebench.md) | documented | S2c, S5 |
+| N032 | [NSFW classifiers on art (arXiv 2409.17156)](N032-art-nsfw-study.md) | documented | S5 |
+| N033 | [LAION CLIP-based NSFW detector](N033-laion-clip-nsfw.md) | documented | S2c optional |
+| N034 | [Freepik nsfw_image_detector](N034-freepik-nsfw.md) | documented | S2c, S5 |
+| N035 | [NudeNet v3](N035-nudenet.md) | documented | S2c, S5 |
+| N036 | [ShieldGemma-2-4b-it](N036-shieldgemma-2.md) | documented | S5 optional |
+| N037 | [Watermark-Detection-SigLIP2 model card](N037-watermark-detection-siglip2.md) | documented | S2c baseline |
+| N038 | [qwertyforce/watermark_detection](N038-qwertyforce-watermark.md) | documented | S2c baseline |
+| N039 | [PaddleOCR 3.x](N039-paddleocr.md) | documented | S2c |
+| N040 | [How well do open AIGI detectors work out of the box (arXiv 2602.07814)](N040-aigc-benchmark-2602-07814.md) | documented | S5 |
+| N041 | [FOX (arXiv 2611.04111)](N041-fox.md) | documented | S5 (not usable yet) |
+| N042 | [Simplicity Prevails (arXiv 2602.01738)](N042-simplicity-prevails.md) | documented | S5 AIGC probe |
+| N043 | [HEDGE (arXiv 2604.03555)](N043-hedge.md) | documented | S5 reference |
+| N044 | [NVIDIA NeMo Curator image pipeline](N044-nemo-curator.md) | documented | architecture reference |
+| N045 | [WebDataset](N045-webdataset.md) | documented | S1 thumbnail shards |
+| N046 | [NVIDIA DALI](N046-dali.md) | documented | Phase 3 decode |
+| N047 | [Lance format](N047-lance.md) | assumption | Phase 3 storage option |
+| N048 | [FAISS on the GPU (wiki)](N048-faiss-gpu.md) | documented | S4 |
+| N049 | [Open VLM alternatives (Hugging Face model cards)](N049-vlm-alternatives.md) | documented | S7 bake-off, G teacher panel |
+| N050 | [Pillow image-decoding behaviour](N050-pillow-limits.md) | documented | S0, S1 |
+| N051 | [Community Forensics detector](N051-community-forensics.md) | documented | S5 optional |
+| N052 | [Hugging Face AIGC detectors (Organika, umm-maybe)](N052-aigc-hf-detectors.md) | documented | rejected |
+| N053 | [Generation metadata in image files](N053-ai-generation-metadata.md) | assumption | S1 `ai_meta_flag` |
+| N054 | [T-MARS (arXiv 2307.03132)](N054-t-mars.md) | assumption | S2c text detection |
+| N055 | [llama.cpp server README (llama-server)](N055-llama-cpp-server.md) | source-verified | dev machine S7 backend |
+| N056 | [unsloth/Qwen3.5-4B-GGUF file list](N056-unsloth-qwen3-5-4b-gguf.md) | source-verified | dev machine S7 test model |
+| N057 | [vLLM OpenAI-compatible server and multimodal inputs](N057-vllm-openai-server.md) | source-verified | S7 client protocol |
+| N058 | [Amazon S3 request rates and parallelism](N058-s3-performance.md) | documented | storage backends |
+| N059 | [Amazon S3 consistency, atomicity, listing, copy and multipart](N059-s3-semantics.md) | documented | storage backends |
+| N082 | [Amazon S3 Inventory](N082-s3-inventory.md) | documented | storage backends (input listing) |
+| N083 | [Kubernetes PersistentVolumes access modes](N083-k8s-pvc-access-modes.md) | documented | storage backends |
+| N084 | [Kubernetes emptyDir and local ephemeral storage](N084-k8s-emptydir.md) | documented | storage backends (scratch) |
+| N085 | [fsspec caching and s3fs](N085-fsspec-s3fs-caching.md) | documented | storage backends |
+| N086 | [pyarrow S3FileSystem and DuckDB httpfs](N086-pyarrow-duckdb-s3.md) | documented | storage backends (tables) |
+| N087 | [Mountpoint for Amazon S3 semantics](N087-mountpoint-s3.md) | documented | storage backends |
+| N088 | [Commit by manifest on object stores (common practice)](N088-manifest-commit-practice.md) | assumption | storage backends (commit) |
+| N089 | [MinIO repository status and licence](N089-minio-repository-status.md) | documented | storage backends (risk) |
+| N090 | [MinIO S3 API compatibility page](N090-minio-s3-compatibility.md) | documented | storage backends |
+| N091 | [nfs(5): close-to-open consistency](N091-nfs-close-to-open.md) | documented | storage backends (RWX PVC) |
+| N092 | [code-server Helm chart](N092-code-server-helm.md) | documented | deployment context |
+| N060 | [Claude Code memory (CLAUDE.md)](N060-claude-code-memory.md) | documented | docs/agents/research.md |
+| N061 | [Claude Code subagents](N061-claude-code-sub-agents.md) | documented | docs/agents/research.md |
+| N062 | [Claude Code hooks](N062-claude-code-hooks.md) | documented | docs/agents/research.md |
+| N063 | [Claude Code settings and permissions](N063-claude-code-settings-permissions.md) | documented | docs/agents/research.md |
+| N064 | [Claude Code headless mode and CLI reference](N064-claude-code-headless.md) | documented | tools/agent-workflow/cli_worker.py |
+| N065 | [Claude Code skills](N065-claude-code-skills.md) | documented | .agents/skills |
+| N066 | [Claude Code best practices](N066-claude-code-best-practices.md) | documented | docs/agents/research.md |
+| N067 | [AGENTS.md specification](N067-agents-md.md) | documented | docs/agents/research.md |
+| N068 | [Codex AGENTS.md loading](N068-codex-agents-md.md) | documented | docs/agents/research.md |
+| N069 | [Effective context engineering for AI agents](N069-anthropic-context-engineering.md) | documented | docs/agents/research.md |
+| N070 | [Building effective agents](N070-anthropic-building-effective-agents.md) | documented | docs/agents/research.md |
+| N071 | [How we built our multi-agent research system](N071-anthropic-multi-agent-research.md) | documented | docs/agents/research.md |
+| N072 | [Effective harnesses for long-running agents](N072-anthropic-long-running-harness.md) | documented | docs/agents/research.md |
+| N073 | [Writing effective tools for agents](N073-anthropic-writing-tools.md) | documented | tools/agent-workflow |
+| N074 | [Large language models cannot self-correct reasoning yet (arXiv 2310.01798)](N074-self-correction-limits.md) | documented | review rules |
+| N075 | [LLM evaluators recognise and favour their own generations (arXiv 2404.13076)](N075-self-preference.md) | assumption | review rules |
+| N076 | [GitHub Spec Kit](N076-spec-kit.md) | documented | docs/agents/research.md |
+| N077 | [IFScale: instruction-following at scale (arXiv 2507.11538)](N077-ifscale.md) | documented | docs/agents/research.md |
+| N078 | [Lost in the middle (arXiv 2307.03172)](N078-lost-in-the-middle.md) | documented | docs/agents/research.md |
+| N079 | [Fabricated references and plausible-but-wrong results in agent work](N079-agent-provenance-failures.md) | assumption | R-008 |
+| N080 | [Audit of the two earlier research documents](N080-research-report-audit.md) | source-verified | R-008 |
+| N093 | [Which Claude model to build with (Anthropic blog)](N093-claude-model-selection.md) | documented | .agents/policy/PM_POLICY.md |
+| N094 | [OpenAI models and reasoning effort in Codex CLI](N094-openai-codex-models.md) | documented | .agents/policy/PM_POLICY.md |
+| N095 | [Gemini models, thinking level and agy settings](N095-gemini-agy-models.md) | documented | .agents/policy/PM_POLICY.md |
+| N096 | [One instruction file and one skills folder for three agent CLIs](N096-agent-instruction-files.md) | assumption | CLAUDE.md, AGENTS.md, setup_project.py |
+| N097 | [Keeping agents on target: context loss, goal drift and side work](N097-agent-focus-and-drift.md) | documented | PM_POLICY section 7, brief footer rule 17, task template |
+| N098 | [PDQ perceptual hash: size, match distance, quality](N098-pdq-hash.md) | assumption | S5, STATUS P18 |

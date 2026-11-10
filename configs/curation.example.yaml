@@ -1,0 +1,209 @@
+# Example full profile. Documentation only: the loader does not exist yet (T-005). Contract: contracts/README.md.
+# Sentinels (contracts/README.md#profile-contract): fit_from_gt / fit_from_bench / fit_from_pilot / fit_from_audit
+# are produced by the `fit` mode from an experiment (never typed by hand, decision 71); `start` values are only the
+# experiment's starting point, from the cited note. pin_required = exact model revision; deploy_required = set per
+# machine or deployment; design_required = decided by the implementing task with evidence; ask_user = the PM asks.
+schema_version: 1
+status: template
+purpose: production                      # production | smoke (dev runs cannot calibrate the production verifier)
+
+input:                                   # R-011, R-013, docs/execution.md
+  sources:
+    - {id: main, root: deploy_required, mode: folder, concept_csv: auto}   # mode: folder | free_style; concept_csv: auto | none | path relative to root
+  folder_mode:
+    concept_text_file: {enabled: true, names: [info.txt], encoding: utf-8}   # names in order of precedence; BOM tolerated
+    concept_csv: {auto_name: mapping.csv, encoding: utf-8, header: true, folder_column: 1, name_column: 2, description_column: 3, name_column_enabled: true}
+    csv_match: {by: [relative_folder_path, leaf_name], unicode_normalization: NFC, trim: true}   # leaf name only when unique
+    precedence: [text_file, csv, folder_name]
+    root_level_images: root_folder_concept
+  listing: {decode_to_detect: true, exclude_concept_files: true}     # R-019; info.txt and the CSV are never listed
+
+paths:
+  models_dir: models
+  thumb_long_side: fit_from_bench        # start 640 [A], experiment A8
+  thumb_jpeg_quality: fit_from_bench     # start 95 [A]
+
+runtime:                                 # R-033: no fixed hardware
+  gpus: auto                             # auto, or a list of GPU ids
+  vram_budget_gb: deploy_required        # per GPU
+  vram_check: {before: true, after_must_match_baseline: true}
+  cpu_workers: auto                      # follows the cgroup CPU limit when present
+  parallel_stages: true
+  resume: true                           # docs/execution.md#resume
+  shard_size: fit_from_bench             # occurrences per shard
+  retry_limit: design_required
+
+storage:                                 # decision 60, docs/storage-backends.md
+  data_root: data                        # decision 56: inside the repository (Git-ignored) by default; any path or s3:// URI
+  backend: posix                         # posix | object; capabilities probed at start
+  object:
+    endpoint_url: deploy_required
+    region: deploy_required
+    url_style: deploy_required
+    credentials: {key_file: deploy_required}   # a file under .secrets/ (decision 59)
+    tls: {verify: true, ca_bundle: none}
+    probes: {range_get: true, multipart_copy: true, list_v2: true, read_after_write: true}   # N090
+    multipart: {threshold_mb: 100, part_mb: fit_from_bench}   # 100 MB is the provider's documented advice, N059
+    request_retries: {max: design_required, backoff_s: design_required}
+  scratch: {tier: fit_from_bench, path: deploy_required, max_gb: deploy_required, evict: lru, one_writer_per_file: true}
+  read: {parallel_reads: fit_from_bench, prefetch_shards: fit_from_bench, range_read_mb: fit_from_bench, cache: scratch}
+  write: {commit: manifest_last, shard_target_mb: fit_from_bench, key_prefix_spread: shard_id}
+  capabilities: probed_at_start
+
+integrity:                               # hard reasons, technical facts (R-003)
+  max_image_pixels: 89478485             # Pillow's decompression-bomb default, N050 (protocol-bound)
+  decode_fallbacks: [vips, opencv]
+  animated_formats: [gif, apng, webp]    # decision 70: several frames in these = ANIMATED (invalid)
+  other_multi_frame: first_frame_and_flag   # MPO, TIFF, HEIC bursts: flag multi_frame
+  min_side_px: fit_from_gt               # below = TOO_SMALL (invalid); start 32 [A]
+
+features:
+  phash_bits: 144                        # N001
+  working_size_long_side: fit_from_gt    # blur and entropy at one fixed size; start 512 [P]
+
+embedding:
+  main_model: {candidates: [siglip2-so400m, qwen3-vl-embedding-2b, qwen3-vl-embedding-8b, meta-clip-2-h14], chosen: fit_from_gt, revision: pin_required}   # experiment A4
+  concept_queries: [name, name_and_description]   # truncated to the text encoder's token limit (technical)
+  query_pooling: fit_from_gt             # max or mean, experiment A4
+  copy_descriptor: {model: sscd_disc_mixup, revision: pin_required, input: fixed_resize}   # N002
+
+concepts:
+  top_k: design_required                 # stored width of top-K; K = min(top_k, number of concepts)
+  health: {coherence_rank_fraction: fit_from_gt, min_coherence: fit_from_gt}   # ranks as a fraction of the concept count
+  tree: {neighbors: design_required, relations: [same, parent, child, sibling, related, unrelated], role: relation_labeler, agent_review: true}
+  max_tags: null                         # R-016: null = unlimited, else an integer >= 1
+  add_parent_tag: false                  # decision 68
+
+dedup:
+  candidate_search: {method: ann_gpu, k: fit_from_bench, exact_below_occurrences: fit_from_bench}   # R-032: never all pairs
+  near_dup: {phash_hamming_max: fit_from_audit, sscd_cosine_min: fit_from_audit, start: {phash_hamming_max: 16, sscd_cosine_min: 0.86}}   # N001 start, experiment A7
+  possible_dup_band: fit_from_audit
+  max_cluster_size: fit_from_audit
+  representative_order: [folder_mode_first, not_rejected, resolution, iqa, file_bytes]
+
+filters:                                 # each filter maps levels to actions: flag | review | reject (contracts/README.md#enums)
+  min_side:    {enabled: true, flag_below: fit_from_gt, start: 256}            # N005
+  aspect:      {enabled: true, flag_above: fit_from_gt, start: 3.0}            # N028, N029
+  file_bytes:  {enabled: true, flag_below: fit_from_gt, start: 5120}           # N029, N030
+  blur:        {enabled: true, signals: [lap_fixed, iqa], threshold: fit_from_gt, actions: {blur: flag}}
+  compression: {enabled: true, threshold: fit_from_gt, actions: {over_compressed: flag}}
+  aesthetic:   {enabled: false}                                                 # N027
+  watermark:   {enabled: true, thresholds: fit_from_gt, actions: {watermark_slight: flag, watermark_medium: review, watermark_obvious: reject}}   # one score, two fitted cut points
+  text_heavy:  {enabled: true, threshold: fit_from_gt, actions: {text_heavy: flag, screenshot_document: flag}}   # decision 41: set screenshot_document: reject to exclude
+  nsfw:        {enabled: true, level_map: fit_from_gt, actions: {nsfw_suggestive: flag, nsfw_explicit: reject}, uncertain: review, reject_requires_two_models: true}
+  ai_metadata: {enabled: true, actions: {ai_metadata: reject}}
+  ai_detected: {enabled: true, threshold: fit_from_gt, actions: {ai_detected: flag}}   # action configurable (decision 42)
+
+router:                                  # S6: calibrated p_present per (image, concept) from rank, z, margin, prototype
+  calibrator: {kind: fit_from_gt, features: [rank_fraction, z, margin, proto_cos, is_own]}
+  present_p_min: fit_from_gt
+  absent_p_max: fit_from_gt
+  candidate_p_min: fit_from_gt
+  precision_target: fit_from_gt
+
+vlm:
+  backends:                              # decision 51: named backends; roles bind to one
+    main:
+      provider: openai_compatible        # openai_compatible (user backend, llama-server) | anthropic | gemini
+      base_urls: [deploy_required]       # one or several endpoints; requests are spread over them
+      api_key_file: none                 # a file under .secrets/ when needed (decision 59)
+      model: {id: deploy_required, revision: deploy_required}   # decision 52: no production VLM named here
+      extra_headers: {}
+      extra_body: {}
+      max_concurrency: fit_from_bench
+      timeout_s: design_required
+      retries: {max: design_required, backoff_s: design_required}
+      capability_probe: true
+      scoring_fallback: structured_answer   # decision 53
+      unsupported_param_policy: warn     # decision 54
+    cloud_claude:
+      provider: anthropic
+      api_key_file: .secrets/anthropic.key
+      model: {id: claude-haiku-5-5, revision: none}
+      max_concurrency: design_required
+      timeout_s: design_required
+      retries: {max: design_required, backoff_s: design_required}
+      capability_probe: true
+      scoring_fallback: structured_answer
+      unsupported_param_policy: warn
+    cloud_gemini:
+      provider: gemini
+      api_key_file: .secrets/gemini.key
+      model: {id: gemini-3.1-flash-lite, revision: none}
+      max_concurrency: design_required
+      timeout_s: design_required
+      retries: {max: design_required, backoff_s: design_required}
+      capability_probe: true
+      scoring_fallback: structured_answer
+      unsupported_param_policy: warn
+  max_calls_per_cluster: fit_from_pilot
+  budget_calls: {main: fit_from_pilot, cloud_claude: ask_user, cloud_gemini: ask_user}
+  roles:
+    scorer:                              # S7; decision 69: bind to main (user backend) or a cloud backend for calibration
+      backend: main
+      mode: score_first_token            # structured_answer when the probe finds no logprobs
+      prompt_id: concept_visibility_abcd_v0   # unvalidated, experiment A3
+      image: {long_side: fit_from_gt, format: jpeg, jpeg_quality: 90, transport: data_uri}
+      max_tokens: 1
+      sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: design_required, stop: []}
+      logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: true}   # dropped with a warning where unsupported
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}
+      output: {format: none, schema_id: structured_answer.v0, strict: true, transport: response_format, validate_response: true}   # schema used only in structured_answer
+      options_order_check: {swap_fraction: fit_from_pilot}   # position-bias check on a sample (A3)
+    teacher:                             # G silver labels; decision 55: test model first, cloud if it fails the gold check
+      backend: main                      # switch to cloud_claude or cloud_gemini after the gold check fails
+      mode: generate
+      prompt_id: design_required
+      image: {long_side: design_required, format: jpeg, jpeg_quality: 95, transport: data_uri}
+      max_tokens: design_required
+      sampling: {temperature: design_required, top_p: design_required, top_k: design_required, min_p: design_required, presence_penalty: design_required, frequency_penalty: design_required, repetition_penalty: design_required, seed: design_required, stop: []}
+      logprobs: {enabled: false, top_n: 0, mode: raw, answer_tokens_only: false}
+      reasoning: {mode: "on", effort: design_required, budget_tokens: design_required, template_kwargs_key: enable_thinking}
+      output: {format: json_schema, schema_id: teacher_label.v0, strict: true, transport: response_format, validate_response: true}
+      accept_if: meets_target_on_gold
+    relation_labeler:                    # S3 concept tree, text only
+      backend: main
+      mode: generate
+      prompt_id: concept_relation_v0     # written in T-010
+      image: none
+      max_tokens: design_required
+      sampling: {temperature: design_required, top_p: design_required, top_k: design_required, min_p: design_required, presence_penalty: design_required, frequency_penalty: design_required, repetition_penalty: design_required, seed: design_required, stop: []}
+      logprobs: {enabled: false, top_n: 0, mode: raw, answer_tokens_only: false}
+      reasoning: {mode: design_required, effort: design_required, budget_tokens: design_required, template_kwargs_key: enable_thinking}
+      output: {format: json_schema, schema_id: concept_relation.v0, strict: true, transport: response_format, validate_response: true}
+
+review:                                  # R-034, decision 72: batches reviewed by agent CLIs on the dev machine
+  batch_size: fit_from_pilot
+  contact_sheet: {grid: fit_from_pilot, thumb_long_side: fit_from_pilot}
+  verdict_schema: agent_review.v0
+  cross_family_check_fraction: fit_from_pilot
+
+decision:
+  recall_target: 0.98                    # R-036 (user decision)
+  review_budget_fraction: 0.05           # R-036; above it the run reports and the operating point is refitted
+
+export:                                  # contracts/README.md#manifest
+  format: parquet                        # parquet | arrow
+  tag_separator: ","
+  untagged_folder: _untagged             # decision 66
+  extra_columns: [outcome, reasons, content_id, run_id, config_hash]
+  remove:                                # only the export profile computes remove
+    outcomes: [reject, duplicate, non_image, invalid]
+    no_match: false                      # decision 66
+    unresolved_review: false             # decision 65
+    flags: []                            # extra flags that set remove even when kept
+
+apply:                                   # separate script, docs/execution.md
+  mode: copy                             # copy | move for kept rows
+  output_root: deploy_required
+  remove_mode: quarantine                # quarantine | delete
+  quarantine_root: deploy_required
+  workers: auto
+  journal: data/apply-journal
+  unsafe_char_replacement: "_"
+
+ground_truth:                            # G, R-007
+  gold_source: {root: dataset, layout: folder, exclude: [_example]}   # read only (dataset/README.md)
+  scenarios: [merged_folders, wrong_folder, split_folder, near_duplicates, no_text_file, csv_mapping, free_style_mix]
+  min_items_per_class: design_required   # from the confidence-interval width the experiment needs
+  split_by: folder

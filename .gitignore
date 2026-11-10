@@ -1,0 +1,34 @@
+# Agent runtime state (the orchestration rules file stays tracked)
+.agents/registry.json
+.agents/log.md
+
+# Local state, environments, caches
+.tmp/
+.cache/
+.venv/
+.venv-*/
+wheelhouse/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Models, run evidence and secrets
+models/*
+!models/README.md
+runs/
+.secrets/*
+!.secrets/README.md
+
+# Machine-local Claude Code settings
+.claude/settings.local.json
+CLAUDE.local.md
+
+# The user's labelled subset: keep only the README and the text-only example
+dataset/*
+!dataset/README.md
+!dataset/_example/
+
+# Working data (decision 56): thumbnails, embeddings, tables, manifests
+data/

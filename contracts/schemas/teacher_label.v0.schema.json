@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "teacher_label.v0",
+  "title": "Ground-truth teacher label for one image and one concept",
+  "$comment": "Draft v0: the label sets follow docs/stages/G-ground-truth.md; the blur and image_type values are a PM proposal pending user review.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "concept",
+    "watermark",
+    "text_heavy",
+    "nsfw_level",
+    "blur",
+    "image_type"
+  ],
+  "properties": {
+    "concept": {
+      "enum": [
+        "yes",
+        "small",
+        "no",
+        "unsure"
+      ]
+    },
+    "watermark": {
+      "enum": [
+        "none",
+        "slight",
+        "obvious"
+      ]
+    },
+    "text_heavy": {
+      "type": "boolean"
+    },
+    "nsfw_level": {
+      "enum": [
+        "neutral",
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "blur": {
+      "enum": [
+        "none",
+        "mild",
+        "severe"
+      ]
+    },
+    "image_type": {
+      "enum": [
+        "photo",
+        "illustration",
+        "render",
+        "screenshot",
+        "collage",
+        "logo",
+        "document",
+        "other"
+      ]
+    },
+    "evidence": {
+      "type": "string",
+      "maxLength": 400
+    }
+  }
+}

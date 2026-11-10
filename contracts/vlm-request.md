@@ -1,0 +1,57 @@
+# VLM request contract
+
+Every VLM call is built from a **role** in the profile (`vlm.roles.<name>`) plus the **backend** the role binds to (`vlm.roles.<name>.backend`, defined in `vlm.backends.<backend>`). The profile uses engine-neutral keys; an adapter maps them to the request of the engine. Nothing here is implemented yet (T-005, T-012a). Requirements R-024, R-026; providers (`openai_compatible`, `anthropic`, `gemini`) per decision 51; warn-and-continue per decision 54.
+
+## Rules
+
+1. **Every field is required** in a non-template profile; there are no implicit sampling defaults. llama.cpp's own server defaults are not neutral (temperature 0.8, top_k 40, top_p 0.95, min_p 0.05, repeat_penalty 1.1; [N055](../docs/note/N055-llama-cpp-server.md)), so a scorer role must state neutral values explicitly: temperature 0, top_p 1.0, top_k 0 (disabled), min_p 0.0, penalties 0.0, repetition_penalty 1.0.
+2. **Warn and continue on unsupported parameters (decision 54).** A value the provider cannot take is dropped from the request with a `PARAM_UNSUPPORTED` warning naming the field, recorded in `vlm_calls.warnings`, and the run continues (`vlm.backends.<backend>.unsupported_param_policy: warn`); it is never dropped silently. Provider-specific fields not covered below go in `vlm.backends.<backend>.extra_body` and are merged last.
+3. **Reasoning is a profile value.** `reasoning.mode` (`off`, `on`, `auto`), `reasoning.effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `backend_default`) and `reasoning.budget_tokens`; the name of the template switch (`enable_thinking` for Qwen templates) is the profile value `reasoning.template_kwargs_key`, never hard-coded. The scorer role uses `mode: off` ([VLM_VERIFIER_RULES](../docs/rules/VLM_VERIFIER_RULES.md)); the ground-truth teacher role uses `mode: on`.
+4. **Scoring reads raw logprobs when they exist.** Without token logprobs (for example the Claude API) the role switches to `mode: structured_answer`: JSON with the chosen option and a confidence per option, schema-validated, with a `SCORING_FALLBACK` warning (decision 53). For `mode: score_first_token` the probabilities come from logprobs of the first generated token over the answer letters. Sampling parameters must not change them: the smoke test sends the same image with different `top_k`, `top_p` and penalties and requires the four letter probabilities to stay equal within a stated tolerance (invariance test). If a letter is missing from `top_n`, the call is stored with `incomplete_letters` and its probability is bounded by the smallest returned logprob, never guessed.
+5. **Calibration is bound to the request.** `vlm_calls.request_hash` hashes the role, prompt id, image settings, sampling, logprobs, reasoning, backend engine and version, and model revision. A calibration fitted for one hash is not valid for another.
+6. **Structured output and first-token scoring do not mix.** A `score_first_token` role must use `output.format: none`: constrained decoding changes the token distribution; `structured_answer` uses a schema. A `generate` role may use `json_object` or `json_schema`.
+7. **Validate after the engine.** With any structured format `output.validate_response` must be true: the response is parsed and validated against the schema file; an invalid response is stored as `schema_invalid` and counted, never repaired by guessing. A constrained engine does not remove this check.
+8. **Schemas are files.** JSON Schema draft 2020-12 files in [schemas/](schemas/), versioned in the name (`teacher_label.v0`); a change is a new version; `vlm_calls` stores `schema_id` and `schema_hash`. The role itself has a schema, [vlm_role.v0](schemas/vlm_role.v0.schema.json), for the final form of a profile role.
+9. **Reasoning with structured output is unverified**: whether the constraint applies before or after thinking text depends on the engine and parser; test it in experiment A2 before using both together.
+
+## Role fields
+
+| Key | Meaning |
+| --- | --- |
+| `mode` | `score_first_token` (S7 with logprobs), `structured_answer` (S7 fallback) or `generate` (teacher, concept tree) |
+| `prompt_id`, `image.{long_side, format, jpeg_quality, transport}` | Prompt contract id; resize and encoding of the image (`transport: data_uri` or `file_url`) |
+| `max_tokens`, `sampling.{temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repetition_penalty, seed, stop}` | Generation limits and sampling |
+| `logprobs.{enabled, top_n, mode, answer_tokens_only}` | Token logprobs; `mode` is `raw` or `processed`; `answer_tokens_only` restricts generation to the answer letters where the engine supports it |
+| `reasoning.{mode, effort, budget_tokens, template_kwargs_key}` | Thinking control |
+| `output.{format, schema_id, strict, transport, validate_response}` | `format` is `none`, `json_object` or `json_schema`; `schema_id` names a file in `contracts/schemas/`; `strict` asks the engine for strict schema adherence; `transport` is `response_format` (the OpenAI field) or `engine_native` (for example vLLM `structured_outputs`); `validate_response` is required when the format is not `none` |
+
+## Engine mapping
+
+The cloud providers (`anthropic`, `gemini`) get their own adapter rows when T-012a implements them; their unsupported fields follow rule 2.
+
+Status: **src** = verified in source by the PM on 2026-11-09 (vLLM v0.11.0 `ChatCompletionRequest`, llama.cpp master `server-common.cpp`); **doc** = in a README or guide; **A** = not verified, test in experiment A2. The pinned versions may differ ([N016](../docs/note/N016-vllm-torch-pin.md): vLLM 0.33.0).
+
+| Profile key | OpenAI field | vLLM | llama.cpp server |
+| --- | --- | --- | --- |
+| `temperature`, `top_p`, `seed` | same | same, src | same; defaults 0.8, 0.95, random (doc) |
+| `top_k`, `min_p` | not in the OpenAI schema | `top_k`, `min_p`, src (via `extra_body`) | `top_k` (default 40), `min_p` (default 0.05), doc |
+| `presence_penalty`, `frequency_penalty` | same | same, src (default 0.0) | same, default 0.0, doc |
+| `repetition_penalty` | not in the OpenAI schema | `repetition_penalty`, src | named `repeat_penalty` (default 1.1), doc |
+| `max_tokens`, `stop` | same | same, src (`max_completion_tokens` also exists) | A |
+| `logprobs.enabled`, `logprobs.top_n` | `logprobs`, `top_logprobs` | both, src | chat route maps `logprobs` to `n_probs = top_logprobs` (default 20 when absent), src |
+| `logprobs.mode` | - | server flag `--logprobs-mode` (default raw, [N017](../docs/note/N017-vllm-sampling-params.md)); per-request form A | `post_sampling_probs` per request (doc); by default pre-sampling logits are used (src) |
+| `logprobs.answer_tokens_only` | - | `allowed_token_ids`, src (via `extra_body`) | no equivalent; `logit_bias` changes probabilities and is not used, so the adapter drops `true` with `PARAM_UNSUPPORTED` (rule 2) |
+| `reasoning.mode` | - | `chat_template_kwargs {<template_kwargs_key>: bool}`, src | same, src; or `reasoning_effort: none` disables, src |
+| `reasoning.effort` | `reasoning_effort` | `low`, `medium`, `high` only, src | any level is passed to the template; `none` disables, src; server flag lists minimal to max (doc) |
+| `reasoning.budget_tokens` | - | no request field found, A | server flag `--reasoning-budget` (server-wide, doc) |
+| `output.format: json_object` | `response_format {type: json_object}` | `response_format`, src | `response_format` `json_object` with optional `schema`, src |
+| `output.format: json_schema` | `response_format {type: json_schema, json_schema: {name, schema, strict}}` | `response_format` with `name`, `schema`, `strict`, src; native alternatives `guided_json` and `structured_outputs` (names at v0.11.0; later versions may differ, A) | `response_format` `json_schema` (nested or flat `schema`), or the native `json_schema` field, src; `strict` is not read in the code seen, A |
+| response reasoning text | - | `include_reasoning` bool, src | `reasoning_format` `none` or `deepseek`, doc |
+
+## Stored with every call
+
+`vlm_calls` keeps `schema_id`, `schema_hash`, `request_hash`, `engine`, `engine_version`, `reasoning_mode`, `incomplete_letters` and the raw top logprobs, so a calibration or an audit can be replayed ([contracts/README.md](README.md)).
+
+## Tests (planned)
+
+Mapping contract test per engine from a table of profile fragments to request bodies; warning tests for an unsupported field (dropped, warned, run continues); the invariance test above; a test that a missing required field is refused; a probe test with a fake server labelled as a double; schema tests: every file in `schemas/` is a valid draft 2020-12 schema, sample outputs validate, an invalid output is recorded as `schema_invalid`, and a scorer role with a structured format is refused.

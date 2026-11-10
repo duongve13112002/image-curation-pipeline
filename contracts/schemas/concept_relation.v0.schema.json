@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "concept_relation.v0",
+  "title": "Relation of concept A to concept B",
+  "$comment": "Draft v0 for the concept tree (S3); the six values follow docs/stages/S3-concept-scores.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "relation"
+  ],
+  "properties": {
+    "relation": {
+      "enum": [
+        "same",
+        "parent",
+        "child",
+        "sibling",
+        "related",
+        "unrelated"
+      ]
+    },
+    "rationale": {
+      "type": "string",
+      "maxLength": 300
+    }
+  }
+}

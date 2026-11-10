@@ -1,0 +1,60 @@
+# Execution: runs, shards, resume, review hand-off, apply
+
+How the pipeline runs end to end. Data shapes: [contracts](../contracts/README.md). Decisions: 61 (dev first), 65 to 72.
+
+## Where things run (decision 61)
+
+- **Everything works on the dev machine first**, end to end, on the `dataset/` scenarios and small samples: every stage, agent review, the manifest and the apply script. A feature is done only when it runs there.
+- **The user runs production on their server.** The agent never logs in to it; it writes a run guide (T-013a: commands, profile overlay, expected outputs, how to check VRAM and resume) and reads results the user pastes or that appear in shared storage.
+- **The VLM** is reached over HTTP: `llama-server` with Qwen3.5-4B GGUF on the dev machine, the user's OpenAI-compatible backend or a cloud API by profile (decisions 51, 69).
+
+## Run modes
+
+One command, `curate <mode> --profile <file>`; each mode refuses only the sentinels in keys its stages read.
+
+| Mode | Stages | Needs |
+| --- | --- | --- |
+| `score` | S0/S1 (one decode pass), S2, S3, S4, S5 | models pinned, paths set; thresholds may still be `fit_from_*` |
+| `fit` | experiments over stored scores and `labels_gt` | ground truth; writes fitted values and an evidence report (R-004, decision 71) |
+| `route` | S6, S7 | fitted router values, VLM backend, call budget |
+| `review-export` | writes `review_queue` batches for agent review | routed and scored items |
+| `decide` | S8 (rerun after every review import), S9 manifest | all values fitted |
+| `apply` | separate script over a manifest | the user's go; dry-run by default |
+
+Thresholds are never typed by hand: every `fit_from_*` value is produced by `fit` from an experiment on ground truth or a benchmark, and the evidence report (data, metric, confidence interval, chosen value) is committed with the profile change (decision 71).
+
+## Shards
+
+- The listing of each source (decoded by content, R-019) is sorted by `relative_path` and cut into shards of `runtime.shard_size` occurrences; a shard id is `(source_id, first relative_path, count)`. New files later form new shards; existing shard ids never change.
+- Thumbnail tar files are packed to about `storage.write.shard_target_mb` within a shard.
+- Per-shard stages: S0/S1, S2, S3 scoring, S5. Global stages (one "global shard"): S3 concept text, statistics and tree, S4 index and clusters, S6 to S9. A global stage's input digest is the hash of the manifests of the shard outputs it reads.
+
+## Stage hash
+
+Each stage declares the profile keys it reads. `stage_hash = hash(values of those keys, model revisions it uses, code version of the stage)`. Changing a policy threshold changes only S6 to S9 hashes, so embeddings are reused; changing an embedding model changes S2 and everything downstream.
+
+## Resume
+
+State lives in `data_root/registry/state/<stage>/<shard>.json` (`stage_hash`, input digest, output manifest, status), written last after the outputs (commit protocol). A rerun skips every (stage, shard) whose state matches the current `stage_hash` and input digest and redoes the rest; a half-written shard has no state file and is redone. Independent shards and stages run in parallel (R-033).
+
+## Free-style sources
+
+S3 skips them (no concepts), S6 writes band `general_only`, S7 is not called, S8 decides from integrity, duplicates and filters only (`keep`, `review`, `reject`, `duplicate`, `non_image`, `invalid`). When a free-style file duplicates a folder-mode file, the representative is chosen among folder-mode occurrences first, so the copy without a concept becomes the `duplicate`.
+
+## Agent review hand-off (decision 72)
+
+1. `review-export` writes `data_root/review/<run_id>/batch-<n>.parquet` (occurrence, content id, thumbnail reference, candidate tags with names and descriptions, flags, scores, reason) and a contact sheet per batch (numbered thumbnails).
+2. On the dev machine the orchestrator assigns each batch as a read-only job to an agent CLI per [PM_POLICY](../.agents/policy/PM_POLICY.md) sections 1 and 2 (quota first); the agent returns one JSON verdict per item (`agent_review.v0`), written to `data_root/review/<run_id>/verdicts-<n>.parquet`.
+3. `decide` imports verdicts and reruns S8. Batches are resumable (a batch with verdicts is never re-sent). When every provider's quota is out, the remaining items stay `review` (`UNRESOLVED_REVIEW`).
+4. A double check sends a sample of batches to a second agent of another family (`review.cross_family_check_fraction`, fitted on `dataset/` scenarios).
+
+## Apply script (separate, decision 66, 67)
+
+`apply_manifest --manifest <file> --mode copy|move --output <root>` (dry-run unless `--execute`):
+- **Kept rows** (`remove=false`): copied (default) or moved into `<output>/<tag>/` for each tag (an image with several tags goes to each), and into `<output>/<export.untagged_folder>/` (default `_untagged`) when it has no tag (free-style, `no_match`, unresolved). The folder name is the tag with characters invalid in file names replaced (`apply.unsafe_char_replacement`).
+- **Removed rows** (`remove=true`): moved into a quarantine root (`apply.quarantine_root`) with an undo journal; deleting is possible only with `apply.remove_mode: delete`.
+- Runs in parallel (`apply.workers`), resumes from its journal (`apply.journal`), never overwrites (collision-safe names), verifies size after copy, checks the manifest's `config_hash` against its run, and never touches the configured concept files.
+
+## Agent rules for running anything
+
+GPU jobs follow the VRAM rules ([gpu-execution](gpu-execution.md#vram-discipline)); production GPU jobs and the apply script with `--execute` run only with the user's go; cloud calls only with a call budget the user gave (`ask_user`).

@@ -1,0 +1,18 @@
+# VLM verifier rules (binding detail of AGENTS.md section 10, R-006)
+
+Read before changing S7, a verifier prompt, the calibration or the VLM backend settings. Stage design: [docs/stages/S7-vlm.md](../stages/S7-vlm.md); prompt contract: [prompts/README.md](../../prompts/README.md). The repository names no production VLM: the model and backend are profile values (decisions 51, 52).
+
+1. **Backend.** The VLM is reached over HTTP through the configured provider (`openai_compatible` for the user's backend or `llama-server`, `anthropic`, `gemini`); the repository never installs or runs a production model server. Keys live in files under `.secrets/`, named by `api_key_file`; a non-loopback endpoint uses HTTPS. Record provider, endpoint name (not the key), model id and version of every run.
+2. **Capability probe.** At start send one test image and record what the backend supports (token logprobs, reasoning switch, structured output, each sampling field). The probe result chooses the scoring mode and is stored with the run.
+3. **Scoring mode.** With token logprobs: `score_first_token` (`max_tokens=1`, temperature 0, logprobs of the answer letters; record the normalised probabilities and the mass outside the letters). Without: `structured_answer` (JSON option plus per-option confidence, schema-validated), with a `SCORING_FALLBACK` warning (decision 53). Never mix the two in one calibration.
+4. **Thinking off for scoring** where the backend allows it (profile `reasoning.mode: off`, switch name from the profile); confirm the first token is an answer letter in `score_first_token`; any other output is counted, not retried silently.
+5. **Unsupported parameters.** A value the provider cannot take is dropped with a recorded warning and the run continues (decision 54); `request_hash` stores the effective request, so calibration stays bound to what was really sent.
+6. **No fixed 0.5.** `P_present` is calibrated on ground truth per (mode, provider, model); the threshold is a profile value (`fit_from_gt` until fitted).
+7. **Prompt versioning.** Every prompt has a `prompt_id`; a change is a new id and invalidates calibration. The four-option prompt is unvalidated until experiment A3 passes; keep the Yes/No fallback.
+8. **Position and yes bias.** Run a second pass with the option order swapped on a sample and report the shift.
+9. **Budget.** `max_calls_per_cluster` and `budget_calls` are profile values; a cloud provider needs a call budget the user gave before the run; when the budget or the provider's quota is spent, the remaining clusters go to review (or another configured provider), never to reject.
+10. **Image size.** Resize before the request (about 448 to 768 px); the default maximum can reach thousands of tokens.
+11. **Independence and teacher quality.** Never score the verifier on labels the same model produced. A teacher model (the default test model first, decision 55) is accepted only when its labels, measured against the user's gold `dataset/`, meet the target per label class; otherwise switch the teacher to a configured cloud model (Claude, default `claude-haiku-5-5`; Gemini, default `gemini-3.1-flash-lite`) after the user supplies a key and a call budget.
+12. **No word lists.** No per-language keyword rules in code; meaning comes from the model output or structure.
+13. **Request configuration.** Sampling, logprobs, reasoning and structured-output fields follow [contracts/vlm-request.md](../../contracts/vlm-request.md): all stated in the profile, neutral values explicit for the scorer, invariance test where logprobs exist.
+14. **Claims.** Cite no accuracy or throughput number for a model without a note; measure on the user's backend and `dataset/`.

@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "vlm_role.v0",
+  "title": "VLM role in a non-template profile",
+  "$comment": "Describes the final form of vlm.roles.<name> (contracts/vlm-request.md). Template sentinels such as fit_from_gt are refused by the loader before this schema applies. Ranges are the schema's own bounds, not engine limits.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "mode",
+    "prompt_id",
+    "image",
+    "max_tokens",
+    "sampling",
+    "logprobs",
+    "reasoning",
+    "output"
+  ],
+  "properties": {
+    "mode": {
+      "enum": [
+        "score_first_token",
+        "generate"
+      ]
+    },
+    "prompt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "long_side",
+        "format",
+        "jpeg_quality",
+        "transport"
+      ],
+      "properties": {
+        "long_side": {
+          "type": "integer",
+          "minimum": 32
+        },
+        "format": {
+          "enum": [
+            "jpeg",
+            "png",
+            "webp"
+          ]
+        },
+        "jpeg_quality": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "transport": {
+          "enum": [
+            "data_uri",
+            "file_url"
+          ]
+        }
+      }
+    },
+    "max_tokens": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "sampling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "seed",
+        "stop"
+      ],
+      "properties": {
+        "temperature": {
+          "type": "number",
+          "minimum": 0
+        },
+        "top_p": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_p": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "presence_penalty": {
+          "type": "number"
+        },
+        "frequency_penalty": {
+          "type": "number"
+        },
+        "repetition_penalty": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "seed": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stop": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "logprobs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "top_n",
+        "mode",
+        "answer_tokens_only"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "top_n": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mode": {
+          "enum": [
+            "raw",
+            "processed"
+          ]
+        },
+        "answer_tokens_only": {
+          "type": "boolean"
+        }
+      }
+    },
+    "reasoning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "effort",
+        "budget_tokens",
+        "template_kwargs_key"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "off",
+            "on",
+            "auto"
+          ]
+        },
+        "effort": {
+          "enum": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "backend_default"
+          ]
+        },
+        "budget_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "template_kwargs_key": {
+          "type": "string"
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "schema_id",
+        "strict",
+        "transport",
+        "validate_response"
+      ],
+      "properties": {
+        "format": {
+          "enum": [
+            "none",
+            "json_object",
+            "json_schema"
+          ]
+        },
+        "schema_id": {
+          "type": "string"
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "transport": {
+          "enum": [
+            "response_format",
+            "engine_native"
+          ]
+        },
+        "validate_response": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "score_first_token"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "max_tokens": {
+            "const": 1
+          },
+          "output": {
+            "properties": {
+              "format": {
+                "const": "none"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "output": {
+            "properties": {
+              "format": {
+                "enum": [
+                  "json_object",
+                  "json_schema"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "output": {
+            "properties": {
+              "validate_response": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

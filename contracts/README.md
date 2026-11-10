@@ -1,0 +1,89 @@
+# Data contracts
+
+The single specification of identities, tables, enums and the manifest. No schema code exists yet (task T-005). A change here is a contract change: update the stage documents and [configs/curation.example.yaml](../configs/curation.example.yaml) in the same change. How runs, shards and resume work: [docs/execution.md](../docs/execution.md).
+
+## Identity
+
+| Name | Meaning |
+| --- | --- |
+| `source_id` | id of a configured input source (`input.sources[].id`) |
+| `relative_path` | path of the file relative to its source root, forward slashes, kept byte for byte (no Unicode normalisation; NFC is used only to match concept names) |
+| `occurrence_id` | `(source_id, relative_path)`: one file at one place. Key of `files`, `decisions`, `review_queue`, `agent_reviews` and the manifest |
+| `content_id` | `sha256:<hex>` of the file bytes. Key of everything computed from pixels (`features`, embeddings, `scores`, `concept_scores`, `vlm_calls`): identical files are processed once |
+| `concept_id` | in folder mode, `(source_id, folder relative path)` of the folder that directly holds the images; files directly in a source root belong to the concept named by the root folder |
+
+Two identical files in two folders are two occurrences with one `content_id`; they form one exact-duplicate cluster whose candidate concepts are both folders.
+
+## Tables
+
+Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable stages (R-031). Every row computed by a model carries `model_id` (repository, revision, weights hash) and `stage_hash` ([execution](../docs/execution.md#stage-hash)).
+
+| Table | Key | Main columns | Written by |
+| --- | --- | --- | --- |
+| `files` | `occurrence_id` | `content_id`, `folder`, `size_bytes`, `format`, `status` (`ok`, `non_image`, `corrupt`, `truncated`, `animated`, `too_large`), `mime_declared`, `magic`, `width`, `height`, `mode`, `n_frames`, `exif_orientation` | S0/S1 |
+| `features` | `content_id` | `phash144`, `blur_lap`, `tenengrad`, `brightness_mean`, `brightness_std`, `entropy`, `zero_variance`, `jpeg_q_est`, `bytes_per_pixel`, `aspect`, `ai_meta_source`, `thumb_shard`, `thumb_offset` | S0/S1 |
+| `scores` (long) | `content_id`, `signal`, `model_id` | `value`, `extra` (JSON); signals `iqa`, `nsfw_level`, `nudenet`, `watermark_p`, `text_area_ratio`, `image_type`, `ai_detected_p` | S2c |
+| `concepts` | `concept_id` | `name` (the tag text), `name_source` (`text_file`, `csv`, `folder_name`), `description`, `text_hash`, `health` (`coherence`, `healthy`) | S3 |
+| `concept_stats` | `concept_id`, `model_id` | `median`, `mad` of image-to-concept similarity over all images (for z-scores of any concept) | S3 |
+| `concept_scores` | `content_id`, `model_id` | `topk_concept_ids[]`, `topk_scores[]`, `topk_z[]` (K = min(`concepts.top_k`, number of concepts)), `proto_cos_own` | S3 |
+| `concept_relations` | `a`, `b` | `relation` (`same`, `parent`, `child`, `sibling`, `related`, `unrelated`), `source` (`model`, `agent`, `user`), `confidence` | S3 |
+| `dup_edges`, `clusters` | `a`, `b` / `content_id` | `kind` (`exact`, `near`, `possible`), `phash_dist`, `sscd_cos`; `cluster_id`, `is_rep`, `rep_occurrence_id` | S4 |
+| `flags` | `content_id`, `flag` | `level`, `action` (`flag`, `review`, `reject`), `signal_value` | S5 |
+| `routing` | `cluster_id` | `band` (`present`, `absent`, `uncertain`, `general_only`), `candidates[]` with `p_present` per (concept) | S6 |
+| `vlm_calls` | `call_id` | `content_id`, `concept_id`, `prompt_id`, `provider`, `model_id`, `scoring_mode` (`score_first_token`, `structured_answer`), `p_a`..`p_d`, `incomplete_letters`, `warnings[]`, `request_hash`, `latency_ms` | S7 |
+| `decisions` | `occurrence_id`, `run_id` | `outcome`, `tags[]`, `flags[]`, `reasons[]`, `config_hash` | S8 |
+| `review_queue`, `agent_reviews` | `occurrence_id`, `batch_id` | `queue_reason`; per verdict `agent`, `model`, `effort`, `prompt_id`, `verdict`, `tags[]`, `reason`, `reviewed_at` | S8, agent review |
+| `labels_gt` | `occurrence_id`, `scenario_id`, `task` | `expected_outcome`, `expected_tags[]`, `label`, `tier` (`gold`, `silver`), `annotator`, `split` (`dev`, `test`) | G |
+| `registry` | `run_id` | profile, profile hash, code version, model manifest, stage states | every run |
+
+## Enums
+
+**Outcome** (one per occurrence, `decisions.outcome`):
+
+| Outcome | Meaning | `remove` (export profile defaults) |
+| --- | --- | --- |
+| `keep` | kept; `tags` may hold one or several concepts (none in free-style) | `false` |
+| `no_match` | folder mode: no concept is present | `export.remove.no_match`, default `false` (kept with empty tags, decision 66) |
+| `review` | still unresolved after agent review (`unsure`, `refused`, or not reviewed because quota ran out) | `export.remove.unresolved_review`, default `false` (decision 65) |
+| `reject` | a soft filter at action `reject`, a reviewed reject, or an absent concept with two independent signals and no other concept | `true` |
+| `duplicate` | a non-representative member of a duplicate cluster | `true` |
+| `non_image` | not decodable as an image (by content, R-019) | `true` |
+| `invalid` | corrupt, truncated, animated (GIF, APNG or WebP with several frames, decision 70), zero-variance, below the minimum side | `true` |
+
+Only the export profile computes `remove` (S9), from the outcome and optionally from flags (`export.remove.flags`, default empty); stages never write `remove`.
+
+**Flags** (`flags.flag`): `watermark_slight`, `watermark_medium`, `watermark_obvious`, `text_heavy`, `screenshot_document`, `nsfw_suggestive`, `nsfw_explicit`, `ai_metadata`, `ai_detected`, `low_quality`, `blur`, `over_compressed`, `too_large`, `multi_frame` (non-animated multi-frame formats: first frame used), `possible_dup`. Each filter maps its levels to an action in the profile (`filters.<name>.actions`).
+
+**Reason codes** (`decisions.reasons`): `NON_IMAGE`, `CORRUPT`, `TRUNCATED`, `ANIMATED`, `ZERO_VARIANCE`, `TOO_SMALL`, `EXACT_DUP`, `NEAR_DUP`, `NO_MATCH`, `RETAGGED`, `MULTI_CONCEPT`, `UNCERTAIN_CONCEPT`, `FOLDER_UNHEALTHY`, `WATERMARK`, `TEXT_HEAVY`, `NSFW`, `AI_METADATA`, `AI_DETECTED`, `LOW_QUALITY`, `REVIEW_REJECT`, `UNRESOLVED_REVIEW`.
+
+**Warnings** (`vlm_calls.warnings`, run reports): `SCORING_FALLBACK`, `PARAM_UNSUPPORTED`, `PROVIDER_REFUSED`, `QUOTA_EXHAUSTED`.
+
+**Agent review verdicts** (`agent_reviews.verdict`): `keep` (with `tags`, each from the run's concept list), `reject`, `unsure`, `refused` (the provider declined the image). An agent verdict is final evidence: `keep` and `reject` resolve the item; `unsure` and `refused` leave the outcome `review`.
+
+## Tags
+
+The tag of a concept is its `name`, verbatim: line 1 of the concept text file, else the CSV name column (when `name_column_enabled`), else the folder name (decision 68). No translation, no parent added (a present child does not add its parent). Tags of `same` concepts stay separate names. Free-style occurrences have no tags. A tag containing `export.tag_separator` is refused when the manifest is built, naming the concept.
+
+## Manifest (S9)
+
+`data_root/exports/<run_id>/<source_id>/manifest.parquet` (or `.arrow`), plus `data_root/exports/latest.json` naming the newest run. One row per occurrence, including non-images; configured concept files (`info.txt`, the mapping CSV) are never listed.
+
+| Column | Type | Content |
+| --- | --- | --- |
+| `relative_path` | string | as in Identity |
+| `remove` | bool | from the export profile |
+| `tags` | string | tags joined by `export.tag_separator` (default `,`), empty when none |
+| `outcome`, `reasons`, `content_id`, `run_id`, `config_hash` | string, list | optional (`export.extra_columns`) |
+
+## Schemas
+
+JSON Schema draft 2020-12 files in [schemas/](schemas/): `teacher_label.v0`, `concept_relation.v0`, `vlm_role.v0` (drafts). T-005 adds `profile.v0`, `manifest.v0`, `review_batch.v0`, `agent_review.v0` and `structured_answer.v0`, and updates `vlm_role.v0` for the `structured_answer` mode and the role-to-backend binding. VLM request fields and provider mapping: [vlm-request.md](vlm-request.md).
+
+## Profile contract
+
+- **Full profiles** (`configs/curation.example.yaml`) define every key. A profile may `extends:` another and override any key (the dev profile does); **deployment overlays** (`overlay_of:`) may override only `deployment`, `storage`, `runtime` and `paths`, never a model, threshold or prompt. The merged profile is validated, then hashed.
+- Every key is required after merging; an unknown key or a missing key is refused.
+- **Sentinels** mark values not known yet; a run refuses a sentinel only in the keys its stages read ([execution](../docs/execution.md#run-modes)): `fit_from_gt`, `fit_from_bench`, `fit_from_pilot`, `fit_from_audit` (an experiment produces the value, never a person guessing it, R-004), `pin_required` (an exact model revision), `deploy_required` (set for the machine or deployment), `design_required` (decided by the implementing task with evidence), `ask_user` (the PM asks the user, only for call budgets of paid providers). Only `ask_user` is ever a question for the user.
+- YAML pitfall: YAML 1.1 parsers read unquoted `off`, `on`, `yes`, `no` as booleans; enum values are quoted and the loader parses with a schema.
+
+**Commit protocol.** A stage result of many files is committed by a manifest written last (keys, sizes, checksums); readers trust only listed keys; on a POSIX backend a temporary file and rename ([storage-backends](../docs/storage-backends.md)).

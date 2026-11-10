@@ -1,0 +1,45 @@
+# Overlay for the Kubernetes deployment: MinIO (durable), RWX PVC (shared scratch), GPU Jobs. Documentation only.
+# Applied over configs/curation.example.yaml (decision 60): the merged profile is what is validated and hashed.
+# Decisions 17 to 22 and 57 (the user sets up and runs the deployment); facts N089 to N092.
+schema_version: 1
+overlay_of: curation.example.yaml
+status: template
+
+deployment:
+  where: k8s_job                         # k8s_job | server | local ; the same code runs in all three
+  gpu_pods: separate_jobs                # the user's GPU Jobs mount the same PVC
+  agent_runs_kubectl: false              # decision 57: the user deploys and runs
+
+storage:
+  data_root: deploy_required            # s3://bucket/prefix
+  backend: object
+  object:
+    endpoint_url: deploy_required
+    region: deploy_required
+    url_style: path                      # path-style needs no wildcard DNS (N090, secondary) [A]
+    credentials: {key_file: deploy_required}   # a file under .secrets/ (decision 59)
+    tls: {verify: true, ca_bundle: deploy_required}
+    multipart: {threshold_mb: 100, part_mb: fit_from_bench}
+    request_retries: {max: design_required, backoff_s: design_required}
+    probes: {range_get: true, multipart_copy: true, list_v2: true, read_after_write: true}
+  scratch:
+    tier: pvc_rwx                        # the user's choice; the benchmark may move the hot path to node_local
+    path: deploy_required
+    max_gb: deploy_required
+    evict: lru
+    one_writer_per_file: true            # RWX volumes can have weak coherence between clients, N091
+  read: {parallel_reads: fit_from_bench, prefetch_shards: fit_from_bench, range_read_mb: fit_from_bench, cache: scratch}
+  write: {commit: manifest_last, shard_target_mb: fit_from_bench, key_prefix_spread: shard_id}
+  capabilities: probed_at_start
+
+pvc:
+  access_mode: ReadWriteMany
+  mount_path: deploy_required
+  backend_fs: probed_at_start           # df -T at start: nfs, cephfs or other
+  shared_with: [vscode_pod, gpu_jobs]
+
+runtime:
+  gpus: auto
+  cpu_workers: fit_from_bench            # CPU requests of the GPU pods bound decode speed
+  shard_size: fit_from_bench
+  retry_limit: design_required

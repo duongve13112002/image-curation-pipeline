@@ -1,0 +1,45 @@
+# Dev-machine profile: extends the full profile and overrides only what differs (contracts/README.md#profile-contract).
+# Everything must work here first (decision 61). purpose: smoke = this VLM never calibrates the production verifier;
+# its teacher labels count only if they pass the gold check (decision 55). Documentation only; loader in T-005.
+schema_version: 1
+extends: curation.example.yaml
+status: template
+purpose: smoke
+
+input:
+  sources:
+    - {id: dataset, root: dataset, mode: folder, concept_csv: auto}   # the user's gold subset (read only); scenarios are copies under data/
+
+runtime:
+  gpus: [0]
+  vram_budget_gb: 8                      # the user's dev GPU (decision 12); a profile value, change it per machine
+  shard_size: 200                        # small enough for the subset; fitted values replace it on a real run
+
+storage:
+  data_root: data
+  backend: posix
+
+vlm:
+  backends:
+    main:
+      provider: openai_compatible        # llama-server speaks the OpenAI style, N055
+      base_urls: ["http://127.0.0.1:deploy_required/v1"]
+      api_key_file: none
+      model:
+        id: Qwen3.5-4B
+        source: unsloth/Qwen3.5-4B-GGUF  # N056
+        file: Qwen3.5-4B-UD-Q2_K_XL.gguf # chosen by the user (decision 13), 1.94 GB
+        mmproj_file: mmproj-F16.gguf
+        revision: pin_required
+      max_concurrency: 1
+  max_calls_per_cluster: 1
+  budget_calls: {main: 200, cloud_claude: ask_user, cloud_gemini: ask_user}
+  roles:
+    scorer:
+      image: {long_side: 448, format: jpeg, jpeg_quality: 90, transport: data_uri}   # small image tokens on a small GPU
+      # llama.cpp server defaults are not neutral (temperature 0.8, top_k 40, top_p 0.95, min_p 0.05, repeat_penalty 1.1), so every value is explicit
+      logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: false}   # llama.cpp has no allowed-token restriction
+
+apply:
+  output_root: data/apply-output
+  quarantine_root: data/quarantine
