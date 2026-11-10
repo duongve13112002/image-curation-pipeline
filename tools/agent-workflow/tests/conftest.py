@@ -102,3 +102,27 @@ def guard_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
     (repo / "runs").mkdir()
     make_link(repo / ".tmp" / "junction_to_root", repo)
     return repo
+
+
+@pytest.fixture
+def deny_os(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
+    """`deny_os(name, *paths)`: `os.<name>` (`scandir`, `stat` or `lstat`) raises a real-shaped `PermissionError`
+    (errno, message, filename) for exactly these paths and runs the real call for everything else, so a library that
+    swallows nothing sees the same error a denied ACL gives. Paths are compared as normalised strings and are never
+    resolved: on POSIX `Path.resolve` itself calls `os.lstat`, so a double that resolves inside it recurses (CI-4)."""
+    import errno
+
+    def deny(name: str, *paths: object) -> None:
+        real = getattr(os, name)
+        keys = {os.path.normcase(os.fspath(p)) for p in paths}  # type: ignore[call-overload]
+
+        def guarded(path: object = ".", *args: object, **kwargs: object) -> object:
+            if isinstance(path, str | bytes | os.PathLike) and (
+                os.path.normcase(os.fspath(path)) in keys
+            ):
+                raise PermissionError(errno.EACCES, "denied by test", os.fspath(path))
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, guarded)
+
+    return deny

@@ -128,28 +128,39 @@ def last_token_row(path: Path) -> dict[str, Any] | None:
     return None
 
 
-def is_link_or_unreadable(path: Path) -> bool:
-    """A link or junction is never entered. The `os.path.isjunction` this replaces read an inspection error as "not a
-    link" and `os.walk` then skipped the unreadable directory silently; an error is pruned here directly (the same
-    outcome, and no error escapes the snapshot)."""
-    try:
-        return bool(sibling("fs_links").is_link(path))
-    except OSError:
-        return True
+def newest_sessions(
+    sessions: Path, count: int, skipped: list[str] | None = None
+) -> list[tuple[float, Path]]:
+    """The `count` most recently modified session files as (mtime, path), newest first.
 
+    A link or junction is never entered. A directory that cannot be listed and an entry that cannot be inspected are
+    skipped and appended to `skipped` as `<path>: <Type>: <message>` (the caller reports them): `os.walk` without
+    `onerror` drops a listing error and turns an entry whose `is_dir()` fails into a file, so the walk is explicit."""
 
-def newest_sessions(sessions: Path, count: int) -> list[tuple[float, Path]]:
-    """The `count` most recently modified session files as (mtime, path), newest first."""
+    def skip(path: Path, exc: OSError) -> None:
+        if skipped is not None:
+            skipped.append(f"{path}: {exc.__class__.__name__}: {exc}")
+
     candidates: list[tuple[float, Path]] = []
-    for folder, dirs, files in os.walk(sessions, followlinks=False):
-        dirs[:] = [d for d in dirs if not is_link_or_unreadable(Path(folder, d))]
-        for file in files:
-            if file.startswith("rollout-") and file.endswith(".jsonl"):
-                path = Path(folder, file)
-                try:
+    pending = [sessions]
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as it:
+                names = sorted(entry.name for entry in it)
+        except OSError as exc:
+            skip(folder, exc)
+            continue
+        for name in names:
+            path = folder / name
+            try:
+                if path.is_dir():
+                    if not sibling("fs_links").is_link(path):
+                        pending.append(path)
+                elif name.startswith("rollout-") and name.endswith(".jsonl"):
                     candidates.append((path.stat().st_mtime, path))
-                except OSError:
-                    continue
+            except OSError as exc:
+                skip(path, exc)
     return heapq.nlargest(count, candidates)
 
 
@@ -166,7 +177,12 @@ def codex_snapshot(
     if not sessions.is_dir():
         return unknown("no sessions directory", source=str(sessions))
     best: tuple[float, str, dict[str, Any]] | None = None
-    for modified, path in newest_sessions(sessions, session_file_limit):
+    skipped: list[
+        str
+    ] = []  # paths the scan could not list or inspect: reported, never silently dropped
+    candidates = newest_sessions(sessions, session_file_limit, skipped)
+    extra = {"unreadable": skipped} if skipped else {}
+    for modified, path in candidates:
         row = last_token_row(path)
         if row is None:
             continue
@@ -176,7 +192,7 @@ def codex_snapshot(
         if best is None or seen > best[0]:
             best = (seen, basis, row)
     if best is None:
-        return unknown("no token_count row in the newest sessions", source=str(sessions))
+        return unknown("no token_count row in the newest sessions", source=str(sessions), **extra)
     seen, basis, row = best
     age = max(0.0, now - seen) / 60
     payload = row["payload"]
@@ -194,6 +210,7 @@ def codex_snapshot(
         if isinstance(limits, dict)
         else [],
         "total_token_usage": usage if isinstance(usage, dict) else None,
+        **extra,
     }
 
 

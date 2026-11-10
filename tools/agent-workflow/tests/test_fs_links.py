@@ -366,6 +366,25 @@ def test_the_snapshot_walk_prunes_a_directory_it_cannot_inspect(
     assert names == ["rollout-1.jsonl"]
 
 
+def test_the_snapshot_walk_reports_a_directory_it_cannot_list(tmp_path: Path, deny_os: Any) -> None:
+    """`os.walk` without `onerror` dropped the listing error: the snapshot looked complete and was not."""
+    snapshot = load("usage_snapshot")
+    sessions = tmp_path / "sessions"
+    (sessions / "denied").mkdir(parents=True)
+    (sessions / "denied" / "rollout-9.jsonl").write_text("{}", encoding="utf-8")
+    (sessions / "rollout-1.jsonl").write_text("{}", encoding="utf-8")
+    denied = sessions / "denied"
+    deny_os("scandir", denied)  # metadata stays readable: only the listing is denied
+    skipped: list[str] = []
+    names = [p.name for _mtime, p in snapshot.newest_sessions(sessions, 10, skipped)]
+    assert names == ["rollout-1.jsonl"]
+    assert len(skipped) == 1 and skipped[0].startswith(f"{denied}: PermissionError")
+    # The snapshot carries the paths it could not read instead of looking complete.
+    result = snapshot.codex_snapshot(tmp_path, 0.0, 60, 8)
+    assert result["status"] == "unknown" and len(result["unreadable"]) == 1
+    assert result["unreadable"][0].startswith(f"{denied}: PermissionError")
+
+
 def test_no_tool_calls_a_python_3_12_only_junction_api() -> None:
     """The supported floor is Python 3.11: `os.path.isjunction` and `Path.is_junction` raise AttributeError there."""
     offenders = []

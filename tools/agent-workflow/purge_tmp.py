@@ -52,9 +52,22 @@ def _is_link(path: str | os.PathLike[str]) -> bool:
     )
 
 
-def _walk(top: str | os.PathLike[str]) -> Iterator[tuple[str, list[str], list[str]]]:
-    """`os.walk` that never descends into a link (junction included)."""
-    for root, dirs, files in os.walk(top):
+def _error_line(path: object, exc: BaseException) -> str:
+    return f"{path}: {exc.__class__.__name__}: {exc}"
+
+
+def _walk(
+    top: str | os.PathLike[str], errors: list[str] | None = None
+) -> Iterator[tuple[str, list[str], list[str]]]:
+    """`os.walk` that never descends into a link (junction included). `os.walk` drops a directory it cannot list
+    unless it has an `onerror`; the failure is appended to `errors` (when given) as `<path>: <Type>: <message>`."""
+
+    def note(exc: OSError) -> None:
+        # A plain file (or an entry that vanished) has no listing to lose: only a real failure is recorded.
+        if errors is not None and not isinstance(exc, (NotADirectoryError, FileNotFoundError)):
+            errors.append(_error_line(exc.filename or top, exc))
+
+    for root, dirs, files in os.walk(top, onerror=note):
         dirs[:] = [d for d in dirs if not _is_link(os.path.join(root, d))]
         yield root, dirs, files
 
@@ -70,27 +83,74 @@ def _inside_project(path: Path, allow_tmp_root: bool = False) -> Path:
     return resolved
 
 
-def _protected_paths(path: Path) -> set[Path]:
+def _protected_paths(path: Path, problems: list[str] | None = None) -> set[Path]:
     """Return files listed in any candidate manifest of the enclosing worktree or project.
 
     Frozen candidate manifests may bind small evidence files under `.tmp/`; deleting
-    them breaks the freeze, so purge commands skip any tree that contains one.
+    them breaks the freeze, so purge commands skip any tree that contains one. Directories that could not be listed
+    are appended to `problems`.
     """
     root = path
-    while root != PROJECT and not (root / ".git").exists():
-        root = root.parent
+    try:
+        while root != PROJECT and not (root / ".git").exists():
+            root = root.parent
+    except OSError as error:
+        raise SystemExit(f"refusing: cannot inspect {_error_line(root, error)}") from None
     protected: set[Path] = set()
-    for pattern in (".tmp/review/candidate-manifest*.json", ".tmp/*/candidate-manifest*.json"):
-        for manifest in root.glob(pattern):
-            try:
-                data = json.loads(manifest.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            entries = data.get("files", []) if isinstance(data, dict) else []
-            for entry in entries:
-                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+    for manifest in _manifest_files(root, problems):
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except OSError as error:  # an unreadable manifest binds files we cannot see: refuse
+            raise SystemExit(f"refusing: cannot read {_error_line(manifest, error)}") from None
+        except ValueError:
+            continue
+        entries = data.get("files", []) if isinstance(data, dict) else []
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                try:
                     protected.add((root / entry["path"]).resolve())
+                except (
+                    OSError,
+                    RuntimeError,
+                ) as error:  # a hidden binding would unprotect its file: refuse
+                    raise SystemExit(
+                        f"refusing: cannot resolve {_error_line(manifest, error)}"
+                    ) from None
     return protected
+
+
+def _manifest_files(root: Path, problems: list[str] | None = None) -> list[Path]:
+    """`.tmp/<directory>/candidate-manifest*.json` (the former `Path.glob` patterns; `.tmp/review` is one of the
+    directories). `Path.glob` drops a listing error silently. Here `.tmp` itself that cannot be listed refuses the
+    purge (fail closed, like an unreadable worker registry); a child directory that cannot be listed is reported
+    and appended to `problems`."""
+    tmp = root / ".tmp"
+    found: list[Path] = []
+    try:
+        with os.scandir(tmp) as entries:
+            children = sorted(Path(entry.path) for entry in entries)
+    except FileNotFoundError:
+        return found
+    except OSError as error:
+        raise SystemExit(f"refusing: cannot list {_error_line(tmp, error)}") from None
+    for child in children:
+        try:
+            if not child.is_dir():
+                continue
+            with os.scandir(child) as entries:
+                found += [
+                    Path(entry.path)
+                    for entry in entries
+                    if fnmatch.fnmatch(entry.name, "candidate-manifest*.json")
+                ]
+        except OSError as error:
+            # One unreadable sibling does not stop the purge of the others: it is reported, the exit code is 1, and
+            # the directory itself is never deleted (its own listing or inspection fails the same way).
+            line = _error_line(child, error)
+            print(f"  warning: cannot list {line}; a manifest there cannot protect its files")
+            if problems is not None:
+                problems.append(line)
+    return found
 
 
 def _holds_protected(candidate: Path, protected: set[Path]) -> bool:
@@ -125,7 +185,13 @@ def _busy_cwds() -> list[Path]:
     """Working directories of busy CLI workers. A missing registry means no worker was ever started; an unreadable or
     malformed one, or a busy worker without a usable `cwd`, refuses every deletion (fail closed)."""
     registry = _worker_registry()
-    if not registry.exists():
+    try:
+        present = registry.exists()
+    except OSError as error:
+        raise SystemExit(
+            f"refusing: cannot inspect worker registry {_error_line(registry, error)}"
+        ) from None
+    if not present:
         return []
     try:
         data = json.loads(registry.read_text(encoding="utf-8-sig"))
@@ -143,7 +209,12 @@ def _busy_cwds() -> list[Path]:
         cwd = entry.get("cwd")
         if not isinstance(cwd, str) or not cwd:
             raise SystemExit(f"refusing: busy worker {name!r} has no usable cwd in {registry}")
-        busy.append(Path(cwd).resolve())
+        try:
+            busy.append(Path(cwd).resolve())
+        except (OSError, RuntimeError) as error:
+            raise SystemExit(
+                f"refusing: cannot resolve cwd of busy worker {name!r}: {error!r}"
+            ) from None
     return busy
 
 
@@ -187,13 +258,13 @@ def _protected_ancestor(target: Path) -> Path | None:
     return None
 
 
-def _find_protected(target: Path) -> Path | None:
+def _find_protected(target: Path, errors: list[str] | None = None) -> Path | None:
     """The first protected directory that deleting `target` would remove or touch: the target, an ancestor or a
-    nested one."""
+    nested one. A directory that cannot be listed is appended to `errors`: what it holds is unknown."""
     ancestor = _protected_ancestor(target)
     if ancestor is not None:
         return ancestor
-    for root, dirs, _files in _walk(target):
+    for root, dirs, _files in _walk(target, errors):
         for name in dirs:
             if not _protected_name(root, name):
                 continue
@@ -206,15 +277,26 @@ def _find_protected(target: Path) -> Path | None:
 
 def _refusal(target: Path, busy: list[Path]) -> str | None:
     """Why `target` must not be deleted, or None. A link outside protected trees is never refused: removing it touches
-    nothing behind it."""
+    nothing behind it. A check that cannot run (an inspection error, a symlink loop) is a refusal that names its
+    path, so one bad target never stops the others."""
+    try:
+        return _checked_refusal(target, busy)
+    except (OSError, RuntimeError) as error:
+        return f"cannot inspect {_error_line(target, error)}"
+
+
+def _checked_refusal(target: Path, busy: list[Path]) -> str | None:
     ancestor = _protected_ancestor(target)
     if ancestor is not None:
         return f"protected tree {ancestor}"
     if _is_link(target):
         return None
-    protected = _find_protected(target)
+    unlistable: list[str] = []
+    protected = _find_protected(target, unlistable)
     if protected is not None:
         return f"protected tree {protected}"
+    if unlistable:  # fail closed: a protected directory may sit behind it
+        return f"cannot list {unlistable[0]}"
     cwd = _busy_conflict(target, busy)
     if cwd is not None:
         return f"busy worker cwd {cwd}"
@@ -243,13 +325,21 @@ def _remove(path: str) -> bool:
     return not os.path.lexists(path)
 
 
-def _archive_reports(worktree: Path) -> int:
+def _archive_reports(worktree: Path, problems: list[str] | None = None) -> int:
+    """Copy the small reports of `<worktree>/.tmp` into the archive; returns how many. A directory that cannot be
+    listed, a report that cannot be inspected and a copy that fails are appended to `problems`: the caller must not
+    delete a tree whose reports were not all archived."""
+    problems = problems if problems is not None else []
     tmp = worktree / ".tmp"
     count = 0
-    if not tmp.is_dir() or _is_link(tmp):
+    try:
+        if not tmp.is_dir() or _is_link(tmp):
+            return 0
+    except OSError as error:
+        problems.append(_error_line(tmp, error))
         return 0
     target_root = ARCHIVE / worktree.name
-    for root, dirs, files in _walk(tmp):
+    for root, dirs, files in _walk(tmp, problems):
         # Skip credentials, mutant copies and basetemps; reports live at shallow levels.
         dirs[:] = [
             d
@@ -265,11 +355,12 @@ def _archive_reports(worktree: Path) -> int:
             try:
                 if source.stat().st_size > MAX_REPORT_BYTES:
                     continue
-            except OSError:
+                destination = target_root / source.relative_to(tmp)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            except OSError as error:
+                problems.append(_error_line(source, error))
                 continue
-            destination = target_root / source.relative_to(tmp)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
             count += 1
     return count
 
@@ -294,7 +385,15 @@ def archive_remove(paths: list[str]) -> int:
     busy = _busy_cwds()
     refused = 0
     for raw in paths:
-        worktree = _link_location(Path(raw)) or _inside_project(Path(raw))
+        try:
+            worktree = _link_location(Path(raw)) or _inside_project(Path(raw))
+        except (
+            OSError,
+            RuntimeError,
+        ) as error:  # one target that cannot be resolved never stops the others
+            print(f"{raw}: refused, cannot inspect {_error_line(raw, error)}")
+            refused += 1
+            continue
         reason = _refusal(worktree, busy)
         if reason:
             print(f"{worktree.name}: refused, {reason}")
@@ -302,7 +401,12 @@ def archive_remove(paths: list[str]) -> int:
             continue
         is_link = _is_link(worktree)
         before = 0 if is_link else _size(worktree)
-        archived = 0 if is_link else _archive_reports(worktree)
+        problems: list[str] = []
+        archived = 0 if is_link else _archive_reports(worktree, problems)
+        if problems:  # reports that were not archived would be lost with the tree: keep it
+            print(f"{worktree.name}: refused, reports not archived: {'; '.join(problems)}")
+            refused += 1
+            continue
         # Same removal path as the purge commands: a junction is removed as a link, never followed.
         if _remove(str(worktree)):
             state = "removed (link only)" if is_link else "removed"
@@ -313,19 +417,36 @@ def archive_remove(paths: list[str]) -> int:
     return refused
 
 
-def purge_children(directory: str, patterns: list[str]) -> int:
-    """Delete matching children of <directory>; returns how many matches were refused or kept."""
+def purge_children(directory: str, patterns: list[str], problems: list[str] | None = None) -> int:
+    """Delete matching children of <directory>; returns how many matches were refused or kept. A directory or child
+    that cannot be listed or inspected is appended to `problems` (the command line exits 1) and kept; the other
+    children are still handled."""
+    problems = problems if problems is not None else []
     parent = _inside_project(Path(directory), allow_tmp_root=True)
     _refuse_protected_parent(parent)
     busy = _busy_cwds()
-    protected = _protected_paths(parent)
+    protected = _protected_paths(parent, problems)
     freed = kept = 0
-    for child in sorted(parent.iterdir()):
-        if child.name == ".secrets" or not (child.is_dir() or _is_link(child)):
+    try:
+        with os.scandir(parent) as entries:
+            children = sorted(Path(entry.path) for entry in entries)
+    except OSError as error:
+        problems.append(_error_line(parent, error))
+        print(f"{parent}: cannot list: {problems[-1]}")
+        return 1
+    for child in children:
+        try:
+            if child.name == ".secrets" or not (child.is_dir() or _is_link(child)):
+                continue
+            if not any(fnmatch.fnmatch(child.name, pattern) for pattern in patterns):
+                continue
+            held = _holds_protected(child, protected)
+        except (OSError, RuntimeError) as error:
+            problems.append(_error_line(child, error))
+            print(f"  kept {child.name}: cannot inspect {problems[-1]}")
+            kept += 1
             continue
-        if not any(fnmatch.fnmatch(child.name, pattern) for pattern in patterns):
-            continue
-        if _holds_protected(child, protected):
+        if held:
             print(f"  kept {child.name} (holds a manifest-bound file)")
             kept += 1
             continue
@@ -346,33 +467,45 @@ def purge_children(directory: str, patterns: list[str]) -> int:
     return kept
 
 
-def purge_older(directory: str, hours: float) -> int:
-    """Delete every child of <directory> not modified within the last <hours>; returns how many old ones were kept."""
+def purge_older(directory: str, hours: float, problems: list[str] | None = None) -> int:
+    """Delete every child of <directory> not modified within the last <hours>; returns how many old ones were kept.
+    A directory that cannot be listed and a child whose age or manifest binding cannot be determined are appended to
+    `problems` (the command line exits 1); such a child is kept, never deleted, and the others are still handled."""
+    problems = problems if problems is not None else []
     parent = _inside_project(Path(directory))
     _refuse_protected_parent(parent)
     cutoff = time.time() - hours * 3600
     busy = _busy_cwds()
-    protected = _protected_paths(parent)
+    protected = _protected_paths(parent, problems)
     removed = kept = refused = 0
-    with os.scandir(parent) as entries:
-        for entry in entries:
-            if entry.name == ".secrets" or _holds_protected(Path(entry.path), protected):
+    try:
+        with os.scandir(parent) as entries:
+            children = sorted(Path(entry.path) for entry in entries)
+    except OSError as error:
+        problems.append(_error_line(parent, error))
+        print(f"{parent}: cannot list: {problems[-1]}")
+        return 1
+    for child in children:
+        try:
+            if child.name == ".secrets" or _holds_protected(child, protected):
                 continue
-            try:
-                if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
-                    kept += 1
-                    continue
-            except OSError:
+            if os.lstat(child).st_mtime >= cutoff:
+                kept += 1
                 continue
-            reason = _refusal(Path(entry.path), busy)
-            if reason:
-                print(f"  refused {entry.name}: {reason}")
-                refused += 1
-            elif _remove(entry.path):
-                removed += 1
-            else:
-                print(f"  kept {entry.name} (could not remove: link or left partially)")
-                refused += 1
+        except (OSError, RuntimeError) as error:
+            problems.append(_error_line(child, error))
+            print(f"  kept {child.name}: cannot inspect {problems[-1]}")
+            refused += 1
+            continue
+        reason = _refusal(child, busy)
+        if reason:
+            print(f"  refused {child.name}: {reason}")
+            refused += 1
+        elif _remove(str(child)):
+            removed += 1
+        else:
+            print(f"  kept {child.name} (could not remove: link or left partially)")
+            refused += 1
     print(
         f"{parent}: removed {removed} entries, kept {kept} recent entries, "
         f"kept {refused} old entries (refused or not removable)"
@@ -388,17 +521,20 @@ def main(argv: list[str] | None = None) -> int:
     command, *rest = args
     if command == "archive-remove" and rest:
         return 1 if archive_remove(rest) else 0
+    problems: list[
+        str
+    ] = []  # listing and inspection errors: reported where they happen, and the exit code is 1
     if command == "purge-children" and len(rest) >= 2:
-        purge_children(rest[0], rest[1:])
+        purge_children(rest[0], rest[1:], problems)
     elif command == "purge-older" and len(rest) == 2:
         try:
             hours = float(rest[1])
         except ValueError:
             raise SystemExit(f"hours must be a number: {rest[1]!r}") from None
-        purge_older(rest[0], hours)
+        purge_older(rest[0], hours, problems)
     else:
         raise SystemExit(f"unknown command or missing arguments: {command}\n{usage}")
-    return 0
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":

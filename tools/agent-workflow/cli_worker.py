@@ -1030,6 +1030,19 @@ def failure_line(path: object, exc: BaseException) -> str:
     return f"{path}: {exc.__class__.__name__}: {exc}"
 
 
+def isolated_step(
+    failed: list[str], what: str, subject: object, call: Callable[[], list[Any]]
+) -> list[Any]:
+    """One independent cleanup step of `retire`: whatever it raises (an inspection error that escaped, a refusal) is
+    appended to `failed` as `<what> aborted: <subject>: <Type>: <message>` and the next step and the report still
+    run. `SystemExit` is caught on purpose: a refusal deep in a helper must not hide the other steps' results."""
+    try:
+        return call()
+    except (Exception, SystemExit) as exc:
+        failed.append(f"{what} aborted: {failure_line(subject, exc)}")
+        return []
+
+
 def entry_kind(path: Path) -> str:
     """`link` (symlink or junction), `dir` or `file`. Cleanup and scan code only: an inspection error (permission,
     I/O) propagates from here and the caller records that entry as failed, leaves it untouched and goes on. A guard
@@ -1100,34 +1113,47 @@ def purge_transcript(
         canonical = ""
     if not session_id or canonical != session_id:
         raise SystemExit(f"session id {session_id!r} is not a canonical UUID; nothing deleted")
-    base = (projects if projects is not None else CLAUDE_PROJECTS).resolve()
     removed: list[Path] = []
     protected = protected_project_slugs()
-    # An entry that cannot be inspected is recorded in `failed`, left untouched, and the scan goes on.
+    # An entry that cannot be inspected is recorded in `failed` under its own path, left untouched, and the scan
+    # goes on. `Path.glob` and `os.walk` drop a listing error themselves, so the folders come from `os.scandir`;
+    # `Path.resolve` raises RuntimeError (not OSError) on a symlink loop.
+    configured = projects if projects is not None else CLAUDE_PROJECTS
     try:
-        candidates = sorted(base.glob("*"))
-    except OSError as exc:
-        failed.append(failure_line(base, exc))
+        base = configured.resolve()
+        with os.scandir(base) as it:
+            candidates = sorted(Path(entry.path) for entry in it)
+    except FileNotFoundError:
+        return removed  # no projects directory: nothing to purge
+    except (OSError, RuntimeError) as exc:
+        failed.append(failure_line(configured, exc))
         return removed
+
+    def artifact(path: Path, directory: bool) -> bool:
+        """A regular file or a real directory (never a link); an inspection error is recorded under `path`."""
+        try:
+            return (path.is_dir() if directory else path.is_file()) and not is_link(path)
+        except OSError as exc:
+            failed.append(failure_line(path, exc))
+            return False
+
     for folder in candidates:
         try:
-            if not folder.is_dir() or is_link(folder) or folder.resolve().parent != base:
+            if not folder.is_dir() or is_link(folder):
                 continue
-        except OSError as exc:
+            resolved = folder.resolve()
+            if resolved.parent != base:
+                continue
+        except (OSError, RuntimeError) as exc:
             failed.append(failure_line(folder, exc))
             continue
         before = len(removed)
         log = folder / f"{canonical}.jsonl"
-        try:
-            is_log = log.is_file() and not is_link(log)
-            session_dir = folder / canonical
-            is_session_dir = session_dir.is_dir() and not is_link(session_dir)
-        except OSError as exc:
-            failed.append(failure_line(folder, exc))
-            continue
-        if is_log:
-            remove_entry(log.resolve(), log.unlink, removed, failed)
-        if is_session_dir:
+        session_dir = folder / canonical
+        # The log and the session directory are independent: one failing never skips the other.
+        if artifact(log, directory=False):
+            remove_entry(resolved / log.name, log.unlink, removed, failed)
+        if artifact(session_dir, directory=True):
             remove_tree_no_follow(session_dir, removed, failed)
         try:
             emptied = (
@@ -1434,6 +1460,7 @@ def clean_scratch(cx: dict[str, Any], cwd: str, drop_directory: bool = False) ->
     there). Only a directory this launcher created and marked (`codex_backend.scratch_problem`): an unmarked, linked
     or foreign one is never deleted. The marker stays so the next turn reuses the directory, unless `drop_directory`
     (retire) removes the directory too; returns the entries not removed."""
+    # `scratch_problem` turns an inspection error into a refusal naming the path (it never raises one).
     problem = sibling("codex_backend").scratch_problem(cx, Path(cwd))
     if problem:
         return [f"{problem}; not removed"]
@@ -1445,7 +1472,7 @@ def clean_scratch(cx: dict[str, Any], cwd: str, drop_directory: bool = False) ->
         if not scratch.exists() and not is_link(scratch):
             return failed
         entries = sorted(scratch.iterdir())
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         return [failure_line(scratch, exc)]
     for entry in entries:
         if entry.name == marker:
@@ -1920,13 +1947,25 @@ def main() -> int:
                         f"worker {a.name} retired; incompatible stored configuration ({problem}); cleanup skipped"
                     )
                 else:
-                    failed += clean_scratch(entry["codex"], str(entry["cwd"]), drop_directory=True)
+                    failed += isolated_step(
+                        failed,
+                        "scratch cleanup",
+                        entry["codex"].get("scratch"),
+                        lambda: clean_scratch(
+                            entry["codex"], str(entry["cwd"]), drop_directory=True
+                        ),
+                    )
             if a.purge_transcript:
                 if entry.get("backend") == "codex":
                     thread = entry.get("thread_id")
                     deleted = (
-                        sibling("codex_backend").purge_session(
-                            Path(entry["codex"]["home"]), thread, failed
+                        isolated_step(
+                            failed,
+                            "Codex session purge",
+                            Path(entry["codex"]["home"]) / "sessions",
+                            lambda: sibling("codex_backend").purge_session(
+                                Path(entry["codex"]["home"]), thread, failed
+                            ),
                         )
                         if thread and not problem
                         else []
@@ -1938,7 +1977,12 @@ def main() -> int:
                         or "no Codex session file found"
                     )
                 else:
-                    deleted = purge_transcript(str(entry.get("session_id", "")), failed=failed)
+                    deleted = isolated_step(
+                        failed,
+                        "transcript purge",
+                        CLAUDE_PROJECTS,
+                        lambda: purge_transcript(str(entry.get("session_id", "")), failed=failed),
+                    )
                     print("\n".join(f"deleted {p}" for p in deleted) or "no transcript found")
             if failed:
                 print("\n".join(f"NOT removed {line}" for line in failed))

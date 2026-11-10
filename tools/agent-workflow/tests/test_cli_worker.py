@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 import pytest
 
@@ -539,54 +540,99 @@ def make_session(projects: Path, slug: str, other: bool = False) -> tuple[Path, 
     return folder, folder / SID
 
 
-def deny_lstat(monkeypatch: pytest.MonkeyPatch, denied: set[Path]) -> None:
-    """Inject a PermissionError into `lstat` of these entries (a double, not a real ACL)."""
-    real = os.lstat
-
-    def lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
-        if Path(os.fspath(path)).resolve() in denied:  # type: ignore[arg-type]
-            raise PermissionError(13, "denied by test")
-        return real(path, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(os, "lstat", lstat)
-
-
 def test_purge_transcript_records_an_uninspectable_entry_and_purges_the_others(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, deny_os: Any
 ) -> None:
-    projects = tmp_path / "projects"
+    projects = (tmp_path / "projects").resolve()
     denied_folder, denied_dir = make_session(projects, "D--wt-a")
-    log_folder, _ = make_session(projects, "D--wt-b")
+    log_folder, log_folder_dir = make_session(projects, "D--wt-b")
     dir_folder, _ = make_session(projects, "D--wt-c")
     ok_folder, ok_dir = make_session(projects, "D--wt-d")
-    # Four failures at four boundaries: the folder, the log, the session directory; the last folder is healthy.
-    deny = {
-        denied_folder.resolve(),
-        (log_folder / f"{SID}.jsonl").resolve(),
-        (dir_folder / SID).resolve(),
-    }
-    deny_lstat(monkeypatch, deny)
+    # Three failures at three boundaries: the folder, the log (F8: its session dir is still purged), the session
+    # directory (F8: its log is still purged); the last folder is healthy. `deny_os` never resolves (CI-4).
+    log = log_folder / f"{SID}.jsonl"
+    dir_folder_log = dir_folder / f"{SID}.jsonl"
+    deny_os("lstat", denied_folder, log, dir_folder / SID)
     failed: list[str] = []
     removed = cw.purge_transcript(SID, projects, failed)
-    assert ok_dir.resolve() in removed and not ok_folder.exists()
-    assert len(failed) == 3 and all("PermissionError" in line for line in failed)
+    assert ok_dir in removed and not ok_folder.exists()
+    assert all("PermissionError" in line for line in failed)
+    assert sorted(line.split(": PermissionError")[0] for line in failed) == sorted(
+        str(path) for path in (denied_folder, log, dir_folder / SID)
+    )  # each failure names its own path, not its folder
     assert denied_dir.exists()  # never entered
-    assert (log_folder / f"{SID}.jsonl").exists() and (dir_folder / SID).exists()
+    assert log.exists() and (dir_folder / SID).exists()  # the denied ones are untouched
+    assert (
+        not log_folder_dir.exists() and not dir_folder_log.exists()
+    )  # the healthy siblings are purged
 
 
 def test_purge_transcript_records_an_unlistable_projects_folder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, deny_os: Any
 ) -> None:
-    projects = tmp_path / "projects"
-    make_session(projects, "D--wt-a")
-
-    def no_glob(self: Path, pattern: str) -> object:
-        raise PermissionError(13, "denied by test")
-
-    monkeypatch.setattr(Path, "glob", no_glob)
+    """F6: `Path.glob` dropped this error; the listing is a real `os.scandir` denied for the projects folder."""
+    projects = (tmp_path / "projects").resolve()
+    folder, _ = make_session(projects, "D--wt-a")
+    deny_os("scandir", projects)
     failed: list[str] = []
     assert cw.purge_transcript(SID, projects, failed) == []
-    assert len(failed) == 1 and "PermissionError" in failed[0]
+    assert len(failed) == 1 and failed[0].startswith(f"{projects}: PermissionError")
+    assert (folder / f"{SID}.jsonl").exists()
+    missing: list[str] = []  # no projects directory: nothing to purge, and no failure
+    assert cw.purge_transcript(SID, tmp_path / "missing", missing) == [] and missing == []
+
+
+@pytest.mark.parametrize("error", [PermissionError(13, "denied by test"), RuntimeError("loop")])
+def test_purge_transcript_records_a_projects_folder_that_cannot_be_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """F7: the base was resolved before the `try`; `Path.resolve` raises RuntimeError on a symlink loop."""
+    projects = tmp_path / "projects"
+    make_session(projects, "D--wt-a")
+    real = Path.resolve
+
+    def resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        if self == projects:  # no resolve inside: only the one path is denied
+            raise error
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    failed: list[str] = []
+    assert cw.purge_transcript(SID, projects, failed) == []
+    assert len(failed) == 1 and failed[0].startswith(f"{projects}: {type(error).__name__}")
+
+
+def test_retire_reports_an_unlistable_projects_folder_and_exits_non_zero(
+    registry: tuple[Path, list[dict]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    deny_os: Any,
+) -> None:
+    """F6 end to end: it used to print "no transcript found" and exit 0 while the transcripts stayed."""
+    msg, _ = registry
+    cli(monkeypatch, tmp_path, msg)
+    data = json.loads((tmp_path / "cli-workers.json").read_text(encoding="utf-8"))
+    data["w"]["session_id"] = SID
+    data["w"]["status"] = "idle"
+    for key in cw.PROCESS_KEYS:
+        data["w"].pop(key, None)
+    (tmp_path / "cli-workers.json").write_text(json.dumps(data), encoding="utf-8")
+    projects = (tmp_path / "projects").resolve()
+    make_session(projects, "D--wt-a")
+    monkeypatch.setattr(cw, "CLAUDE_PROJECTS", projects)
+    deny_os("scandir", projects)
+    capsys.readouterr()
+    monkeypatch.setattr(
+        "sys.argv", ["cli_worker.py", "retire", "--name", "w", "--purge-transcript"]
+    )
+    assert cw.main() == 1
+    out = capsys.readouterr().out
+    assert (
+        f"NOT removed {projects}: PermissionError" in out
+        and "1 path(s) could not be removed" in out
+    )
+    assert stored(tmp_path)["status"] == "retired"
 
 
 def test_purge_transcript_removes_session_dir_and_the_emptied_slug_folder(tmp_path: Path) -> None:

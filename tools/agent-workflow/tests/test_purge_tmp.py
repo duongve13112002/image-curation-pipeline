@@ -496,3 +496,105 @@ def test_a_link_inside_a_protected_tree_is_refused(pt: ModuleType) -> None:
     junction(state / "wt-link", target)
     assert pt.archive_remove([str(state / "wt-link")]) == 1
     assert os.path.lexists(state / "wt-link")
+
+
+# ---- T-TOOL-3: a listing or inspection error is reported with its path and never stops the independent work --------
+
+
+def make_children(tmp: Path, *names: str) -> None:
+    for name in names:
+        (tmp / name).mkdir()
+        (tmp / name / "f.txt").write_text("x", encoding="utf-8")
+
+
+def test_purge_children_keeps_an_uninspectable_child_reports_it_and_purges_the_others(
+    pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tmp = pt.PROJECT / ".tmp"
+    make_children(tmp, "pytest-a", "pytest-b", "pytest-c")
+    deny_os("stat", tmp / "pytest-b")  # type: ignore[operator]  # `child.is_dir()` raised: a traceback, exit 0
+    assert pt.main(["purge-children", str(tmp), "pytest-*"]) == 1
+    out = capsys.readouterr().out
+    assert (
+        os.path.lexists(tmp / "pytest-b") and not (tmp / "pytest-a").exists()
+    )  # `stat` is denied: lstat
+    assert not (tmp / "pytest-c").exists()  # the sibling after the failure is still purged
+    assert f"{tmp / 'pytest-b'}: PermissionError" in out
+
+
+def test_purge_children_reports_an_unlistable_directory_and_exits_non_zero(
+    pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    make_children(box, "pytest-a")
+    deny_os("scandir", box)  # type: ignore[operator]
+    assert pt.main(["purge-children", str(box), "pytest-*"]) == 1
+    assert f"{box}: PermissionError" in capsys.readouterr().out
+    assert (box / "pytest-a").exists()
+
+
+def test_an_unlistable_tmp_root_refuses_the_purge_naming_the_path(
+    pt: ModuleType, deny_os: object
+) -> None:
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    make_children(box, "pytest-a")
+    deny_os("scandir", pt.PROJECT / ".tmp")  # type: ignore[operator]  # `Path.glob` hid it and nothing was protected
+    with pytest.raises(SystemExit, match=r"refusing: cannot list .*PermissionError"):
+        pt.purge_children(str(box), ["pytest-*"])
+    assert (box / "pytest-a").exists()
+
+
+def test_a_manifest_directory_that_cannot_be_listed_is_reported_and_the_rest_is_purged(
+    pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tmp = pt.PROJECT / ".tmp"
+    (tmp / "review").mkdir()
+    make_children(tmp, "pytest-a")
+    deny_os("scandir", tmp / "review")  # type: ignore[operator]
+    assert pt.main(["purge-children", str(tmp), "pytest-*"]) == 1
+    assert f"{tmp / 'review'}: PermissionError" in capsys.readouterr().out
+    assert not (tmp / "pytest-a").exists()
+
+
+def test_a_tree_with_a_nested_directory_that_cannot_be_listed_is_refused_not_deleted(
+    pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`os.walk` dropped the error, so a protected directory behind it was never seen and the tree was deleted."""
+    wt = make_worktree(pt.PROJECT)
+    (wt / "inner").mkdir()
+    deny_os("scandir", wt / "inner")  # type: ignore[operator]
+    assert pt.archive_remove([str(wt)]) == 1
+    assert wt.exists()
+    assert f"cannot list {wt / 'inner'}: PermissionError" in capsys.readouterr().out
+
+
+def test_a_report_that_cannot_be_inspected_stops_the_removal_of_its_tree(
+    pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It used to be skipped silently, so the tree was deleted together with a report that was never archived."""
+    wt = make_worktree(pt.PROJECT)
+    other = make_worktree(pt.PROJECT, "wt2")
+    deny_os("stat", wt / ".tmp" / "report.md")  # type: ignore[operator]
+    assert pt.archive_remove([str(wt), str(other)]) == 1
+    out = capsys.readouterr().out
+    assert wt.exists() and not other.exists()  # the healthy second target is still removed
+    assert f"reports not archived: {wt / '.tmp' / 'report.md'}: PermissionError" in out
+
+
+def test_purge_older_keeps_a_child_whose_age_cannot_be_read_and_purges_the_others(
+    pt: ModuleType, deny_os: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tmp = pt.PROJECT / ".tmp" / "scratch"
+    tmp.mkdir()
+    make_children(tmp, "a-old", "b-old", "c-old")
+    for name in ("a-old", "b-old", "c-old"):
+        os.utime(tmp / name, (1, 1))
+    deny_os("lstat", tmp / "b-old")  # type: ignore[operator]  # the age `stat` was skipped silently
+    assert pt.main(["purge-older", str(tmp), "24"]) == 1
+    out = capsys.readouterr().out
+    assert (
+        (tmp / "b-old").exists() and not (tmp / "a-old").exists() and not (tmp / "c-old").exists()
+    )
+    assert f"{tmp / 'b-old'}: PermissionError" in out
