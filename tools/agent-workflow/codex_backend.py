@@ -980,18 +980,32 @@ def scratch_problem(cx: Mapping[str, Any], cwd: Path) -> str | None:
         for key in ("scratch", "scratch_root", "scratch_owner")
     ):
         return f"{cx.get('scratch')}: the registry entry predates scratch ownership markers; nothing is deleted"
-    checkout = cwd.resolve()
     root, worker = Path(cx["scratch_root"]), Path(cx["scratch"])
-    if root == checkout or not root.is_relative_to(checkout) or worker.parent != root:
-        return f"{worker}: not strictly inside the checkout {cwd}"
-    if root.resolve() != root or worker.resolve() != worker:
-        return f"{worker}: the path contains a link"
-    if not root.is_dir() or _marker_owner(root / SCRATCH_ROOT_MARKER) != "root":
-        return f"{root}: exists but was not created by this launcher (no {SCRATCH_ROOT_MARKER})"
-    if worker.exists() and (
-        not worker.is_dir() or _marker_owner(worker / SCRATCH_WORKER_MARKER) != cx["scratch_owner"]
-    ):
-        return f"{worker}: exists but is not this worker's scratch directory (marker missing or other owner)"
+    looking = cwd  # the path being inspected, named when its inspection fails
+    try:
+        checkout = cwd.resolve()
+        if root == checkout or not root.is_relative_to(checkout) or worker.parent != root:
+            return f"{worker}: not strictly inside the checkout {cwd}"
+        looking = root
+        resolved_root = root.resolve()
+        looking = worker
+        if resolved_root != root or worker.resolve() != worker:
+            return f"{worker}: the path contains a link"
+        looking = root
+        if not root.is_dir() or _marker_owner(root / SCRATCH_ROOT_MARKER) != "root":
+            return f"{root}: exists but was not created by this launcher (no {SCRATCH_ROOT_MARKER})"
+        looking = worker
+        if worker.exists() and (
+            not worker.is_dir()
+            or _marker_owner(worker / SCRATCH_WORKER_MARKER) != cx["scratch_owner"]
+        ):
+            return f"{worker}: exists but is not this worker's scratch directory (marker missing or other owner)"
+    except (
+        OSError,
+        RuntimeError,
+    ) as exc:  # RuntimeError: `Path.resolve` on a symlink loop (3.11 and 3.12)
+        # An inspection that fails is a refusal that names its path: nothing is deleted.
+        return f"{looking}: cannot be inspected ({exc.__class__.__name__}: {exc})"
     return None
 
 
@@ -1285,46 +1299,67 @@ def attribute_usage(
 
 def session_files(home: Path, thread_id: str, failed: list[str] | None = None) -> list[Path]:
     """The rollout file(s) `sessions/**/rollout-<timestamp>-<thread id>.jsonl` of exactly this thread id.
-    An entry that cannot be inspected (permission, I/O) is appended to `failed` and skipped, never entered or
-    listed; the scan goes on. With `failed` None such an error propagates."""
+    A directory that cannot be listed and an entry that cannot be inspected (permission, I/O) are appended to
+    `failed` and skipped, never entered or listed; the scan goes on. With `failed` None such an error propagates.
+    The walk is explicit (`os.scandir`): `os.walk` without `onerror` drops a listing error and turns an entry whose
+    `is_dir()` fails into a plain file (Python 3.12 `os.py` walk), so it would hide both."""
 
-    def inspect(path: Path, test: Callable[[Path], bool]) -> bool:
-        try:
-            return test(path)
-        except OSError as exc:
-            if failed is None:
-                raise
-            failed.append(f"{path}: {exc.__class__.__name__}: {exc}")
-            return False
+    def report(path: Path, exc: OSError) -> None:
+        if failed is None:
+            raise exc
+        failed.append(f"{path}: {exc.__class__.__name__}: {exc}")
 
     if not THREAD_ID.fullmatch(thread_id):
         return []
     sessions = home / "sessions"
-    if not inspect(sessions, lambda p: p.is_dir() and not is_link(p)):
+    try:
+        if not sessions.is_dir() or is_link(sessions):
+            return []
+    except OSError as exc:
+        report(sessions, exc)
         return []
     found: list[Path] = []
-    for folder, dirs, files in os.walk(sessions, followlinks=False):
-        # `inspect` is False for a link and for an uninspectable directory alike: neither is entered.
-        dirs[:] = [d for d in dirs if inspect(Path(folder, d), lambda p: not is_link(p))]
-        for file in files:
-            match = ROLLOUT.fullmatch(file)
-            path = Path(folder, file)
-            if match and match["id"] == thread_id:
-                if inspect(path, lambda p: p.is_file() and not p.is_symlink()):
-                    found.append(path)
+    pending = [sessions]
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as it:
+                names = sorted(entry.name for entry in it)
+        except OSError as exc:
+            report(folder, exc)
+            continue
+        for name in names:
+            path = folder / name
+            try:
+                if is_link(path):  # a link or junction is never entered or listed
+                    continue
+                if path.is_dir():
+                    pending.append(path)
+                else:
+                    match = ROLLOUT.fullmatch(name)
+                    if match and match["id"] == thread_id and path.is_file():
+                        found.append(path)
+            except OSError as exc:
+                report(path, exc)
     return sorted(found)
 
 
-def purge_session(home: Path, thread_id: str, failed: list[str] | None = None) -> list[Path]:
-    """Delete only the exact session file(s) of this thread id (no directory, no other session, no app data)."""
+def purge_session(
+    home: Path,
+    thread_id: str,
+    failed: list[str] | None = None,
+    removed: list[Path] | None = None,
+) -> list[Path]:
+    """Delete only the exact session file(s) of this thread id (no directory, no other session, no app data). A
+    caller that passes `removed` keeps what was deleted even when an unexpected error ends the purge."""
     failed = failed if failed is not None else []
+    removed = removed if removed is not None else []
     try:
         canonical = str(uuid.UUID(thread_id))
     except (ValueError, TypeError, AttributeError):
         canonical = ""
     if not thread_id or canonical != thread_id:
         refuse(f"thread id {thread_id!r} is not a canonical UUID; nothing deleted")
-    removed: list[Path] = []
     for path in session_files(home, thread_id, failed):
         try:
             path.unlink()

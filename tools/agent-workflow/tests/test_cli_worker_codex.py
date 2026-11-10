@@ -2518,3 +2518,181 @@ def test_the_codex_session_scan_records_an_uninspectable_sessions_root(
     failed: list[str] = []
     assert cb.purge_session(world.home, THREAD_A, failed) == []
     assert len(failed) == 1 and "sessions" in failed[0]
+
+
+# ---- T-TOOL-3: listings and pre-loop inspections are denied for real (`os.scandir`, `os.stat`), never replaced ------
+
+
+def test_the_codex_session_scan_records_an_unlistable_directory_and_goes_on(
+    world: World, deny_os: Any
+) -> None:
+    """F6: `os.walk` without `onerror` dropped this listing error; `failed=None` did not raise as documented."""
+    mine = put_session(world.home, ["x"], THREAD_A)
+    hidden = world.home / "sessions" / "2026" / "11" / "06"
+    hidden.mkdir(parents=True)
+    behind = hidden / f"rollout-2026-11-06T09-00-00-{THREAD_A}.jsonl"
+    behind.write_text("x", encoding="utf-8")
+    deny_os("scandir", hidden)  # metadata stays readable: only the listing is denied
+    failed: list[str] = []
+    assert cb.purge_session(world.home, THREAD_A, failed) == [mine]
+    assert len(failed) == 1 and failed[0].startswith(f"{hidden}: PermissionError")
+    assert behind.exists()  # never listed, never removed
+    with pytest.raises(PermissionError):
+        cb.session_files(world.home, THREAD_A)
+
+
+def test_retire_reports_an_unlistable_sessions_root_and_still_cleans_the_scratch(
+    world: World, deny_os: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert world.start() == 0
+    entry = world.entry()
+    scratch, sessions = Path(entry["codex"]["scratch"]), Path(entry["codex"]["home"]) / "sessions"
+    session = put_session(Path(entry["codex"]["home"]), ["x"], THREAD_A)
+    deny_os("scandir", sessions)
+    capsys.readouterr()
+    assert world.run("retire", "--name", "w1", "--purge-transcript") == 1
+    out = capsys.readouterr().out
+    assert "no Codex session file found" not in out  # R3: it could not know, and said so
+    assert (
+        f"NOT removed {sessions}: PermissionError" in out
+        and "1 path(s) could not be removed" in out
+    )
+    assert session.exists() and not scratch.exists()  # the independent scratch step ran
+    assert world.entry()["status"] == "retired"
+
+
+def test_scratch_problem_names_the_path_it_cannot_inspect(world: World, deny_os: Any) -> None:
+    """F7: the pre-loop inspections raised out of `clean_scratch`; now a refusal that names the path."""
+    cx = scratch_of(world)
+    scratch = cb.prepare_scratch(cx, world.cwd)
+    (scratch / "keep.txt").write_text("x", encoding="utf-8")
+    deny_os(
+        "stat", scratch
+    )  # `exists` on the worker directory; its metadata via lstat stays readable
+    problem = cb.scratch_problem(cx, world.cwd)
+    assert problem is not None and problem.startswith(
+        f"{scratch}: cannot be inspected (PermissionError"
+    )
+    failed = cw.clean_scratch(cx, str(world.cwd))
+    assert len(failed) == 1 and failed[0] == f"{problem}; not removed"
+    assert (scratch / "keep.txt").exists()  # an uninspectable directory is never deleted
+
+
+def test_scratch_problem_names_a_root_whose_resolution_loops(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cx = scratch_of(world)
+    cb.prepare_scratch(cx, world.cwd)
+    root = Path(cx["scratch_root"])
+    real = Path.resolve
+
+    def resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        if self == root:  # `Path.resolve` raises RuntimeError, not OSError, on a symlink loop
+            raise RuntimeError(f"Symlink loop from {str(root)!r}")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert str(cb.scratch_problem(cx, world.cwd)).startswith(
+        f"{root}: cannot be inspected (RuntimeError"
+    )
+    assert cw.clean_scratch(cx, str(world.cwd))
+
+
+def test_retire_goes_on_when_the_scratch_cannot_be_inspected(
+    world: World, deny_os: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F7 end to end: `retire` exited by traceback before the session purge and the report."""
+    assert world.start() == 0
+    entry = world.entry()
+    scratch = Path(entry["codex"]["scratch"])
+    session = put_session(Path(entry["codex"]["home"]), ["x"], THREAD_A)
+    deny_os("stat", scratch)
+    capsys.readouterr()
+    assert world.run("retire", "--name", "w1", "--purge-transcript") == 1
+    out = capsys.readouterr().out
+    assert f"NOT removed {scratch}: cannot be inspected" in out and f"deleted {session}" in out
+    # The session step ran; the scratch stays (`stat` of it is denied, so existence is read through lstat).
+    assert not session.exists() and os.path.lexists(scratch)
+    assert world.entry()["status"] == "retired"
+
+
+def test_isolated_step_reports_whatever_a_step_raises_and_returns_nothing() -> None:
+    failed: list[str] = []
+
+    def refuses(_removed: list[Any]) -> list[Any]:
+        raise SystemExit("thread id 'x' is not a canonical UUID; nothing deleted")
+
+    assert cw.isolated_step(failed, "Codex session purge", "home", refuses) == []
+    assert failed == [
+        "Codex session purge aborted: home: SystemExit: thread id 'x' is not a canonical UUID; nothing deleted"
+    ]
+    assert cw.isolated_step(failed, "x", "y", lambda _removed: ["kept"]) == ["kept"]
+    assert len(failed) == 1
+
+
+def test_isolated_step_keeps_what_the_step_deleted_before_it_raised() -> None:
+    """R5: the deleted paths were dropped with the aborted step."""
+    failed: list[str] = []
+
+    def deletes_one_then_fails(removed: list[Any]) -> list[Any]:
+        removed.append(Path("first"))
+        raise RuntimeError("second failed")
+
+    assert cw.isolated_step(failed, "purge", "home", deletes_one_then_fails) == [Path("first")]
+    assert failed == ["purge aborted: home: RuntimeError: second failed"]
+
+
+def test_retire_reports_the_session_file_it_deleted_before_a_later_one_aborted_the_step(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R5 end to end: two rollout files of the thread; deleting the second raises a non-OSError."""
+    assert world.start() == 0
+    home = Path(world.entry()["codex"]["home"])
+    second = put_session(home, ["x"], THREAD_A)  # day 07
+    other_day = home / "sessions" / "2026" / "11" / "06"
+    other_day.mkdir(parents=True)
+    first = other_day / f"rollout-2026-11-06T09-00-00-{THREAD_A}.jsonl"
+    first.write_text("x", encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self == second:  # only this path fails, and with an error `purge_session` does not catch
+            raise RuntimeError("boom")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    capsys.readouterr()
+    assert world.run("retire", "--name", "w1", "--purge-transcript") == 1
+    out = capsys.readouterr().out
+    assert f"deleted {first}" in out and not first.exists()
+    assert "NOT removed Codex session purge aborted: " in out and "RuntimeError: boom" in out
+    assert second.exists() and "no Codex session file found" not in out
+
+
+def test_retire_says_nothing_found_only_when_no_step_failed(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert world.start() == 0
+    capsys.readouterr()
+    assert world.run("retire", "--name", "w1", "--purge-transcript") == 0
+    assert "no Codex session file found" in capsys.readouterr().out
+
+
+def test_scratch_problem_names_the_worker_path_when_only_its_resolution_fails(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4: the root resolves, the worker directory does not: the message must name the worker, not the root."""
+    cx = scratch_of(world)
+    cb.prepare_scratch(cx, world.cwd)
+    worker = Path(cx["scratch"])
+    real = Path.resolve
+
+    def resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        if self == worker:
+            raise PermissionError(13, "denied by test", str(worker))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert str(cb.scratch_problem(cx, world.cwd)).startswith(
+        f"{worker}: cannot be inspected (PermissionError"
+    )
