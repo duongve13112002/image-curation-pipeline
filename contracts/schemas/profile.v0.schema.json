@@ -315,7 +315,7 @@
         "scratch": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["tier", "path", "max_gb", "evict", "one_writer_per_file", "claim_stale_s"],
+          "required": ["tier", "path", "max_gb", "evict", "one_writer_per_file", "claim_stale_s", "claim_poll_s"],
           "properties": {
             "tier": {"anyOf": [{"enum": ["node_local", "pvc_rwx"]}, {"enum": ["fit_from_bench"]}]},
             "path": {
@@ -327,7 +327,8 @@
             "max_gb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
             "evict": {"enum": ["lru"]},
             "one_writer_per_file": {"type": "boolean"},
-            "claim_stale_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+            "claim_stale_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+            "claim_poll_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
           }
         },
         "read": {

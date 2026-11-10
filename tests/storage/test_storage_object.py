@@ -14,6 +14,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import boto3
+import botocore
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 from storage_fixtures import start_moto, stop_moto
@@ -46,7 +48,24 @@ def test_the_client_ignores_the_machines_aws_environment_and_home(
         "[default]\nregion=decoy-file-region\nmax_attempts=9\nendpoint_url=http://127.0.0.1:9\nparameter_validation=false\ns3 =\n  addressing_style = virtual\n",
         encoding="utf-8",
     )
+    models = home / ".aws" / "models" / "s3" / "2006-03-01"  # a service model the loader would prefer
+    models.mkdir(parents=True)
+    (models / "service-2.json").write_text('{"metadata": {"serviceId": "DECOY"}}', encoding="utf-8")
+    data_path = (
+        tmp_path / "decoy-data-path"
+    )  # AWS_DATA_PATH: another folder searched before the built-in data
+    (data_path / "s3" / "2006-03-01").mkdir(parents=True)
+    (data_path / "s3" / "2006-03-01" / "service-2.json").write_text(
+        '{"metadata": {"serviceId": "DECOY"}}', encoding="utf-8"
+    )
     decoys = {
+        "AWS_DATA_PATH": str(data_path),
+        "AWS_DEFAULTS_MODE": "cross-region",
+        "AWS_METADATA_SERVICE_TIMEOUT": "77",
+        "AWS_METADATA_SERVICE_NUM_ATTEMPTS": "9",
+        "AWS_EC2_METADATA_V1_DISABLED": "true",
+        "AWS_REQUEST_CHECKSUM_CALCULATION": "when_supported",
+        "REQUESTS_CA_BUNDLE": str(tmp_path / "no-such-requests-bundle.pem"),
         "HOME": str(home),
         "USERPROFILE": str(home),
         "AWS_ACCESS_KEY_ID": "DECOYENVKEY",
@@ -80,11 +99,26 @@ def test_the_client_ignores_the_machines_aws_environment_and_home(
     assert (creds.access_key, creds.secret_key, creds.token) == ("dummy-access", "dummy-secret", None)
     assert client.meta.region_name == "us-east-1" and client.meta.endpoint_url == settings.object.endpoint_url
     assert client.meta.config.s3["addressing_style"] == "path"
-    assert client.meta.config.retries["total_max_attempts"] == 1
+    assert client.meta.config.retries == {
+        "total_max_attempts": 1,
+        "mode": "standard",
+    }  # not the decoy "adaptive"
+    assert client.meta.config.defaults_mode in (None, "legacy")  # not the decoy "cross-region"
+    assert client.meta.service_model.metadata["serviceId"] == "S3"  # the built-in model, not a decoy file
     core = isolated_session()._session  # the lookups themselves: neither the variables nor the home files
     assert core.get_config_variable("config_file") == os.devnull
     assert core.get_config_variable("credentials_file") == os.devnull
     assert core.get_config_variable("profile") is None
+    searched = [
+        os.path.normcase(os.path.abspath(path)) for path in core.get_component("data_loader").search_paths
+    ]
+    allowed = {
+        os.path.normcase(os.path.abspath(Path(botocore.__file__).parent / "data")),
+        os.path.normcase(os.path.abspath(Path(boto3.__file__).parent / "data")),
+    }
+    assert set(searched) == allowed, (
+        searched
+    )  # only the libraries' own data: no ~/.aws/models, no AWS_DATA_PATH
     assert client._endpoint.http_session._proxy_config.proxy_url_for(settings.object.endpoint_url) is None
     client.close()
     # the whole layer works through the loopback double although every proxy and endpoint decoy is unreachable
@@ -401,3 +435,52 @@ def test_the_double_binds_loopback_on_an_os_chosen_port_and_leaves_nothing_behin
     assert {t.ident for t in threading.enumerate()} <= before  # no thread of the double is left
     with pytest.raises(OSError), socket.create_connection((host, int(port)), timeout=2):
         pass  # no socket of the double is left listening
+
+
+def _table_environment() -> dict[str, str]:
+    """A decoy value for the environment name of every entry of botocore's session-variable table, parseable by
+    the entry's converter."""
+    from botocore.configprovider import BOTOCORE_DEFAUT_SESSION_VARIABLES
+
+    values: dict[str, str] = {}
+    for name, (_config_name, environment, _default, converter) in BOTOCORE_DEFAUT_SESSION_VARIABLES.items():
+        names = [environment] if isinstance(environment, str) else list(environment or [])
+        convert = getattr(converter, "__name__", "")
+        for env_name in names:
+            values[env_name] = (
+                "7" if convert == "int" else "true" if convert == "ensure_boolean" else f"decoy-{name}"
+            )
+    return values
+
+
+def test_no_entry_of_the_botocore_session_variable_table_reads_its_environment_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import botocore.session
+    from botocore.configprovider import BOTOCORE_DEFAUT_SESSION_VARIABLES
+
+    decoys = _table_environment()
+    for env_name in decoys:
+        monkeypatch.delenv(env_name, raising=False)
+    names = list(BOTOCORE_DEFAUT_SESSION_VARIABLES)
+    assert (
+        len(names) >= 37
+    )  # the table of 1.44.0; a later version only adds entries, which the loop also covers
+    clean = {n: isolated_session()._session.get_config_variable(n) for n in names}
+    for env_name, value in decoys.items():
+        monkeypatch.setenv(env_name, value)
+    decoyed = {n: isolated_session()._session.get_config_variable(n) for n in names}
+    assert decoyed == clean
+    # the test has teeth: a plain botocore session does pick the decoys up
+    plain = botocore.session.get_session()
+    assert any(plain.get_config_variable(n) != clean[n] for n in names)
+
+
+def test_a_key_log_file_in_the_environment_is_refused_not_honoured(
+    root: Path, object_values: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "keys.log"))
+    settings = settings_of(object_values)
+    assert settings.object is not None
+    with pytest.raises(StorageConfigError, match="SSLKEYLOGFILE"):
+        build_client(settings.object, root, pool_connections=1)

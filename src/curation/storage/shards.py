@@ -15,18 +15,17 @@ from __future__ import annotations
 
 import hashlib
 import re
-import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from .base import AtomicWriter, WriteResult
+from .base import AtomicWriter, ObjectInfo, WriteResult, write_bytes
 from .errors import CommitError, ObjectNotFound, StateFileError, StorageError
 from .keys import ATTEMPT_ID, REGISTRY, check_case_collisions, join_key, validate_component, validate_key
-from .state import FileEntry, ShardState, dumps, parse_state, state_key
+from .state import MAX_STATE_BYTES, FileEntry, ShardState, dumps, parse_state, state_key
 
 if TYPE_CHECKING:
     from .layer import Storage
@@ -162,8 +161,14 @@ class ShardWriter:
 # ---- reading state and resuming -------------------------------------------------------------------------
 def read_state(store: Storage, stage: str, shard: str) -> ShardState | None:
     """The shard's state, or None when no state file exists. A malformed file raises `StateFileError`."""
+    key = state_key(stage, shard)
+    info = store.backend.stat(key)
+    if info is None:
+        return None
+    if info.size > MAX_STATE_BYTES:  # refused before the object is read into memory
+        raise StateFileError(f"the state file is larger than {MAX_STATE_BYTES} bytes")
     try:
-        data = store.backend.read(state_key(stage, shard))
+        data = store.backend.read(key)
     except ObjectNotFound:
         return None
     state = parse_state(data)
@@ -243,6 +248,28 @@ def verify_shard(store: Storage, state: ShardState) -> VerifyReport:
 
 
 # ---- orphans ---------------------------------------------------------------------------------------------
+CLOCK_DIR = f"{REGISTRY}/clock"
+
+
+def store_time(store: Storage) -> float:
+    """Now on the store's own clock: the modification time of a marker that is written and read back.
+
+    Ages in the sweep compare store times with store times, so a machine whose clock runs ahead or behind
+    cannot make a young attempt look old (the local clock is never compared with a store time)."""
+    key = f"{CLOCK_DIR}/{uuid.uuid4().hex}"
+    write_bytes(store.backend, key, b"")
+    try:
+        info = store.backend.stat(key)
+        if info is None:
+            raise StorageError("the store clock marker vanished right after it was written")
+        return info.modified
+    finally:
+        try:
+            store.backend.delete(key)
+        except Exception:
+            store.counters.inc("sweep.clock_marker_delete_failed")
+
+
 @dataclass(slots=True)
 class SweepReport:
     deleted: list[str] = field(default_factory=list)
@@ -250,15 +277,22 @@ class SweepReport:
     skipped_reason: str = ""
 
 
-def sweep_orphans(
-    store: Storage, stage: str, shard: str, *, now: Callable[[], float] = time.time
-) -> SweepReport:
-    """Delete files of attempts that the state file does not name, older than `storage.write.orphan_min_age_s`.
+def sweep_orphans(store: Storage, stage: str, shard: str) -> SweepReport:
+    """Delete files of attempts that the state file does not name, once they are old enough on every count.
 
-    Deletes only: files under `<shard dir>/<32 hex attempt id>/` of an attempt other than the committed one, and
-    `registry/state/<stage>/<shard>.json.<32 hex>.tmp` temporaries. Everything else, such as a foreign file next to
-    the attempt directories, is left alone. Links are never followed (the backend does not list them) and nothing
-    outside the data root is reachable. An unreadable state file stops the sweep: nothing is deleted.
+    An attempt is removed only when all of these hold, on the store's clock (`store_time`):
+    - the state file does not name it, read again immediately before this attempt's removal;
+    - the attempt is not progressing: its newest file is at least `storage.write.orphan_min_age_s` old (an
+      attempt is aged as a whole, never file by file);
+    - the previous result is not still readable: the state file itself, whose write is the moment every other
+      attempt was superseded, is at least that old (a reader that started from the old state may still read it).
+    `orphan_min_age_s` must therefore exceed the longest gap between two files landing in one attempt (and
+    between the last file and the commit) and the longest read of a result (docs/storage-backends.md).
+
+    Deletes only below the layer's own names: files under `<shard dir>/<32 hex attempt id>/` and
+    `registry/state/<stage>/<shard>.json.<32 hex>.tmp` temporaries. A foreign file beside the attempt
+    directories is left alone, links are never followed (the backend does not list them), nothing outside the
+    data root is reachable, and an unreadable state file stops the sweep.
     """
     report = SweepReport()
     try:
@@ -266,23 +300,39 @@ def sweep_orphans(
     except StateFileError as exc:
         report.skipped_reason = f"invalid_state_file: {exc}"
         return report
-    spread = store.settings.write.key_prefix_spread
-    base = shard_dir(stage, shard, spread)
+    base = shard_dir(stage, shard, store.settings.write.key_prefix_spread)
     min_age = store.settings.write.orphan_min_age_s
-    clock = now()
-    emptied: set[str] = set()
+    now = store.store_time()  # a method so that a test can move the store clock
+    attempts: dict[str, list[ObjectInfo]] = {}
     for page in store.backend.list_pages(base):
         for info in page.items:
             rel = info.key[len(base) + 1 :].split("/")
             if len(rel) < 2 or not ATTEMPT_ID.fullmatch(rel[0]):
                 continue  # not below an attempt directory: not ours
-            if state is not None and rel[0] == state.attempt_id:
+            attempts.setdefault(rel[0], []).append(info)
+    emptied: set[str] = set()
+    for attempt, infos in sorted(attempts.items()):
+        if state is not None and attempt == state.attempt_id:
+            continue  # the committed result
+        if now - max(i.modified for i in infos) < min_age:
+            report.kept_young += len(infos)  # still progressing, or just finished
+            continue
+        try:
+            current = read_state(store, stage, shard)  # again, right before the removal
+        except StateFileError as exc:
+            report.skipped_reason = f"invalid_state_file: {exc}"
+            break
+        if current is not None:
+            if current.attempt_id == attempt:
+                continue  # committed while this sweep was running
+            written = store.backend.stat(state_key(stage, shard))
+            if written is None or now - written.modified < min_age:
+                report.kept_young += len(infos)  # superseded a moment ago: a reader may still hold it
                 continue
-            if clock - info.modified < min_age:
-                report.kept_young += 1
-                continue
+        for info in infos:
             store.backend.delete(info.key)
             report.deleted.append(info.key)
+            rel = info.key[len(base) + 1 :].split("/")
             for depth in range(1, len(rel)):  # the attempt directory and every sub-directory above the file
                 emptied.add("/".join([base, *rel[:depth]]))
     _remove_empty(store, emptied)
@@ -290,8 +340,9 @@ def sweep_orphans(
     state_dir = f"{REGISTRY}/state/{stage}"
     for page in store.backend.list_pages(state_dir):
         for info in page.items:
-            if "/" not in info.key[len(state_dir) + 1 :] and temp.fullmatch(info.key[len(state_dir) + 1 :]):
-                if clock - info.modified >= min_age:
+            name = info.key[len(state_dir) + 1 :]
+            if "/" not in name and temp.fullmatch(name):
+                if now - info.modified >= min_age:
                     store.backend.delete(info.key)
                     report.deleted.append(info.key)
                 else:

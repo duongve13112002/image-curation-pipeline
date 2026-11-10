@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from curation.storage import StorageSettings
+from curation.storage import Storage, StorageSettings
 from curation.storage.base import AtomicWriter, ObjectInfo, Page, StorageBackend
 from curation.storage.settings import ScratchSettings
 
@@ -50,6 +50,7 @@ def storage_values(
             "evict": "lru",
             "one_writer_per_file": True,
             "claim_stale_s": 5,
+            "claim_poll_s": 1,
         },
         "read": {"parallel_reads": 4, "prefetch_shards": 2, "range_read_mb": 1, "cache": "scratch"},
         "write": {
@@ -94,9 +95,9 @@ def files_v(tag: str) -> dict[str, bytes]:
 
 
 def scratch_settings(
-    *, max_gb: float = 1, one_writer: bool = True, claim_stale_s: float = 5
+    *, max_gb: float = 1, one_writer: bool = True, claim_stale_s: float = 5, claim_poll_s: float = 1
 ) -> ScratchSettings:
-    return ScratchSettings("node_local", "unused", max_gb, "lru", one_writer, claim_stale_s)
+    return ScratchSettings("node_local", "unused", max_gb, "lru", one_writer, claim_stale_s, claim_poll_s)
 
 
 def make_dir_link(link: Path, target: Path) -> str:
@@ -209,3 +210,14 @@ __all__ = [
     "storage_values",
     "write_key_file",
 ]
+
+
+def sweep_at(store: Storage, stage: str, shard: str, ahead: float) -> Any:
+    """Sweep with the STORE clock moved `ahead` seconds: a labelled test double of time passing, so that
+    files written a moment ago count as old. The local clock is never involved (docs/storage-backends.md)."""
+    real = store.store_time
+    store.store_time = lambda: real() + ahead  # type: ignore[method-assign]
+    try:
+        return store.sweep_orphans(stage, shard)
+    finally:
+        del store.store_time  # back to the bound method

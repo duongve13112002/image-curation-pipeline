@@ -8,6 +8,7 @@ falls back to another capability or another backend.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from collections.abc import Callable
@@ -38,10 +39,16 @@ class Capability:
 
 class CapabilityRecord:
     def __init__(
-        self, backend: str, run_id: str, capabilities: dict[str, Capability], probed_at: str
+        self,
+        backend: str,
+        run_id: str,
+        capabilities: dict[str, Capability],
+        probed_at: str,
+        process_id: str = "",
     ) -> None:
         self.backend = backend
         self.run_id = run_id
+        self.process_id = process_id  # one record per process: processes of a run never share a key
         self.capabilities = capabilities
         self.probed_at = probed_at
         self.extra: dict[str, Any] = {}  # run facts the layer adds (for example the scratch tier)
@@ -61,6 +68,7 @@ class CapabilityRecord:
             "schema": SCHEMA,
             "backend": self.backend,
             "run_id": self.run_id,
+            "process_id": self.process_id,
             "probed_at": self.probed_at,
             "capabilities": {
                 k: {"status": v.status, "detail": v.detail} for k, v in self.capabilities.items()
@@ -71,8 +79,14 @@ class CapabilityRecord:
         return json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")
 
 
-def record_key(run_id: str) -> str:
-    return join_key(REGISTRY, "storage", f"{run_id}.json")
+def record_key(run_id: str, process_id: str) -> str:
+    """`registry/storage/<run id>/<process id>.json`: several processes of one run (decision 92) each own one."""
+    return join_key(REGISTRY, "storage", run_id, f"{process_id}.json")
+
+
+def probe_base(run_id: str, process_id: str) -> str:
+    """The probe prefix of one process; a process cleans only this prefix."""
+    return join_key(REGISTRY, "probes", run_id, process_id)
 
 
 def _run(check: Callable[[], str]) -> Capability:
@@ -87,8 +101,8 @@ def _expect(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def probe_posix(backend: PosixBackend, run_id: str) -> dict[str, Capability]:
-    base = join_key(REGISTRY, "probes", run_id)
+def probe_posix(backend: PosixBackend, run_id: str, process_id: str) -> dict[str, Capability]:
+    base = probe_base(run_id, process_id)
 
     def atomic_replace() -> str:
         key = f"{base}/replace"
@@ -129,8 +143,10 @@ def probe_posix(backend: PosixBackend, run_id: str) -> dict[str, Capability]:
     return caps
 
 
-def probe_object(backend: ObjectBackend, settings: ObjectSettings, run_id: str) -> dict[str, Capability]:
-    base = join_key(REGISTRY, "probes", run_id)
+def probe_object(
+    backend: ObjectBackend, settings: ObjectSettings, run_id: str, process_id: str
+) -> dict[str, Capability]:
+    base = probe_base(run_id, process_id)
     flags = settings.probes
     caps: dict[str, Capability] = {}
 
@@ -156,7 +172,7 @@ def probe_object(backend: ObjectBackend, settings: ObjectSettings, run_id: str) 
             }
             if token:
                 args["ContinuationToken"] = token
-            resp = backend.client.list_objects_v2(**args)
+            resp = backend._call("probe_list", functools.partial(backend.client.list_objects_v2, **args))
             pages += 1
             seen += [o["Key"] for o in resp.get("Contents", [])]
             token = resp.get("NextContinuationToken") if resp.get("IsTruncated") else None
@@ -196,17 +212,18 @@ def probe_object(backend: ObjectBackend, settings: ObjectSettings, run_id: str) 
         cfg = TransferConfig(
             multipart_threshold=S3_MIN_PART_BYTES, multipart_chunksize=S3_MIN_PART_BYTES, use_threads=False
         )
-        backend.client.copy(
-            {"Bucket": backend.bucket, "Key": backend._full(src)},
-            backend.bucket,
-            backend._full(dst),
-            Config=cfg,
+        source = {"Bucket": backend.bucket, "Key": backend._full(src)}
+        backend._call(
+            "probe_copy", lambda: backend.client.copy(source, backend.bucket, backend._full(dst), Config=cfg)
         )
         _expect(
             hashlib.sha256(backend.read(dst)).digest() == hashlib.sha256(data).digest(),
             "the multipart copy differs from its source",
         )
-        etag = str(backend.client.head_object(Bucket=backend.bucket, Key=backend._full(dst)).get("ETag", ""))
+        head = backend._call(
+            "probe_head", lambda: backend.client.head_object(Bucket=backend.bucket, Key=backend._full(dst))
+        )
+        etag = str(head.get("ETag", ""))
         _expect("-" in etag, f"the copy was not multipart (ETag {etag!r} has no part count)")
         return "UploadPartCopy, ETag carries a part count"
 
@@ -233,16 +250,19 @@ def _cleanup(backend: StorageBackend, base: str) -> None:
             backend.delete(item.key)
 
 
-def run_probes(backend: StorageBackend, settings: ObjectSettings | None, run_id: str) -> CapabilityRecord:
-    """Probe the backend and return the record; the caller stores it under `registry/storage/<run_id>.json`."""
+def run_probes(
+    backend: StorageBackend, settings: ObjectSettings | None, run_id: str, process_id: str
+) -> CapabilityRecord:
+    """Probe the backend under this process's own prefix and return the record; the caller stores it under
+    `registry/storage/<run id>/<process id>.json`."""
     if isinstance(backend, PosixBackend):
-        caps = probe_posix(backend, run_id)
+        caps = probe_posix(backend, run_id, process_id)
     elif isinstance(backend, ObjectBackend):
         if settings is None:
             raise CapabilityError("probe", backend.name, "unconfigured", "no object settings")
-        caps = probe_object(backend, settings, run_id)
+        caps = probe_object(backend, settings, run_id, process_id)
     else:
         raise CapabilityError(
             "probe", getattr(backend, "name", "?"), "unknown", "no probe exists for this backend"
         )
-    return CapabilityRecord(backend.name, run_id, caps, datetime.now(UTC).isoformat())
+    return CapabilityRecord(backend.name, run_id, caps, datetime.now(UTC).isoformat(), process_id)

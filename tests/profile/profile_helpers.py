@@ -73,6 +73,7 @@ READY_VALUES: dict[str, Any] = {
     "storage.posix.replace_retries.max": 5,
     "storage.posix.replace_retries.backoff_s": 0.05,
     "storage.scratch.claim_stale_s": 600,
+    "storage.scratch.claim_poll_s": 5,
     "integrity.min_side_px": 32,
     "features.working_size_long_side": 512,
     "embedding.main_model.chosen": "siglip2-so400m",

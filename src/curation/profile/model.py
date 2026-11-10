@@ -221,6 +221,7 @@ def build_profile_spec() -> Obj:
                 ),  # protocol-bound: docs/storage-backends.md section Interface (least recently used)
                 one_writer_per_file=Bool(),
                 claim_stale_s=number(DES, min=0, min_open=True),
+                claim_poll_s=number(DES, min=0, min_open=True),  # a waiter's wait between looks at a claim
             ),
             read=obj(
                 parallel_reads=integer(FB, min=1),

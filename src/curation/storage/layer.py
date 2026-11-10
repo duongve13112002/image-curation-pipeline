@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
@@ -34,6 +35,7 @@ from .shards import (
     VerifyReport,
     read_state,
     resume_check,
+    store_time,
     sweep_orphans,
     verify_shard,
 )
@@ -56,6 +58,14 @@ def _resolve_dir(project_root: Path, text: str, what: str) -> Path:
             f"{what} {text!r} resolves (links included) outside the project root; use an absolute path to leave it"
         )
     return resolved
+
+
+def _tls_mode(settings: Any) -> str:
+    """How the object client verifies the server: `disabled`, `ca_bundle` (a file of the profile) or `certifi`
+    (botocore's own bundle)."""
+    if not settings.tls_verify:
+        return "disabled"
+    return "certifi" if settings.ca_bundle is None else "ca_bundle"
 
 
 def _nested(a: Path, b: Path) -> bool:
@@ -106,6 +116,7 @@ class Storage:
         self.capabilities = record
         self.project_root = project_root
         self.record_error: str | None = None  # set when the run record could not be stored at open
+        self.process_id = ""  # random per Storage object; names this process's probe prefix and record
         self.read_pool = BoundedPool(settings.read.parallel_reads, "storage-read")
         self.write_pool = BoundedPool(settings.write.parallel_writes, "storage-write")
 
@@ -149,20 +160,30 @@ class Storage:
             width = max(settings.read.parallel_reads, settings.write.parallel_writes)
             client = build_client(settings.object, project_root, pool_connections=width)
             backend = ObjectBackend(client, loc.bucket, loc.prefix, settings.object, counters, scratch, sleep)
-        record = probe_mod.run_probes(backend, settings.object, run_id)
-        record.extra = {"scratch_tier": settings.scratch.tier}
-        needed = "atomic_replace" if settings.backend == "posix" else "read_after_write"
-        record_error: str | None = None
+        process_id = uuid.uuid4().hex  # processes of one run never share a probe prefix or a record
         try:
-            write_bytes(backend, probe_mod.record_key(run_id), record.to_json(counters.snapshot()))
-        except Exception as exc:
-            if record.status(needed).status == probe_mod.SUPPORTED:
-                raise  # an unexpected failure of a capability that was found working
-            record_error = (
-                f"{type(exc).__name__}: {exc}"  # the probe already says why; commits will stop on it
-            )
+            record = probe_mod.run_probes(backend, settings.object, run_id, process_id)
+            record.extra = {"scratch_tier": settings.scratch.tier}
+            if settings.object is not None:
+                record.extra["tls"] = _tls_mode(settings.object)  # an off switch must be visible in evidence
+            needed = "atomic_replace" if settings.backend == "posix" else "read_after_write"
+            record_error: str | None = None
+            try:
+                write_bytes(
+                    backend, probe_mod.record_key(run_id, process_id), record.to_json(counters.snapshot())
+                )
+            except Exception as exc:
+                if record.status(needed).status == probe_mod.SUPPORTED:
+                    raise  # an unexpected failure of a capability that was found working
+                record_error = (
+                    f"{type(exc).__name__}: {exc}"  # the probe already says why; commits will stop on it
+                )
+        except BaseException:
+            backend.close()  # the client (and its pools) must not outlive a failed open
+            raise
         layer = cls(settings, backend, scratch, counters, record, project_root)
         layer.record_error = record_error
+        layer.process_id = process_id
         return layer
 
     def close(self, run_id: str | None = None) -> None:
@@ -171,7 +192,7 @@ class Storage:
             if run_id is not None:
                 write_bytes(
                     self.backend,
-                    probe_mod.record_key(run_id),
+                    probe_mod.record_key(run_id, self.process_id),
                     self.capabilities.to_json(self.counters.snapshot()),
                 )
         finally:
@@ -207,8 +228,12 @@ class Storage:
     def verify_shard(self, state: ShardState) -> VerifyReport:
         return verify_shard(self, state)
 
-    def sweep_orphans(self, stage: str, shard: str, *, now: Callable[[], float] = time.time) -> SweepReport:
-        return sweep_orphans(self, stage, shard, now=now)
+    def sweep_orphans(self, stage: str, shard: str) -> SweepReport:
+        return sweep_orphans(self, stage, shard)
+
+    def store_time(self) -> float:
+        """Now on the store's clock (a marker's modification time); the sweep ages everything with it."""
+        return store_time(self)
 
     # ---- reading listed files --------------------------------------------------------------------------
     def _listed(self, state: ShardState, key: str) -> FileEntry:

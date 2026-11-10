@@ -5,7 +5,6 @@ The object backend is exercised through a moto server (test double); see conftes
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 import pytest
@@ -19,7 +18,7 @@ from curation.storage import (
     shard_id_for,
 )
 from curation.storage.state import state_key
-from storage_helpers import CrashingBackend, SimulatedKill, files_v
+from storage_helpers import CrashingBackend, SimulatedKill, files_v, sweep_at
 
 STAGE = "s1"
 HASH_A = "hash-a"
@@ -129,7 +128,7 @@ def test_two_writers_of_one_shard_leave_one_complete_result_in_either_finishing_
     assert store.verify_shard(state).ok
     assert store.resume_check(STAGE, shard, HASH_A, DIGEST).done
     # the loser's files are still there but unreferenced; the sweep removes them, the winner stays intact
-    report = store.sweep_orphans(STAGE, shard, now=lambda: time.time() + 3600)
+    report = sweep_at(store, STAGE, shard, 3600)
     assert report.deleted and all(writers[first].attempt_id in k for k in report.deleted)
     assert contents(store, state) == data[second]
 
@@ -147,7 +146,7 @@ def test_a_writer_that_dies_after_its_data_and_before_its_state_file_publishes_n
     assert contents(store, state) == files_v("live")
     young = store.sweep_orphans(STAGE, shard)  # younger than orphan_min_age_s: kept
     assert young.deleted == [] and young.kept_young > 0
-    old = store.sweep_orphans(STAGE, shard, now=lambda: time.time() + 3600)
+    old = sweep_at(store, STAGE, shard, 3600)
     assert all(dead.attempt_id in k for k in old.deleted) and len(old.deleted) == len(files_v("dead"))
     assert contents(store, state) == files_v("live")
 

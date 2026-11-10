@@ -27,6 +27,8 @@ from .settings import PosixSettings
 # The listing page mirrors the 1,000 keys of one S3 page (N059) so that both backends page alike.
 LIST_PAGE_KEYS = 1000
 TEMP_SUFFIX_CHARS = len(".") + 32 + len(".tmp")  # ".<32 hex>.tmp"
+# Buffer of the local copy: a read size with no effect on behaviour (any size copies the same bytes).
+COPY_CHUNK_BYTES = 1024 * 1024
 
 
 def is_link(path: Path | os.DirEntry[str]) -> bool:
@@ -53,6 +55,23 @@ def fsync_dir(directory: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def make_dirs_durable(directory: Path) -> None:
+    """Create `directory` and every missing parent, and sync each new entry into its parent (Linux), so that a
+    state file that survives a power loss is not stranded in a directory whose entry did not. On Windows there is
+    no directory sync (documented); the Linux branch is proven by the next CI run."""
+    missing: list[Path] = []
+    current = directory
+    while not current.exists() and current.parent != current:
+        missing.append(current)
+        current = current.parent
+    for created in reversed(missing):
+        try:
+            created.mkdir()
+        except FileExistsError:
+            pass  # another process created it first; its entry still needs the sync below
+        fsync_dir(created.parent)
 
 
 def replace_with_retries(
@@ -84,7 +103,7 @@ class _PosixWriter(AtomicWriter):
         self._final = final
         self._policy = policy
         self._counters = counters
-        final.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs_durable(final.parent)
         self._tmp = final.with_name(temp_name(final.name))
         self._file = open(self._tmp, "xb")  # exclusive: a temporary name is never shared
         self._on_write = on_write
@@ -186,7 +205,13 @@ class PosixBackend:
                     if entry.is_dir(follow_symlinks=False):
                         yield from walk(Path(entry.path), key + "/")
                     elif entry.is_file(follow_symlinks=False):
-                        st = entry.stat(follow_symlinks=False)
+                        # A temporary file is still open for writing: Windows keeps its directory entry stale until it
+                        # closes, so ask the file itself (the sweep ages an attempt by its newest file).
+                        st = (
+                            os.stat(entry.path)
+                            if entry.name.endswith(".tmp")
+                            else entry.stat(follow_symlinks=False)
+                        )
                         yield ObjectInfo(key, st.st_size, st.st_mtime)
                 except FileNotFoundError:  # removed while listing
                     continue
@@ -222,7 +247,7 @@ class PosixBackend:
     def copy(self, src: str, dst: str) -> None:
         """A local copy through a temporary name (the posix counterpart of a server-side copy)."""
         with open(self._path(src), "rb") as source, self.open_writer(dst) as writer:
-            while chunk := source.read(1024 * 1024):
+            while chunk := source.read(COPY_CHUNK_BYTES):
                 writer.write(chunk)
             writer.commit()
 

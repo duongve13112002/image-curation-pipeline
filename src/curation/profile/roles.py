@@ -137,9 +137,11 @@ def _coerce(node: Node, sub: dict[str, Any], jpath: tuple[str | int, ...], st: _
         return float(typed)  # type: ignore[arg-type]
     if got in want or (got == "integer" and "number" in want):
         return typed
-    if got == "number":
+    if got == "number" and "integer" in want and "string" not in want:
         return text  # 1.0 is not the value of an integer key: hand the schema text so it refuses it
-    return typed  # null, booleans and numbers are never read as text; the schema refuses them
+    # null, booleans and numbers are never read as text: on a string key the schema refuses the typed value
+    # (handing it the text of 0.0 or 1.5 would turn a number into a string the schema then accepts)
+    return typed
 
 
 @lru_cache(maxsize=8)

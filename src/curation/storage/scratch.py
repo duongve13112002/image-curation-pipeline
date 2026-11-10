@@ -4,16 +4,25 @@ Scope (decision 92): scratch is a cache on ONE node. No durable result and no sh
 claims or leases; every result is committed to the durable store first, and losing the whole scratch folder
 only costs a refill. Multi-machine safety therefore never rests on anything in this module.
 
-How several processes on one node share it without a hidden in-memory lock:
+How several processes on one node share it without a hidden in-memory lock (everything a decision rests on is a
+file in the scratch folder, visible to every process):
 - an entry is complete or absent: it is filled under a private temporary name and atomically renamed;
-- one writer per file: an exclusive-create `.claim` file (`O_CREAT|O_EXCL`), visible to every process. A claim
-  older than `storage.scratch.claim_stale_s` is taken over by renaming it away (only one taker succeeds);
+- one writer per file: an exclusive-create `.claim` file (`O_CREAT|O_EXCL`) holding a random token. While it fills,
+  the owner refreshes the claim's modification time at an interval below `storage.scratch.claim_stale_s`, so a
+  claim is stale only when its owner stopped. A taker renames a stale claim away, checks that it holds the token
+  it judged stale and that the claim is still stale, and puts it back otherwise; the owner removes its claim
+  only while the token is its own;
 - a lease is an open handle plus, on Linux, a shared `flock`; the kernel drops it when the process dies, so no
   stale lease marker exists. An evictor needs the exclusive lock, so it skips held files. On Windows an open
   handle blocks deleting the file, so the evictor's delete fails and the file is skipped (never forced);
-- the used size is measured by scanning the folder, so every process sees the same numbers; a new file is
-  reserved (its size set) before bytes are written, and a second scan rolls the reservation back when
-  concurrent admissions overshoot the limit.
+- the used size is measured by `os.stat` of every file (a directory entry's size is stale on Windows for a file
+  that is open for writing). A new file or a growth is reserved (the file is extended) before bytes are written,
+  and a second scan rolls the reservation back when concurrent admissions overshoot the limit;
+- `.part` and `.stage` files of dead processes (not refreshed for `claim_stale_s`; a staged file also not held
+  open) are reclaimed when room is needed, and reported separately in the quota message.
+
+Ages come from the scratch folder's own clock: the modification time of a file touched with `os.utime(path, None)`,
+so a shared (NFS) folder compares server times with server times.
 """
 
 from __future__ import annotations
@@ -22,13 +31,16 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from .errors import QuotaError, StorageError
+from .errors import QuotaError, StorageConfigError, StorageError
+from .keys import WINDOWS_MAX_PATH_CHARS
 from .pool import Counters
 from .settings import ScratchSettings
 
@@ -55,9 +67,12 @@ else:
 
 
 GIB = 1024**3
-# The wait between polls of another process's claim is a fixed fraction of the profile's claim age, so it needs
-# no value of its own: a waiter checks sixteen times within the time after which it may take the claim over.
-POLL_DIVISOR = 16
+IS_WINDOWS = os.name == "nt"  # a module constant so that a test can exercise the Windows path check anywhere
+# The owner of a claim or of a partial file refreshes it this many times within `claim_stale_s`, so two refreshes
+# may be missed before anyone treats it as dead. A ratio, not a duration: the time comes from the profile.
+HEARTBEAT_DIVISOR = 3
+# Longest file name the cache creates (`<40 hex>.stale-<32 hex>`): the Windows path check reserves it.
+LONGEST_NAME_CHARS = 40 + len(".stale-") + 32
 
 
 def entry_name(key: str, size: int, sha256: str | None) -> str:
@@ -85,6 +100,42 @@ class Lease:
         self.close()
 
 
+@dataclass(frozen=True, slots=True)
+class Usage:
+    entries: int  # bytes of complete cache entries (`.data`)
+    unfinished: int  # bytes reserved by fills in progress (`.part`) and staged uploads (`.stage`)
+
+    @property
+    def total(self) -> int:
+        return self.entries + self.unfinished
+
+
+class _Heartbeat:
+    """Touches files at a fixed interval while a fill runs; the shared state is the files' modification times."""
+
+    def __init__(self, paths: list[Path], interval: float) -> None:
+        self._paths = paths
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="scratch-heartbeat", daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            for path in self._paths:
+                try:
+                    os.utime(path, None)
+                except OSError:
+                    continue  # removed or taken over: nothing to refresh
+
+    def __enter__(self) -> _Heartbeat:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
 class ScratchCache:
     def __init__(
         self,
@@ -93,8 +144,9 @@ class ScratchCache:
         counters: Counters,
         *,
         sleep: Callable[[float], None] = time.sleep,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] | None = None,
     ) -> None:
+        """`clock`: a test double of the folder's clock; by default the folder supplies its own time."""
         self.root = root
         self.settings = settings
         self.counters = counters
@@ -102,33 +154,58 @@ class ScratchCache:
         self._clock = clock
         self.cache_dir = root / "cache"
         self.staging_dir = root / "staging"
+        if IS_WINDOWS and len(str(self.cache_dir)) + 1 + LONGEST_NAME_CHARS > WINDOWS_MAX_PATH_CHARS:
+            raise StorageConfigError(
+                f"storage.scratch.path {str(root)[:60]!r}... is too long: its longest file name would pass "
+                f"{WINDOWS_MAX_PATH_CHARS} characters, the Windows path limit; choose a shorter folder"
+            )
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         self.limit_bytes = round(settings.max_gb * GIB)
+        self._clock_path = root / ".clock"
 
-    # ---- measuring and evicting ------------------------------------------------------------------------
-    def used_bytes(self) -> int:
-        """Bytes held by entries (`.data`), reservations being filled (`.part`) and staged uploads; claim files
-        are bookkeeping and do not count."""
-        total = 0
+    # ---- time and size ---------------------------------------------------------------------------------
+    def now(self) -> float:
+        """Now on the scratch folder's own clock (see the module docstring)."""
+        if self._clock is not None:
+            return self._clock()
+        try:
+            os.utime(self._clock_path, None)
+        except FileNotFoundError:
+            self._clock_path.touch()
+        return os.stat(self._clock_path).st_mtime
+
+    def usage(self) -> Usage:
+        """Real sizes by `os.stat` (never `DirEntry.stat`, whose size is stale for a file open for writing on
+        Windows). Claim files are bookkeeping and do not count."""
+        entries = unfinished = 0
         for folder, suffixes in ((self.cache_dir, (".data", ".part")), (self.staging_dir, (".stage",))):
             for entry in os.scandir(folder):
+                if not entry.name.endswith(suffixes) or entry.is_symlink():
+                    continue
                 try:
-                    if entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=False):
-                        total += entry.stat(follow_symlinks=False).st_size
+                    size = os.stat(entry.path).st_size
                 except FileNotFoundError:
                     continue
-        return total
+                if entry.name.endswith(".data"):
+                    entries += size
+                else:
+                    unfinished += size
+        return Usage(entries, unfinished)
 
+    def used_bytes(self) -> int:
+        return self.usage().total
+
+    # ---- evicting and reclaiming -----------------------------------------------------------------------
     def _try_evict(self, path: Path) -> bool:
-        """Remove one entry nobody holds. True when it was removed."""
+        """Remove one file nobody holds. True when it was removed."""
         try:
             if sys.platform == "win32":
                 os.unlink(path)  # refuses while any handle is open: that is the "held" signal
                 return True
             with open(path, "r+b") as handle:  # an exclusive flock over NFS emulation needs a writable handle
                 if not _try_lock_exclusive(handle.fileno()):
-                    return False  # held by a lease of some process
+                    return False  # held by a lease or an upload of some process
                 os.unlink(path)
                 return True
         except (PermissionError, FileNotFoundError):
@@ -148,17 +225,60 @@ class ScratchCache:
                 return True
         return False
 
+    def _reclaim_dead(self) -> bool:
+        """Remove `.part` and `.stage` files whose owner is gone: not refreshed for `claim_stale_s` and, for a
+        staged upload, not held open by any process. True when something was removed."""
+        now, stale = self.now(), self.settings.claim_stale_s
+        removed = False
+        for folder, suffix in ((self.cache_dir, ".part"), (self.staging_dir, ".stage")):
+            for entry in os.scandir(folder):
+                if not entry.name.endswith(suffix) or entry.is_symlink():
+                    continue
+                try:
+                    if now - os.stat(entry.path).st_mtime <= stale:
+                        continue
+                    if suffix == ".stage":
+                        gone = self._try_evict(Path(entry.path))
+                    else:
+                        os.unlink(entry.path)
+                        gone = True
+                except (FileNotFoundError, PermissionError):
+                    continue
+                if gone:
+                    self.counters.inc("scratch.dead_reclaimed")
+                    removed = True
+        return removed
+
     def make_room(self, extra: int) -> None:
-        """Evict least recently used unheld entries until `extra` more bytes fit, or raise `QuotaError`."""
-        used = self.used_bytes()
-        while used + extra > self.limit_bytes:
-            if not self._evict_one():
+        """Reclaim dead partial files and evict least recently used unheld entries until `extra` more bytes fit,
+        or raise `QuotaError`."""
+        use = self.usage()
+        while use.total + extra > self.limit_bytes:
+            if not (self._reclaim_dead() or self._evict_one()):
                 raise QuotaError(
                     f"scratch limit {self.limit_bytes} bytes (storage.scratch.max_gb={self.settings.max_gb}): "
-                    f"{used} bytes are in use and cannot be evicted, and {extra} more are needed; raise "
-                    "storage.scratch.max_gb or lower the number of shards held at once"
+                    f"{use.entries} bytes are cache entries in use that cannot be evicted and {use.unfinished} "
+                    "bytes belong to fills or uploads that are still running (a dead one is reclaimed after "
+                    f"storage.scratch.claim_stale_s={self.settings.claim_stale_s} s), and {extra} more are "
+                    "needed; raise storage.scratch.max_gb or lower the number of shards held at once"
                 )
-            used = self.used_bytes()
+            use = self.usage()
+
+    def reserve_growth(self, file: Any, current: int, extra: int) -> None:
+        """Extend `file` (currently `current` bytes) by `extra` bytes before they are written, so that every
+        process's scan sees the bytes. If concurrent admissions overshoot the limit the growth is rolled back and
+        tried once more; then `QuotaError`."""
+        for round_ in (0, 1):
+            self.make_room(extra)
+            file.truncate(current + extra)
+            if self.used_bytes() <= self.limit_bytes:
+                return
+            file.truncate(current)
+            if round_ == 1:
+                raise QuotaError(
+                    "concurrent processes filled the scratch limit while this upload was being staged; "
+                    "raise storage.scratch.max_gb or run fewer writers per node"
+                )
 
     # ---- leases and claims -----------------------------------------------------------------------------
     def _open_lease(self, entry: Path, size: int) -> Lease | None:
@@ -183,32 +303,66 @@ class ScratchCache:
     def _claim_path(self, name: str) -> Path:
         return self.cache_dir / f"{name}.claim"
 
-    def _try_claim(self, name: str) -> bool:
+    def _try_claim(self, name: str) -> str | None:
+        """Create the claim; returns its random token, or None when another claim exists."""
+        token = uuid.uuid4().hex
         try:
             fd = os.open(self._claim_path(name), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            return False
+            return None
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"host": socket.gethostname(), "pid": os.getpid(), "at": self._clock()}, f)
-        return True
+            json.dump({"token": token, "host": socket.gethostname(), "pid": os.getpid()}, f)
+        return token
 
-    def _claim_is_stale(self, name: str) -> bool:
+    @staticmethod
+    def _read_token(path: Path) -> str | None:
         try:
-            age = self._clock() - self._claim_path(name).stat().st_mtime
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        token = doc.get("token") if isinstance(doc, dict) else None
+        return token if isinstance(token, str) else None
+
+    def _claim_state(self, name: str) -> tuple[bool, str | None] | None:
+        """(stale, token) of the claim, or None when there is no claim."""
+        path = self._claim_path(name)
+        try:
+            age = self.now() - os.stat(path).st_mtime
         except FileNotFoundError:
-            return False
-        return age > self.settings.claim_stale_s
+            return None
+        return age > self.settings.claim_stale_s, self._read_token(path)
 
-    def _break_claim(self, name: str) -> None:
-        """Take over a dead writer's claim: rename it away; only one concurrent taker succeeds."""
-        away = self._claim_path(name).with_suffix(f".stale-{uuid.uuid4().hex}")
+    def _break_claim(self, name: str, token: str | None) -> None:
+        """Take over a dead writer's claim: rename it away (only one concurrent taker succeeds), then check that
+        what was renamed is the claim that was judged stale; otherwise put it back."""
+        path = self._claim_path(name)
+        away = path.with_suffix(f".stale-{uuid.uuid4().hex}")
         try:
-            os.replace(self._claim_path(name), away)
+            os.replace(path, away)
         except FileNotFoundError:
             return
-        self.counters.inc("scratch.claims_taken_over")
         try:
-            os.unlink(away)
+            still_stale = self.now() - os.stat(away).st_mtime > self.settings.claim_stale_s
+            if self._read_token(away) == token and still_stale:
+                self.counters.inc("scratch.claims_taken_over")
+                return
+            try:  # a live claim was renamed (it was replaced or refreshed in between): give it back
+                os.link(away, path)
+            except FileExistsError:
+                pass  # someone already made a new claim; the renamed one is discarded
+            self.counters.inc("scratch.claim_break_undone")
+        finally:
+            try:
+                os.unlink(away)
+            except FileNotFoundError:
+                pass
+
+    def _release_claim(self, name: str, token: str) -> None:
+        path = self._claim_path(name)
+        if self._read_token(path) != token:
+            return  # not ours any more: never remove another process's claim
+        try:
+            os.unlink(path)
         except FileNotFoundError:
             pass
 
@@ -218,7 +372,6 @@ class ScratchCache:
         `fill` writes exactly `size` bytes into the file it is given; it must raise on any failure.
         """
         entry = self.cache_dir / f"{name}.data"
-        poll = self.settings.claim_stale_s / POLL_DIVISOR
         filled_here = False
         while True:
             held = self._open_lease(entry, size)
@@ -226,27 +379,25 @@ class ScratchCache:
                 if not filled_here:
                     self.counters.inc("scratch.hits")
                 return held
-            owns = True
+            token: str | None = None
             if self.settings.one_writer_per_file:
-                owns = self._try_claim(name)
-                if not owns:
-                    if self._claim_is_stale(name):
-                        self._break_claim(name)
-                    else:
-                        self._sleep(poll)
+                token = self._try_claim(name)
+                if token is None:
+                    state = self._claim_state(name)
+                    if state is not None and state[0]:
+                        self._break_claim(name, state[1])
+                    elif state is not None:
+                        self._sleep(self.settings.claim_poll_s)
                     continue
             try:
                 if self._open_ok(entry, size):  # filled by another process while we claimed
                     continue
-                self._fill(entry, name, size, fill)
+                self._fill(entry, name, size, fill, self._claim_path(name) if token else None)
                 filled_here = True
                 self.counters.inc("scratch.fills")
             finally:
-                if self.settings.one_writer_per_file:
-                    try:
-                        os.unlink(self._claim_path(name))
-                    except FileNotFoundError:
-                        pass
+                if token is not None:
+                    self._release_claim(name, token)
 
     def _open_ok(self, entry: Path, size: int) -> bool:
         try:
@@ -254,7 +405,9 @@ class ScratchCache:
         except FileNotFoundError:
             return False
 
-    def _fill(self, entry: Path, name: str, size: int, fill: Callable[[Path], None]) -> None:
+    def _fill(
+        self, entry: Path, name: str, size: int, fill: Callable[[Path], None], claim: Path | None
+    ) -> None:
         part = self.cache_dir / f"{name}.{uuid.uuid4().hex}.part"
         reserved = False
         try:
@@ -272,10 +425,12 @@ class ScratchCache:
                         "concurrent processes filled the scratch limit while this file was being reserved; "
                         "raise storage.scratch.max_gb or run fewer readers per node"
                     )
-            fill(part)
-            if part.stat().st_size != size:
+            interval = self.settings.claim_stale_s / HEARTBEAT_DIVISOR
+            with _Heartbeat([part] if claim is None else [part, claim], interval):
+                fill(part)
+            if os.stat(part).st_size != size:
                 raise StorageError(
-                    f"scratch fill of {name} produced {part.stat().st_size} bytes, expected {size}"
+                    f"scratch fill of {name} produced {os.stat(part).st_size} bytes, expected {size}"
                 )
             with open(part, "r+b") as f:  # Windows fsync needs a writable handle
                 os.fsync(f.fileno())  # content before the name, like every commit in this layer
@@ -294,21 +449,32 @@ class ScratchCache:
 
 
 class StagedFile:
-    """A temporary local file that an object upload is staged from; its growth counts against the limit."""
+    """A temporary local file that an object upload is staged from; its growth counts against the limit.
+
+    Every write first extends the file (a reservation every process's scan sees), then writes into the reserved
+    bytes, so the limit holds for many small writes and for several writers at once. The file is held open (and
+    flocked on Linux) for its whole life, which is how a reclaiming process tells a live upload from a dead one.
+    """
 
     def __init__(self, cache: ScratchCache) -> None:
         self.cache = cache
         self.path = cache.staging_dir / f"{uuid.uuid4().hex}.stage"
-        self.file: Any = open(self.path, "xb")
+        self.file: Any = open(self.path, "xb", buffering=0)  # unbuffered: the OS sees every byte at once
+        _lock_shared(self.file.fileno())
+        self._size = 0
 
     def write(self, data: memoryview) -> None:
-        # Room is made for exactly the bytes about to be written: unheld cache entries are evicted, and
-        # QuotaError is raised when the files in use leave no room. Nothing is written past the limit.
-        self.cache.make_room(len(data))
-        self.file.write(data)
+        view = memoryview(data).cast("B")
+        if not len(view):
+            return
+        self.cache.reserve_growth(self.file, self._size, len(view))
+        self.file.seek(self._size)
+        done = 0
+        while done < len(view):
+            done += self.file.write(view[done:])
+        self._size += len(view)
 
     def finish(self) -> Path:
-        self.file.flush()
         os.fsync(self.file.fileno())
         self.file.close()
         return self.path

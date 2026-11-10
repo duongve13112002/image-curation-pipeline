@@ -116,6 +116,7 @@ class ScratchSettings:
     evict: str
     one_writer_per_file: bool
     claim_stale_s: float
+    claim_poll_s: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +170,13 @@ class StorageSettings:
                 "storage.scratch.one_writer_per_file must be true for tier pvc_rwx: the folder is shared "
                 "between nodes, so two nodes would fill the same file (N091: weak coherence between clients)"
             )
+        stale = _num(scratch, "storage.scratch", "claim_stale_s", minimum=0, open_=True)
+        poll = _num(scratch, "storage.scratch", "claim_poll_s", minimum=0, open_=True)
+        if poll > stale:
+            raise StorageConfigError(
+                f"storage.scratch.claim_poll_s ({poll}) must not exceed storage.scratch.claim_stale_s ({stale}): "
+                "a waiter would look at a claim less often than it can be taken over"
+            )
         return cls(
             data_root=str(_text(storage, p, "data_root")),
             backend=backend,
@@ -181,7 +189,8 @@ class StorageSettings:
                 max_gb=_num(scratch, "storage.scratch", "max_gb", minimum=0, open_=True),
                 evict=_enum(scratch, "storage.scratch", "evict", ("lru",)),
                 one_writer_per_file=_bool(scratch, "storage.scratch", "one_writer_per_file"),
-                claim_stale_s=_num(scratch, "storage.scratch", "claim_stale_s", minimum=0, open_=True),
+                claim_stale_s=stale,
+                claim_poll_s=poll,
             ),
             read=ReadSettings(
                 parallel_reads=_int(read, "storage.read", "parallel_reads", minimum=1),

@@ -12,7 +12,7 @@ import pytest
 from curation.storage import CapabilityError, Storage, shard_id_for
 from curation.storage.object_store import ObjectBackend
 from curation.storage.probe import record_key
-from storage_helpers import override, settings_of
+from storage_helpers import override, settings_of, storage_values
 
 OBJECT_ALL = {"range_get", "multipart_copy", "list_v2", "read_after_write", "server_side_copy"}
 POSIX_ALL = {"atomic_replace", "append", "random_write"}
@@ -156,7 +156,7 @@ def test_the_record_is_stored_under_registry_with_the_counters(
     root: Path, posix_values: dict[str, Any]
 ) -> None:
     store = Storage.open(settings_of(posix_values), root, "run-rec", sleep=lambda s: None)
-    start = json.loads(store.backend.read(record_key("run-rec")))
+    start = json.loads(store.backend.read(record_key("run-rec", store.process_id)))
     assert (
         start["schema"] == "storage_probe.v1" and start["backend"] == "posix" and start["run_id"] == "run-rec"
     )
@@ -165,9 +165,9 @@ def test_the_record_is_stored_under_registry_with_the_counters(
         w.write_bytes("a", b"1")
     store.close("run-rec")  # the final record carries the counters
     stored = json.loads(
-        (Path(posix_values["data_root"]) / "registry" / "storage" / "run-rec.json").read_text(
-            encoding="utf-8"
-        )
+        (
+            Path(posix_values["data_root"]) / "registry" / "storage" / "run-rec" / f"{store.process_id}.json"
+        ).read_text(encoding="utf-8")
     )
     assert stored["counters"]["shards.committed"] == 1
 
@@ -175,7 +175,7 @@ def test_the_record_is_stored_under_registry_with_the_counters(
 def test_the_record_never_contains_the_credentials(root: Path, object_values: dict[str, Any]) -> None:
     store = Storage.open(settings_of(object_values), root, "run-sec", sleep=lambda s: None)
     try:
-        raw = store.backend.read(record_key("run-sec")).decode("utf-8")
+        raw = store.backend.read(record_key("run-sec", store.process_id)).decode("utf-8")
         assert "dummy-secret" not in raw and "dummy-access" not in raw
     finally:
         store.close()
@@ -184,3 +184,77 @@ def test_the_record_never_contains_the_credentials(root: Path, object_values: di
 def test_an_unknown_capability_name_is_refused(posix_store: Storage) -> None:
     with pytest.raises(CapabilityError, match="unknown"):
         posix_store.require("teleport")
+
+
+def test_many_processes_of_one_run_open_at_once_and_all_record_the_same_capabilities(
+    root: Path, tmp_path: Path
+) -> None:
+    """Decision 92: several processes share a run id. Each probes under its own prefix and owns one record."""
+    import os
+    import subprocess
+    import sys
+    import time
+
+    run_id = "run-shared"
+    ready_dir, start = tmp_path / "ready", tmp_path / "start"
+    ready_dir.mkdir()
+    child = Path(__file__).with_name("open_child.py")
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([str(Path(__file__).parents[2] / "src"), str(Path(__file__).parent)]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-X",
+                "faulthandler",
+                "-B",
+                str(child),
+                str(root),
+                run_id,
+                str(ready_dir),
+                str(start),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(30)
+    ]
+    deadline = time.time() + 120
+    while len(list(ready_dir.iterdir())) < 30 and time.time() < deadline:
+        time.sleep(0.05)
+    start.write_text("go")  # all thirty open in the same moment
+    results = [p.communicate(timeout=120) for p in procs]
+    assert [p.returncode for p in procs] == [0] * 30, [r for r in results if r[0].count("{") != 1][:3]
+    statuses = {out.strip() for out, _ in results}
+    assert len(statuses) == 1, statuses  # every process recorded the same capabilities
+    caps = json.loads(statuses.pop())
+    assert caps == {"atomic_replace": "supported", "append": "supported", "random_write": "supported"}
+    data = Path(settings_of(storage_values(root)).data_root)
+    records = list((data / "registry" / "storage" / run_id).glob("*.json"))
+    assert len(records) == 30 and len({r.name for r in records}) == 30  # one file per process
+    assert not [
+        p for p in (data / "registry" / "probes" / run_id).rglob("*") if p.is_file()
+    ]  # all cleaned up
+
+
+def test_the_run_record_names_the_tls_mode_and_the_process(root: Path, object_values: dict[str, Any]) -> None:
+    store = Storage.open(settings_of(object_values), root, "run-tls", sleep=lambda s: None)
+    try:
+        doc = json.loads(store.backend.read(record_key("run-tls", store.process_id)))
+        assert (
+            doc["tls"] == "certifi" and doc["process_id"] == store.process_id and len(store.process_id) == 32
+        )
+    finally:
+        store.close()
+    off = override(override(object_values, "object.tls.verify", False), "scratch.path", str(root / "s2"))
+    # verify=false only changes the client; the double is plain http, so the open still works
+    other = Storage.open(settings_of(off), root, "run-tls2", sleep=lambda s: None)
+    try:
+        assert json.loads(other.backend.read(record_key("run-tls2", other.process_id)))["tls"] == "disabled"
+    finally:
+        other.close()

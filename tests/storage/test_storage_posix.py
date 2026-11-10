@@ -14,7 +14,7 @@ from curation.storage import ObjectNotFound, Storage, StorageConfigError, Storag
 from curation.storage.base import write_bytes
 from curation.storage.pool import Counters, RetryPolicy
 from curation.storage.posix import PosixBackend, replace_with_retries
-from storage_helpers import make_dir_link, make_file_link, override, settings_of, storage_values
+from storage_helpers import make_dir_link, make_file_link, override, settings_of, storage_values, sweep_at
 
 STAGE = "s1"
 
@@ -205,8 +205,7 @@ def test_scratch_and_data_root_must_not_contain_one_another(root: Path) -> None:
 
 
 # ---- the orphan sweep ------------------------------------------------------------------------------------------
-def far_future() -> float:
-    return time.time() + 7200
+FAR = 7200  # seconds the store clock is moved ahead by `sweep_at`
 
 
 def committed_plus_orphans(store: Storage, name: str) -> tuple[str, Any, Any, Path]:
@@ -230,7 +229,7 @@ def test_the_sweep_removes_orphans_and_their_empty_directory_and_keeps_the_commi
     temp.write_bytes(b"left by a killed writer")
     old = time.time() - 7200
     os.utime(temp, (old, old))
-    report = posix_store.sweep_orphans(STAGE, shard, now=far_future)
+    report = sweep_at(posix_store, STAGE, shard, FAR)
     assert len(report.deleted) == 3  # two orphan files and the temporary state file
     assert not (shard_path / orphan.attempt_id).exists()  # emptied directories are removed too
     assert posix_store.read_listed(state, state.files[0].key) == b"kept"
@@ -258,7 +257,7 @@ def test_the_sweep_leaves_foreign_files_and_unrelated_state_names_alone(posix_st
     old = time.time() - 7200
     for path in [foreign, notes / "readme.md", not_hex / "x.bin", *bystanders]:
         os.utime(path, (old, old))
-    report = posix_store.sweep_orphans(STAGE, shard, now=far_future)
+    report = sweep_at(posix_store, STAGE, shard, FAR)
     assert len(report.deleted) == 2  # only the orphan attempt's two files
     for path in [foreign, notes / "readme.md", not_hex / "x.bin", *bystanders]:
         assert path.exists(), f"{path.name} must survive the sweep"
@@ -277,7 +276,7 @@ def test_the_sweep_never_follows_or_removes_links(posix_store: Storage, tmp_path
     make_dir_link(link_b, outside_dir)
     file_link = inside_orphan / "file-link"
     has_file_link = make_file_link(file_link, precious)  # needs the symlink privilege on Windows
-    report = posix_store.sweep_orphans(STAGE, shard, now=far_future)
+    report = sweep_at(posix_store, STAGE, shard, FAR)
     assert len(report.deleted) == 2  # the two real orphan files, nothing reached through a link
     assert precious.read_bytes() == b"outside the data root"
     assert [p.name for p in outside_dir.iterdir()] == ["precious.bin"]
@@ -291,7 +290,7 @@ def test_the_sweep_keeps_young_orphans_and_stops_on_an_unreadable_state(posix_st
     young = posix_store.sweep_orphans(STAGE, shard)  # real clock: every file is younger than orphan_min_age_s
     assert young.deleted == [] and young.kept_young == 2
     posix_store.stat_path(f"registry/state/{STAGE}/{shard}.json").write_bytes(b"{broken")
-    refused = posix_store.sweep_orphans(STAGE, shard, now=far_future)
+    refused = sweep_at(posix_store, STAGE, shard, FAR)
     assert refused.deleted == [] and refused.skipped_reason.startswith("invalid_state_file")
     assert (shard_path / orphan.attempt_id / "lost.bin").exists()
 
@@ -305,8 +304,8 @@ def test_the_sweep_age_follows_the_profile_value(root: Path, posix_values: dict[
     )
     try:
         shard, state, orphan, shard_path = committed_plus_orphans(store, "age")
-        assert store.sweep_orphans(STAGE, shard, now=far_future).deleted == []  # 7200 s old < 10000 s
-        assert len(store.sweep_orphans(STAGE, shard, now=lambda: time.time() + 20_000).deleted) == 2
+        assert sweep_at(store, STAGE, shard, FAR).deleted == []  # 7200 s old < 10000 s
+        assert len(sweep_at(store, STAGE, shard, 20_000).deleted) == 2
     finally:
         store.close()
 
@@ -384,8 +383,48 @@ def test_the_tier_is_recorded_in_the_run_record(root: Path, posix_values: dict[s
 
     store = Storage.open(settings_of(posix_values), root, "run-tier", sleep=lambda s: None)
     try:
-        assert (
-            json.loads(store.backend.read("registry/storage/run-tier.json"))["scratch_tier"] == "node_local"
-        )
+        key = f"registry/storage/run-tier/{store.process_id}.json"
+        assert json.loads(store.backend.read(key))["scratch_tier"] == "node_local"
     finally:
         store.close()
+
+
+def test_every_new_directory_is_synced_into_its_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F10: after a power loss on Linux a state file must not outlive the directory entry that holds it. The sync
+    itself is a no-op on Windows, so the calls are recorded here; the Linux effect is proven by the next CI run."""
+    from curation.storage import posix as posix_module
+
+    synced: list[Path] = []
+    monkeypatch.setattr(posix_module, "fsync_dir", lambda directory: synced.append(directory))
+    (tmp_path / "root").mkdir()
+    backend = PosixBackend(tmp_path / "root", settings_of(storage_values(tmp_path)).posix, Counters())  # type: ignore[arg-type]
+    with backend.open_writer("a/b/c/file.bin") as writer:
+        writer.write(b"x")
+        writer.commit()
+    root = tmp_path / "root"
+    assert synced[:3] == [
+        root,
+        root / "a",
+        root / "a" / "b",
+    ]  # parents of the three new directories, in order
+    assert synced[3] == root / "a" / "b" / "c"  # then the directory of the file itself, after the rename
+    synced.clear()
+    with backend.open_writer("a/b/c/second.bin") as writer:
+        writer.write(b"y")
+        writer.commit()
+    assert synced == [root / "a" / "b" / "c"]  # nothing new to create: only the file's own directory entry
+
+
+def test_a_temporary_file_still_open_shows_its_real_modification_time_in_a_listing(tmp_path: Path) -> None:
+    backend = PosixBackend(tmp_path, settings_of(storage_values(tmp_path)).posix, Counters())  # type: ignore[arg-type]
+    writer = backend.open_writer("k/v")
+    try:
+        writer.write(b"partial")
+        writer.flush()
+        listed = [i for page in backend.list_pages("k") for i in page.items]
+        assert len(listed) == 1 and listed[0].key.endswith(".tmp")
+        assert abs(listed[0].modified - time.time()) < 30
+    finally:
+        writer.abort()

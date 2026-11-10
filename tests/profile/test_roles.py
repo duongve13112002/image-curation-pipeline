@@ -74,6 +74,17 @@ def test_unknown_role_names_and_missing_roles_are_refused(root: Path, ready: dic
         ("teacher", "reasoning.mode", "maybe"),
         ("teacher", "reasoning.effort", "extreme"),
         ("teacher", "reasoning.template_kwargs_key", ""),
+        (
+            "teacher",
+            "reasoning.template_kwargs_key",
+            0.0,
+        ),  # F11: a float on a string key was read as its text
+        ("teacher", "reasoning.template_kwargs_key", 1.5),
+        ("teacher", "reasoning.template_kwargs_key", 7),
+        ("teacher", "reasoning.template_kwargs_key", True),
+        ("teacher", "reasoning.template_kwargs_key", None),
+        ("teacher", "prompt_id", 2.5),
+        ("teacher", "output.schema_id", 0.5),
         ("teacher", "output.format", "xml"),
         ("teacher", "output.transport", "magic"),
         ("teacher", "output.validate_response", False),

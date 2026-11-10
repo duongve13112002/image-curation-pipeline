@@ -46,6 +46,7 @@ OVERRIDES: list[tuple[str, Any, Callable[[StorageSettings], Any]]] = [
     ("scratch.max_gb", 0.25, lambda s: s.scratch.max_gb),
     ("scratch.one_writer_per_file", False, lambda s: s.scratch.one_writer_per_file),
     ("scratch.claim_stale_s", 11, lambda s: s.scratch.claim_stale_s),
+    ("scratch.claim_poll_s", 3, lambda s: s.scratch.claim_poll_s),
     ("read.parallel_reads", 2, lambda s: s.read.parallel_reads),
     ("read.prefetch_shards", 3, lambda s: s.read.prefetch_shards),
     ("read.range_read_mb", 4, lambda s: s.read.range_read_mb),
@@ -97,6 +98,9 @@ REFUSALS: list[tuple[str, Any]] = [
     ("scratch.one_writer_per_file", "yes"),
     ("scratch.claim_stale_s", 0),
     ("scratch.claim_stale_s", "design_required"),
+    ("scratch.claim_poll_s", 0),
+    ("scratch.claim_poll_s", "design_required"),
+    ("scratch.claim_poll_s", 6),  # above claim_stale_s (5 in the test profile)
     ("read.parallel_reads", 0),
     ("read.parallel_reads", "fit_from_bench"),
     ("read.prefetch_shards", 0),

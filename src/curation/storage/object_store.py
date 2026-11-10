@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -24,8 +25,10 @@ import boto3.session
 import botocore.session
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config as BotoConfig
+from botocore.configprovider import BOTOCORE_DEFAUT_SESSION_VARIABLES
 from botocore.exceptions import ClientError, HTTPClientError
 from botocore.exceptions import ConnectionError as BotoConnectionError
+from botocore.loaders import Loader
 
 from .base import AtomicWriter, ObjectInfo, Page
 from .errors import ObjectNotFound, StorageConfigError, StorageError
@@ -65,20 +68,42 @@ def read_key_file(path: Path) -> tuple[str, str, str | None]:
 
 
 def isolated_session() -> boto3.session.Session:
-    """A boto3 session that consults no environment variable and no home-directory file for the profile or for
-    the two AWS config files. Each entry is (instance name, environment variables, default, converter)."""
-    core = botocore.session.Session(
-        session_vars={
-            "profile": (None, None, None, None),
-            "config_file": (None, None, os.devnull, None),
-            "credentials_file": (None, None, os.devnull, None),
-        }
+    """A boto3 session that reads nothing from the machine.
+
+    Every entry of botocore's session-variable table (36 in 1.44.0, `BOTOCORE_DEFAUT_SESSION_VARIABLES`) loses its
+    environment name and its config-file name, keeping its default and converter; a variable added by a later
+    version is covered by the same loop. The profile is `None`, the two AWS files are the null device. The data
+    loader searches only the libraries' own `data` folders (no `~/.aws/models`, no `AWS_DATA_PATH`), so a model
+    file on the machine cannot replace the S3 service model. Each entry is
+    (instance name, environment variables, default, converter)."""
+    table = {
+        name: (None, None, default, converter)
+        for name, (
+            _config_name,
+            _environment,
+            default,
+            converter,
+        ) in BOTOCORE_DEFAUT_SESSION_VARIABLES.items()
+    }
+    table["config_file"] = (None, None, os.devnull, None)
+    table["credentials_file"] = (None, None, os.devnull, None)
+    table["profile"] = (None, None, None, None)
+    core = botocore.session.Session(session_vars=table)
+    core.register_component(
+        "data_loader",
+        Loader(extra_search_paths=[Loader.BUILTIN_DATA_PATH], include_default_search_paths=False),
     )
     return boto3.session.Session(botocore_session=core)
 
 
 def build_client(settings: ObjectSettings, project_root: Path, *, pool_connections: int) -> Any:
     """The boto3 S3 client for the profile. See the module docstring for what it refuses to read."""
+    keylog = os.environ.get("SSLKEYLOGFILE")
+    if keylog and not sys.flags.ignore_environment:  # botocore 1.44.0 honours it (httpsession.py 183 to 188)
+        raise StorageConfigError(
+            "the environment variable SSLKEYLOGFILE is set: botocore would write the TLS session keys of "
+            "every connection to that file; unset it for a run of the object backend"
+        )
     key_path = Path(settings.key_file)
     key_id, secret, token = read_key_file(key_path if key_path.is_absolute() else project_root / key_path)
     session = isolated_session()
@@ -91,7 +116,10 @@ def build_client(settings: ObjectSettings, project_root: Path, *, pool_connectio
         verify = True  # the trust bundle shipped with botocore (certifi), not the operating system store
     config = BotoConfig(
         s3={"addressing_style": settings.url_style},
-        retries={"total_max_attempts": 1},  # this layer retries, with backoff and counters
+        # One attempt, and the mode set explicitly: botocore's "adaptive" mode (from AWS_RETRY_MODE) would add a
+        # client-side rate limiter whose delays `request_retries` does not govern. Classified safety-bound.
+        retries={"total_max_attempts": 1, "mode": "standard"},
+        defaults_mode="legacy",  # no AWS_DEFAULTS_MODE: no smart defaults that change timeouts or retries
         connect_timeout=settings.connect_timeout_s,
         read_timeout=settings.read_timeout_s,
         max_pool_connections=pool_connections,

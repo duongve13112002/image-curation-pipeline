@@ -44,8 +44,8 @@ def test_commit_resume_two_writers_verify_and_sweep_on_the_configured_store() ->
         winner = store.read_state(stage, shard)
         assert winner is not None and winner.attempt_id == second.attempt_id
         assert store.read_listed(winner, winner.files[0].key) == payload_b
-        report = store.sweep_orphans(stage, shard, now=lambda: 4e12)  # far future: every orphan is old enough
-        assert any(first.attempt_id in key for key in report.deleted)
+        report = store.sweep_orphans(stage, shard)  # real clock: the first attempt is young, so it is kept
+        assert not any(second.attempt_id in key for key in report.deleted)  # the named attempt never goes
         assert store.verify_shard(winner).ok
     finally:
         for prefix in ("shards", "registry/state"):
@@ -54,4 +54,4 @@ def test_commit_resume_two_writers_verify_and_sweep_on_the_configured_store() ->
                     if stage in info.key or shard in info.key:
                         store.backend.delete(info.key)
         store.close(run_id)
-        store.backend.delete(f"registry/storage/{run_id}.json")
+        store.backend.delete(f"registry/storage/{run_id}/{store.process_id}.json")

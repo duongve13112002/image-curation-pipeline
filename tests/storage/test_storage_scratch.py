@@ -19,7 +19,7 @@ from hypothesis import strategies as st
 
 from curation.storage import QuotaError, Storage, shard_id_for
 from curation.storage.pool import Counters
-from curation.storage.scratch import POLL_DIVISOR, ScratchCache, entry_name
+from curation.storage.scratch import ScratchCache, entry_name
 from storage_helpers import override, scratch_settings, settings_of
 
 GIB = 2**30
@@ -31,10 +31,16 @@ def make_cache(
     *,
     one_writer: bool = True,
     claim_stale_s: float = 5,
+    claim_poll_s: float = 1,
     sleep: Callable[[float], None] = lambda s: None,
-    clock: Callable[[], float] = time.time,
+    clock: Callable[[], float] | None = None,
 ) -> ScratchCache:
-    settings = scratch_settings(max_gb=limit_bytes / GIB, one_writer=one_writer, claim_stale_s=claim_stale_s)
+    settings = scratch_settings(
+        max_gb=limit_bytes / GIB,
+        one_writer=one_writer,
+        claim_stale_s=claim_stale_s,
+        claim_poll_s=claim_poll_s,
+    )
     return ScratchCache(tmp / "scratch", settings, Counters(), sleep=sleep, clock=clock)
 
 
@@ -159,7 +165,7 @@ def test_a_fill_of_the_wrong_length_is_refused(tmp_path: Path) -> None:
 
 
 # ---- claims -----------------------------------------------------------------------------------------------------------
-def test_a_waiter_polls_at_a_fraction_of_the_claim_age_until_the_other_writer_finishes(
+def test_a_waiter_polls_at_the_profile_interval_until_the_other_writer_finishes(
     tmp_path: Path,
 ) -> None:
     sleeps: list[float] = []
@@ -171,12 +177,12 @@ def test_a_waiter_polls_at_a_fraction_of_the_claim_age_until_the_other_writer_fi
         (cache.cache_dir / "a.data").write_bytes(b"w" * 100)  # the writer that held the claim completed
         os.unlink(cache.cache_dir / "a.claim")
 
-    cache = make_cache(tmp_path, 10_000, claim_stale_s=8, sleep=other_process_finishes)
+    cache = make_cache(tmp_path, 10_000, claim_stale_s=8, claim_poll_s=2, sleep=other_process_finishes)
     cache_holder.append(cache)
     (cache.cache_dir / "a.claim").write_text("{}")  # a live writer's claim (fresh)
     with cache.lease("a", 100, filler(b"NOT USED")) as lease:
         assert lease.file.read() == b"w" * 100
-    assert sleeps == [8 / POLL_DIVISOR]  # derived from storage.scratch.claim_stale_s, no value of its own
+    assert sleeps == [2]  # storage.scratch.claim_poll_s, a profile value
     assert cache.counters.snapshot().get("scratch.fills") is None
 
 
@@ -205,7 +211,7 @@ def test_a_younger_claim_is_not_taken_over_with_a_larger_stale_age(tmp_path: Pat
     (cache.cache_dir / "a.claim").write_text("{}")
     with pytest.raises(TimeoutError):
         cache.lease("a", 100, filler(b"x" * 100))
-    assert (cache.cache_dir / "a.claim").exists() and sleeps == [500 / POLL_DIVISOR]
+    assert (cache.cache_dir / "a.claim").exists() and sleeps == [1]
 
 
 @pytest.mark.parametrize("one_writer", [True, False])
