@@ -35,6 +35,7 @@ $rules = ' Rules of this run: read only files in this folder; you cannot write f
 $agy = (Get-Command agy).Source
 $jsonPath = Join-Path $results "$JobId.json"
 $errPath = Join-Path $results "$JobId.stderr.txt"
+$started = (Get-Date).ToUniversalTime().ToString('o')
 Push-Location -LiteralPath $ws
 # Windows PowerShell 5.1 turns native stderr into terminating errors under 'Stop'.
 $ErrorActionPreference = 'Continue'
@@ -47,6 +48,8 @@ try {
 $ErrorActionPreference = 'Stop'
 [IO.File]::WriteAllText($jsonPath, ($out -join "`n"), (New-Object Text.UTF8Encoding $false))
 [IO.File]::WriteAllText((Join-Path $results "$JobId.done"), "exit $code`n")
+# Decision 91: one ledger line per job (job, conversation, workspace, times, status) for agy_purge.py.
+& (Join-Path $root '.venv\Scripts\python.exe') -B -I (Join-Path $PSScriptRoot 'agy_purge.py') record --job-id $JobId --workspace $Workspace --started $started | Out-Null
 $reason = $null
 try { $reply = ($out -join "`n") | ConvertFrom-Json } catch { $reply = $null; $reason = 'reply is not JSON' }
 if (-not $reason) {

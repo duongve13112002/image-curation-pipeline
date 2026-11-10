@@ -41,11 +41,16 @@ foreach ($suffix in '.done', '.json', '.stderr.txt') {
 # invoke-job copies the prompt file, so the suffixed prompt goes to a temporary file that is removed afterwards.
 $sent = Join-Path $root ".tmp\agy-jobs\suffixed-$JobId.md"
 [IO.File]::WriteAllText($sent, (Add-AgyReviewSuffix -Prompt $prompt), (New-Object Text.UTF8Encoding $false))
+$started = (Get-Date).ToUniversalTime().ToString('o')
 try {
     & (Join-Path $root 'scripts\agy-runner\invoke-job.ps1') -Workspace $Workspace -PromptPath $sent -JobId $JobId -TimeoutMinutes $TimeoutMinutes -Conversation $Conversation -TaskName $TaskName -ExpectFile $ExpectFile
     $code = $LASTEXITCODE
 } finally {
     Remove-Item -LiteralPath $sent -Force -ErrorAction SilentlyContinue
+}
+# Decision 91: one ledger line per finished job for agy_purge.py (an unfinished job has no result to record).
+if (Test-Path -LiteralPath (Join-Path $root ".tmp\agy-work\_results\$JobId.done")) {
+    & (Join-Path $root '.venv\Scripts\python.exe') -B -I (Join-Path $PSScriptRoot 'agy_purge.py') record --job-id $JobId --workspace $Workspace --started $started | Out-Null
 }
 if ($code) {
     $quota = Get-AgyQuotaNotice -StderrPath (Join-Path $root ".tmp\agy-work\_results\$JobId.stderr.txt")

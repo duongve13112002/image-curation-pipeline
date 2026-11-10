@@ -43,6 +43,65 @@ A non-UUID, an upper-case or braced UUID that is not canonical, a prefix of a re
 
 ## Step 0
 
+**Unknowns (ranked; none blocks, defaults chosen):**
+1. Worker rule: `cli_worker.py retire --purge-transcript` has NO explicit worker refusal in code today; the only worker marker is the env flag `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` that `cli_worker.py` sets for Claude workers (hooks key on it). Default: refuse when that flag is `1` (same marker). Residual: a process can unset its own env; Codex/agy workers carry no marker. Question for PM: a stronger rule (e.g. registry session id) needs plumbing that does not exist.
+2. Store root: not configurable today (`CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"`). Default: `Path.home() / ".gemini" / "antigravity-cli"` from one function `store_root()`, no env var read by the tool beyond what `Path.home()` does. Widening to a profile value is a PM choice.
+3. SQLite side files: `-wal`, `-shm`, `-journal` appended to the full `<id>.db` name (SQLite documented names); nothing else.
+4. Ledger: `.tmp/pm-state/agy-jobs.jsonl`, written by `agy_purge.py record` (called by both ps1 scripts) and by a purge (`event: purged`). Purge does not require a ledger line (older jobs have none); ownership = result file + `.done`.
+5. Exit codes: 0 done (or dry run that lists something), 1 nothing to do, 2 refused, 3 failed.
+
+**Plan:** (1) tests first (refusals, positive, Hypothesis); (2) `agy_purge.py` (plan phase inspects everything and refuses before any removal; delete phase re-checks each entry; trees via `cli_worker.remove_tree_no_follow`); (3) ps1 `record` hooks; (4) README + ORCHESTRATION sec. 4 step 3 and sec. 13; (5) ruff, mutants, report.
+**Finish line:** the Done check of the brief, plus 3-10 mutants listed.
+
 ## Configuration impact
 
+- Store root (path outside the project root): function `agy_purge.store_root()`, default `~/.gemini/antigravity-cli` (artifact-bound location of the Antigravity CLI), replaced in tests; containment validated (root and `brain`, `conversations`, `presence` must not be links). No env var, no CLI option can redirect it.
+- Job ID: argv, validated `^[A-Za-z0-9._-]{1,64}$` (same pattern as `gemini-review.ps1 -Model/-JobId` conventions), not all dots.
+- Conversation ID: argv, canonical UUID only.
+- Result/ledger locations: under the project root (`.tmp/agy-work/_results`, `.tmp/pm-state`), derived from the tool's own location like every other tool; tests pass a different root through one parameter.
+- Deletion needs `--delete`; default is a dry run. No timeout, retry, device or model values.
+
 ## Report
+
+**Result:** `tools/agent-workflow/agy_purge.py` (new) deletes, for one canonical-UUID conversation of a finished job of this checkout, `brain/<id>/`, `conversations/<id>.db` (+ `-wal`, `-shm`, `-journal`) and `presence/<id>.lock`; dry run by default, `--delete` deletes; exit 0 done / 1 nothing to do / 2 refused / 3 failed. `record` subcommand appends the ledger `.tmp/pm-state/agy-jobs.jsonl` (called from `gemini-review.ps1` after the `.done` marker, and from `gemini-launch.ps1` after `invoke-job`); a purge appends `event: purged`. `tool_guard.py`, `shell_targets.py` and every hook are unchanged.
+
+**Checks (actual):** `pytest tools/agent-workflow/tests/test_agy_purge.py` through `test_slot.py`: 61 passed. `test_tool_guard.py` + `test_agy_lib.py`: 560 passed (new `D91-01`, `D91-02` cases: `rm -rf ~/.gemini/antigravity-cli/brain/<id>` and `Remove-Item ... $HOME\.gemini\antigravity-cli\conversations\x.db` stay blocked). `ruff format --check tools/agent-workflow`: "86 files already formatted". `ruff check` on my files: "All checks passed!"; on the whole folder one pre-existing I001 in `hooks/tool_monitor.py:28` (not touched). Not run: the full suite (worktree rule), the `.ps1` edits (no PowerShell test exists for them; `test_agy_lib.py` passed), any Linux run (symlink variants of the link tests run in CI; here Windows junctions), the real store (out of scope).
+
+**Mutants (11, on a scratch copy, removed after):** M1 canonical text not compared killed; M2 worker flag value changed killed; M3 ownership mismatch ignored killed; M4 exact-case name check dropped killed; M5 link folder allowed in plan killed (after asserting the message); M6 dry run deletes killed; M7 recheck before removal dropped killed; M8 `-wal` side file dropped killed; M9 dot-only job id allowed killed (after adding the `..` record test); M10 failure not an exit code killed; M11 `.done` marker not required killed (after asserting the message). First round: M5, M9, M11 survived (M5 and M11 were masked by a second check that refuses with another message; M9 had no matching record); tests tightened, second round all killed.
+
+**Defect found by the property test and fixed:** on Windows the file system is case-insensitive, so job id `PREMORTEM-D91-01` reached `premortem-d91-01.json` and deleted. The tool now lists `_results` and requires the exact file name (`test_job_id_must_match_the_record_name_exactly_in_case`).
+
+**Question for the PM (widens nothing, no guess made):** `cli_worker.py retire --purge-transcript` has no worker refusal in code today. The only worker marker is `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` (set by `cli_worker.py` for Claude workers); I applied that. It is an environment variable (a process can unset it) and Codex/agy workers carry none. A stronger rule needs new plumbing (e.g. a worker registry check by session id); not built.
+
+**Noticed, not done:** `hooks/tool_monitor.py:28` I001 import order (pre-existing ruff error); `scripts/agy-runner/` not touched (out of scope), so `invoke-job.ps1` itself writes no ledger line.
+
+### Research evidence
+
+| Question | Source | Read raw or summary | Finding | Class |
+|---|---|---|---|---|
+| `uuid.UUID` canonical form | Python 3.12.10 `uuid.UUID.__init__` / `__str__` (docs.python.org/3/library/uuid.html), same pattern as `purge_transcript` (`cli_worker.py:1098`) and `purge_session` (`codex_backend.py:1304`) | experiment | `UUID()` accepts upper case, braces, `urn:uuid:` and bare hex; `str()` always returns the lowercase hyphenated form, so `str(UUID(s)) == s` accepts exactly the canonical form; checked in `test_property_inputs_include_every_uuid_text_form` and the parametrised refusals | documented + experiment |
+| Remove a link or junction without following it | `fs_links.remove_link` / `cli_worker.remove_tree_no_follow` (tests of T-TOOL-1), Python 3.12.10 on Windows 11 | experiment | `test_link_inside_the_tree_is_removed_and_its_target_is_untouched` removes a junction inside `brain/<id>/` (`rmdir` of the entry) and the outside file survives; on POSIX the same test uses a symlink (`unlink`); not run on Linux here, CI covers it | experiment (Windows), source-verified (POSIX) |
+| SQLite side-file names | sqlite.org/tempfiles.html (`-journal`, `-wal`, `-shm` appended to the database file name) | summary | the three suffixes; the exact files agy creates were not listed (real store off limits) | documented, layout of agy assumed from the registry note |
+| Antigravity store layout | registry note in the brief (`brain/<id>/`, `conversations/<id>.db`, `presence/<id>.lock` under `~/.gemini/antigravity-cli`); `scripts/agy-runner/agy-job.ps1:39` confirms `%USERPROFILE%\.gemini\antigravity-cli` | file read | layout not verified against the real store (not allowed) | assumption |
+
+### Configuration audit
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Store root outside the project | `agy_purge.store_root()` (one function; tests replace it); no option, no variable | root and `brain`, `conversations`, `presence` refused when a link or not a directory | n/a (user home, like the Claude store) | override: every test replaces `store_root`; refusal: `test_store_root_and_the_three_folders_must_not_be_links` | `~/.gemini/antigravity-cli`: artifact-bound |
+| Folder names `brain`, `conversations`, `presence`, suffix `.db`, `.lock` | constants `STORE_FOLDERS` and in `build_plan` | exact names only | n/a | refusal: `test_artifact_of_the_wrong_type_is_refused` | artifact-bound |
+| SQLite suffixes `-wal -shm -journal` | `SQLITE_SIDE_SUFFIXES` | n/a | n/a | `test_delete_removes_exactly_the_conversation` (all four files) | protocol-bound |
+| Conversation ID | argv | canonical lowercase UUID | n/a | `test_non_canonical_conversation_ids_are_refused` (15 forms) and the property test | protocol-bound |
+| Job ID | argv | `^[A-Za-z0-9._-]{1,64}$`, not dots only, exact result name | n/a | `test_bad_or_unknown_job_ids_are_refused`, `test_dot_only_job_ids...`, `test_job_id_must_match...in_case` | protocol-bound (pattern of the agy scripts) |
+| Result and ledger locations | `RESULTS_REL`, `LEDGER_REL` under the project root (`main(root=...)` only in Python, not on the command line) | links in `.tmp`, `agy-work`, `_results` refused | n/a | `test_result_folder_that_is_a_link_is_refused`; ledger path in `test_record_appends...` | artifact-bound |
+| Worker marker | `WORKER_ENV_FLAG` (same as the hooks) | `== "1"` refuses | n/a | `test_worker_session_is_refused`, `test_worker_marker_of_the_real_environment_is_read` | safety-bound |
+| Deletion consent | `--delete` flag | absent = dry run | n/a | `test_dry_run_is_the_default_and_deletes_nothing` | safety-bound |
+| Exit codes 0-3 | `EXIT_*` | n/a | n/a | asserted in all tests | protocol-bound |
+| Timeouts, retries, devices, models, thresholds | none introduced | n/a | n/a | n/a | n/a |
+
+## Handoff
+
+- **Current status:** implemented and self-reviewed; not committed (PM commits).
+- **What was already done:** module, 61 tests, 2 guard cases, 11 mutants all killed, two `.ps1` hooks, README section, ORCHESTRATION sec. 4 step 3 and sec. 13.
+- **What the next agent must do:** review; then the PM runs `agy_purge.py purge` (dry run, then `--delete`) with the logged job IDs; older jobs have a result file but no ledger line (the tool does not need one).
+- **What must not be repeated:** do not loosen `tool_guard`; do not list the real store; do not add a prefix or glob form of the ID.
