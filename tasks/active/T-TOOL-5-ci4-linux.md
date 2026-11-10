@@ -123,3 +123,54 @@ No `pathlib` function is replaced in either file. The root cause is the same for
 **Noticed, not done:** (1) `tools/ci/tests/conftest.py` default wall-clock limits (`run_wait_timeout_seconds=0.5`, `run_appearance_timeout_seconds=0.3`, `visibility_poll_timeout_seconds=0.2`) can time out tests with count-based fakes on a slow runner (list c3). (2) `tests/conftest.py:116` `getattr(os, name)` not inspected.
 
 **What the next agent must do:** the PM runs the next CI window; if a Linux test of the 12 still fails, read its message first (the refusal text must be gone). **What must not be repeated:** patching `time.sleep` on the shared `time` module; deciding capability from current `os` attributes.
+
+## Round 1
+
+Lists were derived while reading the tests; the edits followed in the same session (the sweep was not written before the first edit: recorded honestly).
+
+**List (a): terms of `_PLATFORM_READY` and the test that fails when the term is removed**
+
+| Term | Test that fails without it | Where it runs |
+|---|---|---|
+| `IS_WINDOWS or` | none needed: on Windows dropping it would refuse (all Windows tests fail at `open_root`) | Windows |
+| `hasattr(os, "O_NOFOLLOW")` | `test_a_missing_capability_makes_a_fresh_load_refuse[O_NOFOLLOW]` (F1, new) | Linux only: `not_run` here |
+| `hasattr(os, "O_DIRECTORY")` | `...[O_DIRECTORY]` (F1, new) | Linux only: `not_run` here |
+| `_DIR_FD_OPS` in `supports_dir_fd` | `test_operations_listed_refuses_when_one_operation_is_absent[open/stat/unlink/rmdir/mkdir]`; `...[supports_dir_fd]` fresh load | both / Linux |
+| `_FOLLOW_OP in supports_follow_symlinks` | `...[follow]` (mutant M5 killed) | both |
+| `_FD_OP in supports_fd` | `...[listdir]` (mutant M2 killed) | both |
+
+**List (b): `test_gh_ci.py` tests whose outcome depends on a short wall-clock default (`conftest.py`: `run_wait_timeout_seconds` 0.5, `run_appearance_timeout_seconds` 0.3, `visibility_poll_timeout_seconds` 0.2, `cancel_wait_timeout_seconds` 0.2)**
+
+| Test | Depends on | Verdict |
+|---|---|---|
+| `test_green_run_ends_private_with_exit_zero` (completes on view 3) | `wait_completed` must make two views plus a sleep inside 0.5 s, else it cancels (`EXIT_TIMEOUT`) | **fixed**: `run_wait_timeout_seconds=30` |
+| `test_run_bound_by_correlation_when_dispatch_prints_no_url` (appears after list 2; the preflight list is call 1) | three `run list` subprocesses inside 0.3 s | **fixed**: `run_appearance_timeout_seconds=30` |
+| `test_interrupt_during_wait_cancels_our_run_and_ends_private` (F2) | the completion-poll sleep must be reached before 0.5 s | **fixed**: `run_wait_timeout_seconds=30` |
+| `test_wait_timeout_override_changes_when_the_run_is_cancelled` (30 views, 5 s) | 30 subprocess calls inside 5 s: tight on a loaded runner | **fixed**: 60 s (still proves the override: the 0.5 s default would cancel) |
+| `test_failed_run...` (2 views), `test_foreign_unfinished_run...` (2), `test_head_mismatch...` (1), `test_overrides_reach_the_command_lines` | `wait_completed` makes its view before it checks the deadline (`gh_ci.py` 521-527), so the completing view needs no sleep or time | no dependence; unchanged |
+| `test_stale_read_back_is_not_a_failure` | already 30 s | unchanged |
+| `test_private_switch_fails_once_then_succeeds` | a shorter visibility limit only ends the first read-back sooner; the retry is count-based | unchanged |
+| `test_run_that_never_appears`, `test_public_read_back_that_never_flips`, `test_wait_limit_cancels...`, `test_cancel_that_never_finishes...`, `test_slow_gh_call...`, `test_private_switch_fails_every_retry...` | the timeout is their purpose, or the result is the same on a slow runner | keep the short limits |
+
+Choice: per-test overrides, not new defaults in `conftest.py`: raising the defaults would make the timeout-purpose tests wait 30 s each, so the per-test change is the smaller one.
+
+**Items**
+- **F1 fixed:** `test_emptied_os_supports_sets_make_a_fresh_load_refuse` is now `test_a_missing_capability_makes_a_fresh_load_refuse[supports_dir_fd | O_NOFOLLOW | O_DIRECTORY]` (`monkeypatch.delattr` before the fresh load). POSIX only: `not_run` on Windows (3 skips), proven by next CI run.
+- **F2 fixed:** the three tests and one tight limit above.
+- **F3 fixed:** the "nothing opened" test also counts `af._win_open` on Windows.
+
+**Checks (Windows, Python 3.12.10, `test_slot.py`):** `test_anchored_fs.py`: 35 passed, 5 skipped (3 new F1 skips, the POSIX descriptor test, a link-privilege skip); `test_gh_ci.py`: 39 passed. `ruff check`: "All checks passed!" for both files; `ruff format --check`: "1 file already formatted" for both (after shortening one trailing comment that the formatter wanted to reflow).
+
+**Mutants (scratch copies, removed):** F3 MB (`open_root` opens the base before `require_platform`): killed on Windows (`1 failed, 23 passed`; it survived before). F1 MA (drop both `hasattr` flag checks): survived on Windows (`35 passed, 5 skipped`), killable only on Linux by the two new cases: `not_run`. F2: the interrupt test with a 1 s `gh run view` delay: with the 0.5 s default it FAILS, with `run_wait_timeout_seconds=30` it PASSES: the fix is exercised.
+
+**not_run:** Linux and Python 3.11; the two F1 flag cases on Windows.
+
+**Noticed, not done:** none new.
+
+## Review record (PM, 2026-11-11)
+
+Security module (the capability check of a deletion tool): two reviewers of different families, neither wrote the change.
+
+- **Review of `6f5a344..1cb66fe`: PASS by both.** Gemini 3.8 Flash high (reading): no finding; all 12 POSIX traces checked against the test doubles; the CI-6 cause confirmed in the POSIX `subprocess` source. Claude Opus 5.5 high (probes): the refusal holds (every descriptor-relative call of the POSIX branch is covered, no path fallback, every entry point goes through `require_platform`), no wrong trace; the changed files on Windows: 135 passed, 4 skipped and 39 passed. Three non-blocking findings, tests only: F1 P3 (no test for a missing `O_NOFOLLOW` or `O_DIRECTORY`), F2 P3 (the interrupt test could time out at the 0.5 s default before the completion poll sleeps), F3 P4 (the "nothing opened" counter saw only the POSIX open).
+- **Follow-up (not a counted fix round):** the implementer fixed F1 to F3 in the two test files (no change to `anchored_fs.py` or `gh_ci.py`); the delta is 40 lines of tests. PM decision pending the user's review: the PM read that delta itself instead of a third reviewer run (tests only, the reviewer's own minimal fixes; checked that a fresh load of `anchored_fs.py` reads the two flags only through `hasattr`), and ran the changed test files once on main after the merge.
+- **Accepted.** `not_run`: Linux and Python 3.11 (the 12 tests of CI-5, the three fresh-load cases, the CI-6 test): proven by next CI run.

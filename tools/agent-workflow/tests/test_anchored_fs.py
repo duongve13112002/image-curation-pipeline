@@ -139,7 +139,15 @@ def test_a_platform_without_the_capability_is_refused_and_nothing_is_touched(
         return real_open(path, *a, **k)
 
     monkeypatch.setattr(af, "_PLATFORM_READY", False)
-    monkeypatch.setattr(os, "open", counting_open)
+    monkeypatch.setattr(os, "open", counting_open)  # the POSIX open
+    if af.IS_WINDOWS:  # the Windows open (`CreateFileW`), so the check holds on both OSes
+        real_win_open = af._win_open
+
+        def counting_win_open(path: str, follow: bool) -> int:
+            opened.append(path)
+            return real_win_open(path, follow)
+
+        monkeypatch.setattr(af, "_win_open", counting_win_open)
     with pytest.raises(
         af.Unsafe, match="lacks descriptor-relative file operations; nothing was touched"
     ):
@@ -154,13 +162,17 @@ def test_a_platform_without_the_capability_is_refused_and_nothing_is_touched(
     os.name == "nt",
     reason="not_run on Windows: `require_platform` accepts the platform before it reads os.supports_*",
 )
-def test_emptied_os_supports_sets_make_a_fresh_load_refuse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("lacking", ["supports_dir_fd", "O_NOFOLLOW", "O_DIRECTORY"])
+def test_a_missing_capability_makes_a_fresh_load_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lacking: str
 ) -> None:
-    # POSIX only: the capability is established when the module loads, so load a private copy with the real
-    # `os.supports_dir_fd` emptied (never registered as `anchored_fs`).
+    # POSIX only: the capability is established when the module loads, so load a private copy (never registered
+    # as `anchored_fs`) with the real `os.supports_dir_fd` emptied, or with one open flag removed.
     put(tmp_path / "keep.txt")
-    monkeypatch.setattr(os, "supports_dir_fd", set())
+    if lacking == "supports_dir_fd":
+        monkeypatch.setattr(os, "supports_dir_fd", set())
+    else:
+        monkeypatch.delattr(os, lacking)
     spec = importlib.util.spec_from_file_location("anchored_fs_probe", TOOLS / "anchored_fs.py")
     assert spec is not None and spec.loader is not None
     probe = importlib.util.module_from_spec(spec)
