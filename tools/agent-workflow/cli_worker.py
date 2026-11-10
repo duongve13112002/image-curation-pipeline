@@ -1002,8 +1002,14 @@ def as_pid(value: object) -> int | None:
 
 
 def is_link(path: Path) -> bool:
-    """Symlink, junction or reparse point on Python 3.11 and 3.12 (fs_links.py); never follows it."""
+    """Symlink or junction on Python 3.11 and 3.12 (fs_links.py); never follows it. A missing entry is False; a
+    permission or I/O error propagates, as `Path.is_symlink` did."""
     return bool(sibling("fs_links").is_link(path))
+
+
+def remove_link(path: Path) -> None:
+    """Remove a link entry itself (`rmdir` for a junction, `unlink` for anything else), never its target."""
+    sibling("fs_links").remove_link(path)
 
 
 def remove_entry(
@@ -1033,9 +1039,7 @@ def remove_tree_no_follow(path: Path, removed: list[Path], failed: list[str]) ->
     for child in children:
         if is_link(child):
             # a junction is dropped as a directory entry, its target stays
-            ok = remove_entry(
-                child, child.unlink if child.is_symlink() else child.rmdir, removed, failed
-            )
+            ok = remove_entry(child, lambda child=child: remove_link(child), removed, failed)
         elif child.is_dir():
             ok = remove_tree_no_follow(child, removed, failed)
         else:
@@ -1401,7 +1405,7 @@ def clean_scratch(cx: dict[str, Any], cwd: str, drop_directory: bool = False) ->
         if entry.name == marker:
             continue
         if is_link(entry):  # dropped as an entry, its target is never entered
-            remove_entry(entry, entry.unlink if entry.is_symlink() else entry.rmdir, [], failed)
+            remove_entry(entry, lambda entry=entry: remove_link(entry), [], failed)
         elif entry.is_dir():
             remove_tree_no_follow(entry, [], failed)
         else:

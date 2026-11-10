@@ -171,7 +171,8 @@ def hook_module() -> Any:
 
 
 def is_link(path: Path) -> bool:
-    """Symlink, junction or reparse point on Python 3.11 and 3.12 (`os.path.isjunction` is 3.12+ only)."""
+    """Symlink or junction on Python 3.11 and 3.12 (`os.path.isjunction` is 3.12+ only). A missing entry is False;
+    a permission or I/O error propagates, as `Path.is_symlink` did, so each caller refuses on it."""
     name = "fs_links"
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(name, HERE / (name + ".py"))

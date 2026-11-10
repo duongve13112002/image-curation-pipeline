@@ -128,11 +128,21 @@ def last_token_row(path: Path) -> dict[str, Any] | None:
     return None
 
 
+def is_link_or_unreadable(path: Path) -> bool:
+    """A link or junction is never entered. The `os.path.isjunction` this replaces read an inspection error as "not a
+    link" and `os.walk` then skipped the unreadable directory silently; an error is pruned here directly (the same
+    outcome, and no error escapes the snapshot)."""
+    try:
+        return bool(sibling("fs_links").is_link(path))
+    except OSError:
+        return True
+
+
 def newest_sessions(sessions: Path, count: int) -> list[tuple[float, Path]]:
     """The `count` most recently modified session files as (mtime, path), newest first."""
     candidates: list[tuple[float, Path]] = []
     for folder, dirs, files in os.walk(sessions, followlinks=False):
-        dirs[:] = [d for d in dirs if not sibling("fs_links").is_link(Path(folder, d))]
+        dirs[:] = [d for d in dirs if not is_link_or_unreadable(Path(folder, d))]
         for file in files:
             if file.startswith("rollout-") and file.endswith(".jsonl"):
                 path = Path(folder, file)

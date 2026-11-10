@@ -139,3 +139,73 @@ No runtime configuration value is added, removed or ignored: this task changes t
 - Scratch left: `.tmp/T-TOOL-1/bt*` (pytest basetemps) remain because `purge_tmp.py purge-children` refuses fixture folders named `pm-state` and `runs`, and `guard-repo` holds a junction to its root, so nothing was removed by hand. They are Git-ignored and go with the worktree (`purge_tmp.py archive-remove`). `.tmp/T-TOOL-1/mutate.py` is kept (cited above). No process of this worker is left running.
 - Question for the PM: none.
 - Git: no Git write made by this worker; changes are uncommitted in the worktree `tool-fix`.
+
+## Round 1 (QA feedback: F1 to F4, review in `.tmp/T-TOOL-1-review/review.md`)
+
+Progress: code fixed (helper, pinned copy, three callers, `brief_lint`), tests added, 11 mutants run, checks below.
+
+### Meaning of the helper now (verified)
+
+`Path.is_symlink() or os.path.isjunction()` of Python 3.12 is: a symbolic link from `S_ISLNK(st_mode)`, a junction from `st_reparse_tag == IO_REPARSE_TAG_MOUNT_POINT` (installed `ntpath.py:283-289`, source-verified) and, from `pathlib.is_symlink` (`pathlib.py:909-923`, `_ignore_error` at `:52`), "missing" = errno ENOENT, ENOTDIR, EBADF, ELOOP or winerror 21, 123, 1921; every other `OSError` propagates. `fs_links.link_kind` / `is_link` have exactly that meaning. Probe on this machine (3.12.10, `.tmp/T-TOOL-1/probe.py`): `os.stat_result` has `st_reparse_tag`; `stat.IO_REPARSE_TAG_MOUNT_POINT` = 0xA0000003; a real junction reports tag 0xA0000003, `S_ISLNK` False, `S_ISDIR` True (source-verified here). **Python 3.11:** the installed 3.12 `ntpath` itself guards with `hasattr(os.stat_result, 'st_reparse_tag')`, and I have no 3.11 interpreter or network to read its documentation: the field's presence on 3.11 is **not verified**. Chosen for that case (field absent, reparse attribute present): the stricter reading "link", with the removal branch fixed so a non-directory entry is unlinked, never `rmdir`-ed (`fs_links.remove_link`). The tag constant has a literal fallback (`0xA0000003`, artifact-bound).
+
+### Findings
+
+| Finding | Where fixed | How verified |
+|---|---|---|
+| F1 P2 errors passed the guard | `fs_links.is_link`: missing family and NUL are False, every other error propagates. Pinned copy `codex_hooks.is_link` is the same code (test compares the two ASTs); `codex_hooks.no_links` turns an uninspectable component (leaf or any parent) into a `ValueError` refusal | `test_fs_links.py`: errno and winerror families, EACCES/EPERM/EIO propagate, `no_links` refuses a PermissionError at the leaf, at the parent and at a grandparent; mutants X4, X6 killed |
+| F2 P2 non-link reparse point called a link | `link_kind` = symlink by mode, junction by tag; other tags are ordinary entries; `fs_links.remove_link` picks `rmdir` only when `lstat` says directory (junction), else `unlink`; `cli_worker` removal sites (`remove_tree_no_follow`, `clean_scratch`) use it instead of `is_symlink() ? unlink : rmdir` | synthetic `lstat` table (11 rows: POSIX symlink, Windows dir and file symlink, junction, cloud placeholder file and dir, tag not reported, regular file, directory, POSIX file, POSIX dir) on both implementations; removal call per row; tree removal with a regular file read as a link; real junction removal keeps the target; mutants X1, X2, X3, X5, X7 killed |
+| F3 P2 fold replaced the checked path | `brief_lint.read_task_file`: `_spellings` = raw plus folded when different; every spelling must pass containment (a refusal of either stands); two different existing objects are refused as ambiguous; the one that exists is read | `test_brief_lint.py`: spellings unit test, `..\x` refusals on every system, injected-spellings test (runs on Windows: ambiguous, second leaves, raw leaves, same object, only one exists, neither exists), Linux-only regression with `task\report.md` a symlink out and `task/report.md` an ordinary file (skipped on Windows: no backslash file names), Linux ambiguity and literal-backslash-alone tests; mutants X8, X9, X10 killed (the two Windows survivors M1 and M8 are now killed here) |
+| F4 P3 Windows symlinks untested | file, dangling file, directory and dangling directory symlink test runs on every system and skips only when `os.symlink` fails, with that reason; the symlink mode bit is covered by the synthetic table everywhere | on this machine symlink creation is not permitted (Windows without privilege), so these 2 tests skip here with that reason; the mode bit rows run and mutant X1 is killed; the symlink tests themselves are proven by a CI run on a runner that allows them |
+
+### Class sweep: old Python 3.12 result vs new result, per row of the reviewer's table
+
+Callers: A `cli_worker.is_link` (tree-child deletion, transcript folder, log and session-directory filters, scratch entries); B `codex_backend.is_link` (rollback identity check, scratch admission, session-root guard, subdirectory pruning); C `usage_snapshot` walk; D `codex_hooks.no_links` (pinned); E `purge_tmp._is_link` (not changed).
+
+| Row | Old (3.12) | New | Equal or stricter, reason |
+|---|---|---|---|
+| missing path | False | False | equal (A, B, C, D) |
+| NUL in path | False | False | equal |
+| broken symlink | True (mode) | True (mode) | equal |
+| Windows directory symlink | True (mode) | True (mode) | equal |
+| junction | True (tag) | True (tag) | equal; on 3.11 the old code raised (A, B, C) or passed silently (D): now a link, stricter |
+| reparse point that is neither | False | False (tag known); True only when the interpreter reports no tag (3.11 unverified) | equal; the unreported-tag case is stricter on purpose and cannot break removal: `remove_link` unlinks a non-directory |
+| permission or I/O error | A, B: propagated (`is_symlink`); C: False, the walk then skipped the directory; D: propagated | A, B: propagate; C: the directory is pruned (same outcome, no error escapes); D: `ValueError` refusal | A, B equal; C equal in outcome; D equal (refused) and now the guard's own message |
+| linked parent, ordinary leaf | leaf only for A, B, C; D visits every parent | unchanged: leaf only for A, B, C; D visits every parent (tested) | equal |
+
+`read_task_file`, old (raw spelling only) vs new (raw and folded):
+
+| Input | Old | New |
+|---|---|---|
+| `tasks/T.md` (no backslash) | read, or refused if outside | the same (one spelling) |
+| `..\x` on Windows | outside, refused | outside, refused (both spellings resolve alike) |
+| `..\x` on Linux | literal file inside, not refused (a CI failure) | refused (folded spelling leaves the checkout) |
+| `task\r.md` on Linux, literal symlink out, `task/r.md` ordinary | refused (raw leaves) | refused (raw leaves; the raw check is kept) |
+| `task\r.md` on Linux, literal file and a different `task/r.md` | read the literal file | refused as ambiguous (stricter: two objects) |
+| `task\r.md` on Linux, only the literal file | read it | read it (folded does not exist) |
+| `tasks\T.md` on Linux, only `tasks/T.md` | not found, nothing read | read the folded one |
+| neither exists | nothing read, no problem | the same |
+
+### Guard logic changed (round 1, second reviewer required)
+
+- `fs_links.is_link` / `codex_hooks.is_link` (pinned): before round 1 any `OSError` was False and any reparse attribute was a link; now missing is False, other errors propagate, and a link is a symbolic link or a junction. Against the old 3.12 behaviour: equal, except where noted above as stricter (3.11 only).
+- `codex_hooks.no_links`: an uninspectable component is a `ValueError` refusal (the old code aborted with the `OSError`); a reparse point that is no link is no longer refused (equal to the 3.12 behaviour before this task, where only a junction by tag or a symlink was refused).
+- `brief_lint.read_task_file`: raw and folded spellings both checked, ambiguity refused. Stricter than the old code for every input; the only newly accepted object is the folded-only file, which the old code did not find at all (no refusal was lifted).
+- `cli_worker` removal: `remove_link` replaces `is_symlink() ? unlink : rmdir`; for a symlink and a junction the call is the same as before; for a non-directory entry it is `unlink` (the old code would have called `rmdir`).
+- `usage_snapshot`: an inspection error prunes the directory.
+
+### Checks (worktree, Windows, 3.12.10, via `test_slot.py`)
+
+- `test_fs_links, test_brief_lint, test_codex_hooks`: 391 passed, 5 skipped (2 symlink creation not permitted here; 3 Linux-only backslash-file tests).
+- `test_cli_worker, test_cli_worker_codex, test_codex_hooks, test_codex_hook_probe, test_brief_lint, test_cli_worker_live, test_cli_worker_identity, test_setup_project` (run after the code change): 837 passed, 4 skipped.
+- `ruff check --config ruff.toml .` from `tools/agent-workflow`: `All checks passed!`; `ruff format --check --config ruff.toml .`: `84 files already formatted`.
+- `not_run`: Linux, Python 3.11, the two symlink-creation tests (this account cannot create symlinks), the three Linux-only backslash tests, a live cloud or deduplicated reparse file (covered by synthetic `lstat` results only: a double, not live evidence).
+
+### Mutants (scratch copy, `.tmp/T-TOOL-1/mutate.py`): 11 run, 11 killed
+
+X1 drop the symlink-mode branch; X2 any tag is a junction; X3 unreported tag is no link; X4 permission error reads as not a link; X5 `remove_link` always `rmdir`; X6 pinned `no_links` skips an uninspectable component; X7 pinned copy: any tag is a junction; X8 `_spellings` returns the raw spelling only; X9 no ambiguity check; X10 only the raw spelling checked; X11 snapshot walk does not prune on error. All killed here (M1 and M8, which survived in round 0 on Windows, are X1 and X8).
+
+### Noticed, not done
+
+- `purge_tmp._is_link` still answers "any reparse point" (not part of this task's call sites; its `_remove_link` tries `rmdir` then `unlink`, so a file is removed). Aligning it with `fs_links` is a separate change to a guard.
+- The pre-existing gaps the reviewer lists (session-root ancestor links, `usage_snapshot` root not checked) are unchanged.
+- Scratch: `.tmp/T-TOOL-1/bt*` still present (same reason as above); `.tmp/T-TOOL-1/mutate.py` and `probe.py` kept. No process left running; no Git write.
