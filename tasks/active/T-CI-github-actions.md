@@ -61,14 +61,174 @@ New host-tool configuration file under `tools/ci/` (keys in design item 5) and o
 
 ## Step 0
 
-(worker fills: unknowns and failure modes, at most 5 ranked questions with proposed answers, plan with finish checks)
+### Research done in Step 0 (read-only; full table goes to `Research evidence` at build)
+
+| Claim | Source | Class |
+| --- | --- | --- |
+| `gh repo edit --visibility {public,private,internal}` needs `--accept-visibility-change-consequences` | `gh repo edit --help`, gh 2.100.0 | source-verified |
+| `gh workflow run <file> --ref <branch-or-tag>` (no SHA ref); "The created workflow run URL will be returned if available" | `gh workflow run --help` | source-verified |
+| REST dispatch returns **200** with `workflow_run_id`, `run_url`, `html_url` | docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event | documented |
+| `gh run list` filters `--workflow --event --commit --branch --status --limit`; JSON fields include `databaseId,displayTitle,headSha,event,status,conclusion,createdAt` | `gh run list --help`, `--json` | source-verified |
+| `gh run view <id> --json ...` and `--exit-status`; `gh run watch --exit-status --interval` | `--help` | source-verified |
+| `gh repo view --json` has `visibility`, `isPrivate`, `nameWithOwner` | `gh repo view --json` | source-verified |
+| `github` context has **no** visibility field; the `workflow_dispatch` payload section lists only `inputs`, `ref`, `workflow` | docs …/contexts; …/webhook-events-and-payloads | documented (design item 1 needs another source, Q1) |
+| `ubuntu-latest` (rows with 24.04, 22.04, 26.04; links to 24.04) and `windows-latest` (with 2025, 2025-vs2026, 2022; links to 2025) are current labels; standard runners "free and unlimited on public repositories" | docs …/github-hosted-runners | documented |
+| Latest releases: `actions/checkout` v7.0.1 = commit `3d3c42e5aac5ba805825da76410c181273ba90b1`; `actions/setup-python` v7.1.0 = commit `6d4fd22b20465ccc0f7354476588e8df7c9ca0e0` (lightweight tags to commits) | `gh api` GET releases/latest and git/ref/tags (read-only) | source-verified |
+| "Pin references to actions to a commit SHA"; tags only if you trust the creator; lockfiles "supersede SHA pinning"; least-privilege `GITHUB_TOKEN` | docs …/security/secure-use | documented |
+| Private→public: anyone can fork; stars and watchers erased; Actions history and logs visible to everyone; all push rulesets disabled. Public→private: **current public forks stay public and are detached**; stars and watchers erased; Pages unpublished on Free | docs …/setting-repository-visibility | documented |
+
+Repository facts: `main...origin/main` in sync at `57a36fc`; `.secrets/` and `dataset/` are Git-ignored; tracked data are only READMEs and `dataset/_example/` text files. SessionStart has three entries (`standing_rules.py`, `session_context.py`, `tool_health.py`), each `timeout: 30`; `settings_drift.py` compares (matcher, timeout, script) per event with the live `.claude/settings.local.json`.
+
+### Unknowns and failure modes
+
+1. **Exposure that private does not undo:** a fork made during the public window stays public (documented). The whole Git history is published, so a secret ever committed is exposed. Mitigation inside scope: short window (dispatch → wait → private), plus a preflight that refuses when any tracked path is under `.secrets/` (no content scan; no hand-written secret rules).
+2. **Process dies without `finally`** (terminal closed, power loss, second Ctrl-C during restore): the state file stays, `ensure-private` and the SessionStart warning catch it. On Windows `os.kill(pid, 0)` is not a probe (it terminates), so a stale lock is never judged by PID; it is broken only by `--break-stale-lock` when older than a configured age.
+3. **Wrong run picked:** another dispatch or a concurrent PM call; mitigated by Q2 (run id from the dispatch, cross-checked by a nonce and `headSha`).
+4. **Pushed commit moves between preflight and dispatch** (`--ref` takes a branch, not a SHA): the run's `headSha` is compared with the checked SHA; a mismatch still waits for completion, then restores private and exits non-zero.
+5. **`gh` hangs or prompts:** every call has a configured timeout; `GH_PROMPT_DISABLED` set for child calls (to verify in `gh help environment` at build); no `gh run watch` (polling `gh run view --json status,conclusion` is bounded and testable).
+6. **Existing `tools/agent-workflow/tests` failures on Linux/Windows runners** (agent CLIs, PowerShell, paths): CI will report them; listed under `Noticed, not done`, not fixed here.
+7. **Live drift:** a new SessionStart entry makes `settings_drift.py --live` report drift until `setup_project.py apply` re-renders the Git-ignored live settings (Q4).
+
+### Questions (ranked, with proposed answers)
+
+1. **Visibility check inside the run** (design item 1): no documented context field exists. Proposed: first step runs `tools/ci/assert_public.py` (stdlib) that calls REST `GET {GITHUB_API_URL}/repos/{GITHUB_REPOSITORY}` with the automatic `GITHUB_TOKEN` (`permissions: contents: read`; no created secret) and fails unless `visibility == "public"`. Rejected: `github.event.repository.visibility` (not documented for `workflow_dispatch`).
+2. **Finding the exact run:** proposed both: parse the run id from the URL `gh workflow run` prints, and the workflow takes a required `correlation_id` input shown in `run-name`; the tool verifies `displayTitle` and `headSha` with `gh run view <id> --json`; if no URL is printed, it polls `gh run list --workflow F --event workflow_dispatch --commit SHA --json databaseId,displayTitle,...` for the exact nonce until the appearance timeout. Never "latest run".
+3. **Another run still in progress at restore time, past the configured limit:** proposed: make private anyway (exposure is the main risk), report the run id loudly, exit non-zero. Alternative: stay public and only report. Which?
+4. **Live settings:** may I run `python tools/agent-workflow/setup_project.py apply` (writes Git-ignored `.claude/settings.local.json`) so `settings_drift.py --live` stays at 0, or does the PM run it after acceptance? Proposed: PM runs it; I report `--live` drift as expected-until-apply and the template check at 0.
+5. **Pins and lockfile:** proposed: SHA pins with a version comment (v7.0.1, v7.1.0); not adopting Actions lockfiles now (new feature, separate research); tooling requirements file `requirements-tooling.txt` with exact `==` pins of the installed versions (pytest, pytest-xdist, hypothesis, ruff), Python-3.11 support verified from PyPI metadata, labelled "not a lockfile, no hashes"; plus PyYAML for the workflow-parse test: may I `python -m pip install PyYAML` into `.venv` (project-only, rule 4)? If not, done check (c) stays `not_run` locally and runs on CI.
+
+### Plan (finish line = brief Done check a-d)
+
+1. `tools/ci/ci_config.json` + `config.py`: strict validator (missing/unknown key refused; types and ranges); `ref: null` means `git.integration_branch`; `gh_command`, `git_command`, `git_remote`, poll/appearance/wait timeouts, per-call timeout, restore retries and backoff, in-progress wait limit, stale-lock age, state and lock paths (contained under the root), session-check timeout. Hypothesis tests (`ci` profile). Check: tests pass.
+2. `tools/ci/gh_ci.py` with `run`, `ensure-private`, `status`, global `--dry-run`: preflight (clean tree, HEAD equals `git ls-remote` of the ref, no tracked `.secrets/`), lock (`O_EXCL`), state file, public, dispatch, find run, poll, `finally` restore with retries and read-back, clear state, exit codes (0 green, 1 run red, 2 refusal, 3 restore failed: repository may be public, 4 run missing or timeout). Check: failure-path tests of design item 4 through a labelled fake `gh` and fake `git` (Python scripts driven by a scenario file, transcript under basetemp), run through the real subprocess path.
+3. `.github/workflows/ci.yml`: `workflow_dispatch` with `correlation_id`, `run-name`, `permissions: contents: read`, matrix 2 OS × {3.11, 3.12}, `fail-fast: false`, one `timeout-minutes`, assert-public step, then each check step with `if: ${{ !cancelled() && steps.public.outcome == 'success' }}`; install from `requirements-tooling.txt`. Check: PyYAML is not in `.venv` (verified), and installing it needs approval; proposed: add `PyYAML==<pin>` to `requirements-tooling.txt` and a test that parses the workflow with `yaml.safe_load` and checks triggers, permissions, matrix and pins, `skip` with a reason when PyYAML is absent (so done check (c) is `not_run` locally until the PM approves the install into `.venv`).
+4. `tools/agent-workflow/hooks/ci_visibility.py` + 4th SessionStart entry: state file (local, no network) first, then `gh repo view`/`gh run list` within the configured deadline; silent when `gh` is absent; exit 0 always; skips worker sessions like `session_context.py`. Check: hook tests, `settings_drift.py` template check.
+5. Docs: notes and index, `docs/test-plan.md` CI section, dependency row, README pointers (`tools/ci/README.md` states nothing is deployable yet, no CD job); mutations (3-10) on scratch copies; dry-run transcript (d); ruff; cleanup `.tmp/T-CI/`.
 
 ## Steps
 
+- Step 0 (2026-11-11): research of `gh` 2.100.0 help, REST dispatch, contexts, runners, pinning, visibility docs; 5 questions and plan written above.
+- Next: stop for PM approval; no runtime file created yet.
+- Build 1: PM approved with Q3 changed (cancel our run at the wait limit, never foreign runs) and pre-mortem items 1-5. PyYAML 6.0.3 installed into `.venv`; config validator, host tool, fake `gh`/`git`, `assert_public.py`, hook and workflow written.
+- Build 2: 162 tests pass; ruff clean; 10/10 mutants killed; dry run against the fake ends private; notes N099-N101, READMEs, test-plan and dependency rows written; `test_guard_settings.py` expected hook list updated.
+
 ## Completion report
+
+Behaviour: `python tools/ci/gh_ci.py run` makes the repository public only for one dispatched run and always ends with a verified private (read-back polled), whatever happens; `ensure-private` and the SessionStart hook cover kills and outages; the workflow (`workflow_dispatch` only) checks visibility first and then runs every repository check on 2 OS x 2 Python versions.
+
+### Done check (real output)
+
+(a) `.venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- .venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp .tmp/T-CI/basetemp tools/ci/tests` (run with the absolute `.venv` path: Git Bash's CreateProcess does not find the relative `.venv/Scripts/python.exe`):
+```
+162 passed in 42.55s
+```
+(b) `ruff check tools/ci` → `All checks passed!`; `ruff format --check tools/ci` → `10 files already formatted`. The hook (outside `tools/ci`): `ruff check --config tools/ci/ruff.toml tools/agent-workflow/hooks/ci_visibility.py` → `All checks passed!`, format → `1 file already formatted`.
+(c) `yaml.safe_load` of `.github/workflows/ci.yml` in `test_workflow_and_assert.py` (passes): one trigger `workflow_dispatch`; `permissions: {contents: read}`; matrix `[ubuntu-latest, windows-latest]` x `["3.11", "3.12"]`; `uses:` pins equal the SHAs in rows R9-R10 below; every `run` step has `shell: bash`; one `timeout-minutes`.
+(d) `gh_ci.py run --dry-run --config .tmp/T-CI/dryrun/ci_config.json --root .tmp/T-CI/dryrun` with the fake (`<fake>` = `python tools/ci/tests/fake_cli.py gh`):
+```
+DRY-RUN  1: write state file .tmp/pm-state/ci-visibility.json
+DRY-RUN  2: <fake> repo edit OWNER/REPO --visibility public --accept-visibility-change-consequences
+DRY-RUN  3: <fake> repo view OWNER/REPO --json nameWithOwner,visibility  (poll until PUBLIC)
+DRY-RUN  4: <fake> workflow run ci.yml --ref main -R OWNER/REPO -f correlation_id=b23c047bc5c64b9297de89a173dc3328
+DRY-RUN  5: bind the run id from the dispatch output, else match b23c047bc5c64b9297de89a173dc3328 on commit aaaa…aaaa
+DRY-RUN  6: <fake> run view <run-id> -R OWNER/REPO --json ...  (poll until completed)
+DRY-RUN  7: on the wait limit: <fake> run cancel <run-id> -R OWNER/REPO
+DRY-RUN  8: <fake> run list -R OWNER/REPO ...  (report unfinished runs of others; never cancel them)
+DRY-RUN  9: <fake> repo edit OWNER/REPO --visibility private --accept-visibility-change-consequences
+DRY-RUN 10: <fake> repo view OWNER/REPO --json nameWithOwner,visibility  (poll until PRIVATE)
+DRY-RUN 11: clear state file; exit with the run's result
+exit=0
+calls made: ['status --porcelain', 'rev-parse HEAD', 'ls-remote origin', 'ls-files --', 'auth status', 'repo view', 'run list']  (read-only only)
+```
+Other checks: `settings_drift.py --live <absent>` → `0 drift(s)` (template checks; CI case). `settings_drift.py` with the live file → `hooks.SessionStart: 4 example hook(s) vs 3 live`: expected until the PM runs `setup_project.py apply` (Q4). `doc_id_unique.py` → `0 duplicate id(s)`; `eol_check.py` → clean. Targeted agent-workflow tests (`test_guard_settings`, `test_hook_robustness`, `test_setup_project`, `test_session_context`): 2 failed after the update: `test_apply_binds_a_copy_and_is_idempotent` (baseline failure) and `test_the_real_checkout_has_no_failures` (the same live drift, gone after `apply`).
+
+### Mutations (scratch copies under `.tmp/T-CI/mut/`, each through `test_slot.py`)
+
+| # | Mutant | Result |
+| --- | --- | --- |
+| M01 | state file not cleared after a verified private | killed |
+| M02 | `restore_retries` loop one short | killed |
+| M03 | wait limit: no cancel (`finished = True`) | killed |
+| M04 | foreign unfinished runs cancelled | killed |
+| M05 | unpushed-HEAD preflight removed | killed |
+| M06 | a stale read-back is a failure (no polling) | killed |
+| M07 | unknown config keys accepted | killed |
+| M08 | session warning ignores the state file | killed |
+| M09 | correlation value ignored when binding by list | killed |
+| M10 | `assert_public.py` passes anything that is not `"private"` | killed |
 
 ### Research evidence
 
+| # | Claim | Source | Class |
+| --- | --- | --- | --- |
+| R1 | `gh repo edit --visibility` needs `--accept-visibility-change-consequences` | `gh repo edit --help` 2.100.0 | source-verified |
+| R2 | `gh repo view --json visibility` returns `"PRIVATE"` (upper case) | live read-only call | source-verified |
+| R3 | `gh workflow run --ref <branch/tag> -f k=v`; prints the run URL "if available" | `--help` | source-verified |
+| R4 | REST dispatch → 200 with `workflow_run_id`, `html_url` | docs REST workflows | documented |
+| R5 | `gh run list` filters and JSON fields; `gh run view --json`; `gh run cancel <id>` | `--help` | source-verified |
+| R6 | `GH_PROMPT_DISABLED`, `GH_NO_UPDATE_NOTIFIER`, `NO_COLOR`, `GH_SPINNER_DISABLED` | `gh help environment` | source-verified |
+| R7 | No visibility field in the `github` context; dispatch payload = `inputs, ref, workflow`; REST repo has `visibility` | docs contexts, webhooks, REST repos | documented |
+| R8 | `ubuntu-latest`, `windows-latest` labels; free on public repositories | docs github-hosted-runners | documented |
+| R9 | `actions/checkout` v7.0.1 = `3d3c42e5aac5ba805825da76410c181273ba90b1` | `gh api` GET releases/latest, git/ref/tags | source-verified |
+| R10 | `actions/setup-python` v7.1.0 = `6d4fd22b20465ccc0f7354476588e8df7c9ca0e0` | same | source-verified |
+| R11 | Pin to commit SHA; least-privilege token | docs secure-use | documented |
+| R12 | Visibility consequences (forks stay public, history public, stars/watchers erased, push rulesets disabled) | docs setting-repository-visibility | documented |
+| R13 | Forking policy only for organization-owned private repositories | docs forking policy | documented |
+| R14 | `systemMessage` shown to the user; SessionStart `additionalContext`; matching hooks run in parallel | code.claude.com hooks | documented |
+| R15 | Requires-Python: hypothesis >=3.11, mypy/pytest >=3.10, xdist >=3.9, PyYAML >=3.8, ruff >=3.7 | installed METADATA | source-verified |
+
+Notes: [N099](../../docs/note/N099-github-actions-ci.md), [N100](../../docs/note/N100-repository-visibility-consequences.md), [N101](../../docs/note/N101-claude-code-sessionstart-output.md).
+
 ### Configuration audit
 
+Every key lives in `tools/ci/ci_config.json` (example profile = the shipped file), validated by `ci_config.parse`; a missing key is refused (`test_missing_key_is_refused[<key>]`, all keys) and an unknown key is refused (`test_unknown_key_and_non_object_are_refused`, property `test_property_unknown_keys_are_refused`).
+
+| Key | Validation | Override test | Refusal test |
+| --- | --- | --- | --- |
+| `schema_version` | == 1, not bool | n/a (artifact-bound) | `test_bad_value_is_refused` (2, True) |
+| `gh_command` | non-empty list of strings | every gh_ci test (fake path); `test_every_value_overrides` | bad value ("gh", []) |
+| `git_command` | same | every gh_ci test; `test_every_value_overrides` | bad value ([""]) |
+| `git_remote` | trimmed non-empty | `test_overrides_reach_the_command_lines` (upstream) | bad value (" origin") |
+| `workflow_file` | file name, no separator | same (other.yml) | bad value (path, "") |
+| `ref` | null → integration_branch, or name | same (release); `test_green_run…` (null→main); `test_null_ref_reads_the_integration_branch` | bad value (5, ""); missing integration_branch |
+| `correlation_input` | trimmed non-empty | same (nonce); workflow test ties it to the input | bad value (None) |
+| `forbidden_tracked_paths` | list of non-empty strings | same (private-dir) | bad value (str, [""]); preflight `tracked-secret` |
+| `command_timeout_seconds` | finite > 0 | `test_slow_gh_call_is_bounded_by_command_timeout` | bad value (0, -1, True, "5", nan); property |
+| `poll_interval_seconds` | finite > 0, ≤ wait | `test_wait_timeout_override…`; `test_every_value_overrides` | bad value; `test_interval_above_its_limit_is_refused` |
+| `run_appearance_timeout_seconds` | finite > 0 | `test_run_that_never_appears_ends_private` | bad value |
+| `run_wait_timeout_seconds` | finite > 0 | `test_wait_timeout_override_changes_when_the_run_is_cancelled` | bad value |
+| `cancel_wait_timeout_seconds` | finite > 0 | `test_cancel_that_never_finishes_still_ends_private` | bad value |
+| `visibility_poll_interval_seconds` | finite > 0, ≤ its limit | `test_stale_read_back_is_not_a_failure` | bad value; interval above limit |
+| `visibility_poll_timeout_seconds` | finite > 0 | `test_public_read_back_that_never_flips_is_an_error` | bad value |
+| `restore_retries` | int ≥ 1 | `test_private_switch_fails_every_retry…` (4 attempts) | bad value (0, 1.5, True, "3") |
+| `restore_backoff_seconds` | finite ≥ 0 | `test_backoff_zero_allowed_negative_refused`; `test_every_value_overrides` | -1 |
+| `run_list_limit` | int ≥ 1 | `test_overrides_reach_the_command_lines` (7) | bad value |
+| `state_file` | inside root after resolve, ≠ lock | `test_state_file_override_holds_the_failed_restore` | "../outside.json", absolute; property escaping paths |
+| `lock_file` | inside root, ≠ state | `test_overrides_reach…`; `test_every_value_overrides` | ".", equal to state_file |
+| `stale_lock_seconds` | finite > 0 | `test_stale_lock_is_broken_only_on_request` (60) | bad value |
+| `session_check_timeout_seconds` | finite > 0 | `test_slow_gh_is_bounded_and_the_state_warning_still_shows` (1) | bad value |
+| workflow `timeout-minutes: 45`, `--timeout 30` of `assert_public.py` | stated once in ci.yml | n/a (workflow file is the profile) | `assert_public` `--timeout 0` refused |
+
+Retained literals: `SCHEMA_VERSION`, `COMMENT_KEY`, `RUN_URL`, `COMPLETED`, `SUCCESS`, `GH_ENV`, `ACCEPT`, the `--json` field lists and the upper/lower-case visibility values: protocol-bound. `ENSURE_HINT` and the hook's default config path: artifact-bound (repository layout). `OWNER/REPO`, `dummy-test-token`, `FIRST_RUN_ID`: test-only. No `defect` literal found.
+
+### Decisions and deviations (PM to review)
+
+- Checkout and setup-python run before the visibility check: the script lives in the repository and needs Python; every later step depends on `steps.public`.
+- On interrupt or any error while our run is unfinished, the restore path cancels that run (by id) before private, as for the wait limit; foreign runs are never cancelled (PM Q3).
+- `tools/ci/ruff.toml` is self-contained: `tools/agent-workflow/ruff.toml` extends a root `pyproject.toml` that does not exist.
+- The hook reuses `session_context.is_worker` by loading that module; a config problem prints a `check unavailable` line (no output only when `gh` is absent and no state file exists).
+
+### Noticed, not done
+
+- `ruff check` and `ruff format --check` of `tools/agent-workflow` fail locally: `ruff.toml` extends a missing `pyproject.toml` (the CI step will be red until fixed).
+- The baseline Windows failures of `tools/agent-workflow/tests` (PM list) were not run in full here; CI runs them on both OSes.
+- Actions lockfiles ("supersede SHA pinning") not researched or adopted.
+- Push rulesets after a public→private round trip: the docs do not say whether they come back; check after the first window.
+
 ## Handoff
+
+- **Current status:** done check (a)-(d) passes; nothing was run against the real repository (no visibility change, no dispatch, no push); live hook settings not re-rendered.
+- **What was already done:** host tool, config and validator, in-run visibility check, workflow, SessionStart hook and template entry, 162 tests with a labelled fake, 10 mutants killed, notes N099-N101, docs rows; PyYAML 6.0.3 installed into `.venv`.
+- **What the next agent must do:** PM: run `python tools/agent-workflow/setup_project.py apply` and `claude doctor`; commit and push; then the first real window `python tools/ci/gh_ci.py run --dry-run`, then `run`; after it, check push rulesets and that `assert_public.py` could read visibility with `contents: read`; fix the missing `pyproject.toml` for the agent-workflow ruff config (separate task).
+- **What must not be repeated:** relative `.venv/Scripts/python.exe` from Git Bash (use the absolute path); assuming a visibility field in the `github` context; binding a run by "latest".
+- **Not run:** the workflow on GitHub (`not_run`: needs the PM window); full `tools/agent-workflow/tests` (`not_run`: worktree rule, CI covers it); mypy on the new files (`not_run`: not in the done check).

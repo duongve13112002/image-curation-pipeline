@@ -80,7 +80,9 @@
           {"type": "command", "timeout": 30, "command": "<VENV_PYTHON>",
            "args": ["-B", "-I", "<PROJECT_ROOT>/tools/agent-workflow/hooks/session_context.py"]},
           {"type": "command", "timeout": 30, "command": "<VENV_PYTHON>",
-           "args": ["-B", "-I", "<PROJECT_ROOT>/tools/agent-workflow/hooks/tool_health.py", "session-start"]}
+           "args": ["-B", "-I", "<PROJECT_ROOT>/tools/agent-workflow/hooks/tool_health.py", "session-start"]},
+          {"type": "command", "timeout": 30, "command": "<VENV_PYTHON>",
+           "args": ["-B", "-I", "<PROJECT_ROOT>/tools/agent-workflow/hooks/ci_visibility.py"]}
         ]
       }
     ]

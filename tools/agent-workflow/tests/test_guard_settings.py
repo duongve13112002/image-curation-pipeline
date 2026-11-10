@@ -53,6 +53,7 @@ def test_example_registers_every_guard_hook() -> None:
         "standing_rules.py",
         "session_context.py",
         "tool_health.py",
+        "ci_visibility.py",
     ]
     matcher, args = commands(EXAMPLE, "PreToolUse")[1]
     assert matcher == "Bash|PowerShell|Monitor" and tg.parse_args(args[3:]).git_mode == "pm"

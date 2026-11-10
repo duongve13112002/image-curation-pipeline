@@ -1,0 +1,8 @@
+# Tooling test profile: tests and lint of tools/agent-workflow and tools/ci (local .venv and the CI workflow).
+# Exact versions installed in the dev machine's .venv on 2026-11-11. Not a lockfile: no hashes, no transitive pins.
+hypothesis==6.170.15
+mypy==2.4.1
+pytest==9.2.0
+pytest-xdist==3.8.0
+PyYAML==6.0.3
+ruff==0.17.4

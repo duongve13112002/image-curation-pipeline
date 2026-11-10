@@ -1,0 +1,108 @@
+# Repository checks on the latest Linux and Windows runners (decisions 75-77, 80).
+# Started only by the PM host tool `python tools/ci/gh_ci.py run`, which makes the repository public for the run
+# and private again afterwards, green or red. Manual dispatch is the only trigger, so no push or pull request can
+# start a run while the repository is private. Every check step runs even when an earlier one failed, so one run
+# reports everything. Action references are pinned to full commit SHAs (docs/note/N099-github-actions-ci.md).
+name: CI
+run-name: CI ${{ inputs.correlation_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      correlation_id:
+        description: Correlation value set by tools/ci/gh_ci.py to bind the run it dispatched
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: checks (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    # The only job time limit; tools/ci/ci_config.json run_wait_timeout_seconds must stay above it.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # python.min_version of .agents/project.json and the newest version the dev machine uses.
+        python: ["3.11", "3.12"]
+    env:
+      PYTHONNOUSERSITE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check out the dispatched commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Require a public repository
+        id: public
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python tools/ci/assert_public.py --timeout 30
+
+      - name: Install the tooling test profile
+        id: install
+        if: ${{ !cancelled() && steps.public.outcome == 'success' }}
+        shell: bash
+        run: python -m pip install -r requirements-tooling.txt
+
+      - name: Tests of tools/agent-workflow
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/agent-workflow tools/agent-workflow/tests
+
+      - name: Tests of tools/ci
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/ci tools/ci/tests
+
+      - name: ruff check tools/agent-workflow
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: ruff check tools/agent-workflow
+
+      - name: ruff format --check tools/agent-workflow
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: ruff format --check tools/agent-workflow
+
+      - name: ruff check tools/ci
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: ruff check tools/ci
+
+      - name: ruff format --check tools/ci
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: ruff format --check tools/ci
+
+      - name: Decision applied markers
+        if: ${{ !cancelled() && steps.public.outcome == 'success' }}
+        shell: bash
+        run: python -B -I tools/agent-workflow/decisions_applied.py check
+
+      - name: Settings and docs drift
+        if: ${{ !cancelled() && steps.public.outcome == 'success' }}
+        shell: bash
+        run: python -B -I tools/agent-workflow/settings_drift.py
+
+      - name: Line endings
+        if: ${{ !cancelled() && steps.public.outcome == 'success' }}
+        shell: bash
+        run: python -B -I tools/agent-workflow/eol_check.py
+
+      - name: Unique note and decision ids
+        if: ${{ !cancelled() && steps.public.outcome == 'success' }}
+        shell: bash
+        run: python -B -I tools/agent-workflow/doc_id_unique.py

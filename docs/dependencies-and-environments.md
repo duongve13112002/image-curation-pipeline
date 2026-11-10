@@ -19,5 +19,6 @@ No lockfile exists and none may be invented (AGENTS.md section 4). This file rec
 | `.venv` (main, torch as installed on the machine) | decode, features, embeddings, heads, clustering, policy | to create in T-002 |
 | OCR profile | PaddleOCR text detector | to decide in T-002; may be a container |
 | CPU profile | tests and policy replay without a GPU | to create |
+| Tooling test profile ([requirements-tooling.txt](../requirements-tooling.txt)) | pytest, pytest-xdist, hypothesis, ruff, mypy, PyYAML for `tools/agent-workflow` and `tools/ci` tests and lint; exact versions of the dev `.venv` (all support Python 3.11+); not a lockfile | in use: dev `.venv` and the CI workflow |
 
 Measured per machine by T-002, never asked: Python version, whether `pip` works online or only from a wheelhouse, CPU cores, GPUs and VRAM. Record tested versions and driver details here when measured.

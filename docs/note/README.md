@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts: assumption 9, documented 82, source-verified 7.
+Counts: assumption 9, documented 84, source-verified 8.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -106,3 +106,6 @@ Counts: assumption 9, documented 82, source-verified 7.
 | N096 | [One instruction file and one skills folder for three agent CLIs](N096-agent-instruction-files.md) | assumption | CLAUDE.md, AGENTS.md, setup_project.py |
 | N097 | [Keeping agents on target: context loss, goal drift and side work](N097-agent-focus-and-drift.md) | documented | PM_POLICY section 7, brief footer rule 17, task template |
 | N098 | [PDQ perceptual hash: size, match distance, quality](N098-pdq-hash.md) | assumption | S5, STATUS P18 |
+| N099 | [GitHub Actions CI and the `gh` commands behind the visibility window](N099-github-actions-ci.md) | source-verified | .github/workflows/ci.yml, tools/ci |
+| N100 | [Consequences of switching repository visibility, and forking control](N100-repository-visibility-consequences.md) | documented | tools/ci/README.md, decision 75 |
+| N101 | [Claude Code SessionStart hook output and parallel hooks](N101-claude-code-sessionstart-output.md) | documented | hooks/ci_visibility.py |
