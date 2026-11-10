@@ -6,12 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+import ci_config
 import pytest
 from conftest import CI_DIR, base_config
 from hypothesis import given
 from hypothesis import strategies as st
-
-import ci_config
 
 NUMERIC = [
     "command_timeout_seconds",
@@ -21,7 +20,6 @@ NUMERIC = [
     "cancel_wait_timeout_seconds",
     "visibility_poll_interval_seconds",
     "visibility_poll_timeout_seconds",
-    "stale_lock_seconds",
     "session_check_timeout_seconds",
 ]
 INTEGER = ["restore_retries", "run_list_limit"]
@@ -125,7 +123,7 @@ def test_every_value_overrides(tmp_path: Path) -> None:
     assert cfg.forbidden_tracked_paths == ("private", "keys")
     assert cfg.state_file == (tmp_path / "state" / "s.json").resolve()
     assert cfg.lock_file == (tmp_path / "state" / "l.lock").resolve()
-    assert cfg.command_timeout_seconds == 7.5 and cfg.stale_lock_seconds == 7.5
+    assert cfg.command_timeout_seconds == 7.5 and cfg.run_wait_timeout_seconds == 7.5
     assert cfg.session_check_timeout_seconds == 7.5 and cfg.cancel_wait_timeout_seconds == 7.5
     assert (cfg.restore_retries, cfg.run_list_limit, cfg.restore_backoff_seconds) == (9, 3, 2)
 

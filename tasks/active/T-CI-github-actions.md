@@ -205,7 +205,8 @@ Every key lives in `tools/ci/ci_config.json` (example profile = the shipped file
 | `run_list_limit` | int ≥ 1 | `test_overrides_reach_the_command_lines` (7) | bad value |
 | `state_file` | inside root after resolve, ≠ lock | `test_state_file_override_holds_the_failed_restore` | "../outside.json", absolute; property escaping paths |
 | `lock_file` | inside root, ≠ state | `test_overrides_reach…`; `test_every_value_overrides` | ".", equal to state_file |
-| `stale_lock_seconds` | finite > 0 | `test_stale_lock_is_broken_only_on_request` (60) | bad value |
+| ~~`stale_lock_seconds`~~ | removed in round 1 (F1): liveness by PID + creation time, no age gate | n/a | now an unknown key: refused |
+| CLI `--assume-lock-holder-gone` | flag, default off; only for an UNKNOWN holder, never an ALIVE one | `test_unidentifiable_lock_needs_the_explicit_flag` (on) | same test (off: refused, names the command); `test_lock_of_a_live_holder_is_never_broken` (on: still refused) |
 | `session_check_timeout_seconds` | finite > 0 | `test_slow_gh_is_bounded_and_the_state_warning_still_shows` (1) | bad value |
 | workflow `timeout-minutes: 45`, `--timeout 30` of `assert_public.py` | stated once in ci.yml | n/a (workflow file is the profile) | `assert_public` `--timeout 0` refused |
 
@@ -225,10 +226,105 @@ Retained literals: `SCHEMA_VERSION`, `COMMENT_KEY`, `RUN_URL`, `COMPLETED`, `SUC
 - Actions lockfiles ("supersede SHA pinning") not researched or adopted.
 - Push rulesets after a public→private round trip: the docs do not say whether they come back; check after the first window.
 
+## Round 1
+
+Progress (fix round of `T-CI-review-claude.md` F1-F8):
+- R1-1: research done (gh repo view/auth status help, git 2.55 `log --all` doc, workflow-syntax/expressions/variables/workflow-commands/contexts pages, CREATE_NEW_PROCESS_GROUP, checkout action.yml). Plan: lock = JSON {pid, created (process creation time via `cli_worker.process_state`, loaded by path, not copied), token}; GONE leftovers taken over at once by rename-to-unique + content verify; ALIVE never broken; UNKNOWN (damaged lock or identity unreadable) needs `--assume-lock-holder-gone`; `stale_lock_seconds` and `--break-stale-lock` removed. F2: `dispatched` flag before dispatch, id stored when parsed, restore falls back to correlation lookup. F3: target bound to `git remote get-url <git_remote>` vs `gh repo view --json url`. F4: `git log --all -1 -- <paths>`. F5: accurate hook line when live read says private. F7: one-shot SIGINT handler from before the public switch; children in a new process group/session.
+- R1-2: code, tests, README done; suite, ruff and mutants below. Step 0 unknown 2 ("never judged by PID; `--break-stale-lock` by age") is superseded by F1.
+
+### Round 1 checks (real output)
+
+- `python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/T-CI/basetemp tools/ci/tests` → `183 passed in 36.26s` (absolute `.venv` interpreter; an earlier run showed `test_stale_read_back_is_not_a_failure` timing-flaky under `-n 2` with a 0.2 s poll limit: the test now sets its own 30 s limit, the loop ends on the third read).
+- `ruff check --config tools/ci/ruff.toml tools/ci tools/agent-workflow/hooks/ci_visibility.py` → `All checks passed!`; `ruff format --check` (same) → `12 files already formatted`.
+- Mutants (`.tmp/T-CI/mutate1.py`, scratch copies, each through `test_slot.py`, `-x`), result file `.tmp/T-CI/mutants-r1.txt`: 9/9 killed.
+
+| # | Mutant (changed line) | Result |
+| --- | --- | --- |
+| R01 | F1: `if holder == ident.ALIVE` → `if False` (live holder treated as leftover) | killed |
+| R02 | F1/F7: `if moved == judged` → `if True` (takeover without content check) | killed |
+| R03 | F2: `dispatched` stored as False before dispatch | killed |
+| R04 | F2: correlation fallback returns None | killed |
+| R05 | F3: remote binding comparison removed | killed |
+| R06 | F4: `git log --all` history check removed | killed |
+| R07 | F5: accurate private session line removed | killed |
+| R08 | F7: second Ctrl-C raises again | killed |
+| R09 | F7: release ignores the token | killed |
+
+### Fixes per finding (`tools/ci/gh_ci.py` unless named)
+
+| Finding | Fix | Regression tests (`tools/ci/tests/`) |
+| --- | --- | --- |
+| F1 (P2) | Lock JSON `{pid, created, token, command, acquired_at}`; `created` = `cli_worker.own_start()`, liveness = `cli_worker.process_state` (module loaded by path, not copied): `holder_state`, `acquire_lock`. GONE (dead PID or reused PID with another creation time) → removed at once, no age gate; ALIVE → refused always ("never broken"); UNKNOWN → refused naming `python tools/ci/gh_ci.py <command> --assume-lock-holder-gone`. `stale_lock_seconds` and `--break-stale-lock` removed (config, validator, README). Hook and every refusal name the exact command. | `test_round1.py::test_crash_leftovers_at_each_phase_end_private_with_ensure_private[after-lock,after-public,after-dispatch,during-wait,during-restore]` (real process killed by PID at a fake hang point, then `ensure-private` → exit 0, private, state and lock gone, own run cancelled where it existed); `test_lock_of_a_dead_pid_with_a_damaged_time_is_cleared_at_once` (reviewer probe shape); `test_gh_ci.py::test_lock_of_a_live_holder_is_never_broken`, `test_unidentifiable_lock_needs_the_explicit_flag`, `test_lock_of_a_reused_pid_is_a_leftover` |
+| F2 | `dispatch` writes `dispatched: true` before `gh workflow run` and `run_id` the moment it is parsed or found; `restore` (and `ensure-private`) use `own_run_from_state`: stored id, else one lookup by stored correlation value + head commit (exactly one hit). Log line now "is not identified as this tool's run (no matching run id or correlation value)". | `test_own_run_is_cancelled_when_run_view_fails_after_dispatch` (reviewer probe), `test_own_run_found_by_correlation_when_dispatch_errors_after_creating_it`, `test_ensure_private_finds_dispatched_run_by_correlation` (cancels 1001, never foreign run 7) |
+| F3 | `bound_repo`: `git remote get-url <git_remote>` and `gh repo view --json url` reduced by `remote_slug` to (host, owner/name), case-folded; mismatch or unparsable → Refused in preflight, naming `gh repo set-default`. `ensure-private` uses the repository recorded in the state file, else `bound_repo`. | `test_target_must_be_the_repository_of_git_remote[other-repo,other-owner,other-host,unparsable]`, `test_remote_url_forms_bind_to_the_same_repository`, `test_property_remote_slug_forms_agree` (Hypothesis), `test_remote_slug_refuses_non_repository_urls` |
+| F4 | Preflight adds read-only `git log --all --format=%H -1 -- <forbidden paths>`. Remaining limit stated in `tools/ci/README.md` (residual risks): no content scan, only refs present locally. | `test_forbidden_path_anywhere_in_history_is_refused` (asserts the exact argv) |
+| F5 | `session_warning`: state file + live private → "…left over…, but the repository is private (live read). Run `python tools/ci/gh_ci.py ensure-private` to clear it." No PUBLIC claim. | `test_session_line_is_accurate_when_the_repository_is_private` (reviewer probe) |
+| F6 | Research rows R16-R33 below (documented / source-verified); unverified claims kept and marked assumption (R30-R33). No claim deleted. | n/a |
+| F7 | `interrupt_guard` installed before the state file and the public switch: first Ctrl-C raises once, later presses are logged and ignored; `restore` also sets SIG_IGN. Children start with `CREATE_NEW_PROCESS_GROUP` (Windows) / `start_new_session` (POSIX), so a console Ctrl-C does not reach a restore call. Takeover race: `_remove_leftover` renames the lock to a unique `.stale` name and unlinks it only if the content equals what was judged; otherwise puts it back with `os.link` (never overwrites); `_create_lock` is a hard link of a fully written temp file (atomic, fails if present). Remaining window, stated precisely: a kill or closed terminal (not Ctrl-C) still skips the restore; recovery is F1. | `test_second_ctrl_c_is_ignored_once_the_first_was_seen`, `test_children_run_outside_the_console_ctrl_c_group`, `test_concurrent_takeover_never_removes_a_fresh_lock`, `test_release_keeps_another_invocations_lock` |
+| F8 | Retained literals classified below. | n/a |
+
+### Research evidence added in round 1 (F3, F4, F6, F7)
+
+| # | Claim | Source | Class |
+| --- | --- | --- | --- |
+| R16 | `run-name` may use the `github` and `inputs` contexts | docs workflow-syntax `run-name` | documented |
+| R17 | `shell: bash` on Windows runs Git for Windows bash, `bash --noprofile --norc -eo pipefail {0}` | docs workflow-syntax `jobs.<id>.steps[*].shell` | documented |
+| R18 | `permissions: contents: read|write|none` syntax | docs workflow-syntax `permissions` | documented |
+| R19 | `success()` implicit; `always()`, `cancelled()`; `!cancelled()` recommended over `always()` | docs expressions, status check functions | documented |
+| R20 | `steps.<id>.outcome` ∈ success, failure, cancelled, skipped | docs contexts `steps` | documented |
+| R21 | `github.token` authenticates "on behalf of the GitHub App installed on your repository" | docs contexts `github` | documented |
+| R22 | `GITHUB_API_URL`, `GITHUB_REPOSITORY` are default variables (`GITHUB_TOKEN` is not one; it is passed via `env`) | docs variables, default environment variables | documented |
+| R23 | `::error ...::{message}` creates an error message in the log | docs workflow-commands | documented |
+| R24 | checkout `persist-credentials` default `true`, `token` default `${{ github.token }}` | actions/checkout v7.0.1 `action.yml` | source-verified |
+| R25 | `gh auth status` exits 1 on an authentication problem (`--json` always 0) | `gh auth status --help` 2.100.0 | source-verified |
+| R26 | `gh run view --json` fields include databaseId, displayTitle, headSha, status, conclusion, event | `gh run view --help` 2.100.0 | source-verified |
+| R27 | `gh repo view [<repository>]`, `--json` field `url` | `gh repo view --help` 2.100.0 | source-verified |
+| R28 | `git remote get-url [--push] [--all] <name>` | git 2.55 `git-remote` doc | source-verified |
+| R29 | `git log --all`: "Pretend as if all the refs in refs/, along with HEAD, are listed" | git 2.55 `git-log.html:897` (local doc) | source-verified |
+| R29b | `CREATE_NEW_PROCESS_GROUP`: "CTRL+C signals will be disabled for all processes within the new process group" | Microsoft Process Creation Flags | documented |
+| R29c | `start_new_session` is a POSIX-only `Popen` argument passed to the child fork/exec (`Lib/subprocess.py:785,1034`, Python 3.12.10); that it calls `setsid()` so the terminal's SIGINT does not reach the child is from the Python docs, not re-read | stdlib source; docs | source-verified (argument) / assumption (setsid effect; not exercised on Linux here, CI runs it) |
+| R30 | `timeout-minutes` on a job cancels it after that time; `fail-fast` default true | docs page truncated in research | assumption |
+| R31 | setup-python `python-version` accepts `"3.11"` | not re-read in round 1 | assumption |
+| R32 | `contents: read` lets the workflow token read `visibility` of `GET /repos/{repo}` | REST page names no permission | assumption (first window confirms) |
+| R33 | The `url` of `gh repo view` has the same host/owner/name as the git remote URL for github.com and GHES | form check by tests only | assumption |
+
+### Retained literals (F8)
+
+| Literal | Where | Class |
+| --- | --- | --- |
+| `LOCK_ATTEMPTS = 3` | `gh_ci.py` | safety-bound (bounds the create/takeover loop against a contending invocation; not a user choice) |
+| `DISPATCH_EVENT = "workflow_dispatch"`, `RUN_URL`, `COMPLETED`, `SUCCESS`, `GH_ENV`, `--json` field lists, visibility values | `gh_ci.py` | protocol-bound |
+| Exit codes 0/1/2/3/4/5/130 | `gh_ci.py` | artifact-bound (documented CLI contract) |
+| `TOOL`, `ENSURE_HINT`, `CLI_WORKER` path, lock temp suffixes `.new`/`.stale` | `gh_ci.py` | artifact-bound (repository layout and file naming) |
+| 2 s creation-time tolerance | `cli_worker.process_state` (reused, not changed) | artifact-bound to that module |
+| `-n 2`, `--timeout 30`, `timeout-minutes: 45` | `.github/workflows/ci.yml` | configurable: the workflow file is the profile, stated once there |
+| Hook registration `timeout: 30` vs `session_check_timeout_seconds` (5) | `settings.example.json` | safety-bound harness cap above the configured live check; harmless |
+| `OWNER/REPO`, `FIRST_RUN_ID`, `999_999_999`, hang `seconds` 60 | tests | test-only |
+
+No `defect` literal found.
+
 ## Handoff
 
-- **Current status:** done check (a)-(d) passes; nothing was run against the real repository (no visibility change, no dispatch, no push); live hook settings not re-rendered.
-- **What was already done:** host tool, config and validator, in-run visibility check, workflow, SessionStart hook and template entry, 162 tests with a labelled fake, 10 mutants killed, notes N099-N101, docs rows; PyYAML 6.0.3 installed into `.venv`.
+- **Current status:** round 1 (F1-F8) fixed; `tools/ci/tests` 183 passed, ruff clean; nothing was run against the real repository (no visibility change, no dispatch, no push); live hook settings not re-rendered.
+- **What was already done:** host tool, config and validator, in-run visibility check, workflow, SessionStart hook and template entry, tests with a labelled fake, 10 mutants killed (round 0) plus round-1 mutants (see `## Round 1`), notes N099-N101, docs rows; PyYAML 6.0.3 installed into `.venv`. Round 1: process-identity lock with immediate crash recovery, own-run fallback by correlation, remote binding, history guard, accurate session line, Ctrl-C guard and child isolation.
 - **What the next agent must do:** PM: run `python tools/agent-workflow/setup_project.py apply` and `claude doctor`; commit and push; then the first real window `python tools/ci/gh_ci.py run --dry-run`, then `run`; after it, check push rulesets and that `assert_public.py` could read visibility with `contents: read`; fix the missing `pyproject.toml` for the agent-workflow ruff config (separate task).
 - **What must not be repeated:** relative `.venv/Scripts/python.exe` from Git Bash (use the absolute path); assuming a visibility field in the `github` context; binding a run by "latest".
 - **Not run:** the workflow on GitHub (`not_run`: needs the PM window); full `tools/agent-workflow/tests` (`not_run`: worktree rule, CI covers it); mypy on the new files (`not_run`: not in the done check).
+
+## AUTO PROGRESS 2026-11-11T01:14:37+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline):
+  - `## main...origin/main [ahead 12]`
+  - `M tasks/STATUS.md`
+  - `M tasks/active/T-005-profile-schema-loader.md`
+  - `M tasks/active/T-CI-github-actions.md`
+  - `M tools/ci/ci_config.json`
+  - `M tools/ci/ci_config.py`
+  - `M tools/ci/gh_ci.py`
+  - `M tools/ci/tests/conftest.py`
+  - `M tools/ci/tests/fake_cli.py`
+  - `M tools/ci/tests/test_ci_config.py`
+  - `M tools/ci/tests/test_gh_ci.py`
+  - `?? tools/ci/tests/test_round1.py`
+- last changed files: `D:\Project_github\image-curation-pipeline\tools\ci\tests\fake_cli.py`; `D:\Project_github\image-curation-pipeline\tools\ci\tests\test_round1.py`; `D:\Project_github\image-curation-pipeline\tools\ci\tests\test_gh_ci.py`; `D:\Project_github\image-curation-pipeline\tools\ci\gh_ci.py`; `D:\Project_github\image-curation-pipeline\tools\ci\tests\test_ci_config.py`; `D:\Project_github\image-curation-pipeline\tools\ci\tests\conftest.py`; `D:\Project_github\image-curation-pipeline\tools\ci\ci_config.json`; `D:\Project_github\image-curation-pipeline\tools\ci\ci_config.py`; `D:\Project_github\image-curation-pipeline\tasks\active\T-CI-github-actions.md`; `D:\Project_github\image-curation-pipeline\tools\agent-workflow\tests\test_guard_settings.py`
+- last assistant text: Now the tests: replace the two lock tests and add the round-1 tests (crash leftovers per phase, live holder, F2, F3, F4, F5, F7). First the reviewer's probes.

@@ -8,10 +8,9 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import gh_ci
 import pytest
 from conftest import HEAD, OTHER, Env
-
-import gh_ci
 
 Make = Callable[..., Env]
 
@@ -118,7 +117,8 @@ def test_public_switch_failure_still_ends_private(make_env: Make) -> None:
 
 
 def test_stale_read_back_is_not_a_failure(make_env: Make) -> None:
-    env = make_env({"stale_reads": 2})
+    # Generous poll limit: the loop ends on the third read, and parallel workers slow each subprocess.
+    env = make_env({"stale_reads": 2}, visibility_poll_timeout_seconds=30)
     assert run(env) == gh_ci.EXIT_OK
     assert env.edits() == ["public", "private"]  # one switch each, no retry for a stale read
     assert_private_and_clean(env)
@@ -227,24 +227,38 @@ def test_slow_gh_call_is_bounded_by_command_timeout(make_env: Make) -> None:
 
 
 # ---- lock ----------------------------------------------------------------------------------------------------
-def test_second_invocation_while_locked_is_refused(make_env: Make) -> None:
+def test_lock_of_a_live_holder_is_never_broken(make_env: Make, capsys: pytest.CaptureFixture[str]) -> None:
+    env = make_env({"visibility": "public"})
+    env.lock_file().parent.mkdir(parents=True)
+    me = os.getpid()  # this test process is the live holder
+    live = json.dumps({"pid": me, "created": gh_ci.identity().own_start(me), "command": "run"})
+    env.lock_file().write_text(live, encoding="utf-8")
+    assert run(env, command="ensure-private") == gh_ci.EXIT_REFUSED
+    assert run(env, "--assume-lock-holder-gone", command="ensure-private") == gh_ci.EXIT_REFUSED
+    assert run(env) == gh_ci.EXIT_REFUSED
+    assert env.gh_calls() == [] and env.lock_file().read_text(encoding="utf-8") == live
+    assert "never broken" in capsys.readouterr().err
+
+
+def test_unidentifiable_lock_needs_the_explicit_flag(
+    make_env: Make, capsys: pytest.CaptureFixture[str]
+) -> None:
     env = make_env()
     env.lock_file().parent.mkdir(parents=True)
-    env.lock_file().write_text("{}", encoding="utf-8")
+    env.lock_file().write_text("{}", encoding="utf-8")  # damaged: no PID
     assert run(env) == gh_ci.EXIT_REFUSED
-    assert run(env, "--break-stale-lock") == gh_ci.EXIT_REFUSED  # younger than stale_lock_seconds
-    assert env.gh_calls() == []
-    assert env.lock_file().exists()  # someone else's lock is never removed
+    assert "gh_ci.py run --assume-lock-holder-gone" in capsys.readouterr().err
+    assert env.gh_calls() == [] and env.lock_file().exists()
+    assert run(env, "--assume-lock-holder-gone") == gh_ci.EXIT_OK
+    assert_private_and_clean(env)
 
 
-def test_stale_lock_is_broken_only_on_request(make_env: Make) -> None:
-    env = make_env(stale_lock_seconds=60)
+def test_lock_of_a_reused_pid_is_a_leftover(make_env: Make) -> None:
+    env = make_env()
     env.lock_file().parent.mkdir(parents=True)
-    env.lock_file().write_text("{}", encoding="utf-8")
-    old = time.time() - 120
-    os.utime(env.lock_file(), (old, old))
-    assert run(env) == gh_ci.EXIT_REFUSED
-    assert run(env, "--break-stale-lock") == gh_ci.EXIT_OK
+    # This PID is alive, but with another creation time it is not the process that wrote the lock.
+    env.lock_file().write_text(json.dumps({"pid": os.getpid(), "created": 1000.0}), encoding="utf-8")
+    assert run(env) == gh_ci.EXIT_OK
     assert_private_and_clean(env)
 
 

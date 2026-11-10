@@ -8,6 +8,9 @@ Commands (run from any directory; the project root is this file's grandparent un
   ensure-private   restore private after a leftover public state (crash, power loss, network outage)
   status           read-only report: visibility, state file, unfinished runs
 `--dry-run` runs only the read-only preflight queries and prints the state-changing commands it would run.
+`--assume-lock-holder-gone`: the operator states that no gh_ci process is running; needed only when the lock's
+holder cannot be identified (damaged lock, or a platform that hides process creation times). A live holder's
+lock is never broken.
 
 Exit codes: 0 green; 1 run finished but not successful; 2 refused before any change (configuration, preflight,
 lock); 3 RESTORE FAILED (the repository may still be public: run `ensure-private`); 4 the run hit the wait limit
@@ -18,6 +21,7 @@ Settings: tools/ci/ci_config.json (tools/ci/ci_config.py). Standard library only
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import io
 import json
 import os
@@ -27,9 +31,12 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
+from types import ModuleType
 from typing import Any, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -37,7 +44,9 @@ import ci_config  # noqa: E402  (sibling module; the script runs without an inst
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "ci_config.json"
+CLI_WORKER = Path(__file__).resolve().parents[1] / "agent-workflow" / "cli_worker.py"
 
+# Artifact-bound: the documented exit-code contract of this tool (README, module docstring).
 EXIT_OK = 0
 EXIT_RUN_FAILED = 1
 EXIT_REFUSED = 2
@@ -51,6 +60,8 @@ RUN_URL = re.compile(r"/actions/runs/(\d+)")
 # Protocol-bound: the only terminal value of a workflow run's `status` (`gh run list --help`).
 COMPLETED = "completed"
 SUCCESS = "success"
+# Protocol-bound: the event name of a manual dispatch (`gh run list --event`).
+DISPATCH_EVENT = "workflow_dispatch"
 # Protocol-bound: environment switches documented in `gh help environment` (no prompts, no notices, no colour).
 GH_ENV = {
     "GH_PROMPT_DISABLED": "1",
@@ -58,7 +69,11 @@ GH_ENV = {
     "NO_COLOR": "1",
     "GH_SPINNER_DISABLED": "1",
 }
-ENSURE_HINT = "python tools/ci/gh_ci.py ensure-private"
+# Safety-bound: attempts to create the lock when other invocations race for a leftover (each attempt either
+# creates the lock, refuses, or removes one verified leftover), so the loop always ends.
+LOCK_ATTEMPTS = 3
+TOOL = "python tools/ci/gh_ci.py"
+ENSURE_HINT = f"{TOOL} ensure-private"
 
 
 class CommandError(RuntimeError):
@@ -77,6 +92,48 @@ def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+@cache
+def identity() -> ModuleType:
+    """Process identity (PID plus creation time) shared with tools/agent-workflow/cli_worker.py, not copied."""
+    spec = importlib.util.spec_from_file_location("gh_ci_cli_worker", CLI_WORKER)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {CLI_WORKER}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def child_isolation() -> dict[str, Any]:
+    """Keep a console Ctrl-C away from child commands: only this tool handles it, then restores private.
+
+    Windows: CREATE_NEW_PROCESS_GROUP disables CTRL+C for the child's group (Process Creation Flags). POSIX: a new
+    session is not in the terminal's foreground process group. Children stay bounded by their timeouts.
+    """
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def remote_slug(url: str) -> tuple[str, str] | None:
+    """(host, owner/repo), lower case, from a Git remote URL (`scheme://[user@]host[:port]/o/r[.git]` or the
+    scp-like `user@host:o/r[.git]`); None when it does not name exactly one owner and repository."""
+    text = url.strip()
+    if "://" in text:
+        parts = urllib.parse.urlsplit(text)
+        host, path = parts.hostname or "", parts.path
+    elif ":" in text:
+        host_part, path = text.split(":", 1)
+        host = host_part.rsplit("@", 1)[-1]
+    else:
+        return None
+    path = path.strip("/")
+    path = path[: -len(".git")] if path.endswith(".git") else path
+    segments = path.split("/")
+    if not host or len(segments) != 2 or not all(segments):
+        return None
+    return host.lower(), "/".join(segments).lower()
+
+
 class Tool:
     def __init__(
         self,
@@ -92,6 +149,8 @@ class Tool:
         self.log_stream = log if log is not None else sys.stderr
         self.env = {**os.environ, **GH_ENV}
         self.head_mismatch = False
+        self.interrupted = False
+        self.lock_token: str | None = None
 
     # ---- output and child processes -------------------------------------------------------------------------
     def log(self, message: str) -> None:
@@ -111,6 +170,7 @@ class Tool:
                 errors="replace",
                 timeout=timeout if timeout is not None else self.cfg.command_timeout_seconds,
                 check=False,
+                **child_isolation(),
             )
         except FileNotFoundError as exc:
             raise CommandError(f"cannot start {base[0]!r}: not found") from exc
@@ -137,14 +197,33 @@ class Tool:
             raise CommandError(f"{' '.join(args[:2])}: output is not JSON") from exc
 
     # ---- GitHub queries -------------------------------------------------------------------------------------
-    def repo_info(self, target: str | None = None, timeout: float | None = None) -> tuple[str, str]:
-        args = ["repo", "view", *([target] if target else []), "--json", "nameWithOwner,visibility"]
+    def repo_view(self, target: str | None = None, timeout: float | None = None) -> dict[str, str]:
+        args = ["repo", "view", *([target] if target else []), "--json", "nameWithOwner,visibility,url"]
         data = self.gh_json(*args, timeout=timeout)
-        name, visibility = data.get("nameWithOwner"), data.get("visibility")
-        if not isinstance(name, str) or not isinstance(visibility, str):
-            raise CommandError("repo view: nameWithOwner or visibility missing")
+        if not isinstance(data, dict) or not all(
+            isinstance(data.get(k), str) for k in ("nameWithOwner", "visibility", "url")
+        ):
+            raise CommandError("repo view: nameWithOwner, visibility or url missing")
         # GraphQL returns the enum in upper case (PRIVATE, PUBLIC); `gh repo edit` takes lower case.
-        return name, visibility.lower()
+        return {**data, "visibility": data["visibility"].lower()}
+
+    def repo_info(self, target: str | None = None, timeout: float | None = None) -> tuple[str, str]:
+        data = self.repo_view(target, timeout)
+        return data["nameWithOwner"], data["visibility"]
+
+    def bound_repo(self) -> tuple[str, str]:
+        """The repository `gh` resolves, refused unless it is the one `git_remote` points to (name, visibility)."""
+        remote_url = self.git("remote", "get-url", self.cfg.git_remote).strip()
+        want = remote_slug(remote_url)
+        if want is None:
+            raise Refused(f"the URL of remote {self.cfg.git_remote!r} does not name one GitHub repository")
+        data = self.repo_view()
+        if remote_slug(data["url"]) != want:
+            raise Refused(
+                f"gh resolves {data['nameWithOwner']}, which is not the repository of remote "
+                f"{self.cfg.git_remote!r}: run `gh repo set-default` in this checkout or fix git_remote"
+            )
+        return data["nameWithOwner"], data["visibility"]
 
     def unfinished_runs(self, repo: str, timeout: float | None = None) -> list[dict[str, Any]]:
         runs = self.gh_json(
@@ -164,6 +243,19 @@ class Tool:
         if not isinstance(data, dict):
             raise CommandError("run view: expected a JSON object")
         return data
+
+    def runs_with_correlation(self, repo: str, nonce: str, head: str) -> list[dict[str, Any]]:
+        runs = self.gh_json(
+            "run", "list", "-R", repo, "--workflow", self.cfg.workflow_file,
+            "--event", DISPATCH_EVENT, "--commit", head,
+            "--limit", str(self.cfg.run_list_limit), "--json", "databaseId,displayTitle,headSha",
+        )  # fmt: skip
+        candidates = runs if isinstance(runs, list) else []
+        return [
+            r
+            for r in candidates
+            if isinstance(r, dict) and nonce in str(r.get("displayTitle", "")) and r.get("headSha") == head
+        ]
 
     # ---- visibility ------------------------------------------------------------------------------------------
     def set_visibility(self, repo: str, visibility: str) -> None:
@@ -199,7 +291,7 @@ class Tool:
                 time.sleep(self.cfg.restore_backoff_seconds)
         return False
 
-    # ---- state file and lock -------------------------------------------------------------------------------
+    # ---- state file ------------------------------------------------------------------------------------------
     def write_state(self, state: dict[str, Any]) -> None:
         path = self.cfg.state_file
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -219,34 +311,119 @@ class Tool:
     def clear_state(self) -> None:
         self.cfg.state_file.unlink(missing_ok=True)
 
-    def acquire_lock(self, break_stale: bool) -> None:
+    # ---- lock: the holder is identified by PID plus process creation time ------------------------------------
+    def _read_lock(self) -> tuple[str | None, dict[str, Any] | None]:
+        try:
+            raw = self.cfg.lock_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None, None
+        except OSError:
+            return "", None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return raw, None
+        return raw, data if isinstance(data, dict) else None
+
+    def holder_state(self, data: dict[str, Any] | None) -> str:
+        """ALIVE, GONE or UNKNOWN (cli_worker.process_state): a reused PID with another creation time is GONE."""
+        ident = identity()
+        if data is None:
+            return ident.UNKNOWN
+        pid, created = ident.as_pid(data.get("pid")), ident.as_time(data.get("created"))
+        if pid is None:
+            return ident.UNKNOWN
+        if created is None:
+            # No usable creation time: only "no process has this PID" is certain.
+            try:
+                return ident.GONE if ident.process_start(pid) is None else ident.UNKNOWN
+            except ident.IdentityUnavailable:
+                return ident.UNKNOWN
+        return ident.process_state(pid, created)
+
+    def _create_lock(self, text: str) -> bool:
+        """Create the lock with its content in one step (hard link of a written file); False when it exists."""
+        path = self.cfg.lock_file
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.new")
+        tmp.write_text(text, encoding="utf-8")
+        try:
+            os.link(tmp, path)
+            return True
+        except FileExistsError:
+            return False
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _remove_leftover(self, judged: str) -> None:
+        """Move the lock aside under a unique name and delete it only if it is the leftover that was judged; a
+        concurrent invocation may have replaced it in between, and its fresh lock is put back untouched."""
+        path = self.cfg.lock_file
+        aside = path.with_name(f"{path.name}.{uuid.uuid4().hex}.stale")
+        try:
+            os.rename(path, aside)
+        except FileNotFoundError:
+            return
+        try:
+            moved = aside.read_text(encoding="utf-8")
+        except OSError:
+            moved = None
+        if moved == judged:
+            aside.unlink(missing_ok=True)
+            self.log("removed the lock left by a gh_ci process that is no longer running")
+            return
+        try:
+            os.link(aside, path)  # never overwrites: fails if the lock was re-created meanwhile
+            aside.unlink(missing_ok=True)
+        except OSError:
+            raise Refused(
+                f"lock contention: another gh_ci invocation is taking {path.name} at the same time "
+                f"(a moved copy is kept as {aside.name}); re-run when it has finished"
+            ) from None
+
+    def acquire_lock(self, assume_gone: bool, command: str) -> None:
         path = self.cfg.lock_file
         path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
-            try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                try:
-                    age = time.time() - path.stat().st_mtime
-                except FileNotFoundError:
-                    continue
-                # A PID probe is not portable (os.kill on Windows terminates), so staleness is judged by age only.
-                if break_stale and age > self.cfg.stale_lock_seconds:
-                    self.log(f"breaking stale lock ({age:.0f} s old)")
-                    path.unlink(missing_ok=True)
-                    continue
+        ident = identity()
+        token = uuid.uuid4().hex
+        record = {
+            "pid": os.getpid(),
+            "created": ident.own_start(os.getpid()),
+            "token": token,
+            "command": command,
+            "acquired_at": now_iso(),
+        }
+        text = json.dumps(record)
+        for _ in range(LOCK_ATTEMPTS):
+            if self._create_lock(text):
+                self.lock_token = token
+                return
+            raw, data = self._read_lock()
+            if raw is None:
+                continue  # released meanwhile
+            holder = self.holder_state(data)
+            if holder == ident.ALIVE:
                 raise Refused(
-                    f"another gh_ci invocation holds {path.name} ({age:.0f} s old); "
-                    "use --break-stale-lock only when no gh_ci process is running and the lock is older "
-                    "than stale_lock_seconds"
-                ) from None
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump({"pid": os.getpid(), "created": now_iso()}, handle)
-            return
-        raise Refused(f"cannot acquire {path.name}")
+                    f"a running gh_ci `{(data or {}).get('command')}` (pid {(data or {}).get('pid')}) holds "
+                    f"{path.name}; it restores private itself when it ends: wait for it, or press Ctrl-C in its "
+                    "terminal (the lock of a live process is never broken)"
+                )
+            if holder != ident.GONE and not assume_gone:
+                raise Refused(
+                    f"cannot tell whether the holder of {path.name} is still running (damaged lock or no "
+                    "process identity on this platform). If no gh_ci process is running, re-run: "
+                    f"`{TOOL} {command} --assume-lock-holder-gone`"
+                )
+            self._remove_leftover(raw)
+        raise Refused(f"could not acquire {path.name} after {LOCK_ATTEMPTS} attempts; re-run")
 
     def release_lock(self) -> None:
-        self.cfg.lock_file.unlink(missing_ok=True)
+        """Remove the lock only if it is still ours (another invocation's lock is never removed)."""
+        if self.lock_token is None:
+            return
+        _, data = self._read_lock()
+        if data is not None and data.get("token") == self.lock_token:
+            self.cfg.lock_file.unlink(missing_ok=True)
+        self.lock_token = None
 
     # ---- run ---------------------------------------------------------------------------------------------------
     def preflight(self, ref: str) -> tuple[str, str, str]:
@@ -260,15 +437,21 @@ class Tool:
                 raise Refused(f"branch {ref!r} does not exist on remote {self.cfg.git_remote!r}")
             if remote[0] != head:
                 raise Refused(f"HEAD is not the pushed head of {ref!r}: push first (or check out {ref!r})")
-            if self.cfg.forbidden_tracked_paths:
-                tracked = self.git("ls-files", "--", *self.cfg.forbidden_tracked_paths).strip()
-                if tracked:
+            paths = self.cfg.forbidden_tracked_paths
+            if paths:
+                if self.git("ls-files", "--", *paths).strip():
                     raise Refused("tracked files under forbidden_tracked_paths would become public")
+                # A public repository exposes every branch, tag and old commit, not only the current tree.
+                if self.git("log", "--all", "--format=%H", "-1", "--", *paths).strip():
+                    raise Refused(
+                        "a commit reachable from a local branch, tag or remote ref touches "
+                        "forbidden_tracked_paths; the history would become public"
+                    )
             try:
                 self.gh("auth", "status")
             except CommandError as exc:
                 raise Refused(f"gh is not authenticated: {exc}") from exc
-            repo, visibility = self.repo_info()
+            repo, visibility = self.bound_repo()
             active = self.unfinished_runs(repo)
         except CommandError as exc:
             raise Refused(f"preflight query failed: {exc}") from exc
@@ -277,7 +460,10 @@ class Tool:
             raise Refused(f"workflow run(s) already queued or in progress: {ids}")
         return repo, head, visibility
 
-    def dispatch(self, repo: str, ref: str, nonce: str, head: str) -> int:
+    def dispatch(self, repo: str, ref: str, nonce: str, head: str, state: dict[str, Any]) -> int:
+        """Dispatch and bind the run; its id is written to the state file the moment it is known."""
+        state["dispatched"] = True  # before the call: the server may create the run even if gh then fails
+        self.write_state(state)
         out = self.gh(
             "workflow", "run", self.cfg.workflow_file, "--ref", ref, "-R", repo,
             "-f", f"{self.cfg.correlation_input}={nonce}",
@@ -288,31 +474,23 @@ class Tool:
             self.log(f"dispatch returned run {run_id}")
         else:
             run_id = self.find_run(repo, nonce, head)
+        state.update(phase="running", run_id=run_id)
+        self.write_state(state)
+        return run_id
+
+    def verify_bound(self, repo: str, run_id: int, nonce: str, head: str) -> None:
         view = self.run_view(repo, run_id)
         if view.get("headSha") != head:
             self.head_mismatch = True
             self.log(f"run {run_id} is on commit {view.get('headSha')}, not the checked {head}")
         if nonce not in str(view.get("displayTitle", "")):
             self.log(f"run {run_id} does not show the correlation value in its title")
-        return run_id
 
     def find_run(self, repo: str, nonce: str, head: str) -> int:
         """No run id from the dispatch: match our correlation value on our commit, never "the latest run"."""
         deadline = time.monotonic() + self.cfg.run_appearance_timeout_seconds
         while True:
-            runs = self.gh_json(
-                "run", "list", "-R", repo, "--workflow", self.cfg.workflow_file,
-                "--event", "workflow_dispatch", "--commit", head,
-                "--limit", str(self.cfg.run_list_limit), "--json", "databaseId,displayTitle,headSha",
-            )  # fmt: skip
-            candidates = runs if isinstance(runs, list) else []
-            hits = [
-                r
-                for r in candidates
-                if isinstance(r, dict)
-                and nonce in str(r.get("displayTitle", ""))
-                and r.get("headSha") == head
-            ]
+            hits = self.runs_with_correlation(repo, nonce, head)
             if len(hits) == 1:
                 self.log(f"bound run {hits[0]['databaseId']} by correlation value")
                 return int(hits[0]["databaseId"])
@@ -322,6 +500,20 @@ class Tool:
             if remaining <= 0:
                 raise ToolError("the dispatched run never appeared within run_appearance_timeout_seconds")
             time.sleep(min(self.cfg.poll_interval_seconds, remaining))
+
+    def own_run_from_state(self, repo: str, state: dict[str, Any]) -> int | None:
+        """The run this tool dispatched: its stored id, else one lookup by the stored correlation value."""
+        if isinstance(state.get("run_id"), int) and not isinstance(state.get("run_id"), bool):
+            return int(state["run_id"])
+        nonce, head = state.get("correlation"), state.get("head_sha")
+        if not state.get("dispatched") or not isinstance(nonce, str) or not isinstance(head, str):
+            return None
+        try:
+            hits = self.runs_with_correlation(repo, nonce, head)
+        except CommandError as exc:
+            self.log(f"cannot look up the dispatched run by its correlation value: {exc}")
+            return None
+        return int(hits[0]["databaseId"]) if len(hits) == 1 else None
 
     def wait_completed(self, repo: str, run_id: int, limit: float) -> dict[str, Any] | None:
         deadline = time.monotonic() + limit
@@ -349,7 +541,23 @@ class Tool:
             self.log(f"run {run_id} did not finish within cancel_wait_timeout_seconds")
         return done is not None
 
-    def restore(self, repo: str, own_run: int | None, state: dict[str, Any]) -> bool:
+    def interrupt_guard(self) -> Any:
+        """From before the public switch: the first Ctrl-C interrupts the wait, every later one is ignored, so
+        no second press can abort the restore. Returns the previous handler (None off the main thread)."""
+
+        def handler(signum: int, frame: object) -> None:
+            if self.interrupted:
+                self.log("Ctrl-C ignored: restoring private first")
+                return
+            self.interrupted = True
+            raise KeyboardInterrupt
+
+        try:
+            return signal.signal(signal.SIGINT, handler)
+        except ValueError:
+            return None
+
+    def restore(self, repo: str, own_run: int | None, state: dict[str, Any], finished: bool = False) -> bool:
         """Always ends with private + read-back; the state file is cleared only after a verified private."""
         try:
             previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -361,7 +569,9 @@ class Tool:
                 self.write_state(state)
             except OSError as exc:
                 self.log(f"cannot update the state file: {exc}")
-            if own_run is not None:
+            if own_run is None and not finished:
+                own_run = self.own_run_from_state(repo, state)
+            if own_run is not None and not finished:
                 try:
                     unfinished = self.run_view(repo, own_run).get("status") != COMPLETED
                 except CommandError:
@@ -375,8 +585,9 @@ class Tool:
                 self.log(f"cannot list unfinished runs: {exc}")
             for run in others:
                 self.log(
-                    f"run {run.get('databaseId')} ({run.get('workflowName')}) is unfinished and was not "
-                    "dispatched by this invocation: not cancelled; switching to private anyway"
+                    f"run {run.get('databaseId')} ({run.get('workflowName')}) is unfinished and is not "
+                    "identified as this tool's run (no matching run id or correlation value): not cancelled; "
+                    "switching to private anyway"
                 )
             if self.make_private(repo):
                 self.clear_state()
@@ -402,7 +613,7 @@ class Tool:
         steps = [
             f"write state file {self.cfg.state_file.relative_to(self.root.resolve()).as_posix()}",
             f"{gh} repo edit {repo} --visibility public --accept-visibility-change-consequences",
-            f"{gh} repo view {repo} --json nameWithOwner,visibility  (poll until PUBLIC)",
+            f"{gh} repo view {repo} --json nameWithOwner,visibility,url  (poll until PUBLIC)",
             f"{gh} workflow run {self.cfg.workflow_file} --ref {ref} -R {repo} "
             f"-f {self.cfg.correlation_input}={nonce}",
             f"bind the run id from the dispatch output, else match {nonce} on commit {head}",
@@ -410,7 +621,7 @@ class Tool:
             f"on the wait limit: {gh} run cancel <run-id> -R {repo}",
             f"{gh} run list -R {repo} ...  (report unfinished runs of others; never cancel them)",
             f"{gh} repo edit {repo} --visibility private --accept-visibility-change-consequences",
-            f"{gh} repo view {repo} --json nameWithOwner,visibility  (poll until PRIVATE)",
+            f"{gh} repo view {repo} --json nameWithOwner,visibility,url  (poll until PRIVATE)",
             "clear state file; exit with the run's result",
         ]
         for number, step in enumerate(steps, 1):
@@ -429,76 +640,80 @@ class Tool:
             "head_sha": head,
             "correlation": nonce,
             "visibility_before": before,
+            "dispatched": False,
             "run_id": None,
             "pid": os.getpid(),
             "started_at": now_iso(),
         }
-        self.write_state(state)
-        result = EXIT_ERROR
-        run_id: int | None = None
-        finished = False
+        previous = self.interrupt_guard()
         try:
-            self.set_visibility(repo, "public")
-            if not self.wait_visibility(repo, "public"):
-                raise ToolError("the read-back never showed the repository public")
-            state["phase"] = "public"
             self.write_state(state)
-            run_id = self.dispatch(repo, ref, nonce, head)
-            state.update(phase="running", run_id=run_id)
-            self.write_state(state)
-            view = self.wait_completed(repo, run_id, self.cfg.run_wait_timeout_seconds)
-            if view is None:
-                self.log(f"run {run_id} hit run_wait_timeout_seconds")
-                finished = self.cancel_run(repo, run_id)
-                result = EXIT_TIMEOUT
-            else:
-                finished = True
-                conclusion = view.get("conclusion")
-                self.log(f"run {run_id} finished: {conclusion}")
-                result = EXIT_OK if conclusion == SUCCESS else EXIT_RUN_FAILED
-                if self.head_mismatch:
-                    result = EXIT_ERROR
-        except KeyboardInterrupt:
-            self.log("interrupted: restoring private")
-            result = EXIT_INTERRUPTED
-        except Exception as exc:  # any failure after the switch still ends in the restore path below
-            self.log(f"error: {type(exc).__name__}: {exc}")
             result = EXIT_ERROR
+            run_id: int | None = None
+            finished = False
+            try:
+                self.set_visibility(repo, "public")
+                if not self.wait_visibility(repo, "public"):
+                    raise ToolError("the read-back never showed the repository public")
+                state["phase"] = "public"
+                self.write_state(state)
+                run_id = self.dispatch(repo, ref, nonce, head, state)
+                self.verify_bound(repo, run_id, nonce, head)
+                view = self.wait_completed(repo, run_id, self.cfg.run_wait_timeout_seconds)
+                if view is None:
+                    self.log(f"run {run_id} hit run_wait_timeout_seconds")
+                    finished = self.cancel_run(repo, run_id)
+                    result = EXIT_TIMEOUT
+                else:
+                    finished = True
+                    conclusion = view.get("conclusion")
+                    self.log(f"run {run_id} finished: {conclusion}")
+                    result = EXIT_OK if conclusion == SUCCESS else EXIT_RUN_FAILED
+                    if self.head_mismatch:
+                        result = EXIT_ERROR
+            except KeyboardInterrupt:
+                self.log("interrupted: restoring private")
+                result = EXIT_INTERRUPTED
+            except Exception as exc:  # any failure after the switch still ends in the restore path below
+                self.log(f"error: {type(exc).__name__}: {exc}")
+                result = EXIT_ERROR
+            finally:
+                restored = self.restore(repo, run_id, state, finished=finished)
+            return result if restored else EXIT_RESTORE_FAILED
         finally:
-            restored = self.restore(repo, None if finished else run_id, state)
-        return result if restored else EXIT_RESTORE_FAILED
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)
 
     def ensure_private(self) -> int:
         state = self.read_state()
+        recorded = state.get("repository") if state else None
         try:
-            live_repo, _ = self.repo_info()
+            if isinstance(recorded, str):
+                target, visibility = self.repo_info(recorded)  # bound to git_remote when it was recorded
+            else:
+                target, visibility = self.bound_repo()
         except CommandError as exc:
             self.log(f"cannot read the repository: {exc}")
             return EXIT_ERROR
-        target = state.get("repository") if state and isinstance(state.get("repository"), str) else live_repo
-        try:
-            _, visibility = self.repo_info(target)
-        except CommandError as exc:
-            self.log(f"cannot read the visibility of {target}: {exc}")
-            return EXIT_ERROR
-        own = state.get("run_id") if state and isinstance(state.get("run_id"), int) else None
         if self.dry_run:
             print(f"DRY-RUN: visibility {visibility}; state file {'present' if state else 'absent'}")
             if visibility != "private":
-                if own is not None:
-                    print(f"DRY-RUN: cancel run {own} (dispatched by gh_ci) if unfinished")
+                print(
+                    "DRY-RUN: cancel the run gh_ci dispatched (stored id or correlation value) if unfinished"
+                )
                 print(f"DRY-RUN: {' '.join(self.cfg.gh_command)} repo edit {target} --visibility private "
                       "--accept-visibility-change-consequences, then read back")  # fmt: skip
             return EXIT_OK
         if visibility == "private":
             if state is not None:
                 self.clear_state()
-                self.log("repository already private; stale state file cleared")
+                self.log("repository already private; leftover state file cleared")
             else:
                 self.log("repository already private")
             return EXIT_OK
         self.log(f"repository is {visibility}: restoring private")
-        return EXIT_OK if self.restore(target, own, state or {"repository": target}) else EXIT_RESTORE_FAILED
+        restored = self.restore(target, None, state if state and not state.get("corrupt") else {})
+        return EXIT_OK if restored else EXIT_RESTORE_FAILED
 
     def status(self) -> int:
         report: dict[str, Any] = {"state_file": self.read_state()}
@@ -512,29 +727,36 @@ class Tool:
 
 
 def session_warning(cfg: ci_config.CiConfig, root: Path) -> str | None:
-    """SessionStart line: the state file alone suffices (no network); the live check only adds to it."""
-    lines: list[str] = []
-    if cfg.state_file.exists():
-        lines.append(
+    """SessionStart line: the state file alone suffices (no network); the live read refines it when it works."""
+    state_present = cfg.state_file.exists()
+    live: str | None = None
+    unfinished: list[dict[str, Any]] | None = None
+    if shutil.which(cfg.gh_command[0]) is not None:
+        tool = Tool(cfg, root, log=io.StringIO())  # the hook prints only its warning line
+        deadline = time.monotonic() + cfg.session_check_timeout_seconds
+        try:
+            recorded = (tool.read_state() or {}).get("repository") if state_present else None
+            repo, live = tool.repo_info(
+                recorded if isinstance(recorded, str) else None, timeout=cfg.session_check_timeout_seconds
+            )
+            remaining = deadline - time.monotonic()
+            if live == "public" and remaining > 0:
+                unfinished = tool.unfinished_runs(repo, timeout=remaining)
+        except (CommandError, OSError):
+            pass  # the live check is an addition; a failure must not block or delay the session
+    if state_present and live == "private":
+        return (
+            f"[ci-visibility] {cfg.state_file.name} is left over from a CI visibility window, but the repository "
+            f"is private (live read). Run `{ENSURE_HINT}` to clear it."
+        )
+    if state_present:
+        return (
             f"[ci-visibility] {cfg.state_file.name} exists: a CI visibility window did not close cleanly and "
             f"the repository may be PUBLIC. Run `{ENSURE_HINT}`."
         )
-    if shutil.which(cfg.gh_command[0]) is None:
-        return "\n".join(lines) or None
-    tool = Tool(cfg, root, log=io.StringIO())  # the hook prints only its warning line
-    deadline = time.monotonic() + cfg.session_check_timeout_seconds
-    try:
-        repo, visibility = tool.repo_info(timeout=cfg.session_check_timeout_seconds)
-        remaining = deadline - time.monotonic()
-        if visibility == "public" and remaining > 0:
-            if not tool.unfinished_runs(repo, timeout=remaining):
-                lines.append(
-                    "[ci-visibility] the repository is PUBLIC and no CI run is in progress. "
-                    f"Run `{ENSURE_HINT}`."
-                )
-    except (CommandError, OSError):
-        pass  # the live check is an addition; a failure must not block or delay the session
-    return "\n".join(lines) or None
+    if live == "public" and unfinished == []:
+        return f"[ci-visibility] the repository is PUBLIC and no CI run is in progress. Run `{ENSURE_HINT}`."
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -543,7 +765,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--break-stale-lock", action="store_true")
+    parser.add_argument(
+        "--assume-lock-holder-gone",
+        action="store_true",
+        help="the operator states no gh_ci process is running; used only when the lock holder cannot be identified",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
@@ -556,7 +782,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return tool.status()
     try:
-        tool.acquire_lock(args.break_stale_lock)
+        tool.acquire_lock(args.assume_lock_holder_gone, args.command)
     except Refused as exc:
         tool.log(f"refused: {exc}")
         return EXIT_REFUSED

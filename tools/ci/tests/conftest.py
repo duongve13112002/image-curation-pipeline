@@ -45,7 +45,6 @@ def base_config() -> dict[str, Any]:
         visibility_poll_timeout_seconds=0.2,
         restore_retries=3,
         restore_backoff_seconds=0,
-        stale_lock_seconds=3600,
         session_check_timeout_seconds=5,
     )
     return data

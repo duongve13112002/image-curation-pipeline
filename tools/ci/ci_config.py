@@ -43,7 +43,6 @@ class CiConfig:
     run_list_limit: int
     state_file: Path
     lock_file: Path
-    stale_lock_seconds: float
     session_check_timeout_seconds: float
 
 
@@ -117,7 +116,6 @@ FIELDS = (
     "run_list_limit",
     "state_file",
     "lock_file",
-    "stale_lock_seconds",
     "session_check_timeout_seconds",
 )
 
@@ -186,7 +184,6 @@ def parse(data: Any, root: Path) -> CiConfig:
         run_list_limit=_integer(data["run_list_limit"], "run_list_limit", minimum=1),
         state_file=state_file,
         lock_file=lock_file,
-        stale_lock_seconds=_number(data["stale_lock_seconds"], "stale_lock_seconds", minimum=0),
         session_check_timeout_seconds=_number(
             data["session_check_timeout_seconds"], "session_check_timeout_seconds", minimum=0
         ),

@@ -20,6 +20,5 @@
   "run_list_limit": 50,
   "state_file": ".tmp/pm-state/ci-visibility.json",
   "lock_file": ".tmp/pm-state/ci-visibility.lock",
-  "stale_lock_seconds": 7200,
   "session_check_timeout_seconds": 5
 }

@@ -67,10 +67,30 @@ def fail_now(scenario: dict, state: dict, key: str) -> bool:
     return rule == "always" or (isinstance(rule, int) and count <= rule)
 
 
+def hang_if_asked(scenario: dict, state: dict, key: str) -> None:
+    """`hang: {"key": K, "call": n}`: the n-th call of K records this PID in hang.pid and sleeps, so a test can
+    kill the host tool at that exact step (and then this process, by the recorded PID)."""
+    rule = scenario.get("hang")
+    if not rule or rule.get("key") != key:
+        return
+    if bump(state, f"hang_{key}") == rule.get("call", 1):
+        save(state)
+        SCENARIO.with_name("hang.pid").write_text(str(os.getpid()), encoding="utf-8")
+        time.sleep(rule.get("seconds", 60))
+
+
 def gh(args: list[str], scenario: dict, state: dict) -> int:
     delay = scenario.get("delay_seconds", {}).get(" ".join(args[:2]))
     if delay:
         time.sleep(delay)
+    if args[:2] == ["repo", "edit"]:
+        hang_if_asked(scenario, state, f"edit_{option(args, '--visibility')}")
+    elif args[:2] == ["workflow", "run"]:
+        hang_if_asked(scenario, state, "dispatch")
+    elif args[:2] == ["run", "view"]:
+        hang_if_asked(scenario, state, "run_view")
+    elif args[:2] == ["auth", "status"]:
+        hang_if_asked(scenario, state, "auth")
     if args[:2] == ["auth", "status"]:
         return 0 if scenario.get("auth_ok", True) else 1
     if args[:2] == ["repo", "view"]:
@@ -81,7 +101,12 @@ def gh(args: list[str], scenario: dict, state: dict) -> int:
         if state["stale_reads"] > 0:
             state["stale_reads"] -= 1
             visibility = state["stale_value"]
-        print(json.dumps(fields(args, {"nameWithOwner": REPO, "visibility": visibility.upper()})))
+        record = {
+            "nameWithOwner": REPO,
+            "visibility": visibility.upper(),
+            "url": scenario.get("gh_url", f"https://github.com/{REPO}"),
+        }
+        print(json.dumps(fields(args, record)))
         return 0
     if args[:2] == ["repo", "edit"]:
         target = option(args, "--visibility")
@@ -112,6 +137,9 @@ def gh(args: list[str], scenario: dict, state: dict) -> int:
             "ours": True,
             "argv": args,
         }
+        if scenario.get("dispatch_fails_after_create"):
+            print("HTTP 502 after the run was created", file=sys.stderr)
+            return 1
         if scenario.get("dispatch_prints_url", True):
             print(f"https://github.com/{REPO}/actions/runs/{run_id}")
         return 0
@@ -169,6 +197,13 @@ def git(args: list[str], scenario: dict) -> int:
     if args[:2] == ["ls-files", "--"]:
         for path in scenario.get("tracked_forbidden", []):
             print(path)
+        return 0
+    if args[:3] == ["remote", "get-url", args[2] if len(args) > 2 else ""]:
+        print(scenario.get("remote_url", f"https://github.com/{REPO}.git"))
+        return 0
+    if args[:2] == ["log", "--all"]:
+        for sha in scenario.get("history_forbidden", []):
+            print(sha)
         return 0
     return 64
 
