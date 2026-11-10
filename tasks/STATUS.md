@@ -9,9 +9,11 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
 - **Done 2026-11-10 (later):** the user's answers recorded as decisions 31 to 47 and applied: scale-agnostic design, two input modes, three-column mapping CSV, Parquet or Arrow manifest with a separate apply script, automatic agent review, ground truth from the user's `dataset/` subset, generic GPU rules (VRAM baseline before and after, one or many GPUs, parallel), Parquet or Arrow everywhere, resumable stages, no brute force and no hand-written rules. The agy runner scripts are in `scripts/agy-runner/`.
 - **Not run:** no live Claude, Codex or agy worker was started in this layout; the hooks were rendered but not exercised in an interactive session; Codex and agy are not installed in the container that did the refactor.
 - **Done 2026-11-10 (spec pass):** [contracts](../contracts/README.md) is now the single data spec (occurrence vs content id, tables, outcome/flag/reason enums, `remove` computed only at export, manifest); [docs/execution.md](../docs/execution.md) defines run modes, shards, stage hash, resume, agent-review hand-off and the apply script; profiles rewritten (named VLM backends bound per role, export/apply/review blocks, no pending-user sentinels); decisions 61 to 74 recorded; finished agents are cleaned up (worktree, junk files, chat history).
-- **Next:** T-002 (a read-only environment script, run by the agent on the dev machine and by the user on the server; starts when the user approves its Step 0); T-003 (ground-truth scenarios) once `dataset/` is supplied.
-- **T-CI (GitHub Actions, decisions 75-77): not started.** No `.github/` exists. The toggle runs from the dev machine with the user's `gh` login (public, push, watch the run, private in a `finally` step) confirmed by the user (decision 80).
-- **Ground truth supplied 2026-11-11 (decision 80):** `dataset/real_dataset/`, Git-ignored: 43 concept folders, 936 images (jpg, webp, png), every folder has `info.txt`, 9 folders have several keywords on line 1, 4 folders hold 438 `*.ideogram.json` side files. T-003 waits for its Step 0 approval.
+- **In progress 2026-11-11 (user away, decision 78):** T-002 (`tools/env_report.py`, review round 1 fixed, delta retest running); T-KW (multi-keyword specs, decisions 79 and 81, reviewed and committed locally); T-003 documentation part (Step 0 approved, being written); T-CI (workflow by manual dispatch on `ubuntu-latest` and `windows-latest`, host tool for the visibility toggle, being built; no `.github/` pushed, no Actions run yet, repository private).
+- **Allowed while the user is away:** smoke tests on the dev GPU with the VRAM check before and after (decision 85); model downloads into the project (decision 82). **Not allowed yet:** pipeline code (the exact implementation command has not been sent), paid cloud calls, apply `--execute`.
+- **Dev machine baseline (Windows, 2026-11-11):** `tools/agent-workflow/tests` 3103 passed, 4 skipped, 2 failed (`test_pm_invariants.py::test_read_of_the_result_silences_it_until_it_changes`, `test_setup_project.py::test_apply_binds_a_copy_and_is_idempotent`); to fix after the first CI run (decision 77), with `ruff.toml` extending a missing root `pyproject.toml` and `gemini-review.ps1` not creating its results folder.
+- **Agent tooling on this machine:** hooks live (`.venv` created); Codex host setup present (quota 94 % of the week used until 2026-11-14); Antigravity read-only jobs work and the `agy-runner` account and `AgyRunner` task exist; the write guard blocks deleting finished Antigravity conversations outside the project root (conflict with decision 73, asked).
+- **Ground truth supplied 2026-11-11 (decision 80):** `dataset/real_dataset/`, Git-ignored: 43 concept folders, 936 images (jpg, webp, png), every folder has `info.txt`, 9 folders have several keywords on line 1, 4 folders hold 438 `*.ideogram.json` side files.
 - **Known gap:** no known-content hash list exists, so the pipeline has no CSAM hash screening (R-009); reports must say so.
 
 ## PM defaults in force, awaiting the user's explicit confirmation
@@ -24,5 +26,12 @@ Settled by experiments or by the implementing task, never asked: every profile v
 
 ## Questions waiting for the user
 
-1. Multi-keyword concepts (decision 79, not applied yet): how keywords map to tags and to verification, asked in chat 2026-11-11.
-2. Before any paid cloud call (VLM or teacher), the PM asks for the number of calls allowed and the API key file in `.secrets/` (decision 55).
+Asked in chat 2026-11-11:
+
+1. The exact implementation command and its task list (T-003 code part, T-005 to T-013c, T-013a; T-014 pilot on the dev GPU).
+2. A size limit for model downloads on the dev machine; gated models are skipped and reported.
+3. Paid cloud calls while the user is away: none unless a number of calls and a provider are given (decision 55).
+4. A path to a larger sample of real crawled data for the pilot, if any besides `dataset/real_dataset/`.
+5. Whether the write guard may allow deleting finished Antigravity conversations by exact ID (decision 73).
+
+PM proposals pending the user's review: the dev/test split by groups of folders that share a keyword (T-003); when two spellings differ only in case, the manifest uses the most frequent spelling (decision 83).
