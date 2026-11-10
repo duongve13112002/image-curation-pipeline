@@ -14,6 +14,7 @@ Task file: tasks/active/T-002-environment-report.md
 - **Scope:** may create `tools/env_report.py` and write `.tmp/T-002/`; the script runs read-only commands only (`nvidia-smi` is read-only and allowed once, after checking with the PM that no other session runs a GPU job). No decode benchmark, no VLM smoke test and no model load: those are T-002b.
 - **Run limit:** under 10 minutes; no downloads, no paid calls, no network, no model load.
 - **Trivial:** no.
+- **PM note 2026-11-11:** the user approved this Step 0 (decision 81). No PM-owned GPU job is running, so `nvidia-smi` may run once. The intended `data_root` is the default `data/` in the repository (measure the free disk of the repository's drive). `.venv` already exists (tooling test packages only); report it, change nothing.
 
 ## Task brief
 
