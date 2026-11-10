@@ -4,7 +4,7 @@ Kind: feature
 R-IDs: R-004, R-033, R-037, R-040
 Task file: tasks/active/T-005-profile-schema-loader.md
 Approach note: .tmp/T-005/approach-note.md
-Test sets: labelled synthetic profile fixtures written by the tests (valid, each refusal class, overlays); the two example profiles `configs/curation.example.yaml` and `configs/curation.dev.example.yaml` and the overlay `configs/overlays/k8s-minio-pvc.example.yaml` as real inputs; no image data
+Test sets: not applicable: no pipeline test suite exists yet, this task creates the first one and with it the class sets later briefs will name: the configs sweep (every shipped file under `configs/` is loaded by a test), `test_config_key_effect` (every profile key has an owner stage and changes that stage's view) and the schema drift test; inputs are labelled synthetic profile fixtures written by the tests plus the three shipped example files, no image data
 
 ## Brief header
 
@@ -35,6 +35,13 @@ Test sets: labelled synthetic profile fixtures written by the tests (valid, each
 5. VLM request roles are validated against `contracts/vlm-request.md` and `contracts/schemas/vlm_role.v0.schema.json` (one definition, no second copy that can drift).
 6. The configuration object is immutable, serialises canonically (stable key order, no floating-point surprises) and exposes a per-stage view so `docs/execution.md#stage-hash` can hash exactly the keys a stage reads.
 7. JSON Schema files for the profile, the decision record and the manifest are generated from, or tested against, the same definitions as the validator, so they cannot drift; a test proves it.
+
+## PM notes on the approach note (advice from a read-only scout; verify each item yourself)
+
+- The hazard map in `.tmp/T-005/approach-note.md` lists places where the example profiles, `contracts/README.md`, `contracts/vlm-request.md` and `contracts/schemas/vlm_role.v0.schema.json` disagree (overlay blocks, VLM role fields and enums, model fields, the literals `probed_at_start` and `none`, the path base, the mode-to-key mapping, keys without a stated validation rule). Step 0 must list every disagreement you confirm, each with one proposed resolution and the document that should change. Rule of precedence for your proposals: a user decision in `tasks/DECISIONS_INDEX.md` wins, then `contracts/`, then the stage documents, then the examples. A point that changes product meaning is a question, not a silent choice.
+- A key whose validation rule no document states gets its rule proposed in Step 0 from the owning stage document; where the stage document is silent, validate only type and presence and record the gap under `Noticed, not done` for the owning task (never invent a range).
+- `tools/agent-workflow/ruff.toml` extends a root `pyproject.toml` that does not exist yet, and `tools/ci/ruff.toml` has its own settings. Your root `pyproject.toml` must keep both lint commands working (run both once after creating it and report the result); do not edit those two files.
+- Multi-machine runs are not in scope, but nothing here may assume one process or one machine: the configuration object carries no process-local state and is safe to rebuild from the same files anywhere.
 
 ## Task brief
 
