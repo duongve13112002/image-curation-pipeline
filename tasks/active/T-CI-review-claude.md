@@ -91,3 +91,37 @@ Checked and sound (no finding): single `workflow_dispatch` trigger and `contents
 Counts: P0 0, P1 0, P2 1, P3 7 (F2-F8). Mutations: 0 added (3 probes used instead); `not_run`: real `gh`, the workflow on GitHub.
 
 PASS/FAIL: **FAIL** (F1, proven P2: after a crash the tool's own recovery command is refused for up to `stale_lock_seconds`).
+
+## Retest round 1 (delta `eb4bb9d..dea5fc8`, `tools/ci` + N099)
+
+Probes: `.tmp/T-CI-review/p/test_probe.py` (labelled; scratch copy of the new labelled fake; through `test_slot.py`): **21 passed**. Own mutants: 0 (probes used instead). Linux paths (`/proc`, `start_new_session`) and a real `gh`: `not_run` (Windows dev machine only).
+
+**Correction of my round-0 F4 text:** I wrote that `git log --all -- .secrets` was empty. That was a misreading: it prints one commit, and `git ls-files -- .secrets` prints one tracked file (`.secrets/README.md`, the `.gitignore` exception `!.secrets/README.md`). Counts only were read; no file was opened.
+
+### New finding
+
+**R1-1 · P2 · `tools/ci/ci_config.json` (`forbidden_tracked_paths: [".secrets"]`) with `gh_ci.py:442` and `:445`: the shipped configuration makes every real preflight (and `--dry-run`) refuse on this repository.**
+- Reproduction (read-only, counts): `git ls-files -- .secrets` → 1 line; `git log --all --format=%H -- .secrets` → 1 commit. Both checks then raise `Refused` ("tracked files under forbidden_tracked_paths…" first, line 443), exit 2, nothing changed. The tracked file is the intended `.secrets/README.md`, not a secret. The pre-existing `ls-files` check had the same flaw (I missed it in round 0); round 1's history check adds a second refusal.
+- Observed: the host tool cannot run its first real window as shipped. Expected: preflight passes on the clean repository. All tests use the fake git, so none shows it.
+- Minimal fix (config only, verified by me): `"forbidden_tracked_paths": [".secrets", ":(exclude).secrets/README.md"]` → `git ls-files` and `git log --all` both return 0 on this checkout (the validator accepts any non-empty string). Add one test that runs the two git commands of the shipped config against the real checkout (read-only) and expects empty output.
+
+### F1-F8 verification
+
+| # | Result | Evidence |
+| --- | --- | --- |
+| F1 | **fixed at the root** | Lock holds pid + creation time + token; `process_state` from `cli_worker` (loaded by path). Probes: dead holder at every phase (`switching-public`, `public`, `running` with and without `run_id`, `restoring`, `restore-failed`) → `ensure-private` exits 0, visibility private, state file and lock removed (6 passed); live holder (this process) → exit 2 with and without `--assume-lock-holder-gone`, no `repo edit`, lock kept; reused PID (own PID, creation time -5000 s) → treated as gone, exit 0; damaged lock → exit 2 and the message prints exactly `python tools/ci/gh_ci.py ensure-private --assume-lock-holder-gone`, with the flag exit 0 and private; lock of the old format → exit 0. Removal is rename-aside plus content compare, release only by token. Hook message names `ensure-private`. |
+| F2 | fixed | `dispatched` written before the call, `run_id` right after parse; probe (`run view` times out after dispatch): exit 5, private, run 1001 `cancel_requested: True`; the misleading "not dispatched by this invocation" log is replaced. |
+| F3 | fixed | `bound_repo` compares host and owner/name of `git remote get-url` and `gh repo view --json url`; `remote_slug` probes: scp-like with other case and `.git`, `ssh://…:22/…/` with trailing slash, `https://token@host`, host mismatch (refused), other repo (refused), three-segment path (refused), `C:/dir/repo` (refused). Fail-safe for ssh host aliases (refused, usability only). |
+| F4 | fixed as designed, but see R1-1 | `git log --all --format=%H -1 -- <paths>` is wired; a path with no history prints nothing (checked: `git log --all -1 -- nonexistent` → 0 lines). Repository with no commits: not run (`git init` is denied to workers); `rev-parse HEAD` fails first and preflight refuses (code path). |
+| F5 | fixed | probe: state file + live private → "left over… repository is private… Run `ensure-private` to clear it", no "PUBLIC". |
+| F6 | fixed | research rows R16-R33 and N099 additions; unverified items kept and marked assumption (R30-R33). I re-checked `gh run list`/`gh repo view` fields from `--help` (`url`, `nameWithOwner`, `visibility` present). |
+| F7 | fixed | `interrupt_guard` is installed before the state file and the public switch (first Ctrl-C raises once, later ones ignored; `restore` sets `SIG_IGN`); children start with `CREATE_NEW_PROCESS_GROUP` / `start_new_session`; `subprocess.run` still kills a timed-out or interrupted child (its own `except` path); no tool-owned child outlives the tool by code reading (POSIX not run). Lock takeover race is now rename-aside with restore-by-hard-link. |
+| F8 | fixed | `LOCK_ATTEMPTS`, `DISPATCH_EVENT`, exit codes, `GH_ENV` classified in code comments. |
+
+Item 2 checks: script start from the repository root and from an unrelated directory on Windows (`python …/gh_ci.py ensure-private`, 2 probes) → exit 0, so the `cli_worker` import by path works; `stale_lock_seconds`, `--break-stale-lock` and "break stale" appear nowhere in `tools/ci`, the hook or N099 (grep empty).
+
+Residual, not a finding (P3, accepted): the takeover of a moved-aside lock has a millisecond window between `rename` and the restoring `os.link` in which a third invocation can create its own lock, so two holders can briefly coexist; `run`'s preflight (unfinished-run refusal) is the second barrier. A first Ctrl-C landing between the end of the `try` body and the first line of `restore` (a few bytecodes) would still abort the restore.
+
+Verdict: F1-F3 and F5-F8 fixed at the root; F4 works but exposes R1-1.
+
+PASS/FAIL: **FAIL** (R1-1, proven P2: the shipped `forbidden_tracked_paths` refuses this repository, so the first real window cannot start; config-only fix verified).
