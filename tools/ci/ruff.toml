@@ -1,8 +1,14 @@
-# tools/ci: self-contained ruff settings (the repository has no root pyproject.toml). The formatter keeps code at
+# tools/ci: self-contained ruff settings (no `extend` of the root pyproject.toml). The formatter keeps code at
 # 110 columns; the line-length lint is off as in tools/agent-workflow/ruff.toml (long prose in docstrings).
+# The workflow and the self-check both run `ruff check tools/ci` from the project root (settings discovery).
 target-version = "py311"
 line-length = 110
 
 [lint]
 select = ["E", "F", "W", "I", "B", "UP"]
 extend-ignore = ["E501"]
+
+[lint.isort]
+# The modules of this tree, named so first-party detection does not depend on the project root ruff infers:
+# by discovery it is tools/ci, with `--config` it is the working directory (`ruff config src`, ruff 0.17.4).
+known-first-party = ["assert_public", "ci_config", "gh_ci", "conftest", "fake_cli"]

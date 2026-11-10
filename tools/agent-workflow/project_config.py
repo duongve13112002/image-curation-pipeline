@@ -59,7 +59,9 @@ class ProjectConfig:
         return [k for k, a in self.agents.items() if a.enabled]
 
 
-def _keys(obj: Any, where: str, required: set[str], optional: frozenset[str] = frozenset()) -> dict[str, Any]:
+def _keys(
+    obj: Any, where: str, required: set[str], optional: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ProjectConfigError(f"{where}: expected an object")
     present = {k for k in obj if not k.startswith("_")}
@@ -72,7 +74,9 @@ def _keys(obj: Any, where: str, required: set[str], optional: frozenset[str] = f
     return obj
 
 
-def _str(value: Any, where: str, *, pattern: re.Pattern[str] | None = None, nullable: bool = False) -> str | None:
+def _str(
+    value: Any, where: str, *, pattern: re.Pattern[str] | None = None, nullable: bool = False
+) -> str | None:
     if value is None and nullable:
         return None
     if not isinstance(value, str) or not value.strip():
@@ -101,15 +105,32 @@ def parse(data: Any, root: Path) -> ProjectConfig:
     top = _keys(
         data,
         REL_PATH,
-        {"schema_version", "project", "python", "git", "agents", "foreign_bindings", "foreign_scan_exclude"},
+        {
+            "schema_version",
+            "project",
+            "python",
+            "git",
+            "agents",
+            "foreign_bindings",
+            "foreign_scan_exclude",
+        },
     )
     if top["schema_version"] != SCHEMA_VERSION:
-        raise ProjectConfigError(f"schema_version: expected {SCHEMA_VERSION}, got {top['schema_version']!r}")
+        raise ProjectConfigError(
+            f"schema_version: expected {SCHEMA_VERSION}, got {top['schema_version']!r}"
+        )
     proj = _keys(top["project"], "project", {"name", "summary"})
     py = _keys(
         top["python"],
         "python",
-        {"min_version", "venv_dir", "src_dir", "package", "runtime_config_module", "runtime_config_loader"},
+        {
+            "min_version",
+            "venv_dir",
+            "src_dir",
+            "package",
+            "runtime_config_module",
+            "runtime_config_loader",
+        },
     )
     git = _keys(top["git"], "git", {"default_branch", "integration_branch"})
     agents_raw = _keys(top["agents"], "agents", set(AGENT_KEYS))
@@ -125,11 +146,15 @@ def parse(data: Any, root: Path) -> ProjectConfig:
             name=key,
             enabled=item["enabled"],
             cli=str(_str(item["cli"], f"{where}.cli")),
-            runner_scripts_dir=_relpath(runner, f"{where}.runner_scripts_dir") if runner is not None else None,
+            runner_scripts_dir=_relpath(runner, f"{where}.runner_scripts_dir")
+            if runner is not None
+            else None,
         )
     version = str(_str(py["min_version"], "python.min_version", pattern=_VERSION))
     major, minor = (int(p) for p in version.split("."))
-    module = _str(py["runtime_config_module"], "python.runtime_config_module", pattern=_IDENT, nullable=True)
+    module = _str(
+        py["runtime_config_module"], "python.runtime_config_module", pattern=_IDENT, nullable=True
+    )
     package = _str(py["package"], "python.package", pattern=_IDENT, nullable=True)
     if module is not None and package is None:
         raise ProjectConfigError("python.runtime_config_module needs python.package")
@@ -142,9 +167,13 @@ def parse(data: Any, root: Path) -> ProjectConfig:
         src_dir=_relpath(py["src_dir"], "python.src_dir"),
         package=package,
         runtime_config_module=module,
-        runtime_config_loader=str(_str(py["runtime_config_loader"], "python.runtime_config_loader", pattern=_IDENT)),
+        runtime_config_loader=str(
+            _str(py["runtime_config_loader"], "python.runtime_config_loader", pattern=_IDENT)
+        ),
         default_branch=str(_str(git["default_branch"], "git.default_branch", pattern=_BRANCH)),
-        integration_branch=str(_str(git["integration_branch"], "git.integration_branch", pattern=_BRANCH)),
+        integration_branch=str(
+            _str(git["integration_branch"], "git.integration_branch", pattern=_BRANCH)
+        ),
         agents=agents,
         foreign_bindings=_str_list(top["foreign_bindings"], "foreign_bindings"),
         foreign_scan_exclude=tuple(
@@ -169,4 +198,6 @@ def load(root: Path | None = None) -> ProjectConfig:
 
 if __name__ == "__main__":
     cfg = load()
-    print(f"{cfg.name}: agents={cfg.enabled_agents} package={cfg.package} branch={cfg.integration_branch}")
+    print(
+        f"{cfg.name}: agents={cfg.enabled_agents} package={cfg.package} branch={cfg.integration_branch}"
+    )

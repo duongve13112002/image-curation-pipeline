@@ -55,7 +55,9 @@ HARMLESS = [
 AGY_LIB = ROOT / "scripts" / "agy-runner" / "agy-lib.ps1"
 # The Windows runner scripts are not part of every checkout (`setup_project.py check` reports them missing); the
 # tests that compare against the runner's own lint skip without them, the pure rewrite tests still run.
-needs_runner = pytest.mark.skipif(not AGY_LIB.exists(), reason="scripts/agy-runner/agy-lib.ps1 is not in this checkout")
+needs_runner = pytest.mark.skipif(
+    not AGY_LIB.exists(), reason="scripts/agy-runner/agy-lib.ps1 is not in this checkout"
+)
 
 
 def lint_patterns() -> list[tuple[str, re.Pattern[str]]]:

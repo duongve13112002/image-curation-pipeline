@@ -8,8 +8,9 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-import gh_ci
 import pytest
+
+import gh_ci
 from conftest import HEAD, OTHER, Env
 
 Make = Callable[..., Env]

@@ -11,12 +11,13 @@ import sys
 import time
 from collections.abc import Callable
 
-import ci_config
-import gh_ci
 import pytest
-from conftest import CI_DIR, Env
 from hypothesis import given
 from hypothesis import strategies as st
+
+import ci_config
+import gh_ci
+from conftest import CI_DIR, Env
 
 Make = Callable[..., Env]
 GH_CI = CI_DIR / "gh_ci.py"

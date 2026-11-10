@@ -443,7 +443,9 @@ def _brief_findings(
 ) -> list[Finding]:
     findings: list[Finding] = []
     if footer is None or not footer.strip():
-        message = ".agents/policy/AGENT_BRIEF_FOOTER.md could not be read: the footer cannot be checked"
+        message = (
+            ".agents/policy/AGENT_BRIEF_FOOTER.md could not be read: the footer cannot be checked"
+        )
         findings.append(Finding("footer", 1, message))
     elif _clean(footer) not in _clean(text):
         message = "the brief does not carry .agents/policy/AGENT_BRIEF_FOOTER.md verbatim"
@@ -543,7 +545,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--footer",
         type=Path,
-        default=Path(__file__).resolve().parents[2] / ".agents" / "policy" / "AGENT_BRIEF_FOOTER.md",
+        default=Path(__file__).resolve().parents[2]
+        / ".agents"
+        / "policy"
+        / "AGENT_BRIEF_FOOTER.md",
         help="footer file compared with --brief (default: .agents/policy/AGENT_BRIEF_FOOTER.md of this checkout)",
     )
     args = parser.parse_args(argv)

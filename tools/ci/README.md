@@ -8,7 +8,7 @@ GitHub Actions CI ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)) r
 | `ci_config.json`, `ci_config.py` | Every setting, all required, unknown keys refused, paths kept inside the project root |
 | `assert_public.py` | First check of each job: REST `GET /repos/{GITHUB_REPOSITORY}` with the automatic token; fails unless `visibility` is `public` |
 | `tests/` | Tests; `tests/fake_cli.py` is the labelled fake `gh`/`git` |
-| `ruff.toml` | Lint settings of this tree |
+| `ruff.toml` | Lint settings of this tree, self-contained; first-party modules named explicitly so `ruff check tools/ci` (discovery, as the workflow and the self-check run it) and `ruff check --config tools/ci/ruff.toml tools/ci` agree |
 
 ## Use
 

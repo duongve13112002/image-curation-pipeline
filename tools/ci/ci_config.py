@@ -90,6 +90,8 @@ def contained_path(raw: Any, key: str, root: Path) -> Path:
     """Resolve a root-relative path (after links) and refuse anything outside the root."""
     if not isinstance(raw, str) or not raw:
         raise ConfigError(f"{key}: expected a non-empty relative path")
+    if "\0" in raw:  # no file system path holds NUL; os.path functions raise ValueError on it
+        raise ConfigError(f"{key}: contains a NUL character")
     candidate = Path(raw)
     if candidate.is_absolute() or candidate.drive or candidate.anchor:
         raise ConfigError(f"{key}: must be relative to the project root")

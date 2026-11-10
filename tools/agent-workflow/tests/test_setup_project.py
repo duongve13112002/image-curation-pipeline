@@ -38,7 +38,9 @@ def copy(tmp_path: Path) -> Path:
     shutil.copytree(
         ROOT,
         target,
-        ignore=shutil.ignore_patterns(".venv*", ".git", ".tmp", "__pycache__", ".pytest_cache", "settings.local.json"),
+        ignore=shutil.ignore_patterns(
+            ".venv*", ".git", ".tmp", "__pycache__", ".pytest_cache", "settings.local.json"
+        ),
         symlinks=True,
     )
     return target
@@ -57,7 +59,11 @@ def test_apply_binds_a_copy_and_is_idempotent(copy: Path) -> None:
     assert any("batch_branch = batch/next" in d for d in done)
     assert any(d.startswith("rendered") for d in done)
     settings = (copy / sp.SETTINGS_LOCAL).read_text(encoding="utf-8")
-    assert copy.as_posix() in settings and "<PROJECT_ROOT>" not in settings and "_comment" not in settings
+    assert (
+        copy.as_posix() in settings
+        and "<PROJECT_ROOT>" not in settings
+        and "_comment" not in settings
+    )
     assert _fails(sp.run_checks(copy, run_cli=False)) == []
 
     again, skipped = sp.apply(copy, force_settings=False)
@@ -67,8 +73,14 @@ def test_apply_binds_a_copy_and_is_idempotent(copy: Path) -> None:
 def test_settings_from_another_checkout_are_refused_until_forced(copy: Path) -> None:
     sp.apply(copy, force_settings=False)
     path = copy / sp.SETTINGS_LOCAL
-    path.write_text(path.read_text(encoding="utf-8").replace(copy.as_posix(), "D:/old/other-project"), encoding="utf-8")
-    assert any("another checkout" in f for f in _fails(sp.check_claude_settings(copy, project_config.load(copy))))
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(copy.as_posix(), "D:/old/other-project"),
+        encoding="utf-8",
+    )
+    assert any(
+        "another checkout" in f
+        for f in _fails(sp.check_claude_settings(copy, project_config.load(copy)))
+    )
     _, skipped = sp.apply(copy, force_settings=False)
     assert any("--force-settings" in s for s in skipped)
     sp.apply(copy, force_settings=True)
@@ -82,7 +94,9 @@ def test_previous_project_tokens_are_found_outside_excluded_paths(copy: Path) ->
     (copy / "tasks" / "archive" / "old.md").write_text(f"{token}\n", encoding="utf-8")
     files = [copy / "docs" / "leftover.md", copy / "tasks" / "archive" / "old.md"]
     failures = _fails(sp.check_foreign(copy, cfg, files))
-    assert len(failures) == 1 and "docs/leftover.md:1" in failures[0] and "archive" not in failures[0]
+    assert (
+        len(failures) == 1 and "docs/leftover.md:1" in failures[0] and "archive" not in failures[0]
+    )
 
 
 def test_dead_links_are_found_but_fenced_and_external_links_are_not(tmp_path: Path) -> None:
@@ -108,7 +122,9 @@ def test_a_skill_without_matching_frontmatter_fails(copy: Path) -> None:
     skill = copy / sp.SKILLS_SRC / "broken"
     skill.mkdir()
     (skill / "SKILL.md").write_text("---\nname: other\n---\nbody\n", encoding="utf-8")
-    assert any("broken: frontmatter" in f for f in _fails(sp.check_skills(copy, project_config.load(copy))))
+    assert any(
+        "broken: frontmatter" in f for f in _fails(sp.check_skills(copy, project_config.load(copy)))
+    )
 
 
 @pytest.mark.parametrize(

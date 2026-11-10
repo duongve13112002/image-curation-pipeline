@@ -15,9 +15,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 import ci_config
 import gh_ci
-import pytest
 from conftest import CI_DIR
 
 ROOT = CI_DIR.parents[1]

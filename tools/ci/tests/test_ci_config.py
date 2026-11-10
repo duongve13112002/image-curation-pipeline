@@ -6,11 +6,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-import ci_config
 import pytest
-from conftest import CI_DIR, base_config
 from hypothesis import given
 from hypothesis import strategies as st
+
+import ci_config
+from conftest import CI_DIR, base_config
 
 NUMERIC = [
     "command_timeout_seconds",
@@ -59,6 +60,10 @@ def test_missing_key_is_refused(key: str, tmp_path: Path) -> None:
         ("forbidden_tracked_paths", ".secrets"),
         ("forbidden_tracked_paths", [""]),
         ("forbidden_tracked_paths", []),
+        ("forbidden_tracked_paths", ["keys\0x"]),
+        ("forbidden_tracked_paths", ["keys", ":(exclude)keys/\0"]),
+        ("state_file", "state\0.json"),
+        ("lock_file", "lock\0"),
         ("forbidden_tracked_paths", ["."]),
         ("forbidden_tracked_paths", ["../outside"]),
         ("forbidden_tracked_paths", ["/abs"]),

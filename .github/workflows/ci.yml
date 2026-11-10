@@ -51,11 +51,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python tools/ci/assert_public.py --timeout 30
 
-      - name: Install the tooling test profile
+      # requirements-cpu.txt includes requirements-tooling.txt: one install step, one list.
+      - name: Install the CPU test profile
         id: install
         if: ${{ !cancelled() && steps.public.outcome == 'success' }}
         shell: bash
-        run: python -m pip install -r requirements-tooling.txt
+        run: python -m pip install -r requirements-cpu.txt
+
+      # pytest creates --basetemp but not its missing parents, and .tmp/ is not part of the checkout.
+      - name: Create the test scratch directory
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: mkdir -p .tmp/ci
 
       - name: Tests of tools/agent-workflow
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
@@ -66,6 +73,35 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
         run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/ci tools/ci/tests
+
+      # The package is not installed: pytest finds src/ through `pythonpath` in pyproject.toml, mypy through its
+      # `mypy_path`, and the module entry point through PYTHONPATH=src (as tests/profile runs it).
+      - name: Tests of tests/profile
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/profile tests/profile
+
+      - name: ruff check src tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: ruff check src tests
+
+      - name: ruff format --check src tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: ruff format --check src tests
+
+      - name: mypy (settings of pyproject.toml)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -m mypy
+
+      - name: Schema drift of contracts/schemas
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        env:
+          PYTHONPATH: src
+        run: python -B -m curation.profile.export --dir contracts/schemas --check
 
       - name: ruff check tools/agent-workflow
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}

@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 import yaml
+
 from conftest import CI_DIR, REPO_ROOT
 
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -81,9 +82,29 @@ def test_every_run_step_names_its_shell(workflow: dict[Any, Any]) -> None:
 
 
 def test_tests_run_through_the_slot_limiter(workflow: dict[Any, Any]) -> None:
-    pytest_steps = [s["run"] for s in steps(workflow) if "pytest" in s.get("run", "")]
-    assert len(pytest_steps) == 2
+    runs = [s.get("run", "") for s in steps(workflow)]
+    pytest_steps = [r for r in runs if "pytest" in r]
     assert all(r.startswith("python -B tools/agent-workflow/test_slot.py -- ") for r in pytest_steps)
+    # The whole suite (decision 77): each test tree once, the last argument of its step.
+    assert sorted(r.split()[-1] for r in pytest_steps) == [
+        "tests/profile",
+        "tools/agent-workflow/tests",
+        "tools/ci/tests",
+    ]
+    basetemps = [r.split("--basetemp ", 1)[1].split()[0] for r in pytest_steps]
+    assert len(set(basetemps)) == len(basetemps) and all(b.startswith(".tmp/ci/") for b in basetemps)
+    # pytest creates --basetemp but not its parents, and .tmp/ is not in a fresh checkout.
+    assert runs.index("mkdir -p .tmp/ci") < runs.index(pytest_steps[0])
+
+
+def test_pipeline_checks_use_the_root_settings(workflow: dict[Any, Any]) -> None:
+    by_run = {s.get("run", ""): s for s in steps(workflow)}
+    for command in ("ruff check src tests", "ruff format --check src tests", "python -m mypy"):
+        assert command in by_run, command
+    drift = by_run["python -B -m curation.profile.export --dir contracts/schemas --check"]
+    assert drift["env"] == {"PYTHONPATH": "src"}  # the package is not installed
+    assert any(r == "python -m pip install -r requirements-cpu.txt" for r in by_run)
+    assert not any("requirements-tooling.txt" in r for r in by_run)  # one list, reached through -r
 
 
 # ---- assert_public.py against a local HTTP server (no external network) ---------------------------------------

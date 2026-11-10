@@ -338,6 +338,57 @@ Checks (real output):
 - **What must not be repeated:** relative `.venv/Scripts/python.exe` from Git Bash (use the absolute path); assuming a visibility field in the `github` context; binding a run by "latest".
 - **Not run:** the workflow on GitHub (`not_run`: needs the PM window); full `tools/agent-workflow/tests` (`not_run`: worktree rule, CI covers it); mypy on the new files (`not_run`: not in the done check).
 
+## T-CI-2
+
+Step 0 (plan approved by the PM): unknowns: how `tests/profile` and the entry point find `src` (answer: pytest `pythonpath`, mypy `mypy_path`, `PYTHONPATH=src` for `-m`), which line length the agent tooling tree was formatted with (measured), why the two `ruff check tools/ci` invocations disagree (verified). Plan: wire T-005, measure and pin the agent-workflow ruff settings, pin first-party modules in `tools/ci/ruff.toml`, refuse NUL, then run every workflow command locally as written. Finish line: the table below, all lint and test steps green except listed defects of untouched code.
+
+Progress: S1 measured line lengths, fixed both ruff settings, NUL refusal; S2 workflow wired, every step run locally (found and fixed a missing `.tmp/ci` parent for `--basetemp`); S3 docs, table.
+
+### Item results
+
+1. **T-005 wired:** one install step `python -m pip install -r requirements-cpu.txt` (it `-r`-includes `requirements-tooling.txt`); new steps `Tests of tests/profile`, `ruff check src tests`, `ruff format --check src tests`, `python -m mypy`, schema drift `python -B -m curation.profile.export --dir contracts/schemas --check` with step `env: PYTHONPATH: src`, all with `!cancelled() && steps.install.outcome == 'success'`; no install of the project (`pyproject.toml` locates `src` by pytest `pythonpath = ["src"]` and mypy `mypy_path`; `tests/profile/test_canonical_and_cli.py` runs `-m curation.profile` with `PYTHONPATH=src`). Defect found by the class sweep and fixed: `--basetemp .tmp/ci/<x>` fails with `INTERNALERROR> FileNotFoundError` when `.tmp/ci` is missing (fresh checkout): new step `mkdir -p .tmp/ci` before the tests.
+2. **Agent tooling ruff settings** (ruff 0.17.4, `ruff format --check --isolated --target-version py311 --line-length N tools/agent-workflow`, files that would change of 82): 79 → 78, 88 → 76, 96 → 70, 98 → 63, 99 → 48, **100 → 8**, 101 → 43, 102 → 56, 104 → 62, 110 → 67, 120 → 70, 130 → 71, 140 → 72. `tools/agent-workflow/ruff.toml` is now self-contained at 100 (no `extend`; root rules E,F,W,I,B,UP minus E501). Reformatted with `ruff format` (formatting only, LF kept): `brief_lint.py`, `cli_worker.py`, `project_config.py`, `run_approval_gate.py`, `setup_project.py` (522 → 818 lines: long collapsed lines split), `tests/test_agy_sanitize.py`, `tests/test_setup_project.py`, `tests/test_standing_rules.py`. The agent-workflow suite after it: the same 2 baseline failures, 3103 passed.
+3. **`ruff check tools/ci` disagreement:** PM's guess verified (`ruff config src`, ruff 0.17.4: `src` defaults to the directory of the nearest settings file and its `src`; "If a configuration file is explicitly provided (e.g., via the `--config` command-line flag), the current working directory will be considered the project root"). So by discovery `ci_config`/`gh_ci` are first-party (root `tools/ci`), with `--config` from the project root they are third-party. A `src` value cannot satisfy both; fix: `[lint.isort] known-first-party = ["assert_public", "ci_config", "gh_ci", "conftest", "fake_cli"]` (the tree's own modules, protocol-bound to the file layout); imports re-sorted by `ruff check --fix`. Both invocations: `All checks passed!`. Self-check now uses the workflow's invocation (`ruff check tools/ci`, `ruff format --check tools/ci`).
+4. **R2-1:** `contained_path` refuses a NUL character with `ConfigError` (`{key}: contains a NUL character`); tests in `test_bad_value_is_refused` for `forbidden_tracked_paths` (plain and exclusion), `state_file`, `lock_file`.
+5. **Known red steps:** listed in the table.
+
+### Workflow steps run locally (done check)
+
+Run by `.tmp/T-CI-2/steps.py`: each `run:` read from `ci.yml`, run from the project root with Git for Windows bash `--noprofile --norc -eo pipefail -c`, the job `env`, the step `env`, `.venv/Scripts` first on PATH (as setup-python + pip on a runner), `TEMP`/`TMP` under `.tmp/T-CI-2/`. Outputs: `.tmp/T-CI-2/steps.txt`, `steps-tests.txt`. Windows 11, Python 3.12.10 (.venv); Linux and Python 3.11 `not_run` (no such interpreter or OS here; CI covers them).
+
+| # | Step | Command | Local result |
+| --- | --- | --- | --- |
+| 1-2 | checkout, setup-python | `uses:` actions | not runnable locally (runner actions) |
+| 3 | Require a public repository | `python tools/ci/assert_public.py --timeout 30` | not run: needs a runner (`GITHUB_API_URL`, `GITHUB_REPOSITORY`, the job token); its tests use a local HTTP server |
+| 4 | Install the CPU test profile | `python -m pip install -r requirements-cpu.txt` | ran `… install --dry-run --no-index -r requirements-cpu.txt` (no network, no change): exit 0, all requirements already satisfied |
+| 5 | Create the test scratch directory | `mkdir -p .tmp/ci` | exit 0 |
+| 6 | Tests of tools/agent-workflow | `python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/agent-workflow tools/agent-workflow/tests` | exit 1: `2 failed, 3103 passed, 4 skipped in 160.05s`: `test_pm_invariants.py::test_read_of_the_result_silences_it_until_it_changes`, `test_setup_project.py::test_apply_binds_a_copy_and_is_idempotent` (the known baseline, code not touched by this task; a later task) |
+| 7 | Tests of tools/ci | same with `--basetemp .tmp/ci/ci tools/ci/tests` | exit 0 after the test fix: `210 passed in 36.64s` (first run `1 failed`: `test_tests_run_through_the_slot_limiter` pinned two pytest steps; now checks the three trees, distinct basetemps under `.tmp/ci/`, and the `mkdir` step first) |
+| 8 | Tests of tests/profile | same with `--basetemp .tmp/ci/profile tests/profile` | exit 0: `611 passed, 1 skipped in 46.51s` |
+| 9 | ruff check src tests | `ruff check src tests` | `All checks passed!` |
+| 10 | ruff format --check src tests | `ruff format --check src tests` | `27 files already formatted` |
+| 11 | mypy | `python -m mypy` | `Success: no issues found in 27 source files` |
+| 12 | Schema drift | `python -B -m curation.profile.export --dir contracts/schemas --check` (`PYTHONPATH=src`) | exit 0, no output |
+| 13 | ruff check tools/agent-workflow | `ruff check tools/agent-workflow` | `All checks passed!` |
+| 14 | ruff format --check tools/agent-workflow | `ruff format --check tools/agent-workflow` | `82 files already formatted` |
+| 15 | ruff check tools/ci | `ruff check tools/ci` | `All checks passed!` |
+| 16 | ruff format --check tools/ci | `ruff format --check tools/ci` | `12 files already formatted` |
+| 17 | Decision applied markers | `python -B -I tools/agent-workflow/decisions_applied.py check` | exit 0: `rows from 1: 92; applied 91; pending 1 (91); bad 0` |
+| 18 | Settings and docs drift | `python -B -I tools/agent-workflow/settings_drift.py` | exit 0: `0 drift(s)` |
+| 19 | Line endings | `python -B -I tools/agent-workflow/eol_check.py` | exit 0: `eol_check: clean` |
+| 20 | Unique note and decision ids | `python -B -I tools/agent-workflow/doc_id_unique.py` | exit 0: `0 duplicate id(s)` |
+
+Local deviation, steps 6-8 only: the inner `python` after `test_slot.py --` was given as the absolute `.venv/Scripts/python.exe`. As written it resolved to the base `Python312\python.exe` (`No module named pytest`): `test_slot.py` uses `subprocess.call(command)`, and on Windows the `.venv` `python.exe` launcher starts the base interpreter, whose directory `CreateProcess` searches before `PATH` (Microsoft `CreateProcess` search order: documented; the launcher behaviour: experiment here). On a runner `python` is setup-python's real interpreter, the one pip installed into, so the line stays as written there (assumption until the first window).
+
+Configuration audit: no user value added. New retained literals: `known-first-party` module names (artifact-bound: this tree's file names), `line-length = 100` (artifact-bound: the measured width the tree is formatted with), `.tmp/ci` (artifact-bound: the workflow's scratch root, stated once), the NUL check (safety-bound: no path may contain NUL).
+
+Noticed, not done:
+- `pyproject.toml` line 2 still says `tools/agent-workflow/ruff.toml extends this file`; it no longer does (T-005 owns the file).
+- `test_slot.py` resolves its command through `CreateProcess` on Windows, so `-- python …` under a `.venv` launcher picks the base interpreter; passing `sys.executable` or resolving with `shutil.which` would fix local runs (tooling task).
+- The 2 baseline failures of `tools/agent-workflow/tests` stay red in CI until their task.
+
+Handoff (T-CI-2): **Current status:** done check met; nothing run on GitHub, no Git writes. **What was already done:** items 1-5, table above. **What the next agent must do:** PM: commit; the first window will show Linux and Python 3.11 results and steps 3-4 for real. **What must not be repeated:** self-checks with `--config` while the workflow uses discovery; a `--basetemp` whose parent may be missing.
+
 ## AUTO PROGRESS 2026-11-11T01:14:37+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline):

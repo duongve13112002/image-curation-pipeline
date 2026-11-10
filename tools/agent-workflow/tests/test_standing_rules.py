@@ -75,7 +75,9 @@ def test_injects_peer_rules_then_the_whole_list(hook, monkeypatch, capsys) -> No
 
 def test_over_budget_is_loud_and_not_cut(hook, monkeypatch, capsys, tmp_path: Path) -> None:
     lines = [f"S{n:02d} | rule {'x' * 40} | source | remembered only" for n in range(1, 21)]
-    (tmp_path / ".agents" / "policy" / "USER_STANDING_RULES.md").write_text("\n".join(lines), encoding="utf-8")
+    (tmp_path / ".agents" / "policy" / "USER_STANDING_RULES.md").write_text(
+        "\n".join(lines), encoding="utf-8"
+    )
     text = run(hook, monkeypatch, capsys, {})
     assert text.startswith("[standing_rules] OVER BUDGET: .agents/policy/USER_STANDING_RULES.md")
     assert all(line in text for line in lines)  # uncut, down to the last rule
@@ -99,7 +101,10 @@ def test_missing_files_warn_and_do_not_crash(hook, monkeypatch, capsys, tmp_path
     assert "Peer rules" in text  # the other file still goes out
     (tmp_path / ".agents" / "policy" / "AGENT_PEER_RULES.md").unlink()
     text = run(hook, monkeypatch, capsys, {})
-    assert "MISSING: .agents/policy/AGENT_PEER_RULES.md" in text and "MISSING: .agents/policy/USER_STANDING_RULES.md" in text
+    assert (
+        "MISSING: .agents/policy/AGENT_PEER_RULES.md" in text
+        and "MISSING: .agents/policy/USER_STANDING_RULES.md" in text
+    )
 
 
 def test_unreadable_budget_file_warns_but_still_injects(

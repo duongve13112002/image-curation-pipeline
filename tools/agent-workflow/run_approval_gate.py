@@ -154,9 +154,13 @@ def resolve_values(root: Path, profile: str) -> dict[str, Any]:
         sys.path.insert(0, src)
     module = binding.runtime_config_module
     try:
-        load_runtime_settings = getattr(importlib.import_module(module), binding.runtime_config_loader)
+        load_runtime_settings = getattr(
+            importlib.import_module(module), binding.runtime_config_loader
+        )
     except (ImportError, AttributeError) as exc:
-        raise GateError(f"{module}.{binding.runtime_config_loader} is not importable from {src}: {exc}") from exc
+        raise GateError(
+            f"{module}.{binding.runtime_config_loader} is not importable from {src}: {exc}"
+        ) from exc
     try:
         resolved = load_runtime_settings(profile, root)
     except Exception as exc:  # ConfigurationError and friends: the profile itself is the problem

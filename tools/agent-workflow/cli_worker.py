@@ -457,7 +457,9 @@ def lint_gate(command: str, name: str, message: str, waive: str | None) -> None:
         task_text, extra = lint.task_file_findings(message, ROOT) if full else (None, [])
         footer = None
         with contextlib.suppress(OSError):
-            footer = (ROOT / ".agents" / "policy" / "AGENT_BRIEF_FOOTER.md").read_text(encoding="utf-8-sig")
+            footer = (ROOT / ".agents" / "policy" / "AGENT_BRIEF_FOOTER.md").read_text(
+                encoding="utf-8-sig"
+            )
         findings = lint.lint_message(message, full=full, footer=footer, task_file_text=task_text)
         findings = sorted([*findings, *extra], key=lambda f: (f.line, f.rule))
     except Exception as exc:  # a broken linter must not stop the PM; the gap is visible and logged
