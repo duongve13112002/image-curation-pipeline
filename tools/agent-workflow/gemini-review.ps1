@@ -15,6 +15,7 @@ $ErrorActionPreference = 'Stop'
 # Project root = two levels above this script (tools/agent-workflow/).
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 . (Join-Path $root 'scripts\agy-runner\agy-lib.ps1')
+. (Join-Path $PSScriptRoot 'agy-record.ps1')
 $ws = Join-Path $root ".tmp\agy-work\$Workspace"
 if (-not (Test-Path -LiteralPath $ws -PathType Container)) { throw "Workspace missing: $Workspace" }
 $prompt = [IO.File]::ReadAllText((Join-Path $root $PromptPath))
@@ -35,6 +36,7 @@ $rules = ' Rules of this run: read only files in this folder; you cannot write f
 $agy = (Get-Command agy).Source
 $jsonPath = Join-Path $results "$JobId.json"
 $errPath = Join-Path $results "$JobId.stderr.txt"
+$started = (Get-Date).ToUniversalTime().ToString('o')
 Push-Location -LiteralPath $ws
 # Windows PowerShell 5.1 turns native stderr into terminating errors under 'Stop'.
 $ErrorActionPreference = 'Continue'
@@ -47,6 +49,8 @@ try {
 $ErrorActionPreference = 'Stop'
 [IO.File]::WriteAllText($jsonPath, ($out -join "`n"), (New-Object Text.UTF8Encoding $false))
 [IO.File]::WriteAllText((Join-Path $results "$JobId.done"), "exit $code`n")
+# Decision 91: one ledger event per finished job for agy_purge.py; a failure is one warning, the exit code is the job's.
+Record-AgyJob -Python (Join-Path $root '.venv\Scripts\python.exe') -JobId $JobId -Workspace $Workspace -Started $started
 $reason = $null
 try { $reply = ($out -join "`n") | ConvertFrom-Json } catch { $reply = $null; $reason = 'reply is not JSON' }
 if (-not $reason) {
@@ -64,3 +68,4 @@ if ($reason) {
     exit 2
 }
 Write-Host "DONE $JobId -> $jsonPath"
+exit 0

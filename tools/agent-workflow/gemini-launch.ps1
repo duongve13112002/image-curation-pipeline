@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 # Project root = two levels above this script (tools/agent-workflow/).
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 . (Join-Path $root 'scripts\agy-runner\agy-lib.ps1')
+. (Join-Path $PSScriptRoot 'agy-record.ps1')
 Assert-AgyExpectFile -ExpectFile $ExpectFile
 $notice = Get-AgyExpectFileNotice -ExpectFile $ExpectFile -Explicit $PSBoundParameters.ContainsKey('ExpectFile')
 if ($notice) { Write-Host $notice }
@@ -41,14 +42,20 @@ foreach ($suffix in '.done', '.json', '.stderr.txt') {
 # invoke-job copies the prompt file, so the suffixed prompt goes to a temporary file that is removed afterwards.
 $sent = Join-Path $root ".tmp\agy-jobs\suffixed-$JobId.md"
 [IO.File]::WriteAllText($sent, (Add-AgyReviewSuffix -Prompt $prompt), (New-Object Text.UTF8Encoding $false))
+$started = (Get-Date).ToUniversalTime().ToString('o')
 try {
     & (Join-Path $root 'scripts\agy-runner\invoke-job.ps1') -Workspace $Workspace -PromptPath $sent -JobId $JobId -TimeoutMinutes $TimeoutMinutes -Conversation $Conversation -TaskName $TaskName -ExpectFile $ExpectFile
     $code = $LASTEXITCODE
 } finally {
     Remove-Item -LiteralPath $sent -Force -ErrorAction SilentlyContinue
 }
+# Decision 91: one ledger line per finished job for agy_purge.py (an unfinished job has no result to record).
+if (Test-Path -LiteralPath (Join-Path $root ".tmp\agy-work\_results\$JobId.done")) {
+    Record-AgyJob -Python (Join-Path $root '.venv\Scripts\python.exe') -JobId $JobId -Workspace $Workspace -Started $started
+}
 if ($code) {
     $quota = Get-AgyQuotaNotice -StderrPath (Join-Path $root ".tmp\agy-work\_results\$JobId.stderr.txt")
     if ($quota) { Write-Host $quota }
     exit $code
 }
+exit 0

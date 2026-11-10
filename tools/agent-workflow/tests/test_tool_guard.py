@@ -211,6 +211,19 @@ WRITE_CASES = [
     # Allowlisted directories themselves are not writable: `runs/` holds run evidence.
     ("X-W50", "Bash", "rm -rf runs", "B"),
     ("X-W51", "PowerShell", "Remove-Item -Recurse -Force .tmp", "B"),
+    # Decision 91: the Antigravity store stays undeletable from a shell; agy_purge.py is the only way.
+    (
+        "D91-01",
+        "Bash",
+        "rm -rf ~/.gemini/antigravity-cli/brain/75e025ce-694e-4c75-91b1-3dbf6e12d54d",
+        "B",
+    ),
+    (
+        "D91-02",
+        "PowerShell",
+        "Remove-Item -Recurse -Force $HOME\\.gemini\\antigravity-cli\\conversations\\x.db",
+        "B",
+    ),
     (
         "X-W39",
         "Bash",
