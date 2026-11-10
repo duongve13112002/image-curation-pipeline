@@ -627,13 +627,19 @@ def test_status_shows_whether_the_worker_process_is_alive(
 def test_a_live_lock_owner_is_never_broken_however_old_the_lock(
     reg: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cw.LOCK.write_text(f"{os.getpid()} tok", encoding="ascii")
+    # The lock names this process and its real creation time, as every current lock does. A legacy lock without a
+    # time is judged against the machine's boot time, so on a freshly booted CI runner an old legacy lock is
+    # rightly broken; that case has its own tests with a boot-time double (test_cli_worker_identity.py).
+    created = cw.process_start(os.getpid())
+    assert created is not None
+    held = f"{os.getpid()} tok {created!r}"
+    cw.LOCK.write_text(held, encoding="ascii")
     old = time.time() - 10 * cw.STALE_LOCK_SECONDS
     os.utime(cw.LOCK, (old, old))
     monkeypatch.setattr(cw.time, "sleep", lambda _s: None)
     with pytest.raises(SystemExit, match=f"owner pid {os.getpid()}"), cw.RegistryLock():
         pass
-    assert cw.LOCK.read_text(encoding="ascii") == f"{os.getpid()} tok"
+    assert cw.LOCK.read_text(encoding="ascii") == held
 
 
 def test_a_dead_owner_lock_is_broken_at_once_even_when_fresh(reg: Path) -> None:

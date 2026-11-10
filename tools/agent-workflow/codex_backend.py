@@ -170,6 +170,18 @@ def hook_module() -> Any:
     return sys.modules[name]
 
 
+def is_link(path: Path) -> bool:
+    """Symlink, junction or reparse point on Python 3.11 and 3.12 (`os.path.isjunction` is 3.12+ only)."""
+    name = "fs_links"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, HERE / (name + ".py"))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return bool(sys.modules[name].is_link(path))
+
+
 def is_placeholder(text: str) -> bool:
     stripped = text.strip()
     return stripped.startswith("<") and stripped.endswith(">")
@@ -994,8 +1006,7 @@ def _marked_directory(path: Path, marker_name: str, owner: str, *, parents: bool
             current = path.stat()
             if (
                 path.resolve() != path
-                or path.is_symlink()
-                or os.path.isjunction(path)
+                or is_link(path)
                 or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino)
             ):
                 raise OSError("scratch directory identity changed; rollback deletes nothing")
@@ -1015,11 +1026,7 @@ def prepare_scratch(cx: Mapping[str, Any], cwd: Path) -> Path:
         refuse(f"scratch directory {worker} is not strictly inside the worker's checkout {cwd}")
     # A link is refused before anything is created or written through it.
     for existing in (root, worker):
-        if (
-            existing.is_symlink()
-            or os.path.isjunction(existing)
-            or (existing.exists() and existing.resolve() != existing)
-        ):
+        if is_link(existing) or (existing.exists() and existing.resolve() != existing):
             refuse(f"scratch directory {existing} is or contains a link; it is never used")
     if root.exists():
         if _marker_owner(root / SCRATCH_ROOT_MARKER) != "root":
@@ -1280,15 +1287,11 @@ def session_files(home: Path, thread_id: str) -> list[Path]:
     if not THREAD_ID.fullmatch(thread_id):
         return []
     sessions = home / "sessions"
-    if not sessions.is_dir() or sessions.is_symlink() or os.path.isjunction(sessions):
+    if not sessions.is_dir() or is_link(sessions):
         return []
     found: list[Path] = []
     for folder, dirs, files in os.walk(sessions, followlinks=False):
-        dirs[:] = [
-            d
-            for d in dirs
-            if not (Path(folder, d).is_symlink() or os.path.isjunction(Path(folder, d)))
-        ]
+        dirs[:] = [d for d in dirs if not is_link(Path(folder, d))]
         for file in files:
             match = ROLLOUT.fullmatch(file)
             path = Path(folder, file)

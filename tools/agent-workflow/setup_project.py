@@ -603,6 +603,9 @@ def tracked_text_files(root: Path) -> list[Path]:
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in skip and not d.startswith(".venv")]
             files += [Path(dirpath) / f for f in filenames]
+        # Git-ignored and rendered per machine with its absolute project path (which may itself contain a
+        # previous-project token on the machine that renders it): the Git branch above never lists it either.
+        files = [f for f in files if _rel(f, root) != SETTINGS_LOCAL]
     return [
         f
         for f in files

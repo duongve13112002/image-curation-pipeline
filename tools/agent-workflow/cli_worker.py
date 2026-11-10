@@ -1002,7 +1002,8 @@ def as_pid(value: object) -> int | None:
 
 
 def is_link(path: Path) -> bool:
-    return path.is_symlink() or os.path.isjunction(path)
+    """Symlink, junction or reparse point on Python 3.11 and 3.12 (fs_links.py); never follows it."""
+    return bool(sibling("fs_links").is_link(path))
 
 
 def remove_entry(

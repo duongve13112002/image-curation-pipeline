@@ -132,7 +132,7 @@ def newest_sessions(sessions: Path, count: int) -> list[tuple[float, Path]]:
     """The `count` most recently modified session files as (mtime, path), newest first."""
     candidates: list[tuple[float, Path]] = []
     for folder, dirs, files in os.walk(sessions, followlinks=False):
-        dirs[:] = [d for d in dirs if not os.path.isjunction(Path(folder, d))]
+        dirs[:] = [d for d in dirs if not sibling("fs_links").is_link(Path(folder, d))]
         for file in files:
             if file.startswith("rollout-") and file.endswith(".jsonl"):
                 path = Path(folder, file)

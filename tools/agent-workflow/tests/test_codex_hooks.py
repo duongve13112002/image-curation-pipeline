@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -264,7 +265,16 @@ def test_oversized_stdin_and_unexpected_check_exception_deny(
         "Stop-Process -Name python",
         'python -c "a\nb"',
         "pytest test_x.py",
-        "Set-Content src/file.txt bad",
+        # The shell the hook parses follows the system (PowerShell on Windows, Bash elsewhere): each system gets
+        # a write to a tracked directory in its own syntax, and a PowerShell cmdlet is no command in Bash.
+        pytest.param(
+            "Set-Content src/file.txt bad",
+            marks=pytest.mark.skipif(
+                sys.platform != "win32",
+                reason="PowerShell cmdline: the Codex hook parses Bash here",
+            ),
+        ),
+        "echo bad > src/file.txt",
     ],
 )
 def test_shell_shared_guards_refuse(admitted: tuple, command: str) -> None:

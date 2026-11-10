@@ -124,7 +124,9 @@ def link_dir(link: Path, target: Path) -> None:
 
 
 def unlink_dir(link: Path) -> None:
-    os.rmdir(link)  # removes a junction or directory symlink without touching its target
+    # Removes the link without touching its target: `rmdir` for a Windows junction or directory symlink, while a
+    # POSIX symlink is a file entry that `rmdir` refuses (NotADirectoryError), so `unlink` there.
+    (os.rmdir if os.name == "nt" else os.unlink)(link)
 
 
 def test_link_leaving_the_root_is_skipped(recall, tree, tmp_path_factory) -> None:

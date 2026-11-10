@@ -316,6 +316,9 @@ def is_fix_brief(text: str) -> bool:
 def read_task_file(root: Path, relative: str) -> tuple[str | None, str | None]:
     """(text of the `Task file:` or None, problem or None). The path is resolved first and must stay inside `root`:
     an absolute path or a `..` walk to another checkout is refused, never read."""
+    # A backslash is a separator on Windows only; read it as one everywhere so `..\x` is a walk out of the checkout
+    # on Linux too, not a file named `..\x` inside it (the same brief must get the same verdict on both systems).
+    relative = relative.replace("\\", "/")
     try:
         base = root.resolve()
         target = (base / relative).resolve()

@@ -134,9 +134,22 @@ def inside(root: Path, path: Path) -> Path:
     return resolved
 
 
+def _is_link(path: Path) -> bool:
+    """Symlink, junction or reparse point from lstat. `Path.is_junction` is 3.12+ only, so a 3.11 `hasattr` test
+    let a junction pass silently. This file is trust-pinned (TRUST_FILES) and stays self-contained: it does not
+    import fs_links.py, which implements the same test for the other tools."""
+    try:
+        info = os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def no_links(path: Path) -> None:
     for part in (path, *path.parents):
-        if part.is_symlink() or (hasattr(part, "is_junction") and part.is_junction()):
+        if _is_link(part):
             raise ValueError(f"linked host policy/artifact path refused: {part}")
 
 
