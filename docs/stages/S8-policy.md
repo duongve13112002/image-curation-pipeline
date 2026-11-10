@@ -9,7 +9,7 @@
 1. **Hard reasons** from S0/S1: `non_image` or `invalid` with their reason code. They outrank everything.
 2. **Duplicates:** non-representative cluster members get `duplicate`; the representative's decision is computed once per cluster and copied to every other occurrence only for reporting.
 3. **Filters:** a filter level whose action is `reject` gives `reject`; `review` sends the item to the review queue; `flag` only records the flag.
-4. **Concepts (folder mode):** per (image, concept) *present* when `p_present >= router.present_p_min`, or when the VLM's calibrated probability passes its fitted threshold in the uncertain band; *absent* only with two independent signals (router absent and a confident VLM no while budget remains); otherwise *uncertain*. Then:
+4. **Concepts (folder mode):** per (image, concept) *present* when `p_present >= router.present_p_min`, or when the VLM's calibrated probability passes its fitted threshold in the uncertain band; *absent* only with two independent signals (router absent and a confident VLM no while budget remains); otherwise *uncertain*; a multi-keyword concept whose composite check is not present is *partial* and is decided per keyword (last-but-one row). Then:
 
 | Own concept | Other concepts | Outcome, tags, reason |
 | --- | --- | --- |

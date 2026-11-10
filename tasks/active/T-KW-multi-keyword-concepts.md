@@ -113,6 +113,15 @@ Step budget: about 40 tool calls; no code, no `real_dataset` edits.
 - `tasks/LESSONS_LEARNED.md` and `tasks/active/T-CI-github-actions.md` show as modified in Git but are not mine.
 - Single-keyword folders at `router.absent_p_max` still follow the old absent/reject path; multi-keyword folders send non-verified images to review instead, which may raise the review rate (measure in A6).
 
+## QA round 1 fixes
+
+Findings 1 to 5 fixed: `contracts/README.md` verdicts "each from the run's keywords"; `S6-router.md` purpose names the bands (`present`, `absent`, `uncertain`, `partial`, `general_only`), I/O line names `priority`, `candidates[]`, `keyword_p[]`, and the partial-band bullet states that keywords not present by score go to S7 under the budget while those present by score keep their evidence; `contracts/README.md` `routing` row gained `priority` (S6 Budget already orders the VLM queue, so it is a real column); `S3-concept-scores.md` comma restored.
+
+**Class sweep (single-name versus keyword wording, band counts, columns versus contract):** checked `contracts/README.md` (tables, enums, verdicts, tags, manifest), `docs/architecture.md`, S3, S6, S7, S8, S9, G, `docs/execution.md`, `VLM_VERIFIER_RULES.md`, `dataset/README.md`. Extra fixes: `S8-policy.md` step 4 now names the `partial` state; `S6-router.md` failure modes say "middle bands (`uncertain` and `partial`)". Verified consistent: `concepts` and `keyword_scores` columns match S3 text; `routing` columns match S6; reason codes `KEYWORD_SUBSET` in contract and S7/S8; `decisions.tags` order in S9 and contracts; execution.md "for each tag" and review-export "keywords" fine.
+Still stale, outside my scope (not edited): `AGENTS.md` R-006 "only on the uncertain band and candidate concepts" (partial band also reaches S7); `docs/gpu-execution.md:28` "middle band" share estimate; `prompts/README.md:10` `{name}`; plan A16.
+
+Done check rerun: `setup_project.py check` -> `19 ok, 1 warn, 0 fail`.
+
 ## Handoff
 
 - **Current status:** all documents updated, check passes, nothing committed.

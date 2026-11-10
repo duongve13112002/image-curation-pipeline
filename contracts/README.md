@@ -30,7 +30,7 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 | `concept_relations` | `a`, `b` | `relation` (`same`, `parent`, `child`, `sibling`, `related`, `unrelated`), `source` (`model`, `agent`, `user`), `confidence` | S3 |
 | `dup_edges`, `clusters` | `a`, `b` / `content_id` | `kind` (`exact`, `near`, `possible`), `phash_dist`, `sscd_cos`; `cluster_id`, `is_rep`, `rep_occurrence_id` | S4 |
 | `flags` | `content_id`, `flag` | `level`, `action` (`flag`, `review`, `reject`), `signal_value` | S5 |
-| `routing` | `cluster_id` | `band` (`present`, `absent`, `uncertain`, `partial`, `general_only`), `candidates[]` with `p_present` per (concept), `keyword_p[]` per keyword for the own concept in band `partial` | S6 |
+| `routing` | `cluster_id` | `priority` (VLM queue order, by uncertainty), `band` (`present`, `absent`, `uncertain`, `partial`, `general_only`), `candidates[]` with `p_present` per (concept), `keyword_p[]` per keyword for the own concept in band `partial` | S6 |
 | `vlm_calls` | `call_id` | `content_id`, `concept_id`, `prompt_id`, `provider`, `model_id`, `scoring_mode` (`score_first_token`, `structured_answer`), `p_a`..`p_d`, `incomplete_letters`, `warnings[]`, `request_hash`, `latency_ms` | S7 |
 | `decisions` | `occurrence_id`, `run_id` | `outcome`, `tags[]`, `flags[]`, `reasons[]`, `config_hash` | S8 |
 | `review_queue`, `agent_reviews` | `occurrence_id`, `batch_id` | `queue_reason`; per verdict `agent`, `model`, `effort`, `prompt_id`, `verdict`, `tags[]`, `reason`, `reviewed_at` | S8, agent review |
@@ -59,7 +59,7 @@ Only the export profile computes `remove` (S9), from the outcome and optionally 
 
 **Warnings** (`vlm_calls.warnings`, run reports): `SCORING_FALLBACK`, `PARAM_UNSUPPORTED`, `PROVIDER_REFUSED`, `QUOTA_EXHAUSTED`.
 
-**Agent review verdicts** (`agent_reviews.verdict`): `keep` (with `tags`, each from the run's concept list), `reject`, `unsure`, `refused` (the provider declined the image). An agent verdict is final evidence: `keep` and `reject` resolve the item; `unsure` and `refused` leave the outcome `review`.
+**Agent review verdicts** (`agent_reviews.verdict`): `keep` (with `tags`, each from the run's keywords), `reject`, `unsure`, `refused` (the provider declined the image). An agent verdict is final evidence: `keep` and `reject` resolve the item; `unsure` and `refused` leave the outcome `review`.
 
 ## Tags
 
