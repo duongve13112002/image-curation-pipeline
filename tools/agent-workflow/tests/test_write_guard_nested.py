@@ -202,7 +202,11 @@ def test_case_and_separator_mixes(nested_repo: Path, case: str, tool: str, comma
 
 
 def test_mixed_separators_exact_case(nested_repo: Path) -> None:
-    assert verdict(nested_repo, "Set-Content .cache\\tmp/sub\\f x", "PowerShell") == "A"
+    # A backslash separates path parts on Windows only; elsewhere it is a filename character, so `.cache\tmp`
+    # is one file name in the root and nothing is below the allowed `.cache/tmp`: refused (never let through).
+    mixed = "A" if os.name == "nt" else "B"
+    assert verdict(nested_repo, "Set-Content .cache\\tmp/sub\\f x", "PowerShell") == mixed
+    assert verdict(nested_repo, "Set-Content .cache/tmp/sub/f x", "PowerShell") == "A"
     assert verdict(nested_repo, "Set-Content .cache\\tmpx\\f x", "PowerShell") == "B"
     assert verdict(nested_repo, "Set-Content .cache\\f x", "PowerShell") == "B"
 

@@ -5,6 +5,7 @@ No imports or configuration are selected by worker stdin. See README.md, Codex h
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -134,9 +135,49 @@ def inside(root: Path, path: Path) -> Path:
     return resolved
 
 
+# Pinned copy of fs_links.py (`link_kind`, `is_link`): this file is trust-pinned (TRUST_FILES) and stays
+# self-contained; tests/test_fs_links.py holds the two equal. A symbolic link (mode) or a junction (reparse tag
+# `IO_REPARSE_TAG_MOUNT_POINT`, as `ntpath.isjunction` of Python 3.12 tests it) is a link; a reparse point with another
+# tag is an ordinary entry. `Path.is_junction` is 3.12+ only, so a 3.11 `hasattr` test let a junction pass silently.
+MISSING_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
+MISSING_WINERRORS = (21, 123, 1921)
+MOUNT_POINT_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def link_kind(info: Any) -> str | None:
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    tag = getattr(info, "st_reparse_tag", None)
+    if tag is None:
+        return "junction"  # the tag is not reported: the stricter reading
+    return "junction" if tag == MOUNT_POINT_TAG else None
+
+
+def is_link(path: str | os.PathLike[str]) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        if getattr(exc, "errno", None) in MISSING_ERRNOS or (
+            getattr(exc, "winerror", None) in MISSING_WINERRORS
+        ):
+            return False
+        raise
+    except ValueError:
+        return False
+    return link_kind(info) is not None
+
+
 def no_links(path: Path) -> None:
     for part in (path, *path.parents):
-        if part.is_symlink() or (hasattr(part, "is_junction") and part.is_junction()):
+        try:
+            linked = is_link(part)
+        except OSError as exc:  # an uninspectable component is no proof of safety: refuse
+            raise ValueError(
+                f"host policy/artifact path cannot be inspected: {part}: {exc}"
+            ) from exc
+        if linked:
             raise ValueError(f"linked host policy/artifact path refused: {part}")
 
 

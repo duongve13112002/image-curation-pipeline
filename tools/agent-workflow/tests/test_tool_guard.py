@@ -1020,6 +1020,7 @@ FR1_CASES = [
     ("F14-1", "worker", "PowerShell", "$name='a'; Set-Content \".tmp/scratch/$name.txt\" x", "A"),
     ("F14-2", "worker", "Bash", 'echo x > "$PWD/.tmp/scratch/x"', "A"),
     ("F14-3", "worker", "PowerShell", '$p=".tmp\\scratch\\x"; Remove-Item -Recurse -Force $p', "A"),
+    ("F14-3f", "worker", "PowerShell", '$p=".tmp/scratch/x"; Remove-Item -Recurse -Force $p', "A"),
     ("F14-4", "worker", "Bash", "rm .tmp/*.log", "A"),
     ("F14-5", "worker", "PowerShell", "Remove-Item .tmp\\*.log", "A"),
     ("F14-6", "worker", "Bash", "rm -rf .tmp/scratch/*", "A"),
@@ -1087,6 +1088,10 @@ FR1_CASES = [
 def test_fix_round_1_probes(
     guard_repo: Path, case: str, mode: str, tool: str, command: str, expect: str
 ) -> None:
+    if case == "F14-3" and os.name != "nt":
+        # `\` separates path parts on Windows only: `.tmp\scratch\x` is one file name in the root elsewhere,
+        # outside the allowlist, so it is refused (the forward-slash twin F14-3f holds the allowed case).
+        expect = "B"
     check(guard_repo, case, tool, command, expect, mode=mode)
 
 

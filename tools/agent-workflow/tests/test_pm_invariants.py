@@ -684,11 +684,14 @@ def test_unread_result_is_named(world: Path) -> None:
 def test_read_of_the_result_silences_it_until_it_changes(world: Path) -> None:
     path = result(world, "001.result.md")
     quiet(world, event=read_event(path))
-    # A later rewrite by the worker is unread again.
-    stamp = NOW + 30
+    # A later rewrite by the worker is unread again. The Read marker carries the wall-clock time of the Read, which
+    # is later than the module's NOW by however long the suite has been running; build the rewrite from the
+    # marker's own time, never from NOW.
+    marker = pi.read_marker(state(world), pi.norm(path))
+    stamp = marker.stat().st_mtime + 30
     os.utime(path, (stamp, stamp))
     forget_check(world)
-    assert "001.result.md" in go(world, now=NOW + 40)
+    assert "001.result.md" in go(world, now=stamp + 10)
 
 
 def test_read_is_recorded_even_when_the_check_is_rate_limited(world: Path) -> None:

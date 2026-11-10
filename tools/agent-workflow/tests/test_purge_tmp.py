@@ -413,17 +413,25 @@ def test_property_no_target_set_deletes_a_protected_or_busy_path(
 def test_remove_link_reports_success_only_when_the_entry_is_really_gone(
     pt: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A real link, as the function's contract says: a junction on Windows, a symlink elsewhere. (An empty plain
+    # directory stood in for it before; only Windows `rmdir` removes one, `unlink` cannot on Linux.)
     stuck = pt.PROJECT / ".tmp" / "stuck"
-    stuck.mkdir()
+    target = pt.PROJECT / ".tmp" / "stuck-target"
+    target.mkdir()
+    if os.name == "nt":
+        junction(stuck, target)
+    else:
+        stuck.symlink_to(target, target_is_directory=True)
 
     def refuse(_path: str) -> None:
         raise PermissionError("held open")
 
     monkeypatch.setattr(pt.os, "unlink", refuse)
     monkeypatch.setattr(pt.os, "rmdir", refuse)
-    assert pt._remove_link(str(stuck)) is False and stuck.exists()
+    assert pt._remove_link(str(stuck)) is False and os.path.lexists(stuck)
     monkeypatch.undo()
-    assert pt._remove_link(str(stuck)) is True and not stuck.exists()
+    assert pt._remove_link(str(stuck)) is True and not os.path.lexists(stuck)
+    assert target.is_dir()  # the link is removed, never its target
 
 
 @pytest.mark.parametrize(

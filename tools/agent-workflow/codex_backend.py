@@ -170,6 +170,19 @@ def hook_module() -> Any:
     return sys.modules[name]
 
 
+def is_link(path: Path) -> bool:
+    """Symlink or junction on Python 3.11 and 3.12 (`os.path.isjunction` is 3.12+ only). A missing entry is False;
+    a permission or I/O error propagates, as `Path.is_symlink` did, so each caller refuses on it."""
+    name = "fs_links"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, HERE / (name + ".py"))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return bool(sys.modules[name].is_link(path))
+
+
 def is_placeholder(text: str) -> bool:
     stripped = text.strip()
     return stripped.startswith("<") and stripped.endswith(">")
@@ -994,8 +1007,7 @@ def _marked_directory(path: Path, marker_name: str, owner: str, *, parents: bool
             current = path.stat()
             if (
                 path.resolve() != path
-                or path.is_symlink()
-                or os.path.isjunction(path)
+                or is_link(path)
                 or (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino)
             ):
                 raise OSError("scratch directory identity changed; rollback deletes nothing")
@@ -1015,11 +1027,7 @@ def prepare_scratch(cx: Mapping[str, Any], cwd: Path) -> Path:
         refuse(f"scratch directory {worker} is not strictly inside the worker's checkout {cwd}")
     # A link is refused before anything is created or written through it.
     for existing in (root, worker):
-        if (
-            existing.is_symlink()
-            or os.path.isjunction(existing)
-            or (existing.exists() and existing.resolve() != existing)
-        ):
+        if is_link(existing) or (existing.exists() and existing.resolve() != existing):
             refuse(f"scratch directory {existing} is or contains a link; it is never used")
     if root.exists():
         if _marker_owner(root / SCRATCH_ROOT_MARKER) != "root":
@@ -1275,25 +1283,35 @@ def attribute_usage(
     return delta, "aggregate", unreported_turns
 
 
-def session_files(home: Path, thread_id: str) -> list[Path]:
-    """The rollout file(s) `sessions/**/rollout-<timestamp>-<thread id>.jsonl` of exactly this thread id."""
+def session_files(home: Path, thread_id: str, failed: list[str] | None = None) -> list[Path]:
+    """The rollout file(s) `sessions/**/rollout-<timestamp>-<thread id>.jsonl` of exactly this thread id.
+    An entry that cannot be inspected (permission, I/O) is appended to `failed` and skipped, never entered or
+    listed; the scan goes on. With `failed` None such an error propagates."""
+
+    def inspect(path: Path, test: Callable[[Path], bool]) -> bool:
+        try:
+            return test(path)
+        except OSError as exc:
+            if failed is None:
+                raise
+            failed.append(f"{path}: {exc.__class__.__name__}: {exc}")
+            return False
+
     if not THREAD_ID.fullmatch(thread_id):
         return []
     sessions = home / "sessions"
-    if not sessions.is_dir() or sessions.is_symlink() or os.path.isjunction(sessions):
+    if not inspect(sessions, lambda p: p.is_dir() and not is_link(p)):
         return []
     found: list[Path] = []
     for folder, dirs, files in os.walk(sessions, followlinks=False):
-        dirs[:] = [
-            d
-            for d in dirs
-            if not (Path(folder, d).is_symlink() or os.path.isjunction(Path(folder, d)))
-        ]
+        # `inspect` is False for a link and for an uninspectable directory alike: neither is entered.
+        dirs[:] = [d for d in dirs if inspect(Path(folder, d), lambda p: not is_link(p))]
         for file in files:
             match = ROLLOUT.fullmatch(file)
             path = Path(folder, file)
-            if match and match["id"] == thread_id and path.is_file() and not path.is_symlink():
-                found.append(path)
+            if match and match["id"] == thread_id:
+                if inspect(path, lambda p: p.is_file() and not p.is_symlink()):
+                    found.append(path)
     return sorted(found)
 
 
@@ -1307,7 +1325,7 @@ def purge_session(home: Path, thread_id: str, failed: list[str] | None = None) -
     if not thread_id or canonical != thread_id:
         refuse(f"thread id {thread_id!r} is not a canonical UUID; nothing deleted")
     removed: list[Path] = []
-    for path in session_files(home, thread_id):
+    for path in session_files(home, thread_id, failed):
         try:
             path.unlink()
         except OSError as exc:

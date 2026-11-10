@@ -32,8 +32,41 @@ def test_a_non_default_value_is_used(tmp_path: Path) -> None:
     assert cfg.runtime_config_module == "pkg.config"
 
 
-def _mutated(path: list[str], value: Any) -> dict[str, Any]:
+# The live binding is the base of every case below, and it changes with the project (the PM binds `python.package` once
+# the first package exists). So no case may depend on its `python.package` or `python.runtime_config_module`: each
+# case builds those two values itself (`_base`), and the malformed-binding test runs with both states.
+PACKAGE_STATES = [None, "curation"]
+
+
+def _base(package: str | None, module: str | None = None) -> dict[str, Any]:
+    """The live binding with `python.package` and `python.runtime_config_module` set to the given values."""
     data = copy.deepcopy(REAL)
+    data["python"].update(package=package, runtime_config_module=module)
+    return data
+
+
+@pytest.mark.parametrize("package", PACKAGE_STATES, ids=["package-null", "package-curation"])
+def test_the_binding_loads_with_and_without_a_package(tmp_path: Path, package: str | None) -> None:
+    """A temporary copy of the binding on disk, never an edit of `.agents/project.json`."""
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / pc.REL_PATH).write_text(json.dumps(_base(package)), encoding="utf-8")
+    cfg = pc.load(tmp_path)
+    assert cfg.package == package and cfg.runtime_config_module is None
+
+
+def test_a_runtime_module_needs_a_package() -> None:
+    with pytest.raises(pc.ProjectConfigError, match="needs python.package"):
+        pc.parse(_base(None, "pkg.config"), Path("."))
+
+
+@pytest.mark.parametrize("package", ["pkg", "curation"])
+def test_a_runtime_module_with_a_package_is_accepted(package: str) -> None:
+    cfg = pc.parse(_base(package, f"{package}.config"), Path("."))
+    assert cfg.package == package and cfg.runtime_config_module == f"{package}.config"
+
+
+def _mutated(path: list[str], value: Any, package: str | None = None) -> dict[str, Any]:
+    data = _base(package)
     node = data
     for key in path[:-1]:
         node = node[key]
@@ -53,7 +86,6 @@ def _mutated(path: list[str], value: Any) -> dict[str, Any]:
         (["python", "venv_dir"], "/abs/.venv", "relative"),
         (["python", "src_dir"], "../other/src", "relative"),
         (["python", "src_dir"], "C:/x", "relative"),
-        (["python", "runtime_config_module"], "pkg.config", "needs python.package"),
         (["python", "package"], "bad-name", "invalid form"),
         (["python", "min_version"], "3", "invalid form"),
         (["git", "default_branch"], "-x", "invalid form"),
@@ -63,9 +95,12 @@ def _mutated(path: list[str], value: Any) -> dict[str, Any]:
         (["foreign_scan_exclude"], ["../outside"], "relative"),
     ],
 )
-def test_malformed_bindings_are_refused_by_field(path: list[str], value: Any, message: str) -> None:
+@pytest.mark.parametrize("package", PACKAGE_STATES, ids=["package-null", "package-curation"])
+def test_malformed_bindings_are_refused_by_field(
+    path: list[str], value: Any, message: str, package: str | None
+) -> None:
     with pytest.raises(pc.ProjectConfigError, match=message):
-        pc.parse(_mutated(path, value), Path("."))
+        pc.parse(_mutated(path, value, package), Path("."))
 
 
 def test_a_missing_or_broken_file_is_a_config_error(tmp_path: Path) -> None:

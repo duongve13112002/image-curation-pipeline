@@ -681,3 +681,94 @@ def test_a_missing_task_file_inside_the_checkout_is_not_a_containment_problem(
     assert bl.read_task_file(tmp_path, "tasks/none.md") == (None, None)
     text, problem = bl.read_task_file(tmp_path, "x\0y")
     assert text is None and problem is not None
+
+
+def test_the_two_spellings_of_a_task_path() -> None:
+    """The raw path always counts; the `\\`-as-`/` reading is added when it differs (same code on every system)."""
+    assert bl._spellings("tasks/T.md") == ["tasks/T.md"]
+    assert bl._spellings("..\\x.md") == ["..\\x.md", "../x.md"]
+    assert bl._spellings("a\\b/c\\d") == ["a\\b/c\\d", "a/b/c/d"]
+
+
+def test_a_backslash_walk_out_of_the_checkout_is_refused_on_every_system(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    (root / "tasks").mkdir(parents=True)
+    (tmp_path / "outside.md").write_text(TASK, encoding="utf-8")
+    for row in ("..\\outside.md", "tasks\\..\\..\\outside.md", "../outside.md"):
+        text, problem = bl.read_task_file(root, row)
+        assert text is None and problem is not None and "outside the checkout" in problem, row
+
+
+def test_a_backslash_path_to_a_file_inside_is_read_on_every_system(tmp_path: Path) -> None:
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "tasks" / "T.md").write_text(TASK, encoding="utf-8")
+    assert bl.read_task_file(tmp_path, "tasks\\T.md") == (TASK, None)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot name a file with a backslash")
+def test_a_literal_backslash_entry_that_leaves_the_checkout_stays_refused(tmp_path: Path) -> None:
+    """Linux: `task\\report.md` is one file name; here a symlink to a file outside. The folded `task/report.md` is a
+    different, ordinary file inside. Folding must not replace the check of the object the brief names."""
+    root = tmp_path / "root"
+    (root / "task").mkdir(parents=True)
+    (root / "task" / "report.md").write_text(TASK, encoding="utf-8")
+    (tmp_path / "secret.md").write_text("outside", encoding="utf-8")
+    try:
+        (root / "task\\report.md").symlink_to(tmp_path / "secret.md")
+    except OSError:
+        pytest.skip("this account cannot create symbolic links")
+    text, problem = bl.read_task_file(root, "task\\report.md")
+    assert text is None and problem is not None and "outside the checkout" in problem
+    # With the folded spelling alone nothing is refused: it is the raw spelling that carries the refusal.
+    assert bl.read_task_file(root, "task/report.md") == (TASK, None)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot name a file with a backslash")
+def test_two_different_files_by_the_two_spellings_are_refused_as_ambiguous(tmp_path: Path) -> None:
+    (tmp_path / "task").mkdir()
+    (tmp_path / "task" / "report.md").write_text(TASK, encoding="utf-8")
+    (tmp_path / "task\\report.md").write_text("another task", encoding="utf-8")
+    text, problem = bl.read_task_file(tmp_path, "task\\report.md")
+    assert text is None and problem is not None and "two different files" in problem
+    # The same object under both spellings is no ambiguity.
+    (tmp_path / "task\\report.md").unlink()
+    (tmp_path / "task\\report.md").symlink_to(tmp_path / "task" / "report.md")
+    assert bl.read_task_file(tmp_path, "task\\report.md") == (TASK, None)
+
+
+def test_every_spelling_must_stay_inside_and_name_one_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same rules with the two spellings injected, so they run on every system (a Windows host cannot create
+    a file whose name holds a backslash)."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text(TASK, encoding="utf-8")
+    (root / "b.md").write_text("another task", encoding="utf-8")
+    (root / "alias.md").write_text(TASK, encoding="utf-8")
+    (tmp_path / "out.md").write_text("outside", encoding="utf-8")
+
+    def spellings(*rows: str) -> None:
+        monkeypatch.setattr(bl, "_spellings", lambda _relative: list(rows))
+
+    spellings("a.md", "b.md")  # two different existing files
+    text, problem = bl.read_task_file(root, "x")
+    assert text is None and problem is not None and "two different files" in problem
+    spellings("a.md", "../out.md")  # the second spelling leaves the checkout
+    text, problem = bl.read_task_file(root, "x")
+    assert text is None and problem is not None and "outside the checkout" in problem
+    spellings("../out.md", "a.md")  # the raw one leaves the checkout
+    text, problem = bl.read_task_file(root, "x")
+    assert text is None and problem is not None and "outside the checkout" in problem
+    spellings("a.md", "a.md")  # one object under both
+    assert bl.read_task_file(root, "x") == (TASK, None)
+    spellings("missing.md", "a.md")  # only the second exists: it is the one read
+    assert bl.read_task_file(root, "x") == (TASK, None)
+    spellings("missing.md", "gone.md")  # neither exists: nothing read, nothing refused
+    assert bl.read_task_file(root, "x") == (None, None)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot name a file with a backslash")
+def test_a_literal_backslash_file_alone_is_still_read(tmp_path: Path) -> None:
+    (tmp_path / "task\\report.md").write_text(TASK, encoding="utf-8")
+    assert bl.read_task_file(tmp_path, "task\\report.md") == (TASK, None)

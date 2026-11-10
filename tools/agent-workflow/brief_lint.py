@@ -318,15 +318,38 @@ def read_task_file(root: Path, relative: str) -> tuple[str | None, str | None]:
     an absolute path or a `..` walk to another checkout is refused, never read."""
     try:
         base = root.resolve()
-        target = (base / relative).resolve()
+        targets = [(spelling, (base / spelling).resolve()) for spelling in _spellings(relative)]
     except (OSError, ValueError, RuntimeError):
         return None, f"`Task file:` path {relative!r} cannot be resolved"
-    if not target.is_relative_to(base):
+    # Every spelling must stay inside: the raw one (the file the OS names, a `\` being a filename character on
+    # Linux, as before) and the folded one (the walk a Windows author means). A refusal of either stands.
+    for spelling, target in targets:
+        if not target.is_relative_to(base):
+            return (
+                None,
+                f"`Task file:` {spelling!r} is outside the checkout {base.name}; only project files are read",
+            )
+    existing = [t for _spelling, t in targets if t.exists()]
+    if any(not _same_object(existing[0], other) for other in existing[1:]):
         return (
             None,
-            f"`Task file:` {relative!r} is outside the checkout {base.name}; only project files are read",
+            f"`Task file:` {relative!r} names two different files by its two spellings; refused",
         )
-    return _read(target), None
+    return _read(existing[0] if existing else targets[0][1]), None
+
+
+def _spellings(relative: str) -> list[str]:
+    """The raw path, and the same path with every `\\` read as `/` when that differs: a backslash separates path
+    parts on Windows only, so the brief gets one verdict on both systems."""
+    folded = relative.replace("\\", "/")
+    return [relative] if folded == relative else [relative, folded]
+
+
+def _same_object(first: Path, second: Path) -> bool:
+    try:
+        return first == second or first.samefile(second)
+    except OSError:
+        return False
 
 
 def task_file_findings(text: str, root: Path) -> tuple[str | None, list[Finding]]:

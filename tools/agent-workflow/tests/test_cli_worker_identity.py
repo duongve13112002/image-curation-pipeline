@@ -63,7 +63,12 @@ class Sleeper:
     """A real process standing in for a recorded one; stopped by the test through its own Popen handle."""
 
     def __enter__(self) -> Sleeper:
-        self.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        # Started as cli_worker.py starts a worker (its own session on POSIX): `kill_tree` signals the process group
+        # `os.killpg(pid)`, which exists only for a group leader.
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"],
+            start_new_session=os.name != "nt",
+        )
         self.pid = self.proc.pid
         self.created = cw.process_start(self.pid)
         assert self.created is not None

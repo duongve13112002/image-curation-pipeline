@@ -539,6 +539,56 @@ def make_session(projects: Path, slug: str, other: bool = False) -> tuple[Path, 
     return folder, folder / SID
 
 
+def deny_lstat(monkeypatch: pytest.MonkeyPatch, denied: set[Path]) -> None:
+    """Inject a PermissionError into `lstat` of these entries (a double, not a real ACL)."""
+    real = os.lstat
+
+    def lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if Path(os.fspath(path)).resolve() in denied:  # type: ignore[arg-type]
+            raise PermissionError(13, "denied by test")
+        return real(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+def test_purge_transcript_records_an_uninspectable_entry_and_purges_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    denied_folder, denied_dir = make_session(projects, "D--wt-a")
+    log_folder, _ = make_session(projects, "D--wt-b")
+    dir_folder, _ = make_session(projects, "D--wt-c")
+    ok_folder, ok_dir = make_session(projects, "D--wt-d")
+    # Four failures at four boundaries: the folder, the log, the session directory; the last folder is healthy.
+    deny = {
+        denied_folder.resolve(),
+        (log_folder / f"{SID}.jsonl").resolve(),
+        (dir_folder / SID).resolve(),
+    }
+    deny_lstat(monkeypatch, deny)
+    failed: list[str] = []
+    removed = cw.purge_transcript(SID, projects, failed)
+    assert ok_dir.resolve() in removed and not ok_folder.exists()
+    assert len(failed) == 3 and all("PermissionError" in line for line in failed)
+    assert denied_dir.exists()  # never entered
+    assert (log_folder / f"{SID}.jsonl").exists() and (dir_folder / SID).exists()
+
+
+def test_purge_transcript_records_an_unlistable_projects_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    make_session(projects, "D--wt-a")
+
+    def no_glob(self: Path, pattern: str) -> object:
+        raise PermissionError(13, "denied by test")
+
+    monkeypatch.setattr(Path, "glob", no_glob)
+    failed: list[str] = []
+    assert cw.purge_transcript(SID, projects, failed) == []
+    assert len(failed) == 1 and "PermissionError" in failed[0]
+
+
 def test_purge_transcript_removes_session_dir_and_the_emptied_slug_folder(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
     folder, session_dir = make_session(projects, "D--wt-a")
