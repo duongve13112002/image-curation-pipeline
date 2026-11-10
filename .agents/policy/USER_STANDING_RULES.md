@@ -29,3 +29,6 @@ S30 | Prefer the ambitious, experiment-proven option over the safest; budgets, g
 S31 | No fix loops: root cause + full audit of the bug class BEFORE any fix; one complete fix | seed rules | `brief_lint.py` (RCA section in fix briefs)
 S32 | All three agent CLIs run on subscriptions: check the 5-hour and weekly usage before every dispatch round; use a provider until its quota runs out, then move its work to another provider; stop when all are out | user 2026-11-10 | `usage_snapshot.py`
 S33 | Goal of agent orchestration: the fewest tokens for the best quality | user 2026-11-10 | remembered only
+S34 | CI visibility: the repository is public only while a GitHub Actions test run started by the PM is in progress, private afterwards (green or red); check `gh repo view --json visibility` at session start and after every run | user 2026-11-11 (decisions 75, 80) | remembered only
+S35 | The user is usually away: decide (conservative, reversible), note it in `tasks/STATUS.md`, ask in chat, keep working; ask first only for an uncheckable point that affects the workflow | user 2026-11-11 (decision 78) | remembered only
+S36 | No hardcode, rule-based content logic or brute force, also for keywords (decisions 79, 81): keywords are data; matching and retagging come from models and fitted thresholds | user 2026-11-11 | remembered only
