@@ -45,3 +45,11 @@ charset-normalizer==3.5.2
 idna==3.20
 xmltodict==1.0.4
 py-partiql-parser==0.6.3
+
+# Decode pass S0/S1 (T-006 + T-007): wheels checked with `pip install --dry-run --report --only-binary :all:` for win_amd64 and
+# manylinux x86_64 on Python 3.11 and 3.12 (notes N120 to N124). Pillow has its own pinned line, owned by the ground-truth
+# builder task, and is not repeated here. numpy 2.4.6 is the newest release with a wheel on all four pairs (2.5.x is 3.12 only).
+# No libvips line: pyvips-binary needs pyvips 3.x, which has no wheel, and pyvips 2.1.0 (the only wheel) cannot import beside it (N122).
+numpy==2.4.6
+pillow-heif==1.8.1
+opencv-python-headless==5.0.0.93
