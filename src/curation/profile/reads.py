@@ -88,12 +88,13 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("input.sources[].id", ("S0", "S3", "S6", "S8", "S9")),
     ReadRule("input.sources[].mode", ("S0", "S3", "S6", "S8", "S9")),
     ReadRule("input.sources[].concept_csv", ("S0", "S3")),
-    ReadRule("input.folder_mode.concept_text_file.**", ("S0", "S3")),
-    ReadRule("input.folder_mode.concept_csv.**", ("S0", "S3")),
-    ReadRule("input.folder_mode.keyword_separator", ("S3",)),
-    ReadRule("input.folder_mode.keyword_compare.**", ("S3", "S8")),
+    # G (ground-truth builder, docs/stages/G-ground-truth.md) reads concept files and keywords the way S3 does
+    ReadRule("input.folder_mode.concept_text_file.**", ("S0", "S3", "G")),
+    ReadRule("input.folder_mode.concept_csv.**", ("S0", "S3", "G")),
+    ReadRule("input.folder_mode.keyword_separator", ("S3", "G")),
+    ReadRule("input.folder_mode.keyword_compare.**", ("S3", "S8", "G")),
     ReadRule("input.folder_mode.csv_match.**", ("S3",)),
-    ReadRule("input.folder_mode.precedence", ("S3",)),
+    ReadRule("input.folder_mode.precedence", ("S3", "G")),
     ReadRule("input.folder_mode.root_level_images", ("S3",)),
     ReadRule("input.listing.**", ("S0",)),
     # paths, runtime

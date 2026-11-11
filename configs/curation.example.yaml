@@ -242,8 +242,8 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
       instances: 1
       copies_fraction: 0.2
       copies_per_image: 1
-      transforms:                        # ops: resize | reencode | crop; applied in turn
-        - {op: resize, scale: 0.5}
+      transforms:                        # ops: resize | reencode | crop; applied in turn; resample: a Pillow Resampling name
+        - {op: resize, scale: 0.5, resample: LANCZOS}
         - {op: reencode, format: jpeg, quality: 70}
         - {op: crop, keep_fraction: 0.9}
     no_text_file: {enabled: true, instances: 1, folders_fraction: 0.3}
@@ -252,6 +252,20 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
     composite_receives_single: {enabled: true, instances: 2, images_moved_fraction: 0.2}
     composite_split_by_keyword: {enabled: true, instances: 1}
     shared_keyword_folders: {enabled: true, instances: 1}
+    composed_crawl:                      # decision 86: ONE shuffled, augmented copy (the T-014 pilot input); the steps run in the listed order on one working copy
+      enabled: true
+      instances: 1
+      steps: [merged_folders, wrong_folder, split_folder, near_duplicates, free_style_mix]   # each at most once; any subset
+      folders_per_merge: 2
+      images_moved_fraction: 0.1
+      parts: 2
+      copies_fraction: 0.2
+      copies_per_image: 1
+      transforms:                        # ops: resize | reencode | crop; applied in turn
+        - {op: resize, scale: 0.5, resample: LANCZOS}
+        - {op: reencode, format: jpeg, quality: 70}
+        - {op: crop, keep_fraction: 0.9}
+      folders_fraction: 0.2             # share of the remaining folders the free_style_mix step flattens
   split: {strategy: keyword_components, dev_fraction: 0.5}   # keyword_components | per_folder (PM proposal, decision pending)
   intervals: {method: wilson, confidence: 0.95}              # wilson | normal
   min_items_per_class: design_required   # from the confidence-interval width the experiment needs

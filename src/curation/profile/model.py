@@ -96,7 +96,10 @@ def _backend() -> Obj:
 
 def _near_dup_transform_variants() -> dict[str, Obj]:
     return {
-        "resize": obj(op=enum("resize"), scale=number(min=0, max=1, min_open=True, max_open=True)),
+        # `resample` names a resampling filter of the image library; the builder checks it against the installed one
+        "resize": obj(
+            op=enum("resize"), scale=number(min=0, max=1, min_open=True, max_open=True), resample=text()
+        ),
         "reencode": obj(op=enum("reencode"), format=text(), quality=integer(min=1, max=100)),
         "crop": obj(op=enum("crop"), keep_fraction=number(min=0, max=1, min_open=True, max_open=True)),
     }
@@ -122,6 +125,26 @@ def _scenarios() -> Obj:
         composite_receives_single=obj(enabled=Bool(), instances=inst, images_moved_fraction=frac),
         composite_split_by_keyword=obj(enabled=Bool(), instances=inst),
         shared_keyword_folders=obj(enabled=Bool(), instances=inst),
+        # decision 86: one simulated crawl, the steps chained on one working copy in the listed order; parameter
+        # names are those of the single scenarios
+        composed_crawl=obj(
+            enabled=Bool(),
+            instances=inst,
+            steps=ListOf(
+                item=enum(
+                    "merged_folders", "wrong_folder", "split_folder", "near_duplicates", "free_style_mix"
+                ),
+                min_items=1,
+                unique=True,
+            ),
+            folders_per_merge=integer(min=2),
+            images_moved_fraction=frac,
+            parts=integer(min=2),
+            copies_fraction=frac,
+            copies_per_image=integer(min=1),
+            transforms=ListOf(item=Tagged(tag="op", variants=_near_dup_transform_variants()), min_items=1),
+            folders_fraction=frac,
+        ),
     )
 
 

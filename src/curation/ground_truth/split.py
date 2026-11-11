@@ -1,0 +1,105 @@
+"""The dev/test split of the gold folders (docs/stages/G-ground-truth.md, Split).
+
+`keyword_components`: folders that share a keyword (after the configured folding) are one connected component
+(union-find over a keyword index: a hash map from keyword to its first folder, never all pairs); whole components go
+to `dev` or `test` by a seeded shuffle that approaches `dev_fraction` by image count. `per_folder`: every folder is
+its own unit, so a keyword may sit on both sides. The assignment depends only on the base seed, the strategy, the
+fraction and the gold structure, so it is the same for every scenario and a copy inherits its original's side.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+from .rng import Stream
+
+DEV, TEST = "dev", "test"  # protocol-bound: the `split` enum of labels_gt
+
+
+@dataclass(frozen=True)
+class FolderUnit:
+    """What the split needs of a folder: its name, comparable keywords and image count."""
+
+    name: str
+    folds: frozenset[str]
+    n_images: int
+
+
+@dataclass(frozen=True)
+class SplitResult:
+    side: Mapping[str, str]  # folder name -> dev | test
+    group: Mapping[str, str]  # folder name -> split_group id
+    components: Mapping[str, tuple[str, ...]]  # group id -> member folder names
+    strategy: str
+
+    def image_share(self, units: Sequence[FolderUnit]) -> dict[str, int]:
+        out = {DEV: 0, TEST: 0}
+        for u in units:
+            out[self.side[u.name]] += u.n_images
+        return out
+
+
+def _group_id(prefix: str, members: Sequence[str]) -> str:
+    digest = hashlib.sha256("\0".join(sorted(members)).encode("utf-8", errors="surrogatepass")).hexdigest()
+    return f"{prefix}-{digest[:12]}"
+
+
+def components_of(units: Sequence[FolderUnit]) -> list[list[str]]:
+    """Connected components of folders linked by a shared keyword; each sorted, the list sorted by first member."""
+    parent = {u.name: u.name for u in units}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    first_with: dict[str, str] = {}
+    for u in sorted(units, key=lambda u: u.name):
+        for fold in sorted(u.folds):
+            other = first_with.setdefault(fold, u.name)
+            if other != u.name:
+                ra, rb = find(other), find(u.name)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+    groups: dict[str, list[str]] = {}
+    for u in units:
+        groups.setdefault(find(u.name), []).append(u.name)
+    return sorted((sorted(g) for g in groups.values()), key=lambda g: g[0])
+
+
+def assign_split(
+    units: Sequence[FolderUnit], strategy: str, dev_fraction: float, stream: Stream
+) -> SplitResult:
+    """Assign every folder to a side; both sides get at least one unit when there are two or more units."""
+    if strategy == "keyword_components":
+        blocks = components_of(units)
+        prefix = "kc"
+    else:
+        blocks = [[n] for n in sorted(u.name for u in units)]
+        prefix = "f"
+    weight = {u.name: u.n_images for u in units}
+    total = sum(weight.values())
+    target = dev_fraction * total
+    order = stream.shuffled(blocks)
+    dev_images = 0
+    sides: list[str] = []
+    for block in order:
+        size = sum(weight[n] for n in block)
+        take_dev = abs(dev_images + size - target) <= abs(dev_images - target)
+        sides.append(DEV if take_dev else TEST)
+        if take_dev:
+            dev_images += size
+    if len(order) >= 2 and len(set(sides)) == 1:  # keep both sides non-empty: flip the last unit
+        sides[-1] = TEST if sides[-1] == DEV else DEV
+    side: dict[str, str] = {}
+    group: dict[str, str] = {}
+    components: dict[str, tuple[str, ...]] = {}
+    for block, block_side in zip(order, sides, strict=True):
+        gid = _group_id(prefix, block)
+        components[gid] = tuple(block)
+        for n in block:
+            side[n], group[n] = block_side, gid
+    return SplitResult(side, group, components, strategy)

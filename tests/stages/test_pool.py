@@ -43,7 +43,11 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    try:  # Linux: an exited process nobody has reaped yet (a zombie, e.g. under a container without an init) is gone
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:  # no /proc (macOS) or the process vanished: the answer of os.kill stands
+        return True
+    return stat.rpartition(")")[2].split()[:1] != ["Z"]
 
 
 def wait_until(predicate: Any, seconds: float) -> bool:
@@ -138,7 +142,9 @@ def test_a_slow_first_start_is_replaced_and_the_work_still_completes(
     root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("STAGES_HANG_ONCE_MARKER", str(root / "first-worker.marker"))
-    values = h.override(h.profile_values(root, inp), "integrity.worker_start_timeout_s", 1.0)
+    # The bound must stay above the start-up of a normal worker (imports of numpy, Pillow and OpenCV in a spawned
+    # process) on a loaded two-worker CI runner; only the hung first worker pays the whole bound.
+    values = h.override(h.profile_values(root, inp), "integrity.worker_start_timeout_s", 8.0)
     pool = DecodePool(h.settings_of(values), workers=1, worker_target=hang_first_start_main)
     try:
         result = pool.submit(h.png(1)).result(timeout=120)

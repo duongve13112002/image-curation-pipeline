@@ -21,6 +21,10 @@ urllib3==2.8.0
 six==1.17.0
 pyarrow==26.0.1
 
+# Ground-truth builder (T-003b): image decode and the near-duplicate transforms; MIT-CMU (HPND) licence;
+# the one owner of this pin (the decode pass uses the same installed package, docs/note/N111)
+Pillow==13.0.0
+
 # Storage layer, TEST ONLY (T-005a): moto is a labelled test double of an S3 store; never imported by src/curation
 moto==5.2.5
 Flask==3.1.3

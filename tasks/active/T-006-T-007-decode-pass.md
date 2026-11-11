@@ -402,6 +402,43 @@ Linux and Python 3.11 runs; a real object store; the Linux-only name-refusal tes
 - Shard state files of superseded listings are never deleted (as the brief says); a later cleanup task could remove those the index does not name.
 - `ruff format --check` still reports `tools/env_report.py:240` (pre-existing).
 
+## Merge
+
+Integration of `main` (`5b6b7ae`, ground-truth builder T-003b) into this worktree, on top of `f18a9a8`. Five files held conflict markers; no Git write was run (the PM stages and concludes). Both sides' content is kept everywhere.
+
+**Conflicts resolved (by editing):**
+
+| File | Resolution |
+|---|---|
+| `pyproject.toml` | One `files` list and one `mypy_path` list with both sides: `tests/ground_truth` (`gt_*.py`, `test_*.py`) and `tests/stages` (helpers, child scripts, `test_*.py`); comment says "three modules named conftest". One Pillow requirement (`Pillow>=13,<14`), consistent with the single `Pillow==13.0.0` of `requirements-cpu.txt`; my packages keep their own lines. |
+| `contracts/README.md` | Main's `labels_gt` row-encoding paragraph is unchanged and sits after my decode-pass columns and pass-index section; main's table rows are untouched. |
+| `docs/dependencies-and-environments.md` | Two versions of the one CPU-profile row became one row: mine, with the Pillow sentence now saying Pillow 13.0.0 is kept at its own pinned line, shared with the ground-truth builder (licence field `MIT-CMU`, no runtime dependencies; N113, N120). |
+| `docs/implementation-notes.md` | Both sections kept (T-003b first, then mine); I dropped "(latest)" from my heading so only main's carries it. |
+| `docs/note/README.md` | Rows in numeric order: N112 to N114 (main), then N120 to N125 (mine). **No note number is used by both sides, so nothing was renumbered.** The `Counts:` line is now `assumption 9, documented 85, source-verified 9, experiment 12` (the first-listed class of each added note: base 4 experiment + my six + main's N113 and N114; documented + main's N112; main had left the line unchanged). |
+
+**Auto-merged files, read against `git diff HEAD`:** `model.py` (main adds `resample` to the resize transform and the `composed_crawl` block; my four keys are intact), `reads.py` (main adds `G` to five `input.folder_mode.*` rules; my rules intact), `configs/curation.example.yaml` (main's `resample: LANCZOS` and `composed_crawl`; my four keys intact), `requirements-cpu.txt` (one `Pillow==13.0.0` line, no duplicate; my three packages keep their lines), `docs/test-plan.md` (main's added ground-truth row only). The exported schema was regenerated with the export tool: byte-identical to the merged file, `--check` rc 0.
+
+**CI:** step "Tests of tests/stages" added after "Tests of tests/ground_truth" in `.github/workflows/ci.yml` (same form: `test_slot.py`, `-n 2`, `--basetemp .tmp/ci/stages`); `tests/stages` added to the pinned sorted list in `tools/ci/tests/test_workflow_and_assert.py`; `tools/ci/tests` run locally afterwards (lesson of 2026-11-11).
+
+**Portability of `tests/stages` for `ubuntu-latest` (read of every test, helper, conftest and child script):**
+
+| Place | Reads | Verdict |
+|---|---|---|
+| `pool_workers.py:44`, `test_pool.py` (`monkeypatch.setenv("STAGES_HANG_ONCE_MARKER", ...)`) | an env variable the test sets itself, inherited by spawned children | portable |
+| `test_pool.py` `subprocess.Popen(... env={**os.environ, "PYTHONPATH": ...})`, same in `test_pass.py` | copies the environment, sets one variable; no `TMP`/`TEMP`/`HOME` | portable |
+| `conftest.py`, `stage_helpers.py` | temp folders only through `tmp_path_factory` (short `root`); no `os.environ`, no OS temp call | portable |
+| `test_pool.py::pid_alive` | `ctypes.WinDLL` branch under `os.name == "nt"`, else `os.kill(pid, 0)` | **fixed**: on Linux a reaped-late zombie (a worker re-parented to an init that does not reap) counted as alive; it now reads `/proc/<pid>/stat` and treats state `Z` as gone, with the `os.kill` answer as fallback when there is no `/proc` |
+| `test_pool.py::test_a_slow_first_start_is_replaced...` | start bound 1.0 s for the replacement worker, whose spawn plus imports of numpy, Pillow and OpenCV could exceed it on a loaded two-worker runner and fail the pool | **fixed**: bound 8.0 s (only the hung first worker pays it); the other start-bound test uses workers that never report ready, so it does not depend on start-up speed |
+| `test_pass.py:609` | Linux-only name-refusal test, `skipif(os.name == "nt")` | runs on Linux (it is the 1 skip here) |
+| `test_settings.py` cgroup tests | patched function and `tmp_path` files; no `/sys` read | portable |
+| file names, case, symlinks, permissions | none created beyond ASCII names; no case-only pairs, no symlinks, no chmod | portable |
+
+Not verifiable here: Linux itself (`not_run`); the frozen pHash and sharpness values on Linux (N124 says the next CI run proves it).
+
+**Checks (each once on the final bytes, through `test_slot.py`, `-n 2`):** `tests/stages` 257 passed, 1 skipped; `tests/profile` 870 passed, 2 skipped; `tests/ground_truth` 213 passed, 1 skipped; `tools/ci/tests` 210 passed; `ruff check src tests` All checks passed!; `ruff format --check src tests` 118 files already formatted; `python -m mypy` Success: no issues found in 109 source files; schema `--check` rc 0; `eol_check` clean.
+
+**Noticed, not done:** the comment above `Pillow==13.0.0` in `requirements-cpu.txt` (main's text) points to "docs/note/N111" for the shared Pillow pin; N111 is the os.replace note, the Pillow notes are N113 and N120.
+
 ## AUTO PROGRESS 2026-11-11T10:44:03+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev):
