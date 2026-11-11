@@ -439,24 +439,22 @@ Not verifiable here: Linux itself (`not_run`); the frozen pHash and sharpness va
 
 **Noticed, not done:** the comment above `Pillow==13.0.0` in `requirements-cpu.txt` (main's text) points to "docs/note/N111" for the shared Pillow pin; N111 is the os.replace note, the Pillow notes are N113 and N120.
 
-## AUTO PROGRESS 2026-11-11T10:44:03+07:00 (PreCompact, trigger=auto)
+## Review record (PM, 2026-11-11)
+
+High-risk (process lifecycle, recall): two reviewers of different families, neither wrote the change.
+
+- **Review of `main..c09b5dd`: FAIL.** Claude Opus high with probes: P2-1 (`zero_variance` measured on the converted image), P3-1 to P3-5, seven P4. Gemini high (static): three findings; its P1 (`pool.py:52` joining the parent handle) was disproved by the PM in the installed CPython 3.12.10 source (`_ParentProcess` overrides `join` and `is_alive`); its P2 (shard target size not in the stage hash) judged not a defect by the PM and the Claude reviewer (rows carry their own thumbnail shard and offset); its P3 (OpenCV `too_large` flag) accepted.
+- **Fix round 1 (`f18a9a8`), then main merged in (`9502da1`).** Decisions 104 to 107 confirm the four choices of the round.
+- **Delta retest: PASS by both.** Gemini: no finding. Claude Opus with five probes, `tests/stages` 257 passed, 1 skipped, mutant M3 killed: all eight points fixed, no regression. Non-blocking, kept as the follow-up list (none fixed here):
+  - N1 (P3): a pass killed after the last shard commit and before the index write, when the change only added trailing shards, leaves a reader that returns the old rows without raising.
+  - N2 (P3): a readable image above twice the pixel limit in a format only OpenCV reads gets `non_image` (`analyse.py:282`, caught `cv2.error`); it should be `too_large` or `unprocessed`.
+  - N3 (P4): the index stage is never swept; one superseded attempt is kept per run for a file that fails every time. N4 (P4): `test_pool.py:147` needs a normal worker start within 8 s. N5 (P4): the `PoolError` message says the workers exited when the start limit killed them. N6 (P4): `paths.thumb_resample` also drives the working-size resize.
+  - Known limits recorded in Round 1: P4-2, P4-6, P4-7.
+- **Accepted.** `not_run`: Linux and Python 3.11 (next CI run), a real object store, a real kill between the last shard commit and the index write, a real two-process race on the index. Review texts: `.tmp/T-006/` in the main checkout (PM scratch).
+
+## AUTO PROGRESS 2026-11-11T11:11:21+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev):
   - `## decode-dev`
-  - `M configs/curation.example.yaml`
-  - `M contracts/schemas/profile.v0.schema.json`
-  - `M docs/note/N121-pillow-mode-conversion-clipping.md`
-  - `M docs/note/N124-decode-determinism-and-pool-lifecycle.md`
-  - `M src/curation/decode/__init__.py`
-  - `M src/curation/decode/analyse.py`
-  - `M src/curation/decode/features.py`
-  - `M src/curation/decode/listing.py`
-  - `M src/curation/decode/pool.py`
-  - `M src/curation/decode/reading.py`
-  - `M src/curation/decode/run.py`
-  - `M src/curation/decode/settings.py`
-  - `M src/curation/decode/shard.py`
-  - `M src/curation/decode/thumbs.py`
-  - `... 16 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_pass.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_formats.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_features.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tasks\active\T-006-T-007-decode-pass.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_index_and_resume.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_facts.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_pool.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\pool_workers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\conftest.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_settings.py`
-- last assistant text: Context checkpoint to the task file first.
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\r_probe_c.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\r_probe_cv16.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\r_probe_cv.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\r_probe_a.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\retest1.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\review.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\probe5.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\hunt_formats.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\probe4.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006-review\run_mutants.sh`
+- last assistant text: Starting the suite in the background while I read the delta.
