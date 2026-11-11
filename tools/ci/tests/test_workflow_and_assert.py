@@ -88,6 +88,7 @@ def test_tests_run_through_the_slot_limiter(workflow: dict[Any, Any]) -> None:
     # The whole suite (decision 77): each test tree once, the last argument of its step.
     assert sorted(r.split()[-1] for r in pytest_steps) == [
         "tests/profile",
+        "tests/storage",
         "tools/agent-workflow/tests",
         "tools/ci/tests",
     ]
