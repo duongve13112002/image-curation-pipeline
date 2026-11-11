@@ -107,7 +107,7 @@ Rules: no GPU, no network beyond loopback, no provider call, never touch `.secre
 - **Expected output:** every item of the PM brief (`## PM brief` below) fixed with a test that fails before the fix; the CI failure explained by a reproduced root cause, not by a longer timeout or a retry of the test.
 - **Constraints and security cautions:** no GPU, no network beyond loopback, no provider call, never open, list, search or copy anything under `.secrets/`; no Git writes.
 - **What must not be repeated:** the T-012a review rounds; findings N-1 to N-6 and P1-1, P2-1 are fixed and must stay fixed (their tests must still pass).
-- **Ignored evidence paths:** `.tmp/T-012a/ci16-failed.log` (the CI log of the failure), `.tmp/T-012a/opus-retest2.md` (R2-1 to R2-4 with reproductions), `.tmp/T-012a/gemini-review.md` (its Finding 2: the backoff shape), all in the main checkout `D:/Project_github/image-curation-pipeline/`; read only.
+- **Ignored evidence paths:** `.tmp/T-012a/ci16-failed.log` (the CI log of the failure), `.tmp/T-012a/opus-retest2.md` (R2-1 to R2-4 with reproductions), `.tmp/T-012a/gemini-review.md` (its Finding 2: the backoff shape), all in the main checkout (not in a worktree); read only.
 
 ### Research required before code
 
