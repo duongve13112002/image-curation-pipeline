@@ -191,9 +191,14 @@ class ObjectBackend:
         counters: Counters,
         scratch: ScratchCache,
         sleep: Callable[[float], None] = time.sleep,
+        key_check: Callable[[str], str] | None = None,
     ) -> None:
+        """`key_check` is the key rule of a read-only input root (`validate_input_key_object`); it applies to
+        `read`, `read_range`, `stat` and the listing prefix only. Writes, deletes and copies always use the
+        strict `validate_key`."""
         if not bucket:
             raise StorageConfigError("the object backend needs a bucket")
+        self._read_check: Callable[[str], str] = key_check or validate_key
         self.client = client
         self.bucket = bucket
         self.prefix = prefix.strip("/")
@@ -230,7 +235,7 @@ class ObjectBackend:
 
     # ---- interface -------------------------------------------------------------------------------------
     def read(self, key: str) -> bytes:
-        validate_key(key)
+        self._read_check(key)
 
         def get() -> bytes:
             body = self.client.get_object(Bucket=self.bucket, Key=self._full(key))["Body"]
@@ -247,7 +252,7 @@ class ObjectBackend:
             raise
 
     def read_range(self, key: str, offset: int, length: int) -> bytes:
-        validate_key(key)
+        self._read_check(key)
         if offset < 0 or length < 0:
             raise StorageError("a ranged read needs a non-negative offset and length")
         if length == 0:
@@ -277,7 +282,7 @@ class ObjectBackend:
             raise
 
     def stat(self, key: str) -> ObjectInfo | None:
-        validate_key(key)
+        self._read_check(key)
         try:
             head = self._call(
                 "head", lambda: self.client.head_object(Bucket=self.bucket, Key=self._full(key))
@@ -288,13 +293,21 @@ class ObjectBackend:
             raise
         return ObjectInfo(key, int(head["ContentLength"]), head["LastModified"].timestamp())
 
-    def list_pages(self, prefix: str) -> Iterator[Page]:
-        """Pages of keys under `prefix/` (the whole root for ''), in the order the store returns them."""
+    def list_pages(self, prefix: str, *, shallow: bool = False) -> Iterator[Page]:
+        """Pages of keys under `prefix/` (the whole root for ''), in full-key order (the store lists general-purpose
+        buckets in UTF-8 binary key order; a directory bucket promises no order and is outside this layer's
+        guarantee). `shallow` sends the delimiter `/` and returns the sub-folders as `prefixes`. A key ending in
+        `/` is a console folder marker, not a file: it is dropped and counted
+        (`object.list_folder_markers_skipped`)."""
+        if prefix:
+            self._read_check(prefix)
         full = self._full(prefix) + "/" if prefix else (self.prefix + "/" if self.prefix else "")
         strip = len(self.prefix) + 1 if self.prefix else 0
         token: str | None = None
         while True:
             args: dict[str, Any] = {"Bucket": self.bucket, "Prefix": full}
+            if shallow:
+                args["Delimiter"] = "/"
             if token:
                 args["ContinuationToken"] = token
 
@@ -302,18 +315,28 @@ class ObjectBackend:
                 return self.client.list_objects_v2(**request)
 
             resp = self._call("list", fetch)
+            contents = resp.get("Contents", [])
             items = tuple(
                 ObjectInfo(o["Key"][strip:], int(o["Size"]), o["LastModified"].timestamp())
-                for o in resp.get("Contents", [])
+                for o in contents
+                if not o["Key"].endswith("/")
             )
+            skipped = len(contents) - len(items)
+            if skipped:
+                self.counters.inc("object.list_folder_markers_skipped", skipped)
+            prefixes = tuple(p["Prefix"][strip:] for p in resp.get("CommonPrefixes", []))
             token = resp.get("NextContinuationToken") if resp.get("IsTruncated") else None
-            yield Page(items, token)
+            yield Page(items, token, prefixes)
             if token is None:
                 return
 
     def delete(self, key: str) -> None:
         validate_key(key)
         self._call("delete", lambda: self.client.delete_object(Bucket=self.bucket, Key=self._full(key)))
+
+    def remove_empty_dir(self, key: str) -> None:
+        """An object store has no directories: nothing to remove."""
+        return None
 
     def open_writer(self, key: str) -> AtomicWriter:
         validate_key(key)

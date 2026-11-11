@@ -2,6 +2,20 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-11 T-005c storage follow-up (latest)
+
+PM decisions pending user review (answers to the Step 0 of `tasks/active/T-005c-storage-follow-up.md`; evidence and audit there):
+
+- **Input names:** the read-only views accept what their backend holds and keep containment; Windows local input keeps the portability rules (each refusal names its reason); the write side and the data root are unchanged. The relaxed check is wired into `read`, `read_range`, `stat` and the listing prefix of an input backend only; `open_writer`, `delete` and `copy` always use the strict rule.
+- **Not valid UTF-8 names:** listed, refused by `read` and `stat` with a reason; a byte-preserving form is a later design task (S0 records such a file instead of dropping it).
+- **Listing:** one order (UTF-8 bytes of the full key) on both backends, an iterative posix walk, `shallow` listing, folder markers dropped and counted. Rejected: sorting a whole listing in memory; a callback-style recursive walk (a deep tree exhausts the recursion limit).
+- **Public calls:** `Storage.list_pages/stat/delete/remove_empty_dir/local_root`; `delete` and `remove_empty_dir` refuse `registry` and `shards` in every case spelling (`keys.is_owned_key`, case-folded) and, on posix, any key that resolves into them through a link; stricter than needed on a case-sensitive file system (accepted: the layer does not know the file system). The builder's output-root check uses the same helper. The ground-truth builder uses them (no `store.backend` access left).
+- **Read retry:** `PermissionError` on a read is retried with `storage.posix.replace_retries` on Windows (measured about 8 % of reads during a replace loop); no new key. `stat` is not retried (no failure observed in about 75,000 calls: an assumption that stays so).
+- **Pool:** a failed `map` waits for running tasks and raises the lowest-index failure; a `map` inside a task of its own pool runs inline (the old code deadlocked: pool size 1 with one outer task, size 2 with two; probe in the task file). `prefetch` waits for running loads and closes unreceived results on an early exit.
+- **Multipart date (G7):** an unverified lead only (N115, class `assumption`, no source read for this project, the user does not work with AWS, decision 112); no counter, no change to the sweep or its age rule. `contracts/README.md` names `counters.commit.max_gap_ms` and states that a killed process writes no value.
+- **Nested `map` (PM decision pending user review):** a `map` called from a task of its own pool runs inline in that worker, because the queued form deadlocked the pool (probe in the task file); correctness first, parallelism stays across files (a scratch fill started from a pool task reads its blocks one after another).
+- **Not done:** a real object store, NFS and Linux runs (`not_run`; CI covers Linux).
+
 ## 2026-11-11 T-006 + T-007 decode pass
 
 All items are **PM decisions pending user review** unless marked otherwise; Configuration audit, evidence and the follow-ups are in `tasks/active/T-006-T-007-decode-pass.md`.
@@ -25,7 +39,7 @@ All items are **PM decisions pending user review**; the sweep, audit rows, mutan
 - **Kept as constants, `artifact-bound`:** JPEG `optimize` off and `progressive` off (entropy coding only, pixels identical, tested).
 - **Not changed, recorded:** `storage.write.shard_target_mb` stays out of the decode stage hash (rows carry their own thumbnail offsets); a file over twice `max_image_pixels` on the OpenCV path is `non_image` because `cv2.error` is caught ([N125](note/N125-opencv-pixel-guard-env.md)).
 - **Not done:** no `curate` command line or `python -m curation.decode` entry (a later task wires the run); Linux and Python 3.11 runs, a real object store and the Linux-only name-refusal test are `not_run` locally.
-## 2026-11-11 T-003b ground-truth builder (latest)
+## 2026-11-11 T-003b ground-truth builder
 
 User answers of the Step 0 review are applied as given. The items below are **PM decisions pending user review**; the Configuration audit and evidence are in `tasks/active/T-003b-ground-truth-builder.md`.
 

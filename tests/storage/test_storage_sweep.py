@@ -36,11 +36,11 @@ def hook_first_listing(store: Storage, action: Callable[[], None]) -> Callable[[
     original = store.backend.list_pages
     fired: list[int] = []
 
-    def hooked(prefix: str) -> Any:
+    def hooked(prefix: str, *, shallow: bool = False) -> Any:
         if not fired and prefix.startswith("shards/"):
             fired.append(1)
             action()
-        return original(prefix)
+        return original(prefix, shallow=shallow)
 
     store.backend.list_pages = hooked  # type: ignore[method-assign]
     return lambda: store.backend.__dict__.pop("list_pages", None) and None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import threading
 import time
@@ -13,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from curation.storage import Storage, shard_id_for
+from curation.storage import Storage, StorageError, shard_id_for
 from storage_helpers import override, settings_of
 
 MIB = 1024 * 1024
@@ -48,6 +49,61 @@ def test_an_arrow_table_round_trips_on_both_backends(store: Storage) -> None:
     table = wide_table(5000)
     state = commit_table(store, "arrow", table, kind="arrow")
     assert store.read_arrow(state, state.files[0].key).equals(table)
+
+
+def test_read_table_reads_parquet_and_arrow_on_both_backends(store: Storage) -> None:
+    table = wide_table(3000)
+    parquet = commit_table(store, "rt-any-parquet", table)
+    arrow = commit_table(store, "rt-any-arrow", table, kind="arrow")
+    assert store.read_table(parquet, parquet.files[0].key).equals(table)
+    assert store.read_table(arrow, arrow.files[0].key).equals(table)
+    with pytest.raises(pa.ArrowInvalid):  # the existing calls keep their format
+        store.read_arrow(parquet, parquet.files[0].key)
+
+
+def test_read_table_refuses_other_bytes_naming_the_formats(store: Storage) -> None:
+    shard = shard_id_for("rt-bad")
+    stream = io.BytesIO()
+    with pa.ipc.new_stream(stream, pa.schema([("a", pa.int64())])) as sink:
+        sink.write_table(pa.table({"a": [1, 2]}))
+    with store.shard_writer("s1", shard, "h", "d") as w:
+        w.write_bytes("text.bin", b"hello world, not a table")
+        w.write_bytes("stream.bin", stream.getvalue())
+        w.write_bytes("tiny.bin", b"PA")
+    state = w.state
+    assert state is not None
+    for name, seen in (("text.bin", "b'hello '"), ("tiny.bin", "b'PA'")):
+        key = next(f.key for f in state.files if f.key.endswith(name))
+        with pytest.raises(StorageError, match="Parquet") as caught:
+            store.read_table(state, key)
+        assert "Arrow IPC" in str(caught.value) and seen in str(caught.value)
+    key = next(f.key for f in state.files if f.key.endswith("stream.bin"))
+    with pytest.raises(StorageError, match="Arrow IPC stream"):
+        store.read_table(state, key)
+
+
+def test_read_table_wraps_a_body_that_does_not_decode_naming_the_key_and_the_format(store: Storage) -> None:
+    """F6: a file with the right magic and a broken body raises `StorageError` (key, format, library error as the
+    cause), not a bare `pyarrow.ArrowInvalid`."""
+    shard = shard_id_for("rt-broken")
+    good = io.BytesIO()
+    pq.write_table(pa.table({"a": list(range(200))}), good)
+    with store.shard_writer("s1", shard, "h", "d") as w:
+        w.write_bytes("broken.parquet", b"PAR1" + b"garbage" * 20)
+        w.write_bytes("cut.parquet", good.getvalue()[:60])  # truncated: magic present, footer missing
+        w.write_bytes("broken.arrow", b"ARROW1" + b"garbage" * 20)
+    state = w.state
+    assert state is not None
+    for name, fmt in (
+        ("broken.parquet", "Parquet"),
+        ("cut.parquet", "Parquet"),
+        ("broken.arrow", "Arrow IPC"),
+    ):
+        key = next(f.key for f in state.files if f.key.endswith(name))
+        with pytest.raises(StorageError) as caught:
+            store.read_table(state, key)
+        assert repr(key) in str(caught.value) and fmt in str(caught.value)
+        assert isinstance(caught.value.__cause__, pa.ArrowException)
 
 
 def test_a_commit_that_fails_while_encoding_discards_the_partial_file(store: Storage) -> None:

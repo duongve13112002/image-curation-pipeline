@@ -25,13 +25,19 @@ from typing import TYPE_CHECKING, Any
 
 from .base import AtomicWriter, ObjectInfo, WriteResult, write_bytes
 from .errors import CommitError, ObjectNotFound, StateFileError, StorageError
-from .keys import ATTEMPT_ID, REGISTRY, check_case_collisions, join_key, validate_component, validate_key
+from .keys import (
+    ATTEMPT_ID,
+    REGISTRY,
+    SHARDS,
+    check_case_collisions,
+    join_key,
+    validate_component,
+    validate_key,
+)
 from .state import MAX_STATE_BYTES, FileEntry, ShardState, dumps, parse_state, state_key
 
 if TYPE_CHECKING:
     from .layer import Storage
-
-SHARDS = "shards"
 
 
 def shard_dir(stage: str, shard: str, spread: str) -> str:
@@ -369,9 +375,6 @@ def sweep_orphans(store: Storage, stage: str, shard: str) -> SweepReport:
 
 
 def _remove_empty(store: Storage, directories: set[str]) -> None:
-    remover = getattr(store.backend, "remove_empty_dir", None)
-    if remover is None:
-        return
     for directory in sorted(directories, key=lambda d: d.count("/"), reverse=True):  # deepest first
         validate_key(directory)
-        remover(directory)
+        store.backend.remove_empty_dir(directory)  # a no-op on an object store

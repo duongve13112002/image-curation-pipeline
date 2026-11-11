@@ -6,7 +6,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import TypeVar
 
@@ -69,24 +69,56 @@ def call_with_retries(
 
 
 class BoundedPool:
-    """A thread pool of a fixed size. `map` returns results in input order and raises the first failure after
-    cancelling the work that has not started."""
+    """A thread pool of a fixed size.
+
+    `map` returns results in input order. When a task fails (or the calling thread is interrupted) it cancels the
+    tasks that have not started, **waits for every task that is running**, and then raises the failure of the
+    lowest input index: when `map` returns or raises, no task of it is still running. A task that never returns
+    therefore blocks `map` (a thread cannot be killed). `submit` hands back the future and the caller waits for it.
+
+    A `map` called from a worker of this same pool runs its items one after another in that worker: queueing them
+    behind busy workers that wait for them would deadlock the pool (a prefetch load that downloads blocks).
+    """
 
     def __init__(self, size: int, name: str) -> None:
         self.size = size
-        self._executor = ThreadPoolExecutor(max_workers=size, thread_name_prefix=name)
+        self._local = threading.local()
+        self._executor = ThreadPoolExecutor(
+            max_workers=size, thread_name_prefix=name, initializer=self._mark_worker
+        )
+
+    def _mark_worker(self) -> None:
+        self._local.worker = True  # thread identity only: no stage state is kept here (decision 92)
 
     def submit(self, fn: Callable[..., R], *args: object) -> Future[R]:
         return self._executor.submit(fn, *args)
 
     def map(self, fn: Callable[[T], R], items: Iterable[T]) -> list[R]:
-        futures = [self._executor.submit(fn, item) for item in items]
+        if getattr(self._local, "worker", False):
+            return [fn(item) for item in items]
+        futures: list[Future[R]] = []
         try:
-            return [f.result() for f in futures]
+            # Inside the guard: an iterable that raises midway must not leave submitted tasks running.
+            for item in items:
+                futures.append(self._executor.submit(fn, item))
+            done, _ = wait(futures, return_when=FIRST_EXCEPTION)
+            if not any(f.exception() is not None for f in done):
+                return [f.result() for f in futures]
         except BaseException:
-            for f in futures:
-                f.cancel()
+            self._settle(futures)
             raise
+        self._settle(futures)
+        for f in futures:  # the lowest input index, so the same failure on every run
+            if not f.cancelled() and (exc := f.exception()) is not None:
+                raise exc
+        raise AssertionError("a failed map found no failed task")  # pragma: no cover
+
+    @staticmethod
+    def _settle(futures: list[Future[R]]) -> None:
+        """Cancel what has not started and wait for what is running."""
+        for f in futures:
+            f.cancel()
+        wait([f for f in futures if not f.cancelled()])
 
     def close(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=True)

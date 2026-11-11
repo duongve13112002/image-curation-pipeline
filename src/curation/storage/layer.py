@@ -11,7 +11,7 @@ import hashlib
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,7 +21,17 @@ from .. import fspath
 from . import probe as probe_mod
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
 from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
-from .keys import local_path, parse_location, validate_component, validate_key
+from .keys import (
+    OWNED_ROOTS,
+    is_owned_key,
+    local_path,
+    parse_location,
+    validate_component,
+    validate_input_key_object,
+    validate_input_key_posix,
+    validate_key,
+    validate_prefix,
+)
 from .object_store import ObjectBackend, build_client
 from .pool import BoundedPool, Counters
 from .posix import PosixBackend
@@ -73,26 +83,31 @@ def _nested(a: Path, b: Path) -> bool:
 
 
 class ReadOnlyView:
-    """A read-only handle on an input root: it has no write, delete or copy call at all (decision 56)."""
+    """A read-only handle on an input root: it has no write, delete or copy call at all (decision 56).
+
+    The key rule is the input rule of its backend (`keys.validate_input_key_*`): containment (no absolute key,
+    no `.` or `..` component, no link leaving the root) and what the platform can open, not the portability
+    rules of the data root. Every key `list_pages` yields can be given to `read` unless the platform refuses it."""
 
     def __init__(self, backend: StorageBackend, block_bytes: int) -> None:
         self._backend = backend
         self._block = block_bytes
 
     def read(self, key: str) -> bytes:
-        return self._backend.read(validate_key(key))
+        return self._backend.read(key)
 
     def read_range(self, key: str, offset: int, length: int) -> bytes:
-        return self._backend.read_range(validate_key(key), offset, length)
+        return self._backend.read_range(key, offset, length)
 
     def stat(self, key: str) -> ObjectInfo | None:
-        return self._backend.stat(validate_key(key))
+        return self._backend.stat(key)
 
-    def list_pages(self, prefix: str) -> Iterator[Page]:
-        return self._backend.list_pages(prefix)
+    def list_pages(self, prefix: str = "", *, shallow: bool = False) -> Iterator[Page]:
+        """Pages in full-key order; `shallow` lists one folder level (`Page.prefixes` holds the sub-folders)."""
+        return self._backend.list_pages(prefix, shallow=shallow)
 
     def open_reader(self, key: str) -> RangeReader:
-        info = self._backend.stat(validate_key(key))
+        info = self._backend.stat(key)
         if info is None:
             raise StorageError(f"no object {key!r} in the input root")
         return RangeReader(lambda off, n: self._backend.read_range(key, off, n), info.size, self._block)
@@ -307,12 +322,22 @@ class Storage:
         return manager()
 
     def read_arrow(self, state: ShardState, key: str) -> Any:
+        """The table of an Arrow IPC file; Parquet needs `read_table` or `open_parquet`."""
         from .tables import read_arrow
 
         with self.open_listed(state, key) as handle:
             return read_arrow(handle)
 
-    def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Iterator[R]:
+    def read_table(self, state: ShardState, key: str) -> Any:
+        """The whole table of a listed Parquet file or Arrow IPC file, whichever the layer wrote (decided by the
+        file's magic bytes). Any other content, or a body that does not decode, raises `StorageError` naming the
+        key and the format."""
+        from .tables import read_table
+
+        with self.open_listed(state, key) as handle:
+            return read_table(handle, name=f"key {key!r}")
+
+    def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Generator[R, None, None]:
         """Yield `load(item)` in order while keeping `storage.read.prefetch_shards` loads in flight on the read
         pool. The consumer closes what `load` returns (for example a scratch lease)."""
         depth = self.settings.read.prefetch_shards
@@ -334,13 +359,25 @@ class Storage:
                 top_up()
                 yield result
         finally:
+            # An early exit or a failed load: nothing may keep running or keep a lease held. Cancel what has not
+            # started, wait for what runs, and close the results nobody will receive.
             for f in pending:
                 f.cancel()
+            for f in pending:
+                if f.cancelled():
+                    continue
+                try:
+                    orphan = f.result()
+                except Exception:
+                    continue  # the load failed: it holds nothing
+                close = getattr(orphan, "close", None)
+                if callable(close):
+                    close()
 
     # ---- input roots -----------------------------------------------------------------------------------
     def input_view(self, location: str) -> ReadOnlyView:
         """A read-only view of an input root on the configured backend kind. It offers no write call."""
-        loc = parse_location(location)
+        loc = parse_location(location, prefix_check=validate_input_key_object)
         block = self.settings.read.range_read_mb * 1024 * 1024
         backend: StorageBackend
         if self.settings.backend == "posix":
@@ -348,7 +385,13 @@ class Storage:
                 raise StorageConfigError(
                     f"input root {location!r} must be a filesystem path for the posix backend"
                 )
-            backend = PosixBackend(fspath.resolve(Path(location)), self.settings.posix, self.counters)
+            backend = PosixBackend(
+                fspath.resolve(Path(location)),
+                self.settings.posix,
+                self.counters,
+                retry_permission=False,  # the layer never replaces an input file: a permission error is real
+                key_check=validate_input_key_posix,
+            )
         else:
             if (
                 loc.kind != "uri"
@@ -359,7 +402,13 @@ class Storage:
                     f"input root {location!r} must be s3://bucket/prefix for the object backend"
                 )
             backend = ObjectBackend(
-                self.backend.client, loc.bucket, loc.prefix, self.settings.object, self.counters, self.scratch
+                self.backend.client,
+                loc.bucket,
+                loc.prefix,
+                self.settings.object,
+                self.counters,
+                self.scratch,
+                key_check=validate_input_key_object,
             )
         return ReadOnlyView(backend, block)
 
@@ -368,6 +417,51 @@ class Storage:
 
     def map_writes(self, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
         return self.write_pool.map(fn, items)
+
+    # ---- listing, stat and delete for stage code ---------------------------------------------------------------
+    def list_pages(self, prefix: str = "", *, shallow: bool = False) -> Iterator[Page]:
+        """Pages of the keys under `prefix/` of the data root ('' is the whole root), in full-key order (the UTF-8
+        bytes of the keys, on every backend). `shallow` lists one folder level: objects in `Page.items`, sub-folder
+        prefixes in `Page.prefixes`; list each prefix to split a listing. A listing is not a snapshot: an entry
+        created after its folder was read is missed, a removed one is skipped, none repeats."""
+        return self.backend.list_pages(validate_prefix(prefix), shallow=shallow)
+
+    def stat(self, key: str) -> ObjectInfo | None:
+        """Size and modification time of a key, or None when it does not exist."""
+        return self.backend.stat(validate_key(key))
+
+    def _not_owned(self, key: str, what: str) -> None:
+        """Refuse a key that reaches `registry` or `shards`: by name in any case spelling (`is_owned_key`), and on
+        the posix backend by where it resolves, so a link or junction inside the data root cannot alias them."""
+        owned = is_owned_key(key)
+        if not owned and isinstance(self.backend, PosixBackend):
+            root = self.backend.root
+            target = fspath.resolve(root.joinpath(*key.split("/")))
+            owned = any(fspath.is_under(target, fspath.resolve(root / name)) for name in sorted(OWNED_ROOTS))
+        if owned:
+            raise StorageKeyError(
+                f"cannot {what} {key!r}: it names or resolves into a folder that belongs to the storage layer "
+                "(committed results are removed only by sweep_orphans)"
+            )
+
+    def delete(self, key: str) -> None:
+        """Delete one object (a missing key is not an error). Keys under the layer's own top-level names
+        (`registry`, `shards`) are refused in every case spelling, and on the posix backend every key that resolves
+        into them: state files and shard attempts are the layer's. Stricter than needed on a case-sensitive file
+        system or an object store, where `Registry/x` is a different path."""
+        validate_key(key)
+        self._not_owned(key, "delete")
+        self.backend.delete(key)
+
+    def remove_empty_dir(self, key: str) -> None:
+        """Remove a directory left empty (posix); a no-op on an object store. Never removes a non-empty one."""
+        validate_key(key)
+        self._not_owned(key, "remove")
+        self.backend.remove_empty_dir(key)
+
+    def local_root(self) -> Path | None:
+        """The data root as a local directory on the posix backend, None on an object store."""
+        return self.backend.root if isinstance(self.backend, PosixBackend) else None
 
     def open_writer(self, key: str) -> AtomicWriter:
         """A sink outside any shard (for example a run-level table). Prefer `shard_writer` for stage results."""

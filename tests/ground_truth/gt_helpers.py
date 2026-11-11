@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import random
+import subprocess
 import unicodedata
 from pathlib import Path
 from typing import Any
 
+import pytest
 from PIL import Image
 
 from curation.ground_truth import GroundTruthSettings
@@ -222,6 +225,22 @@ def open_store(root: Path, values: dict[str, Any] | None = None) -> Storage:
         "run-1",
         sleep=lambda s: None,
     )
+
+
+def make_dir_link(link: Path, target: Path) -> None:
+    """A directory link `link` -> `target`: a symbolic link, else on Windows a junction (needs no privilege);
+    skips the test when neither can be made. Test-only (the same helper exists in tests/storage)."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            done = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=False
+            )
+            if done.returncode == 0:
+                return
+    pytest.skip("this account can create neither symbolic links nor junctions")
 
 
 def tree_signature(base: Path) -> dict[str, tuple[int, int]]:

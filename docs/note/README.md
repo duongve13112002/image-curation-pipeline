@@ -122,6 +122,7 @@ Counts: assumption 9, documented 85, source-verified 9, experiment 12.
 | N112 | [Python `random`: what a seed guarantees across versions](N112-python-random-reproducibility.md) | documented, experiment | src/curation/ground_truth/rng.py |
 | N113 | [Pillow 13.0.0: header sniff, metadata on save, modes, determinism, wheels](N113-pillow-13-save-behaviour.md) | experiment, source-verified | src/curation/ground_truth/transforms.py, requirements-cpu.txt |
 | N114 | [Reading and copying gold files without changing them](N114-reading-gold-without-changing-it.md) | experiment, assumption | src/curation/ground_truth/gold.py |
+| N115 | [Listing order, delimiter listing, multipart object date, Windows read during a replace, Parquet versus Arrow magic](N115-object-listing-order-and-multipart-date.md) | documented, experiment, assumption | src/curation/storage/posix.py, object_store.py, tables.py |
 | N120 | [Pillow 13.0.0 decode behaviour](N120-pillow-13-decode-behaviour.md) | experiment | src/curation/decode/analyse.py, S0 |
 | N121 | [Pillow mode conversions: 16-bit clipping, hidden colour under alpha](N121-pillow-mode-conversion-clipping.md) | experiment | src/curation/decode/features.py, S1 |
 | N122 | [Fallback decoders: OpenCV works, libvips does not](N122-libvips-wheels.md) | experiment, assumption | requirements-cpu.txt, src/curation/decode/settings.py |
