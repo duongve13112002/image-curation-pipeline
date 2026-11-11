@@ -1,6 +1,6 @@
 """Child process of the ledger test: opens its own Storage over the shared data root and tries to admit N calls.
 
-Usage: ledger_child.py <project root> <attempts> <budget>. Prints the number of admissions it won on the last line."""
+Usage: ledger_child.py <project root> <attempts> <budget>. Prints the number of admissions it won on the last line; it stops only at a spent budget."""
 
 from __future__ import annotations
 
@@ -35,6 +35,9 @@ def main() -> None:
         retry_429_without_retry_after=True,
         max_retry_after_s=30.0,
         jitter=0.0,
+        backoff_shape="linear",
+        admission_max_tries=3,  # a real pause between tries (the child sleeps for real), short for the test
+        admission_pause_s=0.01,
         thinking_off_wire=None,
         structured_max_tokens=1,
         capability_probe=False,
@@ -48,8 +51,10 @@ def main() -> None:
             try:
                 ledger.admit(backend, f"c{i}", "request")
                 wins += 1
-            except (BudgetExhausted, LedgerError):  # refused: spent, or lost to contention with room left
+            except BudgetExhausted:  # the budget is spent (settled, see `CallLedger._admit`)
                 break
+            except LedgerError:  # lost to contention with room left: ask again, the next request may win
+                continue
     finally:
         store.close()
     print(wins)

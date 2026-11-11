@@ -66,6 +66,7 @@ def make_profile(
             "retry_429_without_retry_after": True,
             "max_retry_after_s": 30,
             "jitter": 0.0,
+            "backoff_shape": "linear",
         }
         backend["max_concurrency"] = 4
     vlm["budget_calls"].update(budgets or {})

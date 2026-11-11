@@ -112,7 +112,15 @@ def _backend() -> Obj:
             retry_429_without_retry_after=Bool(),
             max_retry_after_s=number(DES, min=0),
             jitter=number(DES, min=0, max=1),
+            # T-012b: the shape of the wait between two attempts, `backoff_s * n` or `backoff_s * 2 ** (n - 1)`
+            # (PM decision pending user review: no shape was ever approved, the code used linear)
+            backoff_shape=enum("linear", "exponential"),
         ),
+        # T-012b: the call ledger's own retry when contenders refuse each other (R-A, R-B). A contention value, not a
+        # provider error: it is separate from `retries` so that a fast local server with `retries.max: 0` or
+        # `backoff_s: 0` cannot turn contention handling off. Example values, not measured (PM decision pending user
+        # review).
+        admission=obj(max_tries=integer(min=1), pause_s=number(min=0, min_open=True)),
         # T-012a fix rounds 1 and 2: the request-body fragment merged when reasoning.mode is off (Anthropic
         # `{thinking: {...}}`, Gemini `{generationConfig: {thinkingConfig: {...}}}`, an openai_generic top-level field).
         # Its value depends on the model (N127, N128, N129), so it is a profile value; null for the dialects whose

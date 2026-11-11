@@ -133,7 +133,7 @@ Counts (recounted 2026-11-11 from the 129 rows below; a note with several classe
 | N127 | [Anthropic Messages API request fields and error responses (response section not reached)](N127-anthropic-messages-and-errors.md) | documented | src/curation/vlm/adapters/anthropic.py, docs/stages/S7-vlm.md, contracts/vlm-request.md |
 | N128 | [Gemini `generateContent`: request fields, logprobs, thinking (auth header and error body not confirmed)](N128-gemini-generate-content.md) | documented | src/curation/vlm/adapters/gemini.py, docs/stages/S7-vlm.md |
 | N129 | [llama-server chat route and the OpenAI reference (reference page not readable: assumption)](N129-llama-server-chat-route-and-openai-reference.md) | documented, assumption | src/curation/vlm/adapters/openai_compatible.py, tests/vlm |
-| N130 | [urllib3 2.8.0: what the VLM transport relies on](N130-urllib3-request-behaviour.md) | source-verified | src/curation/vlm/transport.py, tests/vlm/test_vlm_transport.py |
+| N130 | [urllib3 2.8.0: what the VLM transport relies on](N130-urllib3-request-behaviour.md) | source-verified (one assumption row: R2-3) | src/curation/vlm/transport.py, tests/vlm/test_vlm_transport.py |
 | N131 | [How the installed libraries load and run the S2 models](N131-s2-model-loaders-installed-source.md) | source-verified, experiment | src/curation/gpu_pass/adapters/, configs/curation.example.yaml |
 | N132 | [What `topiq_nr` needs in the installed pyiqa 0.1.16](N132-pyiqa-0-1-16-topiq-nr-path.md) | source-verified, experiment | tasks/active/T-008-s2-gpu-pass.md |
 | N133 | [How a model file is fetched from the Hugging Face hub: URL, redirect, token, resume](N133-hub-file-download-protocol.md) | source-verified, assumption | src/curation/gpu_pass/fetch.py, modelstore.py |

@@ -10,9 +10,14 @@ connection a request uses; a timer started with the request shuts down and close
 `timeout_s` (`shutdown` wakes a blocked read on Linux, `close` on Windows: tested on Windows, Linux `not_run`), and
 the request ends as a `TransportError`. The kind is the phase reached: `connect` when the connection was not yet
 open, `read_timeout` once it was (set by the connection itself, never by a timer, so the label does not depend on
-which timer fires first). urllib3's own per-read timeout is twice `timeout_s` and only a backstop. The TLS handshake
-cannot be interrupted by the socket calls (the socket is not registered before it); urllib3's connect timeout bounds
-it and it is labelled `connect`."""
+which timer fires first). urllib3's own per-read timeout is twice `timeout_s` and only a backstop.
+
+**What the timer cannot reach (R2-1, R2-2).** The socket inside `_new_conn()` (DNS and TCP connect) and the TLS
+handshake: `ssl.SSLSocket._create` detaches the raw socket before the handshake, and an `https://` connection is
+registered only at `request()`. Those phases are bounded per operation by urllib3's connect timeout, not by the total
+deadline. `connect()` therefore checks the deadline when it returns (`_mark_connected`): a deadline that passed
+meanwhile ends the request at once, labelled `connect` (no byte was sent), and the connection is closed by urllib3's
+own error path."""
 
 from __future__ import annotations
 
@@ -94,15 +99,26 @@ def _register(conn: Any) -> None:
     watch: _Deadline | None = getattr(_CURRENT, "watch", None)
     if watch is not None:
         watch.conn = conn
-        if getattr(conn, "sock", None) is not None:  # a pooled connection that is already open
-            watch.connected = True
+        # `expired` is read before `connected` is written: a request that never sent a byte is a `connect` failure
+        # whichever way the connection came about (R2-2)
         if watch.expired.is_set():
             raise TimeoutError("the request deadline passed before the connection was used")
+        if getattr(conn, "sock", None) is not None:  # a pooled connection that is already open
+            watch.connected = True
 
 
 def _mark_connected() -> None:
+    """Called by `connect()` once the socket is open (and, for TLS, the handshake is done).
+
+    **Write, then read on both sides (R2-1).** `fire` sets `expired` and then reads the connection's `sock`; `connect()`
+    has set `sock` and now reads `expired`. Whichever of the two ran second sees the other's write, so a deadline that
+    passed while no socket could be reached (DNS, TCP connect, the TLS handshake) is either closed by the timer or
+    caught here. Raising before `connected` is set makes the request end at once as `connect`; urllib3's error path
+    closes the connection."""
     watch: _Deadline | None = getattr(_CURRENT, "watch", None)
     if watch is not None:
+        if watch.expired.is_set():
+            raise TimeoutError("the request deadline passed while the connection was being made")
         watch.connected = True
 
 
@@ -123,7 +139,7 @@ class _WatchedTlsConnection(HTTPSConnection):
 
     def connect(self) -> None:
         super().connect()
-        _mark_connected()  # after the TLS handshake: a deadline during the handshake is a connect failure
+        _mark_connected()  # after the handshake, which the timer cannot interrupt (see the module docstring)
 
 
 class _WatchedPool(HTTPConnectionPool):

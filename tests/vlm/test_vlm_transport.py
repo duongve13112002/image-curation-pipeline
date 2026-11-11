@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import urllib3.connection as u3_connection
 
 from curation.vlm import TransportError
 from curation.vlm import transport as transport_module
@@ -217,6 +218,58 @@ def test_vlm_transport_firing_the_deadline_never_rewrites_the_phase_reached() ->
     early = transport_module._Deadline()  # noqa: SLF001
     early.fire()  # fired before any connection: nothing to shut, and the phase stays "not connected"
     assert early.error(1.0).kind == "connect"
+
+
+def test_vlm_transport_a_deadline_that_passes_inside_a_plain_http_connect_ends_the_request_at_once(
+    double: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-1: the deadline fires inside `_new_conn()`, when `fire` finds no socket to close. The connect then
+    succeeds; the request must not go on (before the fix it reached the server and ended after the backstop,
+    2 x `timeout_s`, as `read_timeout`). It ends at once as `connect` and the server never sees it."""
+    double.script.append(Reply(hang=True))
+    manual = ManualDeadline()
+    real = u3_connection.HTTPConnection._new_conn  # noqa: SLF001
+
+    def new_conn(self: Any) -> Any:
+        sock = real(self)
+        assert manual.fire is not None
+        manual.fire()  # the deadline passes while the connect is still in progress
+        return sock
+
+    monkeypatch.setattr(u3_connection.HTTPConnection, "_new_conn", new_conn)
+    t = Transport(max_connections=1, timer=manual)
+    try:
+        thread, box = start_post(
+            t, double.url, timeout_s=30.0
+        )  # a long deadline: only the check can end it early
+        err = finish(thread, box)  # asserts the request ended (its join did not time out)
+    finally:
+        t.close()
+    # No wall-clock bound: what the check guarantees is the label and that nothing reached the server. Had the
+    # request gone on, it would have hit the hanging double (the server count would be 1) and the label would be
+    # `read_timeout`, so these two lines fail without the check on any machine, fast or slow.
+    assert err.kind == "connect" and "in total" in str(err)
+    assert double.count == 0  # not a byte left the client
+
+
+def test_vlm_transport_a_deadline_that_passed_before_the_connection_was_used_is_a_connect_failure() -> None:
+    """R2-2: no byte was sent, so the label is `connect` whether the connection was just made (`_mark_connected`,
+    which a TLS handshake reaches too) or was already open in the pool (`_register`). Neither may set `connected`
+    once `expired` is set. No TLS double is needed: both functions are called under a watch that has expired."""
+
+    class OpenConnection:
+        sock = object()  # a pooled connection that is already open
+
+    for step in (transport_module._mark_connected, lambda: transport_module._register(OpenConnection())):  # noqa: SLF001
+        watch = transport_module._Deadline()  # noqa: SLF001
+        watch.fire()
+        transport_module._CURRENT.watch = watch  # noqa: SLF001
+        try:
+            with pytest.raises(TimeoutError):
+                step()
+        finally:
+            transport_module._CURRENT.watch = None  # noqa: SLF001
+        assert watch.connected is False and watch.error(1.0).kind == "connect"
 
 
 def test_vlm_transport_when_the_library_timeout_comes_first_the_label_is_still_read_timeout(

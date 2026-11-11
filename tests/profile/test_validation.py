@@ -134,6 +134,9 @@ OVERRIDES = [
     ),  # T-012a fix round 1
     case("vlm.backends.main.retries.max_retry_after_s", 7.5, "7.5"),
     case("vlm.backends.main.retries.jitter", 0.5, "0.5"),
+    case("vlm.backends.main.retries.backoff_shape", "exponential", "exponential"),  # T-012b
+    case("vlm.backends.main.admission.max_tries", 7, "7"),  # T-012b
+    case("vlm.backends.main.admission.pause_s", 0.125, "0.125"),  # T-012b
     case(
         "vlm.backends.cloud_claude.thinking_off_wire",
         {"thinking": {"type": "between_tools"}},
@@ -297,6 +300,12 @@ REFUSALS = [
     case("vlm.backends.main.retries.max_retry_after_s", -1, "negative"),
     case("vlm.backends.main.retries.jitter", 1.5, "above one"),
     case("vlm.backends.main.retries.jitter", -0.1, "below zero"),
+    case("vlm.backends.main.retries.backoff_shape", "quadratic", "unknown shape"),  # T-012b
+    case("vlm.backends.main.retries.backoff_shape", None, "null shape"),
+    case("vlm.backends.main.admission.max_tries", 0, "zero tries"),
+    case("vlm.backends.main.admission.pause_s", 0, "zero pause"),
+    case("vlm.backends.main.admission.pause_s", -1, "negative pause"),
+    case("vlm.backends.main.admission.pause_s", "fast", "text instead of a number"),
     case("vlm.backends.cloud_claude.thinking_off_wire", None, "anthropic without a thinking off value"),
     case("vlm.backends.cloud_claude.thinking_off_wire", {}, "empty thinking off value"),
     case(  # the ready profile's main backend is the llama_server dialect: its switch is the template key

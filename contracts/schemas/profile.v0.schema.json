@@ -992,6 +992,7 @@
               "max_concurrency",
               "timeout_s",
               "retries",
+              "admission",
               "thinking_off_wire",
               "structured_max_tokens",
               "capability_probe",
@@ -1053,13 +1054,30 @@
               "retries": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["max", "backoff_s", "retry_429_without_retry_after", "max_retry_after_s", "jitter"],
+                "required": [
+                  "max",
+                  "backoff_s",
+                  "retry_429_without_retry_after",
+                  "max_retry_after_s",
+                  "jitter",
+                  "backoff_shape"
+                ],
                 "properties": {
                   "max": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
                   "backoff_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]},
                   "retry_429_without_retry_after": {"type": "boolean"},
                   "max_retry_after_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]},
-                  "jitter": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["design_required"]}]}
+                  "jitter": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["design_required"]}]},
+                  "backoff_shape": {"enum": ["linear", "exponential"]}
+                }
+              },
+              "admission": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["max_tries", "pause_s"],
+                "properties": {
+                  "max_tries": {"type": "integer", "minimum": 1},
+                  "pause_s": {"type": "number", "exclusiveMinimum": 0}
                 }
               },
               "thinking_off_wire": {
