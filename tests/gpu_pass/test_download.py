@@ -532,7 +532,8 @@ def test_a_slow_live_transfer_keeps_its_claim_so_a_second_owner_waits_and_asks_n
         first = threading.Thread(target=run, args=("first",), daemon=True)
         first.start()
         assert s.hub.plan.held.wait(30)
-        part = _parts(dest)[0]
+        # `held` says the server sent the bytes, not that the owner wrote them: wait for the part on disk (CI window 18).
+        part = _wait_for_part(dest, 1)
         part_seen = part.stat().st_mtime_ns
         second = threading.Thread(target=run, args=("second",), daemon=True)
         second.start()
