@@ -1,3 +1,21 @@
 # Models
 
 Local model artifacts only; everything except this file is Git-ignored. Upload weights here in advance (the server is offline) and record each one's repository, revision, filenames, sizes, SHA-256 and licence in the model manifest before use; on the dev machine the PM downloads them itself from the pinned source into this folder (decision 82) ([docs/model-storage.md](../docs/model-storage.md)).
+
+## Dev machine records (T-008 smoke models, decision 120, downloaded 2026-11-11 by the PM)
+
+Public repositories, fetched without a token. SigLIP 2 So400m is a provisional smoke choice (decision 120); the main model is chosen in T-020. The `.cache/` folder `huggingface_hub` leaves beside each Hugging Face download is download metadata, not a model file.
+
+| Name (folder) | Source | Revision | File | Size (bytes) | SHA-256 | Licence |
+|---|---|---|---|---|---|---|
+| `siglip2-so400m` | Hugging Face `google/siglip2-so400m-patch14-384` | `e8e487298228002f3d8a82e0cd5c8ea9c567f57f` | `config.json` | 559 | `73477b47ae9a395f008f993ebd8fb5c16ce0b5e8419ffdf2f5b2183b260f9cff` | apache-2.0 |
+| | | | `preprocessor_config.json` | 394 | `fb2817d3523ca3b666c859f15320c7138416bc38ffc515e2963f78c868c51c90` | |
+| | | | `model.safetensors` | 4544143072 | `9f4f4a49f908ef0c979bce8ff5a5c0e88882dc6c5dc4304387cbbd152558e2c2` | |
+| `freepik-nsfw` | Hugging Face `Freepik/nsfw_image_detector` | `15b85477e4fd2000db76ae9aae0f89a72f95e2e3` | `config.json` | 989 | `39f53e86cc4868e0e11396b523c906f376621f54c1025ffc9ee2ee840542a41b` | mit |
+| | | | `model.safetensors` | 172725672 | `024a9d4818fae2656403bf626c9f8c9e7789c2da274749fbebb1060d8fdaa7ab` | |
+| `watermark-siglip2` | Hugging Face `prithivMLmods/Watermark-Detection-SigLIP2` | `ce32ed8fe48872dd7d15e1db2602a0d50ddceae0` | `config.json` | 1133 | `ea97d917884a70ca1f543a0ea4a916b86704c69e13797246db130f73be26685b` | apache-2.0 |
+| | | | `preprocessor_config.json` | 394 | `9b36b57ebaf20f09bf4c22100ccc21877ea6bfe5aead0c00c59f8af8ccefacfc` | |
+| | | | `model.safetensors` | 371567992 | `c0cbfb77eb98b584a4f5d3aabe2ad6d96b546958cd2d9a0587f4c9793b4a42ff` | |
+| `sscd-disc-mixup` | `https://dl.fbaipublicfiles.com/sscd-copy-detection/sscd_disc_mixup.torchscript.pt`, the URL in the model table of the `facebookresearch/sscd-copy-detection` README read at commit `95902662f2217a5f4aa45f2a3fc70a01dfd3b66a` | the file's SHA-256 (not versioned upstream) | `sscd_disc_mixup.torchscript.pt` | 98791638 | `9f26bd4c848cc19b73d2ae92eea6e04886f61a7b764ceb7a13aeee62e6a6db56` | mit (SSCD codebase, per its README) |
+
+Neither Hugging Face classifier needs remote code: `config.json` has no `auto_map`; the architectures are `TimmWrapperForImageClassification` (Freepik, timm `eva02_base_patch14_448`, no `preprocessor_config.json`: preprocessing comes from `pretrained_cfg` in `config.json`) and `SiglipForImageClassification` (watermark). TOPIQ-NR waits for the decision on installing `pyiqa` (its weight URL is read from the installed package).
