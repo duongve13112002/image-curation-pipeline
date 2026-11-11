@@ -988,7 +988,8 @@
             "free_style_mix",
             "composite_receives_single",
             "composite_split_by_keyword",
-            "shared_keyword_folders"
+            "shared_keyword_folders",
+            "composed_crawl"
           ],
           "properties": {
             "merged_folders": {
@@ -1037,10 +1038,11 @@
                       {
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["op", "scale"],
+                        "required": ["op", "scale", "resample"],
                         "properties": {
                           "op": {"enum": ["resize"]},
-                          "scale": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+                          "scale": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                          "resample": {"type": "string", "minLength": 1}
                         }
                       },
                       {
@@ -1120,6 +1122,77 @@
               "additionalProperties": false,
               "required": ["enabled", "instances"],
               "properties": {"enabled": {"type": "boolean"}, "instances": {"type": "integer", "minimum": 1}}
+            },
+            "composed_crawl": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled",
+                "instances",
+                "steps",
+                "folders_per_merge",
+                "images_moved_fraction",
+                "parts",
+                "copies_fraction",
+                "copies_per_image",
+                "transforms",
+                "folders_fraction"
+              ],
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "instances": {"type": "integer", "minimum": 1},
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "enum": ["merged_folders", "wrong_folder", "split_folder", "near_duplicates", "free_style_mix"]
+                  },
+                  "minItems": 1,
+                  "uniqueItems": true
+                },
+                "folders_per_merge": {"type": "integer", "minimum": 2},
+                "images_moved_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                "parts": {"type": "integer", "minimum": 2},
+                "copies_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                "copies_per_image": {"type": "integer", "minimum": 1},
+                "transforms": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["op", "scale", "resample"],
+                        "properties": {
+                          "op": {"enum": ["resize"]},
+                          "scale": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                          "resample": {"type": "string", "minLength": 1}
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["op", "format", "quality"],
+                        "properties": {
+                          "op": {"enum": ["reencode"]},
+                          "format": {"type": "string", "minLength": 1},
+                          "quality": {"type": "integer", "minimum": 1, "maximum": 100}
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["op", "keep_fraction"],
+                        "properties": {
+                          "op": {"enum": ["crop"]},
+                          "keep_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+                        }
+                      }
+                    ]
+                  },
+                  "minItems": 1
+                },
+                "folders_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+              }
             }
           }
         },

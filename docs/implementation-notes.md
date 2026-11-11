@@ -2,7 +2,23 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
-## 2026-11-11 T-005a storage layer (latest)
+## 2026-11-11 T-003b ground-truth builder (latest)
+
+User answers of the Step 0 review are applied as given. The items below are **PM decisions pending user review**; the Configuration audit and evidence are in `tasks/active/T-003b-ground-truth-builder.md`.
+
+- **Own random source.** The standard `random` module guarantees only `random()` across versions, so the builder uses a SHA-256 counter generator with rejection sampling ([N112](note/N112-python-random-reproducibility.md)). Reproducibility is stated as: copies byte-identical, tables row-identical (Parquet writer metadata differs), transformed files identical per platform and Pillow version.
+- **Layout through the storage layer.** Key tables, `steps` and the file list go through `shard_writer`; crawl files through `open_writer` under `<output.root>/<scenario_id>/crawl-<attempt>/`; the state file is last, orphan attempts are swept by age (`storage.write.orphan_min_age_s`). The storage layer is used as is; the builder lists, stats and deletes crawl keys through `store.backend`, because the layer has no public listing call (gap reported, not patched).
+- **Fingerprint** is the SHA-256 of listing, sizes and the SHA-256 of every file; `scenario_id` is `sc-` plus 16 hex digits.
+- **Answer-leak rules.** Opaque names (20 hex) for every image in a scenario that moves, mixes or adds files; opaque part-folder names (12 hex); the extension stays and is a documented residual leak; metadata is not stripped. Side files and orphan non-images are copied only where the folder stays whole and nothing is renamed (`gold_baseline`, `no_text_file`, `csv_mapping`, `shared_keyword_folders`: my reading of the rule); elsewhere they are omitted and listed in `steps`. No side file is opened. The real set's `.json` files are five kinds (the old "438 `*.ideogram.json`" was wrong).
+- **Image versus side file** by a header sniff, not an extension list (R-019, S36).
+- **Transforms.** `resize` and `crop` write a lossless PNG because the profile gives them no quality; `reencode` writes the configured format and quality; `resize` takes its filter from the required key `transforms[].resample` (turn 3; no filter is chosen in source); EXIF and ICC are passed explicitly; a mode the format cannot hold falls back to RGB and is recorded. Pillow 13.0.0 is a new dependency ([N113](note/N113-pillow-13-save-behaviour.md)).
+- **Selection** is structural: one merge, one split folder and one composite per split side per instance; no typed count.
+- **`composed_crawl`** (decision 86, answer 1): one working copy, the profile's listed steps in order, each at most once; the key is recomputed on the final tree. It adds a block to the profile spec, the exported schema and the example profile.
+- **`min_items_per_class`** drives a class-size report and the sentinel is refused only by fit hooks; `intervals.*` are validated and hashed here and used by the measuring task.
+- **Rejected:** per-scenario crawl as the only pilot input (answer 1 chose the composed scenario); renaming only the moved files (the untouched names would show which moved); `shutil.copy2` (copies times and attributes, follows links by default).
+- **Noticed, not done:** `pyproject.toml` mypy `files` and `mypy_path` omit `tests/ground_truth`; `src/curation/profile/reads.py` has no `G` read rule for `input.folder_mode.*`; the S3 stage will need the keyword parser that today lives only in `ground_truth/keywords.py`.
+
+## 2026-11-11 T-005a storage layer
 
 All items below are **PM decisions pending user review** unless marked otherwise; the Configuration audit and evidence are in `tasks/active/T-005a-storage-layer.md`.
 
