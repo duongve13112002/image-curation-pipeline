@@ -1,0 +1,311 @@
+"""The GPU pass over every configured source: plan the shards from the decode index, skip the finished ones, start one
+worker process per GPU, hand shards out through a dynamic queue (a worker gets the next shard when it finishes the
+last), retry a failed shard a bounded number of times, and stop every process on every path.
+
+The parent owns no result: a shard exists when its state file is committed on the storage layer, so a killed or failed
+pass resumes at the first unfinished shard (R-031, decision 92). Models load inside the workers only, so a pass with
+nothing left to do touches no GPU."""
+
+from __future__ import annotations
+
+import queue
+import time
+from collections import Counter, deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from curation.storage import Storage
+
+from . import devices
+from .adapters import AdapterFactory, default_adapter_factory
+from .devices import VramReading
+from .environment import check_cache_dir
+from .errors import GpuPassError
+from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
+from .modelstore import ensure_models
+from .plan import STAGE, ShardJob, plan_jobs
+from .settings import GpuPassSettings
+from .shard import ShardResult
+from .stagehash import stage_hash_of
+from .worker import WorkerArgs
+
+QUEUE_POLL_S = 0.2  # safety-bound: how often the parent looks at its workers while waiting for a result
+
+
+@dataclass
+class PassReport:
+    stage_hash: str
+    shards: list[ShardResult] = field(default_factory=list)  # finished by a worker in this run
+    already_done: list[str] = field(default_factory=list)  # committed before this run (resume)
+    failed: dict[str, str] = field(default_factory=dict)  # shard id -> last error, after the retries
+    unfinished: list[str] = field(default_factory=list)  # shard ids no worker could take
+    devices: list[int] = field(default_factory=list)  # GPU ids that got a worker
+    idle_devices: list[int] = field(default_factory=list)  # configured GPUs without a shard to take
+    pids: list[int] = field(default_factory=list)
+    baseline: dict[int, VramReading] = field(default_factory=dict)
+    after: dict[int, VramReading] = field(default_factory=dict)
+    vram_error: str = ""
+    worker_close_errors: list[str] = field(default_factory=list)
+
+    @property
+    def statuses(self) -> Counter[str]:
+        total: Counter[str] = Counter()
+        for s in self.shards:
+            total.update(s.statuses)
+        return total
+
+
+@dataclass
+class _Worker:
+    handle: WorkerHandle
+    jobs: Any
+
+
+def run_gpu_pass(
+    store: Storage,
+    settings: GpuPassSettings,
+    *,
+    run_id: str,
+    adapter_factory: AdapterFactory = default_adapter_factory,
+    launcher: WorkerLauncher | None = None,
+    probe: devices.VramProbe | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> PassReport:
+    """Run S2 over every source. `launcher`, `probe`, `sleep` and `clock` are for tests (labelled doubles); by default
+    workers are spawned processes and the GPUs are read with `nvidia-smi`."""
+    stage_hash = stage_hash_of(settings)
+    report = PassReport(stage_hash)
+    jobs = plan_jobs(store, settings)
+    pending: list[ShardJob] = []
+    for job in jobs:
+        if store.resume_check(STAGE, job.shard_id, stage_hash, job.input_digest).done:
+            report.already_done.append(job.shard_id)
+        else:
+            pending.append(job)
+    if not pending:
+        return (
+            report  # nothing to do: no GPU is read, no process started, no model loaded, nothing downloaded
+        )
+    # decision 122: models are found (given folder, default folder) or downloaded here, once, before any GPU is read
+    # or process started; a refusal lists everything that is wrong
+    check_cache_dir(store.project_root, settings.cache_dir)  # a cache outside the project is refused at once
+    ensure_models(store.project_root, settings, settings.models(), sleep=sleep, clock=clock)
+    chosen: list[int | None]
+    baseline: dict[int, VramReading] = {}
+    check = settings.vram_check
+    the_probe = probe
+    if settings.compute == "gpu":
+        the_probe = the_probe or devices.NvidiaSmiProbe(check.query_timeout_s)
+        if settings.gpus is None or check.before:
+            readings = the_probe.read()
+            configured = devices.resolve_devices(settings, readings)
+        else:
+            configured = settings.gpus
+        if check.before:
+            baseline = devices.wait_for_free(
+                the_probe,
+                configured,
+                settings.vram_budget_gb,
+                check.wait_timeout_s,
+                check.poll_s,
+                sleep=sleep,
+                clock=clock,
+            )
+        used = configured[: len(pending)]
+        report.devices = list(used)
+        report.idle_devices = list(configured[len(pending) :])
+        chosen = list(used)
+        report.baseline = baseline
+    else:
+        chosen = [None] * min(settings.cpu_processes, len(pending))
+    the_launcher = launcher or ProcessLauncher()
+    results = the_launcher.new_queue()
+    workers: dict[int, _Worker] = {}
+    primary: BaseException | None = None
+    try:
+        for wid, device in enumerate(chosen):
+            jobs_q = the_launcher.new_queue()
+            args = WorkerArgs(
+                wid,
+                settings.compute,
+                device,
+                str(store.project_root),
+                run_id,
+                store.settings,
+                settings,
+                stage_hash,
+                adapter_factory,
+            )
+            handle = the_launcher.start(args, jobs_q, results)
+            workers[wid] = _Worker(handle, jobs_q)
+            if handle.pid is not None:
+                report.pids.append(handle.pid)
+        _drive(pending, settings.retry_limit, settings.shard_timeout_s, workers, results, report, clock)
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        _teardown(workers, results, the_launcher, settings.worker_stop_s, report)
+        if (
+            settings.compute == "gpu"
+            and check.after_must_match_baseline
+            and baseline
+            and the_probe is not None
+        ):
+            try:
+                report.after = devices.check_returned(the_probe, baseline, check.tolerance_mb)
+            except GpuPassError as problem:
+                report.vram_error = str(problem)
+                if primary is None:
+                    raise
+        if isinstance(primary, GpuPassError):
+            primary.report = report  # type: ignore[attr-defined]
+    if report.failed or report.unfinished:
+        err = GpuPassError(
+            f"{len(report.failed)} shard(s) failed and {len(report.unfinished)} were not taken; committed shards "
+            f"stay and a rerun resumes: {next(iter(report.failed.items()), ('', ''))}"
+        )
+        err.report = report  # type: ignore[attr-defined]
+        raise err
+    return report
+
+
+def _drive(
+    jobs: list[ShardJob],
+    retry_limit: int,
+    shard_timeout_s: float,
+    workers: dict[int, _Worker],
+    results: Any,
+    report: PassReport,
+    clock: Callable[[], float],
+) -> None:
+    pending: deque[ShardJob] = deque(jobs)
+    attempts: Counter[str] = Counter()
+    in_flight: dict[int, ShardJob] = {}
+    since: dict[int, float] = {}  # worker -> when it got its shard
+    idle: set[int] = set()
+    alive: set[int] = set(workers)
+    last_error: list[str] = []
+
+    def attempt_failed(job: ShardJob, text: str) -> None:
+        attempts[job.shard_id] += 1
+        last_error.append(text)
+        if attempts[job.shard_id] <= retry_limit:
+            pending.append(job)
+        else:
+            report.failed[job.shard_id] = text
+
+    def handle(message: tuple[Any, ...]) -> None:
+        kind, wid = message[0], message[1]
+        if kind == "ready":
+            if wid in alive:
+                idle.add(wid)
+        elif kind == "done":
+            in_flight.pop(wid, None)
+            report.shards.append(message[2])
+            if wid in alive:
+                idle.add(wid)
+        elif kind == "error":
+            _, _, shard, text, fatal = message
+            job = in_flight.pop(wid, None)
+            if job is not None:
+                attempt_failed(job, f"worker {wid}: {text}")
+            else:
+                last_error.append(f"worker {wid}: {text}")
+            if fatal:
+                alive.discard(wid)
+                idle.discard(wid)
+            elif wid in alive:
+                idle.add(wid)
+        elif kind == "exit":
+            alive.discard(wid)
+            idle.discard(wid)
+            if message[2]:
+                report.worker_close_errors.append(f"worker {wid}: {message[2]}")
+            lost = in_flight.pop(wid, None)
+            if lost is not None:
+                attempt_failed(lost, f"worker {wid} left with the shard in progress")
+
+    def drain() -> None:
+        while True:
+            try:
+                handle(results.get_nowait())
+            except queue.Empty:
+                return
+
+    while pending or in_flight:
+        for wid in sorted(idle):
+            if not pending:
+                break
+            job = pending.popleft()
+            in_flight[wid] = job
+            since[wid] = clock()
+            idle.discard(wid)
+            workers[wid].jobs.put(("job", job))
+        try:
+            handle(results.get(timeout=QUEUE_POLL_S))
+            continue
+        except queue.Empty:
+            pass
+        for wid, job in list(in_flight.items()):
+            if wid in alive and clock() - since[wid] > shard_timeout_s:
+                workers[
+                    wid
+                ].handle.terminate()  # a hung kernel never answers; the dead-worker path below takes over
+                workers[wid].handle.kill()
+                last_error.append(
+                    f"worker {wid} held shard {job.shard_id} longer than gpu_pass.shard_timeout_s"
+                )
+        dead = [w for w in sorted(alive) if not workers[w].handle.is_alive()]
+        if dead:
+            drain()  # a final message may still be in the pipe
+            for wid in dead:
+                if wid in alive:  # no "exit" message came: the process died (crash, kill)
+                    alive.discard(wid)
+                    idle.discard(wid)
+                    died = in_flight.pop(wid, None)
+                    if died is not None:
+                        attempt_failed(died, f"worker {wid} died with the shard in progress")
+        if not alive and (pending or in_flight):
+            report.unfinished = sorted({j.shard_id for j in (*pending, *in_flight.values())})
+            if not report.failed and last_error:
+                report.failed[report.unfinished[0]] = last_error[-1]
+            return
+
+
+def _teardown(
+    workers: dict[int, _Worker],
+    results: Any,
+    launcher: WorkerLauncher,
+    stop_s: float,
+    report: PassReport,
+) -> None:
+    """Stop every worker this run started: ask, wait `worker_stop_s`, then terminate and kill by handle."""
+    for w in workers.values():
+        try:
+            w.jobs.put(("stop",))
+        except Exception:  # noqa: BLE001 - a closed queue means the worker is gone
+            pass
+    deadline = time.monotonic() + stop_s
+    for w in workers.values():
+        w.handle.join(max(0.0, deadline - time.monotonic()))
+    for w in workers.values():
+        if w.handle.is_alive():
+            w.handle.terminate()
+            w.handle.join(stop_s)
+        if w.handle.is_alive():
+            w.handle.kill()
+            w.handle.join(stop_s)
+    for w in workers.values():
+        launcher.close_queue(w.jobs)
+    # exit messages that arrived late carry close errors; read them before the queue is closed
+    while True:
+        try:
+            message = results.get_nowait()
+        except (queue.Empty, OSError, ValueError):
+            break
+        if message[0] == "exit" and message[2]:
+            report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
+    launcher.close_queue(results)

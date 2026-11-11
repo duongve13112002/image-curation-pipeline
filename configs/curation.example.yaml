@@ -28,7 +28,8 @@ input:                                   # R-011, R-013, docs/execution.md
   listing: {decode_to_detect: true, exclude_concept_files: true}     # R-019; info.txt and the CSV are never listed
 
 paths:
-  models_dir: models
+  models_dir: models                     # default model folders are models_dir/<model id> (decision 122)
+  cache_dir: .cache                      # every model library's cache (HF_HOME, TORCH_HOME, ...) lives below this folder, inside the project
   thumb_long_side: fit_from_bench        # start 640 [A], experiment A8
   thumb_jpeg_quality: fit_from_bench     # start 95 [A]
   thumb_color: {alpha: composite, background_rgb: [255, 255, 255], icc: ignore}   # non-RGB to the 8-bit RGB working image; a representation choice compared in experiment A8, not a fitted threshold; alpha: composite | discard; icc: to_srgb | ignore
@@ -38,7 +39,7 @@ paths:
 runtime:                                 # R-033: no fixed hardware
   gpus: auto                             # auto, or a list of GPU ids
   vram_budget_gb: deploy_required        # per GPU
-  vram_check: {before: true, after_must_match_baseline: true}
+  vram_check: {before: true, after_must_match_baseline: true, tolerance_mb: design_required, wait_timeout_s: design_required, poll_s: design_required, query_timeout_s: design_required}   # before: record the VRAM baseline and wait while a GPU has less than vram_budget_gb free; after: used VRAM may grow by at most tolerance_mb over the baseline
   cpu_workers: auto                      # follows the cgroup CPU limit when present
   parallel_stages: true
   resume: true                           # docs/execution.md#resume
@@ -80,11 +81,112 @@ features:
   phash_bits: 144                        # N001
   working_size_long_side: fit_from_gt    # blur and entropy at one fixed size; start 512 [P]
 
+models:                                  # S2 artifact registry (T-008, docs/stages/S2-gpu-pass.md, docs/model-storage.md): files are verified by size and SHA-256 before load
+  # Every entry: adapter (the loader kind), source (huggingface | url) with repository and revision (identity and the only place a
+  # missing file is downloaded from), path (a model folder used as is, or null: the default folder paths.models_dir/<model id>, downloaded
+  # into when its files are missing and model_store.download.enabled; decision 122), files (name relative to the folder, size, SHA-256),
+  # precision, batch_size and vram_gb (declared working set, measured by a smoke run), input (preprocessing from the model's own files).
+  # Identity, files and preprocessing of the five downloaded models are the PM's download record (models/README.md) and the files'
+  # own configs. batch_size and vram_gb stay fit_from_bench until a smoke run measures them.
+  # Recorded from the PM's download (models/README.md, T-008 install answer of 2026-11-11).
+  siglip2-so400m:                        # S2a main embedding; the fixed-resolution checkpoint, model_type siglip (N008)
+    adapter: siglip2_vision
+    source: huggingface
+    path: null
+    repository: google/siglip2-so400m-patch14-384
+    revision: e8e487298228002f3d8a82e0cd5c8ea9c567f57f
+    files:
+      - {path: config.json, size_bytes: 559, sha256: 73477b47ae9a395f008f993ebd8fb5c16ce0b5e8419ffdf2f5b2183b260f9cff}
+      - {path: preprocessor_config.json, size_bytes: 394, sha256: fb2817d3523ca3b666c859f15320c7138416bc38ffc515e2963f78c868c51c90}
+      - {path: model.safetensors, size_bytes: 4544143072, sha256: 9f4f4a49f908ef0c979bce8ff5a5c0e88882dc6c5dc4304387cbbd152558e2c2}
+    output_dim: 1152                     # vision_config.hidden_size; the pooled output measured on the real file has this width
+    precision: fp16
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: squash, size: 384, resample: BILINEAR, mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}   # the file's preprocessor_config.json: size 384x384 (no aspect ratio kept), resample 2 = BILINEAR, mean and std 0.5
+  sscd-disc-mixup:                       # S2b copy descriptor (N002); TorchScript file from the authors, not Hugging Face
+    adapter: torchscript_descriptor
+    source: url                          # one pinned file; the token of model_store.download is never sent to it
+    path: null
+    repository: https://dl.fbaipublicfiles.com/sscd-copy-detection/sscd_disc_mixup.torchscript.pt   # the URL of the README model table (facebookresearch/sscd-copy-detection, commit 95902662f2217a5f4aa45f2a3fc70a01dfd3b66a)
+    revision: sha256:9f26bd4c848cc19b73d2ae92eea6e04886f61a7b764ceb7a13aeee62e6a6db56   # upstream has no revision: the file's SHA-256 is its identity
+    files:
+      - {path: sscd_disc_mixup.torchscript.pt, size_bytes: 98791638, sha256: 9f26bd4c848cc19b73d2ae92eea6e04886f61a7b764ceb7a13aeee62e6a6db56}
+    output_dim: 512                      # N002; measured on the real file: (n, 512), unit norm
+    precision: fp16
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    # ASSUMPTION (not in the downloaded files; the README text was not re-read): the README's preprocessing for this model is a square resize to 320 and ImageNet mean and std; the file runs at 288 and 320 alike. Resize versus pad moves the operating point (N001); a fixed resize is the profile's choice.
+    input: {resize: squash, size: 320, resample: BILINEAR, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225]}
+  topiq-nr:                              # S2c IQA, TOPIQ-NR (N023, N132); optional (decision 129), on by default (decision 130)
+    adapter: pyiqa_metric                # pyiqa 0.1.16 code is PolyForm-Noncommercial-1.0.0; the weights are cc-by-nc-sa-4.0 (research use, decision 129; models/README.md)
+    source: huggingface
+    path: null
+    repository: chaofengc/IQA-PyTorch-Weights
+    revision: f480f1d8f73dfa374670097cb4098d4a13704165
+    files: [{path: cfanet_nr_koniq_res50-9a73138b.pth, size_bytes: 181196009, sha256: 9a73138beb3748dd6a83365610ac88fa1cd53225342c77fc9ed44a3be461354c}]   # the PM's download record; read with torch.load(weights_only=True), key `params`
+    precision: fp32
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: none, size: null, resample: BICUBIC, mean: null, std: null}   # native thumbnail resolution, RGB in [0, 1]; mean and std must stay null: the network normalises with its own ImageNet values (pyiqa archs/topiq_arch.py preprocess)
+    metric: topiq_nr                     # key of pyiqa's DEFAULT_CONFIGS: a CFANet with use_ref false; higher score = better quality, range about 0 to 1
+  freepik-nsfw:                          # S2c NSFW four levels (N034)
+    adapter: hf_image_classifier
+    source: huggingface
+    path: null
+    repository: Freepik/nsfw_image_detector
+    revision: 15b85477e4fd2000db76ae9aae0f89a72f95e2e3
+    files:
+      - {path: config.json, size_bytes: 989, sha256: 39f53e86cc4868e0e11396b523c906f376621f54c1025ffc9ee2ee840542a41b}
+      - {path: model.safetensors, size_bytes: 172725672, sha256: 024a9d4818fae2656403bf626c9f8c9e7789c2da274749fbebb1060d8fdaa7ab}
+    precision: fp16                      # the checkpoint is stored as bfloat16
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: squash, size: 448, resample: BICUBIC, mean: [0.48145466, 0.4578275, 0.40821073], std: [0.26862954, 0.26130258, 0.27577711]}   # config.json pretrained_cfg: input_size 448, crop_mode squash, interpolation bicubic, CLIP mean and std; labels neutral, low, medium, high (config label_names)
+  watermark-siglip2:                     # S2c watermark baseline (N037)
+    adapter: hf_image_classifier
+    source: huggingface
+    path: null
+    repository: prithivMLmods/Watermark-Detection-SigLIP2
+    revision: ce32ed8fe48872dd7d15e1db2602a0d50ddceae0
+    files:
+      - {path: config.json, size_bytes: 1133, sha256: ea97d917884a70ca1f543a0ea4a916b86704c69e13797246db130f73be26685b}
+      - {path: preprocessor_config.json, size_bytes: 394, sha256: 9b36b57ebaf20f09bf4c22100ccc21877ea6bfe5aead0c00c59f8af8ccefacfc}
+      - {path: model.safetensors, size_bytes: 371567992, sha256: c0cbfb77eb98b584a4f5d3aabe2ad6d96b546958cd2d9a0587f4c9793b4a42ff}
+    precision: fp16
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: squash, size: 224, resample: BILINEAR, mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}   # the file's preprocessor_config.json: 224x224, resample 2 = BILINEAR, mean and std 0.5; labels from config id2label ("No Watermark", "Watermark")
+
+model_store:                             # decision 122 (T-008): where model files come from; the libraries themselves stay offline
+  download:                              # only for models with no `path`, only into the default folder, only from the pinned source
+    enabled: true                        # false: an offline server (R-038); a missing file then fails with the list of files to upload and their records
+    max_total_gb: deploy_required        # cap on the bytes one run may download (decision 87: 40 on the dev machine)
+    hub_endpoint: https://huggingface.co # base URL of the hub for `source: huggingface` (a mirror or a test server may replace it)
+    token_key_file: null                 # a file under .secrets/ with the hub token for gated models (decision 87); null = no token
+    block_kb: 1024                       # bytes read from the network, hashed and written per step
+    parallel_files: 4                    # files fetched at the same time (a resource bound)
+    timeouts: {connect_s: design_required, read_s: design_required}   # one connection / one read, seconds
+    retries: {max: design_required, backoff_s: design_required}       # a failed request (network error, HTTP 429 or 5xx) is repeated
+    claim: {stale_s: design_required, poll_s: design_required, wait_timeout_s: design_required}   # several processes: the owner's heartbeat thread refreshes its claim and part every stale_s / 4, so a claim or part untouched for stale_s belongs to a dead or frozen owner and is taken over; a waiter looks every poll_s and refuses after wait_timeout_s (must exceed stale_s + poll_s)
+
 embedding:
-  main_model: {candidates: [siglip2-so400m, qwen3-vl-embedding-2b, qwen3-vl-embedding-8b, meta-clip-2-h14], chosen: fit_from_gt, revision: pin_required}   # experiment A4
+  main_model: {candidates: [siglip2-so400m, qwen3-vl-embedding-2b, qwen3-vl-embedding-8b, meta-clip-2-h14], chosen: fit_from_gt}   # experiment A4; `chosen` names a key of `models`
   concept_queries: [name, name_and_description]   # truncated to the text encoder's token limit (technical)
   query_pooling: fit_from_gt             # max or mean, experiment A4
-  copy_descriptor: {model: sscd_disc_mixup, revision: pin_required, input: fixed_resize}   # N002
+  copy_descriptor: {model: sscd-disc-mixup}   # a key of `models`; S2 stores the L2-normalised raw descriptor, centering is a global step of S4 (docs/implementation-notes.md)
+
+gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and retries are the runtime.* keys
+  compute: gpu                           # gpu | cpu; cpu is a profile choice for tests and small runs, never a fallback for a busy or missing GPU
+  cpu_processes: 1                       # worker processes when compute is cpu
+  decode_threads: 4                      # thumbnail decode threads inside one worker (resource bound)
+  prefetch_batches: 2                    # decoded batches queued ahead of the model (resource bound)
+  shard_timeout_s: design_required       # a worker that holds one shard longer than this is killed; the shard counts as a failed attempt
+  worker_stop_s: design_required         # a worker still alive this long after the stop signal is killed
+  heads:                                 # scores only (R-002); text_area_ratio is T-008b, image_type and aigc_p are phase 2
+    iqa: {enabled: true, model: topiq-nr}
+    nsfw_level: {enabled: true, model: freepik-nsfw}
+    watermark_p: {enabled: true, model: watermark-siglip2, positive_label: Watermark}   # the label of the model's own id2label that means "watermark" (config.json of the checkpoint: "No Watermark", "Watermark")
 
 concepts:
   top_k: design_required                 # stored width of top-K; K = min(top_k, number of concepts)

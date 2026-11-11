@@ -77,9 +77,8 @@ READY_VALUES: dict[str, Any] = {
     "integrity.min_side_px": 32,
     "features.working_size_long_side": 512,
     "embedding.main_model.chosen": "siglip2-so400m",
-    "embedding.main_model.revision": "rev-test",
     "embedding.query_pooling": "max",
-    "embedding.copy_descriptor.revision": "rev-test",
+    "gpu_pass.heads.watermark_p.positive_label": "label-test",
     "concepts.top_k": 5,
     "concepts.health.coherence_rank_fraction": 0.2,
     "concepts.health.min_coherence": 0.3,
@@ -128,6 +127,23 @@ READY_VALUES: dict[str, Any] = {
     "review.cross_family_check_fraction": 0.1,
     "ground_truth.min_items_per_class": 5,
 }
+# test-only: the S2 registry of the dev example, every pinned or benchmarked value replaced by an arbitrary valid one
+for _model in ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr", "freepik-nsfw", "watermark-siglip2"):
+    _prefix = f"models.{_model}"
+    READY_VALUES[f"{_prefix}.revision"] = "rev-test"
+    READY_VALUES[f"{_prefix}.files[0].path"] = f"{_model}/weights.bin"
+    READY_VALUES[f"{_prefix}.files[0].size_bytes"] = 10
+    READY_VALUES[f"{_prefix}.files[0].sha256"] = "0" * 64
+    READY_VALUES[f"{_prefix}.batch_size"] = 4
+    READY_VALUES[f"{_prefix}.vram_gb"] = 1.0
+    if _model == "siglip2-so400m":
+        READY_VALUES[f"{_prefix}.output_dim"] = 16
+    if _model != "topiq-nr":
+        READY_VALUES[f"{_prefix}.input.size"] = 64
+        READY_VALUES[f"{_prefix}.input.mean"] = [0.5, 0.5, 0.5]
+        READY_VALUES[f"{_prefix}.input.std"] = [0.5, 0.5, 0.5]
+    if _model in ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr"):
+        READY_VALUES[f"{_prefix}.repository"] = "repo-test"
 for _role in ("teacher", "relation_labeler"):
     for _key, _val in _SAMPLING.items():
         READY_VALUES[f"vlm.roles.{_role}.sampling.{_key}"] = _val

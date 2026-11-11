@@ -1,0 +1,527 @@
+"""Validated settings of the S2 GPU pass. Every operational value comes from the profile; a missing, mistyped,
+sentinel or out-of-range value is refused with its dotted key (AGENTS.md section 5). Nothing here imports torch."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from curation.profile.enums import GPU_ADAPTERS, GPU_COMPUTE, GPU_PRECISIONS, GPU_RESIZES, GPU_SOURCES
+from curation.profile.paths import secret_may_travel
+from curation.profile.sentinels import Sentinel
+
+# protocol-bound: the slots of this task (docs/stages/S2-gpu-pass.md) and what each one writes. `signal` is the
+# `scores.signal` value of a head (contracts/README.md); the main embedding and the copy descriptor have their own tables.
+EMBEDDING_ADAPTERS = ("siglip2_vision", "torchscript_descriptor")
+SLOT_ADAPTERS: dict[str, str] = {
+    "main_embedding": "siglip2_vision",
+    "copy_descriptor": "torchscript_descriptor",
+    "iqa": "pyiqa_metric",
+    "nsfw_level": "hf_image_classifier",
+    "watermark_p": "hf_image_classifier",
+}
+HEAD_SLOTS = ("iqa", "nsfw_level", "watermark_p")
+SLOT_ORDER = ("main_embedding", "copy_descriptor", *HEAD_SLOTS)
+_SHA256_CHARS = frozenset("0123456789abcdef")
+
+
+class GpuPassConfigError(ValueError):
+    """A profile value the GPU pass cannot use; the message starts with the dotted key."""
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactFile:
+    path: str  # relative to `paths.models_dir`, forward slashes
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class InputSpec:
+    resize: str
+    size: int | None
+    resample: str
+    mean: tuple[float, float, float] | None
+    std: tuple[float, float, float] | None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSpec:
+    model_id: str  # the key in `models`
+    adapter: str
+    source: str  # `huggingface` or `url`: where a missing file is downloaded from (decision 122)
+    path: str | None  # a model folder used as is; None: the default folder `<paths.models_dir>/<model_id>`
+    repository: str
+    revision: str
+    files: tuple[ArtifactFile, ...]
+    precision: str
+    batch_size: int
+    vram_gb: float
+    input: InputSpec
+    metric: str | None
+    output_dim: int | None
+
+    def identity(self) -> dict[str, Any]:
+        """The values that change a result; hashed into the stage hash. Batch size and the declared VRAM do not."""
+        return {
+            "adapter": self.adapter,
+            "source": self.source,  # the folder (`path`) is a location, not a result: it stays out
+            "repository": self.repository,
+            "revision": self.revision,
+            "files": [{"path": f.path, "size_bytes": f.size_bytes, "sha256": f.sha256} for f in self.files],
+            "precision": self.precision,
+            "input": {
+                "resize": self.input.resize,
+                "size": self.input.size,
+                "resample": self.input.resample,
+                "mean": list(self.input.mean) if self.input.mean is not None else None,
+                "std": list(self.input.std) if self.input.std is not None else None,
+            },
+            "metric": self.metric,
+            "output_dim": self.output_dim,
+        }
+
+    @property
+    def model_ref(self) -> str:
+        """The `model_id` column of the tables: repository, revision and a digest of the weight files."""
+        body = json.dumps(
+            [[f.path, f.size_bytes, f.sha256] for f in self.files], separators=(",", ":"), sort_keys=True
+        )
+        return f"{self.repository}@{self.revision}:{hashlib.sha256(body.encode('utf-8')).hexdigest()[:16]}"
+
+
+@dataclass(frozen=True, slots=True)
+class SlotSpec:
+    slot: str
+    model: ModelSpec
+    positive_label: str | None = None  # watermark_p only
+
+
+@dataclass(frozen=True, slots=True)
+class VramCheck:
+    before: bool
+    after_must_match_baseline: bool
+    tolerance_mb: float
+    wait_timeout_s: float
+    poll_s: float
+    query_timeout_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadSettings:
+    """`model_store.download` (decision 122): how a missing model file is fetched, and how far."""
+
+    enabled: bool
+    max_total_bytes: int  # `max_total_gb` in GiB, like `runtime.vram_budget_gb`
+    hub_endpoint: str
+    token_key_file: str | None
+    block_bytes: int
+    parallel_files: int
+    connect_s: float
+    read_s: float
+    retries: int
+    backoff_s: float
+    claim_stale_s: float
+    claim_poll_s: float
+    claim_wait_timeout_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class GpuPassSettings:
+    models_dir: str
+    cache_dir: str
+    download: DownloadSettings
+    source_ids: tuple[str, ...]
+    compute: str
+    gpus: tuple[int, ...] | None  # None: every GPU `nvidia-smi` lists ("auto")
+    cpu_processes: int
+    vram_budget_gb: float
+    vram_check: VramCheck
+    retry_limit: int
+    decode_threads: int
+    prefetch_batches: int
+    worker_stop_s: float
+    shard_timeout_s: float
+    slots: tuple[SlotSpec, ...]
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, Any]) -> GpuPassSettings:
+        """Validate the blocks `input`, `paths`, `runtime`, `models`, `embedding` and `gpu_pass` of a profile mapping."""
+        runtime = _block(values, "runtime")
+        gp = _block(values, "gpu_pass")
+        registry_raw = _block(values, "models")
+        embedding = _block(values, "embedding")
+        compute = _enum(gp, "gpu_pass", "compute", GPU_COMPUTE)
+        slots = _slots(registry_raw, embedding, gp)
+        if not slots:
+            raise GpuPassConfigError(
+                "no slot to run: the main embedding and the copy descriptor are always on"
+            )
+        gpus_raw = _get(runtime, "runtime", "gpus")
+        if gpus_raw == "auto":
+            gpus: tuple[int, ...] | None = None
+        elif (
+            isinstance(gpus_raw, list | tuple)
+            and gpus_raw
+            and all(isinstance(g, int) and not isinstance(g, bool) and g >= 0 for g in gpus_raw)
+            and len(set(gpus_raw)) == len(gpus_raw)
+        ):
+            gpus = tuple(gpus_raw)
+        else:
+            raise GpuPassConfigError(
+                f"runtime.gpus must be 'auto' or a list of distinct ids >= 0, got {gpus_raw!r}"
+            )
+        check = _block(runtime, "runtime", name="vram_check")
+        before, after = check.get("before"), check.get("after_must_match_baseline")
+        if not isinstance(before, bool) or not isinstance(after, bool):
+            raise GpuPassConfigError(
+                "runtime.vram_check.before and .after_must_match_baseline must be true or false"
+            )
+        if after and not before:
+            raise GpuPassConfigError(
+                "runtime.vram_check.after_must_match_baseline needs runtime.vram_check.before (no baseline otherwise)"
+            )
+        sources = _get(_block(values, "input"), "input", "sources")
+        if not isinstance(sources, list | tuple) or not sources:
+            raise GpuPassConfigError("input.sources must be a non-empty list")
+        ids: list[str] = []
+        for n, item in enumerate(sources):
+            sid = item.get("id") if isinstance(item, Mapping) else None
+            if not isinstance(sid, str) or not sid:
+                raise GpuPassConfigError(f"input.sources[{n}].id must be a non-empty string")
+            ids.append(sid)
+        if len(set(ids)) != len(ids):
+            raise GpuPassConfigError("input.sources ids must be unique")
+        models_dir = _get(_block(values, "paths"), "paths", "models_dir")
+        if not isinstance(models_dir, str) or not models_dir:
+            raise GpuPassConfigError("paths.models_dir must be a path")
+        cache_dir = _get(_block(values, "paths"), "paths", "cache_dir")
+        if not isinstance(cache_dir, str) or not cache_dir:
+            raise GpuPassConfigError("paths.cache_dir must be a path")
+        settings = cls(
+            models_dir=models_dir,
+            cache_dir=cache_dir,
+            download=_download(_block(_block(values, "model_store"), "model_store", name="download")),
+            source_ids=tuple(ids),
+            compute=compute,
+            gpus=gpus,
+            cpu_processes=_int(gp, "gpu_pass", "cpu_processes", 1),
+            vram_budget_gb=_number(runtime, "runtime", "vram_budget_gb"),
+            vram_check=VramCheck(
+                before=before,
+                after_must_match_baseline=after,
+                tolerance_mb=_number(check, "runtime.vram_check", "tolerance_mb", allow_zero=True),
+                wait_timeout_s=_number(check, "runtime.vram_check", "wait_timeout_s", allow_zero=True),
+                poll_s=_number(check, "runtime.vram_check", "poll_s"),
+                query_timeout_s=_number(check, "runtime.vram_check", "query_timeout_s"),
+            ),
+            retry_limit=_int(runtime, "runtime", "retry_limit", 0),
+            decode_threads=_int(gp, "gpu_pass", "decode_threads", 1),
+            prefetch_batches=_int(gp, "gpu_pass", "prefetch_batches", 1),
+            worker_stop_s=_number(gp, "gpu_pass", "worker_stop_s"),
+            shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
+            slots=slots,
+        )
+        if compute == "gpu":
+            for (
+                slot
+            ) in slots:  # a model that cannot fit the budget alone is refused before any process starts
+                if slot.model.vram_gb > settings.vram_budget_gb:
+                    raise GpuPassConfigError(
+                        f"models.{slot.model.model_id}.vram_gb ({slot.model.vram_gb}) exceeds "
+                        f"runtime.vram_budget_gb ({settings.vram_budget_gb})"
+                    )
+        return settings
+
+    @classmethod
+    def from_config(cls, config: Any) -> GpuPassSettings:
+        from curation.profile import thaw
+
+        return cls.from_values(thaw(config.values))
+
+    def models(self) -> tuple[ModelSpec, ...]:
+        """The distinct models in slot order (two slots may share one artifact)."""
+        seen: dict[str, ModelSpec] = {}
+        for slot in self.slots:
+            seen.setdefault(slot.model.model_id, slot.model)
+        return tuple(seen.values())
+
+    def hash_view(self) -> dict[str, Any]:
+        """The values that change a result; hashed into the stage hash (docs/execution.md#stage-hash). Devices,
+        workers, budgets, retries, threads and batch sizes are not results and stay out."""
+        return {
+            "slots": {
+                s.slot: {"model": s.model.model_id, "identity": s.model.identity(), "label": s.positive_label}
+                for s in self.slots
+            }
+        }
+
+
+def _slots(
+    registry: Mapping[str, Any], embedding: Mapping[str, Any], gp: Mapping[str, Any]
+) -> tuple[SlotSpec, ...]:
+    chosen = _get(_block(embedding, "embedding", name="main_model"), "embedding.main_model", "chosen")
+    descriptor = _get(
+        _block(embedding, "embedding", name="copy_descriptor"),
+        "embedding.copy_descriptor",
+        "model",
+    )
+    wanted: list[tuple[str, str, str, str | None]] = [
+        ("main_embedding", "embedding.main_model.chosen", _ref(chosen, "embedding.main_model.chosen"), None),
+        (
+            "copy_descriptor",
+            "embedding.copy_descriptor.model",
+            _ref(descriptor, "embedding.copy_descriptor.model"),
+            None,
+        ),
+    ]
+    heads = _block(gp, "gpu_pass", name="heads")
+    for slot in HEAD_SLOTS:
+        head = _block(heads, "gpu_pass.heads", name=slot)
+        enabled = head.get("enabled")
+        if not isinstance(enabled, bool):
+            raise GpuPassConfigError(f"gpu_pass.heads.{slot}.enabled must be true or false")
+        if not enabled:
+            continue
+        label: str | None = None
+        if slot == "watermark_p":
+            label = _get(head, f"gpu_pass.heads.{slot}", "positive_label")
+            if not isinstance(label, str) or not label:
+                raise GpuPassConfigError("gpu_pass.heads.watermark_p.positive_label must be a label name")
+        wanted.append(
+            (
+                slot,
+                f"gpu_pass.heads.{slot}.model",
+                _ref(_get(head, f"gpu_pass.heads.{slot}", "model"), f"gpu_pass.heads.{slot}.model"),
+                label,
+            )
+        )
+    out: list[SlotSpec] = []
+    parsed: dict[str, ModelSpec] = {}  # only the entries a slot names are validated: S2 reads no other model
+    for slot, key, model_id, label in wanted:
+        raw = registry.get(model_id)
+        if raw is None:
+            raise GpuPassConfigError(f"{key}: {model_id!r} is not a key of models")
+        spec = parsed.get(model_id) or parsed.setdefault(model_id, _model(model_id, raw))
+        if spec.adapter != SLOT_ADAPTERS[slot]:
+            raise GpuPassConfigError(
+                f"{key}: models.{model_id}.adapter is {spec.adapter!r}, the slot {slot} needs {SLOT_ADAPTERS[slot]!r}"
+            )
+        out.append(SlotSpec(slot, spec, label))
+    return tuple(sorted(out, key=lambda s: SLOT_ORDER.index(s.slot)))
+
+
+def _download(block: Mapping[str, Any]) -> DownloadSettings:
+    where = "model_store.download"
+    enabled = block.get("enabled")
+    if not isinstance(enabled, bool):
+        raise GpuPassConfigError(f"{where}.enabled must be true or false")
+    endpoint = _get(block, where, "hub_endpoint")
+    if not isinstance(endpoint, str) or not endpoint.startswith(("https://", "http://")):
+        raise GpuPassConfigError(f"{where}.hub_endpoint must be an http(s) URL, got {endpoint!r}")
+    token = _get(block, where, "token_key_file", allow_none=True)
+    if token is not None and (not isinstance(token, str) or not token):
+        raise GpuPassConfigError(f"{where}.token_key_file must be null or a file under .secrets/")
+    if token is not None and not secret_may_travel(endpoint):
+        raise GpuPassConfigError(
+            f"{where}.token_key_file is set but hub_endpoint {endpoint!r} is not https (or a loopback host): "
+            "the token would travel in clear text"
+        )
+    timeouts = _block(block, where, name="timeouts")
+    retries = _block(block, where, name="retries")
+    claim = _block(block, where, name="claim")
+    stale = _number(claim, f"{where}.claim", "stale_s")
+    poll = _number(claim, f"{where}.claim", "poll_s")
+    wait = _number(claim, f"{where}.claim", "wait_timeout_s")
+    if wait <= stale + poll:
+        # a waiter that gives up before a dead owner's claim can be taken over would never take it over
+        raise GpuPassConfigError(
+            f"{where}.claim.wait_timeout_s ({wait:g}) must exceed claim.stale_s + claim.poll_s ({stale + poll:g})"
+        )
+    return DownloadSettings(
+        enabled=enabled,
+        max_total_bytes=int(_number(block, where, "max_total_gb") * 1024**3),
+        hub_endpoint=endpoint.rstrip("/"),
+        token_key_file=token,
+        block_bytes=_int(block, where, "block_kb", 1) * 1024,
+        parallel_files=_int(block, where, "parallel_files", 1),
+        connect_s=_number(timeouts, f"{where}.timeouts", "connect_s"),
+        read_s=_number(timeouts, f"{where}.timeouts", "read_s"),
+        retries=_int(retries, f"{where}.retries", "max", 0),
+        backoff_s=_number(retries, f"{where}.retries", "backoff_s", allow_zero=True),
+        claim_stale_s=stale,
+        claim_poll_s=poll,
+        claim_wait_timeout_s=wait,
+    )
+
+
+def _ref(value: Any, key: str) -> str:
+    if isinstance(value, Sentinel) or not isinstance(value, str) or not value:
+        raise GpuPassConfigError(f"{key} must name a key of models (it holds {value!r})")
+    return value
+
+
+def _model(name: str, raw: Any) -> ModelSpec:
+    where = f"models.{name}"
+    if not isinstance(raw, Mapping):
+        raise GpuPassConfigError(f"{where} must be a mapping")
+    adapter = _enum(raw, where, "adapter", GPU_ADAPTERS)
+    files_raw = _get(raw, where, "files")
+    if not isinstance(files_raw, list | tuple) or not files_raw:
+        raise GpuPassConfigError(f"{where}.files must be a non-empty list")
+    files: list[ArtifactFile] = []
+    for n, item in enumerate(files_raw):
+        fwhere = f"{where}.files[{n}]"
+        if not isinstance(item, Mapping):
+            raise GpuPassConfigError(f"{fwhere} must be a mapping")
+        digest = _get(item, fwhere, "sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or not set(digest) <= _SHA256_CHARS:
+            raise GpuPassConfigError(f"{fwhere}.sha256 must be 64 lower-case hex characters")
+        path = _get(item, fwhere, "path")
+        if not isinstance(path, str) or not path:
+            raise GpuPassConfigError(f"{fwhere}.path must be a relative path")
+        files.append(ArtifactFile(path, _int(item, fwhere, "size_bytes", 1), digest))
+    if len({f.path for f in files}) != len(files):
+        raise GpuPassConfigError(f"{where}.files lists a path twice")
+    inp = _block(raw, where, name="input")
+    iwhere = f"{where}.input"
+    resize = _enum(inp, iwhere, "resize", GPU_RESIZES)
+    size_raw = _get(inp, iwhere, "size", allow_none=True)
+    if resize == "none":
+        if size_raw is not None:
+            raise GpuPassConfigError(f"{iwhere}.size must be null when resize is none")
+        size = None
+    else:
+        size = _int(inp, iwhere, "size", 1)
+    input_spec = InputSpec(
+        resize=resize,
+        size=size,
+        resample=_resample(_get(inp, iwhere, "resample"), f"{iwhere}.resample"),
+        mean=_triple(inp, iwhere, "mean"),
+        std=_triple(inp, iwhere, "std"),
+    )
+    if input_spec.std is not None and any(s == 0 for s in input_spec.std):
+        raise GpuPassConfigError(f"{iwhere}.std must not contain zero")
+    if adapter == "pyiqa_metric" and (input_spec.mean is not None or input_spec.std is not None):
+        # the metric's own network normalises, and its input contract is an RGB tensor in [0, 1]
+        raise GpuPassConfigError(f"{iwhere}.mean and .std must be null for the adapter pyiqa_metric")
+    metric = raw.get("metric")
+    if (adapter == "pyiqa_metric") != (metric is not None):
+        raise GpuPassConfigError(
+            f"{where}.metric is required by the adapter pyiqa_metric and refused by the others"
+        )
+    if metric is not None and (not isinstance(metric, str) or not metric):
+        raise GpuPassConfigError(f"{where}.metric must be a metric name")
+    dim_raw = raw.get("output_dim")
+    if (adapter in EMBEDDING_ADAPTERS) != (dim_raw is not None):
+        raise GpuPassConfigError(
+            f"{where}.output_dim is required by the vector adapters and refused by the others"
+        )
+    repo, rev = _get(raw, where, "repository"), _get(raw, where, "revision")
+    for key, val in (("repository", repo), ("revision", rev)):
+        if not isinstance(val, str) or not val:
+            raise GpuPassConfigError(f"{where}.{key} must be a non-empty string")
+    source = _enum(raw, where, "source", GPU_SOURCES)
+    if source == "url":  # one pinned file: its URL is the repository, its SHA-256 is the identity
+        if len(files) != 1:
+            raise GpuPassConfigError(f"{where}.files must list exactly one file when source is url")
+        if not repo.startswith(("https://", "http://")):
+            raise GpuPassConfigError(f"{where}.repository must be the file's http(s) URL when source is url")
+        if rev != f"sha256:{files[0].sha256}":
+            raise GpuPassConfigError(
+                f"{where}.revision must be 'sha256:' plus the file's SHA-256 when source is url (the file is its identity)"
+            )
+    folder = _get(raw, where, "path", allow_none=True)
+    if folder is not None and (not isinstance(folder, str) or not folder):
+        raise GpuPassConfigError(f"{where}.path must be null or a folder path")
+    return ModelSpec(
+        model_id=name,
+        adapter=adapter,
+        source=source,
+        path=folder,
+        repository=repo,
+        revision=rev,
+        files=tuple(files),
+        precision=_enum(raw, where, "precision", GPU_PRECISIONS),
+        batch_size=_int(raw, where, "batch_size", 1),
+        vram_gb=_number(raw, where, "vram_gb"),
+        input=input_spec,
+        metric=metric,
+        output_dim=_int(raw, where, "output_dim", 1) if dim_raw is not None else None,
+    )
+
+
+def _resample(value: Any, key: str) -> str:
+    from PIL import Image
+
+    if not isinstance(value, str) or value not in Image.Resampling.__members__:
+        raise GpuPassConfigError(
+            f"{key} must be a name of PIL.Image.Resampling ({', '.join(Image.Resampling.__members__)}), got {value!r}"
+        )
+    return value
+
+
+def _triple(block: Mapping[str, Any], where: str, key: str) -> tuple[float, float, float] | None:
+    value = _get(block, where, key, allow_none=True)
+    if value is None:
+        return None
+    if (
+        not isinstance(value, list | tuple)
+        or len(value) != 3
+        or not all(isinstance(v, int | float) and not isinstance(v, bool) for v in value)
+    ):
+        raise GpuPassConfigError(f"{where}.{key} must be null or three numbers")
+    return (float(value[0]), float(value[1]), float(value[2]))
+
+
+def _get(block: Mapping[str, Any], where: str, key: str, *, allow_none: bool = False) -> Any:
+    if key not in block:
+        raise GpuPassConfigError(f"{where}.{key} is missing")
+    value = block[key]
+    if isinstance(value, Sentinel):
+        raise GpuPassConfigError(f"{where}.{key} still holds the sentinel {value.name!r}; set a real value")
+    if value is None and not allow_none:
+        raise GpuPassConfigError(f"{where}.{key} must not be null")
+    return value
+
+
+def _block(values: Mapping[str, Any], where: str, *, name: str | None = None) -> Mapping[str, Any]:
+    key = name or where
+    label = f"{where}.{name}" if name else where
+    if key not in values:
+        raise GpuPassConfigError(f"{label} is missing")
+    block = values[key]
+    if not isinstance(block, Mapping):
+        raise GpuPassConfigError(f"{label} must be a mapping")
+    return block
+
+
+def _int(block: Mapping[str, Any], where: str, key: str, low: int) -> int:
+    value = _get(block, where, key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise GpuPassConfigError(f"{where}.{key} must be an integer >= {low}, got {value!r}")
+    return value
+
+
+def _number(block: Mapping[str, Any], where: str, key: str, *, allow_zero: bool = False) -> float:
+    value = _get(block, where, key)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or value != value
+        or value in (float("inf"),)
+    ):
+        raise GpuPassConfigError(f"{where}.{key} must be a number, got {value!r}")
+    if value < 0 or (value == 0 and not allow_zero):
+        raise GpuPassConfigError(f"{where}.{key} must be {'>= 0' if allow_zero else '> 0'}, got {value!r}")
+    return float(value)
+
+
+def _enum(block: Mapping[str, Any], where: str, key: str, allowed: tuple[str, ...]) -> str:
+    value = _get(block, where, key)
+    if value not in allowed:
+        raise GpuPassConfigError(f"{where}.{key} must be one of {', '.join(allowed)}, got {value!r}")
+    return str(value)

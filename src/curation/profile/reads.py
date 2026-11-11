@@ -85,7 +85,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("pvc.**", ("GUIDE",)),
     # input
     ReadRule("input.sources[].root", ("S0", "S1")),
-    ReadRule("input.sources[].id", ("S0", "S3", "S6", "S8", "S9")),
+    ReadRule("input.sources[].id", ("S0", "S2", "S3", "S6", "S8", "S9")),
     ReadRule("input.sources[].mode", ("S0", "S3", "S6", "S8", "S9")),
     ReadRule("input.sources[].concept_csv", ("S0", "S3")),
     # G (ground-truth builder, docs/stages/G-ground-truth.md) reads concept files and keywords the way S3 does
@@ -99,6 +99,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("input.listing.**", ("S0",)),
     # paths, runtime
     ReadRule("paths.models_dir", ("S2", "S3")),
+    ReadRule("paths.cache_dir", ("S2", "S3")),
+    ReadRule("model_store.**", ("S2", "S3")),  # decision 122: where model files come from, downloads, caches
     ReadRule("paths.thumb_long_side", ("S1",)),
     ReadRule("paths.thumb_jpeg_quality", ("S1",)),
     ReadRule("paths.thumb_color.**", ("S1",)),
@@ -110,7 +112,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("runtime.cpu_workers", ("S0", "S1", "S5")),
     ReadRule("runtime.parallel_stages", PIPELINE_STAGES),
     ReadRule("runtime.resume", PIPELINE_STAGES),
-    ReadRule("runtime.shard_size", ("S0", "S1", "S2", "S3", "S5", "G")),
+    ReadRule(
+        "runtime.shard_size", ("S0", "S1", "S3", "S5", "G")
+    ),  # S2 works on the decode shards, whose size S1 owns
     ReadRule("runtime.retry_limit", PIPELINE_STAGES),
     ReadRule("runtime.redo_undecided_shards", ("S0", "S1")),
     # storage
@@ -142,6 +146,10 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("embedding.concept_queries", ("S2", "S3")),
     ReadRule("embedding.query_pooling", ("S3",)),
     ReadRule("embedding.copy_descriptor.**", ("S2", "S4")),
+    ReadRule(
+        "models.**", ("S2", "S3")
+    ),  # the artifact registry; S3 reads the text tower of the main embedding
+    ReadRule("gpu_pass.**", ("S2",)),
     ReadRule("concepts.top_k", ("S3", "S6")),
     ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score",), pending=_PEND_S3),
     ReadRule("concepts.tree.**", ("S3",)),

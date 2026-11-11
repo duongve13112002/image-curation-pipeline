@@ -86,7 +86,7 @@ def test_a_top_level_null_or_empty_opaque_value_is_refused(
 # --- quoted reserved word on a key that lists sentinels (F3) ---------------------------------------------------
 
 SENTINEL_KEYS = [
-    ("embedding.main_model.revision", "pin_required"),
+    ("models.siglip2-so400m.revision", "pin_required"),
     ("storage.data_root", "deploy_required"),
     ("vlm.backends.main.model.revision", "deploy_required"),
     ("vlm.backends.main.model.id", "deploy_required"),

@@ -22,7 +22,8 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 | --- | --- | --- | --- |
 | `files` | `occurrence_id` | `content_id`, `folder`, `size_bytes`, `format`, `status` (`ok`, `non_image`, `corrupt`, `truncated`, `animated`, `too_large`, `unprocessed`), `problem`, `decoder`, `flags[]`, `mime_declared`, `magic`, `width`, `height`, `mode`, `n_frames`, `exif_orientation` (columns and enums below) | S0/S1 |
 | `features` | `content_id` | `phash144`, `blur_lap`, `tenengrad`, `brightness_mean`, `brightness_std`, `entropy`, `zero_variance`, `jpeg_q_est`, `bytes_per_pixel`, `aspect`, `ai_meta_source`, `below_min_side`, `thumb_shard`, `thumb_offset` (columns below) | S0/S1 |
-| `scores` (long) | `content_id`, `signal`, `model_id` | `value`, `extra` (JSON); signals `iqa`, `nsfw_level`, `nudenet`, `watermark_p`, `text_area_ratio`, `image_type`, `ai_detected_p` | S2c |
+| `embedding`, `copy_descriptor` | `content_id` | `model_id`, `vector` (fixed-size list of float16, L2-normalised), `stage_hash` (columns below) | S2a, S2b |
+| `scores` (long) | `content_id`, `signal`, `model_id` | `value`, `extra` (JSON), `stage_hash`; signals `iqa`, `nsfw_level`, `watermark_p` (S2, T-008), later `nudenet`, `text_area_ratio` (T-008b), `image_type`, `ai_detected_p` | S2c |
 | `concepts` | `concept_id` | `keywords[]` (ordered, one or more; each is one tag text), `keywords_source` (`text_file`, `csv`, `folder_name`), `keyword_problems[]` (dropped empty or duplicate pieces, fallbacks taken), `description`, `text_hash`, `health` (`coherence`, `healthy`) | S3 |
 | `concept_stats` | `concept_id`, `model_id` | `median`, `mad` of image-to-concept similarity over all images (for z-scores of any concept) | S3 |
 | `concept_scores` | `content_id`, `model_id` | `topk_concept_ids[]`, `topk_scores[]`, `topk_z[]` (K = min(`concepts.top_k`, number of concepts)), `proto_cos_own` | S3 |
@@ -64,6 +65,20 @@ Table `decode_index` (one file `pass_index.parquet` per source, stage `decode_in
 | `attempt_id` | string | the committed attempt of that shard's state file |
 
 A reader calls `curation.decode.read_index` for the entries and `read_current_rows` for exactly one `files` row per listed occurrence; the latter raises `IndexStale` when a listed shard's committed attempt no longer matches. Shards of an older listing stay on storage and are not listed. With no index (a failed or interrupted pass) a reader must not assume the shards on storage are the current ones.
+
+### S2 GPU pass tables
+
+Stage `gpu_pass` (T-008; code `src/curation/gpu_pass/`). One shard per current decode shard; its state file (committed last, through the storage layer) lists five files. Resume, stage hash and the reader: [S2](../docs/stages/S2-gpu-pass.md); a reader calls `curation.gpu_pass.read_tables(store, settings, source_id, file_name)`, which raises `GpuPassStale` when any current shard is missing or was written under another stage hash.
+
+| File | Columns (all non-null unless stated) | Meaning |
+| --- | --- | --- |
+| `index.parquet` | `content_id`, `status` (`ok`, `thumb_unreadable`, `bad_output`), `problem` (null when `ok`) | one row per `features` row of the decode shard, in its order, so no image vanishes (R-001); `thumb_unreadable`: the thumbnail member could not be read or decoded and no model saw the image; `bad_output`: some slot answered with a non-finite or zero value for it (the problem names the slot) |
+| `embedding.parquet` | `content_id`, `model_id`, `vector` (`fixed_size_list<halffloat>[output_dim]`), `stage_hash` | S2a; the vector is L2-normalised in float32, then stored as float16; a row missing here has `status` other than `ok` in the index |
+| `copy_descriptor.parquet` | same columns | S2b; **L2-normalised raw descriptor, not centered**: centering is a global step of [S4](../docs/stages/S4-dedup.md) |
+| `scores.parquet` | `content_id`, `signal`, `model_id`, `value` (float64), `extra` (JSON text or null), `stage_hash` | `iqa`: the metric's raw score (TOPIQ-NR: higher is better, roughly 0 to 1; no threshold, R-004; one row per image when `gpu_pass.heads.iqa.enabled`, no row when it is off), `extra` = `{"metric": ...}`; `nsfw_level`: sum of (label position x probability) over the model's own label order, `extra` = `{"labels": [...], "p": [...]}`; `watermark_p`: probability of the label named by `gpu_pass.heads.watermark_p.positive_label`, `extra` null. Scores only; no decision (R-002) |
+| `gpu_meta.json` | `code_version`, `device`, `images`, `statuses`, `peak_vram_mb`, `slots` (per slot: `model`, `model_ref`, `precision`) | evidence of what ran; not a result |
+
+`model_id` is `<repository>@<revision>:<16 hex>` of the registry entry (`ModelSpec.model_ref`; the 16 hex digits are the start of the SHA-256 of the entry's file list: paths, sizes and hashes). The widths of the vectors are the registry's `output_dim`, checked against every model answer. Profile keys: `models.<id>.*`, `embedding.{main_model,copy_descriptor}`, `gpu_pass.*`, `runtime.vram_check.*`; the stage hash covers the models' identity, preprocessing and the library versions, not batch size, devices, workers or budgets.
 
 **Row encoding of `labels_gt` (ground-truth builder).** `occurrence_id` and `source_occurrence_id` are structs `{source_id, relative_path}`. A scenario file has `source_id` = its `scenario_id` (the pilot profile names the source after it); a gold file has the literal `gold` and its path below the gold root. Builder rows have `task` = `concept`, `tier` = `gold` (`label_certainty` carries the difference), `annotator` = `user` for every image row (a transformed copy keeps `user` because its tags are the user's; `label_certainty` = `construction_only` marks it as built) or `builder` for side-file rows, and `label` null. Rows are sorted by key. A side file copied into a scenario has `expected_outcome` = `non_image`, empty tag sets and `construction_only`; concept files (`info.txt`, the mapping CSV) have no row.
 

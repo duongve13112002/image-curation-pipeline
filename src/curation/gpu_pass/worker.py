@@ -1,0 +1,106 @@
+"""The worker of the GPU pass: one process per configured GPU (or per `gpu_pass.cpu_processes` on the CPU).
+
+It opens its own `Storage` (processes of one run never share a probe prefix), loads models on demand through the
+`ModelHost`, processes the shards the parent sends one at a time, and on `stop` (or any failure) unloads and exits.
+Messages to the parent (tuples): ("ready", worker), ("done", worker, ShardResult),
+("error", worker, shard or None, text, fatal), ("exit", worker, close error or None)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from curation.storage import Storage, StorageSettings
+
+from .adapters import AdapterFactory
+from .environment import pin_caches
+from .errors import ArtifactError, ModelContractError, ModelLoadError, VramBudgetExceeded
+from .host import ModelHost, pack_groups
+from .plan import ShardJob
+from .settings import GpuPassSettings
+from .shard import ShardProcessor
+
+# errors that every later shard would hit again: the worker reports them as fatal and exits
+FATAL_ERRORS = (ModelLoadError, ArtifactError, VramBudgetExceeded, ModelContractError)
+CUDA_ORDER = (
+    "PCI_BUS_ID"  # protocol-bound: makes CUDA device ids equal nvidia-smi's, which `runtime.gpus` uses
+)
+
+
+@dataclass(frozen=True)
+class WorkerArgs:
+    worker_id: int
+    compute: str  # "gpu" or "cpu"
+    device_index: int | None  # the `runtime.gpus` id for a GPU worker
+    project_root: str
+    run_id: str
+    storage_settings: StorageSettings
+    settings: GpuPassSettings
+    stage_hash: str
+    adapter_factory: AdapterFactory
+
+
+def device_string(args: WorkerArgs) -> str:
+    """The device the adapters get. A GPU worker sees exactly one GPU (`CUDA_VISIBLE_DEVICES`), so it is `cuda:0`."""
+    return "cuda:0" if args.compute == "gpu" else "cpu"
+
+
+def process_entry(args: WorkerArgs, jobs: Any, results: Any) -> None:
+    """Entry of a spawned process: pin the caches and the visible GPU BEFORE any library import, then work."""
+    pin_caches(Path(args.project_root), args.settings.cache_dir)
+    if args.compute == "gpu" and args.device_index is not None:
+        os.environ["CUDA_DEVICE_ORDER"] = CUDA_ORDER
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(args.device_index)
+    worker_main(args, jobs, results)
+
+
+def _text(exc: BaseException) -> str:
+    return f"{exc.__class__.__name__}: {exc}"
+
+
+def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:
+    wid = args.worker_id
+    store: Storage | None = None
+    host: ModelHost | None = None
+    close_error: str | None = None
+    try:
+        root = Path(args.project_root)
+        store = Storage.open(args.storage_settings, root, args.run_id)
+        settings = args.settings
+        host = ModelHost(args.adapter_factory, root, settings.models_dir, device_string(args))
+        budget = settings.vram_budget_gb if args.compute == "gpu" else float("inf")
+        groups = pack_groups(settings.models(), budget)
+        label = f"{args.compute}:{args.device_index}" if args.device_index is not None else args.compute
+        processor = ShardProcessor(store, settings, args.stage_hash, host, groups, label)
+        results.put(("ready", wid))
+        while True:
+            message = jobs.get()
+            if message[0] == "stop":
+                break
+            job: ShardJob = message[1]
+            try:
+                result = processor.run(job)
+                result.worker_id = wid
+                result.process_loads = host.loads
+                results.put(("done", wid, result))
+            except FATAL_ERRORS as exc:
+                results.put(("error", wid, job.shard_id, _text(exc), True))
+                break
+            except Exception as exc:  # noqa: BLE001 - reported, the parent decides about a retry
+                results.put(("error", wid, job.shard_id, _text(exc), False))
+            except BaseException as exc:  # KeyboardInterrupt, SystemExit: report and leave
+                results.put(("error", wid, job.shard_id, _text(exc), True))
+                break
+    except BaseException as exc:  # noqa: BLE001 - a failed start is fatal for this worker
+        results.put(("error", wid, None, _text(exc), True))
+    finally:
+        for closer in (host.close if host else None, (lambda: store.close(args.run_id)) if store else None):
+            if closer is None:
+                continue
+            try:
+                closer()
+            except BaseException as exc:  # noqa: BLE001 - both are tried; the first failure is reported
+                close_error = close_error or _text(exc)
+        results.put(("exit", wid, close_error))

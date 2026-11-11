@@ -16,7 +16,10 @@
     "storage",
     "integrity",
     "features",
+    "models",
+    "model_store",
     "embedding",
+    "gpu_pass",
     "concepts",
     "dedup",
     "filters",
@@ -171,6 +174,7 @@
       "additionalProperties": false,
       "required": [
         "models_dir",
+        "cache_dir",
         "thumb_long_side",
         "thumb_jpeg_quality",
         "thumb_color",
@@ -179,6 +183,7 @@
       ],
       "properties": {
         "models_dir": {"type": "string", "minLength": 1, "x-curation-kind": "project_dir"},
+        "cache_dir": {"type": "string", "minLength": 1, "x-curation-kind": "project_dir"},
         "thumb_long_side": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
         "thumb_jpeg_quality": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 100}, {"enum": ["fit_from_bench"]}]},
         "thumb_color": {
@@ -220,8 +225,22 @@
         "vram_check": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["before", "after_must_match_baseline"],
-          "properties": {"before": {"type": "boolean"}, "after_must_match_baseline": {"type": "boolean"}}
+          "required": [
+            "before",
+            "after_must_match_baseline",
+            "tolerance_mb",
+            "wait_timeout_s",
+            "poll_s",
+            "query_timeout_s"
+          ],
+          "properties": {
+            "before": {"type": "boolean"},
+            "after_must_match_baseline": {"type": "boolean"},
+            "tolerance_mb": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]},
+            "wait_timeout_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]},
+            "poll_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+            "query_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+          }
         },
         "cpu_workers": {
           "anyOf": [{"anyOf": [{"enum": ["auto"]}, {"type": "integer", "minimum": 1}]}, {"enum": ["fit_from_bench"]}]
@@ -440,6 +459,150 @@
         "working_size_long_side": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_gt"]}]}
       }
     },
+    "models": {
+      "type": "object",
+      "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "adapter",
+          "source",
+          "path",
+          "repository",
+          "revision",
+          "files",
+          "precision",
+          "batch_size",
+          "vram_gb",
+          "input"
+        ],
+        "properties": {
+          "adapter": {"enum": ["siglip2_vision", "torchscript_descriptor", "hf_image_classifier", "pyiqa_metric"]},
+          "source": {"enum": ["huggingface", "url"]},
+          "path": {"anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "project_dir"}, {"type": "null"}]},
+          "repository": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
+          "revision": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "size_bytes", "sha256"],
+              "properties": {
+                "path": {
+                  "anyOf": [
+                    {"type": "string", "minLength": 1, "x-curation-kind": "any_path"},
+                    {"enum": ["pin_required"]}
+                  ]
+                },
+                "size_bytes": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["pin_required"]}]},
+                "sha256": {
+                  "anyOf": [{"type": "string", "minLength": 1, "pattern": "[0-9a-f]{64}"}, {"enum": ["pin_required"]}]
+                }
+              }
+            },
+            "minItems": 1
+          },
+          "precision": {"enum": ["fp16", "bf16", "fp32"]},
+          "batch_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
+          "vram_gb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["fit_from_bench"]}]},
+          "input": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["resize", "size", "resample", "mean", "std"],
+            "properties": {
+              "resize": {"enum": ["squash", "short_side", "pad", "none"]},
+              "size": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}, {"enum": ["pin_required"]}]},
+              "resample": {"type": "string", "minLength": 1},
+              "mean": {
+                "anyOf": [
+                  {"anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3}]},
+                  {"type": "null"},
+                  {"enum": ["pin_required"]}
+                ]
+              },
+              "std": {
+                "anyOf": [
+                  {"anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3}]},
+                  {"type": "null"},
+                  {"enum": ["pin_required"]}
+                ]
+              }
+            }
+          },
+          "metric": {"type": "string", "minLength": 1},
+          "output_dim": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["pin_required"]}]}
+        }
+      },
+      "minProperties": 1
+    },
+    "model_store": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["download"],
+      "properties": {
+        "download": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "max_total_gb",
+            "hub_endpoint",
+            "token_key_file",
+            "block_kb",
+            "parallel_files",
+            "timeouts",
+            "retries",
+            "claim"
+          ],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "max_total_gb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
+            "hub_endpoint": {
+              "anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "url"}, {"enum": ["deploy_required"]}]
+            },
+            "token_key_file": {
+              "anyOf": [
+                {"type": "string", "minLength": 1, "x-curation-kind": "secret_path"},
+                {"type": "null"},
+                {"enum": ["deploy_required"]}
+              ]
+            },
+            "block_kb": {"type": "integer", "minimum": 1},
+            "parallel_files": {"type": "integer", "minimum": 1},
+            "timeouts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["connect_s", "read_s"],
+              "properties": {
+                "connect_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+                "read_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+              }
+            },
+            "retries": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["max", "backoff_s"],
+              "properties": {
+                "max": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
+                "backoff_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]}
+              }
+            },
+            "claim": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["stale_s", "poll_s", "wait_timeout_s"],
+              "properties": {
+                "stale_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+                "poll_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+                "wait_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+              }
+            }
+          }
+        }
+      }
+    },
     "embedding": {
       "type": "object",
       "additionalProperties": false,
@@ -448,11 +611,10 @@
         "main_model": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["candidates", "chosen", "revision"],
+          "required": ["candidates", "chosen"],
           "properties": {
             "candidates": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
-            "chosen": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["fit_from_gt"]}]},
-            "revision": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]}
+            "chosen": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["fit_from_gt"]}]}
           }
         },
         "concept_queries": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
@@ -460,11 +622,57 @@
         "copy_descriptor": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["model", "revision", "input"],
+          "required": ["model"],
+          "properties": {"model": {"type": "string", "minLength": 1}}
+        }
+      }
+    },
+    "gpu_pass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "compute",
+        "cpu_processes",
+        "decode_threads",
+        "prefetch_batches",
+        "shard_timeout_s",
+        "worker_stop_s",
+        "heads"
+      ],
+      "properties": {
+        "compute": {"enum": ["gpu", "cpu"]},
+        "cpu_processes": {"type": "integer", "minimum": 1},
+        "decode_threads": {"type": "integer", "minimum": 1},
+        "prefetch_batches": {"type": "integer", "minimum": 1},
+        "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+        "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+        "heads": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["iqa", "nsfw_level", "watermark_p"],
           "properties": {
-            "model": {"type": "string", "minLength": 1},
-            "revision": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
-            "input": {"type": "string", "minLength": 1}
+            "iqa": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled", "model"],
+              "properties": {"enabled": {"type": "boolean"}, "model": {"type": "string", "minLength": 1}}
+            },
+            "nsfw_level": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled", "model"],
+              "properties": {"enabled": {"type": "boolean"}, "model": {"type": "string", "minLength": 1}}
+            },
+            "watermark_p": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled", "model", "positive_label"],
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "model": {"type": "string", "minLength": 1},
+                "positive_label": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]}
+              }
+            }
           }
         }
       }
@@ -1435,6 +1643,30 @@
     {
       "id": "chosen_in_candidates",
       "rule": "embedding.main_model.chosen is one of embedding.main_model.candidates"
+    },
+    {
+      "id": "models_in_registry",
+      "rule": "embedding.main_model.chosen, embedding.copy_descriptor.model and every gpu_pass.heads.*.model name a key of models"
+    },
+    {
+      "id": "metric_only_for_pyiqa",
+      "rule": "models.<id>.metric is present exactly for the adapter pyiqa_metric"
+    },
+    {
+      "id": "pyiqa_input_unnormalised",
+      "rule": "models.<id>.input.mean and .std are null for the adapter pyiqa_metric (the metric normalises inside, input in [0, 1])"
+    },
+    {
+      "id": "download_token_needs_https",
+      "rule": "model_store.download.token_key_file needs an https hub_endpoint (a loopback http endpoint is allowed): the token never travels in clear text"
+    },
+    {
+      "id": "download_claim_waits",
+      "rule": "model_store.download.claim.wait_timeout_s exceeds claim.stale_s + claim.poll_s (else a dead owner's claim could never be taken over)"
+    },
+    {
+      "id": "output_dim_for_embeddings",
+      "rule": "models.<id>.output_dim is present exactly for the adapters that write a vector (siglip2_vision, torchscript_descriptor)"
     },
     {
       "id": "router_bands",
