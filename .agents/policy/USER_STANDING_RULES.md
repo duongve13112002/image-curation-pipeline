@@ -21,7 +21,7 @@ S22 | Periodic audit: Haiku 5.5 read-only scout, one-shot; daily while active an
 S23 | Config everything: no source constant for a limit, window, provider or model; an absent key is refused | seed rules | config sweep tests
 S24 | Lean live files within their character budgets; repository text English, replies to the user in Vietnamese | seed rules | `doc_budgets.json` via `session_context.py`
 S25 | Facts from the store or the run record, never from memory | seed rules 2026-10-18 | remembered only
-S26 | Supervisor every 45 min while work is active (never above 50, never 120): it wakes the PM to check status and keeps the PM's prompt cache warm; procedure in PM_POLICY section 3 | seed rules; user 2026-11-10 | `pm_invariants.py`
+S26 | Supervisor every 45 min while work is active (never above 50, never 120): it wakes the PM to check status and keeps the PM's prompt cache warm; procedure in PM_POLICY section 3. Waiting for a quota reset counts as active (keep it running); with no task left or a complete block it is not run (decision 100) | seed rules; user 2026-11-10, 2026-11-11 | `pm_invariants.py`
 S27 | No hardcode to pass, nor as a checker: anything that may vary is config or model; no per-language rules | seed rules 2026-11-07 | remembered only
 S28 | A status-update request also refreshes `tasks/STATUS.md` | seed rules | remembered only
 S29 | Wait for the user only on a truly important decision, else keep working | seed rules 2026-10-28 | remembered only
