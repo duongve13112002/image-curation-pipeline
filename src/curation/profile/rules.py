@@ -121,7 +121,7 @@ def _budget(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "provider_fields",
-    "openai_compatible backends need base_urls; cloud providers need api_key_file (decision 59)",
+    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a)",
 )
 def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     backends = g(v, "vlm.backends")
@@ -139,6 +139,43 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 "cross",
                 f"vlm.backends.{name}.api_key_file",
                 f"the {provider} provider needs a key file under .secrets/",
+            )
+        dialect = b.get("dialect")
+        if provider == "openai_compatible" and dialect is None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.dialect",
+                "an openai_compatible backend names its request dialect (llama_server, vllm or openai_generic)",
+            )
+        if provider in ("anthropic", "gemini") and dialect is not None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.dialect",
+                f"the {provider} provider has no dialect: use null",
+            )
+        # T-012a fix rounds 1 and 2: where the off switch depends on the model (anthropic, gemini, the openai_generic
+        # dialect) the profile gives the body fragment; the template dialects (llama_server, vllm) have one documented
+        # switch (`reasoning.template_kwargs_key`) and must say null. A sentinel dialect decides nothing here.
+        wire = b.get("thinking_off_wire")
+        needs = provider in ("anthropic", "gemini") or (
+            provider == "openai_compatible" and dialect == "openai_generic"
+        )
+        refuses = provider == "openai_compatible" and dialect in ("llama_server", "vllm")
+        if needs and wire is None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.thinking_off_wire",
+                f"the {dialect or provider} backend needs the request-body fragment that turns thinking off for its model",
+            )
+        if refuses and wire is not None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.thinking_off_wire",
+                f"the {dialect} dialect switches thinking through reasoning.template_kwargs_key: use null",
             )
 
 

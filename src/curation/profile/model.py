@@ -71,6 +71,9 @@ def _backend() -> Obj:
         optional=("base_urls",),
         provider=enum("openai_compatible", "anthropic", "gemini"),
         base_urls=ListOf(item=Str(kind="url", sentinels=(DEP,)), min_items=1),
+        # T-012a: which request dialect an openai_compatible engine speaks (field names differ between engines,
+        # contracts/vlm-request.md); null for the cloud providers (rules.py `provider_fields`)
+        dialect=enum("llama_server", "vllm", "openai_generic", sentinels=(DEP,), nullable=True),
         api_key_file=Str(kind="secret_path", nullable=True),
         model=Obj(
             fields={
@@ -87,7 +90,24 @@ def _backend() -> Obj:
         extra_body=MapOf(value=Opaque()),
         max_concurrency=integer(FB, DES, min=1),
         timeout_s=number(DES, min=0, min_open=True),
-        retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0)),
+        # T-012a fix round 1: `retry_429_without_retry_after` says whether a rate-limit answer without `Retry-After`
+        # is worth another counted call (N127: an Anthropic spend-cap 429 has none and keeps failing);
+        # `max_retry_after_s` is the longest `Retry-After` the client waits, a longer one gives up without a send;
+        # `jitter` (a fraction) spreads the waits of concurrent requests and processes.
+        retries=obj(
+            max=integer(DES, min=0),
+            backoff_s=number(DES, min=0),
+            retry_429_without_retry_after=Bool(),
+            max_retry_after_s=number(DES, min=0),
+            jitter=number(DES, min=0, max=1),
+        ),
+        # T-012a fix rounds 1 and 2: the request-body fragment merged when reasoning.mode is off (Anthropic
+        # `{thinking: {...}}`, Gemini `{generationConfig: {thinkingConfig: {...}}}`, an openai_generic top-level field).
+        # Its value depends on the model (N127, N128, N129), so it is a profile value; null for the dialects whose
+        # switch is `reasoning.template_kwargs_key` (rules.py `provider_fields`); the loader checks the leaves.
+        thinking_off_wire=MapOf(value=Opaque(), min_items=1, sentinels=(DEP,), nullable=True),
+        # T-012a: token limit of the structured-answer fallback (a first-token role has max_tokens 1)
+        structured_max_tokens=integer(DES, min=1),
         capability_probe=Bool(),
         scoring_fallback=text(),
         unsupported_param_policy=text(),
@@ -384,6 +404,8 @@ def build_profile_spec() -> Obj:
                 p_min=fraction(FG),
             ),
             budget_calls=MapOf(value=integer(ASK, FP, min=0), min_items=1),  # decision 88
+            # T-012a, decision 92: folder under the data root holding the shared call ledger (one object per request)
+            budget_ledger=Str(kind="filename"),
             roles=obj(scorer=RoleSpec(), teacher=RoleSpec(), relation_labeler=RoleSpec()),
         ),
         review=obj(

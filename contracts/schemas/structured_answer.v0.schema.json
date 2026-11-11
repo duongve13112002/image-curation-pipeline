@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "structured_answer.v0",
+  "title": "Structured answer of the S7 scorer when the backend returns no token logprobs",
+  "$comment": "The `structured_answer` fallback of decision 53 (contracts/vlm-request.md rule 4): the model names one option letter of the four-option prompt (prompts/README.md, concept_visibility_abcd_v0) and gives a verbal confidence for each option. A verbal confidence is NOT a probability: it needs its own calibration per backend and model (docs/rules/VLM_VERIFIER_RULES.md rule 3). The letters A to D belong to the four-option prompt; a prompt with other options needs a new schema version.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["choice", "confidence"],
+  "properties": {
+    "choice": {
+      "enum": ["A", "B", "C", "D"]
+    },
+    "confidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["A", "B", "C", "D"],
+      "properties": {
+        "A": {"type": "number", "minimum": 0, "maximum": 1},
+        "B": {"type": "number", "minimum": 0, "maximum": 1},
+        "C": {"type": "number", "minimum": 0, "maximum": 1},
+        "D": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    }
+  }
+}

@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts: assumption 9, documented 85, source-verified 9, experiment 12.
+Counts (recounted 2026-11-11 from the 126 rows below; a note with several classes counts under each): assumption 13, documented 92, source-verified 13, experiment 19. Rows with exactly one class: assumption 9, documented 87, source-verified 10, experiment 10.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -130,3 +130,7 @@ Counts: assumption 9, documented 85, source-verified 9, experiment 12.
 | N124 | [Decode determinism and worker-pool lifecycle](N124-decode-determinism-and-pool-lifecycle.md) | experiment | src/curation/decode/features.py, pool.py, run.py |
 | N125 | [OpenCV pixel guard: `OPENCV_IO_MAX_IMAGE_PIXELS` is read at import](N125-opencv-pixel-guard-env.md) | experiment | src/curation/decode/analyse.py |
 | N126 | [A state file read or stat-ed while another writer replaces it (Windows)](N126-state-file-read-during-replace.md) | experiment | src/curation/decode/shard.py, index.py |
+| N127 | [Anthropic Messages API request fields and error responses (response section not reached)](N127-anthropic-messages-and-errors.md) | documented | src/curation/vlm/adapters/anthropic.py, docs/stages/S7-vlm.md, contracts/vlm-request.md |
+| N128 | [Gemini `generateContent`: request fields, logprobs, thinking (auth header and error body not confirmed)](N128-gemini-generate-content.md) | documented | src/curation/vlm/adapters/gemini.py, docs/stages/S7-vlm.md |
+| N129 | [llama-server chat route and the OpenAI reference (reference page not readable: assumption)](N129-llama-server-chat-route-and-openai-reference.md) | documented, assumption | src/curation/vlm/adapters/openai_compatible.py, tests/vlm |
+| N130 | [urllib3 2.8.0: what the VLM transport relies on](N130-urllib3-request-behaviour.md) | source-verified | src/curation/vlm/transport.py, tests/vlm/test_vlm_transport.py |

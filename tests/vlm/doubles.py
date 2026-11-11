@@ -1,0 +1,203 @@
+"""TEST DOUBLE of an HTTP model backend (never live evidence, AGENTS.md section 7).
+
+A threaded HTTP server bound to the loopback address on a port the operating system chooses. It records every
+request it receives and answers from a script (a queue of replies, then a default). The reply builders reproduce the
+response shapes the client reads: OpenAI Chat Completions with logprobs (N129, assumption for the logprobs
+layout), Anthropic Messages (N127, assumption for the response section) and Gemini `generateContent` (N128). They
+are the shapes the tests assume, not proof that a provider sends them. Every test stops the server through the
+fixture in `conftest.py`."""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+LOOPBACK = "127.0.0.1"  # the double never binds to another address
+
+
+@dataclass
+class Reply:
+    status: int = 200
+    body: Any = None  # a dict or list is sent as JSON, bytes and str as they are
+    headers: dict[str, str] = field(default_factory=dict)
+    delay_s: float = 0.0
+    hang: bool = False  # never answers until the server stops
+    close_early: bool = False  # closes the connection without answering
+
+
+@dataclass
+class Received:
+    method: str
+    path: str
+    headers: dict[str, str]
+    body: bytes
+    thread: int
+
+    @property
+    def json(self) -> Any:
+        try:
+            return json.loads(self.body.decode("utf-8"))
+        except ValueError:
+            return None
+
+
+class Double:
+    def __init__(self, default: Callable[[Received], Reply] | None = None) -> None:
+        self.received: list[Received] = []
+        self.script: deque[Reply] = deque()
+        self.default = default or (lambda r: Reply(500, {"error": {"message": "no reply scripted"}}))
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+        double = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args: Any) -> None:  # silence the default stderr line
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("content-length") or 0)
+                data = self.rfile.read(length) if length else b""
+                rec = Received(
+                    "POST",
+                    self.path,
+                    {k.lower(): v for k, v in self.headers.items()},
+                    data,
+                    threading.get_ident(),
+                )
+                with double._lock:
+                    double.received.append(rec)
+                    double.in_flight += 1
+                    double.max_in_flight = max(double.max_in_flight, double.in_flight)
+                    reply = double.script.popleft() if double.script else None
+                try:
+                    if reply is None:
+                        reply = double.default(rec)
+                    if reply.hang:
+                        double.stop_event.wait(30)
+                        self.close_connection = True
+                        return
+                    if reply.delay_s:
+                        double.stop_event.wait(reply.delay_s)
+                    if reply.close_early:
+                        self.close_connection = True
+                        return
+                    payload = _encode(reply.body)
+                    self.send_response(reply.status)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(payload)))
+                    for k, v in reply.headers.items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                finally:
+                    with double._lock:
+                        double.in_flight -= 1
+
+        self.server = ThreadingHTTPServer((LOOPBACK, 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, name="vlm-test-double", daemon=True)
+
+    @property
+    def url(self) -> str:
+        host, port = self.server.server_address[:2]
+        return f"http://{host!s}:{port}"
+
+    def start(self) -> Double:
+        self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=10)
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return len(self.received)
+
+
+def _encode(body: Any) -> bytes:
+    if body is None:
+        return b""
+    if isinstance(body, bytes):
+        return body
+    if isinstance(body, str):
+        return body.encode("utf-8")
+    return json.dumps(body).encode("utf-8")
+
+
+# ---- reply builders (the shapes the tests assume; see the module text) -----------------------------------------------
+
+
+def openai_reply(
+    probs: Mapping[str, float] | None,
+    *,
+    first: str | None = None,
+    content: str | None = None,
+    finish: str = "stop",
+    refusal: str | None = None,
+    usage: bool = True,
+) -> dict[str, Any]:
+    """Chat Completions answer. `probs` maps a first-token string to its probability; None means no logprobs."""
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": content if content is not None else (first or ""),
+    }
+    if refusal is not None:
+        message["refusal"] = refusal
+    choice: dict[str, Any] = {"index": 0, "message": message, "finish_reason": finish, "logprobs": None}
+    if probs is not None:
+        top = [{"token": t, "logprob": math.log(p) if p > 0 else -1e9} for t, p in probs.items()]
+        chosen = first if first is not None else max(probs, key=lambda t: probs[t])
+        message["content"] = content if content is not None else chosen
+        choice["logprobs"] = {
+            "content": [{"token": chosen, "logprob": math.log(probs[chosen]), "top_logprobs": top}]
+        }
+    doc: dict[str, Any] = {"id": "chatcmpl-test", "object": "chat.completion", "choices": [choice]}
+    if usage:
+        doc["usage"] = {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8}
+    return doc
+
+
+def anthropic_reply(text: str, *, stop_reason: str = "end_turn") -> dict[str, Any]:
+    return {
+        "id": "msg_test",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": stop_reason,
+        "usage": {"input_tokens": 9, "output_tokens": 4},
+    }
+
+
+def gemini_reply(
+    text: str,
+    *,
+    probs: Mapping[str, float] | None = None,
+    finish: str = "STOP",
+    nested: bool = True,
+) -> dict[str, Any]:
+    cand: dict[str, Any] = {"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": finish}
+    if probs is not None:
+        entries = [
+            {"token": t, "tokenId": i, "logProbability": math.log(p)}
+            for i, (t, p) in enumerate(probs.items())
+        ]
+        top: Any = [{"candidates": entries}] if nested else entries
+        cand["logprobsResult"] = {"topCandidates": top, "chosenCandidates": [entries[0]]}
+    return {"candidates": [cand], "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1}}
+
+
+STRUCTURED_OK = json.dumps({"choice": "C", "confidence": {"A": 0.05, "B": 0.1, "C": 0.7, "D": 0.15}})

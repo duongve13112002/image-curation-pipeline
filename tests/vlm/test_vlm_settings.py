@@ -1,0 +1,269 @@
+"""Settings of the VLM client: every operational value comes from the profile; a sentinel, a missing key or an
+out-of-range value is refused with its dotted key (Configuration audit rows: override test and refusal test)."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from curation.profile.sentinels import Sentinel
+from curation.vlm import VlmConfigError, VlmSettings
+from vlm_helpers import dict_config, make_settings
+
+
+def build(cfg: Any, root: Path, roles: tuple[str, ...] = ("scorer",)) -> VlmSettings:
+    return VlmSettings.from_config(cfg, root, roles)
+
+
+def test_vlm_settings_ready_profile_builds(root: Path) -> None:
+    s = make_settings(root)
+    b = s.backends["main"]
+    assert (b.provider, b.dialect, b.budget) == ("openai_compatible", "llama_server", 200)
+    assert s.roles["scorer"].mode == "score_first_token"
+    assert s.ledger_folder == "vlm-budget"
+    assert s.image_max_side == 1024 and s.image_resample == "LANCZOS"
+
+
+def test_vlm_settings_unused_roles_may_keep_sentinels(root: Path) -> None:
+    """Only the roles asked for are validated: the teacher of a profile that is not ready does not block S7."""
+    cfg = dict_config(root).set("vlm.roles.teacher.max_tokens", Sentinel("design_required"))
+    build(cfg, root, ("scorer",))
+    with pytest.raises(VlmConfigError, match=r"vlm\.roles\.teacher\.max_tokens"):
+        build(cfg, root, ("scorer", "teacher"))
+
+
+REFUSALS: list[tuple[str, Any]] = [
+    ("vlm.backends.main.timeout_s", Sentinel("design_required")),
+    ("vlm.backends.main.timeout_s", 0),
+    ("vlm.backends.main.timeout_s", float("nan")),
+    ("vlm.backends.main.timeout_s", True),
+    ("vlm.backends.main.max_concurrency", Sentinel("fit_from_bench")),
+    ("vlm.backends.main.max_concurrency", 0),
+    ("vlm.backends.main.retries.max", -1),
+    ("vlm.backends.main.retries.max", Sentinel("design_required")),
+    ("vlm.backends.main.retries.backoff_s", -0.5),
+    ("vlm.backends.main.retries.retry_429_without_retry_after", "yes"),
+    ("vlm.backends.main.retries.retry_429_without_retry_after", Sentinel("design_required")),
+    ("vlm.backends.main.retries.max_retry_after_s", -1),
+    ("vlm.backends.main.retries.max_retry_after_s", float("nan")),
+    ("vlm.backends.main.retries.max_retry_after_s", Sentinel("design_required")),
+    ("vlm.backends.main.retries.jitter", 1.5),
+    ("vlm.backends.main.retries.jitter", -0.1),
+    ("vlm.backends.main.retries.jitter", Sentinel("design_required")),
+    ("vlm.backends.main.thinking_off_wire", {"type": "disabled"}),  # openai_compatible has no thinking object
+    ("vlm.backends.main.thinking_off_wire", Sentinel("deploy_required")),
+    ("vlm.backends.main.structured_max_tokens", Sentinel("design_required")),
+    ("vlm.backends.main.structured_max_tokens", 0),
+    ("vlm.backends.main.dialect", None),
+    ("vlm.backends.main.dialect", "other_engine"),
+    ("vlm.backends.main.dialect", Sentinel("deploy_required")),
+    ("vlm.backends.main.model.id", Sentinel("deploy_required")),
+    ("vlm.backends.main.model.revision", Sentinel("pin_required")),
+    ("vlm.backends.main.base_urls", [Sentinel("deploy_required")]),
+    ("vlm.backends.main.base_urls", []),
+    (
+        "vlm.backends.main.base_urls",
+        ["http://models.example.invalid/v1"],
+    ),  # a non-loopback endpoint needs https
+    (
+        "vlm.backends.main.base_urls",
+        ["https://user:pw@models.example.invalid/v1"],
+    ),  # credentials inside a URL
+    ("vlm.backends.main.base_urls", ["https://models.example.invalid/v1?key=1"]),
+    ("vlm.backends.main.extra_headers", {"Authorization": "Bearer x"}),
+    ("vlm.backends.main.extra_headers", {"x-api-key": "x"}),
+    ("vlm.backends.main.scoring_fallback", "plain_text"),
+    ("vlm.backends.main.unsupported_param_policy", "drop_silently"),
+    ("vlm.backends.main.capability_probe", "yes"),
+    ("vlm.backends.main.provider", "other"),
+    ("vlm.image_max_side", 0),
+    ("vlm.image_max_side", "big"),
+    ("vlm.image_max_side", True),
+    ("vlm.image_resample", "nearest_neighbour_deluxe"),
+    ("vlm.image_resample", Sentinel("design_required")),
+    ("vlm.budget_calls.main", -1),
+    ("vlm.budget_ledger", ""),
+    ("vlm.roles.scorer.mode", "guess"),
+    ("vlm.roles.scorer.max_tokens", 0),
+    ("vlm.roles.scorer.image.transport", "carrier_pigeon"),
+    ("vlm.roles.scorer.sampling.top_k", Sentinel("design_required")),
+]
+
+
+@pytest.mark.parametrize(("path", "bad"), REFUSALS, ids=[f"{p}={b!r}"[:70] for p, b in REFUSALS])
+def test_vlm_settings_refusal_names_the_key(root: Path, path: str, bad: Any) -> None:
+    cfg = dict_config(root).set(path, bad)
+    with pytest.raises(VlmConfigError) as err:
+        build(cfg, root)
+    text = str(err.value)
+    assert path.split(".")[-1] in text or path in text  # the dotted key (or its leaf) leads the message
+
+
+def test_vlm_settings_missing_keys_are_refused_not_defaulted(root: Path) -> None:
+    for path in (
+        "vlm.backends.main.timeout_s",
+        "vlm.backends.main.retries",
+        "vlm.backends.main.retries.retry_429_without_retry_after",
+        "vlm.backends.main.retries.max_retry_after_s",
+        "vlm.backends.main.retries.jitter",
+        "vlm.backends.main.thinking_off_wire",
+        "vlm.backends.main.structured_max_tokens",
+        "vlm.backends.main.dialect",
+        "vlm.budget_ledger",
+        "vlm.budget_calls",
+        "vlm.image_resample",
+    ):
+        cfg = dict_config(root).delete(path)
+        with pytest.raises(VlmConfigError, match="missing from the profile"):
+            build(cfg, root)
+
+
+def test_vlm_settings_budget_sentinel_is_kept_not_refused(root: Path) -> None:
+    """A budget sentinel is a state, not a settings error: the ledger refuses every request (`BudgetNotSet`)."""
+    cfg = dict_config(root).set("vlm.budget_calls.main", Sentinel("fit_from_pilot"))
+    b = build(cfg, root).backends["main"]
+    assert b.budget is None and b.budget_sentinel == "fit_from_pilot"
+
+
+def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
+    """Override test of every client value: a non-default profile value is what the settings hold."""
+    cfg = dict_config(root)
+    cfg.set("vlm.backends.main.timeout_s", 7.5)
+    cfg.set("vlm.backends.main.max_concurrency", 3)
+    cfg.set(
+        "vlm.backends.main.retries",
+        {
+            "max": 4,
+            "backoff_s": 0.25,
+            "retry_429_without_retry_after": False,
+            "max_retry_after_s": 12.5,
+            "jitter": 0.4,
+        },
+    )
+    cfg.set("vlm.backends.main.structured_max_tokens", 77)
+    cfg.set("vlm.backends.main.dialect", "vllm")
+    cfg.set("vlm.backends.main.capability_probe", False)
+    cfg.set("vlm.backends.main.base_urls", ["http://127.0.0.1:9/v1", "https://models.example.invalid/v1"])
+    cfg.set("vlm.backends.main.extra_headers", {"x-team": "a"})
+    cfg.set("vlm.backends.main.extra_body", {"k": [1, 2]})
+    cfg.set("vlm.budget_calls.main", 3)
+    cfg.set("vlm.budget_ledger", "ledger-x")
+    cfg.set("vlm.image_max_side", 333)
+    cfg.set("vlm.image_resample", "bicubic")
+    s = build(cfg, root)
+    b = s.backends["main"]
+    assert (b.timeout_s, b.max_concurrency, b.retries_max, b.backoff_s) == (7.5, 3, 4, 0.25)
+    assert (b.retry_429_without_retry_after, b.max_retry_after_s, b.jitter) == (False, 12.5, 0.4)
+    assert (b.structured_max_tokens, b.dialect, b.capability_probe, b.budget) == (77, "vllm", False, 3)
+    assert b.base_urls == ("http://127.0.0.1:9/v1", "https://models.example.invalid/v1")
+    assert dict(b.extra_headers) == {"x-team": "a"} and dict(b.extra_body) == {"k": [1, 2]}
+    assert (s.ledger_folder, s.image_max_side, s.image_resample) == ("ledger-x", 333, "BICUBIC")
+
+
+def test_vlm_settings_cloud_backend_rules(root: Path) -> None:
+    cfg = dict_config(root, scorer="cloud_claude")
+    b = build(cfg, root).backends["cloud_claude"]
+    assert (b.provider, b.dialect, b.api_key_file, b.model_id) == (
+        "anthropic",
+        None,
+        ".secrets/anthropic.key",
+        "claude-haiku-5-5",
+    )
+    with pytest.raises(VlmConfigError, match="dialect"):
+        build(copy.deepcopy(cfg).set("vlm.backends.cloud_claude.dialect", "vllm"), root)
+    with pytest.raises(VlmConfigError, match="api_key_file"):
+        build(copy.deepcopy(cfg).set("vlm.backends.cloud_claude.api_key_file", None), root)
+
+
+BAD_FRAGMENTS: list[Any] = [
+    None,
+    {},
+    {"thinking": {}},  # an empty level
+    {"thinking": {"type": None}},  # a null leaf
+    {"thinking": {"type": ["a"]}},  # a list leaf
+    {"thinking": {"": "x"}},  # an empty key
+    {"thinking": {"type": ""}},  # an empty text leaf
+    {"thinking": {"budget": float("nan")}},
+    {"a": {"b": {"c": {"d": {"e": {"f": {"g": 1}}}}}}},  # deeper than the parser limit
+    "disabled",
+    Sentinel("deploy_required"),
+]
+
+
+def test_vlm_settings_thinking_off_wire_is_a_profile_value_where_the_switch_depends_on_the_model(
+    root: Path,
+) -> None:
+    """Choice B, generalised (N-3): a body fragment for anthropic, gemini and the openai_generic dialect."""
+    claude = dict_config(root, scorer="cloud_claude")
+    assert build(claude, root).backends["cloud_claude"].thinking_off_wire == {
+        "thinking": {"type": "disabled"}
+    }
+    other = copy.deepcopy(claude).set(
+        "vlm.backends.cloud_claude.thinking_off_wire", {"thinking": {"type": "between_tools"}}
+    )
+    assert build(other, root).backends["cloud_claude"].thinking_off_wire == {
+        "thinking": {"type": "between_tools"}
+    }
+    for bad in BAD_FRAGMENTS:
+        with pytest.raises(VlmConfigError, match="thinking_off_wire"):
+            build(copy.deepcopy(claude).set("vlm.backends.cloud_claude.thinking_off_wire", bad), root)
+    gemini = dict_config(root, scorer="cloud_gemini")
+    assert build(gemini, root).backends["cloud_gemini"].thinking_off_wire == {
+        "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}
+    }
+    level = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}}}
+    assert (
+        build(copy.deepcopy(gemini).set("vlm.backends.cloud_gemini.thinking_off_wire", level), root)
+        .backends["cloud_gemini"]
+        .thinking_off_wire
+        == level
+    )
+    for bad in BAD_FRAGMENTS:
+        with pytest.raises(VlmConfigError, match="thinking_off_wire"):
+            build(copy.deepcopy(gemini).set("vlm.backends.cloud_gemini.thinking_off_wire", bad), root)
+
+
+def test_vlm_settings_thinking_off_wire_follows_the_dialect_of_an_openai_compatible_backend(
+    root: Path,
+) -> None:
+    """`openai_generic` needs the fragment; `llama_server` and `vllm` switch through the template key and refuse it."""
+    wire = {"reasoning_effort": "none"}
+    for dialect in ("llama_server", "vllm"):
+        cfg = dict_config(root).set("vlm.backends.main.dialect", dialect)
+        assert build(cfg, root).backends["main"].thinking_off_wire is None
+        with pytest.raises(VlmConfigError, match="thinking_off_wire"):
+            build(copy.deepcopy(cfg).set("vlm.backends.main.thinking_off_wire", wire), root)
+    generic = dict_config(root).set("vlm.backends.main.dialect", "openai_generic")
+    with pytest.raises(VlmConfigError, match="thinking_off_wire"):
+        build(copy.deepcopy(generic), root)  # the ready profile holds null: not enough for this dialect
+    with_wire = copy.deepcopy(generic).set("vlm.backends.main.thinking_off_wire", wire)
+    assert build(with_wire, root).backends["main"].thinking_off_wire == wire
+
+
+def test_vlm_settings_engine_native_output_is_refused(root: Path) -> None:
+    cfg = dict_config(root)
+    cfg.set("vlm.roles.scorer.mode", "structured_answer")
+    cfg.set("vlm.roles.scorer.output.format", "json_schema")
+    cfg.set("vlm.roles.scorer.output.transport", "engine_native")
+    with pytest.raises(VlmConfigError, match="engine_native"):
+        build(cfg, root)
+
+
+def test_vlm_settings_same_model_two_budgets_is_refused(root: Path) -> None:
+    """Decision 88 is a total per model: two backends on one provider and model share a ledger, so one number."""
+    cfg = dict_config(root)
+    cfg.values["vlm"]["backends"]["second"] = copy.deepcopy(cfg.values["vlm"]["backends"]["main"])
+    cfg.set("vlm.budget_calls.second", 1)
+    cfg.set("vlm.roles.teacher.backend", "second")
+    with pytest.raises(VlmConfigError, match="share one ledger"):
+        build(cfg, root, ("scorer", "teacher"))
+    cfg.set("vlm.budget_calls.second", 200)
+    build(cfg, root, ("scorer", "teacher"))
+
+
+def test_vlm_settings_no_role_is_refused(root: Path) -> None:
+    with pytest.raises(VlmConfigError, match="at least one role"):
+        build(dict_config(root), root, ())

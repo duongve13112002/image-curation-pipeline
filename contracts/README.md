@@ -87,7 +87,7 @@ Only the export profile computes `remove` (S9), from the outcome and optionally 
 
 **Reason codes** (`decisions.reasons`): `NON_IMAGE`, `CORRUPT`, `TRUNCATED`, `ANIMATED`, `ZERO_VARIANCE`, `TOO_SMALL`, `EXACT_DUP`, `NEAR_DUP`, `NO_MATCH`, `RETAGGED`, `KEYWORD_SUBSET`, `MULTI_CONCEPT`, `UNCERTAIN_CONCEPT`, `FOLDER_UNHEALTHY`, `WATERMARK`, `TEXT_HEAVY`, `NSFW`, `AI_METADATA`, `AI_DETECTED`, `LOW_QUALITY`, `REVIEW_REJECT`, `UNRESOLVED_REVIEW`.
 
-**Warnings** (`vlm_calls.warnings`, run reports): `SCORING_FALLBACK`, `PARAM_UNSUPPORTED`, `PROVIDER_REFUSED`, `QUOTA_EXHAUSTED`.
+**Warnings** (`vlm_calls.warnings`, run reports): `SCORING_FALLBACK`, `PARAM_UNSUPPORTED`, `PARAM_OVERRIDDEN`, `IMAGE_FORMAT_CHANGED`, `PROVIDER_REFUSED`, `QUOTA_EXHAUSTED`.
 
 **Agent review verdicts** (`agent_reviews.verdict`): `keep` (with `tags`, each from the run's keywords), `reject`, `unsure`, `refused` (the provider declined the image). An agent verdict is final evidence: `keep` and `reject` resolve the item; `unsure` and `refused` leave the outcome `review`.
 
