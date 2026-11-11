@@ -22,7 +22,8 @@ from . import probe as probe_mod
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
 from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
 from .keys import (
-    REGISTRY,
+    OWNED_ROOTS,
+    is_owned_key,
     local_path,
     parse_location,
     validate_component,
@@ -38,7 +39,6 @@ from .probe import CapabilityRecord
 from .scratch import ScratchCache, entry_name, mark_progress
 from .settings import StorageSettings
 from .shards import (
-    SHARDS,
     ResumeVerdict,
     ShardWriter,
     SweepReport,
@@ -53,8 +53,6 @@ from .state import FileEntry, ShardState
 
 T = TypeVar("T")
 R = TypeVar("R")
-# Top-level names the layer owns (state files, probes, run records, shard attempts): stage code never deletes them.
-OWNED_ROOTS = frozenset({REGISTRY, SHARDS})
 
 
 def _resolve_dir(project_root: Path, text: str, what: str) -> Path:
@@ -332,11 +330,12 @@ class Storage:
 
     def read_table(self, state: ShardState, key: str) -> Any:
         """The whole table of a listed Parquet file or Arrow IPC file, whichever the layer wrote (decided by the
-        file's magic bytes). Any other content raises `StorageError` naming both formats."""
+        file's magic bytes). Any other content, or a body that does not decode, raises `StorageError` naming the
+        key and the format."""
         from .tables import read_table
 
         with self.open_listed(state, key) as handle:
-            return read_table(handle)
+            return read_table(handle, name=f"key {key!r}")
 
     def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Generator[R, None, None]:
         """Yield `load(item)` in order while keeping `storage.read.prefetch_shards` loads in flight on the read
@@ -431,17 +430,25 @@ class Storage:
         """Size and modification time of a key, or None when it does not exist."""
         return self.backend.stat(validate_key(key))
 
-    @staticmethod
-    def _not_owned(key: str, what: str) -> None:
-        if key.split("/", 1)[0] in OWNED_ROOTS:
+    def _not_owned(self, key: str, what: str) -> None:
+        """Refuse a key that reaches `registry` or `shards`: by name in any case spelling (`is_owned_key`), and on
+        the posix backend by where it resolves, so a link or junction inside the data root cannot alias them."""
+        owned = is_owned_key(key)
+        if not owned and isinstance(self.backend, PosixBackend):
+            root = self.backend.root
+            target = fspath.resolve(root.joinpath(*key.split("/")))
+            owned = any(fspath.is_under(target, fspath.resolve(root / name)) for name in sorted(OWNED_ROOTS))
+        if owned:
             raise StorageKeyError(
-                f"cannot {what} {key!r}: the first component belongs to the storage layer "
+                f"cannot {what} {key!r}: it names or resolves into a folder that belongs to the storage layer "
                 "(committed results are removed only by sweep_orphans)"
             )
 
     def delete(self, key: str) -> None:
         """Delete one object (a missing key is not an error). Keys under the layer's own top-level names
-        (`registry`, `shards`) are refused: state files and shard attempts are the layer's."""
+        (`registry`, `shards`) are refused in every case spelling, and on the posix backend every key that resolves
+        into them: state files and shard attempts are the layer's. Stricter than needed on a case-sensitive file
+        system or an object store, where `Registry/x` is a different path."""
         validate_key(key)
         self._not_owned(key, "delete")
         self.backend.delete(key)

@@ -224,7 +224,9 @@ class PosixBackend:
         """The entries of one directory in key order: (sort bytes, entry, is_directory, key). A directory sorts as
         `name/` and a file as `name`, in the bytes an object store compares (`os.fsencode` restores the raw bytes
         of a name that is not valid UTF-8), so the walk below yields the full-key order of a listing. Links and
-        entries that are neither file nor directory are left out. Memory: the widest one directory."""
+        entries that are neither file nor directory are left out. Memory: the walk keeps one such list per directory
+        on the path from the root to the directory being read, so it is bounded by the sum of the entry counts
+        along one root-to-leaf path (not by the widest single directory, and not by the whole tree)."""
         try:
             with os.scandir(directory) as it:
                 found = list(it)

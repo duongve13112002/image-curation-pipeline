@@ -82,6 +82,30 @@ def test_read_table_refuses_other_bytes_naming_the_formats(store: Storage) -> No
         store.read_table(state, key)
 
 
+def test_read_table_wraps_a_body_that_does_not_decode_naming_the_key_and_the_format(store: Storage) -> None:
+    """F6: a file with the right magic and a broken body raises `StorageError` (key, format, library error as the
+    cause), not a bare `pyarrow.ArrowInvalid`."""
+    shard = shard_id_for("rt-broken")
+    good = io.BytesIO()
+    pq.write_table(pa.table({"a": list(range(200))}), good)
+    with store.shard_writer("s1", shard, "h", "d") as w:
+        w.write_bytes("broken.parquet", b"PAR1" + b"garbage" * 20)
+        w.write_bytes("cut.parquet", good.getvalue()[:60])  # truncated: magic present, footer missing
+        w.write_bytes("broken.arrow", b"ARROW1" + b"garbage" * 20)
+    state = w.state
+    assert state is not None
+    for name, fmt in (
+        ("broken.parquet", "Parquet"),
+        ("cut.parquet", "Parquet"),
+        ("broken.arrow", "Arrow IPC"),
+    ):
+        key = next(f.key for f in state.files if f.key.endswith(name))
+        with pytest.raises(StorageError) as caught:
+            store.read_table(state, key)
+        assert repr(key) in str(caught.value) and fmt in str(caught.value)
+        assert isinstance(caught.value.__cause__, pa.ArrowException)
+
+
 def test_a_commit_that_fails_while_encoding_discards_the_partial_file(store: Storage) -> None:
     shard = shard_id_for("badtable")
     with pytest.raises(pa.ArrowException):

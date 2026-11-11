@@ -17,6 +17,7 @@ from gt_helpers import (
     crawl_files,
     folder_mode_values,
     gt_values,
+    make_dir_link,
     only,
     override,
     settings_of,
@@ -106,12 +107,45 @@ def test_gt_output_root_override(project: Path, store: Storage) -> None:
     assert (project / "data" / "other" / "place").is_dir() and not (project / "data" / "gt").exists()
 
 
-@pytest.mark.parametrize("bad", ["../x", "/abs", "a\\b", "registry/x", "shards", "", "a//b", "C:/x", "./x"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "../x",
+        "/abs",
+        "a\\b",
+        "registry/x",
+        "shards",
+        "",
+        "a//b",
+        "C:/x",
+        "./x",
+        # the layer's own folders in other case spellings (a case-folding file system reaches them)
+        "Registry/x",
+        "REGISTRY",
+        "Shards",
+        "sHaRdS/gt",
+        "ſhards/x",
+    ],
+)
 def test_gt_output_root_outside_data_root_refused(project: Path, store: Storage, bad: str) -> None:
     values = override(baseline_only(), "output.root", bad)
     with pytest.raises(GroundTruthConfigError):
         build_all(settings_of(values), store, project)
     nothing_written(project)
+
+
+@pytest.mark.parametrize("target", ["registry", "shards"])
+def test_gt_output_root_through_a_link_into_an_owned_folder_refused(
+    project: Path, store: Storage, target: str
+) -> None:
+    data = project / "data"
+    (data / target).mkdir(parents=True, exist_ok=True)
+    make_dir_link(data / "alias", data / target)
+    before = sorted(p.name for p in (data / target).rglob("*"))
+    values = override(baseline_only(), "output.root", "alias/gt")
+    with pytest.raises(GroundTruthConfigError, match="owns"):
+        build_all(settings_of(values), store, project)
+    assert sorted(p.name for p in (data / target).rglob("*")) == before, "a refusal comes before any write"
 
 
 def test_gt_output_root_in_or_around_gold_refused(project: Path) -> None:

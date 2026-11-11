@@ -45,16 +45,26 @@ ARROW_FILE_MAGIC = b"ARROW1"
 _ARROW_STREAM_START = b"\xff\xff\xff\xff"
 
 
-def read_table(file: Any) -> pa.Table:
+def read_table(file: Any, *, name: str = "the file") -> pa.Table:
     """The whole table of a seekable file-like that holds Parquet or an Arrow IPC file, told apart by the first
-    bytes. Anything else raises `StorageError` that names both formats and what the file starts with."""
+    bytes. Anything else raises `StorageError` that names both formats and what the file starts with; so does a
+    file whose magic is right but whose body does not decode (truncated, corrupt), with the library error as
+    the cause. `name` is what the messages call the file (the layer passes the key)."""
     file.seek(0)
     head = file.read(len(ARROW_FILE_MAGIC))
     file.seek(0)
     if head.startswith(PARQUET_MAGIC):
-        return pq.read_table(file)
+        try:
+            return pq.read_table(file)
+        except pa.ArrowException as exc:
+            raise StorageError(f"{name} starts like Parquet but cannot be read as Parquet: {exc}") from exc
     if head == ARROW_FILE_MAGIC:
-        return read_arrow(file)
+        try:
+            return read_arrow(file)
+        except pa.ArrowException as exc:
+            raise StorageError(
+                f"{name} starts like an Arrow IPC file but cannot be read as one: {exc}"
+            ) from exc
     kind = (
         " (it looks like an Arrow IPC stream; only Arrow IPC files are read)"
         if head.startswith(_ARROW_STREAM_START)

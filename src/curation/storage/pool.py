@@ -96,8 +96,11 @@ class BoundedPool:
     def map(self, fn: Callable[[T], R], items: Iterable[T]) -> list[R]:
         if getattr(self._local, "worker", False):
             return [fn(item) for item in items]
-        futures = [self._executor.submit(fn, item) for item in items]
+        futures: list[Future[R]] = []
         try:
+            # Inside the guard: an iterable that raises midway must not leave submitted tasks running.
+            for item in items:
+                futures.append(self._executor.submit(fn, item))
             done, _ = wait(futures, return_when=FIRST_EXCEPTION)
             if not any(f.exception() is not None for f in done):
                 return [f.result() for f in futures]

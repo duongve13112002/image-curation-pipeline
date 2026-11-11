@@ -82,6 +82,36 @@ def test_map_cancels_tasks_that_have_not_started_and_returns_results_in_order() 
         pool.close()
 
 
+def test_an_iterable_that_raises_midway_leaves_no_task_running_or_queued() -> None:
+    """The submit loop is inside the guarded block: items already submitted are cancelled or awaited."""
+    pool = BoundedPool(1, "test-iter")
+    started, finished = threading.Event(), threading.Event()
+    ran: list[int] = []
+
+    def work(i: int) -> int:
+        ran.append(i)
+        started.set()
+        time.sleep(0.4)  # still running when the iterable fails
+        finished.set()
+        return i
+
+    def items() -> Any:
+        yield 0
+        yield 1  # queued behind the running task (one worker)
+        yield 2
+        assert started.wait(10)
+        raise ValueError("the iterable failed")
+
+    try:
+        with pytest.raises(ValueError, match="the iterable failed"):
+            pool.map(work, items())
+        assert finished.is_set(), "map raised while a submitted task was still running"
+        time.sleep(0.6)  # a task left queued would run now
+        assert ran == [0], "a submitted task that had not started was not cancelled"
+    finally:
+        pool.close()
+
+
 def test_an_interrupt_of_the_caller_waits_for_the_running_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = BoundedPool(2, "test-interrupt")
     finished = threading.Event()

@@ -265,15 +265,50 @@ def test_a_linux_input_root_accepts_every_name_the_system_holds(posix_store: Sto
     assert view.read("..\\..\\evil.jpg") == b"..\\..\\evil.jpg"  # one name below the root, not a path
 
 
+@pytest.mark.skipif(
+    ON_WINDOWS,
+    reason="Windows file names are always valid UTF-16 text; Linux-only, proven by the next CI run",
+)
+def test_a_linux_name_that_is_not_utf8_is_listed_but_read_and_stat_refuse_it_with_the_reason(
+    posix_store: Storage, tmp_path: Path
+) -> None:
+    """Decision 109: such a name reaches the listing (the file system holds it) but cannot be a manifest key, so
+    `read`, `read_range`, `stat` and `open_reader` refuse it with `not valid UTF-8`, never with another error."""
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    raw = os.fsencode(str(inputs)) + b"/bad\xff.jpg"
+    try:
+        with open(raw, "wb") as handle:
+            handle.write(b"x")
+    except OSError as exc:  # a file system that insists on valid names (none of the CI Linux images)
+        pytest.skip(f"this file system refuses a non-UTF-8 name: {exc}")
+    (inputs / "good.jpg").write_bytes(b"g")
+    view = posix_store.input_view(str(inputs))
+    listed = [i.key for p in view.list_pages("") for i in p.items]
+    bad = os.fsdecode(b"bad\xff.jpg")  # the name as Python holds it (surrogate escape)
+    assert listed == [bad, "good.jpg"]
+    for call in (
+        lambda: view.read(bad),
+        lambda: view.stat(bad),
+        lambda: view.read_range(bad, 0, 1),
+        lambda: view.open_reader(bad),
+    ):
+        with pytest.raises(StorageKeyError, match="not valid UTF-8"):
+            call()
+    assert view.read("good.jpg") == b"g"
+
+
 @pytest.mark.skipif(not ON_WINDOWS, reason="the Windows rules apply on Windows only")
 def test_a_windows_input_root_refuses_odd_names_with_the_reason(posix_store: Storage, tmp_path: Path) -> None:
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     (inputs / "a").write_bytes(b"a")
     view = posix_store.input_view(str(inputs))
+    # "input key ... Windows" is the wording of the input rule; the data root's rule says "component of key".
+    reason = r"component of input key .*this platform is Windows"
     for key in ("a:b", "a.", "a ", "CON", "dir\\x"):
-        with pytest.raises(StorageKeyError, match="Windows"):
+        with pytest.raises(StorageKeyError, match=reason):
             view.read(key)
-        with pytest.raises(StorageKeyError, match="Windows"):
+        with pytest.raises(StorageKeyError, match=reason):
             view.stat(key)
     assert view.read("a") == b"a"

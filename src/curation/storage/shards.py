@@ -25,13 +25,19 @@ from typing import TYPE_CHECKING, Any
 
 from .base import AtomicWriter, ObjectInfo, WriteResult, write_bytes
 from .errors import CommitError, ObjectNotFound, StateFileError, StorageError
-from .keys import ATTEMPT_ID, REGISTRY, check_case_collisions, join_key, validate_component, validate_key
+from .keys import (
+    ATTEMPT_ID,
+    REGISTRY,
+    SHARDS,
+    check_case_collisions,
+    join_key,
+    validate_component,
+    validate_key,
+)
 from .state import MAX_STATE_BYTES, FileEntry, ShardState, dumps, parse_state, state_key
 
 if TYPE_CHECKING:
     from .layer import Storage
-
-SHARDS = "shards"
 
 
 def shard_dir(stage: str, shard: str, spread: str) -> str:

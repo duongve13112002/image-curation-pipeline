@@ -30,6 +30,19 @@ _URI = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(.*)", re.DOTALL)
 ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
 # Reserved head of the key space: state files, probes and run records live under it.
 REGISTRY = "registry"
+SHARDS = "shards"  # shard attempts and committed results
+# Top-level names the layer owns (state files, probes, run records, shard attempts): stage code never deletes them.
+OWNED_ROOTS = frozenset({REGISTRY, SHARDS})
+
+
+def is_owned_key(key: str) -> bool:
+    """True when the first component of `key` names a folder the layer owns, in any case spelling.
+
+    Compared with `casefold` on every platform: NTFS, APFS and SMB mounts resolve `Registry` and `SHARDS` to the
+    same folder, and the data root's file system is not known here. On a case-sensitive file system or an object
+    store this refuses a harmless key too (a stricter-than-needed refusal, documented in docs/storage-backends.md).
+    """
+    return key.split("/", 1)[0].casefold() in OWNED_ROOTS
 
 
 def validate_component(part: str, *, what: str = "key component") -> str:
