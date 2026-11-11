@@ -47,39 +47,133 @@ def test_many_small_writes_to_one_staged_file_stop_at_the_limit_and_are_counted_
 
 
 def test_two_staged_files_written_at_once_never_pass_the_limit(tmp_path: Path) -> None:
-    cache = make_cache(tmp_path, 1000)
+    """What the admission guarantees (docs/storage-backends.md, Quota): it is optimistic, a step is reserved first
+    (`truncate`), the total is checked afterwards and the step is rolled back when the limit is passed. So (i) the bytes
+    actually written never exceed the limit, because a step is written only after its check passed, but (ii) a scan
+    that runs between a reservation and its rollback sees the limit plus the steps in flight (one per writer). CI saw
+    1100 with two writers and a step of 100: a test that asserted "the sampled total never passes the limit" asserted
+    more than the design gives. Platform and Python independent: threads, `os.stat` and `truncate` on any OS."""
+    step, writers, limit = 100, 2, 1000
+    cache = make_cache(tmp_path, limit)
     errors: list[Exception] = []
     peak = [0]
     stop = threading.Event()
+    lock = threading.Lock()
+    completed = [0] * writers  # bytes whose write() returned (their check passed), per writer
+    held_peak = [0]
+    refused_at: list[
+        tuple[int, int]
+    ] = []  # (size of the staged file, completed bytes) when QuotaError arrived
 
     def watch() -> None:
         while not stop.is_set():
             peak[0] = max(peak[0], cache.used_bytes())
 
-    def writer() -> None:
+    def writer(me: int) -> None:
         staged = cache.staging_file()
         try:
             for _ in range(6):  # 600 bytes wanted by each: only one of them fits
-                staged.write(memoryview(b"x" * 100))
+                staged.write(memoryview(b"x" * step))
+                with lock:  # after the write returned: a step that passed its check
+                    completed[me] += step
+                    held_peak[0] = max(held_peak[0], sum(completed))
                 time.sleep(0.01)
             time.sleep(0.3)  # hold the bytes while the other writer tries
         except QuotaError as exc:
             errors.append(exc)
+            with lock:  # the refused step must already be rolled back, before anything is discarded
+                refused_at.append((os.stat(staged.path).st_size, completed[me]))
         finally:
+            with lock:
+                completed[me] = 0  # before the file goes away: the tracker never counts more than is held
             staged.discard()
 
     watcher = threading.Thread(target=watch)
     watcher.start()
-    threads = [threading.Thread(target=writer) for _ in range(2)]
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(writers)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     stop.set()
     watcher.join()
-    assert len(errors) >= 1, "both writers fitted: the limit was passed"
-    assert peak[0] <= cache.limit_bytes
-    assert not list(cache.staging_dir.iterdir())
+    assert len(errors) >= 1, "both writers fitted: the limit was passed"  # (iii)
+    assert held_peak[0] <= limit, f"bytes written passed the limit: {held_peak[0]}"  # (i)
+    assert peak[0] <= limit + writers * step, (
+        f"more than the steps in flight above the limit: {peak[0]}"
+    )  # (ii)
+    # the refusal rolled the step back: the file holds exactly the steps that passed (a missing rollback leaves `+ step`)
+    assert refused_at and all(size == done for size, done in refused_at), refused_at
+    assert cache.used_bytes() == 0 and not list(cache.staging_dir.iterdir())  # (iv)
+
+
+def test_two_steps_admitted_at_the_same_moment_overshoot_by_the_steps_in_flight_and_are_both_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window of the CI failure, forced instead of waited for: a free-running test only reaches the rollback when
+    two writers pass `make_room` at the same instant (rare, which is also why the sampled test above never proved the
+    rollback). TEST SEAM: two barriers on this cache instance (never in production) make both writers see 900 + 100 in
+    `make_room`, reserve, and scan only after both reserved: each scan sees 1100 = limit + two steps in flight, so both
+    steps are rolled back, twice (the retry is forced alike), and both writers get `QuotaError`. Asserts the documented
+    bound (reached, not exceeded), that the refusal left each file at the bytes that passed (a missing rollback leaves
+    one step), and that the total is back to the 900 held before. Platform and Python independent: threads and `os.stat`."""
+    step, limit = 100, 1000
+    cache = make_cache(tmp_path, limit)
+    holder = cache.staging_file()
+    for _ in range(9):
+        holder.write(memoryview(b"h" * step))  # 900 bytes held by a third file
+    gate = threading.Barrier(2, timeout=30)
+    writers = threading.local()  # only the two writer threads synchronise; the test thread's own scans do not
+    real_room, real_used = cache.make_room, cache.used_bytes
+    seen: list[int] = []
+
+    def room(extra: int) -> None:
+        real_room(extra)  # admitted: 900 + 100 fits for each writer alone
+        if getattr(writers, "on", False):
+            gate.wait()
+
+    def used() -> int:
+        if not getattr(writers, "on", False):
+            return real_used()
+        gate.wait()  # both steps are reserved before either scans
+        total = real_used()
+        gate.wait()  # both scans are done before either rolls back
+        seen.append(total)
+        return total
+
+    monkeypatch.setattr(cache, "make_room", room)
+    monkeypatch.setattr(cache, "used_bytes", used)
+    outcomes: list[tuple[str, int]] = []
+
+    def writer() -> None:
+        writers.on = True
+        staged = cache.staging_file()
+        try:
+            staged.write(memoryview(b"x" * step))
+            outcomes.append(("written", os.stat(staged.path).st_size))
+        except QuotaError:
+            outcomes.append(
+                ("refused", os.stat(staged.path).st_size)
+            )  # rolled back before the error is raised
+        except Exception as exc:  # noqa: BLE001  a broken barrier or anything else must fail the test, not hang it
+            outcomes.append((repr(exc), -1))
+        finally:
+            staged.discard()
+
+    try:
+        threads = [threading.Thread(target=writer) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        assert outcomes == [("refused", 0), ("refused", 0)], outcomes
+        # two rounds, two scans each: 900 held + two steps in flight = 1100, above the limit (the window was reached) and
+        # inside the documented bound, the limit plus one step per writer in flight (1200)
+        assert seen == [900 + 2 * step] * 4, seen
+        assert all(limit < total <= limit + 2 * step for total in seen), seen
+        assert real_used() == 900  # back to what the third file holds
+    finally:
+        holder.discard()
 
 
 def test_staged_writers_in_separate_processes_never_pass_the_limit(tmp_path: Path) -> None:
@@ -102,7 +196,9 @@ def test_staged_writers_in_separate_processes_never_pass_the_limit(tmp_path: Pat
     assert [p.returncode for p in procs] == [0, 0, 0], results
     outcomes = [out.strip() for out, _ in results]
     assert outcomes.count("OK") <= 1 and set(outcomes) <= {"OK", "QUOTA"}, outcomes
-    assert peak <= 1000, f"the shared limit was passed: {peak}"
+    # a scan between a step's reservation and its rollback sees the limit plus one step per writer in flight (3 writers,
+    # steps of 100); the bytes written never pass the limit, which the "at most one OK" outcome above proves
+    assert peak <= 1000 + 3 * 100, f"more than the steps in flight above the shared limit: {peak}"
     assert not list((scratch / "staging").iterdir())
 
 

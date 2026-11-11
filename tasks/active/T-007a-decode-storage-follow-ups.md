@@ -402,6 +402,61 @@ No new profile key. `integrity.max_image_pixels` (existing) now also decides whe
 - **Follow-ups, not blocking:** R1-2 (P4) the guard records a new limit when `cv2` is removed from `sys.modules` and imported again (`opencv_guard.py:52`; nothing in the repository does it); R1-3 (P4) no test for the path that delivers a worker's start error (`_drain_start_failure`; the reviewer's mutant survived); R1-4 (P4) `docs/execution.md:30` leaves out that a listing that only loses whole shards keeps the old index when the pass is killed; F3 two passes over one source at the same time (for T-035).
 - **`not_run`:** Linux and Python 3.11 (CI window 12; the Linux spelling of the OpenCV function name and of the failed expression are assumptions until then), a real object store.
 
+## CI window 12 (run 42979460476 on `741f477`: one red job, `checks (ubuntu-latest, Python 3.12)`; one storage test)
+
+Log read first (`.tmp/ci-run-12/failed.txt`, main checkout, read only): `tests/storage/test_storage_scratch_races.py:81`, `assert 1100 <= 1000`, 557 passed, 7 skipped, 1 failed. Written BEFORE any change of a test.
+
+### Root cause, in my words
+
+`test_two_staged_files_written_at_once_never_pass_the_limit` samples `cache.used_bytes()` from a watcher thread and asserts the sampled peak is at most the limit. The code guarantees a weaker thing: a growth step is reserved first (`file.truncate`, `scratch.py:331`), the total is checked afterwards (`:332`), and the step is rolled back when the limit is passed (`:334`). A scan inside that window sees the limit plus the steps reserved at that instant: here 1000 + one step of 100. The test asserted a state invariant ("the total is never above the limit at any instant") where the design gives a commit-point invariant ("a step is written only after its check passed, so the bytes written never exceed the limit"). It passed earlier because the window is microseconds wide. The test did not state which of the two it checked.
+
+### Class sweep (a): tests that sample a quantity from another thread or process while it changes
+
+| Test | Asserts | Guaranteed at every instant, or only at commit points? |
+|---|---|---|
+| `test_storage_scratch_races.py:49` `test_two_staged_files_written_at_once_never_pass_the_limit` | sampled peak of `used_bytes()` <= limit | **WRONG**: only the bytes written are bounded; the scan can see in-flight reservations (1100 on CI). Fixed below |
+| `test_storage_scratch_races.py:85` `test_staged_writers_in_separate_processes_never_pass_the_limit` (3 child processes, parent samples `used_bytes()`) | sampled peak <= 1000 | **WRONG, latent** (same defect: three writers can have three steps in flight: 1300). Not seen on CI yet because 3 children serialise on `time.sleep(0.05)` steps. Fixed below. The commit-point assertion of the same test (`outcomes.count("OK") <= 1`) is right and stays |
+| `test_storage_pool.py:67` pool never runs more than its size | `running` counter under a lock, incremented inside each task | guaranteed at every instant (the pool has `size` worker threads; the counter is exact under its own lock). Right |
+| `test_storage_tables.py:172` `run_peak`, `:206` (parallel reads and writes, same counter pattern) | peak running <= pool size | same as above. Right |
+| `test_storage_tables.py:242` `test_prefetch_keeps_prefetch_shards_loads_in_flight...` | `started - consumed` at each yield <= depth + 1 | by construction: `prefetch` (`layer.py:343-360`) keeps `pending <= depth` and one result is in the consumer's hand, so `submitted - consumed <= depth + 1` at every instant; `started <= submitted`. The lower bound (`peak_ahead > 1` for depth 3) is timing based (loader 0.05 s, consumer 0.1 s) and is labelled a negative check: it can miss, it never fails a correct layer by a wide margin. Right |
+| `test_storage_read_race.py:105-125` reader loop while a child replaces a state file | each successful read is a complete state and `resume_check` is done | guaranteed at every instant by the atomic replace (N126 experiment: a read is refused, never torn), refusals counted not asserted. Right |
+| `test_storage_probe.py:195-205`, `test_storage_object.py:425-436`, `tests/stages/test_pool.py:69-77` (`wait_until`), `test_pass.py:396-430` (two writers) | convergence: wait for a condition, then assert the final state | not samplers of a transient: they assert after the wait or after the join. Right |
+| `tests/ground_truth/**` | no watcher, thread, peak or polling loop (grep) | n/a |
+
+### Class sweep (b): reserve first, check afterwards, in `src/curation/storage/scratch.py`
+
+| Place | Reserves | Check and rollback | Transient overshoot a concurrent scan can see | Documented? |
+|---|---|---|---|---|
+| `reserve_growth` `:325-339` (every `StagedFile.write` step, `:554`) | `file.truncate(current + extra)` | `used_bytes() <= limit`, else `truncate(current)`; second round, then `QuotaError` | limit + the growth step of every writer in flight (at most one step each, because a writer rolls back or passes before its next step) | not (`storage-backends.md:131` says "checks the total afterwards ... rolls the step back" but gives no bound): fixed in this round |
+| `_fill` `:475-490` (every cache fill) | `open(part, "xb")` + `truncate(size)`: the **whole file size**, not a step | `used_bytes() <= limit`, else `unlink(part)`; second round, then `QuotaError` | limit + the full size of every fill in flight, which is larger than a step | **no**: the sentence of item 2 covers it too |
+| bytes actually written | n/a | `reserve_growth` returns before `seek`/`write`; `_fill` calls `fill(part)` only after its check passed | none: written bytes never exceed the limit (each pass saw total <= limit, and the total includes every earlier pass) | stated by item 2 |
+
+### Class sweep (c): readers of `used_bytes()` / `usage()` in `src/` and whether a transient overshoot makes them act wrongly
+
+`grep` of `src`: `used_bytes()` is read only at `scratch.py:332` and `:483` (the checks above) and `usage()` at `:313` and `:323` (`make_room`); the quota message reads the same `Usage`. No eviction, reporting or admission code outside `scratch.py` reads it.
+
+| Reader | Effect of a transient overshoot (another writer's reservation that a rollback removes a moment later) | Defect or accepted cost |
+|---|---|---|
+| the check at `:332` / `:483` | a writer sees the other's in-flight reservation, fails its check, rolls back and retries once (`round_ 1`); if the other has rolled back or finished by then it passes. Two writers that both reserve before either checks both roll back and both retry: bounded to two rounds, then `QuotaError` | accepted: this is the designed behaviour; a refused step is loud (`QuotaError` names `storage.scratch.max_gb`), never a wrong byte or a lost result |
+| `make_room` `:310-323` (runs before the reservation) | `use.total` may include another writer's transient reservation, so `make_room` may evict one more least-recently-used unheld cache entry than needed, or raise `QuotaError` while the other's step is still in flight although it would have fitted a moment later | accepted cost, not a defect: scratch is a one-node cache and no result depends on it (module docstring; `storage-backends.md` last Scratch bullet), an evicted unheld entry costs one repeated download, and `QuotaError` is a loud, retryable refusal at a limit that is within one step of full. I found no path where the overshoot loses a durable result, writes above the limit, or evicts a held file (`_try_evict` takes the exclusive lock first). Nothing to report to the PM as a defect |
+
+### Plan
+
+1. Rewrite the test at `:49` to assert what the design guarantees: (i) completed bytes (tracked by the writers under a lock after each `write` returns) never above the limit, (ii) sampled total never above the limit + writers x step, (iii) at least one `QuotaError`, (iv) total is zero after both finish; plus a deterministic rollback check: the file of the refused writer has exactly its completed size at the moment of the refusal. Fix the sibling at `:85` to the (ii) bound.
+2. `docs/storage-backends.md` Quota bullet: one sentence for the bound.
+3. Mutant: delete the rollback `file.truncate(current)` in a scratch copy: the test must fail (and the mutant that drops the post-reservation check must fail too).
+4. Checks once: `tests/storage`, `ruff check src tests`, `ruff format --check src tests`, `python -m mypy`.
+
+### CI window 12 result
+
+- **Changes:** `tests/storage/test_storage_scratch_races.py` `test_two_staged_files_written_at_once_never_pass_the_limit` now asserts (i) completed bytes (tracked after each `write` returns) never above the limit, (ii) sampled total at most limit + writers x step, (iii) at least one `QuotaError`, (iv) total zero and staging empty afterwards, and that a refused file holds exactly its passed bytes. New test `test_two_steps_admitted_at_the_same_moment_overshoot_by_the_steps_in_flight_and_are_both_rolled_back` forces the window with two barriers on the cache instance (labelled test seam): both scans see 900 + 2 x 100 = 1100, both steps roll back twice, both writers get `QuotaError`, total returns to 900. Sibling `test_staged_writers_in_separate_processes_never_pass_the_limit`: bound changed to limit + 3 x 100. `docs/storage-backends.md` Quota bullet: one sentence with the bound (who: a concurrent scan from another thread or process; by how much: one step per staged writer in flight, or the whole size of a cache fill in flight; until the rollback; no byte written above the limit; the accepted cost for a neighbour). No change in `src/`.
+- **Finding while writing the proof (why a second test):** with the free-running test the rollback path is almost never reached, because a loser is normally refused by `make_room` before it reserves anything. A mutant without the rollback (`file.truncate(current)` removed) and a mutant without the post-reservation check both PASSED the rewritten free-running test and the older `many_small_writes` test (scratch run). So the forced test is what makes (i) and (ii) non-vacuous.
+- **Mutants (scratch copy, removed):** (1) no rollback: forced test fails (`[('refused', 100), ('refused', 100)]` vs `0`); (2) no post-reservation check: forced test fails (`[('written', 100), ('written', 100)]`). Both killed.
+- **Linux and Python 3.11 reasoning:** the rewritten test and the forced test use threads, `os.stat` of the staged path, `truncate` and `threading.Barrier`: no OS or interpreter dependence; the bound `limit + writers x step` holds on Linux (CI observed 1100 there, inside 1200); on Windows `os.stat(path).st_size` is the real size (the layer already relies on it). The 3-process test keeps its release handshake. `not_run`: Linux and Python 3.11 locally (CI runs them).
+- **Sweep (c) conclusion:** accepted cost, no defect found in `src/`, nothing to report to the PM as a defect; the scratch cache evicting one unheld entry too many or refusing once at a limit within one step of full is documented in the same sentence.
+- **Checks (once, after the last edit):** `tests/storage -n 2`: 563 passed, 3 skipped; `ruff check src tests`: All checks passed; `ruff format --check src tests`: 127 files already formatted; `python -m mypy`: no issues in 116 source files. `tests/stages` not rerun (nothing under `src/curation/decode` or `tests/stages` touched in this attempt).
+- **Labels:** Current status: fixed on Windows, nothing committed. Already done: Round 1 and the CI window 11 work. Next agent: confirm the next Linux CI run is green; nothing else. Must not be repeated: asserting an instantaneous state invariant on a quantity the design only bounds, and trusting a race test whose rollback branch was never shown to run.
+
 ## AUTO PROGRESS 2026-11-11T13:28:04+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev):
