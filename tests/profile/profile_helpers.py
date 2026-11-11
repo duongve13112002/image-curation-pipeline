@@ -136,6 +136,7 @@ for _backend in ("cloud_claude", "cloud_gemini"):
     READY_VALUES[f"vlm.backends.{_backend}.timeout_s"] = 60
     READY_VALUES[f"vlm.backends.{_backend}.retries.max"] = 2
     READY_VALUES[f"vlm.backends.{_backend}.retries.backoff_s"] = 1.0
+    READY_VALUES[f"vlm.backends.{_backend}.structured_max_tokens"] = 128
 
 
 def deep_merge(base: Any, over: Any) -> Any:

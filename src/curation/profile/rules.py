@@ -121,7 +121,7 @@ def _budget(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "provider_fields",
-    "openai_compatible backends need base_urls; cloud providers need api_key_file (decision 59)",
+    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect (decision 59, T-012a)",
 )
 def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     backends = g(v, "vlm.backends")
@@ -139,6 +139,21 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 "cross",
                 f"vlm.backends.{name}.api_key_file",
                 f"the {provider} provider needs a key file under .secrets/",
+            )
+        dialect = b.get("dialect")
+        if provider == "openai_compatible" and dialect is None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.dialect",
+                "an openai_compatible backend names its request dialect (llama_server, vllm or openai_generic)",
+            )
+        if provider in ("anthropic", "gemini") and dialect is not None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.dialect",
+                f"the {provider} provider has no dialect: use null",
             )
 
 

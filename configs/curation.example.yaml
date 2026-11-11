@@ -126,6 +126,7 @@ vlm:
     main:
       provider: openai_compatible        # openai_compatible (user backend, llama-server) | anthropic | gemini
       base_urls: [deploy_required]       # one or several endpoints; requests are spread over them
+      dialect: deploy_required           # llama_server | vllm | openai_generic: the engine's request field names (contracts/vlm-request.md); null for a cloud provider
       api_key_file: null                 # a file under .secrets/ when needed (decision 59); null = no key
       model: {id: deploy_required, revision: deploy_required}   # decision 52: no production VLM named here; optional source, file, mmproj_file name a GGUF artifact (dev profile)
       extra_headers: {}
@@ -133,23 +134,27 @@ vlm:
       max_concurrency: fit_from_bench
       timeout_s: design_required
       retries: {max: design_required, backoff_s: design_required}
+      structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
       capability_probe: true
       scoring_fallback: structured_answer   # decision 53
       unsupported_param_policy: warn     # decision 54
     cloud_claude:
       provider: anthropic
+      dialect: null                      # a cloud provider has no dialect
       api_key_file: .secrets/anthropic.key
       model: {id: claude-haiku-5-5, revision: null}   # a cloud API has no revision to pin
-      extra_headers: {}
+      extra_headers: {anthropic-version: "2026-10-21"}   # the value of the documented request example (N127); the client sends no version of its own
       extra_body: {}
       max_concurrency: design_required
       timeout_s: design_required
       retries: {max: design_required, backoff_s: design_required}
+      structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
       capability_probe: true
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
     cloud_gemini:
       provider: gemini
+      dialect: null
       api_key_file: .secrets/gemini.key
       model: {id: gemini-3.1-flash-lite, revision: null}
       extra_headers: {}
@@ -157,6 +162,7 @@ vlm:
       max_concurrency: design_required
       timeout_s: design_required
       retries: {max: design_required, backoff_s: design_required}
+      structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
       capability_probe: true
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
@@ -165,6 +171,7 @@ vlm:
   max_calls_per_cluster: fit_from_pilot
   keyword_verification: {form: fit_from_gt, p_min: fit_from_gt}   # partial band only, inside the call budget; form: subset_call | per_keyword_calls, chosen by experiment (S7)
   budget_calls: {main: fit_from_pilot, cloud_claude: ask_user, cloud_gemini: ask_user}
+  budget_ledger: vlm-budget              # decision 92: a folder under the data root; one small object per request that left the client, shared by every machine and run (docs/stages/S7-vlm.md)
   roles:
     scorer:                              # S7; decision 69: bind to main (user backend) or a cloud backend for calibration
       backend: main

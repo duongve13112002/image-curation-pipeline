@@ -1,0 +1,363 @@
+"""Validated settings of the S7 VLM client, read from a loaded profile (`curation.profile.Config`).
+
+Every operational value comes from the profile; a missing, mistyped, sentinel or out-of-range value is refused with
+its dotted key (AGENTS.md section 5). Only the roles asked for, and the backends they bind to, are validated: a
+profile may still hold sentinels in a role this run does not use (`teacher`, `relation_labeler`)."""
+
+from __future__ import annotations
+
+import ipaddress
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from PIL import Image
+
+from curation.profile.sentinels import SENTINEL_HINTS, Sentinel
+
+from .errors import VlmConfigError
+
+PROVIDERS = ("openai_compatible", "anthropic", "gemini")
+DIALECTS = ("llama_server", "vllm", "openai_generic")
+MODES = ("score_first_token", "structured_answer", "generate")
+# protocol-bound: headers that carry a credential; a key never sits in the profile (AGENTS.md section 6)
+SECRET_HEADER_NAMES = frozenset(
+    {"authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-key", "cookie"}
+)
+FALLBACK_POLICY = "structured_answer"  # protocol-bound: the only fallback the client implements (decision 53)
+PARAM_POLICY = "warn"  # protocol-bound: the only unsupported-field policy (decision 54)
+LOOPBACK_NAMES = frozenset({"localhost"})
+
+
+@dataclass(frozen=True, slots=True)
+class ImageSettings:
+    format: str
+    jpeg_quality: int
+    transport: str
+
+
+@dataclass(frozen=True, slots=True)
+class RoleSettings:
+    name: str
+    backend: str
+    mode: str
+    prompt_id: str
+    image: ImageSettings | None
+    max_tokens: int
+    sampling: Mapping[str, Any]
+    logprobs: Mapping[str, Any]
+    reasoning: Mapping[str, Any]
+    output: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class BackendSettings:
+    name: str
+    provider: str
+    base_urls: tuple[str, ...]  # empty: the cloud adapter's own endpoint
+    dialect: str | None
+    api_key_file: str | None
+    model_id: str
+    model_revision: str | None
+    extra_headers: Mapping[str, str]
+    extra_body: Mapping[str, Any]
+    max_concurrency: int
+    timeout_s: float
+    retries_max: int
+    backoff_s: float
+    structured_max_tokens: int
+    capability_probe: bool
+    budget: int | None  # None: the profile holds a sentinel, every request is refused
+    budget_sentinel: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class VlmSettings:
+    backends: Mapping[str, BackendSettings]
+    roles: Mapping[str, RoleSettings]
+    image_max_side: int | None
+    image_resample: str  # the name of a PIL.Image.Resampling member
+    ledger_folder: str
+    project_root: Path
+
+    @classmethod
+    def from_config(cls, config: Any, project_root: Path, roles: Sequence[str]) -> VlmSettings:
+        """Validate `vlm.*` for the named roles. `config` is a `curation.profile.Config` (or anything with `.get`)."""
+        if not roles:
+            raise VlmConfigError("vlm.roles: name at least one role to build the client for")
+        role_settings: dict[str, RoleSettings] = {}
+        for name in roles:
+            role_settings[name] = _role(config, name)
+        backends: dict[str, BackendSettings] = {}
+        for role in role_settings.values():
+            if role.backend not in backends:
+                backends[role.backend] = _backend(config, role.backend)
+        _same_model_same_budget(backends)
+        side = _get(config, "vlm.image_max_side")
+        if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
+            raise VlmConfigError(f"vlm.image_max_side: expected null or a positive integer, got {side!r}")
+        resample = _resample(_get(config, "vlm.image_resample"))
+        folder = _text(config, "vlm.budget_ledger")
+        return cls(
+            backends=backends,
+            roles=role_settings,
+            image_max_side=side,
+            image_resample=resample,
+            ledger_folder=folder,
+            project_root=Path(project_root),
+        )
+
+
+# ---- helpers ------------------------------------------------------------------------------------------------------
+
+
+def _get(config: Any, path: str) -> Any:
+    try:
+        value = config.get(path)
+    except KeyError as exc:
+        raise VlmConfigError(f"{path}: missing from the profile ({exc})") from None
+    if isinstance(value, Sentinel):
+        raise VlmConfigError(f"{path}: holds the sentinel {value.name!r} ({SENTINEL_HINTS[value.name]})")
+    return value
+
+
+def _text(config: Any, path: str, *, nullable: bool = False) -> Any:
+    value = _get(config, path)
+    if value is None and nullable:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise VlmConfigError(f"{path}: expected a non-empty string, got {value!r}")
+    return value
+
+
+def _int(config: Any, path: str, low: int) -> int:
+    value = _get(config, path)
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise VlmConfigError(f"{path}: expected an integer >= {low}, got {value!r}")
+    return value
+
+
+def _number(config: Any, path: str, low: float, *, open_low: bool = False) -> float:
+    value = _get(config, path)
+    ok = isinstance(value, int | float) and not isinstance(value, bool) and value == value  # NaN is refused
+    if not ok or (value <= low if open_low else value < low) or value == float("inf"):
+        raise VlmConfigError(
+            f"{path}: expected a finite number {'>' if open_low else '>='} {low}, got {value!r}"
+        )
+    return float(value)
+
+
+def _bool(config: Any, path: str) -> bool:
+    value = _get(config, path)
+    if not isinstance(value, bool):
+        raise VlmConfigError(f"{path}: expected true or false, got {value!r}")
+    return value
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain(v) for v in value]
+    return value
+
+
+def _resample(value: Any) -> str:
+    if isinstance(value, Sentinel):
+        raise VlmConfigError(f"vlm.image_resample: holds the sentinel {value.name!r}")
+    members = {m.upper(): m for m in Image.Resampling.__members__}
+    if not isinstance(value, str) or value.upper() not in members:
+        raise VlmConfigError(
+            f"vlm.image_resample: {value!r} is not a resampling filter of the installed image library "
+            f"({', '.join(sorted(members))})"
+        )
+    return members[value.upper()]
+
+
+def is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() in LOOPBACK_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_endpoint(url: str, path: str) -> None:
+    """A base URL: http(s) with a host, no credentials inside, HTTPS unless the host is loopback (rule 1 of
+    docs/rules/VLM_VERIFIER_RULES.md: a key must not travel in clear text)."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        parts.port  # noqa: B018  (raises ValueError on a bad port)
+    except ValueError as exc:
+        raise VlmConfigError(f"{path}: not a valid URL ({exc})") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise VlmConfigError(f"{path}: expected an http(s) URL with a host")
+    if parts.username is not None or parts.password is not None:
+        raise VlmConfigError(f"{path}: credentials inside a URL are refused; use api_key_file")
+    if parts.query or parts.fragment:
+        raise VlmConfigError(f"{path}: a base URL carries no query or fragment")
+    if parts.scheme == "http" and not is_loopback_host(host):
+        raise VlmConfigError(
+            f"{path}: a non-loopback endpoint must use https (a key would travel in clear text)"
+        )
+
+
+def _backend(config: Any, name: str) -> BackendSettings:
+    base = f"vlm.backends.{name}"
+    provider = _text(config, f"{base}.provider")
+    if provider not in PROVIDERS:
+        raise VlmConfigError(f"{base}.provider: {provider!r} is not one of {', '.join(PROVIDERS)}")
+    urls_raw = _get(config, f"{base}.base_urls") if _has(config, f"{base}.base_urls") else ()
+    if not isinstance(urls_raw, list | tuple):
+        raise VlmConfigError(f"{base}.base_urls: expected a list of URLs")
+    urls: list[str] = []
+    for i, item in enumerate(urls_raw):
+        if isinstance(item, Sentinel):
+            raise VlmConfigError(f"{base}.base_urls[{i}]: holds the sentinel {item.name!r}")
+        if not isinstance(item, str):
+            raise VlmConfigError(f"{base}.base_urls[{i}]: expected a URL")
+        check_endpoint(item, f"{base}.base_urls[{i}]")
+        urls.append(item)
+    if provider == "openai_compatible" and not urls:
+        raise VlmConfigError(f"{base}.base_urls: an openai_compatible backend needs at least one endpoint")
+    dialect = _get(config, f"{base}.dialect")
+    if provider == "openai_compatible":
+        if dialect not in DIALECTS:
+            raise VlmConfigError(f"{base}.dialect: expected one of {', '.join(DIALECTS)}, got {dialect!r}")
+    elif dialect is not None:
+        raise VlmConfigError(f"{base}.dialect: the {provider} provider has no dialect; use null")
+    key_file = _text(config, f"{base}.api_key_file", nullable=True)
+    if provider != "openai_compatible" and key_file is None:
+        raise VlmConfigError(f"{base}.api_key_file: the {provider} provider needs a key file under .secrets/")
+    revision = _text(config, f"{base}.model.revision", nullable=True)
+    headers = _plain(_get(config, f"{base}.extra_headers"))
+    if not isinstance(headers, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+    ):
+        raise VlmConfigError(f"{base}.extra_headers: expected a map of text to text")
+    for key in headers:
+        if key.lower() in SECRET_HEADER_NAMES:
+            raise VlmConfigError(
+                f"{base}.extra_headers: {key!r} carries a credential; keys come only from api_key_file"
+            )
+    body = _plain(_get(config, f"{base}.extra_body"))
+    if not isinstance(body, dict):
+        raise VlmConfigError(f"{base}.extra_body: expected a map")
+    if _text(config, f"{base}.scoring_fallback") != FALLBACK_POLICY:
+        raise VlmConfigError(
+            f"{base}.scoring_fallback: only {FALLBACK_POLICY!r} is implemented (decision 53)"
+        )
+    if _text(config, f"{base}.unsupported_param_policy") != PARAM_POLICY:
+        raise VlmConfigError(
+            f"{base}.unsupported_param_policy: only {PARAM_POLICY!r} is implemented (decision 54)"
+        )
+    budget_path = f"vlm.budget_calls.{name}"
+    if not _has(config, budget_path):
+        raise VlmConfigError(
+            f"{budget_path}: missing from the profile (every backend has a call budget, decision 88)"
+        )
+    raw_budget = config.get(budget_path)
+    budget: int | None
+    sentinel: str | None = None
+    if isinstance(raw_budget, Sentinel):
+        budget, sentinel = None, raw_budget.name
+    else:
+        budget = _int(config, budget_path, 0)
+    return BackendSettings(
+        name=name,
+        provider=provider,
+        base_urls=tuple(urls),
+        dialect=dialect,
+        api_key_file=key_file,
+        model_id=_text(config, f"{base}.model.id"),
+        model_revision=revision,
+        extra_headers=headers,
+        extra_body=body,
+        max_concurrency=_int(config, f"{base}.max_concurrency", 1),
+        timeout_s=_number(config, f"{base}.timeout_s", 0, open_low=True),
+        retries_max=_int(config, f"{base}.retries.max", 0),
+        backoff_s=_number(config, f"{base}.retries.backoff_s", 0),
+        structured_max_tokens=_int(config, f"{base}.structured_max_tokens", 1),
+        capability_probe=_bool(config, f"{base}.capability_probe"),
+        budget=budget,
+        budget_sentinel=sentinel,
+    )
+
+
+def _has(config: Any, path: str) -> bool:
+    try:
+        config.get(path)
+    except KeyError:
+        return False
+    return True
+
+
+def _role(config: Any, name: str) -> RoleSettings:
+    base = f"vlm.roles.{name}"
+    mode = _text(config, f"{base}.mode")
+    if mode not in MODES:
+        raise VlmConfigError(f"{base}.mode: expected one of {', '.join(MODES)}, got {mode!r}")
+    image_raw = _get(config, f"{base}.image")
+    image: ImageSettings | None = None
+    if image_raw is not None:
+        image = ImageSettings(
+            format=_text(config, f"{base}.image.format"),
+            jpeg_quality=_int(config, f"{base}.image.jpeg_quality", 1),
+            transport=_text(config, f"{base}.image.transport"),
+        )
+        if image.format not in ("jpeg", "png", "webp"):
+            raise VlmConfigError(f"{base}.image.format: expected jpeg, png or webp, got {image.format!r}")
+        if image.transport not in ("data_uri", "file_url"):
+            raise VlmConfigError(
+                f"{base}.image.transport: expected data_uri or file_url, got {image.transport!r}"
+            )
+    blocks: dict[str, Mapping[str, Any]] = {}
+    for block in ("sampling", "logprobs", "reasoning", "output"):
+        value = _plain(_get(config, f"{base}.{block}"))
+        if not isinstance(value, dict):
+            raise VlmConfigError(f"{base}.{block}: expected a map")
+        for key, leaf in value.items():
+            if isinstance(leaf, Sentinel):
+                raise VlmConfigError(f"{base}.{block}.{key}: holds the sentinel {leaf.name!r}")
+        blocks[block] = value
+    output = blocks["output"]
+    if output.get("transport") == "engine_native" and output.get("format") != "none":
+        # Not a provider limit but an adapter gap: no engine-native structured field is verified (contracts
+        # table, status A), so a silent switch to `response_format` would change what is sent. Refused instead.
+        raise VlmConfigError(
+            f"{base}.output.transport: engine_native is not implemented by any adapter; use response_format, "
+            "or put the engine's own field in vlm.backends.<name>.extra_body"
+        )
+    return RoleSettings(
+        name=name,
+        backend=_text(config, f"{base}.backend"),
+        mode=mode,
+        prompt_id=_text(config, f"{base}.prompt_id"),
+        image=image,
+        max_tokens=_int(config, f"{base}.max_tokens", 1),
+        sampling=blocks["sampling"],
+        logprobs=blocks["logprobs"],
+        reasoning=blocks["reasoning"],
+        output=output,
+    )
+
+
+def _same_model_same_budget(backends: Mapping[str, BackendSettings]) -> None:
+    """Two backends on the same provider and model share one ledger (decision 88: a total per model), so their
+    budgets must agree; a different number would let one of them spend the other's share."""
+    seen: dict[tuple[str, str], BackendSettings] = {}
+    for b in backends.values():
+        key = (b.provider, b.model_id)
+        other = seen.get(key)
+        if other is not None and other.budget != b.budget:
+            raise VlmConfigError(
+                f"vlm.budget_calls: backends {other.name!r} and {b.name!r} use the same provider and model, so they "
+                "share one ledger and must have the same budget"
+            )
+        seen[key] = b

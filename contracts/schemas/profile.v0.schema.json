@@ -764,6 +764,7 @@
         "max_calls_per_cluster",
         "keyword_verification",
         "budget_calls",
+        "budget_ledger",
         "roles"
       ],
       "properties": {
@@ -775,6 +776,7 @@
             "additionalProperties": false,
             "required": [
               "provider",
+              "dialect",
               "api_key_file",
               "model",
               "extra_headers",
@@ -782,6 +784,7 @@
               "max_concurrency",
               "timeout_s",
               "retries",
+              "structured_max_tokens",
               "capability_probe",
               "scoring_fallback",
               "unsupported_param_policy"
@@ -797,6 +800,13 @@
                   ]
                 },
                 "minItems": 1
+              },
+              "dialect": {
+                "anyOf": [
+                  {"enum": ["llama_server", "vllm", "openai_generic"]},
+                  {"type": "null"},
+                  {"enum": ["deploy_required"]}
+                ]
               },
               "api_key_file": {
                 "anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "secret_path"}, {"type": "null"}]
@@ -840,6 +850,7 @@
                   "backoff_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]}
                 }
               },
+              "structured_max_tokens": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
               "capability_probe": {"type": "boolean"},
               "scoring_fallback": {"type": "string", "minLength": 1},
               "unsupported_param_policy": {"type": "string", "minLength": 1}
@@ -865,6 +876,7 @@
           "additionalProperties": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["ask_user", "fit_from_pilot"]}]},
           "minProperties": 1
         },
+        "budget_ledger": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
         "roles": {
           "type": "object",
           "additionalProperties": false,
@@ -1402,7 +1414,7 @@
     },
     {
       "id": "provider_fields",
-      "rule": "openai_compatible backends need base_urls; cloud providers need api_key_file (decision 59)"
+      "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect (decision 59, T-012a)"
     },
     {
       "id": "chosen_in_candidates",

@@ -1,0 +1,111 @@
+"""Data shapes the client takes and returns. A first-token score and a structured answer are different types on
+purpose: a verbal confidence is not a probability and has no accessor that pretends to be one (decision 53)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+# Warning codes of vlm_calls.warnings (contracts/README.md, Warnings)
+PARAM_UNSUPPORTED = "PARAM_UNSUPPORTED"
+SCORING_FALLBACK = "SCORING_FALLBACK"
+PROVIDER_REFUSED = "PROVIDER_REFUSED"
+QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED"
+IMAGE_FORMAT_CHANGED = "IMAGE_FORMAT_CHANGED"
+
+# Result statuses
+OK = "ok"
+REFUSED = "refused"
+SCHEMA_INVALID = "schema_invalid"
+NON_LETTER_FIRST_TOKEN = "non_letter_first_token"
+
+# Scoring modes of a result
+MODE_FIRST_TOKEN = "score_first_token"
+MODE_STRUCTURED = "structured_answer"
+MODE_GENERATE = "generate"
+
+
+@dataclass(frozen=True, slots=True)
+class ClientWarning:
+    code: str
+    field: str | None
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class VlmRequest:
+    """One verifier request. The prompt text is built by the stage (prompts/README.md); the client only sends it.
+
+    `image` holds the bytes of the image file (a thumbnail from a shard or the original); `image_path` is needed
+    only for the `file_url` transport, a path on the server's own disk. `answer_letters` are the options of the
+    prompt, in the caller's hands (the prompt contract fixes them, not the client)."""
+
+    request_id: str
+    role: str
+    prompt_text: str
+    image: bytes | None = None
+    image_path: str | None = None
+    answer_letters: tuple[str, ...] = ()
+    fallback_prompt_text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FirstTokenScore:
+    """Letter probabilities from the logprobs of the first generated token.
+
+    `mass` holds the raw probability of every letter that was returned; `p` normalises over the letters present
+    when none is missing, else it is None (a missing letter makes the normaliser unknown, never guess it);
+    `missing_upper_bound` is the probability bound of every missing letter (the smallest returned logprob);
+    `outside_mass` is the returned probability mass of tokens that are not an answer letter."""
+
+    first_token: str
+    mass: dict[str, float]
+    p: dict[str, float] | None
+    incomplete_letters: tuple[str, ...]
+    missing_upper_bound: float | None
+    outside_mass: float
+    top_logprobs: tuple[tuple[str, float], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StructuredAnswer:
+    """The fallback answer: a chosen option and a VERBAL confidence per option. Not a probability; it needs its own
+    calibration per backend and model (VLM_VERIFIER_RULES rule 3)."""
+
+    choice: str
+    verbal_confidence: dict[str, float]
+
+
+@dataclass(frozen=True, slots=True)
+class VlmResult:
+    request_id: str
+    role: str
+    backend: str
+    provider: str
+    model_id: str
+    scoring_mode: str
+    status: str
+    first_token: FirstTokenScore | None
+    structured: StructuredAnswer | None
+    text: str | None
+    parsed: Any
+    warnings: tuple[ClientWarning, ...]
+    request_hash: str
+    latency_ms: float
+    attempts: int
+    endpoint_index: int
+    usage: dict[str, Any] | None
+    budget_used: int
+    probe: bool
+    raw: dict[str, Any] = field(default_factory=dict)  # the scrubbed response body, for audit and replay
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """One entry of `VlmClient.run`: a result, or the named error that stopped that request. A request that was
+    never sent because the budget ran out has `sent=False` and a `BudgetExhausted` error."""
+
+    request_id: str
+    result: VlmResult | None
+    error: Exception | None
+    sent: bool

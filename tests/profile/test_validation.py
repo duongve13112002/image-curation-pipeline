@@ -83,6 +83,9 @@ OVERRIDES = [
     case("vlm.budget_calls.main", 10, "10"),
     case("vlm.budget_calls.main", "ask_user", "ask_user"),
     case("vlm.backends.main.max_concurrency", 4, "4"),
+    case("vlm.backends.main.dialect", "vllm", "other dialect"),  # T-012a
+    case("vlm.backends.main.structured_max_tokens", 256, "256"),  # T-012a
+    case("vlm.budget_ledger", "other-ledger", "other folder"),  # T-012a
     case("vlm.backends.main.model.id", "another-model", "other id"),
     case("vlm.roles.teacher.sampling.temperature", 0.7, "0.7"),
     case("vlm.roles.teacher.output.format", "json_object", "json_object"),
@@ -171,6 +174,12 @@ REFUSALS = [
     case("vlm.budget_calls.ghost", 3, "budget for no backend"),
     case("vlm.backends.main.provider", "other", "unknown provider"),
     case("vlm.backends.main.timeout_s", 0, "zero"),
+    case("vlm.backends.main.dialect", None, "openai_compatible without a dialect"),  # T-012a
+    case("vlm.backends.main.dialect", "other_engine", "unknown dialect"),
+    case("vlm.backends.cloud_claude.dialect", "vllm", "cloud provider with a dialect"),
+    case("vlm.backends.main.structured_max_tokens", 0, "zero"),
+    case("vlm.budget_ledger", "a/b", "ledger folder with a separator"),
+    case("vlm.budget_ledger", "", "empty ledger folder"),
     case("vlm.backends.main.base_urls", ["not a url"], "bad url"),
     case("vlm.backends.main.base_urls", DELETE, "openai_compatible without url"),
     case("vlm.backends.cloud_claude.api_key_file", None, "cloud without key file"),

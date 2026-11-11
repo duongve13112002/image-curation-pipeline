@@ -176,6 +176,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     # vlm
     ReadRule("vlm.backends.*.**", bound=True),
     ReadRule("vlm.budget_calls.*", bound=True),
+    # every stage that owns a role: the ledger is shared by all
+    ReadRule("vlm.budget_ledger", ("S3", "S7", "G")),
     ReadRule("vlm.image_max_side", ("S7", "G")),
     ReadRule("vlm.image_resample", ("S7", "G")),
     ReadRule("vlm.max_calls_per_cluster", ("S7",)),

@@ -71,6 +71,9 @@ def _backend() -> Obj:
         optional=("base_urls",),
         provider=enum("openai_compatible", "anthropic", "gemini"),
         base_urls=ListOf(item=Str(kind="url", sentinels=(DEP,)), min_items=1),
+        # T-012a: which request dialect an openai_compatible engine speaks (field names differ between engines,
+        # contracts/vlm-request.md); null for the cloud providers (rules.py `provider_fields`)
+        dialect=enum("llama_server", "vllm", "openai_generic", sentinels=(DEP,), nullable=True),
         api_key_file=Str(kind="secret_path", nullable=True),
         model=Obj(
             fields={
@@ -88,6 +91,8 @@ def _backend() -> Obj:
         max_concurrency=integer(FB, DES, min=1),
         timeout_s=number(DES, min=0, min_open=True),
         retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0)),
+        # T-012a: token limit of the structured-answer fallback (a first-token role has max_tokens 1)
+        structured_max_tokens=integer(DES, min=1),
         capability_probe=Bool(),
         scoring_fallback=text(),
         unsupported_param_policy=text(),
@@ -384,6 +389,8 @@ def build_profile_spec() -> Obj:
                 p_min=fraction(FG),
             ),
             budget_calls=MapOf(value=integer(ASK, FP, min=0), min_items=1),  # decision 88
+            # T-012a, decision 92: folder under the data root holding the shared call ledger (one object per request)
+            budget_ledger=Str(kind="filename"),
             roles=obj(scorer=RoleSpec(), teacher=RoleSpec(), relation_labeler=RoleSpec()),
         ),
         review=obj(

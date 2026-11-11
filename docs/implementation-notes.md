@@ -2,7 +2,23 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
-## 2026-11-11 T-007a decode and storage follow-ups (latest)
+## 2026-11-11 T-012a S7 VLM client (latest)
+
+All items are **PM decisions pending user review** (decision 78, user away); full report in `tasks/active/T-012a-vlm-client.md`. Provider facts and their class: [N127](note/N127-anthropic-messages-and-errors.md) to [N130](note/N130-urllib3-request-behaviour.md).
+
+- **Probe is the first real request of a role.** No extra call: the first request runs alone and with inspection; a first-token answer without logprobs repeats it once as `structured_answer` (2 calls, both counted). The result is stored as a probe record on the shared storage under the configured-request shape hash, so a resumed run (or another process) makes no probe call. Rejected: a separate "hello" probe (an extra paid call per role per run, and it would test a request unlike the real one).
+- **`reasoning.mode: off` is a required field.** A 400 that names the thinking switch is a `ProviderRejected`, never a silent drop: a request without the switch runs with thinking on (Claude 5.x thinks when `thinking` is omitted, [N127](note/N127-anthropic-messages-and-errors.md)). Same for `max_tokens`. A 400 that names two fields is not guessed at (`ProviderRejected`; the Anthropic "temperature and top_p cannot both be specified" case lands here).
+- **`output.transport: engine_native` is refused when the client reads the profile.** An adapter gap, a deviation from contract rule 2; the route for an engine-native field is `extra_body`. Rejected: a half-implemented vLLM `structured_outputs` form that no experiment has checked (A2).
+- **`file_url` on a cloud provider is refused at construction** (the provider cannot read the server's disk); on `openai_compatible` it needs an absolute `image_path` and an image that was not resized.
+- **A JPEG copy of an image with transparency becomes PNG** with an `IMAGE_FORMAT_CHANGED` warning (JPEG has no alpha, so flattening would change the pixels without saying so). The resampling filter is `vlm.image_resample` (an upper-case PIL member name taken from the profile value).
+- **Retry shape:** `backoff_s * attempt`, `Retry-After` honoured up to `timeout_s` (never longer than one request may take), no jitter (a profile value would be needed; none was approved). Every attempt is admitted by the ledger, so a retry can be refused by the budget with the first attempt already sent: that outcome says `sent=False` and `BudgetExhausted` (the field answers "was the budget the reason", not "did nothing leave"; the ledger count is the truth).
+- **`anthropic-version`** is never in source: the example profile sets it through `extra_headers` (the errors page example shows `2026-10-21`, [N127](note/N127-anthropic-messages-and-errors.md)); without it no version header is sent.
+- **Ledger cost:** the count is a listing of the (provider, model) folder, linear in the calls made; fine for the budgets decision 88 allows (at most 2000 Anthropic, 5 Gemini). A user backend with a budget of millions would need an index object; not built. Two backends on one model with different budgets are refused, but only among the backends the client was built for.
+- **A first token that is not a letter but has a letter among the returned top tokens is scored**, with `outside_mass` reporting the mass on other tokens; `non_letter_first_token` is for answers with no letter among them. The stage decides what a large `outside_mass` means (T-022).
+- **Assumptions not confirmed by a primary source:** the Anthropic response `stop_reason` of a refusal, the Gemini thinking-off field, `logprobsResult` layout, auth header and error body, the OpenAI logprobs layout used by both engines. Each is one function in an adapter and a labelled double in the tests; a live check (T-014) must replace the double.
+- **Not detectable:** a user backend that silently ignores a field the profile sets; the client only sees fields the provider rejects.
+
+## 2026-11-11 T-007a decode and storage follow-ups
 
 All items are **PM decisions pending user review** (decision 78, user away); full report in `tasks/active/T-007a-decode-storage-follow-ups.md`.
 

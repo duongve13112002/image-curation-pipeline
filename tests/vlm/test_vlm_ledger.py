@@ -1,0 +1,302 @@
+"""The shared call ledger (decisions 88 and 92) on the posix backend and on the object backend (moto, a TEST DOUBLE).
+
+Linux and Python 3.11 reasoning: nothing here depends on the platform's file locks (the ledger takes none); the
+posix backend commits an object with an atomic replace and its listing shows only final names plus `.tmp` files,
+which the ledger skips; both hold on Linux and Windows. `threading`, `concurrent.futures` and `subprocess` behave
+the same on 3.11 and 3.12."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+from vlm_helpers import make_settings
+
+from curation.storage import Storage
+from curation.vlm import BudgetExhausted, BudgetNotSet, LedgerError
+from curation.vlm.ledger import CallLedger, ProbeRecord, StorageLedgerStore
+from curation.vlm.settings import BackendSettings
+from storage_helpers import settings_of, storage_values
+
+CHILD = Path(__file__).with_name("ledger_child.py")
+
+
+def backend_of(root: Path, budget: int, name: str = "main", **kw: Any) -> BackendSettings:
+    import dataclasses
+
+    b = make_settings(root).backends["main"]
+    return dataclasses.replace(b, name=name, budget=budget, budget_sentinel=None, **kw)
+
+
+def ledger_of(store: Storage, **kw: Any) -> CallLedger:
+    return CallLedger(StorageLedgerStore(store), "vlm-budget", **kw)
+
+
+def test_vlm_ledger_counts_every_admission_and_refuses_over_budget(any_store: Storage, root: Path) -> None:
+    b = backend_of(root, 3)
+    led = ledger_of(any_store)
+    seen = [led.admit(b, f"r{i}", "request").count for i in range(3)]
+    assert seen == [1, 2, 3] and led.count(b) == 3
+    with pytest.raises(BudgetExhausted, match="3 calls were already made|budget_calls.main is 3"):
+        led.admit(b, "r3", "request")
+    assert led.count(b) == 3  # the refused request removed its own object: it does not eat a call
+
+
+def test_vlm_ledger_budget_zero_and_sentinel_refuse_before_any_io(root: Path) -> None:
+    class NoIo:
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"the ledger touched the store ({name}) before refusing")
+
+        def require_atomic_commit(self) -> None:
+            return None
+
+    led = CallLedger(NoIo(), "vlm-budget")  # type: ignore[arg-type]
+    with pytest.raises(BudgetExhausted, match="is 0"):
+        led.admit(backend_of(root, 0), "r", "request")
+    import dataclasses
+
+    sentinel = dataclasses.replace(backend_of(root, 5), budget=None, budget_sentinel="ask_user")
+    with pytest.raises(BudgetNotSet, match="ask_user"):
+        led.admit(sentinel, "r", "request")
+
+
+def test_vlm_ledger_survives_a_resume_with_a_new_client_and_store(any_store: Storage, root: Path) -> None:
+    """A resumed run opens a new ledger object over the same storage and continues the count, never restarts it."""
+    b = backend_of(root, 4)
+    first = ledger_of(any_store)
+    for i in range(3):
+        first.admit(b, f"r{i}", "request")
+    resumed = ledger_of(any_store)
+    assert resumed.admit(b, "r3", "request").count == 4
+    with pytest.raises(BudgetExhausted):
+        resumed.admit(b, "r4", "request")
+
+
+def test_vlm_ledger_is_per_provider_and_model(any_store: Storage, root: Path) -> None:
+    led = ledger_of(any_store)
+    a, other_model = backend_of(root, 1), backend_of(root, 1, model_id="another-model")
+    led.admit(a, "r", "request")
+    led.admit(other_model, "r", "request")  # a different model has its own count
+    with pytest.raises(BudgetExhausted):
+        led.admit(a, "r2", "request")
+    cloud = backend_of(root, 1, provider="anthropic")
+    led.admit(cloud, "r", "request")  # and a different provider
+
+
+def test_vlm_ledger_a_raised_budget_lets_the_count_continue(any_store: Storage, root: Path) -> None:
+    led = ledger_of(any_store)
+    led.admit(backend_of(root, 1), "r", "request")
+    with pytest.raises(BudgetExhausted):
+        led.admit(backend_of(root, 1), "r2", "request")
+    assert (
+        led.admit(backend_of(root, 2), "r2", "request").count == 2
+    )  # the profile limit is the user's, the count is shared
+
+
+@pytest.mark.parametrize("serialize", [True, False])
+def test_vlm_ledger_threads_never_exceed_the_budget(
+    posix_store: Storage, root: Path, serialize: bool
+) -> None:
+    """16 threads on one ledger: never more than the budget, with or without the in-process lock (which is only an
+    optimisation: without it racers may all refuse near the limit, never all be admitted)."""
+    b = backend_of(root, 5)
+    led = ledger_of(posix_store, serialize_local=serialize)
+    barrier = threading.Barrier(16)
+
+    def go(i: int) -> bool:
+        barrier.wait()
+        try:
+            led.admit(b, f"r{i}", "request")
+            return True
+        except BudgetExhausted:
+            return False
+
+    with ThreadPoolExecutor(16) as pool:
+        admitted = sum(pool.map(go, range(16)))
+    assert admitted <= 5 and led.count(b) == admitted
+    if serialize:
+        assert admitted == 5  # serialised racers fill the budget exactly
+
+
+def test_vlm_ledger_two_clients_one_store_never_exceed_the_budget(posix_store: Storage, root: Path) -> None:
+    """Two ledgers with their own locks over one storage stand for two processes or machines: only the storage
+    listing decides, and the total admitted never passes the budget."""
+    b = backend_of(root, 6)
+    leds = [ledger_of(posix_store, serialize_local=False), ledger_of(posix_store, serialize_local=False)]
+    barrier = threading.Barrier(20)
+
+    def go(i: int) -> bool:
+        barrier.wait()
+        try:
+            leds[i % 2].admit(b, f"r{i}", "request")
+            return True
+        except BudgetExhausted:
+            return False
+
+    with ThreadPoolExecutor(20) as pool:
+        admitted = sum(pool.map(go, range(20)))
+    assert admitted <= 6 and leds[0].count(b) == admitted
+
+
+def test_vlm_ledger_two_processes_never_exceed_the_budget(root: Path) -> None:
+    """Two real processes with their own Storage over the same data root (stand-ins for two machines on shared
+    storage). Children run with `-X faulthandler`; each reports how many admissions it won."""
+    values = storage_values(root, backend="posix")
+    (root / "values.json").write_text(json.dumps(values), encoding="utf-8")
+    env = {
+        "PYTHONPATH": str(Path(__file__).parents[2] / "src")
+        + _sep()
+        + str(Path(__file__).parent.parent / "storage")
+    }
+    import os
+
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-X", "faulthandler", "-B", str(CHILD), str(root), "8", "7"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, **env, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        for _ in range(2)
+    ]
+    wins = []
+    for p in procs:
+        out, err = p.communicate(timeout=120)
+        assert p.returncode == 0, err.decode()[-800:]
+        wins.append(int(out.decode().strip().splitlines()[-1]))
+    assert sum(wins) <= 7 and sum(wins) >= 1
+
+
+def _sep() -> str:
+    import os
+
+    return os.pathsep
+
+
+def test_vlm_ledger_skips_a_partial_write_and_counts_a_final_object(posix_store: Storage, root: Path) -> None:
+    """A crash mid-write leaves a `.tmp` name, never a final one: it was never admitted, so it is not counted."""
+    b = backend_of(root, 5)
+    led = ledger_of(posix_store)
+    led.admit(b, "r0", "request")
+    folder = posix_store.stat_path(led.calls_prefix(b) + "/x").parent
+    (folder / ("a" * 32 + "." + "b" * 32 + ".tmp")).write_bytes(b"partial")
+    assert led.count(b) == 1
+
+
+def test_vlm_ledger_a_crash_between_write_and_send_over_counts(posix_store: Storage, root: Path) -> None:
+    """The object is written before the send, so an admitted-but-never-sent request still counts (no refund)."""
+    b = backend_of(root, 2)
+    led = ledger_of(posix_store)
+    led.admit(b, "crashed-before-send", "request")  # the caller dies here, nothing is released
+    assert ledger_of(posix_store).count(b) == 1
+    ledger_of(posix_store).admit(b, "r2", "request")
+    with pytest.raises(BudgetExhausted):
+        ledger_of(posix_store).admit(b, "r3", "request")
+
+
+def test_vlm_ledger_failed_removal_keeps_the_count_high(root: Path) -> None:
+    """If a refused request cannot remove its object it stays: the budget is over-counted, never under-counted."""
+    store = _FlakyStore()
+    led = CallLedger(store, "vlm-budget")
+    b = backend_of(root, 1)
+    led.admit(b, "r0", "request")
+    store.fail_delete = True
+    with pytest.raises(BudgetExhausted):
+        led.admit(b, "r1", "request")
+    assert led.count(b) == 2
+
+
+class _FlakyStore:
+    """A dict-backed LedgerStore with a switch that makes `delete` fail."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.fail_delete = False
+
+    def write_new(self, key: str, data: bytes) -> None:
+        self.objects[key] = data
+
+    def list_keys(self, prefix: str) -> Any:
+        return iter([k for k in sorted(self.objects) if k.startswith(prefix + "/")])
+
+    def delete(self, key: str) -> None:
+        if self.fail_delete:
+            raise OSError("cannot delete")
+        self.objects.pop(key, None)
+
+    def read(self, key: str) -> bytes | None:
+        return self.objects.get(key)
+
+    def require_atomic_commit(self) -> None:
+        return None
+
+
+def test_vlm_ledger_unwritable_or_unlistable_store_refuses_the_request(root: Path) -> None:
+    class Broken(_FlakyStore):
+        def write_new(self, key: str, data: bytes) -> None:
+            raise OSError("disk full")
+
+    with pytest.raises(LedgerError, match="cannot be written"):
+        CallLedger(Broken(), "vlm-budget").admit(backend_of(root, 5), "r", "request")
+
+    class Unlistable(_FlakyStore):
+        def list_keys(self, prefix: str) -> Any:
+            raise OSError("listing failed")
+
+    store = Unlistable()
+    with pytest.raises(LedgerError, match="cannot be listed"):
+        CallLedger(store, "vlm-budget").admit(backend_of(root, 5), "r", "request")
+    assert store.objects == {}  # the object written for the refused request was removed
+
+
+def test_vlm_ledger_store_without_atomic_commit_is_refused(root: Path) -> None:
+    class NoAtomic(_FlakyStore):
+        def require_atomic_commit(self) -> None:
+            raise RuntimeError("no atomic replace")
+
+    with pytest.raises(LedgerError, match="cannot hold the call ledger"):
+        CallLedger(NoAtomic(), "vlm-budget")
+
+
+def test_vlm_ledger_probe_records_round_trip_and_refuse_bad_files(any_store: Storage, root: Path) -> None:
+    b = backend_of(root, 5)
+    led = ledger_of(any_store)
+    assert led.load_probe(b, "s" * 32) is None
+    rec = ProbeRecord(
+        "s" * 32, b.name, b.provider, b.model_id, "structured_answer", False, {"sampling.top_k": "why"}
+    )
+    led.save_probe(b, rec)
+    assert led.load_probe(b, "s" * 32) == rec
+    # a record that belongs to another model is refused, a damaged one is refused, never guessed
+    other = backend_of(root, 5, model_id="m2")
+    key = led.probe_key(other, "s" * 32)
+    ledger_of(any_store)._store.write_new(key, rec.to_bytes())  # noqa: SLF001
+    with pytest.raises(LedgerError, match="another provider, model or request shape"):
+        led.load_probe(other, "s" * 32)
+    ledger_of(any_store)._store.write_new(key, b"{not json")  # noqa: SLF001
+    with pytest.raises(LedgerError, match="malformed"):
+        led.load_probe(other, "s" * 32)
+
+
+def test_vlm_ledger_refuses_layer_owned_folder(posix_store: Storage, root: Path) -> None:
+    """The storage layer refuses a write under `registry` or `shards`: a ledger folder named so cannot be used."""
+    led = CallLedger(StorageLedgerStore(posix_store), "registry")
+    with pytest.raises(LedgerError, match="cannot be written"):
+        led.admit(backend_of(root, 5), "r", "request")
+
+
+def test_vlm_ledger_storage_layer_object_store_is_a_real_consumer(object_store: Storage, root: Path) -> None:
+    """The decision-92 admission on the object backend: listing after the write decides, no local state."""
+    b = backend_of(root, 2)
+    a, c = ledger_of(object_store), ledger_of(object_store)
+    a.admit(b, "r0", "request")
+    c.admit(b, "r1", "request")
+    with pytest.raises(BudgetExhausted):
+        a.admit(b, "r2", "request")
+    assert settings_of(storage_values(root, backend="object")).backend == "object"
