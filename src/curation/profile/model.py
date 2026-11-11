@@ -484,7 +484,29 @@ def build_profile_spec() -> Obj:
                 neighbors=integer(DES, min=1),
                 relations=names(enum(*RELATIONS)),
                 role=Str(kind="filename"),
-                agent_review=Bool(),
+                agent_review=Bool(),  # false: contradictions are marked and reported, no review batch is written
+                search=obj(
+                    method=enum(
+                        *DEDUP_INDEX_METHODS
+                    ),  # the approximate engine used at or above exact_below_concepts
+                    exact_below_concepts=integer(
+                        DES, min=0
+                    ),  # compared with the concept count; below it the search is exact and blocked
+                    block_rows=integer(
+                        DES, min=1
+                    ),  # rows per block of the exact product (a memory bound: block_rows squared floats)
+                    index=obj(
+                        factory=text(DES),  # FAISS index_factory string
+                        nprobe=integer(DES, min=1),
+                        train_rows=integer(
+                            DES, min=1
+                        ),  # rows the index is trained on (at most the concept count)
+                    ),
+                ),
+                pair_block=integer(
+                    DES, min=1
+                ),  # concept pairs per shard: after a budget stop the open block is paid again
+                review_batch_pairs=integer(DES, min=1),  # pairs per agent review batch
             ),
             max_tags=integer(min=1, nullable=True),
             add_parent_tag=Bool(),

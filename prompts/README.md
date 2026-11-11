@@ -36,6 +36,8 @@ Answer with one letter.
 
 Contract: as `concept_visibility_abcd_v0` (one generated token, logprobs of A to D, swapped-order sample), calibrated on its own per (mode, provider, model, prompt id). The `subset_call` form has no prompt yet; it needs a schema-validated `structured_answer` contract written with the code task if A16 selects it.
 
-## `concept_relation_v0` (S3 concept tree), status: not written
+## `concept_relation_v0` (S3 concept tree), status: written (T-010), not yet scored against relation ground truth
 
-Text-only prompt that labels a concept pair as `same`, `parent`, `child`, `sibling`, `related` or `unrelated`. Write it with T-010 and review the resulting graph with a person.
+Text-only prompt that labels a concept pair as `same`, `parent`, `child`, `sibling`, `related` or `unrelated`. Code: `src/curation/concepts/tree/prompt.py` (`build_prompt`, `template_sha256`). It is built by concatenation, not `str.format`, because concept text may hold braces.
+
+Content: an English introduction, one line per concept (`Concept A: "<keywords joined with " | ">". <description>`; keywords and description verbatim, in any language; the description is omitted when null), the question "What is the relation of concept A to concept B?", one definition line per relation the profile allows (`concepts.tree.relations`, in the profile's order), and the answer form `{"relation": "<label>"}`. **A is the lower concept ordinal of the pair**: `parent` means A is the broader concept and `child` means A is the narrower one; the other direction is derived, never asked ([contracts/README.md](../contracts/README.md), `concept_relations`). Contract: mode `generate`, output `json_schema` (`concept_relation.v0`), thinking off, no logprobs and so no probability: `concept_relations.confidence` is null. The template hash is a stage-hash input, so a changed sentence repays the labels. Quality has not been measured: the graph is checked by agent review of contradictions and unlabelled pairs, and a first-token letter scoring variant waits for relation ground truth (task T-010, "Noticed, not done").

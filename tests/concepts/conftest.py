@@ -8,12 +8,15 @@ and the workers are threads (`c_helpers.ThreadLauncher`) except in `test_s3_spaw
 from __future__ import annotations
 
 import sys
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import HealthCheck, settings
 
-for sibling in ("stages", "gpu_pass"):
+for sibling in ("stages", "gpu_pass", "vlm"):  # `vlm`: the loopback HTTP double of the concept-tree tests
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / sibling))
 
 from curation.decode.opencv_guard import load_opencv, opencv_pixel_limit  # noqa: E402
@@ -48,3 +51,22 @@ def root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     project = tmp_path_factory.mktemp("c") / "p"
     project.mkdir()
     return project
+
+
+@pytest.fixture
+def make_double() -> Iterator[Callable[..., Any]]:
+    """Factory of started loopback doubles of an OpenAI-compatible backend (`tests/vlm/doubles.py`, a labelled TEST
+    DOUBLE); every one is stopped after the test and its thread must be gone."""
+    from doubles import Double
+
+    made: list[Double] = []
+
+    def factory(default: Callable[..., Any] | None = None) -> Double:
+        d = Double(default).start()
+        made.append(d)
+        return d
+
+    yield factory
+    for d in made:
+        d.stop()
+    assert not any(t.name == "vlm-test-double" and t.is_alive() for t in threading.enumerate())

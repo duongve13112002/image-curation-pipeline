@@ -2,6 +2,22 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-12 T-010 S3 concept tree
+
+Full report: `tasks/active/T-010-concept-tree.md`. Points 1-5 are PM answers to Step 0 (applied, "PM decision pending user review"); the rest are implementer choices for the PM to confirm (decision 78). Notes [N140](note/N140-s7-client-generate-mode-as-the-concept-tree-uses-it.md), [N141](note/N141-concept-neighbour-search-and-why-s4-engine-is-not-imported.md), [N142](note/N142-llama-server-json-schema-and-thinking-off-for-the-relation-labeler.md).
+
+- **`confidence` stays null** (column kept): the constrained JSON answer starts with `{` and rule 6 forbids mixing structured output with first-token scoring. `rationale` is dropped from `concept_relation.v0`. Rejected alternative: one letter per relation scored on the first token (A to F), which would give a probability; it waits for relation ground truth to calibrate against (R-004, R-006).
+- **Dev example `max_tokens` 32:** the longest answer `{"relation":"unrelated"}` is 24 characters, so at most 24 tokens.
+- **Review scope:** contradiction components (model labels only) and unlabelled pairs; `agent_review: false` marks and reports and writes no batch.
+- **An unlabelled pair** (invalid, refused or malformed answer) has an audit row, goes to review, is not re-asked by a plain rerun, and the block commits; it gives no tag constraint (both tags may stay, R-001). A budget, quota, key or provider stop leaves the block uncommitted.
+- **Separate verdict table,** pure merge user over agent over model, model table never rewritten; `relations` is the allowed set and is refused unless it has both `parent` and `child`.
+- **Tree-owned search** under `concepts.tree.search.*` (no S4 import; see N141); `pair_block` is a profile value: a bigger block repays more calls after a stop, a smaller one writes more shards.
+- **Verdicts are bound to the concept text** (`inputs_digest`): a verdict written for other keywords or descriptions raises `ConceptsStale` and is never applied. An added image does not change the digest, so labels are never repaid for it.
+- **Contradictions are structural:** union-find over `same` classes, then `same_conflict`, `label_conflict` and `cycle` (iterative Tarjan SCC). A decided (agent or user) pair constrains tags except inside a cycle (R-001).
+- **Only direct pairs constrain tags** (no transitive parent suppression): a grandchild present does not remove a grandparent unless that pair is itself labelled. Deviation from a stricter reading of decision 68, for the PM to confirm.
+- **Residual risks:** a deterministic malformed answer on the probe pair stops the stage on every rerun (the probe is the first pair of the first pending block); blocks run one after another, so the last block of a source can leave workers idle; the merge reads whole tables into Python dicts (fine to about 1e6 pairs); on Windows the long table name `concept_relation_verdicts` adds 18 characters to a shard path, so a deep `data_root` can hit the 259-character limit (the storage layer refuses it with a clear error).
+- **Not run:** a live relation-labelling pass on a real backend and the dev-GPU smoke (not authorised).
+
 ## 2026-11-12 T-011 S4 duplicate clusters
 
 Full report: `tasks/active/T-011-s4-dedup-clusters.md`. The first five points are PM answers to Step 0 (applied); the rest are implementer choices for the PM to confirm (decision 78).

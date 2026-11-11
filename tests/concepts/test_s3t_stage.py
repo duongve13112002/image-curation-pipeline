@@ -1,0 +1,362 @@
+"""The concept-tree stage end to end on the tiny multi-language tree: neighbour pairs, one labelling request per pair
+through the S7 client against a loopback fake OpenAI-compatible server (a labelled TEST DOUBLE), resume per pair block,
+failure handling, budget and provider stops, the contracts of the tables."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from s3t_helpers import Rig, labeler, make_rig, pair_of, prompt_of, run_s3, shown
+
+from c_helpers import Project, build_project, s3_values
+from curation.concepts import ConceptsInputError, ConceptsSettings, ConceptsStale
+from curation.concepts.tree import (
+    TreeInputs,
+    TreeReport,
+    effective_relations,
+    open_tree,
+    read_calls,
+    read_pairs,
+    read_relations,
+    run_concept_tree,
+)
+from doubles import Reply, openai_reply
+
+
+@pytest.fixture
+def proj(root: Path) -> Project:
+    p = build_project(root)
+    run_s3(p)
+    return p
+
+
+@pytest.fixture
+def rig(proj: Project, make_double: Any, tmp_path_factory: pytest.TempPathFactory) -> Rig:
+    return make_rig(proj, make_double(labeler()), tmp_path_factory.mktemp("v"))
+
+
+def run(rig: Rig, *, run_id: str = "run-tree", budget: int | None = None, **tree: Any) -> TreeReport:
+    inputs = rig.inputs(budget=budget, **tree)
+    with rig.client(inputs) as client:
+        return run_concept_tree(rig.p.store, inputs, client, run_id=run_id)
+
+
+def test_the_tree_labels_every_neighbour_pair_once_and_writes_the_documented_tables(rig: Rig) -> None:
+    report = run(rig)
+    rep = report.sources["main"]
+    inputs = rig.inputs()
+    chain = open_tree(rig.p.store, inputs, "main")
+    pairs = read_pairs(rig.p.store, chain)
+    keys = list(zip(pairs["a"].to_pylist(), pairs["b"].to_pylist(), strict=True))
+    n = len(rig.infos(inputs))
+    assert n == 8 and rep.n_concepts == 8
+    assert keys == sorted(set(keys)) and all(a < b for a, b in keys)  # canonical, unique, ordered
+    assert all(1 <= len(v) for v in (keys,)) and rep.n_pairs == len(keys)
+    assert (
+        n * 3 // 2 <= len(keys) <= n * 3
+    )  # K=3 neighbours each: at least half of C*K (all mutual), at most C*K
+    assert rep.engine == "exact" and rep.n_blocks == -(-len(keys) // 5)
+    assert rig.double.count == len(keys)  # one request per unordered pair, the probe included
+    calls = read_calls(rig.p.store, chain)
+    assert calls.num_rows == len(keys) and set(calls["status"].to_pylist()) == {"ok"}
+    assert sum(calls["probe"].to_pylist()) == 1  # the first request of the role is the capability probe
+    relations = read_relations(rig.p.store, chain)
+    assert relations.num_rows == len(keys)
+    assert set(relations["source"].to_pylist()) == {"model"}
+    assert (
+        relations["confidence"].null_count == relations.num_rows
+    )  # never a self-report, never a first-token guess
+    assert not report.stopped and rep.stopped is None and rep.calls_sent == len(keys)
+    assert rep.n_labelled == len(keys) and rep.n_unlabelled == 0
+    # the documented columns of the three tables
+    assert relations.column_names == ["a", "b", "relation", "source", "confidence", "stage_hash"]
+    assert {"a", "b", "status", "relation", "request_hash", "prompt_id", "schema_hash", "warnings"} <= set(
+        calls.column_names
+    )
+    assert set(pairs.column_names) == {"a", "b", "cosine", "rank_a", "rank_b", "stage_hash"}
+
+
+def test_requests_carry_the_concept_text_verbatim_and_no_image(rig: Rig) -> None:
+    run(rig)
+    texts = [prompt_of(r) for r in rig.double.received]
+    assert any("猫 | 子猫" in t and "かわいい猫の写真" in t for t in texts)
+    assert any("Áo bà ba | Nón lá | Khăn rằn" in t for t in texts)
+    for rec in rig.double.received:
+        body = rec.json
+        assert rec.path.endswith("/chat/completions")
+        assert [p["type"] for p in body["messages"][0]["content"]] == ["text"]  # text only: no image part
+        assert (
+            body["response_format"]["type"] == "json_schema"
+            and body["response_format"]["json_schema"]["strict"]
+        )
+        assert body["max_tokens"] == 256 and body["temperature"] == 0.2  # the profile's values, nothing else
+
+
+def test_an_unchanged_rerun_sends_no_request(rig: Rig) -> None:
+    first = run(rig)
+    sent = rig.double.count
+    again = run(rig)
+    assert rig.double.count == sent
+    rep = again.sources["main"]
+    assert rep.pairs_done_before and rep.blocks_done_before == first.sources["main"].n_blocks
+    assert rep.blocks_ran == 0 and rep.calls_sent == 0
+
+
+def test_a_pair_found_from_both_sides_is_asked_once_with_the_lower_ordinal_first(rig: Rig) -> None:
+    run(rig)
+    inputs = rig.inputs()
+    chain = open_tree(rig.p.store, inputs, "main")
+    pairs = read_pairs(rig.p.store, chain)
+    both = sum(
+        1 for x, y in zip(pairs["rank_a"].to_pylist(), pairs["rank_b"].to_pylist(), strict=True) if x and y
+    )
+    assert both > 0  # the fixture does have mutual neighbours, so the test means something
+    infos = rig.infos(inputs)
+    asked = sorted(pair_of(r) for r in rig.double.received)
+    wanted = sorted(
+        (shown(infos[a]), shown(infos[b]))  # the two `owl` folders show the same text, so compare as lists
+        for a, b in zip(pairs["a"].to_pylist(), pairs["b"].to_pylist(), strict=True)
+    )
+    assert asked == wanted  # one request per pair, (a, b) with a < b, never (b, a)
+
+
+def test_a_single_concept_source_writes_empty_tables_and_a_reason(
+    root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    from c_helpers import tinted_jpeg
+
+    p = build_project(
+        root, {"only/a.jpg": tinted_jpeg((10, 20, 200), 5), "only/b.jpg": tinted_jpeg((12, 20, 200), 6)}
+    )
+    run_s3(p)
+    rig = make_rig(p, make_double(labeler()), tmp_path_factory.mktemp("v"))
+    rep = run(rig).sources["main"]
+    assert rep.skipped == "single_concept" and rep.n_pairs == 0 and rep.n_blocks == 0
+    assert rig.double.count == 0
+    chain = open_tree(p.store, rig.inputs(), "main")
+    assert read_pairs(p.store, chain).num_rows == 0 and read_relations(p.store, chain).num_rows == 0
+    assert effective_relations(p.store, rig.inputs(), chain) == {}
+
+
+def test_an_invalid_answer_leaves_the_pair_unlabelled_commits_the_block_and_is_never_asked_again(
+    rig: Rig,
+) -> None:
+    bad = {"n": 0}
+    base = labeler()
+
+    def handle(rec: Any) -> Reply:
+        bad["n"] += 1
+        if bad["n"] == 3:  # the third request gets text that is not the schema
+            return Reply(200, openai_reply(None, content="parent, I think"))
+        return base(rec)
+
+    rig.double.default = handle
+    rep = run(rig).sources["main"]
+    assert rep.stopped is None and rep.n_unlabelled == 1
+    inputs = rig.inputs()
+    chain = open_tree(rig.p.store, inputs, "main")
+    calls = read_calls(rig.p.store, chain).to_pylist()
+    failed = [c for c in calls if c["status"] != "ok"]
+    assert [c["status"] for c in failed] == ["schema_invalid"]
+    relations = read_relations(rig.p.store, chain)
+    assert relations.num_rows == len(calls) - 1
+    assert (failed[0]["a"], failed[0]["b"]) not in set(
+        zip(relations["a"].to_pylist(), relations["b"].to_pylist(), strict=True)
+    )
+    sent = rig.double.count
+    run(rig)
+    assert rig.double.count == sent  # a plain rerun never re-asks it
+
+
+def test_an_answer_the_profile_does_not_allow_is_recorded_not_stored(rig: Rig) -> None:
+    rig.double.default = labeler(default="related")
+    allowed = ["same", "parent", "child", "sibling", "unrelated"]
+    rep = run(rig, relations=allowed).sources["main"]
+    assert rep.n_labelled == 0 and rep.n_unlabelled == rep.n_pairs
+    chain = open_tree(rig.p.store, rig.inputs(relations=allowed), "main")
+    calls = read_calls(rig.p.store, chain)
+    assert set(calls["status"].to_pylist()) == {"relation_not_allowed"}
+    assert set(calls["relation"].to_pylist()) == {"related"}
+    assert read_relations(rig.p.store, chain).num_rows == 0
+
+
+def test_a_transient_error_is_retried_by_the_client_and_the_pair_is_labelled(rig: Rig) -> None:
+    rig.double.script.append(Reply(500, {"error": {"message": "overloaded"}}))  # the first request fails once
+    rep = run(rig).sources["main"]
+    assert rep.n_unlabelled == 0 and rep.stopped is None
+    calls = read_calls(rig.p.store, open_tree(rig.p.store, rig.inputs(), "main"))
+    assert max(calls["attempts"].to_pylist()) == 2
+
+
+def test_a_malformed_body_is_a_recorded_failure_of_that_pair_only(rig: Rig) -> None:
+    base = labeler()
+    count = {"n": 0}
+
+    def handle(rec: Any) -> Reply:
+        count["n"] += 1
+        return (
+            Reply(200, {"unexpected": True}) if count["n"] == 3 else base(rec)
+        )  # not the probe: the third request
+
+    rig.double.default = handle
+    rep = run(rig).sources["main"]
+    assert rep.stopped is None and rep.n_unlabelled == 1
+    calls = read_calls(rig.p.store, open_tree(rig.p.store, rig.inputs(), "main")).to_pylist()
+    assert [c["status"] for c in calls if c["status"] != "ok"] == ["malformed_response"]
+
+
+def test_a_malformed_probe_answer_stops_the_stage_instead_of_labelling_the_block_unlabelled(rig: Rig) -> None:
+    rig.double.script.append(Reply(200, {"unexpected": True}))  # the first request is the capability probe
+    rep = run(rig).sources["main"]
+    assert rep.stopped is not None and "MalformedResponse" in rep.stopped
+    assert rep.blocks_ran == 0 and rig.double.count == 1  # the other requests of the block were never sent
+
+
+def test_a_provider_stop_leaves_the_block_uncommitted_and_the_rerun_resumes(rig: Rig) -> None:
+    ok = labeler()
+    state = {"n": 0}
+
+    def handle(rec: Any) -> Reply:
+        state["n"] += 1
+        if state["n"] >= 6:  # the second block meets a rate-limiting provider (429, retried, spent)
+            return Reply(429, {"error": {"message": "slow down"}})
+        return ok(rec)
+
+    rig.double.default = handle
+    first = run(rig).sources["main"]
+    assert first.stopped is not None and "QuotaExhausted" in first.stopped
+    assert first.blocks_ran == 1  # block 1 committed, block 2 not
+    assert not first.review_batches
+    with pytest.raises(ConceptsStale):  # the chain is incomplete: the reader refuses
+        open_tree(rig.p.store, rig.inputs(), "main")
+    state["n"] = 0
+    rig.double.default = ok
+    before = rig.double.count
+    second = run(rig).sources["main"]
+    assert second.stopped is None
+    assert second.blocks_done_before == 1 and second.blocks_ran == second.n_blocks - 1
+    assert rig.double.count - before == second.n_pairs - 5  # block 1 is not asked again
+    assert len(read_pairs(rig.p.store, open_tree(rig.p.store, rig.inputs(), "main"))) == second.n_pairs
+
+
+def test_a_spent_call_budget_stops_the_stage_cleanly_and_resumes_after_it_is_raised(rig: Rig) -> None:
+    first = run(rig, budget=7).sources[
+        "main"
+    ]  # the probe and block 1 (5 calls) and one more request of block 2
+    assert first.stopped is not None and "BudgetExhausted" in first.stopped
+    assert first.blocks_ran == 1
+    sent = rig.double.count
+    assert sent <= 7  # no request is sent past the budget
+    second = run(rig, budget=200).sources["main"]
+    assert second.stopped is None and second.blocks_done_before == 1
+    # the ledger gives no refund: the paid calls of the open block are paid again
+    assert rig.double.count == sent + (second.n_pairs - 5)
+
+
+def test_the_requests_of_a_block_run_concurrently(rig: Rig) -> None:
+    rig.double.default = labeler(delay_s=0.15)
+    run(rig)
+    assert rig.double.max_in_flight >= 2
+
+
+def test_what_changes_an_answer_redoes_the_labels_and_a_resource_bound_redoes_nothing(rig: Rig) -> None:
+    first = run(rig).sources["main"]
+    sent = rig.double.count
+
+    def again(**tree: Any) -> Any:
+        before = rig.double.count
+        rep = run(rig, **tree).sources["main"]
+        return rep, rig.double.count - before
+
+    rep, n = again(**{"search.block_rows": 5, "review_batch_pairs": 2, "agent_review": False})
+    assert (
+        n == 0 and rep.pairs_done_before and rep.blocks_done_before == first.n_blocks
+    )  # resource bounds, no hash input
+    rep, n = again(**{"search.exact_below_concepts": 5000})
+    assert n == 0  # a switch value that selects the same engine changes nothing
+    rep, n = again(neighbors=2)  # another neighbour set: new pairs and new blocks
+    assert not rep.pairs_done_before and n == rep.n_pairs and rep.n_pairs < first.n_pairs
+    rep, n = again(
+        neighbors=2, pair_block=4
+    )  # another cut of the same pairs: new shards, every block asked again
+    assert rep.pairs_done_before and rep.blocks_done_before == 0 and n == rep.n_pairs and sent > 0
+
+
+def test_a_changed_role_value_redoes_every_label_but_not_the_pairs(rig: Rig) -> None:
+    first = run(rig).sources["main"]
+    sent = rig.double.count
+
+    def hotter(data: dict[str, Any]) -> None:
+        data["vlm"]["roles"]["relation_labeler"]["sampling"]["temperature"] = 0.9
+
+    inputs = rig.inputs(vlm_tweak=hotter)
+    with rig.client(inputs) as client:
+        rep = run_concept_tree(rig.p.store, inputs, client, run_id="r2").sources["main"]
+    assert rep.pairs_done_before and rep.blocks_done_before == 0
+    assert rig.double.count - sent == first.n_pairs
+    assert all(r.json["temperature"] == 0.9 for r in rig.double.received[sent:])
+
+
+def test_another_engine_is_another_stage_hash_and_the_exact_probe_of_all_lists_agrees(rig: Rig) -> None:
+    pytest.importorskip("faiss")
+    exact = run(rig).sources["main"]
+    chain = open_tree(rig.p.store, rig.inputs(), "main")
+    want = read_pairs(rig.p.store, chain).select(["a", "b"]).to_pylist()
+    knobs: dict[str, Any] = {"search.exact_below_concepts": 0, "search.index.nprobe": 2}
+    approx = run(rig, **knobs).sources["main"]
+    assert (
+        approx.engine.startswith("faiss:IVF2,Flat")
+        and exact.engine == "exact"
+        and not approx.pairs_done_before
+    )
+    chain = open_tree(rig.p.store, rig.inputs(**knobs), "main")
+    assert (
+        read_pairs(rig.p.store, chain).select(["a", "b"]).to_pylist() == want
+    )  # all lists probed: nothing missed
+
+
+def test_the_input_digest_follows_the_concept_text_and_not_the_image_counts() -> None:
+    from curation.concepts.tree.plan import ConceptInfo, inputs_digest
+
+    base = [ConceptInfo(0, "a", ("x", "y"), "d"), ConceptInfo(1, "b", ("z",), None)]
+    moved = [ConceptInfo(0, "renamed", ("x", "y"), "d"), ConceptInfo(1, "b2", ("z",), None)]
+    assert inputs_digest(base) == inputs_digest(moved)  # the folder is not in the prompt
+    for changed in (
+        [ConceptInfo(0, "a", ("x", "Y"), "d"), base[1]],  # a keyword, case included
+        [ConceptInfo(0, "a", ("x", "y"), "d2"), base[1]],
+        [base[0], ConceptInfo(1, "b", ("z",), "now a description")],
+        [base[1], base[0]],
+    ):
+        assert inputs_digest(changed) != inputs_digest(base)
+
+
+def test_a_free_style_source_has_no_concepts_and_is_not_in_the_report(
+    proj: Project, make_double: Any, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    rig = make_rig(proj, make_double(labeler()), tmp_path_factory.mktemp("v"))
+    inputs = rig.inputs()
+    values = s3_values(proj.root)
+    values["input"]["sources"][0]["mode"] = "free_style"
+    free = TreeInputs(
+        ConceptsSettings.from_values(values),
+        inputs.tree,
+        inputs.vlm,
+        inputs.role,
+        inputs.backend,
+        inputs.schema_hash,
+    )
+    with rig.client(free) as client:
+        report = run_concept_tree(proj.store, free, client, run_id="r")
+    assert report.sources == {} and rig.double.count == 0
+
+
+def test_a_missing_s3_result_is_refused_before_any_request(
+    root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    p = build_project(root)  # S3 not run
+    rig = make_rig(p, make_double(labeler()), tmp_path_factory.mktemp("v"))
+    with pytest.raises(ConceptsInputError, match="run the concepts stage first"):
+        run(rig)
+    assert rig.double.count == 0

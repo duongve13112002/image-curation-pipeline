@@ -7,7 +7,7 @@
 - **Task difficulty and assigned model:** medium feature; Claude Sonnet 5.5 (`dev-large`).
 - **Reasoning effort and reason:** `high`: a new prompt and response schema on the S7 client, a resumable stage over concept pairs, the review export and import.
 - **Preloaded skills:** `config-audit`, `handoff-report`, `gpu-live-run` (dev-GPU smoke with `llama-server` only when the PM authorizes it).
-- **Current status:** approach note pending (scout), then Step 0.
+- **Current status:** Step 0 written (2026-11-12), waiting for the PM; no code written.
 - **What was already done:** S3 (T-009, merged): `concepts`, `concept_text` (one text vector per concept and query kind, from the verified SigLIP 2 text tower), readers in `src/curation/concepts`; the S7 client with provider adapters, the capability probe, the structured-answer fallback and the call budget ledger (T-012a, T-012b) in `src/curation/vlm`; the storage layer and shard state (T-005a); the profile role `relation_labeler` with `design_required` values in `configs/curation.example.yaml`.
 - **Expected output:** the concept tree per the S3 document and [contracts/README.md](../../contracts/README.md), resumable per pair block, Parquet or Arrow tables, a review batch export and verdict import for the agent CLIs, the prompt and schema files, tested on CPU with labelled doubles (a fake OpenAI-compatible server) and tiny synthetic concepts in several languages kept verbatim; a dev-GPU smoke against `llama-server` only when the PM authorizes it.
 - **Constraints and security cautions:** no paid call (decision 88 budgets are for pipeline tests the PM runs); no keyword lists, regular expressions or per-language rules for content (S36); concept text kept verbatim; never touch `.secrets/`; no GPU and no network beyond loopback in the build.
@@ -16,34 +16,138 @@
 
 ### Research required before code
 
-To be listed in the brief after the approach scout.
+Answered from the code at this worktree (`48952ab`), not from the scout note (its links point to a scout copy and its `min_similarity` and self-reported `confidence` contradict PM answers 3 and 5; not followed). Class `source-verified` unless marked.
+
+1. **Text-only path of the S7 client.** `_prepare` refuses an image for `image: null` roles and `OpenAICompatibleAdapter._message` sends text only (`client.py:494-500`). Answered.
+2. **Generate mode, schema validation, status.** `generate` + `json_schema` validates `text` against the role's schema file; failure gives `status=schema_invalid`, `parsed=None`, never repaired (`client.py:733-748`). Answered.
+3. **What a generate result carries about logprobs.** `VlmResult.first_token` is filled only in `score_first_token` mode; generate mode keeps only the scrubbed body in `raw`. Contract rule 6 (`contracts/vlm-request.md`): structured output and first-token scoring do not mix. Consequence: see question 1. Answered.
+4. **Probe of a generate role.** `_needs_probe` sends the role's first request as a counted probe and stores the record; counted against the ledger (`client.py:355-370`, `run` 242-290). Answered; the stage report must say that one call is the probe.
+5. **Budget and breaker.** `BudgetExhausted` or a final 429/401/402/403 stops the backend for the client's life; later requests come back with `attempts_sent=0` (`client.py:242-290`). Answered: "stop cleanly" = a block whose outcomes include such an error is not committed.
+6. **S4 search engines.** `NumpyExact`/`FaissIndex` need `Corpus.centered` and `DedupSettings` (`dedup/search.py`), and the switch is `dedup.candidate_search.exact_below_occurrences` (`fit_from_bench`). Answered: see question 3. faiss-cpu 1.16.0 is in the main `.venv` (N135); the worktree has no `.venv`, so `faiss` behaviour is re-read there at build.
+7. **S3 readers and vectors.** `open_chain`, `read_concepts`, `read_concept_text`, `vectors_of` exist (`concepts/reader.py`, `tables.py`); `concept_text` holds one row per (concept, kind). Which row is "the concept vector" is settled at build by reading how S3 pools queries (`embedding.query_pooling`); planned, not yet read.
+8. **Shard and resume API.** `commit_shard`, `committed`, `Storage.resume_check`, digests and stage hashes as `run.py` uses them (`run.py:167-181`, `_run_source`). Answered for a global stage; the stage-hash helper is read at build.
+9. **llama-server `json_schema` on a text-only request, thinking off.** Planned, documented class from N055/N129 (re-read), `experiment` class only if the PM authorizes the dev-GPU smoke (`not_run` otherwise).
+10. **Cycle and component detection.** No new dependency: an iterative Tarjan SCC and union-find in source (the repo has `dedup/unionfind.py`; reuse if its interface fits), property-tested with Hypothesis. Planned.
+
+Notes: N140 (generate-mode result, probe, budget: items 2-5), N141 (neighbour search and why S4's engine is not imported: items 6-7), N142 (llama-server schema and thinking-off facts, item 9). Index updated at acceptance.
+
+### Step 0 (2026-11-12)
+
+**Unknowns and failure modes, ranked.**
+1. `confidence` cannot come from first-token logprobs in `generate` mode (item 3): the first token of a constrained JSON answer is `{`.
+2. What the review covers: "agent review checks the graph" has no size bound (C x K pairs).
+3. A pair whose answer is `schema_invalid` or `refused`: no `relation` exists, and the contract enum has no "unknown".
+4. Neighbour symmetry: B in top-K(A) does not imply A in top-K(B); true relatives outside the K nearest are never labelled (recall loss, reported not hidden).
+5. Cross-language concepts embed far apart; a top-K without a floor still labels the K nearest, so only the cost, not the coverage, depends on C.
+6. Budget trip mid-block: calls already paid are not refunded (decision 121); the block reruns whole.
+7. A model that answers cyclic or self-contradicting labels; a 4B model labels `parent`/`child` inconsistently.
+8. Two processes on one block: both may pay; the ledger bounds the total, one writer per shard keeps the table right (decision 92).
+
+**Questions (PM answers needed; each has my proposal; user away, so I take the proposal if no answer).**
+1. *Challenge to answer 5.* Proposal: `confidence` is always null on this path (column kept, nothing fabricated); `rationale` removed from the draft `concept_relation.v0` (no consumer, a small model's rationale is not evidence) and `max_tokens` 32 (the longest answer `{"relation":"unrelated"}` is 24 characters, so at most 24 tokens at one token per character). Dropped alternative: role in `score_first_token` with letters A-F (a real, calibratable distribution, but it moves the role off `generate`, makes `structured_answer.v0` the fallback schema and leaves `concept_relation.v0` unused; worth experiment A-later, no ground truth for relations exists now, R-004).
+2. Review scope. Proposal: batches hold (a) every contradiction component, (b) every pair without a label (question 3), nothing else; `concepts.tree.agent_review: false` marks and reports but writes no batch. Dropped: exporting every pair (cost grows with C x K) and a sampled check (a sampling rate is a new typed value).
+3. Unlabelled pair. Proposal: no `concept_relations` row, one row in a new audit table `concept_relation_calls` (status, attempts, request hash, prompt, schema hash, warnings); the pair goes to review; a rerun never re-asks it (counted, never repaired); the block still commits. A budget or provider stop leaves the block uncommitted.
+4. Neighbour engine. Proposal: own module and own keys `concepts.tree.search.{method, exact_below_concepts, block_rows, index.{factory, nprobe, train_rows}}` (S4's `FaissIndex` takes `Corpus` and `DedupSettings`, so reuse would tie the tree to `dedup.candidate_search.*` sentinels); same pattern (blocked exact running top-K below the switch size, faiss above, refused when absent, never all pairs). Exact scores of the proposed pairs are recomputed.
+5. Verdicts. Proposal: imported into a second committed table `concept_relation_verdicts`; a pure reader merges (`user` over `agent` over `model`); the model table is never rewritten. `relations` in the profile: honoured as the allowed set in the prompt and the check; refused unless `parent` and `child` appear together.
+
+**Plan** (new package `src/curation/concepts/tree/`, entry `run_concept_tree(store, settings, run_id, client=...)`; `run_concepts` unchanged, so the tree starts without GPU work):
+1. Settings and profile: new keys, profile spec, exported schema, both example profiles, read rules. Gate: refusal and override tests.
+2. Neighbours and pairs: blocked exact top-K, faiss branch, canonical (a<b) unordered union, deterministic ties (lower ordinal). Gate: equals a brute-force oracle on tiny data; never a C x C matrix.
+3. Prompt `concept_relation_v0` (prompts/README.md), schema edit, request builder (verbatim concept text), result mapping and the `child` -> `parent` inversion (documented in contracts/README.md).
+4. Stage: pair blocks as shards (`pair_block` pairs, stage hash = tree and role keys + prompt + schema + model identity; digest = pairs + concept attempts), `VlmClient.run` per block, fake OpenAI-compatible loopback server tests (200, invalid JSON, 429, 500, budget trip, resume with no call).
+5. Graph and tags: SCC cycles and `same`-component conflicts (structural only), review export `data_root/review/<run_id>/...`, verdict import, tag-rule function of the table (parent-child and related never two tags; no parent tag; contradiction members add no constraint, R-001).
+Skips: free-style sources are not in the stage; one concept writes an empty table plus a report reason. Targeted mutants on changed lines (3-10). Then once `test_slot.py` for `tests/concepts` (`test_s3t_*`), plus `tests/profile`, `tests/vlm` only if changed.
+**Finish line:** an unchanged rerun sends zero requests; a block killed by the budget resumes at the first unfinished block; every pair is in `concept_relations` or `concept_relation_calls`; each Configuration audit row has an override and a refusal test; the dev-GPU smoke stays `not_run` unless authorized.
+
+### Build progress (2026-11-12, PM answers 1-5 accepted; env: `.tmp/T-010/env.sh`, python = main checkout `.venv`, PYTHONPATH = worktree `src`)
+
+- Done: profile spec keys (`concepts.tree.search.*`, `pair_block`, `review_batch_pairs`; rule `tree_relations_pair`), both example profiles, `profile.v0` regenerated, `concept_relation.v0` without `rationale`, validation rows in `tests/profile/test_validation.py`.
+- Done: package `src/curation/concepts/tree/` (settings, neighbors, pairs, relations, prompt, graph, merge, tags, plan, reader, run, review); ruff and mypy clean on it.
+- Done: `tests/concepts/s3t_helpers.py`, conftest `make_double` fixture, `test_s3t_stage.py` (14 tests; first run 10 passed, 4 failing to fix: not-allowed test, both-sides test, malformed-body test, provider-stop test).
+- Reused (report): `curation.dedup.unionfind.UnionFind` (graph), `pool_mats`, `vectors_of`, `commit_shard`, readers and plan helpers of S3, S7 client, `scoring.load_schema`. Not reused: S4 `_merge_topk`/`FaissIndex` (ties by `argpartition`; module imports `Corpus`/`DedupSettings`).
+- Done (2026-11-12, later): tests `test_s3t_settings/neighbors/pairs/graph/tags/review/stage` written; unit modules green (also `explore` x3), review 16 green, stage 14 green before 5 tests were added (resume identity, role change, engine, digest, free-style) - NOT yet run. Decisions made while building (PM review): neighbour scores are float64 products rounded to float32 (equal vectors must tie exactly; float32 BLAS differs per block shape); a malformed answer with no attempt sent (= failed probe handed to the block) is a stop, not a per-pair failure; the tree vector is the normalised mean of the concept's query kinds whatever `embedding.query_pooling` says; input digest = ordinals + keywords + descriptions (an added image never repays labels); verdicts accumulate in one shard per source bound to that digest.
+- Last steps before handoff: run `test_s3t_*` once (slot), `tests/profile` once, `tests/dedup` NOT needed (S4 untouched); ruff format/check + mypy on src and tests; mutants 3-10 on a scratch copy; docs (contracts/README inversion + tables + `concept_relation_verdict.v0` schema file, S3 doc, prompts/README, vlm-request role note, notes N140-N142 + index, test-plan, implementation-notes); config audit table; delete `.tmp/T-010` except small reports.
+- To do (old list): docs (contracts/README inversion + tables, S3 doc, prompts/README, S7 contract role note, notes N140-N142, docs/test-plan, implementation-notes), run `tests/profile` + `tests/dedup`? (not changed) once, mutants 3-10, config audit table, cleanup `.tmp/T-010`.
+- Noticed, not done: letter-scoring alternative (`score_first_token` with A-F) once relation ground truth exists; transitive parent suppression (only direct pairs); blocks run one after the other (tail effect), blocks in parallel threads not built; merge uses Python dicts (fine to ~1e6 pairs).
 
 ### Configuration impact
 
-To be completed in Step 0.
+| Value | Class | Path | Main example | Dev example |
+|---|---|---|---|---|
+| neighbours per concept | configurable | `concepts.tree.neighbors` (int >= 1) | `design_required` | 10 (as `concepts.top_k`) |
+| exact/approximate switch, engine, block rows, index factory, nprobe, train rows | configurable (new) | `concepts.tree.search.*` | `design_required` | set, small |
+| pairs per block (shard size) | configurable (new) | `concepts.tree.pair_block` | `design_required` | set, small |
+| pairs per review batch | configurable (new) | `concepts.tree.review_batch_pairs` | `design_required` | set |
+| role, review on/off, allowed relations | configurable | `concepts.tree.role`, `agent_review`, `relations` | present | present |
+| sampling, `max_tokens`, reasoning of the role | configurable | `vlm.roles.relation_labeler.*` | `design_required` | temp 0, seed 0, reasoning off, `max_tokens` 32 |
+| call budget | configurable | `vlm.budget_calls.<backend>` | sentinel | 200 (exists) |
+Literals kept: the six relation names and the `child` -> `parent` inversion (protocol-bound, contract enum); the 24-character derivation of `max_tokens` is a dev-example value, not source.
 
 ## Completion report
 
-- **Work completed:**
-- **Result and evidence:**
-- **Important changes and reasons:**
-- **Problems, risks and remaining work:**
+- **Work completed:** the concept tree of S3 in `src/curation/concepts/tree/` (settings, neighbour search, canonical pairs, prompt `concept_relation_v0`, schema `concept_relation.v0` without `rationale`, labelling per pair block through the S7 client, contradictions, the tag rules `RelationGraph`, the verdict merge, review export and verdict import, readers); profile keys `concepts.tree.search.*`, `pair_block`, `review_batch_pairs` and rule `tree_relations_pair`; both example profiles; schemas `profile.v0` (regenerated) and `concept_relation_verdict.v0` (new); docs, notes N140-N142.
+- **Result and evidence:** ruff format/check clean on `src/curation`, `tests/concepts`, `tests/profile`; mypy clean on `src/curation`, `tests/profile`, `tests/concepts`. `tests/concepts/test_s3t_*.py` 133 tests: 127 passed with `-n 2` and a deep basetemp, the 6 review tests that failed there with `StorageKeyError` (Windows path 266 > 259 characters, `popen-gw1` + the long table name) passed on rerun with a short basetemp (16 passed). `tests/profile` + the rest of `tests/concepts`: 1382 passed, 2 skipped. Unit modules also pass 3x under the Hypothesis `explore` profile. Mutants: see Handoff. Rerun the review module without `-n` and with a short `--basetemp` on Windows.
+- **Important changes and reasons:** see `docs/implementation-notes.md` (T-010 section) and the "Build progress" list above. Reused: `UnionFind`, `pool_mats`, `vectors_of`, `commit_shard`, S3 readers and plan helpers, the S7 client, `scoring.load_schema`; not reused: S4 `_merge_topk` and `FaissIndex` (ties by `argpartition`, and the S4 module imports `Corpus`/`DedupSettings`).
+- **Problems, risks and remaining work:** a deterministic malformed answer on the probe pair stops the stage on every rerun; a budget stop repays the open block; blocks run one after another; the merge uses Python dicts; the long table name adds 18 characters to a Windows shard path; relation quality on a real backend is unmeasured; the dev-GPU smoke is `not_run`. `tasks/STATUS.md`, `IMPLEMENTATION_PLAN.md`, `DECISIONS_INDEX.md` were not edited (PM-owned).
 
 ### Research evidence
 
 | Question | Source (URL or file plus version, commit or tag) | Read raw or summary | Finding | Class: documented / source-verified / experiment / assumption |
 |---|---|---|---|---|
-|  |  |  |  |  |
+| What the S7 client returns per request, the probe, breaker and attempt counting in `generate` mode | `src/curation/vlm/client.py`, `errors.py`, `contracts/vlm-request.md` (repository, this worktree) | raw source | N140 | source-verified; loopback double experiment |
+| Why S4's engine is not importable, ties and float32 shape effect | `src/curation/dedup/search.py`; numpy 2.4.6 and faiss-cpu 1.16.0 in the project `.venv`; Hypothesis runs | raw source, experiment | N141 | source-verified, experiment |
+| llama-server schema enforcement and thinking-off, `max_tokens` 32 derivation | `src/curation/vlm/adapters/openai_compatible.py`; no live request | raw source | N142 | assumption (live smoke `not_run`) |
 
 ### Configuration audit
 
 | Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
 |---|---|---|---|---|---|
-|  |  |  |  |  | Configurable / protocol-bound / artifact-bound / safety-bound / test-only / defect |
+| neighbours per concept | `concepts.tree.neighbors` | int >= 1, clipped to C-1 by `effective_k` (data fact) | main `design_required`; dev 10 | override `validation.py` OVERRIDES row (3), `test_s3t_settings` reach test; refusal row (0), sentinel and missing tests | Configurable |
+| allowed relations | `concepts.tree.relations` | distinct known names, must hold `parent` and `child` (rule `tree_relations_pair`) | main and dev present | override row (subset), `test_s3t_stage` not-allowed test; refusal rows (unknown, no child, no parent) | Configurable |
+| agent review on/off | `concepts.tree.agent_review` | bool | present | override row (false) + `test_s3t_review` marks-and-reports test; refusal: non-bool, missing | Configurable |
+| role used | `concepts.tree.role` | must name a role the client builds; mode `generate`, output `json_schema` (`check_role`) | present | `test_a_role_the_tree_cannot_use_is_refused`, `test_the_output_of_the_role_must_be_the_validated_schema`, role-change test (stage) | Configurable; mode/format = protocol-bound |
+| engine | `concepts.tree.search.method` | enum `DEDUP_INDEX_METHODS` | main `faiss` | `test_the_engine_switch_is_a_profile_value_at_the_boundary`; refusal row ("annoy") | Configurable |
+| exact/approximate switch | `concepts.tree.search.exact_below_concepts` | int >= 0 | main `design_required`; dev 2000 | override rows (50, 0) + stage engine test; refusal (-1) | Configurable |
+| block rows | `concepts.tree.search.block_rows` | int >= 1 | main `design_required`; dev 256 | override row (64) + `test_s3t_neighbors` block-shape test; refusal (0) | Configurable |
+| index factory, nprobe, train rows | `concepts.tree.search.index.{factory,nprobe,train_rows}` | text non-empty, int >= 1, int >= 1; missing nprobe or untrainable index refused at search | main `design_required`; dev IVF16,Flat / 4 / 2000 | override rows (IVF8,Flat; 2; 500) + stage approx test; refusal rows (empty, 0, 0) | Configurable |
+| pairs per block | `concepts.tree.pair_block` | int >= 1 | main `design_required`; dev 20 | override row (7) + `test_a_provider_stop_leaves_the_block_uncommitted...` (stage, blocks cut by it); refusal (0) | Configurable |
+| pairs per review batch | `concepts.tree.review_batch_pairs` | int >= 1 | main `design_required`; dev 20 | override row (5) + `test_a_batch_is_never_exported_twice_in_one_run...`; refusal (0) | Configurable |
+| missing `search` block | `concepts.tree.search` | required | both profiles | refusal row ("missing block") | Configurable |
+| role sampling, `max_tokens`, reasoning | `vlm.roles.relation_labeler.{max_tokens,sampling,reasoning}` | validated by the S7 role schema (T-005, T-012 tests); the tree's `check_role` adds mode and format | main `design_required`; dev 32, temp 0 / seed 0, off | existing S7 role override and refusal tests; tree role tests above | Configurable (dev `max_tokens` 32 = example value with a derivation in N142) |
+| call budget | `vlm.budget_calls.<backend>` | existing | sentinel / 200 | `test_a_spent_call_budget_stops_the_stage_cleanly...` (budget override), existing S7 tests | Configurable |
+| relation names and inversion `child`<->`parent` | `relations.py` `INVERSE` | contract enum (`profile.enums.RELATIONS`), schema enum | n/a | `test_child_of_a_to_b_is_parent_of_b_to_a...` | protocol-bound |
+| `PROMPT_ID`, `SCHEMA_ID`, `ROLE_MODE`, `ROLE_OUTPUT_FORMAT` | `tree/settings.py` | role check refuses another mode/format | n/a | role tests | artifact-bound (prompt, schema), protocol-bound (mode, format) |
+| `KEYWORD_DISPLAY_JOIN " | "` | `tree/prompt.py` | prompt contract in `prompts/README.md` | n/a | `test_requests_carry_the_concept_text_verbatim_and_no_image` | protocol-bound |
+| judges `agent`/`user`, `UNSURE`, review reasons (`unlabelled`, contradiction kinds), status strings | `relations.py`, `review.py`, `graph.py` | import validation | n/a | `test_s3t_review` | protocol-bound |
+| `CODE_VERSION="concept_tree.v1"` | `tree/plan.py` | part of the stage hash | n/a | stage resume-identity test | artifact-bound |
+| `confidence` null | `RELATIONS_SCHEMA` | schema | n/a | `test_the_tree_labels_every_neighbour_pair_once...` asserts every confidence null | protocol-bound (documented, PM answer 1) |
+| Windows 259-character path | storage layer (T-005a) | `check_windows_length` | n/a | storage tests; hit here only with a deep test basetemp | safety-bound (existing) |
 
 ## Handoff
 
-- **Current status:**
-- **What was already done:**
-- **What the next agent must do:**
-- **What must not be repeated:**
+- **Current status:** built and self-reviewed in the worktree, not committed (workers never commit). Checks above. Mutants (8, scratch copy, through the slot): M1 tie by higher id, M2 self not masked, M3 same-rank verdict loses, M4 `unsure` counted, M5 no `child` inversion in `RelationGraph.relation`, M6 child keeps parent, M7 class order not inverted in the contradiction finder, M8 failed probe treated as a per-pair failure: **8 killed, 0 survived**. Self-review of the acceptance criteria and the audit rows above done; no independent review yet.
+- **What was already done:** all code, tests, profile keys and schemas, docs (contracts/README tables and inversion, S3 doc, prompts/README, execution.md, test-plan, implementation-notes, N140-N142 + index), audit.
+- **What the next agent must do:** (PM) review the "PM decision pending user review" items in `docs/implementation-notes.md`; run the review module without `-n` and with a short `--basetemp` on Windows; reviewer pre-mortem on the probe-pair deadlock and on the merge of verdicts; if authorised, the dev-GPU smoke with `llama-server` (`not_run`) and a relation ground-truth experiment before any letter-scoring variant.
+- **What must not be repeated:** the Step 0 questions (answered); the S4 engine reuse analysis (N141); re-running the whole `tests/profile` + `tests/concepts` suite (run once on these bytes, plus the review module on a short basetemp).
+
+## AUTO PROGRESS 2026-11-12T06:19:29+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010):
+  - `## t010`
+  - `M configs/curation.dev.example.yaml`
+  - `M configs/curation.example.yaml`
+  - `M contracts/schemas/concept_relation.v0.schema.json`
+  - `M contracts/schemas/profile.v0.schema.json`
+  - `M src/curation/profile/model.py`
+  - `M src/curation/profile/rules.py`
+  - `M tasks/active/T-010-concept-tree.md`
+  - `M tests/concepts/conftest.py`
+  - `M tests/profile/test_validation.py`
+  - `?? contracts/schemas/concept_relation_verdict.v0.schema.json`
+  - `?? src/curation/concepts/tree/`
+  - `?? tests/concepts/s3t_helpers.py`
+  - `?? tests/concepts/test_s3t_graph.py`
+  - `?? tests/concepts/test_s3t_neighbors.py`
+  - `... 5 more lines`
+- last changed files: `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/contracts/schemas/concept_relation_verdict.v0.schema.json`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tasks/active/T-010-concept-tree.md`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_stage.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_review.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/src/curation/concepts/tree/neighbors.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_neighbors.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_tags.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_graph.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_pairs.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_settings.py`
+- last assistant text: Adding the resume-identity and engine tests to the stage module.

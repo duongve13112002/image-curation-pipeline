@@ -54,6 +54,14 @@ gpu_pass:
 concepts:
   stats: {host_memory_gb: 4.0}           # smoke-run resource bound
   run: {shard_timeout_s: 900, worker_stop_s: 30}   # smoke-run resource bounds
+  tree:                                  # dev-machine smoke values (example values, not measured; PM decision pending user review)
+    neighbors: 10                        # as concepts.top_k
+    search:
+      exact_below_concepts: 2000
+      block_rows: 256
+      index: {factory: "IVF16,Flat", nprobe: 4, train_rows: 2000}
+    pair_block: 20
+    review_batch_pairs: 20
 
 storage:
   data_root: data
@@ -82,6 +90,10 @@ vlm:
       image: {format: jpeg, jpeg_quality: 90, transport: data_uri}   # format and quality apply only to a downscaled copy
       # llama.cpp server defaults are not neutral (temperature 0.8, top_k 40, top_p 0.95, min_p 0.05, repeat_penalty 1.1), so every value is explicit
       logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: false}   # llama.cpp has no allowed-token restriction
+    relation_labeler:                    # concept tree (T-010); example values, not measured; PM decision pending user review
+      max_tokens: 32                     # the longest answer {"relation":"unrelated"} is 24 characters, so at most 24 tokens at one token per character; 8 spare for a trailing newline
+      sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: 0, stop: []}   # explicit: llama.cpp server defaults are not neutral
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}   # as the S7 scorer
 
 apply:
   output_root: data/apply-output

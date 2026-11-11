@@ -1,0 +1,322 @@
+"""The concept tree of S3 for every folder-mode source: neighbour pairs, one labelling request per pair, resumable per
+block of pairs, then the contradictions and the agent review batches.
+
+Per source (each step commits its own shard, so a killed run resumes at the first unfinished one, R-031):
+1. the neighbour pairs, one shard (`concept_pairs`): the K nearest concepts of every concept by text embedding, never all
+   pairs, each unordered pair once with a < b;
+2. the labels, one shard per block of `concepts.tree.pair_block` pairs (`concept_relations` and
+   `concept_relation_calls`): the `relation_labeler` role answers each pair through the S7 client;
+3. when every block is committed: the contradictions of the effective graph and, with `concepts.tree.agent_review`,
+   the review batches (contradictions and pairs with no label; `review.py`).
+
+A block is committed only when every pair of it has an outcome of its own: a label, or a recorded failure (refused,
+invalid answer, malformed body) that is counted and never repaired. A budget, quota, key, transport or provider stop
+leaves the block uncommitted and ends the stage cleanly; the calls already paid for that block are paid again on the
+rerun (the ledger gives no refunds), which is the price of `pair_block` (profile value: a small block loses less).
+Blocks run one after the other; the requests of one block run concurrently through the client's pool
+(`vlm.backends.<name>.max_concurrency`).
+
+The parent owns no result: every result is a committed shard, found again from storage by `open_tree`."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+
+from curation.storage import ShardState, Storage
+from curation.vlm import MalformedResponse, Outcome, VlmClient, VlmRequest, VlmResult
+from curation.vlm.types import OK
+
+from ..compute import commit_shard
+from ..errors import ConceptsStale
+from ..inputs import file_key, read_listed_table
+from ..loader import pool_mats
+from ..queries import KIND_KEYWORD
+from ..tables import FILE_TEXT, vectors_of
+from .graph import Contradiction, find_contradictions
+from .merge import labels_of, merge_decisions
+from .neighbors import find_neighbors
+from .pairs import canonical_pairs
+from .plan import (
+    ConceptInfo,
+    TreeInputs,
+    block_digest,
+    block_shard_id,
+    blocks_of,
+    pairs_digest,
+    pairs_shard_id,
+    pairs_stage_hash,
+    relations_stage_hash,
+)
+from .prompt import build_prompt
+from .reader import TreeChain, TreeSource, locate, open_tree, pairs_state, read_verdicts
+from .relations import (
+    CALLS_SCHEMA,
+    FILE_CALLS,
+    FILE_PAIRS,
+    FILE_RELATIONS,
+    FILE_REPORT,
+    STAGE_PAIRS,
+    STAGE_RELATIONS,
+    STATUS_MALFORMED,
+    STATUS_NOT_ALLOWED,
+    STATUS_OK,
+    relation_rows,
+)
+from .review import export_review
+
+SKIP_SINGLE_CONCEPT = (
+    "single_concept"  # protocol-bound: the reason in the report of a source with one concept
+)
+
+
+@dataclass
+class TreeSourceReport:
+    source_id: str
+    n_concepts: int = 0
+    n_pairs: int = 0
+    engine: str = ""
+    n_blocks: int = 0
+    pairs_done_before: bool = False
+    blocks_done_before: int = 0
+    blocks_ran: int = 0
+    n_labelled: int = 0  # model rows in the committed blocks of this run
+    n_unlabelled: int = (
+        0  # pairs without a label in the blocks of this run (their calls are in the audit table)
+    )
+    calls_sent: int = 0  # attempts that reached the transport in this run, probe included
+    skipped: str | None = None  # why the source has no pairs (`single_concept`)
+    stopped: str | None = None  # the error that stopped the stage, with the block left uncommitted
+    contradictions: list[Contradiction] = field(default_factory=list)
+    review_batches: list[str] = field(default_factory=list)  # keys written this run
+    client_warnings: list[str] = field(default_factory=list)  # distinct warnings of the client's life
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TreeReport:
+    sources: dict[str, TreeSourceReport] = field(default_factory=dict)
+
+    @property
+    def stopped(self) -> bool:
+        return any(r.stopped for r in self.sources.values())
+
+
+class _Stop(Exception):
+    """A request ended with an error that no other request can fix: the block is not committed."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(f"{type(error).__name__}: {error}")
+
+
+def concept_vectors(store: Storage, inputs: TreeInputs, src: TreeSource) -> np.ndarray:
+    """One unit vector per concept: the normalised mean of its query kinds (name, name and description). Only the
+    text tower's own output is used; the tree never touches an image."""
+    n = src.n_concepts
+    dim = int(inputs.settings.text.output_dim or 0)
+    table = read_listed_table(store, src.text, FILE_TEXT, ["concept_ordinal", "kind", "vector"])
+    vectors = vectors_of(table["vector"], dim)
+    by_kind: dict[str, np.ndarray] = {}
+    for i, (kind, ordinal) in enumerate(
+        zip(table["kind"].to_pylist(), table["concept_ordinal"].to_pylist(), strict=True)
+    ):
+        if kind == KIND_KEYWORD:
+            continue
+        by_kind.setdefault(kind, np.zeros((n, dim), np.float32))[ordinal] = vectors[i]
+    if not by_kind or any(not np.any(m, axis=1).all() for m in by_kind.values()):
+        raise ConceptsStale("concept_text lacks a vector for some concept")
+    return pool_mats(by_kind, "mean")[0]
+
+
+def run_concept_tree(store: Storage, inputs: TreeInputs, client: VlmClient, *, run_id: str) -> TreeReport:
+    """The concept tree of every folder-mode source. `client` is an S7 client built for `inputs.vlm`. The refusals of
+    the inputs (S3 not current, a role the tree cannot use) come before any request is sent."""
+    report = TreeReport()
+    located = [(s, locate(store, inputs, s)) for s in inputs.settings.sources]
+    for source, src in located:
+        rep = report.sources[source.id] = TreeSourceReport(source.id, n_concepts=src.n_concepts)
+        if report.stopped:
+            rep.notes.append("not started: an earlier source stopped the stage")
+            continue
+        _run_source(store, inputs, client, src, rep, run_id)
+    return report
+
+
+def _run_source(
+    store: Storage, inputs: TreeInputs, client: VlmClient, src: TreeSource, rep: TreeSourceReport, run_id: str
+) -> None:
+    tree = inputs.tree
+    pairs = _ensure_pairs(store, inputs, src, rep)
+    with store.open_parquet(pairs, file_key(pairs, FILE_PAIRS)) as pf:
+        rep.n_pairs = int(pf.metadata.num_rows)
+    if src.n_concepts < 2:
+        rep.skipped = SKIP_SINGLE_CONCEPT
+        return
+    blocks = blocks_of(rep.n_pairs, tree.pair_block)
+    rep.n_blocks = len(blocks)
+    hash_ = relations_stage_hash(inputs)
+    todo = []
+    for lo, hi in blocks:
+        shard = block_shard_id(src.source_id, lo, hi)
+        digest = block_digest(pairs.attempt_id, src.digest, lo, hi)
+        if store.resume_check(STAGE_RELATIONS, shard, hash_, digest).done:
+            rep.blocks_done_before += 1
+        else:
+            todo.append((lo, hi, shard, digest))
+    if todo:
+        ab = read_listed_table(store, pairs, FILE_PAIRS, ["a", "b"])
+        pair_list = list(zip(ab["a"].to_pylist(), ab["b"].to_pylist(), strict=True))
+        for lo, hi, shard, digest in todo:
+            try:
+                tables = _label_block(inputs, client, src.infos, pair_list[lo:hi], hash_, rep)
+            except _Stop as stop:
+                rep.stopped = str(stop)
+                break
+            commit_shard(store, STAGE_RELATIONS, shard, hash_, digest, tables)
+            rep.blocks_ran += 1
+        rep.client_warnings = sorted({f"{b}:{w.code}:{w.field or ''}" for b, w in client.run_warnings()})
+    if rep.stopped:
+        return
+    chain = open_tree(store, inputs, src.source_id)
+    _contradictions_and_review(store, inputs, chain, rep, run_id)
+
+
+def _ensure_pairs(store: Storage, inputs: TreeInputs, src: TreeSource, rep: TreeSourceReport) -> ShardState:
+    tree = inputs.tree
+    shard = pairs_shard_id(src.source_id)
+    hash_ = pairs_stage_hash(inputs.settings, tree, src.n_concepts)
+    digest = pairs_digest(src.text.attempt_id, src.digest)
+    if store.resume_check(STAGE_PAIRS, shard, hash_, digest).done:
+        rep.pairs_done_before = True
+    else:
+        vectors = concept_vectors(store, inputs, src)
+        _, ids, engine = find_neighbors(vectors, tree)
+        table = canonical_pairs(vectors, ids, hash_, tree.search.block_rows * max(1, ids.shape[1]))
+        report = {
+            "source_id": src.source_id,
+            "n_concepts": src.n_concepts,
+            "neighbors_asked": tree.neighbors,
+            "neighbors_used": int(ids.shape[1]),
+            "engine": engine,
+            "n_pairs": table.num_rows,
+            "reason": SKIP_SINGLE_CONCEPT if src.n_concepts < 2 else None,
+        }
+        blob = json.dumps(report, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
+        commit_shard(store, STAGE_PAIRS, shard, hash_, digest, {FILE_PAIRS: table}, {FILE_REPORT: blob})
+    state = pairs_state(store, inputs, src)
+    rep.engine = json.loads(store.read_listed(state, file_key(state, FILE_REPORT)).decode("utf-8"))["engine"]
+    return state
+
+
+def _label_block(
+    inputs: TreeInputs,
+    client: VlmClient,
+    infos: Sequence[ConceptInfo],
+    block: Sequence[tuple[int, int]],
+    stage_hash: str,
+    rep: TreeSourceReport,
+) -> Mapping[str, pa.Table]:
+    """Ask the role about every pair of one block and return the tables of the shard, or raise `_Stop`."""
+    tree = inputs.tree
+    requests = [
+        VlmRequest(
+            request_id=f"tree:{a}:{b}",
+            role=tree.role,
+            prompt_text=build_prompt(
+                infos[a].keywords,
+                infos[a].description,
+                infos[b].keywords,
+                infos[b].description,
+                tree.relations,
+            ),
+        )
+        for a, b in block
+    ]
+    outcomes = client.run(requests)
+    rep.calls_sent += sum(o.attempts_sent for o in outcomes)
+    answers: list[Mapping[str, Any] | None] = []
+    calls: list[dict[str, Any]] = []
+    for (a, b), outcome in zip(block, outcomes, strict=True):
+        row, answer = _classify(inputs, outcome, a, b, stage_hash)
+        calls.append(row)
+        answers.append(answer)
+    rep.n_labelled += sum(1 for x in answers if x is not None)
+    rep.n_unlabelled += sum(1 for x in answers if x is None)
+    cols = {f.name: [r[f.name] for r in calls] for f in CALLS_SCHEMA}
+    return {
+        FILE_RELATIONS: relation_rows(block, answers, stage_hash),
+        FILE_CALLS: pa.table(cols, schema=CALLS_SCHEMA),
+    }
+
+
+def _classify(
+    inputs: TreeInputs, outcome: Outcome, a: int, b: int, stage_hash: str
+) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
+    """One pair: its audit row and its answer (None when there is no usable label). Raises `_Stop` for an error that
+    only a later run can fix (budget, quota, key, provider outage, transport, a bug)."""
+    base: dict[str, Any] = {
+        "a": a,
+        "b": b,
+        "relation": None,
+        "request_hash": None,
+        "scoring_mode": None,
+        "provider": None,
+        "model_id": None,
+        "prompt_id": inputs.role.prompt_id,
+        "schema_hash": inputs.schema_hash,
+        "warnings": [],
+        "attempts": outcome.attempts_sent,
+        "latency_ms": None,
+        "probe": False,
+        "error": None,
+        "stage_hash": stage_hash,
+    }
+    if outcome.error is not None:
+        # A body the provider sent for this pair is counted, never retried: the pair has no label. The same error with
+        # no attempt sent is the failed capability probe handed on to the rest of the block: that is a stop.
+        if isinstance(outcome.error, MalformedResponse) and outcome.attempts_sent > 0:
+            base.update(status=STATUS_MALFORMED, error=f"{type(outcome.error).__name__}: {outcome.error}")
+            return base, None
+        raise _Stop(outcome.error)
+    result: VlmResult = outcome.result  # type: ignore[assignment]  # exactly one of result and error is set
+    base.update(
+        request_hash=result.request_hash,
+        scoring_mode=result.scoring_mode,
+        provider=result.provider,
+        model_id=result.model_id,
+        schema_hash=result.raw.get("schema_hash", inputs.schema_hash),
+        warnings=sorted({w.code for w in result.warnings}),
+        attempts=result.attempts,
+        latency_ms=result.latency_ms,
+        probe=result.probe,
+    )
+    if result.status != OK:
+        base["status"] = result.status  # refused, schema_invalid: recorded, never repaired
+        return base, None
+    parsed = result.parsed
+    relation = parsed.get("relation") if isinstance(parsed, dict) else None
+    if not isinstance(relation, str):
+        base["status"] = "schema_invalid"
+        return base, None
+    base["relation"] = relation
+    if relation not in inputs.tree.relations:
+        base["status"] = STATUS_NOT_ALLOWED
+        return base, None
+    base["status"] = STATUS_OK
+    return base, {"relation": relation}
+
+
+def _contradictions_and_review(
+    store: Storage, inputs: TreeInputs, chain: TreeChain, rep: TreeSourceReport, run_id: str
+) -> None:
+    from .reader import read_relations
+
+    decisions = merge_decisions(read_relations(store, chain), [read_verdicts(store, inputs, chain.src)])
+    rep.contradictions = find_contradictions(labels_of(decisions), chain.src.n_concepts)
+    if inputs.tree.agent_review:
+        rep.review_batches = export_review(store, inputs, chain, run_id)
