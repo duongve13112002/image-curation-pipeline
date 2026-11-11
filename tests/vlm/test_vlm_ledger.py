@@ -170,7 +170,10 @@ def test_vlm_ledger_two_processes_never_exceed_the_budget(root: Path) -> None:
         out, err = p.communicate(timeout=120)
         assert p.returncode == 0, err.decode()[-800:]
         wins.append(int(out.decode().strip().splitlines()[-1]))
-    assert sum(wins) <= 7 and sum(wins) >= 1
+    # never more than the budget, and (R-A) a correct concurrent run spends all of it: 16 attempts, 7 units. The children
+    # retry a contended refusal and stop only at a spent budget; with two contenders no transient object can make
+    # that verdict false (see the settle in `CallLedger._admit`), so the sum is exact.
+    assert sum(wins) == 7
 
 
 def _sep() -> str:
@@ -218,21 +221,20 @@ def test_vlm_ledger_contention_is_retried_and_the_budget_is_not_declared_spent(r
     store = _PhantomStore(phantoms=3, rounds=1)
     slept: list[float] = []
     led = CallLedger(store, "vlm-budget", sleep=slept.append)
-    b = backend_of(root, 2, retries_max=2, backoff_s=0.5, jitter=0.5)
+    b = backend_of(root, 2, admission_max_tries=3, admission_pause_s=0.5)
     admission = led.admit(b, "r0", "request")
     assert admission.count == 1 and store.refusals == 1  # the first try was refused, the second admitted
-    assert (
-        len(slept) == 1 and 0.5 <= slept[0] <= 0.75
-    )  # backoff_s * attempt * (1 + jitter * spread), spread in [0, 1)
+    assert len(slept) == 1 and 0 < slept[0] <= 0.5  # uniform(0, pause_s * attempt), attempt 1
     assert led.count(b) == 1
 
 
 def test_vlm_ledger_the_pause_between_tries_is_bounded_and_differs_for_the_same_request_id(
     root: Path,
 ) -> None:
-    """N-5: the jitter comes from the random key of each refused object, by design. Every wait stays inside
-    `backoff_s * attempt * (1 .. 1 + jitter)`, and two admissions of the same request id do not wait alike."""
-    b = backend_of(root, 2, retries_max=3, backoff_s=0.5, jitter=0.5)
+    """N-5, R-A: the pause comes from the random key of each refused object, by design, and is a full jitter
+    `uniform(0, pause_s * attempt)` that does not depend on the provider's `retries.*` (here `backoff_s` is 0, as in
+    the CI profile that livelocked). Two admissions of the same request id do not wait alike."""
+    b = backend_of(root, 2, admission_max_tries=4, admission_pause_s=0.5, backoff_s=0.0, jitter=0.0)
     runs: list[list[float]] = []
     for _ in range(2):
         slept: list[float] = []
@@ -241,7 +243,7 @@ def test_vlm_ledger_the_pause_between_tries_is_bounded_and_differs_for_the_same_
             led.admit(b, "same-request-id", "request")
         assert len(slept) == 3  # four tries, a wait between two tries
         for attempt, delay in enumerate(slept, start=1):
-            assert 0.5 * attempt <= delay <= 0.5 * attempt * 1.5
+            assert 0 < delay <= 0.5 * attempt
         runs.append(slept)
     assert runs[0] != runs[1]  # a reproducible (request id, try) wait would make two processes collide again
 
@@ -250,13 +252,16 @@ def test_vlm_ledger_full_ledger_is_budget_exhausted_after_the_last_try_with_a_tr
     root: Path,
 ) -> None:
     store = _FlakyStore()
-    led = CallLedger(store, "vlm-budget", sleep=lambda s: None)
-    b = backend_of(root, 2, retries_max=2)
+    slept: list[float] = []
+    led = CallLedger(store, "vlm-budget", sleep=slept.append)
+    b = backend_of(root, 2, admission_max_tries=3, admission_pause_s=0.5)
     led.admit(b, "r0", "request")
     led.admit(b, "r1", "request")
     with pytest.raises(BudgetExhausted, match=r"at least 2 calls were found"):
         led.admit(b, "r2", "request")
     assert led.count(b) == 2 and len(store.objects) == 2  # every refused try removed its own object
+    # two pauses between three tries, then the settle pause before the budget is called spent (R-B)
+    assert len(slept) == 3 and 0 < slept[2] <= 0.5 * 4
 
 
 def test_vlm_ledger_lost_contention_with_room_left_is_a_ledger_error_not_budget_exhausted(root: Path) -> None:
@@ -264,10 +269,204 @@ def test_vlm_ledger_lost_contention_with_room_left_is_a_ledger_error_not_budget_
     declared spent; nothing is sent and nothing is spent."""
     store = _PhantomStore(phantoms=3)
     led = CallLedger(store, "vlm-budget", sleep=lambda s: None)
-    b = backend_of(root, 2, retries_max=1)
+    b = backend_of(root, 2, admission_max_tries=2)
     with pytest.raises(LedgerError, match=r"stayed contended after 2 admission tries"):
         led.admit(b, "r0", "request")
     assert store.refusals == 2
+
+
+class Rendezvous:
+    """TEST DOUBLE: `meet()` blocks until the other party has met too, once per generation. A party that waits longer
+    than `timeout` goes on alone, so a broken test never hangs; a green run never waits for it."""
+
+    def __init__(self, timeout: float = 20.0) -> None:
+        self._cond = threading.Condition()
+        self._waiting = 0
+        self._gen = 0
+        self._timeout = timeout
+
+    def meet(self) -> None:
+        with self._cond:
+            gen = self._gen
+            self._waiting += 1
+            if self._waiting >= 2:
+                self._waiting, self._gen = 0, self._gen + 1
+                self._cond.notify_all()
+                return
+            if not self._cond.wait_for(lambda: self._gen != gen, timeout=self._timeout):
+                self._waiting -= 1
+
+
+class _LockstepStore:
+    """TEST DOUBLE: a ledger store over a real one that makes two contenders do their FIRST try in lockstep: both
+    write before either lists, and both remove before either counts again (what a zero or equal pause produced on
+    CI). Later tries are free."""
+
+    def __init__(self, inner: StorageLedgerStore, wrote: Rendezvous, removed: Rendezvous) -> None:
+        self._inner, self._wrote, self._removed = inner, wrote, removed
+        self._writes = self._deletes = 0
+
+    def write_new(self, key: str, data: bytes) -> None:
+        self._inner.write_new(key, data)
+        self._writes += 1
+        if self._writes == 1:
+            self._wrote.meet()
+
+    def list_keys(self, prefix: str) -> Any:
+        return self._inner.list_keys(prefix)
+
+    def delete(self, key: str) -> None:
+        self._inner.delete(key)
+        self._deletes += 1
+        if self._deletes == 1:
+            self._removed.meet()
+
+    def read(self, key: str) -> bytes | None:
+        return self._inner.read(key)
+
+    def require_atomic_commit(self) -> None:
+        self._inner.require_atomic_commit()
+
+
+def test_vlm_ledger_two_contenders_that_refuse_each_other_in_lockstep_do_not_leave_the_last_unit_unspent(
+    posix_store: Storage, root: Path
+) -> None:
+    """R-A (CI window 16): budget 9, 8 spent, two ledgers (two processes) ask for the 9th call together and refuse each
+    other on their first try. Before the fix the pause was `backoff_s * try` (0 in that profile), so they went on in
+    lockstep, refused each other again on every try and ended as two `LedgerError` with 8 of 9 spent. Now each waits a
+    random, positive pause. The test makes the order of the pauses explicit: A's pause ends only when B has finished,
+    so B retries alone. Exactly one of them gets the 9th call and the ledger holds exactly 9."""
+    b = backend_of(root, 9, admission_max_tries=3, admission_pause_s=0.5, backoff_s=0.0, jitter=0.0)
+    inner = StorageLedgerStore(posix_store)
+    pre = ledger_of(posix_store)
+    for i in range(8):
+        pre.admit(b, f"pre{i}", "request")
+    wrote, removed, b_done = Rendezvous(), Rendezvous(), threading.Event()
+    slept: dict[str, list[float]] = {"A": [], "B": []}
+
+    def pause_of(name: str) -> Any:
+        def sleep(seconds: float) -> None:
+            slept[name].append(seconds)
+            if name == "A":
+                b_done.wait(timeout=30)  # B's pause is the shorter one: B retries first, alone
+
+        return sleep
+
+    leds = {
+        n: CallLedger(_LockstepStore(inner, wrote, removed), "vlm-budget", sleep=pause_of(n)) for n in "AB"
+    }
+    outcome: dict[str, str] = {}
+
+    def go(name: str) -> None:
+        try:
+            leds[name].admit(b, f"x{name}", "request")
+            outcome[name] = "admitted"
+        except (BudgetExhausted, LedgerError) as exc:
+            outcome[name] = type(exc).__name__
+        if name == "B":
+            b_done.set()
+
+    threads = [threading.Thread(target=go, args=(n,)) for n in "AB"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert outcome == {"A": "BudgetExhausted", "B": "admitted"}  # A: truly full once B holds the 9th call
+    assert pre.count(b) == 9
+    assert slept["A"] and slept["B"]  # both waited after the lockstep refusal ...
+    assert (
+        0 < slept["B"][0] <= 0.5 and 0 < slept["A"][0] <= 0.5
+    )  # ... for a positive pause within pause_s * try
+
+
+class _TransientStoreA:
+    """TEST DOUBLE (contender A of the R-B test): after its first write it meets B; `recounted` is set when A has
+    counted again after removing its own object."""
+
+    def __init__(self, inner: StorageLedgerStore, wrote: Rendezvous, recounted: threading.Event) -> None:
+        self._inner, self._wrote, self._recounted = inner, wrote, recounted
+        self.lists = 0
+
+    def write_new(self, key: str, data: bytes) -> None:
+        self._inner.write_new(key, data)
+        self._wrote.meet()
+
+    def list_keys(self, prefix: str) -> Any:
+        self.lists += 1
+        yield from self._inner.list_keys(prefix)
+        if self.lists == 2:  # the count after A removed its own object
+            self._recounted.set()
+
+    def delete(self, key: str) -> None:
+        self._inner.delete(key)
+
+    def read(self, key: str) -> bytes | None:
+        return self._inner.read(key)
+
+    def require_atomic_commit(self) -> None:
+        self._inner.require_atomic_commit()
+
+
+class _TransientStoreB(_TransientStoreA):
+    """Contender B: its object is still there while A counts again (it removes it only after A's count), and
+    `removed` is set once it is gone."""
+
+    def __init__(
+        self,
+        inner: StorageLedgerStore,
+        wrote: Rendezvous,
+        recounted: threading.Event,
+        removed: threading.Event,
+    ) -> None:
+        super().__init__(inner, wrote, recounted)
+        self._done = removed
+
+    def delete(self, key: str) -> None:
+        self._recounted.wait(30)
+        self._inner.delete(key)
+        self._done.set()
+
+
+def test_vlm_ledger_a_transient_object_of_a_contender_is_not_a_spent_budget(
+    posix_store: Storage, root: Path
+) -> None:
+    """R-B (CI window 16): budget 9, 8 spent, one try each. A refuses and counts again while B's object (written, about to
+    be removed) is still there: 9. Before the fix that was `BudgetExhausted`, which stops A's backend for the client's
+    life with a unit free. Now A settles (one more pause, then counts again): B's object is gone, 8, so A ends as a
+    `LedgerError` ("contended", no breaker). The pause hook makes the order explicit: A's settle waits for B's removal."""
+    b = backend_of(root, 9, admission_max_tries=1, admission_pause_s=0.5)
+    inner = StorageLedgerStore(posix_store)
+    pre = ledger_of(posix_store)
+    for i in range(8):
+        pre.admit(b, f"pre{i}", "request")
+    wrote, recounted, removed = Rendezvous(), threading.Event(), threading.Event()
+    settle: list[float] = []
+
+    def a_sleep(seconds: float) -> None:
+        settle.append(seconds)
+        assert removed.wait(30)  # the settle pause lasts until B's transient object is gone
+
+    a = CallLedger(_TransientStoreA(inner, wrote, recounted), "vlm-budget", sleep=a_sleep)
+    other = CallLedger(_TransientStoreB(inner, wrote, recounted, removed), "vlm-budget", sleep=lambda s: None)
+    seen: dict[str, str] = {}
+
+    def go(name: str, led: CallLedger) -> None:
+        try:
+            led.admit(b, name, "request")
+            seen[name] = "admitted"
+        except (BudgetExhausted, LedgerError) as exc:
+            seen[name] = type(exc).__name__
+
+    threads = [threading.Thread(target=go, args=(n, led)) for n, led in (("A", a), ("B", other))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert seen["A"] == "LedgerError" and seen["B"] == "LedgerError"
+    assert pre.count(b) == 8  # nothing was admitted and nothing was falsely declared spent
+    assert (
+        len(settle) == 1 and 0 < settle[0] <= 0.5 * 2
+    )  # the settle pause: uniform(0, pause_s * (max_tries + 1))
 
 
 class _PhantomStore:

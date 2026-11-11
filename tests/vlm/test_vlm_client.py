@@ -13,6 +13,7 @@ import itertools
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -398,6 +399,23 @@ def test_vlm_client_transient_statuses_are_retried_and_every_attempt_is_counted(
     assert rig.sleeps == [0.5, 1.0]  # backoff_s * attempt: injected sleep, nothing slept
 
 
+def test_vlm_client_the_exponential_backoff_shape_doubles_the_wait_of_each_retry(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """Item 5: with `retries.backoff_shape: exponential` the wait before retry n is `backoff_s * 2 ** (n - 1)`."""
+    d = make_double(OK_LLAMA)
+    d.script.extend([Reply(503, {"error": {"message": "busy"}})] * 3)
+    rig = main_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        tweak=tweak_backend("main", retries={"max": 3, "backoff_s": 0.5, "backoff_shape": "exponential"}),
+    )
+    assert result_of(rig.one()).attempts == 4
+    assert rig.sleeps == [0.5, 1.0, 2.0]  # linear would be 0.5, 1.0, 1.5
+
+
 @pytest.mark.parametrize(
     ("status", "error"), [(503, ProviderUnavailable), (500, ProviderUnavailable), (429, QuotaExhausted)]
 )
@@ -607,21 +625,38 @@ def test_vlm_client_a_retry_is_refused_when_it_would_pass_the_budget(
 def test_vlm_client_two_clients_on_one_storage_share_one_budget_while_running_together(
     rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
+    """Budget 9, two clients (two ledgers, as two processes) with 10 requests each: all 9 calls are spent, never more.
+
+    CI window 16 ended at 8 of 9. Three defects could do that, each guarded by its own deterministic test and by the
+    set-up here: R-A (contenders in lockstep refused each other on every try because the pause was 0 and the rig's
+    sleep never slept: this test uses the real `time.sleep` and an `admission.pause_s` above zero, and
+    `test_vlm_ledger_two_contenders_that_refuse_each_other_in_lockstep_...` forces the interleaving), R-B (a
+    contender's transient object was counted as a spent budget and stopped a client:
+    `test_vlm_ledger_a_transient_object_of_a_contender_is_not_a_spent_budget`) and R-C (an admitted attempt was
+    withheld by a budget trip: `test_vlm_client_an_admitted_request_is_sent_when_the_budget_itself_tripped_...`)."""
     d = make_double(OK_LLAMA)
-    rig = main_rig(rigs, root, posix_store, d, budget=9, tweak=tweak_backend("main", capability_probe=False))
-    other = rig.new_client()
+    rig = main_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        budget=9,
+        tweak=tweak_backend("main", capability_probe=False, admission={"max_tries": 6, "pause_s": 0.02}),
+    )
+    clients = [VlmClient(rig.settings, posix_store, sleep=time.sleep) for _ in range(2)]  # real pauses (R-A)
     results: list[list[Outcome]] = []
     try:
         threads = [
             threading.Thread(target=lambda c=c: results.append(c.run([req(i) for i in range(10)])))
-            for c in (rig.client, other)
+            for c in clients
         ]
         for t in threads:
             t.start()
         for t in threads:
             t.join(timeout=60)
     finally:
-        other.close()
+        for c in clients:
+            c.close()
     assert sum(o.sent for batch in results for o in batch) == 9 and d.count == 9 and rig.spent() == 9
 
 
@@ -1160,10 +1195,10 @@ class SlotGate:
                     gate.released.set()
                     gate.checked.wait(timeout=30)  # the fail-safe only: a green run never waits for it
 
-        def check(name: str) -> None:
+        def check(name: str, *, admitted: bool = False) -> None:
             after = gate.released.is_set() and threading.get_ident() != gate.holder
             try:
-                real_check(name)
+                real_check(name, admitted=admitted)
             except BaseException:
                 if after:
                     gate.checked.set()
@@ -1220,6 +1255,45 @@ def test_vlm_client_an_admitted_request_is_not_sent_when_another_slot_tripped_th
     assert second.error is first.error and second.attempts_sent == 0 and not second.sent
     assert d.count == 1  # the second request never left the client ...
     assert rig.spent() == 2  # ... but its admission was counted
+
+
+def test_vlm_client_an_admitted_request_is_sent_when_the_budget_itself_tripped_the_breaker_meanwhile(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R-C (CI window 16): budget 1, two slots. r0 takes the only unit; r1 finds none and trips the breaker with
+    `BudgetExhausted` before r0 reaches its post-admission check. r0 is inside the budget, so it is sent: the budget
+    is spent exactly (ledger 1, one send), not under-spent. Events decide the order, no clock."""
+    d = make_double(OK_LLAMA)
+    rig = main_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        budget=1,
+        tweak=tweak_backend("main", max_concurrency=2, capability_probe=False),
+    )
+    real_admit = rig.client._ledger.admit  # noqa: SLF001
+    first_done = threading.Event()
+
+    def admit(backend: Any, request_id: str, kind: str) -> Any:
+        admission = real_admit(backend, request_id, kind)  # only the winner returns; the loser raises
+        first_done.set()
+        deadline = time.monotonic() + 30  # fail-safe only: the loser trips the breaker at once
+        while not rig.client._stopped and time.monotonic() < deadline:  # noqa: SLF001
+            time.sleep(0.005)
+        return admission
+
+    monkeypatch.setattr(rig.client._ledger, "admit", admit)  # noqa: SLF001
+    outs = rig.client.run([req(0), req(1)])
+    won = [o for o in outs if o.error is None]
+    lost = [o for o in outs if o.error is not None]
+    assert first_done.is_set() and len(won) == 1 and len(lost) == 1
+    assert won[0].attempts_sent == 1 and d.count == 1 and rig.spent() == 1
+    assert isinstance(lost[0].error, BudgetExhausted) and lost[0].attempts_sent == 0
 
 
 @pytest.mark.parametrize("status", [401, 402, 403])

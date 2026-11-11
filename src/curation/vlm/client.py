@@ -246,8 +246,10 @@ class VlmClient:
         the backend for the client's life: its remaining requests are not sent and come back with that error and
         `attempts_sent` 0 (P2-1); every counted call is paid with budget, so none is spent on what cannot succeed.
         The breaker is read before every send, after admission too: a request that was admitted when another one
-        tripped it stays counted (no refunds, decision 121) but is not sent (N-4). Only an attempt that has already
-        passed that last check before the trip can still leave: at most one per backend slot.
+        tripped it for a *provider* reason (429, 401, 402, 403) stays counted (no refunds, decision 121) but is not
+        sent (N-4). A trip by the *budget* does not withhold it: an admitted attempt is inside the budget, so it is
+        sent (R-C). Only an attempt that has already passed that last check before the trip can still leave: at
+        most one per backend slot.
         A role whose probe failed does not send its other requests: they come back with the probe's error.
         An exception nobody planned for is that request's `UnexpectedFailure`, never an abort of the run."""
         outcomes: list[Outcome | None] = [None] * len(requests)
@@ -312,10 +314,16 @@ class VlmClient:
         secret = self._secrets.get(backend_name) if backend_name else None
         return UnexpectedFailure(f"{type(exc).__name__}: {redact_cut(str(exc), secret)}")
 
-    def _raise_if_stopped(self, backend_name: str) -> None:
+    def _raise_if_stopped(self, backend_name: str, *, admitted: bool = False) -> None:
+        """Raise `_Stopped` when the breaker has tripped for this backend.
+
+        `admitted` is the check made after the ledger counted the attempt. A spent budget does not withhold such an
+        attempt: by the ledger's proof it was admitted inside the budget (it may be the very call that used the last
+        unit), and the trip came from another request that found none left (R-C). A refusing provider (quota, key)
+        still withholds it: sending would only waste the counted call."""
         with self._lock:
             why = self._stopped.get(backend_name)
-        if why is not None:
+        if why is not None and not (admitted and isinstance(why, BudgetExhausted)):
             raise _Stopped(why)
 
     def _maybe_stop(self, backend_name: str, exc: VlmError) -> None:
@@ -556,9 +564,9 @@ class VlmClient:
                 attempts += 1
                 payload = json.dumps(built.body, ensure_ascii=False, allow_nan=False).encode("utf-8")
                 # Admission takes time (storage I/O) and a request in another slot may have tripped the breaker in
-                # the meantime. The attempt is counted (no refunds, decision 121) but it is not sent: it comes back
-                # unsent with the breaker's error (N-4).
-                self._raise_if_stopped(backend.name)
+                # the meantime. After a provider trip the attempt is counted (no refunds, decision 121) but not sent: it
+                # comes back unsent with the breaker's error (N-4). After a budget trip it is sent (R-C).
+                self._raise_if_stopped(backend.name, admitted=True)
                 tally.sent += 1  # counted by the ledger above; from here the attempt leaves the client
                 try:
                     resp = self._transport.post(
@@ -808,10 +816,11 @@ class VlmClient:
 
     @staticmethod
     def _delay(backend: BackendSettings, request_id: str, retry_no: int, floor: float) -> float:
-        """The wait before a retry: the linear backoff `backoff_s * retry_no` (or the server's `Retry-After` when it
-        is longer), spread by the profile's jitter. The spread is a hash of (request id, retry number): the same
-        request always waits the same, different requests and processes wait differently (no random source)."""
-        base = max(backend.backoff_s * retry_no, floor)
+        """The wait before a retry: the backoff of the profile's `retries.backoff_shape` (`BackendSettings.retry_backoff`:
+        linear `backoff_s * retry_no` or exponential `backoff_s * 2 ** (retry_no - 1)`), or the server's `Retry-After`
+        when that is longer, spread by the profile's jitter. The spread is a hash of (request id, retry number): the
+        same request always waits the same, different requests and processes wait differently (no random source)."""
+        base = max(backend.retry_backoff(retry_no), floor)
         digest = hashlib.sha256(f"{request_id}\x00{retry_no}".encode()).digest()
         spread = int.from_bytes(digest[:8], "big") / 2**64
         return base * (1.0 + backend.jitter * spread)

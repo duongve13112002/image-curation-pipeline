@@ -7,6 +7,8 @@ profile may still hold sentinels in a role this run does not use (`teacher`, `re
 from __future__ import annotations
 
 import ipaddress
+import math
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +31,7 @@ SECRET_HEADER_NAMES = frozenset(
 FALLBACK_POLICY = "structured_answer"  # protocol-bound: the only fallback the client implements (decision 53)
 PARAM_POLICY = "warn"  # protocol-bound: the only unsupported-field policy (decision 54)
 LOOPBACK_NAMES = frozenset({"localhost"})
+BACKOFF_SHAPES = ("linear", "exponential")  # protocol-bound: the shapes `retry_backoff` implements (T-012b)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +75,13 @@ class BackendSettings:
     )
     max_retry_after_s: float  # the longest Retry-After waited for; a longer one gives up without another send
     jitter: float  # fraction 0..1 added to every wait, derived from the request id (no random source)
+    backoff_shape: (
+        str  # `linear` (backoff_s * n) or `exponential` (backoff_s * 2 ** (n - 1)): see `retry_backoff`
+    )
+    admission_max_tries: int  # the ledger's tries per request when contenders refuse each other (R-A, R-B)
+    admission_pause_s: (
+        float  # upper bound of the random pause between two admission tries, times the try number
+    )
     thinking_off_wire: (
         Mapping[str, Any] | None
     )  # the body fragment that turns thinking off (anthropic, gemini, openai_generic); None for the template dialects
@@ -79,6 +89,18 @@ class BackendSettings:
     capability_probe: bool
     budget: int | None  # None: the profile holds a sentinel, every request is refused
     budget_sentinel: str | None
+
+    def retry_backoff(self, retry_no: int) -> float:
+        """The base wait before retry number `retry_no` (1, 2, ...), before `Retry-After` and the jitter.
+        `ldexp` is exact and never builds the huge integer `2 ** n`; `_backend` has refused a profile whose longest
+        wait does not fit a sleep, so this does not overflow."""
+        if self.backoff_shape == "exponential":
+            return math.ldexp(self.backoff_s, retry_no - 1)
+        if self.backoff_shape == "linear":
+            return self.backoff_s * retry_no
+        raise VlmConfigError(
+            f"vlm.backends.{self.name}.retries.backoff_shape: unknown shape {self.backoff_shape!r}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +183,13 @@ def _bool(config: Any, path: str) -> bool:
     value = _get(config, path)
     if not isinstance(value, bool):
         raise VlmConfigError(f"{path}: expected true or false, got {value!r}")
+    return value
+
+
+def _choice(config: Any, path: str, allowed: Sequence[str]) -> str:
+    value = _get(config, path)
+    if not isinstance(value, str) or value not in allowed:
+        raise VlmConfigError(f"{path}: expected one of {', '.join(allowed)}, got {value!r}")
     return value
 
 
@@ -339,7 +368,7 @@ def _backend(config: Any, name: str) -> BackendSettings:
         budget, sentinel = None, raw_budget.name
     else:
         budget = _int(config, budget_path, 0)
-    return BackendSettings(
+    backend = BackendSettings(
         name=name,
         provider=provider,
         base_urls=tuple(urls),
@@ -356,12 +385,32 @@ def _backend(config: Any, name: str) -> BackendSettings:
         retry_429_without_retry_after=_bool(config, f"{base}.retries.retry_429_without_retry_after"),
         max_retry_after_s=_number(config, f"{base}.retries.max_retry_after_s", 0),
         jitter=_fraction(config, f"{base}.retries.jitter"),
+        backoff_shape=_choice(config, f"{base}.retries.backoff_shape", BACKOFF_SHAPES),
+        admission_max_tries=_int(config, f"{base}.admission.max_tries", 1),
+        admission_pause_s=_number(config, f"{base}.admission.pause_s", 0, open_low=True),
         thinking_off_wire=_thinking_off_wire(config, base, provider, dialect),
         structured_max_tokens=_int(config, f"{base}.structured_max_tokens", 1),
         capability_probe=_bool(config, f"{base}.capability_probe"),
         budget=budget,
         budget_sentinel=sentinel,
     )
+    _check_longest_wait(backend, f"{base}.retries")
+    return backend
+
+
+def _check_longest_wait(backend: BackendSettings, path: str) -> None:
+    """Refuse a profile whose longest retry wait (the last retry, jitter at most doubling it) is more than a sleep can
+    take (`threading.TIMEOUT_MAX`, the platform's bound), so it fails at load and not as an `OverflowError` after the
+    first provider error. The exponential shape reaches it with a large `max`."""
+    try:
+        longest = backend.retry_backoff(max(backend.retries_max, 1)) * 2
+    except OverflowError:
+        longest = math.inf
+    if not longest <= threading.TIMEOUT_MAX:
+        raise VlmConfigError(
+            f"{path}: backoff_s {backend.backoff_s:g} with backoff_shape {backend.backoff_shape!r} and max "
+            f"{backend.retries_max} gives a wait no sleep can take (limit {threading.TIMEOUT_MAX:g} s)"
+        )
 
 
 def _has(config: Any, path: str) -> bool:

@@ -53,7 +53,27 @@ REFUSALS: list[tuple[str, Any]] = [
     ("vlm.backends.main.retries.jitter", 1.5),
     ("vlm.backends.main.retries.jitter", -0.1),
     ("vlm.backends.main.retries.jitter", Sentinel("design_required")),
-    ("vlm.backends.main.thinking_off_wire", {"type": "disabled"}),  # openai_compatible has no thinking object
+    ("vlm.backends.main.retries.backoff_shape", "quadratic"),
+    ("vlm.backends.main.retries.backoff_shape", "Linear"),
+    ("vlm.backends.main.retries.backoff_shape", None),
+    ("vlm.backends.main.retries.backoff_shape", 2),
+    ("vlm.backends.main.retries.backoff_shape", Sentinel("design_required")),
+    ("vlm.backends.main.admission.max_tries", 0),
+    ("vlm.backends.main.admission.max_tries", -1),
+    ("vlm.backends.main.admission.max_tries", 1.5),
+    ("vlm.backends.main.admission.max_tries", True),
+    ("vlm.backends.main.admission.max_tries", Sentinel("design_required")),
+    ("vlm.backends.main.admission.pause_s", 0),
+    ("vlm.backends.main.admission.pause_s", -0.1),
+    ("vlm.backends.main.admission.pause_s", float("nan")),
+    ("vlm.backends.main.admission.pause_s", float("inf")),
+    ("vlm.backends.main.admission.pause_s", True),
+    ("vlm.backends.main.admission.pause_s", "fast"),
+    ("vlm.backends.main.admission.pause_s", Sentinel("design_required")),
+    (
+        "vlm.backends.main.thinking_off_wire",
+        {"type": "disabled"},
+    ),  # the llama_server dialect switches thinking off by template kwarg, never by a fragment (R2-4)
     ("vlm.backends.main.thinking_off_wire", Sentinel("deploy_required")),
     ("vlm.backends.main.structured_max_tokens", Sentinel("design_required")),
     ("vlm.backends.main.structured_max_tokens", 0),
@@ -109,6 +129,10 @@ def test_vlm_settings_missing_keys_are_refused_not_defaulted(root: Path) -> None
         "vlm.backends.main.retries.retry_429_without_retry_after",
         "vlm.backends.main.retries.max_retry_after_s",
         "vlm.backends.main.retries.jitter",
+        "vlm.backends.main.retries.backoff_shape",
+        "vlm.backends.main.admission",
+        "vlm.backends.main.admission.max_tries",
+        "vlm.backends.main.admission.pause_s",
         "vlm.backends.main.thinking_off_wire",
         "vlm.backends.main.structured_max_tokens",
         "vlm.backends.main.dialect",
@@ -141,8 +165,10 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
             "retry_429_without_retry_after": False,
             "max_retry_after_s": 12.5,
             "jitter": 0.4,
+            "backoff_shape": "exponential",
         },
     )
+    cfg.set("vlm.backends.main.admission", {"max_tries": 7, "pause_s": 0.125})
     cfg.set("vlm.backends.main.structured_max_tokens", 77)
     cfg.set("vlm.backends.main.dialect", "vllm")
     cfg.set("vlm.backends.main.capability_probe", False)
@@ -157,10 +183,46 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     b = s.backends["main"]
     assert (b.timeout_s, b.max_concurrency, b.retries_max, b.backoff_s) == (7.5, 3, 4, 0.25)
     assert (b.retry_429_without_retry_after, b.max_retry_after_s, b.jitter) == (False, 12.5, 0.4)
+    assert (b.backoff_shape, b.admission_max_tries, b.admission_pause_s) == ("exponential", 7, 0.125)
     assert (b.structured_max_tokens, b.dialect, b.capability_probe, b.budget) == (77, "vllm", False, 3)
     assert b.base_urls == ("http://127.0.0.1:9/v1", "https://models.example.invalid/v1")
     assert dict(b.extra_headers) == {"x-team": "a"} and dict(b.extra_body) == {"k": [1, 2]}
     assert (s.ledger_folder, s.image_max_side, s.image_resample) == ("ledger-x", 333, "BICUBIC")
+
+
+def test_vlm_settings_the_backoff_shape_gives_linear_and_exponential_waits(root: Path) -> None:
+    """Item 5: `linear` is `backoff_s * n`, `exponential` is `backoff_s * 2 ** (n - 1)`; the profile chooses."""
+    cfg = dict_config(root).set("vlm.backends.main.retries.backoff_s", 0.5)
+    linear = build(cfg, root).backends["main"]
+    assert linear.backoff_shape == "linear"  # the example profiles' value
+    assert [linear.retry_backoff(n) for n in (1, 2, 3, 4)] == [0.5, 1.0, 1.5, 2.0]
+    exp = build(cfg.set("vlm.backends.main.retries.backoff_shape", "exponential"), root).backends["main"]
+    assert [exp.retry_backoff(n) for n in (1, 2, 3, 4)] == [0.5, 1.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize(
+    ("shape", "backoff_s", "retries_max", "ok"),
+    [
+        ("exponential", 1.0, 10, True),
+        ("exponential", 1.0, 2000, False),  # 2 ** 1999 seconds: no sleep can take it, refused at load
+        ("exponential", 0.0, 2000, True),  # a zero base never overflows
+        ("exponential", 1e300, 5, False),
+        ("linear", 1e308, 5, False),  # 5e308 is not finite
+        ("linear", 1.0, 2000, True),
+    ],
+)
+def test_vlm_settings_a_wait_no_sleep_can_take_is_refused_at_load(
+    root: Path, shape: str, backoff_s: float, retries_max: int, ok: bool
+) -> None:
+    cfg = dict_config(root)
+    cfg.set("vlm.backends.main.retries.backoff_shape", shape)
+    cfg.set("vlm.backends.main.retries.backoff_s", backoff_s)
+    cfg.set("vlm.backends.main.retries.max", retries_max)
+    if ok:
+        build(cfg, root)
+    else:
+        with pytest.raises(VlmConfigError, match=r"retries: backoff_s .* no sleep can take"):
+            build(cfg, root)
 
 
 def test_vlm_settings_cloud_backend_rules(root: Path) -> None:

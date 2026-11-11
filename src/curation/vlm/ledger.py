@@ -20,11 +20,23 @@ request whose write returned last. Its listing starts after that write and after
 admitted requests never remove their objects, so it counts at least all admitted requests; it was admitted, so that
 count is at most the budget. Concurrent requests may each see the others and all refuse near the limit. A refusal is therefore
 not final at once (P3-2): the refused request removes its own object, lists again and, while it has tries left, runs the whole protocol again
-(a new object, a new listing) up to `retries.max` more times with the profile's backoff and jitter, because the
+(a new object, a new listing) up to `admission.max_tries` tries in all, with a random pause in between, because the
 objects it saw may belong to requests that are being refused at this moment. Each try is a complete admission, so
-the proof above holds for every try. After the last try a request that still finds at least `budget` objects
-without its own gives up with `BudgetExhausted`, and one that keeps losing to contention with room left gives up
-with `LedgerError` (nothing was sent; the budget is not spent). Counting is conservative on purpose: a crash between the write and the send, a
+the proof above holds for every try.
+
+**Contention is not exhaustion (R-A, R-B).** The admission retry has its own profile block, `vlm.backends.<n>.admission`
+(`max_tries`, `pause_s`), apart from the provider's `retries.*`: a fast local server with `retries.max: 0` or
+`backoff_s: 0` must not switch contention handling off. The pause before try n is `uniform(0, pause_s * n)` (full
+jitter, drawn from the random token of the refused object): two contenders that refuse each other in lockstep
+must not wait alike, or they refuse each other on every try and the budget stays unspent although work is waiting
+(a zero or equal pause did exactly that on CI). A transient object of a contender (written, not yet removed) looks
+exactly like an admitted one, so a count at or above the budget after the last try is not yet proof that the budget
+is spent. The request waits one more such pause (bound `pause_s * (max_tries + 1)`) and counts again: only a count
+still at or above `budget` is `BudgetExhausted` (the client then stops the backend for its life); a lower count
+means contention and ends as `LedgerError` (nothing was sent; the budget is not spent). **Residual risk:** a third
+contender's transient object can still be in the settle count, so a client may stop early while a unit is free;
+that unit is then in the hands of live contenders, who spend it, but a client that holds the only remaining work
+stops without spending it. Counting is conservative on purpose: a crash between the write and the send, a
 refused request whose removal failed, and every retry count as calls; there are no refunds.
 
 The listing is linear in the calls made, so a very large budget makes every admission slower; a blocked design is
@@ -219,7 +231,8 @@ class CallLedger:
         payload = json.dumps({"request_id": request_id, "kind": kind, "backend": backend.name}).encode(
             "utf-8"
         )
-        tries = backend.retries_max + 1  # a try is a complete admission: write, list, count, keep or remove
+        # a try is a complete admission: write, list, count, keep or remove
+        tries = backend.admission_max_tries
         remaining = 0
         for attempt in range(1, tries + 1):
             key = f"{self.calls_prefix(backend)}/{uuid.uuid4().hex}"
@@ -239,8 +252,13 @@ class CallLedger:
             if not removed:  # the leftover counts as a call; another try would only leak one more object
                 break
             if attempt < tries:  # the objects left may belong to requests that are being refused right now
-                self._pause(backend, key, attempt)
-        if remaining >= backend.budget:  # still full after the last try: the budget is spent
+                self._pause(backend, key.rsplit("/", 1)[-1], attempt)
+        if (
+            remaining >= backend.budget
+        ):  # full after the last try: settle before calling the budget spent (R-B)
+            self._pause(backend, uuid.uuid4().hex, tries + 1)
+            remaining = self.count(backend)
+        if remaining >= backend.budget:
             raise BudgetExhausted(
                 f"vlm.budget_calls.{backend.name} is {backend.budget} and at least {remaining} calls were found for "
                 f"{backend.provider} model {backend.model_id!r} (all runs together, records of requests being "
@@ -248,18 +266,17 @@ class CallLedger:
             )
         raise LedgerError(
             f"the call ledger of {backend.provider} model {backend.model_id!r} stayed contended after {tries} "
-            f"admission tries (fewer than the budget of {backend.budget} calls were recorded): nothing was sent, "
-            "try again"
+            f"admission tries (fewer than the budget of {backend.budget} calls were recorded when it settled): "
+            "nothing was sent, try again"
         )
 
-    def _pause(self, backend: BackendSettings, key: str, attempt: int) -> None:
-        """The wait between two admission tries: the profile's backoff, spread by a jitter taken from the key of the
-        refused object. That key ends in a random (`uuid4`) token, so the wait is deliberately not reproducible from
-        the request id: two processes that admit the same request id at the same moment must not wait the same
-        time, and a hash of (request id, try) would give them the same wait. The jitter changes timing only, never
-        what is admitted or counted."""
-        spread = int(key.rsplit("/", 1)[-1][:16], 16) / 16**16
-        delay = backend.backoff_s * attempt * (1 + backend.jitter * spread)
+    def _pause(self, backend: BackendSettings, token: str, attempt: int) -> None:
+        """The wait after refused try `attempt`: `uniform(0, admission.pause_s * attempt)`, the fraction taken from a
+        random (`uuid4`) token, so the wait is deliberately not reproducible from the request id: two processes that
+        admit the same request id at the same moment must not wait the same time, and a hash of (request id, try) would
+        give them the same wait. It changes timing only, never what is admitted or counted."""
+        spread = int(token[:16], 16) / 16**16
+        delay = backend.admission_pause_s * attempt * spread
         if delay > 0:
             self._sleep(delay)
 
