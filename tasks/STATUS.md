@@ -21,7 +21,11 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
 
 ## PM defaults in force, awaiting the user's explicit confirmation
 
-None. The user answered every open proposal on 2026-11-10 (decisions 48 to 60).
+The user answered every proposal of 2026-11-10 (decisions 48 to 60). PM decisions pending user review, taken 2026-11-11 when approving the Step 0 plans of T-003b and T-006 + T-007 (both in progress):
+
+- **T-003b:** besides the per-scenario crawls, one scenario `composed_crawl` is built (one shuffled, augmented working copy with its own key), read from decision 86; side files of the gold set (five kinds of json, never opened) are copied only where a folder stays whole and unrenamed, because they may name the concept; every image gets an opaque name in a scenario that moves, mixes or adds files; own seeded generator instead of the standard `random` module; the gold fingerprint hashes every file; `Pillow==13.0.0` installed into the project `.venv`.
+- **T-006 + T-007:** new `files.status` value `unprocessed` (read failure, refused key, time limit, byte cap, worker crash: never a removal reason, later sent to review) and the columns `problem`, `decoder`, `flags`, plus `features.below_min_side`; new profile keys `integrity.decode_time_limit_s`, `integrity.max_file_bytes` (resource bounds, example 30 s and 256 MiB) and `paths.thumb_color` (example: composite on white, no colour-profile conversion; to be compared in experiment A8); packages numpy, pillow-heif, pyvips, opencv-python-headless into the project `.venv` after a wheel check; shard order is the backend's listing order and a `content_id` is decoded once per shard.
+- **Open follow-up (not started):** the storage layer's input view refuses file names that are legal on Linux (`?`, `:`, trailing dot, device names); S0 records such a file as `unprocessed`, never drops it; the layer needs its own task.
 
 ## Not questions for the user
 
