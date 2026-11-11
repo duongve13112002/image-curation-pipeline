@@ -114,3 +114,8 @@ Counts: assumption 9, documented 84, source-verified 9, experiment 4.
 | N104 | [Path containment: resolving links, Windows drive-less paths, junctions](N104-path-containment-and-links.md) | experiment | src/curation/profile/paths.py |
 | N105 | [Canonical JSON for the config hash](N105-canonical-json-for-hashing.md) | experiment | src/curation/profile/config.py |
 | N106 | [Hostile scalars: the integer string limit, non-finite floats, nesting](N106-hostile-scalars-and-int-limit.md) | experiment | src/curation/profile/yamlio.py |
+| N107 | [boto3 and botocore 1.44.0: what the client reads from the machine, pinned settings](N107-boto3-botocore-client-behaviour.md) | source-verified, experiment | src/curation/storage/object_store.py |
+| N108 | [pyarrow 26.0.1: tables over file-likes; why S3FileSystem is not the object backend](N108-pyarrow-s3-filesystem-limits.md) | documented, experiment | src/curation/storage/tables.py |
+| N109 | [moto 5.2.5 ThreadedMotoServer: a loopback S3 test double](N109-moto-threaded-server.md) | source-verified, experiment | tests/storage |
+| N110 | [S3 conditional writes (If-None-Match, If-Match)](N110-s3-conditional-writes.md) | documented | docs/storage-backends.md (open item) |
+| N111 | [os.replace, os.fsync and flock(2)](N111-os-replace-fsync-flock.md) | documented, experiment | src/curation/storage/posix.py, scratch.py |

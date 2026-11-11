@@ -208,13 +208,20 @@ def build_profile_spec() -> Obj:
                 probes=obj(range_get=Bool(), multipart_copy=Bool(), list_v2=Bool(), read_after_write=Bool()),
                 multipart=obj(threshold_mb=integer(min=1), part_mb=integer(FB, min=1)),
                 request_retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0)),
+                timeouts=obj(
+                    connect_s=number(DES, min=0, min_open=True), read_s=number(DES, min=0, min_open=True)
+                ),
             ),
             scratch=obj(
                 tier=enum("node_local", "pvc_rwx", sentinels=(FB,)),
                 path=Str(kind="data_path", sentinels=(DEP,)),
                 max_gb=number(DEP, min=0, min_open=True),
-                evict=text(),
+                evict=enum(
+                    "lru"
+                ),  # protocol-bound: docs/storage-backends.md section Interface (least recently used)
                 one_writer_per_file=Bool(),
+                claim_stale_s=number(DES, min=0, min_open=True),
+                claim_poll_s=number(DES, min=0, min_open=True),  # a waiter's wait between looks at a claim
             ),
             read=obj(
                 parallel_reads=integer(FB, min=1),
@@ -225,8 +232,11 @@ def build_profile_spec() -> Obj:
             write=obj(
                 commit=enum("manifest_last"),  # protocol-bound: contracts/README.md commit protocol
                 shard_target_mb=integer(FB, min=1),
-                key_prefix_spread=text(),
+                key_prefix_spread=enum("shard_id", "none"),
+                parallel_writes=integer(FB, min=1),
+                orphan_min_age_s=number(DES, min=0, min_open=True),
             ),
+            posix=obj(replace_retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0))),
             capabilities=enum("probed_at_start"),  # protocol-bound: docs/storage-backends.md section 2
         ),
         pvc=obj(

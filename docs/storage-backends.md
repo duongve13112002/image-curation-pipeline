@@ -5,9 +5,9 @@ Requirement R-025 (decision 15): the pipeline must work fast on a local SSD, on 
 ## Principles
 
 1. **Read each original once.** S0 and S1 read the raw images once and pack thumbnails into large sequential tar shards ([N045](note/N045-webdataset.md)); every later stage reads shards, Parquet and fp16 embedding files, never millions of small objects [P].
-2. **Two capability classes behind one layer.** `posix` (local SSD, NFS or PVC mount) and `object` (S3-compatible). Capabilities (rename, append, random write, server-side copy) are **probed at start** and recorded in the run; a stage that needs a missing capability stops with a clear message instead of falling back silently.
+2. **Two capability classes behind one layer.** `posix` (local SSD, NFS or PVC mount) and `object` (S3-compatible). Capabilities are **probed at start** and recorded in the run (`registry/storage/<run id>/<process id>.json`, one file per process, schema `storage_probe.v1`): `posix` probes `atomic_replace`, `append` and `random_write`; `object` probes `range_get`, `multipart_copy`, `list_v2`, `read_after_write` and `server_side_copy`. A probe the profile switches off (`storage.object.probes.<name>: false`) is recorded as `not_probed`; a stage that needs a missing or unprobed capability stops with its name and the backend (`CapabilityError`) instead of falling back silently. `server_side_copy` has no profile switch. The commit protocol needs `atomic_replace` (posix) or `read_after_write` (object).
 3. **Node-local scratch.** `storage.scratch` on local NVMe or an `emptyDir` ([N084](note/N084-k8s-emptydir.md)) holds the hot working set: the thumbnail shards being read and the embedding shards loaded into GPU memory. Scratch is lost when a Pod leaves its node, so every result is committed to the durable store before the stage is marked done.
-4. **Commit by manifest on object stores.** S3 updates a single key atomically but has no atomic update across keys ([N059](note/N059-s3-semantics.md)); a multi-file result is therefore written data first and a manifest object last (keys, sizes, checksums), and readers trust only keys listed in a manifest. This is the PM's design; common in table formats but not an official S3 recommendation ([N088](note/N088-manifest-commit-practice.md)). On `posix` use a temporary file and rename.
+4. **Commit by manifest on object stores.** S3 updates a single key atomically but has no atomic update across keys ([N059](note/N059-s3-semantics.md)); a multi-file result is therefore written data first and a state file last (the "manifest object": keys, sizes, sha256), and readers trust only keys listed in it. This is the PM's design; common in table formats but not an official S3 recommendation ([N088](note/N088-manifest-commit-practice.md)). On `posix` every file, the state file included, is written to a temporary name and renamed. Details, two writers and the interface: sections below.
 5. **The pipeline creates no views.** It writes the manifest only; the separate apply script ([execution](execution.md#apply-script-separate-decision-66-67)) copies, moves or quarantines files. On a POSIX volume a move is a rename; across volumes and on object storage it is copy then delete, using server-side copy where the store offers it (one call up to 5 GB; S3 has no rename, [N059](note/N059-s3-semantics.md)). Hardlinks and symlinks are not used.
 6. **Do not LIST every key serially.** Take the input list from an inventory (S3 Inventory: CSV, ORC or Parquet, daily or weekly, first report up to 48 hours, [N082](note/N082-s3-inventory.md)) or a user manifest; or list the folder prefixes in parallel (1,000 keys per page, [N059](note/N059-s3-semantics.md)).
 7. **Parallelism and key layout.** AWS documents at least 5,500 GET/HEAD and 3,500 write requests per second per prefix, no connection limit, and recommends parallel byte-range GETs ([N058](note/N058-s3-performance.md)); spread output keys over prefixes (by shard id) and back off on 503 Slow Down. S3-compatible vendors may differ (not read).
@@ -64,6 +64,122 @@ Decode is also CPU-bound, so the slower of the two limits S0 and S1 ([gpu-execut
 ## Storage benchmark (T-002b)
 
 On the real backend, measure with 1, 8, 32 and 128 parallel readers: sequential read MB/s of large files, small-file read rate, LIST rate, write and commit latency, and the first byte latency. Results set `read.parallel_reads`, `read.prefetch_shards`, `read.range_read_mb`, `write.shard_target_mb` and the choice between scratch caching and direct reads. Until then these are `fit_from_bench` sentinels, refused for a real run.
+
+## Layout, state file and commit (T-005a, built)
+
+Everything below `data_root` (a folder or `s3://bucket/prefix`) is a `/`-separated key; the same rules hold on Linux and Windows (`curation.storage.keys`): at most 1,024 bytes per key and 255 per component, none of `\ : < > " | ? *` or a control character, no trailing dot or space, no Windows device name (`CON`, `NUL`, `COM1`, ... with or without an extension), no two keys that differ only by case, and a full local path of at most 259 characters on Windows. A shard id is derived with `shard_id_for(*parts)` (32 hex digits); an original `relative_path` is never used as a key.
+
+| Key | Content |
+| --- | --- |
+| `shards/<shard>/<stage>/<attempt>/<name>` (`key_prefix_spread: shard_id`) or `shards/<stage>/<shard>/<attempt>/<name>` (`none`) | data files of one attempt; `<attempt>` is 32 random hex digits, unique per `ShardWriter` |
+| `registry/state/<stage>/<shard>.json` | the state file (`storage_state.v1`, [contracts](../contracts/README.md#commit-protocol)) written last |
+| `registry/storage/<run id>/<process id>.json` | capability probe record and counters of one process of the run (`storage_probe.v1`; `<process id>` is 32 random hex digits per `Storage.open`, so processes of one run never write the same key; the record also names `scratch_tier`, the TLS mode `disabled` / `certifi` / `ca_bundle` and the process id) |
+| `registry/probes/<run id>/<process id>/...` | probe scratch objects of that process, deleted when the probe ends, also when a probe is interrupted (each process cleans only its own prefix). **A process that is killed during the probe cannot clean up** and leaves its prefix: a few bytes on posix, up to about 10 MiB on object (the `multipart_copy` source and copy are 5 MiB + 1 byte each). Nothing reads them and nothing removes them automatically (the smaller change; a sweep of old prefixes was not built). Operator action: delete `registry/probes/` objects older than a day, or add a bucket lifecycle rule for that prefix |
+| `registry/clock/<32 hex>` | a marker written and deleted by `store.store_time()` to read the store's own clock; the sweep removes one that a killed process left once it is older than `orphan_min_age_s` |
+
+**Commit.** A writer writes every data file under its own attempt directory (each file atomically: temporary name and `os.replace` on `posix`, staged file and one upload on `object`), checks that each file is present with the size it wrote, then writes the state file as one atomic replace or PUT. Until that write, a reader sees the previous result (or none); after it, the new one. A reader and the resume check trust only listed keys. No lock, lock file or in-process state takes part.
+
+**Resume.** `resume_check` is done when `runtime.resume` is true, the state file parses, its `stage_hash` and `input_digest` equal the caller's, and every listed file exists with the listed size (one parallel size check per file on the read pool). **A size check does not detect a corruption that keeps the size.** `verify_shard` re-reads every listed file and compares size and sha256; run it on demand: an audit, an experiment, before a shard leaves the store (the apply script), after a copy, or when a store is suspected of silent corruption. It is not part of the resume path, so it costs nothing per start.
+
+### Two writers of one shard (decision 92)
+
+Two processes may run the same stage on the same shard (a restarted Pod while the old one lives; two nodes with overlapping work lists). The layer's contract:
+
+**Guaranteed**
+
+- Every writer writes only below its own attempt directory, so two writers never write the same data key.
+- The state file is written last, as one atomic single-key replace (posix) or PUT (object), so a reader never sees a partial state file.
+- The final state file is exactly one writer's complete file list: the one whose state write came last, never a mix of two lists.
+- Every file that list names exists with its recorded size and sha256 unless something outside the layer removed it (then the resume check reports `file_missing` or `size_mismatch`, and the shard is redone).
+- A writer killed after its data files and before its state file leaves the previous result (or none) and leaves orphans only below its own attempt directory.
+
+**Not guaranteed**
+
+- Which writer wins. The later state write wins; for same-input work the two results are equivalent, but their bytes and attempt ids differ.
+- That the work is not duplicated: both writers may run in full.
+- That the loser's files disappear at once. `sweep_orphans` removes them after `storage.write.orphan_min_age_s`; correctness never depends on the sweep.
+- Durable directory entries on Windows and on NFS (see the durability limits below).
+- Order against a **stale writer**: a writer that started with an older `stage_hash` (an older profile) and finishes last overwrites the state file of a newer one. A later resume check then reads a `stage_hash_mismatch` and redoes the shard: this costs work, never a mixed or corrupt result.
+
+**Open item (follow-up, not built).** A conditional put (S3 `If-None-Match: *` on create and `If-Match: <etag>` on replace) would let the second writer detect that a state file already exists. It is documented by AWS (<https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html>, [N110](note/N110-s3-conditional-writes.md)) but S3-compatible stores differ, and the posix backend has no equivalent without locks; the layer does not use it. If duplicated work becomes costly, a conditional put would be added behind a probed capability.
+
+### Orphan sweep
+
+`sweep_orphans(stage, shard)` deletes only (a) files below `<shard dir>/<32 hex attempt id>/` of an attempt that the committed state file does not name, and (b) `registry/state/<stage>/<shard>.json.<32 hex>.tmp` temporaries. It never follows a link (the posix backend does not list links, junctions included), never touches anything outside the data root or an input root, leaves a foreign file beside the attempt directories alone, and does nothing when the state file is unreadable. Emptied attempt directories are removed.
+
+**What it will not remove** (each rule is a test in `tests/storage/test_storage_sweep.py`):
+
+- **The attempt the state file names at the moment of deletion.** The state is read before the listing and read again immediately before each attempt's removal; a named attempt is skipped (a writer that committed during the sweep keeps its files).
+- **An attempt still progressing.** An attempt is aged as a whole by its newest file; it is kept as young while that file is younger than `storage.write.orphan_min_age_s`.
+- **The previous result while a reader may still read it.** An unnamed attempt may be a result that was just replaced, so it also ages from the state file's own modification time (the replace is the moment it was superseded), not from its files' old times.
+- **A young state temporary.**
+
+**The clock is the store's.** "Now" is read from the store itself (`store.store_time()` writes a marker, reads its modification time and deletes it; on posix that is the file system's clock, on object the server's `Last-Modified`), never from the machine that runs the sweep, so a node whose clock is hours ahead cannot make live files look old.
+
+**What `orphan_min_age_s` must exceed.** The longest gap between two files landing in one attempt (a slow upload or a slow producer, up to the last file and the state write that commits) **and** the longest time a reader may keep reading a result after a newer state file replaced it. The layer holds no heartbeat for a writer, so a gap longer than the age is a configuration error, not a detected one. **Check it from evidence:** every process's run record carries `counters.commit.max_gap_ms`, the longest gap (milliseconds, that process's monotonic clock) between two landed files of one attempt and between the last file and the state write; set `orphan_min_age_s` well above the largest value over the runs (the longest read of a superseded result is the caller's and is not measured). Correctness never depends on the sweep: a mistaken removal costs a redo through the resume check (`file_missing`), but the rules above exist so that it does not happen in normal operation.
+
+### Durability limits
+
+Data files are flushed (`fsync`) before their rename. The directory entry is flushed on Linux, and every directory the layer creates is flushed into its parent (proven by the next CI run; `not_run` on Windows, where it is not possible); **on Windows and on NFS the layer cannot make the rename itself durable** ([N111](note/N111-os-replace-fsync-flock.md)), so after a power loss the state file may be missing even though it was acknowledged: the shard is then redone. A reader still never sees a partial result.
+
+### Scratch (node-local cache)
+
+`storage.scratch` is a size-limited cache of verified copies (name = key, size and sha256) on the node's disk, evicted least-recently-used (`evict: lru`, by modification time, files in use are never evicted). Everything it knows is in files of its own folder; no in-process state decides anything.
+
+- **Claims.** A fill is claimed with an exclusively created claim file holding a random token. **Progress, not mere life, keeps a claim:** every `claim_stale_s / 3` a timer looks at the part file's modification time and refreshes the claim only if the part file was written since the last look (a fill writes it per block and touches it after every checksum chunk, `mark_progress`), and only while the claim still holds the owner's token. A waiter looks every `claim_poll_s`. A claim not refreshed for `claim_stale_s` belongs to a dead **or stalled** owner: the taker renames it away, checks that the token is the one it read and that the claim is still stale, and otherwise gives it back. The owner removes only a claim that still holds its own token. **An owner whose claim was taken notices before it publishes** (it re-reads the token) **and publishes with an exclusive hard link**, so it never replaces the new owner's result (`scratch.claims_lost` counts it); a takeover costs at most one repeated download. A slow fill that keeps progressing is never taken over. **`claim_stale_s` must be at least twice the longest time between two writes of a fill**: one ranged read of `read.range_read_mb` with its retries and backoff (`object.timeouts.read_s` times `request_retries.max + 1` plus the backoff), and one checksum chunk. A smaller value makes every owner look stalled and the fills repeat. Ages come from the scratch folder's own clock (a touched file), not the local one.
+- **Leases.** A lease holds an advisory lock (`flock` on Linux, delete sharing on Windows) while a file is in use.
+- **Quota.** `max_gb` counts cache entries, partial fills and staged uploads, all by real size (`os.stat` of each file, since Windows keeps a directory entry stale while a file is open for writing). A staged upload reserves each growth step before writing it, checks the total afterwards (another process may have reserved at the same moment) and rolls the step back when the limit is passed; then `QuotaError` names the key `storage.scratch.max_gb` and splits the bytes into cache entries and fills or uploads still running.
+- **Leftovers of dead processes.** A `.part` file not written for `claim_stale_s` and a `.stage` file that is also not held open are reclaimed and counted (`scratch.dead_reclaimed`) before a quota error is raised. **A staged upload is held open (and flocked on Linux) from its creation until it is discarded, through the whole upload with its retries and backoff**, so a live upload is never reclaimed; a killed process's handle ends with it. A `<name>.stale-<hex>` copy that a killed taker left is removed after `claim_stale_s` (`scratch.taker_leftovers_removed`).
+- **Paths.** On Windows a scratch or staging path that could pass 259 characters is refused when the cache is built (`StorageConfigError`).
+
+**Scratch claims and leases are a one-node cache mechanism. No durable result and no shard ownership depends on them**, and they are never shared as a lock between nodes: with `tier: pvc_rwx` (a folder shared between nodes) `one_writer_per_file` must be true ([N091](note/N091-nfs-close-to-open.md): weak coherence between clients).
+
+## Interface
+
+Import from `curation.storage`; a stage never imports `boto3`, never calls `os.replace` and never builds a scratch path. Settings come from the profile only: `StorageSettings.from_config(config)` validates the `storage` block and `runtime.resume` (a missing key, a sentinel, a wrong type or an out-of-range value raises `StorageConfigError` naming the key; the block of the backend that is not selected is not read).
+
+| Call | Arguments | Returns / effect | Errors |
+| --- | --- | --- | --- |
+| `Storage.open(settings, project_root, run_id)` | validated settings, project root, run id (one path component) | builds the backend, probes it under this process's own prefix, stores this process's probe record; the backend is closed again when probing or the record write fails; `store.process_id` names the process | `StorageConfigError` (settings, paths, key file, an environment that would redirect the client), `StorageKeyError`, `StorageError` (a probe could not clean up or the record could not be written) |
+| `Storage.close(run_id=None)` | optional run id | stores the final record with counters, stops pools and the client | |
+| `store.capabilities`, `store.require(name)` | capability name | the record; `require` stops unless `supported` | `CapabilityError` (name, backend, status `unsupported` / `not_probed` / `unknown`) |
+| `store.shard_writer(stage, shard, stage_hash, input_digest)` | stage name, shard id, config hash, digest of the inputs | `ShardWriter`, a context manager: `write_bytes`, `write_parquet`, `write_arrow`, `open(name)`; leaving the block commits; `.result` is the committed `ShardState` | `CommitError` (a file is missing or has another size: nothing became visible), `CapabilityError`, `StorageKeyError` |
+| `store.read_state(stage, shard)` | | `ShardState` or `None` | `StateFileError` for a malformed file or one larger than the size cap (checked before it is read) |
+| `store.resume_check(stage, shard, stage_hash, input_digest)` | | `ResumeVerdict(done, reason, state)`; reasons: `done`, `resume_disabled`, `no_state_file`, `invalid_state_file: ...`, `stage_hash_mismatch`, `input_digest_mismatch`, `file_missing: <key>`, `size_mismatch: <key>` | |
+| `store.verify_shard(state)` | a `ShardState` | `VerifyReport(ok, problems)` after re-hashing every file | |
+| `store.sweep_orphans(stage, shard)` | | `SweepReport(deleted, kept_young, skipped_reason)`; rules above; no `now` argument | `StateFileError` is reported as `skipped_reason`, not raised |
+| `store.store_time()` | | the store's own clock in seconds (marker written, read, deleted) | `StorageError` |
+| `store.read_listed(state, key)` | a listed key | whole file, checked against size and sha256 | `NotListedError`, `StorageError` |
+| `store.open_listed(state, key)` | a listed key | a seekable read-only file: a verified scratch copy (`read.cache: scratch`) or ranged reads (`direct`); close by leaving the block | `NotListedError`, `QuotaError`, `CapabilityError` (`range_get` on object), `ObjectNotFound`, `StorageError` (a listed file is gone or its size differs) |
+| `store.open_parquet(state, key)`, `store.read_arrow(state, key)` | a listed key | `pyarrow.parquet.ParquetFile` (context manager) or a table | as `open_listed` |
+| `store.prefetch(items, load)` | items, a loader | yields results in order with `read.prefetch_shards` loads in flight | the loader's |
+| `store.map_reads(fn, items)`, `store.map_writes(fn, items)` | | results in order on the bounded read / write pool (`parallel_reads`, `parallel_writes`) | the first failure |
+| `store.input_view(location)` | a path or `s3://` URI of an input root | read-only view: `read`, `read_range`, `stat`, `list_pages`, `open_reader` (no write, delete or copy call exists) | `StorageConfigError` |
+| `store.shard_target_bytes` | | `write.shard_target_mb` in bytes; a stage packs shards to this size | |
+
+**A stage must:** derive shard ids with `shard_id_for`; pass a `stage_hash` that changes with its configuration and model revision and an `input_digest` of its inputs; write every result through `shard_writer`; read results only through the state file's list; call `resume_check` before work and skip only on `done`; call `sweep_orphans` after a commit when it wants the space back; read inputs through `input_view`; stop on `CapabilityError` and report its text. **A stage must not:** pick a backend or branch on its name; write a file outside `shard_writer` and `open_writer` (which is for run-level tables); trust a file the state file does not list; delete or rewrite a committed attempt; write under an input root; rely on scratch for anything durable; catch `StorageError` to fall back to another way of storing.
+
+Not built here (later tasks): the stages, the curate command, the apply script (copy, move, quarantine) and the storage benchmark that fits the `fit_from_bench` values.
+
+## Object backend
+
+`boto3` with an explicit key file and no machine configuration. The client is built from `isolated_session()`: **every entry of botocore's session-variable table** (37 in botocore 1.44.0: profile, region, retry mode and attempts, defaults mode, certificate bundle, metadata-service settings, endpoint and checksum settings, and the rest) is rewritten so that it has no environment name and no config-file name, the shared config and credentials files are the null device, and the data loader searches only botocore's and boto3's own `data` folders (no `~/.aws/models`, no `AWS_DATA_PATH`). Two settings stay explicit literals in the client configuration: the retry mode `standard` with `total_max_attempts: 1` (the layer's own loop does the retrying; the number of attempts is a profile value) and `defaults_mode: legacy`; both are safety-bound, not deployment choices. An `SSLKEYLOGFILE` in the environment is **refused** with a `StorageConfigError`, because botocore would otherwise write the session's TLS keys to that file; `REQUESTS_CA_BUNDLE` and `AWS_CA_BUNDLE` are not read because `verify` is always given explicitly. A decoy test plants a home folder, a model folder, every variable of the table and the proxy and endpoint overrides and shows that none is used. Requests go to `storage.object.endpoint_url` only. Retries are the layer's own bounded loop (`request_retries.max`, doubling backoff from `backoff_s`; statuses 408, 429, 500, 502, 503 and 504 and connection errors), counted in the run record with a separate 503 counter. Timeouts are `timeouts.connect_s` and `read_s`. Uploads use one `put_object` below `multipart.threshold_mb` and multipart above it with `multipart.part_mb` parts (at least 5 MiB). Trailing request and response checksums are set to `when_required` (several S3-compatible stores reject them); the sha256 in the state file is the integrity check.
+
+**Key file.** The profile names a file (under `.secrets/`, decision 59); the code reads it only at run time and never logs it. No earlier document defined its format, so T-005a proposes (PM decision pending review) a UTF-8 JSON object: `{"access_key_id": "...", "secret_access_key": "...", "session_token": "..."}`; `session_token` is optional, unknown fields are refused, errors never echo content. Tests use owned dummy files under a temporary folder.
+
+**TLS.** `tls.verify: true` with `ca_bundle: null` trusts the bundle shipped with botocore (certifi), **not the operating system store**; a private CA goes into `ca_bundle` (a file path). `verify: false` disables verification and should be used only on a closed test network. The mode in force is written to every run record (`tls`: `disabled`, `certifi` or `ca_bundle`).
+
+**Lifecycle rule.** An interrupted multipart upload leaves parts that cost storage until aborted; the layer aborts its own uploads on failure, but a killed process cannot. Configure the bucket to abort incomplete multipart uploads after some days (an S3 lifecycle rule; the layer cannot set it).
+
+## Running against a real store (not_run so far)
+
+Every object-store test of the default suite uses `moto` in a loopback server, a **test double** of S3 (never a real store); the NFS, PVC and real S3-compatible paths are `not_run` until the user runs the real-store check. It commits a shard, resumes it, verifies it, lets a second writer replace it, sweeps the first attempt's orphans and deletes everything it wrote (keys under its own random stage name only). With a `ready` profile whose `storage` block selects the store (for `object`: `backend: object`, an `s3://bucket/prefix` `data_root`, endpoint, region, URL style, and a key file under `.secrets/` in the format above), run from the repository root:
+
+```
+CURATION_REAL_STORE_PROFILE=<profile.yaml> <project .venv python> -B tools/agent-workflow/test_slot.py -- <project .venv python> -m pytest tests/storage/test_real_store.py -q
+```
+
+On PowerShell set `$env:CURATION_REAL_STORE_PROFILE = '<profile.yaml>'` first. Without the variable the test is skipped as `not_run`. The module was dry-run once on a posix folder profile (1 passed); that is not evidence for a real store. Report the output, plus the store's vendor and version, so the PM can record it.
 
 ## Not verified
 

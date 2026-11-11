@@ -10,3 +10,34 @@ referencing==0.37.0
 rpds-py==2026.9.1
 attrs==26.1.0
 typing_extensions==4.16.0
+
+# Storage layer, runtime (T-005a): object backend client and Parquet/Arrow; Apache-2.0 (docs/note/N107, N108)
+boto3==1.44.0
+botocore==1.44.0
+s3transfer==0.19.3
+jmespath==1.1.0
+python-dateutil==2.9.0.post0
+urllib3==2.8.0
+six==1.17.0
+pyarrow==26.0.1
+
+# Storage layer, TEST ONLY (T-005a): moto is a labelled test double of an S3 store; never imported by src/curation
+moto==5.2.5
+Flask==3.1.3
+flask-cors==6.0.5
+Werkzeug==3.1.9
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+blinker==1.9.0
+click==8.5.1
+itsdangerous==2.2.0
+cryptography==50.0.2
+cffi==2.1.1
+pycparser==3.12
+requests==2.34.2
+responses==0.26.3
+certifi==2026.10.23
+charset-normalizer==3.5.2
+idna==3.20
+xmltodict==1.0.4
+py-partiql-parser==0.6.3

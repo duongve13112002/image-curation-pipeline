@@ -215,7 +215,7 @@
     "storage": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["data_root", "backend", "object", "scratch", "read", "write", "capabilities"],
+      "required": ["data_root", "backend", "object", "scratch", "read", "write", "posix", "capabilities"],
       "properties": {
         "data_root": {
           "anyOf": [
@@ -235,7 +235,8 @@
             "tls",
             "probes",
             "multipart",
-            "request_retries"
+            "request_retries",
+            "timeouts"
           ],
           "properties": {
             "endpoint_url": {
@@ -299,13 +300,22 @@
                 "max": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
                 "backoff_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]}
               }
+            },
+            "timeouts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["connect_s", "read_s"],
+              "properties": {
+                "connect_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+                "read_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+              }
             }
           }
         },
         "scratch": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["tier", "path", "max_gb", "evict", "one_writer_per_file"],
+          "required": ["tier", "path", "max_gb", "evict", "one_writer_per_file", "claim_stale_s", "claim_poll_s"],
           "properties": {
             "tier": {"anyOf": [{"enum": ["node_local", "pvc_rwx"]}, {"enum": ["fit_from_bench"]}]},
             "path": {
@@ -315,8 +325,10 @@
               ]
             },
             "max_gb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
-            "evict": {"type": "string", "minLength": 1},
-            "one_writer_per_file": {"type": "boolean"}
+            "evict": {"enum": ["lru"]},
+            "one_writer_per_file": {"type": "boolean"},
+            "claim_stale_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+            "claim_poll_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
           }
         },
         "read": {
@@ -333,11 +345,29 @@
         "write": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["commit", "shard_target_mb", "key_prefix_spread"],
+          "required": ["commit", "shard_target_mb", "key_prefix_spread", "parallel_writes", "orphan_min_age_s"],
           "properties": {
             "commit": {"enum": ["manifest_last"]},
             "shard_target_mb": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
-            "key_prefix_spread": {"type": "string", "minLength": 1}
+            "key_prefix_spread": {"enum": ["shard_id", "none"]},
+            "parallel_writes": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
+            "orphan_min_age_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+          }
+        },
+        "posix": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["replace_retries"],
+          "properties": {
+            "replace_retries": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["max", "backoff_s"],
+              "properties": {
+                "max": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
+                "backoff_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]}
+              }
+            }
           }
         },
         "capabilities": {"enum": ["probed_at_start"]}
