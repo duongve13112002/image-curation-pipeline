@@ -218,6 +218,13 @@ Configuration impact: one new key, `near_duplicates.transforms[].resample` (and 
 
 **Checks (final bytes).** `tests/ground_truth` with `-n 2` as CI runs it: `213 passed, 1 skipped in 34.90s`. `tests/profile` once: `870 passed, 2 skipped in 82.14s`. `tools/ci/tests` once, separate call: `210 passed in 38.41s`. After two format-only edits, `test_gt_transforms.py` and `test_gt_config.py`: `147 passed in 24.77s`. `ruff check src tests tools/ci/tests/test_workflow_and_assert.py`: `All checks passed!`. `ruff format --check` (ground_truth, profile, their tests, the CI test): `53 files already formatted` (a first run reported 2 files to reformat; fixed with Edit, then clean). Mutants of the changed lines on a scratch copy (`.tmp/T-003b/mutants_turn3.json`): R1 filter ignored, R2 constant name recorded, R3 preflight check skipped, R4 case-folded lookup: 4 killed, 0 survived. `not_run`: the CI workflow itself (runs on GitHub; no push), Linux.
 
+## Review record (PM, 2026-11-11)
+
+Ordinary risk (a test-data builder: no process lifecycle, no authorization, the gold set is read only): one reviewer that did not write the change, plus the PM's read of the report and the checks.
+
+- **Review of `main..6e8133a`: PASS** (Gemini 3.8 Flash high, reading only, 7 points: gold read-only and containment, no answer leak, key rows, determinism and resume, configuration, no hand-written rules, tests). One non-blocking finding, P4: transformed copies carry `annotator` = `user` while the contract sentence said `builder` for construction rows. PM check: the code and `tests/ground_truth/test_gt_composed.py` agree with each other and the choice is sound (the tags of a copy are the user's; `label_certainty` marks the construction), so the contract sentence was corrected, not the code. Full text: `.tmp/T-003b/gemini-review.md` (PM scratch).
+- **Accepted.** `not_run`: Linux (next CI run), the real gold set (T-014), an object store, junction refusal without a privileged token.
+
 ## Handoff
 
 - **Current status:** T-003b complete for phases 1-3 plus turn 3; `tests/ground_truth` 213 passed, 1 skipped; `tests/profile` 870 passed, 2 skipped; `tools/ci/tests` 210 passed; ruff, format and mypy clean; 14 of 14 mutants killed over both turns; nothing committed.
