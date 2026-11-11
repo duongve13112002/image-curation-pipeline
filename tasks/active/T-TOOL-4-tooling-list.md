@@ -32,6 +32,7 @@ None of these blocks the pipeline. Items marked **guard** or **delete** change a
 - C8. The worker PreCompact hook rewrites the `AUTO PROGRESS` section of a task file from a reviewer's session when reviewer and developer share a worktree (seen in T-005a).
 - C9. `cli_worker.py`: the job-number lookup (`job_dir.glob`) swallows a listing error.
 - C10. Temp trees a Codex job creates on Windows are owned by the Codex sandbox account (`windows_sandbox: elevated`, `tools/agent-workflow/codex_profiles.json:6`), so the user's account is denied access and only an administrator shell removes them (seen: three pytest base temps of the T-TOOL-1 review; the user removed them by hand on 2026-11-11). The job must leave no temp tree behind: it removes what it created before it ends, or the launcher removes it through the same sandbox identity (assumption to verify in the installed Codex: `codex sandbox` runs as that account). The sandbox mode is not loosened.
+- C11. `decisions_applied.py check` accepts an `applied:` path that exists only because it is Git-ignored on the machine running the check (decision 119 named `.tmp/pm-state/pm-continuation.md`: clean locally and in the pre-push lint, red in CI window 13); a marker must name a file tracked by Git (or present in the commit being checked).
 
 ## D. Guards and deletion paths (high-risk part)
 
