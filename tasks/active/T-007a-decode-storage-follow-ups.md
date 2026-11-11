@@ -394,6 +394,14 @@ No new profile key. `integrity.max_image_pixels` (existing) now also decides whe
 - **What the next agent must do:** the PM decides the T-035 list item; a Linux CI run settles the `func` spelling (turn the `assumption` in N125 into an experiment or fix the comparison if the pin goes red).
 - **What must not be repeated:** taking one build's observation (here MSVC's `func` spelling) as the general fact; classing a library's own spelling as `protocol-bound`; claiming "never silently" for a case a probe did not cover.
 
+## Review record (PM, 2026-11-11)
+
+- **Review of `5c96fb1`:** Claude Opus high with probes: PASS (37 kill points with a real child process, a two-process race of 4,140 calls, 26 `open_writer` spellings, three mutants killed); findings F1 (plausible P2), F2 to F4 (P3), F5 and F6 (P4). Gemini high, static: PASS, the F1 point as a P3. Texts: `.tmp/T-007a/claude-review.md`, `.tmp/T-007a/gemini-review.md` (PM scratch).
+- **Round 1 (`07e11cf`):** F1 to F6 fixed in one attempt; delta retest by the Claude reviewer: PASS (nine bypass attempts on the OpenCV guard in fresh interpreters, two profiles in one process, the earlier files through a real worker; `tests/stages` 287 passed, 1 skipped). Text: `.tmp/T-007a/claude-retest1.md`.
+- **Corrected by the PM at acceptance (R1-1, P3):** three sentences attributed "one pass per source at a time" to decision 92; they now call it a PM rule pending user review.
+- **Follow-ups, not blocking:** R1-2 (P4) the guard records a new limit when `cv2` is removed from `sys.modules` and imported again (`opencv_guard.py:52`; nothing in the repository does it); R1-3 (P4) no test for the path that delivers a worker's start error (`_drain_start_failure`; the reviewer's mutant survived); R1-4 (P4) `docs/execution.md:30` leaves out that a listing that only loses whole shards keeps the old index when the pass is killed; F3 two passes over one source at the same time (for T-035).
+- **`not_run`:** Linux and Python 3.11 (CI window 12; the Linux spelling of the OpenCV function name and of the failed expression are assumptions until then), a real object store.
+
 ## AUTO PROGRESS 2026-11-11T13:28:04+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev):
