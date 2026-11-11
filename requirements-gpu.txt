@@ -46,6 +46,12 @@ markdown-it-py==4.3.0
 mdurl==0.1.2
 truststore==0.10.5
 
-# TOPIQ-NR (image quality, slot `iqa`): NOT listed yet. `pyiqa==0.1.6.2` was installed with `--no-deps` for reading only;
-# it declares `opencv-python` (the GUI build; this project has `opencv-python-headless`, one `cv2` only). The proposal for
-# how `iqa` gets its dependencies is in tasks/active/T-008-s2-gpu-pass.md under "## Build" and waits for the PM's answer.
+# TOPIQ-NR (image quality, slot `iqa`, decisions 124, 129, 130). Two packages are installed WITH `--no-deps`, so they cannot be
+# lines of this file (pip applies `--no-deps` to the whole command): their declared requirements pull heavy optional packages
+# that the TOPIQ-NR path never imports (docs/note/N132-pyiqa-0-1-16-topiq-nr-path.md). Everything the path imports is already
+# above (torch, torchvision, timm, huggingface_hub, tqdm) or in requirements-cpu.txt (numpy, Pillow, PyYAML, requests,
+# opencv-python-headless). The PM ran, into the project .venv only:
+#   python -m pip install --no-deps pyiqa==0.1.16 facexlib==0.3.0
+# (pyiqa's code is PolyForm-Noncommercial-1.0.0, its weights cc-by-nc-sa-4.0: accepted for this research project, decision 129;
+# `facexlib` is imported at module level by pyiqa's TOPIQ module and used only for face models, which this pass never loads.)
+# `gpu_pass.heads.iqa.enabled: false` removes the need for both packages.

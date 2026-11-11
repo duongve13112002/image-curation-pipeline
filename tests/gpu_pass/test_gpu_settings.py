@@ -188,6 +188,60 @@ def _refuse(values: dict[str, Any], key: str) -> None:
     assert key in str(caught.value), str(caught.value)
 
 
+def _download_block(values: dict[str, Any]) -> dict[str, Any]:
+    block: dict[str, Any] = values["model_store"]["download"]
+    return block
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["http://hub.example", "http://10.0.0.5:8080", "http://127.0.0.1.example.org", "http://[2001:db8::1]"],
+)
+def test_a_token_file_with_a_plain_http_remote_endpoint_is_refused(root: Path, endpoint: str) -> None:
+    # review F4: the token would travel in clear text
+    values = gp_values(root)
+    _download_block(values).update(hub_endpoint=endpoint, token_key_file=".secrets/x.key")
+    _refuse(values, "clear text")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://hub.example",
+        "http://127.0.0.1:9",
+        "http://localhost:8080",
+        "http://[::1]:80",
+        "http://127.8.8.8",
+    ],
+)
+def test_a_token_file_is_allowed_with_https_or_a_loopback_endpoint(root: Path, endpoint: str) -> None:
+    values = gp_values(root)
+    _download_block(values).update(hub_endpoint=endpoint, token_key_file=".secrets/x.key")
+    assert GpuPassSettings.from_values(values).download.token_key_file == ".secrets/x.key"
+
+
+def test_a_plain_http_remote_endpoint_without_a_token_is_still_allowed(root: Path) -> None:
+    values = gp_values(root)
+    _download_block(values).update(hub_endpoint="http://mirror.example", token_key_file=None)
+    assert GpuPassSettings.from_values(values).download.hub_endpoint == "http://mirror.example"
+
+
+@pytest.mark.parametrize(
+    ("stale", "poll", "wait", "ok"),
+    [(60, 1, 61.5, True), (60, 1, 61, False), (60, 1, 60, False), (10, 0.5, 600, True), (300, 2, 8, False)],
+)
+def test_the_wait_timeout_must_exceed_the_stale_time_plus_a_poll(
+    root: Path, stale: float, poll: float, wait: float, ok: bool
+) -> None:
+    # a waiter that gives up before a dead owner's claim can be taken over would never take it over
+    values = gp_values(root)
+    _download_block(values)["claim"] = {"stale_s": stale, "poll_s": poll, "wait_timeout_s": wait}
+    if ok:
+        assert GpuPassSettings.from_values(values).download.claim_wait_timeout_s == wait
+    else:
+        _refuse(values, "must exceed claim.stale_s + claim.poll_s")
+
+
 def _with(root: Path, path: str, value: Any) -> dict[str, Any]:
     values = gp_values(root)
     cur: Any = values
@@ -253,6 +307,12 @@ REFUSALS: list[Any] = [
     ("models.siglip2-so400m.input.std", ["a", "b", "c"], "std"),
     ("models.topiq-nr.metric", None, "metric"),
     ("models.topiq-nr.input.size", 12, "input.size"),  # resize none takes no size
+    (
+        "models.topiq-nr.input.mean",
+        [0.5, 0.5, 0.5],
+        "pyiqa_metric",
+    ),  # the metric normalises inside, input in [0, 1]
+    ("models.topiq-nr.input.std", [0.5, 0.5, 0.5], "pyiqa_metric"),
     ("paths.cache_dir", None, "paths.cache_dir"),
     ("paths.cache_dir", "", "paths.cache_dir"),
     ("models.siglip2-so400m.source", "ftp", "source"),

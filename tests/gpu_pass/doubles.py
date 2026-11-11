@@ -24,6 +24,8 @@ from curation.gpu_pass.settings import ModelSpec
 NSFW_LABELS = ("neutral", "low", "medium", "high")
 WATERMARK_LABELS = ("clean", "watermark")
 
+# how long an injected hang blocks; a test that ends a hang asserts that it ended in well under this
+HANG_S = 600.0
 _RUNS: Counter[str] = Counter()  # per process: model id -> number of `run` calls
 _LOCK = threading.Lock()
 
@@ -114,7 +116,7 @@ class DoubleAdapter:
             if plan.crash_on_run == number:
                 os._exit(3)
             if plan.hang_on_run == number:
-                time.sleep(600)
+                time.sleep(HANG_S)
         if self._spec.adapter in ("siglip2_vision", "torchscript_descriptor"):
             assert self._spec.output_dim is not None
             out = np.stack([vector_of(a, self._spec.output_dim) for a in batch])

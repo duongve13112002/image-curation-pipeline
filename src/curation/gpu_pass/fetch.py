@@ -5,50 +5,61 @@ loopback fake hub (`tests/gpu_pass/fake_hub.py`):
 
 - the source is the registry's: `{hub_endpoint}/{repository}/resolve/{revision}/{file}` for a Hugging Face model (the
   revision must be a full commit hash, a branch name is not a pin) or the pinned file URL; nothing else is ever asked;
-- the Hugging Face token goes only to the host of the first request and is dropped on a redirect to another host (the
-  hub's CDN), as `huggingface_hub` does ([N133](../../../docs/note/N133-model-download-protocol.md)); a scheme downgrade is refused;
-- bytes go to `<file>.part-<token>`; the file gets its final name by one atomic rename, and only after its size and
-  SHA-256 equal the registry's. A file that fails is deleted, never installed; a file that is already there is never
-  downloaded again and never overwritten;
-- several processes or machines (decision 92): the final file appears only verified, so correctness never depends on a
-  lock. A `<file>.claim` (created with `O_EXCL`) only avoids duplicate work; a claim or part file untouched for
-  `claim.stale_s` belongs to a dead owner and is taken over (at worst two owners download the same bytes);
-  a dead owner's partial file is adopted by rename and resumed with an HTTP `Range` request;
+- the Hugging Face token goes only to the host of the first request, only over https (or to a loopback host), and is
+  dropped on a redirect to another host (the hub's CDN), as `huggingface_hub` does
+  ([N133](../../../docs/note/N133-hub-file-download-protocol.md)); a scheme downgrade is refused;
+- bytes go to `<file>.part-<token>`. Before the part gets its final name its size and SHA-256 are read back FROM DISK
+  and must equal the registry's, and after the rename the installed file is checked again: the installed bytes are the
+  bytes that were hashed, not the stream that was received. A file that fails is deleted, never installed; a file
+  that is already there is never downloaded again and never overwritten;
+- several processes or machines (decision 92): correctness never depends on a lock, because only a file that passed
+  the disk check is installed. A `<file>.claim` (created with `O_EXCL`, holding the owner's token) only avoids
+  duplicate work. The owner refreshes the claim and its part from a heartbeat THREAD for the whole of its work
+  (connect, reads, backoff, hashing), so a slow live transfer stays fresh; a claim not refreshed for `claim.stale_s`
+  belongs to a dead owner. A waiter takes it over by renaming it to a name only it knows and checking the renamed
+  file (never "check the path, then delete the path"), and adopts only the part that the taken-over claim names
+  (`<file>.part-<token in that claim>`), resuming it with an HTTP `Range` request. At worst two owners download the
+  same bytes;
 - the token is read only here, from the key file the profile names, and never appears in a message or log line."""
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import logging
 import os
 import re
 import secrets
 import ssl
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
 
 from curation import fspath
+from curation.profile.paths import secret_may_travel
 
-from .artifacts import HASH_BLOCK, inspect_file
+from .artifacts import inspect_file, sha256_of_open_file
 from .errors import ArtifactError
 from .settings import ArtifactFile, DownloadSettings, ModelSpec
 
 LOG = logging.getLogger("curation.gpu_pass.modelstore")
 PART_INFIX = ".part-"  # protocol-bound: `<file>.part-<owner token>`
 CLAIM_SUFFIX = ".claim"  # protocol-bound: `<file>.claim`
+SEIZED_INFIX = ".seized-"  # protocol-bound: a claim renamed to a name only the seizing process knows
 MAX_REDIRECTS = 8  # protocol-bound: a bound on redirect chains
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})  # protocol-bound: HTTP statuses that say "try again"
 REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})  # protocol-bound
-HEARTBEAT_FRACTION = 4  # an owner refreshes its claim at least this many times per `claim.stale_s`
+HEARTBEAT_FRACTION = 4  # safety-bound: the heartbeat period is `claim.stale_s` over this, so a waiter sees at least 3 missed beats
 _REPO_ID = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*"
 )  # protocol-bound: `owner/name`
 _COMMIT = re.compile(r"[0-9a-f]{40}")  # protocol-bound: a Hugging Face commit hash
+_OWNER_TOKEN = re.compile(
+    r"[0-9a-f]{16}"
+)  # protocol-bound: the shape of `secrets.token_hex(8)`, checked before a
+# token read from a claim file is used to build a path
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+|\*)")  # protocol-bound: RFC 9110 Content-Range
 
 
@@ -149,14 +160,15 @@ def _shown(url: str) -> str:
 def _open(
     url: str, token: str | None, start: int, cfg: DownloadSettings
 ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
-    """GET with redirects. The token is sent only while the request stays on the first request's origin."""
+    """GET with redirects. The token is sent only while the request stays on the first request's origin, and only
+    where a secret may travel (https, or a loopback host)."""
     first, current = url, url
     for _ in range(MAX_REDIRECTS + 1):
         conn, target = _connect(current, cfg)
         headers = {"Accept-Encoding": "identity", "User-Agent": "image-curation-pipeline"}
         if start > 0:
             headers["Range"] = f"bytes={start}-"
-        if token is not None and _same_origin(first, current):
+        if token is not None and _same_origin(first, current) and secret_may_travel(current):
             headers["Authorization"] = f"Bearer {token}"
         try:
             conn.request("GET", target, headers=headers)
@@ -194,26 +206,12 @@ def _refuse_status(status: int, url: str, sent_token: bool) -> ArtifactError:
     return ArtifactError(f"{shown}: unexpected HTTP {status}")
 
 
-def _sha256_of_part(path: Path, upto: int) -> Any:
-    digest = hashlib.sha256()
-    remaining = upto
-    with open(path, "rb") as handle:
-        while remaining > 0 and (block := handle.read(min(HASH_BLOCK, remaining))):
-            digest.update(block)
-            remaining -= len(block)
-    return digest
-
-
 def _transfer(
-    url: str,
-    token: str | None,
-    entry: ArtifactFile,
-    part: Path,
-    cfg: DownloadSettings,
-    beat: Callable[[], None],
+    url: str, token: str | None, entry: ArtifactFile, part: Path, cfg: DownloadSettings
 ) -> tuple[int, int]:
-    """One attempt: resume `part` if it has bytes, receive the rest, verify. Returns (bytes received, resumed from).
-    Raises `_Retry` for a failure that the partial file survives, `ArtifactError` for everything else."""
+    """One attempt: resume `part` if it has bytes, receive the rest. Returns (bytes received, resumed from). The
+    bytes are verified by the caller, from disk. Raises `_Retry` for a failure that the partial file survives,
+    `ArtifactError` for everything else."""
     try:
         start = part.stat().st_size
     except FileNotFoundError:
@@ -234,7 +232,7 @@ def _transfer(
             raise _Retry(f"HTTP {status}")
         if status == 416:
             if start == entry.size_bytes:
-                pass  # the whole file is already there: only the verification below remains
+                pass  # the whole file is already there: only the verification of the caller remains
             else:
                 part.unlink(missing_ok=True)
                 raise _Retry("HTTP 416 for a partial file: restarting from zero")
@@ -260,7 +258,6 @@ def _transfer(
                 raise ArtifactError(
                     f"{_shown(url)}: the server announces {announced} bytes, the registry's size leaves {entry.size_bytes - start}"
                 )
-        digest = _sha256_of_part(part, start) if start > 0 else hashlib.sha256()
         received = 0
         total = start
         if status != 416:
@@ -280,19 +277,19 @@ def _transfer(
                             f"{_shown(url)}: more bytes than the registry's size ({entry.size_bytes})"
                         )
                     out.write(block)
-                    digest.update(block)
                     received += len(block)
-                    beat()
         if total < entry.size_bytes:
             raise _Retry(f"the body ended after {total} of {entry.size_bytes} bytes")
-        if digest.hexdigest() != entry.sha256:
-            part.unlink(missing_ok=True)
-            raise ArtifactError(
-                f"{_shown(url)}: the downloaded bytes do not match the registry's SHA-256 (the file was discarded, never installed)"
-            )
         return received, resumed_from
     finally:
         conn.close()
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        return None
 
 
 def _try_claim(path: Path) -> str | None:
@@ -308,12 +305,72 @@ def _try_claim(path: Path) -> str | None:
     return token
 
 
-def _release_claim(path: Path, token: str) -> None:
+def _seize(claim: Path) -> Path | None:
+    """Move the claim to a name only this process knows. The rename is atomic, so of several processes that act on
+    the same path at most one gets the file; the others get None. What was seized is looked at AFTER the move, never
+    assumed from an earlier look at the path."""
+    target = claim.with_name(f"{claim.name}{SEIZED_INFIX}{secrets.token_hex(8)}")
     try:
-        if path.read_text(encoding="ascii") == token:
-            path.unlink()
+        os.rename(claim, target)
+    except OSError:  # gone already, or (Windows) open in another process this instant: not ours to act on
+        return None
+    return target
+
+
+def _put_back(seized: Path, claim: Path) -> None:
+    """Return a claim that turned out to be somebody else's live one. `os.link` fails when a newer claim exists, so
+    it never replaces one. If it fails the claim is dropped: its owner then works without the duplicate-work guard,
+    which at worst downloads the same verified bytes twice."""
+    try:
+        os.link(seized, claim)
     except OSError:
-        pass  # taken over or already gone: the owner's file is not ours any more
+        LOG.warning("a live claim of another owner could not be put back: %s", claim.name)
+    try:
+        seized.unlink()
+    except OSError:
+        pass
+
+
+def _release_claim(claim: Path, token: str) -> None:
+    """Remove our own claim. Seize first, then compare the token of what was seized: a slow owner never removes a
+    newer owner's claim."""
+    seized = _seize(claim)
+    if seized is None:
+        return
+    if _read_text(seized) == token:
+        try:
+            seized.unlink()
+        except OSError:
+            pass
+    else:
+        _put_back(seized, claim)
+
+
+def _take_over_if_stale(
+    claim: Path, cfg: DownloadSettings, wall: Callable[[], float]
+) -> tuple[bool, str | None]:
+    """Take over a claim that nobody has refreshed for `claim.stale_s`. Returns (taken, token of the dead owner or
+    None). The age is judged on the SEIZED file: if another waiter already replaced the claim with a fresh one, that
+    fresh claim is put back and nothing is taken."""
+    seized = _seize(claim)
+    if seized is None:
+        return False, None
+    try:
+        age = wall() - seized.stat().st_mtime
+    except OSError:
+        age = 0.0
+    text = _read_text(seized)
+    if age > cfg.claim_stale_s:
+        LOG.warning(
+            "taking over a stale claim of %s (untouched for %.0f s)", claim.name[: -len(CLAIM_SUFFIX)], age
+        )
+        try:
+            seized.unlink()
+        except OSError:
+            pass
+        return True, text if text is not None and _OWNER_TOKEN.fullmatch(text) else None
+    _put_back(seized, claim)
+    return False, None
 
 
 def _touch(*paths: Path) -> None:
@@ -324,31 +381,78 @@ def _touch(*paths: Path) -> None:
             pass
 
 
-def _adopt_dead_part(
-    dest: Path, mine: Path, entry: ArtifactFile, cfg: DownloadSettings, wall: Callable[[], float]
-) -> None:
-    """Rename the largest partial file of a dead owner (untouched for `claim.stale_s`) to our own part name."""
-    candidates: list[tuple[int, Path]] = []
-    for path in dest.parent.glob(f"{dest.name}{PART_INFIX}*"):
-        if path == mine:
-            continue
+class _Heartbeat:
+    """Refreshes the owner's claim and part every `period` seconds from a daemon thread until the `with` block ends.
+    It does not wait for data, so a slow live transfer, a backoff and the hashing all stay fresh; liveness means "the
+    owner process is running". The claim is touched only while it still holds our token."""
+
+    def __init__(self, claim: Path, part: Path, token: str, period: float) -> None:
+        self._claim, self._part, self._token, self._period = claim, part, token, period
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="model-fetch-heartbeat", daemon=True)
+
+    def __enter__(self) -> _Heartbeat:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._period):
+            if _read_text(self._claim) == self._token:
+                _touch(self._claim)
+            _touch(self._part)
+
+
+def _adopt_dead_part(dest: Path, mine: Path, entry: ArtifactFile, dead_token: str | None) -> None:
+    """Rename the part named by the claim we took over (`<file>.part-<its token>`) to our own part name. Nothing else
+    is adopted: a part that no taken-over claim names may belong to a live owner."""
+    if dead_token is None or not _OWNER_TOKEN.fullmatch(dead_token):
+        return
+    dead = dest.with_name(f"{dest.name}{PART_INFIX}{dead_token}")
+    try:
+        size = dead.stat().st_size
+    except OSError:
+        return
+    if size <= entry.size_bytes:
         try:
-            info = path.stat()
-        except OSError:
-            continue
-        if wall() - info.st_mtime > cfg.claim_stale_s:
-            candidates.append((info.st_size, path))
-    for size, path in sorted(candidates, key=lambda item: -item[0]):
-        if size <= entry.size_bytes and not mine.exists():
-            try:
-                os.rename(path, mine)
-                continue
-            except OSError:
-                pass
-        try:
-            path.unlink()  # a second dead part, or one that is too large: no use to anybody
+            os.rename(dead, mine)  # `mine` has a fresh token name that nobody else creates
+            return
         except OSError:
             pass
+    try:
+        dead.unlink()  # too large, or not renamable: no use to anybody
+    except OSError:
+        pass
+
+
+def _sweep_dead_parts(dest: Path, cfg: DownloadSettings, wall: Callable[[], float]) -> None:
+    """After an install: remove part files of this file that nobody has refreshed for `claim.stale_s` (a part is
+    refreshed by its live owner every `stale_s / HEARTBEAT_FRACTION`). The installed file is already verified, so a
+    wrong guess can cost only a re-download by an owner that was frozen for that long."""
+    for path in dest.parent.glob(f"{dest.name}{PART_INFIX}*"):
+        try:
+            if wall() - path.stat().st_mtime > cfg.claim_stale_s:
+                path.unlink()
+        except OSError:
+            continue
+
+
+def _verify_part(path: Path, entry: ArtifactFile) -> str | None:
+    """What is wrong with the bytes ON DISK of `path` (read back through one open handle: its size, then its
+    SHA-256), or None."""
+    try:
+        with open(path, "rb") as handle:
+            digest, count = sha256_of_open_file(handle)
+    except OSError as exc:
+        return f"the part file cannot be read back ({exc.__class__.__name__})"
+    if count != entry.size_bytes:
+        return f"the part file holds {count} bytes, the registry says {entry.size_bytes}"
+    if digest != entry.sha256:
+        return "the part file's SHA-256 differs from the registry's value"
+    return None
 
 
 def fetch_file(
@@ -367,6 +471,7 @@ def fetch_file(
     claim = dest.with_name(dest.name + CLAIM_SUFFIX)
     started = clock()
     deadline = started + cfg.claim_wait_timeout_s
+    dead_token: str | None = None  # the owner token of a claim this call took over, naming the part to adopt
     while True:
         problem = inspect_file(spec.model_id, entry, dest, deep=True)
         if problem is None:
@@ -382,7 +487,9 @@ def fetch_file(
                     inspect_file(spec.model_id, entry, dest, deep=True) is None
                 ):  # another process just finished
                     return FetchResult(dest, "present", waited_s=clock() - started)
-                return _download(spec, entry, dest, claim, owner, token, cfg, sleep, clock, wall, started)
+                return _download(
+                    spec, entry, dest, claim, owner, token, cfg, sleep, clock, wall, started, dead_token
+                )
             finally:
                 _release_claim(claim, owner)
         try:
@@ -390,11 +497,9 @@ def fetch_file(
         except FileNotFoundError:
             continue  # released between our two looks
         if age > cfg.claim_stale_s:
-            LOG.warning("taking over a stale claim of %s (untouched for %.0f s)", dest.name, age)
-            try:
-                claim.unlink()
-            except OSError:
-                pass
+            taken, found = _take_over_if_stale(claim, cfg, wall)
+            if taken:
+                dead_token = found or dead_token
             continue
         if clock() > deadline:
             raise ArtifactError(
@@ -416,39 +521,63 @@ def _download(
     clock: Callable[[], float],
     wall: Callable[[], float],
     started: float,
+    dead_token: str | None,
 ) -> FetchResult:
     url, hub = source_url(
         spec, entry, cfg.hub_endpoint
     )  # refuses an unpinned source before any byte is asked for
     token = token if hub else None  # the token goes to the hub only, never to a pinned file URL
+    if token is not None and not secret_may_travel(url):
+        raise ArtifactError(
+            f"{_shown(url)}: the hub token is never sent over plain http (use an https hub_endpoint, or no token_key_file)"
+        )
     mine = dest.with_name(f"{dest.name}{PART_INFIX}{owner}")
-    _adopt_dead_part(dest, mine, entry, cfg, wall)
-    last_beat = [clock()]
-
-    def beat() -> None:
-        now = clock()
-        if now - last_beat[0] >= cfg.claim_stale_s / HEARTBEAT_FRACTION:
-            last_beat[0] = now
-            _touch(claim, mine)
-
-    attempt = 0
-    while True:
-        try:
-            received, resumed = _transfer(url, token, entry, mine, cfg, beat)
-            break
-        except _Retry as exc:
-            attempt += 1
-            if attempt > cfg.retries:
-                raise ArtifactError(
-                    f"{_shown(url)}: failed after {cfg.retries + 1} attempts ({exc}); the partial file is kept for a resume"
-                ) from None
-            LOG.warning("download of %s: %s; attempt %d of %d", dest.name, exc, attempt + 1, cfg.retries + 1)
-            sleep(cfg.backoff_s * 2 ** (attempt - 1))
-            _touch(claim, mine)
-    try:
-        os.replace(mine, dest)  # the one atomic step: from here on the file is the verified one
-    except OSError:
-        if inspect_file(spec.model_id, entry, dest, deep=True) is not None:
-            raise
-        mine.unlink(missing_ok=True)  # another owner installed the same verified bytes first
+    with _Heartbeat(claim, mine, owner, cfg.claim_stale_s / HEARTBEAT_FRACTION):
+        _adopt_dead_part(dest, mine, entry, dead_token)
+        attempt = 0
+        while True:
+            try:
+                received, resumed = _transfer(url, token, entry, mine, cfg)
+                break
+            except _Retry as exc:
+                attempt += 1
+                if attempt > cfg.retries:
+                    raise ArtifactError(
+                        f"{_shown(url)}: failed after {cfg.retries + 1} attempts ({exc}); the partial file is kept for a resume"
+                    ) from None
+                LOG.warning(
+                    "download of %s: %s; attempt %d of %d", dest.name, exc, attempt + 1, cfg.retries + 1
+                )
+                sleep(cfg.backoff_s * 2 ** (attempt - 1))
+        wrong = _verify_part(mine, entry)  # from disk: what is checked is what gets installed
+        if wrong is not None:
+            mine.unlink(missing_ok=True)
+            raise ArtifactError(f"{_shown(url)}: {wrong} (the file was discarded, never installed)")
+        _install(spec, entry, mine, dest)
+    _sweep_dead_parts(dest, cfg, wall)
     return FetchResult(dest, "downloaded", received, resumed, clock() - started)
+
+
+def _install(spec: ModelSpec, entry: ArtifactFile, mine: Path, dest: Path) -> None:
+    """The one atomic step, then a second check of the installed file."""
+    try:
+        os.replace(mine, dest)
+    except OSError as exc:
+        # our part vanished (an adopter took it) or the destination is busy: fine only if a verified file is there
+        if inspect_file(spec.model_id, entry, dest, deep=True) is None:
+            mine.unlink(missing_ok=True)
+            return
+        raise ArtifactError(
+            f"models.{spec.model_id}.files[{entry.path!r}]: the verified part could not be installed ({exc.__class__.__name__})"
+        ) from exc
+    installed = dest.stat()
+    problem = inspect_file(spec.model_id, entry, dest, deep=True)
+    if problem is not None:
+        try:  # remove it only if it is still the file we installed, never a newer owner's verified one
+            if os.path.samestat(installed, dest.stat()):
+                dest.unlink()
+        except OSError:
+            pass
+        raise ArtifactError(
+            f"{problem.line()}: the installed file changed after it was checked; it was removed, never kept"
+        )

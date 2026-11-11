@@ -8,6 +8,7 @@ needs a symbolic link or a signal."""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import multiprocessing
 import os
@@ -32,6 +33,7 @@ from gp_helpers import (
     ThreadLauncher,
     build_decoded,
     ensure_child,
+    fetch_child,
     run_pass,
     settings_of,
     write_model_files,
@@ -326,24 +328,71 @@ def test_a_missing_file_at_the_pinned_source_is_refused_naming_the_status(setup:
 # ---- several processes ---------------------------------------------------------------------------------------------------
 
 
-def _one(s: Setup, model_id: str = "siglip2-so400m") -> tuple[Any, Any, Path, Any]:
-    settings = s.settings()
+def _one(s: Setup, model_id: str = "siglip2-so400m", /, **overrides: Any) -> tuple[Any, Any, Path, Any]:
+    settings = s.settings(**overrides)
     spec = next(m for m in settings.models() if m.model_id == model_id)
     dest = s.path(model_id)
     return spec, spec.files[0], dest, settings.download
 
 
-def test_a_dead_owners_partial_file_is_adopted_and_resumed(setup: Any) -> None:
+SLOW = {"model_store.download.timeouts.read_s": 60}  # a held transfer must not hit the client's read timeout
+OWNER = "0123456789abcdef"  # the shape of an owner token (16 hex characters)
+
+
+def _big(s: Setup, size: int = 40 * 1024, model_id: str = "siglip2-so400m") -> bytes:
+    """Give one model a payload of several blocks, in the registry and on the hub (the default files are tiny)."""
+    data = bytes((i * 7 + 1) % 256 for i in range(size))
+    entry = s.registry[model_id]["files"][0]
+    entry["size_bytes"], entry["sha256"] = len(data), hashlib.sha256(data).hexdigest()
+    s.data[model_id] = data
+    s.hub.plan.files[_hub_urls(model_id)] = data
+    return data
+
+
+def _parts(dest: Path) -> list[Path]:
+    return sorted(dest.parent.glob(f"{dest.name}{PART_INFIX}*"))
+
+
+def _wait_for_part(dest: Path, at_least: int) -> Path:
+    """The owner's part file once it holds `at_least` bytes on disk (bounded poll: the order of events, not a speed)."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        parts = _parts(dest)
+        if parts and parts[0].stat().st_size >= at_least:
+            return parts[0]
+        time.sleep(0.01)
+    raise AssertionError(f"no part of {dest.name} reached {at_least} bytes")
+
+
+def test_a_dead_owners_partial_file_named_by_its_claim_is_adopted_and_resumed(setup: Any) -> None:
     s = setup()
     spec, entry, dest, cfg = _one(s)
     dest.parent.mkdir(parents=True)
-    dead = dest.with_name(dest.name + PART_INFIX + "deadbeef")
-    dead.write_bytes(s.data[spec.model_id][:9])
-    os.utime(dead, (1, 1))  # untouched for decades: its owner is gone
+    claim = dest.with_name(dest.name + CLAIM_SUFFIX)
+    claim.write_text(OWNER, encoding="ascii")
+    os.utime(claim, (1, 1))  # the claim is stale: nobody refreshed it
+    dead = dest.with_name(dest.name + PART_INFIX + OWNER)
+    dead.write_bytes(s.data[spec.model_id][:9])  # the part is YOUNGER than the claim, as after a real kill
     result = fetch_file(spec, entry, dest, cfg, None)
     assert result.outcome == "downloaded" and result.resumed_from == 9
     assert dest.read_bytes() == s.data[spec.model_id] and not dead.exists()
     assert [r.range for r in s.hub.requests("hub")] == ["bytes=9-"]
+    assert sorted(p.name for p in dest.parent.iterdir()) == [dest.name]  # no claim, no part, nothing seized
+
+
+def test_a_part_that_no_taken_over_claim_names_is_never_adopted_and_an_old_one_is_swept(setup: Any) -> None:
+    s = setup()
+    spec, entry, dest, cfg = _one(s)
+    dest.parent.mkdir(parents=True)
+    old = dest.with_name(dest.name + PART_INFIX + "deadbeef")
+    old.write_bytes(s.data[spec.model_id][:9])
+    os.utime(old, (1, 1))
+    fresh = dest.with_name(dest.name + PART_INFIX + "cafe")
+    fresh.write_bytes(b"in progress")
+    result = fetch_file(spec, entry, dest, cfg, None)
+    assert result.resumed_from == 0 and [r.range for r in s.hub.requests("hub")] == [None]
+    assert not old.exists()  # untouched for longer than claim.stale_s: removed after the install
+    assert fresh.read_bytes() == b"in progress"  # a live owner's part is left alone
 
 
 def test_a_wrong_file_that_appears_under_the_final_name_is_never_overwritten(setup: Any) -> None:
@@ -401,6 +450,29 @@ def test_a_redirect_from_https_to_plain_http_is_refused_before_a_second_request(
     assert len(sent) == 1 and sent[0]["Authorization"] == f"Bearer {TOKEN}"  # the hub saw it; the CDN did not
 
 
+def test_the_token_is_refused_for_a_plain_http_remote_endpoint_before_any_request(setup: Any) -> None:
+    # Review F4, run-time guard behind the settings check (settings built any other way still never leak the token)
+    s = setup()
+    spec, entry, dest, cfg = _one(s)
+    remote = dataclasses.replace(cfg, hub_endpoint="http://hub.example")
+    with pytest.raises(ArtifactError, match="never sent over plain http"):
+        fetch_file(spec, entry, dest, remote, TOKEN)
+    assert s.hub.count() == 0 and not dest.exists()
+
+
+def test_open_withholds_the_token_from_a_plain_http_remote_origin(
+    setup: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[dict[str, str]] = []
+    monkeypatch.setattr(
+        fetch_module, "_connect", lambda url, cfg: (_Conn("http://cdn.example/blob", sent), "/x")
+    )
+    cfg = _one(setup())[3]
+    with pytest.raises(ArtifactError, match="redirects"):  # the double redirects for ever
+        fetch_module._open("http://hub.example/acme/m/resolve/" + REV + "/weights.bin", TOKEN, 0, cfg)
+    assert sent and all("Authorization" not in headers for headers in sent)
+
+
 def test_a_live_partial_file_is_left_alone(setup: Any) -> None:
     s = setup()
     spec, entry, dest, cfg = _one(s)
@@ -440,6 +512,164 @@ def test_a_waiter_gives_up_after_the_wait_timeout(setup: Any) -> None:
     with pytest.raises(ArtifactError, match="another process has been downloading"):
         fetch_file(spec, entry, dest, cfg, None, sleep=lambda _: None, clock=lambda: float(next(ticks)))
     assert s.hub.count() == 0
+
+
+def test_a_slow_live_transfer_keeps_its_claim_so_a_second_owner_waits_and_asks_nothing(setup: Any) -> None:
+    # Review F1 (mutant M1: no heartbeat while a transfer is running). The server stalls mid-body on a gate; real time
+    # passes for twice claim.stale_s; the owner must stay alive and the second owner must send no request.
+    s = setup(hold_after=12 * 1024)
+    data = _big(s)
+    spec, entry, dest, cfg = _one(s, **SLOW, **{"model_store.download.claim.stale_s": 1.5})
+    outcomes: dict[str, str] = {}
+
+    def run(name: str) -> None:
+        outcomes[name] = fetch_file(spec, entry, dest, cfg, None).outcome
+
+    try:
+        first = threading.Thread(target=run, args=("first",), daemon=True)
+        first.start()
+        assert s.hub.plan.held.wait(30)
+        part = _parts(dest)[0]
+        part_seen = part.stat().st_mtime_ns
+        second = threading.Thread(target=run, args=("second",), daemon=True)
+        second.start()
+        began = time.time()
+        while (
+            time.time() - began < 2 * cfg.claim_stale_s
+        ):  # staleness is a statement about the clock: let it pass
+            assert s.hub.count() == 1, "the second owner took the claim of a live transfer"
+            time.sleep(0.05)
+        assert dest.with_name(dest.name + CLAIM_SUFFIX).exists()
+        assert part.stat().st_mtime_ns > part_seen, "the part of a live transfer was not refreshed"
+        s.hub.plan.gate.set()
+        first.join(60)
+        second.join(60)
+        assert outcomes == {"first": "downloaded", "second": "present"} and s.hub.count() == 1
+        assert dest.read_bytes() == data
+    finally:
+        s.hub.plan.gate.set()  # a failing assertion must not leave the server thread blocked
+
+
+def test_a_slow_owners_release_never_removes_a_newer_owners_claim(setup: Any) -> None:
+    # Review F3 (mutant M2: release unlinks whatever claim is there). While the first owner is stalled, its claim is
+    # replaced by a newer owner's; when it finishes, that claim must still be there, untouched.
+    s = setup(hold_after=12 * 1024)
+    data = _big(s)
+    spec, entry, dest, cfg = _one(s, **SLOW)
+    claim = dest.with_name(dest.name + CLAIM_SUFFIX)
+    outcome: list[str] = []
+    try:
+        worker = threading.Thread(
+            target=lambda: outcome.append(fetch_file(spec, entry, dest, cfg, None).outcome),
+            daemon=True,
+        )
+        worker.start()
+        assert s.hub.plan.held.wait(30)
+        claim.unlink()
+        claim.write_text(OWNER, encoding="ascii")  # as if the first claim had been taken over
+        s.hub.plan.gate.set()
+        worker.join(60)
+        assert outcome == ["downloaded"] and dest.read_bytes() == data
+        assert claim.read_text(encoding="ascii") == OWNER
+        assert not list(dest.parent.glob("*" + fetch_module.SEIZED_INFIX + "*"))
+    finally:
+        s.hub.plan.gate.set()
+
+
+def test_taking_over_judges_the_seized_file_and_puts_a_fresh_claim_back(setup: Any) -> None:
+    # Review F3: a waiter that looked at an old claim must not remove the fresh claim that replaced it.
+    s = setup()
+    cfg = _one(s)[3]
+    folder = s.root / "claims"
+    folder.mkdir()
+    claim = folder / "weights.bin.claim"
+    claim.write_text(OWNER, encoding="ascii")
+    assert fetch_module._take_over_if_stale(claim, cfg, time.time) == (False, None)  # fresh: nothing taken
+    assert claim.read_text(encoding="ascii") == OWNER
+    os.utime(claim, (1, 1))
+    assert fetch_module._take_over_if_stale(claim, cfg, time.time) == (
+        True,
+        OWNER,
+    )  # stale: taken, token returned
+    assert not claim.exists() and sorted(p.name for p in folder.iterdir()) == []
+    claim.write_text("not a token", encoding="ascii")
+    os.utime(claim, (1, 1))
+    assert fetch_module._take_over_if_stale(claim, cfg, time.time) == (
+        True,
+        None,
+    )  # no path is built from garbage
+
+
+def test_a_really_killed_owner_is_resumed_from_its_part_and_no_part_is_left(setup: Any) -> None:
+    # Review F2: a spawned process is killed mid-download; the next owner waits until its claim is stale (a real 1 s),
+    # adopts the part that the claim names, resumes it with a Range request and leaves nothing behind.
+    s = setup(hold_after=16 * 1024)
+    data = _big(s, 64 * 1024)
+    overrides = {**SLOW, "model_store.download.claim.stale_s": 1.0}
+    spec, entry, dest, cfg = _one(s, **overrides)
+    ctx = multiprocessing.get_context("spawn")
+    out = ctx.Queue()
+    proc = ctx.Process(target=fetch_child, args=(str(s.root), s.settings(**overrides), spec.model_id, out))
+    proc.start()
+    try:
+        assert s.hub.plan.held.wait(120)
+        _wait_for_part(dest, 8192)
+    finally:
+        proc.kill()  # by handle, the only process this test started
+        proc.join(30)
+    s.hub.plan.gate.set()
+    left = _parts(dest)[0].stat().st_size  # what the dead owner left on disk
+    result = fetch_file(spec, entry, dest, cfg, None)
+    assert 8192 <= left <= 16 * 1024 and result.resumed_from == left
+    assert [r.range for r in s.hub.requests("hub")] == [None, f"bytes={left}-"]
+    assert dest.read_bytes() == data
+    assert sorted(p.name for p in dest.parent.iterdir()) == [dest.name]  # no part, no claim, nothing seized
+
+
+def test_a_part_that_changes_on_disk_behind_its_owner_is_never_installed(setup: Any) -> None:
+    # Review F1 (second probe): the stream hashed by the owner is right, the file on disk is not. Only bytes that read
+    # back from disk with the registry's size and SHA-256 may get the final name.
+    s = setup(hold_after=12 * 1024)
+    _big(s)
+    spec, entry, dest, cfg = _one(s, **SLOW)
+    errors: list[str] = []
+
+    def run() -> None:
+        try:
+            fetch_file(spec, entry, dest, cfg, None)
+        except ArtifactError as exc:
+            errors.append(str(exc))
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    assert s.hub.plan.held.wait(30)
+    part = _wait_for_part(dest, 8192)
+    with open(part, "r+b") as handle:  # a second writer: one byte of the first block, same size
+        first = handle.read(1)[0]
+        handle.seek(0)
+        handle.write(bytes([first ^ 0xFF]))
+    s.hub.plan.gate.set()
+    worker.join(60)
+    assert errors and "SHA-256" in errors[0] and "never installed" in errors[0]
+    assert not dest.exists() and not _parts(dest)
+
+
+def test_a_file_that_changes_right_after_the_rename_is_removed_and_refused(
+    setup: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = setup()
+    spec, entry, dest, cfg = _one(s)
+    real_replace = os.replace
+
+    def replace_then_corrupt(src: Any, dst: Any) -> None:
+        real_replace(src, dst)
+        with open(dst, "r+b") as handle:  # TEST DOUBLE of a late writer holding the same file
+            handle.write(b"\xff")
+
+    monkeypatch.setattr(os, "replace", replace_then_corrupt)
+    with pytest.raises(ArtifactError, match="changed after it was checked"):
+        fetch_file(spec, entry, dest, cfg, None)
+    assert not dest.exists()
 
 
 def test_a_stale_claim_is_taken_over_and_the_download_goes_on(setup: Any) -> None:
@@ -498,9 +728,10 @@ def test_files_of_one_run_are_fetched_concurrently_up_to_the_profile_value(setup
     assert wide.hub.max_active > 1
     shutil.rmtree(wide.root / "models")
     one = setup(delay_s=0.05)
-    started = time.monotonic()
     _ensure(one, **{"model_store.download.parallel_files": 1})
-    assert one.hub.max_active == 1 and time.monotonic() - started > 0.2
+    assert (
+        one.hub.max_active == 1
+    )  # (no assertion on elapsed time: the server's sleeps already bound it below)
 
 
 # ---- the pass asks for the models first ------------------------------------------------------------------------------

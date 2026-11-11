@@ -1625,6 +1625,18 @@
       "rule": "models.<id>.metric is present exactly for the adapter pyiqa_metric"
     },
     {
+      "id": "pyiqa_input_unnormalised",
+      "rule": "models.<id>.input.mean and .std are null for the adapter pyiqa_metric (the metric normalises inside, input in [0, 1])"
+    },
+    {
+      "id": "download_token_needs_https",
+      "rule": "model_store.download.token_key_file needs an https hub_endpoint (a loopback http endpoint is allowed): the token never travels in clear text"
+    },
+    {
+      "id": "download_claim_waits",
+      "rule": "model_store.download.claim.wait_timeout_s exceeds claim.stale_s + claim.poll_s (else a dead owner's claim could never be taken over)"
+    },
+    {
       "id": "output_dim_for_embeddings",
       "rule": "models.<id>.output_dim is present exactly for the adapters that write a vector (siglip2_vision, torchscript_descriptor)"
     },

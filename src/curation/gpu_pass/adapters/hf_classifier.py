@@ -34,8 +34,8 @@ class HfImageClassifierAdapter:
 
         directory = _torch.model_directory(files)
         self._dtype = _torch.torch_dtype(self._spec.precision)
-        model = AutoModelForImageClassification.from_pretrained(
-            directory, local_files_only=True, trust_remote_code=False, dtype=self._dtype
+        model = _torch.from_pretrained_checked(
+            AutoModelForImageClassification, directory, self._spec.model_id, self._dtype
         )
         id2label = model.config.id2label
         count = int(model.config.num_labels)

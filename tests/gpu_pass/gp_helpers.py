@@ -92,6 +92,19 @@ def ensure_child(root: str, settings: GpuPassSettings, out: Any) -> None:
         out.put(f"{exc.__class__.__name__}: {exc}")
 
 
+def fetch_child(root: str, settings: GpuPassSettings, model_id: str, out: Any) -> None:
+    """Entry of a spawned process: fetch ONE file of one model and report the outcome. A test kills this process."""
+    from curation.gpu_pass.fetch import fetch_file
+
+    try:
+        spec = next(m for m in settings.models() if m.model_id == model_id)
+        entry = spec.files[0]
+        dest = Path(root) / settings.models_dir / model_id / entry.path
+        out.put(fetch_file(spec, entry, dest, settings.download, None).outcome)
+    except BaseException as exc:  # noqa: BLE001 - the parent test shows whatever went wrong
+        out.put(f"{exc.__class__.__name__}: {exc}")
+
+
 def download_values(**overrides: Any) -> dict[str, Any]:
     """`model_store.download` with test values (a loopback hub that a test starts replaces `hub_endpoint`)."""
     values: dict[str, Any] = {
@@ -103,7 +116,10 @@ def download_values(**overrides: Any) -> dict[str, Any]:
         "parallel_files": 2,
         "timeouts": {"connect_s": 3, "read_s": 3},
         "retries": {"max": 2, "backoff_s": 0},
-        "claim": {"stale_s": 2, "poll_s": 0.05, "wait_timeout_s": 8},
+        # stale_s is large on purpose: a test that is not about staleness must not depend on a stall of a few seconds
+        # on a loaded runner. The tests of staleness age the claim file with `os.utime` (or use a small value of their
+        # own, with a claim that really is untouched).
+        "claim": {"stale_s": 60, "poll_s": 0.05, "wait_timeout_s": 600},
     }
     values.update(overrides)
     return values

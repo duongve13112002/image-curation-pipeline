@@ -7,8 +7,10 @@ that matters; a backslash in a registry path is refused on both systems because 
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -215,3 +217,69 @@ def test_pack_groups_refuses_a_model_larger_than_the_budget(root: Path) -> None:
     s = settings_of(root)
     with pytest.raises(Exception, match="exceeds the budget"):
         pack_groups(s.models(), 0.5)
+
+
+def test_an_adapter_whose_load_raised_halfway_is_unloaded_too(root: Path) -> None:
+    # review "noticed": the failing adapter may already hold weights or a device, so the host unloads it as well
+    log = root / "ev"
+    log.mkdir()
+    s = settings_of(root)
+    failing = s.models()[1]  # sscd-disc-mixup
+    host = ModelHost(
+        factory_for(FaultPlan(str(log), fail_load=(failing.model_id,))), root, s.models_dir, "cuda:0"
+    )
+    with pytest.raises(ModelLoadError, match="injected load failure"):
+        host.use(s.models())
+    events = read_events(log)
+    assert events.count(f"unload {failing.model_id}") == 1  # the one that raised
+    assert "unload siglip2-so400m" in events and host.loaded_ids == ()
+
+
+def test_a_failing_unload_of_the_half_loaded_adapter_does_not_hide_the_load_error(root: Path) -> None:
+    log = root / "ev"
+    log.mkdir()
+    s = settings_of(root)
+    failing = s.models()[1]
+    host = ModelHost(
+        factory_for(FaultPlan(str(log), fail_load=(failing.model_id,), fail_unload=True)),
+        root,
+        s.models_dir,
+        "cuda:0",
+    )
+    with pytest.raises(ModelLoadError, match="injected load failure"):  # not "injected unload failure"
+        host.use([failing])
+
+
+def test_the_hash_of_an_unchanged_file_is_computed_once_per_process_and_a_changed_file_is_hashed_again(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # review F8: a worker that reloads a group per shard must not re-read every file each time
+    log = root / "ev"
+    log.mkdir()
+    s = settings_of(root, **{"runtime.vram_budget_gb": 2})
+    first, second = pack_groups(s.models(), s.vram_budget_gb)[:2]
+    host = ModelHost(factory_for(FaultPlan(str(log))), root, s.models_dir, "cuda:0")
+    started: list[str] = []
+    real = hashlib.sha256
+
+    def counting() -> Any:  # the module under test calls `hashlib.sha256()` with no data
+        started.append("hash")
+        return real()
+
+    monkeypatch.setattr(hashlib, "sha256", counting)
+    host.use(first)
+    host.use(second)
+    needed = len(started)
+    assert needed == len(first) + len(second)  # one hash per file (one file per model in the tests)
+    host.use(first)
+    host.use(second)
+    assert len(started) == needed  # nothing was hashed again
+    victim = _file(root, first[0])
+    info = victim.stat()
+    victim.write_bytes(victim.read_bytes()[::-1])  # same size, other bytes
+    os.utime(victim, ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))  # a later modification time
+    host.use(second)
+    with pytest.raises(ArtifactError, match="SHA-256"):
+        host.use(first)
+    assert len(started) > needed  # the changed file was hashed again and refused
+    host.close()

@@ -15,9 +15,11 @@ an argument):
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
 
 from .. import fspath
 
@@ -148,3 +150,20 @@ def check_secret_path(root: Path, text: str) -> str | None:
     if not ok:
         return f"{text!r} is not a file under the project's {SECRETS_DIR}/ folder"
     return None
+
+
+def secret_may_travel(url: str) -> bool:
+    """Whether a bearer token may be sent to `url`: only over https, or to a loopback host (a test server on this
+    machine, nothing leaves it). A plain-http endpoint elsewhere would send the token in clear text."""
+    parts = urlsplit(url)
+    if parts.scheme == "https":
+        return True
+    if parts.scheme != "http":
+        return False
+    host = parts.hostname or ""
+    if host == "localhost":  # protocol-bound: the reserved loopback name (RFC 6761)
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False

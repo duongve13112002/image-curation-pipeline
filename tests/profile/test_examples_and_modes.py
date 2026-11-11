@@ -40,7 +40,7 @@ def test_inspect_level_accepts_example_and_lists_sentinels_by_key_path(root: Pat
 def test_base_example_lists_known_sentinels_by_path(root: Path) -> None:
     uses = {u.path: u.name for u in load_profile(EXAMPLE, project_root=root).sentinels}
     assert uses["integrity.min_side_px"] == "fit_from_gt"
-    assert uses["models.topiq-nr.revision"] == "pin_required"  # still waiting for the pyiqa decision (T-008)
+    assert "models.topiq-nr.revision" not in uses  # pinned from the PM's download record (decision 124)
     assert "models.siglip2-so400m.revision" not in uses  # pinned from the downloaded files
     assert uses["apply.output_root"] == "deploy_required"
     assert uses["vlm.roles.teacher.max_tokens"] == "design_required"

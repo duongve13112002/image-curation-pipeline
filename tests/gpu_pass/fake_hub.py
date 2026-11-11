@@ -46,6 +46,16 @@ class Plan:
     announce: int | None = None  # a Content-Length that is not the truth
     delay_s: float = 0.0  # pause before the body of every request
     loop: bool = False  # the hub redirects to itself, forever
+    # A transfer that stalls on a gate instead of on a clock: the first response of each path (`hold_nth` selects which
+    # response of the path) sends this many body bytes, sets `held`, then waits for the test to set `gate` before it
+    # sends the rest. No test depends on how fast the machine is; only on the order of these events.
+    hold_after: int | None = None
+    hold_nth: int = 1
+    hold_timeout_s: float = (
+        120.0  # a safety net so a failing test cannot leave a server thread blocked for ever
+    )
+    gate: threading.Event = field(default_factory=threading.Event)
+    held: threading.Event = field(default_factory=threading.Event)
 
 
 class FakeHub:
@@ -155,7 +165,29 @@ class FakeHub:
         if plan.cut_first is not None and nth == 1:
             self._send(h, status, headers, body[: plan.cut_first], close=True)
             return
+        if plan.hold_after is not None and nth == plan.hold_nth:
+            self._send_held(h, status, headers, body, plan)
+            return
         self._send(h, status, headers, body)
+
+    @staticmethod
+    def _send_held(
+        h: BaseHTTPRequestHandler, status: int, headers: dict[str, str], body: bytes, plan: Plan
+    ) -> None:
+        assert plan.hold_after is not None
+        h.send_response(status)
+        for key, value in headers.items():
+            h.send_header(key, value)
+        h.end_headers()
+        try:
+            h.wfile.write(body[: plan.hold_after])
+            h.wfile.flush()
+            plan.held.set()
+            plan.gate.wait(plan.hold_timeout_s)
+            h.wfile.write(body[plan.hold_after :])
+            h.wfile.flush()
+        except OSError:  # the client was killed or gave up: nothing more to send
+            h.close_connection = True
 
     @staticmethod
     def _send(

@@ -356,24 +356,172 @@ Classes: documented, source-verified, experiment, assumption (AGENTS.md section 
 - **Orchestrator cleanup (a worker cannot delete files outside `.tmp/`):** delete `docs/note/N127-s2-model-loaders-installed-source.md` and `docs/note/N128-pyiqa-0-1-6-2-contents.md` (one-line "SUPERSEDED, DELETE" stubs; the notes are N131 and N132 now; T-012a owns N127 to N130). Nothing links to them any more.
 - **Smoke basetemp:** the smoke recreates `.tmp/gpu-smoke`; its command therefore uses `--basetemp=.tmp/gpu-smoke-bt` (a basetemp inside the directory it deletes would break pytest's own cleanup).
 
-## AUTO PROGRESS 2026-11-11T16:54:19+07:00 (PreCompact, trigger=auto)
+## Fix round 1
+
+Brief: the `[NEW TASK: T-008 fix round 1]` message (findings F1 to F8, two noticed items, the IQA head; decisions 124, 129, 130). Specification: `.tmp/T-008-review/review.md` and `.tmp/T-008/gemini-review.md` (main checkout). Rules: as `## Rules`; CPU only; no Git write.
+
+### Step 0 (written 2026-11-11, before any edit; the PM already answered the design points, so work continues)
+
+**Root cause per finding**
+
+- F1: liveness is tied to data arrival (`beat()` runs after a full `read(block)`), a waiter judges death from an mtime that a slow live owner does not refresh, the part is adopted by age instead of by the claim taken over, and the file renamed into place is the stream that was hashed, not the bytes on disk. Fix: a heartbeat **thread** (period `stale_s / HEARTBEAT_FRACTION`) refreshes claim and part for the whole of `_download` (connect, reads, backoff, hashing); the final check hashes the part from disk, `os.replace`, then checks `dest` again; the part is adopted only when it is named by the claim just taken over; profile relation `claim.wait_timeout_s > claim.stale_s + claim.poll_s` (else a dead owner's claim could never be taken over before a waiter gives up). Why no `stale_s > connect_s + 2*read_s + backoff` relation: with a thread beat the gap between beats does not depend on any network wait (a relation that is not needed would refuse valid profiles); I state this in `docs/model-storage.md` and the audit.
+- F2: same cause (adoption by part age). Fix: the token read from the seized claim names the dead part (`<file>.part-<token>`, token shape validated before use); after an install, parts older than `stale_s` are removed.
+- F3: check-then-act on the claim. Fix: take-over and release both seize the claim by renaming it to a unique name and re-reading the renamed file (token for release, age for take-over); a seized claim that was not ours or not stale is put back with `os.link`; the heartbeat only touches a claim that still holds its own token.
+- F4: nothing relates `token_key_file` to the endpoint scheme. Fix: refuse at validation (settings and profile rule) unless the endpoint is https or its host is loopback; `_open` also withholds the token from a non-https, non-loopback origin.
+- F5: PM decision pending user review (below). F6: broken link, untrue guarantee: true after F1. F7: `stale_s` 300 in the test helper; every wall-clock dependent assertion swept. F8: per-process verification cache keyed by (path, SHA-256) with (size, mtime_ns, inode, device).
+- Noticed: transformers load report silenced through its own `logging.set_verbosity_error()` (probed on the real SigLIP file); `ModelHost.use` unloads an adapter whose `load` raised.
+
+**Class sweep plan** (grep over `src/curation/gpu_pass/**`, and `tests/gpu_pass/**` for class 3; every instance and its outcome is listed under "Class sweep result" at the end of this section): class 1 `st_mtime`, `getmtime`, `utime`, `stale`; class 2 `unlink`, `rename`, `replace`, `open(`, `exists()` after a check; class 3 every header in `fetch._open`, every key of `runtime.vram_check`, `gpu_pass.*_s`, `model_store.download.{timeouts,retries,claim}`, and `time.`, `sleep`, `monotonic`, `timeout` in the tests.
+
+**IQA design** (facts: [N132](../../docs/note/N132-pyiqa-0-1-16-topiq-nr-path.md) plus what I read now in the installed 0.1.16: `default_model_configs.py:485-494`, `models/inference_model.py`, `archs/topiq_arch.py`, `archs/arch_util.py`)
+- Adapter `adapters/pyiqa_metric.py`: imports `pyiqa.default_model_configs.DEFAULT_CONFIGS` and `pyiqa.archs.topiq_arch.CFANet` only (not `create_metric`), takes the metric's own options (`type` must be `CFANet`, `use_ref` False, not `lower_better`), builds the network with `pretrained=False, backbone_pretrain=False` (no download), checks size and SHA-256 of the checkpoint itself, `torch.load(..., map_location="cpu", weights_only=True)`, key `params`, `module.` prefix cleaned like `clean_state_dict`, `load_state_dict(strict=True)`. Input: float32 `[0, 1]`, native resolution (the metric's config has no `test_img_size`; the network normalises with ImageNet mean/std inside); arrays of different shapes are run in groups of equal shape; output `(n, 1)` reshaped to `(n,)`, higher is better, raw (no threshold, R-004).
+- Settings and profile refuse `input.mean`/`input.std` for `pyiqa_metric` (it needs `[0, 1]`). Registry `topiq-nr` filled in both example profiles; `iqa` ON in both (decision 130). Licence `cc-by-nc-sa-4.0` (decision 129) recorded in the profile comment and `models/README.md`.
+- Tests: tiny labelled network double (needs torch, skipped without it); the no-network and cache-containment proof; opt-in real-file test against `pyiqa.create_metric` built with downloads off; off switch; refusal rows.
+
+**Files I will touch** `src/curation/gpu_pass/{fetch,settings,host,artifacts,worker?,adapters/{__init__,pyiqa_metric,siglip2,hf_classifier,_torch}}.py`, `src/curation/profile/{model,rules}.py` (+ schema export), both example profiles, `requirements-gpu.txt`; tests `tests/gpu_pass/{fake_hub,gp_helpers,test_download,test_gpu_settings,test_adapters_tiny,test_real_models,test_gpu_smoke,test_models_files}.py` (+ one new test module for the pyiqa adapter), `tests/profile` rows; docs `docs/model-storage.md`, `docs/stages/S2-gpu-pass.md`, `docs/implementation-notes.md`, `contracts/README.md`, `docs/dependencies-and-environments.md`, `docs/note/N132` (+ index), `models/README.md`, this file. Out of scope untouched: `src/curation/{vlm,decode,storage}/**`.
+
+**PM decision pending user review (F5, decision 78):** a redirect to another host is kept (followed with the token dropped, bytes verified by size and SHA-256 on disk), as N133 and the code say; no allow-list now. Recorded in `docs/implementation-notes.md` and `docs/model-storage.md`.
+
+**Finish line:** F1 to F8 and the two noticed items fixed with tests that kill M1 and M2 and reproduce the review's two probes; `topiq-nr` produces scores through the real file on CPU and equals pyiqa's own pipeline; `tests/gpu_pass` and `tests/profile` each once after the last edit; ruff, format, mypy, schema check, eol clean; mutants and sweep recorded; scratch removed.
+
+Progress log (two lines per step):
+- Step 0 written.
+- Step 1 (probes): `torch.load(weights_only=True)` accepts the real TOPIQ file (SHA-256 and size match the record; top-level dict key `params`, 524 tensors, no `module.` prefix); `CFANet(**opts, pretrained=False, backbone_pretrain=False)` + `strict=True` load OK, no socket attempt (connect and getaddrinfo patched to raise), no file written to the pinned caches (scratch `.tmp/T-008-fix1/probe_ckpt.py`). transformers 5.22.2 prints the load report through `logger.warning` (`utils/loading_report.py:273-299`), so `hf_logging.set_verbosity` silences it; `from_pretrained(output_loading_info=True)` returns `missing_keys`/`mismatched_keys`/`error_msgs`, which the new `_torch.from_pretrained_checked` refuses instead of hiding.
+- Step 2 (source, DONE, ruff clean; mypy needs the `pyiqa` override added in `pyproject.toml`): `fetch.py` rewritten (heartbeat thread, disk check before and after the rename, seize-and-check take-over and release, adoption only of the part named by the seized claim, sweep of old parts, token only over https or loopback), `artifacts.py` (`sha256_of_open_file`, `VerifyCache`), `host.py` (cache, `_discard` of a half-loaded adapter), `settings.py` + `profile/{paths,rules,model}.py` (token over https, `wait_timeout_s > stale_s + poll_s`, pyiqa `input.mean/std` null), `adapters/{_torch,siglip2,hf_classifier,pyiqa_metric}.py`, both example profiles (`topiq-nr` filled, `iqa` on), `requirements-gpu.txt`.
+- Step 3 (tests, in progress): `fake_hub.py` gate (`hold_after`, `held`, `gate`), `gp_helpers.py` (stale 60, wait 600, `fetch_child`), `test_download.py` (43 passed once: M1/M2 killers, real kill + resume, on-disk change refused, post-rename check, token guard), `test_gpu_settings.py` + `tests/profile/test_validation.py` rows. Still to write: `test_pyiqa_adapter.py` (tiny double, weights_only, no-network proof, off switch), real-file case in `test_real_models.py`, host cache and half-loaded-adapter tests, transformers-quiet test, smoke update, `test_adapters.py` update (the pyiqa kind is implemented now), schema export, docs, mutants, class-sweep record, final runs. `models/README.md` of the main checkout already records `topiq-nr` and its licence (the worktree copy is older and PM-owned; not edited).
+- Step 3 DONE (2026-11-11, state at the second context nudge): tests written and passing once each in their own run: `test_download.py` 43 passed (before ruff reformat), `test_pyiqa_adapter.py` + `test_adapters.py` + `test_models_files.py` 45 passed 1 skipped, `test_adapters_tiny.py` 4 passed; the real-file case (opt-in) passed through `.tmp/T-008-fix1/run_real.py` on the main checkout's `models/` (log `.tmp/T-008-fix1/real.log`: 4 PASS, no "UNEXPECTED" in the output, the adapter equals `pyiqa.create_metric(... pretrained=False, backbone_pretrain=False)` + `load_weights` within 1e-5 on 3 images of 3 sizes, no cache file written, network patched to raise). `ruff check`, `ruff format --check`, `mypy` (155 files) clean; schema regenerated with `profile.export --write` (+12 lines: the three new rules) and `--check` clean; `eol_check` clean. The smoke test now expects the `iqa` signal.
+- Step 4 DONE: mutants (17 runs, table below), class sweep (below), docs once (`model-storage`, `stages/S2-gpu-pass`, `implementation-notes`, `contracts/README`, `dependencies-and-environments`, N132), final runs (Checks below), cleanup of `.tmp/T-008-fix1/`.
+
+### Class sweep result (greps over `src/curation/gpu_pass/**`; class 3 also over `tests/gpu_pass/**`)
+
+**Class 1, liveness or staleness read from an mtime or a deadline**
+
+| Instance | Outcome |
+|---|---|
+| `fetch._Heartbeat._run` (`utime` of claim and part) | **fixed (F1):** a thread refreshes both every `stale_s / 4`, independent of data arrival; refreshes the claim only while it still holds its own token |
+| `fetch._take_over_if_stale` (age of the claim) | **fixed (F3):** the claim is renamed to a unique name first and the age is read from the renamed file |
+| `fetch.fetch_file` waiter loop (`wall() - claim.stat().st_mtime`) | safe by construction: only a hint to call `_take_over_if_stale`, which judges the seized file again |
+| `fetch._sweep_dead_parts` (age of a part) | kept, bounded: a live owner refreshes its part four times per `stale_s`; a wrongly swept part of a frozen owner costs a re-download, the installed file is already verified on disk; Windows refuses to unlink an open part (the sweep skips it) |
+| `artifacts._signature` (`st_mtime_ns`) | not liveness: the F8 cache key; residual risk (a change keeping size, inode and mtime to the nanosecond) is stated in `docs/stages/S2-gpu-pass.md` and the implementation notes |
+| `run._drive` `shard_timeout_s` on `time.monotonic` | a deadline per dispatched shard, not an inference from data arrival; no static relation to the SHA-256 time of a 4.5 GB model is possible (disk speed), but the hash now happens once per process (F8), so only a worker's first shard pays it; kept in "known risks of the first GPU run" |
+| `run._teardown` `worker_stop_s`, `devices.wait_for_free` deadline, `shard.py`/`run.py` `QUEUE_POLL_S` | bounded joins and polls of a stop flag or another session's VRAM; no staleness is inferred from them; unchanged |
+
+**Class 2, check then act on a shared path**
+
+| Instance | Outcome |
+|---|---|
+| `fetch` claim creation `os.open(O_CREAT\|O_EXCL)` | atomic, no prior check |
+| `_seize` (`os.rename` claim to `.seized-<hex>`), `seized.unlink()` at lines of `_release_claim`/`_take_over_if_stale` | **fixed (F3):** rename is atomic; the unique name is ours alone; the judgement (token or age) is made on the renamed file |
+| `_put_back` (`os.link`) | fails if a newer claim exists; if it fails the live owner runs without its claim (a duplicate download at worst, never a wrong file) |
+| `_adopt_dead_part` (`os.rename(dead, mine)`, `dead.unlink()`) | **fixed (F1, F2):** only the part named by the seized stale claim, token shape validated with `^[0-9a-f]{16}$`; the target name is ours |
+| `_download` `part.unlink` (6 sites), `mine.unlink` | our own token-named part |
+| `_install`: `os.replace(mine, dest)` | **fixed (F1):** the part is hashed from disk through one handle first and `dest` is verified again after the rename |
+| `_install`: `dest.unlink()` after a failed post-check | check-then-act guarded by identity: removed only while `os.path.samestat` says it is the file we installed |
+| `_sweep_dead_parts` `path.unlink()` | see class 1 |
+| `artifacts.inspect_file` hash then the adapter's `open` (verify-then-load) | **accepted residual risk:** a local writer with access to `models/` can swap a file between the host's check and the adapter's open (outside the threat model); the adapter checks size and SHA-256 again immediately before `torch.load`, and `weights_only=True` means a swapped pickle cannot run code |
+| `modelstore.ensure_models` existence check then `fetch_file` | `fetch_file` takes the claim and re-checks the file under it (outcome `present`) |
+| `worker.py` `Storage.open` | out of scope (`src/curation/storage/**`) |
+
+**Class 3, values crossing a trust or timing boundary**
+
+| Instance | Outcome |
+|---|---|
+| `fetch._open` headers: `Accept-Encoding: identity`, `User-Agent: image-curation-pipeline`, `Range` | protocol-bound, no user data |
+| `Authorization: Bearer` | **fixed (F4):** only same origin and only where `secret_may_travel` (https or loopback); validated in settings and in the profile, and checked again in `_open` and `_download` |
+| redirect to another host | token dropped, bytes accepted by size and SHA-256 only; **PM decision pending user review (F5)**; redirect from https to a non-https scheme refused (unchanged) |
+| `claim.{stale_s,poll_s,wait_timeout_s}` | **fixed (F1):** `wait_timeout_s > stale_s + poll_s` validated in settings and profile; no relation to `timeouts.*` or `retries.*` is needed because the heartbeat is a thread (written in `docs/model-storage.md`) |
+| `timeouts.{connect_s,read_s}`, `retries.{max,backoff_s}` | bound waits inside one transfer; with the thread heartbeat they do not influence liveness; unchanged |
+| `runtime.vram_check.{wait_timeout_s,poll_s,query_timeout_s}`, `gpu_pass.{shard_timeout_s,worker_stop_s}` | independent bounds, no claim derived from them; unchanged |
+| tests: `time.monotonic() - started < 90` (two in `test_spawn.py`) | **fixed (F7):** now `< HANG_S / 2` with `HANG_S = 600` in `doubles.py` (a relation to the injected hang, not an absolute) |
+| tests: `claim.stale_s` | helper default 60 and `wait_timeout_s` 600 (was 300); only the three staleness tests use 1.0 to 1.5 s with real elapsed time or aged files (`os.utime`), and a stalled server waits on events (`gate`, `held`), not on clocks |
+| tests: `delay_s` (concurrency) and `_wait_for_part` | a slower machine widens the overlap or waits up to a 60 s deadline; no assertion fails because a machine is slow; the loopback `hold_timeout_s` (120 s) is a safety net |
+| tests: `test_gpu_smoke.py` `time.monotonic()` | reported as `seconds_wall`, never asserted |
+
+### Mutation testing (scratch copy of `src`, killers run through `test_slot.py`; `.tmp/T-008-fix1/mutate.py`)
+
+| Mutant (line changed) | Result | Killing test |
+|---|---|---|
+| M1 no `_touch(part)` in the heartbeat | first run **survived** (the test only watched the claim); test now asserts the part's mtime advanced; rerun killed | `test_a_slow_live_transfer_keeps_its_claim...` |
+| M1b no `_touch(claim)` | killed | same |
+| M2 release removes whatever claim is there | killed | `test_a_slow_owners_release_never_removes_a_newer_owners_claim` |
+| M3 take-over `if age > stale` becomes `if True` | killed | `test_taking_over_judges_the_seized_file...` |
+| M4 adoption of a dead part disabled | killed | the claim-named adoption test and the really-killed-process test |
+| M5 no disk check before the rename | killed | `test_a_part_that_changes_on_disk_behind_its_owner_is_never_installed` |
+| M6 no check after the rename | killed | `test_a_file_that_changes_right_after_the_rename...` |
+| M7 `secret_may_travel` always true | killed (2 files) | settings refusal and `_open` withholds-token tests |
+| M8 relation `wait <= stale + poll` removed | killed | `test_the_wait_timeout_must_exceed...` |
+| M9 cache ignores the file's signature; M9b no cache | both killed | `test_the_hash_of_an_unchanged_file_is_computed_once...` |
+| M10 `_discard(adapter)` removed | killed | `test_an_adapter_whose_load_raised_halfway_is_unloaded_too` |
+| M11 `weights_only=True` to `False` | killed (first attempt did not apply: the text occurs twice; script fixed) | `test_a_checkpoint_that_would_run_code...` |
+| M12 transformers verbosity not silenced | first run **survived** (the test read printed text, which the library's stream handler does not route to a captured stream); test now attaches a handler to the library's logger and asserts no WARNING/ERROR record; rerun killed | `test_a_siglip_load_prints_no_load_report...` |
+| M13 `strict=True` to `False` | killed | `test_a_state_dict_that_does_not_fit_the_network...` |
+| M14 sweep of old parts removed | killed | `test_a_part_that_no_taken_over_claim_names_is_never_adopted...` |
+
+A first M1b run hung for over twelve minutes (a failing assertion left the stalled server thread and two non-daemon threads waiting on the gate). The tests now open the gate in `finally` and use daemon threads; I stopped the six processes of that run by recorded PID, and the second run was clean.
+
+### Configuration audit rows added or changed (fix round 1)
+
+| Key | Override test | Refusal test | Behaviour test | Class |
+|---|---|---|---|---|
+| `model_store.download.claim.{stale_s,poll_s,wait_timeout_s}` relation `wait > stale + poll` | `test_gpu_settings::test_the_wait_timeout_must_exceed_the_stale_time_plus_a_poll` (accepted side), `tests/profile::OVERRIDES` | same test (refused side: equal and below), `tests/profile::REFUSALS` (wait 100) | `test_a_slow_live_transfer...`, `test_a_really_killed_owner...` (stale 1.5 s and 1.0 s reach the heartbeat period and the take-over) | configurable (resource bound), relation validated |
+| `model_store.download.token_key_file` with `hub_endpoint` | https and loopback http accepted, plain http without a token accepted (`test_gpu_settings`, `tests/profile::OVERRIDES`) | `test_a_token_file_with_a_plain_http_remote_endpoint_is_refused`, `tests/profile::test_a_token_file_needs_an_https_or_loopback_hub` | `test_the_token_is_refused_for_a_plain_http_remote_endpoint_before_any_request`, `test_open_withholds_the_token_from_a_plain_http_remote_origin` | configurable, safety-bound rule |
+| `model_store.download.block_kb` | unchanged (`OVERRIDES`) | unchanged | the heartbeat no longer depends on it (it was the beat interval's input before) | configurable (resource bound) |
+| `models.<id>.input.{mean,std}` for `pyiqa_metric` | n/a (must stay null) | `REFUSALS` rows in `test_gpu_settings` and `tests/profile` | `test_pyiqa_adapter` (scores equal pyiqa's own pipeline on [0, 1] input) | artifact-bound |
+| `models.topiq-nr.{repository,revision,files[],precision,batch_size,vram_gb,metric,output_dim}` | `OVERRIDES` (existing generic rows); the real file in `test_real_models` | `REFUSALS`, `SENTINEL_KEYS`, wrong size or hash in `test_pyiqa_adapter` (changed file refused before `torch.load`) | `test_pyiqa_adapter` (tiny double), `test_real_models` (real file) | artifact-bound; `precision` configurable; dev `batch_size` 16 and `vram_gb` 1.0 PROVISIONAL, not measured |
+| `gpu_pass.heads.iqa.{enabled,model}` (ON in both example profiles) | `OVERRIDES` (disabled drops the slot); `test_pyiqa_adapter::test_the_off_switch_removes_the_model_from_what_a_worker_loads` | `REFUSALS` (non-bool, wrong adapter) | same off-switch test | configurable |
+| `models.topiq-nr` `pretrained`/`backbone_pretrain` | none: literals `False` in `pyiqa_metric.build_network` | `test_building_the_network_touches_no_network_and_writes_no_cache_outside_the_project` | same | safety-bound (offline: no library may fetch anything; the verified file is the only weight source) |
+| `RANGE_SLACK` in `pyiqa_metric.run` (input must lie in [0, 1] up to a float slack) | none | `test_pyiqa_adapter` (out-of-range input refused) | same | protocol-bound |
+| `HEARTBEAT_FRACTION = 4`, `SEIZED_INFIX`, `_OWNER_TOKEN` shape | none | token-shape refusal in the adoption tests | adoption tests | safety-bound / protocol-bound |
+
+Literals retained in the changed path: classified above; `defect`: none known. Hidden defaults: none added (`iqa.enabled` and every `models.topiq-nr` field are read from the profile and refused when missing).
+
+### Updated GPU smoke (NOT run; same steps and command as "GPU smoke" above)
+
+Run it from the main checkout after the merge, with `pyiqa` 0.1.16 and `facexlib` 0.3.0 installed (`--no-deps`, already in the main `.venv`); it skips with a reason if either is missing or a model file (now five models including `models/topiq-nr/cfanet_nr_koniq_res50-9a73138b.pth`) is missing. Changes to the expected output: the dev profile now has `iqa` **on** with `topiq-nr` (`batch_size` 16, `vram_gb` 1.0, provisional), so the asserted rows include the `iqa` signal (one finite value per image, higher is better; no threshold) and the report gains the key `iqa_topiq_nr_min_max_mean` (three numbers, not asserted against a threshold). Everything else (VRAM back at the baseline, workers dead, SSCD checks, `peak_reserved_mb_per_shard` at most `7 * 1024`) is unchanged. A TOPIQ-NR (ResNet-50 plus cross-scale attention) run at native 640 px thumbnails is the first GPU use of this model: fp16 numerics are an `assumption`; `models.topiq-nr.precision: fp32` is the switch, no code change.
+
+### Checks (fix round 1; Windows, Python 3.12.10 `.venv`, `CUDA_VISIBLE_DEVICES=-1`, through `tools/agent-workflow/test_slot.py`)
+
+| Command | Result |
+|---|---|
+| `pytest tests/gpu_pass -q` (once, after the last source and test edit of that tree) | 393 passed, 6 skipped (real-model and GPU opt-ins) in 91 s |
+| `pytest tests/profile -q` (once) | 1066 passed, 2 skipped, **1 failed**: `test_examples_and_modes::test_base_example_lists_known_sentinels_by_path` still asserted that `models.topiq-nr.revision` is a `pin_required` sentinel (my change filled it); fixed that one assertion and reran only that module: 56 passed. The rest of the tree was not rerun (bytes unchanged) |
+| opt-in real-file tests (`.tmp/T-008-fix1/run_real.py`, main checkout's `models/`, read only) | 4 passed earlier on the pre-docs bytes: the adapter equals pyiqa's own pipeline within 1e-5 on 3 images of 3 sizes; network patched to raise, no cache file written |
+| `ruff check src tests tools`, `ruff format --check src tests`, `mypy` (155 files), `profile.export --dir contracts/schemas --check`, `eol_check` | clean (`ruff format --check` flags `tools/env_report.py`, which is not changed by this round) |
+
+`not_run`: the GPU smoke and any CUDA context; the Linux and Python 3.11 runs (CI covers them: no OS-specific path, signals or 3.12-only call; `os.link`, `os.rename`, `os.replace`, `os.path.samestat` exist on both, and an open file cannot be unlinked on Windows but can on Linux, which the sweep tolerates); `tests/stages` and the rest of the suites (not asked this round); a download from the real hub or with a real token; fp16 TOPIQ numerics.
+
+### Noticed, not done (fix round 1)
+
+- The transformers "Loading weights" progress bar still prints on every load (out of this brief's scope).
+- `models/README.md` (PM-owned, main checkout) line 23 should say that `topiq-nr` loads with `weights_only=True`.
+- The `_discard` of a half-loaded adapter cannot free a device allocation that a library leaked without a reference; the VRAM check after the pass is the guard.
+- The stale-claim take-over re-reads a claim after renaming it; a claim whose owner is frozen (not dead) for more than `stale_s` costs a duplicate download, by design.
+
+### Handoff labels
+
+- **Current status:** F1 to F8, the two noticed items and the IQA head are implemented on branch `gpu-dev` (uncommitted: no Git write was allowed); CPU tests, lint, mypy, schema and eol checks as above; GPU smoke `not_run`.
+- **What was already done:** the build of `6f17d49`, the install-answer and decision-122 phases, and this fix round (above).
+- **What the next agent must do:** review the delta of this round (fetch protocol, `pyiqa_metric`, host cache), then the PM runs the updated GPU smoke from the main checkout; decide F5 (redirect allow-list); delete the scratch files named under "Noticed, not done" in the build.
+- **What must not be repeated:** judging liveness from data arrival or from an mtime read before a take-over; hashing the stream instead of the disk; running `create_metric` (it downloads); loading with `weights_only=False`; absolute wall-clock assertions in tests.
+
+## AUTO PROGRESS 2026-11-11T20:01:56+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev):
   - `## gpu-dev`
   - `M configs/curation.dev.example.yaml`
   - `M configs/curation.example.yaml`
-  - `M contracts/README.md`
   - `M contracts/schemas/profile.v0.schema.json`
-  - `M docs/dependencies-and-environments.md`
-  - `M docs/execution.md`
-  - `M docs/gpu-execution.md`
-  - `M docs/implementation-notes.md`
-  - `M docs/note/README.md`
-  - `M docs/stages/S2-gpu-pass.md`
-  - `M docs/stages/S4-dedup.md`
   - `M pyproject.toml`
-  - `M src/curation/profile/enums.py`
+  - `M requirements-gpu.txt`
+  - `M src/curation/gpu_pass/adapters/_torch.py`
+  - `M src/curation/gpu_pass/adapters/hf_classifier.py`
+  - `M src/curation/gpu_pass/adapters/siglip2.py`
+  - `M src/curation/gpu_pass/artifacts.py`
+  - `M src/curation/gpu_pass/fetch.py`
+  - `M src/curation/gpu_pass/host.py`
+  - `M src/curation/gpu_pass/settings.py`
   - `M src/curation/profile/model.py`
+  - `M src/curation/profile/paths.py`
   - `... 14 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_gpu_settings.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\fake_hub.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\pyproject.toml`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\src\curation\gpu_pass\modelstore.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\gp_helpers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_download.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_adapters_tiny.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_models_files.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\src\curation\gpu_pass\environment.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\src\curation\gpu_pass\worker.py`
-- last assistant text: I removed '.tmp/T-008/bt' earlier; recreate it.
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\.tmp\T-008-fix1\mutate.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tasks\active\T-008-s2-gpu-pass.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\src\curation\gpu_pass\adapters\_torch.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_pyiqa_adapter.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_download.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_models_files.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_gpu_smoke.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\.tmp\T-008-fix1\run_real.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_real_models.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_adapters_tiny.py`
+- last assistant text: Now the mutation script.

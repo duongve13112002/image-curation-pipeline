@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.profile.enums import GPU_ADAPTERS, GPU_COMPUTE, GPU_PRECISIONS, GPU_RESIZES, GPU_SOURCES
+from curation.profile.paths import secret_may_travel
 from curation.profile.sentinels import Sentinel
 
 # protocol-bound: the slots of this task (docs/stages/S2-gpu-pass.md) and what each one writes. `signal` is the
@@ -324,9 +325,22 @@ def _download(block: Mapping[str, Any]) -> DownloadSettings:
     token = _get(block, where, "token_key_file", allow_none=True)
     if token is not None and (not isinstance(token, str) or not token):
         raise GpuPassConfigError(f"{where}.token_key_file must be null or a file under .secrets/")
+    if token is not None and not secret_may_travel(endpoint):
+        raise GpuPassConfigError(
+            f"{where}.token_key_file is set but hub_endpoint {endpoint!r} is not https (or a loopback host): "
+            "the token would travel in clear text"
+        )
     timeouts = _block(block, where, name="timeouts")
     retries = _block(block, where, name="retries")
     claim = _block(block, where, name="claim")
+    stale = _number(claim, f"{where}.claim", "stale_s")
+    poll = _number(claim, f"{where}.claim", "poll_s")
+    wait = _number(claim, f"{where}.claim", "wait_timeout_s")
+    if wait <= stale + poll:
+        # a waiter that gives up before a dead owner's claim can be taken over would never take it over
+        raise GpuPassConfigError(
+            f"{where}.claim.wait_timeout_s ({wait:g}) must exceed claim.stale_s + claim.poll_s ({stale + poll:g})"
+        )
     return DownloadSettings(
         enabled=enabled,
         max_total_bytes=int(_number(block, where, "max_total_gb") * 1024**3),
@@ -338,9 +352,9 @@ def _download(block: Mapping[str, Any]) -> DownloadSettings:
         read_s=_number(timeouts, f"{where}.timeouts", "read_s"),
         retries=_int(retries, f"{where}.retries", "max", 0),
         backoff_s=_number(retries, f"{where}.retries", "backoff_s", allow_zero=True),
-        claim_stale_s=_number(claim, f"{where}.claim", "stale_s"),
-        claim_poll_s=_number(claim, f"{where}.claim", "poll_s"),
-        claim_wait_timeout_s=_number(claim, f"{where}.claim", "wait_timeout_s"),
+        claim_stale_s=stale,
+        claim_poll_s=poll,
+        claim_wait_timeout_s=wait,
     )
 
 
@@ -391,6 +405,9 @@ def _model(name: str, raw: Any) -> ModelSpec:
     )
     if input_spec.std is not None and any(s == 0 for s in input_spec.std):
         raise GpuPassConfigError(f"{iwhere}.std must not contain zero")
+    if adapter == "pyiqa_metric" and (input_spec.mean is not None or input_spec.std is not None):
+        # the metric's own network normalises, and its input contract is an RGB tensor in [0, 1]
+        raise GpuPassConfigError(f"{iwhere}.mean and .std must be null for the adapter pyiqa_metric")
     metric = raw.get("metric")
     if (adapter == "pyiqa_metric") != (metric is not None):
         raise GpuPassConfigError(

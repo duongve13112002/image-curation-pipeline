@@ -60,6 +60,8 @@ OVERRIDES = [
     case("model_store.download.enabled", False, "offline server"),
     case("model_store.download.max_total_gb", 5, "5"),
     case("model_store.download.hub_endpoint", "https://mirror.example", "a mirror"),
+    case("model_store.download.hub_endpoint", "http://127.0.0.1:8080", "a loopback test hub"),
+    case("model_store.download.hub_endpoint", "http://mirror.example", "plain http is fine without a token"),
     case("model_store.download.token_key_file", ".secrets/hf.token", "a key file"),
     case("model_store.download.block_kb", 64, "64"),
     case("model_store.download.parallel_files", 3, "3"),
@@ -179,6 +181,9 @@ REFUSALS = [
     case("model_store.download.claim.stale_s", 0, "zero"),
     case("model_store.download.claim.poll_s", 0, "zero"),
     case("model_store.download.claim.wait_timeout_s", 0, "zero"),
+    case("model_store.download.claim.wait_timeout_s", 100, "not above stale_s + poll_s"),
+    case("models.topiq-nr.input.mean", [0.5, 0.5, 0.5], "pyiqa input must stay in [0, 1]"),
+    case("models.topiq-nr.input.std", [0.5, 0.5, 0.5], "pyiqa input must stay in [0, 1]"),
     case("model_store.download", DELETE, "no download block"),
     case("model_store.download.parallel_files", DELETE, "no parallel_files"),
     case("paths.models_dir", "models\\..\\..\\x", "backslash dotdot"),
@@ -353,6 +358,27 @@ def test_an_invalid_value_is_refused_naming_the_key(
     assert all(p.mark is not None and p.mark.file == "profile.yaml" for p in problems if p.code != "cross"), (
         text_of(problems)
     )
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "refused"),
+    [
+        ("http://mirror.example", True),
+        ("http://10.1.2.3:8080", True),
+        ("https://mirror.example", False),
+        ("http://127.0.0.1:8080", False),
+        ("http://localhost", False),
+    ],
+)
+def test_a_token_file_needs_an_https_or_loopback_hub(
+    root: Path, ready: dict[str, Any], endpoint: str, refused: bool
+) -> None:
+    # review F4: the hub token never travels in clear text (cross-field rule download_token_needs_https)
+    set_path(ready, "model_store.download.hub_endpoint", endpoint)
+    set_path(ready, "model_store.download.token_key_file", ".secrets/hf.token")
+    problems = problems_of(root, ready)
+    named = [p for p in problems if p.path == "model_store.download.token_key_file"]
+    assert bool(named) is refused, text_of(problems)
 
 
 def test_every_block_has_an_override_and_a_refusal_row() -> None:

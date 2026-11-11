@@ -33,9 +33,7 @@ class Siglip2VisionAdapter:
 
         directory = _torch.model_directory(files)
         self._dtype = _torch.torch_dtype(self._spec.precision)
-        model = SiglipVisionModel.from_pretrained(
-            directory, local_files_only=True, trust_remote_code=False, dtype=self._dtype
-        )
+        model = _torch.from_pretrained_checked(SiglipVisionModel, directory, self._spec.model_id, self._dtype)
         self._model = _torch.to_device(model, device, self._dtype)
         self._device = device
 

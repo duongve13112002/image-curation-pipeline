@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -181,6 +182,53 @@ def test_each_loader_reads_its_checkpoint_and_answers_with_the_declared_shapes(r
     finally:
         host.close()
     assert host.loaded_ids == ()
+
+
+def test_a_siglip_load_prints_no_load_report_and_a_checkpoint_that_misses_weights_is_refused(
+    root: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # review "noticed": the library's table of unused keys (the text tower of a SigLIP file) is silenced through its
+    # own logging verbosity, which is restored afterwards; a MISSING weight is refused instead of run with random values
+    from transformers.utils import logging as hf_logging
+
+    from curation.gpu_pass import ModelLoadError
+    from curation.gpu_pass.adapters import _torch
+
+    class Collect(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(level=logging.DEBUG)
+            self.lines: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.lines.append(f"{record.levelname}: {record.getMessage()}")
+
+    settings = tiny_settings(root)
+    verbosity = hf_logging.get_verbosity()
+    host = ModelHost(default_adapter_factory, root, settings.models_dir, "cpu")
+    capfd.readouterr()  # whatever the setup printed
+    # a handler on the library's own logger sees every record its level lets through (its stream handler may write to
+    # a stream pytest does not capture, so the printed text alone could not prove anything)
+    library = logging.getLogger("transformers")
+    collector = Collect()
+    library.addHandler(collector)
+    try:
+        host.use([settings.models()[0]])  # SiglipModel checkpoint, vision tower loaded, text tower unused
+    finally:
+        library.removeHandler(collector)
+        host.close()
+    seen = capfd.readouterr()
+    assert "UNEXPECTED" not in seen.out + seen.err and "LOAD REPORT" not in seen.out + seen.err
+    assert not [line for line in collector.lines if line.startswith(("WARNING", "ERROR"))], collector.lines
+    assert hf_logging.get_verbosity() == verbosity  # the library's setting is put back
+    folder = root / "models" / "siglip2-so400m"
+    config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    config["vision_config"]["num_hidden_layers"] += 1  # one layer the checkpoint does not hold
+    (folder / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ModelLoadError, match="does not fit the architecture"):
+        _torch.from_pretrained_checked(
+            transformers.SiglipVisionModel, folder, "siglip2-so400m", torch.float32
+        )
+    assert hf_logging.get_verbosity() == verbosity
 
 
 def test_the_whole_pass_runs_through_spawned_workers_with_the_default_adapters(root: Path) -> None:

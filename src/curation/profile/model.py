@@ -382,7 +382,7 @@ def build_profile_spec() -> Obj:
                 token_key_file=Str(
                     kind="secret_path", sentinels=(DEP,), nullable=True
                 ),  # a file under .secrets/ holding the hub token, for gated models; null = no token
-                block_kb=integer(min=1),  # bytes read from the network and hashed per step
+                block_kb=integer(min=1),  # bytes read from the network and written per step
                 parallel_files=integer(
                     min=1
                 ),  # files fetched at the same time (independent work runs concurrently)
@@ -393,9 +393,11 @@ def build_profile_spec() -> Obj:
                 claim=obj(
                     stale_s=number(
                         DES, min=0, min_open=True
-                    ),  # a claim or part file not touched this long is dead
+                    ),  # a claim its owner has not refreshed this long belongs to a dead owner (the owner's heartbeat runs every stale_s / 4, whatever the network does)
                     poll_s=number(DES, min=0, min_open=True),  # a waiter's pause between two looks
-                    wait_timeout_s=number(DES, min=0, min_open=True),  # a waiter refuses after this long
+                    wait_timeout_s=number(
+                        DES, min=0, min_open=True
+                    ),  # a waiter refuses after this long; must exceed stale_s + poll_s
                 ),
             ),
         ),

@@ -4,6 +4,7 @@ package imports on a machine without it (CI)."""
 from __future__ import annotations
 
 import gc
+import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,37 @@ def model_directory(files: Mapping[str, Path]) -> Path:
     if len(parents) != 1:
         raise ModelLoadError(f"the model files must share one directory, got {sorted(map(str, parents))}")
     return next(iter(parents))
+
+
+def from_pretrained_checked(loader: Any, directory: Path, model_id: str, dtype: Any) -> Any:
+    """`loader.from_pretrained` of a Hugging Face class from the verified local directory (offline, no remote code),
+    with the library's own load report silenced through its logging verbosity (it prints a table of every unused key,
+    for example the text tower of a SigLIP checkpoint, on every load) and replaced by a check of the load info: a
+    checkpoint that leaves a weight uninitialised or mismatched is refused, never run with random weights."""
+    from transformers.utils import logging as hf_logging
+
+    previous = hf_logging.get_verbosity()
+    hf_logging.set_verbosity(logging.ERROR)  # the library's levels are the standard ones
+    try:
+        model, info = loader.from_pretrained(
+            directory,
+            local_files_only=True,
+            trust_remote_code=False,
+            dtype=dtype,
+            output_loading_info=True,
+        )
+    finally:
+        hf_logging.set_verbosity(previous)
+    bad = {
+        key: sorted(map(str, info.get(key) or ()))
+        for key in ("missing_keys", "mismatched_keys", "error_msgs")
+    }
+    if any(bad.values()):
+        shown = {key: values[:5] for key, values in bad.items() if values}
+        raise ModelLoadError(
+            f"models.{model_id}: the checkpoint does not fit the architecture (first entries): {shown}"
+        )
+    return model
 
 
 def to_device(model: Any, device: str, dtype: Any) -> Any:

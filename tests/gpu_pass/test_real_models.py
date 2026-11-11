@@ -142,6 +142,78 @@ def test_a_checkpoint_that_asks_for_remote_code_is_refused(tmp_path: Path) -> No
     assert adapter.labels is None
 
 
+def test_topiq_nr_equals_pyiqas_own_pipeline_built_with_downloads_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The `pyiqa_metric` adapter on the real checkpoint against `pyiqa.create_metric` (its own pipeline, built with
+    `pretrained=False, backbone_pretrain=False` and the same local file), on three synthetic images of different sizes,
+    with the network blocked and every cache pinned inside the project. Also: the adapter's preprocessing equals pyiqa's
+    own reading of a PIL image, and nothing was written to a cache or the network asked."""
+    _needs_libraries()
+    for name in ("pyiqa", "facexlib"):
+        if importlib.util.find_spec(name) is None:
+            pytest.skip(f"{name} is not installed (pip install --no-deps, requirements-gpu.txt)")
+    import socket
+
+    from curation.gpu_pass.environment import cache_environment
+
+    registry = {name: dict(_registry()[name], precision="fp32") for name in (*FOUR, "topiq-nr")}
+    settings = GpuPassSettings.from_values(
+        gp_values(
+            REPO,
+            models=registry,
+            **{"gpu_pass.compute": "cpu", "gpu_pass.heads.watermark_p.positive_label": "Watermark"},
+        )
+    )
+    spec = next(m for m in settings.models() if m.model_id == "topiq-nr")
+    files = resolve_files(REPO, settings.models_dir, spec)
+    missing = [p.line() for p in inspect_files(spec, files, deep=False)]
+    if missing:
+        pytest.skip(f"model files not found under {REPO / settings.models_dir}: {missing[:2]}")
+    caches = tmp_path / "caches"
+    for name, value in cache_environment(tmp_path, "caches").items():
+        monkeypatch.setenv(name, value)
+        if not value.isdigit():
+            Path(value).mkdir(parents=True, exist_ok=True)
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"network use: {args[:2]!r}")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    import pyiqa
+    from pyiqa.utils.img_util import imread2tensor
+
+    rng = np.random.default_rng(7)
+    images = []
+    for height, width in ((60, 80), (100, 70), (48, 48)):
+        ramp = np.linspace(0, 255, width, dtype=np.float32)[None, :, None] * np.ones(
+            (height, 1, 3), np.float32
+        )
+        noise = rng.normal(0, 25, (height, width, 3))
+        images.append(Image.fromarray(np.clip(ramp + noise, 0, 255).astype(np.uint8)))
+    arrays = [prepare(img, spec.input) for img in images]
+    for img, array in zip(
+        images, arrays, strict=True
+    ):  # the profile's preprocessing is pyiqa's reading of the image
+        assert np.array_equal(imread2tensor(img, rgb=True).numpy(), array)
+    host = ModelHost(default_adapter_factory, REPO, settings.models_dir, "cpu")  # size and SHA-256 first
+    try:
+        ours = host.use([spec])["topiq-nr"].run(arrays)
+    finally:
+        host.close()
+    metric = pyiqa.create_metric("topiq_nr", device="cpu", pretrained=False, backbone_pretrain=False)
+    metric.load_weights(
+        str(files[spec.files[0].path])
+    )  # pyiqa's own loader (the host verified the bytes above)
+    theirs = np.asarray([float(metric(img)) for img in images], dtype=np.float32)
+    assert ours.shape == (3,) and np.isfinite(ours).all()
+    assert np.allclose(ours, theirs, atol=1e-5), (ours, theirs)
+    assert metric.lower_better is False  # a higher score is better, as the contract stores it
+    assert [p for p in caches.rglob("*") if p.is_file()] == []  # nothing was downloaded or cached
+
+
 def test_the_files_of_the_registry_resolve_inside_the_models_directory() -> None:
     settings = _settings()
     for spec in settings.models():

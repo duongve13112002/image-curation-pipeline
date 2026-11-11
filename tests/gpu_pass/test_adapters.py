@@ -7,6 +7,7 @@ the libraries are installed or not."""
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import sys
 from pathlib import Path
@@ -23,12 +24,13 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 
 def test_importing_every_adapter_module_imports_no_gpu_library() -> None:
     modules = [
-        f"curation.gpu_pass.adapters.{name}" for name in ("siglip2", "sscd", "hf_classifier", "_torch")
+        f"curation.gpu_pass.adapters.{name}"
+        for name in ("siglip2", "sscd", "hf_classifier", "pyiqa_metric", "_torch")
     ]
     code = (
         "import sys; sys.path.insert(0, sys.argv[1]); import importlib; "
         "[importlib.import_module(m) for m in sys.argv[2:]]; "
-        "bad = [n for n in ('torch', 'transformers', 'timm') if n in sys.modules]; "
+        "bad = [n for n in ('torch', 'transformers', 'timm', 'pyiqa', 'facexlib') if n in sys.modules]; "
         "sys.exit('imported: ' + ', '.join(bad) if bad else 0)"
     )
     done = subprocess.run(  # noqa: S603 - fixed argument list
@@ -39,14 +41,11 @@ def test_importing_every_adapter_module_imports_no_gpu_library() -> None:
 
 def test_the_factory_builds_the_class_of_the_registry_kind_without_loading_anything(root: Path) -> None:
     settings = settings_of(root)
-    names = {
-        m.model_id: type(default_adapter_factory(m)).__name__
-        for m in settings.models()
-        if m.adapter != "pyiqa_metric"
-    }
+    names = {m.model_id: type(default_adapter_factory(m)).__name__ for m in settings.models()}
     assert names == {
         "siglip2-so400m": "Siglip2VisionAdapter",
         "sscd-disc-mixup": "SscdAdapter",
+        "topiq-nr": "PyiqaMetricAdapter",
         "freepik-nsfw": "HfImageClassifierAdapter",
         "watermark-siglip2": "HfImageClassifierAdapter",
     }
@@ -58,9 +57,20 @@ def test_the_factory_builds_the_class_of_the_registry_kind_without_loading_anyth
     }
 
 
-def test_a_kind_whose_adapter_is_not_written_is_refused_not_guessed(root: Path) -> None:
+def test_a_kind_whose_adapter_module_does_not_exist_is_refused_not_guessed(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     spec = next(m for m in settings_of(root).models() if m.adapter == "pyiqa_metric")
+    monkeypatch.setitem(ADAPTER_CLASSES, "pyiqa_metric", ("no_such_module", "NoSuchAdapter"))
     with pytest.raises(ModelLoadError, match="not implemented yet"):
+        default_adapter_factory(spec)
+
+
+def test_a_kind_without_an_entry_in_the_adapter_table_is_refused(root: Path) -> None:
+    spec = dataclasses.replace(
+        next(m for m in settings_of(root).models() if m.adapter == "pyiqa_metric"), adapter="guess"
+    )
+    with pytest.raises(ModelLoadError, match="has no adapter class"):
         default_adapter_factory(spec)
 
 

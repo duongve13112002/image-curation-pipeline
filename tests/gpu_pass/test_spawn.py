@@ -19,7 +19,7 @@ import pytest
 from curation.gpu_pass import GpuPassError, check_current, run_gpu_pass
 from curation.gpu_pass.launch import ProcessLauncher, WorkerHandle
 from curation.gpu_pass.worker import WorkerArgs
-from doubles import FaultPlan, factory_for, read_events
+from doubles import HANG_S, FaultPlan, factory_for, read_events
 from gp_helpers import IDLE_GPU, FixedProbe, build_decoded, settings_of
 
 
@@ -121,7 +121,8 @@ def test_a_hung_worker_is_killed_after_the_shard_timeout_and_the_pass_fails_clea
     started = time.monotonic()
     with pytest.raises(GpuPassError, match="not taken|failed"):
         _run(store, settings, FaultPlan(str(_log(root)), hang_on_run=1), launcher)
-    assert time.monotonic() - started < 90  # the plan's hang lasts 600 s: the kill ended it
+    # the injected hang lasts HANG_S: ending in under half of it shows that the kill ended it, on any machine speed
+    assert time.monotonic() - started < HANG_S / 2
     assert all(not h.is_alive() and h.exitcode != 0 for h in launcher.handles)
     assert store.read_state("gpu_pass", next(iter(_shards(store)))) is None
 
@@ -144,7 +145,7 @@ def test_a_worker_that_ignores_stop_is_terminated_after_worker_stop_s(root: Path
     started = time.monotonic()
     with pytest.raises(RuntimeError, match="parent failed"):
         _run(store, settings, FaultPlan(str(_log(root)), hang_on_run=1), launcher, clock=clock)
-    assert time.monotonic() - started < 90
+    assert time.monotonic() - started < HANG_S / 2  # terminated after worker_stop_s, not after the hang
     assert (
         len(launcher.handles) == 1
         and not launcher.handles[0].is_alive()

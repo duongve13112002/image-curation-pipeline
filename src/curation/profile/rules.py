@@ -184,6 +184,55 @@ def _metric(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "pyiqa_input_unnormalised",
+    "models.<id>.input.mean and .std are null for the adapter pyiqa_metric (the metric normalises inside, input in [0, 1])",
+)
+def _pyiqa_input(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    for name, entry in registry.items():
+        if not isinstance(entry, dict) or entry.get("adapter") != "pyiqa_metric":
+            continue
+        block = entry.get("input")
+        for key in ("mean", "std"):
+            if isinstance(block, dict) and g(block, key) is not None:
+                _err(ctx, "cross", f"models.{name}.input.{key}", "must be null for the adapter pyiqa_metric")
+
+
+@rule(
+    "download_token_needs_https",
+    "model_store.download.token_key_file needs an https hub_endpoint (a loopback http endpoint is allowed): the token never travels in clear text",
+)
+def _token_needs_https(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    token, endpoint = g(v, "model_store.download.token_key_file"), g(v, "model_store.download.hub_endpoint")
+    if isinstance(token, str) and isinstance(endpoint, str) and not P.secret_may_travel(endpoint):
+        _err(
+            ctx,
+            "cross",
+            "model_store.download.token_key_file",
+            f"a token file is set but hub_endpoint {endpoint!r} is not https (or a loopback host)",
+        )
+
+
+@rule(
+    "download_claim_waits",
+    "model_store.download.claim.wait_timeout_s exceeds claim.stale_s + claim.poll_s (else a dead owner's claim could never be taken over)",
+)
+def _claim_waits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    stale, poll = g(v, "model_store.download.claim.stale_s"), g(v, "model_store.download.claim.poll_s")
+    wait = g(v, "model_store.download.claim.wait_timeout_s")
+    numbers = (stale, poll, wait)
+    if all(isinstance(n, int | float) and not isinstance(n, bool) for n in numbers) and wait <= stale + poll:
+        _err(
+            ctx,
+            "cross",
+            "model_store.download.claim.wait_timeout_s",
+            f"{wait:g} must exceed claim.stale_s + claim.poll_s ({stale + poll:g})",
+        )
+
+
+@rule(
     "output_dim_for_embeddings",
     "models.<id>.output_dim is present exactly for the adapters that write a vector (siglip2_vision, torchscript_descriptor)",
 )

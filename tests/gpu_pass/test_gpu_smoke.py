@@ -10,7 +10,7 @@ Before it: record `nvidia-smi --query-gpu=index,memory.used,memory.total --forma
 `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`. The test records the same readings itself (the pass reads
 them before and after, `runtime.vram_check`), writes them with the measured peak to `.tmp/gpu-smoke/report.json`, and
 fails when VRAM is not back at the baseline, when a worker process is still alive, or when a pid of the run still holds a
-GPU. Models: the dev profile's (`configs/curation.dev.example.yaml`; `iqa` is off until the TOPIQ-NR decision), read from
+GPU. Models: the dev profile's (`configs/curation.dev.example.yaml`, five models; `iqa` is on, decision 130), read from
 `<project>/models/<id>/`. The smoke sets `model_store.download.enabled` to false: it never downloads, a missing file skips.
 It also prints the SSCD descriptor norms and the cosine of two resizes of one picture against its best unrelated match
 (the SSCD preprocessing is an assumption, N131; the check is relative, no threshold is typed, R-004).
@@ -83,7 +83,13 @@ def _compute_apps() -> set[int]:
 def test_the_real_pass_runs_on_the_gpu_and_the_vram_returns_to_the_baseline() -> None:
     if shutil.which("nvidia-smi") is None:
         pytest.skip("nvidia-smi is not on PATH: no NVIDIA GPU here")
-    for name in ("torch", "transformers", "timm"):
+    for name in (
+        "torch",
+        "transformers",
+        "timm",
+        "pyiqa",
+        "facexlib",
+    ):  # the last two: iqa is on, decision 130
         if importlib.util.find_spec(name) is None:
             pytest.skip(f"{name} is not installed (GPU profile)")
     cfg = load_profile(REPO / "configs" / "curation.dev.example.yaml", project_root=REPO)
@@ -161,10 +167,16 @@ def test_the_real_pass_runs_on_the_gpu_and_the_vram_returns_to_the_baseline() ->
         assert self_similarity > max(unrelated), (self_similarity, max(unrelated))
         scores = [r for _, t in read_tables(store, settings, "main", T.SCORES_FILE) for r in t.to_pylist()]
         assert {r["signal"] for r in scores} == {
+            "iqa",
             "nsfw_level",
             "watermark_p",
-        }  # iqa is off in the dev profile for now
-        assert all(0.0 <= r["value"] <= 3.0 for r in scores)
+        }  # iqa is on in the dev profile (decision 130)
+        assert all(0.0 <= r["value"] <= 3.0 for r in scores if r["signal"] != "iqa")
+        iqa = [r["value"] for r in scores if r["signal"] == "iqa"]
+        assert len(iqa) == IMAGES and all(
+            np.isfinite(iqa)
+        )  # a raw score: no range is asserted, no threshold (R-004)
+        assert {json.loads(r["extra"])["metric"] for r in scores if r["signal"] == "iqa"} == {"topiq_nr"}
         peaks = [s.peak_vram_mb for s in report.shards if s.peak_vram_mb is not None]
         assert peaks and max(peaks) <= settings.vram_budget_gb * 1024
         evidence = {
@@ -178,6 +190,11 @@ def test_the_real_pass_runs_on_the_gpu_and_the_vram_returns_to_the_baseline() ->
             "sscd_descriptor_norm_min_max": [min(norms.values()), max(norms.values())],
             "sscd_self_similarity_two_resizes": self_similarity,
             "sscd_max_similarity_to_unrelated": max(unrelated),
+            "iqa_topiq_nr_min_max_mean (raw scores, higher is better)": [
+                min(iqa),
+                max(iqa),
+                float(np.mean(iqa)),
+            ],
             "peak_reserved_mb_per_shard": peaks,
             "worker_pids": report.pids,
             "statuses": dict(report.statuses),

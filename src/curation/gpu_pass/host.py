@@ -7,16 +7,27 @@ group), frees it when another group is requested and when the process ends."""
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
 from .adapters import AdapterFactory, ModelAdapter
-from .artifacts import resolve_files, verify_files
+from .artifacts import VerifyCache, resolve_files, verify_files
 from .errors import GpuPassError, ModelLoadError
 from .settings import ModelSpec
 
-# test-and-log hook: an `ArtifactVerifier` checks the files of one model before its adapter sees them
+LOG = logging.getLogger("curation.gpu_pass.host")
 EPSILON_GB = 1e-9  # protocol-bound: float slack of the budget comparison
+
+
+def _discard(adapter: ModelAdapter) -> None:
+    """Unload an adapter whose `load` raised; its own error is the one that matters, so this one is only logged."""
+    try:
+        adapter.unload()
+    except Exception as exc:  # noqa: BLE001 - best effort on an adapter that never finished loading
+        LOG.warning(
+            "unloading an adapter after a failed load also failed: %s: %s", exc.__class__.__name__, exc
+        )
 
 
 def pack_groups(models: Sequence[ModelSpec], budget_gb: float) -> tuple[tuple[ModelSpec, ...], ...]:
@@ -55,6 +66,7 @@ class ModelHost:
         self._device = device
         self._verify = verify
         self._loaded: dict[str, ModelAdapter] = {}
+        self._verified: VerifyCache = {}  # files whose SHA-256 this process already checked (artifacts.VerifyCache)
         self.loads = 0  # how many adapters this process loaded (reported; a test asserts it)
 
     @property
@@ -72,13 +84,16 @@ class ModelHost:
             for spec in group:
                 files = resolve_files(self._root, self._models_dir, spec)
                 if self._verify:
-                    verify_files(spec, files)
+                    verify_files(spec, files, self._verified)
                 adapter = self._factory(spec)
                 try:
                     adapter.load(files, self._device)
-                except ModelLoadError:
-                    raise
-                except Exception as exc:
+                except BaseException as exc:
+                    _discard(
+                        adapter
+                    )  # a load that raised halfway may already hold memory (weights, a device)
+                    if isinstance(exc, ModelLoadError) or not isinstance(exc, Exception):
+                        raise
                     raise ModelLoadError(
                         f"models.{spec.model_id}: load failed: {exc.__class__.__name__}: {exc}"
                     ) from exc
