@@ -18,6 +18,7 @@ ANIMATED_FORMATS = ("gif", "apng", "webp")
 FALLBACK_DECODERS = ("vips", "opencv")
 ALPHA_MODES = ("composite", "discard")
 ICC_MODES = ("to_srgb", "ignore")
+JPEG_SUBSAMPLINGS = ("4:4:4", "4:2:2", "4:2:0")  # the named values Pillow's JPEG writer maps to 0, 1, 2
 SOURCE_MODES = ("folder", "free_style")
 PHASH_BITS = 144  # artifact-bound: the table column is `phash144` (contracts/README.md)
 MAX_PHASH_GRID = 64
@@ -53,6 +54,7 @@ class DecodeSettings:
     other_multi_frame: str
     min_side_px: int | None  # None while the profile holds a fit_from_* sentinel
     decode_time_limit_s: float
+    worker_start_timeout_s: float
     max_file_bytes: int
     # features
     phash_bits: int
@@ -61,11 +63,14 @@ class DecodeSettings:
     thumb_long_side: int
     thumb_jpeg_quality: int
     thumb_color: ThumbColor
+    thumb_resample: str  # a name of PIL.Image.Resampling
+    thumb_jpeg_subsampling: str
     # runtime
     cpu_workers: int  # resolved: "auto" is replaced by the detected count
     shard_size: int
     resume: bool
     retry_limit: int
+    redo_undecided_shards: bool
     # input
     sources: tuple[SourceSpec, ...]
     concept_text_names: tuple[str, ...]  # empty when concept text files are disabled
@@ -147,6 +152,9 @@ class DecodeSettings:
         resume = _get(runtime, "runtime", "resume")
         if not isinstance(resume, bool):
             raise DecodeConfigError("runtime.resume must be true or false")
+        redo = _get(runtime, "runtime", "redo_undecided_shards")
+        if not isinstance(redo, bool):
+            raise DecodeConfigError("runtime.redo_undecided_shards must be true or false")
         return cls(
             max_image_pixels=_int(integrity, "integrity", "max_image_pixels", 1),
             decode_fallbacks=fallbacks,
@@ -154,16 +162,20 @@ class DecodeSettings:
             other_multi_frame=omf,
             min_side_px=min_side_px,
             decode_time_limit_s=_number(integrity, "integrity", "decode_time_limit_s"),
+            worker_start_timeout_s=_number(integrity, "integrity", "worker_start_timeout_s"),
             max_file_bytes=_int(integrity, "integrity", "max_file_bytes", 1),
             phash_bits=grid,
             working_size_long_side=_int(features, "features", "working_size_long_side", 1),
             thumb_long_side=_int(paths, "paths", "thumb_long_side", 1),
             thumb_jpeg_quality=_int(paths, "paths", "thumb_jpeg_quality", 1, 100),
             thumb_color=_thumb_color(paths),
+            thumb_resample=_resample_name(paths),
+            thumb_jpeg_subsampling=_subsampling_name(paths),
             cpu_workers=cpu_workers,
             shard_size=_int(runtime, "runtime", "shard_size", 1),
             resume=resume,
             retry_limit=_int(runtime, "runtime", "retry_limit", 0),
+            redo_undecided_shards=redo,
             sources=tuple(sources),
             concept_text_names=tuple(names) if enabled else (),
             concept_csv_auto_name=auto_name,
@@ -178,7 +190,8 @@ class DecodeSettings:
 
     def hash_view(self) -> dict[str, Any]:
         """The values that change a result; hashed into the stage hash (docs/execution.md#stage-hash).
-        `runtime.*` (workers, shard size, resume, retries) and the sources are not results; `min_side_px` is."""
+        `runtime.*` (workers, shard size, resume, retries, redo of undecided shards), the sources and the worker start
+        bound are not results; `min_side_px` is."""
         return {
             "integrity.max_image_pixels": self.max_image_pixels,
             "integrity.decode_fallbacks": list(self.decode_fallbacks),
@@ -191,6 +204,8 @@ class DecodeSettings:
             "features.working_size_long_side": self.working_size_long_side,
             "paths.thumb_long_side": self.thumb_long_side,
             "paths.thumb_jpeg_quality": self.thumb_jpeg_quality,
+            "paths.thumb_resample": self.thumb_resample,
+            "paths.thumb_jpeg_subsampling": self.thumb_jpeg_subsampling,
             "paths.thumb_color": {
                 "alpha": self.thumb_color.alpha,
                 "background_rgb": list(self.thumb_color.background_rgb),
@@ -339,3 +354,33 @@ def _thumb_color(paths: Mapping[str, Any]) -> ThumbColor:
     ):
         raise DecodeConfigError("paths.thumb_color.background_rgb must be three integers between 0 and 255")
     return ThumbColor(alpha, (rgb[0], rgb[1], rgb[2]), icc)
+
+
+def _resample_name(paths: Mapping[str, Any]) -> str:
+    """A member name of the installed Pillow's `Image.Resampling` (what `Image.resize` accepts), not a guess."""
+    from PIL import Image
+
+    value = _get(paths, "paths", "thumb_resample")
+    if isinstance(value, Sentinel) or not isinstance(value, str) or value not in Image.Resampling.__members__:
+        known = ", ".join(Image.Resampling.__members__)
+        raise DecodeConfigError(f"paths.thumb_resample must be one of {known}, got {value!r}")
+    return value
+
+
+def _subsampling_name(paths: Mapping[str, Any]) -> str:
+    """One of the named chroma subsamplings, each proven accepted by the installed Pillow's JPEG writer."""
+    import io
+
+    from PIL import Image
+
+    value = _get(paths, "paths", "thumb_jpeg_subsampling")
+    if isinstance(value, str) and value in JPEG_SUBSAMPLINGS:
+        try:
+            Image.new("RGB", (8, 8)).save(io.BytesIO(), "JPEG", subsampling=value)
+            return value
+        except (ValueError, OSError, KeyError):
+            pass
+    raise DecodeConfigError(
+        f"paths.thumb_jpeg_subsampling must be one of {', '.join(JPEG_SUBSAMPLINGS)} (and accepted by the "
+        f"installed Pillow), got {value!r}"
+    )

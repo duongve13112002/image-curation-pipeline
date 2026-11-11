@@ -29,6 +29,7 @@ class ShardPlan:
     shard_id: str
     entries: tuple[Entry, ...]
     digest: str  # input digest: hash of every member's path, size and modification time
+    position: int = 0  # order of the shard in the source's listing (the pass index keeps it)
 
 
 def concept_file_filter(spec: SourceSpec, settings: DecodeSettings) -> frozenset[str]:
@@ -87,15 +88,17 @@ def plan_shards(source_id: str, entries: Iterable[Entry], shard_size: int) -> It
     if shard_size < 1:
         raise ValueError("shard_size must be >= 1")
     batch: list[Entry] = []
+    position = 0
     for entry in entries:
         batch.append(entry)
         if len(batch) == shard_size:
-            yield _plan(source_id, batch)
+            yield _plan(source_id, batch, position)
             batch = []
+            position += 1
     if batch:
-        yield _plan(source_id, batch)
+        yield _plan(source_id, batch, position)
 
 
-def _plan(source_id: str, batch: list[Entry]) -> ShardPlan:
+def _plan(source_id: str, batch: list[Entry], position: int) -> ShardPlan:
     members = tuple(batch)
-    return ShardPlan(source_id, shard_id_of(source_id, members), members, input_digest(members))
+    return ShardPlan(source_id, shard_id_of(source_id, members), members, input_digest(members), position)

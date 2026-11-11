@@ -8,11 +8,22 @@ All items are **PM decisions pending user review** unless marked otherwise; Conf
 
 - **One pass, stage name `decode`.** S0 and S1 share one read, one decode and one state file per shard; code in `src/curation/decode/`. Pure scoring and policy stay out (R-002).
 - **Contract additions (answer 1):** `files.status` `unprocessed` (never a removal reason), nullable `files.problem`, `files.decoder`, `files.flags[]`, nullable `features.below_min_side`; enums in [contracts/README.md](../contracts/README.md#tables).
-- **Profile keys added:** `paths.thumb_color` (a representation choice compared in experiment A8, not a fitted threshold), `integrity.decode_time_limit_s`, `integrity.max_file_bytes` (resource bounds, refused when missing).
-- **Packages:** numpy, pillow-heif, opencv-python-headless pinned from the dry run; Pillow untouched. **libvips rejected:** no usable Python binding next to the binary wheel ([N122](note/N122-libvips-wheels.md)); `decode_fallbacks: [vips]` is refused, `[opencv]` works. A fallback runs only when Pillow identified no format, so it never turns damage into `ok`.
+- **Profile keys added:** `paths.thumb_color` (a representation choice compared in experiment A8, not a fitted threshold), `integrity.decode_time_limit_s`, `integrity.max_file_bytes` (resource bounds, refused when missing); QA round 1 adds four more (below).
+- **Packages:** numpy, pillow-heif, opencv-python-headless pinned from the dry run; Pillow untouched. **libvips rejected:** no usable Python binding next to the binary wheel ([N122](note/N122-libvips-wheels.md)); `decode_fallbacks: [vips]` is refused, `[opencv]` works. A fallback never overrules a verdict Pillow reached on a file it opened, so it never turns damage into `ok` (QA round 1 also sends an open-time header error to the fallbacks, below).
 - **Listing order is the backend's order** (answer 5): an insertion re-cuts every later shard, which is redone; a `content_id` is decoded once within a shard only. Documented in [execution](execution.md#shards).
 - **Rejected:** a global content_id lookup across shards (breaks shard independence); a thread pool for decoding (a hung decoder cannot be killed).
-- **Risk:** a damaged JPEG whose entropy data is concealed by the decoder loads `ok` ([N120](note/N120-pillow-13-decode-behaviour.md)); `CODE_VERSION` in `src/curation/decode/run.py` must be bumped by hand whenever a change alters an output byte; thumbnail resampling filter and JPEG subsampling are fixed encoder choices (A8).
+- **Risk:** a damaged JPEG whose entropy data is concealed by the decoder loads `ok` ([N120](note/N120-pillow-13-decode-behaviour.md)); `CODE_VERSION` in `src/curation/decode/run.py` must be bumped by hand whenever a change alters an output byte; the thumbnail resampling filter and JPEG subsampling are profile keys since QA round 1 (A8).
+
+### QA round 1 (same task, 2026-11-11)
+
+All items are **PM decisions pending user review**; the sweep, audit rows, mutants and commands are in the task file under `## Round 1`.
+
+- **`zero_variance` is measured on the decoded image in its own mode** (alpha is a band; 16-bit, integer and float raw), before `thumb_color` conversion; on the OpenCV fallback it uses OpenCV's own array.
+- **An open-time error also goes to the fallbacks**; the `problem` code `open_failed_fallback_declined` records that one was consulted. No exception message text is read.
+- **Pass index** (`decode_index`, one table per source, written last through the storage layer): a reader gets one `files` row per listed occurrence without replaying the listing. Old shard state files are never deleted. Format in [contracts](../contracts/README.md#decode-pass-index).
+- **New profile keys:** `integrity.worker_start_timeout_s` (example 60), `runtime.redo_undecided_shards` (example `true`: a resume redoes a committed shard with a `read_failed`, `worker_crash` or `decode_timeout` row; `false` keeps the old behaviour; the key name and example value are the implementer's choice), `paths.thumb_resample` (example `BILINEAR`), `paths.thumb_jpeg_subsampling` (example `4:2:0`). The last two are in the stage hash; the first two are not.
+- **Kept as constants, `artifact-bound`:** JPEG `optimize` off and `progressive` off (entropy coding only, pixels identical, tested).
+- **Not changed, recorded:** `storage.write.shard_target_mb` stays out of the decode stage hash (rows carry their own thumbnail offsets); a file over twice `max_image_pixels` on the OpenCV path is `non_image` because `cv2.error` is caught ([N125](note/N125-opencv-pixel-guard-env.md)).
 - **Not done:** no `curate` command line or `python -m curation.decode` entry (a later task wires the run); Linux and Python 3.11 runs, a real object store and the Linux-only name-refusal test are `not_run` locally.
 
 ## 2026-11-11 T-005a storage layer

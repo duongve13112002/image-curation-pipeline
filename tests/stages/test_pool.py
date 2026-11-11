@@ -19,7 +19,7 @@ from curation.decode import run as run_mod
 from curation.decode import shard as shard_mod
 from curation.decode.settings import DecodeSettings
 from curation.storage import Storage
-from pool_workers import cue_main, never_ready_main
+from pool_workers import cue_main, hang_before_ready_main, hang_first_start_main, never_ready_main
 
 HERE = Path(__file__).resolve().parent
 
@@ -113,6 +113,64 @@ def test_workers_that_cannot_start_fail_the_pool_instead_of_looping(settings: De
     finally:
         pool.close()
     assert pool.alive_pids() == []
+
+
+def test_a_worker_that_hangs_before_ready_is_killed_and_the_pool_fails_after_the_startup_bound(
+    root: Path, inp: Path
+) -> None:
+    """Real spawned workers that stay alive but never report ready: each is killed after
+    `integrity.worker_start_timeout_s`, counted as a startup failure, and the pool gives up after retry_limit + 2."""
+    values = h.override(h.profile_values(root, inp), "integrity.worker_start_timeout_s", 0.5)
+    pool = DecodePool(h.settings_of(values), workers=1, worker_target=hang_before_ready_main)
+    started = time.monotonic()
+    try:
+        with pytest.raises(PoolError, match="cannot start"):
+            pool.submit(h.png(1)).result(timeout=120)
+        elapsed = time.monotonic() - started
+        assert len(pool.started_pids()) == 3  # retry_limit 1: the first start and two replacements
+        assert elapsed >= 3 * 0.5  # no worker was given up on before its bound ran out
+    finally:
+        pool.close()
+    assert pool.alive_pids() == []
+
+
+def test_a_slow_first_start_is_replaced_and_the_work_still_completes(
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STAGES_HANG_ONCE_MARKER", str(root / "first-worker.marker"))
+    values = h.override(h.profile_values(root, inp), "integrity.worker_start_timeout_s", 1.0)
+    pool = DecodePool(h.settings_of(values), workers=1, worker_target=hang_first_start_main)
+    try:
+        result = pool.submit(h.png(1)).result(timeout=120)
+        assert result.facts.status == "ok"
+        assert len(pool.started_pids()) == 2  # the hung one was killed and one replacement did the file
+    finally:
+        pool.close()
+    assert pool.alive_pids() == []
+
+
+def test_a_failure_while_building_the_runner_leaves_no_worker(
+    store: Storage, settings: DecodeSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[DecodePool] = []
+
+    class SpyPool(DecodePool):
+        """Records the pools the pass creates (labelled test double around the real pool)."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    class BrokenRunner:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("runner cannot be built")
+
+    monkeypatch.setattr(run_mod, "DecodePool", SpyPool)
+    monkeypatch.setattr(run_mod, "ShardRunner", BrokenRunner)
+    with pytest.raises(RuntimeError, match="runner cannot be built"):
+        run_decode_pass(store, settings)
+    assert len(created) == 1 and created[0].started_pids() != []  # workers really were started ...
+    assert created[0].alive_pids() == []  # ... and every one was stopped
 
 
 def test_submit_after_close_fails_and_close_is_idempotent(settings: DecodeSettings) -> None:

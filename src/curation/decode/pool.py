@@ -4,7 +4,8 @@ Why not `ProcessPoolExecutor`: it cannot cancel a running task and a dead worker
 crashing decoder on hostile bytes could neither be bounded nor attributed. Here the parent owns every worker process:
 it kills the one whose file passed `integrity.decode_time_limit_s`, records that file as `unprocessed`
 (`decode_timeout`), and starts a replacement. A worker that dies is attributed to its one in-flight file, retried up
-to `runtime.retry_limit` times in a fresh worker, then recorded as `worker_crash`. Workers also end themselves when
+to `runtime.retry_limit` times in a fresh worker, then recorded as `worker_crash`. A worker that is not ready within
+`integrity.worker_start_timeout_s` is killed and counts as a startup failure. Workers also end themselves when
 their parent disappears (a killed parent leaves no child behind), and `close` stops every worker on every path.
 Lifecycle evidence: tests/stages/test_pool.py (docs/note/N124).
 """
@@ -85,6 +86,7 @@ class _Worker:
     ready: bool = False
     task: _Task | None = None
     deadline: float = 0.0
+    started: float = 0.0  # clock time at spawn: bounds the wait for `ready`
     spawn_failures: int = field(default=0)
 
 
@@ -103,6 +105,7 @@ class DecodePool:
         self._settings = settings
         self._n = workers or settings.cpu_workers
         self._limit = settings.decode_time_limit_s
+        self._start_limit = settings.worker_start_timeout_s
         self._retries = settings.retry_limit
         self._clock = clock
         self._ctx = multiprocessing.get_context("spawn")
@@ -177,7 +180,7 @@ class DecodePool:
         proc.start()
         child_end.close()
         self._started.append(proc)
-        return _Worker(proc, parent_end)
+        return _Worker(proc, parent_end, started=self._clock())
 
     def _poke(self) -> None:
         try:
@@ -205,6 +208,8 @@ class DecodePool:
                     waitables.append(w.proc.sentinel)
                     if w.task is not None:
                         timeout = min(timeout, max(0.0, w.deadline - now))
+                    elif not w.ready:
+                        timeout = min(timeout, max(0.0, w.started + self._start_limit - now))
                 ready = set(wait(waitables, timeout))
                 if self._wake_r in ready:
                     while self._wake_r.poll():
@@ -218,6 +223,10 @@ class DecodePool:
                 for i, w in enumerate(list(self._workers)):
                     if w.task is not None and now >= w.deadline:
                         self._workers[i] = self._on_timeout(w)
+                    elif not w.ready and now >= w.started + self._start_limit:
+                        # a worker that never reports ready (a hung import, a stuck spawn) is killed and counted as a
+                        # startup failure, so the pool fails after the same bound as for workers that exit early
+                        self._workers[i] = self._on_death(w)
         except BaseException as exc:  # noqa: BLE001  the manager must never die silently with work pending
             self._failed = PoolError(f"the decode pool stopped: {exc!r}")
             self._fail_pending(self._failed)

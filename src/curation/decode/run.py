@@ -15,6 +15,7 @@ from typing import Any
 from curation.storage import Storage
 
 from . import thumbs
+from .index import IndexEntry, write_index
 from .listing import ShardPlan, list_source, plan_shards
 from .pool import DecodeBackend, DecodePool
 from .settings import DecodeSettings, ensure_decoders_available
@@ -30,6 +31,9 @@ QUEUE_POLL_S = 0.2  # safety-bound: how often a waiting thread rechecks the stop
 class PassReport:
     stage_hash: str
     shards: list[ShardReport] = field(default_factory=list)
+    indexes: dict[str, bool] = field(
+        default_factory=dict
+    )  # source id -> True when the pass index was (re)written
 
     @property
     def skipped(self) -> int:
@@ -72,7 +76,11 @@ def meta_document(settings: DecodeSettings) -> dict[str, Any]:
     return {
         "code_version": CODE_VERSION,
         "libraries": library_versions(settings),
-        "thumbnail_encoder": thumbs.JPEG_PARAMS,
+        "thumbnail_encoder": {
+            **thumbs.JPEG_PARAMS,
+            "resample": settings.thumb_resample,
+            "subsampling": settings.thumb_jpeg_subsampling,
+        },
         "phash": {
             "bits": settings.phash_bits,
             "dct": "type-II, integer cosine table 2**16",
@@ -108,17 +116,24 @@ def run_decode_pass(
     report = PassReport(stage_hash)
     views = {spec.id: store.input_view(resolve_root(store, spec.root)) for spec in settings.sources}
     own_pool = pool is None
-    active: DecodeBackend = DecodePool(settings) if pool is None else pool
-    meta = canonical(meta_document(settings))
-    runner = ShardRunner(
-        store,
-        settings,
-        active,
-        views,
-        stage_hash,
-        meta,
-        window=store.settings.read.parallel_reads + settings.cpu_workers,
-    )
+    active: DecodeBackend | None = pool
+    try:  # a failure while the pool or the runner is built must still stop the workers already started
+        if active is None:
+            active = DecodePool(settings)
+        meta = canonical(meta_document(settings))
+        runner = ShardRunner(
+            store,
+            settings,
+            active,
+            views,
+            stage_hash,
+            meta,
+            window=store.settings.read.parallel_reads + settings.cpu_workers,
+        )
+    except BaseException:
+        if own_pool and active is not None:
+            active.close()
+        raise
     consumers_n = store.settings.read.prefetch_shards
     plans: queue.Queue[ShardPlan | None] = queue.Queue(maxsize=max(1, consumers_n))
     stop = threading.Event()
@@ -183,16 +198,35 @@ def run_decode_pass(
                     continue
         for t in consumers:
             join_interruptible(t, stop)
+        if not errors and not stop.is_set():  # every shard of every source has committed
+            _write_indexes(store, settings, stage_hash, report)
     finally:
         stop.set()
-        if own_pool:
+        if own_pool and active is not None:
             active.close()  # first: pending decodes fail, so a thread waiting on one wakes up and exits
         for t in (*producers, *consumers):
             t.join()
     if errors:
         raise errors[0]
-    report.shards.sort(key=lambda s: (s.source_id, s.shard_id))
+    report.shards.sort(key=lambda s: (s.source_id, s.position))
     return report
+
+
+def _write_indexes(store: Storage, settings: DecodeSettings, stage_hash: str, report: PassReport) -> None:
+    """One pass index per source (see `index.py`), written once all shards of the pass have committed."""
+    posix = store.settings.posix
+    wait_s = posix.replace_retries_backoff_s if posix is not None else 0.0
+    by_source: dict[str, list[IndexEntry]] = {spec.id: [] for spec in settings.sources}
+    for r in report.shards:
+        if r.attempt_id is None:
+            raise RuntimeError(f"shard {r.shard_id} finished without a committed attempt id")
+        by_source[r.source_id].append(
+            IndexEntry(r.source_id, r.position, r.shard_id, r.files, r.input_digest, r.attempt_id)
+        )
+    for source_id, entries in by_source.items():
+        report.indexes[source_id] = write_index(
+            store, stage_hash, source_id, entries, retries=settings.retry_limit, wait_s=wait_s
+        )
 
 
 def join_interruptible(thread: threading.Thread, stop: threading.Event) -> None:

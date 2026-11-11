@@ -119,9 +119,9 @@ def long_side_size(width: int, height: int, target: int, *, upscale: bool) -> tu
     return (target, other) if width >= height else (other, target)
 
 
-def resized(im: Image.Image, target: int, *, upscale: bool) -> Image.Image:
+def resized(im: Image.Image, target: int, *, upscale: bool, resample: Image.Resampling) -> Image.Image:
     size = long_side_size(im.width, im.height, target, upscale=upscale)
-    return im if size == im.size else im.resize(size, Image.Resampling.BILINEAR)
+    return im if size == im.size else im.resize(size, resample)
 
 
 # ---- pHash -------------------------------------------------------------------------------------------------------
@@ -209,12 +209,12 @@ def tone(gray: np.ndarray[Any, Any]) -> tuple[float, float, float]:
 
 
 def is_zero_variance(im: Image.Image) -> bool:
-    """Every pixel of every band identical (extrema are computed in C on the whole image)."""
+    """Every pixel of every band identical, measured on the decoded image in its OWN mode: alpha is a band, and the
+    raw values of 16-bit, 32-bit integer and float images count (a hard fact must not depend on `paths.thumb_color`
+    or on the 8-bit scaling of the working image). Extrema are computed in C on the whole image."""
     extrema: Any = im.getextrema()
-    if im.mode in ("RGB", "RGBA", "LA", "CMYK"):
-        return all(lo == hi for lo, hi in extrema)
-    lo, hi = extrema if isinstance(extrema[0], int | float) else extrema[0]
-    return bool(lo == hi)
+    bands = extrema if isinstance(extrema[0], tuple) else (extrema,)
+    return all(lo == hi for lo, hi in bands)
 
 
 def jpeg_quality_estimate(tables: dict[int, Any] | None) -> float | None:
@@ -262,9 +262,12 @@ def compute_features(
     working_long_side: int,
     quantization: dict[int, Any] | None,
     marks: tuple[str, ...],
+    zero_variance: bool,
+    resample: Image.Resampling,
 ) -> FeatureValues:
-    """Features of the oriented 8-bit RGB image. Sharpness and tone run on the grey image at the working size."""
-    work = resized(rgb, working_long_side, upscale=True).convert("L")
+    """Features of the oriented 8-bit RGB image. Sharpness and tone run on the grey image at the working size.
+    `zero_variance` is a fact about the decoded image, measured by the caller before any conversion."""
+    work = resized(rgb, working_long_side, upscale=True, resample=resample).convert("L")
     gray = np.asarray(work)
     mean, std, entropy = tone(gray)
     return FeatureValues(
@@ -274,7 +277,7 @@ def compute_features(
         brightness_mean=mean,
         brightness_std=std,
         entropy=entropy,
-        zero_variance=is_zero_variance(rgb),
+        zero_variance=zero_variance,
         jpeg_q_est=jpeg_quality_estimate(quantization),
         aspect=rgb.width / rgb.height,
         ai_meta_source=marks,

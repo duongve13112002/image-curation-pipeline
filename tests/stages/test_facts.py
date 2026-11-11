@@ -77,7 +77,18 @@ def test_every_status_and_flag_has_its_exact_row(root: Path, inp: Path, store: S
         "text.jpg": ("non_image", None, None, None, None, None, None, None, [], None),
         "empty.bin": ("non_image", None, None, None, None, None, None, None, [], None),
         "cut.jpg": ("truncated", None, "pillow", "JPEG", 96, 64, "RGB", 1, [], None),
-        "cut_header.jpg": ("corrupt", "open_failed", None, None, None, None, None, None, [], None),
+        "cut_header.jpg": (
+            "corrupt",
+            "open_failed_fallback_declined",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            [],
+            None,
+        ),
         "anim.gif": ("animated", None, "pillow", "GIF", 24, 24, "P", 3, [], None),
         "anim.png": ("animated", None, "pillow", "PNG", 24, 24, "RGB", 3, [], None),
         "anim.webp": ("animated", None, "pillow", "WEBP", 24, 24, "RGB", 3, [], None),
@@ -113,6 +124,113 @@ def test_unprocessed_over_byte_cap_keeps_the_hash(root: Path, inp: Path, store: 
     assert (
         frows["small.png"]["status"] == "ok" and len(grows) == 1
     )  # no features row and no thumbnail for the big one
+
+
+def _grey16(values: list[int]) -> Image.Image:
+    return Image.frombytes("I;16", (len(values), 1), b"".join(struct.pack("<H", v) for v in values))
+
+
+def _alpha_logo(color: tuple[int, ...], mode: str) -> Image.Image:
+    """A flat colour whose only variation is the alpha band: a logo on a transparent background."""
+    im = Image.new(mode, (40, 30), color)
+    for x in range(10, 30):
+        for y in range(8, 22):
+            im.putpixel((x, y), (*color[:-1], 255))
+    return im
+
+
+def test_zero_variance_is_a_fact_of_the_decoded_image_whatever_the_thumbnail_colour_choice(
+    root: Path, inp: Path, store: Storage
+) -> None:
+    """P2-1: alpha is a band and 16-bit values count raw, so a white logo on a transparent background, white text in LA,
+    a shape defined only by alpha and a dark 16-bit image are NOT zero variance; truly flat images of every mode
+    family are. The value must not move when `paths.thumb_color` changes (a representation choice)."""
+    files = {
+        "logo_rgba.png": h.encode(_alpha_logo((255, 255, 255, 0), "RGBA"), "PNG"),
+        "text_la.png": h.encode(_alpha_logo((255, 0), "LA"), "PNG"),
+        "alpha_only_black.png": h.encode(_alpha_logo((0, 0, 0, 0), "RGBA"), "PNG"),
+        "dark_16bit.png": h.encode(_grey16(list(range(0, 129)) * 2), "PNG"),
+        "flat_rgb.png": h.solid(),
+        "flat_rgba.png": h.encode(Image.new("RGBA", (40, 30), (9, 9, 9, 255)), "PNG"),
+        "flat_la.png": h.encode(Image.new("LA", (40, 30), (9, 255)), "PNG"),
+        "flat_l.png": h.encode(Image.new("L", (40, 30), 9), "PNG"),
+        "flat_16bit.png": h.encode(_grey16([700] * 40), "PNG"),
+        "ramp_f32.tif": h.encode(Image.frombytes("F", (3, 1), struct.pack("<3f", 0.0, 0.5, 1.0)), "TIFF"),
+        "flat_f32.tif": h.encode(Image.frombytes("F", (3, 1), struct.pack("<3f", 2.0, 2.0, 2.0)), "TIFF"),
+        "ramp_i32.tif": h.encode(Image.frombytes("I", (3, 1), struct.pack("<3i", 0, 1, 70000)), "TIFF"),
+        "flat_i32.tif": h.encode(Image.frombytes("I", (3, 1), struct.pack("<3i", 5, 5, 5)), "TIFF"),
+    }
+    expected = {name: name.startswith("flat_") for name in files}
+    configs: list[dict[str, Any]] = [
+        {},
+        {"paths__thumb_color__alpha": "discard"},
+        {"paths__thumb_color__background_rgb": [0, 0, 0]},
+        {"paths__thumb_color__icc": "to_srgb"},
+    ]
+    for over in configs:
+        frows, grows = run(root, inp, store, files, **over)
+        got = {n: grows[frows[n]["content_id"]]["zero_variance"] for n in files if frows[n]["status"] == "ok"}
+        assert got == expected, over
+        assert all(frows[n]["status"] == "ok" for n in files), over
+
+
+def test_open_time_error_goes_to_the_fallbacks_and_a_decline_is_recorded(
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = settings_for(root, inp)
+    analyse.configure_process(settings)
+
+    def refused(data: bytes) -> Any:
+        raise OSError("unsupported layout")  # the class Pillow raises for a layout it does not implement
+
+    monkeypatch.setattr(analyse, "_open_only", refused)
+    decoded = analyse.analyse(h.png(3), settings)  # a real PNG that OpenCV decodes
+    assert (decoded.facts.status, decoded.facts.decoder, decoded.facts.problem) == ("ok", "opencv", None)
+    declined = analyse.analyse(
+        b"BM" + bytes(60), settings
+    )  # OpenCV cannot decode it either: two decoders agree
+    assert (declined.facts.status, declined.facts.problem) == ("corrupt", "open_failed_fallback_declined")
+    assert declined.decode_calls == 1
+    bare = DecodeSettings.from_values(
+        h.override(h.profile_values(root, inp), "integrity.decode_fallbacks", [])
+    )
+    alone = analyse.analyse(b"BM" + bytes(60), bare)  # no fallback configured: nothing was consulted
+    assert (alone.facts.status, alone.facts.problem, alone.decode_calls) == ("corrupt", "open_failed", 0)
+
+
+@pytest.mark.filterwarnings(
+    "ignore:Corrupt EXIF data", "ignore:Truncated File Read"
+)  # Pillow's own TIFF warnings
+@pytest.mark.parametrize("fmt", ["JPEG", "PNG", "GIF", "BMP", "TIFF", "WEBP"])
+def test_a_file_cut_inside_its_header_is_never_ok_through_the_fallback(
+    root: Path, inp: Path, fmt: str
+) -> None:
+    """R-003: the fallback now also sees open-time errors, so a header-truncated file must still never become `ok`."""
+    settings = settings_for(root, inp)
+    analyse.configure_process(settings)
+    data = h.encode(h.noise(40, 30, 4), fmt)
+    for cut in (4, 12, 20, 30, 45, 60):
+        got = analyse.analyse(data[:cut], settings)
+        assert got.facts.status != "ok", (fmt, cut)
+
+
+def test_opencv_fallback_flags_an_image_above_the_pixel_limit(
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallback path applies the same comparison as the Pillow path (limit 200000 pixels in the test profile)."""
+    settings = settings_for(root, inp)
+    analyse.configure_process(settings)
+
+    def unidentified(data: bytes) -> Any:
+        raise UnidentifiedImageError("test double")
+
+    monkeypatch.setattr(analyse, "_open_only", unidentified)
+    over = analyse.analyse(
+        h.encode(h.noise(500, 500), "PNG"), settings
+    )  # 250000 px: over the limit, under twice it
+    under = analyse.analyse(h.encode(h.noise(400, 400), "PNG"), settings)  # 160000 px
+    assert (over.facts.status, over.facts.decoder, over.facts.flags) == ("ok", "opencv", ("too_large",))
+    assert (under.facts.status, under.facts.decoder, under.facts.flags) == ("ok", "opencv", ())
 
 
 def test_pixel_limit_boundaries_are_exact(root: Path, inp: Path, store: Storage) -> None:
@@ -331,6 +449,33 @@ def test_opencv_fallback_only_when_pillow_cannot_identify(
     assert result.features is not None and calls == [1]
     junk = analyse.analyse(b"junk" * 50, settings)
     assert junk.facts.status == "non_image" and junk.decode_calls == 1
+
+
+def test_opencv_path_measures_zero_variance_on_the_raw_16_bit_array(
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The narrowed 8-bit copy of a 16-bit array 0..128 is all zeros; the fact is measured on the raw values."""
+    import cv2
+    import numpy as np
+
+    settings = settings_for(root, inp)
+    analyse.configure_process(settings)
+
+    def unidentified(data: bytes) -> Any:
+        raise UnidentifiedImageError("test double")  # TEST DOUBLE: force the fallback path
+
+    monkeypatch.setattr(analyse, "_open_only", unidentified)
+    faint = np.tile(np.arange(0, 129, 2, dtype=np.uint16), (65, 1))  # 65 values 0..128 across, 65 rows
+    flat = np.full((65, 65), 40000, np.uint16)
+    out = {}
+    for name, arr in (("faint", faint), ("flat", flat)):
+        ok, png = cv2.imencode(".png", arr)
+        assert ok
+        result = analyse.analyse(png.tobytes(), settings)
+        assert (result.facts.status, result.facts.decoder) == ("ok", "opencv")
+        assert result.features is not None
+        out[name] = result.features.zero_variance
+    assert out == {"faint": False, "flat": True}
 
 
 def test_opencv_unsupported_pixel_type_is_unprocessed_not_a_verdict() -> None:

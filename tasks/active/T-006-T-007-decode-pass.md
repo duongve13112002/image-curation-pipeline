@@ -184,7 +184,7 @@ Tests: `OV` = `tests/stages/test_settings.py::test_non_default_value_is_used[<ke
 | State-file retry wait | `storage.posix.replace_retries.backoff_s` | layer settings | test block | used by `_transient`; `test_a_transient_permission_error_on_a_state_file_is_retried`; layer refusal test | `configurable` |
 | Kill grace for a terminated worker | `KILL_GRACE_S` = 5 s (`pool.py:29`) | constant | n/a | the `test_pool.py` lifecycle tests | `safety-bound` (see Noticed) |
 | Parent-liveness poll, queue poll | `PARENT_POLL_S` = 1 s (`pool.py:30`), `QUEUE_POLL_S` = 0.2 s (`run.py:26`) | constants | n/a | the killed-parent test in `test_pool.py` | `safety-bound` |
-| Hash grid, DCT size, working resample, JPEG parameters | `4 * grid`, BOX and BILINEAR filters, `JPEG_PARAMS` (`features.py`, `thumbs.py`) | constants, recorded in `decode_meta.json`, covered by `CODE_VERSION` | n/a | the frozen values in `test_features.py` | `artifact-bound` (part of the definition of the outputs; A8 compares thumbnail choices) |
+| Hash grid, DCT size, pHash box filter, JPEG `optimize` and `progressive` | `4 * grid`, BOX filter, `JPEG_PARAMS` (`features.py`, `thumbs.py`) | constants, recorded in `decode_meta.json`, covered by `CODE_VERSION` | n/a | the frozen values in `test_features.py`; `test_optimize_and_progressive_change_the_bytes_not_the_pixels` | `artifact-bound` (part of the definition of the outputs). The resize filter and the chroma subsampling are no longer constants: round 1 rows below. |
 | Tar block 512, magic bytes read 32, EXIF orientation 1..8 | `thumbs.BLOCK`, `reading._MAGIC_BYTES`, `analyse._features` | constants | n/a | read-back and facts tests | `protocol-bound` |
 | `CODE_VERSION` = `decode.v1` | `run.py:23` | constant inside the stage hash | n/a | the stage-hash test in `test_settings.py` | `artifact-bound` (bump by hand when an output byte changes) |
 
@@ -232,18 +232,194 @@ Tests: `OV` = `tests/stages/test_settings.py::test_non_default_value_is_used[<ke
 - The listing producer cannot be split per prefix because the layer lists recursively (F2).
 - The example profile comments (`configs/curation.example.yaml` lines 69 and 71) still say `invalid` and `TOO_SMALL` for what is now a fact; wording only.
 
-## AUTO PROGRESS 2026-11-11T09:59:42+07:00 (PreCompact, trigger=auto)
+## Round 1
+
+QA feedback round 1 (reviews of `c09b5dd`; full review `.tmp/T-006-review/review.md`). Root causes: (1) a hard fact measured on a derived representation; (2) "first decoder could not open it" treated as "damaged"; (3) lifecycle and resume bounds only on the main path; (4) two encoder choices that S1 calls experiment variables are source constants. Everything below the sweep is written BEFORE any code change.
+
+### Class sweep (before the changes; file:line are of `c09b5dd`)
+
+**(a) Every fact or status that leads to `remove = true`, with the object it is measured on.**
+
+| Fact or status | Measured on | Where | Verdict |
+|---|---|---|---|
+| `non_image` | raw bytes: no Pillow plugin identifies them, then every configured fallback returns nothing | `analyse.py:117-118`, `:217-228`; empty file `pool.py:131-135` | raw bytes, two decoders consulted: fine |
+| `corrupt` / `open_failed` | raw bytes, the first decoder's open-time error | `analyse.py:124-125` | one decoder only: defect, fixed by item 2 |
+| `corrupt` / `load_failed` and `truncated` | decoded pixel data of the identified format, then the same decoder under truncation tolerance | `analyse.py:162-164`, `:100-110` | one decoder by design: a fallback never turns a truncated file into `ok` (kept) |
+| `animated` | header frame count plus the `acTL` chunk walk on raw bytes | `analyse.py:133-143`, `:176-180` | fine |
+| `too_large` (status) | header pixel count (Pillow's bomb error), or a bomb error at load | `analyse.py:119-123`, `:155-161` | fine, a count, not pixels |
+| `too_large` (flag) | header `width * height` of the first decoder; OpenCV path sets none | `analyse.py:146-149`, `:225` | OpenCV path defect, fixed by item 8 |
+| `zero_variance` | the converted 8-bit RGB working image (alpha composited or dropped, 16-bit scaled down, orientation applied) | `features.py:277` calling `features.py:211-217` | **defect (P2-1)**: representation choice decides a removal; fixed by item 1 |
+| `below_min_side` | the decoded image's own `width` and `height` (`im.size`, no conversion); `min` is orientation-invariant | `tables.py:139-141` from `analyse.py:194` | fine |
+
+Other facts computed after a lossy conversion: `blur_lap`, `tenengrad`, `brightness_mean`, `brightness_std`, `entropy` and `phash144` (all on the converted grey or RGB working image, `features.py:266-279`) and `aspect` (oriented RGB size). They are scores or counts for S5 and S4, never a hard reason (R-003), so they stay on the working image; only `zero_variance` is a hard fact and it moves. `jpeg_q_est` and `ai_meta_source` come from the raw tables and metadata.
+
+**(b) Every `except` that maps an exception to a hard status (`analyse.py`, `reading.py`, `formats.py`).**
+
+| Where | Maps to | Second decoder consulted first? |
+|---|---|---|
+| `analyse.py:117` `UnidentifiedImageError` | fallbacks, else `non_image` | yes |
+| `analyse.py:119` `DecompressionBombError` at open | `too_large` | no (a header count, not a decode verdict) |
+| `analyse.py:124` `OSError, ValueError, SyntaxError, EOFError` at open | `corrupt/open_failed` | **no: defect, item 2** |
+| `analyse.py:126-129`, `:153`, `:171` `MemoryError`, `Exception` | `unprocessed/decoder_exception` (not hard) | n/a |
+| `analyse.py:155` `DecompressionBombError` at load | `too_large` | no (count) |
+| `analyse.py:162` `OSError, ValueError, SyntaxError, EOFError` at load | `truncated` or `corrupt/load_failed` | no, by design (truncation rule) |
+| `analyse.py:94`, `:107` `Exception` in `_header_size`, `_retry_truncated` | `None` sizes; "retry failed" | helpers, no status of their own |
+| `reading.py:45`, `:47` | `unprocessed` (`key_refused`, `read_failed`) | n/a (not hard) |
+| `formats.py` | none: no `except`, the walkers never raise | n/a |
+
+**(c) Every wait in `pool.py`, `shard.py` (and the loops they depend on) with the bound that ends it.**
+
+| Wait | Bound | Class |
+|---|---|---|
+| worker `parent.join(PARENT_POLL_S)` loop, `pool.py:52` | ends when the parent is gone (`os._exit(3)`); poll 1 s | `PARENT_POLL_S` `safety-bound` |
+| worker `conn.recv_bytes()`, `pool.py:62` | stop message, parent death or closed pipe | lifecycle |
+| manager `wait(waitables, timeout)`, `pool.py:208` | 0.5 s poll or the earliest task deadline | literal 0.5 `safety-bound` |
+| task in a worker, `pool.py:206-207`, `:218-220` | `integrity.decode_time_limit_s` | `configurable` |
+| worker before `ready`, `pool.py:196-223` | **none while it stays alive: defect, item 4**; death is bounded by `runtime.retry_limit + 1` startup failures (`pool.py:256-264`) | to become a new profile key |
+| `_reap` joins, `pool.py:285`, `:288` | `KILL_GRACE_S` (5 s), then kill | `safety-bound` |
+| `close` manager join, `pool.py:152` | `KILL_GRACE_S * 4` | `safety-bound` |
+| `fut.result()` of a decode, `shard.py:131`; read future, `shard.py:125` | the pool's per-task deadline and failure fan-out; the layer's read path (no timeout of its own: layer follow-up F-series) | bounded by the above |
+| `time.sleep(self._wait)`, `shard.py:83` | `storage.posix.replace_retries.backoff_s`, at most `runtime.retry_limit` times | `configurable` |
+| `plans.put/get(timeout=QUEUE_POLL_S)`, `run.py:140`, `:152`, `:180` | the stop flag, poll 0.2 s | `QUEUE_POLL_S` `safety-bound` |
+| `t.join()` after stop, `run.py:191` | threads end on the stop flag and on pool close (own pool closed first) | lifecycle |
+| `InlinePool.close` `shutdown(wait=True)`, `pool.py:338` | none (labelled test double) | test-only |
+
+No wait other than the pre-ready one is unbounded; it is fixed by item 4.
+
+**(d) Every literal in `thumbs.py`, `features.py`, `analyse.py`, `pool.py` with its class (AGENTS.md section 5).**
+
+| Literal | Where | Class |
+|---|---|---|
+| tar `BLOCK` 512, ustar fields, mtime 0 | `thumbs.py` | `protocol-bound` |
+| JPEG `subsampling 2` | `thumbs.py:23` | **`configurable`: becomes a key (item 6)** |
+| JPEG `optimize False`, `progressive False` | `thumbs.py:23` | `artifact-bound`: lossless entropy-coding choices, decoded pixels are identical (a test proves it, item 6); fixed so thumbnail bytes are reproducible and recorded in `decode_meta.json` |
+| JPEG `format "JPEG"` | `thumbs.py:23` | `artifact-bound` (the member name ends `.jpg`) |
+| BILINEAR in `resized` (thumbnail and working size) | `features.py:123` | **`configurable`: becomes a key (item 6)** |
+| BOX resize of the pHash input, grid `4 * g` | `features.py:158` | `artifact-bound` (the definition of `phash144`) |
+| `_COS_SCALE` 2**16, 60-digit decimals, `ROUND_HALF_EVEN`, `_PI` | `features.py:33-34`, `:129-137` | `artifact-bound` (determinism) |
+| `_STD_LUMA`, the IJG `5000 / scale` formulas | `features.py:36-41`, `:228-230` | `protocol-bound` (JPEG Annex K and libjpeg quality scaling) |
+| EXIF tags `0x0131`, `0x0112`, orientation range 1..8; `AI_MARKS` names; `HIGH_DEPTH_MODES` | `features.py:20-32`, `analyse.py:198` | `protocol-bound` |
+| `255`, `65535`, `32767` scaling of 16-bit grey | `features.py:65`, `analyse.py:253` | `artifact-bound` (N121) |
+| minimum 3 pixels per side for Laplacian and Sobel | `features.py:181`, `:190` | `protocol-bound` (the kernels need 3 x 3) |
+| `lru_cache(maxsize=8)` of cosine tables | `features.py:127` | `safety-bound` (memory only, no result effect) |
+| `OPENCV_IO_MAX_IMAGE_PIXELS = 2 * max_image_pixels` | `analyse.py:70` | derived from the profile value and Pillow's 2x rule (N050); `protocol-bound` factor |
+| `cv2.setNumThreads(1)` | `analyse.py:73` | `safety-bound`: the pool already runs `runtime.cpu_workers` processes, so one decoder thread each avoids oversubscription; it changes no decoded value (only `imdecode` and `cvtColor` run); to be written in the audit |
+| `KILL_GRACE_S` 5, `PARENT_POLL_S` 1, manager poll 0.5, `os._exit(3)` and `(4)` | `pool.py:29-30`, `:51`, `:59`, `:201` | `safety-bound` (exit codes `protocol-bound`) |
+
+### Progress log (round 1, context checkpoint)
+
+Done in code so far (not yet tested): item 1 (`features.is_zero_variance` on the oriented decoded image in its own mode, computed in `analyse._features` before `to_rgb`); item 2 (open-time errors go to `_fallbacks(open_failed=True)`, new `problem` `open_failed_fallback_declined`); item 6 keys `paths.thumb_resample` and `paths.thumb_jpeg_subsampling` (model, reads, example, `DecodeSettings` validation by name against installed Pillow, stage hash, `thumbs.encode_thumbnail`, `features.resized`); item 4 key `integrity.worker_start_timeout_s` (model, reads, example 60, settings, pool startup bound, NOT in the hash); item 5 key `runtime.redo_undecided_shards` (model, reads, example true, settings; shard logic still to write); item 7 (`reading._read_bounded`: ranged reads of at most the chunk, at most cap + 1 bytes, then stream-hash); item 8 OpenCV `too_large` flag (note: `OPENCV_IO_MAX_IMAGE_PIXELS` experiment `.tmp/T-006/cvenv.py` shows the variable is read at import: before = limit applies, after import or after first decode = ignored; note N125 still to write); item 9 (`run_decode_pass` closes an own pool when building the runner fails). New modules: `retry.py` (PermissionError retry helper), `index.py` (pass index: stage `decode_index`, `pass_index.parquet`, `write_index`, `read_index`, `read_current_rows`, `IndexStale`); `ShardPlan.position`. Still to do: shard.py (redo logic, reports carry position, digest and attempt for skipped shards), run.py (write the index per source after all shards commit, sort reports by position), conftest Hypothesis profile (item 10), all tests (items 1 to 9), docs (`contracts/README.md`, `docs/execution.md`, S0, S1, test-plan, notes N125, README index), regenerated schema, Configuration audit rows, mutants (one per fixed item), final checks, scratch cleanup. Note: three of my edits used a throw-away python edit script (`.tmp/T-006/p1.py` to `p3.py`) although this round says edit tools only; later edits use Edit.
+
+**Checkpoint 2 (context).** Code for items 1 to 10 is written and its tests pass: `tests/stages` new or changed tests: `test_facts.py` (zero variance per mode family and per `thumb_color`, open-time fallback, cut-header never ok, OpenCV `too_large`), `test_index_and_resume.py` (pass index after insertion and deletion, unchanged rerun, empty source, no index on failure, stale index, redo matrix for six `problem` codes, redo off, grown file bounded read), `test_pool.py` (hang before ready, slow first start, runner failure leaves no worker), `test_settings.py` (4 new keys: override, refusal, missing, stage hash), `test_features.py` (resample and subsampling, optimize/progressive pixel equality), conftest/Hypothesis profile (`pytest_configure`). Test doubles of `view.read` were moved to `view.read_range` (the pass now reads in bounded ranges). Design facts: pass index = stage `decode_index`, shard id `shard_id_for(source_id, "decode-pass-index")`, file `pass_index.parquet` (columns source_id, position, shard_id, files, input_digest, attempt_id), written by `write_index` after all shards of the pass committed and only when no error; skipped when the committed index digest is equal; readers `read_index`, `read_current_rows` (raises `IndexStale`). Redo: `ShardRunner._holds_undecided_rows` reads `status`/`problem` of the committed `files.parquet`; `REDO_PROBLEMS = (read_failed, worker_crash, decode_timeout)`; resume reason `redo_undecided`. New keys: `integrity.worker_start_timeout_s` (not in hash), `runtime.redo_undecided_shards` (not in hash), `paths.thumb_resample`, `paths.thumb_jpeg_subsampling` (in hash). Remaining: fix 8 mypy test errors (typed `THUMB`, `settings.default` None check), docs (`contracts/README.md`, `docs/execution.md` incl. "unreferenced history" wording and the shard_target_mb sentence, S0, S1, test-plan, implementation-notes), note N125 (OpenCV env var, experiment `.tmp/T-006/cvenv.py`) + README index, Configuration audit rows (new keys, `cv2.setNumThreads`, sweep (d) literals), schema `--check`, one mutant per fixed item (scratch copy via `.tmp/T-006/mut.py`), final checks (stages, profile, ruff, format, mypy, schema), cleanup, reply.
+
+### Recorded, not changed in this round (known limits)
+
+- **P4-2:** a JPEG cut inside its header is labelled `corrupt`, and truncated HDR and PFM files `non_image`, instead of `truncated`; both are hard either way.
+- **P4-6:** a worker that dies right after answering can receive the next task before its death is seen, so that task is charged one crash it did not cause; the outcome is still `unprocessed` after retries, never a removal.
+- **P4-7:** a worker hung inside C code that holds the GIL survives a killed parent (needs `PR_SET_PDEATHSIG` on Linux or a job object on Windows).
+- **Gemini F1** (`pool.py:52`, "joining the parent handle raises"): disproved by the PM in CPython 3.12.10 (`multiprocessing.process._ParentProcess` overrides `join` and `is_alive`); no change.
+- **Gemini F2** (`storage.write.shard_target_mb` is not in the stage hash): not a defect; committed rows carry their own `thumb_shard` and `thumb_offset` and stay consistent. The one sentence saying so is in `docs/execution.md` (Shards).
+
+### Changes with reasons (item by item)
+
+| Item | Change | Reason |
+|---|---|---|
+| 1 `zero_variance` (P2-1) | `features.is_zero_variance(im)` compares min and max of every band of the decoded, oriented image in its own mode (alpha counts; 16-bit, integer and float are raw); `analyse._features` computes it before `to_rgb` and passes it to `compute_features`; the OpenCV path passes the flatness of OpenCV's own array (`raw_flat`), because `_array_to_image` narrows 16-bit to 8-bit. | A hard fact must not depend on a representation choice (R-003, R-001). The OpenCV 16-bit case is the same defect on the fallback path, found while checking sweep (a); added after the sweep. |
+| 2 open-time fallback (P3-4) | `analyse.py` sends the open-time `OSError, ValueError, SyntaxError, EOFError` to `_fallbacks(open_failed=True)`; with no acceptance the row stays `corrupt`, `problem` `open_failed_fallback_declined` when a fallback was consulted, else `open_failed`. No message text is read. The load-time rule is unchanged, so a fallback never makes a truncated file `ok`. | One decoder's refusal is not a verdict (R-001). |
+| 3 pass index (P3-1) | New `index.py` (`decode_index`, `pass_index.parquet`, `write_index`, `read_index`, `read_current_rows`, `IndexStale`), `ShardPlan.position`, `ShardReport.position/input_digest/attempt_id`; `run.py` writes the index after every shard committed with no error, skipped when its digest is committed; superseded state files are not deleted. `retry.py` holds the shared PermissionError retry. | A reader needs exactly one `files` row per listed occurrence without replaying the listing (decision 92: one writer, state last, shared storage). |
+| 4 startup bound (P3-2) | Key `integrity.worker_start_timeout_s` (required, finite > 0, example 60, not in the stage hash); `pool.py` kills a worker not `ready` in time and sends it through `_on_death`. | The only unbounded wait (sweep (c)). |
+| 5 undecided rows (P3-3) | Key `runtime.redo_undecided_shards` (required bool, example `true`, not in the stage hash); `ShardRunner._holds_undecided_rows` reads the committed `files` table; a resume redoes a shard holding `unprocessed` with `read_failed`, `worker_crash` or `decode_timeout` through the normal commit (resume reason `redo_undecided`). An unreadable `files` table counts as undecided. | A shard that was never decided must not be frozen by resume. PM decision pending user review: key name, default `true`, and the set of three codes. |
+| 6 encoder keys (P3-5) | Keys `paths.thumb_resample` (name of a `PIL.Image.Resampling` member) and `paths.thumb_jpeg_subsampling` (`4:4:4`, `4:2:2`, `4:2:0`, checked by a probe encode); both in the stage hash and in `decode_meta.json`; `optimize` and `progressive` stay constants, class `artifact-bound` with a test. | A8 compares these choices, so they are experiment variables. |
+| 7 grown file (P4-1) | `reading._read_bounded`: ranged reads of at most the chunk and at most cap + 1 bytes; a longer file is stream-hashed (`over_byte_cap`). | Never read a file whole past the cap (R-037). Mutants of the reviewer's M3 kind die (below). |
+| 8 OpenCV flag (P4-3, F3) | The OpenCV path sets `too_large` with the same comparison; note N125 (experiment, class recorded) for the import-time rule of `OPENCV_IO_MAX_IMAGE_PIXELS`. | Same row, same flag on both paths. |
+| 9 pool in `try` (P4-4) | `run_decode_pass` builds the pool and the runner inside the `try`; a failure closes an own pool. | No worker left behind. |
+| 10 Hypothesis (P4-5) | `tests/stages/conftest.py` loads `ci` only when `--hypothesis-profile` is absent; test `test_the_ci_profile_is_the_default_and_an_explicit_profile_wins`. | `explore` must work on `tests/stages`. |
+| 11 audit | Rows below; schema regenerated (`profile.v0.schema.json`). | Configuration gate. |
+
+Note on process: three early edits used a throw-away python edit script (`.tmp/T-006/p1.py`, `p2.py`, `p3.py`) although this round says edit tools only; all later edits used Edit or Write. Tracked-file results were reviewed in the diff.
+
+### Configuration audit, round 1 rows
+
+Tests: `OV` = `test_settings.py::test_non_default_value_is_used[<key>=...]`; `RF` = `::test_bad_value_is_refused_naming_its_key[<key>=...]`; `MS` = `::test_missing_key_is_refused[<key>]`.
+
+| Operational value or behaviour | Config path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Worker start bound | `integrity.worker_start_timeout_s` | finite number > 0; sentinel refused | 60 | OV (7.5); RF (0, inf, `design_required`); MS; behaviour `test_pool.py` (real spawned worker that sleeps before `ready`: killed at 0.5 s, 3 starts, pool fails; a slow first start is replaced and the run completes); not-in-hash `test_settings.py` hash tests | `configurable` (resource bound) |
+| Redo undecided shards | `runtime.redo_undecided_shards` | bool | `true` | OV (`false`); RF (`yes`); MS; `test_index_and_resume.py` redo matrix (6 problem codes) and redo-off test | `configurable` |
+| Thumbnail and working resize filter | `paths.thumb_resample` | upper-case `PIL.Image.Resampling` member name of the installed Pillow | `BILINEAR` | OV (`LANCZOS`); RF (`bilinear`, `SINC`, 2); MS; in the stage hash (`test_settings.py`); `test_features.py::test_resample_filter_and_subsampling_are_the_configured_ones`, `test_pass.py::test_thumbnail_encoder_choices_reach_the_stored_thumbnails` | `configurable` (A8 variable) |
+| JPEG chroma subsampling | `paths.thumb_jpeg_subsampling` | one of `4:4:4`, `4:2:2`, `4:2:0` (a probe encode confirms Pillow accepts it) | `4:2:0` | OV (`4:4:4`); RF (`4:1:1`, `keep`, 2); MS; in the stage hash; the same two behaviour tests | `configurable` (A8 variable) |
+| JPEG `optimize`, `progressive`, `format` | `thumbs.JPEG_PARAMS` | constants | n/a | `test_features.py::test_optimize_and_progressive_change_the_bytes_not_the_pixels` | `artifact-bound`: entropy coding only, decoded pixels identical; fixed so thumbnail bytes are reproducible |
+| `cv2.setNumThreads(1)` | `analyse.configure_process` | constant | n/a | the OpenCV fallback tests; it changes no decoded value (only `imdecode` and `cvtColor` run) | `safety-bound`: the pool already runs `runtime.cpu_workers` processes, so one decoder thread each avoids oversubscription |
+| `OPENCV_IO_MAX_IMAGE_PIXELS` = 2 x `integrity.max_image_pixels` | `analyse.configure_process` | derived from the profile value | n/a | `test_facts.py::test_opencv_fallback_flags_an_image_above_the_pixel_limit`; N125 | `protocol-bound` factor (Pillow's 2x rule, N050) |
+| Pass index file and stage names, columns | `index.py` | constants | n/a | `test_index_and_resume.py` | `artifact-bound` (contract, `contracts/README.md`) |
+| Redo problem codes | `shard.REDO_PROBLEMS` | constant tuple of the three codes that mean "never judged" | n/a | the redo matrix (3 redo, 3 no redo) | `artifact-bound` (the codes are the contract's enum; the on/off switch is the key above) |
+| Open-time problem codes | `analyse.PROBLEM_OPEN_FAILED`, `PROBLEM_OPEN_DECLINED` | constants | n/a | `test_facts.py` exact-rows and fallback tests | `artifact-bound` (contract enum) |
+| Everything else of sweep (d) | see the sweep table above | | | | classes as listed there |
+
+### Commands and results (each once, on the final bytes; `PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1`, scratch under `.tmp/T-006/`)
+
+| Check | Command (through `tools/agent-workflow/test_slot.py --` where a test) | Result |
+|---|---|---|
+| Stage tests | `<venv python> -B -X faulthandler -m pytest tests/stages -n 2 -q -p no:cacheprovider --basetemp=.tmp/T-006/bt` | `257 passed, 1 skipped in 20.80s` (the skip is the Linux-only name-refusal test) |
+| Profile tests | same with `tests/profile` | `862 passed, 2 skipped in 77.48s` (run before a formatter-only pass over `analyse.py` and `test_index_and_resume.py`; profile tests do not read them) |
+| Lint | `ruff check .` | `All checks passed!` |
+| Format | `ruff format --check --output-format concise .` | `tools\env_report.py:240:22: unformatted: File would be reformatted` / `1 file would be reformatted, 396 files already formatted` (pre-existing, not mine) |
+| Types | `python -m mypy` | `Success: no issues found in 85 source files` |
+| Schema | `PYTHONPATH=src python -m curation.profile.export --dir contracts/schemas --check` | rc 0 |
+| EOL | `python tools/agent-workflow/eol_check.py --fix` | `eol_check: clean` |
+
+### Mutants (scratch copy via `.tmp/T-006/mut.py`, one or two per fixed item, `tests/stages` with `-x`, baseline `257 passed, 1 skipped`)
+
+| Mutant | Result | Killed by |
+|---|---|---|
+| P2-1 `zero_variance` computed on the converted RGB again | killed | `test_zero_variance_is_a_fact_of_the_decoded_image_whatever_the_thumbnail_colour_choice` |
+| P2-1b OpenCV raw flatness forced `False` | killed | `test_opencv_path_measures_zero_variance_on_the_raw_16_bit_array` |
+| P3-4 open-time error not sent to the fallbacks | killed | `test_every_status_and_flag_has_its_exact_row` |
+| P3-4b declined code never set | killed | same |
+| P3-1 index never written | killed | `test_the_index_gives_exactly_one_row_per_listed_file_after_an_insertion_and_a_deletion` |
+| P3-2 start bound removed | killed | `test_a_worker_that_hangs_before_ready_is_killed_and_the_pool_fails_after_the_startup_bound` |
+| P3-3 redo set loses `decode_timeout` | killed | the redo matrix, `[decode_timeout-True]` |
+| P3-3b redo flag ignored | killed | `test_with_redo_off_a_committed_shard_with_a_transient_row_stays_committed` |
+| P3-5 resample key ignored | killed | `test_thumbnail_encoder_choices_reach_the_stored_thumbnails` |
+| P3-5b subsampling key ignored | killed | same |
+| P4-1 grown-file check disabled | killed | the grown-file test |
+| P4-1b bounded read asks for a whole chunk | **survived**, then the grown-file test was tightened to `view.lengths == [1001]` and the mutant was **killed** | grown-file test |
+| P4-3 OpenCV `too_large` flag removed | killed | `test_opencv_fallback_flags_an_image_above_the_pixel_limit` |
+| P4-4 pool not closed when the runner fails | killed | `test_a_failure_while_building_the_runner_leaves_no_worker` |
+| P4-5 guard of the Hypothesis profile hook replaced by `if True` | **survived** (18 passed) | none |
+| P4-5b the original form (unconditional `load_profile("ci")` at import) | **survived** (18 passed) | none |
+
+P4-5: both survivors are equivalent in this setup (pytest with the installed Hypothesis plugin): the plugin loads the chosen profile in its own `pytest_configure`, after the conftest import, so the reviewer's "no effect" did not reproduce with `--hypothesis-profile=explore` on `tests/stages`. The hook is kept (explicit, and robust if the plugin order differs) and `test_the_ci_profile_is_the_default_and_an_explicit_profile_wins` asserts the observable result; with `--hypothesis-profile=explore` it passes (`18 passed`, `max_examples` 500).
+
+### `not_run`
+
+Linux and Python 3.11 runs; a real object store; the Linux-only name-refusal test (1 skip); a killed parent with a worker hung in C code (P4-7); the full suite on CI.
+
+### Noticed, not done (round 1)
+
+- Over twice `max_image_pixels` the OpenCV path raises `cv2.error`, which is caught, so such a file is `non_image`, not `too_large` (N125).
+- `read_current_rows` reads each listed shard's `files.parquet` in full; for very many shards a reader may want a column projection or a cache.
+- Shard state files of superseded listings are never deleted (as the brief says); a later cleanup task could remove those the index does not name.
+- `ruff format --check` still reports `tools/env_report.py:240` (pre-existing).
+
+## AUTO PROGRESS 2026-11-11T10:44:03+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev):
   - `## decode-dev`
   - `M configs/curation.example.yaml`
   - `M contracts/schemas/profile.v0.schema.json`
-  - `M pyproject.toml`
-  - `M requirements-cpu.txt`
-  - `M src/curation/profile/model.py`
-  - `M src/curation/profile/reads.py`
-  - `M tasks/active/T-006-T-007-decode-pass.md`
-  - `?? src/curation/decode/`
-  - `?? tests/stages/`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tasks\active\T-006-T-007-decode-pass.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\.tmp\T-006\loop2w.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_pool.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\parent_child.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\pool_workers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_pass.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\crash_child.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_settings.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_features.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_formats.py`
-- last assistant text: Status: the packages are installed and pinned in 'requirements-cpu.txt'. I'm now running the first Pillow experiment on generated files, to verify its decode behaviour before I build on it.
+  - `M docs/note/N121-pillow-mode-conversion-clipping.md`
+  - `M docs/note/N124-decode-determinism-and-pool-lifecycle.md`
+  - `M src/curation/decode/__init__.py`
+  - `M src/curation/decode/analyse.py`
+  - `M src/curation/decode/features.py`
+  - `M src/curation/decode/listing.py`
+  - `M src/curation/decode/pool.py`
+  - `M src/curation/decode/reading.py`
+  - `M src/curation/decode/run.py`
+  - `M src/curation/decode/settings.py`
+  - `M src/curation/decode/shard.py`
+  - `M src/curation/decode/thumbs.py`
+  - `... 16 more lines`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_pass.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_formats.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_features.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tasks\active\T-006-T-007-decode-pass.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_index_and_resume.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_facts.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_pool.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\pool_workers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\conftest.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode-dev\tests\stages\test_settings.py`
+- last assistant text: Context checkpoint to the task file first.

@@ -27,6 +27,8 @@ OK, NON_IMAGE, CORRUPT, TRUNCATED, ANIMATED, TOO_LARGE = (
     "too_large",
 )
 FLAG_TOO_LARGE, FLAG_MULTI_FRAME = "too_large", "multi_frame"  # fixed order in `files.flags`: protocol-bound
+# `files.problem` of a `corrupt` row whose open failed: no fallback was configured, or one was consulted and declined
+PROBLEM_OPEN_FAILED, PROBLEM_OPEN_DECLINED = "open_failed", "open_failed_fallback_declined"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +68,8 @@ def configure_process(settings: DecodeSettings) -> None:
     if "opencv" in settings.decode_fallbacks:
         import os
 
-        # OpenCV's own pixel guard, set from the same profile value before the module is imported.
+        # OpenCV's own pixel guard, set from the same profile value before the module is imported: OpenCV reads the
+        # variable only at import (docs/note/N125).
         os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(settings.max_image_pixels * 2)
         import cv2
 
@@ -122,7 +125,9 @@ def analyse(data: bytes, settings: DecodeSettings) -> Analysis:
             FileFacts(TOO_LARGE, None, "pillow", fmt, w, h, None, None, None, ()), None, None, calls
         )
     except (OSError, ValueError, SyntaxError, EOFError):
-        return Analysis(unknown_facts(CORRUPT, "open_failed"), None, None, calls)
+        # Pillow raises these classes both for a damaged header and for a layout it does not implement, so one
+        # decoder's refusal is not yet a verdict: the configured fallbacks get the file too (R-001, R-003).
+        return _fallbacks(data, settings, calls, open_failed=True)
     except MemoryError:
         return Analysis(unknown_facts("unprocessed", "decoder_exception"), None, None, calls)
     except Exception:  # noqa: BLE001  an unexpected plugin error is "could not decide", never a verdict on the file
@@ -189,7 +194,9 @@ def _features(
     n_frames: int,
     flags: tuple[str, ...],
     calls: int,
+    raw_flat: bool | None = None,
 ) -> Analysis:
+    """`raw_flat` is the flatness of the decoder's own pixel array when `im` is already a narrowed copy of it."""
     fmt, mode = im.format, im.mode
     width, height = im.size
     orientation: int | None = None
@@ -201,36 +208,70 @@ def _features(
     quant = getattr(im, "quantization", None)
     marks = features.ai_marks(im, data)
     oriented = ImageOps.exif_transpose(im) if orientation not in (None, 1) else im
+    # a hard fact: measured on the decoded image, before any conversion
+    flat = features.is_zero_variance(oriented) if raw_flat is None else raw_flat
     rgb, note = features.to_rgb(oriented, settings.thumb_color)
+    resample = Image.Resampling[settings.thumb_resample]
     values = features.compute_features(
         rgb,
         bits=settings.phash_bits,
         working_long_side=settings.working_size_long_side,
         quantization=quant,
         marks=marks,
+        zero_variance=flat,
+        resample=resample,
     )
-    thumb = thumbs.encode_thumbnail(rgb, settings.thumb_long_side, settings.thumb_jpeg_quality)
+    thumb = thumbs.encode_thumbnail(
+        rgb,
+        settings.thumb_long_side,
+        settings.thumb_jpeg_quality,
+        resample=resample,
+        subsampling=settings.thumb_jpeg_subsampling,
+    )
     facts = FileFacts(OK, note, decoder, fmt, width, height, mode, n_frames, orientation, flags)
     return Analysis(facts, values, thumb, calls)
 
 
-def _fallbacks(data: bytes, settings: DecodeSettings, calls: int) -> Analysis:
-    """No Pillow plugin identified the bytes. Each configured fallback gets one try; none overrules a verdict
-    Pillow reached on an identified format (a decoder that tolerates truncation must not turn damage into `ok`)."""
+def _fallbacks(data: bytes, settings: DecodeSettings, calls: int, *, open_failed: bool = False) -> Analysis:
+    """Pillow could not open the bytes: no plugin identified them (`open_failed` False) or the identified format's
+    header raised (`open_failed` True). Each configured fallback gets one try. No fallback overrules a verdict Pillow
+    reached on a file it opened (a decoder that tolerates truncation must not turn damage into `ok`); here Pillow
+    reached none. When no decoder accepts the file the hard status stays, and for an open error the `problem` code
+    records whether a second decoder was consulted."""
+    consulted = False
     for name in settings.decode_fallbacks:
         if name == "opencv":
+            consulted = True
             calls += 1
             image = _opencv_decode(data)
-            if isinstance(image, Image.Image):
-                return _features(image, data, settings, decoder="opencv", n_frames=1, flags=(), calls=calls)
+            if isinstance(image, tuple):
+                picture, raw_flat = image
+                # the same pixel-count comparison as the Pillow path: decodable but above the limit is flagged
+                flags = (
+                    (FLAG_TOO_LARGE,) if picture.width * picture.height > settings.max_image_pixels else ()
+                )
+                return _features(
+                    picture,
+                    data,
+                    settings,
+                    decoder="opencv",
+                    n_frames=1,
+                    flags=flags,
+                    calls=calls,
+                    raw_flat=raw_flat,
+                )
             if image == "unsupported":
                 return Analysis(unknown_facts("unprocessed", "decoder_exception"), None, None, calls)
+    if open_failed:
+        problem = PROBLEM_OPEN_DECLINED if consulted else PROBLEM_OPEN_FAILED
+        return Analysis(unknown_facts(CORRUPT, problem), None, None, calls)
     return Analysis(unknown_facts(NON_IMAGE, None), None, None, calls)
 
 
-def _opencv_decode(data: bytes) -> Image.Image | str | None:
-    """A Pillow image from OpenCV's decode, None when OpenCV cannot decode, "unsupported" for a pixel type this
-    pass does not convert (never a guess)."""
+def _opencv_decode(data: bytes) -> tuple[Image.Image, bool] | str | None:
+    """A Pillow image from OpenCV's decode plus the flatness of OpenCV's own array (a 16-bit image is narrowed to 8
+    bits for the Pillow copy, which would hide a faint image), None when OpenCV cannot decode, "unsupported" for a
+    pixel type this pass does not convert (never a guess)."""
     import cv2
     import numpy as np
 
@@ -242,7 +283,11 @@ def _opencv_decode(data: bytes) -> Image.Image | str | None:
         return None
     if arr is None:
         return None
-    return _array_to_image(arr)
+    picture = _array_to_image(arr)
+    if isinstance(picture, str):
+        return picture
+    flat = bool((arr.min(axis=(0, 1)) == arr.max(axis=(0, 1))).all())  # every band, raw values
+    return picture, flat
 
 
 def _array_to_image(arr: Any) -> Image.Image | str:

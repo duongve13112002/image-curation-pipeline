@@ -169,7 +169,14 @@
     "paths": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["models_dir", "thumb_long_side", "thumb_jpeg_quality", "thumb_color"],
+      "required": [
+        "models_dir",
+        "thumb_long_side",
+        "thumb_jpeg_quality",
+        "thumb_color",
+        "thumb_resample",
+        "thumb_jpeg_subsampling"
+      ],
       "properties": {
         "models_dir": {"type": "string", "minLength": 1, "x-curation-kind": "project_dir"},
         "thumb_long_side": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
@@ -183,7 +190,9 @@
             "background_rgb": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255}, "minItems": 3},
             "icc": {"enum": ["to_srgb", "ignore"]}
           }
-        }
+        },
+        "thumb_resample": {"type": "string", "minLength": 1},
+        "thumb_jpeg_subsampling": {"type": "string", "minLength": 1}
       }
     },
     "runtime": {
@@ -197,7 +206,8 @@
         "parallel_stages",
         "resume",
         "shard_size",
-        "retry_limit"
+        "retry_limit",
+        "redo_undecided_shards"
       ],
       "properties": {
         "gpus": {
@@ -219,7 +229,8 @@
         "parallel_stages": {"type": "boolean"},
         "resume": {"type": "boolean"},
         "shard_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
-        "retry_limit": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]}
+        "retry_limit": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
+        "redo_undecided_shards": {"type": "boolean"}
       }
     },
     "storage": {
@@ -406,6 +417,7 @@
         "other_multi_frame",
         "min_side_px",
         "decode_time_limit_s",
+        "worker_start_timeout_s",
         "max_file_bytes"
       ],
       "properties": {
@@ -415,6 +427,7 @@
         "other_multi_frame": {"type": "string", "minLength": 1},
         "min_side_px": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_gt"]}]},
         "decode_time_limit_s": {"type": "number", "exclusiveMinimum": 0},
+        "worker_start_timeout_s": {"type": "number", "exclusiveMinimum": 0},
         "max_file_bytes": {"type": "integer", "minimum": 1}
       }
     },

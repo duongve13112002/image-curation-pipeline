@@ -6,7 +6,7 @@ from __future__ import annotations
 import struct
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import stage_helpers as h
@@ -92,3 +92,12 @@ def test_truncating_a_png_never_yields_a_chunk_that_does_not_fit(payload: bytes,
     data = (formats.PNG_SIGNATURE + h.png_chunk(b"tEXt", payload) + h.png_chunk(b"IEND", b""))[:cut]
     for _, start, length in formats.iter_png_chunks(data):
         assert start + length + 4 <= len(data)
+
+
+def test_the_ci_profile_is_the_default_and_an_explicit_profile_wins(request: pytest.FixtureRequest) -> None:
+    """`--hypothesis-profile=explore` must take effect on `tests/stages` (the conftest only defaults to `ci`)."""
+    chosen = request.config.getoption("--hypothesis-profile")
+    expected = settings.get_profile(chosen or "ci")
+    assert settings.default is not None
+    assert settings.default.derandomize == expected.derandomize
+    assert settings.default.max_examples == expected.max_examples

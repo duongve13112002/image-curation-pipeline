@@ -41,7 +41,11 @@ def read_and_hash(view: ReadOnlyView, entry: Entry, settings: DecodeSettings, ch
         try:
             if entry.size > settings.max_file_bytes:
                 return _hash_stream(view, entry, mime, chunk_bytes)
-            data = view.read(entry.relative_path)
+            data = _read_bounded(view, entry.relative_path, settings.max_file_bytes, chunk_bytes)
+            if (
+                len(data) > settings.max_file_bytes
+            ):  # it grew after the listing: stream-hash it, never keep it
+                return _hash_stream(view, entry, mime, chunk_bytes)
         except StorageKeyError:
             return ReadResult(None, None, None, None, mime, KEY_REFUSED)
         except (ObjectNotFound, StorageError, OSError):
@@ -50,12 +54,26 @@ def read_and_hash(view: ReadOnlyView, entry: Entry, settings: DecodeSettings, ch
             return ReadResult(None, None, None, None, mime, READ_FAILED)
         cid = "sha256:" + hashlib.sha256(data).hexdigest()
         magic = formats.sniff_magic(data[:_MAGIC_BYTES])
-        if len(data) > settings.max_file_bytes:  # it grew after the listing
-            return ReadResult(cid, None, len(data), magic, mime, OVER_BYTE_CAP)
         return ReadResult(cid, data, len(data), magic, mime, None)
     return ReadResult(
         None, None, None, None, mime, READ_FAILED
     )  # unreachable: the loop returns on every path
+
+
+def _read_bounded(view: ReadOnlyView, key: str, cap: int, chunk_bytes: int) -> bytes:
+    """The file's bytes, at most `cap + 1` of them, in ranged reads of at most `chunk_bytes`: a file that grew past the
+    cap after the listing is noticed by the extra byte and never held whole in memory (R-037). A short block is the
+    end of the file."""
+    parts: list[bytes] = []
+    total = 0
+    while total <= cap:
+        want = min(chunk_bytes, cap + 1 - total)
+        block = view.read_range(key, total, want)
+        parts.append(block)
+        total += len(block)
+        if len(block) < want:
+            break
+    return b"".join(parts)
 
 
 def _hash_stream(view: ReadOnlyView, entry: Entry, mime: str | None, chunk_bytes: int) -> ReadResult:

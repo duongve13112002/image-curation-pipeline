@@ -18,16 +18,20 @@ from PIL import Image
 from . import features
 
 BLOCK = 512  # protocol-bound: tar block size
-# Encoder parameters recorded in the shard's `decode_meta.json`. Chroma subsampling is fixed (4:2:0) rather than left to
-# a library default; whether it keeps watermark and text signals is part of experiment A8.
-JPEG_PARAMS: dict[str, Any] = {"optimize": False, "progressive": False, "subsampling": 2, "format": "JPEG"}
+# artifact-bound encoder parameters, recorded in the shard's `decode_meta.json`. `optimize` and `progressive` only change
+# how the same quantised coefficients are entropy coded, so the decoded pixels are identical (tests/stages proves it);
+# they are fixed so the thumbnail bytes are reproducible. The resize filter and the chroma subsampling change pixels and
+# are profile values (`paths.thumb_resample`, `paths.thumb_jpeg_subsampling`, experiment A8).
+JPEG_PARAMS: dict[str, Any] = {"optimize": False, "progressive": False, "format": "JPEG"}
 
 
-def encode_thumbnail(rgb: Image.Image, long_side: int, quality: int) -> bytes:
+def encode_thumbnail(
+    rgb: Image.Image, long_side: int, quality: int, *, resample: Image.Resampling, subsampling: str
+) -> bytes:
     """The thumbnail at `long_side` (never upscaled) as JPEG at `quality`, without metadata."""
-    small = features.resized(rgb, long_side, upscale=False)
+    small = features.resized(rgb, long_side, upscale=False, resample=resample)
     out = io.BytesIO()
-    small.save(out, quality=quality, **JPEG_PARAMS)
+    small.save(out, quality=quality, subsampling=subsampling, **JPEG_PARAMS)
     return out.getvalue()
 
 

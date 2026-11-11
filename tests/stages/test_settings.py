@@ -35,6 +35,10 @@ OVERRIDES: list[tuple[str, Any, Any]] = [
     ("integrity.min_side_px", Sentinel("fit_from_gt"), lambda s: s.min_side_px is None),
     ("integrity.decode_time_limit_s", 0.25, lambda s: s.decode_time_limit_s == 0.25),
     ("integrity.max_file_bytes", 99, lambda s: s.max_file_bytes == 99),
+    ("integrity.worker_start_timeout_s", 7.5, lambda s: s.worker_start_timeout_s == 7.5),
+    ("paths.thumb_resample", "LANCZOS", lambda s: s.thumb_resample == "LANCZOS"),
+    ("paths.thumb_jpeg_subsampling", "4:4:4", lambda s: s.thumb_jpeg_subsampling == "4:4:4"),
+    ("runtime.redo_undecided_shards", False, lambda s: s.redo_undecided_shards is False),
     ("features.working_size_long_side", 77, lambda s: s.working_size_long_side == 77),
     ("paths.thumb_long_side", 33, lambda s: s.thumb_long_side == 33),
     ("paths.thumb_jpeg_quality", 55, lambda s: s.thumb_jpeg_quality == 55),
@@ -81,6 +85,16 @@ REFUSALS: list[tuple[str, Any]] = [
     ("integrity.decode_time_limit_s", float("inf")),
     ("integrity.decode_time_limit_s", Sentinel("design_required")),
     ("integrity.max_file_bytes", 0),
+    ("integrity.worker_start_timeout_s", 0),
+    ("integrity.worker_start_timeout_s", float("inf")),
+    ("integrity.worker_start_timeout_s", Sentinel("design_required")),
+    ("paths.thumb_resample", "bilinear"),  # Pillow's member names are upper case
+    ("paths.thumb_resample", "SINC"),
+    ("paths.thumb_resample", 2),
+    ("paths.thumb_jpeg_subsampling", "4:1:1"),  # accepted by Pillow only as a legacy alias of 4:2:0
+    ("paths.thumb_jpeg_subsampling", "keep"),
+    ("paths.thumb_jpeg_subsampling", 2),
+    ("runtime.redo_undecided_shards", "yes"),
     ("features.phash_bits", 64),
     ("features.working_size_long_side", 0),
     ("features.working_size_long_side", Sentinel("fit_from_gt")),
@@ -213,6 +227,8 @@ RESULT_KEYS = [
     ("paths.thumb_color.alpha", "discard"),
     ("paths.thumb_color.background_rgb", [0, 0, 0]),
     ("paths.thumb_color.icc", "to_srgb"),
+    ("paths.thumb_resample", "LANCZOS"),
+    ("paths.thumb_jpeg_subsampling", "4:4:4"),
 ]
 
 
@@ -230,6 +246,11 @@ def test_a_result_key_changes_the_stage_hash(values: dict[str, Any], key: str, v
         ("runtime.shard_size", 99),
         ("runtime.retry_limit", 7),
         ("runtime.resume", False),
+        (
+            "runtime.redo_undecided_shards",
+            False,
+        ),  # it decides which shards are redone, not what a shard holds
+        ("integrity.worker_start_timeout_s", 5),  # a lifecycle bound: it cannot change a result
     ],
 )
 def test_scheduling_keys_do_not_change_the_stage_hash(values: dict[str, Any], key: str, value: Any) -> None:
@@ -253,7 +274,8 @@ def test_hash_view_matches_the_keys_the_profile_says_s0_and_s1_read(values: dict
             mine |= {f"{key}.{sub}" for sub in value}
         else:
             mine.add(key)
-    assert mine == declared
+    # `integrity.worker_start_timeout_s` is read by S0 but cannot change a result, so it is not in the stage hash
+    assert mine == declared - {"integrity.worker_start_timeout_s"}
 
 
 def test_example_profile_values_and_refused_sentinels(tmp_path: Path) -> None:
@@ -261,6 +283,12 @@ def test_example_profile_values_and_refused_sentinels(tmp_path: Path) -> None:
     assert (
         config.get("integrity.decode_time_limit_s") == 30
         and config.get("integrity.max_file_bytes") == 268435456
+    )
+    assert (
+        config.get("integrity.worker_start_timeout_s") == 60
+        and config.get("runtime.redo_undecided_shards") is True
+        and config.get("paths.thumb_resample") == "BILINEAR"
+        and config.get("paths.thumb_jpeg_subsampling") == "4:2:0"
     )
     assert config.get("paths.thumb_color.alpha") == "composite" and list(
         config.get("integrity.decode_fallbacks")

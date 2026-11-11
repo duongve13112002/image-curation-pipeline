@@ -10,25 +10,28 @@ facts; across shards every shard decodes its own copy (identical rows, S4 owns e
 from __future__ import annotations
 
 import threading
-import time
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
-from curation.storage import ReadOnlyView, Storage, StorageError
+from curation.storage import ReadOnlyView, ShardState, Storage, StorageError
 
 from . import tables, thumbs
 from .analyse import Analysis, unknown_facts
 from .listing import Entry, ShardPlan
 from .pool import DecodeBackend
-from .reading import ReadResult, read_and_hash
+from .reading import READ_FAILED, ReadResult, read_and_hash
+from .retry import retry_permission_error
 from .settings import DecodeSettings
 
 STAGE = "decode"  # the stage name in `registry/state/<stage>/<shard>.json`; S0 and S1 are one pass
 T = TypeVar("T")
 UNPROCESSED = "unprocessed"
+# `files.problem` codes of an `unprocessed` row that another try may decide (protocol-bound: codes this stage writes).
+# `over_byte_cap`, `key_refused` and `decoder_exception` are never a reason to redo: the same input gives them again.
+REDO_PROBLEMS = (READ_FAILED, "worker_crash", "decode_timeout")
 META_FILE = "decode_meta.json"
 THUMB_PREFIX = "thumbs"
 
@@ -44,6 +47,8 @@ class ShardReport:
     resume_reason: str = ""
     sweep_note: str = ""
     thumbnails: int = 0
+    position: int = 0  # order of the shard in its source's listing
+    input_digest: str = ""
 
 
 class ShardRunner:
@@ -73,24 +78,46 @@ class ShardRunner:
         """Retry a state-file read that Windows refuses (`PermissionError`) while another writer replaces the file,
         up to `runtime.retry_limit` times, waiting `storage.posix.replace_retries.backoff_s` between tries. The layer
         does not retry its reads (follow-up: docs/storage-backends.md, `PosixBackend.read`)."""
-        attempts = self._settings.retry_limit + 1
-        for n in range(attempts):
-            try:
-                return fn()
-            except PermissionError:
-                if n == attempts - 1:
-                    raise
-                time.sleep(self._wait)
-        raise AssertionError("unreachable")
+        return retry_permission_error(fn, retries=self._settings.retry_limit, wait_s=self._wait)
+
+    def _holds_undecided_rows(self, state: ShardState) -> bool:
+        """True when the committed `files` table has an `unprocessed` row whose `problem` is one of `REDO_PROBLEMS`
+        (a read, a worker or a deadline that may succeed on another try). A table that cannot be read counts as
+        undecided too: the shard is redone rather than trusted."""
+        try:
+            key = next(f.key for f in state.files if f.key.rpartition("/")[2] == "files.parquet")
+            with self._store.open_parquet(state, key) as pf:
+                table = pf.read(columns=["status", "problem"])
+        except (StopIteration, StorageError, OSError, ValueError):
+            return True
+        problems = {
+            p
+            for s, p in zip(table["status"].to_pylist(), table["problem"].to_pylist(), strict=True)
+            if s == UNPROCESSED
+        }
+        return not problems.isdisjoint(REDO_PROBLEMS)
 
     def run(self, plan: ShardPlan) -> ShardReport:
         verdict = self._transient(
             lambda: self._store.resume_check(STAGE, plan.shard_id, self._stage_hash, plan.digest)
         )
-        report = ShardReport(plan.shard_id, plan.source_id, len(plan.entries), resume_reason=verdict.reason)
-        if verdict.done:
-            report.skipped = True
-            return report
+        report = ShardReport(
+            plan.shard_id,
+            plan.source_id,
+            len(plan.entries),
+            resume_reason=verdict.reason,
+            position=plan.position,
+            input_digest=plan.digest,
+        )
+        if verdict.done and verdict.state is not None:
+            if self._settings.redo_undecided_shards and self._transient(
+                lambda: self._holds_undecided_rows(verdict.state)  # type: ignore[arg-type]
+            ):
+                report.resume_reason = "redo_undecided"  # redone through the normal commit below
+            else:
+                report.skipped = True
+                report.attempt_id = verdict.state.attempt_id
+                return report
         entries = plan.entries
         n = len(entries)
         view = self._views[plan.source_id]

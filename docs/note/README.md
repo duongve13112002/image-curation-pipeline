@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts: assumption 9, documented 84, source-verified 9, experiment 9.
+Counts: assumption 9, documented 84, source-verified 9, experiment 10.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -124,3 +124,4 @@ Counts: assumption 9, documented 84, source-verified 9, experiment 9.
 | N122 | [Fallback decoders: OpenCV works, libvips does not](N122-libvips-wheels.md) | experiment, assumption | requirements-cpu.txt, src/curation/decode/settings.py |
 | N123 | [Thumbnail shards: ustar tar, member offsets, ranged read-back](N123-thumbnail-tar-shards.md) | experiment | src/curation/decode/thumbs.py, shard.py |
 | N124 | [Decode determinism and worker-pool lifecycle](N124-decode-determinism-and-pool-lifecycle.md) | experiment | src/curation/decode/features.py, pool.py, run.py |
+| N125 | [OpenCV pixel guard: `OPENCV_IO_MAX_IMAGE_PIXELS` is read at import](N125-opencv-pixel-guard-env.md) | experiment | src/curation/decode/analyse.py |

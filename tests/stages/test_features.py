@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -17,6 +18,11 @@ from curation.decode import features, thumbs
 
 # Values measured once from the generator in stage_helpers (96x64 ramp 0..255, working size 48 on the long side) and
 # frozen here; the Linux half of the cross-platform claim is proven by the next CI run (docs/note/N124).
+BILINEAR = Image.Resampling.BILINEAR
+THUMB: dict[str, Any] = {
+    "resample": BILINEAR,
+    "subsampling": "4:2:0",
+}  # the example profile's encoder choices
 H_PHASH = "a8a000000000000000000000000000000000"
 V_PHASH = "800000800000800000800000800000800000"
 N_PHASH = "facd651562e6ab8018d9b837c2e141dbb3a3"
@@ -26,7 +32,7 @@ H_TONE = (127.0625, 74.32737445753078, 5.5849625007211605)
 
 
 def working_gray(img: Image.Image, side: int = 48) -> np.ndarray:
-    return np.asarray(features.resized(img, side, upscale=True).convert("L"))
+    return np.asarray(features.resized(img, side, upscale=True, resample=BILINEAR).convert("L"))
 
 
 def test_frozen_gradient_values() -> None:
@@ -150,13 +156,59 @@ def test_jpeg_quality_estimate_tracks_the_encoder_setting() -> None:
     assert features.jpeg_quality_estimate(None) is None
 
 
+def test_resample_filter_and_subsampling_are_the_configured_ones() -> None:
+    from PIL import JpegImagePlugin
+
+    src = h.noise(300, 200, 2)
+    by_filter = {
+        name: thumbs.encode_thumbnail(src, 64, 80, resample=Image.Resampling[name], subsampling="4:2:0")
+        for name in ("NEAREST", "BILINEAR", "LANCZOS")
+    }
+    assert len(set(by_filter.values())) == 3  # each filter gives different thumbnail pixels
+    sampling = {
+        name: JpegImagePlugin.get_sampling(
+            Image.open(io.BytesIO(thumbs.encode_thumbnail(src, 64, 80, resample=BILINEAR, subsampling=name)))
+        )
+        for name in ("4:4:4", "4:2:2", "4:2:0")
+    }
+    assert sampling == {"4:4:4": 0, "4:2:2": 1, "4:2:0": 2}
+    # the same choice reaches the working-size resize that sharpness and tone are measured on
+    kw: dict[str, object] = {
+        "bits": 144,
+        "working_long_side": 48,
+        "quantization": None,
+        "marks": (),
+        "zero_variance": False,
+    }
+    sharp = {
+        name: features.compute_features(src, resample=Image.Resampling[name], **kw).blur_lap  # type: ignore[arg-type]
+        for name in ("NEAREST", "LANCZOS")
+    }
+    assert sharp["NEAREST"] != sharp["LANCZOS"]
+
+
+def test_optimize_and_progressive_change_the_bytes_not_the_pixels() -> None:
+    """The reason `optimize` and `progressive` stay fixed constants (`artifact-bound`): they only change how the same
+    quantised coefficients are entropy coded."""
+    img = h.noise(120, 80, 3)
+    plain = io.BytesIO()
+    img.save(plain, quality=80, subsampling="4:2:0", **thumbs.JPEG_PARAMS)
+    coded = io.BytesIO()
+    img.save(coded, "JPEG", quality=80, subsampling="4:2:0", optimize=True, progressive=True)
+    assert plain.getvalue() != coded.getvalue()
+    assert (
+        Image.open(io.BytesIO(plain.getvalue())).tobytes()
+        == Image.open(io.BytesIO(coded.getvalue())).tobytes()
+    )
+
+
 def test_thumbnail_has_configured_size_and_quality() -> None:
-    data = thumbs.encode_thumbnail(h.noise(300, 200, 2), 64, 80)
+    data = thumbs.encode_thumbnail(h.noise(300, 200, 2), 64, 80, **THUMB)
     out = Image.open(io.BytesIO(data))
     assert (out.format, out.size) == ("JPEG", (64, 43))
     assert features.jpeg_quality_estimate(h.quantization(out)) == pytest.approx(80, abs=1.0)
-    assert data == thumbs.encode_thumbnail(h.noise(300, 200, 2), 64, 80)  # deterministic bytes
-    small = Image.open(io.BytesIO(thumbs.encode_thumbnail(h.noise(30, 20, 2), 64, 80)))
+    assert data == thumbs.encode_thumbnail(h.noise(300, 200, 2), 64, 80, **THUMB)  # deterministic bytes
+    small = Image.open(io.BytesIO(thumbs.encode_thumbnail(h.noise(30, 20, 2), 64, 80, **THUMB)))
     assert small.size == (30, 20)
 
 

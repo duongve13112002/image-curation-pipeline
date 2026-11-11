@@ -25,7 +25,13 @@ settings.register_profile(
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
-settings.load_profile("ci")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """`ci` (derandomized) is the default; `--hypothesis-profile=<name>` still selects another one (the Hypothesis plugin
+    loads it, and this hook leaves it alone)."""
+    if not config.getoption("--hypothesis-profile", default=None):
+        settings.load_profile("ci")
 
 
 @pytest.fixture

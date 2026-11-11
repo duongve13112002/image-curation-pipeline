@@ -121,14 +121,15 @@ def test_listing_is_streamed_not_collected(root: Path, inp: Path) -> None:
 
 # ---- one read, one decode ----------------------------------------------------------------------------------------------
 class CountingView:
-    """TEST DOUBLE: wraps a ReadOnlyView and counts storage reads per key."""
+    """TEST DOUBLE: wraps a ReadOnlyView and counts storage reads per key (reads are ranged and bounded)."""
 
     def __init__(self, inner: Any, reads: Counter[str]) -> None:
         self._inner, self._reads = inner, reads
 
-    def read(self, key: str) -> bytes:
-        self._reads[key] += 1
-        data: bytes = self._inner.read(key)
+    def read_range(self, key: str, offset: int, length: int) -> bytes:
+        if offset == 0:  # one pass over a file starts at offset 0 exactly once
+            self._reads[key] += 1
+        data: bytes = self._inner.read_range(key, offset, length)
         return data
 
     def __getattr__(self, name: str) -> Any:
@@ -318,7 +319,8 @@ def test_a_transient_permission_error_on_a_state_file_is_retried(
     monkeypatch.setattr(store, target, flaky(getattr(store, target), 3, calls))
     report = h.run_inline(store, settings)
     assert report.statuses == Counter(ok=10)
-    assert len(calls) == 3 + len(report.shards)  # the three refusals, then one successful call per shard
+    index = 1 if target == "resume_check" else 0  # the pass index is checked for resume like a shard
+    assert len(calls) == 3 + len(report.shards) + index  # three refusals, then one successful call per result
     assert all(not s.sweep_note.startswith("sweep failed") for s in report.shards)
 
 
@@ -460,6 +462,25 @@ def test_thumbnail_reads_back_by_shard_and_offset(root: Path, inp: Path, store: 
     assert seen == {"big.png": (64, 43), "small.png": (30, 20), "tall.png": (16, 64)}
 
 
+def test_thumbnail_encoder_choices_reach_the_stored_thumbnails(root: Path, inp: Path, store: Storage) -> None:
+    """`paths.thumb_resample` and `paths.thumb_jpeg_subsampling` change the bytes of the thumbnail the pass stores."""
+    from PIL import JpegImagePlugin
+
+    h.write_tree(inp, {"a.png": h.png(1, size=(300, 200))})
+    stored: dict[str, bytes] = {}
+    for label, key, value in (
+        ("default", "paths.thumb_resample", "BILINEAR"),
+        ("lanczos", "paths.thumb_resample", "LANCZOS"),
+        ("full_chroma", "paths.thumb_jpeg_subsampling", "4:4:4"),
+    ):
+        settings = h.settings_of(h.override(h.profile_values(root, inp), key, value))
+        _, grows = h.read_all(store, h.run_inline(store, settings))
+        stored[label] = read_thumbnail(store, grows[0]["thumb_shard"], grows[0]["thumb_offset"])[1]
+    assert len(set(stored.values())) == 3
+    sampling = {k: JpegImagePlugin.get_sampling(Image.open(io.BytesIO(v))) for k, v in stored.items()}
+    assert sampling == {"default": 2, "lanczos": 2, "full_chroma": 0}
+
+
 def test_a_member_is_read_with_two_ranged_reads_not_a_scan() -> None:
     payload = {f"{i}.jpg": bytes([i]) * (900 + i) for i in range(5)}
     blob = io.BytesIO()
@@ -527,12 +548,12 @@ class FailingView:
     def __init__(self, error: Exception, fail_times: int) -> None:
         self.error, self.left, self.calls = error, fail_times, 0
 
-    def read(self, key: str) -> bytes:
+    def read_range(self, key: str, offset: int, length: int) -> bytes:
         self.calls += 1
         if self.left > 0:
             self.left -= 1
             raise self.error
-        return h.png(1)
+        return h.png(1)[offset : offset + length]
 
 
 def test_key_the_layer_refuses_is_recorded_not_dropped(root: Path, inp: Path) -> None:
@@ -565,10 +586,10 @@ def test_unreadable_files_become_unprocessed_rows(
         def __init__(self, inner: Any) -> None:
             self._inner = inner
 
-        def read(self, key: str) -> bytes:
+        def read_range(self, key: str, offset: int, length: int) -> bytes:
             if key == "b.png":
                 raise StorageError("gone")
-            data: bytes = self._inner.read(key)
+            data: bytes = self._inner.read_range(key, offset, length)
             return data
 
         def __getattr__(self, name: str) -> Any:
