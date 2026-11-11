@@ -92,8 +92,8 @@ def check_output_root(settings: GroundTruthSettings, store: Storage, gold_root: 
         validate_key(rel)
     except StorageError as exc:
         raise GroundTruthConfigError(f"ground_truth.output.root {rel!r}: {exc}") from None
-    root = getattr(store.backend, "root", None)
-    if isinstance(root, Path):  # a local data_root; an object store has no local path to compare
+    root = store.local_root()
+    if root is not None:  # a local data_root; an object store has no local path to compare
         out, data = resolve(root / rel), resolve(root)
         if not is_under(out, data) or out == data:
             raise GroundTruthConfigError(f"ground_truth.output.root {rel!r} resolves outside data_root")
@@ -157,7 +157,7 @@ def crawl_intact(store: Storage, state: ShardState) -> bool:
     wanted = [(f"{root}/{f['relative_path']}", f["size"]) for f in files]
 
     def present(item: tuple[str, int]) -> bool:
-        info = store.backend.stat(item[0])
+        info = store.stat(item[0])
         return info is not None and info.size == item[1]
 
     return all(store.map_reads(present, wanted))
@@ -170,7 +170,7 @@ def sweep_crawls(store: Storage, prefix: str, scenario_id: str, keep_root: str |
     min_age = store.settings.write.orphan_min_age_s
     now = store.store_time()
     by_attempt: dict[str, list[Any]] = {}
-    for page in store.backend.list_pages(base):
+    for page in store.list_pages(base):
         for info in page.items:
             head = info.key[len(base) + 1 :].split("/", 1)[0]
             if head.startswith(CRAWL_PREFIX) and f"{base}/{head}" != keep_root:
@@ -188,17 +188,15 @@ def _delete_keys(store: Storage, base: str, keys: list[str]) -> None:
     """Delete files, then the directories they leave empty (a posix backend has them; an object store does not)."""
     emptied: set[str] = set()
     for key in keys:
-        store.backend.delete(key)
+        store.delete(key)
         parts = key[len(base) + 1 :].split("/")
         emptied.update("/".join([base, *parts[:depth]]) for depth in range(1, len(parts)))
-    remover = getattr(store.backend, "remove_empty_dir", None)
-    if remover is not None:
-        for directory in sorted(emptied, key=lambda d: d.count("/"), reverse=True):  # deepest first
-            remover(validate_key(directory))
+    for directory in sorted(emptied, key=lambda d: d.count("/"), reverse=True):  # deepest first
+        store.remove_empty_dir(directory)  # a no-op on an object store
 
 
 def _delete_prefix(store: Storage, prefix: str) -> None:
-    keys = [info.key for page in store.backend.list_pages(prefix) for info in page.items]
+    keys = [info.key for page in store.list_pages(prefix) for info in page.items]
     _delete_keys(store, prefix.rsplit("/", 1)[0], keys)
 
 
@@ -419,4 +417,4 @@ def build_all(
 
 
 def state_exists(store: Storage, scenario_id: str) -> bool:
-    return store.backend.stat(state_key(STAGE, shard_id_for(scenario_id))) is not None
+    return store.stat(state_key(STAGE, shard_id_for(scenario_id))) is not None

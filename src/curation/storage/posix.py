@@ -3,7 +3,8 @@
 Every write goes to a temporary name in the destination directory, is flushed and fsynced, then atomically
 replaced onto its final name (`os.replace`). On Windows `os.replace` fails with `PermissionError` while another
 handle without delete sharing is open on either name; the layer never holds a state or data file open after
-reading it, and retries the replace a bounded number of times (`storage.posix.replace_retries`).
+reading it, and retries the replace, and a read that meets another writer's replace, a bounded number of times
+(`storage.posix.replace_retries`).
 
 Durability: file contents and, on Linux, the directory entry are fsynced. Windows has no directory fsync and
 NFS gives only close-to-open consistency (N091); neither is promised more than the platform gives.
@@ -17,6 +18,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TypeVar
 
 from .base import AtomicWriter, ObjectInfo, Page
 from .errors import ObjectNotFound, StorageError
@@ -25,6 +27,7 @@ from .pool import Counters, RetryPolicy, call_with_retries
 from .settings import PosixSettings
 
 # The listing page mirrors the 1,000 keys of one S3 page (N059) so that both backends page alike.
+T = TypeVar("T")
 LIST_PAGE_KEYS = 1000
 TEMP_SUFFIX_CHARS = len(".") + 32 + len(".tmp")  # ".<32 hex>.tmp"
 # Buffer of the local copy: a read size with no effect on behaviour (any size copies the same bytes).
@@ -149,79 +152,155 @@ class PosixBackend:
         counters: Counters,
         sleep: Callable[[float], None] = time.sleep,
         retry_permission: bool | None = None,
+        key_check: Callable[[str], str] | None = None,
     ) -> None:
-        """`retry_permission`: None retries the replace on PermissionError on Windows only; True or False
-        forces it (tests)."""
+        """`retry_permission`: None retries the replace and the reads on PermissionError on Windows only; True
+        or False forces it (tests; an input root passes False because the layer never replaces its files).
+        `key_check` is the key rule of a read-only input root (`validate_input_key_posix`); it applies to
+        `read`, `read_range`, `stat` and the listing prefix only. Writes, deletes and copies always use the strict
+        `validate_key`."""
         self.root = root
         self.counters = counters
         self._retry_permission = retry_permission
+        self._read_check: Callable[[str], str] = key_check or validate_key
         self._policy = RetryPolicy(settings.replace_retries_max, settings.replace_retries_backoff_s, sleep)
 
     def _path(self, key: str, reserve: int = 0) -> Path:
         return local_path(self.root, key, reserve=reserve)
 
+    def _read_path(self, key: str) -> Path:
+        return local_path(self.root, key, check=self._read_check)
+
+    def _retrying(self, name: str, fn: Callable[[], T]) -> T:
+        """Retry a PermissionError (a Windows sharing violation while another writer's `os.replace` swaps the
+        file) with the profile's `storage.posix.replace_retries`, bounded and counted as `posix.<name>.retries`."""
+        retry = (os.name == "nt") if self._retry_permission is None else self._retry_permission
+        return call_with_retries(
+            fn,
+            self._policy,
+            self.counters,
+            f"posix.{name}",
+            lambda e: retry and isinstance(e, PermissionError),
+        )
+
     def read(self, key: str) -> bytes:
-        try:
-            with open(self._path(key), "rb") as f:
+        path = self._read_path(key)
+
+        def attempt() -> bytes:
+            with open(path, "rb") as f:
                 return f.read()
+
+        try:
+            return self._retrying("read", attempt)
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
             raise ObjectNotFound(f"no object {key!r}") from None
 
     def read_range(self, key: str, offset: int, length: int) -> bytes:
         if offset < 0 or length < 0:
             raise StorageError("a ranged read needs a non-negative offset and length")
-        try:
-            with open(self._path(key), "rb") as f:
+        path = self._read_path(key)
+
+        def attempt() -> bytes:
+            with open(path, "rb") as f:
                 f.seek(offset)
                 return f.read(length)
+
+        try:
+            return self._retrying("read_range", attempt)
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
             raise ObjectNotFound(f"no object {key!r}") from None
 
     def stat(self, key: str) -> ObjectInfo | None:
         try:
-            st = os.stat(self._path(key))
+            st = os.stat(self._read_path(key))
         except (FileNotFoundError, NotADirectoryError):
             return None
         if not stat.S_ISREG(st.st_mode):
             return None
         return ObjectInfo(key, st.st_size, st.st_mtime)
 
-    def list_pages(self, prefix: str) -> Iterator[Page]:
-        """Keys under `prefix/` (the whole root for ''), pages of `LIST_PAGE_KEYS`; links are never followed
-        or listed."""
-        base = self.root if prefix == "" else self._path(prefix)
-        batch: list[ObjectInfo] = []
-
-        def walk(directory: Path, key_prefix: str) -> Iterator[ObjectInfo]:
+    @staticmethod
+    def _level(directory: Path, key_prefix: str) -> list[tuple[bytes, os.DirEntry[str], bool, str]]:
+        """The entries of one directory in key order: (sort bytes, entry, is_directory, key). A directory sorts as
+        `name/` and a file as `name`, in the bytes an object store compares (`os.fsencode` restores the raw bytes
+        of a name that is not valid UTF-8), so the walk below yields the full-key order of a listing. Links and
+        entries that are neither file nor directory are left out. Memory: the widest one directory."""
+        try:
+            with os.scandir(directory) as it:
+                found = list(it)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        level: list[tuple[bytes, os.DirEntry[str], bool, str]] = []
+        for entry in found:
             try:
-                entries = sorted(os.scandir(directory), key=lambda e: e.name)
-            except (FileNotFoundError, NotADirectoryError):
-                return
-            for entry in entries:
-                key = f"{key_prefix}{entry.name}"
-                try:
-                    if is_link(entry):
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        yield from walk(Path(entry.path), key + "/")
-                    elif entry.is_file(follow_symlinks=False):
-                        # A temporary file is still open for writing: Windows keeps its directory entry stale until it
-                        # closes, so ask the file itself (the sweep ages an attempt by its newest file).
-                        st = (
-                            os.stat(entry.path)
-                            if entry.name.endswith(".tmp")
-                            else entry.stat(follow_symlinks=False)
-                        )
-                        yield ObjectInfo(key, st.st_size, st.st_mtime)
-                except FileNotFoundError:  # removed while listing
+                if is_link(entry):
                     continue
+                if entry.is_dir(follow_symlinks=False):
+                    is_dir = True
+                elif entry.is_file(follow_symlinks=False):
+                    is_dir = False
+                else:
+                    continue
+            except FileNotFoundError:  # removed while listing
+                continue
+            level.append(
+                (
+                    os.fsencode(entry.name + "/" if is_dir else entry.name),
+                    entry,
+                    is_dir,
+                    key_prefix + entry.name,
+                )
+            )
+        level.sort(key=lambda item: item[0])
+        return level
 
-        for info in walk(base, "" if prefix == "" else prefix + "/"):
-            batch.append(info)
-            if len(batch) == LIST_PAGE_KEYS:
-                yield Page(tuple(batch), "more")
-                batch = []
-        yield Page(tuple(batch), None)
+    @staticmethod
+    def _info(entry: os.DirEntry[str], key: str) -> ObjectInfo | None:
+        try:
+            # A temporary file is still open for writing: Windows keeps its directory entry stale until it
+            # closes, so ask the file itself (the sweep ages an attempt by its newest file).
+            st = os.stat(entry.path) if entry.name.endswith(".tmp") else entry.stat(follow_symlinks=False)
+        except FileNotFoundError:  # removed while listing
+            return None
+        return ObjectInfo(key, st.st_size, st.st_mtime)
+
+    def _stream(self, prefix: str, shallow: bool) -> Iterator[ObjectInfo | str]:
+        """Objects (and, for a shallow listing, sub-folder prefixes) in full-key order. The walk keeps an explicit
+        stack, so a very deep tree cannot exhaust the interpreter's recursion limit."""
+        base = self.root if prefix == "" else self._read_path(prefix)
+        top = "" if prefix == "" else prefix + "/"
+        stack = [iter(self._level(base, top))]
+        while stack:
+            try:
+                _, entry, is_dir, key = next(stack[-1])
+            except StopIteration:
+                stack.pop()
+                continue
+            if is_dir:
+                if shallow:
+                    yield key + "/"
+                else:
+                    stack.append(iter(self._level(Path(entry.path), key + "/")))
+                continue
+            info = self._info(entry, key)
+            if info is not None:
+                yield info
+
+    def list_pages(self, prefix: str, *, shallow: bool = False) -> Iterator[Page]:
+        """Keys under `prefix/` (the whole root for ''), in full-key order, pages of `LIST_PAGE_KEYS` entries;
+        links are never followed or listed. Each directory is read once, so no key repeats; an entry created
+        after its directory was read is missed (not a snapshot)."""
+        items: list[ObjectInfo] = []
+        prefixes: list[str] = []
+        for entry in self._stream(prefix, shallow):
+            if isinstance(entry, str):
+                prefixes.append(entry)
+            else:
+                items.append(entry)
+            if len(items) + len(prefixes) == LIST_PAGE_KEYS:
+                yield Page(tuple(items), "more", tuple(prefixes))
+                items, prefixes = [], []
+        yield Page(tuple(items), None, tuple(prefixes))
 
     def delete(self, key: str) -> None:
         path = self._path(key)

@@ -113,10 +113,14 @@ class AtomicWriter(io.RawIOBase):
 
 @dataclass(frozen=True, slots=True)
 class Page:
-    """One page of a listing, in key order. `token` is None on the last page."""
+    """One page of a listing, in key order. `token` is None on the last page.
+
+    `prefixes` is filled only by a shallow listing: the sub-folders one level below the listed prefix, each as a
+    full key prefix ending in `/` (S3 `CommonPrefixes`)."""
 
     items: tuple[ObjectInfo, ...]
     token: str | None
+    prefixes: tuple[str, ...] = ()
 
 
 class StorageBackend(Protocol):
@@ -130,9 +134,17 @@ class StorageBackend(Protocol):
 
     def stat(self, key: str) -> ObjectInfo | None: ...
 
-    def list_pages(self, prefix: str) -> Iterator[Page]: ...
+    def list_pages(self, prefix: str, *, shallow: bool = False) -> Iterator[Page]:
+        """Keys under `prefix/` (the whole root for ''), in full-key order: the UTF-8 bytes of the keys, which is
+        the order an object store returns. `shallow` lists one folder level: the objects directly below the
+        prefix in `items` and the sub-folders in `prefixes`. The listing is not a snapshot."""
+        ...
 
     def delete(self, key: str) -> None: ...
+
+    def remove_empty_dir(self, key: str) -> None:
+        """Remove an empty directory (posix); a no-op on a store that has no directories."""
+        ...
 
     def open_writer(self, key: str) -> AtomicWriter: ...
 

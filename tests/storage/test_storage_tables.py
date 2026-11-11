@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import threading
 import time
@@ -13,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from curation.storage import Storage, shard_id_for
+from curation.storage import Storage, StorageError, shard_id_for
 from storage_helpers import override, settings_of
 
 MIB = 1024 * 1024
@@ -48,6 +49,37 @@ def test_an_arrow_table_round_trips_on_both_backends(store: Storage) -> None:
     table = wide_table(5000)
     state = commit_table(store, "arrow", table, kind="arrow")
     assert store.read_arrow(state, state.files[0].key).equals(table)
+
+
+def test_read_table_reads_parquet_and_arrow_on_both_backends(store: Storage) -> None:
+    table = wide_table(3000)
+    parquet = commit_table(store, "rt-any-parquet", table)
+    arrow = commit_table(store, "rt-any-arrow", table, kind="arrow")
+    assert store.read_table(parquet, parquet.files[0].key).equals(table)
+    assert store.read_table(arrow, arrow.files[0].key).equals(table)
+    with pytest.raises(pa.ArrowInvalid):  # the existing calls keep their format
+        store.read_arrow(parquet, parquet.files[0].key)
+
+
+def test_read_table_refuses_other_bytes_naming_the_formats(store: Storage) -> None:
+    shard = shard_id_for("rt-bad")
+    stream = io.BytesIO()
+    with pa.ipc.new_stream(stream, pa.schema([("a", pa.int64())])) as sink:
+        sink.write_table(pa.table({"a": [1, 2]}))
+    with store.shard_writer("s1", shard, "h", "d") as w:
+        w.write_bytes("text.bin", b"hello world, not a table")
+        w.write_bytes("stream.bin", stream.getvalue())
+        w.write_bytes("tiny.bin", b"PA")
+    state = w.state
+    assert state is not None
+    for name, seen in (("text.bin", "b'hello '"), ("tiny.bin", "b'PA'")):
+        key = next(f.key for f in state.files if f.key.endswith(name))
+        with pytest.raises(StorageError, match="Parquet") as caught:
+            store.read_table(state, key)
+        assert "Arrow IPC" in str(caught.value) and seen in str(caught.value)
+    key = next(f.key for f in state.files if f.key.endswith("stream.bin"))
+    with pytest.raises(StorageError, match="Arrow IPC stream"):
+        store.read_table(state, key)
 
 
 def test_a_commit_that_fails_while_encoding_discards_the_partial_file(store: Storage) -> None:

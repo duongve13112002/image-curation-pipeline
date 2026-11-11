@@ -236,8 +236,11 @@ class CrashingBackend:
     def stat(self, key: str) -> ObjectInfo | None:
         return self.inner.stat(key)
 
-    def list_pages(self, prefix: str) -> Any:
-        return self.inner.list_pages(prefix)
+    def list_pages(self, prefix: str, *, shallow: bool = False) -> Any:
+        return self.inner.list_pages(prefix, shallow=shallow)
+
+    def remove_empty_dir(self, key: str) -> None:
+        self.inner.remove_empty_dir(key)
 
     def copy(self, src: str, dst: str) -> None:
         self.inner.copy(src, dst)

@@ -369,9 +369,6 @@ def sweep_orphans(store: Storage, stage: str, shard: str) -> SweepReport:
 
 
 def _remove_empty(store: Storage, directories: set[str]) -> None:
-    remover = getattr(store.backend, "remove_empty_dir", None)
-    if remover is None:
-        return
     for directory in sorted(directories, key=lambda d: d.count("/"), reverse=True):  # deepest first
         validate_key(directory)
-        remover(directory)
+        store.backend.remove_empty_dir(directory)  # a no-op on an object store

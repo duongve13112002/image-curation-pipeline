@@ -122,3 +122,4 @@ Counts: assumption 9, documented 84, source-verified 9, experiment 4.
 | N112 | [Python `random`: what a seed guarantees across versions](N112-python-random-reproducibility.md) | documented, experiment | src/curation/ground_truth/rng.py |
 | N113 | [Pillow 13.0.0: header sniff, metadata on save, modes, determinism, wheels](N113-pillow-13-save-behaviour.md) | experiment, source-verified | src/curation/ground_truth/transforms.py, requirements-cpu.txt |
 | N114 | [Reading and copying gold files without changing them](N114-reading-gold-without-changing-it.md) | experiment, assumption | src/curation/ground_truth/gold.py |
+| N115 | [Listing order, delimiter listing, multipart object date, Windows read during a replace, Parquet versus Arrow magic](N115-object-listing-order-and-multipart-date.md) | documented, experiment, assumption | src/curation/storage/posix.py, object_store.py, shards.py, tables.py |
