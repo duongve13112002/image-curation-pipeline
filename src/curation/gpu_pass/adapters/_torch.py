@@ -66,6 +66,15 @@ def from_pretrained_checked(loader: Any, directory: Path, model_id: str, dtype: 
     return model
 
 
+def init_cuda() -> None:
+    """Initialise the CUDA context of this process (a no-op when it is). A freshly spawned worker has none until its
+    first allocation, and the allocator statistics calls raise (reset) or answer 0 (read) before it (N131)."""
+    import torch
+
+    cuda: Any = torch.cuda  # `torch.cuda.init` is untyped in torch's stubs
+    cuda.init()
+
+
 def to_device(model: Any, device: str, dtype: Any) -> Any:
     """Move to the requested device and refuse a model that did not arrive there (never a silent CPU run)."""
     import torch
@@ -74,6 +83,7 @@ def to_device(model: Any, device: str, dtype: Any) -> Any:
     if wanted.type == "cuda":
         if not torch.cuda.is_available():
             raise ModelLoadError(f"device {device!r} requested but CUDA is not available in this process")
+        init_cuda()
         torch.cuda.reset_peak_memory_stats(wanted)
     model = model.to(device=wanted, dtype=dtype).eval()
     seen = {p.device.type for p in model.parameters()}
@@ -96,6 +106,7 @@ def peak_reserved_mb(device: str) -> float | None:
     wanted = torch.device(device)
     if wanted.type != "cuda":
         return None
+    init_cuda()  # before initialisation the peak would read as a silent 0
     return float(torch.cuda.max_memory_reserved(wanted)) / (1024 * 1024)
 
 

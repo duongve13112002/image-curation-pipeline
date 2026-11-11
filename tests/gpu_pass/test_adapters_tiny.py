@@ -304,3 +304,78 @@ def test_a_model_that_did_not_arrive_on_the_requested_device_is_refused() -> Non
         to_device(_FakeModel("cuda"), "cpu", torch.float32)
     kept = _FakeModel("cpu")
     assert to_device(kept, "cpu", torch.float32) is kept
+
+
+class _LazyCuda:
+    """TEST DOUBLE of `torch.cuda` that models its lazy initialisation as the installed torch 2.14 does (N131): the
+    peak reset raises before `init()` and the peak read answers 0; both work after it."""
+
+    def __init__(self) -> None:
+        self.initialised = False
+        self.calls: list[str] = []
+
+    def is_available(self) -> bool:
+        return True  # needs no context, like `cudaGetDeviceCount`
+
+    def init(self) -> None:
+        self.initialised = True
+        self.calls.append("init")
+
+    def reset_peak_memory_stats(self, device: Any) -> None:
+        if not self.initialised:
+            raise RuntimeError("Invalid device argument ")
+        self.calls.append("reset")
+
+    def max_memory_reserved(self, device: Any) -> int:
+        return 5 * 1024 * 1024 if self.initialised else 0
+
+    def empty_cache(self) -> None:
+        self.calls.append("empty")
+
+
+def _lazy_cuda_torch(monkeypatch: pytest.MonkeyPatch) -> _LazyCuda:
+    """Replace `torch` for the adapter helpers only (they import it inside each function) by a namespace with the
+    lazy CUDA double and just the names they use."""
+    import sys
+    import types
+
+    cuda = _LazyCuda()
+    fake = types.SimpleNamespace(
+        cuda=cuda, device=lambda name: types.SimpleNamespace(type=str(name).split(":")[0])
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    return cuda
+
+
+def test_the_peak_reset_of_a_load_runs_on_an_initialised_cuda_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curation.gpu_pass.adapters._torch import to_device
+
+    cuda = _lazy_cuda_torch(monkeypatch)
+    model = _FakeModel("cuda")
+    assert to_device(model, "cuda:0", None) is model
+    assert cuda.calls == ["init", "reset"]
+
+
+def test_a_cuda_load_still_refuses_a_model_that_stayed_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    from curation.gpu_pass import ModelLoadError
+    from curation.gpu_pass.adapters._torch import to_device
+
+    _lazy_cuda_torch(monkeypatch)
+    with pytest.raises(ModelLoadError, match="not on cuda"):
+        to_device(_FakeModel("cpu"), "cuda:0", None)
+
+
+def test_the_peak_read_never_answers_the_zero_of_an_uninitialised_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curation.gpu_pass.adapters._torch import peak_reserved_mb, release
+
+    cuda = _lazy_cuda_torch(monkeypatch)
+    assert peak_reserved_mb("cuda:0") == 5.0
+    assert peak_reserved_mb("cpu") is None
+    release(
+        "cuda:0"
+    )  # `empty_cache` is a no-op before initialisation in torch: nothing is cached, nothing to init
+    assert cuda.calls == ["init", "empty"]

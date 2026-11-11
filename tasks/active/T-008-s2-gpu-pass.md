@@ -605,3 +605,65 @@ Progress log:
 - **What was already done:** the build, fix round 1 and its two retests (no P0 to P2), this round.
 - **What the next agent must do:** the PM commits and merges; CI covers Linux and Python 3.11; the PM runs the updated GPU smoke from the main checkout and decides F5 (redirect allow-list).
 - **What must not be repeated:** a wait loop with a branch that `continue`s without a deadline check and a sleep; a test that holds a gate without `finally: gate.set()` or uses a non-daemon thread; a margin of a few scheduler quanta.
+
+## Fix round 3 (GPU smoke)
+
+Brief: `[NEW TASK: T-008 fix round 3 (GPU smoke)]` (R-030, R-031, R-040). Evidence: `.tmp/T-008/gpu-smoke.log`, PM probe `.tmp/T-008/peak_probe.py`. Rules: as `## Rules`; `CUDA_VISIBLE_DEVICES=-1`, no GPU, no Git write.
+
+### Step 0 (written before the edit; the PM said to continue without waiting)
+
+- **Root cause.** `adapters/_torch.py` `to_device` called `torch.cuda.reset_peak_memory_stats` in a spawned worker whose CUDA context was not initialised; torch 2.14.0+cu130 raises `RuntimeError('Invalid device argument ')` there, so every load failed. CPU tests could not see it: the CUDA branch never runs without a GPU and the doubles had no lazy initialisation.
+- **Class.** A torch.cuda call whose result depends on an initialised context, made before the first allocation (raise, or a silent wrong value). Sweep: every `torch.cuda.*` in `src/curation/gpu_pass/**` (grep for `cuda` found calls only in `adapters/_torch.py`; `worker.py` and `devices.py` set environment variables and call `nvidia-smi`, no torch call), each read in the installed torch source.
+- **Files.** `src/curation/gpu_pass/adapters/_torch.py`, `tests/gpu_pass/test_adapters_tiny.py`, `docs/note/N131-*.md`, this file. Index row of N131 unchanged (classes already `source-verified, experiment`).
+- **Finish line.** New tests fail on the old code, pass on the new; `tests/gpu_pass` once; ruff, format, mypy, eol clean; 2-3 mutants killed; scratch removed.
+
+### Class sweep result (torch 2.14.0+cu130, `.venv/Lib/site-packages/torch/cuda/{__init__,memory}.py`)
+
+| Instance | Before initialisation (source) | Outcome |
+|---|---|---|
+| `_torch.to_device`: `torch.cuda.is_available()` | `torch._C._cuda_getDeviceCount()`, no context needed; works | ok, unchanged |
+| `_torch.to_device`: `torch.cuda.reset_peak_memory_stats(wanted)` | no `_lazy_init`; goes to `_cuda_resetPeakMemoryStats`: **raises** (the smoke failure; the PM probe confirms) | **fixed:** `torch.cuda.init()` first; the refusal of a model that stayed off the device is kept |
+| `_torch.peak_reserved_mb`: `torch.cuda.max_memory_reserved(wanted)` | `memory_stats` reads `memory_stats_as_nested_dict`, which returns `{}` when not initialised: answers **0** (silent wrong value) | **fixed:** `torch.cuda.init()` first (a no-op when initialised); in practice already initialised after a load, now guaranteed |
+| `_torch.release`: `torch.cuda.is_available()`, `torch.cuda.empty_cache()` | `empty_cache` is a no-op unless `is_initialized()`: correct (nothing cached) | ok, unchanged |
+| `model.to(device=cuda)` (`to_device`, `batch_tensor`) | tensor/module moves initialise lazily (torch's normal path) | ok |
+| `mem_get_info`, `synchronize`, `set_device`, `memory_*` other than the two above | not called anywhere in `gpu_pass` | n/a (facts in N131) |
+| Other calls in a spawned worker before the first allocation | `worker.py` sets `CUDA_DEVICE_ORDER` and `CUDA_VISIBLE_DEVICES` before importing torch; no other torch.cuda call | ok |
+
+### What changed
+
+- `adapters/_torch.py`: `to_device` and `peak_reserved_mb` call `torch.cuda.init()` before the stats call, with a comment citing N131.
+- `tests/gpu_pass/test_adapters_tiny.py`: labelled double `_LazyCuda` (raises on a reset before `init()`, reads 0 before it), installed as `torch` in `sys.modules` for the test only, so only the adapter helpers (which import torch inside each function) see it. Tests: `test_the_peak_reset_of_a_load_runs_on_an_initialised_cuda_context` (calls are exactly `init`, `reset`), `test_a_cuda_load_still_refuses_a_model_that_stayed_on_the_cpu`, `test_the_peak_read_never_answers_the_zero_of_an_uninitialised_context` (also pins `release`). Skip only when torch, transformers or timm is absent (the file's existing module skip).
+- `docs/note/N131-...md`: new row "CUDA lazy initialisation" (experiment from the PM probe, source-verified by call) and the class line.
+
+### Mutants (scratch copy of `src`, `.tmp/T-008-fix3/mutate.py`, `-o pythonpath=` of the copy, through `test_slot.py`)
+
+| Id | Change | Result |
+|---|---|---|
+| M1 | no `init()` before the reset (equals the old code for the reset) | killed: 2 failed |
+| M2 | `init()` after the reset | killed: 2 failed |
+| M3 | no `init()` before the peak read | killed: 1 failed |
+
+(A first run with only `PYTHONPATH` showed all three surviving because pytest's `pythonpath = ["src"]` puts the worktree's `src` first; the table is from the corrected run.)
+
+### Checks (Windows, Python 3.12.10, `CUDA_VISIBLE_DEVICES=-1`, import origin asserted as this worktree's `src`, through `test_slot.py`)
+
+| Command | Result |
+|---|---|
+| `pytest tests/gpu_pass -q -n 2` (once, after the last edit) | 404 passed, 6 skipped (real-model and GPU opt-ins), 64.3 s |
+| `ruff check src/curation/gpu_pass tests/gpu_pass` | All checks passed! |
+| `ruff format --check src tests` | 195 files already formatted (after `ruff format` on the test file and `_torch.py`) |
+| `mypy` | Success: no issues found in 181 source files (first run: `torch.cuda.init` is untyped, 2 `no-untyped-call` errors; fixed by the helper `init_cuda()` that calls it through `Any`; the mutants were re-run after this refactor) |
+| `eol_check` | clean |
+
+`not_run`: the GPU smoke (PM, after the merge); Linux and Python 3.11 (CI); any real CUDA context (`CUDA_VISIBLE_DEVICES=-1`). The fix is verified only against a labelled double plus the PM's probe and the torch source; a real load on the GPU is the PM's smoke.
+
+Source note: `init_cuda()` is a new public helper in `adapters/_torch.py` (used by `to_device` and `peak_reserved_mb`).
+
+Noticed, not done: none.
+
+### Handoff labels (fix round 3)
+
+- **Current status:** root cause and class fixed in the worktree `gpu-smoke` (uncommitted); CPU checks above; GPU smoke `not_run` (the PM runs it after the merge).
+- **What was already done:** the build, fix rounds 1 and 2, the first GPU smoke (failed on this defect).
+- **What the next agent must do:** the PM commits, merges, runs the GPU smoke with the VRAM baseline check from the main checkout.
+- **What must not be repeated:** a torch.cuda statistics call in a fresh worker without `torch.cuda.init()`; a CUDA double that does not model lazy initialisation; mutating with only `PYTHONPATH` while the pytest ini `pythonpath` is `src`.
