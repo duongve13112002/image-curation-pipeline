@@ -18,4 +18,8 @@ Public repositories, fetched without a token. SigLIP 2 So400m is a provisional s
 | | | | `model.safetensors` | 371567992 | `c0cbfb77eb98b584a4f5d3aabe2ad6d96b546958cd2d9a0587f4c9793b4a42ff` | |
 | `sscd-disc-mixup` | `https://dl.fbaipublicfiles.com/sscd-copy-detection/sscd_disc_mixup.torchscript.pt`, the URL in the model table of the `facebookresearch/sscd-copy-detection` README read at commit `95902662f2217a5f4aa45f2a3fc70a01dfd3b66a` | the file's SHA-256 (not versioned upstream) | `sscd_disc_mixup.torchscript.pt` | 98791638 | `9f26bd4c848cc19b73d2ae92eea6e04886f61a7b764ceb7a13aeee62e6a6db56` | mit (SSCD codebase, per its README) |
 
+| `topiq-nr` | Hugging Face `chaofengc/IQA-PyTorch-Weights` (used by `pyiqa 0.1.16`, code licence PolyForm-Noncommercial-1.0.0) | `f480f1d8f73dfa374670097cb4098d4a13704165` | `cfanet_nr_koniq_res50-9a73138b.pth` | 181196009 | `9a73138beb3748dd6a83365610ac88fa1cd53225342c77fc9ed44a3be461354c` | cc-by-nc-sa-4.0 (non-commercial; accepted for this research project, decision 129) |
+
+The TOPIQ-NR file is a pickle (`torch.load`); load it only after its SHA-256 matches. `facexlib 0.3.0` is installed with `--no-deps` because pyiqa's TOPIQ module imports it.
+
 Neither Hugging Face classifier needs remote code: `config.json` has no `auto_map`; the architectures are `TimmWrapperForImageClassification` (Freepik, timm `eva02_base_patch14_448`, no `preprocessor_config.json`: preprocessing comes from `pretrained_cfg` in `config.json`) and `SiglipForImageClassification` (watermark). TOPIQ-NR waits for the decision on installing `pyiqa` (its weight URL is read from the installed package).
