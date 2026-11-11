@@ -85,3 +85,10 @@ Sum 1+1+3+1 = 6, equal to the CI count. All are legitimate platform or opt-in sk
 - Linux: proven by next CI run (not_run here).
 - Configuration audit: not applicable (tests only; no runtime code, profile key or literal).
 - Noticed, not done: none.
+
+## Review record (PM, 2026-11-11)
+
+Ordinary risk (two test files, 12 changed lines): one reviewer that did not write the change, plus the PM's read of the diff.
+
+- **Review of `eb55cef..8510087`: PASS** (Gemini 3.8 Flash high, reading only): the pinned list equals the four test trees of the workflow; the property and its bounds are unchanged and it reads no environment variable and no OS temp folder; the six Linux skips match the skip conditions in the test source. Two non-blocking findings on this file only: F1 P3 (sweep row "conftest files: none exist" is wrong: `tests/storage/conftest.py` and `tests/profile/conftest.py` exist; the PM checked that neither reads the environment or the OS temp folder) and F2 P4 (the sweep list omits the legitimate platform skips and branches). Corrected here by this record; no code change follows.
+- **Accepted.** `not_run`: Linux (proven by the next CI run).
