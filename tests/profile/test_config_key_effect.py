@@ -157,6 +157,30 @@ def test_stage_inputs_are_independent_of_unrelated_keys(variant: Config) -> None
     assert far.stage_hash_input("G") != variant.stage_hash_input("G")
 
 
+@pytest.mark.parametrize(
+    ("path", "g_reads"),
+    [
+        ("input.folder_mode.keyword_separator", True),
+        ("input.folder_mode.keyword_compare.case_fold", True),
+        ("input.folder_mode.keyword_compare.unicode_normalization", True),
+        ("input.folder_mode.concept_text_file.names[0]", True),
+        ("input.folder_mode.concept_csv.folder_column", True),
+        ("input.folder_mode.precedence[0]", True),
+        ("input.folder_mode.csv_match.trim", False),  # the builder never matches folder names to CSV rows
+        ("input.folder_mode.root_level_images", False),
+    ],
+)
+def test_the_ground_truth_stage_reads_the_folder_mode_keys_the_builder_uses(
+    variant: Config, path: str, g_reads: bool
+) -> None:
+    """The builder shares S3's concept-file and keyword rules, so a change there must rebuild its scenarios."""
+    leaves = dict(_leaves(variant))
+    assert path in leaves, f"{path} is not a leaf of the example profile"
+    assert ("G" in reads.readers(path, variant.values)) is g_reads, path
+    changed = _with_leaf(variant, path, _changed(leaves[path]))
+    assert (changed.stage_hash_input("G") != variant.stage_hash_input("G")) is g_reads, path
+
+
 def test_stage_hash_input_names_the_stage_and_its_keys(variant: Config) -> None:
     text = variant.stage_hash_input("S6").decode("utf-8")
     assert text.startswith('{"keys":{') and '"stage":"S6"' in text

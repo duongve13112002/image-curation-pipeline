@@ -1,0 +1,472 @@
+"""The scenarios of docs/stages/G-ground-truth.md as pure plan functions: structure and seed in, `Plan` out.
+
+Selection uses gold structure only (folder layout, concept files, keyword sets through hash-map indexes) and the
+seeded stream; no keyword text rule, no model, no all-pairs search (S36, R-032). An operation combines only folders
+of one split side. An instance that finds no structure returns a plan with `skipped_reason` (not a failure).
+"""
+
+from __future__ import annotations
+
+import csv
+import dataclasses
+import io
+from collections.abc import Callable, Collection, Sequence
+from typing import Any
+
+from .config import BASELINE, ScenarioSettings
+from .errors import BuildError
+from .gold import GoldFile, GoldFolder, read_verified
+from .keywords import render_concept_text
+from .plan import (
+    CONSTRUCTION_ONLY,
+    GOLD_PARTIAL,
+    Ctx,
+    Entry,
+    FolderOut,
+    Item,
+    Plan,
+    Row,
+    count_of,
+    finish_opaque,
+    foreign_row,
+    non_image_row,
+    own_row,
+)
+from .rng import NameSource, Stream
+from .split import DEV, TEST, FolderUnit, components_of
+from .transforms import TransformSkip, apply_transform
+
+SIDES = (DEV, TEST)
+RowFn = Callable[[GoldFolder, GoldFile], Row]
+
+
+def skipped(reason: str) -> Plan:
+    return Plan(skipped_reason=reason)
+
+
+def units_of(folders: Sequence[GoldFolder]) -> list[FolderUnit]:
+    return [FolderUnit(f.name, f.folds, len(f.images)) for f in folders]
+
+
+def concept_out(folder: GoldFolder) -> FolderOut:
+    if folder.concept_file is None:
+        return FolderOut()
+    return FolderOut(folder.concept_file.name, folder.concept_file)
+
+
+def all_side_files(folders: Sequence[GoldFolder]) -> list[GoldFile]:
+    return [s for f in folders for v in f.sides.values() for s in v] + [o for f in folders for o in f.orphans]
+
+
+# ---- scenarios that keep the gold layout and names (side files and orphans travel, verbatim) -----------------
+def plain_plan(
+    ctx: Ctx,
+    folders: Sequence[GoldFolder],
+    *,
+    row_fn: RowFn | None = None,
+    drop_concept: Collection[str] = (),
+    extra: Sequence[Entry] = (),
+    report: dict[str, Any] | None = None,
+    ops: Sequence[dict[str, Any]] = (),
+) -> Plan:
+    """Copy whole folders under their gold names; names and layout are unchanged, so nothing can leak."""
+    plan = Plan(report=report or {}, ops=list(ops))
+    for folder in folders:
+        for img in folder.images:
+            row = row_fn(folder, img) if row_fn else own_row(ctx, folder, img)
+            plan.entries.append(Entry(f"{folder.name}/{img.name}", "image", img, None, row))
+            for side in folder.sides.get(img.name, ()):
+                plan.entries.append(
+                    Entry(f"{folder.name}/{side.name}", "side", side, None, non_image_row(ctx, folder, side))
+                )
+        for orphan in folder.orphans:
+            plan.entries.append(
+                Entry(
+                    f"{folder.name}/{orphan.name}", "orphan", orphan, None, non_image_row(ctx, folder, orphan)
+                )
+            )
+        kept = folder.concept_file is not None and folder.name not in drop_concept
+        if kept and folder.concept_file is not None:
+            plan.entries.append(
+                Entry(f"{folder.name}/{folder.concept_file.name}", "concept", folder.concept_file)
+            )
+        plan.ops.append(
+            {"op": "copy_folder", "folder": folder.name, "images": len(folder.images), "concept_file": kept}
+        )
+    plan.entries.extend(extra)
+    return plan
+
+
+def gold_baseline(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    return plain_plan(ctx, ctx.folders)
+
+
+def no_text_file(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    eligible = [f for f in ctx.folders if f.concept_file is not None]
+    if not eligible:
+        return skipped("no gold folder has a concept text file")
+    k = min(len(eligible), count_of(s.params["folders_fraction"], len(ctx.folders)))
+    chosen = {f.name for f in stream.sample(eligible, k)}
+
+    def row_fn(folder: GoldFolder, img: GoldFile) -> Row:
+        row = own_row(ctx, folder, img)
+        if folder.name in chosen:  # the concept falls back to the folder name as one keyword (R-013)
+            row = dataclasses.replace(row, expected=(folder.name,))
+        return row
+
+    return plain_plan(
+        ctx,
+        ctx.folders,
+        row_fn=row_fn,
+        drop_concept=chosen,
+        report={"folders_without_text_file": sorted(chosen)},
+        ops=[{"op": "remove_concept_file", "folder": n} for n in sorted(chosen)],
+    )
+
+
+def csv_mapping(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    fm = ctx.settings.folder_mode
+    if not fm.csv_name_column_enabled:
+        raise BuildError("csv_mapping needs input.folder_mode.concept_csv.name_column_enabled to be true")
+    k = count_of(s.params["folders_fraction"], len(ctx.folders))
+    chosen = sorted(f.name for f in stream.sample(list(ctx.folders), k))
+    width = max(fm.csv_folder_column, fm.csv_name_column, fm.csv_description_column)
+
+    def line(folder: str, keywords: str, description: str) -> list[str]:
+        cells = [""] * width
+        cells[fm.csv_folder_column - 1] = folder
+        cells[fm.csv_name_column - 1] = keywords
+        cells[fm.csv_description_column - 1] = description
+        return cells
+
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    if fm.csv_header:  # the header text is ignored by position (S3 reads columns by index)
+        writer.writerow(line("folder", "keywords", "description"))
+    for name in chosen:
+        folder = ctx.gold.folder(name)
+        writer.writerow(line(name, fm.separator.join(folder.keywords), folder.description))
+    csv_entry = Entry(fm.csv_name, "csv", None, buf.getvalue().encode(fm.csv_encoding))
+    drop = set() if s.params["write_text_files"] else set(chosen)
+    return plain_plan(
+        ctx,
+        ctx.folders,
+        drop_concept=drop,
+        extra=[csv_entry],
+        report={"folders_in_csv": chosen, "text_files_written": s.params["write_text_files"]},
+        ops=[{"op": "write_csv_row", "folder": n} for n in chosen],
+    )
+
+
+def shared_keyword_folders(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    shared = [n for comp in components_of(units_of(ctx.folders)) if len(comp) > 1 for n in comp]
+    if not shared:
+        return skipped("no two gold folders share a keyword")
+    folders = [ctx.gold.folder(n) for n in sorted(shared)]
+    distinct = {k for f in folders for k in f.folds}
+    return plain_plan(
+        ctx, folders, report={"folders": sorted(shared), "distinct_keyword_texts": len(distinct)}
+    )
+
+
+# ---- scenarios with opaque names -----------------------------------------------------------------------------
+def free_style_mix(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    k = count_of(s.params["folders_fraction"], len(ctx.folders))
+    chosen = sorted(stream.sample(list(ctx.folders), k), key=lambda f: f.name)
+    items: list[Item] = []
+    for folder in chosen:
+        for img in folder.images:  # expected_tags is empty: no concept is known to the pipeline in free-style
+            row = dataclasses.replace(own_row(ctx, folder, img, certainty=GOLD_PARTIAL), expected=())
+            items.append(Item(img, "", row, "flat_copy"))
+    return finish_opaque(
+        stream,
+        items,
+        {},
+        mixed_folders=set(),
+        omitted=all_side_files(chosen),
+        ops=[],
+        report={"folders": [f.name for f in chosen]},
+    )
+
+
+def _folders_out(ctx: Ctx, names: Sequence[str]) -> dict[str, FolderOut]:
+    return {n: concept_out(ctx.gold.folder(n)) for n in names if ctx.gold.folder(n).images}
+
+
+def merged_folders(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    m = s.params["folders_per_merge"]
+    merges: list[tuple[GoldFolder, list[GoldFolder]]] = []
+    for side in SIDES:
+        candidates = ctx.side_folders(side)
+        if len(candidates) >= m:
+            group = stream.child("merge", side).sample(candidates, m)
+            merges.append((group[0], group[1:]))
+    if not merges:
+        return skipped(f"no split side holds {m} folders")
+    target = {b.name: a for a, bs in merges for b in bs}
+    items: list[Item] = []
+    for f in ctx.folders:
+        t = target.get(f.name)
+        for img in f.images:
+            if t is None:
+                items.append(Item(img, f.name, own_row(ctx, f, img), "copy"))
+            else:
+                items.append(Item(img, t.name, foreign_row(ctx, f, t, img), "move"))
+    gone = set(target)
+    return finish_opaque(
+        stream,
+        items,
+        _folders_out(ctx, [f.name for f in ctx.folders if f.name not in gone]),
+        mixed_folders={a.name for a, _ in merges},
+        omitted=all_side_files(ctx.folders),
+        ops=[{"op": "merge", "into": a.name, "from": [b.name for b in bs]} for a, bs in merges],
+        report={"merges": [{"into": a.name, "from": [b.name for b in bs]} for a, bs in merges]},
+    )
+
+
+def wrong_folder(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    moves: dict[str, GoldFolder] = {}  # gold image rel -> receiving folder
+    for side in SIDES:
+        folders = ctx.side_folders(side)
+        pool = [(f, img) for f in folders for img in f.images]
+        if len(folders) < 2 or not pool:
+            continue
+        st = stream.child("wrong", side)
+        for f, img in st.sample(pool, count_of(s.params["images_moved_fraction"], len(pool))):
+            moves[img.rel] = st.choice([x for x in folders if x.name != f.name])
+    if not moves:
+        return skipped("no split side holds two folders with images")
+    items = []
+    for f in ctx.folders:
+        for img in f.images:
+            dest = moves.get(img.rel)
+            items.append(
+                Item(img, dest.name, foreign_row(ctx, f, dest, img), "move")
+                if dest
+                else Item(img, f.name, own_row(ctx, f, img), "copy")
+            )
+    return finish_opaque(
+        stream,
+        items,
+        _folders_out(ctx, [f.name for f in ctx.folders]),
+        mixed_folders={d.name for d in moves.values()},
+        omitted=all_side_files(ctx.folders),
+        ops=[],
+        report={"images_moved": len(moves)},
+    )
+
+
+def split_folder(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    parts = s.params["parts"]
+    picked: list[GoldFolder] = []
+    for side in SIDES:
+        eligible = [
+            f for f in ctx.side_folders(side) if f.concept_file is not None and len(f.images) >= parts
+        ]
+        if eligible:
+            picked.append(stream.child("split", side).choice(eligible))
+    if not picked:
+        return skipped(f"no gold folder with a concept text file holds {parts} images")
+    names = NameSource(stream.child("part-names"), 12)
+    items: list[Item] = []
+    folders = _folders_out(ctx, [f.name for f in ctx.folders if f not in picked])
+    report: list[dict[str, Any]] = []
+    for f in picked:
+        part_names = [names.next() for _ in range(parts)]
+        for p in part_names:
+            folders[p] = concept_out(f)
+        for i, img in enumerate(stream.child("deal", f.name).shuffled(f.images)):
+            items.append(
+                Item(
+                    img, part_names[i % parts], own_row(ctx, f, img), "split_part", detail={"part": i % parts}
+                )
+            )
+        report.append({"folder": f.name, "parts": parts})
+    for f in ctx.folders:
+        if f not in picked:
+            items.extend(Item(img, f.name, own_row(ctx, f, img), "copy") for img in f.images)
+    return finish_opaque(
+        stream,
+        items,
+        folders,
+        mixed_folders=set(),
+        omitted=all_side_files(ctx.folders),
+        ops=[{"op": "split_folder", "folder": r["folder"], "parts": parts} for r in report],
+        report={"split": report},
+    )
+
+
+def near_duplicates(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    p = s.params
+    transforms = p["transforms"]
+    pool = [(f, img) for f in ctx.folders for img in f.images]
+    if not pool:
+        return skipped("the gold set holds no image")
+    want = count_of(p["copies_fraction"], len(pool))
+    tstream = stream.child("transform")
+    originals = {img.rel: Item(img, f.name, own_row(ctx, f, img), "copy") for f, img in pool}
+    items: list[Item] = []
+    copied: set[str] = set()
+    skipped_sources: list[dict[str, str]] = []
+    counter = 0
+    mixed: set[str] = set()
+    for f, img in stream.child("select").shuffled(pool):
+        if len(copied) >= want:
+            break
+        data = read_verified(img)
+        made = []
+        try:
+            for j in range(p["copies_per_image"]):
+                t = transforms[(counter + j) % len(transforms)]
+                dest = tstream.choice(ctx.side_folders(ctx.split.side[f.name]))
+                made.append((dest, *apply_transform(t.op, t.params, data, tstream)))
+        except TransformSkip as exc:
+            skipped_sources.append({"source": img.rel, "reason": str(exc)})
+            continue
+        counter += p["copies_per_image"]
+        copied.add(img.rel)
+        gid = "nd-" + stream.child("group", img.rel).token(12)
+        original = originals[img.rel]
+        original.row.near_dup_group, original.row.expected_outcome = gid, None
+        for j, (dest, out, ext, record) in enumerate(made, start=1):
+            row = foreign_row(ctx, f, dest, img, certainty=CONSTRUCTION_ONLY)
+            if dest.name == f.name:  # a copy beside its original: nothing foreign about its place
+                row = dataclasses.replace(
+                    own_row(ctx, f, img, certainty=CONSTRUCTION_ONLY), expected_outcome=None
+                )
+            else:
+                mixed.add(dest.name)
+            row.near_dup_group = gid
+            items.append(
+                Item(
+                    img,
+                    dest.name,
+                    row,
+                    "transform_copy",
+                    order=j,
+                    data=out,
+                    ext=ext,
+                    detail={"near_dup_group": gid, "transform": record},
+                )
+            )
+    if not copied:
+        return skipped("no image could be transformed")
+    return finish_opaque(
+        stream,
+        [*originals.values(), *items],
+        _folders_out(ctx, [f.name for f in ctx.folders]),
+        mixed_folders=mixed,
+        omitted=all_side_files(ctx.folders),
+        ops=[],
+        report={"images_copied": len(copied), "transform_skipped": skipped_sources},
+    )
+
+
+def composite_receives_single(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    fold = ctx.settings.folder_mode.compare.fold
+    moves: dict[str, GoldFolder] = {}
+    pairs_report: list[dict[str, str]] = []
+    for side in SIDES:
+        folders = ctx.side_folders(side)
+        composites_with: dict[
+            str, list[GoldFolder]
+        ] = {}  # keyword -> composite folders holding it (hash map)
+        for c in folders:
+            if len(c.keywords) >= 2:
+                for k in c.folds:
+                    composites_with.setdefault(k, []).append(c)
+        pairs = [
+            (single, c)
+            for single in folders
+            if len(single.keywords) == 1 and single.images
+            for c in composites_with.get(fold(single.keywords[0]), [])
+        ]
+        if not pairs:
+            continue
+        single, comp = stream.child("receives", side).choice(pairs)
+        st = stream.child("moved", side)
+        for img in st.sample(single.images, count_of(s.params["images_moved_fraction"], len(single.images))):
+            moves[img.rel] = comp
+        pairs_report.append({"single": single.name, "composite": comp.name})
+    if not moves:
+        return skipped("no single-keyword folder lies inside a composite folder's keywords")
+    items = []
+    for f in ctx.folders:
+        for img in f.images:
+            dest = moves.get(img.rel)
+            items.append(
+                Item(img, dest.name, foreign_row(ctx, f, dest, img), "move")
+                if dest
+                else Item(img, f.name, own_row(ctx, f, img), "copy")
+            )
+    return finish_opaque(
+        stream,
+        items,
+        _folders_out(ctx, [f.name for f in ctx.folders]),
+        mixed_folders={d.name for d in moves.values()},
+        omitted=all_side_files(ctx.folders),
+        ops=[],
+        report={"pairs": pairs_report, "images_moved": len(moves)},
+    )
+
+
+def composite_split_by_keyword(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    fm = ctx.settings.folder_mode
+    picked: list[GoldFolder] = []
+    for side in SIDES:
+        eligible = [
+            f
+            for f in ctx.side_folders(side)
+            if len(f.keywords) >= 2 and f.concept_text is not None and len(f.images) >= len(f.keywords)
+        ]
+        if eligible:
+            picked.append(stream.child("composite", side).choice(eligible))
+    if not picked:
+        return skipped("no composite folder with a text file holds one image per keyword")
+    names = NameSource(stream.child("part-names"), 12)
+    folders = _folders_out(ctx, [f.name for f in ctx.folders if f not in picked])
+    items: list[Item] = []
+    for f in picked:
+        assert f.concept_file is not None and f.concept_text is not None
+        part_names = [names.next() for _ in f.keywords]
+        for p, keyword in zip(part_names, f.keywords, strict=True):
+            data = render_concept_text(keyword, f.concept_text, fm.text_encoding)
+            folders[p] = FolderOut(f.concept_file.name, None, data)
+        for i, img in enumerate(stream.child("deal", f.name).shuffled(f.images)):
+            k = i % len(f.keywords)
+            row = dataclasses.replace(own_row(ctx, f, img), expected=(f.keywords[k],))
+            items.append(Item(img, part_names[k], row, "split_by_keyword", detail={"keyword_index": k}))
+    for f in ctx.folders:
+        if f not in picked:
+            items.extend(Item(img, f.name, own_row(ctx, f, img), "copy") for img in f.images)
+    return finish_opaque(
+        stream,
+        items,
+        folders,
+        mixed_folders=set(),
+        omitted=all_side_files(ctx.folders),
+        ops=[{"op": "split_by_keyword", "folder": f.name, "keywords": len(f.keywords)} for f in picked],
+        report={"composites": [f.name for f in picked]},
+    )
+
+
+def _composed(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    from .composed import composed_crawl  # local import: composed.py builds on this module
+
+    return composed_crawl(ctx, s, stream)
+
+
+SCENARIO_FUNCS: dict[str, Callable[[Ctx, ScenarioSettings, Stream], Plan]] = {
+    "composed_crawl": _composed,
+    BASELINE: gold_baseline,
+    "merged_folders": merged_folders,
+    "wrong_folder": wrong_folder,
+    "split_folder": split_folder,
+    "near_duplicates": near_duplicates,
+    "no_text_file": no_text_file,
+    "csv_mapping": csv_mapping,
+    "free_style_mix": free_style_mix,
+    "composite_receives_single": composite_receives_single,
+    "composite_split_by_keyword": composite_split_by_keyword,
+    "shared_keyword_folders": shared_keyword_folders,
+}

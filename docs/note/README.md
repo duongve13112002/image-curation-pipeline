@@ -119,3 +119,6 @@ Counts: assumption 9, documented 84, source-verified 9, experiment 4.
 | N109 | [moto 5.2.5 ThreadedMotoServer: a loopback S3 test double](N109-moto-threaded-server.md) | source-verified, experiment | tests/storage |
 | N110 | [S3 conditional writes (If-None-Match, If-Match)](N110-s3-conditional-writes.md) | documented | docs/storage-backends.md (open item) |
 | N111 | [os.replace, os.fsync and flock(2)](N111-os-replace-fsync-flock.md) | documented, experiment | src/curation/storage/posix.py, scratch.py |
+| N112 | [Python `random`: what a seed guarantees across versions](N112-python-random-reproducibility.md) | documented, experiment | src/curation/ground_truth/rng.py |
+| N113 | [Pillow 13.0.0: header sniff, metadata on save, modes, determinism, wheels](N113-pillow-13-save-behaviour.md) | experiment, source-verified | src/curation/ground_truth/transforms.py, requirements-cpu.txt |
+| N114 | [Reading and copying gold files without changing them](N114-reading-gold-without-changing-it.md) | experiment, assumption | src/curation/ground_truth/gold.py |
