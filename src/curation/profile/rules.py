@@ -17,6 +17,7 @@ from .enums import STORAGE_BACKENDS
 from .problems import Ctx
 from .sentinels import Sentinel
 from .spec import INVALID
+from .waits import WAIT_KEYS, retry_wait_problem, wait_problem
 
 Rule = Callable[[dict[str, Any], Ctx, Path], None]
 RULES: list[tuple[str, str, Rule]] = []
@@ -267,6 +268,31 @@ def _claim_waits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             "model_store.download.claim.wait_timeout_s",
             f"{wait:g} must exceed claim.stale_s + claim.poll_s ({stale + poll:g})",
         )
+
+
+@rule(
+    "wait_limits",
+    "every time-valued key that reaches a platform wait (sleep, event wait, join, subprocess wait, timer, socket timeout) is a duration this platform can wait, and so is the longest wait of a retry chain (waits.WAIT_KEYS lists every key)",
+)
+def _wait_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    for key in WAIT_KEYS:
+        if key.check not in ("wait", "socket", "chain"):
+            continue
+        names = list(g(v, "vlm.backends") or {}) if "<n>" in key.path else [""]
+        for name in names:
+            path = key.path.replace("<n>", name)
+            value = g(v, path)
+            if not isinstance(value, int | float) or isinstance(value, bool):
+                continue  # absent, failed or a sentinel: the schema (or the sentinel gate) reports it
+            if key.check == "chain":
+                retries = g(v, key.retries)
+                if not isinstance(retries, int) or isinstance(retries, bool):
+                    continue
+                problem = retry_wait_problem(value, retries)
+            else:
+                problem = wait_problem(value, socket_factor=key.factor if key.check == "socket" else 0.0)
+            if problem is not None:
+                _err(ctx, "cross", path, problem)
 
 
 @rule(

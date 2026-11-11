@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -151,8 +152,8 @@ def test_vlm_ledger_two_processes_never_exceed_the_budget(root: Path, posix_stor
 
     What the code guarantees across processes is the hard budget, nothing about liveness: the admissions of both
     children together never pass the budget, and every admitted call is an object in the ledger. Whether the whole
-    budget is spent is NOT asserted: it depends on the random pauses and on the removal time of a contender's object
-    (the residual risk of the settle), so an exact sum would be a bet on the scheduler (the R-A lockstep test and the
+    budget is spent is NOT asserted: it depends on the random pauses, on the removal time of a contender's object and
+    on other contenders' new tries during the settle (the two causes of the residual risk), so an exact sum would be a bet on the scheduler (the R-A lockstep test and the
     R-B test cover the liveness rules deterministically). The children get 40 requests each for a budget of 7, so
     contention failures could not use the work up in any case; the wait for each child is bounded by a timeout."""
     values = storage_values(root, backend="posix")
@@ -535,6 +536,49 @@ def test_vlm_ledger_a_transient_object_of_a_contender_is_not_a_spent_budget(
     assert seen["A"] == "LedgerError" and seen["B"] == "LedgerError"
     assert pre.count(b) == 8  # nothing was admitted and nothing was falsely declared spent
     assert settle == [0.5 * 2]  # the settle wait is fixed: pause_s * (max_tries + 1), no random draw
+
+
+def test_vlm_ledger_pinned_residual_risk_two_other_contenders_new_tries_during_the_settle_give_a_false_exhaustion(
+    posix_store: Storage, root: Path
+) -> None:
+    """PINNED DOCUMENTED RESIDUAL RISK (T-012c item 3, retest N1): with three or more contenders the settle wait does not
+    make `BudgetExhausted` exact even when every delete is fast. Budget 9, 8 spent, one try. Contender X's transient
+    object is there when A refuses and recounts (9), so A settles. During A's settle X removes it, well inside the wait,
+    and the contenders Y and Z write their own next tries (each is about to be refused and removed in turn). A's recount
+    sees 8 + 2 = 10, so A reports `BudgetExhausted` and stops its backend for its life while the budget is NOT spent.
+
+    Deterministic: one thread; the settle sleep hook plays X, Y and Z. This test asserts the behaviour the module
+    docstring and `docs/stages/S7-vlm.md` state; a future change that removes the residual must change this test and
+    those two texts together. It is the cost the design accepts: 0 of 75 natural trials with 3 or 4 contenders
+    (T-012b retest, probe P5)."""
+    b = backend_of(root, 9, admission_max_tries=1, admission_pause_s=0.5)
+    inner = StorageLedgerStore(posix_store)
+    pre = ledger_of(posix_store)
+    for i in range(8):
+        pre.admit(b, f"pre{i}", "request")
+    prefix = pre.calls_prefix(b)
+    x_key = f"{prefix}/{uuid.uuid4().hex}"
+    inner.write_new(x_key, b"{}")  # X's try, written and not yet removed
+    new_tries: list[str] = []
+    settle: list[float] = []
+
+    def during_the_settle(seconds: float) -> None:
+        settle.append(seconds)
+        inner.delete(x_key)  # X removes its object well inside the wait ...
+        for _ in range(
+            2
+        ):  # ... and Y and Z write their next tries, which A's recount cannot tell from spent calls
+            key = f"{prefix}/{uuid.uuid4().hex}"
+            inner.write_new(key, b"{}")
+            new_tries.append(key)
+
+    a = ledger_of(posix_store, sleep=during_the_settle)
+    with pytest.raises(BudgetExhausted):
+        a.admit(b, "A", "request")
+    assert settle == [0.5 * 2]  # one settle, the fixed pause_s * (max_tries + 1)
+    for key in new_tries:  # Y and Z are refused and remove their objects
+        inner.delete(key)
+    assert b.budget == 9 and pre.count(b) == 8  # a unit was free: the exhaustion was false
 
 
 class _PhantomStore:

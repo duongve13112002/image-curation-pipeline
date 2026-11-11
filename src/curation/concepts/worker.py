@@ -127,6 +127,7 @@ def _handle(
             task.stage_hash,
             task.rows,
             adapter,
+            args.compute,
             peak_mb=host.peak_vram_mb,
             budget_mb=budget_mb,
         )

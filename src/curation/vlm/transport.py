@@ -17,7 +17,16 @@ handshake: `ssl.SSLSocket._create` detaches the raw socket before the handshake,
 registered only at `request()`. Those phases are bounded per operation by urllib3's connect timeout, not by the total
 deadline. `connect()` therefore checks the deadline when it returns (`_mark_connected`): a deadline that passed
 meanwhile ends the request at once, labelled `connect` (no byte was sent), and the connection is closed by urllib3's
-own error path."""
+own error path.
+
+**A timer owns its connection only while the request holds it (T-012c, N138).** urllib3 puts the connection back into
+the pool as soon as the body has been read (inside `resp.read()`), so a timer that fires after the read, in the gap
+before `cancel`, used to close a connection that was already pooled (the next request on it failed as `connection`)
+or that another request had just taken. The pool classes now hand a connection back through `_hand_back`: under the
+watch's lock the watch lets go of it, and a deadline that had already closed its socket leaves the connection closed
+cleanly (`HTTPConnection.close`), so it reconnects. `fire` takes the same lock and touches only a connection the
+request still holds. The answer of a request whose deadline fired in that gap stands (the call is counted). Which
+timer values a platform can take at all is checked at load (`curation.profile.waits`, N137)."""
 
 from __future__ import annotations
 
@@ -74,14 +83,36 @@ class _Deadline:
         self.expired = threading.Event()
         self.conn: Any = None
         self.connected = False
+        # Guards `conn` (the connection this request still holds) against `fire` on the timer thread (T-012c, N138)
+        self._lock = threading.Lock()
 
     def error(self, timeout_s: float) -> TransportError:
         kind = "read_timeout" if self.connected else "connect"
         return TransportError(kind, f"the request took longer than {timeout_s:g} s in total")
 
+    def hold(self, conn: Any) -> None:
+        """The request is about to use `conn`: from now on `fire` may shut its socket."""
+        with self._lock:
+            self.conn = conn
+
+    def let_go(self, conn: Any) -> None:
+        """`conn` goes back to the pool: no timer may touch it any more. If the deadline had already shut its socket,
+        the connection is closed properly now, so the pool never holds one with a dead descriptor."""
+        with self._lock:
+            if self.conn is conn:
+                self.conn = None
+            fired = self.expired.is_set()
+        if fired:
+            conn.close()
+
     def fire(self) -> None:
-        self.expired.set()
-        sock = getattr(self.conn, "sock", None)
+        with self._lock:
+            self.expired.set()
+            self._shut(self.conn)
+
+    @staticmethod
+    def _shut(conn: Any) -> None:
+        sock = getattr(conn, "sock", None)
         if sock is not None:
             # A blocked read is woken by `shutdown` on Linux (documented, `not_run` here) but NOT on Windows, where
             # only closing the descriptor ends it. `socket.close()` is not enough: http.client reads through
@@ -98,7 +129,8 @@ class _Deadline:
 def _register(conn: Any) -> None:
     watch: _Deadline | None = getattr(_CURRENT, "watch", None)
     if watch is not None:
-        watch.conn = conn
+        conn.deadline_watch = watch  # read back by `_hand_back` when the pool takes the connection
+        watch.hold(conn)
         # `expired` is read before `connected` is written: a request that never sent a byte is a `connect` failure
         # whichever way the connection came about (R2-2)
         if watch.expired.is_set():
@@ -142,12 +174,28 @@ class _WatchedTlsConnection(HTTPSConnection):
         _mark_connected()  # after the handshake, which the timer cannot interrupt (see the module docstring)
 
 
+def _hand_back(conn: Any) -> None:
+    """Called by both pool classes before a connection (or `None`, after an error) goes back into the pool."""
+    watch: _Deadline | None = getattr(conn, "deadline_watch", None)
+    if watch is not None:
+        conn.deadline_watch = None
+        watch.let_go(conn)
+
+
 class _WatchedPool(HTTPConnectionPool):
     ConnectionCls = _WatchedConnection
+
+    def _put_conn(self, conn: Any) -> None:
+        _hand_back(conn)
+        super()._put_conn(conn)
 
 
 class _WatchedTlsPool(HTTPSConnectionPool):
     ConnectionCls = _WatchedTlsConnection
+
+    def _put_conn(self, conn: Any) -> None:
+        _hand_back(conn)
+        super()._put_conn(conn)
 
 
 class Transport:

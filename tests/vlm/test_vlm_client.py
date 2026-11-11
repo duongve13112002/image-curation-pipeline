@@ -640,7 +640,8 @@ def test_vlm_client_two_clients_on_one_storage_share_one_budget_while_running_to
     what the code guarantees under any scheduling: the hard budget, `sent == what reached the server`, every counted
     call is in the ledger, and an unsent request ends as `BudgetExhausted` (the budget was found spent) or
     `LedgerError` (contention, nothing sent, not a spent budget). Spending the WHOLE budget is not asserted: it is
-    probabilistic (random pauses, and a removal that outlasts the settle wait, `CallLedger._settle`). Each client
+    probabilistic (random pauses, a removal that outlasts the settle wait and, with three or more contenders, new tries
+    written during it: the two causes of the residual risk, `CallLedger._settle`). Each client
     has 30 requests for 9 units, so a run of `LedgerError` could not use the work up in any case."""
     d = make_double(OK_LLAMA)
     rig = main_rig(

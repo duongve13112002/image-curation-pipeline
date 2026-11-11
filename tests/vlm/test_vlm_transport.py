@@ -206,6 +206,73 @@ def test_vlm_transport_a_reused_open_connection_counts_as_connected(double: Doub
     assert err.kind == "read_timeout"
 
 
+class FireInCancel(ManualDeadline):
+    """TEST DOUBLE of `threading.Timer` for the check-then-act gap (T-012c item 2): the deadline fires inside
+    `cancel()`, which `post` calls after it has read the whole answer and checked `expired`, and before it gives the
+    connection back to the pool. That is the real timer's worst case, made certain instead of a race."""
+
+    def cancel(self) -> None:
+        assert self.fire is not None
+        self.fire()
+
+
+def test_vlm_transport_a_deadline_after_the_answer_was_read_returns_it_and_never_pools_the_connection(
+    double: Double,
+) -> None:
+    """The timer fires between the expiry check and its cancel: the socket of a connection that has delivered a whole
+    answer is closed. The answer is good, so it is returned (the call is counted and paid); the connection must not go
+    back to the pool, or the next request on it fails as `connection` (`poll` on a closed descriptor)."""
+    double.script.extend([Reply(200, {"n": 1}), Reply(200, {"n": 2}), Reply(200, {"n": 3})])
+    t = Transport(max_connections=1, timer=FireInCancel())
+    try:
+        answers = [
+            post(t, double.url).body for _ in range(3)
+        ]  # each one is late-fired; none may poison the next
+    finally:
+        t.close()
+    assert answers == [b'{"n": 1}', b'{"n": 2}', b'{"n": 3}']
+    assert double.count == 3
+    # urllib3 had pooled the connection when the timer fired, so the timer must not have touched it: the double's
+    # one handler thread per connection saw all three requests (a closed-and-replaced connection would show two)
+    assert len({r.thread for r in double.received}) == 1
+
+
+def test_vlm_transport_a_timer_touches_a_connection_only_while_the_request_holds_it() -> None:
+    """The ownership rule behind the test above, at the unit level: after `let_go` a fired deadline leaves the socket
+    alone (another request may be using the pooled connection); a deadline that fired first leaves a socket that
+    `let_go` turns into a properly closed connection."""
+
+    class Conn:
+        def __init__(self, sock: socket.socket) -> None:
+            self.sock: socket.socket | None = sock
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            self.sock = None
+
+    a, b = socket.socketpair()
+    c, d = socket.socketpair()
+    try:
+        released = Conn(a)
+        watch = transport_module._Deadline()  # noqa: SLF001
+        watch.hold(released)
+        watch.let_go(released)
+        watch.fire()  # a late timer: the connection is not this request's any more
+        assert watch.expired.is_set() and a.fileno() != -1 and not released.closed
+
+        held = Conn(c)
+        other = transport_module._Deadline()  # noqa: SLF001
+        other.hold(held)
+        other.fire()  # the deadline passed while the request still held the connection
+        assert c.fileno() == -1 and not held.closed
+        other.let_go(held)  # handing it back finishes the close, so the pool never keeps a dead descriptor
+        assert held.closed and held.sock is None
+    finally:
+        for s in (a, b, c, d):
+            s.close()
+
+
 def test_vlm_transport_firing_the_deadline_never_rewrites_the_phase_reached() -> None:
     """N-1: `fire` used to set `connected` from the socket it found. When urllib3 had already dropped the socket
     (its own read timeout first) that wrote `connected = False` and a read was labelled `connect`."""

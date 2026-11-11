@@ -41,13 +41,14 @@ from curation.concepts import (
 )
 from curation.concepts.compute import score_shard
 from curation.concepts.errors import ConceptsError, ConceptsInputError
-from curation.concepts.inputs import plan_s2, read_embeddings, read_files_rows
+from curation.concepts.inputs import file_key, plan_s2, read_embeddings, read_files_rows
 from curation.concepts.loader import load_text
 from curation.concepts.plan import stage_hash, text_shard_id
 from curation.concepts.queries import keyword_text, text_hash
 from curation.concepts.settings import ConceptsSettings
 from curation.concepts.tables import (
     CONCEPTS_SCHEMA,
+    FILE_TEXT_META,
     HEALTH_SCHEMA,
     KEYWORD_SCORES_SCHEMA,
     SCORES_SCHEMA,
@@ -588,6 +589,33 @@ def test_an_over_budget_text_encoding_is_refused_before_its_commit_and_never_acc
     assert report.sources["main"].ran[0] == STAGE_TEXT
     assert proj.store.read_state(STAGE_TEXT, text_shard_id("main")) is not None
     assert open_chain(proj.store, proj.settings(**gpu), "main")
+
+
+def _text_meta(proj: Project, **overrides: Any) -> dict[str, Any]:
+    chain = open_chain(proj.store, proj.settings(**overrides), "main")
+    with proj.store.open_listed(chain.text, file_key(chain.text, FILE_TEXT_META)) as handle:
+        meta = json.loads(handle.read().decode("utf-8"))
+    assert isinstance(meta, dict)
+    return meta
+
+
+def test_the_text_stage_records_its_peak_vram_beside_the_vectors_like_s2_does(proj: Project) -> None:
+    """T-012c item 6: the measured peak was kept only in memory. It is now committed with the shard, in a file that
+    no stage reads (evidence of what ran), under the field name S2 uses in `gpu_meta.json`."""
+    gpu: dict[str, Any] = {"concepts.run.compute": "gpu"}
+    run(proj, text_peak_mb=123.5, **gpu)
+    meta = _text_meta(proj, **gpu)
+    chain = open_chain(proj.store, proj.settings(**gpu), "main")
+    texts = read_concept_text(proj.store, chain).num_rows
+    assert meta == {"compute": "gpu", "peak_vram_mb": 123.5, "texts": texts} and texts > 0
+    state = proj.store.read_state(STAGE_TEXT, text_shard_id("main"))
+    assert state is not None and FILE_TEXT_META in {f.key.rpartition("/")[2] for f in state.files}
+
+
+def test_the_text_stage_records_a_null_peak_on_a_cpu_run_and_says_why(proj: Project) -> None:
+    run(proj)  # the default test profile computes on the CPU; its text double reports no peak
+    meta = _text_meta(proj)
+    assert meta["compute"] == "cpu" and meta["peak_vram_mb"] is None and meta["texts"] > 0
 
 
 def test_every_table_is_parquet_and_the_state_files_list_them(proj: Project) -> None:

@@ -11,6 +11,7 @@ import copy
 import json
 import re
 import shutil
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -262,6 +263,31 @@ def problems_of(root: Path, data: dict[str, Any], mode: str | None = None) -> li
     except ProfileError as exc:
         return list(exc.problems)
     return []
+
+
+def largest_socket_timeout_s() -> float:
+    """TEST-ONLY: the largest value `socket.settimeout` accepts on this machine, found by bisection on an unconnected
+    socket (no constant names it: Windows takes up to 2147483.647 s, N137). The wait-limit tests build their boundary
+    rows from it, so they hold on every platform without a typed-in limit."""
+
+    def accepted(value: float) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.settimeout(value)
+            except OverflowError:
+                return False
+        return True
+
+    low, high = 1.0, 1e12  # 1 s is accepted everywhere; 1e12 s is beyond every platform
+    if accepted(high):
+        return high
+    for _ in range(200):
+        middle = (low + high) / 2
+        if accepted(middle):
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 def text_of(problems: list[Problem]) -> str:

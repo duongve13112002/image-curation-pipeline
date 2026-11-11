@@ -21,6 +21,7 @@ FILE_CONCEPTS = "concepts.parquet"
 FILE_PROTOTYPES = "concept_prototypes.parquet"
 FILE_REPORT = "concept_report.json"
 FILE_TEXT = "concept_text.parquet"
+FILE_TEXT_META = "concept_text_meta.json"  # evidence of what ran (peak VRAM); read by no stage (T-012c, like gpu_meta.json)
 FILE_CONCEPT_STATS = "concept_stats.parquet"
 FILE_KEYWORD_STATS = "keyword_stats.parquet"
 FILE_SCORES = "concept_scores.parquet"
