@@ -35,6 +35,7 @@ from curation.vlm import (
     UnexpectedFailure,
     VlmClient,
     VlmConfigError,
+    VlmError,
     VlmRequest,
     VlmResult,
     VlmSettings,
@@ -1078,19 +1079,27 @@ def test_vlm_client_a_rate_limit_storm_stops_the_backend_and_later_requests_are_
 
 
 def test_vlm_client_requests_queued_behind_a_final_429_are_not_sent_in_the_same_run(
-    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The breaker trips while the failing request still holds the backend's slot, so the next one sees it."""
-    # the answer is slow only so that every other request is already waiting for the slot when it arrives: the
-    # assertion (one send) is an outcome that holds whatever the timing, the delay makes the test able to fail
-    d = make_double(lambda r: Reply(429, {"error": {"message": "spend cap reached"}}, delay_s=0.3))
+    """N-6: the breaker trips while the failing request still holds the backend's slot, so the next one sees it.
+
+    Deterministic (events, no sleeps): a gating slot holds the failing request inside its release until a waiting
+    request has run its checks after the release. If the breaker were tripped only after the release (in `_guard`),
+    the waiter would pass its checks and send; the test then sees a second send and a second counted call."""
+    release = SlotGate(workers=5)
+    d = make_double(
+        lambda r: (release.all_arrived.wait(30), Reply(429, {"error": {"message": "spend cap"}}))[1]
+    )
     write_key(root, DUMMY_KEYS["cloud_claude"], KEY)
 
     def tweak(data: dict[str, Any]) -> None:
-        data["vlm"]["roles"]["teacher"]["backend"] = (
-            "main"  # a second backend gives the pool more workers than
-        )
-        tweak_backend(  # the Claude backend has slots, so requests really wait for its one slot
+        # a second backend gives the pool more workers (1 + 4) than the Claude backend has slots (1)
+        data["vlm"]["roles"]["teacher"]["backend"] = "main"
+        tweak_backend(
             "cloud_claude",
             max_concurrency=1,
             capability_probe=False,
@@ -1106,9 +1115,111 @@ def test_vlm_client_requests_queued_behind_a_final_429_are_not_sent_in_the_same_
         budgets={"cloud_claude": 100},
         tweak=tweak,
     )
-    out = rig.client.run([req(i) for i in range(8)])
+    release.install(rig.client, "cloud_claude", monkeypatch)
+    out = rig.client.run([req(i) for i in range(5)])
     assert all(isinstance(o.error, QuotaExhausted) for o in out)
     assert d.count == 1 and rig.spent() == 1 and sum(o.attempts_sent for o in out) == 1
+
+
+class SlotGate:
+    """TEST DOUBLE of a backend slot that makes the window between "the failing request leaves the slot" and "its
+    outcome is returned" as wide as needed, without a clock.
+
+    `all_arrived` is set when `workers` threads have reached the slot. The first thread to hold the slot waits, as it
+    leaves it, until another thread has run the breaker check after the release: until its first check raised, or
+    its second check (the one after admission) passed."""
+
+    def __init__(self, *, workers: int) -> None:
+        self.workers = workers
+        self.all_arrived = threading.Event()
+        self.released = threading.Event()
+        self.checked = threading.Event()
+        self.holder: int | None = None
+        self.arrived = 0
+        self.passed_after_release = 0
+        self.lock = threading.Lock()
+
+    def install(self, client: VlmClient, backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        gate, inner = self, client._slots[backend]  # noqa: SLF001
+        real_check = client._raise_if_stopped  # noqa: SLF001
+
+        class Slot:
+            def __enter__(self) -> None:
+                with gate.lock:
+                    gate.arrived += 1
+                    if gate.arrived == gate.workers:
+                        gate.all_arrived.set()
+                inner.acquire()
+                with gate.lock:
+                    if gate.holder is None:
+                        gate.holder = threading.get_ident()
+
+            def __exit__(self, *exc: object) -> None:
+                inner.release()
+                if threading.get_ident() == gate.holder and not gate.released.is_set():
+                    gate.released.set()
+                    gate.checked.wait(timeout=30)  # the fail-safe only: a green run never waits for it
+
+        def check(name: str) -> None:
+            after = gate.released.is_set() and threading.get_ident() != gate.holder
+            try:
+                real_check(name)
+            except BaseException:
+                if after:
+                    gate.checked.set()
+                raise
+            if after:
+                with gate.lock:
+                    gate.passed_after_release += 1
+                    if gate.passed_after_release == 2:
+                        gate.checked.set()
+
+        monkeypatch.setitem(client._slots, backend, Slot())  # noqa: SLF001
+        monkeypatch.setattr(client, "_raise_if_stopped", check)
+
+
+def test_vlm_client_an_admitted_request_is_not_sent_when_another_slot_tripped_the_breaker_meanwhile(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N-4: with two slots, a request that passed the slot-entry check can still be inside admission when another
+    request's final answer trips the breaker. It stays counted (no refunds, decision 121) but is not sent."""
+    second_in_admission, tripped = threading.Event(), threading.Event()
+    d = make_double(
+        lambda r: (second_in_admission.wait(30), Reply(401, {"error": {"message": "key refused"}}))[1]
+    )
+    rig = claude_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        tweak=tweak_backend("cloud_claude", max_concurrency=2, capability_probe=False),
+    )
+    real_admit, real_stop = rig.client._ledger.admit, rig.client._maybe_stop  # noqa: SLF001
+
+    def admit(backend: Any, request_id: str, kind: str) -> Any:
+        if request_id == "r1":  # held inside admission until the other request has tripped the breaker
+            second_in_admission.set()
+            tripped.wait(timeout=30)
+        return real_admit(backend, request_id, kind)
+
+    def maybe_stop(backend_name: str, exc: VlmError) -> None:
+        real_stop(backend_name, exc)
+        if backend_name in rig.client._stopped:  # noqa: SLF001
+            tripped.set()
+
+    monkeypatch.setattr(rig.client._ledger, "admit", admit)  # noqa: SLF001
+    monkeypatch.setattr(rig.client, "_maybe_stop", maybe_stop)
+    first, second = rig.client.run([req(0), req(1)])
+    assert (
+        isinstance(first.error, ProviderRejected) and first.error.status == 401 and first.attempts_sent == 1
+    )
+    assert second.error is first.error and second.attempts_sent == 0 and not second.sent
+    assert d.count == 1  # the second request never left the client ...
+    assert rig.spent() == 2  # ... but its admission was counted
 
 
 @pytest.mark.parametrize("status", [401, 402, 403])
@@ -1179,12 +1290,12 @@ def test_vlm_client_sent_means_an_attempt_reached_the_transport(
 def test_vlm_client_the_thinking_off_value_on_the_wire_is_the_profile_value(
     rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
-    """Choice B: the source types no Anthropic `thinking` value; the profile names the object that is sent."""
+    """Choice B: the source types no provider value; the profile names the body fragment that is sent."""
     d = make_double(lambda r: Reply(200, anthropic_reply(STRUCTURED_OK)))
-    wire = {"type": "between_tools", "note": "profile value"}
+    wire = {"thinking": {"type": "between_tools", "note": "profile value"}}
     rig = claude_rig(rigs, root, posix_store, d, tweak=tweak_backend("cloud_claude", thinking_off_wire=wire))
     result_of(rig.one())
-    assert d.received[0].json["thinking"] == wire
+    assert d.received[0].json["thinking"] == wire["thinking"]
 
 
 def test_vlm_client_a_profile_override_of_a_required_field_is_refused_at_construction_and_a_plain_one_is_warned(

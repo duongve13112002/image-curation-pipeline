@@ -227,6 +227,25 @@ def test_vlm_ledger_contention_is_retried_and_the_budget_is_not_declared_spent(r
     assert led.count(b) == 1
 
 
+def test_vlm_ledger_the_pause_between_tries_is_bounded_and_differs_for_the_same_request_id(
+    root: Path,
+) -> None:
+    """N-5: the jitter comes from the random key of each refused object, by design. Every wait stays inside
+    `backoff_s * attempt * (1 .. 1 + jitter)`, and two admissions of the same request id do not wait alike."""
+    b = backend_of(root, 2, retries_max=3, backoff_s=0.5, jitter=0.5)
+    runs: list[list[float]] = []
+    for _ in range(2):
+        slept: list[float] = []
+        led = CallLedger(_PhantomStore(phantoms=3), "vlm-budget", sleep=slept.append)
+        with pytest.raises(LedgerError):
+            led.admit(b, "same-request-id", "request")
+        assert len(slept) == 3  # four tries, a wait between two tries
+        for attempt, delay in enumerate(slept, start=1):
+            assert 0.5 * attempt <= delay <= 0.5 * attempt * 1.5
+        runs.append(slept)
+    assert runs[0] != runs[1]  # a reproducible (request id, try) wait would make two processes collide again
+
+
 def test_vlm_ledger_full_ledger_is_budget_exhausted_after_the_last_try_with_a_truthful_count(
     root: Path,
 ) -> None:

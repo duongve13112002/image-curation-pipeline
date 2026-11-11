@@ -73,8 +73,8 @@ class BackendSettings:
     max_retry_after_s: float  # the longest Retry-After waited for; a longer one gives up without another send
     jitter: float  # fraction 0..1 added to every wait, derived from the request id (no random source)
     thinking_off_wire: (
-        Mapping[str, str] | None
-    )  # anthropic only: the `thinking` object that turns thinking off
+        Mapping[str, Any] | None
+    )  # the body fragment that turns thinking off (anthropic, gemini, openai_generic); None for the template dialects
     structured_max_tokens: int
     capability_probe: bool
     budget: int | None  # None: the profile holds a sentinel, every request is refused
@@ -171,25 +171,59 @@ def _fraction(config: Any, path: str) -> float:
     return value
 
 
-def _thinking_off_wire(config: Any, base: str, provider: str) -> Mapping[str, str] | None:
-    """The wire object of "thinking off": required for anthropic, refused for the providers without such a field."""
+MAX_WIRE_DEPTH = 6  # bounded parser limit: a thinking-off fragment is a few levels deep
+
+
+def _thinking_off_wire(
+    config: Any, base: str, provider: str, dialect: str | None
+) -> Mapping[str, Any] | None:
+    """The body fragment that turns thinking off (design choice B, generalised in fix round 2).
+
+    Required where the switch depends on the model: `anthropic` (N127), `gemini` (N128) and the `openai_generic`
+    dialect (N129). Refused (`null`) for the dialects whose switch is the template key of `reasoning.template_kwargs_key`
+    (`llama_server`, `vllm`): they have one documented form and nothing to configure."""
     path = f"{base}.thinking_off_wire"
     value = _get(config, path)
-    if provider != "anthropic":
+    needed = provider in ("anthropic", "gemini") or dialect == "openai_generic"
+    if not needed:
         if value is not None:
-            raise VlmConfigError(f"{path}: the {provider} provider has no thinking object; use null")
+            raise VlmConfigError(
+                f"{path}: the {dialect or provider} provider has one documented switch (the template key of "
+                "reasoning.template_kwargs_key); use null"
+            )
         return None
     plain = _plain(value)
-    if (
-        not isinstance(plain, dict)
-        or not plain
-        or not all(isinstance(k, str) and isinstance(v, str) and k and v for k, v in plain.items())
-    ):
+    problem = _wire_problem(plain, 1)
+    if problem is not None:
         raise VlmConfigError(
-            f"{path}: the anthropic provider needs the wire object that turns thinking off for its model "
-            f"(a non-empty map of text to text, N127), got {plain!r}"
+            f"{path}: the {dialect or provider} backend needs the request-body fragment that turns thinking off "
+            f"for its model (a non-empty map whose leaves are text, numbers or booleans): {problem}, got {plain!r}"
         )
-    return plain
+    wire: Mapping[str, Any] = plain
+    return wire
+
+
+def _wire_problem(node: Any, depth: int) -> str | None:
+    if not isinstance(node, dict) or not node:
+        return "every level must be a non-empty map" if depth > 1 else "it must be a non-empty map"
+    if depth > MAX_WIRE_DEPTH:
+        return f"it is nested deeper than {MAX_WIRE_DEPTH} levels"
+    for key, value in node.items():
+        if not isinstance(key, str) or not key:
+            return "every key must be non-empty text"
+        if isinstance(value, dict):
+            inner = _wire_problem(value, depth + 1)
+            if inner is not None:
+                return inner
+        elif isinstance(value, bool | str):
+            if value == "":
+                return "a text leaf must not be empty"
+        elif isinstance(value, int | float):
+            if value != value or value in (float("inf"), float("-inf")):
+                return "a number leaf must be finite"
+        else:
+            return "a leaf must be text, a number or a boolean"
+    return None
 
 
 def _plain(value: Any) -> Any:
@@ -322,7 +356,7 @@ def _backend(config: Any, name: str) -> BackendSettings:
         retry_429_without_retry_after=_bool(config, f"{base}.retries.retry_429_without_retry_after"),
         max_retry_after_s=_number(config, f"{base}.retries.max_retry_after_s", 0),
         jitter=_fraction(config, f"{base}.retries.jitter"),
-        thinking_off_wire=_thinking_off_wire(config, base, provider),
+        thinking_off_wire=_thinking_off_wire(config, base, provider, dialect),
         structured_max_tokens=_int(config, f"{base}.structured_max_tokens", 1),
         capability_probe=_bool(config, f"{base}.capability_probe"),
         budget=budget,

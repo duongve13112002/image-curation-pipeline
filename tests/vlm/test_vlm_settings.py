@@ -178,18 +178,69 @@ def test_vlm_settings_cloud_backend_rules(root: Path) -> None:
         build(copy.deepcopy(cfg).set("vlm.backends.cloud_claude.api_key_file", None), root)
 
 
-def test_vlm_settings_thinking_off_wire_is_a_profile_value_for_anthropic_only(root: Path) -> None:
-    cfg = dict_config(root, scorer="cloud_claude")
-    assert build(cfg, root).backends["cloud_claude"].thinking_off_wire == {"type": "disabled"}
-    other = copy.deepcopy(cfg).set("vlm.backends.cloud_claude.thinking_off_wire", {"type": "between_tools"})
-    assert build(other, root).backends["cloud_claude"].thinking_off_wire == {"type": "between_tools"}
-    for bad in (None, {}, {"type": 5}, {"": "x"}, "disabled", Sentinel("deploy_required")):
+BAD_FRAGMENTS: list[Any] = [
+    None,
+    {},
+    {"thinking": {}},  # an empty level
+    {"thinking": {"type": None}},  # a null leaf
+    {"thinking": {"type": ["a"]}},  # a list leaf
+    {"thinking": {"": "x"}},  # an empty key
+    {"thinking": {"type": ""}},  # an empty text leaf
+    {"thinking": {"budget": float("nan")}},
+    {"a": {"b": {"c": {"d": {"e": {"f": {"g": 1}}}}}}},  # deeper than the parser limit
+    "disabled",
+    Sentinel("deploy_required"),
+]
+
+
+def test_vlm_settings_thinking_off_wire_is_a_profile_value_where_the_switch_depends_on_the_model(
+    root: Path,
+) -> None:
+    """Choice B, generalised (N-3): a body fragment for anthropic, gemini and the openai_generic dialect."""
+    claude = dict_config(root, scorer="cloud_claude")
+    assert build(claude, root).backends["cloud_claude"].thinking_off_wire == {
+        "thinking": {"type": "disabled"}
+    }
+    other = copy.deepcopy(claude).set(
+        "vlm.backends.cloud_claude.thinking_off_wire", {"thinking": {"type": "between_tools"}}
+    )
+    assert build(other, root).backends["cloud_claude"].thinking_off_wire == {
+        "thinking": {"type": "between_tools"}
+    }
+    for bad in BAD_FRAGMENTS:
         with pytest.raises(VlmConfigError, match="thinking_off_wire"):
-            build(copy.deepcopy(cfg).set("vlm.backends.cloud_claude.thinking_off_wire", bad), root)
+            build(copy.deepcopy(claude).set("vlm.backends.cloud_claude.thinking_off_wire", bad), root)
     gemini = dict_config(root, scorer="cloud_gemini")
-    assert build(gemini, root).backends["cloud_gemini"].thinking_off_wire is None
+    assert build(gemini, root).backends["cloud_gemini"].thinking_off_wire == {
+        "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}
+    }
+    level = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}}}
+    assert (
+        build(copy.deepcopy(gemini).set("vlm.backends.cloud_gemini.thinking_off_wire", level), root)
+        .backends["cloud_gemini"]
+        .thinking_off_wire
+        == level
+    )
+    for bad in BAD_FRAGMENTS:
+        with pytest.raises(VlmConfigError, match="thinking_off_wire"):
+            build(copy.deepcopy(gemini).set("vlm.backends.cloud_gemini.thinking_off_wire", bad), root)
+
+
+def test_vlm_settings_thinking_off_wire_follows_the_dialect_of_an_openai_compatible_backend(
+    root: Path,
+) -> None:
+    """`openai_generic` needs the fragment; `llama_server` and `vllm` switch through the template key and refuse it."""
+    wire = {"reasoning_effort": "none"}
+    for dialect in ("llama_server", "vllm"):
+        cfg = dict_config(root).set("vlm.backends.main.dialect", dialect)
+        assert build(cfg, root).backends["main"].thinking_off_wire is None
+        with pytest.raises(VlmConfigError, match="thinking_off_wire"):
+            build(copy.deepcopy(cfg).set("vlm.backends.main.thinking_off_wire", wire), root)
+    generic = dict_config(root).set("vlm.backends.main.dialect", "openai_generic")
     with pytest.raises(VlmConfigError, match="thinking_off_wire"):
-        build(gemini.set("vlm.backends.cloud_gemini.thinking_off_wire", {"type": "disabled"}), root)
+        build(copy.deepcopy(generic), root)  # the ready profile holds null: not enough for this dialect
+    with_wire = copy.deepcopy(generic).set("vlm.backends.main.thinking_off_wire", wire)
+    assert build(with_wire, root).backends["main"].thinking_off_wire == wire
 
 
 def test_vlm_settings_engine_native_output_is_refused(root: Path) -> None:

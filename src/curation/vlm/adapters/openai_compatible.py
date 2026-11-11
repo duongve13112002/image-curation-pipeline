@@ -25,6 +25,7 @@ from .base import (
     merge_extra_body,
     merged_headers,
     schema_wire_name,
+    thinking_off_wire,
 )
 
 PATH = "/chat/completions"  # protocol-bound: the Chat Completions route under the configured base URL
@@ -170,11 +171,20 @@ class OpenAICompatibleAdapter:
         if mode == "auto":
             m.skip("reasoning.mode")
         elif dialect in ("llama_server", "vllm"):
-            if m.use("reasoning.mode", "chat_template_kwargs", required=mode == "off"):
-                body["chat_template_kwargs"] = {r["template_kwargs_key"]: mode == "on"}
+            # the template's own switch key (a profile value) and a boolean: the form N129 documents for
+            # `chat_template_kwargs`. Only that key is protected, not the other template arguments.
+            key = r["template_kwargs_key"]
+            if m.use(
+                "reasoning.mode",
+                "chat_template_kwargs",
+                required=mode == "off",
+                path=("chat_template_kwargs", key),
+            ):
+                body["chat_template_kwargs"] = {key: mode == "on"}
         elif mode == "off":
-            if m.use("reasoning.mode", "reasoning_effort", required=True):
-                body["reasoning_effort"] = "none"
+            # a generic OpenAI-style provider: how reasoning is turned off depends on the model and the provider
+            # (N129: the reference page was not readable), so the fragment is a profile value (N-3)
+            m.switch("reasoning.mode", thinking_off_wire(inp.backend))
         else:  # "on": the generic form has no switch for it (an effort level is sent below when given)
             m.unsupported(
                 "reasoning.mode",

@@ -109,6 +109,9 @@ class Mapper:
         self.wire: dict[str, str] = {}
         self.required: set[str] = set()
         self.paths: dict[str, tuple[str, ...]] = {}  # profile field -> its path in the request body
+        # body fragments the profile supplies for a required switch (`thinking_off_wire`) and the extra paths they guard
+        self.fragments: list[Mapping[str, Any]] = []
+        self.extra_guards: dict[tuple[str, ...], str] = {}
         self._accounted: set[str] = set()
 
     def skip(self, name: str) -> None:
@@ -130,6 +133,19 @@ class Mapper:
             self.required.add(name)
         return True
 
+    def switch(self, name: str, fragment: Mapping[str, Any]) -> None:
+        """A required field whose wire form is the profile's own body `fragment` (the thinking-off switch: its value
+        depends on the model, so the source types neither the path nor the value). The fragment is merged into the
+        body before `extra_body`; every object that directly holds a switch value is protected as a whole."""
+        self._accounted.add(name)
+        self.required.add(name)
+        guards = switch_guards(fragment)
+        self.wire[".".join(guards[0])] = name
+        self.paths[name] = guards[0]
+        for path in guards[1:]:
+            self.extra_guards[path] = f"the required field {name}"
+        self.fragments.append(fragment)
+
     def is_accounted(self, name: str) -> bool:
         return name in self._accounted
 
@@ -141,6 +157,37 @@ class Mapper:
         missing = [f for f in FIELDS if f not in self._accounted]
         if missing:  # a bug in an adapter, caught by the tests for every adapter and every dialect
             raise AssertionError(f"the adapter did not account for the fields {missing}")
+
+
+def thinking_off_wire(backend: BackendSettings) -> Mapping[str, Any]:
+    """The profile's body fragment that turns thinking off for this backend's model. The value depends on the model
+    (N127, N128), so it is a profile value for every provider that has no single documented switch (design choice B,
+    generalised in fix round 2: N-3). The settings loader guarantees it is present where the adapter asks."""
+    wire = backend.thinking_off_wire
+    if not wire:
+        raise VlmConfigError(
+            f"vlm.backends.{backend.name}.thinking_off_wire: needed while reasoning.mode is off"
+        )
+    return wire
+
+
+def switch_guards(fragment: Mapping[str, Any]) -> list[tuple[str, ...]]:
+    """The paths a switch fragment protects: the object that directly holds a value (`thinking`, `thinkingConfig`),
+    or the value itself when it sits at the top of the body (`reasoning_effort`). Source-independent: it follows the
+    shape the profile gives."""
+    found: list[tuple[str, ...]] = []
+
+    def walk(node: Mapping[str, Any], at: tuple[str, ...]) -> None:
+        for key, value in node.items():
+            if isinstance(value, Mapping):
+                walk(value, (*at, key))
+            else:
+                guard = at if at else (key,)
+                if guard not in found:
+                    found.append(guard)
+
+    walk(fragment, ())
+    return found
 
 
 def map_sampling(
@@ -191,21 +238,29 @@ def merge_extra_body(
     A shallow `update` replaced whole adapter-built objects (the thinking switch, `generationConfig`) without a word
     (P2-3). Here maps merge key by key, so an extra key next to the built ones changes nothing that was built. A
     value the profile puts where the client already put one replaces it and is returned for a `PARAM_OVERRIDDEN`
-    warning naming the profile field. An override that touches a required field (`max_tokens`, the thinking-off
-    switch) or one of the `fixed` paths (the model and the messages, on which the budget ledger and the image rules
-    rest) is refused with `VlmConfigError`: the dry build at client construction raises it, so no request is built."""
+    warning naming the profile field.
+
+    **Protected paths are protected as a whole (N-2).** A required field (`max_tokens`, the thinking-off switch), the
+    object that holds a switch value and the `fixed` paths (the model and the messages, on which the budget ledger and
+    the image rules rest) accept no entry from `extra_body`: not an addition inside, not a replacement, not a type
+    change, and not the removal of one by replacing an ancestor with a non-map. Each is refused with `VlmConfigError`
+    (the dry build at client construction raises it, so no request is built)."""
     overridden: dict[str, str] = {}
     guarded: dict[tuple[str, ...], str] = {path: f"the request's {path[0]}" for path in fixed}
     guarded.update({m.paths[f]: f"the required field {f}" for f in m.required if f in m.paths})
+    guarded.update(m.extra_guards)
+    for fragment in m.fragments:
+        _merge_switch(body, fragment, (), backend)
 
     def walk(into: dict[str, Any], extra: Mapping[str, Any], at: tuple[str, ...]) -> None:
         for key, value in extra.items():
             here = (*at, key)
-            if key in into and isinstance(into[key], dict) and isinstance(value, Mapping):
+            both_maps = key in into and isinstance(into[key], dict) and isinstance(value, Mapping)
+            _refuse_guarded(here, guarded, backend, replacing=key in into and not both_maps)
+            if both_maps:
                 walk(into[key], value, here)
                 continue
             if key in into:
-                _refuse_guarded(here, guarded, backend)
                 what = _what_it_replaced(here, m)
                 overridden[f"vlm.backends.{backend.name}.extra_body.{'.'.join(here)}"] = what
             into[key] = copy.deepcopy(value)
@@ -214,21 +269,46 @@ def merge_extra_body(
     return overridden
 
 
+def _merge_switch(
+    into: dict[str, Any], fragment: Mapping[str, Any], at: tuple[str, ...], backend: BackendSettings
+) -> None:
+    """Merge the profile's switch fragment into the built body. It may add keys to objects the client built (the
+    Gemini `generationConfig`) but never replace a value the client built."""
+    for key, value in fragment.items():
+        here = (*at, key)
+        if isinstance(value, Mapping) and isinstance(into.get(key), dict):
+            _merge_switch(into[key], value, here, backend)
+        elif key in into:
+            raise VlmConfigError(
+                f"vlm.backends.{backend.name}.thinking_off_wire: {'.'.join(here)} would replace a value the "
+                "client built for the request; the fragment may only add the switch"
+            )
+        else:
+            into[key] = copy.deepcopy(dict(value) if isinstance(value, Mapping) else value)
+
+
 def _what_it_replaced(path: tuple[str, ...], m: Mapper) -> str:
     fields = sorted(f for f, p in m.paths.items() if p[: len(path)] == path or path[: len(p)] == p)
     return "the value the client built for " + (", ".join(fields) if fields else ".".join(path))
 
 
 def _refuse_guarded(
-    path: tuple[str, ...], guarded: Mapping[tuple[str, ...], str], backend: BackendSettings
+    path: tuple[str, ...],
+    guarded: Mapping[tuple[str, ...], str],
+    backend: BackendSettings,
+    *,
+    replacing: bool,
 ) -> None:
-    """Refuse a replacement at a guarded path, at an ancestor of one (it would remove the guarded entry) or inside
-    a guarded object (it would change the switch)."""
+    """Refuse an entry at a guarded path or inside a guarded object (an addition or a change of the switch), and a
+    replacement of an ancestor by a non-map (it would remove the guarded entry). An ancestor that merges as a map
+    is fine: only what lies at or below a guarded path is protected."""
     for guard, why in guarded.items():
-        if guard[: len(path)] == path or path[: len(guard)] == guard:
+        inside = path[: len(guard)] == guard
+        removes = replacing and guard[: len(path)] == path
+        if inside or removes:
             raise VlmConfigError(
-                f"vlm.backends.{backend.name}.extra_body.{'.'.join(path)}: it would replace {why} "
-                f"(at {'.'.join(guard)}), which a request cannot do without; remove it from extra_body"
+                f"vlm.backends.{backend.name}.extra_body.{'.'.join(path)}: it would add to, replace or remove "
+                f"{why} (at {'.'.join(guard)}), which a request cannot do without; remove it from extra_body"
             )
 
 

@@ -253,8 +253,11 @@ class CallLedger:
         )
 
     def _pause(self, backend: BackendSettings, key: str, attempt: int) -> None:
-        """The wait between two admission tries: the profile's backoff, spread by a jitter taken from the unique key
-        of the refused object (different requests and processes wait different times; no random source)."""
+        """The wait between two admission tries: the profile's backoff, spread by a jitter taken from the key of the
+        refused object. That key ends in a random (`uuid4`) token, so the wait is deliberately not reproducible from
+        the request id: two processes that admit the same request id at the same moment must not wait the same
+        time, and a hash of (request id, try) would give them the same wait. The jitter changes timing only, never
+        what is admitted or counted."""
         spread = int(key.rsplit("/", 1)[-1][:16], 16) / 16**16
         delay = backend.backoff_s * attempt * (1 + backend.jitter * spread)
         if delay > 0:

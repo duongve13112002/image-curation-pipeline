@@ -353,11 +353,140 @@ Anthropic `temperature`, `top_p`, `top_k`, `stop_sequences` field names and plac
 
 **Current status:** fix round 1 built and checked as above; waiting for the PM's re-review of the delta. **What was already done:** every finding of the list, choices A and B, docs once. **What the next agent must do:** re-review the delta; the PM names `max_retry_after_s`, `jitter` and `thinking_off_wire` for the real profile; T-022 and T-014 as before. **What must not be repeated:** tripping the breaker after the slot is released; cutting provider text before scrubbing; a shallow `extra_body` merge; typing a provider value in source.
 
-## AUTO PROGRESS 2026-11-11T16:11:20+07:00 (PreCompact, trigger=auto)
+## Fix round 2
+
+Written 2026-11-11 (counted fix round 2 of at most 3; the specification is `.tmp/T-012a-retest/retest.md`, IDs N-1 to N-6). Step 0, no wait.
+
+### Step 0
+
+| Finding | Root cause | Fix |
+| --- | --- | --- |
+| N-1 (P2) | the label comes from two clocks: urllib3's per-read timeout and the deadline timer share `timeout_s`; `fire` sets `expired` before `connected` | one authority: the phase reached. `connected` is set by the connection itself (`connect()` returned, or a reused socket) and never by a timer; the label is derived from it whoever fires first; urllib3's per-read timeout is only a backstop of 2 x `timeout_s`, so it can never beat the deadline. Deterministic test (a fake timer whose `fire` the test calls at a chosen phase) plus the 30-run loop |
+| N-4 (P4) | the breaker is checked at the loop top and at slot entry, not after admission | check again after `admit`, before the send: an admitted, unsent attempt stays counted (decision 121) and returns unsent with the breaker's error; `tally.sent` counts only after the check |
+| N-2 (P3) | `walk` guards only existing non-dict replacements | a guarded object is protected as a whole: any entry at or inside a guarded path is refused (addition, replacement, type change, removal by replacing an ancestor); other paths keep the deep merge with `PARAM_OVERRIDDEN` |
+| N-3 (P3) | `thinkingBudget: 0` (Gemini) and `reasoning_effort: "none"` (`openai_generic`) typed in source; the new guard removed their only override | choice B generalised (PM decision pending user review): `thinking_off_wire` is a non-empty JSON object, the body fragment merged when `reasoning.mode` is `off`; required for `anthropic`, `gemini` and `openai_compatible` with dialect `openai_generic`; `null` and refused for dialects `llama_server` and `vllm` (their switch is the profile's `template_kwargs_key`, N129 example). The guard paths are derived from the fragment (the object holding the switch value, protected whole). For the two template dialects only the switch key itself is guarded, so other `chat_template_kwargs` keys stay mergeable |
+| N-5 (P4) | ledger pause jitter derives from the `uuid4` object key; docstring says "no random source" | keep and say so: two processes that admit the same request id at the same moment must not wait the same time, which a reproducible (request id, try) hash cannot give; the wait changes timing only. Docstrings corrected; a test bounds the wait |
+| N-6 (P3) | the slot test cannot see the window between slot release and `_guard`'s trip | deterministic test: a gating slot proxy (events, no sleeps) holds the failing request in its release until a waiter has run its in-slot check; the reviewer's mutant R3 (and the in-slot check mutant) must die |
+| note index | counts not recounted | recounted from the table |
+
+**Class sweep plan** (table "Class sweep result (round 2)" at the end of the round): (1) every timeout or deadline measured or labelled in `transport.py` and `client.py`; (2) every protected path of every adapter's `extra_body` guard, with replacement, addition, removal and type change; (3) every provider value on the wire in the three adapters, with its class; (4) every point between admission and send where a trip must be observed.
+
+**Files I will touch:** `src/curation/vlm/{transport,client,ledger,settings}.py`, `src/curation/vlm/adapters/{base,anthropic,gemini,openai_compatible}.py`, `src/curation/profile/{model,rules}.py`, both example configs, `contracts/schemas/profile.v0.schema.json` (regenerated), `tests/vlm/**`, `tests/profile/{profile_helpers,test_validation}.py`, `contracts/vlm-request.md`, `docs/stages/S7-vlm.md`, `docs/implementation-notes.md`, `docs/note/README.md` (counts), this file. Untouched: `gpu_pass`, `decode`, `storage`.
+
+**Configuration impact:** `thinking_off_wire` changes meaning (a body fragment, three providers) and gets a new refusal rule; no other key. No new literal except the read backstop factor 2 (derived from the profile `timeout_s`, safety-bound, classified in the sweep).
+
+### Progress
+
+1. **Source done, tests not yet updated (not the final run).**
+   - N-1: `transport.py` `_Deadline` no longer writes `connected` in `fire`; `_WatchedConnection/_WatchedTlsConnection.connect()` mark `connected` after `super().connect()`; `_register` marks a reused open socket; urllib3 per-read timeout is `READ_BACKSTOP_FACTOR` (2) x `timeout_s`.
+   - N-4: `client.py` checks the breaker after `admit`, before the send; `tally.sent` is counted after that check; docstring of `run()` worded.
+   - N-2/N-3: `adapters/base.py` (`Mapper.switch`, `switch_guards`, `thinking_off_wire()`, `_merge_switch`, whole-object guard in `merge_extra_body`/`_refuse_guarded(replacing=)`), the three adapters, `settings.py` (`_thinking_off_wire(config, base, provider, dialect)`: body fragment, required for anthropic, gemini, `openai_generic`; null for `llama_server`, `vllm`), `profile/model.py` (`MapOf(Opaque)`), `profile/rules.py`, `configs/curation.example.yaml` (claude and gemini `deploy_required`, main `null`), `tests/profile/profile_helpers.py` (fragments for claude and gemini).
+2. **Tests done** (transport, client incl. N-4 and the gated N-6 test, adapters, settings, profile, ledger pause); fix found: Windows `shutdown()`/`close()` do not wake a `makefile()` reader, so `fire()` also calls `_socket.socket.close(sock)` (round 1's claim was wrong; N130 corrected).
+3. **N-5, schema, docs, mutants, checks, loop: done** (below). Everything in this round is built; the PM re-reviews the delta.
+
+### Class sweep result (round 2)
+
+**(1) Every timeout or deadline measured or labelled in `transport.py` and `client.py`**
+
+| Place | What it does | Result |
+| --- | --- | --- |
+| `Transport.post` deadline `Timer(timeout_s)` | ends the request at `timeout_s` in total | the only authority; no label is written by it (`fire` only sets `expired` and closes the socket) |
+| `urllib3.Timeout(connect=timeout_s, read=timeout_s * READ_BACKSTOP_FACTOR)` | per-socket-operation limits | connect limit equals the deadline but is a phase of it (a connect that times out is `connect` by the phase reached); read is 2 x, a backstop that cannot beat the deadline. `READ_BACKSTOP_FACTOR = 2`: safety-bound |
+| `_Deadline.error` | label | derived only from `connected`, which only the connection (`connect()` returned, or a reused open socket in `_register`) writes; test `firing_the_deadline_never_rewrites_the_phase_reached` |
+| `_transport_error` (library timeouts) | label for urllib3's own errors | unchanged: `ReadTimeoutError` is `read_timeout`, `ConnectTimeoutError` is `connect` by the exception type, not a timer race; reached only if the library fires first (backstop test) |
+| `client.py` `timeout_s` use, `Retry-After` wait, backoff, jitter | waits between attempts | profile values (`retries.*`), not request timeouts; no label |
+| `client.py` ledger pause | admission retry wait | profile `backoff_s`, `jitter`; N-5 |
+
+**(2) Every protected path of every adapter's `extra_body` guard** (while `reasoning.mode` is `off`; `max_tokens`, `model`, messages are always protected)
+
+| Adapter | Protected path | Replacement | Addition inside | Removal / type change |
+| --- | --- | --- | --- | --- |
+| anthropic | the object holding the profile fragment's switch (`thinking`), whole | refused | refused (`budget_tokens` added to `{type: disabled}`) | refused (`thinking: null`, string, list) |
+| gemini | `generationConfig.thinkingConfig`, whole | refused | refused (`thinkingLevel` beside `thinkingBudget`) | refused (an ancestor replaced: `generationConfig: {}` or a non-object) |
+| openai_generic | the top-level switch field of the fragment | refused | n/a (scalar) | refused |
+| llama_server, vllm | `chat_template_kwargs.<template_kwargs_key>` only | refused | other template keys stay mergeable (`PARAM_OVERRIDDEN`) | refused when an ancestor is replaced by a non-object |
+
+Test rows per adapter in `test_vlm_adapters.py` (`..._an_override_that_removes_or_changes_a_required_field_is_refused[...]`); other built paths keep the deep merge and `PARAM_OVERRIDDEN`.
+
+**(3) Every provider value on the wire in the three adapters**
+
+| Value | Adapter | Class |
+| --- | --- | --- |
+| thinking-off fragment (`{"thinking": {"type": "disabled"}}`, `thinkingBudget: 0`, `reasoning_effort: "none"`) | anthropic, gemini, openai_generic | **configurable** (`thinking_off_wire`; was typed for Gemini and `openai_generic`: removed, N-3) |
+| `chat_template_kwargs {<key>: bool}` | llama_server, vllm | configurable key (`template_kwargs_key`); the boolean follows `reasoning.mode`; the one documented switch (N129), refused as a fragment value |
+| `{"type": "enabled", "budget_tokens": n}`, `{"type": "adaptive"}` | anthropic, mode `on` | protocol-bound (N127): the `on` shape is not model-dependent; `n` is a profile value |
+| `thinkingBudget: n`, `thinkingLevel` map `minimal..high` | gemini, mode `on` | protocol-bound (N128, documented); level comes from `reasoning.effort`; `n` is a profile value |
+| `output_config.effort` levels | anthropic | protocol-bound (N127) |
+| paths `/v1/messages`, `/v1beta/models/<id>:generateContent`, `/chat/completions`; `DEFAULT_BASE` of anthropic and gemini | all | protocol-bound / artifact-bound; `base_urls` overrides the bases |
+| auth header names `x-api-key`, `x-goog-api-key` (assumption, N128), `authorization: Bearer` | all | protocol-bound (the Gemini name is an assumption, listed) |
+| `logprobs`, `responseLogprobs`, `top_k`, `min_p` etc. | all | wire field names, protocol-bound; values are profile values |
+| `TRANSIENT_STATUSES`, `BACKEND_STOP_STATUSES` | client | protocol-bound HTTP statuses |
+| `MAX_WIRE_DEPTH = 6` | settings | bounded parser limit (new) |
+| `READ_BACKSTOP_FACTOR = 2` | transport | safety-bound (new) |
+
+No provider value that depends on the model remains typed in source; `defect` literals: none.
+
+**(4) Every point between admission and send where a breaker trip must be observed**
+
+| Point | Check | Test / mutant |
+| --- | --- | --- |
+| top of the attempt loop | `_raise_if_stopped` | storm test (queued requests come back unsent) |
+| slot entry (before `admit`) | `_raise_if_stopped` | M3 mutant killed (5 sends instead of 1) |
+| **after `admit`, before `post`** (new, N-4) | `_raise_if_stopped`; admitted but unsent stays counted, attempt returned unsent with the breaker's error | N-4 test; mutant N4 killed |
+| in the slot, where the failing request ends | `_maybe_stop` runs before the slot is released | gated test; mutant R3 killed |
+| `_guard` (after the slot) | `_maybe_stop` again for errors raised outside the slot | covered by the storm test |
+
+Remaining window: an attempt that passed its last check at the same instant another slot trips can still leave (one per slot already past the check); that is inherent to concurrent sends and is stated in the `run()` docstring.
+
+### Mutants round 2 (scratch copy `.tmp/T-012a-fix2/mut`; each ran against the tests that should kill it; runner and script removed with the scratch folder)
+
+| # | Changed line | Result |
+| --- | --- | --- |
+| R3 (reviewer's) | final answer trips the breaker only after the slot is released | killed by `requests_queued_behind_a_final_429...` (the gated test; it survived round 1's sleep-based test) |
+| N4 | no check after admission, before the send | killed by `an_admitted_request_is_not_sent_when_another_slot_tripped_the_breaker_meanwhile` |
+| M3 | no check at slot entry | killed by the gated test |
+| N2 | guard only on replacements (not additions, not ancestors) | killed (2 rows of the adapter refusal matrix) |
+| N1a | `fire` rewrites `connected` from the socket | killed by `firing_the_deadline_never_rewrites_the_phase_reached` |
+| N1b | `connect()` no longer marks `connected` | killed (the read-timeout tests) |
+| N1c | the deadline does not close the socket | killed (hung-read and reused-connection tests) |
+| N3 | template dialects accept a fragment | killed (settings refusal row and dialect test) |
+
+### Configuration audit (round 2; the round-1 rows stay valid except where replaced here)
+
+| Value | Profile path | Example profile | Override test | Refusal test | Literal class |
+| --- | --- | --- | --- | --- | --- |
+| Thinking-off wire fragment (replaces the round-1 row) | `vlm.backends.<n>.thinking_off_wire` | claude and gemini `deploy_required`, main `null` (dialect chosen per deployment) | `the_thinking_off_value_on_the_wire_is_the_profile_value`, `adapter_..._thinking_off_...` for the three providers, `settings_thinking_off_wire_...` (anthropic, gemini, openai_generic), `tests/profile` override rows for claude and gemini | missing for the three providers; set for `llama_server` or `vllm`; empty, non-map, non-scalar leaf, too deep (`BAD_FRAGMENTS`); `tests/profile` rows for claude, gemini, main | configurable |
+| Protected `extra_body` objects | derived from the fragment and `template_kwargs_key` | n/a | adapter matrix (addition, replacement, removal, type change) | construction refusal per adapter | safety-bound guard on configurable data |
+| Request deadline label | derived from `timeout_s` | n/a | transport phase tests | n/a | the 2 x backstop is `safety-bound` |
+| Ledger pause jitter | `retries.backoff_s`, `retries.jitter` | as round 1 | `the_pause_between_tries_is_bounded_and_differs_for_the_same_request_id` | round-1 refusals | configurable; the random key is intentional (N-5) |
+
+### Final checks (round 2; `test_slot.py`, `-n 2`, `-X faulthandler`, basetemp under `.tmp/T-012a-fix2/`)
+
+- `tests/vlm`: **375 passed, 1 skipped** (62.8 s) on the last bytes. An earlier run of the same call on the bytes before the final test edit had 1 failure (`the_thinking_off_value_on_the_wire_is_the_profile_value`, a stale fragment shape in the test); fixed, the full call repeated once. The skip is the file-symlink containment variant (privilege).
+- `tests/profile`: **917 passed, 2 skipped** (87.6 s).
+- `tests/vlm/test_vlm_transport.py` x30, each its own pytest process: **30 passed, 0 failed** (16 tests each).
+- `ruff check src tests`: `All checks passed!`; `ruff format --check src tests`: `154 files already formatted`; `mypy`: `Success: no issues found in 142 source files`; `curation.profile.export --dir contracts/schemas --check`: exit 0 after `--write`; `eol_check`: clean.
+- **Docs touched** (behaviour changed): `contracts/vlm-request.md`, `docs/stages/S7-vlm.md`, `docs/implementation-notes.md`, `docs/note/N130-...md`, `docs/note/README.md` (counts recounted from the 126 rows: assumption 13, documented 92, source-verified 13, experiment 19, a note with several classes counted under each).
+
+**Corrections to earlier claims:** round 1 stated that `shutdown()` wakes a blocked read; on Windows it does not (experiment, N130); the deadline now also calls the base-class `close`. The round-1 sweep table named `thinkingBudget: 0` and `reasoning_effort: "none"` as protocol-bound; they were model-dependent values (N-3).
+
+**Noticed, not done (for the PM):**
+- The dev overlay inherits the sentinels: before a live run the PM must name `retries.max_retry_after_s`, `retries.jitter` and the `thinking_off_wire` values of the cloud backends.
+- The generalised choice B (all three providers) is a PM decision pending user review.
+- `contracts/README.md` warnings list does not name `PARAM_OVERRIDDEN` and `IMAGE_FORMAT_CHANGED` (unchanged from round 1).
+
+**`not_run`:** any live provider or `llama-server` call; Linux and Python 3.11 execution (on Linux `shutdown()` wakes a reader, documented, not exercised here); the file-symlink test; `tests/storage` (not touched this round); any GPU step (none used).
+
+**Git status:** only tracked in-scope files modified (listed by `git status`: example config, `profile.v0` schema, N130 and the other docs above, profile model and rules, `src/curation/vlm/**`, the vlm and profile tests, this file); no Git write by me.
+
+**Current status:** fix round 2 built and checked as above; waiting for the PM's re-review of the delta. **What was already done:** N-1 to N-6 and the note-index recount, with tests, 8 mutants killed, docs once. **What the next agent must do:** re-review the delta; the PM names the sentinel profile values before any live run; Linux CI run for the socket behaviour. **What must not be repeated:** two clocks writing one label; a guard that checks one entry point; typing a model-dependent provider value in source; claiming a socket behaviour on one platform without an experiment.
+
+## AUTO PROGRESS 2026-11-11T16:58:02+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev):
   - `## vlm-dev`
   - `M configs/curation.example.yaml`
+  - `M docs/note/N130-urllib3-request-behaviour.md`
   - `M src/curation/profile/model.py`
   - `M src/curation/profile/rules.py`
   - `M src/curation/vlm/adapters/anthropic.py`
@@ -365,12 +494,11 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M src/curation/vlm/adapters/gemini.py`
   - `M src/curation/vlm/adapters/openai_compatible.py`
   - `M src/curation/vlm/client.py`
-  - `M src/curation/vlm/errors.py`
-  - `M src/curation/vlm/images.py`
-  - `M src/curation/vlm/ledger.py`
-  - `M src/curation/vlm/scoring.py`
-  - `M src/curation/vlm/secret.py`
   - `M src/curation/vlm/settings.py`
-  - `... 13 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tasks\active\T-012a-vlm-client.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_transport.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_client.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_adapters.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_ledger.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\src\curation\vlm\transport.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\ledger_child.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\src\curation\vlm\ledger.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_settings.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_images.py`
-- last assistant text: Progress note first (context is large), then the remaining client tests.
+  - `M src/curation/vlm/transport.py`
+  - `M tasks/active/T-012a-vlm-client.md`
+  - `M tests/profile/profile_helpers.py`
+  - `M tests/profile/test_validation.py`
+  - `... 4 more lines`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\run_mutants.sh`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\mutate.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_transport.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_client.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\docs\note\N130-urllib3-request-behaviour.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\src\curation\vlm\transport.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\wake.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\dbg.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_adapters.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_settings.py`
+- last assistant text: Replacing the sleep-based slot test with the deterministic gated-slot test (N-6) and adding the N-4 test.

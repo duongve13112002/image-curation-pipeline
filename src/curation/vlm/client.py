@@ -245,6 +245,9 @@ class VlmClient:
         **Circuit breaker.** A spent budget, a final rate-limit (429) answer or a refused key (401, 402, 403) stops
         the backend for the client's life: its remaining requests are not sent and come back with that error and
         `attempts_sent` 0 (P2-1); every counted call is paid with budget, so none is spent on what cannot succeed.
+        The breaker is read before every send, after admission too: a request that was admitted when another one
+        tripped it stays counted (no refunds, decision 121) but is not sent (N-4). Only an attempt that has already
+        passed that last check before the trip can still leave: at most one per backend slot.
         A role whose probe failed does not send its other requests: they come back with the probe's error.
         An exception nobody planned for is that request's `UnexpectedFailure`, never an abort of the run."""
         outcomes: list[Outcome | None] = [None] * len(requests)
@@ -551,12 +554,17 @@ class VlmClient:
                 self._raise_if_stopped(backend.name)
                 admission = self._ledger.admit(backend, request.request_id, kind)
                 attempts += 1
-                tally.sent += 1  # counted by the ledger above; from here the attempt may leave the client
+                payload = json.dumps(built.body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                # Admission takes time (storage I/O) and a request in another slot may have tripped the breaker in
+                # the meantime. The attempt is counted (no refunds, decision 121) but it is not sent: it comes back
+                # unsent with the breaker's error (N-4).
+                self._raise_if_stopped(backend.name)
+                tally.sent += 1  # counted by the ledger above; from here the attempt leaves the client
                 try:
                     resp = self._transport.post(
                         url,
                         built.headers,
-                        json.dumps(built.body, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+                        payload,
                         timeout_s=backend.timeout_s,
                         secret=self._secrets[backend.name],
                         auth=built.auth,

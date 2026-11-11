@@ -121,7 +121,7 @@ def _budget(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "provider_fields",
-    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; an anthropic backend needs thinking_off_wire and no other provider may set it (decision 59, T-012a)",
+    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a)",
 )
 def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     backends = g(v, "vlm.backends")
@@ -155,21 +155,27 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 f"vlm.backends.{name}.dialect",
                 f"the {provider} provider has no dialect: use null",
             )
-        # T-012a fix round 1: only the Anthropic API has the `thinking` object whose off value depends on the model
+        # T-012a fix rounds 1 and 2: where the off switch depends on the model (anthropic, gemini, the openai_generic
+        # dialect) the profile gives the body fragment; the template dialects (llama_server, vllm) have one documented
+        # switch (`reasoning.template_kwargs_key`) and must say null. A sentinel dialect decides nothing here.
         wire = b.get("thinking_off_wire")
-        if provider == "anthropic" and wire is None:
+        needs = provider in ("anthropic", "gemini") or (
+            provider == "openai_compatible" and dialect == "openai_generic"
+        )
+        refuses = provider == "openai_compatible" and dialect in ("llama_server", "vllm")
+        if needs and wire is None:
             _err(
                 ctx,
                 "cross",
                 f"vlm.backends.{name}.thinking_off_wire",
-                "the anthropic provider needs the wire object that turns thinking off for its model (N127)",
+                f"the {dialect or provider} backend needs the request-body fragment that turns thinking off for its model",
             )
-        if provider in ("openai_compatible", "gemini") and wire is not None:
+        if refuses and wire is not None:
             _err(
                 ctx,
                 "cross",
                 f"vlm.backends.{name}.thinking_off_wire",
-                f"the {provider} provider has no thinking object: use null",
+                f"the {dialect} dialect switches thinking through reasoning.template_kwargs_key: use null",
             )
 
 

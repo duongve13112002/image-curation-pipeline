@@ -91,7 +91,16 @@ OVERRIDES = [
     ),  # T-012a fix round 1
     case("vlm.backends.main.retries.max_retry_after_s", 7.5, "7.5"),
     case("vlm.backends.main.retries.jitter", 0.5, "0.5"),
-    case("vlm.backends.cloud_claude.thinking_off_wire", {"type": "between_tools"}, "other wire object"),
+    case(
+        "vlm.backends.cloud_claude.thinking_off_wire",
+        {"thinking": {"type": "between_tools"}},
+        "other wire fragment",
+    ),
+    case(  # T-012a fix round 2: the fragment is the provider's own body shape, not a text map
+        "vlm.backends.cloud_gemini.thinking_off_wire",
+        {"generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}}},
+        "gemini fragment",
+    ),
     case("vlm.backends.main.model.id", "another-model", "other id"),
     case("vlm.roles.teacher.sampling.temperature", 0.7, "0.7"),
     case("vlm.roles.teacher.output.format", "json_object", "json_object"),
@@ -193,14 +202,11 @@ REFUSALS = [
     case("vlm.backends.main.retries.jitter", -0.1, "below zero"),
     case("vlm.backends.cloud_claude.thinking_off_wire", None, "anthropic without a thinking off value"),
     case("vlm.backends.cloud_claude.thinking_off_wire", {}, "empty thinking off value"),
-    case(
-        "vlm.backends.main.thinking_off_wire",
-        {"type": "disabled"},
-        "openai_compatible with a thinking object",
+    case(  # the ready profile's main backend is the llama_server dialect: its switch is the template key
+        "vlm.backends.main.thinking_off_wire", {"reasoning_effort": "none"}, "llama_server with a fragment"
     ),
-    case(
-        "vlm.backends.cloud_gemini.thinking_off_wire", {"type": "disabled"}, "gemini with a thinking object"
-    ),
+    case("vlm.backends.cloud_gemini.thinking_off_wire", None, "gemini without a thinking off fragment"),
+    case("vlm.backends.cloud_gemini.thinking_off_wire", {}, "empty gemini fragment"),
     case("vlm.budget_ledger", "", "empty ledger folder"),
     case("vlm.backends.main.base_urls", ["not a url"], "bad url"),
     case("vlm.backends.main.base_urls", DELETE, "openai_compatible without url"),
@@ -290,6 +296,35 @@ def test_an_invalid_value_is_refused_naming_the_key(
     assert all(p.mark is not None and p.mark.file == "profile.yaml" for p in problems if p.code != "cross"), (
         text_of(problems)
     )
+
+
+def test_the_thinking_off_fragment_follows_the_dialect_of_an_openai_compatible_backend(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """T-012a fix round 2: the `openai_generic` dialect has no documented switch (the fragment is required), the
+    template dialects have one (the fragment is refused), a sentinel dialect decides nothing yet."""
+    wire = {"reasoning_effort": "none"}
+    for dialect, fragment, ok in [
+        ("openai_generic", wire, True),
+        ("openai_generic", None, False),
+        ("llama_server", None, True),
+        ("llama_server", wire, False),
+        ("vllm", None, True),
+        ("vllm", wire, False),
+    ]:
+        data = _copy(ready)
+        set_path(data, "vlm.backends.main.dialect", dialect)
+        set_path(data, "vlm.backends.main.thinking_off_wire", fragment)
+        problems = problems_of(root, data)
+        assert has_problem(problems, "vlm.backends.main.thinking_off_wire", "cross") is not ok, (
+            dialect,
+            fragment,
+            text_of(problems),
+        )
+    undecided = _copy(ready)
+    set_path(undecided, "vlm.backends.main.dialect", "deploy_required")
+    set_path(undecided, "vlm.backends.main.thinking_off_wire", None)
+    assert not has_problem(problems_of(root, undecided), "vlm.backends.main.thinking_off_wire", "cross")
 
 
 def test_every_block_has_an_override_and_a_refusal_row() -> None:

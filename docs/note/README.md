@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts: assumption 9, documented 88, source-verified 10, experiment 12 (N127 to N129 documented, N130 source-verified added by T-012a; the earlier figures were not recounted).
+Counts (recounted 2026-11-11 from the 126 rows below; a note with several classes counts under each): assumption 13, documented 92, source-verified 13, experiment 19. Rows with exactly one class: assumption 9, documented 87, source-verified 10, experiment 10.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |

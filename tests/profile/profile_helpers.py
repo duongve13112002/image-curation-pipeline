@@ -140,7 +140,11 @@ for _backend in ("cloud_claude", "cloud_gemini"):
 for _backend in ("main", "cloud_claude", "cloud_gemini"):  # T-012a fix round 1
     READY_VALUES[f"vlm.backends.{_backend}.retries.max_retry_after_s"] = 30
     READY_VALUES[f"vlm.backends.{_backend}.retries.jitter"] = 0.25
-READY_VALUES["vlm.backends.cloud_claude.thinking_off_wire"] = {"type": "disabled"}
+# test-only values (the repository names no real model's switch): a body fragment per provider that needs one
+READY_VALUES["vlm.backends.cloud_claude.thinking_off_wire"] = {"thinking": {"type": "disabled"}}
+READY_VALUES["vlm.backends.cloud_gemini.thinking_off_wire"] = {
+    "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}
+}
 
 
 def deep_merge(base: Any, over: Any) -> Any:

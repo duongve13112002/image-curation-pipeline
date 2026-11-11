@@ -859,7 +859,7 @@
                   {
                     "type": "object",
                     "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
-                    "additionalProperties": {"type": "string", "minLength": 1},
+                    "additionalProperties": {},
                     "minProperties": 1
                   },
                   {"type": "null"},
@@ -1430,7 +1430,7 @@
     },
     {
       "id": "provider_fields",
-      "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; an anthropic backend needs thinking_off_wire and no other provider may set it (decision 59, T-012a)"
+      "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a)"
     },
     {
       "id": "chosen_in_candidates",

@@ -6,16 +6,20 @@ raises `TransportError` with the cause cut (`from None`) and the text scrubbed o
 
 **One deadline per request.** urllib3's `Timeout` bounds each socket read, so a server that sends one byte just
 before every read timeout keeps a request alive for as long as it likes (P3-1). The pool classes below register the
-connection a request uses; a timer started with the request shuts that connection's socket at `timeout_s`, which
-wakes any blocked read on Windows and Linux alike, and the request ends as a `read_timeout` `TransportError`. The
-TLS handshake is not covered by the deadline (it runs before the connection can be registered); the per-read
-connect timeout still bounds each of its steps."""
+connection a request uses; a timer started with the request shuts down and closes that connection's socket at
+`timeout_s` (`shutdown` wakes a blocked read on Linux, `close` on Windows: tested on Windows, Linux `not_run`), and
+the request ends as a `TransportError`. The kind is the phase reached: `connect` when the connection was not yet
+open, `read_timeout` once it was (set by the connection itself, never by a timer, so the label does not depend on
+which timer fires first). urllib3's own per-read timeout is twice `timeout_s` and only a backstop. The TLS handshake
+cannot be interrupted by the socket calls (the socket is not registered before it); urllib3's connect timeout bounds
+it and it is labelled `connect`."""
 
 from __future__ import annotations
 
+import _socket  # the C base class of `socket.socket`: its `close` ignores the `makefile()` references
 import socket
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +34,9 @@ from .secret import Secret, redact_cut
 MAX_RESPONSE_BYTES = (
     16 * 1024 * 1024
 )  # safety-bound: a verifier answer is small; a larger body is refused unread
+READ_BACKSTOP_FACTOR = (
+    2  # safety-bound: urllib3's per-read timeout is this many times the profile `timeout_s`
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,12 +58,17 @@ _CURRENT = threading.local()  # the deadline watch of the request this thread is
 
 
 class _Deadline:
-    """The total-time watch of one request: `fire` shuts the socket of the connection the request uses."""
+    """The total-time watch of one request: `fire` shuts the socket of the connection the request uses.
+
+    **One authority for the label (N-1).** The failure kind of an expired request depends on the *phase reached*:
+    `connected` is set by the request's own thread when the connection is open (`connect()` returned, or a pooled
+    connection that was already open is reused), and by nothing else. A timer never writes it, so which timer fires
+    first (the deadline or urllib3's own timeouts) cannot change the label."""
 
     def __init__(self) -> None:
         self.expired = threading.Event()
         self.conn: Any = None
-        self.connected = False  # was a socket open when the deadline passed (else it passed while connecting)
+        self.connected = False
 
     def error(self, timeout_s: float) -> TransportError:
         kind = "read_timeout" if self.connected else "connect"
@@ -65,20 +77,33 @@ class _Deadline:
     def fire(self) -> None:
         self.expired.set()
         sock = getattr(self.conn, "sock", None)
-        self.connected = sock is not None
         if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)  # wakes a blocked read; close() alone does not on Linux
-            except OSError:
-                pass  # already closed or never connected: the read ends anyway
+            # A blocked read is woken by `shutdown` on Linux (documented, `not_run` here) but NOT on Windows, where
+            # only closing the descriptor ends it. `socket.close()` is not enough: http.client reads through
+            # `makefile()`, whose reference keeps the descriptor open, so the base class `close` is called (experiment
+            # on Windows 11, Python 3.12: shutdown and `socket.close()` left a makefile reader blocked, the base
+            # `close` woke it in 0.5 s). Both calls are made, so either platform ends the read at the deadline.
+            for end in (lambda: sock.shutdown(socket.SHUT_RDWR), lambda: _socket.socket.close(sock)):
+                try:
+                    end()
+                except OSError:
+                    pass  # already closed or never connected: the read ends anyway
 
 
 def _register(conn: Any) -> None:
     watch: _Deadline | None = getattr(_CURRENT, "watch", None)
     if watch is not None:
         watch.conn = conn
+        if getattr(conn, "sock", None) is not None:  # a pooled connection that is already open
+            watch.connected = True
         if watch.expired.is_set():
             raise TimeoutError("the request deadline passed before the connection was used")
+
+
+def _mark_connected() -> None:
+    watch: _Deadline | None = getattr(_CURRENT, "watch", None)
+    if watch is not None:
+        watch.connected = True
 
 
 class _WatchedConnection(HTTPConnection):
@@ -86,11 +111,19 @@ class _WatchedConnection(HTTPConnection):
         _register(self)
         super().request(*args, **kwargs)
 
+    def connect(self) -> None:
+        super().connect()
+        _mark_connected()
+
 
 class _WatchedTlsConnection(HTTPSConnection):
     def request(self, *args: Any, **kwargs: Any) -> None:
         _register(self)
         super().request(*args, **kwargs)
+
+    def connect(self) -> None:
+        super().connect()
+        _mark_connected()  # after the TLS handshake: a deadline during the handshake is a connect failure
 
 
 class _WatchedPool(HTTPConnectionPool):
@@ -102,8 +135,17 @@ class _WatchedTlsPool(HTTPSConnectionPool):
 
 
 class Transport:
-    def __init__(self, *, max_connections: int, max_response_bytes: int = MAX_RESPONSE_BYTES) -> None:
+    def __init__(
+        self,
+        *,
+        max_connections: int,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        timer: Callable[..., Any] = threading.Timer,
+    ) -> None:
         self._max = max_response_bytes
+        self._timer = (
+            timer  # a seam for tests: they fire the deadline at a chosen phase instead of racing a clock
+        )
         self._pool = urllib3.PoolManager(
             num_pools=max(1, max_connections), maxsize=max(1, max_connections), block=True
         )
@@ -123,11 +165,13 @@ class Transport:
         send_headers = dict(headers)
         if secret is not None and auth is not None:
             send_headers[auth.name] = auth.prefix + secret.reveal()
-        timeout = urllib3.Timeout(connect=timeout_s, read=timeout_s)
+        # urllib3's per-read timeout is only a backstop (should the socket calls in `fire` not wake a read somewhere):
+        # it is longer than the deadline, so it can never fire first and the deadline alone decides the label (N-1)
+        timeout = urllib3.Timeout(connect=timeout_s, read=timeout_s * READ_BACKSTOP_FACTOR)
         resp: Any = None
         complete = False  # the whole answer was read: only then may the connection be reused
         watch = _Deadline()
-        timer = threading.Timer(timeout_s, watch.fire)
+        timer = self._timer(timeout_s, watch.fire)
         timer.daemon = True
         failure: TransportError
         _CURRENT.watch = watch

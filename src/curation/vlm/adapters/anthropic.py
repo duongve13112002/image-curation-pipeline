@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 from typing import Any
 
-from ..errors import MalformedResponse, VlmConfigError
+from ..errors import MalformedResponse
 from ..settings import BackendSettings
 from ..transport import AuthScheme
 from .base import (
@@ -23,6 +23,7 @@ from .base import (
     map_sampling,
     merge_extra_body,
     merged_headers,
+    thinking_off_wire,
 )
 
 DEFAULT_BASE = (
@@ -117,14 +118,9 @@ class AnthropicAdapter:
         mode, effort, budget = r["mode"], r["effort"], r["budget_tokens"]
         if mode == "off":
             # The off value depends on the model (N127: Haiku 5.5 takes `disabled`, Sonnet 5.5 `between_tools`, the
-            # others cannot turn thinking off), so it is a profile value, never typed here (design choice B).
-            wire = inp.backend.thinking_off_wire
-            if not wire:
-                raise VlmConfigError(
-                    f"vlm.backends.{inp.backend.name}.thinking_off_wire: needed while reasoning.mode is off"
-                )
-            if m.use("reasoning.mode", "thinking", required=True):  # thinking off is never dropped
-                body["thinking"] = dict(wire)
+            # others cannot turn thinking off), so it is a profile body fragment, never typed here (choice B). It is
+            # merged by `merge_extra_body` before `extra_body`; thinking off is never dropped.
+            m.switch("reasoning.mode", thinking_off_wire(inp.backend))
         elif mode == "on":
             if m.use("reasoning.mode", "thinking"):
                 if budget is not None and m.use(

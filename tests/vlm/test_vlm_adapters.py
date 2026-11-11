@@ -51,6 +51,9 @@ def make_input(
     cfg = DictConfig(copy.deepcopy(_BASE[key]))
     if dialect is not None:
         cfg.set(f"vlm.backends.{backend}.dialect", dialect)
+        if dialect == "openai_generic" and "thinking_off_wire" not in (extra or {}):
+            # test-only value: the generic dialect needs the profile's own thinking-off fragment (N-3)
+            cfg.set(f"vlm.backends.{backend}.thinking_off_wire", {"reasoning_effort": "none"})
     for path, value in (role or {}).items():
         cfg.set(f"vlm.roles.scorer.{path}", value)
     for path, value in (extra or {}).items():
@@ -887,6 +890,28 @@ def test_vlm_adapter_an_override_of_a_built_field_is_kept_and_named_in_a_warning
         ),
         ({"backend": "cloud_gemini"}, {"generationConfig": {"maxOutputTokens": 9}}, "max_tokens"),
         ({"backend": "cloud_gemini"}, {"contents": []}, "contents"),
+        # N-2: a protected object is protected as a whole: addition, replacement, type change, removal
+        (
+            {"backend": "cloud_claude", "max_tokens": 128},
+            {"thinking": {"budget_tokens": 1024}},
+            "reasoning.mode",
+        ),
+        ({"backend": "cloud_claude", "max_tokens": 128}, {"thinking": {"type": "enabled"}}, "reasoning.mode"),
+        ({"backend": "cloud_claude", "max_tokens": 128}, {"thinking": "off"}, "reasoning.mode"),
+        ({"backend": "cloud_claude", "max_tokens": 128}, {"thinking": {}}, "reasoning.mode"),
+        (
+            {"backend": "cloud_gemini"},
+            {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}},
+            "reasoning.mode",
+        ),
+        ({"backend": "cloud_gemini"}, {"generationConfig": {"thinkingConfig": 0}}, "reasoning.mode"),
+        ({"backend": "cloud_gemini"}, {"generationConfig": {"thinkingConfig": None}}, "reasoning.mode"),
+        ({"backend": "cloud_gemini"}, {"generationConfig": {"thinkingConfig": {}}}, "reasoning.mode"),
+        ({"dialect": "llama_server"}, {"chat_template_kwargs": {"enable_thinking": "no"}}, "reasoning.mode"),
+        ({"dialect": "llama_server"}, {"chat_template_kwargs": None}, "reasoning.mode"),
+        ({"dialect": "vllm"}, {"chat_template_kwargs": {"enable_thinking": True}}, "reasoning.mode"),
+        ({"dialect": "openai_generic"}, {"reasoning_effort": {"level": "high"}}, "reasoning.mode"),
+        ({"dialect": "openai_generic"}, {"reasoning_effort": None}, "reasoning.mode"),
     ],
 )
 def test_vlm_adapter_an_override_that_removes_or_changes_a_required_field_is_refused(
@@ -927,10 +952,50 @@ def test_vlm_adapter_an_extra_header_that_names_a_default_one_replaces_it_once_a
 def test_vlm_adapter_anthropic_thinking_off_value_comes_from_the_profile(root: Path) -> None:
     """P3-5: Haiku 5.5 takes `disabled`, Sonnet 5.5 needs `between_tools` (N127): the value is the user's."""
     for wire in ({"type": "disabled"}, {"type": "between_tools"}, {"type": "x", "extra": "y"}):
-        body, _ = anthropic_built(root, extra={"thinking_off_wire": wire})
+        body, _ = anthropic_built(root, extra={"thinking_off_wire": {"thinking": wire}})
         assert body["thinking"] == wire and body["thinking"] is not wire
     body, _ = anthropic_built(root, role={"reasoning.mode": "on"})
     assert body["thinking"] == {"type": "adaptive"}  # the off value is only used while thinking is off
+
+
+def test_vlm_adapter_gemini_and_generic_thinking_off_come_from_the_profile_too(root: Path) -> None:
+    """N-3: `thinkingBudget: 0` and `reasoning_effort: "none"` were typed in source although they depend on the
+    model; the fragment is the profile's and the adapter types neither the path nor the value."""
+    for fragment in (
+        {"generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}},
+        {"generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}}},
+        {"generationConfig": {"thinkingConfig": {"includeThoughts": False, "thinkingBudget": 128}}},
+    ):
+        request = full_request(root, backend="cloud_gemini", extra={"thinking_off_wire": fragment})
+        assert (
+            request.body["generationConfig"]["thinkingConfig"]
+            == fragment["generationConfig"]["thinkingConfig"]
+        )
+        assert request.body["generationConfig"]["maxOutputTokens"] == 1  # merged into what was built
+        assert "reasoning.mode" in request.required_fields
+    for wire in ({"reasoning_effort": "none"}, {"reasoning_effort": "minimal"}, {"think": False}):
+        request = full_request(root, dialect="openai_generic", extra={"thinking_off_wire": wire})
+        assert {k: request.body[k] for k in wire} == wire and "reasoning.mode" in request.required_fields
+    # no fragment typed in the source: a gemini request with thinking not off carries no thinkingConfig value of ours
+    on = full_request(root, backend="cloud_gemini", role={"reasoning.mode": "auto"})
+    assert "thinkingConfig" not in on.body["generationConfig"]
+
+
+def test_vlm_adapter_the_template_dialects_keep_their_documented_switch(root: Path) -> None:
+    """`llama_server` and `vllm` take `chat_template_kwargs {<template_kwargs_key>: bool}` (N129): nothing to configure."""
+    for dialect in ("llama_server", "vllm"):
+        request = full_request(root, dialect=dialect)
+        assert request.body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "reasoning_effort" not in request.body
+
+
+def test_vlm_adapter_a_fragment_may_not_replace_a_value_the_client_built(root: Path) -> None:
+    with pytest.raises(VlmConfigError, match=r"thinking_off_wire.*maxOutputTokens"):
+        full_request(
+            root,
+            backend="cloud_gemini",
+            extra={"thinking_off_wire": {"generationConfig": {"maxOutputTokens": 5}}},
+        )
 
 
 # ---- 400 bodies: which field is named -------------------------------------------------------------------------------------

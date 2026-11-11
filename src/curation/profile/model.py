@@ -101,10 +101,11 @@ def _backend() -> Obj:
             max_retry_after_s=number(DES, min=0),
             jitter=number(DES, min=0, max=1),
         ),
-        # T-012a fix round 1: the wire object sent as `thinking` when reasoning.mode is off; its value depends on the
-        # model (N127), so it is a profile value; null for providers that have no such field (rules.py
-        # `provider_fields`)
-        thinking_off_wire=MapOf(value=text(), min_items=1, sentinels=(DEP,), nullable=True),
+        # T-012a fix rounds 1 and 2: the request-body fragment merged when reasoning.mode is off (Anthropic
+        # `{thinking: {...}}`, Gemini `{generationConfig: {thinkingConfig: {...}}}`, an openai_generic top-level field).
+        # Its value depends on the model (N127, N128, N129), so it is a profile value; null for the dialects whose
+        # switch is `reasoning.template_kwargs_key` (rules.py `provider_fields`); the loader checks the leaves.
+        thinking_off_wire=MapOf(value=Opaque(), min_items=1, sentinels=(DEP,), nullable=True),
         # T-012a: token limit of the structured-answer fallback (a first-token role has max_tokens 1)
         structured_max_tokens=integer(DES, min=1),
         capability_probe=Bool(),

@@ -27,6 +27,7 @@ from .base import (
     map_sampling,
     merge_extra_body,
     merged_headers,
+    thinking_off_wire,
 )
 
 DEFAULT_BASE = "https://generativelanguage.googleapis.com"  # artifact-bound; base_urls overrides it
@@ -136,14 +137,10 @@ class GeminiAdapter:
         mode, effort, budget = r["mode"], r["effort"], r["budget_tokens"]
         thinking: dict[str, Any] = {}
         if mode == "off":
-            # assumption (N128): a zero budget turns thinking off on the models that allow it
-            if m.use(  # thinking off is never dropped
-                "reasoning.mode",
-                "thinkingBudget",
-                required=True,
-                path=("generationConfig", "thinkingConfig", "thinkingBudget"),
-            ):
-                thinking["thinkingBudget"] = 0
+            # which `thinkingConfig` field turns thinking off depends on the model (N128 does not document it per
+            # model), so the fragment is a profile value, never typed here (choice B, generalised: N-3). It is merged
+            # by `merge_extra_body`; thinking off is never dropped.
+            m.switch("reasoning.mode", thinking_off_wire(inp.backend))
         elif mode == "on":
             m.unsupported(
                 "reasoning.mode",

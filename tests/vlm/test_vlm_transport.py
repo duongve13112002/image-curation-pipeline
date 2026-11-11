@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from curation.vlm import TransportError
+from curation.vlm import transport as transport_module
 from curation.vlm.secret import Secret
 from curation.vlm.transport import AuthScheme, HttpResponse, Transport
 from doubles import Double, Reply
@@ -85,6 +86,152 @@ def test_vlm_transport_read_timeout_is_a_named_error_and_does_not_leak_the_key(
         # connection ample time to be made first, so the deadline is always met while reading
         post(transport, double.url, timeout_s=1.0)
     assert err.value.kind == "read_timeout" and KEY not in str(err.value) and err.value.__cause__ is None
+
+
+class ManualDeadline:
+    """TEST DOUBLE of `threading.Timer`: it never fires by itself. The test calls `fire()` at the phase it chooses,
+    so which of two clocks runs out first can no longer decide the outcome (N-1)."""
+
+    def __init__(self) -> None:
+        self.fire: Callable[[], None] | None = None
+
+    def __call__(self, interval: float, function: Callable[[], None]) -> ManualDeadline:
+        self.fire = function
+        self.daemon = False
+        return self
+
+    def start(self) -> None:
+        return None
+
+    def cancel(self) -> None:
+        return None
+
+    def join(self) -> None:
+        return None
+
+
+def start_post(t: Transport, url: str, **kw: Any) -> tuple[threading.Thread, dict[str, TransportError]]:
+    box: dict[str, TransportError] = {}
+
+    def run() -> None:
+        try:
+            post(t, url, **kw)
+        except TransportError as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, name="vlm-test-post", daemon=True)
+    thread.start()
+    return thread, box
+
+
+def finish(thread: threading.Thread, box: dict[str, TransportError]) -> TransportError:
+    thread.join(timeout=20)
+    assert not thread.is_alive(), "the request did not end"
+    return box["error"]
+
+
+def test_vlm_transport_a_deadline_after_the_request_arrived_is_a_read_timeout_whatever_the_timers_do(
+    make_double: Callable[..., Double],
+) -> None:
+    """N-1: the label is the phase reached. The request is known to have reached the server (so the connection was
+    open) when the deadline fires: the answer is `read_timeout`, on every run."""
+    arrived = threading.Event()
+
+    def hang(r: Any) -> Reply:
+        arrived.set()
+        return Reply(hang=True)
+
+    manual = ManualDeadline()
+    t = Transport(max_connections=1, timer=manual)
+    try:
+        server = make_double(hang)
+        thread, box = start_post(t, server.url, timeout_s=30.0)
+        assert arrived.wait(timeout=20)
+        assert manual.fire is not None
+        manual.fire()
+        err = finish(thread, box)
+    finally:
+        t.close()
+    assert err.kind == "read_timeout" and "in total" in str(err) and err.__context__ is None
+
+
+def test_vlm_transport_a_deadline_while_connecting_is_a_connect_failure_whatever_the_timers_do(
+    double: Double, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    in_connect, release = threading.Event(), threading.Event()
+
+    def blocked_connect(self: Any) -> None:
+        in_connect.set()
+        release.wait(timeout=20)
+        raise OSError("the connection was never made")
+
+    monkeypatch.setattr(transport_module._WatchedConnection, "connect", blocked_connect)
+    manual = ManualDeadline()
+    t = Transport(max_connections=1, timer=manual)
+    try:
+        thread, box = start_post(t, double.url, timeout_s=30.0)
+        assert in_connect.wait(timeout=20)
+        assert manual.fire is not None
+        manual.fire()
+        release.set()
+        err = finish(thread, box)
+    finally:
+        release.set()
+        t.close()
+    assert err.kind == "connect" and "in total" in str(err) and double.count == 0
+
+
+def test_vlm_transport_a_reused_open_connection_counts_as_connected(double: Double) -> None:
+    """The second request of a pooled connection never calls `connect()`: it was open when the request began."""
+    arrived = threading.Event()
+    double.script.append(Reply(200, {"ok": True}))
+    manual = ManualDeadline()
+    t = Transport(max_connections=1, timer=manual)
+    try:
+        assert post(t, double.url).status == 200
+
+        def hang(request: Any) -> Reply:
+            arrived.set()
+            return Reply(hang=True)
+
+        double.default = hang
+        thread, box = start_post(t, double.url, timeout_s=30.0)
+        assert arrived.wait(timeout=20)
+        assert manual.fire is not None
+        manual.fire()
+        err = finish(thread, box)
+    finally:
+        t.close()
+    assert err.kind == "read_timeout"
+
+
+def test_vlm_transport_firing_the_deadline_never_rewrites_the_phase_reached() -> None:
+    """N-1: `fire` used to set `connected` from the socket it found. When urllib3 had already dropped the socket
+    (its own read timeout first) that wrote `connected = False` and a read was labelled `connect`."""
+    watch = transport_module._Deadline()  # noqa: SLF001
+    watch.conn = type("DroppedConnection", (), {"sock": None})()  # urllib3 already dropped the socket
+    watch.connected = True  # the phase the request reached: it was connected and waiting for the answer
+    watch.fire()
+    assert watch.expired.is_set() and watch.connected is True
+    assert watch.error(1.0).kind == "read_timeout"
+    early = transport_module._Deadline()  # noqa: SLF001
+    early.fire()  # fired before any connection: nothing to shut, and the phase stays "not connected"
+    assert early.error(1.0).kind == "connect"
+
+
+def test_vlm_transport_when_the_library_timeout_comes_first_the_label_is_still_read_timeout(
+    double: Double,
+) -> None:
+    """With the deadline timer never firing, urllib3's own (backstop) read timeout ends the request; its label is
+    the same, so the kind never depends on which of the two clocks was first."""
+    double.script.append(Reply(hang=True))
+    t = Transport(max_connections=1, timer=ManualDeadline())
+    try:
+        thread, box = start_post(t, double.url, timeout_s=0.5)
+        err = finish(thread, box)
+    finally:
+        t.close()
+    assert err.kind == "read_timeout" and KEY not in str(err)
 
 
 class DripServer:
