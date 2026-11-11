@@ -124,14 +124,15 @@ def test_the_limit_value_decides_what_fits(tmp_path: Path) -> None:
 
 
 @given(st.lists(st.integers(1, 900), min_size=1, max_size=15))
-def test_property_the_used_size_never_passes_the_limit(sizes: list[int]) -> None:
-    import tempfile
-
-    with tempfile.TemporaryDirectory(dir=os.environ["TMP"]) as tmp:
-        cache = make_cache(Path(tmp), 2000)
-        for i, size in enumerate(sizes):
-            cache.lease(f"e{i}", size, filler(b"x" * size)).close()
-            assert cache.used_bytes() <= cache.limit_bytes
+def test_property_the_used_size_never_passes_the_limit(
+    tmp_path_factory: pytest.TempPathFactory, sizes: list[int]
+) -> None:
+    # The session-scoped factory is allowed under @given; a function-scoped `tmp_path` would be shared by all
+    # examples (Hypothesis health check). One fresh numbered directory per example, under pytest's base temp.
+    cache = make_cache(tmp_path_factory.mktemp("used-size"), 2000)
+    for i, size in enumerate(sizes):
+        cache.lease(f"e{i}", size, filler(b"x" * size)).close()
+        assert cache.used_bytes() <= cache.limit_bytes
 
 
 def test_an_entry_of_the_wrong_size_is_refilled(tmp_path: Path) -> None:
