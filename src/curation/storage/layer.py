@@ -439,9 +439,14 @@ class Storage:
             target = fspath.resolve(root.joinpath(*key.split("/")))
             owned = any(fspath.is_under(target, fspath.resolve(root / name)) for name in sorted(OWNED_ROOTS))
         if owned:
+            hint = (
+                "committed results are written by shard_writer and removed only by sweep_orphans"
+                if what == "write"
+                else "committed results are removed only by sweep_orphans"
+            )
             raise StorageKeyError(
                 f"cannot {what} {key!r}: it names or resolves into a folder that belongs to the storage layer "
-                "(committed results are removed only by sweep_orphans)"
+                f"({hint})"
             )
 
     def delete(self, key: str) -> None:
@@ -464,8 +469,13 @@ class Storage:
         return self.backend.root if isinstance(self.backend, PosixBackend) else None
 
     def open_writer(self, key: str) -> AtomicWriter:
-        """A sink outside any shard (for example a run-level table). Prefer `shard_writer` for stage results."""
-        return self.backend.open_writer(validate_key(key))
+        """A sink outside any shard (for example a run-level table). Prefer `shard_writer` for stage results. Keys
+        under the layer's own top-level names (`registry`, `shards`) are refused exactly as `delete` refuses them
+        (every case spelling, and on posix every key that resolves into them): a caller can neither overwrite a state
+        file nor a shard file. The layer's own writers use `shard_writer` and the backend directly."""
+        validate_key(key)
+        self._not_owned(key, "write")
+        return self.backend.open_writer(key)
 
     def stat_path(self, key: str) -> Path:
         """The local file of a key on the posix backend (for tests and tools); object stores have none."""

@@ -527,3 +527,189 @@ def test_decode_entry_counts(root: Path, inp: Path) -> None:
         analyse.analyse(jpg[: len(jpg) // 2], settings).decode_calls == 2
     )  # the load, then the truncation probe
     assert analyse.analyse(io.BytesIO(b"x").getvalue(), settings).decode_calls == 1  # the fallback only
+
+
+# ---- D-N2 (T-007a): an image only OpenCV reads, above twice the pixel limit --------------------------------------------
+
+
+def radiance_hdr(side: int) -> bytes:
+    """A Radiance `.hdr` picture: OpenCV's own codec, which Pillow does not identify (so the file reaches the fallback)."""
+    import cv2
+    import numpy as np
+
+    ok, buf = cv2.imencode(".hdr", np.zeros((side, side, 3), np.float32))
+    assert ok
+    return buf.tobytes()
+
+
+def analyse_in_worker(settings: DecodeSettings, data: bytes) -> Any:
+    """One file through a REAL worker process: OpenCV reads `OPENCV_IO_MAX_IMAGE_PIXELS` once at import, which only a
+    fresh process (a spawned worker, as in production) guarantees whatever the test process imported before."""
+    from curation.decode import DecodePool
+
+    pool = DecodePool(settings, workers=1)
+    try:
+        return pool.submit(data).result(timeout=120)
+    finally:
+        pool.close()
+
+
+def test_an_image_only_opencv_reads_above_twice_the_limit_is_too_large_like_the_pillow_path(
+    root: Path, inp: Path
+) -> None:
+    """The reviewer's N2: it was `non_image`. 700 x 700 = 490000 px against the profile limit 200000 (hard at 400000)."""
+    settings = settings_for(root, inp)
+    data = radiance_hdr(700)
+    assert not _pillow_identifies(data)  # a format only OpenCV reads: this is the fallback path
+    got = analyse_in_worker(settings, data)
+    assert (got.facts.status, got.facts.problem, got.facts.decoder) == ("too_large", None, "opencv")
+    # OpenCV refuses before it reports a size and Pillow cannot read the header: format and size stay empty, exactly
+    # the shape `_header_size` gives when it finds no header; no features, no thumbnail
+    assert (got.facts.format, got.facts.width, got.facts.height, got.facts.flags) == (None, None, None, ())
+    assert got.features is None and got.thumbnail is None
+
+
+def _pillow_identifies(data: bytes) -> bool:
+    try:
+        Image.open(io.BytesIO(data))
+    except UnidentifiedImageError:
+        return False
+    return True
+
+
+def test_the_limit_is_the_profile_value_not_a_constant_for_the_opencv_refusal(root: Path, inp: Path) -> None:
+    """Non-default override: with a limit of 600000 the same 490000-px file is under the guard, so OpenCV decodes it;
+    the float pixel type is one this pass does not convert, so the answer is `unprocessed`: never a verdict."""
+    values = h.override(h.profile_values(root, inp), "integrity.max_image_pixels", 600000)
+    got = analyse_in_worker(h.settings_of(values), radiance_hdr(700))
+    assert (got.facts.status, got.facts.problem) == ("unprocessed", "decoder_exception")
+
+
+def test_a_file_no_decoder_recognises_stays_non_image_through_the_real_opencv(root: Path, inp: Path) -> None:
+    got = analyse_in_worker(settings_for(root, inp), b"this is plain text, not a picture " * 20)
+    assert (got.facts.status, got.facts.problem, got.facts.decoder) == ("non_image", None, None)
+
+
+def test_an_opencv_error_that_is_not_the_size_refusal_is_unprocessed_never_a_verdict(
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TEST DOUBLE of `cv2.imdecode`: an error without the size-refusal fields (any other, or a build that names them
+    differently) cannot be classed with certainty, so it is neither `too_large` nor `non_image`. Platform and Python
+    independent: the double replaces the library call."""
+    import cv2
+
+    settings = settings_for(root, inp)
+    analyse.configure_process(settings)
+
+    def failing(*args: Any, **kwargs: Any) -> Any:
+        raise cv2.error("a decoder complained")
+
+    monkeypatch.setattr(cv2, "imdecode", failing)
+    got = analyse.analyse(b"\x00" * 40, settings)
+    assert (got.facts.status, got.facts.problem) == ("unprocessed", "decoder_exception")
+    assert analyse._is_size_refusal(cv2.error("x")) is False
+
+
+class _CvLike(Exception):
+    """TEST DOUBLE shaped like `cv2.error` for the two structured fields the classifier reads."""
+
+    def __init__(self, func: Any, err: Any) -> None:
+        super().__init__("a message the classifier must never read")
+        self.func, self.err = func, err
+
+
+@pytest.mark.parametrize(
+    ("func", "err", "expected"),
+    [
+        (
+            "cv::validateInputImageSize",
+            analyse.CV_SIZE_REFUSAL_EXPR,
+            True,
+        ),  # spelling measured on Windows (MSVC)
+        (
+            "validateInputImageSize",
+            analyse.CV_SIZE_REFUSAL_EXPR,
+            True,
+        ),  # unqualified spelling (gcc/clang: assumption)
+        (
+            "cv::imdecode_",
+            analyse.CV_SIZE_REFUSAL_EXPR,
+            False,
+        ),  # an unrelated function with the same expression
+        ("cv::xvalidateInputImageSize", analyse.CV_SIZE_REFUSAL_EXPR, False),  # the tail must match whole
+        ("cv::validateInputImageSize", "size.width > 0", False),  # the same function, zero width
+        (
+            "cv::validateInputImageSize",
+            "static_cast<size_t>(size.width) <= CV_IO_MAX_IMAGE_WIDTH",
+            False,
+        ),  # width cap
+        ("validateInputImageSize", "", False),  # a bare `cv2.error("x")` has an empty `err`
+        ("validateInputImageSize", None, False),
+        (None, analyse.CV_SIZE_REFUSAL_EXPR, False),
+    ],
+)
+def test_only_the_pixel_count_refusal_of_the_named_function_is_a_size_refusal(
+    func: Any, err: Any, expected: bool
+) -> None:
+    """F1 and F2: the `cv::` qualifier is the compiler's, and the function raises for three different checks."""
+    assert analyse._is_size_refusal(_CvLike(func, err)) is expected
+
+
+def test_the_other_refusals_of_the_size_function_are_unprocessed_through_the_real_opencv(
+    root: Path, inp: Path
+) -> None:
+    """The reviewer's two files, through a real worker: OpenCV's size function raises for a zero width (a PFM header)
+    and for a width above its own cap (a Radiance header), neither is the pixel rule, so neither may be `too_large`.
+    Neither format is identified by Pillow, so both reach the fallback. The checks sit in OpenCV's source (platform and
+    Python independent); only the spelling of `func` varies by build, and the `err` field is the same text."""
+    zero_width = b"PF\n0 100\n-1.0\n" + bytes(1200)
+    width_cap = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2000000\n" + bytes(64)
+    for data in (zero_width, width_cap):
+        assert not _pillow_identifies(data)
+        got = analyse_in_worker(settings_for(root, inp), data)
+        assert (got.facts.status, got.facts.problem) == ("unprocessed", "decoder_exception")
+        assert got.features is None and got.thumbnail is None
+
+
+def test_the_size_refusal_fields_are_what_the_installed_opencv_reports() -> None:
+    """Pins `CV_SIZE_REFUSAL_FUNC`, `CV_SIZE_REFUSAL_EXPR` and error code -215 to the installed OpenCV in a fresh
+    process (the limit is read at import). After an upgrade, or on a build that spells `func` differently, it fails
+    here and not silently: the real refusal would then be `unprocessed`. The unqualified tail is compared, so the test
+    passes for `cv::validateInputImageSize` (Windows, measured) and `validateInputImageSize` (assumed on Linux until
+    CI); it goes red for any other function. Also proves `err` tells the three refusals apart."""
+    import json
+    import subprocess
+    import sys
+
+    code = (
+        "import json, os\n"
+        "os.environ['OPENCV_IO_MAX_IMAGE_PIXELS'] = '1000'\n"
+        "import cv2, numpy as np\n"
+        "files = {\n"
+        "    'pixels': cv2.imencode('.bmp', np.zeros((100, 100, 3), np.uint8))[1].tobytes(),\n"
+        "    'zero_width': b'PF\\n0 100\\n-1.0\\n' + bytes(1200),\n"
+        "    'width_cap': b'#?RADIANCE\\nFORMAT=32-bit_rle_rgbe\\n\\n-Y 1 +X 2000000\\n' + bytes(64),\n"
+        "}\n"
+        "out = {}\n"
+        "for name, data in files.items():\n"
+        "    try:\n"
+        "        cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)\n"
+        "    except cv2.error as exc:\n"
+        "        out[name] = [exc.func, exc.err, exc.code]\n"
+        "print(json.dumps(out))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    seen = json.loads(done.stdout)
+    assert set(seen) == {"pixels", "zero_width", "width_cap"}  # all three raised
+    assert all(
+        v[0].rsplit("::", 1)[-1] == analyse.CV_SIZE_REFUSAL_FUNC and v[2] == -215 for v in seen.values()
+    )
+    assert seen["pixels"][1] == analyse.CV_SIZE_REFUSAL_EXPR
+    assert seen["zero_width"][1] != analyse.CV_SIZE_REFUSAL_EXPR
+    assert seen["width_cap"][1] != analyse.CV_SIZE_REFUSAL_EXPR

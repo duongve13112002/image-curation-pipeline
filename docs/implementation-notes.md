@@ -2,7 +2,19 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
-## 2026-11-11 T-005c storage follow-up (latest)
+## 2026-11-11 T-007a decode and storage follow-ups (latest)
+
+All items are **PM decisions pending user review** (decision 78, user away); full report in `tasks/active/T-007a-decode-storage-follow-ups.md`.
+
+- **Stale pass index (D-N1):** a lazy "open" marker replaces the committed index before the first changing shard commits; readers raise `IndexStale` until the final index write. Rejected: a marker on every pass (a no-change rerun would block readers and rewrite the index), a reader-side comparison with a fresh listing, writing the index first (attempt ids are unknown until the shards commit). Boundary: a listing that only shrinks by whole trailing shards changes no shard, so no marker; the old index still agrees with every committed shard. **Known limit (round 1, reviewer's probe):** two passes over one source at the same time are unsupported; the marker is a state file, not a lock, and the first pass's final write clears it while the second's shards are committed (one pass per source at a time: a PM rule pending user review; decision 92 itself fixes one writer per shard). An unparsable index state file raises `StateFileError`, not `IndexStale`.
+- **OpenCV above twice the limit (D-N2):** `too_large` with no format and size (OpenCV reports none, Pillow cannot read the header) only when the unqualified function name is `validateInputImageSize` and `err` is `pixels <= CV_IO_MAX_IMAGE_PIXELS`; any other `cv2.error`, including the same function's zero-width and width-cap checks, is `unprocessed` (it was `non_image`). The `cv::` qualifier is the compiler's, the Linux spelling is an assumption until CI (round 1, F1/F2). Rejected: a hand-written header parser per format (AGENTS.md section 10). **OpenCV loaded earlier (F4):** the pass refuses (a worker reports the cause, the `PoolError` names it) instead of running without the pixel guard; one module, `decode/opencv_guard.py`, imports OpenCV. Recorded in [N125](note/N125-opencv-pixel-guard-env.md).
+- **Index shard sweep (D-N3):** `sweep_orphans` on the index shard after every write attempt; decode shards untouched (decision 107).
+- **Stage-side retry removed (item 8):** the layer retries `read` and `read_range`; `stat` is not retried and did not fail in 765,109 calls ([N126](note/N126-state-file-read-during-replace.md)); that stays an observation on one machine, and Linux has no sharing violation (argued, not measured). `retry.py` was deleted (by the PM at `5c96fb1`; a worker cannot delete tracked files).
+- **`paths.thumb_resample` (D-N6):** one key for the thumbnail and the working-size resize, documented in the profile example, S1-features and contracts; no second key (one A8 variable, fitted thresholds depend on the pair).
+- **Public `Storage.open_writer` (S-N1):** refuses `registry` and `shards` exactly as `delete` does. Known limit: `Storage.backend` is public and unguarded.
+- **`docs/storage-backends.md` (S-N2):** the guard against silent corruption of a Parquet or Arrow file is the size and sha256 check, not the table library; under `read.cache: direct` the ranged reads are not hashed (so only `verify_shard` re-checks them).
+
+## 2026-11-11 T-005c storage follow-up
 
 PM decisions pending user review (answers to the Step 0 of `tasks/active/T-005c-storage-follow-up.md`; evidence and audit there):
 
@@ -24,7 +36,7 @@ All items are **PM decisions pending user review** unless marked otherwise; Conf
 - **Contract additions (answer 1):** `files.status` `unprocessed` (never a removal reason), nullable `files.problem`, `files.decoder`, `files.flags[]`, nullable `features.below_min_side`; enums in [contracts/README.md](../contracts/README.md#tables).
 - **Profile keys added:** `paths.thumb_color` (a representation choice compared in experiment A8, not a fitted threshold), `integrity.decode_time_limit_s`, `integrity.max_file_bytes` (resource bounds, refused when missing); QA round 1 adds four more (below).
 - **Packages:** numpy, pillow-heif, opencv-python-headless pinned from the dry run; Pillow untouched. **libvips rejected:** no usable Python binding next to the binary wheel ([N122](note/N122-libvips-wheels.md)); `decode_fallbacks: [vips]` is refused, `[opencv]` works. A fallback never overrules a verdict Pillow reached on a file it opened, so it never turns damage into `ok` (QA round 1 also sends an open-time header error to the fallbacks, below).
-- **Listing order is the backend's order** (answer 5): an insertion re-cuts every later shard, which is redone; a `content_id` is decoded once within a shard only. Documented in [execution](execution.md#shards).
+- **Listing order is the storage layer's full-key order** (answer 5; the backend's own order until T-005c, see T-007a below): an insertion re-cuts every later shard, which is redone; a `content_id` is decoded once within a shard only. Documented in [execution](execution.md#shards).
 - **Rejected:** a global content_id lookup across shards (breaks shard independence); a thread pool for decoding (a hung decoder cannot be killed).
 - **Risk:** a damaged JPEG whose entropy data is concealed by the decoder loads `ok` ([N120](note/N120-pillow-13-decode-behaviour.md)); `CODE_VERSION` in `src/curation/decode/run.py` must be bumped by hand whenever a change alters an output byte; the thumbnail resampling filter and JPEG subsampling are profile keys since QA round 1 (A8).
 
@@ -37,7 +49,7 @@ All items are **PM decisions pending user review**; the sweep, audit rows, mutan
 - **Pass index** (`decode_index`, one table per source, written last through the storage layer): a reader gets one `files` row per listed occurrence without replaying the listing. Old shard state files are never deleted. Format in [contracts](../contracts/README.md#decode-pass-index).
 - **New profile keys:** `integrity.worker_start_timeout_s` (example 60), `runtime.redo_undecided_shards` (example `true`: a resume redoes a committed shard with a `read_failed`, `worker_crash` or `decode_timeout` row; `false` keeps the old behaviour; the key name and example value are the implementer's choice), `paths.thumb_resample` (example `BILINEAR`), `paths.thumb_jpeg_subsampling` (example `4:2:0`). The last two are in the stage hash; the first two are not.
 - **Kept as constants, `artifact-bound`:** JPEG `optimize` off and `progressive` off (entropy coding only, pixels identical, tested).
-- **Not changed, recorded:** `storage.write.shard_target_mb` stays out of the decode stage hash (rows carry their own thumbnail offsets); a file over twice `max_image_pixels` on the OpenCV path is `non_image` because `cv2.error` is caught ([N125](note/N125-opencv-pixel-guard-env.md)).
+- **Not changed, recorded:** `storage.write.shard_target_mb` stays out of the decode stage hash (rows carry their own thumbnail offsets); a file over twice `max_image_pixels` on the OpenCV path was `non_image` here because `cv2.error` was caught; **superseded by T-007a** (`too_large` for the pixel refusal only, `unprocessed` for any other `cv2.error`; [N125](note/N125-opencv-pixel-guard-env.md)).
 - **Not done:** no `curate` command line or `python -m curation.decode` entry (a later task wires the run); Linux and Python 3.11 runs, a real object store and the Linux-only name-refusal test are `not_run` locally.
 ## 2026-11-11 T-003b ground-truth builder
 

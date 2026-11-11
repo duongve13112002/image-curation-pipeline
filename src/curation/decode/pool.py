@@ -36,6 +36,13 @@ class PoolError(RuntimeError):
     """The pool cannot make progress (workers cannot start) or was closed with work pending."""
 
 
+@dataclass(frozen=True, slots=True)
+class StartFailure:
+    """Sent by a worker whose `configure_process` failed, just before it exits: the parent shows the cause."""
+
+    text: str
+
+
 class DecodeBackend(Protocol):
     def submit(self, data: bytes) -> Future[Analysis]: ...
 
@@ -56,7 +63,11 @@ def worker_main(conn: Connection, settings: DecodeSettings) -> None:
     try:
         configure_process(settings)
         conn.send(_READY)
-    except BaseException:
+    except BaseException as exc:  # noqa: BLE001  a worker that cannot be configured says why, then exits
+        try:
+            conn.send(StartFailure(f"{type(exc).__name__}: {exc}"))
+        except BaseException:  # noqa: BLE001  the parent also sees the exit
+            pass
         os._exit(4)
     while True:
         try:
@@ -88,6 +99,7 @@ class _Worker:
     deadline: float = 0.0
     started: float = 0.0  # clock time at spawn: bounds the wait for `ready`
     spawn_failures: int = field(default=0)
+    start_error: str | None = None  # the cause a worker reported before exiting during start
 
 
 class DecodePool:
@@ -226,7 +238,7 @@ class DecodePool:
                     elif not w.ready and now >= w.started + self._start_limit:
                         # a worker that never reports ready (a hung import, a stuck spawn) is killed and counted as a
                         # startup failure, so the pool fails after the same bound as for workers that exit early
-                        self._workers[i] = self._on_death(w)
+                        self._workers[i] = self._on_death(w, start_limit_hit=True)
         except BaseException as exc:  # noqa: BLE001  the manager must never die silently with work pending
             self._failed = PoolError(f"the decode pool stopped: {exc!r}")
             self._fail_pending(self._failed)
@@ -254,18 +266,33 @@ class DecodePool:
             w.ready = True
             self._startup_failures = 0
             return True
+        if isinstance(message, StartFailure):
+            w.start_error = message.text
+            return True
         task, w.task = w.task, None
         if task is not None and isinstance(message, Analysis):
             task.future.set_result(message)
         return True
 
-    def _on_death(self, w: _Worker) -> _Worker:
+    def _on_death(self, w: _Worker, *, start_limit_hit: bool = False) -> _Worker:
+        """A worker is gone. `start_limit_hit`: the parent killed it because it was not ready within
+        `integrity.worker_start_timeout_s` (otherwise it exited or crashed by itself); only the message differs."""
+        if not w.ready:
+            self._drain_start_failure(w)  # a report sent just before the exit may not have been read yet
         self._reap(w)
         task = w.task
         if not w.ready:
             self._startup_failures += 1
             if self._startup_failures > self._retries + 1:
-                self._failed = PoolError("decode workers cannot start (they exited before becoming ready)")
+                if w.start_error is not None:
+                    cause = f"failed while starting: {w.start_error}"
+                elif start_limit_hit:
+                    cause = f"was not ready within integrity.worker_start_timeout_s ({self._start_limit:g} s) and was killed"
+                else:
+                    cause = "exited before becoming ready"
+                self._failed = PoolError(
+                    f"decode workers cannot start: {self._startup_failures} workers in a row failed, the last one {cause}"
+                )
                 if task is not None:
                     task.future.set_exception(self._failed)
                 self._fail_pending(self._failed)
@@ -278,6 +305,17 @@ class DecodePool:
             else:
                 task.future.set_result(Analysis(unknown_facts("unprocessed", "worker_crash"), None, None, 1))
         return self._spawn()
+
+    @staticmethod
+    def _drain_start_failure(w: _Worker) -> None:
+        """Read what a not-ready worker left in its pipe: only its own start-failure report matters here."""
+        try:
+            while w.conn.poll():
+                message = w.conn.recv()
+                if isinstance(message, StartFailure):
+                    w.start_error = message.text
+        except (EOFError, OSError, ValueError):
+            pass
 
     def _on_timeout(self, w: _Worker) -> _Worker:
         task = w.task

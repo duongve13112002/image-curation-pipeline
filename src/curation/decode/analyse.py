@@ -15,6 +15,7 @@ from typing import Any
 from PIL import Image, ImageFile, ImageOps, UnidentifiedImageError
 
 from . import features, formats, thumbs
+from .opencv_guard import load_opencv, opencv_pixel_limit
 from .settings import DecodeSettings
 
 # `files.status` values the analysis can decide (contracts/README.md); `unprocessed` is added by the pass itself.
@@ -29,6 +30,17 @@ OK, NON_IMAGE, CORRUPT, TRUNCATED, ANIMATED, TOO_LARGE = (
 FLAG_TOO_LARGE, FLAG_MULTI_FRAME = "too_large", "multi_frame"  # fixed order in `files.flags`: protocol-bound
 # `files.problem` of a `corrupt` row whose open failed: no fallback was configured, or one was consulted and declined
 PROBLEM_OPEN_FAILED, PROBLEM_OPEN_DECLINED = "open_failed", "open_failed_fallback_declined"
+# What `_opencv_decode` answers besides an image or None (internal markers of this module: protocol-bound)
+CV_TOO_LARGE, CV_UNSUPPORTED = "too_large", "unsupported"
+# artifact-bound: how OpenCV's pixel-count refusal names itself in the pinned build (opencv-python-headless 5.0.0.93,
+# imgcodecs/src/loadsave.cpp:79, error code -215). The function raises for three different checks (width above zero,
+# width cap, pixel count), so BOTH fields must match. The function name is compared WITHOUT its `cv::` qualifier: the
+# qualifier is the compiler's (`__FUNCTION__` on MSVC prints it, `__func__` on gcc/clang is assumed not to), so it is not
+# part of OpenCV's identity. Measured spelling on Windows: `cv::validateInputImageSize`; the Linux spelling is an
+# assumption until CI (docs/note/N125). Anything else is not a size refusal: the caller answers `unprocessed`.
+# Pinned by tests/stages/test_facts.py against the installed OpenCV in a fresh process.
+CV_SIZE_REFUSAL_FUNC = "validateInputImageSize"
+CV_SIZE_REFUSAL_EXPR = "pixels <= CV_IO_MAX_IMAGE_PIXELS"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,13 +78,10 @@ def configure_process(settings: DecodeSettings) -> None:
 
     pillow_heif.register_heif_opener()
     if "opencv" in settings.decode_fallbacks:
-        import os
-
-        # OpenCV's own pixel guard, set from the same profile value before the module is imported: OpenCV reads the
-        # variable only at import (docs/note/N125).
-        os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(settings.max_image_pixels * 2)
-        import cv2
-
+        # OpenCV's own pixel guard, from the same profile value, is read only when `cv2` is first imported: the guard
+        # module sets it before that import and REFUSES (`OpenCVLimitError`) when `cv2` was loaded earlier without it
+        # (docs/note/N125), never running unguarded.
+        cv2 = load_opencv(opencv_pixel_limit(settings.max_image_pixels), enforce=True)
         cv2.setNumThreads(1)  # the pool already uses one process per core
 
 
@@ -211,7 +220,9 @@ def _features(
     # a hard fact: measured on the decoded image, before any conversion
     flat = features.is_zero_variance(oriented) if raw_flat is None else raw_flat
     rgb, note = features.to_rgb(oriented, settings.thumb_color)
-    resample = Image.Resampling[settings.thumb_resample]
+    resample = Image.Resampling[
+        settings.thumb_resample
+    ]  # the one key of both resizes: working size and thumbnail
     values = features.compute_features(
         rgb,
         bits=settings.phash_bits,
@@ -260,7 +271,17 @@ def _fallbacks(data: bytes, settings: DecodeSettings, calls: int, *, open_failed
                     calls=calls,
                     raw_flat=raw_flat,
                 )
-            if image == "unsupported":
+            if image == CV_TOO_LARGE:
+                # The same status the Pillow path gives an image above twice the limit (`analyse`, the bomb branch). OpenCV
+                # refuses before it reports a size and Pillow cannot read the header of a format it does not know, so
+                # `format`, `width` and `height` stay empty, as when `_header_size` finds no header (docs/note/N125).
+                return Analysis(
+                    FileFacts(TOO_LARGE, None, "opencv", None, None, None, None, None, None, ()),
+                    None,
+                    None,
+                    calls,
+                )
+            if image == CV_UNSUPPORTED:
                 return Analysis(unknown_facts("unprocessed", "decoder_exception"), None, None, calls)
     if open_failed:
         problem = PROBLEM_OPEN_DECLINED if consulted else PROBLEM_OPEN_FAILED
@@ -270,8 +291,10 @@ def _fallbacks(data: bytes, settings: DecodeSettings, calls: int, *, open_failed
 
 def _opencv_decode(data: bytes) -> tuple[Image.Image, bool] | str | None:
     """A Pillow image from OpenCV's decode plus the flatness of OpenCV's own array (a 16-bit image is narrowed to 8
-    bits for the Pillow copy, which would hide a faint image), None when OpenCV cannot decode, "unsupported" for a
-    pixel type this pass does not convert (never a guess)."""
+    bits for the Pillow copy, which would hide a faint image), None when OpenCV answers that it cannot decode (no
+    image returned, nothing raised: no decoder recognises the file), `CV_TOO_LARGE` when OpenCV refused the pixel
+    count, `CV_UNSUPPORTED` for a pixel type this pass does not convert and for any other error OpenCV raised: an
+    exception is not an answer about the file, so it is never a verdict (never a guess)."""
     import cv2
     import numpy as np
 
@@ -279,8 +302,8 @@ def _opencv_decode(data: bytes) -> tuple[Image.Image, bool] | str | None:
         return None
     try:
         arr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
-    except cv2.error:
-        return None
+    except cv2.error as exc:
+        return CV_TOO_LARGE if _is_size_refusal(exc) else CV_UNSUPPORTED
     if arr is None:
         return None
     picture = _array_to_image(arr)
@@ -290,6 +313,17 @@ def _opencv_decode(data: bytes) -> tuple[Image.Image, bool] | str | None:
     return picture, flat
 
 
+def _is_size_refusal(exc: BaseException) -> bool:
+    """True only when OpenCV refused the PIXEL COUNT (`OPENCV_IO_MAX_IMAGE_PIXELS`, set in `configure_process`): the
+    structured `func` (unqualified) and the failed-expression field `err` must both match. The same function also
+    refuses a zero width and a width above OpenCV's cap; those are not the pixel rule and give `unprocessed`, as does
+    an error missing either field or from a build that spells them otherwise (never a verdict from a guess)."""
+    func, expr = getattr(exc, "func", None), getattr(exc, "err", None)
+    if not isinstance(func, str) or not isinstance(expr, str):
+        return False
+    return func.rsplit("::", 1)[-1] == CV_SIZE_REFUSAL_FUNC and expr == CV_SIZE_REFUSAL_EXPR
+
+
 def _array_to_image(arr: Any) -> Image.Image | str:
     import cv2
     import numpy as np
@@ -297,7 +331,7 @@ def _array_to_image(arr: Any) -> Image.Image | str:
     if arr.dtype == np.uint16:
         arr = ((arr.astype(np.uint32) * 255 + 32767) // 65535).astype(np.uint8)
     if arr.dtype != np.uint8:
-        return "unsupported"
+        return CV_UNSUPPORTED
     if arr.ndim == 2:
         return Image.fromarray(arr, "L")
     channels = arr.shape[2]
@@ -307,4 +341,4 @@ def _array_to_image(arr: Any) -> Image.Image | str:
         return Image.fromarray(cv2.cvtColor(arr, cv2.COLOR_BGRA2RGBA), "RGBA")
     if channels == 1:
         return Image.fromarray(arr[:, :, 0], "L")
-    return "unsupported"
+    return CV_UNSUPPORTED

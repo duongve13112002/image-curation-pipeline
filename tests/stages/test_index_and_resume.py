@@ -5,6 +5,7 @@ row (P3-3) and the bounded read of a file that grew after the listing (P4-1). Re
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
@@ -23,9 +24,10 @@ from curation.decode import (
 from curation.decode import run as run_mod
 from curation.decode import shard as shard_mod
 from curation.decode.analyse import Analysis, analyse, unknown_facts
-from curation.decode.listing import Entry
+from curation.decode.index import INDEX_STAGE, OPEN_DIGEST, index_shard_id, is_open_marker, mark_open
+from curation.decode.listing import Entry, list_source, plan_shards
 from curation.decode.reading import ReadResult, read_and_hash
-from curation.storage import Storage
+from curation.storage import ShardWriter, Storage
 
 # ---- the pass index ---------------------------------------------------------------------------------------------------
 
@@ -124,6 +126,226 @@ def test_a_reader_notices_a_shard_replaced_after_the_index_was_written(
             list(read_current_rows(redo, "main"))
     finally:
         redo.close()
+
+
+# ---- D-N1 (T-007a): a reader can never silently get the rows of an older listing -----------------------------------------
+
+
+def add_trailing_shard(inp: Path) -> None:
+    """Four more files that list after everything else: the old shards stay as they are, one new shard is appended."""
+    h.write_tree(inp, {f"d/{i:02d}.png": h.png(30 + i, size=(41 + i, 30)) for i in range(4)})
+
+
+def kill_where(monkeypatch: pytest.MonkeyPatch, when: Callable[[ShardWriter], bool]) -> list[int]:
+    """TEST FAULT INJECTION: the first commit that `when` selects dies before its state file is written, the way a kill
+    does (`KeyboardInterrupt` is a `BaseException`: no cleanup of the attempt runs)."""
+    seen: list[int] = []
+    real = ShardWriter.commit
+
+    def commit(self: ShardWriter) -> Any:
+        if not seen and when(self):
+            seen.append(1)
+            raise KeyboardInterrupt("injected kill before the state file")
+        return real(self)
+
+    monkeypatch.setattr(ShardWriter, "commit", commit)
+    return seen
+
+
+def kill_index_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TEST FAULT INJECTION: the process dies after the last shard commit, before the pass index is written."""
+
+    def killed(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt("injected kill before the index write")
+
+    monkeypatch.setattr(run_mod, "_write_indexes", killed)
+
+
+def marker_commit(w: ShardWriter) -> bool:
+    return w.stage == INDEX_STAGE and w.input_digest == OPEN_DIGEST
+
+
+def new_shard_commit(w: ShardWriter) -> bool:
+    return w.stage == STAGE
+
+
+def final_index_commit(w: ShardWriter) -> bool:
+    return w.stage == INDEX_STAGE and w.input_digest != OPEN_DIGEST
+
+
+def assert_completed(store: Storage, report: Any, expected_files: int) -> None:
+    assert report.indexes == {"main": True}  # the index (re)written: the marker is replaced
+    rows = current_paths(store)
+    assert len(rows) == expected_files and len(set(rows)) == expected_files
+    state = store.read_state(INDEX_STAGE, index_shard_id("main"))
+    assert state is not None and not is_open_marker(state)
+    assert [e.position for e in read_index(store, "main")] == list(range(len(report.shards)))
+
+
+def test_a_pass_killed_after_the_last_shard_commit_and_before_the_index_write_is_never_read_silently(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewer's N1: the change only appends a shard; before T-007a the old index kept being returned."""
+    settings = h.settings_of(h.profile_values(root, inp))
+    eight(inp)
+    h.run_inline(store, settings)
+    assert len(current_paths(store)) == 8
+    add_trailing_shard(inp)
+    kill_index_write(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        h.run_inline(store, settings)
+    monkeypatch.undo()
+    with pytest.raises(
+        IndexStale
+    ):  # the new shard is committed, the index is not: stale, never the 8 old rows
+        list(read_current_rows(store, "main"))
+    with pytest.raises(IndexStale):
+        read_index(store, "main")
+    resumed = h.run_inline(
+        store, settings
+    )  # resume: every shard is done, the index is written and clears the marker
+    assert resumed.skipped == len(resumed.shards) == 3
+    assert_completed(store, resumed, 12)
+
+
+@pytest.mark.parametrize(
+    ("point", "when", "stale"),
+    [
+        ("before_the_marker_state_file", marker_commit, False),  # nothing of this pass is committed yet
+        ("before_the_first_changing_shard_commit", new_shard_commit, True),
+        ("before_the_final_index_state_file", final_index_commit, True),
+    ],
+)
+def test_each_kill_point_between_the_marker_and_the_index_write_is_stale_or_still_true_and_a_resume_completes(
+    root: Path,
+    inp: Path,
+    store: Storage,
+    monkeypatch: pytest.MonkeyPatch,
+    point: str,
+    when: Callable[[ShardWriter], bool],
+    stale: bool,
+) -> None:
+    settings = h.settings_of(h.profile_values(root, inp))
+    eight(inp)
+    first = h.run_inline(store, settings)
+    add_trailing_shard(inp)
+    seen = kill_where(monkeypatch, when)
+    with pytest.raises(KeyboardInterrupt):
+        h.run_inline(store, settings)
+    assert seen == [1]  # the injection fired at the named point
+    monkeypatch.undo()
+    if stale:
+        with pytest.raises(IndexStale):
+            list(read_current_rows(store, "main"))
+    else:
+        # the marker's state file was not written, so the old index is still exactly true: no shard of the new
+        # listing has committed (the marker precedes every changing commit)
+        assert current_paths(store) == [r["relative_path"] for r in read_current_rows(store, "main")]
+        assert len(current_paths(store)) == 8
+        assert {e.shard_id for e in read_index(store, "main")} == {s.shard_id for s in first.shards}
+        spec = settings.sources[0]
+        plans = list(plan_shards(spec.id, list_source(store.input_view(spec.root), spec, settings), 4))
+        assert len(plans) == 3 and store.read_state(STAGE, plans[-1].shard_id) is None
+    resumed = h.run_inline(store, settings)
+    assert_completed(store, resumed, 12)
+
+
+def test_two_changed_shards_on_two_consumer_threads_end_with_one_complete_index(
+    root: Path, inp: Path, store: Storage
+) -> None:
+    settings = h.settings_of(h.profile_values(root, inp))
+    eight(inp)
+    h.run_inline(store, settings)
+    (inp / "b" / "00.png").write_bytes(h.png(98, size=(50, 30)))  # shard 0 redone
+    (inp / "c" / "07.png").write_bytes(
+        h.png(99, size=(51, 30))
+    )  # shard 1 redone, on the other consumer thread
+    changed = h.run_inline(store, settings)
+    assert changed.skipped == 0
+    assert_completed(store, changed, 8)
+
+
+def test_a_rerun_that_changes_nothing_writes_no_marker_and_keeps_the_index_attempt(
+    root: Path, inp: Path, store: Storage
+) -> None:
+    settings = h.settings_of(h.profile_values(root, inp))
+    eight(inp)
+    h.run_inline(store, settings)
+    before = store.read_state(INDEX_STAGE, index_shard_id("main"))
+    assert before is not None
+    again = h.run_inline(store, settings)
+    after = store.read_state(INDEX_STAGE, index_shard_id("main"))
+    assert again.indexes == {"main": False} and after is not None
+    assert after.attempt_id == before.attempt_id  # not even the marker was committed in between
+
+
+def test_the_open_marker_is_written_once_and_never_when_no_index_exists(
+    root: Path, inp: Path, store: Storage
+) -> None:
+    settings = h.settings_of(h.profile_values(root, inp))
+    eight(inp)
+    assert mark_open(store, "sha256:h", "main") is False  # no index yet: a reader gets LookupError anyway
+    h.run_inline(store, settings)
+    assert mark_open(store, "sha256:h", "main") is True
+    assert mark_open(store, "sha256:h", "main") is False  # already open: nothing more is committed
+    with pytest.raises(IndexStale, match="started and did not finish"):
+        read_index(store, "main")
+
+
+# ---- D-N3 (T-007a): the index shard's own leftovers are swept, nothing else -------------------------------------------------
+
+
+def attempt_dirs(store: Storage, stage: str, shard_id: str) -> set[str]:
+    keys = [i.key for page in store.list_pages(f"shards/{shard_id}") for i in page.items]
+    return {k.rsplit("/", 1)[0] for k in keys if f"/{stage}/" in k}
+
+
+def test_superseded_index_attempts_are_swept_and_the_current_one_and_every_decode_shard_stay(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = h.settings_of(h.profile_values(root, inp))
+    eight(inp)
+    h.run_inline(store, settings)
+    add_trailing_shard(inp)
+    second = h.run_inline(store, settings)
+    sid = index_shard_id("main")
+    # young leftovers (the first index, the marker) are kept: a reader may still hold them (`orphan_min_age_s`)
+    assert len(attempt_dirs(store, INDEX_STAGE, sid)) == 3 and "deleted=0" in second.index_notes["main"]
+    (inp / "d" / "03.png").write_bytes(h.png(77, size=(60, 30)))
+    real_time = store.store_time
+    monkeypatch.setattr(
+        store, "store_time", lambda: real_time() + 10_000
+    )  # the store clock moves past the age bound
+    third = h.run_inline(store, settings)
+    current = store.read_state(INDEX_STAGE, sid)
+    assert current is not None
+    assert {d.rsplit("/", 1)[1] for d in attempt_dirs(store, INDEX_STAGE, sid)} == {current.attempt_id}
+    assert "deleted=" in third.index_notes["main"] and not third.index_notes["main"].startswith(
+        "sweep failed"
+    )
+    assert_completed(store, third, 12)  # the swept index is the one the reader follows
+    # decision 107: no decode shard of any cut was deleted (the redone shard's own superseded attempt may go)
+    for s in (*second.shards, *third.shards):
+        state = store.read_state(STAGE, s.shard_id)
+        assert state is not None and store.verify_shard(state).ok
+
+
+def test_an_index_write_that_fails_every_time_still_gets_its_leftovers_swept(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = h.settings_of(h.profile_values(root, inp))
+    eight(inp)
+    sid = index_shard_id("main")
+    real_time = store.store_time
+    monkeypatch.setattr(store, "store_time", lambda: real_time() + 10_000)
+    for _ in range(3):
+        seen = kill_where(monkeypatch, final_index_commit)
+        with pytest.raises(KeyboardInterrupt):
+            h.run_inline(store, settings)
+        assert seen == [1]
+    # each run failed its index write after the data file landed (no state file yet); the sweep that follows every
+    # write attempt, successful or not, removes the unnamed attempt once the (moved) store clock says it is old
+    assert attempt_dirs(store, INDEX_STAGE, sid) == set()
 
 
 # ---- redo of undecided shards ---------------------------------------------------------------------------------------

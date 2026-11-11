@@ -15,8 +15,9 @@ from typing import Any
 from curation.storage import Storage
 
 from . import thumbs
-from .index import IndexEntry, write_index
+from .index import IndexEntry, sweep_index, write_index
 from .listing import ShardPlan, list_source, plan_shards
+from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool
 from .settings import DecodeSettings, ensure_decoders_available
 from .shard import ShardReport, ShardRunner
@@ -34,6 +35,9 @@ class PassReport:
     indexes: dict[str, bool] = field(
         default_factory=dict
     )  # source id -> True when the pass index was (re)written
+    index_notes: dict[str, str] = field(
+        default_factory=dict
+    )  # source id -> outcome of the index shard's sweep
 
     @property
     def skipped(self) -> int:
@@ -66,8 +70,8 @@ def library_versions(settings: DecodeSettings) -> dict[str, str]:
         "libheif": pillow_heif.libheif_version(),
     }
     if "opencv" in settings.decode_fallbacks:
-        import cv2
-
+        # the parent never decodes: `enforce=False`, but if it is the importer the pixel guard is still set
+        cv2 = load_opencv(opencv_pixel_limit(settings.max_image_pixels), enforce=False)
         out["opencv"] = cv2.__version__
     return out
 
@@ -213,9 +217,8 @@ def run_decode_pass(
 
 
 def _write_indexes(store: Storage, settings: DecodeSettings, stage_hash: str, report: PassReport) -> None:
-    """One pass index per source (see `index.py`), written once all shards of the pass have committed."""
-    posix = store.settings.posix
-    wait_s = posix.replace_retries_backoff_s if posix is not None else 0.0
+    """One pass index per source (see `index.py`), written once all shards of the pass have committed. After each
+    write attempt, whatever its outcome, the index shard's own leftovers are swept."""
     by_source: dict[str, list[IndexEntry]] = {spec.id: [] for spec in settings.sources}
     for r in report.shards:
         if r.attempt_id is None:
@@ -224,9 +227,10 @@ def _write_indexes(store: Storage, settings: DecodeSettings, stage_hash: str, re
             IndexEntry(r.source_id, r.position, r.shard_id, r.files, r.input_digest, r.attempt_id)
         )
     for source_id, entries in by_source.items():
-        report.indexes[source_id] = write_index(
-            store, stage_hash, source_id, entries, retries=settings.retry_limit, wait_s=wait_s
-        )
+        try:
+            report.indexes[source_id] = write_index(store, stage_hash, source_id, entries)
+        finally:
+            report.index_notes[source_id] = sweep_index(store, source_id)
 
 
 def join_interruptible(thread: threading.Thread, stop: threading.Event) -> None:
