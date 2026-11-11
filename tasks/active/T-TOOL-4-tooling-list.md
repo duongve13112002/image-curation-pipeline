@@ -31,11 +31,12 @@ None of these blocks the pipeline. Items marked **guard** or **delete** change a
 - C7. T-002 residuals: one P3 in `tools/env_report.py` (see the T-002 review record) and no CI smoke step for it.
 - C8. The worker PreCompact hook rewrites the `AUTO PROGRESS` section of a task file from a reviewer's session when reviewer and developer share a worktree (seen in T-005a).
 - C9. `cli_worker.py`: the job-number lookup (`job_dir.glob`) swallows a listing error.
+- C10. Temp trees a Codex job creates on Windows are owned by the Codex sandbox account (`windows_sandbox: elevated`, `tools/agent-workflow/codex_profiles.json:6`), so the user's account is denied access and only an administrator shell removes them (seen: three pytest base temps of the T-TOOL-1 review; the user removed them by hand on 2026-11-11). The job must leave no temp tree behind: it removes what it created before it ends, or the launcher removes it through the same sandbox identity (assumption to verify in the installed Codex: `codex sandbox` runs as that account). The sandbox mode is not loosened.
 
 ## D. Guards and deletion paths (high-risk part)
 
 - D1. **guard** The shell write guard reads `sed -n "${A},${B}p" file` as a write.
 - D2. **guard** Session-root ancestor links: a link in an ancestor of the session root is not checked (from the T-TOOL-1 review).
 - D3. **delete** `cli_worker.py` and `codex_backend.py` still check a path and then act on the path (check-then-use); move those removals onto the descriptor-anchored operations of `anchored_fs.py`.
-- D4. **delete** `purge_tmp.py` cannot remove a test base temp that holds fixture folders named like protected trees or junctions (`.tmp/pm-bt/*` and the worktree base temps stay in `pending_cleanup`); it needs a safe path for base temps the PM created.
+- D4. **delete** `purge_tmp.py` cannot remove a test base temp that holds fixture folders named like protected trees or junctions (`.tmp/pm-bt/*` and the worktree base temps stay in `pending_cleanup`); it needs a safe path for base temps the PM created. Same class: `git worktree remove` of `tool-fix` unregistered the worktree and then stopped with "Filename too long" inside a base temp, leaving the plain folder `.tmp/worktrees/tool-fix` (long paths must be handled too).
 - D5. **delete** `purge_tmp.py:114-115`: a manifest whose `files` value is a number or `null` ends in a `TypeError` traceback (before any removal); a manifest caught half-written blocks every purge until it is complete (T-TOOL-3 review record, two P4).
