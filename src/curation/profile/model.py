@@ -208,6 +208,17 @@ def build_profile_spec() -> Obj:
             models_dir=Str(kind="project_dir"),
             thumb_long_side=integer(FB, min=1),
             thumb_jpeg_quality=integer(FB, min=1, max=100),
+            # How a non-RGB image becomes the 8-bit RGB working image and thumbnail (T-006/T-007): a representation
+            # choice compared in experiment A8, not a fitted threshold, so it has no sentinel.
+            thumb_color=obj(
+                alpha=enum("composite", "discard"),
+                background_rgb=ListOf(item=integer(min=0, max=255), min_items=3),
+                icc=enum("to_srgb", "ignore"),
+            ),
+            # Encoder choices of the S1 thumbnail and working-size resize (T-006/T-007, experiment A8); the names are
+            # validated by the stage against what the installed Pillow accepts, so the model holds plain text.
+            thumb_resample=text(),
+            thumb_jpeg_subsampling=text(),
         ),
         runtime=obj(
             gpus=Union(options=(enum("auto"), ListOf(item=integer(min=0), min_items=1, unique=True))),
@@ -218,6 +229,8 @@ def build_profile_spec() -> Obj:
             resume=Bool(),
             shard_size=integer(FB, min=1),
             retry_limit=integer(DES, min=0),
+            # a resume redoes a committed decode shard that holds a transient `unprocessed` row (T-006/T-007)
+            redo_undecided_shards=Bool(),
         ),
         storage=obj(
             data_root=Str(kind="location_data", sentinels=(DEP,)),
@@ -274,6 +287,11 @@ def build_profile_spec() -> Obj:
             animated_formats=names(enum("gif", "apng", "webp")),
             other_multi_frame=text(),
             min_side_px=integer(FG, min=1),
+            # per-file decode deadline in seconds: a resource bound, not a fitted threshold
+            decode_time_limit_s=number(min=0, min_open=True),
+            # seconds a spawned decode worker may take to report ready before it is killed (a resource bound)
+            worker_start_timeout_s=number(min=0, min_open=True),
+            max_file_bytes=integer(min=1),  # a larger file is hashed but not decoded (status unprocessed)
         ),
         features=obj(phash_bits=integer(min=1), working_size_long_side=integer(FG, min=1)),
         embedding=obj(

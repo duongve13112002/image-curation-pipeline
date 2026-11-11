@@ -20,8 +20,8 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 
 | Table | Key | Main columns | Written by |
 | --- | --- | --- | --- |
-| `files` | `occurrence_id` | `content_id`, `folder`, `size_bytes`, `format`, `status` (`ok`, `non_image`, `corrupt`, `truncated`, `animated`, `too_large`), `mime_declared`, `magic`, `width`, `height`, `mode`, `n_frames`, `exif_orientation` | S0/S1 |
-| `features` | `content_id` | `phash144`, `blur_lap`, `tenengrad`, `brightness_mean`, `brightness_std`, `entropy`, `zero_variance`, `jpeg_q_est`, `bytes_per_pixel`, `aspect`, `ai_meta_source`, `thumb_shard`, `thumb_offset` | S0/S1 |
+| `files` | `occurrence_id` | `content_id`, `folder`, `size_bytes`, `format`, `status` (`ok`, `non_image`, `corrupt`, `truncated`, `animated`, `too_large`, `unprocessed`), `problem`, `decoder`, `flags[]`, `mime_declared`, `magic`, `width`, `height`, `mode`, `n_frames`, `exif_orientation` (columns and enums below) | S0/S1 |
+| `features` | `content_id` | `phash144`, `blur_lap`, `tenengrad`, `brightness_mean`, `brightness_std`, `entropy`, `zero_variance`, `jpeg_q_est`, `bytes_per_pixel`, `aspect`, `ai_meta_source`, `below_min_side`, `thumb_shard`, `thumb_offset` (columns below) | S0/S1 |
 | `scores` (long) | `content_id`, `signal`, `model_id` | `value`, `extra` (JSON); signals `iqa`, `nsfw_level`, `nudenet`, `watermark_p`, `text_area_ratio`, `image_type`, `ai_detected_p` | S2c |
 | `concepts` | `concept_id` | `keywords[]` (ordered, one or more; each is one tag text), `keywords_source` (`text_file`, `csv`, `folder_name`), `keyword_problems[]` (dropped empty or duplicate pieces, fallbacks taken), `description`, `text_hash`, `health` (`coherence`, `healthy`) | S3 |
 | `concept_stats` | `concept_id`, `model_id` | `median`, `mad` of image-to-concept similarity over all images (for z-scores of any concept) | S3 |
@@ -37,6 +37,33 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 | `labels_gt` | `occurrence_id`, `scenario_id`, `task` | `expected_outcome` (null when gold does not support one), `forbidden_outcomes[]`, `expected_tags[]` (recall target), `known_present_tags[]`, `unknown_tags[]`, `label_certainty` (`gold_exact`, `gold_partial`, `construction_only`), `source_occurrence_id` (gold occurrence the row derives from), `dup_group` (equal-bytes group by SHA-256, null if alone; scored on S4 exact duplicates), `near_dup_group` (an original and its transformed copies, null if none; scored on pHash and SSCD clusters; kept separate because the two stages are scored differently), `mixed_folder` (bool), `label`, `tier` (`gold`, `silver`), `annotator`, `seed`, `split` (`dev`, `test`), `split_group` (keyword component or folder), `split_strategy` (`keyword_components`, `per_folder`) | G |
 | `ground_truth_scenarios` | `scenario_id` | `kind` (scenario name), `instance_index`, `seed`, `config_hash` (of the `ground_truth` block), `gold_fingerprint` (SHA-256 over the gold file listing, the size and the SHA-256 of every file, so a swapped image of equal size changes it), `steps` (JSON: operations with source and destination occurrence ids), `materialise` (`copies`, `manifests`), `root`, `n_rows`, `skipped_reason` (null unless the instance found no structure) | G |
 | `registry` | `run_id` | profile, profile hash, code version, model manifest, stage states | every run |
+
+**Decode-pass columns (T-006/T-007, `src/curation/decode/tables.py`).** One `files` row per listed file, so no image is dropped; one `features` row per `content_id` per shard, only for `status` `ok`. A column unknown for a row is null, never a placeholder.
+
+- `files.status`: `ok` (decoded), `non_image` (no decoder identified the bytes), `corrupt` (identified, unreadable), `truncated` (pixel data ends early, header sound), `animated` (GIF, APNG or WebP with several frames, decision 70), `too_large` (header size above twice `integrity.max_image_pixels`), `unprocessed` (the pass could not decide; never a removal reason, later policy sends it to review, R-001). These are facts; the outcome `invalid` (`CORRUPT`, `TRUNCATED`, `ANIMATED`, ...) is computed later from them.
+- `files.problem` (null or one code): `open_failed` (the identified format's header raised and no fallback decoder was configured), `open_failed_fallback_declined` (the same, and every configured fallback decoder was consulted and declined), `load_failed` (on `corrupt`); `read_failed`, `key_refused`, `over_byte_cap`, `decode_timeout`, `worker_crash`, `decoder_exception` (on `unprocessed`); `icc_unusable` (on `ok`: the embedded profile could not be applied, the image is kept).
+- `files.decoder`: `pillow` or `opencv` (the decoder that produced the pixels or the verdict), null when none ran.
+- `files.flags[]`: a subset of `too_large` (decodable but above `integrity.max_image_pixels`, on the first decoder and on the OpenCV fallback alike) and `multi_frame` (first frame of a non-animated multi-frame format), in that order; empty list when none.
+- `files.folder`: the relative folder of the file (empty for the source root). `files.relative_path` of a name that is not valid UTF-8 is stored with backslash escapes for the invalid bytes.
+- `features.zero_variance`: every pixel of every band of the decoded, oriented image is identical, measured in the image's own mode before any conversion; an alpha band counts, and 16-bit, 32-bit integer and float modes use their raw values. It does not depend on `paths.thumb_color`.
+- `features.below_min_side`: the smaller side is below `integrity.min_side_px`; null while that key holds a `fit_from_*` sentinel.
+- `features.thumb_shard` is `<shard id>/<tar file name>` of the stage `decode`; `thumb_offset` is the byte offset of the 512-byte tar header of the member `<content hex>.jpg` ([N123](../docs/note/N123-thumbnail-tar-shards.md)). Read back with `curation.decode.read_thumbnail`.
+- Profile keys added for the pass: `paths.thumb_color` (`alpha`, `background_rgb`, `icc`: a representation choice, not a fitted threshold), `paths.thumb_resample` (a `PIL.Image.Resampling` member name, upper case; thumbnail and working-size resize) and `paths.thumb_jpeg_subsampling` (`4:4:4`, `4:2:2`, `4:2:0`), all three in the stage hash; `integrity.decode_time_limit_s`, `integrity.max_file_bytes` and `integrity.worker_start_timeout_s` (resource bounds, not in the stage hash); `runtime.redo_undecided_shards` (bool, not in the stage hash; [execution](../docs/execution.md#resume)).
+
+### Decode pass index
+
+Table `decode_index` (one file `pass_index.parquet` per source, stage `decode_index`, shard id `shard_id_for(source_id, "decode-pass-index")`; written through the storage layer after every decode shard of the source has committed and only when the pass had no error; code `src/curation/decode/index.py`). One row per current shard, in listing order:
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `source_id` | string | the source |
+| `position` | int64 | order of the shard in the source's listing |
+| `shard_id` | string | the decode shard that is current for this stage hash and listing |
+| `files` | int64 | number of `files` rows (occurrences) in that shard |
+| `input_digest` | string | the shard's input digest |
+| `attempt_id` | string | the committed attempt of that shard's state file |
+
+A reader calls `curation.decode.read_index` for the entries and `read_current_rows` for exactly one `files` row per listed occurrence; the latter raises `IndexStale` when a listed shard's committed attempt no longer matches. Shards of an older listing stay on storage and are not listed. With no index (a failed or interrupted pass) a reader must not assume the shards on storage are the current ones.
 
 **Row encoding of `labels_gt` (ground-truth builder).** `occurrence_id` and `source_occurrence_id` are structs `{source_id, relative_path}`. A scenario file has `source_id` = its `scenario_id` (the pilot profile names the source after it); a gold file has the literal `gold` and its path below the gold root. Builder rows have `task` = `concept`, `tier` = `gold` (`label_certainty` carries the difference), `annotator` = `user` for every image row (a transformed copy keeps `user` because its tags are the user's; `label_certainty` = `construction_only` marks it as built) or `builder` for side-file rows, and `label` null. Rows are sorted by key. A side file copied into a scenario has `expected_outcome` = `non_image`, empty tag sets and `construction_only`; concept files (`info.txt`, the mapping CSV) have no row.
 

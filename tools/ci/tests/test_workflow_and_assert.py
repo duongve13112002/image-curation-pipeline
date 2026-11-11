@@ -89,6 +89,7 @@ def test_tests_run_through_the_slot_limiter(workflow: dict[Any, Any]) -> None:
     assert sorted(r.split()[-1] for r in pytest_steps) == [
         "tests/ground_truth",
         "tests/profile",
+        "tests/stages",
         "tests/storage",
         "tools/agent-workflow/tests",
         "tools/ci/tests",

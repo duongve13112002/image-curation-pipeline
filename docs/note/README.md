@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts: assumption 9, documented 84, source-verified 9, experiment 4.
+Counts: assumption 9, documented 85, source-verified 9, experiment 12.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -122,3 +122,9 @@ Counts: assumption 9, documented 84, source-verified 9, experiment 4.
 | N112 | [Python `random`: what a seed guarantees across versions](N112-python-random-reproducibility.md) | documented, experiment | src/curation/ground_truth/rng.py |
 | N113 | [Pillow 13.0.0: header sniff, metadata on save, modes, determinism, wheels](N113-pillow-13-save-behaviour.md) | experiment, source-verified | src/curation/ground_truth/transforms.py, requirements-cpu.txt |
 | N114 | [Reading and copying gold files without changing them](N114-reading-gold-without-changing-it.md) | experiment, assumption | src/curation/ground_truth/gold.py |
+| N120 | [Pillow 13.0.0 decode behaviour](N120-pillow-13-decode-behaviour.md) | experiment | src/curation/decode/analyse.py, S0 |
+| N121 | [Pillow mode conversions: 16-bit clipping, hidden colour under alpha](N121-pillow-mode-conversion-clipping.md) | experiment | src/curation/decode/features.py, S1 |
+| N122 | [Fallback decoders: OpenCV works, libvips does not](N122-libvips-wheels.md) | experiment, assumption | requirements-cpu.txt, src/curation/decode/settings.py |
+| N123 | [Thumbnail shards: ustar tar, member offsets, ranged read-back](N123-thumbnail-tar-shards.md) | experiment | src/curation/decode/thumbs.py, shard.py |
+| N124 | [Decode determinism and worker-pool lifecycle](N124-decode-determinism-and-pool-lifecycle.md) | experiment | src/curation/decode/features.py, pool.py, run.py |
+| N125 | [OpenCV pixel guard: `OPENCV_IO_MAX_IMAGE_PIXELS` is read at import](N125-opencv-pixel-guard-env.md) | experiment | src/curation/decode/analyse.py |

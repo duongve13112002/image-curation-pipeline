@@ -31,6 +31,9 @@ paths:
   models_dir: models
   thumb_long_side: fit_from_bench        # start 640 [A], experiment A8
   thumb_jpeg_quality: fit_from_bench     # start 95 [A]
+  thumb_color: {alpha: composite, background_rgb: [255, 255, 255], icc: ignore}   # non-RGB to the 8-bit RGB working image; a representation choice compared in experiment A8, not a fitted threshold; alpha: composite | discard; icc: to_srgb | ignore
+  thumb_resample: BILINEAR               # resize filter of the thumbnail AND the working size: a name of PIL.Image.Resampling (NEAREST, BOX, BILINEAR, HAMMING, BICUBIC, LANCZOS); an experiment variable of A8
+  thumb_jpeg_subsampling: "4:2:0"        # JPEG chroma subsampling of the thumbnail: "4:4:4" | "4:2:2" | "4:2:0" (quoted: YAML would read 4:2:0 as a number); an experiment variable of A8
 
 runtime:                                 # R-033: no fixed hardware
   gpus: auto                             # auto, or a list of GPU ids
@@ -41,6 +44,7 @@ runtime:                                 # R-033: no fixed hardware
   resume: true                           # docs/execution.md#resume
   shard_size: fit_from_bench             # occurrences per shard
   retry_limit: design_required
+  redo_undecided_shards: true            # a resume redoes a decode shard that holds an unprocessed row with problem read_failed, worker_crash or decode_timeout; false keeps such a shard as committed (PM decision pending review)
 
 storage:                                 # decision 60, docs/storage-backends.md
   data_root: data                        # decision 56: inside the repository (Git-ignored) by default; any path or s3:// URI
@@ -64,10 +68,13 @@ storage:                                 # decision 60, docs/storage-backends.md
 
 integrity:                               # hard reasons, technical facts (R-003)
   max_image_pixels: 89478485             # Pillow's decompression-bomb default, N050 (protocol-bound)
-  decode_fallbacks: [vips, opencv]
+  decode_fallbacks: [opencv]             # vips | opencv, tried in order for files Pillow cannot identify; vips has no binary wheel that works (docs/note/N122) and is refused at start
   animated_formats: [gif, apng, webp]    # decision 70: several frames in these = ANIMATED (invalid)
   other_multi_frame: first_frame_and_flag   # MPO, TIFF, HEIC bursts: flag multi_frame
   min_side_px: fit_from_gt               # below = TOO_SMALL (invalid); start 32 [A]
+  decode_time_limit_s: 30                # per-file decode deadline; the worker is killed and the file is recorded unprocessed/decode_timeout (resource bound, PM decision pending review)
+  worker_start_timeout_s: 60             # a spawned decode worker that is not ready within this time is killed and counts as a startup failure (resource bound, not in the stage hash)
+  max_file_bytes: 268435456             # a larger file is stream-hashed, not decoded (unprocessed/over_byte_cap); bounds memory per worker (PM decision pending review)
 
 features:
   phash_bits: 144                        # N001
