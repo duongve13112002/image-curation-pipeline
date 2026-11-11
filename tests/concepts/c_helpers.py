@@ -77,6 +77,25 @@ def tree_files() -> dict[str, bytes]:
     return files
 
 
+def multi_files() -> dict[str, bytes]:
+    """A second, tiny tree for QA round 1: one identical file in two folders (`a/p2.jpg` and `b/p1.jpg`, which sort next
+    to each other, so the decode pass of 4 files puts both in one shard), keywords of two concepts from the mapping CSV
+    (`Alpha` is shared by folders a and b, so one keyword text has two homes) and two folders named by their folder name.
+    Four concepts, eight files, seven distinct contents."""
+    shared = tinted_jpeg((200, 60, 60), 201)
+    return {
+        "a/p1.jpg": tinted_jpeg((30, 60, 220), 202),
+        "a/p2.jpg": shared,
+        "b/p1.jpg": shared,
+        "b/p2.jpg": tinted_jpeg((220, 200, 40), 203),
+        "c/p1.jpg": tinted_jpeg((40, 200, 60), 204),
+        "c/p2.jpg": tinted_jpeg((60, 220, 80), 205),
+        "d/p1.jpg": tinted_jpeg((150, 40, 180), 206),
+        "d/p2.jpg": tinted_jpeg((170, 60, 160), 207),
+        "mapping.csv": b"folder,name,description\na,Alpha | Beta,first folder\nb,Gamma | Delta | Alpha,\n",
+    }
+
+
 # ---- model doubles -------------------------------------------------------------------------------------------
 class ClusterVision:
     """S2 double of the image tower: a fixed projection of the image's mean colour, so images of one folder agree."""
@@ -106,9 +125,12 @@ class TextDouble:
 
     labels: tuple[str, ...] | None = None
 
-    def __init__(self, spec: ModelSpec, table: tuple[tuple[str, tuple[float, ...]], ...]) -> None:
+    def __init__(
+        self, spec: ModelSpec, table: tuple[tuple[str, tuple[float, ...]], ...], peak_mb: float | None = None
+    ) -> None:
         self._spec = spec
         self._table = dict(table)
+        self._peak_mb = peak_mb  # what `peak_vram_mb` reports (None: a CPU-like adapter)
         self.calls: list[list[str]] = []
 
     def load(self, files: Mapping[str, Path], device: str) -> None:
@@ -131,26 +153,32 @@ class TextDouble:
         return np.asarray(rows, dtype=np.float32), np.asarray([len(t) > TEXT_LIMIT for t in texts])
 
     def peak_vram_mb(self) -> float | None:
-        return None
+        return self._peak_mb
 
     def unload(self) -> None:
         return None
 
 
 def make_adapter(
-    plan: FaultPlan, table: tuple[tuple[str, tuple[float, ...]], ...], spec: ModelSpec
+    plan: FaultPlan,
+    table: tuple[tuple[str, tuple[float, ...]], ...],
+    text_peak_mb: float | None,
+    spec: ModelSpec,
 ) -> ModelAdapter:
     if spec.adapter == "siglip2_vision":
         return ClusterVision(spec)
     if spec.adapter == "siglip2_text":
-        return TextDouble(spec, table)
+        return TextDouble(spec, table, text_peak_mb)
     return DoubleAdapter(spec, plan)
 
 
-def factory_for(plan: FaultPlan, table: Mapping[str, Sequence[float]] | None = None) -> AdapterFactory:
-    """Picklable (a `functools.partial` of a module-level function and frozen values)."""
+def factory_for(
+    plan: FaultPlan, table: Mapping[str, Sequence[float]] | None = None, text_peak_mb: float | None = None
+) -> AdapterFactory:
+    """Picklable (a `functools.partial` of a module-level function and frozen values). `text_peak_mb` is the peak VRAM
+    the text double reports."""
     frozen = tuple(sorted((k, tuple(v)) for k, v in (table or {}).items()))
-    return functools.partial(make_adapter, plan, frozen)
+    return functools.partial(make_adapter, plan, frozen, text_peak_mb)
 
 
 # ---- the labelled thread launcher ------------------------------------------------------------------------------

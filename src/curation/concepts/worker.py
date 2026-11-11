@@ -118,15 +118,18 @@ def _handle(
     settings = args.settings
     if isinstance(task, TextTask):
         adapter: TextEncoder = host.use(settings.models())[settings.text.model_id]  # type: ignore[assignment]
+        budget_mb = settings.gpu.vram_budget_gb * 1024 if args.compute == "gpu" else None
         result = run_text_task(
-            store, settings, task.shard_id, task.digest, task.stage_hash, task.rows, adapter
+            store,
+            settings,
+            task.shard_id,
+            task.digest,
+            task.stage_hash,
+            task.rows,
+            adapter,
+            peak_mb=host.peak_vram_mb,
+            budget_mb=budget_mb,
         )
-        peak = host.peak_vram_mb()
-        if args.compute == "gpu" and peak is not None and peak > settings.gpu.vram_budget_gb * 1024:
-            raise VramBudgetExceeded(
-                f"text encoding: peak {peak:.0f} MiB is above runtime.vram_budget_gb; correct models.{settings.text.model_id}.vram_gb"
-            )
-        result.peak_vram_mb = peak
         host.close()  # the text tower is not needed again in this process: free the device at once
         return result
     ctx = task.ctx

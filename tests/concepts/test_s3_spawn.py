@@ -35,6 +35,9 @@ class RecordingLauncher(ProcessLauncher):
 
 
 def _run(p: Project, launcher: WorkerLauncher, **overrides: Any) -> Any:
+    # teardown kills a worker that has not left `worker_stop_s` after the stop message, and a killed worker has a
+    # non-zero exit code: a generous value keeps "every process exited 0" true on a very slow runner (QA round 1)
+    overrides.setdefault("concepts.run.worker_stop_s", 60)
     return run_concepts(
         p.store,
         p.settings(**overrides),

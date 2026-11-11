@@ -125,7 +125,7 @@ KEYWORD_SCORES_SCHEMA = pa.schema(
         pa.field("model_id", S, nullable=False),
         pa.field("score", pa.float32(), nullable=False),
         pa.field("z", pa.float32()),
-        pa.field("rank", pa.int32(), nullable=False),  # 1-based among the run's distinct keyword texts
+        pa.field("rank", pa.int32(), nullable=False),  # 1-based among the source's distinct keyword texts
         pa.field("stage_hash", S, nullable=False),
     ]
 )

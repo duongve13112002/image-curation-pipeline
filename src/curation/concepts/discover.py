@@ -313,6 +313,9 @@ def discover(
                 raise ConceptsInputError(
                     f"the concept CSV {csv_key!r} cannot be read: {exc.__class__.__name__}: {exc}"
                 ) from exc
+    # Both maps hold the CSV cell as written (normalised): the path method compares the cell with the folder's path, the
+    # leaf method compares the same cell with the folder's leaf name (a row naming just `rex`). Whether a path-valued cell
+    # should also match by its own leaf is not decided by the documents (S3 doc, `csv_match`); QA question T-009 round 1.
     by_path: dict[str, list[CsvRow]] = defaultdict(list)
     by_leaf: dict[str, list[CsvRow]] = defaultdict(list)
     for csv_row in csv_rows:

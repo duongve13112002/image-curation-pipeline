@@ -5,14 +5,14 @@ committed through the storage layer (state file last) and a finished one is skip
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import numpy as np
 import pyarrow as pa
 
-from curation.gpu_pass.errors import ModelContractError
+from curation.gpu_pass.errors import ModelContractError, VramBudgetExceeded
 from curation.storage import Storage, StorageError
 
 from .errors import ConceptsStale
@@ -133,7 +133,11 @@ def run_text_task(
     stage_hash: str,
     rows: Sequence[QueryRow],
     adapter: TextEncoder,
+    peak_mb: Callable[[], float | None] | None = None,
+    budget_mb: float | None = None,
 ) -> TaskResult:
+    """Encode and commit the concept texts. `budget_mb` (GPU runs only) is checked against the measured peak BEFORE the
+    commit, as S2 does: an over-budget encoding is never committed, so a rerun cannot accept it silently."""
     result = TaskResult(shard, "text")
     if store.resume_check(STAGE_TEXT, shard, stage_hash, digest).done:
         result.skipped = True
@@ -141,6 +145,13 @@ def run_text_task(
     vectors, truncated = encode_rows(
         adapter, rows, settings.text.batch_size, int(settings.text.output_dim or 0)
     )
+    peak = peak_mb() if peak_mb is not None else None
+    if budget_mb is not None and peak is not None and peak > budget_mb:
+        raise VramBudgetExceeded(
+            f"text encoding: peak {peak:.0f} MiB is above runtime.vram_budget_gb ({budget_mb:.0f} MiB); "
+            f"correct models.{settings.text.model_id}.vram_gb"
+        )
+    result.peak_vram_mb = peak
     table = text_shard_tables(rows, vectors, truncated, settings.text.model_ref, stage_hash)
     result.attempt_id, result.sweep_note = commit_shard(
         store, STAGE_TEXT, shard, stage_hash, digest, {FILE_TEXT: table}
@@ -344,8 +355,10 @@ def _wanted_concepts(own: Sequence[int], topk: np.ndarray, inputs: ScoringInputs
     """Concepts whose keywords are scored for one image: its own concepts (all their keywords) and every top-K concept
     that has several keywords (contracts/README.md, `keyword_scores`)."""
     wanted = list(own)
+    seen = set(wanted)
     for c in topk.tolist():
-        if c not in wanted and len(inputs.concepts.keywords[c]) > 1:
+        if c not in seen and len(inputs.concepts.keywords[c]) > 1:
+            seen.add(c)
             wanted.append(c)
     return wanted
 
