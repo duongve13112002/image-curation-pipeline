@@ -86,7 +86,14 @@ def test_tests_run_through_the_slot_limiter(workflow: dict[Any, Any]) -> None:
     pytest_steps = [r for r in runs if "pytest" in r]
     assert all(r.startswith("python -B tools/agent-workflow/test_slot.py -- ") for r in pytest_steps)
     # The whole suite (decision 77): each test tree once, the last argument of its step.
-    assert sorted(r.split()[-1] for r in pytest_steps) == [
+    trees = sorted(r.split()[-1] for r in pytest_steps)
+    # Every directory under tests/ that holds a test module has its step: a new tree cannot be left out of CI.
+    found = sorted(
+        {p.parent.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests").glob("*/test_*.py")}
+    )
+    assert [t for t in trees if t.startswith("tests/")] == found
+    assert trees == [
+        "tests/concepts",
         "tests/dedup",
         "tests/gpu_pass",
         "tests/ground_truth",

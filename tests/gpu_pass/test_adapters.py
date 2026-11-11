@@ -54,6 +54,7 @@ def test_the_factory_builds_the_class_of_the_registry_kind_without_loading_anyth
         "torchscript_descriptor",
         "hf_image_classifier",
         "pyiqa_metric",
+        "siglip2_text",  # S3's text tower of the main embedding checkpoint
     }
 
 

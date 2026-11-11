@@ -1,0 +1,188 @@
+"""Arrow schemas and row building for the tables of S3 (contracts/README.md, "S3 tables"). Column order, types and
+nullability are fixed here so a table written by two runs has the same bytes. A value unknown for a row is null, never a
+placeholder: a z-score without a scale, a leave-one-out cosine of a one-content folder, a coherence while the profile's
+rank fraction is still a sentinel."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+
+# protocol-bound: file names inside a shard, and the stage names (`registry/state/<stage>/<shard>.json`)
+STAGE_TEXT = "concept_text"
+STAGE_CONCEPTS = "concepts"
+STAGE_STATS = "concept_stats"
+STAGE_SCORES = "concept_scores"
+STAGE_HEALTH = "concept_health"
+FILE_CONCEPTS = "concepts.parquet"
+FILE_PROTOTYPES = "concept_prototypes.parquet"
+FILE_REPORT = "concept_report.json"
+FILE_TEXT = "concept_text.parquet"
+FILE_CONCEPT_STATS = "concept_stats.parquet"
+FILE_KEYWORD_STATS = "keyword_stats.parquet"
+FILE_SCORES = "concept_scores.parquet"
+FILE_KEYWORD_SCORES = "keyword_scores.parquet"
+FILE_HEALTH = "folder_health.parquet"
+SPACE_CONCEPT = "concept"  # statistics block spaces: composite concept scores, or distinct keyword texts
+SPACE_KEYWORD = "keyword"
+
+S = pa.string()
+CONCEPTS_SCHEMA = pa.schema(
+    [
+        pa.field("concept_ordinal", pa.int32(), nullable=False),
+        pa.field("source_id", S, nullable=False),
+        pa.field("folder", S, nullable=False),
+        pa.field("folder_name", S, nullable=False),
+        pa.field("keywords", pa.list_(S), nullable=False),
+        pa.field("keywords_source", S, nullable=False),
+        pa.field("keyword_problems", pa.list_(S), nullable=False),
+        pa.field("description", S),  # null when the folder has none (a folder-name concept)
+        pa.field("n_files", pa.int64(), nullable=False),
+        pa.field("text_hash", S, nullable=False),
+        pa.field("query_truncated", pa.bool_(), nullable=False),
+        pa.field("model_id", S, nullable=False),
+        pa.field("text_model_id", S, nullable=False),
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
+
+
+def text_schema(dim: int) -> pa.Schema:
+    return pa.schema(
+        [
+            pa.field("concept_ordinal", pa.int32()),  # null for a keyword text, which several folders share
+            pa.field("kind", S, nullable=False),  # name, name_and_description or keyword
+            pa.field("text", S, nullable=False),
+            pa.field("text_hash", S, nullable=False),
+            pa.field("vector", pa.list_(pa.float32(), dim), nullable=False),
+            pa.field("truncated", pa.bool_(), nullable=False),
+            pa.field("text_model_id", S, nullable=False),
+            pa.field("stage_hash", S, nullable=False),
+        ]
+    )
+
+
+def prototype_schema(dim: int) -> pa.Schema:
+    return pa.schema(
+        [
+            pa.field("concept_ordinal", pa.int32(), nullable=False),
+            pa.field("n_images", pa.int64(), nullable=False),  # distinct contents with an embedding
+            pa.field(
+                "vector_sum", pa.list_(pa.float64(), dim), nullable=False
+            ),  # float64: a float32 sum of 1e5 vectors loses the leave-one-out
+            pa.field("model_id", S, nullable=False),
+            pa.field("stage_hash", S, nullable=False),
+        ]
+    )
+
+
+CONCEPT_STATS_SCHEMA = pa.schema(
+    [
+        pa.field("concept_ordinal", pa.int32(), nullable=False),
+        pa.field("median", pa.float64(), nullable=False),
+        pa.field("mad", pa.float64(), nullable=False),  # raw median absolute deviation (no scale factor)
+        pa.field("n_images", pa.int64(), nullable=False),
+        pa.field("model_id", S, nullable=False),
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
+KEYWORD_STATS_SCHEMA = pa.schema(
+    [
+        pa.field("text_hash", S, nullable=False),
+        pa.field("median", pa.float64(), nullable=False),
+        pa.field("mad", pa.float64(), nullable=False),
+        pa.field("n_images", pa.int64(), nullable=False),
+        pa.field("model_id", S, nullable=False),
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
+SCORES_SCHEMA = pa.schema(
+    [
+        pa.field("content_id", S, nullable=False),
+        pa.field("model_id", S, nullable=False),
+        pa.field("topk_concept_ids", pa.list_(pa.int32()), nullable=False),
+        pa.field("topk_scores", pa.list_(pa.float32()), nullable=False),
+        pa.field(
+            "topk_z", pa.list_(pa.float32()), nullable=False
+        ),  # an element is null when that concept's MAD is 0
+        pa.field("own_concept_ids", pa.list_(pa.int32()), nullable=False),
+        pa.field("own_scores", pa.list_(pa.float32()), nullable=False),
+        pa.field("own_z", pa.list_(pa.float32()), nullable=False),
+        pa.field("own_rank", pa.list_(pa.int32()), nullable=False),  # 1-based among all concepts
+        pa.field("own_margin", pa.list_(pa.float32()), nullable=False),  # null for the last concept
+        pa.field("proto_cos_own", pa.list_(pa.float32()), nullable=False),  # null for a one-content folder
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
+KEYWORD_SCORES_SCHEMA = pa.schema(
+    [
+        pa.field("content_id", S, nullable=False),
+        pa.field("concept_ordinal", pa.int32(), nullable=False),
+        pa.field("keyword_index", pa.int32(), nullable=False),
+        pa.field("model_id", S, nullable=False),
+        pa.field("score", pa.float32(), nullable=False),
+        pa.field("z", pa.float32()),
+        pa.field("rank", pa.int32(), nullable=False),  # 1-based among the source's distinct keyword texts
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
+HEALTH_SCHEMA = pa.schema(
+    [
+        pa.field("concept_ordinal", pa.int32(), nullable=False),
+        pa.field("n_scored", pa.int64(), nullable=False),
+        pa.field(
+            "n_coherent", pa.int64()
+        ),  # null while concepts.health.coherence_rank_fraction is a sentinel
+        pa.field("coherence", pa.float64()),
+        pa.field("healthy", pa.bool_()),  # null while the fraction or min_coherence is a sentinel
+        pa.field("model_id", S, nullable=False),
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
+
+
+def nullable_floats(values: np.ndarray) -> list[float | None]:
+    """A float row as a list with None for NaN (the null rule)."""
+    return [None if v != v else float(v) for v in values]
+
+
+def _fixed(values: np.ndarray, dtype: Any, dim: int) -> pa.Array:
+    flat = pa.array(np.ascontiguousarray(values, dtype=dtype).reshape(-1))
+    return pa.FixedSizeListArray.from_arrays(flat, dim)
+
+
+def text_table(rows: Sequence[dict[str, Any]], vectors: np.ndarray, dim: int) -> pa.Table:
+    cols: dict[str, Any] = {f.name: [r[f.name] for r in rows] for f in text_schema(dim) if f.name != "vector"}
+    cols["vector"] = (
+        _fixed(vectors, np.float32, dim) if len(rows) else pa.array([], pa.list_(pa.float32(), dim))
+    )
+    return pa.table({f.name: cols[f.name] for f in text_schema(dim)}, schema=text_schema(dim))
+
+
+def prototype_table(
+    ordinals: Sequence[int], counts: Sequence[int], sums: np.ndarray, model_id: str, stage_hash: str
+) -> pa.Table:
+    dim = int(sums.shape[1]) if sums.ndim == 2 else 0
+    n = len(ordinals)
+    return pa.table(
+        {
+            "concept_ordinal": pa.array(list(ordinals), pa.int32()),
+            "n_images": pa.array(list(counts), pa.int64()),
+            "vector_sum": _fixed(sums, np.float64, dim) if n else pa.array([], pa.list_(pa.float64(), dim)),
+            "model_id": [model_id] * n,
+            "stage_hash": [stage_hash] * n,
+        },
+        schema=prototype_schema(dim),
+    )
+
+
+def vectors_of(column: pa.ChunkedArray | pa.Array, dim: int, dtype: Any = np.float32) -> np.ndarray:
+    """A fixed-size list column (float16, float32 or float64) as a matrix `(rows, dim)` of `dtype`."""
+    arr = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+    if len(arr) == 0:
+        return np.zeros((0, dim), dtype)
+    flat = arr.flatten().to_numpy(zero_copy_only=False)
+    return np.asarray(flat, dtype=dtype).reshape(len(arr), dim)

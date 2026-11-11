@@ -57,7 +57,7 @@ class PassReport:
 
 
 @dataclass
-class _Worker:
+class Worker:
     handle: WorkerHandle
     jobs: Any
 
@@ -122,7 +122,7 @@ def run_gpu_pass(
         chosen = [None] * min(settings.cpu_processes, len(pending))
     the_launcher = launcher or ProcessLauncher()
     results = the_launcher.new_queue()
-    workers: dict[int, _Worker] = {}
+    workers: dict[int, Worker] = {}
     primary: BaseException | None = None
     try:
         for wid, device in enumerate(chosen):
@@ -139,15 +139,15 @@ def run_gpu_pass(
                 adapter_factory,
             )
             handle = the_launcher.start(args, jobs_q, results)
-            workers[wid] = _Worker(handle, jobs_q)
+            workers[wid] = Worker(handle, jobs_q)
             if handle.pid is not None:
                 report.pids.append(handle.pid)
-        _drive(pending, settings.retry_limit, settings.shard_timeout_s, workers, results, report, clock)
+        drive(pending, settings.retry_limit, settings.shard_timeout_s, workers, results, report, clock)
     except BaseException as exc:
         primary = exc
         raise
     finally:
-        _teardown(workers, results, the_launcher, settings.worker_stop_s, report)
+        teardown(workers, results, the_launcher, settings.worker_stop_s, report)
         if (
             settings.compute == "gpu"
             and check.after_must_match_baseline
@@ -172,11 +172,11 @@ def run_gpu_pass(
     return report
 
 
-def _drive(
+def drive(
     jobs: list[ShardJob],
     retry_limit: int,
     shard_timeout_s: float,
-    workers: dict[int, _Worker],
+    workers: dict[int, Worker],
     results: Any,
     report: PassReport,
     clock: Callable[[], float],
@@ -275,8 +275,8 @@ def _drive(
             return
 
 
-def _teardown(
-    workers: dict[int, _Worker],
+def teardown(
+    workers: dict[int, Worker],
     results: Any,
     launcher: WorkerLauncher,
     stop_s: float,

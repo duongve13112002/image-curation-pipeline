@@ -150,6 +150,10 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),  # the artifact registry; S3 reads the text tower of the main embedding
     ReadRule("gpu_pass.**", ("S2",)),
     ReadRule("concepts.top_k", ("S3", "S6")),
+    ReadRule("concepts.text_model", ("S3",)),
+    ReadRule("concepts.query_text.**", ("S3",)),
+    ReadRule("concepts.stats.**", ("S3",)),
+    ReadRule("concepts.run.**", ("S3",)),
     ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score",), pending=_PEND_S3),
     ReadRule("concepts.tree.**", ("S3",)),
     ReadRule("concepts.max_tags", ("S8",)),

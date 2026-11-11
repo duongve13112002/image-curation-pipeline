@@ -63,7 +63,11 @@ GPU_ADAPTERS: tuple[str, ...] = (
     "torchscript_descriptor",
     "hf_image_classifier",
     "pyiqa_metric",
+    "siglip2_text",  # S3 (T-009): the text tower of the main embedding artifact, one embedding space with `siglip2_vision`
 )
+# protocol-bound: the query texts S3 can build for a concept (docs/stages/S3-concept-scores.md): its keywords joined, or
+# its keywords joined with its description.
+CONCEPT_QUERY_KINDS: tuple[str, ...] = ("name", "name_and_description")
 # protocol-bound: where the files of a registry entry come from when they must be downloaded (decision 122): a
 # Hugging Face repository at a pinned revision, or one pinned URL (a file the authors publish outside the hub).
 GPU_SOURCES: tuple[str, ...] = ("huggingface", "url")

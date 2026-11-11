@@ -31,6 +31,7 @@ models:
   # so that the smoke can run before a measurement exists. They are resource declarations, not thresholds; the smoke records the
   # measured peak (gpu_meta.json) and the measured values replace these. Only the five downloaded models are listed.
   siglip2-so400m: {batch_size: 16, vram_gb: 2.0}
+  siglip2-so400m-text: {batch_size: 64, vram_gb: 2.0}   # S3 text tower (T-009): same smoke-value status as the entries around it
   sscd-disc-mixup: {batch_size: 16, vram_gb: 0.5}
   topiq-nr: {batch_size: 16, vram_gb: 1.0}          # ResNet-50 CFANet at the thumbnails' native size, fp32 (about 0.2 GB of weights); the value is a guess until the smoke measures it
   freepik-nsfw: {batch_size: 16, vram_gb: 1.0}
@@ -49,6 +50,10 @@ gpu_pass:
   worker_stop_s: 30                      # smoke-run resource bound
   heads:
     iqa: {enabled: true, model: topiq-nr}   # decision 130: on by default; `enabled: false` skips loading the model, or point `model` at another pyiqa_metric entry
+
+concepts:
+  stats: {host_memory_gb: 4.0}           # smoke-run resource bound
+  run: {shard_timeout_s: 900, worker_stop_s: 30}   # smoke-run resource bounds
 
 storage:
   data_root: data

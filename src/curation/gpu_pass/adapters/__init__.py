@@ -44,6 +44,7 @@ AdapterFactory = Callable[[ModelSpec], ModelAdapter]
 # lazily; a kind whose module is missing raises a clear error instead of guessing another loader.
 ADAPTER_CLASSES: dict[str, tuple[str, str]] = {
     "siglip2_vision": ("siglip2", "Siglip2VisionAdapter"),
+    "siglip2_text": ("siglip2_text", "Siglip2TextAdapter"),
     "torchscript_descriptor": ("sscd", "SscdAdapter"),
     "hf_image_classifier": ("hf_classifier", "HfImageClassifierAdapter"),
     "pyiqa_metric": ("pyiqa_metric", "PyiqaMetricAdapter"),
