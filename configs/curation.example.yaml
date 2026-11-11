@@ -200,7 +200,8 @@ dedup:
   candidate_search:
     method: faiss                        # the approximate engine (needs the `faiss` package; refused when absent)
     compute: gpu                         # gpu (runtime.gpus) or cpu; cpu is an explicit choice, never a fallback
-    k: fit_from_bench                    # neighbours per query
+    k: fit_from_bench                    # embedding channel: neighbours per query (the GPU index is asked for k + 1)
+    hash_k: fit_from_bench               # hash channel: nearest hash neighbours kept per query (same bound as k, fitted by the same benchmark); queries with more are counted as hash_saturated
     exact_below_occurrences: fit_from_bench
     block_rows: fit_from_bench           # query rows per block = shard of the pairs phase
     hash_chunks: fit_from_bench          # multi-index hashing substrings (exact for any value, N134)

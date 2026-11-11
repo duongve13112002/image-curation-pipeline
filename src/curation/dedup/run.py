@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,7 +28,15 @@ from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
 
 from .centering import corpus_mean
-from .clusters import G_DISSOLVED, G_KEPT, G_SPLIT, Thresholds, cluster, cluster_ids, edge_masks
+from .clusters import (
+    G_DISSOLVED,
+    G_KEPT,
+    G_SPLIT,
+    Thresholds,
+    cluster_from_labels,
+    cluster_ids,
+    edge_masks,
+)
 from .corpus import ABSENT, DEGENERATE, Corpus, InputProvider, StorageInputs
 from .errors import DedupError, DedupInputError, DedupStale
 from .mih import MultiIndexHash
@@ -58,6 +66,7 @@ from .tables import (
     RECALL_STAGE,
     REPORT_FILE,
 )
+from .unionfind import UnionFind
 
 SearcherFactory = Callable[[Corpus, Any, DedupSettings], Searcher]
 _GUARD_NAMES = {0: "none", G_KEPT: "kept_after_guard", G_SPLIT: "split_off", G_DISSOLVED: "dissolved"}
@@ -97,6 +106,16 @@ def digest_of(*parts: object) -> str:
     return "sha256:" + h.hexdigest()
 
 
+def ids_digest(content_ids: Sequence[str]) -> str:
+    """Digest of the ordered content ids (the node order the pair files index into)."""
+    h = hashlib.sha256()
+    for cid in content_ids:
+        raw = cid.encode("utf-8", errors="surrogatepass")
+        h.update(len(raw).to_bytes(8, "big"))
+        h.update(raw)
+    return "sha256:" + h.hexdigest()
+
+
 def key_of(state: ShardState, name: str) -> str:
     return next(f.key for f in state.files if f.key.rpartition("/")[2] == name)
 
@@ -124,6 +143,7 @@ class _Run:
         self.mean: np.ndarray[Any, Any] | None = None
         self.nodes = 0
         self.searchable = 0
+        self.ids_digest = ""
         self.pair_states: list[ShardState] = []
         self.recall_state: ShardState | None = None
         self.center_shard = shard_id_for(CENTER_STAGE, "corpus")
@@ -158,6 +178,7 @@ class _Run:
             w.write_parquet(NODES_FILE, self._nodes_table(corpus))
         self.center_state, self.mean = w.result, mean
         self.nodes, self.searchable = corpus.n, searchable
+        self.ids_digest = ids_digest(corpus.content_ids)
         counts = {
             "nodes": corpus.n,
             "searchable": searchable,
@@ -174,6 +195,7 @@ class _Run:
                 "nodes": [corpus.n],
                 "searchable": [searchable],
                 "dim": pa.array([self.s.dim], type=pa.int32()),
+                "ids_digest": [ids_digest(corpus.content_ids)],
                 "mean": pa.array([np.asarray(mean, dtype=np.float64).tolist()], type=pa.list_(pa.float64())),
             },
             schema=CENTERING_SCHEMA,
@@ -200,14 +222,21 @@ class _Run:
         row = self.store.read_table(state, key_of(state, CENTERING_FILE)).to_pylist()[0]
         self.mean = np.array(row["mean"], dtype=np.float64)
         self.nodes, self.searchable = int(row["nodes"]), int(row["searchable"])
+        self.ids_digest = str(row["ids_digest"])
 
     def centered_corpus(self) -> Corpus:
         corpus = self.corpus()
+        if corpus.n != self.nodes:
+            raise DedupStale("the corpus changed since the centering was committed; run again")
+        # the stored pairs index nodes by position: the same ids in another order would give wrong edges
+        if ids_digest(corpus.content_ids) != self.ids_digest:
+            raise DedupStale(
+                "the corpus holds the same number of nodes but another content id order than the committed "
+                "dedup_center (nodes.parquet); run again"
+            )
         if corpus.mean is None:
             assert self.mean is not None
             corpus.apply_mean(self.mean, self.s.block_rows)
-        if corpus.n != self.nodes:
-            raise DedupStale("the corpus changed since the centering was committed; run again")
         return corpus
 
     # ---- phase 2 -------------------------------------------------------------------------------------------
@@ -347,9 +376,9 @@ class _Run:
         assert s.max_cluster_size is not None and s.medoid_cosine_min is not None
         t = Thresholds(s.phash_hamming_max, s.sscd_cosine_min, s.max_cluster_size, s.medoid_cosine_min)
         corpus = self.centered_corpus()
-        a, b, dist, cos, via, meta = self._read_pairs()
+        a, b, dist, cos, via, labels, meta = self._read_pairs(corpus.n, t)
         near, possible = edge_masks(dist, cos, t)
-        result = cluster(corpus, a, b, near, t, s.block_rows)
+        result = cluster_from_labels(corpus, labels, a[near], b[near], t, s.block_rows)
         ids = cluster_ids(corpus.content_ids, result.labels)
         sizes = np.bincount(result.labels, minlength=corpus.n)[result.labels]
         report = self._report(corpus, t, result.stats, sizes, near, possible, meta)
@@ -361,32 +390,48 @@ class _Run:
             w.write_bytes(REPORT_FILE, json.dumps(report, sort_keys=True, indent=1).encode("ascii"))
         return PhaseResult("clusters", "done", counts=report["clusters"])
 
-    def _read_pairs(self) -> tuple[Any, Any, Any, Any, Any, dict[str, Any]]:
-        parts = [self.store.read_table(st, key_of(st, PAIRS_FILE)) for st in self.pair_states]
-        table = pa.concat_tables(parts) if parts else PAIRS_SCHEMA.empty_table()
-        a = table["a"].to_numpy().astype(np.int64)
-        b = table["b"].to_numpy().astype(np.int64)
-        dist = table["phash_dist"].to_numpy().astype(np.int16)
-        cos = table["sscd_cos"].to_numpy(zero_copy_only=False).astype(np.float32)  # nulls become NaN
-        via = table["via"].to_numpy().astype(np.int8)
+    def _read_pairs(self, n_nodes: int, t: Thresholds) -> tuple[Any, Any, Any, Any, Any, Any, dict[str, Any]]:
+        """One block at a time: its `near` pairs go straight into the union-find and only the thresholded edges
+        (`near` or `possible`, at most `block_rows * (k + hash_k)` rows a block) are kept; the pairs inside the envelope
+        that fail both signals are never held together. Returns the deduplicated edges, the union-find labels and
+        the search counters."""
+        uf = UnionFind(n_nodes)
+        kept: list[tuple[Any, ...]] = []
+        metas = []
+        for st in self.pair_states:
+            table = self.store.read_table(st, key_of(st, PAIRS_FILE))
+            a = table["a"].to_numpy().astype(np.int64)
+            b = table["b"].to_numpy().astype(np.int64)
+            dist = table["phash_dist"].to_numpy().astype(np.int16)
+            cos = table["sscd_cos"].to_numpy(zero_copy_only=False).astype(np.float32)  # nulls become NaN
+            via = table["via"].to_numpy().astype(np.int8)
+            near, possible = edge_masks(dist, cos, t)
+            uf.union_batch(a[near], b[near])
+            edge = near | possible
+            kept.append((a[edge], b[edge], dist[edge], cos[edge], via[edge]))
+            metas.append(json.loads(self.store.read_listed(st, key_of(st, PAIRS_META_FILE))))
+        empties = [np.zeros(0, dtype=d) for d in (np.int64, np.int64, np.int16, np.float32, np.int8)]
+        a, b, dist, cos, via = (
+            np.concatenate([empty, *(part[i] for part in kept)]) for i, empty in enumerate(empties)
+        )
         n = max(self.nodes, 1)
         unique, first, inverse = np.unique(a * n + b, return_index=True, return_inverse=True)
         merged = np.zeros(len(unique), dtype=np.int8)
         np.bitwise_or.at(
             merged, inverse, via
         )  # a pair found in two blocks by different channels keeps both bits
-        metas = [
-            json.loads(self.store.read_listed(st, key_of(st, PAIRS_META_FILE))) for st in self.pair_states
-        ]
         return (
             a[first],
             b[first],
             dist[first],
             cos[first],
             merged,
+            uf.labels(),
             {
                 "saturated": sum(m["saturated"] for m in metas),
+                "hash_saturated": sum(m["hash_saturated"] for m in metas),
                 "queries": sum(m["queries"] for m in metas),
+                "hash_queries": sum(m["hash_queries"] for m in metas),
                 "engines": sorted({m["engine"] for m in metas}),
             },
         )
@@ -466,7 +511,10 @@ class _Run:
                 "engines": meta["engines"],
                 "queries": meta["queries"],
                 "saturated_queries": meta["saturated"],
+                "hash_queries": meta["hash_queries"],
+                "hash_saturated_queries": meta["hash_saturated"],
                 "k": s.k,
+                "hash_k": s.hash_k,
                 "envelope": {
                     "phash_hamming_max": s.start_phash_hamming_max,
                     "sscd_cosine_min": s.start_sscd_cosine_min,

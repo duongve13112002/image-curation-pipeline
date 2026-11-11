@@ -55,11 +55,19 @@ def edge_masks(
 def cluster(
     corpus: Corpus, a: I64, b: I64, near: NDArray[np.bool_], t: Thresholds, block_rows: int
 ) -> ClusterResult:
-    n = corpus.n
     na, nb = a[near], b[near]
-    uf = UnionFind(n)
+    uf = UnionFind(corpus.n)
     uf.union_batch(na, nb)
-    labels = uf.labels()
+    return cluster_from_labels(corpus, uf.labels(), na, nb, t, block_rows)
+
+
+def cluster_from_labels(
+    corpus: Corpus, labels: I64, na: I64, nb: I64, t: Thresholds, block_rows: int
+) -> ClusterResult:
+    """The guard over components that are already merged: `labels` is the union-find of the `near` edges (the stage
+    unions them block by block as it reads the pairs) and `na`, `nb` are those edges, needed to re-cluster the kept
+    members of a suspect component."""
+    n = corpus.n
     sizes = np.bincount(labels, minlength=n)
     over_nodes = np.flatnonzero(sizes[labels] > t.max_cluster_size)
     guard = np.zeros(n, dtype=np.int8)

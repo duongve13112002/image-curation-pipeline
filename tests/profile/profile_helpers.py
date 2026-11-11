@@ -84,6 +84,7 @@ READY_VALUES: dict[str, Any] = {
     "concepts.health.min_coherence": 0.3,
     "concepts.tree.neighbors": 8,
     "dedup.candidate_search.k": 10,
+    "dedup.candidate_search.hash_k": 10,
     "dedup.candidate_search.exact_below_occurrences": 1000,
     "dedup.candidate_search.block_rows": 256,
     "dedup.candidate_search.hash_chunks": 8,

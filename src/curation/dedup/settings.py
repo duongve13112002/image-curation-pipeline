@@ -35,6 +35,7 @@ class DedupSettings:
     method: str
     compute: str
     k: int
+    hash_k: int  # per-query cap on hash-channel neighbours (the embedding channel's bound is `k`)
     exact_below_occurrences: int
     block_rows: int
     hash_chunks: int
@@ -114,6 +115,7 @@ class DedupSettings:
             method=str(method),
             compute=str(compute),
             k=_int(search, where, "k", 1),
+            hash_k=_int(search, where, "hash_k", 1),
             exact_below_occurrences=_int(search, where, "exact_below_occurrences", 0),
             block_rows=_int(search, where, "block_rows", 1),
             hash_chunks=_int(search, where, "hash_chunks", 1),

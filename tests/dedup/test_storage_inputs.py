@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from curation.decode import DecodeSettings
-from curation.dedup import DedupInputError, DedupSettings, run_dedup
+from curation.dedup import DedupInputError, DedupSettings, StorageInputs, run_dedup
 from curation.dedup.tables import CENTER_STAGE, CLUSTERS_STAGE
 from curation.gpu_pass import GpuPassSettings
 from curation.storage import Storage
@@ -50,6 +50,26 @@ def test_the_stage_reads_the_decode_and_gpu_pass_tables_and_counts_the_occurrenc
     assert all(r["thumb_shard"] and r["thumb_offset"] is not None for r in nodes)
     again = run_dedup(fresh_store(root), settings_of(root))
     assert [p.status for p in again.phases] == ["resumed", "resumed", "resumed"]
+
+
+def test_a_recommitted_gpu_pass_shard_changes_the_input_digest_and_recenters(root: Path) -> None:
+    store, gpu = prepared(root)
+    settings = settings_of(root)
+    first = StorageInputs(store, settings).digest()
+    assert run_dedup(store, settings).phases[0].status == "done"
+    assert run_dedup(fresh_store(root), settings).phases[0].status == "resumed"  # same inputs: nothing to do
+    # the same pass runs again with resume off: the same decode inputs, the same stage hash and the same descriptors,
+    # but a new attempt on every shard (the only thing that differs)
+    log = root / "events2"
+    log.mkdir()
+    run_pass(fresh_store(root, resume=False), gpu, FaultPlan(str(log)))
+    assert StorageInputs(fresh_store(root), settings).digest() != first
+    summary = run_dedup(fresh_store(root), settings)
+    assert [p.status for p in summary.phases] == [
+        "done",
+        "done",
+        "done",
+    ]  # recentred, every pairs block redone
 
 
 def test_a_missing_gpu_pass_is_refused_with_the_stage_to_run_first(root: Path) -> None:

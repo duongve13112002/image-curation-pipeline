@@ -62,6 +62,9 @@ CENTERING_SCHEMA = pa.schema(
         pa.field("nodes", pa.int64(), nullable=False),  # distinct content ids of the corpus
         pa.field("searchable", pa.int64(), nullable=False),  # nodes with a usable (non-degenerate) descriptor
         pa.field("dim", pa.int32(), nullable=False),
+        pa.field(
+            "ids_digest", pa.string(), nullable=False
+        ),  # digest of the ordered content ids: pair files hold node indices, so the order must match
         pa.field("mean", pa.list_(pa.float64()), nullable=False),
     ]
 )

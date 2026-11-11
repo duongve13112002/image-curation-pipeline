@@ -153,6 +153,101 @@ Tests: override and refusal rows are in `tests/profile/test_validation.py` (OVER
 - **What must not be repeated:** do not re-derive the multi-index hashing method (N134) or the library facts (N135); do not run mutants from a scratch tree without its own `pyproject.toml` (silent false survivors); do not put a second `test_settings.py` in any test tree; do not type a threshold: they are fitted from the `pairs` audit table.
 - **Noticed, not done:** the pre-existing guard blocks shell renames and deletes of tracked files, so a worker cannot rename a test file; no tool reads `dedup_report.json` yet (only the stage itself, on resume); `hash_chunks` has no auto-pick from n (by design: it is a fitted key).
 
+## Fix round 1
+
+QA round 1 (reviews `.tmp/T-011/opus-review.md` FAIL one P2, `.tmp/T-011/gemini-review.md` PASS two minor). Started 2026-11-12; limit 150 minutes; no GPU, network or install.
+
+### Step 0 (root causes, class sweep, files)
+
+| Finding | Root cause | Fix |
+|---|---|---|
+| Opus F1 P2 | The hash channel bounds the queries per batch but not the neighbours per query (`mih.query` keeps every pair of the whole block, `compute_block` has no cap), and `_read_pairs` concatenates every pair of every block; the docs claim a bound | New key `dedup.candidate_search.hash_k`; `MultiIndexHash.query_capped` (sub-batches by candidate count, per-query dedupe and cap, nearest first, ties by smaller node); `hash_saturated` in meta and report; clusters phase streams per block into `UnionFind.union_batch` and keeps only thresholded edges; docs corrected (memory and output bounded, time NOT) |
+| Opus F2 P3 | `probes`, `lo`, `hi` are `len(ids) x masks` with no slicing; masks built in a Python loop | slice ids so each array stays within `budget`; vectorised masks |
+| Opus F3 P3 | rule bounds `k` by 2048 but the search asks `k + 1` | rule bounds `k + 1` (k at most 2047 on `compute: gpu`) |
+| Opus F4 P3 | `read_audit` binds the center attempt (input digest) but not the pairs stage hash | compare `state.stage_hash` with `pairs_hash(settings, approximate=...)` |
+| Opus F5, F6 P3 | the evidence-binding inputs of the center digest and of the pairs digest were never changed by a test | two tests that change them and must kill R3 and R1 |
+| Opus F7 P3 | resume compares only the node count | `ids_digest` in `centering.parquet`, compared with the reloaded corpus |
+| Opus F8 P3 | the unit of `exact_below_occurrences` is searchable distinct descriptors | stated in the S4 doc and the schema description |
+| Gemini F1 P3 | library versions looked up by distribution name only | version from the imported `faiss` module when importable, else distribution metadata |
+| CI fragility | wheels verified by the PM (pip resolver, 2026-11-12); `ci.yml` and N135 say tests skip when the wheel is missing; `test_engines.py:87` depends on score ties | provenance in N135 and `requirements-cpu.txt`, comments corrected, tie-independent comparison |
+
+Confirmed from the code before the cap: `compute_block` computes `hamming(corpus.phash[a], corpus.phash[b])` for EVERY pair, including pairs only the embedding channel found (`pairs.py:97`), so the cap drops only pairs that neither the capped hash list nor the embedding top-k holds. Because a per-query cap must see all neighbours of a query, the hash search runs both directions (`only_greater=False`) and pairs are stored as (min, max); duplicates across blocks are merged by the existing key dedupe (`via` bits OR-ed).
+
+PM decision pending user review (decision 78): `hash_k` has the example value `fit_from_bench`, the same sentinel as `k` (one per-query bound for both channels, fitted by the same benchmark). The dev example profile extends the main one, so it inherits the key.
+
+**Progress (fix round 1, 2026-11-12):** code and tests DONE and passing once (`tests/dedup` 151 passed on the working tree, mypy clean): `mih.py` (`query_capped`, `_nearest`, sliced probes, vectorised masks), `pairs.py` (both directions, `hash_k`, `hash_saturated`, `hash_queries`), `run.py` (`ids_digest` check, block-by-block `_read_pairs` into `UnionFind`), `clusters.py` (`cluster_from_labels`), `audit.py` (pairs stage hash check), `stagehash.py` (`faiss_version`, `hash_k` in the pairs hash, `CODE_VERSION` dedup.v2), `settings.py`/`model.py`/`rules.py` (hash_k, k + 1), example profile, schema regenerated (`--check` rc 0), tests added in `test_mih.py`, `test_stage.py`, `test_engines.py`, `test_storage_inputs.py`, `test_dedup_settings.py`, `tests/profile` cases. Docs DONE: S4 doc, N134 caveat, N135 rows 7 and 8, requirements provenance, ci.yml comment, dependencies doc. STILL TO DO: `docs/execution.md` (v2, ids digest, audit stage-hash), `contracts/README.md` (ids_digest, hash_k, meta), implementation-notes + test-plan counts, 3 to 6 mutants (scratch, `-o pythonpath=`, own pyproject), final tests once each (`tests/dedup`, `tests/profile`), ruff/mypy/eol/schema check, class-sweep lists and audit/evidence rows in this section, cleanup of `.tmp/T-011` scratch (keep the mutant reports), final reply.
+
+Files: `src/curation/dedup/{mih,pairs,run,audit,stagehash,settings,tables,corpus,clusters}.py`, `src/curation/profile/{model,rules,reads}.py`, `configs/curation.example.yaml`, `contracts/schemas/profile.v0.schema.json` (regenerated), `tests/dedup/*`, `tests/profile/{profile_helpers,test_validation}.py`, `docs/stages/S4-dedup.md`, `docs/note/{N134,N135}`, `docs/execution.md`, `contracts/README.md`, `requirements-cpu.txt`, `.github/workflows/ci.yml`, this file. Class sweep lists: below.
+
+### Fix round 1 result
+
+| Finding | Status | Proof (test) |
+|---|---|---|
+| Opus F1 P2 hash cap, streaming, docs | fixed | `test_a_capped_query_keeps_the_nearest_neighbours_and_counts_the_saturated_queries` (Hypothesis against a capped oracle), `test_a_hot_bucket_is_bounded_in_output_and_in_the_expanded_candidates`, `test_a_query_with_more_hash_neighbours_than_hash_k_keeps_the_nearest_and_is_counted` (the dropped pair is still stored via the embedding top-k), `test_a_cap_that_holds_every_neighbour_drops_nothing_and_counts_nothing`, `test_the_clusters_phase_reads_the_pairs_block_by_block_with_the_same_result`; key: `tests/profile` override and refusal rows, `test_dedup_settings.py` rows (override, refusal, missing, sentinel, hash movement) |
+| Opus F2 P3 slicing, vector masks | fixed | `test_the_probe_arrays_stay_within_the_budget`, `test_probe_masks_are_every_mask_of_at_most_the_radius_once`; `MAX_PROBES` reclassified (safety-bound for the 32 MiB mask table only) |
+| Opus F3 P3 `k + 1` | fixed | profile OVERRIDES `k` 2047 (accepted) and REFUSALS `k` 2048 (refused) on `compute: gpu` |
+| Opus F4 P3 audit stage hash | fixed | `test_the_audit_export_refuses_pairs_searched_under_other_settings` (envelope x2, `k`, `hash_k`, engine) |
+| Opus F5 P3 | fixed | `test_a_recommitted_gpu_pass_shard_changes_the_input_digest_and_recenters`; mutant R5 (attempt id dropped) killed |
+| Opus F6 P3 | fixed | `test_a_same_size_corpus_change_recomputes_the_pairs_against_the_new_mean` (all three phases `done`, `sscd_cos` changed) |
+| Opus F7 P3 | fixed, one deviation | `ids_digest` in `centering.parquet` instead of reading `nodes.parquet` (the same ordered ids, written in the same commit; reading it would reload every id string a second time); `test_a_reordered_corpus_with_the_same_node_count_is_refused_when_pairs_must_be_recomputed`; mutant R4 killed |
+| Opus F8 P3 unit | fixed (docs, comment) | S4 doc and the `model.py` comment state it; the schema file has no per-key description text (`profile.v0.schema.json` is generated from the model and carries none), so there is nothing to edit there |
+| Gemini F1 P3 | fixed | `faiss_version()` reads `faiss.__version__` first (probed: `"1.16.0"`, a str, in the installed build), then `faiss-cpu`, `faiss-gpu`, `faiss`; two tests |
+| CI fragility | fixed | N135 row 8, `requirements-cpu.txt`, `ci.yml` and the dependencies doc say a missing wheel fails the install step; `test_the_faiss_index_returns_the_exact_neighbours_when_every_list_is_probed` no longer compares ids rank by rank |
+
+Commands (each once on the final bytes, `.venv`, CPU, `CUDA_VISIBLE_DEVICES=-1`, through `test_slot.py`): `tests/dedup` 153 passed; `tests/profile` 1210 passed, 2 skipped (platform); schema `--check` rc 0; `ruff check src tests tools/ci` clean; `ruff format --check src tests` clean (218 files); `mypy` clean (203 files); `eol_check` clean. Six mutants (R1 cap off by one, R2 probe slicing, R3 audit stage hash, R4 node order, R5 GPU-pass attempt, R6 streamed union) on a scratch copy with its own `pyproject.toml` and `-o pythonpath=`: all killed (`.tmp/T-011/mut/report_r1.txt`; they ran on the 151-test tree, before the last three tests were added; those only add kill power). `not_run`: `tools/ci/tests` (only a comment in `ci.yml` changed), the torch CUDA engine, the GPU FAISS index, any hot-bucket or timing run at production scale, the Linux install of `faiss-cpu` (first CI run).
+
+Configuration audit additions: `dedup.candidate_search.hash_k` (new, required): validated positive integer in `model.py` (`integer(FB, min=1)`) and `DedupSettings` (`_int`, sentinel refused in the stage); example value `fit_from_bench` in `configs/curation.example.yaml` (the dev example extends it and inherits the key); schema regenerated; override test (profile `hash_k` 64, settings 7), refusal tests (0, boolean, missing, sentinel in S4), hash-movement test (pairs, recall); owner stage S4 by the existing `dedup.candidate_search.**` read rule. `dedup.candidate_search.k`: rule now bounds `k + 1` (both sides tested). Literals reclassified: `MAX_PROBES` (safety-bound, mask table only, no longer claimed to bound memory); `_ROW_CHUNK` unchanged (memory unit). New literal-free code otherwise; `CODE_VERSION` `dedup.v2` (protocol-bound).
+
+Research evidence additions: `faiss.__version__` in 1.16.0 (experiment, probe 2026-11-12, N135 row 7); wheel resolution for `faiss-cpu==1.16.0` (experiment by the PM, 2026-11-12, N135 row 8, not repeated by me); the paper's cost model does not cover a hot bucket (N134 caveat rewritten).
+
+Noticed, not done: zero-variance rows are still searched (out of scope by the PM); the recall probe is not chunked by `block_rows`; `recall_hash` includes `hash_k` through the pairs hash although the recall result does not depend on it (a conservative recompute); the FAISS float32 copy is outside `max_resident_gb` (documented).
+
+Handoff (round 1): **Current status:** all ten items fixed and checked as above, nothing running, awaiting re-review of the delta. **What was already done:** see the table. **What the next agent must do:** re-review `mih.py`, `pairs.py`, `run.py` (`_read_pairs`, `ids_digest`), `audit.py`, `stagehash.py` and the new tests; PM decides `hash_k` value policy (pending user review) and renumbers T-009's N134. **What must not be repeated:** do not bound a working set on part of its inputs only (a per-query cap needs both directions and the candidates verified, so time stays unbounded: say so); do not run mutants without a scratch `pyproject.toml`; do not compare ANN neighbour ids rank by rank.
+
+### Class sweep 1: data-dependent sizes in `src/curation/dedup/**` (22 structures; 5 fixed, 2 documented, 15 already bounded by a profile value, a proof or the input itself)
+
+| # | Structure | Bound (profile value or proof) | Status |
+|---|---|---|---|
+| 1 | corpus lists and dicts (`node_of`, ids, phash, thumb, counts, first path) | n (the corpus itself; a content id is about 71 bytes) | input-proportional, unchanged |
+| 2 | fp16 descriptor matrix | `n_desc * dim * 2` bytes, refused above `max_resident_gb` (checked in `load`) | bounded |
+| 3 | FAISS `IVF,Flat` index copy (float32) | `n * dim * 4` bytes, NOT under `max_resident_gb` | **documented** in the S4 doc |
+| 4 | `Corpus` arrays (`vec_row`, `status`), centering norms | O(n) | bounded by n |
+| 5 | `corpus_mean`, `centered_norms` temporaries | `block_rows * dim` | `block_rows` |
+| 6 | MIH tables (keys, order, sorted keys) | `hash_chunks * n * 24` bytes; build unpacks `_ROW_CHUNK` (65,536) rows | `hash_chunks` |
+| 7 | MIH probe mask table and its cache | at most `MAX_PROBES` masks (32 MiB) per (width, radius); at most two widths | bounded; literal reclassified (safety-bound, mask table only) |
+| 8 | MIH probe arrays `probes`, `lo`, `hi` | was `len(ids) * masks` unbounded; now at most `budget = block_rows^2` entries (`rows = budget // widest mask table`) | **fixed** (F2) |
+| 9 | MIH candidate expansion | was whole-block; now at most `budget` per sub-batch, one query alone at most `n` | **fixed** (F1) |
+| 10 | MIH found pairs of a batch | was the whole block, uncapped; now at most `queries * hash_k` after the cap, at most the sub-batch's distinct neighbours before it | **fixed** (F1) |
+| 11 | exact search score block and running top-k | `queries * block_rows` and `queries * (k + 1 + block_rows)` | `block_rows`, `k` |
+| 12 | FAISS training sample and add blocks | `min(train_rows, n) * dim`, `block_rows * dim` | `train_rows`, `block_rows` |
+| 13 | pairs of one block (`compute_block`, one parquet file) | was unbounded for the hash channel; now at most `block_rows * (k + hash_k)` rows | **fixed** (F1) |
+| 14 | recall probe | `recall_probe.queries * block_rows` scores; a Python loop per query | profile values (a user choice; no chunking added) |
+| 15 | `_nodes_table`, `_clusters_table` Python lists | O(n) objects | input-proportional |
+| 16 | `todo` list, `pair_states` | `ceil(n / block_rows)` | `block_rows` |
+| 17 | clusters phase read | was every pair of every block concatenated; now one block at a time (at most `block_rows * (k + hash_k)` rows), plus the thresholded edges kept (worst case `n * (k + hash_k)` rows) and O(n) labels | **fixed** (F1) |
+| 18 | guard: members of a suspect component | at most the component size, at most n; medoid in blocks of `block_rows` | bounded by n |
+| 19 | `_edges_table` object array of ids and edge rows | n pointers and the kept edges | bounded as 17 |
+| 20 | `read_audit` (whole pairs table and nodes table in memory) | total pair rows, at most `n * (k + hash_k)`; by design it is the A7 evidence | **documented** (read the blocks for a very large corpus) |
+| 21 | `UnionFind` arrays, batch hook-and-compress | O(n) and the batch size | bounded |
+| 22 | report histogram | at most n bins | bounded |
+
+### Class sweep 2: digests, stage hashes, attempt ids and versions recorded or compared in S4 and in the audit reader (12 items; every input has a test that changes it except two constants)
+
+| # | Digest or record | Inputs | Test that changes each input |
+|---|---|---|---|
+| 1 | `StorageInputs.digest()` | model ref, source ids, per job: shard id, decode input digest, GPU-pass attempt id, GPU-pass stage hash | model: `test_a_changed_descriptor_model_makes_the_gpu_pass_stale_for_the_stage`; decode pass: `test_a_decode_pass_that_changed_after_the_gpu_pass_is_refused`; attempt id: **new** `test_a_recommitted_gpu_pass_shard_changes_the_input_digest_and_recenters` (kills the review's R3); shard id: follows the decode listing, covered by the decode test |
+| 2 | `dedup_center` stage hash | descriptor identity, `features.phash_bits`, numpy and pyarrow versions, `CODE_VERSION` | model revision and `phash_bits`: **new** rows in `test_each_hash_moves_with_the_keys_its_phase_reads_and_with_no_others`; library versions and `CODE_VERSION`: constants of the installed build, no test |
+| 3 | `dedup_pairs` stage hash | center keys, envelope (2), `k`, `hash_k` (new), engine keys (approximate only), `faiss` version (approximate only), numpy, pyarrow, `CODE_VERSION` | the same test for every key; `faiss` version: **new** `test_the_pairs_hash_follows_the_faiss_version_only_for_an_approximate_run` |
+| 4 | `dedup_pairs` input digest | center attempt id, block index, `block_rows`, node count | attempt id with equal node count: **new** `test_a_same_size_corpus_change_recomputes_the_pairs_against_the_new_mean` (kills the review's R1 without the audit tests); node count: `test_a_changed_input_set_recomputes_the_mean_and_every_later_phase`; `block_rows`: **new** `test_a_changed_block_size_redoes_the_pairs_and_the_clusters_but_not_the_center` |
+| 5 | `dedup_recall` hash and input digest | pairs hash (approximate), queries, seed; center attempt id, node count | hash keys: the hash test; attempt id: **new** `test_the_recall_sample_is_redone_with_a_new_centering` |
+| 6 | `dedup_clusters` stage hash | four thresholds, numpy, pyarrow | thresholds: the hash test; versions: as 2 |
+| 7 | `dedup_clusters` input digest | center attempt id, every pairs attempt id | all three phases `done` in the same-size and block-size tests; the review's R1 variant for this digest is covered by those assertions |
+| 8 | `read_audit`: center attempt check | center attempt id vs pairs input digests | `test_the_audit_export_refuses_pairs_of_another_centering` |
+| 9 | `read_audit`: pairs stage hash (**new**, F4) | envelope, `k`, `hash_k`, engine (via `searchable`) | **new** `test_the_audit_export_refuses_pairs_searched_under_other_settings` (5 parametrised keys) |
+| 10 | resume node order (**new**, F7) | digest of the ordered content ids in `centering.parquet` | **new** `test_a_reordered_corpus_with_the_same_node_count_is_refused_when_pairs_must_be_recomputed` |
+| 11 | `library_versions` / `faiss_version` (F8 Gemini) | imported `faiss.__version__`, else distribution `faiss-cpu`, `faiss-gpu`, `faiss` | **new** `test_the_faiss_version_is_read_from_the_imported_module` and `..._falls_back_to_the_distribution_under_any_of_its_names` |
+| 12 | `CODE_VERSION` | bumped to `dedup.v2` (layout and edge rule changed) | constant; an old state fails the hash comparison (no separate test) |
+
 ## AUTO PROGRESS 2026-11-12T03:48:28+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev):

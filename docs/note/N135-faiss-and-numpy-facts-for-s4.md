@@ -2,7 +2,7 @@
 
 - **Source:** probes run by the T-011 implementer in the project `.venv` (Windows, Python 3.12) on 2026-11-12; scripts were scratch files under `.tmp/T-011/build/` (removed after the task), so the statements below are the record
 - **Class:** experiment (every row is a measured behaviour of the installed version, nothing from documentation or memory)
-- **Verified by:** the T-011 implementer; rows 2 to 5 are exercised by tests in `tests/dedup/test_engines.py` and `tests/dedup/test_mih.py` (row 4 by the refusal of a factory without `nprobe`, row 5 by the brute-force comparison); rows 1 and 6 and the padding in row 3 are probe results only, with no test pinning them
+- **Verified by:** the T-011 implementer; rows 2 to 5 are exercised by tests in `tests/dedup/test_engines.py` and `tests/dedup/test_mih.py` (row 4 by the refusal of a factory without `nprobe`, row 5 by the brute-force comparison); row 7 by `tests/dedup/test_dedup_settings.py`; rows 1, 6 and 8 and the padding in row 3 are probe or resolver results only, with no test pinning them
 - **Checked:** 2026-11-12
 - **Used in:** S4 (`src/curation/dedup/search.py`, `mih.py`), `requirements-cpu.txt`, `docs/dependencies-and-environments.md`
 
@@ -16,8 +16,10 @@
 | 4 | `faiss.ParameterSpace().set_index_parameter(index, "nprobe", v)` works for an IVF index and raises `RuntimeError` for `Flat` and `HNSW` factories | the adapter accepts IVF factories only and says so |
 | 5 | `numpy.bitwise_count` exists in numpy 2.4.6 and counts the set bits of every element of an unsigned array | the popcount of the XOR in `mih.hamming` |
 | 6 | `torch.bitwise_count` does **not** exist in torch 2.14.0+cu130 | the hash channel is numpy-only; the GPU is used for the embedding channel only |
+| 7 | The imported module has `faiss.__version__`, a `str`, equal to `"1.16.0"` (the distribution metadata of `faiss-cpu` says the same); other builds may name the distribution `faiss-gpu` or `faiss` (conda), so the version is read from the module first (T-011 fix round 1; probe run 2026-11-12 in the same `.venv`; covered by `test_the_faiss_version_is_read_from_the_imported_module`) | `stagehash.faiss_version`, the library versions in the pairs stage hash |
+| 8 | `pip install --dry-run --no-deps --only-binary=:all: --platform ... --python-version ...` against PyPI resolves `faiss-cpu==1.16.0` to `faiss_cpu-1.16.0-cp310-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl` for Linux on Python 3.11 and 3.12, and to `cp311-cp311-win_amd64` and `cp312-cp312-win_amd64` for Windows. **Measured by the PM on 2026-11-12 (reported in the QA brief of round 1); the implementer had no network and did not repeat it.** A wheel existing is not an install proof: the first CI run is that proof | `requirements-cpu.txt`, `.github/workflows/ci.yml` |
 
 ## Not verified
 
-- The Linux and Python 3.11 wheels of `faiss-cpu` 1.16.0: the build had no network, so only the installed Windows wheel was probed. The first CI run on `ubuntu-latest` is the check; the adapter tests skip with a reason when `faiss` is missing.
+- That the Linux wheel installs and imports on `ubuntu-latest` (row 8 shows it resolves, not that it runs): the first CI run is the check. A missing or broken wheel would FAIL the install step and with it the whole job; the tests would not skip. The adapter tests keep `importorskip("faiss")` only for a developer machine that did not install the CPU profile.
 - Any GPU behaviour of faiss (`index_cpu_to_gpus_list`, the 2048 limit on k and nprobe): documented by the library, `not_run` here because the CPU build has no GPU support and the build had no GPU. The profile rule `dedup_search_limits` carries the 2048 bound as a safety limit only when `compute` is `gpu`.

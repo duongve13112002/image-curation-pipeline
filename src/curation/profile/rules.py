@@ -330,7 +330,7 @@ HASH_KEY_BITS = 64
 
 @rule(
     "dedup_search_limits",
-    "dedup.candidate_search: hash_chunks within features.phash_bits; k and nprobe within the FAISS GPU limit on compute gpu",
+    "dedup.candidate_search: hash_chunks within features.phash_bits; k + 1 and nprobe within the FAISS GPU limit on compute gpu",
 )
 def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     bits, chunks = g(v, "features.phash_bits"), g(v, "dedup.candidate_search.hash_chunks")
@@ -350,10 +350,22 @@ def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         )
     if g(v, "dedup.candidate_search.compute") != "gpu":
         return
-    for key in ("dedup.candidate_search.k", "dedup.candidate_search.index.nprobe"):
-        val = g(v, key)
-        if isinstance(val, int) and val > FAISS_GPU_LIMIT:
-            _err(ctx, "cross", key, f"{val} exceeds the FAISS GPU limit {FAISS_GPU_LIMIT} (compute is gpu)")
+    k = g(v, "dedup.candidate_search.k")
+    if isinstance(k, int) and k + 1 > FAISS_GPU_LIMIT:  # the search asks k + 1: the query finds itself
+        _err(
+            ctx,
+            "cross",
+            "dedup.candidate_search.k",
+            f"{k} + 1 exceeds the FAISS GPU limit {FAISS_GPU_LIMIT} (compute is gpu; the search asks k + 1)",
+        )
+    nprobe = g(v, "dedup.candidate_search.index.nprobe")
+    if isinstance(nprobe, int) and nprobe > FAISS_GPU_LIMIT:
+        _err(
+            ctx,
+            "cross",
+            "dedup.candidate_search.index.nprobe",
+            f"{nprobe} exceeds the FAISS GPU limit {FAISS_GPU_LIMIT} (compute is gpu)",
+        )
 
 
 @rule("watermark_cuts", "filters.watermark.thresholds are exactly two ascending cut points")

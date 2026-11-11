@@ -5,19 +5,28 @@ be a `fit_from_*` sentinel (then `None`), nothing else may be; the stage hashes 
 
 from __future__ import annotations
 
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from curation.dedup import DedupConfigError, DedupSettings
-from curation.dedup.stagehash import center_hash, clusters_hash, pairs_hash, recall_hash
+from curation.dedup import DedupConfigError, DedupSettings, stagehash
+from curation.dedup.stagehash import (
+    center_hash,
+    clusters_hash,
+    faiss_version,
+    library_versions,
+    pairs_hash,
+    recall_hash,
+)
 from curation.profile.sentinels import Sentinel
 from dd_helpers import dd_values, minus, settings_of
 
 OVERRIDES: list[tuple[str, Any, str, Any]] = [
     ("dedup.candidate_search.compute", "gpu", "compute", "gpu"),
     ("dedup.candidate_search.k", 9, "k", 9),
+    ("dedup.candidate_search.hash_k", 7, "hash_k", 7),
     ("dedup.candidate_search.exact_below_occurrences", 7, "exact_below_occurrences", 7),
     ("dedup.candidate_search.block_rows", 3, "block_rows", 3),
     ("dedup.candidate_search.hash_chunks", 12, "hash_chunks", 12),
@@ -50,6 +59,8 @@ REFUSALS: list[tuple[str, Any, str]] = [
     ("dedup.candidate_search.compute", "tpu", "dedup.candidate_search.compute"),
     ("dedup.candidate_search.k", 0, "dedup.candidate_search.k"),
     ("dedup.candidate_search.k", True, "dedup.candidate_search.k"),
+    ("dedup.candidate_search.hash_k", 0, "dedup.candidate_search.hash_k"),
+    ("dedup.candidate_search.hash_k", True, "dedup.candidate_search.hash_k"),
     ("dedup.candidate_search.exact_below_occurrences", -1, "exact_below_occurrences"),
     ("dedup.candidate_search.block_rows", 0, "block_rows"),
     ("dedup.candidate_search.hash_chunks", 0, "hash_chunks"),
@@ -83,6 +94,7 @@ def test_a_bad_value_is_refused_naming_the_key(root: Path, path: str, value: Any
         "dedup.candidate_search.method",
         "dedup.candidate_search.compute",
         "dedup.candidate_search.k",
+        "dedup.candidate_search.hash_k",
         "dedup.candidate_search.exact_below_occurrences",
         "dedup.candidate_search.block_rows",
         "dedup.candidate_search.hash_chunks",
@@ -112,6 +124,7 @@ def test_a_missing_key_is_refused_never_defaulted(root: Path, path: str) -> None
     "path",
     [
         "dedup.candidate_search.k",
+        "dedup.candidate_search.hash_k",
         "dedup.candidate_search.block_rows",
         "dedup.candidate_search.hash_chunks",
         "dedup.candidate_search.index.nprobe",
@@ -180,9 +193,16 @@ def test_each_hash_moves_with_the_keys_its_phase_reads_and_with_no_others(root: 
             "clusters": clusters_hash(s) != clusters_hash(base),
         }
 
+    # the descriptor identity and the hash width are read by the first three phases (the clusters hash follows through
+    # the attempt ids of its input digest, not through its own keys)
+    assert moved("models.sscd-disc-mixup.revision", "rev-b") == only(
+        "center", "pairs_exact", "pairs_ann", "recall"
+    )
+    assert moved("features.phash_bits", 160) == only("center", "pairs_exact", "pairs_ann", "recall")
     assert moved("dedup.near_dup.start.phash_hamming_max", 10) == only("pairs_exact", "pairs_ann", "recall")
     assert moved("dedup.near_dup.start.sscd_cosine_min", 0.7) == only("pairs_exact", "pairs_ann", "recall")
     assert moved("dedup.candidate_search.k", 9) == only("pairs_exact", "pairs_ann", "recall")
+    assert moved("dedup.candidate_search.hash_k", 7) == only("pairs_exact", "pairs_ann", "recall")
     assert moved("dedup.candidate_search.index.nprobe", 2) == only("pairs_ann", "recall")
     assert moved("dedup.candidate_search.index.factory", "IVF8,Flat") == only("pairs_ann", "recall")
     assert moved("dedup.candidate_search.index.train_rows", 77) == only("pairs_ann", "recall")
@@ -202,3 +222,45 @@ def test_each_hash_moves_with_the_keys_its_phase_reads_and_with_no_others(root: 
         ("runtime.retry_limit", 4),
     ):
         assert moved(path, value) == only(), path
+
+
+def test_the_faiss_version_is_read_from_the_imported_module() -> None:
+    faiss = pytest.importorskip("faiss")
+    assert faiss_version() == faiss.__version__
+    assert library_versions("faiss") == {"faiss": faiss.__version__}
+
+
+def test_the_faiss_version_falls_back_to_the_distribution_under_any_of_its_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_module(name: str) -> Any:
+        raise ImportError(name)
+
+    monkeypatch.setattr(stagehash, "import_module", no_module)
+    installed: dict[str, str] = {}
+
+    def version(name: str) -> str:
+        if name not in installed:
+            raise metadata.PackageNotFoundError(name)
+        return installed[name]
+
+    monkeypatch.setattr(
+        metadata, "version", version
+    )  # the module the stage hash looks the distributions up in
+    assert faiss_version() == "absent"  # neither importable nor installed: recorded, never a silent default
+    installed["faiss"] = "9.9.9"  # a conda build names the distribution `faiss`
+    assert faiss_version() == "9.9.9"
+    installed["faiss-gpu"] = "8.8.8"
+    assert faiss_version() == "8.8.8"
+    installed["faiss-cpu"] = "7.7.7"
+    assert faiss_version() == "7.7.7"
+
+
+def test_the_pairs_hash_follows_the_faiss_version_only_for_an_approximate_run(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = settings_of(root)
+    exact, approximate = pairs_hash(s, approximate=False), pairs_hash(s, approximate=True)
+    monkeypatch.setattr(stagehash, "faiss_version", lambda: "0.0.1")
+    assert pairs_hash(s, approximate=False) == exact
+    assert pairs_hash(s, approximate=True) != approximate

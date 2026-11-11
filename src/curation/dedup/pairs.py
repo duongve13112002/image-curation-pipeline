@@ -1,7 +1,8 @@
 """The pairs phase: for one block of query nodes, every candidate pair inside the search envelope with BOTH raw signals.
 
-Two channels find candidates: multi-index hashing (every hash within `dedup.near_dup.start.phash_hamming_max`, exact,
-`mih.py`) and the nearest-neighbour search (the `k` most similar descriptors at or above
+Two channels find candidates: multi-index hashing (the `dedup.candidate_search.hash_k` nearest hashes of each query
+within `dedup.near_dup.start.phash_hamming_max`; the search inside the radius is exact, a query with more neighbours
+than `hash_k` is counted as `hash_saturated`, `mih.py`) and the nearest-neighbour search (the `k` most similar descriptors at or above
 `dedup.near_dup.start.sscd_cosine_min`, `search.py`). Each pair then gets the signal its channel did not measure, so a
 pair found by one channel still carries the other's value: the thresholds of experiment A7 are applied later, on stored
 values (R-002), and a pair that one signal alone supports can be stored as `possible` and never merged.
@@ -54,7 +55,13 @@ def compute_block(
 ) -> PairBlock:
     n = corpus.n
     budget = settings.block_rows * settings.block_rows  # the working-set unit of one block
-    ha, hb, _ = mih.query(nodes, settings.start_phash_hamming_max, budget=budget, only_greater=True)
+    # Both directions: a per-query cap must see every neighbour of the query, so a pair is reached from each end and
+    # stored once as (min, max). A query with more than `hash_k` neighbours keeps its nearest `hash_k` (ties: smaller
+    # node); a dropped pair is still stored when the embedding top-k holds it (its Hamming distance is computed below).
+    qa, qb, _, hash_saturated = mih.query_capped(
+        nodes, settings.start_phash_hamming_max, budget=budget, cap=settings.hash_k
+    )
+    ha, hb = np.minimum(qa, qb), np.maximum(qa, qb)
     ea = np.zeros(0, dtype=np.int64)
     eb = np.zeros(0, dtype=np.int64)
     queries = nodes[corpus.status[nodes] == OK]
@@ -77,7 +84,9 @@ def compute_block(
             np.zeros(0, dtype=np.int8),
             {
                 "queries": int(len(queries)),
+                "hash_queries": int(len(nodes)),
                 "saturated": saturated,
+                "hash_saturated": hash_saturated,
                 "hash_pairs": 0,
                 "embedding_pairs": 0,
                 "pairs": 0,
@@ -99,7 +108,9 @@ def compute_block(
         merged,
         {
             "queries": int(len(queries)),
+            "hash_queries": int(len(nodes)),
             "saturated": saturated,
+            "hash_saturated": hash_saturated,
             "hash_pairs": int(len(ha)),
             "embedding_pairs": int(len(ea)),
             "pairs": int(len(a)),

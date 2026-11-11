@@ -31,6 +31,7 @@ def dd_values(root: Path, **overrides: Any) -> dict[str, Any]:
             "method": "faiss",
             "compute": "cpu",
             "k": 4,
+            "hash_k": 4,
             "exact_below_occurrences": 1000,
             "block_rows": 4,
             "hash_chunks": 8,

@@ -8,13 +8,17 @@ candidates of the probed buckets are then checked against the FULL Hamming dista
 of pairs within r for any `m`; `m` only moves the cost (about `log2 n` bits per substring is the paper's heuristic,
 and the profile fits it: `dedup.candidate_search.hash_chunks`).
 
-A query batch is cut so that the candidates it expands never exceed `budget` entries (callers pass `block_rows ** 2`,
-the same working-set unit as the exact search); one query with more candidates than that is still answered whole.
+Working set (T-011 fix round 1). `budget` is a number of array entries (callers pass `block_rows ** 2`, the same unit
+as the exact search). The probe arrays of `len(ids) x masks` entries are cut to at most `budget` entries; the
+candidates of a sub-batch are cut to at most `budget` entries as well, except that one query is never split: a query
+answered alone holds at most one bucket run per table, so at most `n` entries, whatever its bucket sizes. With `cap`
+set, the answer keeps the `cap` nearest neighbours of every query (ties: the smaller node), so the output is at most
+`len(ids) * cap` pairs. The TIME of a query still grows with the sizes of the buckets it touches (a cap needs every
+candidate verified to know which are nearest); only memory and output are bounded.
 """
 
 from __future__ import annotations
 
-from itertools import combinations
 from math import comb
 
 import numpy as np
@@ -27,7 +31,7 @@ U64 = NDArray[np.uint64]
 KEY_BITS = 64  # protocol-bound: a bucket key is one unsigned 64-bit integer
 MAX_PROBES = (
     1 << 22
-)  # safety-bound: more probe masks per substring than this would exhaust memory; use more chunks
+)  # safety-bound: the mask table of one substring (8 bytes a mask, 32 MiB at this size); use more chunks above it
 _ROW_CHUNK = 1 << 16  # rows unpacked at once while building the keys (a memory unit, not a result)
 
 
@@ -71,17 +75,37 @@ def probe_masks(width: int, radius: int) -> U64:
         raise ValueError(
             f"{total} probes per substring (width {width}, radius {radius}) exceed {MAX_PROBES}: raise hash_chunks"
         )
-    masks = np.zeros(total, dtype=np.uint64)
-    n = 1  # masks[0] = 0: the bucket itself
-    for i in range(1, radius + 1):
-        for bits in combinations(range(width), i):
-            value = 0
-            for bit in bits:
-                value |= 1 << bit
-            masks[n] = value
-            n += 1
+    # level i holds the masks with i set bits; a child adds a bit above its parent's highest bit, so each mask is
+    # generated once, and every level is built with `width` array operations instead of a Python loop per mask
+    level = np.zeros(1, dtype=np.uint64)  # masks[0] = 0: the bucket itself
+    highest = np.full(1, -1, dtype=np.int64)
+    levels = [level]
+    for _ in range(radius):
+        children, tops = [], []
+        for bit in range(width):
+            parents = highest < bit
+            if parents.any():
+                children.append(level[parents] | (np.uint64(1) << np.uint64(bit)))
+                tops.append(np.full(int(parents.sum()), bit, dtype=np.int64))
+        if not children:
+            break
+        level, highest = np.concatenate(children), np.concatenate(tops)
+        levels.append(level)
+    masks = np.concatenate(levels)
     _mask_cache[(width, radius)] = masks
     return masks
+
+
+def _nearest(a: I64, b: I64, dist: I64, cap: int) -> tuple[I64, I64, I64, int]:
+    """Keep at most `cap` pairs per query `a`: the smallest distance first, ties to the smaller `b`. Also returns how
+    many queries had more than `cap` pairs."""
+    order = np.lexsort((b, dist, a))  # last key first: by a, then distance, then b
+    a, b, dist = a[order], b[order], dist[order]
+    first = np.flatnonzero(np.r_[True, a[1:] != a[:-1]])
+    sizes = np.diff(np.r_[first, len(a)])
+    rank = np.arange(len(a)) - np.repeat(first, sizes)
+    keep = rank < cap
+    return a[keep], b[keep], dist[keep], int((sizes > cap).sum())
 
 
 class MultiIndexHash:
@@ -110,43 +134,83 @@ class MultiIndexHash:
     ) -> tuple[I64, I64, I64]:
         """(a, b, distance) of every pair with `a` in `ids`, `b` any other row and Hamming distance <= `radius`.
         `only_greater` keeps b > a (a symmetric search finds the other half from the other side)."""
+        a, b, dist, _ = self._search(ids, radius, budget, only_greater, None)
+        return a, b, dist
+
+    def query_capped(
+        self, ids: I64, radius: int, *, budget: int, cap: int, only_greater: bool = False
+    ) -> tuple[I64, I64, I64, int]:
+        """Like `query`, but each query keeps only its `cap` nearest neighbours (smaller Hamming distance first, ties
+        to the smaller node). The last value counts the queries that had more than `cap` neighbours within the radius."""
+        if cap < 1:
+            raise ValueError("cap must be >= 1")
+        return self._search(ids, radius, budget, only_greater, cap)
+
+    def _search(
+        self, ids: I64, radius: int, budget: int, only_greater: bool, cap: int | None
+    ) -> tuple[I64, I64, I64, int]:
         ids = np.asarray(ids, dtype=np.int64)
         if radius < 0:
             raise ValueError("radius must be >= 0")
-        found_a: list[I64] = []
-        found_b: list[I64] = []
-        radii = substring_radii(radius, len(self.bounds))
-        for z, rz in enumerate(radii):
-            if rz < 0:
-                continue
-            lo_bit, hi_bit = self.bounds[z]
-            masks = probe_masks(hi_bit - lo_bit, rz)
-            qkeys = self.keys[z][ids]
-            probes = qkeys[:, None] ^ masks[None, :]
-            lo = np.searchsorted(self.sorted_keys[z], probes, side="left")
-            hi = np.searchsorted(self.sorted_keys[z], probes, side="right")
-            per_query = (hi - lo).sum(axis=1)
-            cum = np.cumsum(per_query)
+        if budget < 1:
+            raise ValueError("budget must be >= 1")
+        tables = [
+            (z, probe_masks(self.bounds[z][1] - self.bounds[z][0], rz))
+            for z, rz in enumerate(substring_radii(radius, len(self.bounds)))
+            if rz >= 0
+        ]
+        out_a: list[I64] = []
+        out_b: list[I64] = []
+        saturated = 0
+        widest = max(len(masks) for _, masks in tables)
+        rows = max(1, budget // widest)  # the probe arrays (len(ids) x masks entries) stay within the budget
+        for first in range(0, len(ids), rows):
+            part = ids[first : first + rows]
+            total = np.zeros(len(part), dtype=np.int64)  # candidates of each query over all tables
+            for z, masks in tables:
+                lo, hi = self._ranges(z, part, masks)
+                total += (hi - lo).sum(axis=1)
+            cum = np.cumsum(total)
             start = 0
-            while start < len(ids):
+            while start < len(part):
                 base = int(cum[start - 1]) if start else 0
                 stop = max(int(np.searchsorted(cum, base + budget, side="right")), start + 1)
-                a, b = self._expand(ids[start:stop], lo[start:stop], hi[start:stop], z)
-                keep = a != b
-                if only_greater:
-                    keep &= b > a
-                a, b = a[keep], b[keep]
-                if a.size:
-                    near = hamming(self.codes[a], self.codes[b]) <= radius
-                    found_a.append(a[near])
-                    found_b.append(b[near])
+                a, b, dist = self._batch(part[start:stop], tables, radius, only_greater)
+                if cap is not None and a.size:
+                    a, b, dist, over = _nearest(a, b, dist, cap)
+                    saturated += over
+                out_a.append(a)
+                out_b.append(b)
                 start = stop
-        if not found_a:
+        if not out_a:
             empty = np.zeros(0, dtype=np.int64)
-            return empty, empty, empty
-        a_all, b_all = np.concatenate(found_a), np.concatenate(found_b)
-        pair = np.unique(a_all * self.n + b_all)  # the same pair comes back from several substrings
-        a_out, b_out = pair // self.n, pair % self.n
+            return empty, empty, empty, 0
+        a_all, b_all = np.concatenate(out_a), np.concatenate(out_b)
+        return a_all, b_all, hamming(self.codes[a_all], self.codes[b_all]), saturated
+
+    def _ranges(self, z: int, ids: I64, masks: U64) -> tuple[I64, I64]:
+        probes = self.keys[z][ids][:, None] ^ masks[None, :]
+        return (
+            np.searchsorted(self.sorted_keys[z], probes, side="left"),
+            np.searchsorted(self.sorted_keys[z], probes, side="right"),
+        )
+
+    def _batch(
+        self, ids: I64, tables: list[tuple[int, U64]], radius: int, only_greater: bool
+    ) -> tuple[I64, I64, I64]:
+        """Every verified pair of the queries `ids`, each pair once (several tables find the same pair)."""
+        found = np.zeros(0, dtype=np.int64)  # pair keys a * n + b, sorted and unique
+        for z, masks in tables:
+            lo, hi = self._ranges(z, ids, masks)
+            a, b = self._expand(ids, lo, hi, z)
+            keep = a != b
+            if only_greater:
+                keep &= b > a
+            a, b = a[keep], b[keep]
+            if a.size:
+                near = hamming(self.codes[a], self.codes[b]) <= radius
+                found = np.unique(np.concatenate([found, a[near] * self.n + b[near]]))
+        a_out, b_out = found // self.n, found % self.n
         return a_out, b_out, hamming(self.codes[a_out], self.codes[b_out])
 
     def _expand(self, ids: I64, lo: I64, hi: I64, z: int) -> tuple[I64, I64]:

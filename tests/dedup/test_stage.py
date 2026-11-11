@@ -3,19 +3,23 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
-from curation.dedup import DedupConfigError, DedupError, run_dedup
+from curation.dedup import DedupConfigError, DedupError, DedupStale, read_audit, run_dedup
 from curation.dedup.corpus import Corpus
+from curation.dedup.run import key_of
 from curation.dedup.search import NO_NODE, NumpyExact
 from curation.dedup.tables import CENTER_STAGE, CLUSTERS_STAGE, PAIRS_STAGE
+from curation.storage.keys import shard_id_for
 from dd_helpers import (
     DIM,
     MemoryInputs,
+    basis,
     code,
     committed,
     corpus_with_groups,
@@ -232,3 +236,164 @@ def test_the_exact_engine_returns_the_true_neighbours_best_first(root: Path) -> 
     assert settings.k == 4
     pad_s, pad_n = NumpyExact(corpus, space[:2], 3).search(np.array([0]), 5)  # fewer than k candidates
     assert pad_n[0, 2:].tolist() == [NO_NODE] * 3 and np.isneginf(pad_s[0, 2:]).all()
+
+
+# ---- fix round 1 -------------------------------------------------------------------------------------------------
+def hot_bucket_items() -> list[tuple[str, np.ndarray, np.ndarray | None, int]]:
+    """h0, h1, h2 share one hash (a hot bucket of three); h1 and h2 also have close descriptors, h0 is orthogonal."""
+    b = basis()
+    shared = code(300)
+    return [
+        ("sha256:h0", shared, b[0], 1),
+        ("sha256:h1", shared, b[1], 1),
+        ("sha256:h2", shared, unit(b[1] + 0.02 * b[2]), 1),
+        ("sha256:h3", code(301), b[3], 1),
+    ]
+
+
+def report_of(store: Any) -> dict[str, Any]:
+    state = store.read_state(CLUSTERS_STAGE, shard_id_for(CLUSTERS_STAGE, "all"))
+    return dict(json.loads(store.read_listed(state, key_of(state, "dedup_report.json"))))
+
+
+def audit_by_pair(store: Any, settings: Any) -> dict[tuple[str, str], dict[str, Any]]:
+    rows = read_audit(store, settings).to_pylist()
+    return {(r["a_content_id"][-2:], r["b_content_id"][-2:]): r for r in rows}
+
+
+def test_a_query_with_more_hash_neighbours_than_hash_k_keeps_the_nearest_and_is_counted(root: Path) -> None:
+    store = fresh_store(root)
+    settings = settings_of(root, **{"dedup.candidate_search.hash_k": 1})
+    run_dedup(store, settings, provider=MemoryInputs(make_raw(hot_bucket_items())))
+    got = audit_by_pair(store, settings)
+    # h0 keeps h1 (ties: the smaller node), h1 keeps h0, h2 keeps h0: the hash pair (h1, h2) is dropped by the cap ...
+    assert got[("h0", "h1")]["via"] == 1 and got[("h0", "h2")]["via"] == 1
+    # ... but the embedding top-k holds it, and its Hamming distance is computed for it, so it is still stored
+    assert got[("h1", "h2")]["via"] == 2 and got[("h1", "h2")]["phash_dist"] == 0
+    search = report_of(store)["search"]
+    assert search["hash_saturated_queries"] == 3 and search["hash_queries"] == 4 and search["hash_k"] == 1
+    assert search["saturated_queries"] == 0  # the embedding channel's own count is separate
+
+
+def test_a_cap_that_holds_every_neighbour_drops_nothing_and_counts_nothing(root: Path) -> None:
+    store = fresh_store(root)
+    settings = settings_of(root, **{"dedup.candidate_search.hash_k": 2})
+    run_dedup(store, settings, provider=MemoryInputs(make_raw(hot_bucket_items())))
+    got = audit_by_pair(store, settings)
+    assert got[("h1", "h2")]["via"] == 3 and len(got) == 3
+    assert report_of(store)["search"]["hash_saturated_queries"] == 0
+
+
+def test_the_clusters_phase_reads_the_pairs_block_by_block_with_the_same_result(root: Path) -> None:
+    items, names = corpus_with_groups()
+    results = []
+    for rows in (1, 3, 100):  # one block per node, a few blocks, one block
+        sub = root / f"r{rows}"
+        sub.mkdir()
+        store = fresh_store(sub)
+        run_dedup(
+            store,
+            settings_of(sub, **{"dedup.candidate_search.block_rows": rows}),
+            provider=MemoryInputs(make_raw(items)),
+        )
+        edge_rows = {
+            (r["a"], r["b"], r["kind"], r["via"], r["in_cluster"])
+            for r in committed(store, CLUSTERS_STAGE, "all", "dup_edges.parquet")
+        }
+        clusters = {
+            r["content_id"]: r["cluster_id"]
+            for r in committed(store, CLUSTERS_STAGE, "all", "clusters.parquet")
+        }
+        results.append((edge_rows, clusters))
+    assert results[0] == results[1] == results[2]  # the same pair found from two blocks is one edge
+
+
+def test_a_same_size_corpus_change_recomputes_the_pairs_against_the_new_mean(root: Path) -> None:
+    items, names = corpus_with_groups()
+    store = fresh_store(root)
+    run_dedup(store, settings_of(root), provider=MemoryInputs(make_raw(items)))
+    before = audit_by_pair(store, settings_of(root))
+    key = ("2a", "2b")  # the embedding-only pair g2a, g2b (the last two characters of each content id)
+    assert key in before
+    changed = [
+        (cid, c, None if v is None else (unit(v + 0.2 * basis()[7]) if cid == "sha256:g2b" else v), occ)
+        for cid, c, v, occ in items
+    ]
+    assert len(changed) == len(items)  # same number of nodes, one descriptor differs
+    summary = run_dedup(
+        fresh_store(root), settings_of(root), provider=MemoryInputs(make_raw(changed), digest="sha256:two")
+    )
+    assert [p.status for p in summary.phases] == [
+        "done",
+        "done",
+        "done",
+    ]  # the clusters follow the new attempts
+    assert summary.phases[1].counts["computed"] == summary.phases[1].counts["blocks"]
+    after = audit_by_pair(fresh_store(root), settings_of(root))
+    assert after[key]["sscd_cos"] != before[key]["sscd_cos"]
+
+
+def test_a_changed_block_size_redoes_the_pairs_and_the_clusters_but_not_the_center(root: Path) -> None:
+    items, _ = corpus_with_groups()
+    store = fresh_store(root)
+    run_dedup(store, settings_of(root), provider=MemoryInputs(make_raw(items)))  # block_rows 4
+    again = run_dedup(
+        fresh_store(root),
+        settings_of(root, **{"dedup.candidate_search.block_rows": 3}),
+        provider=MemoryInputs(make_raw(items)),
+    )
+    # the block size is in the pairs input digest (which rows a shard holds), not in any stage hash
+    assert [p.status for p in again.phases] == ["resumed", "done", "done"]
+
+
+def test_the_recall_sample_is_redone_with_a_new_centering(root: Path) -> None:
+    from curation.dedup.tables import RECALL_STAGE
+
+    items, _ = corpus_with_groups()
+    approximate = {"dedup.candidate_search.exact_below_occurrences": 0}
+
+    def attempt(store: Any) -> str:
+        state = store.read_state(RECALL_STAGE, shard_id_for(RECALL_STAGE, "probe"))
+        assert state is not None
+        return str(state.attempt_id)
+
+    def factory(corpus: Corpus, space: Any, settings: Any) -> Any:
+        return NumpyExact(
+            corpus, space, settings.block_rows
+        )  # an engine of the approximate path, no faiss needed
+
+    store = fresh_store(root)
+    run_dedup(
+        store,
+        settings_of(root, **approximate),
+        provider=MemoryInputs(make_raw(items)),
+        searcher_factory=factory,
+    )
+    first = attempt(store)
+    changed = [(cid, c, None if v is None else unit(v + 0.05 * basis()[7]), n) for cid, c, v, n in items]
+    run_dedup(
+        fresh_store(root),
+        settings_of(root, **approximate),
+        provider=MemoryInputs(make_raw(changed), digest="sha256:two"),
+        searcher_factory=factory,
+    )
+    assert attempt(fresh_store(root)) != first
+
+
+def test_a_reordered_corpus_with_the_same_node_count_is_refused_when_pairs_must_be_recomputed(
+    root: Path,
+) -> None:
+    items, _ = corpus_with_groups()
+    store = fresh_store(root)
+    run_dedup(store, settings_of(root), provider=MemoryInputs(make_raw(items)))
+    # the envelope is not read by the center phase (it resumes) but is by the pairs phase (it recomputes): the
+    # reloaded corpus holds the same ids in another order, and the stored pair files index nodes by position
+    swapped = list(items)
+    swapped[0], swapped[1] = swapped[1], swapped[0]
+    stale = MemoryInputs(make_raw(swapped))  # the same input digest: only the order differs
+    with pytest.raises(DedupStale, match="another content id order"):
+        run_dedup(
+            fresh_store(root),
+            settings_of(root, **{"dedup.near_dup.start.sscd_cosine_min": 0.7}),
+            provider=stale,
+        )

@@ -7,17 +7,37 @@ from __future__ import annotations
 
 import hashlib
 import json
-from importlib import metadata
+from importlib import import_module, metadata
 from typing import Any
 
 from .settings import DedupSettings
 
-CODE_VERSION = "dedup.v1"  # bump when a table layout, an edge rule or the guard changes: it enters every hash
+CODE_VERSION = "dedup.v2"  # bump when a table layout, an edge rule or the guard changes: it enters every hash
+
+
+def faiss_version() -> str:
+    """The version of the `faiss` that is imported (`faiss.__version__`, a str in 1.16.0), else of the installed
+    distribution under any of its names (`faiss-cpu`, `faiss-gpu`, `faiss`: conda and wheels differ), else `absent`."""
+    try:
+        version: object = getattr(import_module("faiss"), "__version__", None)
+    except ImportError:
+        version = None
+    if isinstance(version, str) and version:
+        return version
+    for dist in ("faiss-cpu", "faiss-gpu", "faiss"):
+        try:
+            return metadata.version(dist)
+        except metadata.PackageNotFoundError:
+            continue
+    return "absent"
 
 
 def library_versions(*names: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for name in sorted(set(names)):
+        if name == "faiss":
+            out[name] = faiss_version()
+            continue
         try:
             out[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
@@ -54,6 +74,7 @@ def pairs_hash(s: DedupSettings, *, approximate: bool) -> str:
         "start_phash_hamming_max": s.start_phash_hamming_max,
         "start_sscd_cosine_min": s.start_sscd_cosine_min,
         "k": s.k,
+        "hash_k": s.hash_k,
         "engine": {
             "method": s.method,
             "factory": s.index_factory,
@@ -63,7 +84,7 @@ def pairs_hash(s: DedupSettings, *, approximate: bool) -> str:
         if approximate
         else "exact",
     }
-    libs = ("numpy", "pyarrow", "faiss-cpu", "faiss-gpu") if approximate else ("numpy", "pyarrow")
+    libs = ("numpy", "pyarrow", "faiss") if approximate else ("numpy", "pyarrow")
     return _hash("dedup_pairs", keys, library_versions(*libs))
 
 

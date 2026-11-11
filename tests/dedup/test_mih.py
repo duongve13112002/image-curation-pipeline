@@ -156,6 +156,82 @@ def test_chunks_cover_the_code_and_a_wide_chunk_is_refused() -> None:
         chunk_bounds(144, 0)
 
 
+def capped_oracle(codes: np.ndarray, radius: int, cap: int) -> tuple[set[tuple[int, int, int]], int]:
+    """TEST-ONLY: each query keeps its `cap` nearest neighbours (distance, then smaller node)."""
+    kept: set[tuple[int, int, int]] = set()
+    saturated = 0
+    for a in range(len(codes)):
+        near = sorted((int(hamming(codes[a], codes[b])), b) for b in range(len(codes)) if b != a)
+        near = [(d, b) for d, b in near if d <= radius]
+        saturated += len(near) > cap
+        kept |= {(a, b, d) for d, b in near[:cap]}
+    return kept, saturated
+
+
+@given(corpora(), st.integers(1, 6))
+def test_a_capped_query_keeps_the_nearest_neighbours_and_counts_the_saturated_queries(
+    case: tuple[np.ndarray, int, int, bool, int], cap: int
+) -> None:
+    codes, m, radius, _, budget = case
+    try:
+        index = MultiIndexHash(codes, m)
+        a, b, d, saturated = index.query_capped(np.arange(len(codes)), radius, budget=budget, cap=cap)
+    except ValueError as exc:
+        assert "bits" in str(exc) or "probes" in str(exc)
+        return
+    expected, expected_saturated = capped_oracle(codes, radius, cap)
+    assert as_set((a, b, d)) == expected
+    assert saturated == expected_saturated
+
+
+def test_a_hot_bucket_is_bounded_in_output_and_in_the_expanded_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(5)
+    hot = np.repeat(rng.integers(0, 256, size=(1, 18), dtype=np.uint8), 300, axis=0)  # 300 identical hashes
+    codes = np.concatenate([hot, rng.integers(0, 256, size=(20, 18), dtype=np.uint8)])
+    index = MultiIndexHash(codes, 9)
+    expanded: list[int] = []
+    original = index._expand
+
+    def spy(ids: np.ndarray, lo: np.ndarray, hi: np.ndarray, z: int) -> tuple[np.ndarray, np.ndarray]:
+        out = original(ids, lo, hi, z)
+        expanded.append(len(out[0]))
+        return out
+
+    monkeypatch.setattr(index, "_expand", spy)
+    a, b, d, saturated = index.query_capped(np.arange(len(codes)), 16, budget=1000, cap=5)
+    assert saturated == 300 and len(a) <= len(codes) * 5
+    for q in range(300):  # distance 0 everywhere: the five smallest other nodes
+        assert sorted(b[a == q].tolist()) == [x for x in range(6) if x != q][:5]
+    assert max(expanded) <= max(1000, len(codes))  # never more than the budget, or one query's own buckets
+
+
+def test_the_probe_arrays_stay_within_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(6)
+    codes = rng.integers(0, 256, size=(40, 8), dtype=np.uint8)  # 64 bits, 4 chunks of 16, radius 8 -> r' = 2
+    index = MultiIndexHash(codes, 4)
+    sizes: list[int] = []
+    original = index._ranges
+
+    def spy(z: int, ids: np.ndarray, masks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        lo, hi = original(z, ids, masks)
+        sizes.append(lo.size)
+        return lo, hi
+
+    monkeypatch.setattr(index, "_ranges", spy)
+    got = index.query(np.arange(40), 8, budget=500)
+    assert max(sizes) <= 500 and len(sizes) > 8  # 137 masks a table: 3 queries per slice, never 40 at once
+    assert as_set(got) == oracle(codes, 8, False)
+
+
+def test_probe_masks_are_every_mask_of_at_most_the_radius_once() -> None:
+    masks = probe_masks(7, 3)
+    expected = sorted(v for v in range(128) if bin(v).count("1") <= 3)
+    assert sorted(int(x) for x in masks) == expected and len(set(masks.tolist())) == len(masks)
+    assert probe_masks(5, 9).tolist().count(0) == 1 and len(probe_masks(5, 9)) == 32  # radius above the width
+
+
 def test_probe_masks_count_and_limit() -> None:
     assert len(probe_masks(20, 2)) == 1 + 20 + 190
     assert int(probe_masks(5, 0)[0]) == 0

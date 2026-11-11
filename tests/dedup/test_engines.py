@@ -84,8 +84,17 @@ def test_the_faiss_index_returns_the_exact_neighbours_when_every_list_is_probed(
     queries = np.arange(0, 80, 5, dtype=np.int64)
     s_ex, n_ex = NumpyExact(corpus, space, 16).search(queries, 5)
     s_ix, n_ix = index.search(queries, 5)
-    assert (n_ex == n_ix).all()
     np.testing.assert_allclose(s_ex, s_ix, atol=1e-5)
+    # Not `n_ex == n_ix`: two neighbours with the same score may swap ranks (or one of them fall outside the top 5)
+    # under another BLAS or SIMD width. Every neighbour scored clearly above the 5th one must be returned by both.
+    for row in range(len(queries)):
+        cutoff = float(s_ex[row, -1])
+        clear = {int(n) for n, s in zip(n_ex[row], s_ex[row], strict=True) if s > cutoff + 1e-5}
+        assert clear <= {int(n) for n in n_ix[row]}
+        got = corpus.centered(n_ix[row]) @ corpus.centered(queries[row : row + 1])[0]
+        np.testing.assert_allclose(
+            np.sort(got)[::-1], s_ex[row], atol=1e-5
+        )  # the ids it returned score as claimed
 
 
 def test_a_factory_without_nprobe_is_refused_because_the_setting_would_be_ignored(root: Path) -> None:
@@ -222,6 +231,30 @@ def test_the_audit_export_refuses_pairs_of_another_centering(root: Path) -> None
     _Run(fresh_store(root), settings, other, make_searcher).center()
     with pytest.raises(DedupStale, match="belongs to another centering"):
         read_audit(fresh_store(root), settings)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"dedup.near_dup.start.sscd_cosine_min": 0.7},
+        {"dedup.near_dup.start.phash_hamming_max": 10},
+        {"dedup.candidate_search.k": 9},
+        {"dedup.candidate_search.hash_k": 9},
+        {
+            "dedup.candidate_search.exact_below_occurrences": 0
+        },  # another engine (the index) than the stored pairs
+    ],
+    ids=lambda o: next(iter(o)),
+)
+def test_the_audit_export_refuses_pairs_searched_under_other_settings(
+    root: Path, override: dict[str, Any]
+) -> None:
+    items, _ = corpus_with_groups()
+    store = fresh_store(root)
+    run_dedup(store, settings_of(root), provider=MemoryInputs(make_raw(items)))
+    assert read_audit(fresh_store(root), settings_of(root)).num_rows == 3  # the same settings read it
+    with pytest.raises(DedupStale, match="searched under other dedup settings"):
+        read_audit(fresh_store(root), settings_of(root, **override))
 
 
 def test_the_audit_export_refuses_a_store_with_no_stage_run(root: Path) -> None:

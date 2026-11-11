@@ -19,7 +19,9 @@ from curation.storage.keys import shard_id_for
 
 from .errors import DedupStale
 from .run import digest_of, key_of
+from .search import is_approximate
 from .settings import DedupSettings
+from .stagehash import pairs_hash
 from .tables import CENTER_STAGE, CENTERING_FILE, NODES_FILE, PAIRS_FILE, PAIRS_STAGE
 
 AUDIT_COLUMNS = (
@@ -49,6 +51,9 @@ def read_audit(store: Storage, settings: DedupSettings) -> pa.Table:
     info = store.read_table(center, key_of(center, CENTERING_FILE)).to_pylist()[0]
     nodes_total = int(info["nodes"])
     blocks = math.ceil(nodes_total / settings.block_rows)
+    # the same stage hash the pairs phase would use now: a changed envelope, k, hash_k or engine makes the stored pairs
+    # a search under other settings, and A7 could fit a threshold where no pair was searched for
+    stage_hash = pairs_hash(settings, approximate=is_approximate(int(info["searchable"]), settings))
     states: list[ShardState] = []
     for b in range(blocks):
         state = store.read_state(PAIRS_STAGE, shard_id_for(PAIRS_STAGE, str(b)))
@@ -56,6 +61,11 @@ def read_audit(store: Storage, settings: DedupSettings) -> pa.Table:
         if state is None or state.input_digest != expected:
             raise DedupStale(
                 f"pairs block {b} is missing or belongs to another centering; run stage S4 first"
+            )
+        if state.stage_hash != stage_hash:
+            raise DedupStale(
+                f"pairs block {b} was searched under other dedup settings (the envelope dedup.near_dup.start.*, "
+                "dedup.candidate_search.k, hash_k, the engine or the library versions changed); run stage S4 first"
             )
         states.append(state)
     nodes = store.read_table(center, key_of(center, NODES_FILE))

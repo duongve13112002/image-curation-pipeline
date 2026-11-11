@@ -731,6 +731,7 @@
             "method",
             "compute",
             "k",
+            "hash_k",
             "exact_below_occurrences",
             "block_rows",
             "hash_chunks",
@@ -742,6 +743,7 @@
             "method": {"enum": ["faiss"]},
             "compute": {"enum": ["gpu", "cpu"]},
             "k": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
+            "hash_k": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
             "exact_below_occurrences": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["fit_from_bench"]}]},
             "block_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
             "hash_chunks": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
@@ -1735,7 +1737,7 @@
     },
     {
       "id": "dedup_search_limits",
-      "rule": "dedup.candidate_search: hash_chunks within features.phash_bits; k and nprobe within the FAISS GPU limit on compute gpu"
+      "rule": "dedup.candidate_search: hash_chunks within features.phash_bits; k + 1 and nprobe within the FAISS GPU limit on compute gpu"
     },
     {"id": "watermark_cuts", "rule": "filters.watermark.thresholds are exactly two ascending cut points"},
     {

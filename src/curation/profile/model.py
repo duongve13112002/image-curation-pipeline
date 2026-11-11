@@ -472,8 +472,13 @@ def build_profile_spec() -> Obj:
                 compute=enum(*GPU_COMPUTE),  # gpu: runtime.gpus; cpu: explicit choice, never a fallback
                 k=integer(
                     FB, min=1
-                ),  # the FAISS GPU limit of 2048 (N048) is a cross-field rule on compute gpu
-                exact_below_occurrences=integer(FB, min=0),
+                ),  # embedding channel: neighbours per query; the search asks k + 1 (the query itself), so the FAISS GPU limit of 2048 (N048) bounds k + 1 (cross-field rule on compute gpu)
+                hash_k=integer(
+                    FB, min=1
+                ),  # hash channel: the nearest hash neighbours kept per query (ties: smaller node); more are counted as hash_saturated
+                exact_below_occurrences=integer(
+                    FB, min=0
+                ),  # compared with the searchable distinct descriptors (nodes with a usable descriptor), not with files
                 block_rows=integer(FB, min=1),  # query rows per block: the shard of the pairs phase
                 hash_chunks=integer(FB, min=1),  # multi-index hashing: m substrings (exact for any m, N134)
                 index=obj(
