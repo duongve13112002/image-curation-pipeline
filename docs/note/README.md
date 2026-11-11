@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts (recounted 2026-11-11 from the 129 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 16, experiment 21. Rows with exactly one class: assumption 9, documented 87, source-verified 10, experiment 10.
+Counts (recounted 2026-11-12 from the 131 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 17, experiment 22. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -137,3 +137,5 @@ Counts (recounted 2026-11-11 from the 129 rows below; a note with several classe
 | N131 | [How the installed libraries load and run the S2 models](N131-s2-model-loaders-installed-source.md) | source-verified, experiment | src/curation/gpu_pass/adapters/, configs/curation.example.yaml |
 | N132 | [What `topiq_nr` needs in the installed pyiqa 0.1.16](N132-pyiqa-0-1-16-topiq-nr-path.md) | source-verified, experiment | tasks/active/T-008-s2-gpu-pass.md |
 | N133 | [How a model file is fetched from the Hugging Face hub: URL, redirect, token, resume](N133-hub-file-download-protocol.md) | source-verified, assumption | src/curation/gpu_pass/fetch.py, modelstore.py |
+| N134 | [Multi-index hashing: exact Hamming-radius search (Norouzi, Punjani, Fleet)](N134-multi-index-hashing.md) | source-verified | src/curation/dedup/mih.py |
+| N135 | [What the installed faiss-cpu 1.16.0, numpy 2.4.6 and torch 2.14.0 do, as S4 uses them](N135-faiss-and-numpy-facts-for-s4.md) | experiment | src/curation/dedup/search.py, mih.py, requirements-cpu.txt |

@@ -72,7 +72,6 @@ class ReadRule:
 _P = "PENDING (PM): docs/stages/{doc} applies this value in a stage of `score`, docs/execution.md says `score` tolerates fit_from_* thresholds"
 _PEND_S1 = _P.format(doc="S1-features.md")
 _PEND_S3 = _P.format(doc="S3-concept-scores.md")
-_PEND_S4 = _P.format(doc="S4-dedup.md")
 _PEND_S5 = _P.format(doc="S5-soft-flags.md")
 
 _FILTER_THRESHOLDS = ("flag_below", "flag_above", "threshold", "thresholds", "level_map")
@@ -157,12 +156,16 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("concepts.add_parent_tag", ("S8",)),
     # dedup
     ReadRule("dedup.candidate_search.**", ("S4",)),
-    ReadRule("dedup.near_dup.phash_hamming_max", ("S4",), tolerant_in=("score",), pending=_PEND_S4),
-    ReadRule("dedup.near_dup.sscd_cosine_min", ("S4",), tolerant_in=("score",), pending=_PEND_S4),
-    ReadRule("dedup.near_dup.start.**", ("FIT",)),
-    ReadRule("dedup.possible_dup_band.**", ("S4",), tolerant_in=("score",), pending=_PEND_S4),
-    ReadRule("dedup.max_cluster_size", ("S4",), tolerant_in=("score",), pending=_PEND_S4),
-    ReadRule("dedup.representative_order", ("S4",)),
+    # S4 (T-011): `score` tolerates a fit_from_* value here because the pairs phase needs none of them; the
+    # clusters phase then reports `not_run: thresholds unfitted` instead of inventing one (docs/stages/S4-dedup.md)
+    ReadRule("dedup.near_dup.phash_hamming_max", ("S4",), tolerant_in=("score",)),
+    ReadRule("dedup.near_dup.sscd_cosine_min", ("S4",), tolerant_in=("score",)),
+    ReadRule("dedup.near_dup.start.**", ("S4", "FIT")),  # the search envelope of S4, the starting point of A7
+    ReadRule("dedup.max_cluster_size", ("S4",), tolerant_in=("score",)),
+    ReadRule("dedup.medoid_cosine_min", ("S4",), tolerant_in=("score",)),
+    # applied after S5: how close a possible pair must be to raise `possible_dup`, and the representative choice
+    ReadRule("dedup.possible_dup_band.**", ("S5",), tolerant_in=("score",)),
+    ReadRule("dedup.representative_order", ("S5",)),
     # filters
     ReadRule("filters.*.enabled", ("S5", "S8")),
     ReadRule("filters.*.actions.**", ("S5", "S8")),

@@ -715,16 +715,55 @@
     "dedup": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["candidate_search", "near_dup", "possible_dup_band", "max_cluster_size", "representative_order"],
+      "required": [
+        "candidate_search",
+        "near_dup",
+        "possible_dup_band",
+        "max_cluster_size",
+        "medoid_cosine_min",
+        "representative_order"
+      ],
       "properties": {
         "candidate_search": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["method", "k", "exact_below_occurrences"],
+          "required": [
+            "method",
+            "compute",
+            "k",
+            "hash_k",
+            "exact_below_occurrences",
+            "block_rows",
+            "hash_chunks",
+            "index",
+            "recall_probe",
+            "max_resident_gb"
+          ],
           "properties": {
-            "method": {"type": "string", "minLength": 1},
+            "method": {"enum": ["faiss"]},
+            "compute": {"enum": ["gpu", "cpu"]},
             "k": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
-            "exact_below_occurrences": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["fit_from_bench"]}]}
+            "hash_k": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
+            "exact_below_occurrences": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["fit_from_bench"]}]},
+            "block_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
+            "hash_chunks": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
+            "index": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["factory", "nprobe", "train_rows"],
+              "properties": {
+                "factory": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
+                "nprobe": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
+                "train_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]}
+              }
+            },
+            "recall_probe": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["queries", "seed"],
+              "properties": {"queries": {"type": "integer", "minimum": 0}, "seed": {"type": "integer"}}
+            },
+            "max_resident_gb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]}
           }
         },
         "near_dup": {
@@ -746,7 +785,8 @@
           }
         },
         "possible_dup_band": {"anyOf": [{}, {"enum": ["fit_from_audit"]}]},
-        "max_cluster_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_audit"]}]},
+        "max_cluster_size": {"anyOf": [{"type": "integer", "minimum": 2}, {"enum": ["fit_from_audit"]}]},
+        "medoid_cosine_min": {"anyOf": [{"type": "number", "minimum": -1, "maximum": 1}, {"enum": ["fit_from_audit"]}]},
         "representative_order": {
           "type": "array",
           "items": {"enum": ["folder_mode_first", "not_rejected", "resolution", "iqa", "file_bytes"]},
@@ -1691,6 +1731,14 @@
       "rule": "router.absent_p_max is below router.present_p_min (the bands must not overlap)"
     },
     {"id": "hamming_within_bits", "rule": "dedup.near_dup hamming values do not exceed features.phash_bits"},
+    {
+      "id": "dedup_envelope",
+      "rule": "dedup.near_dup thresholds lie inside the search envelope dedup.near_dup.start (a pair outside it is never searched)"
+    },
+    {
+      "id": "dedup_search_limits",
+      "rule": "dedup.candidate_search: hash_chunks within features.phash_bits; k + 1 and nprobe within the FAISS GPU limit on compute gpu"
+    },
     {"id": "watermark_cuts", "rule": "filters.watermark.thresholds are exactly two ascending cut points"},
     {
       "id": "paths_contained",

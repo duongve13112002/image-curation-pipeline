@@ -53,3 +53,11 @@ py-partiql-parser==0.6.3
 numpy==2.4.6
 pillow-heif==1.8.1
 opencv-python-headless==5.0.0.93
+
+# S4 global duplicate search (T-011): the approximate nearest-neighbour index above `dedup.candidate_search.exact_below_occurrences`;
+# MIT (docs/note/N135). Installed in the dev .venv on 2026-11-12 (win_amd64, Python 3.12). Wheel resolution (pip dry-run against PyPI,
+# measured by the PM 2026-11-12, experiment): cp310-abi3 manylinux_2_27/2_28 x86_64 for Linux on Python 3.11 and 3.12, cp311 and cp312
+# win_amd64 for Windows. Resolving is not installing: the first CI run is the install proof, and a missing wheel fails the install step.
+# `packaging` is its second dependency (pure Python).
+faiss-cpu==1.16.0
+packaging==26.3
