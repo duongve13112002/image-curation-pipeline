@@ -173,22 +173,48 @@ def test_a_listing_that_changes_between_pages_stays_ordered_without_repeats(posi
 
 
 def test_a_deep_tree_does_not_exhaust_the_recursion_limit(posix_store: Storage) -> None:
+    """The walk is iterative: the frames it needs do not grow with the depth of the tree.
+
+    No interpreter-specific frame count is assumed (the fixed margin of an earlier version failed on Python 3.11,
+    whose `pathlib` call chain is deeper). The test measures: the smallest recursion limit at which a tree one
+    level deep lists is the baseline of this interpreter, and the deep tree must then list at that limit plus a
+    margin well below its depth. A recursive walk needs at least one more frame per level, so it cannot."""
     base = posix_store.local_root()
     assert base is not None
-    depth = 30
-    deep = base / "/".join(["d"] * depth)
+    depth, margin = 30, 8
+    assert margin * 3 < depth
+    shallow = base / "shallow"
+    shallow.mkdir()
+    (shallow / "leaf.bin").write_bytes(b"1")
+    deep = base / "deep" / "/".join(["d"] * depth)
     if len(str(deep)) > 200:
         pytest.skip("the path would pass the Windows path limit")
     deep.mkdir(parents=True)
     (deep / "leaf.bin").write_bytes(b"1")
-    expected = "/".join(["d"] * depth) + "/leaf.bin"
-    here = len(inspect.stack())
     old = sys.getrecursionlimit()
-    sys.setrecursionlimit(here + 20)  # a recursive walk needs one more frame per level
-    try:
-        assert keys_of(posix_store.list_pages("d")) == [expected]
-    finally:
-        sys.setrecursionlimit(old)
+
+    def lists_at(limit: int, prefix: str, expected: str) -> bool:
+        """True when `prefix` lists as [expected] under this recursion limit; the same call site for every use."""
+        try:
+            sys.setrecursionlimit(limit)
+        except RecursionError:  # the limit is below the frames in use now
+            return False
+        try:
+            return keys_of(posix_store.list_pages(prefix)) == [expected]
+        except RecursionError:
+            return False
+        finally:
+            sys.setrecursionlimit(old)
+
+    start = len(inspect.stack())
+    baseline = next(
+        (n for n in range(start, start + 400) if lists_at(n, "shallow", "shallow/leaf.bin")), None
+    )
+    assert baseline is not None, "a one-level tree did not list within 400 frames of headroom"
+    expected = "deep/" + "/".join(["d"] * depth) + "/leaf.bin"
+    assert lists_at(baseline + margin, "deep", expected), (
+        f"a tree {depth} levels deep needed more than {margin} frames above the {baseline} of a one-level tree"
+    )
 
 
 # ---- G5: public stat, delete, remove_empty_dir, local_root ---------------------------------------------------------

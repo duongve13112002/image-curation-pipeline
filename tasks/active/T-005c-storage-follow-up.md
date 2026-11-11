@@ -295,6 +295,61 @@ High-risk (containment of both roots, thread and process lifecycle): two reviewe
   - Known limit F4 recorded in `docs/storage-backends.md`.
 - **Accepted.** `not_run`: Linux (the two Linux-only tests: next CI run), a real object store, NFS, the 8.3 short-name spelling (none exists on the test volume). Review texts: `.tmp/T-005c/` in the main checkout (PM scratch).
 
+## CI window 10
+
+CI run 10 on main `5eb1da4` (`.tmp/ci-run-10/failed.txt` of the main checkout, read only): `tests/storage` red on Windows 3.11, Ubuntu 3.11 (`test_a_deep_tree_does_not_exhaust_the_recursion_limit`, `RecursionError` inside `Path.__str__` called from `local_path` -> `fspath.resolve` before any level was walked); `tests/stages` red on Ubuntu 3.11 and 3.12 (`test_real_file_name_the_layer_refuses_on_linux`: got `('ok', None)`). Windows 3.12 is green; every other test of the three trees passed on all four jobs (1 failed, 537 passed, 3 skipped on Windows 3.11; 1 failed, 533 passed, 7 skipped on Ubuntu 3.11 storage; 1 failed, 257 passed on both Ubuntu stages jobs). Written BEFORE any test change of this round. Network access: none. Linux cannot be run here; Linux lines are from CI evidence and the runtime code.
+
+### Sweep (a): tests skipped on Windows or running only on Linux (`tests/storage`, `tests/stages`, `tests/ground_truth`), against decisions 108 to 110
+
+Runtime lines that decide: `src/curation/storage/layer.py:393` (`input_view` passes `key_check=validate_input_key_posix` to the posix backend), `keys.py:121-130` (`validate_input_key_posix`: `windows_rules=None` means `os.name == "nt"`, so on Linux only `_input_common`, `keys.py:84-110`, applies: non-empty, valid UTF-8, no NUL, not absolute, no empty, `.` or `..` component), `decode/reading.py:49-50` (`StorageKeyError` from a read becomes `key_refused`), `decode/listing.py:56-59` (every listed key becomes an entry).
+
+| Test | Runs on | Expected value vs the code | Verdict |
+|---|---|---|---|
+| `test_storage_input_keys.py:250` `test_a_linux_input_root_accepts_every_name_the_system_holds` (decision 108) | Linux only | listing sorted by UTF-8 bytes, `read`/`stat` succeed: `keys.py:127` is False on Linux, `_input_common` accepts `a:b.jpg`, `back\slash.jpg`, `trailing.dot.`, `CON.txt`, `x*255`, `C:x.jpg`, `..\..\evil.jpg` | right (**passed on Ubuntu 3.11 and 3.12 in run 10**) |
+| `test_storage_input_keys.py:268` non-UTF-8 name (decision 109) | Linux only | listing yields `bad\udcff.jpg`, `read/read_range/stat/open_reader` raise `StorageKeyError` "not valid UTF-8" from `keys.py:91-97` | right (**passed on Ubuntu in run 10**; the "proven by next CI run" mark is now CI evidence) |
+| `test_storage_input_keys.py:224` (platform-dependent key list in the escape test) | both | Windows `..\\secret.txt`, Linux `../secret.txt`: both refused by `_input_common` (`..` component) or by `validate_component` (backslash) | right |
+| `test_storage_input_keys.py:301` Windows refusals (decision 110 wording) | Windows only | `keys.py:127-129` with the message "component of input key ... (this platform is Windows)" | right (green on Windows) |
+| `test_storage_listing.py:168-171` (`os.name != "nt"` branch: a removed file is skipped) | both, branch per platform | Linux `DirEntry.stat` asks the file system (N115) | right (green on Ubuntu) |
+| `test_storage_posix.py:94-102` `test_the_default_retries_only_on_windows` | both, branch per platform | `retry_permission=None` retries on Windows only (`posix.py`) | right |
+| `test_storage_posix.py:104`, `test_storage_paths_race.py:23` (`WINDOWS_ONLY`), `test_storage_keys.py:114` | Windows only | extended-length prefix, delete-sharing, 259-character limit: no relation to decisions 108 to 110 | not affected |
+| `test_real_store.py:20` | none without a real store | `not_run` | not affected |
+| `tests/stages/test_pass.py:609` `test_real_file_name_the_layer_refuses_on_linux` | Linux only | still asserts `('unprocessed', 'key_refused')` for `what?.png`; by the lines above a Linux input view accepts the name, the pass lists, reads and decodes it: `('ok', None)` | **WRONG (decision 108); fixed (item 2)** |
+| `tests/stages/test_pool.py:29` `pid_alive` branch | both | helper, not an input-name test | not affected |
+| `tests/ground_truth` (`gt_helpers.make_dir_link`, `test_gt_safety.py:109`) | skip only when no link can be made | no input-name expectation | not affected |
+
+### Sweep (b): recursion limits, frame counts and interpreter-dependent expectations
+
+| Site | Finding | Verdict |
+|---|---|---|
+| `test_storage_listing.py:175-191` | `inspect.stack()` depth plus a fixed 20 frames; the ordinary call chain `list_pages` -> `_stream` -> `_read_path` -> `local_path` -> `fspath.resolve` -> `pathlib.resolve` -> `realpath` -> `normpath` -> `__fspath__` -> `__str__` is deeper than 20 frames on 3.11 | **WRONG; fixed (item 1)**: the limit comes from a measurement in the test |
+| every other test of the three trees | grep for `recursion`, `getrecursionlimit`, `version_info`, `sys.version`, `inspect.stack`, `_getframe`, `stacklevel`, `3.11`, `3.12`, `is_junction`, `onexc`, `ExceptionGroup`, `add_note`: no match; `match=` patterns on library text (pyarrow, boto, PIL): none (the `match=` strings are the project's own messages); all four CI jobs are green apart from the two tests | right (checked) |
+
+### Sweep (c): other tests asserting `key_refused` or an input-name refusal
+
+| Test | Platform | After decision 108 |
+|---|---|---|
+| `test_pass.py:559` `test_key_the_layer_refuses_is_recorded_not_dropped` | all | unit test of `read_and_hash` with a double view that raises `StorageKeyError` (`reading.py:49`): still right; no retry (`calls == 1`) |
+| `test_index_and_resume.py:172-200` (`key_refused` case of the resume table) | all | `read_fault` replaces `read_and_hash` by a labelled injection of the result: right on every platform |
+| `test_settings.py` "refused" tests | all | settings validation, not input names |
+| (gap) end-to-end row `unprocessed` / `key_refused` for a key the **Windows** input view refuses | none: Windows cannot create such a file, and on Linux the same name is `ok` | **uncovered; added (item 2)** with a labelled double view: the real listing plus one injected entry whose read goes through the real rule `validate_input_key_posix(key, windows_rules=True)` |
+
+### Changes (test files only; no change to `src/`)
+
+| Item | Change | Evidence |
+|---|---|---|
+| 1 | `tests/storage/test_storage_listing.py` `test_a_deep_tree_does_not_exhaust_the_recursion_limit`: no fixed frame margin. The test finds the smallest recursion limit at which a tree one level deep lists (the baseline of this interpreter, searched upward from the current stack depth over at most 400 frames), then lists a tree 30 levels deep at baseline + 8 (`margin * 3 < depth` is asserted). The iterative walk needs the same frames at any depth; a recursive walk needs at least one more frame per level, so 8 frames cannot hold 30 levels. The same helper (`lists_at`) and call site serve both measurements, and `RecursionError` from `sys.setrecursionlimit` itself (limit below the frames in use) counts as "does not list". | Scratch copy, `.tmp/CI10/mut.py`: **D1 control**, the ordinary call chain made 60 frames deeper (what Python 3.11's `pathlib` chain does): the new test **passes**, the old fixed-margin test (taken from `HEAD` by `git show`) **fails**, which reproduces run 10 on this 3.12. **M1 mutant**, the walk made recursive (`yield from` per directory, in the copy only): the new test **fails** (KILLED), and the old one fails too. |
+| 2 | `tests/stages/test_pass.py` `test_real_file_name_the_layer_refuses_on_linux` renamed `test_a_linux_file_name_with_unusual_characters_is_listed_decoded_and_ok` and rewritten for decision 108: `what?.png`, `a:b.png` and `ok.png` are all `('ok', None)` with a content id. Linux only (skipif kept, Windows cannot create these names); **proven by next CI run**: reasoned from `layer.py:393`, `keys.py:127` and `reading.py:49`, and run 10 itself showed `('ok', None)` for `what?.png`. | Skipped on Windows here (`not_run`) |
+| 2 (sweep c gap) | New `test_a_key_the_windows_input_view_refuses_becomes_a_key_refused_row` (all platforms, labelled TEST DOUBLE): the real listing plus an injected `what?.png`; its read goes through the real `validate_input_key_posix(key, windows_rules=True)`; for that key it then serves valid PNG bytes, so only the refusal can decide. Result: `('unprocessed', 'key_refused', None)`, neighbour `ok`. | Scratch copy, `.tmp/CI10/mut2.py`, **S1** (`windows_rules=False`): KILLED. A first version delegated to the real view and survived on Windows (the real Windows view refused the name itself); fixed by serving the bytes in the double |
+| 3 | Rows of sweeps (a) to (c) that are wrong: only those two. Every other row is listed above as checked (right or not affected). | |
+
+### Commands (each once, on the last bytes)
+
+`ruff check src tests`: `All checks passed!`; `ruff format --check src tests`: `125 files already formatted`; `python -m mypy`: `Success: no issues found in 115 source files`; `test_slot.py -- python -m pytest tests/storage` (short basetemp): **538 passed, 3 skipped**; `... tests/stages`: **258 passed, 1 skipped** (the Linux-only test). Python 3.12.10 on Windows 11 only.
+
+**not_run:** Python 3.11 (not installed here; the 3.11 case is covered by the D1 control, a deeper call chain, not by an interpreter), every Linux line (the Linux-only stages test; **proven by next CI run**), a real object store.
+
+**Noticed, not done:** none new.
+
 ## AUTO PROGRESS 2026-11-11T11:59:20+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev):
