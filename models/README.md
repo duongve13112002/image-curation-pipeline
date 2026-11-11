@@ -20,6 +20,6 @@ Public repositories, fetched without a token. SigLIP 2 So400m is a provisional s
 
 | `topiq-nr` | Hugging Face `chaofengc/IQA-PyTorch-Weights` (used by `pyiqa 0.1.16`, code licence PolyForm-Noncommercial-1.0.0) | `f480f1d8f73dfa374670097cb4098d4a13704165` | `cfanet_nr_koniq_res50-9a73138b.pth` | 181196009 | `9a73138beb3748dd6a83365610ac88fa1cd53225342c77fc9ed44a3be461354c` | cc-by-nc-sa-4.0 (non-commercial; accepted for this research project, decision 129) |
 
-The TOPIQ-NR file is a pickle (`torch.load`); load it only after its SHA-256 matches. `facexlib 0.3.0` is installed with `--no-deps` because pyiqa's TOPIQ module imports it.
+The TOPIQ-NR file is a pickle; the `pyiqa_metric` adapter loads it with `torch.load(..., weights_only=True)` and only after its size and SHA-256 match. `facexlib 0.3.0` is installed with `--no-deps` because pyiqa's TOPIQ module imports it.
 
 Neither Hugging Face classifier needs remote code: `config.json` has no `auto_map`; the architectures are `TimmWrapperForImageClassification` (Freepik, timm `eva02_base_patch14_448`, no `preprocessor_config.json`: preprocessing comes from `pretrained_cfg` in `config.json`) and `SiglipForImageClassification` (watermark). TOPIQ-NR waits for the decision on installing `pyiqa` (its weight URL is read from the installed package).

@@ -96,6 +96,17 @@ jobs:
         shell: bash
         run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/stages tests/stages
 
+      - name: Tests of tests/vlm
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/vlm tests/vlm
+
+      # CPU profile only: the GPU libraries are not installed, so the torch tests skip with a reason.
+      - name: Tests of tests/gpu_pass
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/gpu_pass tests/gpu_pass
+
       - name: ruff check src tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
