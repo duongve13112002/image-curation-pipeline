@@ -259,7 +259,7 @@ Answers 1 to 5 of the PM as given. Added by me, all small and reversible: (a) `r
 
 ## Round 1 (QA feedback on `5c96fb1`: Claude Opus with probes PASS, Gemini static PASS; fix list F1 to F6 in one attempt)
 
-Reviews read first: `.tmp/T-007a-review/review.md` (worktree) and `D:/Project_github/image-curation-pipeline/.tmp/T-007a/gemini-review.md` (main checkout, read only). Written BEFORE any code change of this round.
+Reviews read first: `.tmp/T-007a-review/review.md` (worktree) and `.tmp/T-007a/gemini-review.md` (main checkout, read only). Written BEFORE any code change of this round.
 
 ### Root cause, in my words
 
