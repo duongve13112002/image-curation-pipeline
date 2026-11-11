@@ -2,7 +2,20 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
-## 2026-11-11 T-005a storage layer (latest)
+## 2026-11-11 T-006 + T-007 decode pass (latest)
+
+All items are **PM decisions pending user review** unless marked otherwise; Configuration audit, evidence and the follow-ups are in `tasks/active/T-006-T-007-decode-pass.md`.
+
+- **One pass, stage name `decode`.** S0 and S1 share one read, one decode and one state file per shard; code in `src/curation/decode/`. Pure scoring and policy stay out (R-002).
+- **Contract additions (answer 1):** `files.status` `unprocessed` (never a removal reason), nullable `files.problem`, `files.decoder`, `files.flags[]`, nullable `features.below_min_side`; enums in [contracts/README.md](../contracts/README.md#tables).
+- **Profile keys added:** `paths.thumb_color` (a representation choice compared in experiment A8, not a fitted threshold), `integrity.decode_time_limit_s`, `integrity.max_file_bytes` (resource bounds, refused when missing).
+- **Packages:** numpy, pillow-heif, opencv-python-headless pinned from the dry run; Pillow untouched. **libvips rejected:** no usable Python binding next to the binary wheel ([N122](note/N122-libvips-wheels.md)); `decode_fallbacks: [vips]` is refused, `[opencv]` works. A fallback runs only when Pillow identified no format, so it never turns damage into `ok`.
+- **Listing order is the backend's order** (answer 5): an insertion re-cuts every later shard, which is redone; a `content_id` is decoded once within a shard only. Documented in [execution](execution.md#shards).
+- **Rejected:** a global content_id lookup across shards (breaks shard independence); a thread pool for decoding (a hung decoder cannot be killed).
+- **Risk:** a damaged JPEG whose entropy data is concealed by the decoder loads `ok` ([N120](note/N120-pillow-13-decode-behaviour.md)); `CODE_VERSION` in `src/curation/decode/run.py` must be bumped by hand whenever a change alters an output byte; thumbnail resampling filter and JPEG subsampling are fixed encoder choices (A8).
+- **Not done:** no `curate` command line or `python -m curation.decode` entry (a later task wires the run); Linux and Python 3.11 runs, a real object store and the Linux-only name-refusal test are `not_run` locally.
+
+## 2026-11-11 T-005a storage layer
 
 All items below are **PM decisions pending user review** unless marked otherwise; the Configuration audit and evidence are in `tasks/active/T-005a-storage-layer.md`.
 

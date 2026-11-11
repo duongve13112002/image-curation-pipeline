@@ -16,6 +16,10 @@ dependencies = [
     "jsonschema>=4.26,<5",
     "boto3>=1.44,<2",
     "pyarrow>=26,<27",
+    "Pillow>=13,<14",
+    "numpy>=2.4,<3",
+    "pillow-heif>=1.8,<2",
+    "opencv-python-headless>=5,<6",
 ]
 
 [tool.setuptools.packages.find]
@@ -32,13 +36,13 @@ select = ["E", "F", "W", "I", "B", "UP"]
 extend-ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["curation", "profile_helpers", "test_validation", "storage_helpers"]  # the last three are test-only modules
+known-first-party = ["curation", "profile_helpers", "test_validation", "storage_helpers", "stage_helpers", "pool_workers"]  # all but the first are test-only modules
 
 [tool.mypy]
 python_version = "3.11"
 strict = true
-mypy_path = ["src", "tests/profile", "tests/storage"]  # the test modules import each other by bare name (pytest rootdir mode)
-files = ["src/curation", "tests/profile", "tests/storage/storage_helpers.py", "tests/storage/storage_fixtures.py", "tests/storage/test_*.py"]  # not tests/storage/conftest.py: two modules named conftest collide
+mypy_path = ["src", "tests/profile", "tests/storage", "tests/stages"]  # the test modules import each other by bare name (pytest rootdir mode)
+files = ["src/curation", "tests/profile", "tests/storage/storage_helpers.py", "tests/storage/storage_fixtures.py", "tests/storage/test_*.py", "tests/stages/stage_helpers.py", "tests/stages/pool_workers.py", "tests/stages/crash_child.py", "tests/stages/parent_child.py", "tests/stages/test_*.py"]  # not the conftest.py modules: two modules named conftest collide
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]
@@ -49,6 +53,11 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 # boto3, botocore and moto ship no inline types and no stub package is a project dependency; pyarrow is typed only in part.
 module = ["boto3", "boto3.*", "botocore", "botocore.*", "moto", "moto.*", "pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# pillow-heif and OpenCV ship no usable inline types (decode pass, T-006/T-007); Pillow and numpy are typed.
+module = ["pillow_heif", "pillow_heif.*", "cv2", "cv2.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

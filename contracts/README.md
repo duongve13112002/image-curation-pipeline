@@ -20,8 +20,8 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 
 | Table | Key | Main columns | Written by |
 | --- | --- | --- | --- |
-| `files` | `occurrence_id` | `content_id`, `folder`, `size_bytes`, `format`, `status` (`ok`, `non_image`, `corrupt`, `truncated`, `animated`, `too_large`), `mime_declared`, `magic`, `width`, `height`, `mode`, `n_frames`, `exif_orientation` | S0/S1 |
-| `features` | `content_id` | `phash144`, `blur_lap`, `tenengrad`, `brightness_mean`, `brightness_std`, `entropy`, `zero_variance`, `jpeg_q_est`, `bytes_per_pixel`, `aspect`, `ai_meta_source`, `thumb_shard`, `thumb_offset` | S0/S1 |
+| `files` | `occurrence_id` | `content_id`, `folder`, `size_bytes`, `format`, `status` (`ok`, `non_image`, `corrupt`, `truncated`, `animated`, `too_large`, `unprocessed`), `problem`, `decoder`, `flags[]`, `mime_declared`, `magic`, `width`, `height`, `mode`, `n_frames`, `exif_orientation` (columns and enums below) | S0/S1 |
+| `features` | `content_id` | `phash144`, `blur_lap`, `tenengrad`, `brightness_mean`, `brightness_std`, `entropy`, `zero_variance`, `jpeg_q_est`, `bytes_per_pixel`, `aspect`, `ai_meta_source`, `below_min_side`, `thumb_shard`, `thumb_offset` (columns below) | S0/S1 |
 | `scores` (long) | `content_id`, `signal`, `model_id` | `value`, `extra` (JSON); signals `iqa`, `nsfw_level`, `nudenet`, `watermark_p`, `text_area_ratio`, `image_type`, `ai_detected_p` | S2c |
 | `concepts` | `concept_id` | `keywords[]` (ordered, one or more; each is one tag text), `keywords_source` (`text_file`, `csv`, `folder_name`), `keyword_problems[]` (dropped empty or duplicate pieces, fallbacks taken), `description`, `text_hash`, `health` (`coherence`, `healthy`) | S3 |
 | `concept_stats` | `concept_id`, `model_id` | `median`, `mad` of image-to-concept similarity over all images (for z-scores of any concept) | S3 |
@@ -37,6 +37,17 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 | `labels_gt` | `occurrence_id`, `scenario_id`, `task` | `expected_outcome` (null when gold does not support one), `forbidden_outcomes[]`, `expected_tags[]` (recall target), `known_present_tags[]`, `unknown_tags[]`, `label_certainty` (`gold_exact`, `gold_partial`, `construction_only`), `source_occurrence_id` (gold occurrence the row derives from), `dup_group` (equal-bytes group by SHA-256, null if alone; scored on S4 exact duplicates), `near_dup_group` (an original and its transformed copies, null if none; scored on pHash and SSCD clusters; kept separate because the two stages are scored differently), `mixed_folder` (bool), `label`, `tier` (`gold`, `silver`), `annotator`, `seed`, `split` (`dev`, `test`), `split_group` (keyword component or folder), `split_strategy` (`keyword_components`, `per_folder`) | G |
 | `ground_truth_scenarios` | `scenario_id` | `kind` (scenario name), `instance_index`, `seed`, `config_hash` (of the `ground_truth` block), `gold_fingerprint` (hash of gold file listing, sizes and `info.txt` bytes), `steps` (JSON: operations with source and destination occurrence ids), `materialise` (`copies`, `manifests`), `root`, `n_rows`, `skipped_reason` (null unless the instance found no structure) | G |
 | `registry` | `run_id` | profile, profile hash, code version, model manifest, stage states | every run |
+
+**Decode-pass columns (T-006/T-007, `src/curation/decode/tables.py`).** One `files` row per listed file, so no image is dropped; one `features` row per `content_id` per shard, only for `status` `ok`. A column unknown for a row is null, never a placeholder.
+
+- `files.status`: `ok` (decoded), `non_image` (no decoder identified the bytes), `corrupt` (identified, unreadable), `truncated` (pixel data ends early, header sound), `animated` (GIF, APNG or WebP with several frames, decision 70), `too_large` (header size above twice `integrity.max_image_pixels`), `unprocessed` (the pass could not decide; never a removal reason, later policy sends it to review, R-001). These are facts; the outcome `invalid` (`CORRUPT`, `TRUNCATED`, `ANIMATED`, ...) is computed later from them.
+- `files.problem` (null or one code): `open_failed`, `load_failed` (on `corrupt`); `read_failed`, `key_refused`, `over_byte_cap`, `decode_timeout`, `worker_crash`, `decoder_exception` (on `unprocessed`); `icc_unusable` (on `ok`: the embedded profile could not be applied, the image is kept).
+- `files.decoder`: `pillow` or `opencv` (the decoder that produced the pixels or the verdict), null when none ran.
+- `files.flags[]`: a subset of `too_large` (decodable but above `integrity.max_image_pixels`) and `multi_frame` (first frame of a non-animated multi-frame format), in that order; empty list when none.
+- `files.folder`: the relative folder of the file (empty for the source root). `files.relative_path` of a name that is not valid UTF-8 is stored with backslash escapes for the invalid bytes.
+- `features.below_min_side`: the smaller side is below `integrity.min_side_px`; null while that key holds a `fit_from_*` sentinel.
+- `features.thumb_shard` is `<shard id>/<tar file name>` of the stage `decode`; `thumb_offset` is the byte offset of the 512-byte tar header of the member `<content hex>.jpg` ([N123](../docs/note/N123-thumbnail-tar-shards.md)). Read back with `curation.decode.read_thumbnail`.
+- Profile keys added for the pass: `paths.thumb_color` (`alpha`, `background_rgb`, `icc`: a representation choice, not a fitted threshold), `integrity.decode_time_limit_s` and `integrity.max_file_bytes` (resource bounds).
 
 ## Enums
 

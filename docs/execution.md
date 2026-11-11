@@ -25,7 +25,7 @@ Thresholds are never typed by hand: every `fit_from_*` value is produced by `fit
 
 ## Shards
 
-- The listing of each source (decoded by content, R-019) is sorted by `relative_path` and cut into shards of `runtime.shard_size` occurrences; a shard id is `(source_id, first relative_path, count)`. New files later form new shards; existing shard ids never change.
+- The listing of each source (decoded by content, R-019) keeps the order the storage backend returns (a POSIX tree: depth-first by component name; an object store: full-key order; not one global sort) and is cut into consecutive shards of `runtime.shard_size` occurrences; a shard id is `(source_id, first relative_path, count)`, and its input digest hashes the path, size and modification time of every entry. A file appended after the last one forms a new shard and leaves every earlier shard untouched. A file inserted earlier in the order re-cuts every later shard: those shards get new ids, are decoded again, and their old state files stay as unreferenced history. A `content_id` is decoded once within a shard; the same bytes in two shards are decoded in each (shards share nothing).
 - Thumbnail tar files are packed to about `storage.write.shard_target_mb` within a shard.
 - Per-shard stages: S0/S1, S2, S3 scoring, S5. Global stages (one "global shard"): S3 concept text, statistics and tree, S4 index and clusters, S6 to S9. A global stage's input digest is the hash of the manifests of the shard outputs it reads.
 
