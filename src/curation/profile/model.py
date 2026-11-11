@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from .enums import (
     ACTIONS,
+    CONCEPT_QUERY_KINDS,
     FLAGS,
     GPU_ADAPTERS,
     GPU_COMPUTE,
@@ -432,7 +433,7 @@ def build_profile_spec() -> Obj:
         embedding=obj(
             # `chosen` and `copy_descriptor.model` are keys of `models`; `candidates` are the bake-off names (A4)
             main_model=obj(candidates=names(text()), chosen=text(FG)),
-            concept_queries=names(text()),
+            concept_queries=names(enum(*CONCEPT_QUERY_KINDS)),
             query_pooling=enum("max", "mean", sentinels=(FG,)),
             copy_descriptor=obj(model=text()),
         ),
@@ -453,6 +454,30 @@ def build_profile_spec() -> Obj:
         ),
         concepts=obj(
             top_k=integer(DES, min=1),
+            text_model=text(),  # a key of `models` whose adapter is siglip2_text; same repository and revision as the main model
+            query_text=obj(
+                keyword_join=text(),  # joins the keywords of a concept into its `name` query
+                description_join=text(),  # joins the name and the description into the `name_and_description` query
+                lowercase=Bool(),  # the text encoder was trained on lowercased text (N008): lowercase every query
+            ),
+            stats=obj(
+                mad_scale=number(min=0, min_open=True),  # z = (s - median) / (mad_scale * MAD)
+                concept_block=Union(
+                    options=(enum("auto"), integer(min=1))
+                ),  # concepts per statistics pass; auto: as many as host_memory_gb holds
+                host_memory_gb=number(
+                    DES, min=0, min_open=True
+                ),  # RAM one statistics block may hold (a deployment resource bound, set by the machine)
+            ),
+            run=obj(
+                compute=enum(*GPU_COMPUTE),  # gpu: runtime.gpus; cpu: tests and small runs, never a fallback
+                cpu_processes=integer(min=1),  # worker processes when compute is cpu
+                score_block=integer(min=1),  # images per matrix product (a resource bound)
+                shard_timeout_s=number(DES, min=0, min_open=True),  # one task held longer kills its worker
+                worker_stop_s=number(
+                    DES, min=0, min_open=True
+                ),  # a worker alive this long after stop is killed
+            ),
             health=obj(coherence_rank_fraction=fraction(FG, lo_open=True), min_coherence=fraction(FG)),
             tree=obj(
                 neighbors=integer(DES, min=1),

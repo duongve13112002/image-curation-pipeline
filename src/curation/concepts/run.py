@@ -1,0 +1,499 @@
+"""Stage S3 over every folder-mode source: discover the concepts, encode their texts, build the prototypes, measure the
+exact statistics, score every S2 shard, and compute folder health. Free-style sources skip the stage.
+
+Order per source (each step commits its own shards, so a killed run resumes at the first unfinished one, R-031):
+1. discovery and the tag-separator refusal, before any model or GPU work (decision 84);
+2. `concept_text`: the queries and keyword texts encoded by a worker (stage hash: the text tower only, so adding images
+   never re-encodes text);
+3. `concepts`: the concepts table, the prototypes and the concept report (written by the parent: no GPU);
+4. `concept_stats`: one shard per block of columns, blocks in parallel over the devices;
+5. `concept_scores`: one shard per S2 shard, in parallel, reading the statistics read-only (decision 92);
+6. `concept_health`: counts over the score shards (parent).
+The parent owns no result: every result is a committed shard, found again from storage by `current_chain`."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import numpy as np
+import pyarrow as pa
+
+from curation.gpu_pass import devices
+from curation.gpu_pass.adapters import AdapterFactory, default_adapter_factory
+from curation.gpu_pass.devices import VramReading
+from curation.gpu_pass.environment import check_cache_dir
+from curation.gpu_pass.errors import GpuPassError
+from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
+from curation.gpu_pass.modelstore import ensure_models
+from curation.gpu_pass.run import PassReport, Worker, drive, teardown
+from curation.storage import ShardState, Storage
+
+from .compute import commit_shard
+from .discover import Discovery, SourceInput, discover, refuse_tag_separator
+from .errors import ConceptsError, ConceptsInputError, ConceptsMemoryError
+from .health import folder_counts_of, health_table
+from .inputs import ShardRef, committed, embedded_rows, folder_counts, plan_s2, read_listed_table, s2_digest
+from .plan import (
+    Hashes,
+    SourceContext,
+    concepts_shard_id,
+    digest_of,
+    health_shard_id,
+    queries_digest,
+    scores_digest,
+    stage_hash,
+    stats_blocks,
+    text_shard_id,
+)
+from .prototypes import build_prototypes
+from .queries import KIND_KEYWORD, QueryRow, build_queries, concept_text_hashes
+from .settings import ConceptsSettings
+from .tables import (
+    CONCEPTS_SCHEMA,
+    FILE_CONCEPTS,
+    FILE_HEALTH,
+    FILE_PROTOTYPES,
+    FILE_REPORT,
+    FILE_TEXT,
+    STAGE_CONCEPTS,
+    STAGE_HEALTH,
+    STAGE_SCORES,
+    STAGE_STATS,
+    STAGE_TEXT,
+    prototype_table,
+)
+from .worker import ConceptsWorkerArgs, ScoreTask, StatsTask, Task, TextTask, process_entry
+
+
+@dataclass
+class SourceReport:
+    source_id: str
+    n_concepts: int = 0
+    n_keywords: int = 0
+    n_images: int = 0
+    stats_block_width: int = 0
+    done_before: list[str] = field(default_factory=list)  # stage names that were already committed (resume)
+    ran: list[str] = field(default_factory=list)  # stage names this run executed
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ConceptsReport:
+    sources: dict[str, SourceReport] = field(default_factory=dict)
+    executions: list[PassReport] = field(default_factory=list)  # one per executor run (text, stats, scores)
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """What a source's steps start from; computed before any model or GPU work."""
+
+    source: SourceInput
+    refs: tuple[ShardRef, ...]
+    discovery: Discovery
+    queries: tuple[QueryRow, ...]
+    n_images: int
+    s2: str
+    hashes: Hashes
+    counts_digest: str
+
+
+def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInput) -> Prepared:
+    refs = plan_s2(store, settings, source.id)
+    counts = folder_counts(store, refs)
+    if not counts:
+        raise ConceptsInputError(f"source {source.id!r} has no folder that holds images")
+    discovery = discover(store.input_view(source.root), source, settings.rules, counts)
+    refuse_tag_separator(discovery.concepts, settings.rules.tag_separator)
+    queries = tuple(build_queries(discovery.concepts, settings.queries, settings.query_text))
+    n_images = sum(store.map_reads(lambda r: embedded_rows(store, r), list(refs)))
+    if n_images == 0:
+        raise ConceptsInputError(f"source {source.id!r}: S2 holds no embedding")
+    hashes = Hashes(
+        *(
+            stage_hash(settings, s)
+            for s in (STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, STAGE_HEALTH)
+        )
+    )
+    return Prepared(
+        source,
+        tuple(refs),
+        discovery,
+        queries,
+        n_images,
+        s2_digest(refs),
+        hashes,
+        digest_of(
+            *(
+                f"{f}={n}"
+                for f, n in sorted(
+                    counts.items(), key=lambda kv: kv[0].encode("utf-8", errors="surrogatepass")
+                )
+            )
+        ),
+    )
+
+
+def n_keywords_of(queries: tuple[QueryRow, ...]) -> int:
+    return sum(1 for q in queries if q.kind == KIND_KEYWORD)
+
+
+def block_width(settings: ConceptsSettings, n_images: int) -> int:
+    """Columns per statistics block: as many as `host_memory_gb` holds (`auto`), or `concepts.stats.concept_block`, which
+    must fit the same budget (set it lower to spread the blocks over more devices). One column of float32 scores over
+    all images is `4 x n_images` bytes; a column that does not fit is refused, never approximated (R-037). The width
+    depends only on the profile and the image count, so a reader finds the same blocks as the run."""
+    budget = settings.host_memory_gb * 1024**3
+    per_column = 4 * n_images
+    fit = int(budget // per_column)
+    if fit < 1:
+        raise ConceptsMemoryError(
+            f"the exact median of one concept needs {per_column} bytes ({n_images} images x 4); "
+            f"concepts.stats.host_memory_gb allows {budget:.0f}: raise it"
+        )
+    if settings.concept_block is not None:
+        if settings.concept_block > fit:
+            raise ConceptsMemoryError(
+                f"concepts.stats.concept_block ({settings.concept_block}) needs {settings.concept_block * per_column} bytes, "
+                f"more than concepts.stats.host_memory_gb allows ({budget:.0f}); at most {fit} columns fit"
+            )
+        return settings.concept_block
+    return fit
+
+
+# ---- the chain of committed shards -----------------------------------------------------------------------------
+def attempt(store: Storage, stage: str, shard: str, stage_hash_: str, digest: str) -> str:
+    return committed(store, stage, shard, stage_hash_, digest).attempt_id
+
+
+def text_plan(prep: Prepared) -> tuple[str, str]:
+    return text_shard_id(prep.source.id), digest_of("text", queries_digest(prep.queries))
+
+
+def concepts_plan(prep: Prepared, text_attempt: str) -> tuple[str, str]:
+    return concepts_shard_id(prep.source.id), digest_of(
+        "concepts", prep.s2, prep.discovery.files_digest, prep.counts_digest, text_attempt
+    )
+
+
+def make_context(
+    settings: ConceptsSettings, prep: Prepared, text_attempt: str, concepts_attempt: str
+) -> SourceContext:
+    n_concepts = len(prep.discovery.concepts)
+    n_keywords = n_keywords_of(prep.queries)
+    blocks = stats_blocks(
+        prep.source.id,
+        n_concepts,
+        n_keywords,
+        block_width(settings, prep.n_images),
+        concepts_attempt,
+        prep.n_images,
+    )
+    return SourceContext(
+        prep.source.id,
+        prep.refs,
+        prep.n_images,
+        n_concepts,
+        n_keywords,
+        text_plan(prep),
+        concepts_plan(prep, text_attempt),
+        blocks,
+        prep.hashes,
+    )
+
+
+@dataclass(frozen=True)
+class Chain:
+    """The committed shards of one source, found again from storage (the reader's view of a finished run)."""
+
+    ctx: SourceContext
+    text: ShardState
+    concepts: ShardState
+    stats: tuple[ShardState, ...]
+    scores: tuple[ShardState, ...]  # in S2 shard order
+    health: ShardState
+
+
+def current_chain(store: Storage, settings: ConceptsSettings, prep: Prepared) -> Chain:
+    """Every shard of the source, each checked for this stage hash and the digest of the inputs it names. Raises
+    `ConceptsStale` at the first one that is missing or was written for other inputs."""
+    h = prep.hashes
+    t_shard, t_digest = text_plan(prep)
+    text = committed(store, STAGE_TEXT, t_shard, h.text, t_digest)
+    c_shard, c_digest = concepts_plan(prep, text.attempt_id)
+    concepts = committed(store, STAGE_CONCEPTS, c_shard, h.concepts, c_digest)
+    ctx = make_context(settings, prep, text.attempt_id, concepts.attempt_id)
+    stats = tuple(committed(store, STAGE_STATS, b.shard_id, h.stats, b.input_digest) for b in ctx.stats)
+    attempts = [s.attempt_id for s in stats]
+    scores = tuple(
+        committed(
+            store, STAGE_SCORES, r.job.shard_id, h.scores, scores_digest(r, concepts.attempt_id, attempts)
+        )
+        for r in prep.refs
+    )
+    health = committed(
+        store,
+        STAGE_HEALTH,
+        health_shard_id(prep.source.id),
+        h.health,
+        digest_of("health", concepts.attempt_id, *(s.attempt_id for s in scores)),
+    )
+    return Chain(ctx, text, concepts, stats, scores, health)
+
+
+@dataclass
+class Execution:
+    """The pieces `_execute` needs, kept together so the calls read as one line."""
+
+    store: Storage
+    settings: ConceptsSettings
+    run_id: str
+    adapter_factory: AdapterFactory
+    backend_name: str
+    launcher: WorkerLauncher | None
+    probe: devices.VramProbe | None
+    sleep: Callable[[float], None]
+    clock: Callable[[], float]
+    report: ConceptsReport
+    n_workers_hint: int = 1
+
+
+def _execute(ex: Execution, tasks: list[Task], *, needs_models: bool) -> None:
+    """Run `tasks` on workers (one per GPU, or `concepts.run.cpu_processes` on the CPU) with bounded retries; every
+    process this call starts is stopped before it returns, and on a GPU the VRAM is compared with the baseline."""
+    if not tasks:
+        return
+    settings, store = ex.settings, ex.store
+    gpu = settings.gpu
+    run = settings.run
+    report = PassReport("concepts")
+    ex.report.executions.append(report)
+    check_cache_dir(store.project_root, gpu.cache_dir)
+    if (
+        needs_models
+    ):  # decision 122: found or downloaded here, once, before any GPU is read or process started
+        ensure_models(store.project_root, gpu, settings.models(), sleep=ex.sleep, clock=ex.clock)
+    chosen: list[int | None]
+    baseline: dict[int, VramReading] = {}
+    check = gpu.vram_check
+    the_probe = ex.probe
+    if run.compute == "gpu":
+        the_probe = the_probe or devices.NvidiaSmiProbe(check.query_timeout_s)
+        if gpu.gpus is None or check.before:
+            configured = devices.resolve_devices(gpu, the_probe.read())
+        else:
+            configured = gpu.gpus
+        if check.before:
+            baseline = devices.wait_for_free(
+                the_probe,
+                configured,
+                gpu.vram_budget_gb,
+                check.wait_timeout_s,
+                check.poll_s,
+                sleep=ex.sleep,
+                clock=ex.clock,
+            )
+        used = configured[: len(tasks)]
+        report.devices = list(used)
+        report.idle_devices = list(configured[len(tasks) :])
+        chosen = list(used)
+        report.baseline = baseline
+    else:
+        chosen = [None] * min(run.cpu_processes, len(tasks))
+    launcher = ex.launcher or ProcessLauncher(entry=process_entry)
+    results = launcher.new_queue()
+    workers: dict[int, Worker] = {}
+    primary: BaseException | None = None
+    try:
+        for wid, device in enumerate(chosen):
+            jobs_q = launcher.new_queue()
+            args = ConceptsWorkerArgs(
+                wid,
+                run.compute,
+                device,
+                str(store.project_root),
+                ex.run_id,
+                store.settings,
+                settings,
+                ex.backend_name,
+                ex.adapter_factory,
+            )
+            handle = launcher.start(args, jobs_q, results)
+            workers[wid] = Worker(handle, jobs_q)
+            if handle.pid is not None:
+                report.pids.append(handle.pid)
+        drive(tasks, gpu.retry_limit, run.shard_timeout_s, workers, results, report, ex.clock)  # type: ignore[arg-type]
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        teardown(workers, results, launcher, run.worker_stop_s, report)
+        if run.compute == "gpu" and check.after_must_match_baseline and baseline and the_probe is not None:
+            try:
+                report.after = devices.check_returned(the_probe, baseline, check.tolerance_mb)
+            except GpuPassError as problem:
+                report.vram_error = str(problem)
+                if primary is None:
+                    raise
+    if report.failed or report.unfinished:
+        err = ConceptsError(
+            f"{len(report.failed)} task(s) failed and {len(report.unfinished)} were not taken; committed shards stay "
+            f"and a rerun resumes: {next(iter(report.failed.items()), ('', ''))}"
+        )
+        err.report = report  # type: ignore[attr-defined]
+        raise err
+
+
+def _pending(store: Storage, stage: str, items: list[tuple[str, str]], stage_hash_: str) -> list[int]:
+    """Indexes of the (shard, digest) items that are not committed for this stage hash and digest."""
+    return [
+        i
+        for i, (shard, digest) in enumerate(items)
+        if not store.resume_check(stage, shard, stage_hash_, digest).done
+    ]
+
+
+# ---- the stage -------------------------------------------------------------------------------------------------------
+def run_concepts(
+    store: Storage,
+    settings: ConceptsSettings,
+    *,
+    run_id: str,
+    adapter_factory: AdapterFactory = default_adapter_factory,
+    backend_name: str | None = None,
+    launcher: WorkerLauncher | None = None,
+    probe: devices.VramProbe | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> ConceptsReport:
+    """Run S3 over every folder-mode source. `backend_name` defaults to `torch` on a GPU and `numpy` on the CPU;
+    `launcher`, `probe`, `sleep`, `clock` and `adapter_factory` are for tests (labelled doubles)."""
+    report = ConceptsReport()
+    backend = backend_name or ("torch" if settings.run.compute == "gpu" else "numpy")
+    ex = Execution(store, settings, run_id, adapter_factory, backend, launcher, probe, sleep, clock, report)
+    prepared = [
+        prepare_source(store, settings, s) for s in settings.sources
+    ]  # refusals come before any GPU work
+    for prep in prepared:
+        _run_source(ex, prep)
+    return report
+
+
+def _run_source(ex: Execution, prep: Prepared) -> None:
+    store, settings = ex.store, ex.settings
+    sid = prep.source.id
+    rep = ex.report.sources[sid] = SourceReport(sid)
+    rep.n_concepts = len(prep.discovery.concepts)
+    rep.n_keywords = n_keywords_of(prep.queries)
+    rep.n_images = prep.n_images
+    h = prep.hashes
+    # 2. text
+    t_shard, t_digest = text_plan(prep)
+    if store.resume_check(STAGE_TEXT, t_shard, h.text, t_digest).done:
+        rep.done_before.append(STAGE_TEXT)
+    else:
+        _execute(ex, [TextTask(t_shard, t_digest, h.text, prep.queries)], needs_models=True)
+        rep.ran.append(STAGE_TEXT)
+    text_attempt = attempt(store, STAGE_TEXT, t_shard, h.text, t_digest)
+    # 3. concepts (parent)
+    c_shard, c_digest = concepts_plan(prep, text_attempt)
+    if store.resume_check(STAGE_CONCEPTS, c_shard, h.concepts, c_digest).done:
+        rep.done_before.append(STAGE_CONCEPTS)
+    else:
+        _write_concepts(store, settings, prep, text_attempt, c_shard, c_digest)
+        rep.ran.append(STAGE_CONCEPTS)
+    concepts_attempt = attempt(store, STAGE_CONCEPTS, c_shard, h.concepts, c_digest)
+    # 4. statistics blocks
+    ctx = make_context(settings, prep, text_attempt, concepts_attempt)
+    blocks = ctx.stats
+    rep.stats_block_width = block_width(settings, prep.n_images)
+    todo = _pending(store, STAGE_STATS, [(b.shard_id, b.input_digest) for b in blocks], h.stats)
+    if todo:
+        _execute(ex, [StatsTask(ctx, blocks[i]) for i in todo], needs_models=False)
+        rep.ran.append(STAGE_STATS)
+    else:
+        rep.done_before.append(STAGE_STATS)
+    stats_attempts = [attempt(store, STAGE_STATS, b.shard_id, h.stats, b.input_digest) for b in blocks]
+    # 5. scores
+    digests = [scores_digest(r, concepts_attempt, stats_attempts) for r in prep.refs]
+    todo = _pending(
+        store, STAGE_SCORES, [(r.job.shard_id, d) for r, d in zip(prep.refs, digests, strict=True)], h.scores
+    )
+    if todo:
+        _execute(ex, [ScoreTask(ctx, prep.refs[i], digests[i]) for i in todo], needs_models=False)
+        rep.ran.append(STAGE_SCORES)
+    else:
+        rep.done_before.append(STAGE_SCORES)
+    score_states = [
+        committed(store, STAGE_SCORES, r.job.shard_id, h.scores, d)
+        for r, d in zip(prep.refs, digests, strict=True)
+    ]
+    # 6. folder health (parent)
+    hl_shard = health_shard_id(sid)
+    hl_digest = digest_of("health", concepts_attempt, *(s.attempt_id for s in score_states))
+    if store.resume_check(STAGE_HEALTH, hl_shard, h.health, hl_digest).done:
+        rep.done_before.append(STAGE_HEALTH)
+        return
+    scored, coherent = folder_counts_of(
+        store, score_states, rep.n_concepts, settings.health.coherence_rank_fraction
+    )
+    table = health_table(scored, coherent, settings.health, settings.main.model_ref, h.health)
+    commit_shard(store, STAGE_HEALTH, hl_shard, h.health, hl_digest, {FILE_HEALTH: table})
+    rep.ran.append(STAGE_HEALTH)
+
+
+def _write_concepts(
+    store: Storage, settings: ConceptsSettings, prep: Prepared, text_attempt: str, shard: str, digest: str
+) -> None:
+    """The concepts table, the prototypes and the concept report, committed as one shard by the parent."""
+    disc = prep.discovery
+    n = len(disc.concepts)
+    dim = int(settings.main.output_dim or 0)
+    t_shard, t_digest = text_plan(prep)
+    text_state = committed(store, STAGE_TEXT, t_shard, prep.hashes.text, t_digest)
+    flags = read_listed_table(store, text_state, FILE_TEXT, ["concept_ordinal", "truncated"])
+    truncated = np.zeros(n, bool)
+    for ordinal, flag in zip(
+        flags["concept_ordinal"].to_pylist(), flags["truncated"].to_pylist(), strict=True
+    ):
+        if ordinal is not None and flag:
+            truncated[ordinal] = True
+    folder_to_ordinal = {c.folder: i for i, c in enumerate(disc.concepts)}
+    sums, counts = build_prototypes(store, prep.refs, folder_to_ordinal, n, dim)
+    hashes = concept_text_hashes(prep.queries, n)
+    model_id, text_id, hash_ = settings.main.model_ref, settings.text.model_ref, prep.hashes.concepts
+    concepts = pa.table(
+        {
+            "concept_ordinal": pa.array(range(n), pa.int32()),
+            "source_id": [c.source_id for c in disc.concepts],
+            "folder": [c.folder for c in disc.concepts],
+            "folder_name": [c.folder_name for c in disc.concepts],
+            "keywords": [list(c.keywords) for c in disc.concepts],
+            "keywords_source": [c.keywords_source for c in disc.concepts],
+            "keyword_problems": [list(c.keyword_problems) for c in disc.concepts],
+            "description": [c.description or None for c in disc.concepts],
+            "n_files": pa.array([c.n_files for c in disc.concepts], pa.int64()),
+            "text_hash": hashes,
+            "query_truncated": truncated.tolist(),
+            "model_id": [model_id] * n,
+            "text_model_id": [text_id] * n,
+            "stage_hash": [hash_] * n,
+        },
+        schema=CONCEPTS_SCHEMA,
+    )
+    protos = prototype_table(range(n), counts.tolist(), sums, model_id, hash_)
+    report = disc.report(settings.rules.folder_mode.compare)
+    report["truncated_queries"] = [disc.concepts[i].folder for i in np.nonzero(truncated)[0].tolist()]
+    report["n_images"] = prep.n_images
+    blob = json.dumps(report, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
+    commit_shard(
+        store,
+        STAGE_CONCEPTS,
+        shard,
+        hash_,
+        digest,
+        {FILE_CONCEPTS: concepts, FILE_PROTOTYPES: protos},
+        {FILE_REPORT: blob},
+    )

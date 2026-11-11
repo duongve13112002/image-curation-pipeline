@@ -17,6 +17,7 @@ CODE_VERSION = (
 # protocol-bound: the distributions whose version can change a result, per adapter kind
 ADAPTER_LIBRARIES: dict[str, tuple[str, ...]] = {
     "siglip2_vision": ("torch", "transformers", "safetensors"),
+    "siglip2_text": ("torch", "transformers", "safetensors", "tokenizers"),
     "torchscript_descriptor": ("torch",),
     "hf_image_classifier": ("torch", "transformers", "safetensors"),
     "pyiqa_metric": ("torch", "pyiqa", "timm"),

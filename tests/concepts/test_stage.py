@@ -1,0 +1,574 @@
+"""Stage S3 end to end over a tiny multi-language tree: decoded by the real S0/S1 pass, embedded by the S2 pass with
+LABELLED DOUBLES of the image tower, text-encoded by a labelled double of the text tower, run with thread workers
+(`c_helpers.ThreadLauncher`) on the CPU backend. Expected values are recomputed here from the stored S2 vectors with
+plain numpy, so the tests check the stage against arithmetic, not against itself."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pytest
+
+from c_helpers import (
+    DIM,
+    Project,
+    ThreadLauncher,
+    build_project,
+    factory_for,
+    idle_probe,
+    s3_values,
+    tree_files,
+)
+from curation.concepts import (
+    ConceptsMemoryError,
+    ConceptsStale,
+    open_chain,
+    read_concept_scores,
+    read_concept_stats,
+    read_concept_text,
+    read_concepts,
+    read_folder_health,
+    read_keyword_scores,
+    read_keyword_stats,
+    read_prototypes,
+    read_report,
+    run_concepts,
+)
+from curation.concepts.compute import score_shard
+from curation.concepts.errors import ConceptsError, ConceptsInputError
+from curation.concepts.inputs import plan_s2, read_embeddings
+from curation.concepts.loader import load_text
+from curation.concepts.settings import ConceptsSettings
+from curation.concepts.tables import (
+    CONCEPTS_SCHEMA,
+    HEALTH_SCHEMA,
+    KEYWORD_SCORES_SCHEMA,
+    SCORES_SCHEMA,
+    STAGE_CONCEPTS,
+    STAGE_SCORES,
+    STAGE_STATS,
+    STAGE_TEXT,
+)
+from curation.decode import DecodeSettings
+from curation.gpu_pass import GpuPassSettings
+from gp_doubles import FaultPlan
+from gp_helpers import FixedProbe, gp_values
+from stage_helpers import open_store, profile_values, run_inline, write_tree
+
+
+@pytest.fixture
+def proj(root: Path) -> Project:
+    return build_project(root)
+
+
+def run(p: Project, **overrides: Any) -> Any:
+    """Run S3 with thread workers; the key `launcher` (not dotted) passes a launcher, every other key is a profile value."""
+    launcher = overrides.pop("launcher", None)
+    settings = p.settings(**overrides)
+    return run_concepts(
+        p.store,
+        settings,
+        run_id="run-s3",
+        adapter_factory=factory_for(FaultPlan(str(p.log_dir))),
+        backend_name="numpy",
+        launcher=launcher if launcher is not None else ThreadLauncher(),
+        probe=idle_probe(),
+        sleep=lambda s: None,
+    )
+
+
+def _scores(p: Project, **overrides: Any) -> dict[str, dict[str, Any]]:
+    chain = open_chain(p.store, p.settings(**overrides), "main")
+    out: dict[str, dict[str, Any]] = {}
+    for _ref, table in read_concept_scores(p.store, chain):
+        for row in table.to_pylist():
+            out.setdefault(row["content_id"], row)
+    return out
+
+
+def test_the_stage_runs_every_step_and_writes_the_documented_tables(proj: Project) -> None:
+    report = run(proj)
+    rep = report.sources["main"]
+    assert rep.ran == [STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, "concept_health"]
+    assert (
+        rep.n_concepts == 8 and rep.n_images == 29
+    )  # 28 distinct images + 1 identical copy: one embedded row per decoded file
+    chain = open_chain(proj.store, proj.settings(), "main")
+    concepts = read_concepts(proj.store, chain)
+    assert concepts.schema.equals(CONCEPTS_SCHEMA)
+    folders = concepts["folder"].to_pylist()
+    assert folders == sorted(
+        folders, key=lambda f: f.encode("utf-8")
+    )  # ordinal = position in the byte-sorted folders
+    by_folder = {r["folder"]: r for r in concepts.to_pylist()}
+    assert (
+        by_folder["cats"]["keywords"] == ["Cats", "Kittens"]
+        and by_folder["cats"]["keywords_source"] == "text_file"
+    )
+    assert by_folder["cats"]["description"] == "Small domestic cats."
+    assert by_folder["cats"]["n_files"] == 7 and by_folder["cats"]["keyword_problems"] == [
+        "text_file:duplicate_piece:cats"
+    ]
+    assert by_folder["Áo bà ba"]["keywords"] == ["Áo bà ba", "Nón lá", "Khăn rằn"]
+    assert by_folder["Áo bà ba"]["keyword_problems"] == ["text_file:empty_piece"]
+    assert by_folder["猫"]["keywords"] == ["猫", "子猫"] and by_folder["猫"]["keywords_source"] == "csv"
+    assert by_folder["猫"]["description"] == "かわいい猫の写真"
+    assert (
+        by_folder["dogs"]["keywords"] == ["Dogs", "Puppies"] and by_folder["dogs"]["keywords_source"] == "csv"
+    )
+    assert by_folder["single"]["keywords"] == ["single"] and by_folder["single"]["description"] is None
+    assert (
+        by_folder[""]["keywords"] == ["in"] and by_folder[""]["folder_name"] == "in"
+    )  # the root folder names its concept
+    assert {r["model_id"] for r in concepts.to_pylist()} == {proj.settings().main.model_ref}
+    assert {r["text_model_id"] for r in concepts.to_pylist()} == {proj.settings().text.model_ref}
+    rep_json = read_report(proj.store, chain)
+    assert rep_json["same_named_folders"] == [["a/owl", "b/owl"]]
+    assert rep_json["n_concepts"] == 8
+
+
+def test_prototypes_count_distinct_contents_and_sum_their_vectors(proj: Project) -> None:
+    run(proj)
+    chain = open_chain(proj.store, proj.settings(), "main")
+    folders = read_concepts(proj.store, chain)["folder"].to_pylist()
+    protos = read_prototypes(proj.store, chain).to_pylist()
+    refs = plan_s2(proj.store, proj.settings(), "main")
+    vectors: dict[str, np.ndarray] = {}
+    for ref in refs:
+        cids, x = read_embeddings(proj.store, ref, DIM)
+        vectors.update(zip(cids, x, strict=True))
+    cats = folders.index("cats")
+    assert protos[cats]["n_images"] == 6  # 7 files, the identical copy is one content
+    members = {
+        cid for cid in vectors if cid
+    }  # every content; narrow to the folder through the decode rows below
+    from curation.concepts.inputs import read_files_rows
+
+    in_cats: set[str] = set()
+    for ref in refs:
+        t = read_files_rows(proj.store, ref)
+        in_cats |= {
+            c
+            for c, f in zip(t["content_id"].to_pylist(), t["folder"].to_pylist(), strict=True)
+            if f == "cats"
+        }
+    assert len(in_cats) == 6 and in_cats <= members
+    expect = np.sum([vectors[c].astype(np.float64) for c in sorted(in_cats)], axis=0)
+    assert np.allclose(protos[cats]["vector_sum"], expect, atol=1e-9)
+    assert protos[folders.index("single")]["n_images"] == 1
+
+
+def test_statistics_are_the_exact_median_and_mad_over_all_images(proj: Project) -> None:
+    run(proj)
+    settings = proj.settings()
+    chain = open_chain(proj.store, settings, "main")
+    text = load_text(proj.store, settings, chain.ctx)
+    refs = plan_s2(proj.store, settings, "main")
+    x = np.concatenate([read_embeddings(proj.store, r, DIM)[1] for r in refs])
+    assert len(x) == 29
+    scores = x @ text.concept_mats[0].T  # mean pooling: one matrix
+    stats = read_concept_stats(proj.store, chain).to_pylist()
+    med = np.median(scores, axis=0)
+    mad = np.median(np.abs(scores - med), axis=0)
+    assert [r["concept_ordinal"] for r in stats] == list(range(8))
+    assert np.allclose([r["median"] for r in stats], med, rtol=1e-5, atol=1e-6)
+    assert np.allclose([r["mad"] for r in stats], mad, rtol=1e-4, atol=1e-6)
+    assert {r["n_images"] for r in stats} == {29}
+    kw = read_keyword_stats(proj.store, chain).to_pylist()
+    kscores = x @ text.keyword_mat.T
+    assert len(kw) == len(text.keyword_hashes) and [r["text_hash"] for r in kw] == list(text.keyword_hashes)
+    assert np.allclose([r["median"] for r in kw], np.median(kscores, axis=0), rtol=1e-5, atol=1e-6)
+
+
+def test_concept_scores_match_a_numpy_recomputation(proj: Project) -> None:
+    run(proj, **{"concepts.top_k": 3})
+    settings = proj.settings(**{"concepts.top_k": 3})
+    chain = open_chain(proj.store, settings, "main")
+    text = load_text(proj.store, settings, chain.ctx)
+    stats = {r["concept_ordinal"]: r for r in read_concept_stats(proj.store, chain).to_pylist()}
+    folders = read_concepts(proj.store, chain)["folder"].to_pylist()
+    refs = plan_s2(proj.store, settings, "main")
+    from curation.concepts.inputs import read_files_rows
+
+    rows = 0
+    shards = list(read_concept_scores(proj.store, chain))
+    assert len(shards) == len(chain.scores)
+    for ref, table in shards:
+        assert table.schema.equals(SCORES_SCHEMA)
+        cids, x = read_embeddings(proj.store, ref, DIM)
+        assert table["content_id"].to_pylist() == cids
+        folder_of = dict(
+            zip(
+                *(read_files_rows(proj.store, ref)[c].to_pylist() for c in ("content_id", "folder")),
+                strict=True,
+            )
+        )
+        s = x @ text.concept_mats[0].T
+        for i, row in enumerate(table.to_pylist()):
+            order = sorted(range(8), key=lambda j: (-s[i, j], j))
+            assert row["topk_concept_ids"] == order[:3]
+            assert np.allclose(row["topk_scores"], s[i, order[:3]], atol=1e-5)
+            z = (s[i, order[:3]] - [stats[j]["median"] for j in order[:3]]) / (
+                1.4826 * np.asarray([stats[j]["mad"] for j in order[:3]])
+            )
+            assert np.allclose(row["topk_z"], z, atol=1e-3)
+            own = folders.index(folder_of[cids[i]])
+            assert row["own_concept_ids"] == [own]
+            assert row["own_rank"] == [order.index(own) + 1]
+            assert np.isclose(row["own_scores"][0], s[i, own], atol=1e-5)
+            pos = order.index(own)
+            expect_margin = s[i, own] - s[i, order[pos + 1]] if pos + 1 < 8 else None
+            if expect_margin is None:
+                assert row["own_margin"] == [None]
+            else:
+                assert np.isclose(row["own_margin"][0], expect_margin, atol=1e-5)
+            rows += 1
+    assert rows == 29 and len(refs) == len(chain.scores)
+
+
+def test_a_one_image_folder_has_a_null_prototype_cosine_and_others_have_a_value(proj: Project) -> None:
+    run(proj)
+    settings = proj.settings()
+    chain = open_chain(proj.store, settings, "main")
+    folders = read_concepts(proj.store, chain)["folder"].to_pylist()
+    single = folders.index("single")
+    seen_single = seen_other = 0
+    for _ref, table in read_concept_scores(proj.store, chain):
+        for row in table.to_pylist():
+            if row["own_concept_ids"] == [single]:
+                assert row["proto_cos_own"] == [None]
+                seen_single += 1
+            else:
+                assert row["proto_cos_own"][0] is not None and -1.0 <= row["proto_cos_own"][0] <= 1.0
+                seen_other += 1
+    assert (seen_single, seen_other) == (1, 28)
+
+
+def test_keyword_scores_cover_own_and_multi_keyword_top_k_concepts_with_their_own_statistics(
+    proj: Project,
+) -> None:
+    run(proj)
+    settings = proj.settings()
+    chain = open_chain(proj.store, settings, "main")
+    folders = read_concepts(proj.store, chain)["folder"].to_pylist()
+    concepts = {r["concept_ordinal"]: r for r in read_concepts(proj.store, chain).to_pylist()}
+    kw_stats = {r["text_hash"]: r for r in read_keyword_stats(proj.store, chain).to_pylist()}
+    text = load_text(proj.store, settings, chain.ctx)
+    scores = {
+        c: r
+        for ref, t in read_concept_scores(proj.store, chain)
+        for c, r in ((x["content_id"], x) for x in t.to_pylist())
+    }
+    seen = 0
+    for _ref, table in read_keyword_scores(proj.store, chain):
+        assert table.schema.equals(KEYWORD_SCORES_SCHEMA)
+        by_content: dict[str, list[dict[str, Any]]] = {}
+        for r in table.to_pylist():
+            by_content.setdefault(r["content_id"], []).append(r)
+        for cid, kws in by_content.items():
+            row = scores[cid]
+            wanted = set(row["own_concept_ids"]) | {
+                c for c in row["topk_concept_ids"] if len(concepts[c]["keywords"]) > 1
+            }
+            assert {k["concept_ordinal"] for k in kws} == wanted
+            for k in kws:
+                n_kw = len(concepts[k["concept_ordinal"]]["keywords"])
+                assert 0 <= k["keyword_index"] < n_kw and 1 <= k["rank"] <= len(text.keyword_hashes)
+                seen += 1
+    assert seen > 29
+    assert len(kw_stats) == len(text.keyword_hashes)
+    assert "cats" in folders
+
+
+def test_folder_health_counts_the_coherent_share_and_is_null_under_a_sentinel(proj: Project) -> None:
+    run(proj)
+    chain = open_chain(proj.store, proj.settings(), "main")
+    health = read_folder_health(proj.store, chain)
+    assert health.schema.equals(HEALTH_SCHEMA)
+    rows = health.to_pylist()
+    assert sum(r["n_scored"] for r in rows) == 29
+    own_ranks: dict[int, list[int]] = {}
+    for _ref, table in read_concept_scores(proj.store, chain):
+        for r in table.to_pylist():
+            own_ranks.setdefault(r["own_concept_ids"][0], []).append(r["own_rank"][0])
+    for r in rows:
+        ranks = own_ranks[r["concept_ordinal"]]
+        near = sum(1 for k in ranks if k <= 0.5 * 8)
+        assert (r["n_scored"], r["n_coherent"]) == (len(ranks), near)
+        assert r["coherence"] == pytest.approx(near / len(ranks)) and r["healthy"] == (
+            near / len(ranks) >= 0.5
+        )
+    from curation.profile.sentinels import Sentinel
+
+    p2 = proj
+    run(
+        p2,
+        **{
+            "concepts.health.coherence_rank_fraction": Sentinel("fit_from_gt"),
+            "concepts.health.min_coherence": Sentinel("fit_from_gt"),
+        },
+    )
+    chain2 = open_chain(
+        p2.store,
+        p2.settings(
+            **{
+                "concepts.health.coherence_rank_fraction": Sentinel("fit_from_gt"),
+                "concepts.health.min_coherence": Sentinel("fit_from_gt"),
+            }
+        ),
+        "main",
+    )
+    for r in read_folder_health(p2.store, chain2).to_pylist():
+        assert (r["n_coherent"], r["coherence"], r["healthy"]) == (None, None, None) and r["n_scored"] > 0
+
+
+def test_a_rerun_with_nothing_changed_starts_no_worker_and_encodes_nothing(proj: Project) -> None:
+    run(proj)
+    launcher = ThreadLauncher()
+    report = run(proj, launcher=launcher)
+    assert launcher.started == []
+    rep = report.sources["main"]
+    assert rep.ran == [] and rep.done_before == [
+        STAGE_TEXT,
+        STAGE_CONCEPTS,
+        STAGE_STATS,
+        STAGE_SCORES,
+        "concept_health",
+    ]
+    assert report.executions == []
+
+
+def test_top_k_is_a_stage_hash_input_that_redoes_scores_but_not_the_statistics_or_the_text(
+    proj: Project,
+) -> None:
+    run(proj, **{"concepts.top_k": 3})
+    report = run(proj, **{"concepts.top_k": 2})
+    rep = report.sources["main"]
+    assert rep.ran == [STAGE_SCORES, "concept_health"]
+    assert rep.done_before == [STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS]
+    assert {len(r["topk_concept_ids"]) for r in _scores(proj, **{"concepts.top_k": 2}).values()} == {2}
+
+
+def test_top_k_larger_than_the_concept_count_shrinks_to_it(proj: Project) -> None:
+    run(proj, **{"concepts.top_k": 50})
+    assert {len(r["topk_concept_ids"]) for r in _scores(proj, **{"concepts.top_k": 50}).values()} == {8}
+
+
+def test_resource_bounds_do_not_change_a_result(proj: Project) -> None:
+    run(proj, **{"concepts.run.score_block": 1})
+    small = _scores(proj, **{"concepts.run.score_block": 1})
+    stats_small = read_concept_stats(
+        proj.store, open_chain(proj.store, proj.settings(**{"concepts.run.score_block": 1}), "main")
+    ).to_pylist()
+    report = run(proj, **{"concepts.run.score_block": 1024, "concepts.run.cpu_processes": 1})
+    assert report.sources["main"].ran == []  # block size and workers are not in any hash: nothing is redone
+    big = _scores(proj, **{"concepts.run.score_block": 1024})
+    assert small.keys() == big.keys() and all(small[k] == big[k] for k in small)
+    assert stats_small  # and the shards read back under the other resource settings
+
+
+def test_a_concept_block_of_one_gives_the_same_statistics_as_one_block(proj: Project) -> None:
+    run(proj)
+    whole = read_concept_stats(proj.store, open_chain(proj.store, proj.settings(), "main")).to_pylist()
+    run(proj, **{"concepts.stats.concept_block": 1})
+    chain = open_chain(proj.store, proj.settings(**{"concepts.stats.concept_block": 1}), "main")
+    assert len(chain.stats) > 2  # one block per concept and per keyword text
+    parts = read_concept_stats(proj.store, chain).to_pylist()
+    # float32 products of one column and of nine columns may differ in the last bit (BLAS picks another kernel by
+    # shape); the statistic over them is exact, so the results agree to float32 precision, not bit for bit
+    assert np.allclose([r["median"] for r in parts], [r["median"] for r in whole], rtol=1e-5, atol=1e-6)
+    assert np.allclose([r["mad"] for r in parts], [r["mad"] for r in whole], rtol=1e-4, atol=1e-6)
+
+
+def test_max_pooling_scores_the_best_query_and_differs_from_mean(proj: Project) -> None:
+    run(proj, **{"embedding.query_pooling": "mean"})
+    mean_scores = _scores(proj, **{"embedding.query_pooling": "mean"})
+    run(proj, **{"embedding.query_pooling": "max"})
+    settings = proj.settings(**{"embedding.query_pooling": "max"})
+    chain = open_chain(proj.store, settings, "main")
+    text = load_text(proj.store, settings, chain.ctx)
+    assert len(text.concept_mats) == 2  # one matrix per query kind
+    refs = plan_s2(proj.store, settings, "main")
+    cids, x = read_embeddings(proj.store, refs[0], DIM)
+    expect = np.maximum(x @ text.concept_mats[0].T, x @ text.concept_mats[1].T)
+    got = _scores(proj, **{"embedding.query_pooling": "max"})
+    assert np.isclose(got[cids[0]]["topk_scores"][0], np.sort(expect[0])[::-1][0], atol=1e-5)
+    assert mean_scores[cids[0]]["topk_scores"] != got[cids[0]]["topk_scores"]
+
+
+def test_the_query_text_format_and_the_text_double_are_driven_by_the_profile(proj: Project) -> None:
+    run(proj, **{"concepts.query_text.keyword_join": " / ", "concepts.query_text.lowercase": False})
+    chain = open_chain(
+        proj.store,
+        proj.settings(**{"concepts.query_text.keyword_join": " / ", "concepts.query_text.lowercase": False}),
+        "main",
+    )
+    rows = read_concept_text(proj.store, chain).to_pylist()
+    texts = {(r["kind"], r["text"]) for r in rows}
+    assert ("name", "Cats / Kittens") in texts  # joined as configured, verbatim case
+    assert ("name_and_description", "Cats / Kittens. Small domestic cats.") in texts
+    assert ("keyword", "Nón lá") in texts and ("keyword", "子猫") in texts
+    assert ("name_and_description", "single") in texts  # no description: the name alone
+    assert all(r["vector"] and len(r["vector"]) == DIM for r in rows)
+    norms = [float(np.linalg.norm(r["vector"])) for r in rows]
+    assert np.allclose(norms, 1.0, atol=1e-5)
+
+
+def test_a_long_query_is_marked_truncated(proj: Project) -> None:
+    run(proj)
+    chain = open_chain(proj.store, proj.settings(), "main")
+    rows = {r["folder"]: r for r in read_concepts(proj.store, chain).to_pylist()}
+    # the double truncates texts longer than 40 characters: the Vietnamese name plus description exceeds it
+    assert rows["Áo bà ba"]["query_truncated"] is True and rows["single"]["query_truncated"] is False
+    assert read_report(proj.store, chain)["truncated_queries"] == ["Áo bà ba"]
+
+
+def test_a_changed_concept_file_redoes_concepts_and_everything_after_but_not_the_text_when_queries_are_equal(
+    proj: Project,
+) -> None:
+    run(proj)
+    (proj.root / "in" / "dogs" / "info.txt").write_bytes(
+        b"Dogs | Puppies\nFriendly dogs"
+    )  # same keywords as the CSV row
+    report = run(proj)
+    rep = report.sources["main"]
+    assert (
+        STAGE_TEXT in rep.done_before and STAGE_CONCEPTS in rep.ran
+    )  # the file bytes are an input of `concepts`
+    (proj.root / "in" / "dogs" / "info.txt").write_bytes(b"Hounds")
+    report = run(proj)
+    assert report.sources["main"].ran[:2] == [STAGE_TEXT, STAGE_CONCEPTS]
+
+
+def test_a_failed_scoring_shard_is_retried_and_a_rerun_resumes_at_the_unfinished_shard(
+    proj: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = score_shard
+    victim = plan_s2(proj.store, proj.settings(), "main")[0].job.shard_id
+    assert (
+        len(plan_s2(proj.store, proj.settings(), "main")) >= 2
+    )  # the scenario needs a shard that is not the victim
+
+    def flaky(store: Any, settings: Any, ctx: Any, ref: Any, digest: str, inputs: Any, backend: Any) -> Any:
+        if (
+            ref.job.shard_id == victim
+        ):  # fails on every attempt (retry_limit is 1: two attempts), others succeed
+            raise RuntimeError("injected scoring failure")
+        return real(store, settings, ctx, ref, digest, inputs, backend)
+
+    # the worker module looks the function up in its own namespace at every call (thread workers share this process)
+    monkeypatch.setattr("curation.concepts.worker.score_shard", flaky)
+    with pytest.raises(ConceptsError, match="failed"):
+        run(proj, **{"concepts.run.cpu_processes": 1})
+    monkeypatch.setattr("curation.concepts.worker.score_shard", real)
+    done = [
+        p
+        for p in (
+            proj.store.read_state(STAGE_SCORES, r.job.shard_id)
+            for r in plan_s2(proj.store, proj.settings(), "main")
+        )
+        if p
+    ]
+    assert 0 < len(done) < len(plan_s2(proj.store, proj.settings(), "main"))  # some shards committed
+    launcher = ThreadLauncher()
+    report = run(proj, launcher=launcher)
+    rep = report.sources["main"]
+    assert rep.ran == [STAGE_SCORES, "concept_health"] and rep.done_before[:3] == [
+        STAGE_TEXT,
+        STAGE_CONCEPTS,
+        STAGE_STATS,
+    ]
+    ran_shards = {s.shard_id for e in report.executions for s in e.shards if not s.skipped}
+    assert ran_shards and len(ran_shards) < len(plan_s2(proj.store, proj.settings(), "main"))
+    assert open_chain(proj.store, proj.settings(), "main")  # everything current
+
+
+def test_the_tag_separator_is_refused_before_any_worker_starts(proj: Project) -> None:
+    (proj.root / "in" / "dogs" / "info.txt").write_bytes(b"Dogs, big | Puppies")
+    launcher = ThreadLauncher()
+    with pytest.raises(ConceptsInputError, match="tag_separator"):
+        run(proj, launcher=launcher)
+    assert launcher.started == [] and proj.store.read_state(STAGE_TEXT, "x") is None
+
+
+def test_the_memory_refusals_name_what_is_needed(proj: Project) -> None:
+    with pytest.raises(ConceptsMemoryError, match="host_memory_gb"):
+        run(proj, **{"concepts.stats.host_memory_gb": 1e-9})
+    with pytest.raises(ConceptsMemoryError, match="concept_block"):
+        run(proj, **{"concepts.stats.host_memory_gb": 120 / 1024**3, "concepts.stats.concept_block": 2})
+
+
+def test_a_missing_s2_pass_is_refused_with_the_instruction(root: Path) -> None:
+    write_tree(root / "in", tree_files())
+    store = open_store(root)
+    run_inline(store, DecodeSettings.from_values(profile_values(root, root / "in")))
+    (root / "logs").mkdir()
+    p = Project(
+        root, store, GpuPassSettings.from_values(gp_values(root)), root / "logs"
+    )  # decoded, never embedded
+    launcher = ThreadLauncher()
+    with pytest.raises(ConceptsInputError, match="GPU pass"):
+        run(p, launcher=launcher)
+    assert launcher.started == []
+
+
+def test_the_reader_refuses_results_of_another_configuration(proj: Project) -> None:
+    run(proj)
+    with pytest.raises(ConceptsStale):
+        open_chain(proj.store, proj.settings(**{"embedding.query_pooling": "max"}), "main")
+    with pytest.raises(ConceptsStale):
+        open_chain(proj.store, proj.settings(**{"concepts.top_k": 2}), "main")
+    assert open_chain(proj.store, proj.settings(), "main")  # the configuration of the run reads fine
+
+
+def test_free_style_sources_skip_the_stage(proj: Project) -> None:
+    v = s3_values(proj.root)
+    v["input"]["sources"][0]["mode"] = "free_style"
+    free = ConceptsSettings.from_values(v)
+    assert free.sources == ()
+    launcher = ThreadLauncher()
+    report = run_concepts(
+        proj.store,
+        free,
+        run_id="r",
+        adapter_factory=factory_for(FaultPlan(str(proj.log_dir))),
+        backend_name="numpy",
+        launcher=launcher,
+    )
+    assert report.sources == {} and launcher.started == []
+
+
+def test_the_gpu_path_checks_vram_and_uses_the_configured_devices(proj: Project) -> None:
+    probe = FixedProbe({0: (0.0, 8192.0)})
+    settings = proj.settings(**{"concepts.run.compute": "gpu"})
+    launcher = ThreadLauncher()
+    report = run_concepts(
+        proj.store,
+        settings,
+        run_id="run-g3",
+        adapter_factory=factory_for(FaultPlan(str(proj.log_dir))),
+        backend_name="numpy",
+        launcher=launcher,
+        probe=probe,
+        sleep=lambda s: None,
+    )
+    assert report.executions and all(e.devices == [0] for e in report.executions)
+    assert all(e.baseline and e.after and not e.vram_error for e in report.executions)
+    assert {a.compute for a in launcher.started} == {"gpu"} and {
+        a.device_index for a in launcher.started
+    } == {0}
+
+
+def test_every_table_is_parquet_and_the_state_files_list_them(proj: Project) -> None:
+    run(proj)
+    chain = open_chain(proj.store, proj.settings(), "main")
+    for state in (chain.text, chain.concepts, *chain.stats, *chain.scores, chain.health):
+        assert state.files and all(f.key.endswith((".parquet", ".json")) for f in state.files)
+    names = {f.key.rpartition("/")[2] for f in chain.concepts.files}
+    assert names == {"concepts.parquet", "concept_prototypes.parquet", "concept_report.json"}
+    assert json.loads(json.dumps(read_report(proj.store, chain)))["n_images"] == 29
+    assert isinstance(read_concepts(proj.store, chain), pa.Table)

@@ -1,0 +1,281 @@
+"""Validated settings of stage S3. Every operational value comes from the profile; a missing, mistyped, sentinel or
+out-of-range value is refused with its dotted key (AGENTS.md section 5). Nothing here imports torch.
+
+The fitted values of `concepts.health.*` may still be sentinels in `score` mode (`reads.py`): they are then `None`, and
+the health table holds nulls instead of a placeholder (R-004)."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from curation.gpu_pass.settings import GpuPassSettings, ModelSpec, parse_model_entry
+from curation.profile.enums import CONCEPT_QUERY_KINDS, GPU_COMPUTE
+from curation.profile.sentinels import Sentinel
+
+from .discover import FolderRules, SourceInput
+from .errors import ConceptsConfigError
+
+POOLINGS = ("max", "mean")  # protocol-bound: how a concept's queries combine (`embedding.query_pooling`)
+TEXT_ADAPTER = (
+    "siglip2_text"  # artifact-bound: the only text adapter kind there is; the profile names the entry
+)
+
+
+@dataclass(frozen=True, slots=True)
+class QueryText:
+    keyword_join: str
+    description_join: str
+    lowercase: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RunSettings:
+    compute: str
+    cpu_processes: int
+    score_block: int
+    shard_timeout_s: float
+    worker_stop_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class HealthSettings:
+    coherence_rank_fraction: float | None  # None while the profile holds a fit_from_* sentinel
+    min_coherence: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class ConceptsSettings:
+    gpu: GpuPassSettings  # models directory and cache, downloads, devices, VRAM, retries, the S2 slots
+    main: ModelSpec  # the image side of the embedding space (`embedding.main_model.chosen`)
+    text: ModelSpec  # its text tower
+    sources: tuple[SourceInput, ...]  # folder-mode sources only; free-style sources skip S3
+    rules: FolderRules
+    queries: tuple[str, ...]
+    pooling: str
+    query_text: QueryText
+    top_k: int
+    mad_scale: float
+    concept_block: int | None  # None: auto, as many concepts as `host_memory_gb` holds
+    host_memory_gb: float
+    run: RunSettings
+    health: HealthSettings
+    resume: bool
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, Any]) -> ConceptsSettings:
+        """Validate the blocks S3 reads of a profile mapping (the S2 blocks are validated by `GpuPassSettings`)."""
+        gpu = GpuPassSettings.from_values(values)
+        concepts = _block(values, "concepts")
+        embedding = _block(values, "embedding")
+        registry = _block(values, "models")
+        main = next(s.model for s in gpu.slots if s.slot == "main_embedding")
+        text_key = _get(concepts, "concepts", "text_model")
+        if isinstance(text_key, Sentinel) or not isinstance(text_key, str) or not text_key:
+            raise ConceptsConfigError(
+                f"concepts.text_model must name a key of models (it holds {text_key!r})"
+            )
+        raw = registry.get(text_key)
+        if raw is None:
+            raise ConceptsConfigError(f"concepts.text_model: {text_key!r} is not a key of models")
+        try:
+            text = parse_model_entry(text_key, raw)
+        except ValueError as exc:
+            raise ConceptsConfigError(str(exc)) from exc
+        if text.adapter != TEXT_ADAPTER:
+            raise ConceptsConfigError(
+                f"concepts.text_model: models.{text_key}.adapter is {text.adapter!r}, S3 needs {TEXT_ADAPTER!r}"
+            )
+        if (text.repository, text.revision) != (main.repository, main.revision):
+            raise ConceptsConfigError(
+                f"concepts.text_model: models.{text_key} is {text.repository}@{text.revision}, the main model "
+                f"models.{main.model_id} is {main.repository}@{main.revision}; the text tower must come from "
+                "the same checkpoint (one embedding space)"
+            )
+        if text.output_dim != main.output_dim:
+            raise ConceptsConfigError(
+                f"concepts.text_model: output_dim {text.output_dim} differs from the main model's {main.output_dim}"
+            )
+        if gpu_compute(concepts) == "gpu" and text.vram_gb > gpu.vram_budget_gb:
+            raise ConceptsConfigError(
+                f"models.{text_key}.vram_gb ({text.vram_gb}) exceeds runtime.vram_budget_gb ({gpu.vram_budget_gb})"
+            )
+        queries = _get(embedding, "embedding", "concept_queries")
+        if (
+            not isinstance(queries, list | tuple)
+            or not queries
+            or len(set(queries)) != len(queries)
+            or any(q not in CONCEPT_QUERY_KINDS for q in queries)
+        ):
+            raise ConceptsConfigError(
+                f"embedding.concept_queries must be a non-empty list of distinct values of {list(CONCEPT_QUERY_KINDS)}"
+            )
+        pooling = _get(embedding, "embedding", "query_pooling")
+        if isinstance(pooling, Sentinel) or pooling not in POOLINGS:
+            raise ConceptsConfigError(
+                f"embedding.query_pooling must be one of {list(POOLINGS)}, got {pooling!r}"
+            )
+        qt = _block(concepts, "concepts", name="query_text")
+        stats = _block(concepts, "concepts", name="stats")
+        run = _block(concepts, "concepts", name="run")
+        health = _block(concepts, "concepts", name="health")
+        block_raw = _get(stats, "concepts.stats", "concept_block")
+        if block_raw == "auto":
+            concept_block: int | None = None
+        else:
+            concept_block = _int(stats, "concepts.stats", "concept_block", 1)
+        runtime = _block(values, "runtime")
+        resume = _get(runtime, "runtime", "resume")
+        if not isinstance(resume, bool):
+            raise ConceptsConfigError("runtime.resume must be true or false")
+        rules = FolderRules.from_values(values)
+        sources = tuple(s for s in rules.sources if s.mode == "folder")
+        return cls(
+            gpu=gpu,
+            main=main,
+            text=text,
+            sources=sources,
+            rules=rules,
+            queries=tuple(queries),
+            pooling=pooling,
+            query_text=QueryText(
+                keyword_join=_text(qt, "concepts.query_text", "keyword_join"),
+                description_join=_text(qt, "concepts.query_text", "description_join"),
+                lowercase=_bool(qt, "concepts.query_text", "lowercase"),
+            ),
+            top_k=_int(concepts, "concepts", "top_k", 1),
+            mad_scale=_number(stats, "concepts.stats", "mad_scale"),
+            concept_block=concept_block,
+            host_memory_gb=_number(stats, "concepts.stats", "host_memory_gb"),
+            run=RunSettings(
+                compute=_enum(run, "concepts.run", "compute", GPU_COMPUTE),
+                cpu_processes=_int(run, "concepts.run", "cpu_processes", 1),
+                score_block=_int(run, "concepts.run", "score_block", 1),
+                shard_timeout_s=_number(run, "concepts.run", "shard_timeout_s"),
+                worker_stop_s=_number(run, "concepts.run", "worker_stop_s"),
+            ),
+            health=HealthSettings(
+                coherence_rank_fraction=_fitted_fraction(
+                    health, "concepts.health", "coherence_rank_fraction", open_low=True
+                ),
+                min_coherence=_fitted_fraction(health, "concepts.health", "min_coherence", open_low=False),
+            ),
+            resume=resume,
+        )
+
+    @classmethod
+    def from_config(cls, config: Any) -> ConceptsSettings:
+        from curation.profile import thaw
+
+        return cls.from_values(thaw(config.values))
+
+    def models(self) -> tuple[ModelSpec, ...]:
+        """The models S3 loads: the text tower only (the image vectors were computed by S2)."""
+        return (self.text,)
+
+    def concepts_view(self) -> dict[str, Any]:
+        """Values that change the concepts, their text vectors, prototypes and statistics (hashed into the stage
+        hash). Devices, workers, blocks and budgets are not results and stay out."""
+        return {
+            "main": self.main.identity(),
+            "text": self.text.identity(),
+            "queries": list(self.queries),
+            "pooling": self.pooling,
+            "query_text": {
+                "keyword_join": self.query_text.keyword_join,
+                "description_join": self.query_text.description_join,
+                "lowercase": self.query_text.lowercase,
+            },
+            "rules": self.rules.hash_view(),
+        }
+
+    def scores_view(self) -> dict[str, Any]:
+        return {**self.concepts_view(), "top_k": self.top_k, "mad_scale": self.mad_scale}
+
+    def health_view(self) -> dict[str, Any]:
+        return {
+            **self.scores_view(),
+            "coherence_rank_fraction": self.health.coherence_rank_fraction,
+            "min_coherence": self.health.min_coherence,
+        }
+
+
+def gpu_compute(concepts: Mapping[str, Any]) -> str:
+    return _enum(_block(concepts, "concepts", name="run"), "concepts.run", "compute", GPU_COMPUTE)
+
+
+# ---- small validators (dotted keys in every message) -------------------------------------------------------------
+def _get(block: Mapping[str, Any], where: str, key: str) -> Any:
+    if key not in block:
+        raise ConceptsConfigError(f"{where}.{key} is missing")
+    return block[key]
+
+
+def _block(values: Mapping[str, Any], where: str, *, name: str | None = None) -> Mapping[str, Any]:
+    node = values.get(name) if name is not None else values.get(where)
+    path = f"{where}.{name}" if name is not None else where
+    if not isinstance(node, Mapping):
+        raise ConceptsConfigError(f"{path} must be a mapping")
+    return node
+
+
+def _fail(where: str, key: str, value: Any, need: str) -> ConceptsConfigError:
+    shown = f"the sentinel {value.name}" if isinstance(value, Sentinel) else repr(value)
+    return ConceptsConfigError(f"{where}.{key} must be {need}, got {shown}")
+
+
+def _int(block: Mapping[str, Any], where: str, key: str, low: int) -> int:
+    value = _get(block, where, key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise _fail(where, key, value, f"an integer >= {low}")
+    return value
+
+
+def _number(block: Mapping[str, Any], where: str, key: str) -> float:
+    value = _get(block, where, key)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise _fail(where, key, value, "a number > 0")
+    return float(value)
+
+
+def _text(block: Mapping[str, Any], where: str, key: str) -> str:
+    value = _get(block, where, key)
+    if not isinstance(value, str) or not value:
+        raise _fail(where, key, value, "a non-empty string")
+    return value
+
+
+def _bool(block: Mapping[str, Any], where: str, key: str) -> bool:
+    value = _get(block, where, key)
+    if not isinstance(value, bool):
+        raise _fail(where, key, value, "true or false")
+    return value
+
+
+def _enum(block: Mapping[str, Any], where: str, key: str, allowed: tuple[str, ...]) -> str:
+    value = _get(block, where, key)
+    if not isinstance(value, str) or value not in allowed:
+        raise _fail(where, key, value, f"one of {list(allowed)}")
+    return value
+
+
+def _fitted_fraction(block: Mapping[str, Any], where: str, key: str, *, open_low: bool) -> float | None:
+    value = _get(block, where, key)
+    if isinstance(value, Sentinel):
+        return None  # a fitted value not known yet; `reads.py` decides whether the mode may run without it
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value > 1
+        or (value <= 0 if open_low else value < 0)
+    ):
+        raise _fail(where, key, value, "a fraction in (0, 1]" if open_low else "a fraction in [0, 1]")
+    return float(value)

@@ -1,0 +1,186 @@
+"""The worker of S3: one process per configured GPU (or per `concepts.run.cpu_processes` on the CPU). Same shape as the
+S2 worker (`curation.gpu_pass.worker`): it opens its own `Storage`, takes tasks from its queue one at a time, and on
+`stop` (or any failure) unloads and exits. A task is a text encoding, one statistics block or one scoring shard; the
+loaded source data is only a cache keyed by the attempt ids of the shards it came from.
+
+Messages to the parent (tuples), as in S2: ("ready", worker), ("done", worker, TaskResult),
+("error", worker, shard or None, text, fatal), ("exit", worker, close error or None)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from curation.gpu_pass.adapters import AdapterFactory
+from curation.gpu_pass.environment import pin_caches
+from curation.gpu_pass.errors import ArtifactError, ModelContractError, ModelLoadError, VramBudgetExceeded
+from curation.gpu_pass.host import ModelHost
+from curation.gpu_pass.worker import CUDA_ORDER, _text
+from curation.storage import Storage, StorageSettings
+
+from .compute import (
+    ScoringInputs,
+    TaskResult,
+    TextEncoder,
+    build_inputs,
+    run_stats_task,
+    run_text_task,
+    score_shard,
+)
+from .inputs import ShardRef
+from .kernels import Backend, make_backend
+from .loader import TextData, load_text
+from .plan import SourceContext, StatsBlock
+from .queries import QueryRow
+from .settings import ConceptsSettings
+
+# errors that every later task would hit again: the worker reports them as fatal and exits
+FATAL_ERRORS = (ModelLoadError, ArtifactError, VramBudgetExceeded, ModelContractError, MemoryError)
+
+
+@dataclass(frozen=True)
+class TextTask:
+    shard_id: str
+    digest: str
+    stage_hash: str
+    rows: tuple[QueryRow, ...]
+
+
+@dataclass(frozen=True)
+class StatsTask:
+    ctx: SourceContext
+    block: StatsBlock
+
+    @property
+    def shard_id(self) -> str:
+        return self.block.shard_id
+
+
+@dataclass(frozen=True)
+class ScoreTask:
+    ctx: SourceContext
+    ref: ShardRef
+    digest: str
+
+    @property
+    def shard_id(self) -> str:
+        return self.ref.job.shard_id
+
+
+Task = TextTask | StatsTask | ScoreTask
+
+
+@dataclass(frozen=True)
+class ConceptsWorkerArgs:
+    worker_id: int
+    compute: str  # "gpu" or "cpu"
+    device_index: int | None  # the `runtime.gpus` id for a GPU worker
+    project_root: str
+    run_id: str
+    storage_settings: StorageSettings
+    settings: ConceptsSettings
+    backend_name: str  # "torch" or "numpy" (`kernels.make_backend`)
+    adapter_factory: AdapterFactory
+
+
+def device_string(args: ConceptsWorkerArgs) -> str:
+    """A GPU worker sees exactly one GPU (`CUDA_VISIBLE_DEVICES`), so its device is `cuda:0`."""
+    return "cuda:0" if args.compute == "gpu" else "cpu"
+
+
+def process_entry(args: ConceptsWorkerArgs, jobs: Any, results: Any) -> None:
+    """Entry of a spawned process: pin the caches and the visible GPU BEFORE any library import, then work."""
+    pin_caches(Path(args.project_root), args.settings.gpu.cache_dir)
+    if args.compute == "gpu" and args.device_index is not None:
+        os.environ["CUDA_DEVICE_ORDER"] = CUDA_ORDER
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(args.device_index)
+    worker_main(args, jobs, results)
+
+
+class _Cache:
+    """Per-process cache of what a source's tasks share, keyed by the shards' state (never by a counter)."""
+
+    def __init__(self) -> None:
+        self.text: dict[tuple[str, str], TextData] = {}
+        self.inputs: dict[tuple[str, str, str], ScoringInputs] = {}
+
+
+def _handle(
+    task: Task,
+    args: ConceptsWorkerArgs,
+    store: Storage,
+    backend: Backend,
+    host: ModelHost,
+    cache: _Cache,
+) -> TaskResult:
+    settings = args.settings
+    if isinstance(task, TextTask):
+        adapter: TextEncoder = host.use(settings.models())[settings.text.model_id]  # type: ignore[assignment]
+        result = run_text_task(
+            store, settings, task.shard_id, task.digest, task.stage_hash, task.rows, adapter
+        )
+        peak = host.peak_vram_mb()
+        if args.compute == "gpu" and peak is not None and peak > settings.gpu.vram_budget_gb * 1024:
+            raise VramBudgetExceeded(
+                f"text encoding: peak {peak:.0f} MiB is above runtime.vram_budget_gb; correct models.{settings.text.model_id}.vram_gb"
+            )
+        result.peak_vram_mb = peak
+        host.close()  # the text tower is not needed again in this process: free the device at once
+        return result
+    ctx = task.ctx
+    if isinstance(task, StatsTask):
+        key = (ctx.source_id, ctx.text[1])
+        text = cache.text.get(key)
+        if text is None:
+            text = cache.text[key] = load_text(store, settings, ctx)
+        return run_stats_task(store, settings, ctx, task.block, text, backend)
+    ikey = (ctx.source_id, ctx.concepts[1], ctx.hashes.scores)
+    inputs = cache.inputs.get(ikey)
+    if inputs is None:
+        cache.inputs.clear()  # one source at a time: the cache never holds two
+        inputs = cache.inputs[ikey] = build_inputs(store, settings, ctx, backend)
+    return score_shard(store, settings, ctx, task.ref, task.digest, inputs, backend)
+
+
+def worker_main(args: ConceptsWorkerArgs, jobs: Any, results: Any) -> None:
+    wid = args.worker_id
+    store: Storage | None = None
+    host: ModelHost | None = None
+    close_error: str | None = None
+    try:
+        root = Path(args.project_root)
+        store = Storage.open(args.storage_settings, root, args.run_id)
+        host = ModelHost(args.adapter_factory, root, args.settings.gpu.models_dir, device_string(args))
+        backend = make_backend(args.backend_name, device_string(args))
+        cache = _Cache()
+        results.put(("ready", wid))
+        while True:
+            message = jobs.get()
+            if message[0] == "stop":
+                break
+            task: Task = message[1]
+            try:
+                result = _handle(task, args, store, backend, host, cache)
+                result.worker_id = wid
+                results.put(("done", wid, result))
+            except FATAL_ERRORS as exc:
+                results.put(("error", wid, task.shard_id, _text(exc), True))
+                break
+            except Exception as exc:  # noqa: BLE001 - reported, the parent decides about a retry
+                results.put(("error", wid, task.shard_id, _text(exc), False))
+            except BaseException as exc:  # KeyboardInterrupt, SystemExit: report and leave
+                results.put(("error", wid, task.shard_id, _text(exc), True))
+                break
+    except BaseException as exc:  # noqa: BLE001 - a failed start is fatal for this worker
+        results.put(("error", wid, None, _text(exc), True))
+    finally:
+        for closer in (host.close if host else None, (lambda: store.close(args.run_id)) if store else None):
+            if closer is None:
+                continue
+            try:
+                closer()
+            except BaseException as exc:  # noqa: BLE001 - both are tried; the first failure is reported
+                close_error = close_error or _text(exc)
+        results.put(("exit", wid, close_error))

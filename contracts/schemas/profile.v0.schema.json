@@ -478,7 +478,15 @@
           "input"
         ],
         "properties": {
-          "adapter": {"enum": ["siglip2_vision", "torchscript_descriptor", "hf_image_classifier", "pyiqa_metric"]},
+          "adapter": {
+            "enum": [
+              "siglip2_vision",
+              "torchscript_descriptor",
+              "hf_image_classifier",
+              "pyiqa_metric",
+              "siglip2_text"
+            ]
+          },
           "source": {"enum": ["huggingface", "url"]},
           "path": {"anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "project_dir"}, {"type": "null"}]},
           "repository": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
@@ -617,7 +625,12 @@
             "chosen": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["fit_from_gt"]}]}
           }
         },
-        "concept_queries": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+        "concept_queries": {
+          "type": "array",
+          "items": {"enum": ["name", "name_and_description"]},
+          "minItems": 1,
+          "uniqueItems": true
+        },
         "query_pooling": {"anyOf": [{"enum": ["max", "mean"]}, {"enum": ["fit_from_gt"]}]},
         "copy_descriptor": {
           "type": "object",
@@ -680,9 +693,42 @@
     "concepts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["top_k", "health", "tree", "max_tags", "add_parent_tag"],
+      "required": ["top_k", "text_model", "query_text", "stats", "run", "health", "tree", "max_tags", "add_parent_tag"],
       "properties": {
         "top_k": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+        "text_model": {"type": "string", "minLength": 1},
+        "query_text": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["keyword_join", "description_join", "lowercase"],
+          "properties": {
+            "keyword_join": {"type": "string", "minLength": 1},
+            "description_join": {"type": "string", "minLength": 1},
+            "lowercase": {"type": "boolean"}
+          }
+        },
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mad_scale", "concept_block", "host_memory_gb"],
+          "properties": {
+            "mad_scale": {"type": "number", "exclusiveMinimum": 0},
+            "concept_block": {"anyOf": [{"enum": ["auto"]}, {"type": "integer", "minimum": 1}]},
+            "host_memory_gb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+          }
+        },
+        "run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["compute", "cpu_processes", "score_block", "shard_timeout_s", "worker_stop_s"],
+          "properties": {
+            "compute": {"enum": ["gpu", "cpu"]},
+            "cpu_processes": {"type": "integer", "minimum": 1},
+            "score_block": {"type": "integer", "minimum": 1},
+            "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+            "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+          }
+        },
         "health": {
           "type": "object",
           "additionalProperties": false,

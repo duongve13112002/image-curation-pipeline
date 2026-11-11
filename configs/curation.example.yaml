@@ -104,6 +104,23 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     batch_size: fit_from_bench
     vram_gb: fit_from_bench
     input: {resize: squash, size: 384, resample: BILINEAR, mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}   # the file's preprocessor_config.json: size 384x384 (no aspect ratio kept), resample 2 = BILINEAR, mean and std 0.5
+  siglip2-so400m-text:                   # S3 text tower of the SAME artifact (T-009): shares the folder of siglip2-so400m, so S2 shards stay current; lists only the files the text tower loads
+    adapter: siglip2_text
+    source: huggingface
+    path: models/siglip2-so400m          # the folder of the main entry, used as is (decision 122): the model files are read there, the tokenizer files were downloaded there at the pinned revision
+    repository: google/siglip2-so400m-patch14-384
+    revision: e8e487298228002f3d8a82e0cd5c8ea9c567f57f
+    files:
+      - {path: config.json, size_bytes: 559, sha256: 73477b47ae9a395f008f993ebd8fb5c16ce0b5e8419ffdf2f5b2183b260f9cff}
+      - {path: model.safetensors, size_bytes: 4544143072, sha256: 9f4f4a49f908ef0c979bce8ff5a5c0e88882dc6c5dc4304387cbbd152558e2c2}
+      - {path: tokenizer.json, size_bytes: 34363039, sha256: cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322}
+      - {path: tokenizer_config.json, size_bytes: 47164, sha256: 14afe629fe4959b9e0d51e1852b8d9f7ad074f90a1a7125a4fcdd17f06e78fc8}
+      - {path: special_tokens_map.json, size_bytes: 636, sha256: baec30ea10906f16adb8c18af7a34023002c1746542612b8b41c9f09e1351351}
+    output_dim: 1152                     # text_config.projection_size; equals the vision width of siglip2-so400m (checked)
+    precision: fp16
+    batch_size: fit_from_bench           # queries per forward pass
+    vram_gb: fit_from_bench
+    input: {resize: none, size: null, resample: BILINEAR, mean: null, std: null}   # image preprocessing does not apply to a text tower; required by the registry shape and ignored by the adapter
   sscd-disc-mixup:                       # S2b copy descriptor (N002); TorchScript file from the authors, not Hugging Face
     adapter: torchscript_descriptor
     source: url                          # one pinned file; the token of model_store.download is never sent to it
@@ -173,7 +190,7 @@ model_store:                             # decision 122 (T-008): where model fil
 embedding:
   main_model: {candidates: [siglip2-so400m, qwen3-vl-embedding-2b, qwen3-vl-embedding-8b, meta-clip-2-h14], chosen: fit_from_gt}   # experiment A4; `chosen` names a key of `models`
   concept_queries: [name, name_and_description]   # truncated to the text encoder's token limit (technical)
-  query_pooling: fit_from_gt             # max or mean, experiment A4
+  query_pooling: mean                    # max (best of a concept's queries) or mean (their normalised mean); PROVISIONAL until the text-query bake-off of T-020 (experiment A4), PM decision pending user review
   copy_descriptor: {model: sscd-disc-mixup}   # a key of `models`; S2 stores the L2-normalised raw descriptor, centering is a global step of S4 (docs/implementation-notes.md)
 
 gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and retries are the runtime.* keys
@@ -189,7 +206,11 @@ gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and ret
     watermark_p: {enabled: true, model: watermark-siglip2, positive_label: Watermark}   # the label of the model's own id2label that means "watermark" (config.json of the checkpoint: "No Watermark", "Watermark")
 
 concepts:
-  top_k: design_required                 # stored width of top-K; K = min(top_k, number of concepts)
+  top_k: 10                              # stored width of top-K; K = min(top_k, number of concepts); a design value (no threshold), PM decision pending user review
+  text_model: siglip2-so400m-text        # S3 text encoder: a key of `models` with adapter siglip2_text; its repository and revision must equal the main model's (one embedding space)
+  query_text: {keyword_join: ", ", description_join: ". ", lowercase: true}   # query text format: keywords joined, then the description; lowercase because the text tower was trained on lowercased text (N008); PM decision pending user review
+  stats: {mad_scale: 1.4826, concept_block: auto, host_memory_gb: design_required}   # z = (s - median) / (mad_scale * MAD); 1.4826 makes MAD comparable to a standard deviation of a normal distribution; concept_block auto = as many concepts per pass as host_memory_gb holds (R-037: exact median and MAD, several passes when needed)
+  run: {compute: gpu, cpu_processes: 1, score_block: 1024, shard_timeout_s: design_required, worker_stop_s: design_required}   # S3 workers: gpu uses runtime.gpus (never a CPU fallback), cpu is a profile choice for tests and small runs; score_block = images per matrix product (a resource bound)
   health: {coherence_rank_fraction: fit_from_gt, min_coherence: fit_from_gt}   # ranks as a fraction of the concept count
   tree: {neighbors: design_required, relations: [same, parent, child, sibling, related, unrelated], role: relation_labeler, agent_review: true}
   max_tags: null                         # R-016: null = unlimited, else an integer >= 1

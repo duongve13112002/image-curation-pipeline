@@ -15,7 +15,11 @@ from curation.profile.sentinels import Sentinel
 
 # protocol-bound: the slots of this task (docs/stages/S2-gpu-pass.md) and what each one writes. `signal` is the
 # `scores.signal` value of a head (contracts/README.md); the main embedding and the copy descriptor have their own tables.
-EMBEDDING_ADAPTERS = ("siglip2_vision", "torchscript_descriptor")
+EMBEDDING_ADAPTERS = (
+    "siglip2_vision",
+    "torchscript_descriptor",
+    "siglip2_text",
+)  # siglip2_text is S3's, never a slot of S2
 SLOT_ADAPTERS: dict[str, str] = {
     "main_embedding": "siglip2_vision",
     "copy_descriptor": "torchscript_descriptor",
@@ -356,6 +360,11 @@ def _download(block: Mapping[str, Any]) -> DownloadSettings:
         claim_poll_s=poll,
         claim_wait_timeout_s=wait,
     )
+
+
+def parse_model_entry(name: str, raw: Any) -> ModelSpec:
+    """One registry entry validated like the S2 slots do (S3 reads its text model through it)."""
+    return _model(name, raw)
 
 
 def _ref(value: Any, key: str) -> str:

@@ -280,7 +280,10 @@ def _output_dim(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     for name, entry in registry.items():
         if not isinstance(entry, dict) or not isinstance(entry.get("adapter"), str):
             continue
-        vector, has = entry["adapter"] in ("siglip2_vision", "torchscript_descriptor"), "output_dim" in entry
+        vector, has = (
+            entry["adapter"] in ("siglip2_vision", "torchscript_descriptor", "siglip2_text"),
+            "output_dim" in entry,
+        )
         if vector and not has:
             _err(
                 ctx, "cross", f"models.{name}.output_dim", f"the adapter {entry['adapter']} needs output_dim"
