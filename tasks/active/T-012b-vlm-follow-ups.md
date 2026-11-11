@@ -202,3 +202,138 @@ The message that started this task is the brief; it is copied here by the worker
 - **What was already done:** items 1 to 6 with tests, mutants, docs, schema; Step 0 answers applied (separate `admission` block with example values, settle with residual risk written in the note and S7 doc, ledger ignores `backoff_shape`, N130 assumption row, R-C rule in S7 next to decision 121, two-clients test with real sleep and named guards).
 - **What the next agent must do:** review once (fresh agent): focus on `ledger._admit` (settle), `client._raise_if_stopped(admitted=True)` and `transport._mark_connected`; a Linux run of `tests/vlm` (CI covers it) would close R2-3's condition; the PM decides whether `STATUS.md` needs the CI re-run after the push.
 - **What must not be repeated:** looping the CI test until it fails (80/80 passed, it proves nothing); raising a timeout or retrying the test; reusing `retries.*` for the ledger pause; a `design_required` sentinel for a contention knob.
+
+## Fix round 1
+
+Author: Claude Code (Sonnet 5.5). Spec: `.tmp/T-012b/opus-review.md` (F1-F6) and `.tmp/T-012b/gemini-review.md` (G1-G3); PM answers are in the brief of this round. Scratch: `.tmp/T-012b-fix1/` (removed at the end).
+
+### Step 0
+
+**Root cause per finding**
+
+| Finding | Root cause | Fix | Files |
+|---|---|---|---|
+| F1 | The lockstep store rendezvouses after the write and the delete but not after the first listing, so the second party can list, refuse and delete before the first has listed (class 1: a rendezvous that does not cover every step) | third rendezvous after the first listing (the listing is materialised first); test parametrised over "nobody late / A lists late / B lists late" (late = a real sleep before the listing, which only moves the order); the `Rendezvous` fail-safe stays | `tests/vlm/test_vlm_ledger.py` |
+| F2 | `_maybe_stop` keeps the first reason (`setdefault`) and R-C made the reason decide whether an admitted attempt is sent, so a stored `BudgetExhausted` hides a later provider stop (class 2) | a provider stop replaces a stored `BudgetExhausted`, never the other way; test from the probe (budget 2, three slots, events) | `client.py`, `test_vlm_client.py` |
+| F3, F5 | The settle wait is `uniform(0, ...)`, so it can be about 0 and a contender's removal can outlast it; the docs say two contenders cannot hit it (class 3: a bound claimed without checking the removal time); the upper-bound-only test lets mutant 1 survive | settle = fixed `pause_s * (max_tries + 1)` (the longest wait a contender can have spent between two tries, so a removal that began before the contender's last pause has ended by then); test pins it exactly; every "two contenders cannot" statement corrected; cost written | `ledger.py`, `test_vlm_ledger.py`, 2 docs |
+| F4 | `_check_longest_wait` leaves out the `Retry-After` floor `retries.max_retry_after_s` (class 3) | `longest = max(backoff, max_retry_after_s) * 2`; refusal rows; docs say `TIMEOUT_MAX` is platform-dependent | `settings.py`, `test_vlm_settings.py`, docs |
+| F6 | N130 states the R2-3 premise as documented behaviour; it is an assumption | reword | `docs/note/N130-*.md` |
+| G1 | The two-process test asserts `sum == 7`; every contention failure uses up one of 8 attempts and the code gives no liveness guarantee across processes (class 1: a finite number of attempts) | assert what the code guarantees (sum <= budget, listing count >= sum, exits 0, no timeout); children get 40 attempts; the exact spend is not asserted because it is probabilistic (see the settle) | `test_vlm_ledger.py`, `ledger_child.py` |
+| G2 | The two-clients test: `join(60)` result not checked, 10 requests per client can be eaten by `LedgerError`, exact `== 9` is not guaranteed | `assert not t.is_alive()`, 30 requests per client, guaranteed properties only | `test_vlm_client.py` |
+| G3 | `elapsed < 10.0` | removed: the guaranteed properties (label `connect`, server count 0, the join in `finish` did not time out) stay | `test_vlm_transport.py` |
+
+**Class sweep plan.** Class 1: grep `tests/vlm` for threads, processes, rendezvous, `join`, `sleep`, `monotonic`, timers; classify each. Class 2: grep `_stopped`, `_maybe_stop`, `_raise_if_stopped`, `_Stopped` in `src` and tests. Class 3: read every load-time bound in `settings.py`; grep docs, comments and tests for "two contenders", "cannot happen", `TIMEOUT_MAX`. Results at the end of this section.
+
+**Files I will touch.** `src/curation/vlm/{client,ledger,settings}.py`; tests `tests/vlm/{test_vlm_ledger,test_vlm_client,test_vlm_transport,test_vlm_settings,ledger_child}.py`; docs once at the end: `docs/stages/S7-vlm.md`, `docs/implementation-notes.md`, `docs/note/N130-urllib3-request-behaviour.md`. No new profile key (the settle derives from `admission.*`); schema unchanged (checked with `--check`). Out of scope and untouched: `gpu_pass/**`, `decode/**`, `storage/**`.
+
+**Finish line.** F1 test: 50 repeats in separate processes, 0 failures, forced late-lister cases pass; F2 test fails on the old `_maybe_stop`; settle pinned (mutant 1 killed); `tests/vlm` and `tests/profile` once each; ruff, format, mypy, eol, schema `--check`; about 5 mutants; scratch removed.
+
+### Class sweep results
+
+**Class 1: every test in `tests/vlm` that uses threads, processes, a rendezvous, `join`, a real sleep or `time.monotonic`** (G = guaranteed by the code or by events; L = likely only).
+
+| Test (file) | Property asserted | Class | Outcome |
+|---|---|---|---|
+| `test_vlm_ledger_two_contenders_..._lockstep_...` (ledger) | R-A: exactly one of two admitted, ledger 9 | was **L** (no rendezvous after the first listing: F1) | fixed: third rendezvous, materialised listing, parametrised over no-late / A-late / B-late (real 0.2 s sleep, moves only the order), `assert not t.is_alive()` |
+| `test_vlm_ledger_a_transient_object_of_a_contender_is_not_a_spent_budget` (ledger) | R-B: A and B end `LedgerError`, 8 objects | was **L**: same class, not in the review (A removed right after its own listing, so a late B listing could count 9 and be admitted) | fixed: A removes only after B's first listing is complete; settle pinned `== [1.0]`; `assert not t.is_alive()` |
+| `test_vlm_ledger_two_processes_never_exceed_the_budget` (ledger, `ledger_child.py`) | was `sum == 7` | was **L** (G1) | fixed: asserts `sum <= 7`, listing count `>= sum`, exit 0, bounded wait, children killed by handle on failure; 40 requests per child; exact spend not asserted (probabilistic) |
+| `test_vlm_ledger_threads_never_exceed_the_budget[True/False]` | `admitted <= 5`, count `== admitted`; `== 5` when serialised | **G** (the proof; the local lock serialises whole admissions, so no transient object exists) | unchanged |
+| `test_vlm_ledger_two_clients_one_store_never_exceed_the_budget` | `admitted <= 6`, count `== admitted` | **G** (the proof) | unchanged |
+| `test_vlm_client_two_clients_on_one_storage_..._while_running_together` (client) | was `sent == 9` | was **L** (G2) | fixed: 30 requests per client, `assert not t.is_alive()`, `sent <= 9`, `d.count == sent`, `spent >= sent`, every unsent request is `BudgetExhausted` or `LedgerError` |
+| `test_vlm_client_an_interrupt_stops_what_is_still_queued_...` (client) | `d.count <= workers` after a `KeyboardInterrupt`; no worker thread left | was **L** (a 0.5 s `threading.Timer` released the workers; on a slow machine they could drain the queue before the interrupt reached the caller) **and vacuous**: the first request is the probe, which runs outside the pool, so the interrupt never met a queue | fixed: probe off so `r0` runs in the pool; a labelled pool double releases the workers only after `shutdown(cancel_futures=True)` cancelled the queue; the test asserts that path was taken |
+| N-6 `SlotGate` test, N-4 test, R-C test, F2 test (client) | breaker and admission order | **G** (events; the waits are fail-safes of 20 to 30 s that a green run never reaches; the R-C test polls `_stopped` every 5 ms up to 30 s for an event) | unchanged / new |
+| `test_vlm_client_requests_run_concurrently_up_to_the_backend_limit_and_no_more` (client) | `max_in_flight == 2` | **G** (a barrier of two, 30 s fail-safe) | unchanged |
+| `test_vlm_client_a_request_timeout_is_retried_then_named` (client), `..._read_timeout_is_a_named_error_...`, `..._library_timeout_comes_first_...`, the two drip tests (transport) | label `read_timeout`, server saw the requests / `sent >= 1` | **L by design**: they test the real 1 s (or 0.5 s) deadline and need the loopback connect and the first byte to complete inside it | unchanged, out of this round's delta, no review finding; the comments already say why 1 s |
+| three manual-fire transport tests, R2-2 tests | label by phase | **G** (events, `ManualDeadline`; `finish` asserts the join did not time out) | unchanged |
+| R2-1 test (transport) | label `connect`, server saw nothing | had a wall-clock bound `< 10 s` (G3) | fixed: bound removed; the two remaining assertions fail without the check on any machine |
+| `doubles.py` `stop_event.wait(...)`, `join(10)` in the double and the drip server, the fixture's thread-gone assertion | cleanup | **G** (a stop event, a 10 s join margin that is asserted) | unchanged |
+
+**Class 2: every place a stop or breaker reason is stored, replaced or read.** Stored: `client._maybe_stop` only (one site), now first-wins except that a provider stop replaces a `BudgetExhausted` (F2, unit test with every pair). Read: `_raise_if_stopped` at four sites (`_guard`, loop head, slot entry: all `admitted=False`, they withhold for any reason; after admission: `admitted=True`, ignores only `BudgetExhausted`); the reason is returned as `_Stopped.error` in the outcome of every withheld request, so a later request now carries the provider reason, the more informative one. Not a stop reason: `probe_failed[role]` in `run` is assigned once per role and only withholds that role's other requests; `_plans` is a plan, not a breaker. No other store.
+
+**Class 3: every load-time bound in `settings.py` and every statement about the ledger's residual risk.**
+
+| Instance | Outcome |
+|---|---|
+| `_check_longest_wait`: backoff only | fixed (F4): includes `max_retry_after_s`, boundary rows in terms of `TIMEOUT_MAX`, message names the platform |
+| the settle wait `pause_s * (max_tries + 1)` was unchecked (a huge `pause_s` or `max_tries` loads and then fails with `OverflowError` at the first contended admission) | fixed here (code of this task): `_check_settle_wait`, refusal test rows, docs |
+| `timeout_s` (feeds `threading.Timer` and urllib3 timeouts, no upper bound) | **not fixed, `Noticed, not done`** (touches the transport's backstop factor; one line each in the report) |
+| every other field: per-field minimum (`_int` >= 1, `_number` > 0 or >= 0, finite) | correct (each is a bound on that one input, none is a function of several) |
+| statements "two contenders cannot hit it": `ledger.py` module docstring (named a third contender only), `docs/implementation-notes.md`, `docs/stages/S7-vlm.md`, the comment in the two-process test | all corrected: any number of contenders, cost written (the review's 160 natural trials, on the previous random-draw settle, not repeated) |
+| `threading.TIMEOUT_MAX` differs by platform | in the `settings.py` docstring, S7 doc, implementation notes, `contracts/vlm-request.md`; Windows value read here (4294967 s), the Linux value is the review's figure (assumption) |
+
+### What happens to a request that ends as `LedgerError` (Gemini F2 question)
+
+`CallLedger._admit` raises it when the tries are spent with room left, or when the settle recount is below the budget. In `VlmClient.run`, `_guard` turns any `VlmError` into that request's `Outcome(error=LedgerError, attempts_sent=0)`; it is **not retried in the same run** (the admission tries are the only retry) and does **not** trip the breaker (only `BudgetExhausted`, `QuotaExhausted`, a refused key do). Nothing was sent and nothing counted. No stage in this repository calls `VlmClient.run` yet (grep of `src`: only `vlm/` itself), so what a production run does with it is not decided anywhere: if the S7 stage records an error outcome as "done, no verdict" the verification is lost, which R-001 forbids (a lost verification is worse than a kept doubt); if it leaves the request for a resume (R-031), nothing is lost. See `Noticed, not done` for the proposed fix; not built in this round.
+
+### Completion report (fix round 1)
+
+**Work completed.** Opus F1 to F6 and Gemini G1 to G3, plus two instances found by the class sweep (the R-B test's own missing gate; the interrupt test's timer and vacuous probe path) and the unchecked settle wait.
+
+| Finding | Change |
+|---|---|
+| F1 | `_LockstepStore` gets the rendezvous after the first listing (listing materialised first) and a `late_s` delay; the test is parametrised no-late / A-late / B-late; `assert not t.is_alive()` |
+| F2 | `client._maybe_stop`: a provider stop replaces a stored `BudgetExhausted`, never the reverse; integration test from the probe (budget 2, three slots) and a unit test over every pair |
+| F3, F5 | `ledger._settle`: fixed `pause_s * (max_tries + 1)`, no random draw; pinned exactly in two tests; every "two contenders cannot" statement corrected; cost written in S7 doc and implementation notes |
+| F4 | `_check_longest_wait` includes `max_retry_after_s`; 5 refusal/boundary rows; docs say `TIMEOUT_MAX` differs by platform |
+| F6 | N130: the R2-3 premise (and the Linux `shutdown` sentence in the timer row) is an assumption |
+| G1 | two-process test asserts only guaranteed properties; 40 requests per child; children killed by handle on failure |
+| G2 | two-clients test: 30 requests per client, `assert not t.is_alive()`, guaranteed properties only |
+| G3 | wall-clock bound removed from the R2-1 test |
+
+**Checks** (project `.venv`, Python 3.12.10, Windows 11, CPU only, `CUDA_VISIBLE_DEVICES=-1`, every pytest through `test_slot.py`):
+
+| Check | Result |
+|---|---|
+| F1 loop: the three lockstep variants, 50 separate pytest processes | **50 of 50 passed (150 test runs), 0 failures** (`f1.log`) |
+| forced late-lister cases (A late, B late: 0.2 s before the first listing) | pass in each of those runs; with the new rendezvous removed from the rig (mutant M7) the `A_lists_late` case fails at once |
+| clean repeat loop: the two-process, two-clients-one-store, threads, R-B and lockstep tests (8 tests per run), 20 separate pytest processes, own basetemp | **20 of 20 passed, 0 failures** (`g1b.log`) |
+| clean repeat loop: client two-clients, F2, interrupt and breaker unit tests (4 tests per run), 20 separate processes, own basetemp | **20 of 20 passed, 0 failures** (`g2b.log`) |
+| `pytest -n 2 tests/vlm` (once, after the last edit) | **419 passed, 1 skipped** (the file-symlink test, privilege); 78 s |
+| `pytest -n 2 tests/profile` (once, separate call, after the last edit) | **1132 passed, 2 skipped**; 128 s |
+| `ruff check src tests/vlm tests/profile` | `All checks passed!` |
+| `ruff format --check src tests/vlm tests/profile` | `123 files already formatted` |
+| `mypy` (as configured) | `Success: no issues found in 181 source files` |
+| `python -m curation.profile.export --dir contracts/schemas --check` | exit 0 (no key added or changed) |
+| `eol_check` on every changed file | clean (a Python `read_text`/`write_text` rewrite had made one file CRLF; fixed with `--fix` and the later edits used `write_bytes`) |
+
+An earlier pair of repeat loops that shared one pytest `--basetemp` failed many runs (one process wiped the other's directory); that was my harness, the runs are discarded and replaced by the clean loops above.
+
+**Mutants** (scratch copy `.tmp/T-012b-fix1/mut`, one replacement each, `-x`; 8 run, 8 killed, 0 survived; M7 mutates the test rig, not the code):
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | settle `(max_tries + 1)` -> `1` (the reviewer's mutant 1, which survived) | killed (`..._full_ledger_...`: the settle is pinned) |
+| M2 | `_maybe_stop` back to `setdefault` | killed (F2 integration test) |
+| M3 | `_maybe_stop` last reason wins | killed (breaker unit test) |
+| M4 | longest wait without the `Retry-After` floor | killed (`..._retry_after_floor_...[4294967.0-False]`) |
+| M5 | floor not doubled by the jitter | killed (same test) |
+| M6 | settle does not wait (`return None`) | killed (`..._full_ledger_...`) |
+| M7 | lockstep rig without the rendezvous after the first listing | killed (`[A_lists_late]`; the no-late variant still passes, which is why the late variants exist) |
+| M8 | settle wait unchecked at load | killed (`..._settle_wait_..._refused_at_load[1e+300-4-False]`) |
+
+**Configuration audit rows (changed in this round; no new key).**
+
+| Operational value | Path | Validation | Example | Override and refusal tests | Class |
+|---|---|---|---|---|---|
+| settle wait | derived `admission.pause_s * (admission.max_tries + 1)`, now FIXED | refused at load when above `threading.TIMEOUT_MAX` (new `_check_settle_wait`) | `0.05 * 5` s | override: ledger tests with `admission_pause_s` 0.5 and 3 tries pin `== 2.0`; refusal: 5 rows in `..._a_settle_wait_no_sleep_can_take_is_refused_at_load` | configurable (derived, no literal) |
+| longest retry wait | `retries.backoff_s`, `.max`, `.backoff_shape`, `.max_retry_after_s` | now includes the `Retry-After` floor | unchanged | override: `max_retry_after_s` 1e6 loads; refusal: 4 rows in `..._retry_after_floor_...`, the 6 older rows | `2` (jitter at most doubles) stays protocol-bound; `threading.TIMEOUT_MAX` is platform-bound (documented) |
+| breaker reason rule | behaviour | first wins, a provider stop replaces `BudgetExhausted` | n/a | F2 tests and M2, M3 | safety-bound (hard budget, decision 121) |
+
+No other literal was added; the test-only values (`0.2` s late delay, 20/30 s fail-safes, 40 and 30 request counts) are `test-only`.
+
+**Noticed, not done** (one line each):
+- `LedgerError` outcomes are lost to the run: `VlmClient.run` returns them as `attempts_sent` 0 and never retries them; no stage calls `run` yet. **Proposed fix:** a bounded second pass inside `run` for requests whose only failure is `LedgerError` (fresh admission tries, after the contenders have drained), and, in the future S7 stage, record such a request as `unverified` for the resume (R-031, R-001: a kept doubt, never a lost verification); needs a PM decision on the pass count (a profile value).
+- `vlm.backends.<n>.timeout_s` has no upper bound at load (it feeds `threading.Timer` and the urllib3 timeouts, so a huge value fails at run time the same way F4 described); proposed fix: check `timeout_s * READ_BACKSTOP_FACTOR` against `TIMEOUT_MAX` in `settings.py` (needs the transport constant moved or passed in).
+- Real-timer tests (the 1 s and 0.5 s deadline tests, the drip tests) are likely, not guaranteed, by design (they test the real timer); a loopback connect that takes over a second on a starved runner would change their label. No manual-timer variant exists for the drip case.
+- `docs/implementation-notes.md` is about 61 KB with no entry in `doc_budgets.json` (unchanged from the previous round).
+- Pre-existing (Opus, not in the delta): the transport timer can fire between the `expired` check and `timer.cancel()`, releasing a complete response's connection with a closed descriptor to the pool; the next request on it fails as `connection`.
+- Not re-measured: the review's 160 natural trials were taken on the random-draw settle; the fixed wait was not re-run.
+
+**Cleanup.** Scratch `.tmp/T-012b-fix1/` removed: the 10 links that the tests' fixtures had created under the basetemps (dummy `.secrets` and `linked` fixtures, none a real `.secrets`) were unlinked one by one by a script that never recursed through a link, then the tree was deleted. No process of mine is left running (every loop wrote its `DONE` line). `.tmp/T-012b-review/` is the reviewer's, untouched.
+
+### Handoff (fix round 1)
+
+- **Current status:** all findings F1 to F6 and G1 to G3 fixed and verified as listed; nothing committed (the PM commits); the PM records in `tasks/STATUS.md` that the settle wait is now fixed (the earlier decision pending user review stands, its text changed) and the two `Noticed, not done` proposals for a decision.
+- **What was already done:** the three R-A/R-B/R-C code fixes, R2-1/R2-2, `backoff_shape`, `admission` block (round 0); this round: deterministic lockstep and R-B tests, the breaker rule, the fixed settle, the `Retry-After` floor and settle-wait load refusals, the guaranteed-only two-process and two-clients tests, the interrupt test made real, docs once.
+- **What the next agent must do:** review the delta once (`git diff`): focus on `ledger._settle`, `client._maybe_stop`, `settings._check_longest_wait` / `_check_settle_wait` and the rewritten tests; the PM decides on the `LedgerError` second pass and on the `timeout_s` bound; a Linux run of `tests/vlm` (CI) remains the only check of the Linux values quoted for `TIMEOUT_MAX`.
+- **What must not be repeated:** asserting an exact spend across contenders (it is probabilistic: assert the guaranteed properties and cover liveness by forced interleavings); a rendezvous that leaves a step of the claimed interleaving free; a first-wins breaker that lets a weaker reason hide a stronger one; two repeat loops sharing one pytest `--basetemp`; writing a file with Python `read_text`/`write_text` on Windows (CRLF).

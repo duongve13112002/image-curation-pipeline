@@ -395,21 +395,42 @@ def _backend(config: Any, name: str) -> BackendSettings:
         budget_sentinel=sentinel,
     )
     _check_longest_wait(backend, f"{base}.retries")
+    _check_settle_wait(backend, f"{base}.admission")
     return backend
 
 
-def _check_longest_wait(backend: BackendSettings, path: str) -> None:
-    """Refuse a profile whose longest retry wait (the last retry, jitter at most doubling it) is more than a sleep can
-    take (`threading.TIMEOUT_MAX`, the platform's bound), so it fails at load and not as an `OverflowError` after the
-    first provider error. The exponential shape reaches it with a large `max`."""
+def _check_settle_wait(backend: BackendSettings, path: str) -> None:
+    """The ledger's settle wait is `pause_s * (max_tries + 1)` (`CallLedger._settle`); like a retry wait it must be
+    one a sleep can take, or the first contended admission would fail with an `OverflowError`."""
     try:
-        longest = backend.retry_backoff(max(backend.retries_max, 1)) * 2
+        settle = backend.admission_pause_s * (backend.admission_max_tries + 1)
+    except OverflowError:  # a huge integer `max_tries`
+        settle = math.inf
+    if not settle <= threading.TIMEOUT_MAX:
+        raise VlmConfigError(
+            f"{path}: pause_s {backend.admission_pause_s:g} with max_tries {backend.admission_max_tries} gives a "
+            f"settle wait no sleep can take (limit {threading.TIMEOUT_MAX:g} s on this platform)"
+        )
+
+
+def _check_longest_wait(backend: BackendSettings, path: str) -> None:
+    """Refuse a profile whose longest retry wait is more than a sleep can take (`threading.TIMEOUT_MAX`), so it fails
+    at load and not as an `OverflowError` after the first provider error. The longest wait is the larger of the last
+    retry's backoff and the `Retry-After` floor (`max_retry_after_s`, the longest server hint that is waited for),
+    with the jitter at most doubling it. The exponential shape reaches it with a large `max`.
+
+    `TIMEOUT_MAX` is the platform's bound (4294967 s on Windows, a much larger value on 64-bit Linux), so one profile
+    can load on one platform and be refused on the other: the refusal is truthful for the machine that loads it."""
+    try:
+        backoff = backend.retry_backoff(max(backend.retries_max, 1))
     except OverflowError:
-        longest = math.inf
+        backoff = math.inf
+    longest = max(backoff, backend.max_retry_after_s) * 2
     if not longest <= threading.TIMEOUT_MAX:
         raise VlmConfigError(
-            f"{path}: backoff_s {backend.backoff_s:g} with backoff_shape {backend.backoff_shape!r} and max "
-            f"{backend.retries_max} gives a wait no sleep can take (limit {threading.TIMEOUT_MAX:g} s)"
+            f"{path}: backoff_s {backend.backoff_s:g} with backoff_shape {backend.backoff_shape!r}, max "
+            f"{backend.retries_max} and max_retry_after_s {backend.max_retry_after_s:g} give a wait no sleep can "
+            f"take (limit {threading.TIMEOUT_MAX:g} s on this platform)"
         )
 
 

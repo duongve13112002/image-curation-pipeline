@@ -4,6 +4,7 @@ out-of-range value is refused with its dotted key (Configuration audit rows: ove
 from __future__ import annotations
 
 import copy
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -222,6 +223,56 @@ def test_vlm_settings_a_wait_no_sleep_can_take_is_refused_at_load(
         build(cfg, root)
     else:
         with pytest.raises(VlmConfigError, match=r"retries: backoff_s .* no sleep can take"):
+            build(cfg, root)
+
+
+@pytest.mark.parametrize(
+    ("max_retry_after_s", "ok"),
+    [
+        (1e6, True),  # 2e6 s: inside the sleep bound of both platforms
+        (threading.TIMEOUT_MAX / 2, True),  # the jitter can double the floor: exactly at the bound is allowed
+        (threading.TIMEOUT_MAX, False),  # the doubled floor passes the bound on THIS platform
+        (1e12, False),  # refused on Windows (about 4.29e6) and Linux (about 9.2e9) alike
+        (1e300, False),
+    ],
+)
+def test_vlm_settings_a_retry_after_floor_no_sleep_can_take_is_refused_at_load(
+    root: Path, max_retry_after_s: float, ok: bool
+) -> None:
+    """F4: the `Retry-After` floor (`retries.max_retry_after_s`) is part of the longest wait, not only the backoff.
+    `threading.TIMEOUT_MAX` differs by platform, so the boundary rows are written in terms of it; the same profile
+    can load on one platform and be refused on another (`_check_longest_wait`)."""
+    cfg = dict_config(root).set("vlm.backends.main.retries.max_retry_after_s", max_retry_after_s)
+    if ok:
+        assert build(cfg, root).backends["main"].max_retry_after_s == max_retry_after_s
+    else:
+        with pytest.raises(
+            VlmConfigError, match=r"retries: backoff_s .*max_retry_after_s .*no sleep can take"
+        ):
+            build(cfg, root)
+
+
+@pytest.mark.parametrize(
+    ("pause_s", "max_tries", "ok"),
+    [
+        (0.05, 4, True),  # the example profile
+        (1000.0, 1000, True),  # about 1e6 s: inside the sleep bound of both platforms
+        (1e300, 4, False),
+        (1e12, 4, False),  # refused on Windows and Linux alike
+        (1.0, 10**400, False),  # an integer too large for a float: refused, not an OverflowError
+    ],
+)
+def test_vlm_settings_a_settle_wait_no_sleep_can_take_is_refused_at_load(
+    root: Path, pause_s: float, max_tries: int, ok: bool
+) -> None:
+    """The settle wait `pause_s * (max_tries + 1)` is a wait like the retry waits and is checked the same way."""
+    cfg = dict_config(root)
+    cfg.set("vlm.backends.main.admission.pause_s", pause_s)
+    cfg.set("vlm.backends.main.admission.max_tries", max_tries)
+    if ok:
+        assert build(cfg, root).backends["main"].admission_max_tries == max_tries
+    else:
+        with pytest.raises(VlmConfigError, match=r"admission: pause_s .*settle wait no sleep can take"):
             build(cfg, root)
 
 

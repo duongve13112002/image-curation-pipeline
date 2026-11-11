@@ -31,13 +31,16 @@ jitter, drawn from the random token of the refused object): two contenders that 
 must not wait alike, or they refuse each other on every try and the budget stays unspent although work is waiting
 (a zero or equal pause did exactly that on CI). A transient object of a contender (written, not yet removed) looks
 exactly like an admitted one, so a count at or above the budget after the last try is not yet proof that the budget
-is spent. The request waits one more such pause (bound `pause_s * (max_tries + 1)`) and counts again: only a count
-still at or above `budget` is `BudgetExhausted` (the client then stops the backend for its life); a lower count
-means contention and ends as `LedgerError` (nothing was sent; the budget is not spent). **Residual risk:** a third
-contender's transient object can still be in the settle count, so a client may stop early while a unit is free;
-that unit is then in the hands of live contenders, who spend it, but a client that holds the only remaining work
-stops without spending it. Counting is conservative on purpose: a crash between the write and the send, a
-refused request whose removal failed, and every retry count as calls; there are no refunds.
+is spent. The request waits one more FIXED pause, `pause_s * (max_tries + 1)` (not a random draw, which could be
+about 0), and counts again: only a count still at or above `budget` is `BudgetExhausted` (the client then stops the
+backend for its life); a lower count means contention and ends as `LedgerError` (nothing was sent; the budget is not
+spent). **Residual risk (any number of contenders, two included):** the settle wait only gives a contender's removal
+that is already in progress time to finish. A removal that outlasts the wait (a slow delete on an object backend, a
+stalled process) leaves its transient object in the recount, which then reads as spent: the client stops early
+while a unit is free. That unit is then in the hands of live contenders, who spend it, but a client that holds the
+only remaining work stops without spending it. Keep `pause_s * (max_tries + 1)` above the delete latency of the
+storage. Counting is conservative on purpose: a crash between the write and the send, a refused request whose
+removal failed, and every retry count as calls; there are no refunds.
 
 The listing is linear in the calls made, so a very large budget makes every admission slower; a blocked design is
 the answer for budgets of many thousands (not needed for the call limits of decision 88).
@@ -256,7 +259,7 @@ class CallLedger:
         if (
             remaining >= backend.budget
         ):  # full after the last try: settle before calling the budget spent (R-B)
-            self._pause(backend, uuid.uuid4().hex, tries + 1)
+            self._settle(backend)
             remaining = self.count(backend)
         if remaining >= backend.budget:
             raise BudgetExhausted(
@@ -279,6 +282,14 @@ class CallLedger:
         delay = backend.admission_pause_s * attempt * spread
         if delay > 0:
             self._sleep(delay)
+
+    def _settle(self, backend: BackendSettings) -> None:
+        """The wait before the recount that decides `BudgetExhausted`: a FIXED `admission.pause_s * (max_tries + 1)`,
+        the upper bound of the longest pause between two tries. It is not drawn at random: a draw near 0 would skip
+        the wait, and the wait only lets a contender's removal that is already in progress finish, so every settling
+        contender waiting alike is harmless (it counts, it never admits). It does not bound a removal: a delete that
+        outlasts it can still leave a transient object in the recount (see the module docstring)."""
+        self._sleep(backend.admission_pause_s * (backend.admission_max_tries + 1))
 
     def _remove(self, key: str) -> bool:
         try:

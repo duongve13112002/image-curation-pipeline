@@ -239,17 +239,17 @@ def test_vlm_transport_a_deadline_that_passes_inside_a_plain_http_connect_ends_t
     monkeypatch.setattr(u3_connection.HTTPConnection, "_new_conn", new_conn)
     t = Transport(max_connections=1, timer=manual)
     try:
-        started = time.monotonic()
         thread, box = start_post(
             t, double.url, timeout_s=30.0
         )  # a long deadline: only the check can end it early
-        err = finish(thread, box)
-        elapsed = time.monotonic() - started
+        err = finish(thread, box)  # asserts the request ended (its join did not time out)
     finally:
         t.close()
+    # No wall-clock bound: what the check guarantees is the label and that nothing reached the server. Had the
+    # request gone on, it would have hit the hanging double (the server count would be 1) and the label would be
+    # `read_timeout`, so these two lines fail without the check on any machine, fast or slow.
     assert err.kind == "connect" and "in total" in str(err)
     assert double.count == 0  # not a byte left the client
-    assert elapsed < 10.0  # far below the 60 s backstop (2 x timeout_s): ended by the check, not by a clock
 
 
 def test_vlm_transport_a_deadline_that_passed_before_the_connection_was_used_is_a_connect_failure() -> None:

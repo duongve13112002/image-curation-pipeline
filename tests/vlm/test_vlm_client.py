@@ -15,6 +15,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -625,15 +626,22 @@ def test_vlm_client_a_retry_is_refused_when_it_would_pass_the_budget(
 def test_vlm_client_two_clients_on_one_storage_share_one_budget_while_running_together(
     rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
-    """Budget 9, two clients (two ledgers, as two processes) with 10 requests each: all 9 calls are spent, never more.
+    """Budget 9, two clients (two ledgers, as two processes) with 30 requests each: never more than 9 calls, and every
+    request that was not sent has a true reason.
 
-    CI window 16 ended at 8 of 9. Three defects could do that, each guarded by its own deterministic test and by the
-    set-up here: R-A (contenders in lockstep refused each other on every try because the pause was 0 and the rig's
-    sleep never slept: this test uses the real `time.sleep` and an `admission.pause_s` above zero, and
+    CI window 16 ended at 8 of 9. Three defects could do that, each guarded by its own DETERMINISTIC test:
+    R-A (contenders in lockstep refused each other on every try:
     `test_vlm_ledger_two_contenders_that_refuse_each_other_in_lockstep_...` forces the interleaving), R-B (a
     contender's transient object was counted as a spent budget and stopped a client:
     `test_vlm_ledger_a_transient_object_of_a_contender_is_not_a_spent_budget`) and R-C (an admitted attempt was
-    withheld by a budget trip: `test_vlm_client_an_admitted_request_is_sent_when_the_budget_itself_tripped_...`)."""
+    withheld by a budget trip: `test_vlm_client_an_admitted_request_is_sent_when_the_budget_itself_tripped_...`).
+
+    This test runs the real clients with real pauses (`time.sleep`, `admission.pause_s` above zero) and asserts only
+    what the code guarantees under any scheduling: the hard budget, `sent == what reached the server`, every counted
+    call is in the ledger, and an unsent request ends as `BudgetExhausted` (the budget was found spent) or
+    `LedgerError` (contention, nothing sent, not a spent budget). Spending the WHOLE budget is not asserted: it is
+    probabilistic (random pauses, and a removal that outlasts the settle wait, `CallLedger._settle`). Each client
+    has 30 requests for 9 units, so a run of `LedgerError` could not use the work up in any case."""
     d = make_double(OK_LLAMA)
     rig = main_rig(
         rigs,
@@ -647,17 +655,26 @@ def test_vlm_client_two_clients_on_one_storage_share_one_budget_while_running_to
     results: list[list[Outcome]] = []
     try:
         threads = [
-            threading.Thread(target=lambda c=c: results.append(c.run([req(i) for i in range(10)])))
+            threading.Thread(target=lambda c=c: results.append(c.run([req(i) for i in range(30)])))
             for c in clients
         ]
         for t in threads:
             t.start()
         for t in threads:
-            t.join(timeout=60)
+            t.join(timeout=120)
+            assert not t.is_alive()  # a join that timed out would hide behind a truncated `results`
     finally:
         for c in clients:
             c.close()
-    assert sum(o.sent for batch in results for o in batch) == 9 and d.count == 9 and rig.spent() == 9
+    outcomes = [o for batch in results for o in batch]
+    assert len(results) == 2 and len(outcomes) == 60
+    sent = sum(o.attempts_sent for o in outcomes)  # one attempt per request here: no retries are scripted
+    assert sent <= 9  # the hard budget (decision 88)
+    assert d.count == sent  # no attempt reached the server unrecorded, none recorded and not sent
+    assert rig.spent() >= sent  # every sent attempt was counted first (a failed removal could only add)
+    for o in outcomes:
+        if not o.sent:
+            assert isinstance(o.error, BudgetExhausted | LedgerError), o.error
 
 
 # ---- concurrency, endpoints, images --------------------------------------------------------------------------------------
@@ -1058,9 +1075,12 @@ def test_vlm_client_an_interrupt_stops_what_is_still_queued_and_leaves_no_thread
     make_double: Callable[..., Double],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A BaseException (KeyboardInterrupt) is not an outcome: it propagates, and queued requests are never sent."""
+    """A BaseException (KeyboardInterrupt) is not an outcome: it propagates, and queued requests are never sent.
+
+    The probe is off so that r0 runs in the worker pool; with a probe the first request would run alone, outside the
+    pool, and the interrupt would never meet a queue (the test would pass without testing anything)."""
     d = make_double(lambda r: Reply(200, anthropic_reply(STRUCTURED_OK)))
-    rig = claude_rig(rigs, root, posix_store, d)
+    rig = claude_rig(rigs, root, posix_store, d, tweak=tweak_backend("cloud_claude", capability_probe=False))
     real = rig.client._prepare  # noqa: SLF001
     gate = threading.Event()
 
@@ -1070,15 +1090,27 @@ def test_vlm_client_an_interrupt_stops_what_is_still_queued_and_leaves_no_thread
         gate.wait(timeout=20)  # the other workers wait here until the interrupt has reached the caller
         return real(request, role, adapter)
 
+    cancelled_first: list[bool] = []
+
+    class ReleasingPool(ThreadPoolExecutor):
+        """TEST DOUBLE: the workers are released only after the queue was cancelled, so no timer decides how many
+        requests were already running when the interrupt reached the caller (the earlier 0.5 s timer could release
+        them first on a slow machine)."""
+
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            super().shutdown(wait=False, cancel_futures=cancel_futures)  # queued work is cancelled first ...
+            cancelled_first.append(cancel_futures)
+            gate.set()  # ... only then are the running workers let go
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr("curation.vlm.client.ThreadPoolExecutor", ReleasingPool)
     monkeypatch.setattr(rig.client, "_prepare", prepare)
-    release = threading.Timer(0.5, gate.set)  # releases the workers only; no assertion depends on the delay
-    release.start()
     try:
         with pytest.raises(KeyboardInterrupt):
             rig.client.run([req(i) for i in range(40)])
     finally:
-        release.cancel()
         gate.set()
+    assert cancelled_first == [True]  # the interrupt took the pool path: queued futures were cancelled
     workers = sum(b.max_concurrency for b in rig.settings.backends.values())
     assert d.count <= workers  # the requests that were already running; the other ones were cancelled
     assert not [t for t in threading.enumerate() if t.name.startswith("vlm-client")]
@@ -1294,6 +1326,99 @@ def test_vlm_client_an_admitted_request_is_sent_when_the_budget_itself_tripped_t
     assert first_done.is_set() and len(won) == 1 and len(lost) == 1
     assert won[0].attempts_sent == 1 and d.count == 1 and rig.spent() == 1
     assert isinstance(lost[0].error, BudgetExhausted) and lost[0].attempts_sent == 0
+
+
+def test_vlm_client_a_provider_stop_after_a_budget_trip_still_withholds_an_admitted_attempt(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2 (T-012b review): the breaker keeps its first reason, but a provider stop replaces a stored `BudgetExhausted`.
+    Budget 2, three slots, three requests: W1 and W2 are admitted, L finds the budget spent and trips the breaker with
+    `BudgetExhausted`. W1 is sent (R-C: an admitted attempt is inside the budget) and the provider answers 401. W2
+    then reaches its post-admission check: the key is refused, so it must be withheld (counted, not sent). With
+    `setdefault` the stored `BudgetExhausted` hid the 401 and W2 was sent. Events decide the order, no clock; the
+    waits are fail-safes that a green run never reaches."""
+    d = make_double(OK_LLAMA)
+    d.script.append(Reply(401, {"error": {"message": "key refused"}}))  # the first request that arrives
+    rig = main_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        budget=2,
+        tweak=tweak_backend("main", max_concurrency=3, capability_probe=False),
+    )
+    real_admit, real_stop = rig.client._ledger.admit, rig.client._maybe_stop  # noqa: SLF001
+    turns: list[str] = []
+    turn_lock = threading.Lock()
+    budget_tripped, provider_stopped = threading.Event(), threading.Event()
+
+    def admit(backend: Any, request_id: str, kind: str) -> Any:
+        admission = real_admit(backend, request_id, kind)  # admissions are serialised: the third one raises
+        with turn_lock:
+            turns.append(request_id)
+            turn = len(turns)
+        if turn == 1:
+            budget_tripped.wait(timeout=20)  # W1 is sent only once the breaker holds L's budget trip
+        else:
+            provider_stopped.wait(timeout=20)  # W2 goes on only after W1's 401 reached the breaker
+        return admission
+
+    def maybe_stop(backend_name: str, exc: VlmError) -> None:
+        real_stop(backend_name, exc)
+        held = rig.client._stopped.get(backend_name)  # noqa: SLF001
+        if isinstance(held, BudgetExhausted):
+            budget_tripped.set()
+        elif held is not None:
+            provider_stopped.set()
+
+    monkeypatch.setattr(rig.client._ledger, "admit", admit)  # noqa: SLF001
+    monkeypatch.setattr(rig.client, "_maybe_stop", maybe_stop)
+    outs = {o.request_id: o for o in rig.client.run([req(0), req(1), req(2)])}
+    assert len(turns) == 2 and len(outs) == 3  # `turns` holds the two admitted requests; the third raised
+    first, second = (outs[i] for i in turns)  # W1 and W2 in admission order
+    (third,) = (o for i, o in outs.items() if i not in turns)  # L
+    assert isinstance(third.error, BudgetExhausted) and third.attempts_sent == 0
+    assert (
+        isinstance(first.error, ProviderRejected) and first.error.status == 401 and first.attempts_sent == 1
+    )
+    assert second.error is first.error and second.attempts_sent == 0  # withheld: the provider refuses us
+    assert d.count == 1  # W2 never left the client ...
+    assert rig.spent() == 2  # ... but its admission was counted (no refunds, decision 121)
+    assert isinstance(rig.client._stopped["main"], ProviderRejected)  # noqa: SLF001
+
+
+def test_vlm_client_the_breaker_keeps_the_first_reason_except_that_a_provider_stop_replaces_a_budget_trip(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """Every store of a stop reason goes through `_maybe_stop`: first wins, a provider stop outranks `BudgetExhausted`."""
+    rig = main_rig(rigs, root, posix_store, make_double(OK_LLAMA))
+    client = rig.client
+    budget_a, budget_b = BudgetExhausted("a"), BudgetExhausted("b")
+    key_refused = ProviderRejected("401", status=401)
+    quota = QuotaExhausted("429", status=429, attempts=1)
+
+    def held() -> (
+        VlmError
+    ):  # read afresh each time (a bare subscript would be narrowed by the earlier asserts)
+        return client._stopped["main"]  # noqa: SLF001
+
+    def stop(exc: VlmError) -> None:
+        client._maybe_stop("main", exc)  # noqa: SLF001
+
+    stop(budget_a)
+    stop(budget_b)
+    assert held() is budget_a  # the first budget trip stays
+    stop(ProviderRejected("400", status=400))  # an ordinary rejection is no stop
+    assert held() is budget_a
+    stop(key_refused)
+    assert held() is key_refused  # a provider stop replaces the budget trip ...
+    stop(budget_b)
+    stop(quota)
+    assert held() is key_refused  # ... and is never replaced afterwards
 
 
 @pytest.mark.parametrize("status", [401, 402, 403])

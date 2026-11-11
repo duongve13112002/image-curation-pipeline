@@ -327,13 +327,21 @@ class VlmClient:
             raise _Stopped(why)
 
     def _maybe_stop(self, backend_name: str, exc: VlmError) -> None:
-        """The circuit breaker: errors after which another send to this backend can only waste budget."""
+        """The circuit breaker: errors after which another send to this backend can only waste budget.
+
+        The first reason is kept, except that a provider stop (quota, refused key) replaces a stored `BudgetExhausted`,
+        never the other way round: the reason decides whether an admitted attempt is still sent
+        (`_raise_if_stopped(admitted=True)`), and a budget trip must not hide a provider that refuses us."""
         final = isinstance(exc, BudgetExhausted | QuotaExhausted) or (
             isinstance(exc, ProviderRejected) and exc.status in BACKEND_STOP_STATUSES
         )
         if final and backend_name:
             with self._lock:
-                self._stopped.setdefault(backend_name, exc)
+                held = self._stopped.get(backend_name)
+                if held is None or (
+                    isinstance(held, BudgetExhausted) and not isinstance(exc, BudgetExhausted)
+                ):
+                    self._stopped[backend_name] = exc
 
     def _role(self, name: str) -> RoleSettings:
         try:
