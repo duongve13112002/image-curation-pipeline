@@ -25,7 +25,8 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
   - **PM decision pending user review (F5):** a download redirect to another host is followed with the token dropped and the bytes accepted only by size and SHA-256; no allow-list of redirect hosts.
   - **GPU smoke PASS** (third run, dev GPU, VRAM 0 MiB before and after, no worker left; [notes](../docs/implementation-notes.md)). Run 1 failed on a CUDA statistics call before initialisation (fix round 3, Gemini review). Run 2 showed that SSCD in fp16 or bf16 gives every picture the same descriptor (PM probe, [N131](../docs/note/N131-s2-model-loaders-installed-source.md)).
   - **PM decision pending user review:** `models.sscd-disc-mixup.precision: fp32` in the example profile (experiment-backed).
-  - Next: CI with `tests/vlm` and `tests/gpu_pass` (window 15 runs on `29379d3`; the fixes after it go in the next window); then T-008 closes.
+  - **CI window 15** (run 43035451228 on `29379d3`; repository private again): `tests/vlm` and `tests/gpu_pass` green on all four jobs; red only on Linux Python 3.12 in one `tests/storage` race test. The defect was in the test: the retry entered `make_room` before the other writer had rolled back, so one writer was left alone at the barrier. The PM reproduced it every time by delaying one rollback, then fixed the test.
+  - Next: CI window 16 on the fixes; T-008 closes when it is green.
 - **Multi-node (decision 92):** not built now, certainly needed later (T-035); every brief from T-005a on carries the constraint: one writer per shard, stage state on shared storage, no process-local locks or state.
 - **Known gap:** no known-content hash list exists, so the pipeline has no CSAM hash screening (R-009); reports must say so.
 

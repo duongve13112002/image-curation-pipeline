@@ -128,6 +128,11 @@ def test_two_steps_admitted_at_the_same_moment_overshoot_by_the_steps_in_flight_
     seen: list[int] = []
 
     def room(extra: int) -> None:
+        if getattr(writers, "on", False):
+            # both writers enter each round together: the retry's admission must not run while the other writer has not
+            # rolled back yet, or it sees 1000 + 100, is refused in `make_room` and leaves the other alone at the gate
+            # (CI window 15, Linux: `BrokenBarrierError` after the 30 s timeout)
+            gate.wait()
         real_room(extra)  # admitted: 900 + 100 fits for each writer alone
         if getattr(writers, "on", False):
             gate.wait()
