@@ -15,11 +15,11 @@ from typing import Any
 import pytest
 
 from curation.gpu_pass import ArtifactError, GpuPassError, ModelLoadError
-from curation.gpu_pass.artifacts import resolve_files, verify_files
+from curation.gpu_pass.artifacts import VerifyCache, inspect_file, resolve_files, verify_files
 from curation.gpu_pass.environment import assert_inside, cache_environment, pin_caches
 from curation.gpu_pass.host import ModelHost, pack_groups
 from curation.gpu_pass.modelstore import ensure_models
-from curation.gpu_pass.settings import ModelSpec
+from curation.gpu_pass.settings import ArtifactFile, ModelSpec
 from doubles import FaultPlan, factory_for, read_events
 from gp_helpers import ThreadLauncher, build_decoded, run_pass, settings_of
 
@@ -283,3 +283,28 @@ def test_the_hash_of_an_unchanged_file_is_computed_once_per_process_and_a_change
         host.use(first)
     assert len(started) > needed  # the changed file was hashed again and refused
     host.close()
+
+
+def test_the_verification_cache_sees_a_replaced_file_of_the_same_size_and_modification_time(
+    root: Path,
+) -> None:
+    # Retest N5 (mutant MD: the signature without inode and device). A file replaced by another one of the same size,
+    # with the old modification time copied onto it, is a NEW file: the cache must not vouch for it.
+    folder = root / "signature"
+    folder.mkdir()
+    path = folder / "weights.bin"
+    good = b"a" * 64
+    path.write_bytes(good)
+    entry = ArtifactFile("weights.bin", len(good), hashlib.sha256(good).hexdigest())
+    cache: VerifyCache = {}
+    assert inspect_file("m", entry, path, deep=True, cache=cache) is None and cache
+    before = path.stat()
+    other = folder / "weights.new"
+    other.write_bytes(b"b" * 64)
+    os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(other, path)
+    after = path.stat()
+    if after.st_mtime_ns != before.st_mtime_ns or after.st_ino == before.st_ino:
+        pytest.skip("this file system rounds modification times or reuses inode numbers: no premise to test")
+    problem = inspect_file("m", entry, path, deep=True, cache=cache)
+    assert problem is not None and problem.kind == "sha256" and not cache

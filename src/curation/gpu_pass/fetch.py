@@ -306,21 +306,27 @@ def _try_claim(path: Path) -> str | None:
 
 
 def _seize(claim: Path) -> Path | None:
-    """Move the claim to a name only this process knows. The rename is atomic, so of several processes that act on
-    the same path at most one gets the file; the others get None. What was seized is looked at AFTER the move, never
-    assumed from an earlier look at the path."""
+    """Move the claim to a name only this process knows. On POSIX the rename is atomic, so of several processes that
+    act on the same path one gets the file and the others get None. Windows can report success to two renames that
+    started together (the second one moves the already moved file by handle): the check that the target still exists
+    lets the loser back off, but a window remains, which is harmless because a claim only avoids duplicate work;
+    exclusive ownership of a download is decided by `_try_claim` (`O_EXCL`), never by a seize. What was seized is
+    looked at AFTER the move, never assumed from an earlier look at the path."""
     target = claim.with_name(f"{claim.name}{SEIZED_INFIX}{secrets.token_hex(8)}")
     try:
         os.rename(claim, target)
     except OSError:  # gone already, or (Windows) open in another process this instant: not ours to act on
         return None
-    return target
+    return target if target.exists() else None
 
 
 def _put_back(seized: Path, claim: Path) -> None:
     """Return a claim that turned out to be somebody else's live one. `os.link` fails when a newer claim exists, so
     it never replaces one. If it fails the claim is dropped: its owner then works without the duplicate-work guard,
-    which at worst downloads the same verified bytes twice."""
+    which at worst downloads the same verified bytes twice. A seized file that is already gone was moved on by
+    another seizer: there is nothing to put back and nothing to report."""
+    if not seized.exists():
+        return
     try:
         os.link(seized, claim)
     except OSError:
@@ -331,10 +337,14 @@ def _put_back(seized: Path, claim: Path) -> None:
         pass
 
 
-def _release_claim(claim: Path, token: str) -> None:
+def _release_claim(claim: Path, token: str, poll_s: float, sleep: Callable[[float], None]) -> None:
     """Remove our own claim. Seize first, then compare the token of what was seized: a slow owner never removes a
-    newer owner's claim."""
+    newer owner's claim. A claim that is still there but could not be seized is being looked at by a taker right now
+    (it is put back a moment later): one more try after `poll_s`, so that our claim is not left behind."""
     seized = _seize(claim)
+    if seized is None and claim.exists():
+        sleep(poll_s)
+        seized = _seize(claim)
     if seized is None:
         return
     if _read_text(seized) == token:
@@ -357,8 +367,8 @@ def _take_over_if_stale(
         return False, None
     try:
         age = wall() - seized.stat().st_mtime
-    except OSError:
-        age = 0.0
+    except OSError:  # moved on by another seizer (Windows): it is theirs to judge, not ours
+        return False, None
     text = _read_text(seized)
     if age > cfg.claim_stale_s:
         LOG.warning(
@@ -491,16 +501,19 @@ def fetch_file(
                     spec, entry, dest, claim, owner, token, cfg, sleep, clock, wall, started, dead_token
                 )
             finally:
-                _release_claim(claim, owner)
+                _release_claim(claim, owner, cfg.claim_poll_s, sleep)
+        age: float | None
         try:
             age = wall() - claim.stat().st_mtime
         except FileNotFoundError:
-            continue  # released between our two looks
-        if age > cfg.claim_stale_s:
+            age = None  # released between our two looks: look again after one poll
+        if age is not None and age > cfg.claim_stale_s:
             taken, found = _take_over_if_stale(claim, cfg, wall)
-            if taken:
+            if taken:  # the claim is gone: claim it ourselves on the next turn
                 dead_token = found or dead_token
-            continue
+                continue
+        # Every other path ends here: a claim that is fresh, vanished, or stale but could not be seized (a handle held
+        # open on Windows, a read-only mount) must still reach the deadline, and a waiting turn must sleep.
         if clock() > deadline:
             raise ArtifactError(
                 f"models.{spec.model_id}.files[{entry.path!r}]: another process has been downloading it for more than "
@@ -552,6 +565,10 @@ def _download(
         wrong = _verify_part(mine, entry)  # from disk: what is checked is what gets installed
         if wrong is not None:
             mine.unlink(missing_ok=True)
+            if inspect_file(spec.model_id, entry, dest, deep=True) is None:
+                # our part was swept or changed under us (a frozen owner), but another owner has installed the
+                # verified file meanwhile: the goal of this call is met
+                return FetchResult(dest, "present", waited_s=clock() - started)
             raise ArtifactError(f"{_shown(url)}: {wrong} (the file was discarded, never installed)")
         _install(spec, entry, mine, dest)
     _sweep_dead_parts(dest, cfg, wall)

@@ -517,9 +517,12 @@ def test_a_waiter_gives_up_after_the_wait_timeout(setup: Any) -> None:
 def test_a_slow_live_transfer_keeps_its_claim_so_a_second_owner_waits_and_asks_nothing(setup: Any) -> None:
     # Review F1 (mutant M1: no heartbeat while a transfer is running). The server stalls mid-body on a gate; real time
     # passes for twice claim.stale_s; the owner must stay alive and the second owner must send no request.
+    # Margin (fix round 2): stale_s 3.0 means a beat every 0.75 s, so the check fails only if the heartbeat thread gets
+    # no CPU for 3 s while two other threads poll; the window of twice stale_s still outlasts the stale age by 3 s, so
+    # a missing heartbeat (mutant M1) is taken over long before the window ends. The assertions are unchanged.
     s = setup(hold_after=12 * 1024)
     data = _big(s)
-    spec, entry, dest, cfg = _one(s, **SLOW, **{"model_store.download.claim.stale_s": 1.5})
+    spec, entry, dest, cfg = _one(s, **SLOW, **{"model_store.download.claim.stale_s": 3.0})
     outcomes: dict[str, str] = {}
 
     def run(name: str) -> None:
@@ -600,6 +603,188 @@ def test_taking_over_judges_the_seized_file_and_puts_a_fresh_claim_back(setup: A
     )  # no path is built from garbage
 
 
+def test_a_stale_claim_that_cannot_be_seized_still_ends_at_the_wait_timeout(
+    setup: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Retest N1: the take-over branch used to `continue` with neither a sleep nor the deadline check, so a stale claim
+    # that cannot be renamed (Windows: held open; POSIX: a read-only or sticky mount) made the waiter spin forever.
+    # Here the rename is refused with PermissionError (the same on both systems); the clock and the sleep are
+    # injected, and a guard turns a regression into a failure instead of an endless loop.
+    s = setup()
+    spec, entry, dest, cfg = _one(s)
+    dest.parent.mkdir(parents=True)
+    claim = dest.with_name(dest.name + CLAIM_SUFFIX)
+    claim.write_text(OWNER, encoding="ascii")
+    os.utime(claim, (1, 1))  # stale
+    real_rename = os.rename
+    attempts: list[int] = []
+
+    def refuse(src: Any, dst: Any) -> None:
+        if Path(src) != claim:
+            real_rename(src, dst)
+            return
+        attempts.append(1)
+        if len(attempts) > cfg.claim_wait_timeout_s + 100:
+            raise AssertionError("the waiter keeps trying to seize without ever reaching its deadline")
+        raise PermissionError("held open by another process")
+
+    monkeypatch.setattr(os, "rename", refuse)
+    ticks = iter(range(1_000_000))
+    sleeps: list[float] = []
+    with pytest.raises(ArtifactError, match="wait_timeout_s"):
+        fetch_file(spec, entry, dest, cfg, None, sleep=sleeps.append, clock=lambda: float(next(ticks)))
+    assert attempts and set(sleeps) == {cfg.claim_poll_s} and len(sleeps) >= len(attempts) - 1
+    assert s.hub.count() == 0 and claim.exists()
+
+
+def test_a_claim_that_keeps_vanishing_between_the_two_looks_still_ends_at_the_wait_timeout(
+    setup: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same class as N1: the claim cannot be created and cannot be found (a rival cycles it); every turn of the
+    # waiter must still reach the deadline and sleep.
+    s = setup()
+    spec, entry, dest, cfg = _one(s)
+    tries: list[int] = []
+
+    def never_ours(path: Path) -> str | None:
+        tries.append(1)
+        if len(tries) > cfg.claim_wait_timeout_s + 100:
+            raise AssertionError("the waiter keeps looking without ever reaching its deadline")
+        return None
+
+    monkeypatch.setattr(fetch_module, "_try_claim", never_ours)
+    ticks = iter(range(1_000_000))
+    sleeps: list[float] = []
+    with pytest.raises(ArtifactError, match="wait_timeout_s"):
+        fetch_file(spec, entry, dest, cfg, None, sleep=sleeps.append, clock=lambda: float(next(ticks)))
+    assert set(sleeps) == {cfg.claim_poll_s} and s.hub.count() == 0
+
+
+def test_an_owner_whose_part_went_wrong_returns_present_when_a_verified_file_was_installed_meanwhile(
+    setup: Any,
+) -> None:
+    # Retest N6: a frozen owner's part was changed or swept under it while another owner installed the verified file.
+    s = setup(hold_after=12 * 1024)
+    data = _big(s)
+    spec, entry, dest, cfg = _one(s, **SLOW)
+    results: list[Any] = []
+    errors: list[str] = []
+
+    def run() -> None:
+        try:
+            results.append(fetch_file(spec, entry, dest, cfg, None))
+        except ArtifactError as exc:
+            errors.append(str(exc))
+
+    worker = threading.Thread(target=run, daemon=True)
+    try:
+        worker.start()
+        assert s.hub.plan.held.wait(30)
+        part = _wait_for_part(dest, 8192)
+        with open(part, "r+b") as handle:  # the part goes wrong ...
+            handle.write(b"\xff")
+        dest.write_bytes(data)  # ... and TEST DOUBLE of the other owner: the verified file is installed
+        s.hub.plan.gate.set()
+        worker.join(60)
+        assert not errors and [r.outcome for r in results] == ["present"]
+        assert dest.read_bytes() == data
+        assert sorted(p.name for p in dest.parent.iterdir()) == [dest.name]  # no part, no claim
+    finally:
+        s.hub.plan.gate.set()
+
+
+def test_a_release_that_loses_the_seize_to_a_taker_tries_once_more_after_one_poll(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Retest N3: the first seize fails while the claim is still there (a taker holds it for a moment and then puts it
+    # back); the owner waits one poll and removes its claim, instead of leaving an orphan beside the installed file.
+    folder = root / "release"
+    folder.mkdir()
+    claim = folder / "weights.bin.claim"
+    claim.write_text(OWNER, encoding="ascii")
+    real_seize = fetch_module._seize
+    calls: list[Path] = []
+
+    def lose_the_first(path: Path) -> Path | None:
+        calls.append(path)
+        return None if len(calls) == 1 else real_seize(path)
+
+    monkeypatch.setattr(fetch_module, "_seize", lose_the_first)
+    sleeps: list[float] = []
+    fetch_module._release_claim(claim, OWNER, 0.5, sleeps.append)
+    assert sleeps == [0.5] and len(calls) == 2
+    assert sorted(p.name for p in folder.iterdir()) == []
+    calls.clear()
+    sleeps.clear()
+    fetch_module._release_claim(claim, OWNER, 0.5, sleeps.append)  # no claim at all: nothing to wait for
+    assert sleeps == [] and len(calls) == 1
+
+
+def test_a_seizer_that_lost_the_file_to_another_seizer_backs_off_without_a_warning(
+    root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Retest N4: on Windows two renames of one claim can both report success; the second moves the already moved file.
+    # The loser must see that its target is not there, take nothing and not warn that a claim "could not be put back".
+    folder = root / "seize"
+    folder.mkdir()
+    claim = folder / "weights.bin.claim"
+    real_rename = os.rename
+
+    def moved_on_by_a_rival(src: Any, dst: Any) -> None:
+        real_rename(src, dst)
+        real_rename(dst, str(dst) + "-rival")  # TEST DOUBLE of the other seizer's rename by handle
+
+    monkeypatch.setattr(os, "rename", moved_on_by_a_rival)
+    claim.write_text(OWNER, encoding="ascii")
+    with caplog.at_level("WARNING"):
+        assert fetch_module._seize(claim) is None
+    assert not [r for r in caplog.records if "put back" in r.getMessage()]
+
+
+def test_a_taker_whose_seized_file_is_gone_takes_nothing_and_a_missing_file_is_not_put_back(
+    root: Path, setup: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _one(setup())[3]
+    folder = root / "gone"
+    folder.mkdir()
+    claim = folder / "weights.bin.claim"
+    monkeypatch.setattr(
+        fetch_module, "_seize", lambda path: folder / "weights.bin.claim.seized-0"
+    )  # not there
+    with caplog.at_level("WARNING"):
+        assert fetch_module._take_over_if_stale(claim, cfg, time.time) == (False, None)
+        fetch_module._put_back(folder / "weights.bin.claim.seized-0", claim)
+    assert not caplog.records and not claim.exists()
+
+
+def test_the_heartbeat_refreshes_only_a_claim_that_still_holds_its_own_token(root: Path) -> None:
+    # Retest N5 (mutant MC: refresh whatever claim is there). The part is refreshed in the same turn that decides about
+    # the claim, so once the part is fresh the foreign claim has been looked at.
+    folder = root / "beat"
+    folder.mkdir()
+    claim = folder / "weights.bin.claim"
+    part = folder / f"weights.bin.part-{OWNER}"
+
+    def beat_until_the_part_is_fresh(watch: Path) -> None:
+        deadline = time.monotonic() + 60
+        with fetch_module._Heartbeat(claim, part, OWNER, 0.02):
+            while watch.stat().st_mtime < 1000 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        assert watch.stat().st_mtime >= 1000, "the heartbeat never beat"
+
+    part.write_bytes(b"x")
+    os.utime(part, (1, 1))
+    claim.write_text("fedcba9876543210", encoding="ascii")  # a newer owner's claim
+    os.utime(claim, (1, 1))
+    beat_until_the_part_is_fresh(part)
+    assert claim.stat().st_mtime == 1  # not ours: never refreshed
+    claim.write_text(OWNER, encoding="ascii")  # our own claim
+    os.utime(claim, (1, 1))
+    os.utime(part, (1, 1))
+    beat_until_the_part_is_fresh(claim)
+    assert claim.stat().st_mtime >= 1000
+
+
 def test_a_really_killed_owner_is_resumed_from_its_part_and_no_part_is_left(setup: Any) -> None:
     # Review F2: a spawned process is killed mid-download; the next owner waits until its claim is stale (a real 1 s),
     # adopts the part that the claim names, resumes it with a Range request and leaves nothing behind.
@@ -617,7 +802,7 @@ def test_a_really_killed_owner_is_resumed_from_its_part_and_no_part_is_left(setu
     finally:
         proc.kill()  # by handle, the only process this test started
         proc.join(30)
-    s.hub.plan.gate.set()
+        s.hub.plan.gate.set()  # also on a failure: the server thread must not stay blocked
     left = _parts(dest)[0].stat().st_size  # what the dead owner left on disk
     result = fetch_file(spec, entry, dest, cfg, None)
     assert 8192 <= left <= 16 * 1024 and result.resumed_from == left
@@ -640,18 +825,21 @@ def test_a_part_that_changes_on_disk_behind_its_owner_is_never_installed(setup: 
         except ArtifactError as exc:
             errors.append(str(exc))
 
-    worker = threading.Thread(target=run)
-    worker.start()
-    assert s.hub.plan.held.wait(30)
-    part = _wait_for_part(dest, 8192)
-    with open(part, "r+b") as handle:  # a second writer: one byte of the first block, same size
-        first = handle.read(1)[0]
-        handle.seek(0)
-        handle.write(bytes([first ^ 0xFF]))
-    s.hub.plan.gate.set()
-    worker.join(60)
-    assert errors and "SHA-256" in errors[0] and "never installed" in errors[0]
-    assert not dest.exists() and not _parts(dest)
+    worker = threading.Thread(target=run, daemon=True)
+    try:
+        worker.start()
+        assert s.hub.plan.held.wait(30)
+        part = _wait_for_part(dest, 8192)
+        with open(part, "r+b") as handle:  # a second writer: one byte of the first block, same size
+            first = handle.read(1)[0]
+            handle.seek(0)
+            handle.write(bytes([first ^ 0xFF]))
+        s.hub.plan.gate.set()
+        worker.join(60)
+        assert errors and "SHA-256" in errors[0] and "never installed" in errors[0]
+        assert not dest.exists() and not _parts(dest)
+    finally:
+        s.hub.plan.gate.set()  # a failing assertion must not leave the server thread blocked
 
 
 def test_a_file_that_changes_right_after_the_rename_is_removed_and_refused(
@@ -693,7 +881,7 @@ def test_threads_that_want_the_same_file_ask_the_hub_once(setup: Any) -> None:
     def work() -> None:
         outcomes.append(fetch_file(spec, entry, dest, cfg, None).outcome)
 
-    threads = [threading.Thread(target=work) for _ in range(4)]
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(4)]
     for t in threads:
         t.start()
     for t in threads:

@@ -168,7 +168,7 @@ model_store:                             # decision 122 (T-008): where model fil
     parallel_files: 4                    # files fetched at the same time (a resource bound)
     timeouts: {connect_s: design_required, read_s: design_required}   # one connection / one read, seconds
     retries: {max: design_required, backoff_s: design_required}       # a failed request (network error, HTTP 429 or 5xx) is repeated
-    claim: {stale_s: design_required, poll_s: design_required, wait_timeout_s: design_required}   # several processes: a claim or partial file untouched for stale_s is dead; a waiter looks every poll_s and refuses after wait_timeout_s
+    claim: {stale_s: design_required, poll_s: design_required, wait_timeout_s: design_required}   # several processes: the owner's heartbeat thread refreshes its claim and part every stale_s / 4, so a claim or part untouched for stale_s belongs to a dead or frozen owner and is taken over; a waiter looks every poll_s and refuses after wait_timeout_s (must exceed stale_s + poll_s)
 
 embedding:
   main_model: {candidates: [siglip2-so400m, qwen3-vl-embedding-2b, qwen3-vl-embedding-8b, meta-clip-2-h14], chosen: fit_from_gt}   # experiment A4; `chosen` names a key of `models`

@@ -504,24 +504,104 @@ Run it from the main checkout after the merge, with `pyiqa` 0.1.16 and `facexlib
 - **What the next agent must do:** review the delta of this round (fetch protocol, `pyiqa_metric`, host cache), then the PM runs the updated GPU smoke from the main checkout; decide F5 (redirect allow-list); delete the scratch files named under "Noticed, not done" in the build.
 - **What must not be repeated:** judging liveness from data arrival or from an mtime read before a take-over; hashing the stream instead of the disk; running `create_metric` (it downloads); loading with `weights_only=False`; absolute wall-clock assertions in tests.
 
-## AUTO PROGRESS 2026-11-11T20:01:56+07:00 (PreCompact, trigger=auto)
-Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev):
-  - `## gpu-dev`
-  - `M configs/curation.dev.example.yaml`
-  - `M configs/curation.example.yaml`
-  - `M contracts/schemas/profile.v0.schema.json`
-  - `M pyproject.toml`
-  - `M requirements-gpu.txt`
-  - `M src/curation/gpu_pass/adapters/_torch.py`
-  - `M src/curation/gpu_pass/adapters/hf_classifier.py`
-  - `M src/curation/gpu_pass/adapters/siglip2.py`
-  - `M src/curation/gpu_pass/artifacts.py`
-  - `M src/curation/gpu_pass/fetch.py`
-  - `M src/curation/gpu_pass/host.py`
-  - `M src/curation/gpu_pass/settings.py`
-  - `M src/curation/profile/model.py`
-  - `M src/curation/profile/paths.py`
-  - `... 14 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\.tmp\T-008-fix1\mutate.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tasks\active\T-008-s2-gpu-pass.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\src\curation\gpu_pass\adapters\_torch.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_pyiqa_adapter.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_download.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_models_files.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_gpu_smoke.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\.tmp\T-008-fix1\run_real.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_real_models.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev\tests\gpu_pass\test_adapters_tiny.py`
-- last assistant text: Now the mutation script.
+## Fix round 2
+
+Brief: `[NEW TASK: T-008 fix round 2]` (N1 to N7, Gemini P3 1 and 2, one nit; the mechanical `AUTO PROGRESS` section of this file is removed). Specification: `.tmp/T-008-retest/retest.md` (main and worktree `.tmp`) and `.tmp/T-008/gemini-retest.md` (main checkout). Rules: as `## Rules`; CPU only, loopback only, no Git write.
+
+### Step 0 (written before any edit; the PM said to continue without waiting)
+
+- **Root cause.** Class 1: a wait loop whose exit depends on an operation succeeding. `fetch_file`'s take-over branch ends in `continue` with neither the deadline check nor a sleep (N1: an unseizable stale claim spins forever, `wait_timeout_s` ignored); an owner whose `_verify_part` fails never looks at an installed, verified `dest` (N6). Class 2: tests that hold shared state open on a failure path (N7, Gemini 1), tests whose margin is a few scheduler quanta (Gemini 2), and guarantees the code gives that no test pins (N5: mutants MC and MD).
+- **Fix plan.** N1: waiter loop restructured so every path that does not `continue` after a successful take-over reaches `clock() > deadline` and then `sleep(poll_s)`; the "released between two looks" path reaches the deadline check too. N6: `present` when `dest` verifies deep. N3: `_release_claim` retries `_seize` once after `poll_s` when the claim still exists. N4: `_seize` re-checks that its target exists; `_take_over_if_stale` backs off when the seized file is gone; `_put_back` is silent for a vanished file (docstring states what is and is not guaranteed). Integrity stays with `_try_claim` (`O_EXCL`). Tests: N1 (rename patched to raise `PermissionError`, injected clock and sleep, a bounded attempt guard so a regression fails instead of spinning), N6 (gate-held owner, corrupted part, a verified `dest` written meanwhile), N3 (forced first-seize failure), N4 (rename that also moves the target away), N5 (heartbeat on a foreign claim; a replaced inode with equal size and `mtime_ns`), N7 and Gemini 1 (daemon thread, `try/finally: gate.set()`), Gemini 2 (`stale_s` 3.0).
+- **Class sweep plan.** Class 1: every `while`/`sleep`/`wait`/`join`/`deadline` in `src/curation/gpu_pass/**` (grep done, list under "Class sweep result"). Class 2: every `Thread(`, `.gate`, `Event(`, `stale_s`, `sleep`, `wait(` in `tests/gpu_pass/**`.
+- **Files I will touch.** `src/curation/gpu_pass/fetch.py`; `tests/gpu_pass/test_download.py`, `tests/gpu_pass/test_models_files.py`; `configs/curation.example.yaml` (comment of `claim` only); `docs/implementation-notes.md`; this file. `artifacts.py` unchanged unless N5 shows a gap (it does not: MD is a test gap). Nothing else.
+- **Finish line.** `tests/gpu_pass` once after the last edit; `ruff check`, `ruff format --check`, `mypy`, `eol_check` clean; MC, MD and about four mutants of the new lines killed; scratch under `.tmp/T-008-fix2/` removed.
+
+Progress log:
+- Step 0 written; retest files, `fetch.py` and the tests read.
+- Source done (`fetch.py`), tests written and passing, mutants run (below), docs and comments done, final runs and cleanup done (below).
+
+### What changed
+
+| Item | Change |
+|---|---|
+| N1 | `fetch_file` waiter: only a successful take-over `continue`s; every other path (fresh claim, vanished claim, stale but unseizable) reaches `clock() > deadline` and then `sleep(poll_s)`. Test: `test_a_stale_claim_that_cannot_be_seized_still_ends_at_the_wait_timeout` (`os.rename` of the claim raises `PermissionError`, injected clock and sleep, a guard that fails after `wait_timeout_s + 100` attempts instead of looping) and `test_a_claim_that_keeps_vanishing_between_the_two_looks...` (the vanished-claim path, same class) |
+| N6 | failed `_verify_part` with `dest` verified deep: `present`. Test: `test_an_owner_whose_part_went_wrong_returns_present_when_a_verified_file_was_installed_meanwhile` (gate-held owner, part corrupted, verified `dest` written by the test as the other owner) |
+| N3 | `_release_claim(claim, token, poll_s, sleep)`: when `_seize` gets nothing and the claim still exists, one retry after `poll_s` (no sleep when there is no claim). Test: `test_a_release_that_loses_the_seize_to_a_taker_tries_once_more_after_one_poll`. The race itself cannot be forced in real time without a hook; the test forces its outcome deterministically by making the first seize fail while the claim is still on disk, which is the state a put-back leaves |
+| N4 | `_seize` returns the target only if it still exists; `_take_over_if_stale` returns `(False, None)` when the seized file is gone (was `age = 0.0` then a put-back); `_put_back` is silent for a vanished file; the docstring now says what Windows does (two renames can both report success; the loser backs off through the existence check; a window remains and is harmless because ownership is `_try_claim`'s `O_EXCL`). Tests: `test_a_seizer_that_lost_the_file_to_another_seizer_backs_off_without_a_warning`, `test_a_taker_whose_seized_file_is_gone_takes_nothing_and_a_missing_file_is_not_put_back` |
+| N5 | MC: `test_the_heartbeat_refreshes_only_a_claim_that_still_holds_its_own_token` (foreign claim keeps its mtime while the part is refreshed; an own claim is refreshed). MD: `test_the_verification_cache_sees_a_replaced_file_of_the_same_size_and_modification_time` (new inode, same size, copied `mtime_ns`; skips with a reason on a file system that rounds mtimes or reuses inode numbers). `artifacts.py` unchanged |
+| N7, Gemini 1 | `test_a_part_that_changes_on_disk_behind_its_owner_is_never_installed`: `daemon=True`, `try/finally: gate.set()`. Also `gate.set()` moved into the `finally` of `test_a_really_killed_owner...` |
+| Gemini 2 | `test_a_slow_live_transfer...`: `stale_s` 1.5 to 3.0 (beat every 0.75 s), same assertions, window still twice `stale_s` (6 s). Chosen over a fake clock because the test must prove a REAL thread beats in real time (mutant M1); a starved runner now needs a 3 s stall of one thread, four times the earlier margin in absolute terms, while M1 is still killed (a missing beat is taken over at 3 s of the 6 s window) |
+| N2 | `docs/implementation-notes.md` (fix round 1 bullet) reworded: a frozen owner can make that download fail, never installs a wrong file. `docs/model-storage.md` makes no such claim: unchanged |
+| Nit | `configs/curation.example.yaml` `claim` comment now describes the heartbeat (stale_s / 4, dead or frozen owner, wait must exceed stale + poll). The dev profile's comment names no design: unchanged |
+| AUTO PROGRESS | section removed from this file |
+
+### Class sweep result
+
+**Class 1: loops in `src/curation/gpu_pass/**` that wait on a file, a claim, a process or a device (each reaches a deadline check or a bound, and a bounded wait)**
+
+| Loop | Outcome |
+|---|---|
+| `fetch.fetch_file` waiter | **fixed (N1):** every path but a successful take-over ends at the deadline check and `sleep(poll_s)` |
+| `fetch._download` retry loop | bounded by `retries.max`, `sleep(backoff)` each turn; ok |
+| `fetch._transfer` read loop | each `read` is bounded by the socket timeout (`read_s`); the size cap ends it; ok |
+| `fetch._Heartbeat._run` | `Event.wait(period)`, ends on `__exit__`; ok |
+| `fetch._release_claim` | at most two seizes, one `poll_s` between; ok |
+| `devices.wait_for_free` | deadline check and `sleep(poll_s)` on the busy path, errors raised on the others; ok |
+| `run._drive` | `results.get(timeout=QUEUE_POLL_S)` per turn, per-shard `shard_timeout_s`, dead-worker path; ok |
+| `run._teardown` | joins bounded by `worker_stop_s`, terminate then kill; the final drain loop ends on `Empty`; ok |
+| `shard.Prefetcher._put`, `__iter__` | `put`/`get` with `QUEUE_POLL_S` and a stop flag or a liveness check; ok |
+| `worker` main loop | blocks on `jobs.get()` until a `stop` message; the parent terminates and kills a worker that stays (teardown above); ok |
+| `host.ModelHost.close`, `artifacts.sha256_of_open_file` | end with the dict or the file; ok |
+
+**Class 2: tests that start a thread or hold a gate, an event or a server, or depend on wall-clock time (`tests/gpu_pass/**`)**
+
+| Test | Outcome |
+|---|---|
+| `test_a_slow_live_transfer...` | daemon threads, `gate.set()` in `finally`; margin widened (Gemini 2) |
+| `test_a_slow_owners_release_never_removes...` | daemon thread, `gate.set()` in `finally`; no small `stale_s`; ok |
+| `test_a_part_that_changes_on_disk...` | **fixed (N7)** |
+| `test_a_really_killed_owner...` | process killed by handle in `finally`; `gate.set()` moved into the same `finally`; `stale_s` 1.0 only delays the take-over (the dead owner never refreshes), no assertion can fail because the runner is slow |
+| `test_threads_that_want_the_same_file_ask_the_hub_once` | threads made daemon; no gate; `delay_s` 0.3 only widens the overlap |
+| `test_processes_that_want_the_same_models...` | spawned processes joined with timeouts (unchanged); ok |
+| new tests (N1, N3, N4, N5, N6) | injected clock and sleep, or a gate held with `finally`; the heartbeat test polls up to 60 s and asserts on state, not speed |
+| `fake_hub` server thread (`serve_forever`) | daemon, shut down in the fixture; the held handler waits on `gate` with `hold_timeout_s` 120 as a safety net |
+| `doubles.HANG_S`, `gp_helpers` ThreadLauncher | daemon thread (unchanged) |
+
+### Mutants (scratch copies of `src`, `.tmp/T-008-fix2/mutate.py`, through `test_slot.py`, before the formatter reflowed two test files)
+
+| Id | Change | Result | Killed by |
+|---|---|---|---|
+| N1-spin | take-over branch `continue`s again | killed | `test_a_stale_claim_that_cannot_be_seized...` |
+| N1b | vanished claim `continue`s again | killed | `test_a_claim_that_keeps_vanishing...` |
+| N6 | no `present` on a failed part | killed | `test_an_owner_whose_part_went_wrong...` |
+| N3 | no retry in the release | killed | `test_a_release_that_loses_the_seize...` |
+| N4a | `_seize` without the existence check | killed | `test_a_seizer_that_lost_the_file...` |
+| N4b | `_put_back` without the missing-file guard | killed | `test_a_taker_whose_seized_file_is_gone...` |
+| MC | heartbeat refreshes any claim | **killed** (survived in the retest) | `test_the_heartbeat_refreshes_only_a_claim...` |
+| MD | signature without inode and device | **killed** (survived in the retest) | `test_the_verification_cache_sees_a_replaced_file...`; one more test of that file fails under the mutant, `test_a_pass_with_a_cache_directory_outside_the_project...`, which I take to be an effect of running from a copy of `src` inside the project's `.tmp/` (not examined further; the MD kill stands on the named test) |
+| M1 (first review) | heartbeat never beats | killed with the widened margin | `test_a_slow_live_transfer...` |
+
+### Checks (Windows, Python 3.12.10, `CUDA_VISIBLE_DEVICES=-1`, import origin asserted as this worktree's `src`, through `test_slot.py`)
+
+| Command | Result |
+|---|---|
+| `pytest tests/gpu_pass -q -n 2` (once, after the last edit incl. the formatter) | 401 passed, 6 skipped (real-model and GPU opt-ins), 117.9 s |
+| `pytest tests/profile/test_examples_and_modes.py -q -n 2` (once, the example profile's comment changed) | 56 passed |
+| `ruff check src/curation/gpu_pass tests/gpu_pass` | All checks passed! |
+| `ruff format --check src tests` | 168 files already formatted (after `ruff format` on the two test files I changed) |
+| `mypy` | Success: no issues found in 155 source files |
+| `eol_check` | clean |
+
+`not_run`: Linux and Python 3.11 (CI; the new tests use `os.rename`, `os.utime`, `os.replace`, threads and monkeypatching only; the MD test skips where inode numbers are reused or mtimes are rounded); GPU, any model file, any network beyond loopback; the rest of `tests/profile`, `tests/stages`.
+
+### Noticed, not done (fix round 2)
+
+- `test_a_pass_with_a_cache_directory_outside_the_project_stops_before_models_or_workers` fails when the tests run against a copy of `src` placed under the project's `.tmp/` (seen only in the MD mutant run); not investigated.
+- The pyiqa adapter hashes its checkpoint on every load, bypassing the host's `VerifyCache` (retest note, intended).
+
+### Handoff labels (fix round 2)
+
+- **Current status:** N1 to N7, both Gemini P3 items and the nit are fixed on branch `gpu-dev` (uncommitted: no Git write allowed); checks above; GPU smoke `not_run`.
+- **What was already done:** the build, fix round 1 and its two retests (no P0 to P2), this round.
+- **What the next agent must do:** the PM commits and merges; CI covers Linux and Python 3.11; the PM runs the updated GPU smoke from the main checkout and decides F5 (redirect allow-list).
+- **What must not be repeated:** a wait loop with a branch that `continue`s without a deadline check and a sleep; a test that holds a gate without `finally: gate.set()` or uses a non-daemon thread; a margin of a few scheduler quanta.
