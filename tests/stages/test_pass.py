@@ -26,6 +26,7 @@ from curation.decode import listing as listing_mod
 from curation.decode.listing import Entry, list_source, plan_shards
 from curation.decode.reading import read_and_hash
 from curation.storage import ObjectInfo, Page, Storage, StorageError, StorageKeyError, StorageSettings
+from curation.storage.keys import validate_input_key_posix
 
 HERE = Path(__file__).resolve().parent
 
@@ -607,11 +608,62 @@ def test_unreadable_files_become_unprocessed_rows(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows cannot create a file name with these characters")
-def test_real_file_name_the_layer_refuses_on_linux(root: Path, inp: Path, store: Storage) -> None:
-    h.write_tree(inp, {"what?.png": h.png(1), "ok.png": h.png(2)})
+def test_a_linux_file_name_with_unusual_characters_is_listed_decoded_and_ok(
+    root: Path, inp: Path, store: Storage
+) -> None:
+    """Decision 108: a Linux input root accepts every name the file system holds (`keys.validate_input_key_posix`
+    applies the Windows portability rules on Windows only), so these files are listed, read and decoded like `ok.png`.
+    Runs on Linux only: the next CI run proves it (it ran red in CI window 10 while it still asserted the old refusal)."""
+    h.write_tree(inp, {"what?.png": h.png(1), "a:b.png": h.png(3), "ok.png": h.png(2)})
     frows, _ = h.read_all(store, h.run_inline(store, h.settings_of(h.profile_values(root, inp))))
     rows = h.by_path(frows)
-    assert (rows["what?.png"]["status"], rows["what?.png"]["problem"]) == ("unprocessed", "key_refused")
+    assert sorted(rows) == ["a:b.png", "ok.png", "what?.png"]
+    for name in rows:
+        assert (rows[name]["status"], rows[name]["problem"]) == ("ok", None), name
+        assert rows[name]["content_id"] is not None, name
+
+
+def test_a_key_the_windows_input_view_refuses_becomes_a_key_refused_row(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Windows counterpart, on every platform (Windows cannot create `what?.png`, Linux accepts it): a TEST
+    DOUBLE view lists the real files plus one entry `what?.png` and reads through the real input rule with the
+    Windows portability rules forced on (`windows_rules=True`), so the refusal is what a Windows input root gives.
+    The row is `unprocessed` / `key_refused`, never dropped, and its neighbour is `ok`."""
+    h.write_tree(inp, {"ok.png": h.png(2)})
+    real = store.input_view
+
+    class WindowsRules:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def list_pages(self, prefix: str = "", *, shallow: bool = False) -> Iterator[Page]:
+            pages = list(self._inner.list_pages(prefix, shallow=shallow))
+            yield from pages[:-1]
+            last = pages[-1]  # `what?.png` sorts after `ok.png`: appending keeps the key order
+            yield Page((*last.items, ObjectInfo("what?.png", 100, 1.0)), last.token, last.prefixes)
+
+        def read_range(self, key: str, offset: int, length: int) -> bytes:
+            validate_input_key_posix(key, windows_rules=True)
+            if (
+                key == "what?.png"
+            ):  # no such file here; serve valid image bytes so that only the refusal decides
+                return h.png(1)[offset : offset + length]
+            data: bytes = self._inner.read_range(key, offset, length)
+            return data
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(store, "input_view", lambda loc: WindowsRules(real(loc)))  # TEST DOUBLE
+    frows, _ = h.read_all(store, h.run_inline(store, h.settings_of(h.profile_values(root, inp))))
+    rows = h.by_path(frows)
+    assert (rows["what?.png"]["status"], rows["what?.png"]["problem"], rows["what?.png"]["content_id"]) == (
+        "unprocessed",
+        "key_refused",
+        None,
+    )
+    assert (rows["ok.png"]["status"], rows["ok.png"]["problem"]) == ("ok", None)
 
 
 def test_two_sources_are_listed_and_decoded_together(root: Path, store: Storage) -> None:
