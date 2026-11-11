@@ -309,6 +309,53 @@ def _hamming(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             _err(ctx, "cross", key, f"{val} exceeds features.phash_bits ({bits})")
 
 
+@rule(
+    "dedup_envelope",
+    "dedup.near_dup thresholds lie inside the search envelope dedup.near_dup.start (a pair outside it is never searched)",
+)
+def _envelope(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    ham, ham0 = g(v, "dedup.near_dup.phash_hamming_max"), g(v, "dedup.near_dup.start.phash_hamming_max")
+    if isinstance(ham, int) and isinstance(ham0, int) and ham > ham0:
+        _err(ctx, "cross", "dedup.near_dup.phash_hamming_max", f"{ham} is above the search envelope ({ham0})")
+    cos, cos0 = g(v, "dedup.near_dup.sscd_cosine_min"), g(v, "dedup.near_dup.start.sscd_cosine_min")
+    if isinstance(cos, (int, float)) and isinstance(cos0, (int, float)) and cos < cos0:
+        _err(ctx, "cross", "dedup.near_dup.sscd_cosine_min", f"{cos} is below the search envelope ({cos0})")
+
+
+# protocol-bound: FAISS GPU indexes accept k and nprobe up to 2048 (N048)
+FAISS_GPU_LIMIT = 2048
+# protocol-bound: a multi-index-hashing bucket key is one unsigned 64-bit integer (src/curation/dedup/mih.py)
+HASH_KEY_BITS = 64
+
+
+@rule(
+    "dedup_search_limits",
+    "dedup.candidate_search: hash_chunks within features.phash_bits; k and nprobe within the FAISS GPU limit on compute gpu",
+)
+def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    bits, chunks = g(v, "features.phash_bits"), g(v, "dedup.candidate_search.hash_chunks")
+    if isinstance(bits, int) and isinstance(chunks, int) and chunks > bits:
+        _err(
+            ctx,
+            "cross",
+            "dedup.candidate_search.hash_chunks",
+            f"{chunks} exceeds features.phash_bits ({bits})",
+        )
+    elif isinstance(bits, int) and isinstance(chunks, int) and -(-bits // chunks) > HASH_KEY_BITS:
+        _err(
+            ctx,
+            "cross",
+            "dedup.candidate_search.hash_chunks",
+            f"{chunks} chunks of {bits} bits are longer than {HASH_KEY_BITS} bits (the bucket key is one 64-bit integer)",
+        )
+    if g(v, "dedup.candidate_search.compute") != "gpu":
+        return
+    for key in ("dedup.candidate_search.k", "dedup.candidate_search.index.nprobe"):
+        val = g(v, key)
+        if isinstance(val, int) and val > FAISS_GPU_LIMIT:
+            _err(ctx, "cross", key, f"{val} exceeds the FAISS GPU limit {FAISS_GPU_LIMIT} (compute is gpu)")
+
+
 @rule("watermark_cuts", "filters.watermark.thresholds are exactly two ascending cut points")
 def _watermark(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     cuts = g(v, "filters.watermark.thresholds")

@@ -2,6 +2,20 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-12 T-011 S4 duplicate clusters
+
+Full report: `tasks/active/T-011-s4-dedup-clusters.md`. The first five points are PM answers to Step 0 (applied); the rest are implementer choices for the PM to confirm (decision 78).
+
+- **`clusters` has no `is_rep` or `rep_occurrence_id`** (the contract text is amended): the representative needs S5, so a later stage after S5 writes it; `possible_dup_band` and `representative_order` moved to S5 in `reads.py`.
+- **Three stages, thresholds optional:** `dedup_center`, `dedup_pairs` (everything inside the envelope `dedup.near_dup.start.*`, both raw signals, the A7 audit export) and `dedup_clusters`, which is `not_run: thresholds unfitted` (exit 0) until A7 fits the four values. A fitted value outside the envelope is refused at load.
+- **Hash channel by generalised multi-index hashing** ([N134](note/N134-multi-index-hashing.md)), not "radius + 1 chunks": at 144 bits and radius 16 that choice is brute force in disguise (8-bit substrings, about n/256 per bucket). `hash_chunks` is a `fit_from_bench` key; correctness holds for any value and a Hypothesis test compares the result with a brute-force radius search.
+- **`faiss-cpu==1.16.0`** is pinned in `requirements-cpu.txt`; the index adapter refuses an absent library instead of falling back to all pairs. Its Linux wheels are unverified. `tests/dedup` is a new CI step and in the pinned list of `tools/ci/tests`.
+- **Chaining guard** as proposed: approximate medoid, split-off, re-cluster, dissolve; every node keeps a cluster and a `guard` label.
+- **No `exact` edge rows:** identical bytes are one node (`n_occurrences` above 1); pairs carry node indices (22 bytes a pair) and `nodes` maps them back; the hash channel stores only `b > a` (symmetric and exact), the embedding channel both directions deduplicated across blocks.
+- **Stage hashes** per phase over the keys read, descriptor identity, library versions and `CODE_VERSION`; `block_rows` is in the pairs input digest, not the hash; the pairs digest includes the center attempt, so means from two corpora are never mixed.
+- **Limits, stated:** a hot hash bucket is bounded in memory per batch, not in time; the fp16 matrix is held in RAM (`max_resident_gb`, refused above it); the torch CUDA engine, the GPU FAISS index and the dev-GPU smoke are `not_run`; `torch.bitwise_count` does not exist, so the hash channel is numpy-only ([N135](note/N135-faiss-and-numpy-facts-for-s4.md)).
+- **Process slips (implementer):** one tracked file (`run.py`) was patched through a scratch Python script instead of the Edit tool; one Edit hit the main checkout's `pyproject.toml` and was reverted at once (empty diff verified); `tests/dedup/test_settings.py` is an empty stub for the PM to delete (the name collides with `tests/stages/test_settings.py` for mypy; its tests live in `test_dedup_settings.py`).
+
 ## 2026-11-12 T-012b S7 client follow-ups
 
 Items 1 and 5 below are **PM decisions pending user review** (decision 78; the PM records them in `tasks/STATUS.md`); full report in `tasks/active/T-012b-vlm-follow-ups.md`.

@@ -107,6 +107,12 @@ jobs:
         shell: bash
         run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/gpu_pass tests/gpu_pass
 
+      # Without faiss the index adapter tests skip with a reason; the exact engine, the clusters and the stage run anyway.
+      - name: Tests of tests/dedup
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/dedup tests/dedup
+
       - name: ruff check src tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash

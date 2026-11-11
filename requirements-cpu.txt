@@ -53,3 +53,9 @@ py-partiql-parser==0.6.3
 numpy==2.4.6
 pillow-heif==1.8.1
 opencv-python-headless==5.0.0.93
+
+# S4 global duplicate search (T-011): the approximate nearest-neighbour index above `dedup.candidate_search.exact_below_occurrences`;
+# MIT (docs/note/N135). Installed in the dev .venv on 2026-11-12 (win_amd64, Python 3.12). The Linux and Python 3.11 wheels are NOT yet
+# verified (no network in the build): the first CI run is the check. `packaging` is its second dependency (pure Python).
+faiss-cpu==1.16.0
+packaging==26.3

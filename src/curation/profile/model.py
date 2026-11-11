@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from .enums import (
     ACTIONS,
+    DEDUP_INDEX_METHODS,
     FLAGS,
     GPU_ADAPTERS,
     GPU_COMPUTE,
@@ -465,9 +466,23 @@ def build_profile_spec() -> Obj:
         ),
         dedup=obj(
             candidate_search=obj(
-                method=text(),
-                k=integer(FB, min=1),
+                method=enum(
+                    *DEDUP_INDEX_METHODS
+                ),  # the approximate engine used above exact_below_occurrences
+                compute=enum(*GPU_COMPUTE),  # gpu: runtime.gpus; cpu: explicit choice, never a fallback
+                k=integer(
+                    FB, min=1
+                ),  # the FAISS GPU limit of 2048 (N048) is a cross-field rule on compute gpu
                 exact_below_occurrences=integer(FB, min=0),
+                block_rows=integer(FB, min=1),  # query rows per block: the shard of the pairs phase
+                hash_chunks=integer(FB, min=1),  # multi-index hashing: m substrings (exact for any m, N134)
+                index=obj(
+                    factory=text(DES),  # FAISS index_factory string, for example an IVF form
+                    nprobe=integer(FB, min=1),
+                    train_rows=integer(FB, min=1),  # rows the index is trained on
+                ),
+                recall_probe=obj(queries=integer(min=0), seed=integer()),  # queries 0: probe off
+                max_resident_gb=number(DEP, min=0, min_open=True),  # RAM for the fp16 descriptor matrix
             ),
             near_dup=obj(
                 phash_hamming_max=integer(FA, min=0),
@@ -475,7 +490,8 @@ def build_profile_spec() -> Obj:
                 start=obj(phash_hamming_max=integer(min=0), sscd_cosine_min=number(min=-1, max=1)),
             ),
             possible_dup_band=Opaque(sentinels=(FA,)),
-            max_cluster_size=integer(FA, min=1),
+            max_cluster_size=integer(FA, min=2),  # cap on distinct content ids of one near-edge component
+            medoid_cosine_min=number(FA, min=-1, max=1),  # chaining guard: member to approximate medoid
             representative_order=names(
                 enum("folder_mode_first", "not_rejected", "resolution", "iqa", "file_bytes")
             ),

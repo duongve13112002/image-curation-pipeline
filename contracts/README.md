@@ -29,7 +29,7 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 | `concept_scores` | `content_id`, `model_id` | `topk_concept_ids[]`, `topk_scores[]`, `topk_z[]` (K = min(`concepts.top_k`, number of concepts)), `proto_cos_own` | S3 |
 | `keyword_scores` | `content_id`, `concept_id`, `keyword_index`, `model_id` | `score`, `z`, `rank` of the keyword's own text embedding against the image, for the keywords of the own concept and of each top-K concept that has several keywords; `z` uses that keyword's own statistics over all images | S3 |
 | `concept_relations` | `a`, `b` | `relation` (`same`, `parent`, `child`, `sibling`, `related`, `unrelated`), `source` (`model`, `agent`, `user`), `confidence` | S3 |
-| `dup_edges`, `clusters` | `a`, `b` / `content_id` | `kind` (`exact`, `near`, `possible`), `phash_dist`, `sscd_cos`; `cluster_id`, `is_rep`, `rep_occurrence_id` | S4 |
+| `dup_edges`, `clusters` | `a`, `b` / `content_id` | `kind` (`near`, `possible`; an exact duplicate is one `content_id` with `n_occurrences` above 1, not an edge), `phash_dist`, `sscd_cos`, `via`, `in_cluster`; `cluster_id`, `cluster_size`, `n_occurrences`, `guard`, `embedding_status` (the representative columns `is_rep`, `rep_occurrence_id` come from a later stage after S5; see [S4 tables](#s4-tables)) | S4 |
 | `flags` | `content_id`, `flag` | `level`, `action` (`flag`, `review`, `reject`), `signal_value` | S5 |
 | `routing` | `cluster_id` | `priority` (VLM queue order, by uncertainty), `band` (`present`, `absent`, `uncertain`, `partial`, `general_only`), `candidates[]` with `p_present` per (concept), `keyword_p[]` per keyword for the own concept in band `partial` | S6 |
 | `vlm_calls` | `call_id` | `content_id`, `concept_id`, `prompt_id`, `provider`, `model_id`, `scoring_mode` (`score_first_token`, `structured_answer`), `p_a`..`p_d`, `incomplete_letters`, `warnings[]`, `request_hash`, `latency_ms` | S7 |
@@ -81,6 +81,21 @@ Stage `gpu_pass` (T-008; code `src/curation/gpu_pass/`). One shard per current d
 `model_id` is `<repository>@<revision>:<16 hex>` of the registry entry (`ModelSpec.model_ref`; the 16 hex digits are the start of the SHA-256 of the entry's file list: paths, sizes and hashes). The widths of the vectors are the registry's `output_dim`, checked against every model answer. Profile keys: `models.<id>.*`, `embedding.{main_model,copy_descriptor}`, `gpu_pass.*`, `runtime.vram_check.*`; the stage hash covers the models' identity, preprocessing and the library versions, not batch size, devices, workers or budgets.
 
 **Row encoding of `labels_gt` (ground-truth builder).** `occurrence_id` and `source_occurrence_id` are structs `{source_id, relative_path}`. A scenario file has `source_id` = its `scenario_id` (the pilot profile names the source after it); a gold file has the literal `gold` and its path below the gold root. Builder rows have `task` = `concept`, `tier` = `gold` (`label_certainty` carries the difference), `annotator` = `user` for every image row (a transformed copy keeps `user` because its tags are the user's; `label_certainty` = `construction_only` marks it as built) or `builder` for side-file rows, and `label` null. Rows are sorted by key. A side file copied into a scenario has `expected_outcome` = `non_image`, empty tag sets and `construction_only`; concept files (`info.txt`, the mapping CSV) have no row.
+
+## S4 tables
+
+Written by `src/curation/dedup/` (T-011; [S4](../docs/stages/S4-dedup.md)), all Parquet, global (one shard of the stage named in the first column). Profile keys: `dedup.candidate_search.*`, `dedup.near_dup.*`, `dedup.max_cluster_size`, `dedup.medoid_cosine_min`; `dedup.possible_dup_band` and `dedup.representative_order` are read by S5 and the later representative stage, not by S4.
+
+| Stage and file | Columns | Notes |
+| --- | --- | --- |
+| `dedup_center` `nodes.parquet` | `node` (int64, the row index), `content_id`, `phash144`, `embedding_status` (`ok`, `no_descriptor`, `degenerate`), `n_occurrences`, `first_source_id`, `first_relative_path`, `thumb_shard`, `thumb_offset` | one row per distinct `content_id` of `features`, first-seen order across sources |
+| `dedup_center` `centering.parquet` | `model_id`, `n`, `nodes`, `searchable`, `dim`, `mean` (float64 list) | the corpus mean of the descriptors (decision 120); `n` 0 when the corpus has no descriptor |
+| `dedup_pairs` `pairs.parquet`, `pairs_meta.json` | `a`, `b` (node indices, `a` < `b`), `phash_dist`, `sscd_cos` (centered, float32, null when a side has no usable descriptor), `via` (bit mask: 1 hash, 2 embedding) | every candidate inside the envelope `dedup.near_dup.start.*` with both raw signals and no threshold applied: the audit export for A7; read it with `curation.dedup.read_audit` (joined to content ids, refuses pairs of another centering) |
+| `dedup_recall` `recall.parquet` | `query`, `true_neighbours`, `found` | seeded exact re-run of sampled queries against the approximate engine; absent when the probe is off or the engine is exact |
+| `dedup_clusters` `dup_edges.parquet` | `a`, `b` (`content_id`, `a` < `b`), `kind` (`near`: both signals pass; `possible`: exactly one passes, never merged), `phash_dist`, `sscd_cos`, `via`, `in_cluster` | no `exact` rows: identical bytes are one `content_id`, see `clusters.n_occurrences`; `in_cluster` is false for a `near` edge cut by the chaining guard |
+| `dedup_clusters` `clusters.parquet`, `dedup_report.json` | `content_id`, `cluster_id` (the smallest `content_id` of the cluster), `cluster_size` (distinct `content_id`), `n_occurrences`, `guard` (`none`, `kept_after_guard`, `split_off`, `dissolved`), `embedding_status` | one row per node, so every image has a cluster; no `is_rep` or `rep_occurrence_id` |
+
+**Interface of the later representative stage (after S5; not built in T-011).** It reads `clusters` and S5 `flags`, orders the members by `dedup.representative_order` and writes the representative columns `is_rep` and `rep_occurrence_id` for each occurrence, so S6 to S8 decide on the representative and propagate. S4 never needs S5.
 
 ## Enums
 

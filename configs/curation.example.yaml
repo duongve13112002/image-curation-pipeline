@@ -196,10 +196,21 @@ concepts:
   add_parent_tag: false                  # decision 68
 
 dedup:
-  candidate_search: {method: ann_gpu, k: fit_from_bench, exact_below_occurrences: fit_from_bench}   # R-032: never all pairs
-  near_dup: {phash_hamming_max: fit_from_audit, sscd_cosine_min: fit_from_audit, start: {phash_hamming_max: 16, sscd_cosine_min: 0.86}}   # N001 start, experiment A7
-  possible_dup_band: fit_from_audit
-  max_cluster_size: fit_from_audit
+  # S4 (docs/stages/S4-dedup.md). Exact blocked search below exact_below_occurrences, the approximate engine `method` above it, never all pairs (R-032).
+  candidate_search:
+    method: faiss                        # the approximate engine (needs the `faiss` package; refused when absent)
+    compute: gpu                         # gpu (runtime.gpus) or cpu; cpu is an explicit choice, never a fallback
+    k: fit_from_bench                    # neighbours per query
+    exact_below_occurrences: fit_from_bench
+    block_rows: fit_from_bench           # query rows per block = shard of the pairs phase
+    hash_chunks: fit_from_bench          # multi-index hashing substrings (exact for any value, N134)
+    index: {factory: design_required, nprobe: fit_from_bench, train_rows: fit_from_bench}   # FAISS index_factory string, probes, training rows
+    recall_probe: {queries: 256, seed: 0}   # sampled queries re-run exactly to measure the approximate recall; 0 queries = off (example values, not measured)
+    max_resident_gb: deploy_required     # RAM for the fp16 descriptor matrix (1 GB per million); a larger corpus is refused
+  near_dup: {phash_hamming_max: fit_from_audit, sscd_cosine_min: fit_from_audit, start: {phash_hamming_max: 16, sscd_cosine_min: 0.86}}   # `start` = N001 evidence AND the search envelope of S4; the fitted values (A7) must lie inside it
+  possible_dup_band: fit_from_audit      # read by S5 (the possible_dup flag), not by S4
+  max_cluster_size: fit_from_audit       # chaining guard: cap on distinct content ids of one near-edge component
+  medoid_cosine_min: fit_from_audit      # chaining guard: members below this cosine to the approximate medoid are split off
   representative_order: [folder_mode_first, not_rejected, resolution, iqa, file_bytes]
 
 filters:                                 # each filter maps levels to actions: flag | review | reject (contracts/README.md#enums)

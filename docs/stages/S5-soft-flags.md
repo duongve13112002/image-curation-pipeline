@@ -16,6 +16,8 @@
 | AI-generated (metadata) | PNG chunk, EXIF, XMP, C2PA | `reject` by profile | high precision, low recall |
 | AI-generated (pixels) | detector model or linear probe on frozen features | `flag` by default, action configurable | false-positive rate target on ground truth ([N040](../note/N040-aigc-benchmark-2602-07814.md), [N042](../note/N042-simplicity-prevails.md)) |
 
+**Also owned by S5 (moved from S4 in T-011):** `dedup.possible_dup_band` (the `possible_dup` flag over the `possible` pairs of S4's `dup_edges`) and `dedup.representative_order` (read by the representative stage that follows S5 and writes `is_rep` and `rep_occurrence_id` into `clusters`; [S4](S4-dedup.md)).
+
 **Compute.** CPU over Parquet.
 
 **Failure modes.** The AI-detection benchmark reports a best mean accuracy of 75% and no false-positive rate, so 1% false positives flags 10,000 real photos per million images. NSFW classifiers over-flag art and traditional dress ([N031](../note/N031-unsafebench.md), [N032](../note/N032-art-nsfw-study.md)); no measurement exists for kimono or ao dai. Embedding classifiers do not replace hash-based CSAM screening ([N030](../note/N030-laion-5b.md)); no known-content hash list is available (decision 50), so this pipeline has no hash screening and reports must say so.
