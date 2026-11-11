@@ -1,0 +1,106 @@
+"""Model groups and the per-process model host.
+
+`pack_groups` splits the models into groups whose declared `vram_gb` fit `runtime.vram_budget_gb`; a GPU that holds
+every model runs one group, a smaller one runs the groups one after another. `ModelHost` loads a group on demand,
+keeps it while the next request asks for the same group (so a process never loads a model twice for the shards of one
+group), frees it when another group is requested and when the process ends."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from .adapters import AdapterFactory, ModelAdapter
+from .artifacts import resolve_files, verify_files
+from .errors import GpuPassError, ModelLoadError
+from .settings import ModelSpec
+
+# test-and-log hook: an `ArtifactVerifier` checks the files of one model before its adapter sees them
+EPSILON_GB = 1e-9  # protocol-bound: float slack of the budget comparison
+
+
+def pack_groups(models: Sequence[ModelSpec], budget_gb: float) -> tuple[tuple[ModelSpec, ...], ...]:
+    """Sequential first-fit in the given order: the group closes when the next model would exceed the budget.
+    A model that alone exceeds the budget is a configuration error (the settings refuse it earlier)."""
+    groups: list[list[ModelSpec]] = []
+    used = 0.0
+    for spec in models:
+        if spec.vram_gb > budget_gb + EPSILON_GB:
+            raise GpuPassError(
+                f"models.{spec.model_id}.vram_gb ({spec.vram_gb}) exceeds the budget ({budget_gb})"
+            )
+        if not groups or used + spec.vram_gb > budget_gb + EPSILON_GB:
+            groups.append([])
+            used = 0.0
+        groups[-1].append(spec)
+        used += spec.vram_gb
+    return tuple(tuple(g) for g in groups)
+
+
+class ModelHost:
+    """The models loaded in one worker process. Not shared between processes (each GPU has its own worker)."""
+
+    def __init__(
+        self,
+        factory: AdapterFactory,
+        project_root: Path,
+        models_dir: str,
+        device: str,
+        *,
+        verify: bool = True,
+    ) -> None:
+        self._factory = factory
+        self._root = project_root
+        self._models_dir = models_dir
+        self._device = device
+        self._verify = verify
+        self._loaded: dict[str, ModelAdapter] = {}
+        self.loads = 0  # how many adapters this process loaded (reported; a test asserts it)
+
+    @property
+    def loaded_ids(self) -> tuple[str, ...]:
+        return tuple(self._loaded)
+
+    def use(self, group: Sequence[ModelSpec]) -> dict[str, ModelAdapter]:
+        """The adapters of `group`, loaded. The same group asked again reuses what is loaded; another group frees the
+        old one first."""
+        wanted = [s.model_id for s in group]
+        if list(self._loaded) == wanted:
+            return dict(self._loaded)
+        self.close()
+        try:
+            for spec in group:
+                files = resolve_files(self._root, self._models_dir, spec)
+                if self._verify:
+                    verify_files(spec, files)
+                adapter = self._factory(spec)
+                try:
+                    adapter.load(files, self._device)
+                except ModelLoadError:
+                    raise
+                except Exception as exc:
+                    raise ModelLoadError(
+                        f"models.{spec.model_id}: load failed: {exc.__class__.__name__}: {exc}"
+                    ) from exc
+                self._loaded[spec.model_id] = adapter
+                self.loads += 1
+        except BaseException:
+            self.close()
+            raise
+        return dict(self._loaded)
+
+    def peak_vram_mb(self) -> float | None:
+        peaks = [p for a in self._loaded.values() if (p := a.peak_vram_mb()) is not None]
+        return max(peaks) if peaks else None
+
+    def close(self) -> None:
+        """Unload every adapter; the first error is raised after all were tried."""
+        first: BaseException | None = None
+        while self._loaded:
+            _, adapter = self._loaded.popitem()
+            try:
+                adapter.unload()
+            except BaseException as exc:  # noqa: BLE001 - keep unloading the others, report the first
+                first = first or exc
+        if first is not None:
+            raise first

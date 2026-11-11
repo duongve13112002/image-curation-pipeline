@@ -36,13 +36,13 @@ select = ["E", "F", "W", "I", "B", "UP"]
 extend-ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["curation", "profile_helpers", "test_validation", "storage_helpers", "stage_helpers", "pool_workers"]  # all but the first are test-only modules
+known-first-party = ["curation", "profile_helpers", "test_validation", "storage_helpers", "stage_helpers", "pool_workers", "doubles", "gp_helpers", "fake_hub"]  # all but the first are test-only modules
 
 [tool.mypy]
 python_version = "3.11"
 strict = true
-mypy_path = ["src", "tests/profile", "tests/storage", "tests/ground_truth", "tests/stages"]  # the test modules import each other by bare name (pytest rootdir mode)
-files = ["src/curation", "tests/profile", "tests/storage/storage_helpers.py", "tests/storage/storage_fixtures.py", "tests/storage/test_*.py", "tests/ground_truth/gt_*.py", "tests/ground_truth/test_*.py", "tests/stages/stage_helpers.py", "tests/stages/pool_workers.py", "tests/stages/crash_child.py", "tests/stages/parent_child.py", "tests/stages/test_*.py"]  # not the conftest.py files: three modules named conftest collide
+mypy_path = ["src", "tests/profile", "tests/storage", "tests/ground_truth", "tests/stages", "tests/gpu_pass"]  # the test modules import each other by bare name (pytest rootdir mode)
+files = ["src/curation", "tests/profile", "tests/storage/storage_helpers.py", "tests/storage/storage_fixtures.py", "tests/storage/test_*.py", "tests/ground_truth/gt_*.py", "tests/ground_truth/test_*.py", "tests/stages/stage_helpers.py", "tests/stages/pool_workers.py", "tests/stages/crash_child.py", "tests/stages/parent_child.py", "tests/stages/test_*.py", "tests/gpu_pass/doubles.py", "tests/gpu_pass/gp_helpers.py", "tests/gpu_pass/test_*.py"]  # not the conftest.py files: three modules named conftest collide; gpu_pass test modules must not reuse a name from tests/stages (mypy refuses duplicate module names)
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]
@@ -56,9 +56,19 @@ module = ["boto3", "boto3.*", "botocore", "botocore.*", "moto", "moto.*", "pyarr
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
+# The GPU libraries are installed only by requirements-gpu.txt; the adapters import them inside functions, so a machine
+# without them (CI) must still pass mypy. Where they are installed, their own types are used.
+module = ["torch", "torch.*", "transformers", "transformers.*", "timm", "timm.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
 # pillow-heif and OpenCV ship no usable inline types (decode pass, T-006/T-007); Pillow and numpy are typed.
 module = ["pillow_heif", "pillow_heif.*", "cv2", "cv2.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+markers = [
+    "real_models: loads the real model files on the CPU (tests/gpu_pass); runs only when selected with -m real_models and skips without torch or the files",
+    "gpu_smoke: real GPU smoke of the S2 pass (tests/gpu_pass); runs only when selected with -m gpu_smoke by an authorized person, skips without a GPU",
+]

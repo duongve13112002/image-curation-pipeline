@@ -1,0 +1,404 @@
+"""One shard of the GPU pass: read the decode shard's thumbnails once, run every model group over them, commit.
+
+Decision 92: one writer per shard through the storage layer, the state file written last, nothing process-local that
+decides a result. The thumbnails of the decode shard are read from each tar through ONE seekable handle (members in
+offset order) and kept as JPEG bytes; each model group then decodes and preprocesses chunks of them on a small thread
+pool that runs ahead of the model. Scores only (R-002): no decision is taken here."""
+
+from __future__ import annotations
+
+import json
+import queue
+import tarfile
+import threading
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from curation.decode import STAGE as DECODE_STAGE
+from curation.decode import IndexStale
+from curation.decode.thumbs import read_member
+from curation.storage import ShardState, Storage, StorageError
+
+from . import tables
+from .adapters import ModelAdapter
+from .errors import ModelContractError, VramBudgetExceeded
+from .host import ModelHost
+from .plan import STAGE, ShardJob
+from .preprocess import decode_thumbnail, prepare
+from .settings import EMBEDDING_ADAPTERS, GpuPassSettings, ModelSpec, SlotSpec
+from .stagehash import CODE_VERSION
+
+QUEUE_POLL_S = 0.2  # safety-bound: how often a waiting thread rechecks the stop flag
+
+
+@dataclass
+class ShardResult:
+    shard_id: str
+    source_id: str
+    position: int
+    skipped: bool = False
+    resume_reason: str = ""
+    attempt_id: str | None = None
+    statuses: Counter[str] = field(default_factory=Counter)
+    peak_vram_mb: float | None = None
+    sweep_note: str = ""
+    worker_id: int = -1
+    process_loads: int = 0  # adapters the worker process had loaded when the shard finished
+
+
+@dataclass(frozen=True)
+class ThumbRef:
+    content_id: str
+    data: bytes | None
+    problem: str | None
+
+
+def read_thumbnails(store: Storage, job: ShardJob) -> list[ThumbRef]:
+    """The thumbnail bytes of every `features` row of the decode shard, in row order, read once per tar file. A
+    member that cannot be parsed (corrupt header, wrong name) is an unreadable thumbnail, kept as a row; a storage
+    failure raises (the shard is retried)."""
+    dstate = store.read_state(DECODE_STAGE, job.shard_id)
+    if dstate is None or dstate.attempt_id != job.decode_attempt_id:
+        raise IndexStale(
+            f"decode shard {job.shard_id} is not the attempt {job.decode_attempt_id} the index lists"
+        )
+    key = _file_key(dstate, "features.parquet")
+    with store.open_parquet(dstate, key) as pf:
+        table = pf.read(columns=["content_id", "thumb_shard", "thumb_offset"])
+    cids: list[str] = table["content_id"].to_pylist()
+    shards: list[str] = table["thumb_shard"].to_pylist()
+    offsets: list[int] = table["thumb_offset"].to_pylist()
+    by_tar: dict[str, list[int]] = {}
+    for row, (shard_ref, _) in enumerate(zip(shards, offsets, strict=True)):
+        owner, _, tar_name = shard_ref.partition("/")
+        if owner != job.shard_id or not tar_name:
+            raise StorageError(
+                f"features row {row} names thumb_shard {shard_ref!r}, not a file of {job.shard_id}"
+            )
+        by_tar.setdefault(tar_name, []).append(row)
+    found: dict[int, ThumbRef] = {}
+    for tar_name, rows in by_tar.items():
+        with store.open_listed(dstate, _file_key(dstate, tar_name)) as fh:
+
+            def read_range(offset: int, length: int, handle: Any = fh) -> bytes:
+                handle.seek(offset)
+                return bytes(handle.read(length))
+
+            for row in sorted(rows, key=lambda r: offsets[r]):
+                cid = cids[row]
+                try:
+                    name, data = read_member(read_range, offsets[row])
+                    if name != cid.split(":", 1)[-1] + ".jpg":
+                        raise ValueError(f"member {name!r} is not the thumbnail of {cid}")
+                    found[row] = ThumbRef(cid, data, None)
+                except (ValueError, tarfile.TarError) as exc:
+                    found[row] = ThumbRef(cid, None, f"member_unreadable: {exc.__class__.__name__}")
+    return [found[r] for r in range(len(cids))]
+
+
+def _file_key(state: ShardState, name: str) -> str:
+    for f in state.files:
+        if f.key.rpartition("/")[2] == name:
+            return f.key
+    raise StorageError(f"shard {state.shard} lists no file {name!r}")
+
+
+@dataclass
+class Chunk:
+    ids: list[str]
+    inputs: dict[
+        str, list[np.ndarray | None]
+    ]  # model id -> one array per image (None: the thumbnail did not decode)
+
+
+class Prefetcher:
+    """Decodes and preprocesses chunks on a thread pool, up to `depth` chunks ahead of the consumer. Used as a context
+    manager: leaving it (any way) stops the producer thread and the pool."""
+
+    def __init__(
+        self,
+        items: Sequence[tuple[str, bytes]],
+        models: Sequence[ModelSpec],
+        chunk: int,
+        threads: int,
+        depth: int,
+    ) -> None:
+        self._items = items
+        self._models = models
+        self._chunk = chunk
+        self._threads = threads
+        self._out: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max(1, depth))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._produce, name="gpu-pass-prefetch", daemon=True)
+
+    def _prep(self, item: tuple[str, bytes]) -> dict[str, np.ndarray] | None:
+        try:
+            img = decode_thumbnail(item[1])
+        except (OSError, ValueError):
+            return None
+        return {m.model_id: prepare(img, m.input) for m in self._models}
+
+    def _put(self, message: tuple[str, Any]) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._out.put(message, timeout=QUEUE_POLL_S)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _produce(self) -> None:
+        try:
+            with ThreadPoolExecutor(max_workers=self._threads, thread_name_prefix="gpu-pass-decode") as pool:
+                for start in range(0, len(self._items), self._chunk):
+                    part = self._items[start : start + self._chunk]
+                    prepared = list(pool.map(self._prep, part))
+                    chunk = Chunk(
+                        [p[0] for p in part],
+                        {
+                            m.model_id: [None if r is None else r[m.model_id] for r in prepared]
+                            for m in self._models
+                        },
+                    )
+                    if not self._put(("chunk", chunk)):
+                        return
+            self._put(("end", None))
+        except BaseException as exc:  # noqa: BLE001 - handed to the consumer
+            self._put(("error", exc))
+
+    def __enter__(self) -> Prefetcher:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def __iter__(self) -> Iterator[Chunk]:
+        while True:
+            try:
+                kind, payload = self._out.get(timeout=QUEUE_POLL_S)
+            except queue.Empty:
+                if not self._thread.is_alive() and self._out.empty():
+                    raise RuntimeError("the prefetch thread ended without a result") from None
+                continue
+            if kind == "end":
+                return
+            if kind == "error":
+                raise payload
+            yield payload
+
+
+class ShardProcessor:
+    def __init__(
+        self,
+        store: Storage,
+        settings: GpuPassSettings,
+        stage_hash: str,
+        host: ModelHost,
+        groups: Sequence[Sequence[ModelSpec]],
+        device_label: str,
+    ) -> None:
+        self._store = store
+        self._settings = settings
+        self._hash = stage_hash
+        self._host = host
+        self._groups = groups
+        self._device_label = device_label
+
+    def run(self, job: ShardJob) -> ShardResult:
+        verdict = self._store.resume_check(STAGE, job.shard_id, self._hash, job.input_digest)
+        result = ShardResult(job.shard_id, job.source_id, job.position, resume_reason=verdict.reason)
+        if verdict.done and verdict.state is not None:
+            result.skipped = True
+            result.attempt_id = verdict.state.attempt_id
+            return result
+        refs = read_thumbnails(self._store, job)
+        status: dict[str, tuple[str, str | None]] = {}
+        order: list[str] = []
+        readable: list[tuple[str, bytes]] = []
+        for ref in refs:
+            order.append(ref.content_id)
+            if ref.data is None:
+                status[ref.content_id] = (tables.STATUS_UNREADABLE, ref.problem)
+            else:
+                status[ref.content_id] = (tables.STATUS_OK, None)
+                readable.append((ref.content_id, ref.data))
+        outputs: dict[str, dict[str, np.ndarray]] = {s.slot: {} for s in self._settings.slots}
+        labels: dict[str, tuple[str, ...]] = {}
+        for group in self._groups:
+            adapters = self._host.use(group)
+            self._run_group(group, adapters, readable, status, outputs, labels)
+        peak = self._host.peak_vram_mb()
+        if self._settings.compute == "gpu" and peak is not None:
+            budget_mb = self._settings.vram_budget_gb * 1024
+            if peak > budget_mb:
+                raise VramBudgetExceeded(
+                    f"shard {job.shard_id}: peak {peak:.0f} MiB is above runtime.vram_budget_gb "
+                    f"({budget_mb:.0f} MiB); correct the models' vram_gb"
+                )
+        result.peak_vram_mb = peak
+        files = self._build_tables(order, status, outputs, labels)
+        meta = self._meta(order, status, peak)
+        with self._store.shard_writer(STAGE, job.shard_id, self._hash, job.input_digest) as writer:
+            for name, table in files.items():
+                writer.write_parquet(name, table)
+            writer.write_bytes(tables.META_FILE, meta)
+        result.attempt_id = writer.result.attempt_id
+        result.statuses.update(s for s, _ in status.values())
+        try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
+            sweep = self._store.sweep_orphans(STAGE, job.shard_id)
+            result.sweep_note = (
+                f"deleted={len(sweep.deleted)} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
+            )
+        except (OSError, StorageError) as exc:
+            result.sweep_note = f"sweep failed: {exc!r}"
+        return result
+
+    # ---- one model group over the shard ---------------------------------------------------------------
+    def _run_group(
+        self,
+        group: Sequence[ModelSpec],
+        adapters: dict[str, ModelAdapter],
+        readable: list[tuple[str, bytes]],
+        status: dict[str, tuple[str, str | None]],
+        outputs: dict[str, dict[str, np.ndarray]],
+        labels: dict[str, tuple[str, ...]],
+    ) -> None:
+        if not readable:
+            return
+        slots_of: dict[str, list[SlotSpec]] = {}
+        for slot in self._settings.slots:
+            slots_of.setdefault(slot.model.model_id, []).append(slot)
+        chunk_size = max(m.batch_size for m in group)
+        with Prefetcher(
+            readable, group, chunk_size, self._settings.decode_threads, self._settings.prefetch_batches
+        ) as chunks:
+            for chunk in chunks:
+                for spec in group:
+                    arrays = chunk.inputs[spec.model_id]
+                    ok = [i for i, a in enumerate(arrays) if a is not None]
+                    for i, a in enumerate(arrays):
+                        if a is None:
+                            status[chunk.ids[i]] = (tables.STATUS_UNREADABLE, "thumbnail_not_decodable")
+                    if not ok:
+                        continue
+                    adapter = adapters[spec.model_id]
+                    rows = self._run_batches(spec, adapter, [arrays[i] for i in ok])  # type: ignore[misc]
+                    for slot in slots_of.get(spec.model_id, ()):
+                        _check_output(slot, spec, adapter, rows, len(ok))
+                        if adapter.labels is not None:
+                            labels[slot.slot] = tuple(adapter.labels)
+                        for k, i in enumerate(ok):
+                            outputs[slot.slot][chunk.ids[i]] = rows[k]
+
+    @staticmethod
+    def _run_batches(spec: ModelSpec, adapter: ModelAdapter, arrays: list[np.ndarray]) -> np.ndarray:
+        parts = [
+            np.asarray(adapter.run(arrays[i : i + spec.batch_size]), dtype=np.float32)
+            for i in range(0, len(arrays), spec.batch_size)
+        ]
+        return np.concatenate(parts, axis=0)
+
+    # ---- tables -----------------------------------------------------------------------------------------
+    def _build_tables(
+        self,
+        order: list[str],
+        status: dict[str, tuple[str, str | None]],
+        outputs: dict[str, dict[str, np.ndarray]],
+        labels: dict[str, tuple[str, ...]],
+    ) -> dict[str, Any]:
+        files: dict[str, Any] = {}
+        ok_ids = {c for c in order if status[c][0] == tables.STATUS_OK}  # before any slot marks a bad output
+        score_rows: list[tables.ScoreRow] = []
+        for slot in self._settings.slots:
+            spec = slot.model
+            got = outputs[slot.slot]
+            ids = [c for c in order if c in got and c in ok_ids]
+            if slot.slot in ("main_embedding", "copy_descriptor"):
+                assert spec.output_dim is not None
+                raw = np.stack([got[c] for c in ids]) if ids else np.zeros((0, spec.output_dim), np.float32)
+                normal, good = tables.l2_normalise(raw)
+                for c, ok in zip(ids, good, strict=True):
+                    if not ok and status[c][0] == tables.STATUS_OK:
+                        status[c] = (tables.STATUS_BAD_OUTPUT, f"{slot.slot}: non-finite or zero vector")
+                keep = [c for c, ok in zip(ids, good, strict=True) if ok]
+                name = tables.EMBEDDING_FILE if slot.slot == "main_embedding" else tables.DESCRIPTOR_FILE
+                files[name] = tables.vector_table(
+                    keep, normal[good], spec.output_dim, spec.model_ref, self._hash
+                )
+            else:
+                for c in ids:
+                    row = _score_row(slot, got[c], labels.get(slot.slot), c)
+                    if row is None:
+                        if status[c][0] == tables.STATUS_OK:
+                            status[c] = (tables.STATUS_BAD_OUTPUT, f"{slot.slot}: non-finite output")
+                    else:
+                        score_rows.append(row)
+        files[tables.SCORES_FILE] = tables.scores_table(score_rows, self._hash)
+        files[tables.INDEX_FILE] = tables.index_table([(c, *status[c]) for c in order])
+        return files
+
+    def _meta(self, order: list[str], status: dict[str, tuple[str, str | None]], peak: float | None) -> bytes:
+        doc = {
+            "code_version": CODE_VERSION,
+            "device": self._device_label,
+            "images": len(order),
+            "statuses": dict(Counter(s for s, _ in status.values())),
+            "peak_vram_mb": peak,
+            "slots": {
+                s.slot: {
+                    "model": s.model.model_id,
+                    "model_ref": s.model.model_ref,
+                    "precision": s.model.precision,
+                }
+                for s in self._settings.slots
+            },
+        }
+        return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _check_output(slot: SlotSpec, spec: ModelSpec, adapter: ModelAdapter, rows: np.ndarray, n: int) -> None:
+    where = f"slot {slot.slot} (models.{spec.model_id})"
+    if rows.shape[0] != n:
+        raise ModelContractError(f"{where}: the model returned {rows.shape[0]} rows for {n} images")
+    if spec.adapter in EMBEDDING_ADAPTERS:
+        if rows.ndim != 2 or rows.shape[1] != spec.output_dim:
+            raise ModelContractError(
+                f"{where}: vector shape {rows.shape[1:]} differs from output_dim {spec.output_dim}"
+            )
+    elif spec.adapter == "pyiqa_metric":
+        if rows.ndim != 1:
+            raise ModelContractError(f"{where}: expected one number per image, got shape {rows.shape}")
+    else:
+        labels = adapter.labels
+        if labels is None or rows.ndim != 2 or rows.shape[1] != len(labels):
+            raise ModelContractError(f"{where}: class probabilities do not match the model's labels")
+        if slot.slot == "watermark_p" and slot.positive_label not in labels:
+            raise ModelContractError(
+                f"{where}: gpu_pass.heads.watermark_p.positive_label {slot.positive_label!r} is not one of {list(labels)}"
+            )
+
+
+def _score_row(
+    slot: SlotSpec, row: np.ndarray, labels: tuple[str, ...] | None, content_id: str
+) -> tables.ScoreRow | None:
+    if not np.isfinite(row).all():
+        return None
+    ref = slot.model.model_ref
+    if slot.slot == "iqa":
+        return tables.ScoreRow(content_id, "iqa", ref, float(row), {"metric": slot.model.metric})
+    assert labels is not None
+    probs = [float(p) for p in row]
+    if slot.slot == "watermark_p":
+        return tables.ScoreRow(
+            content_id, "watermark_p", ref, probs[labels.index(slot.positive_label or "")], None
+        )
+    # nsfw_level: the probability-weighted level, the level being the label's position in the model's own order
+    value = float(sum(i * p for i, p in enumerate(probs)))
+    return tables.ScoreRow(content_id, "nsfw_level", ref, value, {"labels": list(labels), "p": probs})

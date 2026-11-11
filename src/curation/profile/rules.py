@@ -149,6 +149,62 @@ def _chosen(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         _err(ctx, "cross", "embedding.main_model.chosen", f"{chosen!r} is not in candidates")
 
 
+@rule(
+    "models_in_registry",
+    "embedding.main_model.chosen, embedding.copy_descriptor.model and every gpu_pass.heads.*.model name a key of models",
+)
+def _registry(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    refs = [
+        "embedding.main_model.chosen",
+        "embedding.copy_descriptor.model",
+        *(f"gpu_pass.heads.{h}.model" for h in ("iqa", "nsfw_level", "watermark_p")),
+    ]
+    for ref in refs:
+        value = g(v, ref)
+        if isinstance(value, str) and value not in registry:
+            _err(ctx, "cross", ref, f"{value!r} is not a key of models")
+
+
+@rule("metric_only_for_pyiqa", "models.<id>.metric is present exactly for the adapter pyiqa_metric")
+def _metric(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    for name, entry in registry.items():
+        if not isinstance(entry, dict):
+            continue
+        adapter, has = entry.get("adapter"), "metric" in entry
+        if adapter == "pyiqa_metric" and not has:
+            _err(ctx, "cross", f"models.{name}.metric", "the adapter pyiqa_metric needs the key metric")
+        if adapter != "pyiqa_metric" and has and isinstance(adapter, str):
+            _err(ctx, "cross", f"models.{name}.metric", f"the adapter {adapter} takes no metric")
+
+
+@rule(
+    "output_dim_for_embeddings",
+    "models.<id>.output_dim is present exactly for the adapters that write a vector (siglip2_vision, torchscript_descriptor)",
+)
+def _output_dim(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    for name, entry in registry.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("adapter"), str):
+            continue
+        vector, has = entry["adapter"] in ("siglip2_vision", "torchscript_descriptor"), "output_dim" in entry
+        if vector and not has:
+            _err(
+                ctx, "cross", f"models.{name}.output_dim", f"the adapter {entry['adapter']} needs output_dim"
+            )
+        if not vector and has:
+            _err(
+                ctx, "cross", f"models.{name}.output_dim", f"the adapter {entry['adapter']} writes no vector"
+            )
+
+
 @rule("router_bands", "router.absent_p_max is below router.present_p_min (the bands must not overlap)")
 def _bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     lo, hi = g(v, "router.absent_p_max"), g(v, "router.present_p_min")

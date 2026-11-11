@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts: assumption 9, documented 85, source-verified 9, experiment 12.
+Counts: assumption 9, documented 85, source-verified 11, experiment 12 (a note with two classes is counted under its first).
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -130,3 +130,6 @@ Counts: assumption 9, documented 85, source-verified 9, experiment 12.
 | N124 | [Decode determinism and worker-pool lifecycle](N124-decode-determinism-and-pool-lifecycle.md) | experiment | src/curation/decode/features.py, pool.py, run.py |
 | N125 | [OpenCV pixel guard: `OPENCV_IO_MAX_IMAGE_PIXELS` is read at import](N125-opencv-pixel-guard-env.md) | experiment | src/curation/decode/analyse.py |
 | N126 | [A state file read or stat-ed while another writer replaces it (Windows)](N126-state-file-read-during-replace.md) | experiment | src/curation/decode/shard.py, index.py |
+| N131 | [How the installed libraries load and run the S2 models](N131-s2-model-loaders-installed-source.md) | source-verified, experiment | src/curation/gpu_pass/adapters/, configs/curation.example.yaml |
+| N132 | [What `topiq_nr` needs in the installed pyiqa 0.1.16](N132-pyiqa-0-1-16-topiq-nr-path.md) | source-verified, experiment | tasks/active/T-008-s2-gpu-pass.md |
+| N133 | [How a model file is fetched from the Hugging Face hub: URL, redirect, token, resume](N133-hub-file-download-protocol.md) | source-verified, assumption | src/curation/gpu_pass/fetch.py, modelstore.py |

@@ -16,8 +16,38 @@ deployment:
 
 runtime:
   gpus: [0]
-  vram_budget_gb: 8                      # the user's dev GPU (decision 12); a profile value, change it per machine
-  shard_size: 200                        # small enough for the subset; fitted values replace it on a real run
+  vram_budget_gb: 7                      # the user's dev GPU (decision 12) reports 8151 MiB in total (nvidia-smi); the budget must fit under that, and the desktop uses some; a profile value, change it per machine
+  vram_check: {before: true, after_must_match_baseline: true, tolerance_mb: 64, wait_timeout_s: 600, poll_s: 10, query_timeout_s: 30}   # smoke-run resource bounds, not thresholds of a decision
+  retry_limit: 1                         # smoke-run bound: one more attempt of a failed shard
+  shard_size: 200                       # small enough for the subset; fitted values replace it on a real run
+
+embedding:
+  # PROVISIONAL SMOKE CHOICE (PM decision under decision 78, pending user review; T-008): SigLIP 2 is the main embedding of the dev machine until the
+  # bake-off of T-020 (experiment A4) decides; it is not the A4 result and no threshold depends on it.
+  main_model: {chosen: siglip2-so400m}
+
+models:
+  # PROVISIONAL SMOKE VALUES (PM decision pending user review; T-008): declared working sets and batch sizes of the dev GPU (8 GiB)
+  # so that the smoke can run before a measurement exists. They are resource declarations, not thresholds; the smoke records the
+  # measured peak (gpu_meta.json) and the measured values replace these. Only the four downloaded models are listed.
+  siglip2-so400m: {batch_size: 16, vram_gb: 2.0}
+  sscd-disc-mixup: {batch_size: 16, vram_gb: 0.5}
+  freepik-nsfw: {batch_size: 16, vram_gb: 1.0}
+  watermark-siglip2: {batch_size: 16, vram_gb: 0.5}
+
+model_store:
+  download:
+    max_total_gb: 40                     # decision 87: model downloads on the dev machine are capped at 40 GB
+    token_key_file: null                 # decision 87: set to the file under .secrets/ that holds the user's Hugging Face token (only project Python reads it) before downloading a gated model (a refusal by the hub says so)
+    timeouts: {connect_s: 15, read_s: 60}   # smoke-run resource bounds
+    retries: {max: 3, backoff_s: 2}      # smoke-run resource bounds
+    claim: {stale_s: 120, poll_s: 2, wait_timeout_s: 3600}   # smoke-run resource bounds; wait_timeout_s covers the 4.5 GB checkpoint on a slow link
+
+gpu_pass:
+  shard_timeout_s: 900                 # smoke-run resource bound
+  worker_stop_s: 30                      # smoke-run resource bound
+  heads:
+    iqa: {enabled: false, model: topiq-nr}   # TEMPORARY (T-008): the TOPIQ-NR weights and loader wait for the PM's pyiqa decision; enable it when `models.topiq-nr` is filled
 
 storage:
   data_root: data

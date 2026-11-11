@@ -7,7 +7,19 @@ task file; no range is invented. A key's owner stages are in `reads.py`, cross-f
 
 from __future__ import annotations
 
-from .enums import ACTIONS, FLAGS, MANIFEST_EXTRA_COLUMNS, OUTCOMES, RELATIONS, STORAGE_BACKENDS
+from .enums import (
+    ACTIONS,
+    FLAGS,
+    GPU_ADAPTERS,
+    GPU_COMPUTE,
+    GPU_PRECISIONS,
+    GPU_RESIZES,
+    GPU_SOURCES,
+    MANIFEST_EXTRA_COLUMNS,
+    OUTCOMES,
+    RELATIONS,
+    STORAGE_BACKENDS,
+)
 from .roles import RoleSpec
 from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec, Str, Tagged, Union
 
@@ -91,6 +103,56 @@ def _backend() -> Obj:
         capability_probe=Bool(),
         scoring_fallback=text(),
         unsupported_param_policy=text(),
+    )
+
+
+def _triple() -> Union:
+    """Three per-channel numbers (normalisation mean or std), or null when the model normalises itself; the
+    stage checks the count. `pin_required` until read from the model's own preprocessing file."""
+    return Union(options=(ListOf(item=number(), min_items=3),), sentinels=(PIN,), nullable=True)
+
+
+def _model_entry() -> Obj:
+    """One artifact of the S2 registry (`models.<id>`, docs/model-storage.md): identity, files verified before
+    load, and everything the loader needs. The values that come from the model's own files are artifact-bound and
+    stay `pin_required` until the downloaded artifact is read."""
+    return obj(
+        optional=("metric", "output_dim"),
+        adapter=enum(*GPU_ADAPTERS),
+        # where a missing file is downloaded from (decision 122): `huggingface` = `repository` is a hub repository id,
+        # `url` = `repository` is the one pinned file URL (a single-file model)
+        source=enum(*GPU_SOURCES),
+        # the model folder, used as is; null = the default folder `paths.models_dir/<model id>`, downloaded into when
+        # its files are missing (a given folder is never downloaded into)
+        path=Str(kind="project_dir", nullable=True),
+        repository=text(PIN),
+        revision=text(PIN),
+        files=ListOf(
+            item=obj(
+                path=Str(
+                    kind="any_path", sentinels=(PIN,)
+                ),  # relative to the model folder, containment checked by the stage
+                size_bytes=integer(PIN, min=1),
+                sha256=Str(sentinels=(PIN,), pattern=r"[0-9a-f]{64}"),
+            ),
+            min_items=1,
+        ),
+        precision=enum(*GPU_PRECISIONS),
+        batch_size=integer(FB, min=1),
+        vram_gb=number(
+            FB, min=0, min_open=True
+        ),  # declared working set at this batch size, measured by a smoke run
+        input=obj(
+            resize=enum(*GPU_RESIZES),
+            size=integer(PIN, min=1, nullable=True),  # square side after resize; null for resize none
+            resample=text(),  # a name of PIL.Image.Resampling, checked by the stage
+            mean=_triple(),
+            std=_triple(),
+        ),
+        metric=text(),  # the pyiqa metric name; only the pyiqa_metric adapter takes it
+        output_dim=integer(
+            PIN, min=1
+        ),  # vector width of the embedding adapters, checked against the real output
     )
 
 
@@ -206,6 +268,8 @@ def build_profile_spec() -> Obj:
         ),
         paths=obj(
             models_dir=Str(kind="project_dir"),
+            # every model library's cache (Hugging Face, torch, ...) lives below this folder, never in a home folder
+            cache_dir=Str(kind="project_dir"),
             thumb_long_side=integer(FB, min=1),
             thumb_jpeg_quality=integer(FB, min=1, max=100),
             # How a non-RGB image becomes the 8-bit RGB working image and thumbnail (T-006/T-007): a representation
@@ -223,7 +287,16 @@ def build_profile_spec() -> Obj:
         runtime=obj(
             gpus=Union(options=(enum("auto"), ListOf(item=integer(min=0), min_items=1, unique=True))),
             vram_budget_gb=number(DEP, min=0, min_open=True),
-            vram_check=obj(before=Bool(), after_must_match_baseline=Bool()),
+            vram_check=obj(
+                before=Bool(),
+                after_must_match_baseline=Bool(),
+                tolerance_mb=number(
+                    DES, min=0
+                ),  # growth over the baseline that still counts as "back to baseline"
+                wait_timeout_s=number(DES, min=0),  # how long a busy GPU is waited for before the run refuses
+                poll_s=number(DES, min=0, min_open=True),  # pause between two looks at a busy GPU
+                query_timeout_s=number(DES, min=0, min_open=True),  # bound of one nvidia-smi call
+            ),
             cpu_workers=Union(options=(enum("auto"), integer(min=1)), sentinels=(FB,)),
             parallel_stages=Bool(),
             resume=Bool(),
@@ -294,15 +367,59 @@ def build_profile_spec() -> Obj:
             max_file_bytes=integer(min=1),  # a larger file is hashed but not decoded (status unprocessed)
         ),
         features=obj(phash_bits=integer(min=1), working_size_long_side=integer(FG, min=1)),
-        embedding=obj(
-            main_model=obj(
-                candidates=names(text()),
-                chosen=text(FG),
-                revision=text(PIN),
+        # S2 model registry (T-008): one entry per artifact, referenced by `embedding.*` and `gpu_pass.heads.*`
+        models=MapOf(value=_model_entry(), min_items=1),
+        # decision 122: a model with no folder given is looked for in its default folder and only then downloaded
+        model_store=obj(
+            download=obj(
+                enabled=Bool(),  # false: an offline server (R-038); a missing file fails with the list to upload
+                max_total_gb=number(
+                    DEP, min=0, min_open=True
+                ),  # cap on the bytes one run may download (decision 87)
+                hub_endpoint=Str(
+                    kind="url", sentinels=(DEP,)
+                ),  # base URL of the hub (a mirror, or a test server)
+                token_key_file=Str(
+                    kind="secret_path", sentinels=(DEP,), nullable=True
+                ),  # a file under .secrets/ holding the hub token, for gated models; null = no token
+                block_kb=integer(min=1),  # bytes read from the network and hashed per step
+                parallel_files=integer(
+                    min=1
+                ),  # files fetched at the same time (independent work runs concurrently)
+                timeouts=obj(
+                    connect_s=number(DES, min=0, min_open=True), read_s=number(DES, min=0, min_open=True)
+                ),
+                retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0)),
+                claim=obj(
+                    stale_s=number(
+                        DES, min=0, min_open=True
+                    ),  # a claim or part file not touched this long is dead
+                    poll_s=number(DES, min=0, min_open=True),  # a waiter's pause between two looks
+                    wait_timeout_s=number(DES, min=0, min_open=True),  # a waiter refuses after this long
+                ),
             ),
+        ),
+        embedding=obj(
+            # `chosen` and `copy_descriptor.model` are keys of `models`; `candidates` are the bake-off names (A4)
+            main_model=obj(candidates=names(text()), chosen=text(FG)),
             concept_queries=names(text()),
             query_pooling=enum("max", "mean", sentinels=(FG,)),
-            copy_descriptor=obj(model=text(), revision=text(PIN), input=text()),
+            copy_descriptor=obj(model=text()),
+        ),
+        gpu_pass=obj(
+            compute=enum(*GPU_COMPUTE),  # gpu: runtime.gpus; cpu: tests and small runs, never a fallback
+            cpu_processes=integer(min=1),  # worker processes when compute is cpu
+            decode_threads=integer(min=1),  # thumbnail decode threads inside one worker
+            prefetch_batches=integer(min=1),  # decoded batches queued ahead of the model
+            shard_timeout_s=number(DES, min=0, min_open=True),  # one shard held longer kills its worker
+            worker_stop_s=number(
+                DES, min=0, min_open=True
+            ),  # a worker still alive after this is killed at teardown
+            heads=obj(
+                iqa=obj(enabled=Bool(), model=text()),
+                nsfw_level=obj(enabled=Bool(), model=text()),
+                watermark_p=obj(enabled=Bool(), model=text(), positive_label=text(PIN)),
+            ),
         ),
         concepts=obj(
             top_k=integer(DES, min=1),

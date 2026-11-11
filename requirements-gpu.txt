@@ -1,0 +1,51 @@
+# GPU profile: the S2 GPU pass (T-008) on the dev machine (NVIDIA RTX 5070 Laptop, compute capability 12.0, driver 616.92,
+# CUDA UMD 13.4). Install ONLY into the project .venv by the PM (AGENTS.md section 4). Not a lockfile: no hashes. CPU and GPU
+# profiles stay separate: CI installs requirements-cpu.txt only and never this file; every test of src/curation passes
+# without it.
+#
+# Source of every pin below: the PM's install report of 2026-11-11 ("T-008 build, install answer", item 3), Windows
+# win_amd64, Python 3.12.10, `--only-binary=:all:`. The PM's dry run found no `torch==2.14.0+cu128` (the cu128 index stops at
+# 2.11.0) and chose the cu130 index (PM decision pending user review). The transitive packages are listed because that is
+# what was installed; a Linux install pulls more (torch's NVIDIA runtime wheels) and needs its own dry run.
+-r requirements-cpu.txt
+
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.14.0+cu130          # also sourced from docs/note/N016-vllm-torch-pin.md (2.14.0 is the version vLLM 0.33.0 pins)
+torchvision==0.29.0+cu130
+
+# Model loading. Every load is from local files with local_files_only=True and trust_remote_code=False.
+transformers==5.22.2
+safetensors==0.8.0
+timm==1.0.31
+
+# Brought by the packages above (as installed).
+huggingface_hub==2.4.0
+tokenizers==0.23.3
+hf-xet==1.8.0
+pydantic==2.14.3
+pydantic_core==2.50.4
+annotated-types==0.8.0
+annotated-doc==0.0.6
+typing-inspection==0.4.5
+regex==2026.11.9
+tqdm==4.70.1
+fsspec==2026.9.0
+filelock==4.2.10
+networkx==3.7
+sympy==1.14.0
+mpmath==1.3.0
+setuptools==84.2.1
+httpx2==2.16.0
+httpcore2==2.16.0
+anyio==4.16.0
+h11==0.16.0
+rich==15.0.0
+typer==0.29.0
+shellingham==1.5.4
+markdown-it-py==4.3.0
+mdurl==0.1.2
+truststore==0.10.5
+
+# TOPIQ-NR (image quality, slot `iqa`): NOT listed yet. `pyiqa==0.1.6.2` was installed with `--no-deps` for reading only;
+# it declares `opencv-python` (the GUI build; this project has `opencv-python-headless`, one `cv2` only). The proposal for
+# how `iqa` gets its dependencies is in tasks/active/T-008-s2-gpu-pass.md under "## Build" and waits for the PM's answer.
