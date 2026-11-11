@@ -11,6 +11,10 @@ Public repositories, fetched without a token. SigLIP 2 So400m is a provisional s
 | `siglip2-so400m` | Hugging Face `google/siglip2-so400m-patch14-384` | `e8e487298228002f3d8a82e0cd5c8ea9c567f57f` | `config.json` | 559 | `73477b47ae9a395f008f993ebd8fb5c16ce0b5e8419ffdf2f5b2183b260f9cff` | apache-2.0 |
 | | | | `preprocessor_config.json` | 394 | `fb2817d3523ca3b666c859f15320c7138416bc38ffc515e2963f78c868c51c90` | |
 | | | | `model.safetensors` | 4544143072 | `9f4f4a49f908ef0c979bce8ff5a5c0e88882dc6c5dc4304387cbbd152558e2c2` | |
+| | | | `tokenizer.json` (text tower, T-009, downloaded 2026-11-12) | 34363039 | `cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322` | |
+| | | | `tokenizer_config.json` | 47164 | `14afe629fe4959b9e0d51e1852b8d9f7ad074f90a1a7125a4fcdd17f06e78fc8` | |
+| | | | `special_tokens_map.json` | 636 | `baec30ea10906f16adb8c18af7a34023002c1746542612b8b41c9f09e1351351` | |
+| | | | `tokenizer.model` | 4241003 | `61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2` | |
 | `freepik-nsfw` | Hugging Face `Freepik/nsfw_image_detector` | `15b85477e4fd2000db76ae9aae0f89a72f95e2e3` | `config.json` | 989 | `39f53e86cc4868e0e11396b523c906f376621f54c1025ffc9ee2ee840542a41b` | mit |
 | | | | `model.safetensors` | 172725672 | `024a9d4818fae2656403bf626c9f8c9e7789c2da274749fbebb1060d8fdaa7ab` | |
 | `watermark-siglip2` | Hugging Face `prithivMLmods/Watermark-Detection-SigLIP2` | `ce32ed8fe48872dd7d15e1db2602a0d50ddceae0` | `config.json` | 1133 | `ea97d917884a70ca1f543a0ea4a916b86704c69e13797246db130f73be26685b` | apache-2.0 |
