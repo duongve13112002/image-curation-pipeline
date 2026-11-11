@@ -392,7 +392,7 @@ class _Run:
 
     def _read_pairs(self, n_nodes: int, t: Thresholds) -> tuple[Any, Any, Any, Any, Any, Any, dict[str, Any]]:
         """One block at a time: its `near` pairs go straight into the union-find and only the thresholded edges
-        (`near` or `possible`, at most `block_rows * (k + hash_k)` rows a block) are kept; the pairs inside the envelope
+        (`near` or `possible`, at most `block_rows * (k + 1 + hash_k)` rows a block) are kept; the pairs inside the envelope
         that fail both signals are never held together. Returns the deduplicated edges, the union-find labels and
         the search counters."""
         uf = UnionFind(n_nodes)

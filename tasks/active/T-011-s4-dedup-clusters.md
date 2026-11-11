@@ -109,7 +109,7 @@ Retained literals in the changed path: the pHash width comes from `features.phas
 - **Result and evidence (each command run once on the final bytes, `.venv`, CPU, `CUDA_VISIBLE_DEVICES=-1`):** `tests/dedup` 128 passed (0 skipped: faiss-cpu and torch CPU were installed); `tests/profile` 1200 passed, 2 skipped (platform); `tools/ci/tests` 210 passed; `ruff check src tests tools/ci`, `ruff format --check src tests tools/ci`, `mypy` (203 files, strict), `eol_check`, `python -m curation.profile.export --dir contracts/schemas --check`: all clean. `tests/gpu_pass`, `tests/stages`, `tests/storage` not re-run: none of their modules changed (`tests/dedup` imports their helpers read-only).
 - **Mutants (9, on a scratch copy via `test_slot.py`, reports `.tmp/T-011/mut/report.txt`, `report2.txt`):** M1 Prop. 2 radius rule, M2 `only_greater` direction, M3 `near` needs both signals, M4 hash threshold inclusive, M5 cap inclusive, M7 dissolve rule, M8 mean divisor, M9 envelope bound of the recall probe: killed. M6 (medoid bound inclusive) SURVIVED the first run; I added `test_the_medoid_bound_is_inclusive` and it is killed. My first mutant run was invalid (pytest took the worktree's `pyproject.toml` rootdir and imported the worktree sources, so every mutant survived); fixed by copying `pyproject.toml` into the scratch tree, then all nine were re-run.
 - **Important changes and reasons:** see [implementation-notes](../../docs/implementation-notes.md) "T-011": no `exact` rows, pairs by node index, stage split so the A7 audit exists while thresholds are sentinels, generalised multi-index hashing instead of radius + 1 chunks, no all-pairs fallback anywhere.
-- **Problems, risks and remaining work:** (1) `faiss-cpu` Linux and Python 3.11 wheels are NOT verified; the first CI run decides, and CI installs it from `requirements-cpu.txt`. (2) `not_run`: torch CUDA engine on a GPU, the GPU FAISS index (`index_cpu_to_gpus_list`, documented only), the dev-GPU smoke (not authorised), any timing or recall claim on real data. (3) A hot hash bucket is bounded in memory per batch, not in time; the whole fp16 matrix is held in RAM (`max_resident_gb`). (4) The four fitted values and the `fit_from_bench` keys have no value yet: A7 and a benchmark are the experiments (R-004). (5) Process slips: `run.py` patched once through a scratch script (not the Edit tool); one Edit hit the main checkout's `pyproject.toml` and was reverted at once (main `git status` empty afterwards); `tests/dedup/test_settings.py` is an empty stub the PM must delete (same module name as `tests/stages/test_settings.py` breaks mypy; the tests live in `test_dedup_settings.py`); `tests/dedup/conftest.py` is excluded from mypy like the other conftest files.
+- **Problems, risks and remaining work:** (1) `faiss-cpu` Linux and Python 3.11 wheels are NOT verified; the first CI run decides, and CI installs it from `requirements-cpu.txt`. (2) `not_run`: torch CUDA engine on a GPU, the GPU FAISS index (`index_cpu_to_gpus_list`, documented only), the dev-GPU smoke (not authorised), any timing or recall claim on real data. (3) [superseded by Fix round 1: that bound did not hold until round 1] A hot hash bucket is bounded in memory per batch, not in time; the whole fp16 matrix is held in RAM (`max_resident_gb`). (4) The four fitted values and the `fit_from_bench` keys have no value yet: A7 and a benchmark are the experiments (R-004). (5) Process slips: `run.py` patched once through a scratch script (not the Edit tool); one Edit hit the main checkout's `pyproject.toml` and was reverted at once (main `git status` empty afterwards); `tests/dedup/test_settings.py` is an empty stub the PM must delete (same module name as `tests/stages/test_settings.py` breaks mypy; the tests live in `test_dedup_settings.py`); `tests/dedup/conftest.py` is excluded from mypy like the other conftest files.
 
 ### Research evidence
 
@@ -204,6 +204,35 @@ Noticed, not done: zero-variance rows are still searched (out of scope by the PM
 
 Handoff (round 1): **Current status:** all ten items fixed and checked as above, nothing running, awaiting re-review of the delta. **What was already done:** see the table. **What the next agent must do:** re-review `mih.py`, `pairs.py`, `run.py` (`_read_pairs`, `ids_digest`), `audit.py`, `stagehash.py` and the new tests; PM decides `hash_k` value policy (pending user review) and renumbers T-009's N134. **What must not be repeated:** do not bound a working set on part of its inputs only (a per-query cap needs both directions and the candidates verified, so time stays unbounded: say so); do not run mutants without a scratch `pyproject.toml`; do not compare ANN neighbour ids rank by rank.
 
+## Fix round 2
+
+Docs only (retest of `9636d24..6a2d830` passed with two P3 findings; report `.tmp/T-011-retest/review.md`). Root cause: a documented bound or guarantee stated on part of its inputs.
+
+**N1 fixed:** `docs/stages/S4-dedup.md` now says that a pair the `hash_k` cap drops and the embedding top-k also misses is not stored, that with both signals passing it is a lost merge (the images stay in different clusters unless another stored `near` edge links them; never a lost image), and that `hash_saturated` and `saturated` count queries, not pairs. The same sentence is in N134, `contracts/README.md` and `docs/implementation-notes.md`.
+
+**N2 fixed, checked in the code:** `pairs.py` asks the searcher for `settings.k + 1` columns and removes only the query's own id (`neigh != rows`), which an IVF index or a score tie may not return, so a query can contribute `k + 1` embedding pairs. The per-block bound is `block_rows * (k + 1 + hash_k)` and the worst case of the clusters phase and of `read_audit` is `n * (k + 1 + hash_k)`; corrected in the S4 doc, `contracts/README.md`, `docs/implementation-notes.md` and the sweep rows 13, 17 and 20 below. The same wrong `(k + hash_k)` is in a docstring of `src/curation/dedup/run.py` (`_read_pairs`); source is out of scope here (see Noticed).
+
+**Sweep of per-query, per-block and per-run bound statements (14 statements in the S4 doc, `docs/execution.md`, N134, N135, `contracts/README.md`, this file): 11 correct as written, 3 more wrong or partial found by the sweep and fixed.**
+
+| # | Statement | Against the code | Result |
+|---|---|---|---|
+| 1 | each query keeps at most `hash_k` hash neighbours; hot bucket costs at most `hash_k` pairs per query | `_nearest` keeps `rank < cap` per query | correct |
+| 2 | memory and output bounded, time not | candidates are all verified | correct |
+| 3 | candidates of a batch within `block_rows^2`, one query alone within `n` | `_search` cuts sub-batches by candidate count, `_batch` expands one table at a time and de-duplicates | correct |
+| 4 | probe arrays within `block_rows^2` entries (S4 doc, N134, implementation-notes) | `rows = max(1, budget // widest)`: one query is never split, so alone it is its mask table, at most `MAX_PROBES` | **partial, fixed** in all three places |
+| 5 | pairs of a block within `block_rows * (k + hash_k)` (S4 doc, contracts, implementation-notes, sweep rows 13, 17, 20) | `k + 1` embedding hits | **wrong, fixed (N2)** |
+| 6 | a pair is stored once as (smaller, larger) (S4 doc, implementation-notes) | true within a block; a pair found from two blocks is in both files and the readers merge it | **partial, fixed** |
+| 7 | the profile rule keeps `k` within the FAISS GPU limit (S4 doc compute paragraph) | the rule bounds `k + 1` since round 1 | **stale, fixed** |
+| 8 | clusters phase reads one block at a time, keeps only thresholded edges | `_read_pairs` | correct |
+| 9 | `read_audit` materialises the whole pairs table | `read_audit` concatenates | correct (bound corrected by N2) |
+| 10 | the search inside the radius is exact for any chunk count | property test against a brute-force oracle | correct (cap qualifier added, N1) |
+| 11 | `exact_below_occurrences` counts searchable distinct descriptors | `is_approximate(self.searchable, s)` | correct |
+| 12 | the matrix is refused above `max_resident_gb`; the FAISS copy is outside it | `load` checks the fp16 matrix only | correct |
+| 13 | the first failure cancels the blocks not yet started (`execution.md`) | `_run_blocks`, `cancel_futures=True` | correct |
+| 14 | a hot bucket "bounded in memory per batch" (this file, round 0 completion report) | not true before round 1 | **superseded, marked** |
+
+Checks run: `eol_check` and the doc budget check on the changed files (see the reply); no code, no tests (docs only). Noticed, not done: `src/curation/dedup/run.py` `_read_pairs` docstring says `block_rows * (k + hash_k)`, and `src/curation/dedup/mih.py` module docstring says the probe arrays stay within `budget` without the single-query exception; one-line comment fixes for a later code round.
+
 ### Class sweep 1: data-dependent sizes in `src/curation/dedup/**` (22 structures; 5 fixed, 2 documented, 15 already bounded by a profile value, a proof or the input itself)
 
 | # | Structure | Bound (profile value or proof) | Status |
@@ -215,19 +244,19 @@ Handoff (round 1): **Current status:** all ten items fixed and checked as above,
 | 5 | `corpus_mean`, `centered_norms` temporaries | `block_rows * dim` | `block_rows` |
 | 6 | MIH tables (keys, order, sorted keys) | `hash_chunks * n * 24` bytes; build unpacks `_ROW_CHUNK` (65,536) rows | `hash_chunks` |
 | 7 | MIH probe mask table and its cache | at most `MAX_PROBES` masks (32 MiB) per (width, radius); at most two widths | bounded; literal reclassified (safety-bound, mask table only) |
-| 8 | MIH probe arrays `probes`, `lo`, `hi` | was `len(ids) * masks` unbounded; now at most `budget = block_rows^2` entries (`rows = budget // widest mask table`) | **fixed** (F2) |
+| 8 | MIH probe arrays `probes`, `lo`, `hi` | was `len(ids) * masks` unbounded; now at most `budget = block_rows^2` entries (`rows = budget // widest mask table`), except that one query is never split: alone it is its mask table, at most `MAX_PROBES` entries (round 2) | **fixed** (F2) |
 | 9 | MIH candidate expansion | was whole-block; now at most `budget` per sub-batch, one query alone at most `n` | **fixed** (F1) |
 | 10 | MIH found pairs of a batch | was the whole block, uncapped; now at most `queries * hash_k` after the cap, at most the sub-batch's distinct neighbours before it | **fixed** (F1) |
 | 11 | exact search score block and running top-k | `queries * block_rows` and `queries * (k + 1 + block_rows)` | `block_rows`, `k` |
 | 12 | FAISS training sample and add blocks | `min(train_rows, n) * dim`, `block_rows * dim` | `train_rows`, `block_rows` |
-| 13 | pairs of one block (`compute_block`, one parquet file) | was unbounded for the hash channel; now at most `block_rows * (k + hash_k)` rows | **fixed** (F1) |
+| 13 | pairs of one block (`compute_block`, one parquet file) | was unbounded for the hash channel; now at most `block_rows * (k + 1 + hash_k)` rows (round 2: `k + 1` embedding hits) | **fixed** (F1) |
 | 14 | recall probe | `recall_probe.queries * block_rows` scores; a Python loop per query | profile values (a user choice; no chunking added) |
 | 15 | `_nodes_table`, `_clusters_table` Python lists | O(n) objects | input-proportional |
 | 16 | `todo` list, `pair_states` | `ceil(n / block_rows)` | `block_rows` |
-| 17 | clusters phase read | was every pair of every block concatenated; now one block at a time (at most `block_rows * (k + hash_k)` rows), plus the thresholded edges kept (worst case `n * (k + hash_k)` rows) and O(n) labels | **fixed** (F1) |
+| 17 | clusters phase read | was every pair of every block concatenated; now one block at a time (at most `block_rows * (k + 1 + hash_k)` rows), plus the thresholded edges kept (worst case `n * (k + 1 + hash_k)` rows) and O(n) labels | **fixed** (F1) |
 | 18 | guard: members of a suspect component | at most the component size, at most n; medoid in blocks of `block_rows` | bounded by n |
 | 19 | `_edges_table` object array of ids and edge rows | n pointers and the kept edges | bounded as 17 |
-| 20 | `read_audit` (whole pairs table and nodes table in memory) | total pair rows, at most `n * (k + hash_k)`; by design it is the A7 evidence | **documented** (read the blocks for a very large corpus) |
+| 20 | `read_audit` (whole pairs table and nodes table in memory) | total pair rows, at most `n * (k + 1 + hash_k)`; by design it is the A7 evidence | **documented** (read the blocks for a very large corpus) |
 | 21 | `UnionFind` arrays, batch hook-and-compress | O(n) and the batch size | bounded |
 | 22 | report histogram | at most n bins | bounded |
 

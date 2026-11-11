@@ -9,7 +9,8 @@ of pairs within r for any `m`; `m` only moves the cost (about `log2 n` bits per 
 and the profile fits it: `dedup.candidate_search.hash_chunks`).
 
 Working set (T-011 fix round 1). `budget` is a number of array entries (callers pass `block_rows ** 2`, the same unit
-as the exact search). The probe arrays of `len(ids) x masks` entries are cut to at most `budget` entries; the
+as the exact search). The probe arrays of `len(ids) x masks` entries are cut to at most `budget` entries (one query is never split,
+so a query whose mask table alone exceeds `budget` holds that table, at most `MAX_PROBES` entries); the
 candidates of a sub-batch are cut to at most `budget` entries as well, except that one query is never split: a query
 answered alone holds at most one bucket run per table, so at most `n` entries, whatever its bucket sizes. With `cap`
 set, the answer keeps the `cap` nearest neighbours of every query (ties: the smaller node), so the output is at most
