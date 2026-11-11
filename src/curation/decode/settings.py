@@ -12,6 +12,8 @@ from typing import Any
 
 from curation.profile.sentinels import Sentinel
 
+from .opencv_guard import load_opencv, opencv_pixel_limit
+
 # Values the stage implements for enum-like keys. Each is a behaviour the code branches on (not a deployment choice).
 OTHER_MULTI_FRAME = ("first_frame_and_flag", "first_frame", "animated")
 ANIMATED_FORMATS = ("gif", "apng", "webp")
@@ -268,7 +270,8 @@ def ensure_decoders_available(
             )
         if name == "opencv":
             try:
-                importer("cv2")
+                # parent process: it never decodes, so no refusal here; when it is the importer the pixel guard is set
+                load_opencv(opencv_pixel_limit(settings.max_image_pixels), enforce=False, importer=importer)
             except ImportError as exc:
                 raise DecodeConfigError(
                     f"integrity.decode_fallbacks names 'opencv' but cv2 is not installed ({exc}); "

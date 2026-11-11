@@ -17,6 +17,9 @@ from PIL import Image
 from curation.decode import STAGE, DecodeSettings, InlinePool, PassReport, run_decode_pass
 from curation.storage import ShardState, Storage, StorageSettings
 
+# test-only: the default test profile's `integrity.max_image_pixels` (conftest preloads OpenCV with twice this)
+MAX_IMAGE_PIXELS = 200000
+
 
 def storage_block(root: Path) -> dict[str, Any]:
     return {
@@ -78,7 +81,7 @@ def profile_values(root: Path, input_root: Path, **sources_extra: Any) -> dict[s
             "redo_undecided_shards": True,
         },
         "integrity": {
-            "max_image_pixels": 200000,
+            "max_image_pixels": MAX_IMAGE_PIXELS,
             "decode_fallbacks": ["opencv"],
             "animated_formats": ["gif", "apng", "webp"],
             "other_multi_frame": "first_frame_and_flag",

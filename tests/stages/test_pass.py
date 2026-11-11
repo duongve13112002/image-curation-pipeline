@@ -453,7 +453,9 @@ def test_storage_write_shard_target_cuts_the_thumbnail_archives(root: Path, inp:
     block["write"]["shard_target_mb"] = 1
     store = Storage.open(StorageSettings.from_values(block, resume=True), root, "run-t", sleep=lambda s: None)
     try:
-        report = h.run_inline(store, h.settings_of(values))
+        # a real pool: the limit differs from the one the OpenCV guard holds in this process, and a spawned worker reads
+        # its own (platform independent: spawn is used on Linux too)
+        report = run_decode_pass(store, h.settings_of(values))
         _, grows = h.read_all(store, report)
         tars = {g["thumb_shard"] for g in grows}
         assert len(report.shards) == 1 and len(tars) >= 2

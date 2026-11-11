@@ -593,8 +593,9 @@ def test_a_file_no_decoder_recognises_stays_non_image_through_the_real_opencv(ro
 def test_an_opencv_error_that_is_not_the_size_refusal_is_unprocessed_never_a_verdict(
     root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """TEST DOUBLE of `cv2.imdecode`: an error without the size-refusal `func` (any other, or a build that names it
-    differently) cannot be classed with certainty, so it is neither `too_large` nor `non_image`."""
+    """TEST DOUBLE of `cv2.imdecode`: an error without the size-refusal fields (any other, or a build that names them
+    differently) cannot be classed with certainty, so it is neither `too_large` nor `non_image`. Platform and Python
+    independent: the double replaces the library call."""
     import cv2
 
     settings = settings_for(root, inp)
@@ -609,22 +610,93 @@ def test_an_opencv_error_that_is_not_the_size_refusal_is_unprocessed_never_a_ver
     assert analyse._is_size_refusal(cv2.error("x")) is False
 
 
-def test_the_size_refusal_function_name_is_what_the_installed_opencv_reports() -> None:
-    """Pins `analyse.CV_SIZE_REFUSAL_FUNC` to the installed OpenCV in a fresh process (the limit is read at import). A
-    different value after an upgrade fails here, not silently: the refusal would then become `unprocessed`."""
+class _CvLike(Exception):
+    """TEST DOUBLE shaped like `cv2.error` for the two structured fields the classifier reads."""
+
+    def __init__(self, func: Any, err: Any) -> None:
+        super().__init__("a message the classifier must never read")
+        self.func, self.err = func, err
+
+
+@pytest.mark.parametrize(
+    ("func", "err", "expected"),
+    [
+        (
+            "cv::validateInputImageSize",
+            analyse.CV_SIZE_REFUSAL_EXPR,
+            True,
+        ),  # spelling measured on Windows (MSVC)
+        (
+            "validateInputImageSize",
+            analyse.CV_SIZE_REFUSAL_EXPR,
+            True,
+        ),  # unqualified spelling (gcc/clang: assumption)
+        (
+            "cv::imdecode_",
+            analyse.CV_SIZE_REFUSAL_EXPR,
+            False,
+        ),  # an unrelated function with the same expression
+        ("cv::xvalidateInputImageSize", analyse.CV_SIZE_REFUSAL_EXPR, False),  # the tail must match whole
+        ("cv::validateInputImageSize", "size.width > 0", False),  # the same function, zero width
+        (
+            "cv::validateInputImageSize",
+            "static_cast<size_t>(size.width) <= CV_IO_MAX_IMAGE_WIDTH",
+            False,
+        ),  # width cap
+        ("validateInputImageSize", "", False),  # a bare `cv2.error("x")` has an empty `err`
+        ("validateInputImageSize", None, False),
+        (None, analyse.CV_SIZE_REFUSAL_EXPR, False),
+    ],
+)
+def test_only_the_pixel_count_refusal_of_the_named_function_is_a_size_refusal(
+    func: Any, err: Any, expected: bool
+) -> None:
+    """F1 and F2: the `cv::` qualifier is the compiler's, and the function raises for three different checks."""
+    assert analyse._is_size_refusal(_CvLike(func, err)) is expected
+
+
+def test_the_other_refusals_of_the_size_function_are_unprocessed_through_the_real_opencv(
+    root: Path, inp: Path
+) -> None:
+    """The reviewer's two files, through a real worker: OpenCV's size function raises for a zero width (a PFM header)
+    and for a width above its own cap (a Radiance header), neither is the pixel rule, so neither may be `too_large`.
+    Neither format is identified by Pillow, so both reach the fallback. The checks sit in OpenCV's source (platform and
+    Python independent); only the spelling of `func` varies by build, and the `err` field is the same text."""
+    zero_width = b"PF\n0 100\n-1.0\n" + bytes(1200)
+    width_cap = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2000000\n" + bytes(64)
+    for data in (zero_width, width_cap):
+        assert not _pillow_identifies(data)
+        got = analyse_in_worker(settings_for(root, inp), data)
+        assert (got.facts.status, got.facts.problem) == ("unprocessed", "decoder_exception")
+        assert got.features is None and got.thumbnail is None
+
+
+def test_the_size_refusal_fields_are_what_the_installed_opencv_reports() -> None:
+    """Pins `CV_SIZE_REFUSAL_FUNC`, `CV_SIZE_REFUSAL_EXPR` and error code -215 to the installed OpenCV in a fresh
+    process (the limit is read at import). After an upgrade, or on a build that spells `func` differently, it fails
+    here and not silently: the real refusal would then be `unprocessed`. The unqualified tail is compared, so the test
+    passes for `cv::validateInputImageSize` (Windows, measured) and `validateInputImageSize` (assumed on Linux until
+    CI); it goes red for any other function. Also proves `err` tells the three refusals apart."""
+    import json
     import subprocess
     import sys
 
     code = (
-        "import os\n"
+        "import json, os\n"
         "os.environ['OPENCV_IO_MAX_IMAGE_PIXELS'] = '1000'\n"
         "import cv2, numpy as np\n"
-        "ok, buf = cv2.imencode('.bmp', np.zeros((100, 100, 3), np.uint8))\n"
-        "try:\n"
-        "    cv2.imdecode(np.frombuffer(buf.tobytes(), np.uint8), cv2.IMREAD_UNCHANGED)\n"
-        "except cv2.error as exc:\n"
-        "    print(exc.func)\n"
-        "    print(exc.code)\n"
+        "files = {\n"
+        "    'pixels': cv2.imencode('.bmp', np.zeros((100, 100, 3), np.uint8))[1].tobytes(),\n"
+        "    'zero_width': b'PF\\n0 100\\n-1.0\\n' + bytes(1200),\n"
+        "    'width_cap': b'#?RADIANCE\\nFORMAT=32-bit_rle_rgbe\\n\\n-Y 1 +X 2000000\\n' + bytes(64),\n"
+        "}\n"
+        "out = {}\n"
+        "for name, data in files.items():\n"
+        "    try:\n"
+        "        cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)\n"
+        "    except cv2.error as exc:\n"
+        "        out[name] = [exc.func, exc.err, exc.code]\n"
+        "print(json.dumps(out))\n"
     )
     done = subprocess.run(
         [sys.executable, "-X", "faulthandler", "-c", code],
@@ -633,5 +705,11 @@ def test_the_size_refusal_function_name_is_what_the_installed_opencv_reports() -
         timeout=120,
         check=True,
     )
-    func, code_number = done.stdout.split()
-    assert func == analyse.CV_SIZE_REFUSAL_FUNC and code_number == "-215"
+    seen = json.loads(done.stdout)
+    assert set(seen) == {"pixels", "zero_width", "width_cap"}  # all three raised
+    assert all(
+        v[0].rsplit("::", 1)[-1] == analyse.CV_SIZE_REFUSAL_FUNC and v[2] == -215 for v in seen.values()
+    )
+    assert seen["pixels"][1] == analyse.CV_SIZE_REFUSAL_EXPR
+    assert seen["zero_width"][1] != analyse.CV_SIZE_REFUSAL_EXPR
+    assert seen["width_cap"][1] != analyse.CV_SIZE_REFUSAL_EXPR

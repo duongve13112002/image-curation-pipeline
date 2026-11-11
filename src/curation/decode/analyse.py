@@ -15,6 +15,7 @@ from typing import Any
 from PIL import Image, ImageFile, ImageOps, UnidentifiedImageError
 
 from . import features, formats, thumbs
+from .opencv_guard import load_opencv, opencv_pixel_limit
 from .settings import DecodeSettings
 
 # `files.status` values the analysis can decide (contracts/README.md); `unprocessed` is added by the pass itself.
@@ -31,10 +32,15 @@ FLAG_TOO_LARGE, FLAG_MULTI_FRAME = "too_large", "multi_frame"  # fixed order in 
 PROBLEM_OPEN_FAILED, PROBLEM_OPEN_DECLINED = "open_failed", "open_failed_fallback_declined"
 # What `_opencv_decode` answers besides an image or None (internal markers of this module: protocol-bound)
 CV_TOO_LARGE, CV_UNSUPPORTED = "too_large", "unsupported"
-# protocol-bound: the `cv2.error.func` of OpenCV's pixel-count refusal in the pinned build (opencv-python-headless
-# 5.0.0.93: `cv::validateInputImageSize`, imgcodecs/src/loadsave.cpp:79, error code -215). Pinned by
-# tests/stages/test_facts.py against the installed OpenCV in a fresh process; docs/note/N125.
-CV_SIZE_REFUSAL_FUNC = "cv::validateInputImageSize"
+# artifact-bound: how OpenCV's pixel-count refusal names itself in the pinned build (opencv-python-headless 5.0.0.93,
+# imgcodecs/src/loadsave.cpp:79, error code -215). The function raises for three different checks (width above zero,
+# width cap, pixel count), so BOTH fields must match. The function name is compared WITHOUT its `cv::` qualifier: the
+# qualifier is the compiler's (`__FUNCTION__` on MSVC prints it, `__func__` on gcc/clang is assumed not to), so it is not
+# part of OpenCV's identity. Measured spelling on Windows: `cv::validateInputImageSize`; the Linux spelling is an
+# assumption until CI (docs/note/N125). Anything else is not a size refusal: the caller answers `unprocessed`.
+# Pinned by tests/stages/test_facts.py against the installed OpenCV in a fresh process.
+CV_SIZE_REFUSAL_FUNC = "validateInputImageSize"
+CV_SIZE_REFUSAL_EXPR = "pixels <= CV_IO_MAX_IMAGE_PIXELS"
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,13 +78,10 @@ def configure_process(settings: DecodeSettings) -> None:
 
     pillow_heif.register_heif_opener()
     if "opencv" in settings.decode_fallbacks:
-        import os
-
-        # OpenCV's own pixel guard, set from the same profile value before the module is imported: OpenCV reads the
-        # variable only at import (docs/note/N125).
-        os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(settings.max_image_pixels * 2)
-        import cv2
-
+        # OpenCV's own pixel guard, from the same profile value, is read only when `cv2` is first imported: the guard
+        # module sets it before that import and REFUSES (`OpenCVLimitError`) when `cv2` was loaded earlier without it
+        # (docs/note/N125), never running unguarded.
+        cv2 = load_opencv(opencv_pixel_limit(settings.max_image_pixels), enforce=True)
         cv2.setNumThreads(1)  # the pool already uses one process per core
 
 
@@ -311,10 +314,14 @@ def _opencv_decode(data: bytes) -> tuple[Image.Image, bool] | str | None:
 
 
 def _is_size_refusal(exc: BaseException) -> bool:
-    """True when OpenCV refused the pixel count (`OPENCV_IO_MAX_IMAGE_PIXELS`, set in `configure_process`): the error
-    names the function that raised it. Structured field, no message matching; an error without this field, or from a
-    version that names it otherwise, is not a size refusal (the caller then answers `unprocessed`)."""
-    return getattr(exc, "func", None) == CV_SIZE_REFUSAL_FUNC
+    """True only when OpenCV refused the PIXEL COUNT (`OPENCV_IO_MAX_IMAGE_PIXELS`, set in `configure_process`): the
+    structured `func` (unqualified) and the failed-expression field `err` must both match. The same function also
+    refuses a zero width and a width above OpenCV's cap; those are not the pixel rule and give `unprocessed`, as does
+    an error missing either field or from a build that spells them otherwise (never a verdict from a guess)."""
+    func, expr = getattr(exc, "func", None), getattr(exc, "err", None)
+    if not isinstance(func, str) or not isinstance(expr, str):
+        return False
+    return func.rsplit("::", 1)[-1] == CV_SIZE_REFUSAL_FUNC and expr == CV_SIZE_REFUSAL_EXPR
 
 
 def _array_to_image(arr: Any) -> Image.Image | str:

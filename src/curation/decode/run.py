@@ -17,6 +17,7 @@ from curation.storage import Storage
 from . import thumbs
 from .index import IndexEntry, sweep_index, write_index
 from .listing import ShardPlan, list_source, plan_shards
+from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool
 from .settings import DecodeSettings, ensure_decoders_available
 from .shard import ShardReport, ShardRunner
@@ -69,8 +70,8 @@ def library_versions(settings: DecodeSettings) -> dict[str, str]:
         "libheif": pillow_heif.libheif_version(),
     }
     if "opencv" in settings.decode_fallbacks:
-        import cv2
-
+        # the parent never decodes: `enforce=False`, but if it is the importer the pixel guard is still set
+        cv2 = load_opencv(opencv_pixel_limit(settings.max_image_pixels), enforce=False)
         out["opencv"] = cv2.__version__
     return out
 

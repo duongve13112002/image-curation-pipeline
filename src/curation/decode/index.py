@@ -9,9 +9,12 @@ takes exactly one `files` row per listed occurrence by following it, without rep
 
 A pass that changes any shard first replaces the committed index by a small "open" marker (`mark_open`, one more commit
 of the same index shard, written before the first changing shard commits). The final `write_index` replaces the marker.
-A reader that meets the marker, or the old index after a shard of a newer listing was committed, can therefore never
-get the rows of an older listing silently: `read_index` raises `IndexStale` while a pass is unfinished or was killed.
-The marker lives on shared storage through the layer, so it holds across processes and restarts (decision 92).
+A reader that meets the marker, or the old index after a shard of a newer listing was committed, gets `IndexStale`
+from `read_index` while a pass is unfinished or was killed. The marker lives on shared storage through the layer, so it
+holds across processes and restarts (decision 92). Known limit: ONE pass per source at a time. The marker is a state
+file, not a lock: if a second pass over the same source starts while the first runs, the first one's final write clears
+the marker while the second's new shards are committed, and a reader can get the first pass's rows. An unparsable index
+state file raises the layer's `StateFileError`, not `IndexStale`. See docs/execution.md (Pass index).
 """
 
 from __future__ import annotations

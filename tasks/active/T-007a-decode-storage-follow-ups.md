@@ -233,7 +233,7 @@ No new profile key. Rows for every key whose reading changed and every literal a
 | Start bound named in the `PoolError` | `integrity.worker_start_timeout_s` | positive number (existing) | example profile | `test_a_worker_that_hangs_before_ready_...` (0.5 s) and the slow-start test (8.0 virtual s); refusal `test_settings.py` | configurable |
 | One resize filter for thumbnail and working size | `paths.thumb_resample` | name of `PIL.Image.Resampling` (existing) | example profile (comment says both) | `test_the_thumb_resample_key_also_drives_...`, `test_settings.py:39`; refusal `test_settings.py:91-93` | configurable |
 | `OPEN_FILE = "pass_index_open.json"`, `OPEN_DIGEST`, marker body | none | n/a | n/a | `test_the_open_marker_is_written_once_...` | protocol-bound (names inside a layer shard) |
-| `CV_SIZE_REFUSAL_FUNC = "cv::validateInputImageSize"` | none | pinned against the installed OpenCV | n/a | `test_the_size_refusal_function_name_is_what_the_installed_opencv_reports` | protocol-bound (PM answer 2) |
+| `CV_SIZE_REFUSAL_FUNC = "cv::validateInputImageSize"` | none | pinned against the installed OpenCV | n/a | `test_the_size_refusal_function_name_is_what_the_installed_opencv_reports` | **corrected in round 1 (F6): `artifact-bound`** (a spelling of one OpenCV build, not a protocol); value and pin changed by F1, see the Round 1 audit |
 | `CV_TOO_LARGE`, `CV_UNSUPPORTED` markers of `_opencv_decode` | none | internal | n/a | `test_opencv_unsupported_pixel_type_is_unprocessed_not_a_verdict` and the double test | protocol-bound |
 | Test literals (shard size 4 in the kill test, clock shift 10,000 s, 7.9 / 0.2 / 1.2 s, 700-px `.hdr`) | none | n/a | n/a | n/a | test-only |
 | Removed literals/keys | the stage-side use of `replace_retries_backoff_s` | | | | gone |
@@ -245,7 +245,7 @@ Answers 1 to 5 of the PM as given. Added by me, all small and reversible: (a) `r
 ### Noticed, not done
 
 - `Storage.backend` is a public attribute whose `open_writer` and `delete` are unguarded (known limit, recorded in `storage-backends.md`).
-- `src/curation/decode/retry.py` must be deleted by the PM (docstring only now).
+- ~~`src/curation/decode/retry.py` must be deleted by the PM~~ (done by the PM at `5c96fb1`).
 - `tests/ground_truth` with `-n 2` under a long basetemp exceeds the Windows path limit; use one process or a short basetemp (the builder's own limit message is right).
 - The worker-side cost of D-N1 is one `read_state` per non-skipped shard (stat plus a small read) and one extra tiny commit per source per changing pass.
 - `read_thumbnail` and the index readers have no retry of their own and never had one; they rely on the layer like the stage now does.
@@ -256,3 +256,148 @@ Answers 1 to 5 of the PM as given. Added by me, all small and reversible: (a) `r
 - **What was already done:** items 1 to 11, tests, mutants 10/10, notes N125 (updated) and N126 (new), documents of the scope.
 - **What the next agent must do:** review (two families, one with probes: kill points of D-N1, spellings of item 10, the OpenCV classification); the PM deletes `retry.py`, commits, and reads the next CI run for the Linux lines.
 - **What must not be repeated:** the review rounds of T-006 + T-007 and T-005c; a stage-side retry for state files; a message-text match on `cv2.error`; `-n 2` on `tests/ground_truth` with a long basetemp.
+
+## Round 1 (QA feedback on `5c96fb1`: Claude Opus with probes PASS, Gemini static PASS; fix list F1 to F6 in one attempt)
+
+Reviews read first: `.tmp/T-007a-review/review.md` (worktree) and `D:/Project_github/image-curation-pipeline/.tmp/T-007a/gemini-review.md` (main checkout, read only). Written BEFORE any code change of this round.
+
+### Root cause, in my words
+
+My build took one observation on one build (Windows, MSVC, OpenCV 5.0.0) and wrote it as a general fact in three places: the whole `cv2.error.func` string as the identity of the size refusal (the `cv::` qualifier belongs to the compiler's `__FUNCTION__`, not to OpenCV), "this function raises only for the pixel limit" (it also raises for width 0 and for a width above OpenCV's own cap: measured today, below), and "nothing earlier in the worker imports `cv2`" (spawn re-imports the parent's `__main__`, which may). I wrote "gcc builds print qualified names" from memory, without a source; the reviewer's opposite recollection is also a lead until CI runs, which is why the new code accepts both.
+
+Measured again today in the project `.venv` (cv2 5.0.0, Windows, limit 400000 set before import; scratch probe removed):
+
+| File | Result |
+|---|---|
+| 700x700 BMP (490000 px) | raised, `code=-215`, `err='pixels <= CV_IO_MAX_IMAGE_PIXELS'`, `func='cv::validateInputImageSize'`, `line=79` |
+| `PF\n0 100\n-1.0\n` + 1200 zero bytes (width 0) | raised, same `func`, `err='size.width > 0'`, `line=74` |
+| Radiance header `-Y 1 +X 2000000` | raised, same `func`, `err='static_cast<size_t>(size.width) <= CV_IO_MAX_IMAGE_WIDTH'`, `line=75` |
+| plain text | returned `None`, nothing raised |
+
+### Class sweep (a): outcomes decided from a property of a third-party exception or return value, `src/curation/decode/**`
+
+"Differs" = another platform, compiler or library version. A row is a defect when the differing case yields a verdict instead of `unprocessed`.
+
+| # | Place | Property used | Observed (build) | What may differ | Outcome when it differs |
+|---|---|---|---|---|---|
+| 1 | `analyse.py` `_is_size_refusal` (`:313-317`) | `cv2.error.func == "cv::validateInputImageSize"` | Windows, MSVC, cv2 5.0.0 | the `cv::` qualifier (compiler: `__FUNCTION__` vs `__func__`, assumption); the function also raises for width 0 and the width cap (table above) | **WRONG** (my claim): a different spelling gives `unprocessed` (safe), but the same function's other assertions give `too_large` (a verdict): F1 + F2. Fix: unqualified tail and the `err` expression |
+| 2 | `_opencv_decode` `:304` | `cv2.imdecode` returned `None` means "not recognised": `non_image` | 5.0.0 Windows: plain text, truncated body, width-0 PNG all return `None` | a version that raises (then `unprocessed`: safe) or that returns `None` for a size refusal (then `non_image`: verdict). The pin test requires a raise, so such a build goes red | `non_image` only when `None` is returned; recorded as a limit: a file OpenCV recognises but cannot read also lands here (reviewer F5), wording fixed |
+| 3 | `analyse` `:126-139`, `:166-182` | Pillow exception classes at open and at load | Pillow 13.0.0 (N120), Windows; CI window 11 Linux green | class names are stable across platforms; a version could change a class | an unlisted class falls to `except Exception` -> `unprocessed`; listed classes give `corrupt` / `truncated` only after the fallbacks were consulted and by a structural re-load (`_retry_truncated`), never by message. Pillow is pinned and in the stage hash. No change |
+| 4 | `analyse` `:144` | `getattr(im, "n_frames", 1)` | GIF, APNG, WEBP, MPO, TIFF define it (Pillow 13.0.0) | a plugin without the attribute | `ok` with the first frame (keeps the image, R-001; not a removal). Platform independent. Noticed, not changed |
+| 5 | `features.is_zero_variance` `:215-217` | structure of `Image.getextrema()` (tuple per band or one pair) | documented Pillow behaviour | a version changing the shape | an exception inside `_features` reaches `worker_main`'s catch-all -> `unprocessed` / `decoder_exception`: safe |
+| 6 | `analyse._features` `:211`, `features.ai_marks`, `features.to_rgb` ICC | EXIF value type, metadata types, ICC error | Pillow 13.0.0 | types or errors | orientation `None`, no mark, `icc_unusable` with the image kept: never a verdict |
+| 7 | `reading.read_and_hash` `:49-51` | `StorageKeyError` -> `key_refused`; `ObjectNotFound`/`StorageError`/`OSError` -> `read_failed` | the layer's own types; the input-name rule is OS-dependent by decisions 108 to 110 | OS error classes | both `unprocessed`; `read_failed` is redone (decisions 104, 106) |
+| 8 | `shard._holds_undecided_rows` `:80` | `(StorageError, OSError, ValueError)` for an unreadable table | pyarrow `ArrowInvalid` is a `ValueError` | another pyarrow class | the error propagates: the shard fails loudly, no verdict |
+| 9 | `pool.py` worker exit, `EOFError`/`OSError` of the pipe | process death | `multiprocessing` spawn | exit codes differ by OS | any death is attributed to the in-flight file: `worker_crash` / `decode_timeout`, `unprocessed` |
+| 10 | `tables.py:92` | `UnicodeEncodeError` for a name that is not UTF-8 | stdlib; Linux only | n/a | backslash escapes, row kept |
+
+Only rows 1 and 2 were wrong or overstated; 3 to 10 hold as written.
+
+### Class sweep (b): third-party settings that take effect at import or first use
+
+| Setting | Set where | Takes effect | Cases |
+|---|---|---|---|
+| `OPENCV_IO_MAX_IMAGE_PIXELS` | `analyse.configure_process` `:79`, just before `import cv2` | **once, when `cv2` is imported** (N125) | (1) **spawned worker**: a fresh interpreter, BUT `multiprocessing` spawn re-imports the parent's `__main__` as `__mp_main__`; a script that imports `cv2` at module top loads it with OpenCV's default (2^30 px) before `worker_main` runs: the guard is silently absent (F4; my "nothing earlier imports it" was wrong for this case). (2) **parent of a real pool**: `settings.ensure_decoders_available` (`:272`) and `run.library_versions` (`:72`) import `cv2` bare, no variable: harmless there (the parent never decodes) but a later in-process `configure_process` cannot set the limit any more. (3) **inline run** (`InlinePool.__init__` calls `configure_process` in the parent): works only when `cv2` is not loaded yet; the first import wins and a different limit later is not applied. (4) **tests**: some import `cv2` directly; whichever comes first in a pytest process decides |
+| `Image.MAX_IMAGE_PIXELS`, `ImageFile.LOAD_TRUNCATED_IMAGES`, `warnings` filter | `configure_process` `:68-70` | at each `Image.open` / `load`, immediately | any import order is fine. `_header_size` and `_retry_truncated` flip the two globals for a moment: safe in a spawned worker (one file at a time), a race between threads of the inline test double only |
+| `cv2.setNumThreads(1)` | `configure_process` `:82` | at the call, process-wide | fine in a worker; in the inline double it also changes the parent's OpenCV |
+| `pillow_heif.register_heif_opener()` | `configure_process` `:73` | at the call, idempotent | no case |
+| numpy / BLAS thread counts | nowhere (grep of `src` finds none) | n/a | the pass uses integer math and small arrays; no setting to get wrong |
+
+Decision for F4: **refuse** where the limit cannot be in force (the pixel limit is a profile value, AGENTS.md section 5); proving it another way is not possible (OpenCV has no setter and no header read; N125). One helper in a new module `src/curation/decode/opencv.py` is the only place that imports `cv2` for the pass: it sets the variable, imports, and records the limit it imported with; `enforce=True` (worker, inline double) raises `OpenCVLimitError` when `cv2` is already loaded and the recorded limit is not the wanted one; `enforce=False` (the parent's availability check and version read) never raises and records the limit when it is the one that imports. How each path keeps working: spawned worker with a clean `__main__`: unchanged; spawned worker whose `__main__` imported `cv2`: refuses with a named cause that the pool shows in its `PoolError`; real-pool parent: `enforce=False`; inline run: first call imports with the limit (as before), later calls with the same limit pass, with another limit refuse; tests: `tests/stages/conftest.py` imports through the helper at start, so a test that imports `cv2` itself later changes nothing.
+
+### Class sweep (c): sentences on Linux, Python 3.11 or overlapping passes in the documents of this task's scope and N124 to N126
+
+| Sentence (file) | Evidence class | Says more than the evidence? |
+|---|---|---|
+| `execution.md:30`, `contracts/README.md:55`, `index.py` docstring: a reader "never gets the rows of an older listing silently" | source-verified + 37 kill points of one pass (reviewer) | **YES for overlapping passes**: F3 (reviewer's `probe_overlap.py`): run A's final write clears the marker while run B's shard is committed. Also an unparsable index state raises `StateFileError`, not `IndexStale`. Fix: state the limit |
+| my Build text: the sweep "cannot" remove the attempt the index points to, also when two passes overlap | source-verified (`shards.py:333-349`) + layer tests | holds for the SWEEP (reviewer point 2); it does not cover the marker (F3). Wording kept for the sweep, scoped in the documents |
+| `N125.md:4`, `:28`: "Linux `not_run`; the wheel is built from the same sources; the next CI run executes the pin" | experiment (Windows) + assumption | **YES**: same sources do not give the same `func` string (compiler). Fix: Windows value measured, Linux spelling `assumption` until CI, both accepted |
+| `N125.md` first lines: "Over 2x the limit OpenCV raises `cv2.error`" and the T-007a block | experiment | also raised for width 0 and the width cap: fix |
+| `S0-integrity.md:14`, `:18`: `non_image` "only" when "no decoder recognised the bytes"; `too_large` "same twice-the-limit rule" | experiment | **YES**: a truncated `.hdr` OpenCV recognises also gives `non_image` (`imdecode` returns `None`); the width cap is not the pixel rule. Fix |
+| `S0-integrity.md:21`: a state file refused during a replace "is retried by the storage layer alone" | experiment (Windows) + argued (Linux) | slightly: on Linux the layer's retry is off because no refusal exists (argued). Fix: say Windows |
+| `implementation-notes.md:52` (T-006 block, live): OpenCV above twice the limit is `non_image` | stale | **YES** (contradicts the code since T-007a). Fix |
+| `implementation-notes.md:12` (T-007a block): "`retry.py` is a docstring-only file for the PM to delete" | stale | the PM deleted it in `5c96fb1`. Fix |
+| `implementation-notes.md` T-007a block: D-N1 and D-N2 bullets | | need the F1 to F4 boundaries. Fix |
+| `test-plan.md:13` my row: "never silently old, and a resume completes" | source-verified | add "one pass per source at a time" |
+| `N126.md:4`: Linux "argued from the semantics of an atomic rename, not measured"; CI "exercises the code path only with the retry forced on" | argued, labelled | no: the class label is on the sentence |
+| `N124.md:4`, `:23`: Linux half "proven by the next CI run"; Linux `terminate` semantics unmeasured | planned evidence, labelled `not_run` | no (T-006's own note; CI window 11 is green per the PM, but the note is not mine to rewrite) |
+| `storage-backends.md:86`: two processes may run one stage on one shard | layer contract (shard level) | not affected: F3 is a source-level condition above it; the document gets no change here |
+| `test-plan.md:24`, `implementation-notes.md:53,83`: Linux and Python 3.11 `not_run` locally | labelled | no |
+
+### Plan (one attempt, in this order; each item has its own test)
+
+1. F1 + F2 + F6: `analyse.py` constants `CV_SIZE_REFUSAL_FUNC = "validateInputImageSize"` (compared with the part after the last `::`), `CV_SIZE_REFUSAL_EXPR = "pixels <= CV_IO_MAX_IMAGE_PIXELS"` (compared with `cv2.error.err`), class `artifact-bound`; unit tests with a stub exception (qualified, unqualified, unrelated function, right function with another `err`, missing attributes), worker tests with the reviewer's two files, the pin test checks tail, `err` and `code` of the installed build.
+2. F4: `src/curation/decode/opencv.py`, `configure_process`, `InlinePool`, `library_versions`, `ensure_decoders_available` use it; the worker reports a start failure through the pipe and the `PoolError` shows it; conftest preload; reviewer's reproduction as a subprocess test.
+3. F3 + F5: documents only (`execution.md`, `contracts/README.md`, `index.py` docstring, `S0-integrity.md`, `N125`, `implementation-notes.md`, `test-plan.md`); the multi-node list for T-035 does not exist in any document of the scope (`tasks/STATUS.md:21` is PM-owned and holds no list): reported under `Noticed, not done`.
+4. Checks once: `tests/stages` (`tests/storage` not touched), `ruff check`, `ruff format --check`, `mypy`, schema export; about 3 mutants in a scratch copy.
+
+### Round 1 result: what changed, per item
+
+| Item | Change |
+|---|---|
+| F1 | `analyse.py` `_is_size_refusal`: `func` compared after the last `::` with `CV_SIZE_REFUSAL_FUNC = "validateInputImageSize"`. Measured Windows spelling kept in N125; the Linux spelling is class `assumption` until CI; both accepted. |
+| F2 | `analyse.py` `CV_SIZE_REFUSAL_EXPR = "pixels <= CV_IO_MAX_IMAGE_PIXELS"` also required (`exc.err`, checked on the installed build); width 0 and width cap refusals give `unprocessed` / `decoder_exception`. |
+| F4 | New `src/curation/decode/opencv_guard.py` (the only importer of `cv2` for the pass): `load_opencv(limit, enforce, importer)` records the limit its own import used and raises `OpenCVLimitError` when `enforce=True` and `cv2` was loaded earlier or with another limit. `analyse.configure_process` uses `enforce=True`; `settings.ensure_decoders_available` and `run.library_versions` use `enforce=False`. `pool.py`: `StartFailure` message, `_Worker.start_error`, `_drain_start_failure`; the `PoolError` cause now reads `failed while starting: <type>: <message>` when a worker reported one. Paths: spawned worker of a clean launcher unchanged; worker of a launcher that imported `cv2` refuses (test); real-pool parent never refused; inline run works when OpenCV is unloaded or was loaded by the guard with the same limit; tests: conftest preloads OpenCV through the guard with the default test limit (`stage_helpers.MAX_IMAGE_PIXELS`), and the one test that overrode the limit with the inline double (`test_storage_write_shard_target_cuts_the_thumbnail_archives`, 10,000,000) now runs a real pool. |
+| F3 | Documents only: `docs/execution.md` pass-index paragraph (heading sentence and a "Known limit" sentence), `contracts/README.md` decode pass index, `index.py` docstring, `implementation-notes.md` D-N1 bullet, `test-plan.md` row. |
+| F5 | `S0-integrity.md` (`non_image` row, `too_large` row, `unprocessed` paragraph's Windows/Linux sentence, method paragraph names the refusal), `N125` (class line, "Chosen", new "one function, three checks" table, new section on an already-loaded OpenCV), `implementation-notes.md` (T-006 `non_image` sentence marked superseded; `retry.py` deleted; D-N2 bullet), `test-plan.md`. |
+| F6 | Audit row corrected above; new rows below. |
+
+### Round 1 Configuration audit (additions and changes)
+
+No new profile key. `integrity.max_image_pixels` (existing) now also decides whether the worker may start (refused when OpenCV is already loaded without it): override `test_opencv_guard.py::test_the_first_import_sets_the_limit_and_a_different_limit_later_is_refused` (limit 1000 / 2000 enforced) and the existing `test_the_limit_is_the_profile_value_...` (600000); refusal: `test_settings.py` (existing, positive integer).
+
+| Literal | Where | Class |
+|---|---|---|
+| `CV_SIZE_REFUSAL_FUNC = "validateInputImageSize"` | `analyse.py` | `artifact-bound` (OpenCV 5.0.0.93, `loadsave.cpp:79`; pinned; Linux spelling `assumption` until CI) |
+| `CV_SIZE_REFUSAL_EXPR = "pixels <= CV_IO_MAX_IMAGE_PIXELS"` | `analyse.py` | `artifact-bound` (same build and line; experiment, Windows; same text on Linux is `assumption` until CI) |
+| code `-215` | pin test only | `test-only` (not used by the code: the classification uses `func` and `err`) |
+| `ENV_VAR = "OPENCV_IO_MAX_IMAGE_PIXELS"` | `opencv_guard.py` | `artifact-bound` (the name OpenCV 5.0.0 reads; N125) |
+| `* 2` in `opencv_pixel_limit` | `opencv_guard.py` | `protocol-bound` (Pillow's hard rule, N050; moved from `analyse.py`, one place now, settings and run use it) |
+| `"::"` separator | `analyse._is_size_refusal` | `artifact-bound` (C++ scope operator in the compiler's function name) |
+| `StartFailure` text format | `pool.py` | `protocol-bound` (internal pipe message between parent and worker; the text is for people) |
+| `MAX_IMAGE_PIXELS = 200000`, conftest preload, limits 1000/2000, the PFM and Radiance bytes, 700 px | tests | `test-only` |
+
+### Round 1 tests, with the Linux and Python 3.11 reasoning
+
+| Test | Linux / Python 3.11 |
+|---|---|
+| `test_facts.py::test_only_the_pixel_count_refusal_of_the_named_function_is_a_size_refusal` (9 cases: both spellings, unrelated function, tail not whole, two other checks, empty/None/missing fields) | Pure Python on a stub exception; no OS or version dependence. |
+| `test_the_other_refusals_of_the_size_function_are_unprocessed_through_the_real_opencv` (reviewer's two files, real worker) | Both checks are in OpenCV's source before any OS code; `err` is the same text on every build (assumption, tested by the pin below); worker uses `spawn` on every OS. Runs on Linux CI; 3.11 `multiprocessing` the same. |
+| `test_the_size_refusal_fields_are_what_the_installed_opencv_reports` (pin, fresh interpreter) | Accepts both `func` spellings, so a gcc wheel passes if it is unqualified or qualified; goes red for a different function name, a different `err`, a code other than -215, or if one of the three inputs stops raising. First Linux run is the evidence that turns the spelling from `assumption` to experiment. |
+| `test_opencv_guard.py` (5 tests, fresh interpreters and a real pool through `cv2_main_child.py`) | The rule is import order plus `multiprocessing` spawn, which re-imports `__main__` as `__mp_main__` in a spawned child (documented Python behaviour, the same on Linux and 3.11). The child script receives `sys.argv` through spawn preparation, so the `early` flag also reaches the worker. Linux and 3.11 `not_run` locally; CI runs them. |
+| existing tests touched: `test_storage_write_shard_target_cuts_the_thumbnail_archives` (real pool instead of inline) | Spawned workers on every OS; slower by one worker start, no platform dependence. |
+
+### Round 1 mutants (scratch copy `.tmp/T-007a/mut`, removed)
+
+| Mutant (changed line) | Result |
+|---|---|
+| compare the whole `func` instead of the tail after `::` | killed: the qualified-spelling parametrised case and the worker `too_large` test |
+| drop the `err` condition | killed: the width-0 case of the parametrised test |
+| drop `enforce` (never raise) in `load_opencv` | killed: two `test_opencv_guard.py` tests |
+| ignore a worker's reported start cause in `_on_death` | killed: `test_a_spawned_worker_whose_launcher_imported_opencv_refuses_...` |
+
+### Round 1 checks (once, after the last edit, Windows 11, Python 3.12.10)
+
+`tests/stages -n 2`: 287 passed, 1 skipped (was 272 + 1); `tests/storage` not run (nothing under `src/curation/storage/**` or its tests touched in this round); `ruff check src tests`: All checks passed; `ruff format --check src tests`: 127 files already formatted; `python -m mypy`: no issues in 116 source files; schema export `--check` (with `PYTHONPATH=src`): rc 0. `not_run`: Linux, Python 3.11, real object store.
+
+### Noticed, not done (round 1)
+
+- **T-035 multi-node list (F3):** no document of this task's scope holds a multi-node checklist for T-035 (`tasks/STATUS.md:21` mentions T-035 and is PM-owned). For the PM to add: "one pass per source at a time: a multi-node run gives each source to one node (`docs/execution.md`, Pass index, known limit)".
+- The reviewer's `.hdr` file truncated, which OpenCV recognises but cannot read, is `non_image` (documented in `S0-integrity.md` and N125); a design that tells "recognised but unreadable" apart would need a decoder answer OpenCV does not give.
+- `Image.MAX_IMAGE_PIXELS` and `LOAD_TRUNCATED_IMAGES` are flipped for a moment in `_header_size` and `_retry_truncated`: safe in a spawned worker, a race only in the threaded test double.
+- A `getattr(im, "n_frames", 1)` without the attribute keeps the first frame as `ok` (recall first; no change).
+
+### Round 1 handoff labels
+
+- **Current status:** all six items done on Windows; checks above green; nothing committed (the PM commits).
+- **What was already done:** the build at `5c96fb1` (11 items) and its tests, audit and notes.
+- **What the next agent must do:** the PM decides the T-035 list item; a Linux CI run settles the `func` spelling (turn the `assumption` in N125 into an experiment or fix the comparison if the pin goes red).
+- **What must not be repeated:** taking one build's observation (here MSVC's `func` spelling) as the general fact; classing a library's own spelling as `protocol-bound`; claiming "never silently" for a case a probe did not cover.
+
+## AUTO PROGRESS 2026-11-11T13:28:04+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev):
+  - `## decode2-dev`
+  - `M tasks/active/T-007a-decode-storage-follow-ups.md`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\tasks\active\T-007a-decode-storage-follow-ups.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\.tmp\T-007a\probe_err.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\docs\stages\S0-integrity.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\.tmp\T-007a\onmain.sh`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\.tmp\T-007a\mutate.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\.tmp\T-007a\mut.sh`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\tests\stages\test_pass.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\contracts\README.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\docs\execution.md`
+- last assistant text: Writing the class sweep into the task file now, before any code change.
