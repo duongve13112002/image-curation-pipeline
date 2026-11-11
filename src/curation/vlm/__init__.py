@@ -18,6 +18,7 @@ from .errors import (
     ProviderUnavailable,
     QuotaExhausted,
     TransportError,
+    UnexpectedFailure,
     VlmConfigError,
     VlmError,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "QuotaExhausted",
     "StructuredAnswer",
     "TransportError",
+    "UnexpectedFailure",
     "VlmClient",
     "VlmConfigError",
     "VlmError",

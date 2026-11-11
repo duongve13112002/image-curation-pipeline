@@ -6,12 +6,13 @@ enforces it, so a field can never vanish without a warning (contracts/vlm-reques
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ..errors import MalformedResponse
+from ..errors import MalformedResponse, VlmConfigError
 from ..images import PreparedImage
 from ..settings import BackendSettings, RoleSettings
 from ..transport import AuthScheme
@@ -68,6 +69,8 @@ class BuiltRequest:
     required_fields: frozenset[str]  # fields that cannot be dropped (a request without them means nothing)
     dropped: dict[str, str]  # profile field -> reason, for every field not sent
     auth: AuthScheme | None
+    # profile path of each extra_body / extra_headers entry that replaced a value the client built -> what it replaced
+    overridden: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,19 +108,24 @@ class Mapper:
         self.dropped: dict[str, str] = {}
         self.wire: dict[str, str] = {}
         self.required: set[str] = set()
+        self.paths: dict[str, tuple[str, ...]] = {}  # profile field -> its path in the request body
         self._accounted: set[str] = set()
 
     def skip(self, name: str) -> None:
         """The field is not requested by this request (a profile value of "nothing", or irrelevant here)."""
         self._accounted.add(name)
 
-    def use(self, name: str, wire: str, *, required: bool = False) -> bool:
-        """True when the caller must put the field on the wire under `wire`; False when an earlier 400 dropped it."""
+    def use(
+        self, name: str, wire: str, *, required: bool = False, path: tuple[str, ...] | None = None
+    ) -> bool:
+        """True when the caller must put the field on the wire under `wire` (at `path` in the body, default the
+        wire name at the top); False when an earlier 400 dropped it."""
         self._accounted.add(name)
         if name in self._learned and not required:
             self.dropped[name] = self._learned[name]
             return False
         self.wire[wire] = name
+        self.paths[name] = path or (wire,)
         if required:
             self.required.add(name)
         return True
@@ -141,8 +149,10 @@ def map_sampling(
     target: dict[str, Any],
     wires: Mapping[str, str | None],
     reason: str,
+    prefix: tuple[str, ...] = (),
 ) -> None:
-    """Account for every `sampling.*` field: `wires[key]` is its wire name, or None when the provider has none."""
+    """Account for every `sampling.*` field: `wires[key]` is its wire name, or None when the provider has none;
+    `prefix` is where `target` sits inside the request body."""
     for key, wire in wires.items():
         name = f"sampling.{key}"
         value = sampling[key]
@@ -150,14 +160,76 @@ def map_sampling(
             m.skip(name)
         elif wire is None:
             m.unsupported(name, reason)
-        elif m.use(name, wire):
+        elif m.use(name, wire, path=(*prefix, wire)):
             target[wire] = list(value) if key == "stop" else value
 
 
-def merged_headers(base: Mapping[str, str], extra: Mapping[str, str]) -> dict[str, str]:
+def merged_headers(
+    base: Mapping[str, str], backend: BackendSettings, overridden: dict[str, str]
+) -> dict[str, str]:
+    """`base` plus the profile's `extra_headers`. Header names are case-insensitive: an extra header that names a
+    default one replaces it, with a `PARAM_OVERRIDDEN` entry (never two headers of one name, never silently)."""
     out = dict(base)
-    out.update(extra)
+    lower = {k.lower(): k for k in out}
+    for name, value in backend.extra_headers.items():
+        existing = lower.get(name.lower())
+        if existing is not None:
+            del out[existing]
+            overridden[f"vlm.backends.{backend.name}.extra_headers.{name}"] = (
+                f"the default header {existing!r}"
+            )
+        out[name] = value
+        lower[name.lower()] = name
     return out
+
+
+def merge_extra_body(
+    body: dict[str, Any], backend: BackendSettings, m: Mapper, fixed: Sequence[tuple[str, ...]]
+) -> dict[str, str]:
+    """Deep-merge the profile's `extra_body` into the built `body`; return `{profile path: what it replaced}`.
+
+    A shallow `update` replaced whole adapter-built objects (the thinking switch, `generationConfig`) without a word
+    (P2-3). Here maps merge key by key, so an extra key next to the built ones changes nothing that was built. A
+    value the profile puts where the client already put one replaces it and is returned for a `PARAM_OVERRIDDEN`
+    warning naming the profile field. An override that touches a required field (`max_tokens`, the thinking-off
+    switch) or one of the `fixed` paths (the model and the messages, on which the budget ledger and the image rules
+    rest) is refused with `VlmConfigError`: the dry build at client construction raises it, so no request is built."""
+    overridden: dict[str, str] = {}
+    guarded: dict[tuple[str, ...], str] = {path: f"the request's {path[0]}" for path in fixed}
+    guarded.update({m.paths[f]: f"the required field {f}" for f in m.required if f in m.paths})
+
+    def walk(into: dict[str, Any], extra: Mapping[str, Any], at: tuple[str, ...]) -> None:
+        for key, value in extra.items():
+            here = (*at, key)
+            if key in into and isinstance(into[key], dict) and isinstance(value, Mapping):
+                walk(into[key], value, here)
+                continue
+            if key in into:
+                _refuse_guarded(here, guarded, backend)
+                what = _what_it_replaced(here, m)
+                overridden[f"vlm.backends.{backend.name}.extra_body.{'.'.join(here)}"] = what
+            into[key] = copy.deepcopy(value)
+
+    walk(body, backend.extra_body, ())
+    return overridden
+
+
+def _what_it_replaced(path: tuple[str, ...], m: Mapper) -> str:
+    fields = sorted(f for f, p in m.paths.items() if p[: len(path)] == path or path[: len(p)] == p)
+    return "the value the client built for " + (", ".join(fields) if fields else ".".join(path))
+
+
+def _refuse_guarded(
+    path: tuple[str, ...], guarded: Mapping[tuple[str, ...], str], backend: BackendSettings
+) -> None:
+    """Refuse a replacement at a guarded path, at an ancestor of one (it would remove the guarded entry) or inside
+    a guarded object (it would change the switch)."""
+    for guard, why in guarded.items():
+        if guard[: len(path)] == path or path[: len(guard)] == guard:
+            raise VlmConfigError(
+                f"vlm.backends.{backend.name}.extra_body.{'.'.join(path)}: it would replace {why} "
+                f"(at {'.'.join(guard)}), which a request cannot do without; remove it from extra_body"
+            )
 
 
 def json_text_parts(content: Any) -> str | None:

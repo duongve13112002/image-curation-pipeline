@@ -67,6 +67,14 @@ class BackendSettings:
     timeout_s: float
     retries_max: int
     backoff_s: float
+    retry_429_without_retry_after: (
+        bool  # a rate-limit answer with no Retry-After: retried (True) or final (False)
+    )
+    max_retry_after_s: float  # the longest Retry-After waited for; a longer one gives up without another send
+    jitter: float  # fraction 0..1 added to every wait, derived from the request id (no random source)
+    thinking_off_wire: (
+        Mapping[str, str] | None
+    )  # anthropic only: the `thinking` object that turns thinking off
     structured_max_tokens: int
     capability_probe: bool
     budget: int | None  # None: the profile holds a sentinel, every request is refused
@@ -154,6 +162,34 @@ def _bool(config: Any, path: str) -> bool:
     if not isinstance(value, bool):
         raise VlmConfigError(f"{path}: expected true or false, got {value!r}")
     return value
+
+
+def _fraction(config: Any, path: str) -> float:
+    value = _number(config, path, 0)
+    if value > 1:
+        raise VlmConfigError(f"{path}: expected a fraction between 0 and 1, got {value!r}")
+    return value
+
+
+def _thinking_off_wire(config: Any, base: str, provider: str) -> Mapping[str, str] | None:
+    """The wire object of "thinking off": required for anthropic, refused for the providers without such a field."""
+    path = f"{base}.thinking_off_wire"
+    value = _get(config, path)
+    if provider != "anthropic":
+        if value is not None:
+            raise VlmConfigError(f"{path}: the {provider} provider has no thinking object; use null")
+        return None
+    plain = _plain(value)
+    if (
+        not isinstance(plain, dict)
+        or not plain
+        or not all(isinstance(k, str) and isinstance(v, str) and k and v for k, v in plain.items())
+    ):
+        raise VlmConfigError(
+            f"{path}: the anthropic provider needs the wire object that turns thinking off for its model "
+            f"(a non-empty map of text to text, N127), got {plain!r}"
+        )
+    return plain
 
 
 def _plain(value: Any) -> Any:
@@ -283,6 +319,10 @@ def _backend(config: Any, name: str) -> BackendSettings:
         timeout_s=_number(config, f"{base}.timeout_s", 0, open_low=True),
         retries_max=_int(config, f"{base}.retries.max", 0),
         backoff_s=_number(config, f"{base}.retries.backoff_s", 0),
+        retry_429_without_retry_after=_bool(config, f"{base}.retries.retry_429_without_retry_after"),
+        max_retry_after_s=_number(config, f"{base}.retries.max_retry_after_s", 0),
+        jitter=_fraction(config, f"{base}.retries.jitter"),
+        thinking_off_wire=_thinking_off_wire(config, base, provider),
         structured_max_tokens=_int(config, f"{base}.structured_max_tokens", 1),
         capability_probe=_bool(config, f"{base}.capability_probe"),
         budget=budget,

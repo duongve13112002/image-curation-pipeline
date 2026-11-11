@@ -16,13 +16,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from vlm_helpers import make_settings
 
 from curation.storage import Storage
 from curation.vlm import BudgetExhausted, BudgetNotSet, LedgerError
 from curation.vlm.ledger import CallLedger, ProbeRecord, StorageLedgerStore
 from curation.vlm.settings import BackendSettings
 from storage_helpers import settings_of, storage_values
+from vlm_helpers import make_settings
 
 CHILD = Path(__file__).with_name("ledger_child.py")
 
@@ -43,7 +43,7 @@ def test_vlm_ledger_counts_every_admission_and_refuses_over_budget(any_store: St
     led = ledger_of(any_store)
     seen = [led.admit(b, f"r{i}", "request").count for i in range(3)]
     assert seen == [1, 2, 3] and led.count(b) == 3
-    with pytest.raises(BudgetExhausted, match="3 calls were already made|budget_calls.main is 3"):
+    with pytest.raises(BudgetExhausted, match=r"budget_calls.main is 3 and at least 3 calls were found"):
         led.admit(b, "r3", "request")
     assert led.count(b) == 3  # the refused request removed its own object: it does not eat a call
 
@@ -56,7 +56,7 @@ def test_vlm_ledger_budget_zero_and_sentinel_refuse_before_any_io(root: Path) ->
         def require_atomic_commit(self) -> None:
             return None
 
-    led = CallLedger(NoIo(), "vlm-budget")  # type: ignore[arg-type]
+    led = CallLedger(NoIo(), "vlm-budget")
     with pytest.raises(BudgetExhausted, match="is 0"):
         led.admit(backend_of(root, 0), "r", "request")
     import dataclasses
@@ -114,7 +114,7 @@ def test_vlm_ledger_threads_never_exceed_the_budget(
         try:
             led.admit(b, f"r{i}", "request")
             return True
-        except BudgetExhausted:
+        except (BudgetExhausted, LedgerError):  # refused: spent, or lost to contention with room left
             return False
 
     with ThreadPoolExecutor(16) as pool:
@@ -136,7 +136,7 @@ def test_vlm_ledger_two_clients_one_store_never_exceed_the_budget(posix_store: S
         try:
             leds[i % 2].admit(b, f"r{i}", "request")
             return True
-        except BudgetExhausted:
+        except (BudgetExhausted, LedgerError):
             return False
 
     with ThreadPoolExecutor(20) as pool:
@@ -209,7 +209,82 @@ def test_vlm_ledger_failed_removal_keeps_the_count_high(root: Path) -> None:
     store.fail_delete = True
     with pytest.raises(BudgetExhausted):
         led.admit(b, "r1", "request")
-    assert led.count(b) == 2
+    assert led.count(b) == 2  # no second try after a failed removal: it would only leak another object
+
+
+def test_vlm_ledger_contention_is_retried_and_the_budget_is_not_declared_spent(root: Path) -> None:
+    """P3-2: objects of requests that are being refused at this moment must not make a false `BudgetExhausted`.
+    Three phantom objects stand for three in-flight racers; they vanish when the first refusal removes its object."""
+    store = _PhantomStore(phantoms=3, rounds=1)
+    slept: list[float] = []
+    led = CallLedger(store, "vlm-budget", sleep=slept.append)
+    b = backend_of(root, 2, retries_max=2, backoff_s=0.5, jitter=0.5)
+    admission = led.admit(b, "r0", "request")
+    assert admission.count == 1 and store.refusals == 1  # the first try was refused, the second admitted
+    assert (
+        len(slept) == 1 and 0.5 <= slept[0] <= 0.75
+    )  # backoff_s * attempt * (1 + jitter * spread), spread in [0, 1)
+    assert led.count(b) == 1
+
+
+def test_vlm_ledger_full_ledger_is_budget_exhausted_after_the_last_try_with_a_truthful_count(
+    root: Path,
+) -> None:
+    store = _FlakyStore()
+    led = CallLedger(store, "vlm-budget", sleep=lambda s: None)
+    b = backend_of(root, 2, retries_max=2)
+    led.admit(b, "r0", "request")
+    led.admit(b, "r1", "request")
+    with pytest.raises(BudgetExhausted, match=r"at least 2 calls were found"):
+        led.admit(b, "r2", "request")
+    assert led.count(b) == 2 and len(store.objects) == 2  # every refused try removed its own object
+
+
+def test_vlm_ledger_lost_contention_with_room_left_is_a_ledger_error_not_budget_exhausted(root: Path) -> None:
+    """Every try sees phantoms right after its write, none after its own removal: room is left, so the budget is not
+    declared spent; nothing is sent and nothing is spent."""
+    store = _PhantomStore(phantoms=3)
+    led = CallLedger(store, "vlm-budget", sleep=lambda s: None)
+    b = backend_of(root, 2, retries_max=1)
+    with pytest.raises(LedgerError, match=r"stayed contended after 2 admission tries"):
+        led.admit(b, "r0", "request")
+    assert store.refusals == 2
+
+
+class _PhantomStore:
+    """A ledger store whose listing right after a write shows `phantoms` extra objects: in-flight requests of other
+    processes that are about to be refused and remove their objects. Only that first listing of a try shows them;
+    the listing after the own removal does not. `rounds` limits how many tries see them (None: every try)."""
+
+    def __init__(self, phantoms: int, rounds: int | None = None) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.phantoms = phantoms
+        self.rounds = rounds
+        self.refusals = 0
+        self._fresh = False
+        self._writes = 0
+
+    def write_new(self, key: str, data: bytes) -> None:
+        self.objects[key] = data
+        self._writes += 1
+        self._fresh = True
+
+    def list_keys(self, prefix: str) -> Any:
+        real = [k for k in sorted(self.objects) if k.startswith(prefix + "/")]
+        show = self._fresh and (self.rounds is None or self._writes <= self.rounds)
+        self._fresh = False
+        ghosts = [f"{prefix}/{i:032x}" for i in range(self.phantoms)] if show else []
+        return iter(real + ghosts)
+
+    def delete(self, key: str) -> None:
+        self.objects.pop(key, None)
+        self.refusals += 1
+
+    def read(self, key: str) -> bytes | None:
+        return self.objects.get(key)
+
+    def require_atomic_commit(self) -> None:
+        return None
 
 
 class _FlakyStore:

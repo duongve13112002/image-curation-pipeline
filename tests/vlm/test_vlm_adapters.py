@@ -15,15 +15,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from doubles import STRUCTURED_OK, anthropic_reply, gemini_reply, openai_reply
 from hypothesis import given
 from hypothesis import strategies as st
-from vlm_helpers import DictConfig, dict_config, image_bytes
 
 from curation.vlm import ImageTransportUnsupported, MalformedResponse, VlmConfigError, VlmSettings
 from curation.vlm.adapters import get_adapter
 from curation.vlm.adapters.base import FIELDS, BuildInput, named_field
 from curation.vlm.images import prepare_image
+from doubles import STRUCTURED_OK, anthropic_reply, gemini_reply, openai_reply
+from vlm_helpers import DictConfig, dict_config, image_bytes
 
 _BASE: dict[tuple[str, str], dict[str, Any]] = {}
 IMG = image_bytes((64, 32), "PNG")
@@ -402,7 +402,7 @@ def requested(inp: BuildInput, field: str) -> bool:
         return value is not None and not (key == "stop" and not value)
     if group == "logprobs":
         v = r.logprobs
-        return (
+        return bool(
             lr
             and {
                 "enabled": True,
@@ -412,9 +412,9 @@ def requested(inp: BuildInput, field: str) -> bool:
             }[key]
         )
     if field == "reasoning.mode":
-        return r.reasoning["mode"] != "auto"
+        return bool(r.reasoning["mode"] != "auto")
     if field == "reasoning.effort":
-        return r.reasoning["effort"] != "backend_default"
+        return bool(r.reasoning["effort"] != "backend_default")
     if field == "reasoning.budget_tokens":
         return r.reasoning["budget_tokens"] is not None
     if field == "output.format":
@@ -637,7 +637,8 @@ def test_vlm_adapter_anthropic_parse() -> None:
         ]
     }
     assert ad.parse(mixed).text == "ab"
-    for bad in ([], {}, {"content": "x"}):
+    bad_bodies: list[Any] = [[], {}, {"content": "x"}]
+    for bad in bad_bodies:
         with pytest.raises(MalformedResponse):
             ad.parse(bad)
 
@@ -659,24 +660,32 @@ def test_vlm_adapter_gemini_parse_both_topcandidates_nestings_and_blocks() -> No
         {"candidates": [{"content": {"parts": [{"text": "thinking...", "thought": True}, {"text": "A"}]}}]}
     )
     assert thought.text == "A"
-    for bad in (
+    bad_bodies: list[Any] = [
         [],
         {},
         {"candidates": ["x"]},
         {"candidates": [{"content": {"parts": "x"}}]},
         {"candidates": [{"logprobsResult": {"chosenCandidates": [{"token": "A", "logProbability": 3.0}]}}]},
-    ):
+    ]
+    for bad in bad_bodies:
         with pytest.raises(MalformedResponse):
             ad.parse(bad)
 
 
+HUGE = 10**400  # a JSON integer larger than any float: `math.isnan` and `float()` raise OverflowError on it
 json_values = st.recursive(
-    st.none() | st.booleans() | st.integers() | st.floats(allow_nan=False) | st.text(max_size=8),
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.sampled_from([HUGE, -HUGE])
+    | st.floats(allow_nan=False)
+    | st.text(max_size=8),
     lambda children: (
         st.lists(children, max_size=4) | st.dictionaries(st.text(max_size=8), children, max_size=4)
     ),
     max_leaves=25,
 )
+_TEXT_BLOCK = {"type": "text", "text": "C"}
 json_like_answers = st.one_of(
     json_values,
     st.fixed_dictionaries(
@@ -686,13 +695,57 @@ json_like_answers = st.one_of(
             )
         }
     ),
+    # every provider value that is compared or used as a key, of any JSON type, inside an otherwise valid answer
+    # (P2-2: an unhashable `finishReason` raised TypeError in the Gemini parser)
+    st.fixed_dictionaries(
+        {
+            "choices": st.lists(
+                st.fixed_dictionaries(
+                    {
+                        "finish_reason": json_values,
+                        "message": st.fixed_dictionaries(
+                            {"content": json_values, "refusal": json_values, "role": json_values}
+                        ),
+                        "logprobs": json_values,
+                    }
+                ),
+                min_size=1,
+                max_size=2,
+            ),
+            "usage": json_values,
+        }
+    ),
     st.fixed_dictionaries({"content": json_values, "stop_reason": json_values}),
+    st.fixed_dictionaries(
+        {
+            "content": st.lists(st.just(_TEXT_BLOCK) | json_values, max_size=3),
+            "stop_reason": json_values,
+            "usage": json_values,
+        }
+    ),
     st.fixed_dictionaries(
         {
             "candidates": st.lists(
                 st.fixed_dictionaries({"content": json_values, "logprobsResult": json_values}), max_size=2
             ),
             "promptFeedback": json_values,
+        }
+    ),
+    st.fixed_dictionaries(
+        {
+            "candidates": st.lists(
+                st.fixed_dictionaries(
+                    {
+                        "content": st.just({"parts": [{"text": "C"}]}) | json_values,
+                        "finishReason": json_values,
+                        "logprobsResult": json_values,
+                    }
+                ),
+                min_size=1,
+                max_size=2,
+            ),
+            "promptFeedback": json_values,
+            "usageMetadata": json_values,
         }
     ),
 )
@@ -706,6 +759,178 @@ def test_vlm_adapter_parsers_raise_only_malformed_response_property(provider: st
         get_adapter(provider).parse(doc)
     except MalformedResponse:
         pass
+
+
+@pytest.mark.parametrize(
+    ("provider", "doc"),
+    [
+        ("gemini", {"candidates": [{"content": {"parts": [{"text": "C"}]}, "finishReason": ["SAFETY"]}]}),
+        ("gemini", {"candidates": [{"content": {"parts": [{"text": "C"}]}, "finishReason": {"x": 1}}]}),
+        ("gemini", {"promptFeedback": {"blockReason": ["OTHER"]}}),
+        ("anthropic", {"content": [{"type": "text", "text": "C"}], "stop_reason": ["refusal"]}),
+        ("openai_compatible", {"choices": [{"message": {"content": "C"}, "finish_reason": ["stop"]}]}),
+        (
+            "openai_compatible",
+            {
+                "choices": [
+                    {
+                        "message": {"content": "C"},
+                        "logprobs": {"content": [{"token": "A", "logprob": HUGE}]},
+                    }
+                ]
+            },
+        ),
+    ],
+)
+def test_vlm_adapter_unhashable_or_huge_provider_values_are_a_named_outcome_not_a_type_error(
+    provider: str, doc: Any
+) -> None:
+    """P2-2 and its class: a provider value of the wrong JSON type is read as 'not the documented shape' or ignored."""
+    try:
+        parsed = get_adapter(provider).parse(doc)
+    except MalformedResponse:
+        return
+    assert parsed.text in ("C", None)
+
+
+def full_request(root: Path, **kw: Any) -> Any:
+    inp = make_input(root, **kw)
+    return get_adapter(inp.backend.provider).build(inp)
+
+
+# ---- extra_body: deep merge, warned overrides, refused removals (P2-3) ------------------------------------------------------
+
+
+def test_vlm_adapter_extra_body_is_merged_key_by_key_never_replacing_what_was_built(root: Path) -> None:
+    """The reviewer's reproductions: a Gemini field inside `generationConfig` used to remove `maxOutputTokens`,
+    `logprobs` and the thinking switch; a `chat_template_kwargs` flag used to remove `enable_thinking`."""
+    gem = full_request(
+        root,
+        backend="cloud_gemini",
+        extra={"extra_body": {"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_LOW"}}},
+    )
+    cfg = gem.body["generationConfig"]
+    assert cfg["mediaResolution"] == "MEDIA_RESOLUTION_LOW"
+    assert cfg["maxOutputTokens"] == 1 and cfg["thinkingConfig"] == {"thinkingBudget": 0}
+    assert cfg["responseLogprobs"] is True and cfg["logprobs"] == 20 and gem.overridden == {}
+    llama = full_request(
+        root, dialect="llama_server", extra={"extra_body": {"chat_template_kwargs": {"other_flag": True}}}
+    )
+    assert llama.body["chat_template_kwargs"] == {"enable_thinking": False, "other_flag": True}
+    assert llama.overridden == {}
+    claude = full_request(
+        root,
+        backend="cloud_claude",
+        mode="structured_answer",
+        output_format="json_schema",
+        logprobs=False,
+        max_tokens=128,
+        extra={"extra_body": {"output_config": {"effort": "low"}, "metadata": {"user_id": "u"}}},
+    )
+    assert claude.body["output_config"]["format"]["type"] == "json_schema"
+    assert claude.body["output_config"]["effort"] == "low" and claude.body["metadata"] == {"user_id": "u"}
+    assert claude.body["thinking"] == {"type": "disabled"} and claude.overridden == {}
+
+
+@pytest.mark.parametrize(
+    ("kw", "path", "wire_path", "value"),
+    [
+        (
+            {"backend": "cloud_gemini"},
+            "generationConfig.temperature",
+            ("generationConfig", "temperature"),
+            0.9,
+        ),
+        ({"dialect": "llama_server"}, "temperature", ("temperature",), 0.9),
+        ({"backend": "cloud_claude", "max_tokens": 128}, "temperature", ("temperature",), 0.9),
+    ],
+)
+def test_vlm_adapter_an_override_of_a_built_field_is_kept_and_named_in_a_warning_entry(
+    root: Path, kw: dict[str, Any], path: str, wire_path: tuple[str, ...], value: float
+) -> None:
+    backend = kw.get("backend", "main")
+    nested: Any = value
+    for key in reversed(wire_path):
+        nested = {key: nested}
+    request = full_request(root, extra={"extra_body": nested}, **kw)
+    node: Any = request.body
+    for key in wire_path:
+        node = node[key]
+    assert node == value  # the profile wins (contracts/vlm-request.md rule 2) ...
+    (profile_field, what) = next(iter(request.overridden.items()))
+    assert profile_field == f"vlm.backends.{backend}.extra_body.{path}"  # ... and the warning names its field
+    assert "sampling.temperature" in what and len(request.overridden) == 1
+
+
+@pytest.mark.parametrize(
+    ("kw", "extra_body", "why"),
+    [
+        ({"dialect": "llama_server"}, {"chat_template_kwargs": {"enable_thinking": True}}, "reasoning.mode"),
+        ({"dialect": "llama_server"}, {"chat_template_kwargs": 5}, "reasoning.mode"),
+        ({"dialect": "llama_server"}, {"max_tokens": 99}, "max_tokens"),
+        ({"dialect": "llama_server"}, {"model": "other"}, "model"),
+        ({"dialect": "llama_server"}, {"messages": []}, "messages"),
+        ({"dialect": "openai_generic"}, {"reasoning_effort": "high"}, "reasoning.mode"),
+        (
+            {"backend": "cloud_claude", "max_tokens": 128},
+            {"thinking": {"type": "adaptive"}},
+            "reasoning.mode",
+        ),
+        ({"backend": "cloud_claude", "max_tokens": 128}, {"thinking": None}, "reasoning.mode"),
+        ({"backend": "cloud_claude", "max_tokens": 128}, {"max_tokens": 5}, "max_tokens"),
+        ({"backend": "cloud_claude", "max_tokens": 128}, {"model": "x"}, "model"),
+        ({"backend": "cloud_gemini"}, {"generationConfig": 5}, "required field"),
+        (
+            {"backend": "cloud_gemini"},
+            {"generationConfig": {"thinkingConfig": {"thinkingBudget": 1000}}},
+            "reasoning.mode",
+        ),
+        ({"backend": "cloud_gemini"}, {"generationConfig": {"maxOutputTokens": 9}}, "max_tokens"),
+        ({"backend": "cloud_gemini"}, {"contents": []}, "contents"),
+    ],
+)
+def test_vlm_adapter_an_override_that_removes_or_changes_a_required_field_is_refused(
+    root: Path, kw: dict[str, Any], extra_body: dict[str, Any], why: str
+) -> None:
+    """The thinking-off switch, `max_tokens`, the model and the messages: a request without them means something
+    else (R-006), so the build refuses and names the profile field."""
+    with pytest.raises(VlmConfigError, match=rf"extra_body.*{why}"):
+        full_request(root, extra={"extra_body": extra_body}, **kw)
+
+
+def test_vlm_adapter_the_thinking_switch_may_be_changed_while_reasoning_is_not_off(root: Path) -> None:
+    """Only a switch the request needs is guarded: with `reasoning.mode: on` the field is not required."""
+    request = full_request(
+        root,
+        dialect="llama_server",
+        role={"reasoning.mode": "on"},
+        extra={"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
+    )
+    assert request.body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert list(request.overridden) == ["vlm.backends.main.extra_body.chat_template_kwargs.enable_thinking"]
+
+
+def test_vlm_adapter_an_extra_header_that_names_a_default_one_replaces_it_once_and_is_named(
+    root: Path,
+) -> None:
+    request = full_request(
+        root,
+        dialect="llama_server",
+        extra={"extra_headers": {"Content-Type": "application/x-test", "x-a": "b"}},
+    )
+    names = [k.lower() for k in request.headers]
+    assert names.count("content-type") == 1 and request.headers["Content-Type"] == "application/x-test"
+    assert request.headers["accept"] == "application/json" and request.headers["x-a"] == "b"
+    assert list(request.overridden) == ["vlm.backends.main.extra_headers.Content-Type"]
+
+
+def test_vlm_adapter_anthropic_thinking_off_value_comes_from_the_profile(root: Path) -> None:
+    """P3-5: Haiku 5.5 takes `disabled`, Sonnet 5.5 needs `between_tools` (N127): the value is the user's."""
+    for wire in ({"type": "disabled"}, {"type": "between_tools"}, {"type": "x", "extra": "y"}):
+        body, _ = anthropic_built(root, extra={"thinking_off_wire": wire})
+        assert body["thinking"] == wire and body["thinking"] is not wire
+    body, _ = anthropic_built(root, role={"reasoning.mode": "on"})
+    assert body["thinking"] == {"type": "adaptive"}  # the off value is only used while thinking is off
 
 
 # ---- 400 bodies: which field is named -------------------------------------------------------------------------------------

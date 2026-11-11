@@ -121,7 +121,7 @@ def _budget(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "provider_fields",
-    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect (decision 59, T-012a)",
+    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; an anthropic backend needs thinking_off_wire and no other provider may set it (decision 59, T-012a)",
 )
 def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     backends = g(v, "vlm.backends")
@@ -154,6 +154,22 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 "cross",
                 f"vlm.backends.{name}.dialect",
                 f"the {provider} provider has no dialect: use null",
+            )
+        # T-012a fix round 1: only the Anthropic API has the `thinking` object whose off value depends on the model
+        wire = b.get("thinking_off_wire")
+        if provider == "anthropic" and wire is None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.thinking_off_wire",
+                "the anthropic provider needs the wire object that turns thinking off for its model (N127)",
+            )
+        if provider in ("openai_compatible", "gemini") and wire is not None:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.thinking_off_wire",
+                f"the {provider} provider has no thinking object: use null",
             )
 
 

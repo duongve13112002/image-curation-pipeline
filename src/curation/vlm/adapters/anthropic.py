@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 from typing import Any
 
-from ..errors import MalformedResponse
+from ..errors import MalformedResponse, VlmConfigError
 from ..settings import BackendSettings
 from ..transport import AuthScheme
 from .base import (
@@ -21,6 +21,7 @@ from .base import (
     Mapper,
     ParsedResponse,
     map_sampling,
+    merge_extra_body,
     merged_headers,
 )
 
@@ -96,9 +97,9 @@ class AnthropicAdapter:
         self._output(m, inp, output_config)
         if output_config:
             body["output_config"] = output_config
-        body.update(backend.extra_body)
+        overridden = merge_extra_body(body, backend, m, fixed=(("model",), ("messages",)))
         m.finish()
-        headers = merged_headers({"content-type": "application/json"}, backend.extra_headers)
+        headers = merged_headers({"content-type": "application/json"}, backend, overridden)
         return BuiltRequest(
             body=body,
             headers=headers,
@@ -106,6 +107,7 @@ class AnthropicAdapter:
             required_fields=frozenset(m.required),
             dropped=m.dropped,
             auth=self.auth(backend),
+            overridden=overridden,
         )
 
     def _reasoning(
@@ -114,13 +116,20 @@ class AnthropicAdapter:
         r = inp.role.reasoning
         mode, effort, budget = r["mode"], r["effort"], r["budget_tokens"]
         if mode == "off":
-            # "disabled" is what the documented errors page says Haiku 5.5 accepts; Sonnet 5.5 needs "between_tools"
-            # and other models cannot turn thinking off (N127): a backend-specific value goes in extra_body.
+            # The off value depends on the model (N127: Haiku 5.5 takes `disabled`, Sonnet 5.5 `between_tools`, the
+            # others cannot turn thinking off), so it is a profile value, never typed here (design choice B).
+            wire = inp.backend.thinking_off_wire
+            if not wire:
+                raise VlmConfigError(
+                    f"vlm.backends.{inp.backend.name}.thinking_off_wire: needed while reasoning.mode is off"
+                )
             if m.use("reasoning.mode", "thinking", required=True):  # thinking off is never dropped
-                body["thinking"] = {"type": "disabled"}
+                body["thinking"] = dict(wire)
         elif mode == "on":
             if m.use("reasoning.mode", "thinking"):
-                if budget is not None and m.use("reasoning.budget_tokens", "budget_tokens"):
+                if budget is not None and m.use(
+                    "reasoning.budget_tokens", "budget_tokens", path=("thinking", "budget_tokens")
+                ):
                     body["thinking"] = {"type": "enabled", "budget_tokens": budget}
                 else:
                     body["thinking"] = {"type": "adaptive"}
@@ -132,7 +141,7 @@ class AnthropicAdapter:
             m.unsupported("reasoning.effort", "ignored while thinking is off")
         elif effort not in EFFORT_LEVELS:
             m.unsupported("reasoning.effort", "not an output_config.effort level of the Messages API (N127)")
-        elif m.use("reasoning.effort", "output_config.effort"):
+        elif m.use("reasoning.effort", "output_config.effort", path=("output_config", "effort")):
             output_config["effort"] = effort
         if budget is None:
             m.skip("reasoning.budget_tokens")
@@ -154,7 +163,7 @@ class AnthropicAdapter:
             )
         else:
             assert inp.schema is not None
-            if m.use("output.format", "output_config.format"):
+            if m.use("output.format", "output_config.format", path=("output_config", "format")):
                 output_config["format"] = {"type": "json_schema", "schema": dict(inp.schema)}
         if inp.role.output["strict"]:
             m.unsupported(

@@ -25,6 +25,7 @@ from .base import (
     Mapper,
     ParsedResponse,
     map_sampling,
+    merge_extra_body,
     merged_headers,
 )
 
@@ -67,7 +68,9 @@ class GeminiAdapter:
             )
         parts.append({"text": inp.prompt_text})
         gen: dict[str, Any] = {}
-        if m.use("max_tokens", "maxOutputTokens", required=True):
+        if m.use(
+            "max_tokens", "maxOutputTokens", required=True, path=("generationConfig", "maxOutputTokens")
+        ):
             gen["maxOutputTokens"] = inp.max_tokens
         map_sampling(
             m,
@@ -85,14 +88,15 @@ class GeminiAdapter:
                 "stop": "stopSequences",
             },
             "not a generationConfig field of the Gemini API (N128)",
+            prefix=("generationConfig",),
         )
         self._logprobs(m, inp, gen)
         self._reasoning(m, inp, gen)
         self._output(m, inp, gen)
         body: dict[str, Any] = {"contents": [{"role": "user", "parts": parts}], "generationConfig": gen}
-        body.update(backend.extra_body)
+        overridden = merge_extra_body(body, backend, m, fixed=(("contents",),))
         m.finish()
-        headers = merged_headers({"content-type": "application/json"}, backend.extra_headers)
+        headers = merged_headers({"content-type": "application/json"}, backend, overridden)
         return BuiltRequest(
             body=body,
             headers=headers,
@@ -100,6 +104,7 @@ class GeminiAdapter:
             required_fields=frozenset(m.required),
             dropped=m.dropped,
             auth=self.auth(backend),
+            overridden=overridden,
         )
 
     def _logprobs(self, m: Mapper, inp: BuildInput, gen: dict[str, Any]) -> None:
@@ -108,10 +113,10 @@ class GeminiAdapter:
             for name in ("enabled", "top_n", "mode", "answer_tokens_only"):
                 m.skip(f"logprobs.{name}")
             return
-        if m.use("logprobs.enabled", "responseLogprobs"):
+        if m.use("logprobs.enabled", "responseLogprobs", path=("generationConfig", "responseLogprobs")):
             gen["responseLogprobs"] = True
         if lp["top_n"] > 0:
-            if m.use("logprobs.top_n", "logprobs"):
+            if m.use("logprobs.top_n", "logprobs", path=("generationConfig", "logprobs")):
                 gen["logprobs"] = lp["top_n"]
         else:
             m.skip("logprobs.top_n")
@@ -132,7 +137,12 @@ class GeminiAdapter:
         thinking: dict[str, Any] = {}
         if mode == "off":
             # assumption (N128): a zero budget turns thinking off on the models that allow it
-            if m.use("reasoning.mode", "thinkingBudget", required=True):  # thinking off is never dropped
+            if m.use(  # thinking off is never dropped
+                "reasoning.mode",
+                "thinkingBudget",
+                required=True,
+                path=("generationConfig", "thinkingConfig", "thinkingBudget"),
+            ):
                 thinking["thinkingBudget"] = 0
         elif mode == "on":
             m.unsupported(
@@ -149,7 +159,9 @@ class GeminiAdapter:
             m.unsupported("reasoning.effort", "not a thinkingLevel of the Gemini API (N128)")
         elif budget is not None:
             m.unsupported("reasoning.effort", "a thinking budget is given; the API takes a level or a budget")
-        elif m.use("reasoning.effort", "thinkingLevel"):
+        elif m.use(
+            "reasoning.effort", "thinkingLevel", path=("generationConfig", "thinkingConfig", "thinkingLevel")
+        ):
             thinking["thinkingLevel"] = THINKING_LEVELS[effort]
         if budget is None:
             m.skip("reasoning.budget_tokens")
@@ -157,7 +169,11 @@ class GeminiAdapter:
             m.unsupported(
                 "reasoning.budget_tokens", "a thinking budget applies only while reasoning.mode is not off"
             )
-        elif m.use("reasoning.budget_tokens", "thinkingBudget"):
+        elif m.use(
+            "reasoning.budget_tokens",
+            "thinkingBudget",
+            path=("generationConfig", "thinkingConfig", "thinkingBudget"),
+        ):
             thinking["thinkingBudget"] = budget
         if thinking:
             gen["thinkingConfig"] = thinking
@@ -168,7 +184,7 @@ class GeminiAdapter:
             m.skip("output.format")
             m.skip("output.strict")
             return
-        if m.use("output.format", "responseMimeType"):
+        if m.use("output.format", "responseMimeType", path=("generationConfig", "responseMimeType")):
             gen["responseMimeType"] = "application/json"
             if fmt == "json_schema":
                 assert inp.schema is not None
@@ -188,7 +204,7 @@ class GeminiAdapter:
         if not isinstance(candidates, list) or not candidates:
             if block:
                 return ParsedResponse(
-                    None, True, str(block), None, None, usage if isinstance(usage, dict) else None
+                    None, True, _reason(block), None, None, usage if isinstance(usage, dict) else None
                 )
             raise MalformedResponse("the answer has no candidates")
         cand = candidates[0]
@@ -196,8 +212,11 @@ class GeminiAdapter:
             raise MalformedResponse("the first candidate is not an object")
         text = _candidate_text(cand)
         finish = cand.get("finishReason")
-        refused = bool(block) or (finish in REFUSAL_FINISH and not text)
-        reason = str(block) if block else (str(finish) if refused else None)
+        # a provider value is type-checked before it is used as a key or compared: `finishReason` may be any JSON
+        # type in a malformed answer (an unhashable list raised `TypeError` here: P2-2)
+        declined = isinstance(finish, str) and finish in REFUSAL_FINISH and not text
+        refused = bool(block) or declined
+        reason = _reason(block) if block else (finish if declined and isinstance(finish, str) else None)
         first, entries = _first_token(cand.get("logprobsResult"))
         return ParsedResponse(
             text=text,
@@ -207,6 +226,11 @@ class GeminiAdapter:
             entries=entries,
             usage=usage if isinstance(usage, dict) else None,
         )
+
+
+def _reason(block: Any) -> str:
+    """The block reason as text: a string as given, any other JSON value only by its type (no provider data)."""
+    return block if isinstance(block, str) else f"a {type(block).__name__} block reason"
 
 
 def _candidate_text(cand: dict[str, Any]) -> str | None:

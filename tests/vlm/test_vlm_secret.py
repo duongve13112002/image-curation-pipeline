@@ -11,11 +11,12 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from vlm_helpers import write_key
 
+from curation import fspath
 from curation.vlm import CredentialError
-from curation.vlm.secret import MAX_KEY_FILE_BYTES, REDACTED, Secret, read_key_file, scrub
+from curation.vlm.secret import MAX_KEY_FILE_BYTES, REDACTED, Secret, read_key_file, redact_cut, scrub
 from storage_helpers import make_dir_link, make_file_link
+from vlm_helpers import write_key
 
 KEY = "sk-DUMMY-0123456789abcdef"
 
@@ -135,3 +136,58 @@ def test_vlm_secret_reader_never_changes_the_key_file(root: Path) -> None:
     read(root)
     assert (path.stat().st_mtime_ns, path.read_bytes()) == before
     assert os.listdir(path.parent) == ["p.key"]
+
+
+@given(
+    key=st.text(alphabet="KLMN0123456789-", min_size=4, max_size=30),
+    before=st.text(alphabet="abc xyz.", max_size=300),
+    after=st.text(alphabet="abc xyz.", max_size=300),
+    limit=st.integers(min_value=1, max_value=250),
+    echoed=st.integers(min_value=0, max_value=30),
+)
+def test_vlm_secret_redact_cut_never_leaves_the_key_or_the_start_of_it_property(
+    key: str, before: str, after: str, limit: int, echoed: int
+) -> None:
+    """P1-1: whatever the offset of the key (or of the start of it) in a provider text, the cut text holds neither.
+
+    The key alphabet and the text alphabet are disjoint, so every key character in the result is the key's own."""
+    secret = Secret(key)
+    text = before + key[: max(1, echoed)] + after if echoed else before + key + after
+    out = redact_cut(text, secret, limit)
+    assert len(out) <= limit and key not in out
+    assert not any(out.endswith(key[:size]) for size in range(1, len(key)))
+    assert redact_cut(text, None, limit) == text[:limit]
+
+
+def test_vlm_secret_a_link_swapped_after_the_check_is_refused(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P4 TOCTOU: the path resolved again after the open must be the same file, still under `.secrets/`."""
+    write_key(root, ".secrets/p.key", KEY)
+    elsewhere = tmp_path / "other.key"
+    elsewhere.write_text(KEY, encoding="utf-8")
+    real = fspath.resolve
+    calls = {"n": 0}
+
+    def swapped(path: Path) -> Path:
+        done: Path = real(path)
+        if done.name == "p.key":
+            calls["n"] += 1
+            if calls["n"] > 1:  # the first resolve is the check; later ones see the swapped link
+                return real(elsewhere)
+        return done
+
+    monkeypatch.setattr(fspath, "resolve", swapped)
+    with pytest.raises(CredentialError, match="under .secrets/") as err:
+        read(root)
+    assert KEY not in str(err.value) and calls["n"] == 2
+
+
+def test_vlm_secret_a_different_file_behind_the_same_name_is_refused(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The opened handle must be the file the path names now (replaced between the check and the open)."""
+    write_key(root, ".secrets/p.key", KEY)
+    monkeypatch.setattr(os.path, "samestat", lambda a, b: False)
+    with pytest.raises(CredentialError, match="under .secrets/"):
+        read(root)

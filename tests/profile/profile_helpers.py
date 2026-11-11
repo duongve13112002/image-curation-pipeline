@@ -137,6 +137,10 @@ for _backend in ("cloud_claude", "cloud_gemini"):
     READY_VALUES[f"vlm.backends.{_backend}.retries.max"] = 2
     READY_VALUES[f"vlm.backends.{_backend}.retries.backoff_s"] = 1.0
     READY_VALUES[f"vlm.backends.{_backend}.structured_max_tokens"] = 128
+for _backend in ("main", "cloud_claude", "cloud_gemini"):  # T-012a fix round 1
+    READY_VALUES[f"vlm.backends.{_backend}.retries.max_retry_after_s"] = 30
+    READY_VALUES[f"vlm.backends.{_backend}.retries.jitter"] = 0.25
+READY_VALUES["vlm.backends.cloud_claude.thinking_off_wire"] = {"type": "disabled"}
 
 
 def deep_merge(base: Any, over: Any) -> Any:

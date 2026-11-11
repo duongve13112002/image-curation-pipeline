@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import io
+import itertools
 import logging
 import re
 import threading
@@ -18,9 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from doubles import STRUCTURED_OK, Double, Received, Reply, anthropic_reply, gemini_reply, openai_reply
 from PIL import Image
-from vlm_helpers import DUMMY_KEYS, FOUR, LETTERS, image_bytes, make_profile, write_key
 
 from curation.storage import Storage
 from curation.vlm import (
@@ -33,6 +32,7 @@ from curation.vlm import (
     ProviderRejected,
     ProviderUnavailable,
     QuotaExhausted,
+    UnexpectedFailure,
     VlmClient,
     VlmConfigError,
     VlmRequest,
@@ -41,13 +41,17 @@ from curation.vlm import (
 )
 from curation.vlm.ledger import CallLedger, ProbeRecord, StorageLedgerStore
 from curation.vlm.types import (
+    MODE_FIRST_TOKEN,
     NON_LETTER_FIRST_TOKEN,
     OK,
+    PARAM_OVERRIDDEN,
     PARAM_UNSUPPORTED,
     REFUSED,
     SCHEMA_INVALID,
     SCORING_FALLBACK,
 )
+from doubles import STRUCTURED_OK, Double, Received, Reply, anthropic_reply, gemini_reply, openai_reply
+from vlm_helpers import DUMMY_KEYS, FOUR, LETTERS, image_bytes, make_profile, write_key
 
 KEY = "sk-DUMMY-client-4242"
 IMG = image_bytes((64, 32), "PNG")
@@ -70,12 +74,12 @@ def req(
 class Rig:
     """One profile, one storage layer, one client; the sleeps the client asked for are recorded, never slept."""
 
-    def __init__(self, root: Path, store: Storage, **profile_args: Any) -> None:
+    def __init__(
+        self, root: Path, store: Storage, *, roles: tuple[str, ...] = ("scorer",), **profile_args: Any
+    ) -> None:
         self.root, self.store = root, store
         self.sleeps: list[float] = []
-        self.settings: VlmSettings = VlmSettings.from_config(
-            make_profile(root, **profile_args), root, ("scorer",)
-        )
+        self.settings: VlmSettings = VlmSettings.from_config(make_profile(root, **profile_args), root, roles)
         self.client = self.new_client()
 
     def new_client(self) -> VlmClient:
@@ -136,7 +140,10 @@ def result_of(out: Outcome) -> VlmResult:
 
 def tweak_backend(backend: str, **values: Any) -> Callable[[dict[str, Any]], None]:
     def apply(data: dict[str, Any]) -> None:
-        data["vlm"]["backends"][backend].update(values)
+        target = data["vlm"]["backends"][backend]
+        for key, value in values.items():
+            # `retries` is a block: a test names the keys it changes and keeps the helper's other values
+            target[key] = {**target[key], **value} if key == "retries" else value
 
     return apply
 
@@ -404,19 +411,98 @@ def test_vlm_client_retries_stop_at_the_configured_maximum(
     d = make_double(lambda r: Reply(status, {"error": {"message": "slow down"}}))
     rig = main_rig(rigs, root, posix_store, d)  # retries.max 2
     out = rig.one()
-    assert isinstance(out.error, error) and out.error.attempts == 3 and d.count == 3 and rig.spent() == 3  # type: ignore[attr-defined]
+    assert isinstance(out.error, error) and getattr(out.error, "attempts", None) == 3
+    assert d.count == 3 and rig.spent() == 3
 
 
-def test_vlm_client_retry_after_is_honoured_but_never_longer_than_one_request_may_take(
+def test_vlm_client_retry_after_is_honoured_up_to_the_profile_limit(
     rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
     d = make_double(OK_LLAMA)
-    d.script.extend([Reply(429, {}, {"retry-after": "2"}), Reply(429, {}, {"retry-after": "1000"})])
+    d.script.extend([Reply(429, {}, {"retry-after": "2"}), Reply(429, {}, {"retry-after": "20"})])
     rig = main_rig(
         rigs, root, posix_store, d, tweak=tweak_backend("main", retries={"max": 2, "backoff_s": 0.5})
     )
     result_of(rig.one())
-    assert rig.sleeps == [2.0, 5.0]  # timeout_s is 5 in the test profile
+    assert rig.sleeps == [2.0, 20.0]  # longer than timeout_s (5) and still waited in full: the limit is 30
+
+
+@pytest.mark.parametrize(("status", "error"), [(429, QuotaExhausted), (503, ProviderUnavailable)])
+def test_vlm_client_retry_after_above_the_profile_limit_gives_up_without_another_send(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    status: int,
+    error: type,
+) -> None:
+    """P3-4: waiting less would send an early retry, which is another counted call."""
+    d = make_double(OK_LLAMA)
+    d.script.append(Reply(status, {"error": {"message": "later"}}, {"retry-after": "31"}))
+    rig = main_rig(rigs, root, posix_store, d, tweak=tweak_backend("main", retries={"max": 2}))
+    out = rig.one()
+    assert type(out.error) is error and "longer than retries.max_retry_after_s (30 s)" in str(out.error)
+    assert d.count == 1 and rig.spent() == 1 and rig.sleeps == [] and out.attempts_sent == 1
+    # the limit is a profile value: 31 s is fine when the profile allows 60
+    ok = make_double(OK_LLAMA)
+    ok.script.append(Reply(status, {}, {"retry-after": "31"}))
+    rig2 = main_rig(
+        rigs, root, posix_store, ok, tweak=tweak_backend("main", retries={"max": 2, "max_retry_after_s": 60})
+    )
+    result_of(rig2.one())
+    assert rig2.sleeps == [31.0]
+
+
+@pytest.mark.parametrize("retry_without_hint", [True, False])
+def test_vlm_client_a_429_without_retry_after_follows_the_profile(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    retry_without_hint: bool,
+) -> None:
+    d = make_double(OK_LLAMA)
+    d.script.append(Reply(429, {"error": {"message": "spend cap"}}))
+    rig = main_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        tweak=tweak_backend("main", retries={"retry_429_without_retry_after": retry_without_hint}),
+    )
+    out = rig.one()
+    if retry_without_hint:
+        assert result_of(out).attempts == 2 and d.count == 2
+    else:
+        assert isinstance(out.error, QuotaExhausted) and out.error.attempts == 1 and d.count == 1
+        assert "no Retry-After is final" in str(out.error) and rig.spent() == 1
+
+
+def test_vlm_client_backoff_jitter_is_spread_per_request_and_repeatable(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """The jitter is derived from the request id and the retry number: no random source, so a rerun waits the same."""
+    waits: dict[str, list[float]] = {}
+    for request_id in ("a", "b", "a"):
+        d = make_double(OK_LLAMA)
+        d.script.extend([Reply(503, {}), Reply(503, {})])
+        rig = main_rig(
+            rigs,
+            root,
+            posix_store,
+            d,
+            tweak=tweak_backend("main", retries={"max": 2, "backoff_s": 1.0, "jitter": 0.5}),
+        )
+        request = VlmRequest(
+            request_id=request_id, role="scorer", prompt_text="Which?", image=IMG, answer_letters=LETTERS
+        )
+        result_of(rig.one(request))
+        if request_id in waits:
+            assert rig.sleeps == waits[request_id]  # repeatable
+        waits[request_id] = rig.sleeps
+    first, second = waits["a"], waits["b"]
+    assert 1.0 <= first[0] < 1.5 and 2.0 <= first[1] < 3.0 and 1.0 <= second[0] < 1.5
+    assert first != second  # different requests wait differently
 
 
 def test_vlm_client_a_request_timeout_is_retried_then_named(
@@ -429,7 +515,9 @@ def test_vlm_client_a_request_timeout_is_retried_then_named(
         root,
         posix_store,
         d,
-        tweak=tweak_backend("main", timeout_s=0.3, retries={"max": 1, "backoff_s": 0.0}),
+        # the hanging answer can only be ended by the deadline; 1 s leaves a loopback connect ample time first, so
+        # the double always sees both requests (the count below)
+        tweak=tweak_backend("main", timeout_s=1.0, retries={"max": 1, "backoff_s": 0.0}),
     )
     out = rig.one()
     assert isinstance(out.error, ProviderUnavailable) and out.error.status is None and out.error.attempts == 2
@@ -542,10 +630,21 @@ def test_vlm_client_two_clients_on_one_storage_share_one_budget_while_running_to
 def test_vlm_client_requests_run_concurrently_up_to_the_backend_limit_and_no_more(
     rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
-    d = make_double(lambda r: Reply(200, openai_reply(FOUR), delay_s=0.15))
+    # No sleep and no wall-clock assertion: every request after the probe waits at a barrier for a partner, so two
+    # requests are in flight at the same moment on any machine, however slow; a client that sent them one by one
+    # would never fill the barrier (the wait is bounded by 30 s and then the test fails on the broken barrier).
+    pair = threading.Barrier(2, timeout=30)
+    calls = itertools.count()
+
+    def answer(r: Received) -> Reply:
+        if next(calls) > 0:  # the first request is the probe: it runs alone, before the rest
+            pair.wait()
+        return Reply(200, openai_reply(FOUR))
+
+    d = make_double(answer)
     rig = main_rig(rigs, root, posix_store, d, tweak=tweak_backend("main", max_concurrency=2))
-    out = rig.client.run([req(i) for i in range(8)])
-    assert all(o.sent and o.error is None for o in out) and d.count == 8
+    out = rig.client.run([req(i) for i in range(9)])  # the probe plus four pairs
+    assert all(o.sent and o.error is None for o in out) and d.count == 9
     assert d.max_in_flight == 2  # concurrent (not one by one) and never above max_concurrency
 
 
@@ -618,7 +717,8 @@ def test_vlm_client_answer_letters_come_from_the_caller_never_from_the_client(
     )  # refused before the probe, nothing counted
     two = rig.one(VlmRequest("y", "scorer", "Pick one", IMG, None, ("X", "Y")))  # any letters the prompt uses
     ft = result_of(two).first_token
-    assert ft is not None and ft.p == {"X": pytest.approx(0.6), "Y": pytest.approx(0.4)} and d.count == 1
+    assert ft is not None and ft.p is not None and set(ft.p) == {"X", "Y"} and d.count == 1
+    assert ft.p["X"] == pytest.approx(0.6) and ft.p["Y"] == pytest.approx(0.4)
 
 
 def test_vlm_client_a_failed_probe_stops_the_rest_of_its_role(
@@ -782,3 +882,326 @@ def test_vlm_client_runs_on_the_object_storage_backend_too(
     finally:
         resumed.close()
     assert isinstance(late.error, BudgetExhausted) and d.count == 3
+
+
+# ---- fix round 1: credentials at a cut, circuit breaker, unexpected failures, `sent`, merged profile values ------------------
+
+
+def echo_at(offset: int, echo: str) -> bytes:
+    """A plain-text (not JSON) provider body that holds the key, or the start of it, at `offset` characters."""
+    text = "x" * offset + (KEY if echo == "whole" else KEY[:12])
+    return text.encode()
+
+
+@pytest.mark.parametrize("echo", ["whole", "start"])
+@pytest.mark.parametrize("status", [400, 429])
+@pytest.mark.parametrize("offset", [0, 100, 185, 190, 199, 200, 201, 250])
+def test_vlm_client_a_key_echoed_at_the_error_text_cut_never_reaches_the_error(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    offset: int,
+    status: int,
+    echo: str,
+) -> None:
+    """P1-1: the text was cut to 200 characters BEFORE the scrub, so a key straddling the cut survived as a prefix."""
+    d = make_double(lambda r: Reply(status, echo_at(offset, echo)))
+    rig = claude_rig(rigs, root, posix_store, d, tweak=tweak_backend("cloud_claude", retries={"max": 0}))
+    out = rig.one()
+    assert isinstance(out.error, (ProviderRejected, QuotaExhausted)), repr(out.error)
+    text = all_text(out.error)
+    assert KEY not in text and KEY[:8] not in text and "sk-DUMM" not in text
+    assert not any(str(out.error).endswith(KEY[:size]) for size in range(1, len(KEY)))
+
+
+def test_vlm_client_the_key_is_scrubbed_from_a_refusal_reason_usage_and_first_token_entries(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """The class sweep: provider text that reaches a record (not only an error) is scrubbed too."""
+    reply = anthropic_reply(f"cannot help with {KEY}", stop_reason="refusal")
+    reply["usage"] = {"note": f"billed to {KEY}", "input_tokens": 7}
+    reply["stop_details"] = {"explanation": f"declined for {KEY}"}
+    d = make_double(lambda r: Reply(200, reply))
+    rig = claude_rig(rigs, root, posix_store, d)
+    out = rig.one()
+    result = result_of(out)
+    assert result.status == REFUSED
+    for text in (repr(out), repr(result), repr(result.raw), repr(result.usage), repr(result.warnings)):
+        assert KEY not in text, text[:200]
+    # the same for the OpenAI-compatible and Gemini shapes: provider text that reaches a refusal reason is cut by
+    # the same scrub (a key is only configured for the cloud backends)
+    echo = gemini_reply("C", probs={"C": 0.7, "A": 0.05, "B": 0.1, "D": 0.15})
+    echo["promptFeedback"] = {"blockReason": f"BLOCKED {KEY}"}
+    echo["candidates"][0]["finishReason"] = f"SAFETY {KEY}"
+    g = make_double(lambda r: Reply(200, echo))
+    write_key(root, DUMMY_KEYS["cloud_gemini"], KEY)
+    grig = rigs(
+        root,
+        posix_store,
+        urls={"cloud_gemini": g.url},
+        scorer="cloud_gemini",
+        budgets={"cloud_gemini": 5},
+        tweak=tweak_backend("cloud_gemini", capability_probe=False),
+    )
+    gout = grig.one()
+    for text in (repr(gout), all_text(gout.error)):
+        assert KEY not in text, text[:200]
+
+
+def test_vlm_client_a_deeply_nested_body_is_a_named_error_not_a_crash(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """P2-2: `json.loads` raises RecursionError on a body nested deeper than the interpreter allows."""
+    nested = b"[" * 100_000 + b"]" * 100_000
+    d = make_double(lambda r: Reply(200, nested))
+    out = main_rig(rigs, root, posix_store, d, tweak=tweak_backend("main", capability_probe=False)).one()
+    assert isinstance(out.error, MalformedResponse) and d.count == 1
+    bad = make_double(lambda r: Reply(500, nested))
+    out = main_rig(
+        rigs, root, posix_store, bad, tweak=tweak_backend("main", capability_probe=False, retries={"max": 0})
+    ).one()
+    assert isinstance(out.error, ProviderUnavailable)
+
+
+@pytest.mark.parametrize("finish", [["STOP"], {"a": 1}, 7, 1.5, None, True, 10**400])
+def test_vlm_client_a_gemini_finish_reason_of_any_json_type_is_an_outcome_never_an_exception(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    finish: Any,
+) -> None:
+    """P2-2: an unhashable `finishReason` raised TypeError out of `run()` and lost every other request."""
+    good = gemini_reply("C", probs={"C": 0.7, "A": 0.05, "B": 0.1, "D": 0.15})
+    bad = gemini_reply("C", probs={"C": 0.7, "A": 0.05, "B": 0.1, "D": 0.15})
+    bad["candidates"][0]["finishReason"] = finish
+    write_key(root, DUMMY_KEYS["cloud_gemini"], KEY)
+    d = make_double(lambda r: Reply(200, bad if b"r1" in r.body else good))
+    rig = rigs(
+        root,
+        posix_store,
+        urls={"cloud_gemini": d.url},
+        scorer="cloud_gemini",
+        budgets={"cloud_gemini": 20},
+        tweak=tweak_backend("cloud_gemini", capability_probe=False),
+    )
+    out = rig.client.run([req(0), req(1), req(2)])
+    assert [o.request_id for o in out] == ["r0", "r1", "r2"] and out[0].error is None and out[2].error is None
+    assert out[1].error is None or isinstance(out[1].error, MalformedResponse)
+
+
+def test_vlm_client_a_bug_in_one_request_is_that_requests_outcome_and_the_run_goes_on(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    d = make_double(lambda r: Reply(200, anthropic_reply(STRUCTURED_OK)))
+    rig = claude_rig(rigs, root, posix_store, d)
+    real = rig.client._prepare  # noqa: SLF001
+
+    def prepare(request: VlmRequest, role: Any, adapter: Any) -> Any:
+        if request.request_id == "r1":
+            raise ZeroDivisionError(f"injected bug while holding {KEY}")
+        return real(request, role, adapter)
+
+    monkeypatch.setattr(rig.client, "_prepare", prepare)
+    out = rig.client.run([req(0), req(1), req(2)])
+    assert out[0].error is None and out[2].error is None
+    bug = out[1].error
+    assert isinstance(bug, UnexpectedFailure) and "ZeroDivisionError" in str(bug) and KEY not in str(bug)
+    assert out[1].sent is False and d.count == 2
+
+
+def test_vlm_client_an_interrupt_stops_what_is_still_queued_and_leaves_no_thread(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A BaseException (KeyboardInterrupt) is not an outcome: it propagates, and queued requests are never sent."""
+    d = make_double(lambda r: Reply(200, anthropic_reply(STRUCTURED_OK)))
+    rig = claude_rig(rigs, root, posix_store, d)
+    real = rig.client._prepare  # noqa: SLF001
+    gate = threading.Event()
+
+    def prepare(request: VlmRequest, role: Any, adapter: Any) -> Any:
+        if request.request_id == "r0":
+            raise KeyboardInterrupt
+        gate.wait(timeout=20)  # the other workers wait here until the interrupt has reached the caller
+        return real(request, role, adapter)
+
+    monkeypatch.setattr(rig.client, "_prepare", prepare)
+    release = threading.Timer(0.5, gate.set)  # releases the workers only; no assertion depends on the delay
+    release.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            rig.client.run([req(i) for i in range(40)])
+    finally:
+        release.cancel()
+        gate.set()
+    workers = sum(b.max_concurrency for b in rig.settings.backends.values())
+    assert d.count <= workers  # the requests that were already running; the other ones were cancelled
+    assert not [t for t in threading.enumerate() if t.name.startswith("vlm-client")]
+
+
+@pytest.mark.parametrize("retry_without_hint", [True, False])
+def test_vlm_client_a_rate_limit_storm_stops_the_backend_and_later_requests_are_not_sent(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    retry_without_hint: bool,
+) -> None:
+    """P2-1: every request of a run used to spend its own retries on an answer that would not change."""
+    d = make_double(lambda r: Reply(429, {"error": {"message": "spend cap reached"}}))
+    rig = claude_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        tweak=tweak_backend(
+            "cloud_claude",
+            max_concurrency=1,
+            retries={"retry_429_without_retry_after": retry_without_hint, "max": 2},
+        ),
+    )
+    first = rig.client.run([req(0)])[0]
+    sends = 3 if retry_without_hint else 1  # the rule gives the 429 its retries, or ends it at once
+    assert isinstance(first.error, QuotaExhausted) and first.attempts_sent == sends and d.count == sends
+    later = rig.client.run([req(i) for i in range(1, 6)])
+    assert all(isinstance(o.error, QuotaExhausted) and o.attempts_sent == 0 and not o.sent for o in later)
+    assert d.count == sends and rig.spent() == sends  # nothing more was sent or counted
+
+
+def test_vlm_client_requests_queued_behind_a_final_429_are_not_sent_in_the_same_run(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """The breaker trips while the failing request still holds the backend's slot, so the next one sees it."""
+    # the answer is slow only so that every other request is already waiting for the slot when it arrives: the
+    # assertion (one send) is an outcome that holds whatever the timing, the delay makes the test able to fail
+    d = make_double(lambda r: Reply(429, {"error": {"message": "spend cap reached"}}, delay_s=0.3))
+    write_key(root, DUMMY_KEYS["cloud_claude"], KEY)
+
+    def tweak(data: dict[str, Any]) -> None:
+        data["vlm"]["roles"]["teacher"]["backend"] = (
+            "main"  # a second backend gives the pool more workers than
+        )
+        tweak_backend(  # the Claude backend has slots, so requests really wait for its one slot
+            "cloud_claude",
+            max_concurrency=1,
+            capability_probe=False,
+            retries={"retry_429_without_retry_after": False},
+        )(data)
+
+    rig = rigs(
+        root,
+        posix_store,
+        roles=("scorer", "teacher"),
+        urls={"cloud_claude": d.url, "main": "http://127.0.0.1:9"},
+        scorer="cloud_claude",
+        budgets={"cloud_claude": 100},
+        tweak=tweak,
+    )
+    out = rig.client.run([req(i) for i in range(8)])
+    assert all(isinstance(o.error, QuotaExhausted) for o in out)
+    assert d.count == 1 and rig.spent() == 1 and sum(o.attempts_sent for o in out) == 1
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+def test_vlm_client_a_refused_key_stops_the_backend_for_the_rest_of_the_run(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    status: int,
+) -> None:
+    d = make_double(lambda r: Reply(200, anthropic_reply(STRUCTURED_OK)))
+    d.script.append(Reply(200, anthropic_reply(STRUCTURED_OK)))
+    d.script.append(Reply(status, {"error": {"message": "key refused"}}))
+    rig = claude_rig(rigs, root, posix_store, d, tweak=tweak_backend("cloud_claude", max_concurrency=1))
+    assert rig.client.run([req(0)])[0].error is None
+    refused = rig.client.run([req(1)])[0]
+    assert isinstance(refused.error, ProviderRejected) and refused.error.status == status
+    later = rig.client.run([req(2), req(3)])
+    assert all(o.error is refused.error and o.attempts_sent == 0 for o in later)
+    assert d.count == 2 and rig.spent() == 2
+    with pytest.raises(ProviderRejected):  # `call()` honours the same stop
+        rig.client.call(req(4))
+    assert d.count == 2
+
+
+def test_vlm_client_an_ordinary_rejection_does_not_stop_the_backend(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    d = make_double(lambda r: Reply(200, anthropic_reply(STRUCTURED_OK)))
+    d.script.append(Reply(400, {"error": {"message": "this one request is malformed"}}))
+    rig = claude_rig(rigs, root, posix_store, d, tweak=tweak_backend("cloud_claude", max_concurrency=1))
+    bad = rig.client.run([req(0)])[0]
+    assert isinstance(bad.error, ProviderRejected) and bad.error.status == 400
+    assert rig.client.run([req(1)])[0].error is None and d.count == 2
+
+
+def test_vlm_client_sent_means_an_attempt_reached_the_transport(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """P3-3: `sent` is derived from the attempts that left the client, never set by the kind of error."""
+    d = make_double(OK_LLAMA)
+    d.script.append(Reply(503, {"error": {"message": "busy"}}))
+    refused_retry = main_rig(rigs, root, posix_store, d, budget=1).one()
+    assert isinstance(refused_retry.error, BudgetExhausted)
+    assert refused_retry.sent is True and refused_retry.attempts_sent == 1  # the first attempt WAS sent
+    # a stored record that says the provider has no logprobs, for a role that needs them: refused before any send
+    other = make_double(OK_LLAMA)
+    rig = main_rig(rigs, root, posix_store, other)
+    role = rig.settings.roles["scorer"]
+    shape = rig.client._shape(role, rig.backend)  # noqa: SLF001
+    rig.client._ledger.save_probe(  # noqa: SLF001
+        rig.backend,
+        ProbeRecord(
+            shape,
+            "main",
+            rig.backend.provider,
+            rig.backend.model_id,
+            MODE_FIRST_TOKEN,
+            True,
+            {"logprobs.enabled": "recorded at an earlier probe"},
+        ),
+    )
+    out = rig.one()
+    assert isinstance(out.error, CapabilityMismatch) and out.sent is False and out.attempts_sent == 0
+    assert other.count == 0
+
+
+def test_vlm_client_the_thinking_off_value_on_the_wire_is_the_profile_value(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """Choice B: the source types no Anthropic `thinking` value; the profile names the object that is sent."""
+    d = make_double(lambda r: Reply(200, anthropic_reply(STRUCTURED_OK)))
+    wire = {"type": "between_tools", "note": "profile value"}
+    rig = claude_rig(rigs, root, posix_store, d, tweak=tweak_backend("cloud_claude", thinking_off_wire=wire))
+    result_of(rig.one())
+    assert d.received[0].json["thinking"] == wire
+
+
+def test_vlm_client_a_profile_override_of_a_required_field_is_refused_at_construction_and_a_plain_one_is_warned(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    d = make_double(OK_LLAMA)
+    with pytest.raises(VlmConfigError, match=r"extra_body.*reasoning\.mode"):
+        main_rig(
+            rigs,
+            root,
+            posix_store,
+            d,
+            tweak=tweak_backend("main", extra_body={"chat_template_kwargs": {"enable_thinking": True}}),
+        )
+    assert d.count == 0
+    rig = main_rig(rigs, root, posix_store, d, tweak=tweak_backend("main", extra_body={"temperature": 0.9}))
+    result = result_of(rig.one())
+    overridden = [w for w in result.warnings if w.code == PARAM_OVERRIDDEN]
+    assert len(overridden) == 1 and overridden[0].field == "vlm.backends.main.extra_body.temperature"
+    assert d.received[0].json["temperature"] == 0.9

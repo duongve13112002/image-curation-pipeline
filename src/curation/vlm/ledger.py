@@ -3,17 +3,29 @@
 **Admission protocol.** A request may leave the client only after the ledger has counted it durably. For each
 request that is about to be sent the client writes one small object with a unique key under
 `<vlm.budget_ledger>/calls/<provider>/<hash of model id>/`, lists that prefix and counts the objects; when the count
-is above the budget it removes its own object and refuses the request. The ledger lives on the storage layer, so
-every process and every machine that shares the data root shares one count, and no process-local lock decides
-correctness.
+is above the budget it removes its own object and does not send. The ledger lives on the storage layer, so every process that
+shares the data root shares one count, and no process-local lock decides correctness.
 
-Why no request beyond the budget is ever sent (given that a listing sees every object whose write returned before
-the listing started, which the storage probe `read_after_write`/`atomic_replace` establishes): take the admitted
+**Where the count is shared (decision 92).** Everything above rests on one premise: a listing sees every object whose
+write returned before the listing started. The object backend (S3-compatible storage with strong list-after-write
+consistency) gives it to every machine; a posix directory gives it to every process on ONE machine. A posix
+directory on a network filesystem shared by SEVERAL machines (NFS, SMB) does not: each client may serve a cached
+listing, so two machines could both be admitted past the budget. Several machines need the object backend or a
+filesystem with a coherent directory listing; the posix ledger is for one machine, several processes. The storage
+probe (`atomic_replace`) does not test listing coherence, so nothing here can detect the unsafe case.
+
+Why no request beyond the budget is ever sent (given the premise above; the storage probe `read_after_write` only
+samples it on an object backend, it is not a guarantee for every S3-compatible store): take the admitted
 request whose write returned last. Its listing starts after that write and after every other admitted write, and
 admitted requests never remove their objects, so it counts at least all admitted requests; it was admitted, so that
-count is at most the budget. Concurrent requests may each see the others and all refuse near the limit: the budget
-may be left unused for an instant, never exceeded. Counting is conservative on purpose: a crash between the write
-and the send, a refused request whose removal failed, and every retry count as calls; there are no refunds.
+count is at most the budget. Concurrent requests may each see the others and all refuse near the limit. A refusal is therefore
+not final at once (P3-2): the refused request removes its own object, lists again and, while it has tries left, runs the whole protocol again
+(a new object, a new listing) up to `retries.max` more times with the profile's backoff and jitter, because the
+objects it saw may belong to requests that are being refused at this moment. Each try is a complete admission, so
+the proof above holds for every try. After the last try a request that still finds at least `budget` objects
+without its own gives up with `BudgetExhausted`, and one that keeps losing to contention with room left gives up
+with `LedgerError` (nothing was sent; the budget is not spent). Counting is conservative on purpose: a crash between the write and the send, a
+refused request whose removal failed, and every retry count as calls; there are no refunds.
 
 The listing is linear in the calls made, so a very large budget makes every admission slower; a blocked design is
 the answer for budgets of many thousands (not needed for the call limits of decision 88).
@@ -27,8 +39,9 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -151,9 +164,17 @@ def _model_folder(model_id: str) -> str:
 
 
 class CallLedger:
-    def __init__(self, store: LedgerStore, folder: str, *, serialize_local: bool = True) -> None:
+    def __init__(
+        self,
+        store: LedgerStore,
+        folder: str,
+        *,
+        serialize_local: bool = True,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._store = store
         self._folder = folder
+        self._sleep = sleep
         self._local = threading.Lock() if serialize_local else None
         try:
             store.require_atomic_commit()
@@ -195,33 +216,57 @@ class CallLedger:
 
     def _admit(self, backend: BackendSettings, request_id: str, kind: str) -> Admission:
         assert backend.budget is not None
-        key = f"{self.calls_prefix(backend)}/{uuid.uuid4().hex}"
         payload = json.dumps({"request_id": request_id, "kind": kind, "backend": backend.name}).encode(
             "utf-8"
         )
-        try:
-            self._store.write_new(key, payload)
-        except Exception as exc:
-            raise LedgerError(f"the call ledger cannot be written: {type(exc).__name__}: {exc}") from None
-        try:
-            count = self.count(backend)
-        except BaseException:
-            self._remove(key)  # best effort: the request is not sent either way
-            raise
-        if count > backend.budget:
-            self._remove(key)
+        tries = backend.retries_max + 1  # a try is a complete admission: write, list, count, keep or remove
+        remaining = 0
+        for attempt in range(1, tries + 1):
+            key = f"{self.calls_prefix(backend)}/{uuid.uuid4().hex}"
+            try:
+                self._store.write_new(key, payload)
+            except Exception as exc:
+                raise LedgerError(f"the call ledger cannot be written: {type(exc).__name__}: {exc}") from None
+            try:
+                count = self.count(backend)
+            except BaseException:
+                self._remove(key)  # best effort: the request is not sent either way
+                raise
+            if count <= backend.budget:
+                return Admission(key, count)
+            removed = self._remove(key)
+            remaining = self.count(backend)  # what is left without this request's own object
+            if not removed:  # the leftover counts as a call; another try would only leak one more object
+                break
+            if attempt < tries:  # the objects left may belong to requests that are being refused right now
+                self._pause(backend, key, attempt)
+        if remaining >= backend.budget:  # still full after the last try: the budget is spent
             raise BudgetExhausted(
-                f"vlm.budget_calls.{backend.name} is {backend.budget} and {count - 1} calls were already made "
-                f"to {backend.provider} model {backend.model_id!r} (all runs together): the request is not sent"
+                f"vlm.budget_calls.{backend.name} is {backend.budget} and at least {remaining} calls were found for "
+                f"{backend.provider} model {backend.model_id!r} (all runs together, records of requests being "
+                "refused at this moment included): the request is not sent"
             )
-        return Admission(key, count)
+        raise LedgerError(
+            f"the call ledger of {backend.provider} model {backend.model_id!r} stayed contended after {tries} "
+            f"admission tries (fewer than the budget of {backend.budget} calls were recorded): nothing was sent, "
+            "try again"
+        )
 
-    def _remove(self, key: str) -> None:
+    def _pause(self, backend: BackendSettings, key: str, attempt: int) -> None:
+        """The wait between two admission tries: the profile's backoff, spread by a jitter taken from the unique key
+        of the refused object (different requests and processes wait different times; no random source)."""
+        spread = int(key.rsplit("/", 1)[-1][:16], 16) / 16**16
+        delay = backend.backoff_s * attempt * (1 + backend.jitter * spread)
+        if delay > 0:
+            self._sleep(delay)
+
+    def _remove(self, key: str) -> bool:
         try:
             self._store.delete(key)
         except Exception:
             # The object stays and counts as a call: the budget is over-counted, never under-counted.
-            pass
+            return False
+        return True
 
     # ---- probe records -------------------------------------------------------------------------------------
     def load_probe(self, backend: BackendSettings, shape: str) -> ProbeRecord | None:

@@ -12,6 +12,9 @@ SCORING_FALLBACK = "SCORING_FALLBACK"
 PROVIDER_REFUSED = "PROVIDER_REFUSED"
 QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED"
 IMAGE_FORMAT_CHANGED = "IMAGE_FORMAT_CHANGED"
+PARAM_OVERRIDDEN = (
+    "PARAM_OVERRIDDEN"  # a profile value (extra_body, extra_headers) replaced what the client built
+)
 
 # Result statuses
 OK = "ok"
@@ -102,10 +105,17 @@ class VlmResult:
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    """One entry of `VlmClient.run`: a result, or the named error that stopped that request. A request that was
-    never sent because the budget ran out has `sent=False` and a `BudgetExhausted` error."""
+    """One entry of `VlmClient.run`: a result, or the named error that stopped that request.
+
+    `attempts_sent` is the number of attempts of this request that reached the transport (each was counted by the
+    ledger first); `sent` is derived from it, so a request that was refused after an earlier attempt already left
+    the client is `sent` and one that failed before any attempt is not."""
 
     request_id: str
     result: VlmResult | None
     error: Exception | None
-    sent: bool
+    attempts_sent: int
+
+    @property
+    def sent(self) -> bool:
+        return self.attempts_sent > 0

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from curation.storage import Storage, StorageSettings
-from curation.vlm import BudgetExhausted
+from curation.vlm import BudgetExhausted, LedgerError
 from curation.vlm.ledger import CallLedger, StorageLedgerStore
 from curation.vlm.settings import BackendSettings
 
@@ -32,6 +32,10 @@ def main() -> None:
         timeout_s=1.0,
         retries_max=0,
         backoff_s=0.0,
+        retry_429_without_retry_after=True,
+        max_retry_after_s=30.0,
+        jitter=0.0,
+        thinking_off_wire=None,
         structured_max_tokens=1,
         capability_probe=False,
         budget=budget,
@@ -44,7 +48,7 @@ def main() -> None:
             try:
                 ledger.admit(backend, f"c{i}", "request")
                 wins += 1
-            except BudgetExhausted:
+            except (BudgetExhausted, LedgerError):  # refused: spent, or lost to contention with room left
                 break
     finally:
         store.close()

@@ -784,6 +784,7 @@
               "max_concurrency",
               "timeout_s",
               "retries",
+              "thinking_off_wire",
               "structured_max_tokens",
               "capability_probe",
               "scoring_fallback",
@@ -844,11 +845,26 @@
               "retries": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["max", "backoff_s"],
+                "required": ["max", "backoff_s", "retry_429_without_retry_after", "max_retry_after_s", "jitter"],
                 "properties": {
                   "max": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
-                  "backoff_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]}
+                  "backoff_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]},
+                  "retry_429_without_retry_after": {"type": "boolean"},
+                  "max_retry_after_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]},
+                  "jitter": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["design_required"]}]}
                 }
+              },
+              "thinking_off_wire": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
+                    "additionalProperties": {"type": "string", "minLength": 1},
+                    "minProperties": 1
+                  },
+                  {"type": "null"},
+                  {"enum": ["deploy_required"]}
+                ]
               },
               "structured_max_tokens": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
               "capability_probe": {"type": "boolean"},
@@ -1414,7 +1430,7 @@
     },
     {
       "id": "provider_fields",
-      "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect (decision 59, T-012a)"
+      "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; an anthropic backend needs thinking_off_wire and no other provider may set it (decision 59, T-012a)"
     },
     {
       "id": "chosen_in_candidates",

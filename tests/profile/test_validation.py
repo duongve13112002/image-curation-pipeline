@@ -86,6 +86,12 @@ OVERRIDES = [
     case("vlm.backends.main.dialect", "vllm", "other dialect"),  # T-012a
     case("vlm.backends.main.structured_max_tokens", 256, "256"),  # T-012a
     case("vlm.budget_ledger", "other-ledger", "other folder"),  # T-012a
+    case(
+        "vlm.backends.main.retries.retry_429_without_retry_after", False, "no 429 retry"
+    ),  # T-012a fix round 1
+    case("vlm.backends.main.retries.max_retry_after_s", 7.5, "7.5"),
+    case("vlm.backends.main.retries.jitter", 0.5, "0.5"),
+    case("vlm.backends.cloud_claude.thinking_off_wire", {"type": "between_tools"}, "other wire object"),
     case("vlm.backends.main.model.id", "another-model", "other id"),
     case("vlm.roles.teacher.sampling.temperature", 0.7, "0.7"),
     case("vlm.roles.teacher.output.format", "json_object", "json_object"),
@@ -179,6 +185,22 @@ REFUSALS = [
     case("vlm.backends.cloud_claude.dialect", "vllm", "cloud provider with a dialect"),
     case("vlm.backends.main.structured_max_tokens", 0, "zero"),
     case("vlm.budget_ledger", "a/b", "ledger folder with a separator"),
+    case(
+        "vlm.backends.main.retries.retry_429_without_retry_after", "yes", "text instead of a boolean"
+    ),  # T-012a fix round 1
+    case("vlm.backends.main.retries.max_retry_after_s", -1, "negative"),
+    case("vlm.backends.main.retries.jitter", 1.5, "above one"),
+    case("vlm.backends.main.retries.jitter", -0.1, "below zero"),
+    case("vlm.backends.cloud_claude.thinking_off_wire", None, "anthropic without a thinking off value"),
+    case("vlm.backends.cloud_claude.thinking_off_wire", {}, "empty thinking off value"),
+    case(
+        "vlm.backends.main.thinking_off_wire",
+        {"type": "disabled"},
+        "openai_compatible with a thinking object",
+    ),
+    case(
+        "vlm.backends.cloud_gemini.thinking_off_wire", {"type": "disabled"}, "gemini with a thinking object"
+    ),
     case("vlm.budget_ledger", "", "empty ledger folder"),
     case("vlm.backends.main.base_urls", ["not a url"], "bad url"),
     case("vlm.backends.main.base_urls", DELETE, "openai_compatible without url"),

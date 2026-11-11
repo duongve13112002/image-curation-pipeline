@@ -60,7 +60,13 @@ def make_profile(
             vlm["backends"][name]["base_urls"] = [url]
     for backend in vlm["backends"].values():
         backend["timeout_s"] = 5
-        backend["retries"] = {"max": 2, "backoff_s": 0.0}
+        backend["retries"] = {
+            "max": 2,
+            "backoff_s": 0.0,
+            "retry_429_without_retry_after": True,
+            "max_retry_after_s": 30,
+            "jitter": 0.0,
+        }
         backend["max_concurrency"] = 4
     vlm["budget_calls"].update(budgets or {})
     vlm["roles"]["scorer"]["backend"] = scorer

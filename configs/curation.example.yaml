@@ -133,7 +133,9 @@ vlm:
       extra_body: {}
       max_concurrency: fit_from_bench
       timeout_s: design_required
-      retries: {max: design_required, backoff_s: design_required}
+      # retry_429_without_retry_after: retry a rate-limit answer that has no Retry-After; max_retry_after_s: the longest Retry-After waited for, a longer one gives up without a send; jitter: fraction 0..1 added to each wait (T-012a)
+      retries: {max: design_required, backoff_s: design_required, retry_429_without_retry_after: true, max_retry_after_s: design_required, jitter: design_required}
+      thinking_off_wire: null            # only the anthropic provider has a thinking object
       structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
       capability_probe: true
       scoring_fallback: structured_answer   # decision 53
@@ -147,7 +149,10 @@ vlm:
       extra_body: {}
       max_concurrency: design_required
       timeout_s: design_required
-      retries: {max: design_required, backoff_s: design_required}
+      # false: an Anthropic spend-cap 429 has no Retry-After and keeps failing (N127), so it is not retried
+      retries: {max: design_required, backoff_s: design_required, retry_429_without_retry_after: false, max_retry_after_s: design_required, jitter: design_required}
+      # the wire object sent as `thinking` when reasoning.mode is off; it depends on the model (N127: Haiku 5.5 takes {type: disabled}, Sonnet 5.5 {type: between_tools}, others cannot turn thinking off); the repository never names the value for a model
+      thinking_off_wire: deploy_required
       structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
       capability_probe: true
       scoring_fallback: structured_answer
@@ -161,7 +166,8 @@ vlm:
       extra_body: {}
       max_concurrency: design_required
       timeout_s: design_required
-      retries: {max: design_required, backoff_s: design_required}
+      retries: {max: design_required, backoff_s: design_required, retry_429_without_retry_after: true, max_retry_after_s: design_required, jitter: design_required}
+      thinking_off_wire: null
       structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
       capability_probe: true
       scoring_fallback: structured_answer

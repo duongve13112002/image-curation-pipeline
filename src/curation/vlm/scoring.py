@@ -17,12 +17,13 @@ from typing import Any, TypeGuard
 from jsonschema import Draft202012Validator
 
 from .errors import VlmConfigError
+from .secret import ERROR_TEXT_CHARS
 from .types import FirstTokenScore, StructuredAnswer
 
 LOGPROB_EPSILON = 1e-6  # protocol-bound: float rounding of a server may put log(1.0) a hair above 0
 _SCHEMA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 SCHEMA_DIR = ("contracts", "schemas")  # artifact-bound: contracts/README.md, "Schemas are files"
-REASON_CHARS = 200
+REASON_CHARS = ERROR_TEXT_CHARS  # one diagnostic limit for every piece of provider text
 
 
 class SchemaInvalid(ValueError):
@@ -30,12 +31,25 @@ class SchemaInvalid(ValueError):
 
 
 def valid_logprob(value: Any) -> TypeGuard[float]:
-    return (
-        isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and not math.isnan(value)
-        and value <= LOGPROB_EPSILON
-    )
+    """A finite-or-minus-infinite number not above 0 (within rounding). A JSON integer may be larger than any float:
+    `math.isnan` and `float()` raise `OverflowError` on it, which is not a valid logprob (P2-2 class sweep)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return not math.isnan(number) and number <= LOGPROB_EPSILON
+
+
+def valid_number(value: Any) -> bool:
+    """A real JSON number that fits a float (an integer beyond it, a boolean or NaN are not)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return not math.isnan(float(value))
+    except OverflowError:
+        return False
 
 
 def letter_of(token: str, letters: Sequence[str]) -> str | None:
@@ -117,12 +131,15 @@ def _no_constants(name: str) -> Any:
 def parse_json(text: str) -> Any:
     try:
         return json.loads(text, parse_constant=_no_constants)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:  # a model answer nested deeper than the parser allows
         raise SchemaInvalid(f"not JSON ({type(exc).__name__})") from None
 
 
 def validate_against(document: Any, schema: Mapping[str, Any]) -> None:
-    first = next(iter(Draft202012Validator(dict(schema)).iter_errors(document)), None)
+    try:
+        first = next(iter(Draft202012Validator(dict(schema)).iter_errors(document)), None)
+    except RecursionError:
+        raise SchemaInvalid("the document is nested too deeply to validate") from None
     if first is not None:
         raise SchemaInvalid(first.message[:REASON_CHARS])
 
@@ -140,7 +157,7 @@ def structured_answer(text: str, schema: Mapping[str, Any], letters: Sequence[st
         raise SchemaInvalid("the answer names an option that the prompt does not offer")
     values: dict[str, float] = {}
     for key, value in confidence.items():
-        if not isinstance(value, int | float) or isinstance(value, bool) or math.isnan(value):
+        if not valid_number(value):
             raise SchemaInvalid("a confidence is not a number")
         values[key] = float(value)
     return StructuredAnswer(choice=choice, verbal_confidence=values)

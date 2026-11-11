@@ -7,6 +7,8 @@ is stored, logged or put in an error. The loader (T-005) already validated the p
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -16,6 +18,9 @@ from .errors import CredentialError
 
 SECRETS_DIR = ".secrets"  # protocol-bound: AGENTS.md section 6
 MAX_KEY_FILE_BYTES = 65536  # safety-bound: a key file is one short line; a large file is not a key
+# safety-bound: the longest piece of provider or server text that may enter an error, a warning or a record. One
+# constant for every such place (client, transport, scoring), cut only after the whole text was scrubbed.
+ERROR_TEXT_CHARS = 200
 REDACTED = "***"
 
 
@@ -52,19 +57,28 @@ def read_key_file(project_root: Path, path_text: str, *, profile_path: str) -> S
 
     Errors name `profile_path` and the file name the profile gave, never the content."""
     root = fspath.resolve(Path(project_root))
-    secrets = root / SECRETS_DIR
+    secrets = fspath.resolve(root / SECRETS_DIR)
     target = fspath.resolve(root / path_text)
-    if not fspath.is_under(target, fspath.resolve(secrets)):
-        raise CredentialError(
-            f"{profile_path}: {path_text!r} does not resolve to a file under {SECRETS_DIR}/"
-        )
+    outside = f"{profile_path}: {path_text!r} does not resolve to a file under {SECRETS_DIR}/"
+    if not fspath.is_under(target, secrets):
+        raise CredentialError(outside)
     try:
         if not target.is_file():
             raise CredentialError(f"{profile_path}: the key file {path_text!r} does not exist")
-        size = target.stat().st_size
-        if size > MAX_KEY_FILE_BYTES:
+        with target.open("rb") as handle:
+            # TOCTOU: a link may be swapped between the check above and the open. Resolve again now that the
+            # handle exists and require that the same file is still the target and that the handle is that file.
+            again = fspath.resolve(root / path_text)
+            if again != target or not fspath.is_under(again, secrets):
+                raise CredentialError(outside)
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, os.stat(again)):
+                raise CredentialError(outside)
+            if opened.st_size > MAX_KEY_FILE_BYTES:
+                raise CredentialError(f"{profile_path}: the key file {path_text!r} is too large to be a key")
+            raw = handle.read(MAX_KEY_FILE_BYTES + 1)
+        if len(raw) > MAX_KEY_FILE_BYTES:
             raise CredentialError(f"{profile_path}: the key file {path_text!r} is too large to be a key")
-        raw = target.read_bytes()
     except OSError as exc:
         # `exc` can name only the path; the chain is cut so no later formatter can reach a handle or buffer
         raise CredentialError(
@@ -91,6 +105,20 @@ def scrub(value: Any, secret: Secret | None) -> Any:
     if not needle:
         return value
     return _scrub(value, needle)
+
+
+def redact_cut(text: str, secret: Secret | None, limit: int = ERROR_TEXT_CHARS) -> str:
+    """`text` made safe to put in an error, a warning or a record: the WHOLE text is scrubbed first, then cut to
+    `limit` characters, then a trailing piece that is the start of the key is dropped (a server may echo only part
+    of a key, and a cut made before the scrub could split a key so that it no longer matches: P1-1)."""
+    clean = str(scrub(text, secret))[:limit]
+    if secret is None:
+        return clean
+    needle = secret.reveal()
+    for size in range(min(len(needle) - 1, len(clean)), 0, -1):
+        if clean.endswith(needle[:size]):
+            return clean[:-size]
+    return clean
 
 
 def _scrub(value: Any, needle: str) -> Any:

@@ -10,7 +10,7 @@ No lockfile exists and none may be invented (AGENTS.md section 4). This file rec
 | Hardware is not fixed: GPU count, VRAM, CUDA and torch versions are read on each machine (T-002) and recorded here; models are uploaded in advance and runs need no internet | user statement (decision 34) | user requirement |
 | SAM 3 needs Python 3.12+, torch 2.7+, CUDA 12.6+ | [N021](note/N021-sam3.md) | documented |
 | Dev profile: a small-VRAM GPU; test VLM Qwen3.5-4B 2-bit GGUF with a projector, served by llama.cpp `llama-server` | user statement; [N056](note/N056-unsloth-qwen3-5-4b-gguf.md), [N055](note/N055-llama-cpp-server.md) | user requirement, files verified; GPU and OS support of the installed build to check on the machine |
-| The S7 VLM client (`src/curation/vlm`, T-012a) calls the providers over HTTP with `urllib3` 2.8.0 directly, no provider SDK: the package is already pinned in the CPU profile for the storage layer's `boto3`, so no package is added; a direct runtime dependency of `src/curation/vlm` that the packaging metadata should list is a PM follow-up | [N130](note/N130-urllib3-request-behaviour.md) | source-verified (installed source) |
+| The S7 VLM client (`src/curation/vlm`, T-012a) calls the providers over HTTP with `urllib3` 2.8.0 directly, no provider SDK: the package is already pinned in the CPU profile for the storage layer's `boto3`, so no package is added; it is also listed as a direct runtime dependency in `pyproject.toml` (`urllib3>=2.8,<3`, the same line as the pin) | [N130](note/N130-urllib3-request-behaviour.md) | source-verified (installed source) |
 | PaddleOCR is a separate framework (Paddle) | [N039](note/N039-paddleocr.md) | documented; compatibility with the server untested |
 
 ## Planned profiles

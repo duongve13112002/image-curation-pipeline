@@ -10,12 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import vlm_helpers  # noqa: F401  (puts tests/profile and tests/storage on the import path first)
-from doubles import Double, Received, Reply
 from hypothesis import HealthCheck, settings
-from storage_fixtures import start_moto, stop_moto
 
+import vlm_helpers  # noqa: F401  (puts tests/profile and tests/storage on the import path first)
 from curation.storage import Storage
+from doubles import Double, Received, Reply
+from storage_fixtures import start_moto, stop_moto
 from storage_helpers import settings_of, storage_values, write_key_file
 
 settings.register_profile(

@@ -18,10 +18,10 @@ import boto3
 import botocore
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
-from storage_fixtures import start_moto, stop_moto
 
 from curation.storage import ObjectNotFound, Storage, StorageConfigError, StorageError, shard_id_for
 from curation.storage.object_store import MIB, build_client, isolated_session, read_key_file
+from storage_fixtures import start_moto, stop_moto
 from storage_helpers import KEY_FILE, Children, override, settings_of, write_key_file
 
 

@@ -1,6 +1,6 @@
 # Prompt contracts
 
-Runtime prompts used by the pipeline. They are English (AGENTS.md section 1) and versioned by `prompt_id`; a changed prompt is a new id and invalidates calibration. Rules for changing them: [tasks/VLM_VERIFIER_RULES.md](../docs/rules/VLM_VERIFIER_RULES.md).
+Runtime prompts used by the pipeline. They are English (AGENTS.md section 1) and versioned by `prompt_id`; a changed prompt is a new id and invalidates calibration. Rules for changing them: [docs/rules/VLM_VERIFIER_RULES.md](../docs/rules/VLM_VERIFIER_RULES.md).
 
 ## `concept_visibility_abcd_v0` (S7), status: unvalidated
 

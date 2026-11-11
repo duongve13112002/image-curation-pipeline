@@ -22,6 +22,7 @@ from .base import (
     ParsedResponse,
     json_text_parts,
     map_sampling,
+    merge_extra_body,
     merged_headers,
     schema_wire_name,
 )
@@ -97,10 +98,11 @@ class OpenAICompatibleAdapter:
         self._logprobs(m, inp, body, dialect)
         self._reasoning(m, inp, body, dialect)
         self._output(m, inp, body)
-        body.update(backend.extra_body)  # merged last (contracts/vlm-request.md rule 2)
+        # merged last (contracts/vlm-request.md rule 2), key by key: an extra key never removes a built one
+        overridden = merge_extra_body(body, backend, m, fixed=(("model",), ("messages",)))
         m.finish()
         headers = merged_headers(
-            {"content-type": "application/json", "accept": "application/json"}, backend.extra_headers
+            {"content-type": "application/json", "accept": "application/json"}, backend, overridden
         )
         return BuiltRequest(
             body=body,
@@ -109,6 +111,7 @@ class OpenAICompatibleAdapter:
             required_fields=frozenset(m.required),
             dropped=m.dropped,
             auth=self.auth(backend),
+            overridden=overridden,
         )
 
     # ---- pieces ----------------------------------------------------------------------------------------------
@@ -207,9 +210,11 @@ class OpenAICompatibleAdapter:
                 spec: dict[str, Any] = {"name": schema_wire_name(inp.schema_name), "schema": dict(inp.schema)}
                 if not inp.role.output["strict"]:
                     m.skip("output.strict")
-                elif m.use("output.strict", "strict"):
+                elif m.use("output.strict", "strict", path=("response_format", "json_schema", "strict")):
                     spec["strict"] = True
                 body["response_format"] = {"type": "json_schema", "json_schema": spec}
+            elif inp.role.output["strict"]:  # strict rides on response_format: dropped with it, and said so
+                m.unsupported("output.strict", "output.format was dropped, and strict applies to it")
             else:
                 m.skip("output.strict")
 

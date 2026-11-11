@@ -11,10 +11,10 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from PIL import Image
-from vlm_helpers import image_bytes, make_profile
 
 from curation.vlm import ImageError
 from curation.vlm.images import PreparedImage, prepare_image
+from vlm_helpers import image_bytes, make_profile
 
 
 def prep(
@@ -94,7 +94,8 @@ def test_vlm_image_alpha_becomes_png_with_a_warning_not_a_made_up_background() -
     assert p.mime == "image/png"
     assert [w.code for w in p.warnings] == ["IMAGE_FORMAT_CHANGED"]
     with Image.open(io.BytesIO(p.data)) as im:
-        assert im.mode == "RGBA" and im.getpixel((0, 0))[3] == 128  # the alpha channel is kept
+        pixel = im.getpixel((0, 0))
+        assert im.mode == "RGBA" and isinstance(pixel, tuple) and pixel[3] == 128  # the alpha channel is kept
     assert prep(image_bytes((100, 100), "PNG", "RGBA"), 50, fmt="webp").warnings == ()
 
 
@@ -104,10 +105,11 @@ def test_vlm_image_unusual_modes_do_not_crash(mode: str) -> None:
     buf = io.BytesIO()
     img.save(buf, format="PNG" if mode not in ("CMYK",) else "TIFF")
     data = buf.getvalue()
-    if mode == "CMYK":  # TIFF has no accepted media type when sent unchanged, but a copy is re-encoded
+    if mode == "CMYK":  # TIFF has no accepted media type: a copy in the role format, never a refusal (P2-4)
         assert prep(data, 30).resized
-        with pytest.raises(ImageError, match="no media type"):
-            prep(data, None)
+        unchanged = prep(data, None)
+        assert unchanged.resized and unchanged.mime == "image/jpeg" and size_of(unchanged) == (90, 60)
+        assert [w.code for w in unchanged.warnings] == ["IMAGE_FORMAT_CHANGED"]
     else:
         assert size_of(prep(data, 30)) == (30, 20)
 
@@ -128,6 +130,37 @@ def test_vlm_image_gif_original_passes_unchanged_and_bad_bytes_are_refused() -> 
     for bad in (b"", b"not an image", image_bytes()[:30]):
         with pytest.raises(ImageError, match="cannot be read"):
             prep(bad, 50)
+
+
+def _mpo_bytes() -> bytes:
+    buf = io.BytesIO()
+    first = Image.new("RGB", (64, 32), (200, 10, 10))
+    first.save(buf, format="MPO", save_all=True, append_images=[Image.new("RGB", (64, 32), (10, 10, 200))])
+    return buf.getvalue()
+
+
+def test_vlm_image_mpo_jpeg_is_sent_unchanged_as_jpeg_when_not_resized() -> None:
+    """P2-4: a multi-picture JPEG (many cameras and phones write it) used to be refused when it was not resized."""
+    data = _mpo_bytes()
+    with Image.open(io.BytesIO(data)) as probe:
+        assert probe.format == "MPO"  # the premise: Pillow names this file MPO, not JPEG
+    for side in (None, 1024):
+        p = prep(data, side)
+        assert p.data == data and p.mime == "image/jpeg" and not p.resized and p.warnings == ()
+    smaller = prep(data, 16)
+    assert smaller.resized and size_of(smaller) == (16, 8)
+
+
+def test_vlm_image_format_without_a_media_type_is_reencoded_with_a_warning_never_refused() -> None:
+    """P2-4: TIFF has no media type the providers accept; the copy is in the role format at the source size."""
+    buf = io.BytesIO()
+    Image.new("RGB", (50, 40), (1, 2, 3)).save(buf, format="TIFF")
+    for fmt, mime in (("jpeg", "image/jpeg"), ("png", "image/png"), ("webp", "image/webp")):
+        p = prep(buf.getvalue(), None, fmt=fmt)
+        assert p.resized and p.mime == mime and size_of(p) == (50, 40)
+        assert [(w.code, w.field) for w in p.warnings] == [("IMAGE_FORMAT_CHANGED", "image.format")]
+    capped = prep(buf.getvalue(), 20)
+    assert size_of(capped) == (20, 16) and [w.code for w in capped.warnings] == ["IMAGE_FORMAT_CHANGED"]
 
 
 def test_vlm_image_original_file_unchanged(tmp_path: Path) -> None:

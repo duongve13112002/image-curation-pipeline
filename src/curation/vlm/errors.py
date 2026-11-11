@@ -75,6 +75,12 @@ class MalformedResponse(ProviderError):
     """A 2xx answer whose body is not the documented shape; counted, never retried."""
 
 
+class UnexpectedFailure(VlmError):
+    """An exception type nobody planned for ended one request (a bug in a parser or in the client, or a body of a
+    shape no test covered). It is that request's outcome only: the other requests of the run are unaffected, and
+    the message holds the exception type and a scrubbed, cut piece of its text, never a key."""
+
+
 class TransportError(VlmError):
     """A connection-level failure (timeout, refused, reset, TLS); `kind` names it, the text is scrubbed."""
 

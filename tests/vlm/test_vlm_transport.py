@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import itertools
 import socket
+import threading
+import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
-from doubles import Double, Reply
 
 from curation.vlm import TransportError
 from curation.vlm.secret import Secret
 from curation.vlm.transport import AuthScheme, HttpResponse, Transport
+from doubles import Double, Reply
 
 KEY = "sk-DUMMY-transport-0123"
 
@@ -76,8 +81,118 @@ def test_vlm_transport_read_timeout_is_a_named_error_and_does_not_leak_the_key(
 ) -> None:
     double.script.append(Reply(hang=True))
     with pytest.raises(TransportError) as err:
-        post(transport, double.url, timeout_s=0.3)
+        # the timeout is the mechanism under test (nothing else can end a hanging answer); 1 s leaves the loopback
+        # connection ample time to be made first, so the deadline is always met while reading
+        post(transport, double.url, timeout_s=1.0)
     assert err.value.kind == "read_timeout" and KEY not in str(err.value) and err.value.__cause__ is None
+
+
+class DripServer:
+    """TEST DOUBLE: a loopback socket that answers one request one byte at a time, as slowly as it is allowed to.
+
+    Every byte comes well inside the per-read timeout, so only a deadline over the whole request can end it. The
+    answer never completes by itself within a test (it is stopped by `stop`, or after `limit_s`)."""
+
+    def __init__(self, *, drip_headers: bool, interval_s: float = 0.05, limit_s: float = 30.0) -> None:
+        self.drip_headers = drip_headers
+        self.interval_s = interval_s
+        self.limit_s = limit_s
+        self.sent = 0
+        self.stopped = threading.Event()
+        self._listener = socket.socket()
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(1)
+        self._thread = threading.Thread(target=self._serve, name="vlm-test-drip", daemon=True)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._listener.getsockname()[1]}/x"
+
+    def start(self) -> DripServer:
+        self._thread.start()
+        return self
+
+    def _serve(self) -> None:
+        try:
+            conn, _ = self._listener.accept()
+        except OSError:
+            return
+        with conn:
+            data = b""
+            conn.settimeout(5)
+            try:
+                while b"\r\n\r\n" not in data:
+                    data += conn.recv(4096)
+                head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n\r\n"
+                deadline = time.monotonic() + self.limit_s
+                if not self.drip_headers:
+                    conn.sendall(head)
+                    head = b""
+                for byte in itertools.chain(head, itertools.repeat(ord("x"))):
+                    if self.stopped.is_set() or time.monotonic() > deadline:
+                        return
+                    conn.sendall(bytes([byte]))
+                    self.sent += 1
+                    self.stopped.wait(self.interval_s)
+            except OSError:
+                return
+
+    def stop(self) -> None:
+        self.stopped.set()
+        self._listener.close()
+        self._thread.join(timeout=10)
+
+
+@pytest.fixture
+def drip() -> Iterator[Callable[..., DripServer]]:
+    made: list[DripServer] = []
+
+    def factory(**kw: Any) -> DripServer:
+        server = DripServer(**kw).start()
+        made.append(server)
+        return server
+
+    yield factory
+    for server in made:
+        server.stop()
+    assert not any(t.name == "vlm-test-drip" and t.is_alive() for t in threading.enumerate())
+
+
+@pytest.mark.parametrize("drip_headers", [False, True], ids=["body_drip", "header_drip"])
+def test_vlm_transport_a_dripping_server_is_bounded_by_the_deadline_over_the_whole_request(
+    transport: Transport, drip: Callable[..., DripServer], double: Double, drip_headers: bool
+) -> None:
+    """P3-1: a byte inside every read timeout kept the request alive for as long as the server liked."""
+    server = drip(drip_headers=drip_headers)
+    with pytest.raises(TransportError) as err:
+        post(
+            transport, server.url, timeout_s=1.0
+        )  # the server drips for 30 s: only the deadline can end this
+    assert err.value.kind == "read_timeout" and "in total" in str(err.value)
+    assert (
+        not server.stopped.is_set() and server.sent >= 1
+    )  # the server was still dripping: the deadline ended it
+    assert err.value.__cause__ is None and err.value.__context__ is None
+    double.script.append(Reply(200, {"ok": True}))
+    assert post(transport, double.url).status == 200  # the pool is usable after a cut-off request
+
+
+def test_vlm_transport_an_error_holds_no_key_in_its_traceback_frames(
+    transport: Transport, double: Double
+) -> None:
+    """P4: the headers (the key among them) must not stay in a frame local reachable from the raised error."""
+    double.script.append(Reply(hang=True))
+    with pytest.raises(TransportError) as err:
+        post(transport, double.url, timeout_s=1.0)
+    tb = err.value.__traceback__
+    seen = 0
+    while tb is not None:
+        frame_file = Path(tb.tb_frame.f_code.co_filename)
+        if frame_file.parent.name == "vlm" and frame_file.name == "transport.py":  # the package's own frame
+            assert KEY not in repr(tb.tb_frame.f_locals)  # (the test's frames hold the dummy key by design)
+            seen += 1
+        tb = tb.tb_next
+    assert seen >= 1
 
 
 def test_vlm_transport_connection_refused_and_closed_early(transport: Transport, double: Double) -> None:
