@@ -26,6 +26,7 @@ from curation.decode import listing as listing_mod
 from curation.decode.listing import Entry, list_source, plan_shards
 from curation.decode.reading import read_and_hash
 from curation.storage import ObjectInfo, Page, Storage, StorageError, StorageKeyError, StorageSettings
+from curation.storage import posix as posix_mod
 from curation.storage.keys import validate_input_key_posix
 
 HERE = Path(__file__).resolve().parent
@@ -310,19 +311,48 @@ def flaky(real: Any, failures: int, calls: list[int]) -> Any:
     return call
 
 
-@pytest.mark.parametrize("target", ["resume_check", "sweep_orphans"])
-def test_a_transient_permission_error_on_a_state_file_is_retried(
-    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch, target: str
+def sharing_violations(per_read: int) -> Any:
+    """A replacement for `open` inside the posix backend (labelled fault injection BELOW the layer): every thread's read of
+    a state file (`*.json`) fails `per_read` times with the Windows `PermissionError` of a file that another writer is
+    replacing, then succeeds. Every other file opens normally."""
+    state = threading.local()
+
+    def fake_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(path).endswith(".json"):
+            done = getattr(state, "failed", 0)
+            if done < per_read:
+                state.failed = done + 1
+                raise PermissionError(13, "state file busy")
+            state.failed = 0
+        return open(path, *args, **kwargs)
+
+    return fake_open
+
+
+def test_the_layers_read_retry_absorbs_a_state_file_refused_during_a_replace(
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Item 8 (T-007a): the pass has no retry of its own for state-file reads; the layer's `PosixBackend.read` retries
+    (docs/note/N126). The backend's retry is forced on, so the line taken is the same on Windows and Linux (on Linux
+    it is off by default: no sharing violation exists there)."""
     make_ten(inp)
-    settings = h.settings_of(h.override(h.profile_values(root, inp), "runtime.retry_limit", 3))
-    calls: list[int] = []
-    monkeypatch.setattr(store, target, flaky(getattr(store, target), 3, calls))
-    report = h.run_inline(store, settings)
-    assert report.statuses == Counter(ok=10)
-    index = 1 if target == "resume_check" else 0  # the pass index is checked for resume like a shard
-    assert len(calls) == 3 + len(report.shards) + index  # three refusals, then one successful call per result
-    assert all(not s.sweep_note.startswith("sweep failed") for s in report.shards)
+    settings = h.settings_of(h.profile_values(root, inp))
+    store = h.open_store(root)
+    try:
+        first = h.run_inline(
+            store, settings
+        )  # first run: commits, then the sweep reads each fresh state file
+        assert isinstance(store.backend, posix_mod.PosixBackend)
+        store.backend._retry_permission = True  # TEST: force the layer's retry on every platform
+        monkeypatch.setattr(posix_mod, "open", sharing_violations(2), raising=False)
+        again = h.run_inline(store, settings)  # second run: resume_check and the index check read state files
+        monkeypatch.undo()
+        assert again.skipped == len(again.shards) == len(first.shards) and again.statuses == Counter()
+        assert store.counters.snapshot()["posix.read.retries"] >= 2 * len(again.shards)
+        assert store.counters.snapshot().get("posix.read.retries_exhausted", 0) == 0
+    finally:
+        monkeypatch.undo()
+        store.close()
 
 
 def test_a_sweep_that_keeps_failing_is_reported_and_never_fails_a_committed_shard(
@@ -334,23 +364,29 @@ def test_a_sweep_that_keeps_failing_is_reported_and_never_fails_a_committed_shar
     monkeypatch.setattr(store, "sweep_orphans", flaky(store.sweep_orphans, 10**6, calls))
     report = h.run_inline(store, settings)
     assert report.statuses == Counter(ok=10)
-    assert len(calls) == 2 * len(report.shards)  # retry_limit 1: two tries per shard, then reported
+    assert (
+        len(calls) == len(report.shards) + 1
+    )  # one try per shard and one for the index shard: no retry of ours
     assert all(s.sweep_note.startswith("sweep failed") for s in report.shards)
+    assert report.index_notes["main"].startswith("sweep failed")  # reported, the finished pass is not failed
     monkeypatch.undo()
     assert h.run_inline(store, settings).skipped == len(
         report.shards
     )  # every shard was committed: a rerun skips all
 
 
-def test_a_permission_error_that_never_clears_on_resume_check_is_raised(
+def test_a_permission_error_that_reaches_the_pass_is_not_retried_by_the_pass(
     root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """What reaches the stage after the layer's retries are used up is a real refusal: it is raised at once, with
+    `runtime.retry_limit` (read retries of the INPUT files) left out of it."""
     make_ten(inp)
-    settings = h.settings_of(h.override(h.profile_values(root, inp), "runtime.retry_limit", 1))
+    settings = h.settings_of(h.override(h.profile_values(root, inp), "runtime.retry_limit", 5))
     calls: list[int] = []
     monkeypatch.setattr(store, "resume_check", flaky(store.resume_check, 10**6, calls))
     with pytest.raises(PermissionError):
         h.run_inline(store, settings)
+    assert 1 <= len(calls) <= store.settings.read.prefetch_shards  # one call per consumer thread, never six
 
 
 def test_two_writers_of_one_shard_end_with_one_committed_result(root: Path, inp: Path) -> None:
@@ -480,6 +516,24 @@ def test_thumbnail_encoder_choices_reach_the_stored_thumbnails(root: Path, inp: 
     assert len(set(stored.values())) == 3
     sampling = {k: JpegImagePlugin.get_sampling(Image.open(io.BytesIO(v))) for k, v in stored.items()}
     assert sampling == {"default": 2, "lanczos": 2, "full_chroma": 0}
+
+
+def test_the_thumb_resample_key_also_drives_the_working_size_features_and_the_stage_hash(
+    root: Path, inp: Path, store: Storage
+) -> None:
+    """D-N6 (T-007a): one key, documented as such. The sharpness and tone features are measured on the working-size image,
+    which is resized with `paths.thumb_resample`: a different filter gives other values and another stage hash."""
+    h.write_tree(
+        inp, {"a.png": h.png(1, size=(300, 200))}
+    )  # 300 px long side, working size 48: a real downscale
+    seen: dict[str, tuple[float, float, str]] = {}
+    for name in ("BILINEAR", "LANCZOS"):
+        settings = h.settings_of(h.override(h.profile_values(root, inp), "paths.thumb_resample", name))
+        report = h.run_inline(store, settings)
+        _, grows = h.read_all(store, report)
+        seen[name] = (grows[0]["blur_lap"], grows[0]["entropy"], report.stage_hash)
+    assert seen["BILINEAR"][:2] != seen["LANCZOS"][:2]
+    assert seen["BILINEAR"][2] != seen["LANCZOS"][2]
 
 
 def test_a_member_is_read_with_two_ranged_reads_not_a_scan() -> None:

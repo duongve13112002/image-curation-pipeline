@@ -1,8 +1,10 @@
 """Streamed listing of an input root and its cut into shards (docs/execution.md#shards).
 
-Order is the order the configured backend lists keys (depth-first by path component on `posix`, full-key order on an
-object store); the cut is a pure function of that order and `runtime.shard_size`. Nothing here holds more than one
-shard in memory (R-037).
+Order is the order the storage layer lists keys: full-key order (the UTF-8 bytes of the key) on every backend, since
+T-005c (docs/storage-backends.md, listing order and input names), so the same tree gives the same cut on a local disk
+and on an object store; the cut is a pure function of that order and `runtime.shard_size`. A name the layer lists but
+refuses to read (not valid UTF-8, or a name Windows would open as another file) still gets its row, as `key_refused`
+(decisions 108 to 110). Nothing here holds more than one shard in memory (R-037).
 """
 
 from __future__ import annotations

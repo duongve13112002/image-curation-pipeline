@@ -129,3 +129,4 @@ Counts: assumption 9, documented 85, source-verified 9, experiment 12.
 | N123 | [Thumbnail shards: ustar tar, member offsets, ranged read-back](N123-thumbnail-tar-shards.md) | experiment | src/curation/decode/thumbs.py, shard.py |
 | N124 | [Decode determinism and worker-pool lifecycle](N124-decode-determinism-and-pool-lifecycle.md) | experiment | src/curation/decode/features.py, pool.py, run.py |
 | N125 | [OpenCV pixel guard: `OPENCV_IO_MAX_IMAGE_PIXELS` is read at import](N125-opencv-pixel-guard-env.md) | experiment | src/curation/decode/analyse.py |
+| N126 | [A state file read or stat-ed while another writer replaces it (Windows)](N126-state-file-read-during-replace.md) | experiment | src/curation/decode/shard.py, index.py |

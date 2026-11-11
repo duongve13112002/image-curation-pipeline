@@ -40,9 +40,16 @@ def put(store: Storage, key: str, data: bytes = b"1") -> None:
         writer.commit()
 
 
+def put_owned(store: Storage, key: str, data: bytes = b"1") -> None:
+    """Seed a file below an owned folder the way the layer's own writers do (the public `open_writer` refuses it)."""
+    with store.backend.open_writer(key) as writer:
+        writer.write(data)
+        writer.commit()
+
+
 def seed(store: Storage) -> None:
-    put(store, STATE_KEY)
-    put(store, SHARD_KEY)
+    put_owned(store, STATE_KEY)
+    put_owned(store, SHARD_KEY)
 
 
 def still_there(store: Storage) -> None:
@@ -131,3 +138,54 @@ def test_the_data_root_stays_untouched_by_a_refused_delete(posix_store: Storage,
         with pytest.raises(StorageKeyError):
             posix_store.delete(key)
     assert sorted(str(p.relative_to(root)) for p in root.rglob("*")) == before
+
+
+# ---- S-N1 (T-007a): the public `open_writer` has the same guard -------------------------------------------------
+@pytest.mark.parametrize("key", FILE_SPELLINGS)
+def test_open_writer_refuses_the_owned_folders_in_every_case_spelling(store: Storage, key: str) -> None:
+    seed(store)
+    with pytest.raises(StorageKeyError, match=REFUSED):
+        store.open_writer(key)
+    still_there(store)
+    assert store.backend.read(STATE_KEY) == b"1" and store.backend.read(SHARD_KEY) == b"1"  # not overwritten
+
+
+@pytest.mark.parametrize("target", ["registry", "shards"])
+def test_open_writer_cannot_overwrite_a_file_through_a_link_into_an_owned_folder(
+    posix_store: Storage, target: str
+) -> None:
+    seed(posix_store)
+    root = posix_store.local_root()
+    assert root is not None
+    make_dir_link(root / "alias", root / target)
+    inside = "state/s/x.json" if target == "registry" else "abc/s/0123/a.bin"
+    with pytest.raises(StorageKeyError, match=REFUSED):
+        posix_store.open_writer(f"alias/{inside}")
+    assert posix_store.backend.read(STATE_KEY) == b"1" and posix_store.backend.read(SHARD_KEY) == b"1"
+
+
+def test_open_writer_still_writes_names_that_only_look_like_owned_ones(store: Storage) -> None:
+    for key in (
+        "registry2/a.bin",
+        "shardsX/a.bin",
+        "out/registry/a.bin",
+        "out/Shards/a.bin",
+        "run/table.bin",
+    ):
+        put(store, key, b"data")
+        assert store.backend.read(key) == b"data"
+
+
+def test_open_writer_refusal_names_the_verb_and_the_way_to_write_a_result(store: Storage) -> None:
+    with pytest.raises(StorageKeyError) as info:
+        store.open_writer("Registry/state/s/x.json")
+    text = str(info.value)
+    assert "cannot write 'Registry/state/s/x.json'" in text and "shard_writer" in text
+
+
+def test_the_layers_own_writers_are_not_affected_by_the_guard(store: Storage) -> None:
+    """A shard commit writes below `shards/` and `registry/state/` through the backend, never the public call."""
+    with store.shard_writer("s", "0123", "sha256:h", "sha256:d") as writer:
+        writer.write_bytes("a.bin", b"payload")
+    state = store.read_state("s", "0123")
+    assert state is not None and store.read_listed(state, state.files[0].key) == b"payload"

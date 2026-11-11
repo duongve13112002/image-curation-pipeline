@@ -6,6 +6,12 @@ committed the pass writes one more small result, stage `decode_index`, that list
 with each shard's input digest and committed attempt id. It goes through the storage layer like any shard (data file
 first, state file last, one writer per index shard on shared storage, no process-local state: decision 92), and a reader
 takes exactly one `files` row per listed occurrence by following it, without replaying the listing.
+
+A pass that changes any shard first replaces the committed index by a small "open" marker (`mark_open`, one more commit
+of the same index shard, written before the first changing shard commits). The final `write_index` replaces the marker.
+A reader that meets the marker, or the old index after a shard of a newer listing was committed, can therefore never
+get the rows of an older listing silently: `read_index` raises `IndexStale` while a pass is unfinished or was killed.
+The marker lives on shared storage through the layer, so it holds across processes and restarts (decision 92).
 """
 
 from __future__ import annotations
@@ -17,12 +23,13 @@ from typing import Any
 
 import pyarrow as pa
 
-from curation.storage import Storage, shard_id_for
-
-from .retry import retry_permission_error
+from curation.storage import ShardState, StateFileError, Storage, StorageError, shard_id_for
 
 INDEX_STAGE = "decode_index"
 INDEX_FILE = "pass_index.parquet"
+# protocol-bound: the one file of the "open" marker (a layer shard written by `mark_open`) and its input digest
+OPEN_FILE = "pass_index_open.json"
+OPEN_DIGEST = "sha256:" + hashlib.sha256(b"decode-pass-index-open").hexdigest()
 INDEX_SCHEMA = pa.schema(
     [
         pa.field("source_id", pa.string(), nullable=False),
@@ -36,7 +43,8 @@ INDEX_SCHEMA = pa.schema(
 
 
 class IndexStale(LookupError):
-    """The index names a shard whose committed state is gone or was replaced after the index was written."""
+    """The index cannot be trusted: it names a shard whose committed state is gone or was replaced after the index was
+    written, or a pass over the source started and has not finished (the "open" marker)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,42 +84,69 @@ def index_table(entries: Sequence[IndexEntry]) -> pa.Table:
     return pa.table(cols, schema=INDEX_SCHEMA)
 
 
-def write_index(
-    store: Storage,
-    stage_hash: str,
-    source_id: str,
-    entries: Sequence[IndexEntry],
-    *,
-    retries: int,
-    wait_s: float,
-) -> bool:
-    """Commit the index of `source_id` unless the committed one is already exactly this; True when written."""
+def is_open_marker(state: ShardState) -> bool:
+    """True for the state of the "open" marker (a pass over the source started and has not written its index yet)."""
+    return any(f.key.rpartition("/")[2] == OPEN_FILE for f in state.files)
+
+
+def mark_open(store: Storage, stage_hash: str, source_id: str) -> bool:
+    """Replace the committed index of `source_id` by the "open" marker, unless there is none (a reader gets
+    `LookupError` then) or the marker is already there; True when written. Called before the first shard of a pass that
+    changes anything commits. The decision is read from the state file on shared storage, never from process memory;
+    two threads or processes that both write the marker end with one complete state file (layer rule, decision 92).
+    A state file that cannot be parsed is left for the final `write_index` and fails every reader meanwhile."""
+    sid = index_shard_id(source_id)
+    try:
+        state = store.read_state(INDEX_STAGE, sid)
+    except StateFileError:
+        return False
+    if state is None or is_open_marker(state):
+        return False
+    with store.shard_writer(INDEX_STAGE, sid, stage_hash, OPEN_DIGEST) as writer:
+        writer.write_bytes(OPEN_FILE, b'{"state":"open"}')
+    return True
+
+
+def write_index(store: Storage, stage_hash: str, source_id: str, entries: Sequence[IndexEntry]) -> bool:
+    """Commit the index of `source_id` unless the committed one is already exactly this (the "open" marker never is);
+    True when written. A transient refusal of a read while the state file is replaced is retried by the layer."""
     ordered = sorted(entries, key=lambda e: e.position)
     sid, digest = index_shard_id(source_id), index_digest(ordered)
-    verdict = retry_permission_error(
-        lambda: store.resume_check(INDEX_STAGE, sid, stage_hash, digest), retries=retries, wait_s=wait_s
-    )
-    if verdict.done:
+    if store.resume_check(INDEX_STAGE, sid, stage_hash, digest).done:
         return False
     with store.shard_writer(INDEX_STAGE, sid, stage_hash, digest) as writer:
         writer.write_parquet(INDEX_FILE, index_table(ordered))
     return True
 
 
+def sweep_index(store: Storage, source_id: str) -> str:
+    """Remove the index shard's own leftovers (superseded attempts, markers, killed writes), never a decode shard
+    (decision 107) and never the attempt the state file names (`sweep_orphans` skips it, re-reads the state file before
+    each removal and keeps what was superseded less than `storage.write.orphan_min_age_s` ago). A failure is a note,
+    never an error of a finished pass."""
+    try:
+        sweep = store.sweep_orphans(INDEX_STAGE, index_shard_id(source_id))
+    except (OSError, StorageError) as exc:
+        return f"sweep failed: {exc!r}"
+    return f"deleted={len(sweep.deleted)} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
+
+
 def read_index(store: Storage, source_id: str) -> list[IndexEntry]:
-    """The current shards of a source in listing order; `LookupError` when no index is committed."""
+    """The current shards of a source in listing order; `LookupError` when no index is committed, `IndexStale` while a
+    pass over the source is unfinished (the "open" marker)."""
     state = store.read_state(INDEX_STAGE, index_shard_id(source_id))
     if state is None:
         raise LookupError(f"no committed decode index for source {source_id!r}")
+    if is_open_marker(state):
+        raise IndexStale(f"a decode pass over source {source_id!r} started and did not finish; run it again")
     key = next(f.key for f in state.files if f.key.rpartition("/")[2] == INDEX_FILE)
-    with store.open_parquet(state, key) as pf:
-        rows: list[dict[str, Any]] = pf.read().to_pylist()
+    rows: list[dict[str, Any]] = store.read_table(state, key).to_pylist()
     return [IndexEntry(**r) for r in sorted(rows, key=lambda r: r["position"])]
 
 
 def read_current_rows(store: Storage, source_id: str, table: str = "files") -> Iterator[dict[str, Any]]:
     """Every row of `files` or `features` of the CURRENT shards of a source, in listing order, by following the index.
-    `IndexStale` when a listed shard was replaced after the index was written."""
+    `IndexStale` when a listed shard was replaced after the index was written or a pass is unfinished."""
     from .shard import STAGE
 
     for entry in read_index(store, source_id):
@@ -119,5 +154,4 @@ def read_current_rows(store: Storage, source_id: str, table: str = "files") -> I
         if state is None or state.attempt_id != entry.attempt_id:
             raise IndexStale(f"shard {entry.shard_id} is not the attempt {entry.attempt_id} the index lists")
         key = next(f.key for f in state.files if f.key.rpartition("/")[2] == f"{table}.parquet")
-        with store.open_parquet(state, key) as pf:
-            yield from pf.read().to_pylist()
+        yield from store.read_table(state, key).to_pylist()

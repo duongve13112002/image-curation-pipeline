@@ -63,7 +63,9 @@ class DecodeSettings:
     thumb_long_side: int
     thumb_jpeg_quality: int
     thumb_color: ThumbColor
-    thumb_resample: str  # a name of PIL.Image.Resampling
+    # a name of PIL.Image.Resampling; ONE key for two resizes: the thumbnail and the working-size image that sharpness
+    # and tone are measured on (one experiment variable of A8; docs/stages/S1-features.md)
+    thumb_resample: str
     thumb_jpeg_subsampling: str
     # runtime
     cpu_workers: int  # resolved: "auto" is replaced by the detected count

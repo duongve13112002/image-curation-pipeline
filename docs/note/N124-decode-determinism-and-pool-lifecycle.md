@@ -16,7 +16,7 @@
 - Workers start with the `spawn` context, send a ready message, and receive one file at a time. A deadline kill (`terminate`, then `kill` after 5 s) records `decode_timeout` for the one in-flight file and starts a replacement; a worker that dies is attributed to its in-flight file, retried up to `runtime.retry_limit` times in a fresh worker, then recorded `worker_crash`. No row is lost or duplicated (`test_pool.py`).
 - No worker survives a failed or interrupted run, and workers end themselves within about a second after their parent is killed (they poll `multiprocessing.parent_process()`), tested with real child processes.
 - An empty file is answered in the parent (`non_image`) because an empty message is the workers' stop signal.
-- Two concurrent writers of one shard produce one committed result; on Windows a reader may see `PermissionError` while the state file is replaced, which the stage retries (follow-up for the storage layer in the task report).
+- Two concurrent writers of one shard produce one committed result; on Windows a reader may see `PermissionError` while the state file is replaced; since T-005c the storage layer retries that read and the stage has no retry of its own ([N126](N126-state-file-read-during-replace.md)).
 
 ## Not verified
 

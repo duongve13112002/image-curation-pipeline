@@ -52,7 +52,7 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 
 ### Decode pass index
 
-Table `decode_index` (one file `pass_index.parquet` per source, stage `decode_index`, shard id `shard_id_for(source_id, "decode-pass-index")`; written through the storage layer after every decode shard of the source has committed and only when the pass had no error; code `src/curation/decode/index.py`). One row per current shard, in listing order:
+Table `decode_index` (one file `pass_index.parquet` per source, stage `decode_index`, shard id `shard_id_for(source_id, "decode-pass-index")`; written through the storage layer after every decode shard of the source has committed and only when the pass had no error; code `src/curation/decode/index.py`). While a pass that changes a shard is running, or after it was killed before its index write, the same index shard holds an "open" marker instead (one file `pass_index_open.json`, no table) and readers raise `IndexStale`; the final index write replaces it ([execution](../docs/execution.md#shards)). One row per current shard, in listing order:
 
 | Column | Type | Meaning |
 | --- | --- | --- |

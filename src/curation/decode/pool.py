@@ -226,7 +226,7 @@ class DecodePool:
                     elif not w.ready and now >= w.started + self._start_limit:
                         # a worker that never reports ready (a hung import, a stuck spawn) is killed and counted as a
                         # startup failure, so the pool fails after the same bound as for workers that exit early
-                        self._workers[i] = self._on_death(w)
+                        self._workers[i] = self._on_death(w, start_limit_hit=True)
         except BaseException as exc:  # noqa: BLE001  the manager must never die silently with work pending
             self._failed = PoolError(f"the decode pool stopped: {exc!r}")
             self._fail_pending(self._failed)
@@ -259,13 +259,22 @@ class DecodePool:
             task.future.set_result(message)
         return True
 
-    def _on_death(self, w: _Worker) -> _Worker:
+    def _on_death(self, w: _Worker, *, start_limit_hit: bool = False) -> _Worker:
+        """A worker is gone. `start_limit_hit`: the parent killed it because it was not ready within
+        `integrity.worker_start_timeout_s` (otherwise it exited or crashed by itself); only the message differs."""
         self._reap(w)
         task = w.task
         if not w.ready:
             self._startup_failures += 1
             if self._startup_failures > self._retries + 1:
-                self._failed = PoolError("decode workers cannot start (they exited before becoming ready)")
+                cause = (
+                    f"was not ready within integrity.worker_start_timeout_s ({self._start_limit:g} s) and was killed"
+                    if start_limit_hit
+                    else "exited before becoming ready"
+                )
+                self._failed = PoolError(
+                    f"decode workers cannot start: {self._startup_failures} workers in a row failed, the last one {cause}"
+                )
                 if task is not None:
                     task.future.set_exception(self._failed)
                 self._fail_pending(self._failed)

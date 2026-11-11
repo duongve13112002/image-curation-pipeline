@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,22 @@ def pid_alive(pid: int) -> bool:
     except OSError:  # no /proc (macOS) or the process vanished: the answer of os.kill stands
         return True
     return stat.rpartition(")")[2].split()[:1] != ["Z"]
+
+
+class ManualClock:
+    """TEST DOUBLE of the pool's `clock`: time moves only when the test advances it."""
+
+    def __init__(self) -> None:
+        self._now = 1000.0
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            return self._now
+
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            self._now += seconds
 
 
 def wait_until(predicate: Any, seconds: float) -> bool:
@@ -110,8 +127,10 @@ def test_a_crashing_decode_is_retried_in_a_fresh_worker_then_recorded(settings: 
 def test_workers_that_cannot_start_fail_the_pool_instead_of_looping(settings: DecodeSettings) -> None:
     pool = DecodePool(settings, workers=1, worker_target=never_ready_main)
     try:
-        with pytest.raises(PoolError):
+        # D-N5: workers that EXIT before ready are named as that (not as killed by the start limit)
+        with pytest.raises(PoolError, match=r"cannot start.*exited before becoming ready") as info:
             pool.submit(h.png(1)).result(timeout=120)
+        assert "worker_start_timeout_s" not in str(info.value)
         with pytest.raises(PoolError):
             pool.submit(h.png(2)).result(timeout=10)
     finally:
@@ -128,8 +147,13 @@ def test_a_worker_that_hangs_before_ready_is_killed_and_the_pool_fails_after_the
     pool = DecodePool(h.settings_of(values), workers=1, worker_target=hang_before_ready_main)
     started = time.monotonic()
     try:
-        with pytest.raises(PoolError, match="cannot start"):
+        # D-N5: workers the start limit killed are named as that, with the key and its value (never "exited")
+        with pytest.raises(
+            PoolError,
+            match=r"cannot start.*not ready within integrity\.worker_start_timeout_s \(0\.5 s\).*killed",
+        ) as info:
             pool.submit(h.png(1)).result(timeout=120)
+        assert "exited" not in str(info.value)
         elapsed = time.monotonic() - started
         assert len(pool.started_pids()) == 3  # retry_limit 1: the first start and two replacements
         assert elapsed >= 3 * 0.5  # no worker was given up on before its bound ran out
@@ -141,13 +165,27 @@ def test_a_worker_that_hangs_before_ready_is_killed_and_the_pool_fails_after_the
 def test_a_slow_first_start_is_replaced_and_the_work_still_completes(
     root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("STAGES_HANG_ONCE_MARKER", str(root / "first-worker.marker"))
-    # The bound must stay above the start-up of a normal worker (imports of numpy, Pillow and OpenCV in a spawned
-    # process) on a loaded two-worker CI runner; only the hung first worker pays the whole bound.
-    values = h.override(h.profile_values(root, inp), "integrity.worker_start_timeout_s", 8.0)
-    pool = DecodePool(h.settings_of(values), workers=1, worker_target=hang_first_start_main)
+    marker = root / "first-worker.marker"
+    monkeypatch.setenv("STAGES_HANG_ONCE_MARKER", str(marker))
+    # D-N4: the pool's start bound runs on a clock the test moves (a labelled test double), so no wall-clock margin
+    # decides the outcome: the normal replacement worker can take any time to start (a slow CI runner), and the hung
+    # first worker is given up on exactly when the test says the bound has passed.
+    clock = ManualClock()
+    values = h.override(
+        h.profile_values(root, inp), "integrity.worker_start_timeout_s", 8.0
+    )  # virtual seconds
+    pool = DecodePool(h.settings_of(values), workers=1, clock=clock, worker_target=hang_first_start_main)
     try:
-        result = pool.submit(h.png(1)).result(timeout=120)
+        future = pool.submit(h.png(1))
+        assert wait_until(marker.exists, 120)  # the first worker started and hangs (120 s only bounds a hang)
+        assert not future.done() and len(pool.started_pids()) == 1
+        clock.advance(
+            7.9
+        )  # inside the bound: the hung worker is not given up on (the pool polls every 0.5 s)
+        time.sleep(1.2)  # a negative check only: it can miss a defect, it can never fail a correct pool
+        assert not future.done() and len(pool.started_pids()) == 1
+        clock.advance(0.2)  # past 8.0: killed, one replacement starts normally and does the file
+        result = future.result(timeout=120)
         assert result.facts.status == "ok"
         assert len(pool.started_pids()) == 2  # the hung one was killed and one replacement did the file
     finally:
