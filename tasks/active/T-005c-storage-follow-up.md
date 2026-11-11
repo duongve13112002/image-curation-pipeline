@@ -282,10 +282,22 @@ All 11 **KILLED**: R1 owned guard without `casefold` (owned names); R2 no resolv
 
 No literal was added; no `defect` row.
 
-## AUTO PROGRESS 2026-11-11T11:31:50+07:00 (PreCompact, trigger=auto)
+## Review record (PM, 2026-11-11)
+
+High-risk (containment of both roots, thread and process lifecycle): two reviewers of different families, neither wrote the change.
+
+- **Decision 112 (no AWS documentation):** the build first carried a counter `commit.max_upload_ms` and a sweep-age requirement sourced from one fetch of the AWS user guide, allowed by the PM before the user answered. Both were removed before the review (`8c113a3`); both reviewers confirm that nothing of it is left in code, tests or documents.
+- **Review of `724236f..8c113a3`:** Gemini high (static) PASS with one P3 (the `map` submit loop outside the guarded block). Claude Opus high with probes **FAIL** on one proven P2: F1, the public delete guard compared the first key component case-sensitively, so on Windows `delete("Registry/...")` and `delete("SHARDS/...")` removed the layer's own state and shard files; the builder's output-root check had the same gap. P3: F2, F3; P4: F4 to F6. Held under probes: containment (50 hostile keys, junctions), listing order and shallow form, read retry, `read_table`, pool wait, prefetch, nested map.
+- **Fix round 1 (`12b72b5`), then main merged in by the PM (`fd42725`; five test trees and lint green on the merged tree).**
+- **Delta retest: PASS by both.** Gemini: no finding. Claude Opus: 27 spellings against `delete` and 10 against `remove_empty_dir` on real NTFS files all refused, the state and shard files survived; mutant 3 killed; `tests/storage` 538 passed, 3 skipped. Superscript device names create regular files on this machine: nothing to fix. Non-blocking, kept as follow-ups (not fixed here):
+  - N1 (P3): the public `Storage.open_writer` has no owned-folder check, so a caller holding a `Storage` can overwrite a state or shard file; no caller in the repository does.
+  - N2 (P4): the `read_table` error wrap only catches corruption the table library detects; the sha256 check in `open_listed` is the real guard and the document should say so.
+  - Known limit F4 recorded in `docs/storage-backends.md`.
+- **Accepted.** `not_run`: Linux (the two Linux-only tests: next CI run), a real object store, NFS, the 8.3 short-name spelling (none exists on the test volume). Review texts: `.tmp/T-005c/` in the main checkout (PM scratch).
+
+## AUTO PROGRESS 2026-11-11T11:59:20+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev):
   - `## store2-dev`
-  - `M tasks/active/T-005c-storage-follow-up.md`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\tasks\active\T-005c-storage-follow-up.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\docs\note\N115-object-listing-order-and-multipart-date.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\contracts\README.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\docs\storage-backends.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\tests\storage\test_storage_pool_wait.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\src\curation\storage\shards.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\src\curation\storage\base.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c\cleanup.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c\mutate.py`
-- last assistant text: Writing the Round 1 sweep and decisions into the task file now, before any code change.
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\probe_f6.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\mut_origin.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\mk_mut.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\probe_r1.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\retest1.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\cleanup.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\review.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\probe_sweep.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\hunt\test_hunt_keys.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\store2-dev\.tmp\T-005c-review\probe_g6.py`
+- last assistant text: Both mutants are killed and the origin check confirms the scratch code ran. Last: the F6 corruption cases and the documents.
