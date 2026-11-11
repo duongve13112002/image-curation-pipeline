@@ -113,7 +113,7 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     files:
       - {path: sscd_disc_mixup.torchscript.pt, size_bytes: 98791638, sha256: 9f26bd4c848cc19b73d2ae92eea6e04886f61a7b764ceb7a13aeee62e6a6db56}
     output_dim: 512                      # N002; measured on the real file: (n, 512), unit norm
-    precision: fp16
+    precision: fp32                      # fp16 and bf16 give every picture the same descriptor on CUDA (N131, PM probe of 2026-11-11)
     batch_size: fit_from_bench
     vram_gb: fit_from_bench
     # ASSUMPTION (not in the downloaded files; the README text was not re-read): the README's preprocessing for this model is a square resize to 320 and ImageNet mean and std; the file runs at 288 and 320 alike. Resize versus pad moves the operating point (N001); a fixed resize is the profile's choice.
