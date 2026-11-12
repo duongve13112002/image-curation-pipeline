@@ -306,7 +306,11 @@ def _hamming(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     bits = g(v, "features.phash_bits")
     if not isinstance(bits, int):
         return
-    for key in ("dedup.near_dup.phash_hamming_max", "dedup.near_dup.start.phash_hamming_max"):
+    for key in (
+        "dedup.near_dup.phash_hamming_max",
+        "dedup.near_dup.start.phash_hamming_max",
+        "dedup.possible_dup_band.phash_hamming_max",
+    ):
         val = g(v, key)
         if isinstance(val, int) and val > bits:
             _err(ctx, "cross", key, f"{val} exceeds features.phash_bits ({bits})")
@@ -371,12 +375,29 @@ def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         )
 
 
-@rule("watermark_cuts", "filters.watermark.thresholds are exactly two ascending cut points")
+WATERMARK_CUTS = ("slight_min", "medium_min", "obvious_min")
+
+
+@rule(
+    "watermark_cuts",
+    "filters.watermark.slight_min < medium_min < obvious_min (a level above another needs a higher cut point)",
+)
 def _watermark(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
-    cuts = g(v, "filters.watermark.thresholds")
-    if isinstance(cuts, list) and all(isinstance(c, float) for c in cuts):
-        if len(cuts) != 2 or cuts[0] >= cuts[1]:
-            _err(ctx, "cross", "filters.watermark.thresholds", "needs exactly two ascending cut points")
+    # a cut point still a `fit_from_*` sentinel reads as None and is skipped: the fitted ones must still rise
+    previous: tuple[str, float] | None = None
+    for key in WATERMARK_CUTS:
+        value = g(v, f"filters.watermark.{key}")
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        if previous is not None and not previous[1] < value:
+            _err(
+                ctx,
+                "cross",
+                f"filters.watermark.{key}",
+                f"{value} must be greater than filters.watermark.{previous[0]} ({previous[1]}): "
+                "the three levels are ordered slight < medium < obvious",
+            )
+        previous = (key, float(value))
 
 
 def _check_location(kind: str, text: str, backend: str, root: Path) -> str | None:

@@ -39,7 +39,6 @@ def raw_problems(
 
 OPAQUE_KEYS = [
     "filters.nsfw.level_map",  # lists fit_from_gt itself
-    "dedup.possible_dup_band",  # lists fit_from_audit itself
     "review.contact_sheet.grid",  # lists fit_from_pilot itself
     "vlm.backends.main.extra_body.k",  # a map of opaque values (no sentinel is listed)
 ]

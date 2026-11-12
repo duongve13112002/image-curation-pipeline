@@ -765,6 +765,7 @@
         "candidate_search",
         "near_dup",
         "possible_dup_band",
+        "possible_dup_action",
         "max_cluster_size",
         "medoid_cosine_min",
         "representative_order"
@@ -830,7 +831,21 @@
             }
           }
         },
-        "possible_dup_band": {"anyOf": [{}, {"enum": ["fit_from_audit"]}]},
+        "possible_dup_band": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phash_hamming_max", "sscd_cosine_min"],
+              "properties": {
+                "phash_hamming_max": {"type": "integer", "minimum": 0},
+                "sscd_cosine_min": {"type": "number", "minimum": -1, "maximum": 1}
+              }
+            },
+            {"enum": ["fit_from_audit"]}
+          ]
+        },
+        "possible_dup_action": {"enum": ["flag", "review"]},
         "max_cluster_size": {"anyOf": [{"type": "integer", "minimum": 2}, {"enum": ["fit_from_audit"]}]},
         "medoid_cosine_min": {"anyOf": [{"type": "number", "minimum": -1, "maximum": 1}, {"enum": ["fit_from_audit"]}]},
         "representative_order": {
@@ -861,31 +876,49 @@
         "min_side": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "flag_below", "start"],
+          "required": ["enabled", "flag_below", "start", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
             "flag_below": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_gt"]}]},
-            "start": {"type": "integer", "minimum": 1}
+            "start": {"type": "integer", "minimum": 1},
+            "actions": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["low_quality"],
+              "properties": {"low_quality": {"enum": ["flag", "review", "reject"]}}
+            }
           }
         },
         "aspect": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "flag_above", "start"],
+          "required": ["enabled", "flag_above", "start", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
             "flag_above": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["fit_from_gt"]}]},
-            "start": {"type": "number", "exclusiveMinimum": 0}
+            "start": {"type": "number", "exclusiveMinimum": 0},
+            "actions": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["low_quality"],
+              "properties": {"low_quality": {"enum": ["flag", "review", "reject"]}}
+            }
           }
         },
         "file_bytes": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "flag_below", "start"],
+          "required": ["enabled", "flag_below", "start", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
             "flag_below": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_gt"]}]},
-            "start": {"type": "integer", "minimum": 1}
+            "start": {"type": "integer", "minimum": 1},
+            "actions": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["low_quality"],
+              "properties": {"low_quality": {"enum": ["flag", "review", "reject"]}}
+            }
           }
         },
         "blur": {
@@ -895,7 +928,7 @@
           "properties": {
             "enabled": {"type": "boolean"},
             "signals": {"type": "array", "items": {"enum": ["lap_fixed", "iqa"]}, "minItems": 1, "uniqueItems": true},
-            "threshold": {"anyOf": [{"type": "number"}, {"enum": ["fit_from_gt"]}]},
+            "threshold": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "actions": {
               "type": "object",
               "additionalProperties": false,
@@ -910,7 +943,7 @@
           "required": ["enabled", "threshold", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
-            "threshold": {"anyOf": [{"type": "number"}, {"enum": ["fit_from_gt"]}]},
+            "threshold": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "actions": {
               "type": "object",
               "additionalProperties": false,
@@ -928,12 +961,12 @@
         "watermark": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "thresholds", "actions"],
+          "required": ["enabled", "slight_min", "medium_min", "obvious_min", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
-            "thresholds": {
-              "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 2}, {"enum": ["fit_from_gt"]}]
-            },
+            "slight_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "medium_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "obvious_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "actions": {
               "type": "object",
               "additionalProperties": false,
@@ -971,7 +1004,7 @@
           "properties": {
             "enabled": {"type": "boolean"},
             "level_map": {"anyOf": [{}, {"enum": ["fit_from_gt"]}]},
-            "uncertain": {"enum": ["flag", "review", "reject"]},
+            "uncertain": {"enum": ["flag", "review"]},
             "reject_requires_two_models": {"type": "boolean"},
             "actions": {
               "type": "object",
@@ -1785,7 +1818,10 @@
       "id": "dedup_search_limits",
       "rule": "dedup.candidate_search: hash_chunks within features.phash_bits; k + 1 and nprobe within the FAISS GPU limit on compute gpu"
     },
-    {"id": "watermark_cuts", "rule": "filters.watermark.thresholds are exactly two ascending cut points"},
+    {
+      "id": "watermark_cuts",
+      "rule": "filters.watermark.slight_min < medium_min < obvious_min (a level above another needs a higher cut point)"
+    },
     {
       "id": "paths_contained",
       "rule": "configured paths resolve (links included) inside the project unless the key may point anywhere; credentials only under .secrets/"

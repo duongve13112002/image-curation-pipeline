@@ -74,7 +74,15 @@ _PEND_S1 = _P.format(doc="S1-features.md")
 _PEND_S3 = _P.format(doc="S3-concept-scores.md")
 _PEND_S5 = _P.format(doc="S5-soft-flags.md")
 
-_FILTER_THRESHOLDS = ("flag_below", "flag_above", "threshold", "thresholds", "level_map")
+_FILTER_THRESHOLDS = (
+    "flag_below",
+    "flag_above",
+    "threshold",
+    "slight_min",
+    "medium_min",
+    "obvious_min",
+    "level_map",
+)
 
 READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("schema_version", ("CORE",)),
@@ -84,8 +92,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("pvc.**", ("GUIDE",)),
     # input
     ReadRule("input.sources[].root", ("S0", "S1")),
-    ReadRule("input.sources[].id", ("S0", "S2", "S3", "S6", "S8", "S9")),
-    ReadRule("input.sources[].mode", ("S0", "S3", "S6", "S8", "S9")),
+    ReadRule("input.sources[].id", ("S0", "S2", "S3", "S5", "S6", "S8", "S9")),
+    ReadRule("input.sources[].mode", ("S0", "S3", "S5", "S6", "S8", "S9")),
     ReadRule("input.sources[].concept_csv", ("S0", "S3")),
     # G (ground-truth builder, docs/stages/G-ground-truth.md) reads concept files and keywords the way S3 does
     ReadRule("input.folder_mode.concept_text_file.**", ("S0", "S3", "G")),
@@ -169,6 +177,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("dedup.medoid_cosine_min", ("S4",), tolerant_in=("score",)),
     # applied after S5: how close a possible pair must be to raise `possible_dup`, and the representative choice
     ReadRule("dedup.possible_dup_band.**", ("S5",), tolerant_in=("score",)),
+    ReadRule("dedup.possible_dup_action", ("S5", "S8")),
     ReadRule("dedup.representative_order", ("S5",)),
     # filters
     ReadRule("filters.*.enabled", ("S5", "S8")),

@@ -2,6 +2,24 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-12 T-012 piece 1 S5 flags and the `dedup_rep` stage
+
+Full report: `tasks/active/T-012-1-s5-flags-and-rep.md`. PM answers to Step 0 (decision 138, applied) are marked (PM); the rest are implementer choices for the PM to confirm (decision 78).
+
+- **(PM) Shapes:** `dedup.possible_dup_band = {phash_hamming_max, sscd_cosine_min}` (the whole key a `fit_from_audit` sentinel); `filters.nsfw.level_map` = label of the NSFW model -> `none` / `nsfw_suggestive` / `nsfw_explicit` / `review`; `blur.threshold` and `compression.threshold` = share in [0, 1] of the run's own scores, lowest first. New keys: `filters.{min_side,aspect,file_bytes}.actions.low_quality`, `dedup.possible_dup_action` (`flag` or `review`). `filters.nsfw.uncertain` is now `flag` or `review` (a doubtful level is never an automatic reject).
+- **No margin for NSFW:** `scores.extra` stores the label list and the four probabilities, so the label is the largest probability (the first label on a tie) and no numeric margin is needed.
+- **Image-type limitation:** the document asks for a low percentile within an image type; no image-type model exists (phase 2), so `blur` and `compression` rank an image against the whole run. A run that mixes PNG and JPEG compares their bytes per pixel directly; the flag stays `flag`-only by default. Reopen when `image_type` exists.
+- **Cut of the share:** k = floor(share x n) computed exactly on the float's value; an image is flagged when strictly below the (k+1)-th smallest value, so ties stay unflagged and a share of 0 flags nothing.
+- **Watermark has three levels (decision 148, option A):** `filters.watermark.{slight_min, medium_min, obvious_min}` replace the former two-element `thresholds` list; each is a number in [0, 1] or a `fit_from_*` sentinel and the fitted ones rise strictly (profile rule `watermark_cuts` and the S5 settings both refuse otherwise). An image gets exactly the highest level its score reaches; all three actions are `flag` in the example profile.
+- **NSFW uncertain (PM decision pending user review, kept by the user's answer):** a label mapped to `review` writes the flag `nsfw_suggestive` with `level` `uncertain:<label>` and the action `filters.nsfw.uncertain`; no new flag name was added to the enum. `nsfw_explicit` with the action `reject` is written as `review` while `reject_requires_two_models` is true and fewer than two NSFW signals exist (the list is `NSFW_SIGNALS` in `flags/filters.py`; the later NudeNet head extends it).
+- **`aspect` is long over short side** (S1 stores width / height; a tall image counts like a wide one).
+- **`low_quality` rows merge:** the three resolution and size filters share one flag name, so a row joins their names and levels, keeps the most severe action and the first signal value; the table key stays (`content_id`, `flag`). The `filter` column is new in `flags`.
+- **Partial `flags` feed the election:** with sentinels left, `flags` commits what can run and `dedup_rep` elects on it; fitting a filter later recomputes `flags`, whose new commit makes `dedup_rep` and everything after it stale. S6 to S8 refuse in `route` and `decide` modes while a sentinel remains.
+- **S4 currency is trusted, not recomputed:** S5 binds the committed S4 `clusters` attempt and refuses clusters that do not cover the current images; it cannot recompute S4's stage hash without S4's whole profile block.
+- **Not read:** `runtime.shard_size` (both stages are one global shard; the reads rule predates the design). `runtime.cpu_workers` sizes the thread pool that reads the shard tables.
+- **Not done:** the `text_heavy`, `ai_detected` and second NSFW model filters (no model in the repository: `not_run`); `jpeg_q_est` and the spectrum as compression signals (only `bytes_per_pixel`, as decided).
+- **CI:** `tests/flags` is a new tree: the PM adds its CI step and its `mypy` entries in `pyproject.toml` at the merge (`mypy_path` and `files` list the test trees by name).
+
 ## 2026-11-12 T-011 S4 duplicate clusters
 
 Full report: `tasks/active/T-011-s4-dedup-clusters.md`. The first five points are PM answers to Step 0 (applied); the rest are implementer choices for the PM to confirm (decision 78).

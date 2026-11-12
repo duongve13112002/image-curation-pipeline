@@ -519,7 +519,16 @@ def build_profile_spec() -> Obj:
                 sscd_cosine_min=number(FA, min=-1, max=1),
                 start=obj(phash_hamming_max=integer(min=0), sscd_cosine_min=number(min=-1, max=1)),
             ),
-            possible_dup_band=Opaque(sentinels=(FA,)),
+            # S5 (T-012, PM decision pending user review): a `possible` edge of S4 raises `possible_dup` when its hash
+            # distance is within `phash_hamming_max` or its descriptor cosine is at least `sscd_cosine_min`; one
+            # experiment (A7) fits both, so the sentinel stands for the whole mapping
+            possible_dup_band=Obj(
+                fields={"phash_hamming_max": integer(min=0), "sscd_cosine_min": number(min=-1, max=1)},
+                sentinels=(FA,),
+            ),
+            possible_dup_action=enum(
+                "flag", "review"
+            ),  # a possible pair is one signal: never `reject` (R-001)
             max_cluster_size=integer(FA, min=2),  # cap on distinct content ids of one near-edge component
             medoid_cosine_min=number(FA, min=-1, max=1),  # chaining guard: member to approximate medoid
             representative_order=names(
@@ -527,30 +536,43 @@ def build_profile_spec() -> Obj:
             ),
         ),
         filters=obj(
-            min_side=_filter(thresholds={"flag_below": integer(FG, min=1), "start": integer(min=1)}),
+            min_side=_filter(
+                thresholds={"flag_below": integer(FG, min=1), "start": integer(min=1)},
+                actions=("low_quality",),
+            ),
             aspect=_filter(
                 thresholds={
                     "flag_above": number(FG, min=0, min_open=True),
                     "start": number(min=0, min_open=True),
-                }
+                },
+                actions=("low_quality",),
             ),
-            file_bytes=_filter(thresholds={"flag_below": integer(FG, min=1), "start": integer(min=1)}),
+            file_bytes=_filter(
+                thresholds={"flag_below": integer(FG, min=1), "start": integer(min=1)},
+                actions=("low_quality",),
+            ),
+            # blur and compression: the share of the run's own scores that is flagged, lowest first (S5)
             blur=_filter(
                 signals=names(enum("lap_fixed", "iqa")),
-                threshold=number(FG),
+                threshold=fraction(FG),
                 actions=("blur",),
             ),
-            compression=_filter(threshold=number(FG), actions=("over_compressed",)),
+            compression=_filter(threshold=fraction(FG), actions=("over_compressed",)),
             aesthetic=_filter(),
             watermark=_filter(
-                thresholds={"thresholds": ListOf(item=number(), min_items=2, sentinels=(FG,))},
+                # one score `watermark_p`, one fitted cut point per level; the cut points rise strictly (rules.py)
+                thresholds={
+                    "slight_min": number(FG, min=0, max=1),
+                    "medium_min": number(FG, min=0, max=1),
+                    "obvious_min": number(FG, min=0, max=1),
+                },
                 actions=("watermark_slight", "watermark_medium", "watermark_obvious"),
             ),
             text_heavy=_filter(threshold=number(FG), actions=("text_heavy", "screenshot_document")),
             nsfw=_filter(
                 level_map=Opaque(sentinels=(FG,)),
                 actions=("nsfw_suggestive", "nsfw_explicit"),
-                uncertain=action(),
+                uncertain=enum("flag", "review"),  # a doubtful level is never an automatic reject (R-001)
                 reject_requires_two_models=Bool(),
             ),
             ai_metadata=_filter(actions=("ai_metadata",)),

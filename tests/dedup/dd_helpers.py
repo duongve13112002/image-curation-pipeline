@@ -44,7 +44,9 @@ def dd_values(root: Path, **overrides: Any) -> dict[str, Any]:
             "sscd_cosine_min": 0.95,
             "start": {"phash_hamming_max": 8, "sscd_cosine_min": 0.8},
         },
-        "possible_dup_band": [0.0, 1.0],
+        # the profile shape (S5 reads it, S4 does not): a band of the two signals and the action of the flag
+        "possible_dup_band": {"phash_hamming_max": 8, "sscd_cosine_min": 0.8},
+        "possible_dup_action": "flag",
         "max_cluster_size": 10,
         "medoid_cosine_min": 0.5,
         "representative_order": ["resolution"],
