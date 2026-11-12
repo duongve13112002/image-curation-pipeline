@@ -22,6 +22,11 @@ from curation.concepts.tree.relations import Decision
 from curation.decode import IndexStale
 from curation.decode.index import index_digest, read_index
 from curation.decode.shard import STAGE as DECODE_STAGE
+from curation.flags.tables import ALL_SHARD as S5_ALL_SHARD
+from curation.flags.tables import FLAGS_FILE as S5_FLAGS_FILE
+from curation.flags.tables import FLAGS_STAGE as S5_FLAGS_STAGE
+from curation.flags.tables import REP_FILE as S5_REP_FILE
+from curation.flags.tables import REP_STAGE as S5_REP_STAGE
 from curation.router import RouterInputError, read_routing
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.stage import build_queue
@@ -32,9 +37,13 @@ from .errors import DecisionInputError, DecisionNotRun
 from .tables import occurrence
 
 # protocol-bound: stages and files of the earlier stages (contracts/README.md)
-FLAGS_STAGE, FLAGS_FILE = "flags", "flags.parquet"
-REP_STAGE, REP_FILE = "dedup_rep", "clusters_rep.parquet"
-ALL = "all"
+FLAGS_STAGE, FLAGS_FILE, REP_STAGE, REP_FILE, ALL = (
+    S5_FLAGS_STAGE,
+    S5_FLAGS_FILE,
+    S5_REP_STAGE,
+    S5_REP_FILE,
+    S5_ALL_SHARD,
+)  # the writer's own names (`flags/tables.py`)
 REVIEWS_STAGE, REVIEWS_FILE = "agent_reviews", "agent_reviews.parquet"
 
 Pair = tuple[int, int]
