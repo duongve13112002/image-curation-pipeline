@@ -83,6 +83,10 @@ EMBEDDING_TEXT_PAIRS: dict[str, str] = {
     "siglip2_vision": "siglip2_text",
     "qwen3vl_embedding_vision": "qwen3vl_embedding_text",
 }
+# protocol-bound (T-020b): the fitted profile keys whose value is computed from the main embedding's scores (S3 concept
+# scores and everything fitted on them). A fit record that adopts one names the embedding model it was fitted on, and
+# the loader refuses it under another main model (rules.py `fitted_origin`). Prefixes of dotted keys.
+EMBEDDING_FITTED_PREFIXES: tuple[str, ...] = ("concepts.health.", "router.")
 # protocol-bound: adapters whose `input` block carries `max_pixels` and `system_prompt` (required there, refused elsewhere)
 GPU_PROMPTED_ADAPTERS: tuple[str, ...] = ("qwen3vl_embedding_vision", "qwen3vl_embedding_text")
 # protocol-bound (T-008c): the onnxruntime execution providers the adapter `onnx_detector` can request; the profile

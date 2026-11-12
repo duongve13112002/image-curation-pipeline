@@ -30,12 +30,24 @@ def ranks_of(scores: np.ndarray, own: np.ndarray) -> np.ndarray:
     return ranks
 
 
-def keyword_ranks(images: np.ndarray, keyword_vectors: np.ndarray, own_keyword: np.ndarray) -> np.ndarray:
+def keyword_ranks(
+    images: np.ndarray,
+    keyword_vectors: np.ndarray,
+    own_keyword: np.ndarray,
+    excluded: Sequence[Sequence[int]] | None = None,
+) -> np.ndarray:
     """Rank of the keyword that belongs to each (image, keyword) unit among every distinct keyword text. `images` holds
-    one row per unit; `own_keyword` the row of `keyword_vectors` of that unit's keyword."""
-    return ranks_of(
-        _unit(images.astype(np.float32)) @ _unit(keyword_vectors.astype(np.float32)).T, own_keyword
-    )
+    one row per unit; `own_keyword` the row of `keyword_vectors` of that unit's keyword. `excluded[i]` (T-020b) lists
+    keyword rows that do not compete for unit i (the image's other gold keywords); the own row is never excluded."""
+    scores = _unit(images.astype(np.float32)) @ _unit(keyword_vectors.astype(np.float32)).T
+    if excluded is not None:
+        if len(excluded) != scores.shape[0]:
+            raise ValueError("excluded must hold one list per unit")
+        for i, cols in enumerate(excluded):
+            drop = [c for c in cols if c != own_keyword[i]]
+            if drop:
+                scores[i, drop] = -np.inf
+    return ranks_of(scores, own_keyword)
 
 
 def concept_scores(

@@ -304,6 +304,7 @@ class GroundTruthSettings:
     scenarios: Mapping[str, ScenarioSettings]
     split_strategy: str
     dev_fraction: float
+    split_pinned: str | None  # project-relative Parquet (folder, split) of pinned sides, or None (T-020b)
     interval_method: str
     confidence: float
     min_items_per_class: int | str
@@ -337,7 +338,15 @@ class GroundTruthSettings:
         for name in SCENARIO_PARAMS:
             if name not in scen_block:
                 raise _bad(f"{p}.scenarios.{name}", "missing")
-        split = only_keys(block["split"], f"{p}.split", ("strategy", "dev_fraction"))
+        split = only_keys(block["split"], f"{p}.split", ("strategy", "dev_fraction", "pinned"))
+        pinned = split["pinned"]
+        if pinned is not None:
+            pinned = v_text(pinned, f"{p}.split.pinned")
+            if "\\" in pinned or pinned.startswith("/") or ".." in pinned.split("/") or ":" in pinned:
+                raise _bad(
+                    f"{p}.split.pinned",
+                    f"must be a project-relative path with forward slashes, got {pinned!r}",
+                )
         intervals = only_keys(block["intervals"], f"{p}.intervals", ("method", "confidence"))
         min_items = block["min_items_per_class"]
         if str(min_items) == SENTINEL_DESIGN:  # a profile sentinel object or its plain name
@@ -356,6 +365,7 @@ class GroundTruthSettings:
                 split["strategy"], f"{p}.split.strategy"
             ),
             dev_fraction=v_fraction_open(split["dev_fraction"], f"{p}.split.dev_fraction"),
+            split_pinned=pinned,
             interval_method=v_enum("wilson", "normal")(intervals["method"], f"{p}.intervals.method"),
             confidence=v_fraction_open(intervals["confidence"], f"{p}.intervals.confidence"),
             min_items_per_class=min_items,
@@ -374,15 +384,22 @@ class GroundTruthSettings:
         """Hash of the whole `ground_truth` block (the `config_hash` column of `ground_truth_scenarios`)."""
         return "sha256:" + hashlib.sha256(canonical(self.raw)).hexdigest()
 
-    def stage_hash(self, kind: str) -> str:
+    def stage_hash(self, kind: str, pin_digest: str | None = None) -> str:
         """Hash of what decides one scenario's output: its block, the seed, the split, the layout choices, the
-        concept-file rules and the builder's format version. Editing another scenario does not change it."""
+        concept-file rules and the builder's format version. Editing another scenario does not change it.
+        `pin_digest` is the SHA-256 of the pinned-split file's bytes (its content, not only its name, decides the
+        split); with no pin the hash is the one written before T-020b, so built scenarios stay current."""
         scenario = self.raw["scenarios"].get(kind, {}) if kind != BASELINE else {}
+        split = dict(self.raw["split"])
+        if split.get("pinned") is None:
+            split.pop("pinned", None)
+        else:
+            split["pinned_sha256"] = pin_digest
         parts = {
             "kind": kind,
             "scenario": scenario,
             "seed": self.seed,
-            "split": self.raw["split"],
+            "split": split,
             "materialise": self.materialise,
             "exclude": list(self.exclude),
             "min_items_per_class": str(self.min_items_per_class),

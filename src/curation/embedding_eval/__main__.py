@@ -67,7 +67,14 @@ def main(argv: list[str] | None = None) -> int:
     from .snapshot import load_arm
 
     settings = BakeoffSettings.from_config(config)
-    result = compare([load_arm(d) for d in args.arm], load_key(args.key_dir, settings.scenario), settings)
+    pinned = None
+    if settings.pinned is not None:  # T-020b: the folders of the earlier run, for the unpinned scope
+        from curation.ground_truth.pins import read_pins
+
+        pinned = frozenset(read_pins(root, settings.pinned)[0])
+    result = compare(
+        [load_arm(d) for d in args.arm], load_key(args.key_dir, settings.scenario), settings, pinned
+    )
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "a4_result.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8"

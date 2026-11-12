@@ -266,6 +266,22 @@ def _read_files(store: Any, scenario_id: str) -> list[Row]:
         ) from exc
 
 
+def embedding_identity(config: Any) -> dict[str, str]:
+    """The main embedding the S3 tables were scored with (`open_chain` refuses S2/S3 tables of another stage hash, so
+    the profile's model is the tables' model): key, repository and revision. The fit record names it for the values
+    fitted on those scores (T-020b, rules.py `fitted_origin`)."""
+    from curation.concepts.errors import ConceptsError
+    from curation.concepts.settings import ConceptsSettings
+
+    try:
+        main = ConceptsSettings.from_config(config).main
+    except (ConceptsError, ValueError) as exc:
+        raise FitInputError(
+            f"stage S3 (concept scores): the profile's main embedding is unusable: {exc}"
+        ) from exc
+    return {"model": main.model_id, "repository": main.repository, "revision": main.revision}
+
+
 def _read_health_tables(store: Any, config: Any, scenario_id: str) -> tuple[list[Row], list[Row]]:
     from curation.concepts import open_chain, read_concept_scores, read_concepts
     from curation.concepts.errors import ConceptsError, ConceptsStale
@@ -342,6 +358,7 @@ def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInpu
     health = [sid for sid in live if kinds[sid] in HEALTH_KINDS]
     if health:
         items = []
+        info["embedding_model"] = embedding_identity(config)
         for sid in health:
             concepts, scores = _read_health_tables(store, config, sid)
             got_items, counts = folder_items(sid, loaded[sid].labels, files[sid], concepts, scores)

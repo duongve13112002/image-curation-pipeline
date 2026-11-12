@@ -13,6 +13,8 @@ from .retrieval import POOLINGS
 from .stats import INTERVAL_METHODS
 
 LEVELS = ("keyword", "concept")  # protocol-bound: the two retrieval levels the bake-off measures
+SIBLINGS = ("count", "exclude")  # protocol-bound (T-020b): whether an image's other gold keywords compete
+SCOPES = ("pooled", "unpinned")  # protocol-bound (T-020b): which scored units the verdict uses
 
 
 class BakeoffConfigError(ValueError):
@@ -33,6 +35,10 @@ class BakeoffSettings:
     scenario: str  # the scenario kind of labels_gt that is scored
     primary_level: str
     primary_k: int
+    siblings: str  # count: the pre-registered keyword metric; exclude: the image's other gold keywords do not compete
+    # pooled: every scored unit decides; unpinned: only units of folders absent from the pin file
+    verdict_on: str
+    pinned: str | None  # ground_truth.split.pinned: the pin file whose folders are the earlier run's
     top_ks: tuple[int, ...]
     forms: tuple[QueryForm, ...]
     resamples: int
@@ -54,6 +60,20 @@ class BakeoffSettings:
                 f"embedding.bakeoff.primary.level must be one of {list(LEVELS)}, got {level!r}"
             )
         k = _int(primary, "embedding.bakeoff.primary", "k", 1)
+        siblings = _get(primary, "embedding.bakeoff.primary", "siblings")
+        if siblings not in SIBLINGS:
+            raise BakeoffConfigError(
+                f"embedding.bakeoff.primary.siblings must be one of {list(SIBLINGS)}, got {siblings!r}"
+            )
+        if siblings == "exclude" and level != "keyword":
+            raise BakeoffConfigError(
+                f"embedding.bakeoff.primary.siblings: exclude applies to the keyword level only, level is {level!r}"
+            )
+        scope = _get(bake, "embedding.bakeoff", "verdict_on")
+        if scope not in SCOPES:
+            raise BakeoffConfigError(
+                f"embedding.bakeoff.verdict_on must be one of {list(SCOPES)}, got {scope!r}"
+            )
         ks = _get(bake, "embedding.bakeoff", "top_ks")
         if (
             not isinstance(ks, list | tuple)
@@ -92,6 +112,16 @@ class BakeoffSettings:
             raise BakeoffConfigError("embedding.bakeoff.query_forms lists a form twice")
         boot = _block(bake, "embedding.bakeoff.bootstrap")
         gt = _block(values, "ground_truth")
+        split = _block(gt, "ground_truth.split")
+        if "pinned" not in split:
+            raise BakeoffConfigError("ground_truth.split.pinned is missing")
+        pinned = split["pinned"]
+        if pinned is not None and (not isinstance(pinned, str) or not pinned):
+            raise BakeoffConfigError(f"ground_truth.split.pinned must be null or a path, got {pinned!r}")
+        if scope == "unpinned" and pinned is None:
+            raise BakeoffConfigError(
+                "embedding.bakeoff.verdict_on: unpinned needs ground_truth.split.pinned (the earlier run's folders)"
+            )
         intervals = _block(gt, "ground_truth.intervals")
         method = _get(intervals, "ground_truth.intervals", "method")
         if method not in INTERVAL_METHODS:
@@ -107,6 +137,9 @@ class BakeoffSettings:
             scenario=scenario,
             primary_level=level,
             primary_k=k,
+            siblings=siblings,
+            verdict_on=scope,
+            pinned=pinned,
             top_ks=tuple(ks),
             forms=tuple(forms),
             resamples=_int(boot, "embedding.bakeoff.bootstrap", "resamples", 1),

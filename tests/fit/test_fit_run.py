@@ -29,10 +29,23 @@ from test_fit_dedup import data as dup_world
 from test_fit_health import folders as health_world
 from test_fit_technical import images as gold_world
 
+
+def _dev_embedding() -> dict[str, str]:
+    """T-020b: the main embedding of the dev example (the profiles these tests reload extend it): the identity the
+    health fit's S3 tables would carry, so the fit record names the model the profile chooses."""
+    repo = Path(__file__).resolve().parents[2]
+    values = thaw(load_profile(repo / "configs" / "curation.dev.example.yaml", project_root=repo).values)
+    chosen = values["embedding"]["main_model"]["chosen"]
+    entry = values["models"][chosen]
+    return {"model": chosen, "repository": entry["repository"], "revision": entry["revision"]}
+
+
+DEV_EMBEDDING = _dev_embedding()
 INFO = {
     "scenarios": {"sc-b": "gold_baseline", "sc-n": "near_duplicates"},
     "gold_fingerprints": ["fp-1"],
     "split_strategies": ["keyword_components"],
+    "embedding_model": DEV_EMBEDDING,
 }
 
 
@@ -247,7 +260,8 @@ def evidence_file(project: Path, results: list[Any]) -> str:
     for r in results:
         if r.adopted:
             adopted.update(r.values)
-    path.with_name(REPORT_JSON).write_text(json.dumps({"origin": "dev", "values": adopted}), encoding="utf-8")
+    record = {"origin": "dev", "values": adopted, "embedding_model": DEV_EMBEDDING}
+    path.with_name(REPORT_JSON).write_text(json.dumps(record), encoding="utf-8")
     return "evidence/fit/r1/" + REPORT_MD
 
 

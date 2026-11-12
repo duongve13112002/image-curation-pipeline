@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from . import paths as P
-from .enums import GPU_PROMPTED_ADAPTERS, GPU_VECTOR_ADAPTERS, STORAGE_BACKENDS
+from .enums import (
+    EMBEDDING_FITTED_PREFIXES,
+    EMBEDDING_TEXT_PAIRS,
+    GPU_PROMPTED_ADAPTERS,
+    GPU_VECTOR_ADAPTERS,
+    STORAGE_BACKENDS,
+)
 from .problems import Ctx
 from .sentinels import Sentinel
 from .spec import INVALID
@@ -205,6 +211,70 @@ def _registry(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         value = g(v, ref)
         if isinstance(value, str) and value not in registry:
             _err(ctx, "cross", ref, f"{value!r} is not a key of models")
+
+
+@rule(
+    "main_text_pair",
+    "the adapter of models.<embedding.main_model.chosen> is a main-embedding adapter (a key of enums.EMBEDDING_TEXT_PAIRS) and models.<concepts.text_model> has its text twin (T-020b: a model switch that forgets the text side fails at load, not after the S2 pass)",
+)
+def _main_text_pair(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    chosen, text = g(v, "embedding.main_model.chosen"), g(v, "concepts.text_model")
+    if not isinstance(registry, dict) or not isinstance(chosen, str) or chosen not in registry:
+        return  # absent, a sentinel, or not a key: `models_in_registry` and the schema report it
+    main = registry[chosen]
+    adapter = main.get("adapter") if isinstance(main, dict) else None
+    if not isinstance(adapter, str):
+        return
+    if adapter not in EMBEDDING_TEXT_PAIRS:
+        _err(
+            ctx,
+            "cross",
+            "embedding.main_model.chosen",
+            f"models.{chosen}.adapter is {adapter!r}, not a main-embedding adapter "
+            f"(one of {sorted(EMBEDDING_TEXT_PAIRS)})",
+        )
+        return
+    if not isinstance(text, str):
+        return
+    if text not in registry:
+        _err(ctx, "cross", "concepts.text_model", f"{text!r} is not a key of models")
+        return
+    entry = registry[text]
+    got = entry.get("adapter") if isinstance(entry, dict) else None
+    wanted = EMBEDDING_TEXT_PAIRS[adapter]
+    if isinstance(got, str) and got != wanted:
+        _err(
+            ctx,
+            "cross",
+            "concepts.text_model",
+            f"models.{text}.adapter is {got!r}, but the main model {chosen!r} ({adapter}) needs its text twin "
+            f"{wanted!r}: switch concepts.text_model together with embedding.main_model.chosen",
+        )
+
+
+@rule(
+    "bakeoff_options_apply",
+    "embedding.bakeoff.primary.siblings is exclude only with primary.level keyword; embedding.bakeoff.verdict_on is unpinned only with a ground_truth.split.pinned file (T-020b: no option is accepted where it would be ignored)",
+)
+def _bakeoff_options(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    siblings, level = g(v, "embedding.bakeoff.primary.siblings"), g(v, "embedding.bakeoff.primary.level")
+    if siblings == "exclude" and isinstance(level, str) and level != "keyword":
+        _err(
+            ctx,
+            "cross",
+            "embedding.bakeoff.primary.siblings",
+            f"exclude applies to the keyword level only; primary.level is {level!r}",
+        )
+    scope = g(v, "embedding.bakeoff.verdict_on")
+    gt_split = g(v, "ground_truth.split")
+    if scope == "unpinned" and isinstance(gt_split, dict) and g(v, "ground_truth.split.pinned") is None:
+        _err(
+            ctx,
+            "cross",
+            "embedding.bakeoff.verdict_on",
+            "unpinned needs ground_truth.split.pinned (the folders of the earlier run); it is null",
+        )
 
 
 @rule("metric_only_for_pyiqa", "models.<id>.metric is present exactly for the adapter pyiqa_metric")
@@ -464,7 +534,49 @@ def _fitted_record_problems(v: dict[str, Any], origin: Any, keys: list[Any], rec
     for i, key in enumerate(keys):
         if isinstance(key, str) and key not in values:
             problems.append(f"fitted.keys[{i}] {key!r} is not a value the fit record adopted")
+    problem = _embedding_binding_problem(
+        v, record, sorted(k for k in values if k.startswith(EMBEDDING_FITTED_PREFIXES))
+    )
+    if problem is not None:
+        problems.append(problem)
     return problems
+
+
+# protocol-bound: the fields of the fit record's `embedding_model`
+EMBEDDING_IDENTITY = ("model", "repository", "revision")
+
+
+def _embedding_identity(v: dict[str, Any]) -> tuple[str, Any, Any] | None:
+    chosen = g(v, "embedding.main_model.chosen")
+    registry = g(v, "models")
+    if not isinstance(chosen, str) or not isinstance(registry, dict):
+        return None
+    if not isinstance(registry.get(chosen), dict):
+        return None
+    entry = registry[chosen]
+    return chosen, entry.get("repository"), entry.get("revision")
+
+
+def _embedding_binding_problem(v: dict[str, Any], record: dict[str, Any], dependent: list[str]) -> str | None:
+    """T-020b: values fitted on the main embedding's scores hold for that model only. The record names the model it
+    was fitted on (`embedding_model`: key, repository, revision); a profile whose main model differs is refused."""
+    if not dependent:
+        return None
+    named = record.get("embedding_model")
+    if not isinstance(named, dict) or not all(isinstance(named.get(f), str) for f in EMBEDDING_IDENTITY):
+        return (
+            f"the fit record adopted {dependent} but names no embedding model they were fitted on "
+            "(`embedding_model`: model, repository, revision); refit them with the current fit mode"
+        )
+    fitted = tuple(named[f] for f in EMBEDDING_IDENTITY)
+    current = _embedding_identity(v)
+    if current != fitted:
+        shown = "none" if current is None else f"{current[0]!r} ({current[1]}@{current[2]})"
+        return (
+            f"{dependent} were fitted on embedding model {fitted[0]!r} ({fitted[1]}@{fitted[2]}), but this profile's "
+            f"embedding.main_model.chosen is {shown}: refit them on the chosen model (R-004)"
+        )
+    return None
 
 
 def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
@@ -482,7 +594,7 @@ def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
 
 @rule(
     "fitted_origin",
-    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile",
+    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b)",
 )
 def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     block = v.get("fitted")

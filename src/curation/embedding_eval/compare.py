@@ -5,11 +5,19 @@ Protocol (decided by the PM, T-020a): same images, same thumbnails, same concept
 An arm is one (model, query text form) run. For each model the arm with the highest primary metric on `dev` is chosen,
 then frozen; the two chosen arms are compared on `dev` (the interval of the difference must exclude 0) and the sign must
 replicate on `test`. The unit of the bootstrap is the answer key's `split_group`. The answer key has no language column,
-so no per-language number exists (no language rule is applied)."""
+so no per-language number exists (no language rule is applied).
+
+T-020b options (profile values, decided before a run): `embedding.bakeoff.primary.siblings` chooses whether an image's
+other gold keywords compete in the keyword metric (`keyword@k`, the pre-registered form) or not (`keyword-nosib@k`);
+both forms are always reported. `embedding.bakeoff.verdict_on` chooses whether every scored unit decides (`pooled`) or
+only the units of folders absent from the pin file (`unpinned`); with a pin file the other scope is reported as a
+reading. Per-arm rates carry a group-bootstrap interval beside the binomial one (the binomial interval ignores that the
+units of one `split_group` are not independent, review F7 of T-020a)."""
 
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,12 +27,13 @@ import numpy as np
 from .retrieval import concept_scores, hits, keyword_ranks, ranks_of
 from .settings import BakeoffSettings, QueryForm
 from .snapshot import Arm
-from .stats import interval, paired_group_bootstrap
+from .stats import group_interval, interval, paired_group_bootstrap
 
 SPLITS = ("dev", "test")  # protocol-bound: the values of `labels_gt.split` (contracts/README.md)
 EXACT = (
     "gold_exact"  # protocol-bound: the `label_certainty` of a row whose tags the user's folder states exactly
 )
+KEYWORD, KEYWORD_NOSIB = "keyword", "keyword-nosib"  # protocol-bound: metric names of the keyword level
 
 
 class CompareError(ValueError):
@@ -35,6 +44,7 @@ class CompareError(ValueError):
 class KeyRow:
     split: str
     group: str
+    folder: str  # the gold folder of the row (first segment of `source_occurrence_id.relative_path`)
 
 
 def load_key(key_dir: Path, scenario_kind: str) -> dict[str, KeyRow]:
@@ -54,7 +64,14 @@ def load_key(key_dir: Path, scenario_kind: str) -> dict[str, KeyRow]:
             continue
         if r["split"] not in SPLITS:
             raise CompareError(f"labels_gt split {r['split']!r} is not one of {list(SPLITS)}")
-        out[r["occurrence_id"]["relative_path"]] = KeyRow(r["split"], r["split_group"])
+        source = (r.get("source_occurrence_id") or {}).get("relative_path")
+        if not isinstance(source, str) or "/" not in source:
+            raise CompareError(
+                f"labels_gt row {r['occurrence_id']} names no gold folder in its source occurrence"
+            )
+        out[r["occurrence_id"]["relative_path"]] = KeyRow(
+            r["split"], r["split_group"], source.split("/", 1)[0]
+        )
     if not out:
         raise CompareError(f"scenario {sid!r} has no eligible row")
     return out
@@ -62,15 +79,28 @@ def load_key(key_dir: Path, scenario_kind: str) -> dict[str, KeyRow]:
 
 @dataclass(frozen=True, slots=True)
 class UnitSet:
-    """The scored units, identical for every arm: (image, keyword) pairs and images, with split and group."""
+    """The scored units, identical for every arm: (image, keyword) pairs and images, with split, group and folder."""
 
     image_paths: tuple[str, ...]
     image_split: tuple[str, ...]
     image_group: tuple[str, ...]
+    image_folder: tuple[str, ...]
     kw_image: tuple[int, ...]  # index into image_paths
     kw_slot: tuple[int, ...]  # position of the keyword inside its concept
-    kw_split: tuple[str, ...]
-    kw_group: tuple[str, ...]
+
+    def split_of(self, metric: str) -> tuple[str, ...]:
+        return self._per_unit(metric, self.image_split)
+
+    def group_of(self, metric: str) -> tuple[str, ...]:
+        return self._per_unit(metric, self.image_group)
+
+    def folder_of(self, metric: str) -> tuple[str, ...]:
+        return self._per_unit(metric, self.image_folder)
+
+    def _per_unit(self, metric: str, per_image: tuple[str, ...]) -> tuple[str, ...]:
+        if metric.startswith(KEYWORD):  # both keyword forms are scored over (image, keyword) units
+            return tuple(per_image[i] for i in self.kw_image)
+        return per_image
 
 
 def common_units(arms: list[Arm], key: dict[str, KeyRow]) -> UnitSet:
@@ -103,15 +133,15 @@ def common_units(arms: list[Arm], key: dict[str, KeyRow]) -> UnitSet:
         image_paths=tuple(paths),
         image_split=tuple(key[p].split for p in paths),
         image_group=tuple(key[p].group for p in paths),
+        image_folder=tuple(key[p].folder for p in paths),
         kw_image=tuple(kw_image),
         kw_slot=tuple(kw_slot),
-        kw_split=tuple(key[paths[i]].split for i in kw_image),
-        kw_group=tuple(key[paths[i]].group for i in kw_image),
     )
 
 
 def outcomes(arm: Arm, units: UnitSet, settings: BakeoffSettings) -> dict[str, np.ndarray]:
-    """Per-unit hit arrays of one arm: `keyword@k` over keyword units, `concept[<form>]@k` over images."""
+    """Per-unit hit arrays of one arm: `keyword@k` and `keyword-nosib@k` over keyword units, `concept[<form>]@k` over
+    images."""
     index = {p: i for i, p in enumerate(arm.paths)}
     rows = np.asarray([index[p] for p in units.image_paths])
     concept_of = {f: i for i, f in enumerate(arm.folder_order)}
@@ -120,10 +150,14 @@ def outcomes(arm: Arm, units: UnitSet, settings: BakeoffSettings) -> dict[str, n
     own_kw = np.asarray(
         [arm.concept_keywords[own_concept[i]][s] for i, s in zip(units.kw_image, units.kw_slot, strict=True)]
     )
+    # the image's other gold keywords: every keyword of its folder (decision 81: each is a correct label of the image)
+    siblings = [list(arm.concept_keywords[own_concept[i]]) for i in units.kw_image]
     out: dict[str, np.ndarray] = {}
     kranks = keyword_ranks(kw_images, arm.keyword_vectors, own_kw)
+    free = keyword_ranks(kw_images, arm.keyword_vectors, own_kw, excluded=siblings)
     for k in settings.top_ks:
-        out[f"keyword@{k}"] = hits(kranks, k)
+        out[f"{KEYWORD}@{k}"] = hits(kranks, k)
+        out[f"{KEYWORD_NOSIB}@{k}"] = hits(free, k)
     for form in settings.forms:
         if any(kind not in arm.concept_vectors for kind in form.kinds):
             continue  # the arm was not run with that query kind; the report lists what was missing
@@ -134,36 +168,65 @@ def outcomes(arm: Arm, units: UnitSet, settings: BakeoffSettings) -> dict[str, n
     return out
 
 
-def _mask(split_of: tuple[str, ...], split: str) -> np.ndarray:
-    return np.asarray([s == split for s in split_of])
-
-
-def _split_of(metric: str, units: UnitSet) -> tuple[str, ...]:
-    return units.kw_split if metric.startswith("keyword") else units.image_split
-
-
-def _group_of(metric: str, units: UnitSet) -> tuple[str, ...]:
-    return units.kw_group if metric.startswith("keyword") else units.image_group
+def selection(metric: str, units: UnitSet, split: str, scope: str, pinned: Set[str] | None) -> np.ndarray:
+    """Units of `metric` on `split` inside the scope: `pooled` = all of them, `unpinned` = those whose gold folder is
+    not in the pin file."""
+    sel = np.asarray([s == split for s in units.split_of(metric)])
+    if scope == "unpinned":
+        if pinned is None:
+            raise CompareError("the unpinned scope needs the pinned folders (ground_truth.split.pinned)")
+        sel &= np.asarray([f not in pinned for f in units.folder_of(metric)])
+    return sel
 
 
 def summarise(
-    result: dict[str, np.ndarray], units: UnitSet, settings: BakeoffSettings
+    result: dict[str, np.ndarray],
+    units: UnitSet,
+    settings: BakeoffSettings,
+    scope: str = "pooled",
+    pinned: Set[str] | None = None,
 ) -> dict[str, dict[str, dict[str, Any]]]:
-    """metric -> split -> {n, hits, rate, low, high} (binomial interval of the profile's method and confidence)."""
+    """metric -> split -> {n, hits, rate, low, high, group_low, group_high, groups}: the binomial interval of the
+    profile's method and confidence (units taken as independent) and the percentile interval of a bootstrap over whole
+    `split_group`s (the profile's resamples and seed)."""
     out: dict[str, dict[str, dict[str, Any]]] = {}
     for metric, arr in result.items():
         out[metric] = {}
+        groups_all = units.group_of(metric)
         for split in SPLITS:
-            sel = arr[_mask(_split_of(metric, units), split)]
-            k, n = int(sel.sum()), int(sel.size)
+            sel = selection(metric, units, split, scope, pinned)
+            picked = arr[sel]
+            k, n = int(picked.sum()), int(picked.size)
             lo, hi = interval(k, n, settings.interval_method, settings.confidence)
-            out[metric][split] = {"n": n, "hits": k, "rate": k / n if n else None, "low": lo, "high": hi}
+            groups = [g for g, m in zip(groups_all, sel, strict=True) if m]
+            glo, ghi = (
+                group_interval(
+                    picked,
+                    groups,
+                    resamples=settings.resamples,
+                    seed=settings.seed,
+                    confidence=settings.confidence,
+                )
+                if n
+                else (None, None)
+            )
+            out[metric][split] = {
+                "n": n,
+                "hits": k,
+                "rate": k / n if n else None,
+                "low": lo,
+                "high": hi,
+                "group_low": glo,
+                "group_high": ghi,
+                "groups": len(set(groups)),
+            }
     return out
 
 
 def primary_metric(settings: BakeoffSettings) -> str:
     if settings.primary_level == "keyword":
-        return f"keyword@{settings.primary_k}"
+        name = KEYWORD if settings.siblings == "count" else KEYWORD_NOSIB
+        return f"{name}@{settings.primary_k}"
     # the concept level is judged under the first listed query form (profile order is the declared preference)
     return f"concept[{settings.forms[0].label()}]@{settings.primary_k}"
 
@@ -199,12 +262,46 @@ def verdict(difference: dict[str, dict[str, float]], a_name: str, b_name: str) -
     return {"winner": None, "separated": False, "dev_separates": dev_separates, "test_replicates": replicates}
 
 
-def compare(arms: list[Arm], key: dict[str, KeyRow], settings: BakeoffSettings) -> dict[str, Any]:
+def _difference(
+    a: np.ndarray,
+    b: np.ndarray,
+    metric: str,
+    units: UnitSet,
+    settings: BakeoffSettings,
+    scope: str,
+    pinned: Set[str] | None,
+) -> dict[str, dict[str, float]] | None:
+    """The paired group bootstrap of a - b per split inside the scope; None when a split has no unit there."""
+    out: dict[str, dict[str, float]] = {}
+    for split in SPLITS:
+        sel = selection(metric, units, split, scope, pinned)
+        if not sel.any():
+            return None
+        groups = [g for g, m in zip(units.group_of(metric), sel, strict=True) if m]
+        d, lo, hi = paired_group_bootstrap(
+            a[sel],
+            b[sel],
+            groups,
+            resamples=settings.resamples,
+            seed=settings.seed,
+            confidence=settings.confidence,
+        )
+        out[split] = {"diff": d, "low": lo, "high": hi, "groups": len(set(groups))}
+    return out
+
+
+def compare(
+    arms: list[Arm], key: dict[str, KeyRow], settings: BakeoffSettings, pinned: Set[str] | None = None
+) -> dict[str, Any]:
+    """`pinned`: the folders of the pin file (`ground_truth.split.pinned`), or None when the profile names none."""
     if len({a.name for a in arms}) != len(arms):
         raise CompareError("arm names must be distinct")
+    if (settings.pinned is None) != (pinned is None):
+        raise CompareError("the pinned folders must be given exactly when ground_truth.split.pinned is set")
+    scope = settings.verdict_on
     units = common_units(arms, key)
     results = {a.name: outcomes(a, units, settings) for a in arms}
-    summaries = {name: summarise(res, units, settings) for name, res in results.items()}
+    summaries = {name: summarise(res, units, settings, scope, pinned) for name, res in results.items()}
     metric = primary_metric(settings)
     if any(metric not in res for res in results.values()):
         raise CompareError(f"the primary metric {metric!r} is missing in an arm")
@@ -212,20 +309,20 @@ def compare(arms: list[Arm], key: dict[str, KeyRow], settings: BakeoffSettings) 
     if len(chosen) != 2:
         raise CompareError(f"the bake-off compares two models, the arms hold {len(chosen)}")
     (model_a, name_a), (model_b, name_b) = sorted(chosen.items(), key=lambda kv: kv[1])
-    difference: dict[str, dict[str, float]] = {}
-    for split in SPLITS:
-        sel = _mask(_split_of(metric, units), split)
-        groups = [g for g, m in zip(_group_of(metric, units), sel, strict=True) if m]
-        d, lo, hi = paired_group_bootstrap(
-            results[name_a][metric][sel],
-            results[name_b][metric][sel],
-            groups,
-            resamples=settings.resamples,
-            seed=settings.seed,
-            confidence=settings.confidence,
-        )
-        difference[split] = {"diff": d, "low": lo, "high": hi, "groups": len(set(groups))}
+    a_res, b_res = results[name_a][metric], results[name_b][metric]
+    difference = _difference(a_res, b_res, metric, units, settings, scope, pinned)
+    if difference is None:
+        raise CompareError(f"the {scope} scope holds no {metric} unit on a split; no verdict can be computed")
     decision = verdict(difference, name_a, name_b)
+    reading: dict[str, Any] | None = None
+    if pinned is not None:  # the other scope, reported beside the verdict, never deciding
+        other = "pooled" if scope == "unpinned" else "unpinned"
+        other_diff = _difference(a_res, b_res, metric, units, settings, other, pinned)
+        reading = {
+            "scope": other,
+            "difference_a_minus_b": other_diff,
+            "verdict_if_it_decided": None if other_diff is None else verdict(other_diff, name_a, name_b),
+        }
     # the query form of the S3 concept level, per chosen arm: highest primary-k rate on dev (reported, frozen for test)
     forms: dict[str, Any] = {}
     for name in (name_a, name_b):
@@ -238,13 +335,25 @@ def compare(arms: list[Arm], key: dict[str, KeyRow], settings: BakeoffSettings) 
                 0
             ][0]
             forms[name] = best.label()
+    image_metric = f"concept[{settings.forms[0].label()}]@{settings.primary_k}"
     return {
         "metric": metric,
+        "siblings": settings.siblings,
+        "verdict_on": scope,
+        "pinned_folders": None if pinned is None else len(pinned),
         "n_images": len(units.image_paths),
         "n_keyword_units": len(units.kw_image),
-        "images_per_split": {s: int(_mask(units.image_split, s).sum()) for s in SPLITS},
+        "images_per_split": {s: int(selection(image_metric, units, s, scope, pinned).sum()) for s in SPLITS},
         "groups_per_split": {
-            s: len({g for g, sp in zip(units.image_group, units.image_split, strict=True) if sp == s})
+            s: len(
+                {
+                    g
+                    for g, m in zip(
+                        units.image_group, selection(image_metric, units, s, scope, pinned), strict=True
+                    )
+                    if m
+                }
+            )
             for s in SPLITS
         },
         "arms": {
@@ -259,6 +368,7 @@ def compare(arms: list[Arm], key: dict[str, KeyRow], settings: BakeoffSettings) 
         "chosen_arms": {"a": name_a, "b": name_b, "models": {name_a: model_a, name_b: model_b}},
         "difference_a_minus_b": difference,
         "verdict": decision,
+        "reading": reading,
         "concept_query_form_of_chosen_arms": forms,
         "per_language": "not reported: the answer key has no language column and no per-keyword language; no language rule is applied",
     }

@@ -103,7 +103,9 @@ def run_experiments(
         )
     else:
         items = inputs.folder_items
-        jobs.append(("health", [asdict(i) for i in items], lambda: [fit_health(items, settings, info)]))
+        # the embedding model is part of what the health fit read (T-020b): another model's ranks never resume here
+        health_data = {"items": [asdict(i) for i in items], "embedding_model": info.get("embedding_model")}
+        jobs.append(("health", health_data, lambda: [fit_health(items, settings, info)]))
     if inputs.dup is None:
         fixed["dedup"] = _missing(DEDUP_NAMES, "no near_duplicates scenario was given")
     else:
