@@ -698,3 +698,741 @@ def test_purge_older_keeps_a_child_whose_age_cannot_be_read_and_purges_the_other
         (tmp / "b-old").exists() and not (tmp / "a-old").exists() and not (tmp / "c-old").exists()
     )
     assert f"{tmp / 'b-old'}: PermissionError" in out
+
+
+# ---- T-TOOL-4 P4: a malformed candidate manifest refuses (D5); archive-remove honours manifests (class sweep) -------
+
+
+def box_with_manifest(pt: ModuleType, content: str) -> tuple[Path, Path]:
+    """`.tmp/box/{a,b,c}` to purge and `.tmp/review/candidate-manifest.json` holding `content` verbatim."""
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    make_children(box, "a", "b", "c")
+    old = time.time() - 48 * 3600
+    for name in ("a", "b", "c"):
+        os.utime(box / name, (old, old))
+    manifest = pt.PROJECT / ".tmp" / "review" / "candidate-manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text(content, encoding="utf-8")
+    return box, manifest
+
+
+MALFORMED = {
+    "files null": {"files": None},
+    "files number": {"files": 3},
+    "files string": {"files": "x"},
+    "files object": {"files": {}},
+    "files true": {"files": True},
+    "files missing": {"other": []},
+    "top-level list": [],
+    "path not text": {"files": [{"path": 5}]},
+    "entry not object": {"files": ["x"]},
+}
+COMMANDS = {
+    "purge-children": lambda box: ["purge-children", str(box), "*"],
+    "purge-older": lambda box: ["purge-older", str(box), "0"],
+    "archive-remove": lambda box: ["archive-remove", str(box / "a")],
+}
+
+
+@pytest.mark.parametrize("command", sorted(COMMANDS))
+@pytest.mark.parametrize("shape", sorted(MALFORMED))
+def test_a_malformed_manifest_refuses_every_command_naming_the_file(
+    pt: ModuleType, shape: str, command: str
+) -> None:
+    box, manifest = box_with_manifest(pt, json.dumps(MALFORMED[shape]))
+    with pytest.raises(SystemExit) as refused:
+        pt.main(COMMANDS[command](box))
+    assert isinstance(refused.value.code, str)  # a message, exit 1, never a traceback
+    assert refused.value.code.startswith(f"refusing: malformed candidate manifest {manifest}: ")
+    # refused before any removal
+    assert all((box / name / "f.txt").exists() for name in ("a", "b", "c"))
+
+
+@pytest.mark.parametrize("command", sorted(COMMANDS))
+def test_a_half_written_manifest_still_refuses(pt: ModuleType, command: str) -> None:
+    box, manifest = box_with_manifest(pt, '{"files": [{"path": ".tmp/box/b')
+    with pytest.raises(SystemExit, match=r"refusing: cannot parse .*candidate-manifest\.json"):
+        pt.main(COMMANDS[command](box))
+    assert all((box / name / "f.txt").exists() for name in ("a", "b", "c"))
+
+
+def test_an_empty_files_list_binds_nothing_and_does_not_refuse(pt: ModuleType) -> None:
+    box, _manifest = box_with_manifest(pt, json.dumps({"files": []}))
+    assert pt.main(["purge-children", str(box), "*"]) == 0
+    assert not any((box / name).exists() for name in ("a", "b", "c"))
+
+
+def test_archive_remove_keeps_a_worktree_holding_a_manifest_bound_file(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wt = make_worktree(pt.PROJECT)
+    review = pt.PROJECT / ".tmp" / "review"
+    review.mkdir()
+    (review / "candidate-manifest.json").write_text(
+        json.dumps({"files": [{"path": ".tmp/worktrees/wt1/.tmp/report.md"}]}), encoding="utf-8"
+    )
+    assert pt.main(["archive-remove", str(wt)]) == 1
+    assert (wt / ".tmp" / "report.md").exists()
+    assert "wt1: refused, holds a manifest-bound file" in capsys.readouterr().out
+
+
+JSON = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.text(max_size=4),
+    lambda inner: (
+        st.lists(inner, max_size=3) | st.dictionaries(st.text(max_size=4), inner, max_size=3)
+    ),
+    max_leaves=8,
+)
+FILES = st.lists(st.one_of(JSON, st.fixed_dictionaries({"path": st.text(max_size=6)})), max_size=4)
+
+
+@settings(max_examples=150, derandomize=True, deadline=None)
+@given(data=st.one_of(JSON, st.fixed_dictionaries({"files": st.one_of(JSON, FILES)})))
+def test_property_bound_paths_return_every_path_or_refuse(data: object) -> None:
+    """Invariant: a manifest either yields exactly its entries' paths, or refuses with the manifest named; it is
+    never read as binding nothing, and nothing else is raised."""
+    module = pure_module()
+    manifest = Path("m.json")
+    valid = (
+        isinstance(data, dict)
+        and isinstance(data.get("files"), list)
+        and all(isinstance(e, dict) and isinstance(e.get("path"), str) for e in data["files"])
+    )
+    if valid:
+        assert isinstance(data, dict)
+        assert module._bound_paths(manifest, data) == [e["path"] for e in data["files"]]
+    else:
+        with pytest.raises(SystemExit, match=r"^refusing: malformed candidate manifest m\.json: "):
+            module._bound_paths(manifest, data)
+
+
+_PURE: list[ModuleType] = []
+
+
+def pure_module() -> ModuleType:
+    """One unpatched copy of the script for pure functions (the `pt` fixture is function-scoped)."""
+    if not _PURE:
+        spec = importlib.util.spec_from_file_location("purge_tmp_pure", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _PURE.append(module)
+    return _PURE[0]
+
+
+# ---- T-TOOL-4 P5: base temps (D4): marker, ledger, adoption, links, long paths -----------------------------------------
+
+FIXTURE_NAMES = (".secrets", "models", "pm-state", "runs", ".venv", "cli-jobs", "pm-archive")
+
+
+def fill_fixtures(tree: Path) -> list[Path]:
+    """Folders named like protected trees, as tests create them inside a pytest base temp (`<tree>/bt/...`)."""
+    files = []
+    for name in FIXTURE_NAMES:
+        folder = tree / "bt" / "test_x0" / "proj" / name
+        folder.mkdir(parents=True)
+        (folder / "f.txt").write_text("fixture", encoding="utf-8")
+        files.append(folder / "f.txt")
+    return files
+
+
+def new_base_temp(pt: ModuleType, relative: str = "bt-a") -> Path:
+    target = pt.PROJECT / ".tmp" / relative
+    assert pt.base_temp_create(str(target), "pytest -q --basetemp <dir>/bt") == 0
+    fill_fixtures(target)
+    return target
+
+
+def ledger_lines(pt: ModuleType) -> list[dict]:
+    path = pt._ledger_path()
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def age(path: Path) -> None:
+    old = time.time() - 48 * 3600
+    os.utime(path, (old, old))
+
+
+def make_link(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        junction(link, target)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("command", ["purge-children", "purge-older", "archive-remove"])
+def test_a_created_base_temp_with_protected_fixture_names_is_removed(
+    pt: ModuleType, command: str
+) -> None:
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    target = new_base_temp(pt, "box/bt-a")
+    assert pt._base_temp_problem(target, pt._LedgerCache()) is None
+    record = ledger_lines(pt)[0]
+    assert record["event"] == "create" and record["creator"].startswith("pytest")
+    assert len(record["nonce"]) == 2 * pt.NONCE_BYTES and record["path"] == str(target)
+    age(target)
+    argv = {
+        "purge-children": ["purge-children", str(box), "bt-*"],
+        "purge-older": ["purge-older", str(box), "24"],
+        "archive-remove": ["archive-remove", str(target)],
+    }[command]
+    assert pt.main(argv) == 0
+    assert not target.exists()
+    assert pt._ledger_path().exists()  # the ledger lives in pm-state and stays
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["exists", "pm-state/x", "models", "worktrees/../pm-archive/x", "a*b", "../outside", ""],
+)
+def test_create_refuses_an_existing_protected_or_outside_path_and_writes_nothing(
+    pt: ModuleType, relative: str
+) -> None:
+    (pt.PROJECT / ".tmp" / "exists").mkdir()
+    raw = str(pt.PROJECT / ".tmp" / relative) if relative else str(pt.PROJECT / ".tmp")
+    with pytest.raises(SystemExit, match="refusing"):
+        pt.base_temp_create(raw, "pytest")
+    assert ledger_lines(pt) == []
+    assert not (pt.PROJECT / ".tmp" / "exists" / pt.MARKER_NAME).exists()
+
+
+def test_create_refuses_a_link_and_an_empty_creator(pt: ModuleType) -> None:
+    elsewhere = pt.PROJECT / ".tmp" / "elsewhere"
+    elsewhere.mkdir()
+    make_link(pt.PROJECT / ".tmp" / "link", elsewhere)
+    with pytest.raises(SystemExit, match="link or junction"):
+        pt.base_temp_create(str(pt.PROJECT / ".tmp" / "link"), "pytest")
+    with pytest.raises(SystemExit, match="--creator"):
+        pt.base_temp_create(str(pt.PROJECT / ".tmp" / "new"), "  ")
+    assert ledger_lines(pt) == [] and not (pt.PROJECT / ".tmp" / "new").exists()
+    assert not (elsewhere / pt.MARKER_NAME).exists()
+
+
+def forge(pt: ModuleType, how: str) -> Path:
+    """A tree with protected fixture names whose marker must NOT verify."""
+    tmp = pt.PROJECT / ".tmp"
+    if how == "copied":
+        source = new_base_temp(pt)
+        tree = tmp / "copy"
+        tree.mkdir()
+        (tree / pt.MARKER_NAME).write_bytes((source / pt.MARKER_NAME).read_bytes())
+    elif how == "moved":
+        source = new_base_temp(pt)
+        tree = tmp / "moved"
+        source.rename(tree)
+        return tree
+    elif how == "no ledger line":
+        tree = new_base_temp(pt)
+        pt._ledger_path().write_text("", encoding="utf-8")
+        return tree
+    elif how == "recreated":
+        tree = new_base_temp(pt)
+        marker = (tree / pt.MARKER_NAME).read_bytes()
+        assert pt._remove(str(tree))
+        tree.mkdir()
+        (tree / pt.MARKER_NAME).write_bytes(marker)
+    elif how == "hand-written":
+        tree = tmp / "hand"
+        tree.mkdir()
+        info = os.lstat(tree)
+        record = {
+            "schema": pt.MARKER_SCHEMA,
+            "event": "create",
+            "path": str(tree),
+            "identity": [info.st_dev, info.st_ino],
+            "nonce": "0" * 32,
+        }
+        (tree / pt.MARKER_NAME).write_text(json.dumps(record), encoding="utf-8")
+    elif how == "marker is a directory":
+        tree = new_base_temp(pt)
+        (tree / pt.MARKER_NAME).unlink()
+        (tree / pt.MARKER_NAME).mkdir()
+        return tree
+    elif how == "marker is a link":
+        tree = new_base_temp(pt)
+        real = tmp / "real-marker"
+        real.mkdir()
+        (tree / pt.MARKER_NAME).unlink()
+        make_link(tree / pt.MARKER_NAME, real)
+        return tree
+    else:
+        raise AssertionError(how)
+    fill_fixtures(tree)
+    return tree
+
+
+FORGERIES = [
+    "copied",
+    "moved",
+    "no ledger line",
+    "recreated",
+    "hand-written",
+    "marker is a directory",
+    "marker is a link",
+]
+
+
+@pytest.mark.parametrize("how", FORGERIES)
+def test_a_forged_copied_or_stale_marker_never_verifies(pt: ModuleType, how: str) -> None:
+    tree = forge(pt, how)
+    reason = pt._base_temp_problem(tree, pt._LedgerCache())
+    assert reason, how  # a reason, never None (verified) and never "" (no marker)
+    kept = list((tree / "bt").rglob("f.txt"))
+    assert kept
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), [tree.name]) == 1  # refused as today
+    assert all(f.exists() for f in kept)
+
+
+def test_links_inside_a_base_temp_are_removed_never_followed(pt: ModuleType) -> None:
+    outside = pt.PROJECT / ".tmp" / "outside"
+    (outside / "inner").mkdir(parents=True)
+    sentinel = outside / "inner" / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    target = new_base_temp(pt)
+    make_link(target / "bt" / ".secrets", outside)
+    make_link(target / "bt" / "test_x0" / "link", outside / "inner")
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 0
+    assert not os.path.lexists(target)
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_a_marked_tree_inside_a_protected_tree_or_named_like_one_is_still_refused(
+    pt: ModuleType,
+) -> None:
+    inside = pt.PROJECT / ".tmp" / "pm-state" / "x"
+    inside.mkdir(parents=True)
+    pt._mark(inside, "create", {"creator": "test"})  # bypasses `create`'s own refusal on purpose
+    assert pt._base_temp_problem(inside, pt._LedgerCache()) is None
+    assert pt.archive_remove([str(inside)]) == 1
+    with pytest.raises(SystemExit, match="protected tree"):
+        pt.purge_children(str(inside.parent), ["*"])
+    wt = make_worktree(pt.PROJECT)
+    named = wt / ".tmp" / "models"
+    named.mkdir()
+    (named / "w.bin").write_bytes(b"1")
+    pt._mark(named, "create", {"creator": "test"})
+    assert pt.archive_remove([str(wt)]) == 1
+    assert (inside / pt.MARKER_NAME).exists() and (named / "w.bin").exists()
+
+
+def test_a_busy_cwd_or_a_manifest_bound_file_inside_a_base_temp_keeps_it(pt: ModuleType) -> None:
+    target = new_base_temp(pt)
+    write_registry(pt.PROJECT, busy_worker(target / "bt"))
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 1
+    assert target.exists()
+    write_registry(pt.PROJECT, {})
+    review = pt.PROJECT / ".tmp" / "review"
+    review.mkdir()
+    (review / "candidate-manifest.json").write_text(
+        json.dumps({"files": [{"path": ".tmp/bt-a/bt/test_x0/proj/runs/f.txt"}]}),
+        encoding="utf-8",
+    )
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 1
+    assert (target / "bt" / "test_x0" / "proj" / "runs" / "f.txt").exists()
+
+
+def test_only_the_marked_subtree_is_skipped_by_the_protected_name_walk(pt: ModuleType) -> None:
+    wt = make_worktree(pt.PROJECT)
+    base = wt / ".tmp" / "T-1" / "bt-dev"
+    base.parent.mkdir()
+    assert pt.base_temp_create(str(base), "pytest") == 0
+    fill_fixtures(base)
+    real = wt / ".tmp" / "scratch" / "models"
+    real.mkdir(parents=True)
+    (real / "w.safetensors").write_bytes(b"1")
+    assert pt.archive_remove([str(wt)]) == 1  # refused for the unmarked sibling
+    assert (real / "w.safetensors").exists() and base.exists()
+    assert pt._remove(str(wt / ".tmp" / "scratch"))
+    assert pt.archive_remove([str(wt)]) == 0 and not wt.exists()
+    assert not (pt.ARCHIVE / "wt1" / "T-1").exists()  # a base temp is not archived as reports
+
+
+def worker_forgery(pt: ModuleType, tree: Path) -> None:
+    """What a worker can write without the PM: a marker and a ledger line in its own worktree (any nonce)."""
+    record = {
+        "schema": pt.MARKER_SCHEMA,
+        "event": "create",
+        "path": str(tree),
+        "identity": pt._identity(os.lstat(tree)),
+        "nonce": "f" * 32,
+    }
+    wt = pt.PROJECT / ".tmp" / "worktrees" / "wt1"
+    ledger = wt / ".tmp" / "pm-state" / "base-temps.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with open(ledger, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\n")
+    (tree / pt.MARKER_NAME).write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("where", ["a tree in the worktree", "the worktree's .tmp"])
+def test_a_worktree_ledger_never_blesses_a_tree(pt: ModuleType, where: str) -> None:
+    """Round 1 finding 1 (P2): only the ledger of the checkout where the purge runs is trusted. A worker's own
+    marker plus ledger line (`<worktree>/.tmp/pm-state`) must not let protected data go."""
+    wt = make_worktree(pt.PROJECT)
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    jobs = wt / ".tmp" / "cli-jobs" / "result.txt"
+    jobs.parent.mkdir(parents=True)
+    jobs.write_text("evidence", encoding="utf-8")
+    tree = wt / ".tmp" if where == "the worktree's .tmp" else wt / ".tmp" / "data"
+    if where == "a tree in the worktree":
+        victim = tree / "models" / "weights.bin"
+        victim.parent.mkdir(parents=True)
+        victim.write_bytes(b"real")
+    else:
+        victim = jobs
+    worker_forgery(pt, tree)
+    assert pt._base_temp_problem(tree, pt._LedgerCache())  # a reason: never verified
+    assert pt.archive_remove([str(wt)]) == 1
+    assert pt.purge_children(str(tree.parent), [tree.name]) == 1
+    assert victim.exists() and jobs.exists()
+
+
+@pytest.mark.parametrize(
+    "where", ["checkout .tmp", "checkout", "holds .tmp/pm-state ledger", "holds pm-state ledger"]
+)
+def test_a_checkout_its_tmp_or_a_ledger_holder_never_verifies_even_in_the_pm_ledger(
+    pt: ModuleType, where: str
+) -> None:
+    """Round 1 finding 1: even a PM ledger record never makes these a base temp (their content is state)."""
+    wt = make_worktree(pt.PROJECT)
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    if where == "checkout .tmp":
+        tree = wt / ".tmp"
+    elif where == "checkout":
+        tree = wt
+    else:
+        tree = pt.PROJECT / ".tmp" / "holder"
+        inner = ("pm-state",) if where == "holds pm-state ledger" else (".tmp", "pm-state")
+        ledger = tree.joinpath(*inner, "base-temps.jsonl")
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text("", encoding="utf-8")
+    jobs = wt / ".tmp" / "cli-jobs" / "result.txt"  # state a blessed tree would take with it
+    jobs.parent.mkdir(parents=True)
+    jobs.write_text("evidence", encoding="utf-8")
+    pt._mark(tree, "create", {"creator": "test"})  # a PM-ledger record, written directly
+    assert pt._base_temp_problem(tree, pt._LedgerCache())
+    assert pt.archive_remove([str(tree)]) == 1
+    assert tree.is_dir() and jobs.exists()
+
+
+def deep_tree(top: Path, depth: int = 14) -> Path:
+    """A tree whose deepest path is longer than 300 characters (created through the long form on Windows)."""
+    path = os.path.join(top, *[f"segment-{i:02d}-" + "y" * 18 for i in range(depth)])
+    long = "\\\\?\\" + os.path.abspath(path) if os.name == "nt" else path
+    os.makedirs(long)
+    with open(os.path.join(long, "f.txt"), "w", encoding="utf-8") as stream:
+        stream.write("x")
+    assert len(os.path.abspath(path)) > 300
+    return Path(path)
+
+
+def test_trees_deeper_than_the_windows_path_limit_are_removed_fully(pt: ModuleType) -> None:
+    marked = new_base_temp(pt)
+    deep_tree(marked / "bt")
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 0
+    assert not os.path.lexists(pt._long(str(marked)))
+    # The removal itself (also used for unmarked trees) takes the long form; the protected-name walk of an
+    # unmarked tree does not, so it fails closed past the limit where the system's long-path setting is off.
+    plain = pt.PROJECT / ".tmp" / "plain"
+    plain.mkdir()
+    deep_tree(plain)
+    assert pt._remove(str(plain)) and not os.path.lexists(pt._long(str(plain)))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the extended-length prefix is Windows only")
+def test_an_extended_length_spelling_does_not_escape_containment(
+    pt: ModuleType, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    raw = "\\\\?\\" + str(outside)
+    with pytest.raises(SystemExit, match="refusing path outside project"):
+        pt.archive_remove([raw])
+    with pytest.raises(SystemExit, match="refusing path outside project"):
+        pt.purge_children(raw, ["*"])
+    with pytest.raises(SystemExit, match="refusing"):
+        pt.base_temp_create("\\\\?\\" + str(tmp_path / "new"), "pytest")
+    assert (outside / "keep.txt").exists() and not (tmp_path / "new").exists()
+
+
+def listed_digest(pt: ModuleType, tree: Path, capsys: pytest.CaptureFixture[str]) -> str:
+    assert pt.main(["base-temp", "list", str(tree)]) == 0
+    out = capsys.readouterr().out
+    return out.rsplit("listing sha256 ", 1)[1].strip()
+
+
+def old_tree(pt: ModuleType, name: str = "pm-bt") -> Path:
+    tree = pt.PROJECT / ".tmp" / name
+    tree.mkdir()
+    fill_fixtures(tree)
+    (tree / "bt" / "test_x0" / "proj" / ".secrets" / "secret-name.txt").write_text(
+        "dummy", encoding="utf-8"
+    )
+    return tree
+
+
+def test_adopt_after_listing_marks_the_tree_logs_it_once_and_lets_it_go(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tree = old_tree(pt)
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["pm-bt"]) == 1  # unmarked: refused as today
+    capsys.readouterr()
+    assert pt.main(["base-temp", "list", str(tree)]) == 0
+    out = capsys.readouterr().out
+    assert "secret-name" not in out  # names below a `.secrets` folder are never printed
+    assert "protected names (fixtures once adopted): 7" in out
+    digest = out.rsplit("listing sha256 ", 1)[1].strip()
+    argv = ["base-temp", "adopt", str(tree), "--listing-sha", digest, "--by", "decision 999"]
+    assert pt.main(argv) == 0
+    adopted = [r for r in ledger_lines(pt) if r["event"] == "adopt"]
+    assert len(adopted) == 1 and adopted[0]["by"] == "decision 999"
+    assert adopted[0]["listing_sha256"] == digest
+    with pytest.raises(SystemExit, match="already holds"):
+        pt.main(argv)
+    assert len([r for r in ledger_lines(pt) if r["event"] == "adopt"]) == 1
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["pm-bt"]) == 0 and not tree.exists()
+
+
+def marks(pt: ModuleType) -> list[dict]:
+    return [r for r in ledger_lines(pt) if r["event"] in ("create", "adopt")]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["added", "removed", "resized", "rewritten, same size", "touched", "replaced, same layout"],
+)
+def test_adopt_refuses_a_tree_that_changed_after_its_listing(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    """Round 1 finding 2: the digest binds each entry's identity and modification time, not only kind, path and
+    size (a same-size rewrite and a replaced tree of the same layout passed on a3be4c5)."""
+    tree = old_tree(pt)
+    digest = listed_digest(pt, tree, capsys)
+    some = tree / "bt" / "test_x0" / "proj" / "runs" / "f.txt"
+    if change == "added":
+        (tree / "new.txt").write_text("x", encoding="utf-8")
+    elif change == "removed":
+        some.unlink()
+    elif change == "resized":
+        some.write_text("fixture plus", encoding="utf-8")
+    elif change == "rewritten, same size":
+        info = os.stat(some)
+        some.write_text("FIXTURE", encoding="utf-8")
+        assert os.stat(some).st_size == info.st_size
+        os.utime(some, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    elif change == "touched":
+        os.utime(some, ns=(1_000_000_000, 2_000_000_000))
+    else:
+        tree.rename(tree.with_name("pm-bt-reviewed"))
+        old_tree(pt)  # same names and sizes, other files
+    with pytest.raises(SystemExit, match="not the tree that was listed"):
+        pt.main(["base-temp", "adopt", str(tree), "--listing-sha", digest, "--by", "d"])
+    assert not (tree / pt.MARKER_NAME).exists() and marks(pt) == []
+
+
+def test_adopt_refuses_a_digest_of_another_path_one_not_listed_or_an_older_listing(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 1 finding 2: only the latest `base-temp list` digest of this very path is accepted."""
+    reviewed, other = old_tree(pt, "pm-bt2"), old_tree(pt, "pm-bt3")
+    reviewed_digest = listed_digest(pt, reviewed, capsys)
+    with pytest.raises(SystemExit, match="not the latest"):  # the digest of another path
+        pt.main(["base-temp", "adopt", str(other), "--listing-sha", reviewed_digest, "--by", "d"])
+    unlisted = pt._listing_digest(other, pt._inventory(other))  # right value, but nobody listed it
+    with pytest.raises(SystemExit, match="not the latest"):
+        pt.main(["base-temp", "adopt", str(other), "--listing-sha", unlisted, "--by", "d"])
+    (reviewed / "late.txt").write_text("x", encoding="utf-8")
+    newer = listed_digest(pt, reviewed, capsys)
+    assert newer != reviewed_digest
+    older = ["--listing-sha", reviewed_digest, "--by", "d"]
+    with pytest.raises(SystemExit, match="not the latest"):  # an older listing of the same path
+        pt.main(["base-temp", "adopt", str(reviewed), *older])
+    with pytest.raises(SystemExit, match="not the latest"):
+        pt.main(["base-temp", "adopt", str(reviewed), "--listing-sha", "0" * 64, "--by", "d"])
+    assert marks(pt) == []
+    assert pt.main(["base-temp", "adopt", str(reviewed), "--listing-sha", newer, "--by", "d"]) == 0
+
+
+def test_adopt_takes_one_listed_path_never_a_glob_two_paths_or_a_checkout(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first, second = old_tree(pt, "pm-bt2"), old_tree(pt, "pm-bt3")
+    digest = listed_digest(pt, first, capsys)
+    tail = ["--listing-sha", digest, "--by", "d"]
+    with pytest.raises(SystemExit):  # argparse: unrecognised extra path
+        pt.main(["base-temp", "adopt", str(first), str(second), *tail])
+    with pytest.raises(SystemExit, match="looks like a glob"):
+        pt.main(["base-temp", "adopt", str(pt.PROJECT / ".tmp" / "pm-bt*"), *tail])
+    with pytest.raises(SystemExit, match="--by"):
+        pt.main(["base-temp", "adopt", str(first), "--listing-sha", digest, "--by", " "])
+    wt = make_worktree(pt.PROJECT)
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    wt_digest = listed_digest(pt, wt, capsys)
+    with pytest.raises(SystemExit, match="checkout"):
+        pt.main(["base-temp", "adopt", str(wt), "--listing-sha", wt_digest, "--by", "d"])
+    assert marks(pt) == []
+    assert not any((p / pt.MARKER_NAME).exists() for p in (first, second, wt))
+
+
+def test_a_removal_that_leaves_something_is_reported_never_as_removed(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Labelled double: `anchored_fs.Dir.unlink` refuses one file, as a file held open by another process would."""
+    target = new_base_temp(pt)
+    (target / "bt" / "stuck.txt").write_text("x", encoding="utf-8")
+    real_unlink = pt.anchored.Dir.unlink
+
+    def unlink(self: object, name: str) -> None:
+        if name == "stuck.txt":
+            raise PermissionError(13, "held open by test", name)
+        real_unlink(self, name)
+
+    monkeypatch.setattr(pt.anchored.Dir, "unlink", unlink)
+    assert pt.archive_remove([str(target)]) == 1
+    out = capsys.readouterr().out
+    assert "left partially" in out and "could not remove" in out and "stuck.txt" in out
+    assert (target / "bt" / "stuck.txt").exists()
+
+
+# ---- T-TOOL-4 round 1: removal race, nested checkout manifests, aliases, NUL, replayed markers ------------------------
+
+
+@pytest.mark.parametrize("command", ["archive-remove", "purge-children", "purge-older"])
+def test_a_tree_replaced_between_the_checks_and_the_removal_is_kept(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """Round 1 finding 3: the checks passed for the marked original; a replacement swapped in just before the removal
+    (here at the very start of `_remove`) must be kept, as must the original."""
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    tree = new_base_temp(pt, "box/created")
+    age(tree)
+    original_remove = pt._remove
+    replacement: list[Path] = []
+
+    def swap_then_remove(raw: str, *args: object) -> bool:
+        tree.rename(tree.with_name("marked-original"))
+        replacement.append(models_file(tree))
+        return original_remove(raw, *args)
+
+    monkeypatch.setattr(pt, "_remove", swap_then_remove)
+    argv = {
+        "archive-remove": ["archive-remove", str(tree)],
+        "purge-children": ["purge-children", str(box), "created"],
+        "purge-older": ["purge-older", str(box), "24"],
+    }[command]
+    pt.main(argv)
+    assert replacement and replacement[0].exists()
+    assert (tree.with_name("marked-original") / pt.MARKER_NAME).exists()
+
+
+def models_file(tree: Path) -> Path:
+    path = tree / "models" / "weights.bin"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"NEW")
+    return path
+
+
+def test_the_removal_refuses_an_identity_other_than_the_checked_one(pt: ModuleType) -> None:
+    """Round 1 finding 3, inside `_remove_tree`: the identity is compared under the held handle."""
+    tree = pt.PROJECT / ".tmp" / "t"
+    tree.mkdir()
+    (tree / "f.txt").write_text("x", encoding="utf-8")
+    stale = pt._checked_identity(tree)
+    stale = [stale[0], stale[1] + 1]
+    assert pt._remove_tree(tree, stale) is False and (tree / "f.txt").exists()
+    assert pt._remove_tree(tree, pt._checked_identity(tree)) is True and not tree.exists()
+
+
+@pytest.mark.parametrize("content", ['{"files": null}', '{"files": [{"path": 5}]}', "{not json"])
+@pytest.mark.parametrize("command", ["archive-remove", "purge-children"])
+def test_a_malformed_manifest_of_a_checkout_inside_the_target_refuses_it(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str], content: str, command: str
+) -> None:
+    """Round 1 finding 4: a checkout inside the target (the worktree itself) has its own candidate manifests;
+    one that is malformed refuses the target and the command exits 1 (it was skipped on a3be4c5)."""
+    wt = make_worktree(pt.PROJECT)
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    manifest = wt / ".tmp" / "review" / "candidate-manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text(content, encoding="utf-8")
+    argv = (
+        ["archive-remove", str(wt)]
+        if command == "archive-remove"
+        else ["purge-children", str(wt.parent), "wt1"]
+    )
+    assert pt.main(argv) == 1
+    assert wt.is_dir() and str(manifest) in capsys.readouterr().out
+
+
+def test_a_file_bound_by_a_checkout_inside_the_target_keeps_it(pt: ModuleType) -> None:
+    """Round 1 (Codex probe): the target worktree's own valid manifest binding was ignored on a3be4c5."""
+    wt = make_worktree(pt.PROJECT)
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    manifest = wt / ".tmp" / "review" / "candidate-manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text(json.dumps({"files": [{"path": ".tmp/report.md"}]}), encoding="utf-8")
+    assert pt.archive_remove([str(wt)]) == 1
+    assert pt.purge_children(str(wt.parent), ["wt1"]) == 1
+    assert (wt / ".tmp" / "report.md").exists()
+
+
+ALIAS_COMMANDS = ["archive-remove", "purge-children", "purge-older", "base-temp"]
+
+
+@pytest.mark.parametrize("command", ALIAS_COMMANDS)
+def test_a_path_through_a_linked_ancestor_is_refused(pt: ModuleType, command: str) -> None:
+    """Round 1 finding 5: `alias` is a junction (symlink on POSIX) to `actual`; a path through it names a tree other
+    than the one spelled, so it is refused (on a3be4c5 `archive-remove alias/unapproved` deleted `actual/unapproved`)."""
+    actual = pt.PROJECT / ".tmp" / "actual"
+    tree = actual / "unapproved"
+    tree.mkdir(parents=True)
+    (tree / "sentinel.bin").write_bytes(b"keep")
+    age(tree)
+    alias = pt.PROJECT / ".tmp" / "alias"
+    make_link(alias, actual)
+    argv = {
+        "archive-remove": ["archive-remove", str(alias / "unapproved")],
+        "purge-children": ["purge-children", str(alias), "*"],
+        "purge-older": ["purge-older", str(alias), "24"],
+        "base-temp": ["base-temp", "list", str(alias / "unapproved")],
+    }[command]
+    with pytest.raises(SystemExit, match="goes through a link"):
+        pt.main(argv)
+    assert (tree / "sentinel.bin").exists()
+
+
+def test_a_nul_in_a_manifest_path_is_a_refusal_line_not_a_traceback(pt: ModuleType) -> None:
+    """Round 1 finding 6: `ValueError: embedded null character` escaped as a traceback."""
+    box, manifest = box_with_manifest(pt, json.dumps({"files": [{"path": ".tmp/box/a\u0000x"}]}))
+    with pytest.raises(SystemExit) as refused:
+        pt.main(["purge-children", str(box), "*"])
+    assert isinstance(refused.value.code, str)
+    assert refused.value.code.startswith(f"refusing: cannot resolve {manifest}: ValueError")
+    assert all((box / name / "f.txt").exists() for name in ("a", "b", "c"))
+
+
+def test_a_replayed_marker_of_a_removed_tree_never_verifies_again(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 1 finding 7. Labelled double: `_identity` returns one constant, as when ext4 or tmpfs gives a re-created
+    directory the inode number of the removed one. The PM ledger's `removed` line consumes the nonce."""
+    monkeypatch.setattr(pt, "_identity", lambda info: [1, 2])
+    target = new_base_temp(pt)
+    saved = (target / pt.MARKER_NAME).read_bytes()
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 0 and not target.exists()
+    removed = [r for r in ledger_lines(pt) if r["event"] == "removed"]
+    assert len(removed) == 1 and removed[0]["nonce"] == json.loads(saved)["nonce"]
+    target.mkdir()  # the same path again; with the double, the same "inode"
+    (target / pt.MARKER_NAME).write_bytes(saved)
+    fill_fixtures(target)
+    assert pt._base_temp_problem(target, pt._LedgerCache()) == (
+        "marker belongs to a tree that was already removed"
+    )
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 1
+    assert target.exists()
