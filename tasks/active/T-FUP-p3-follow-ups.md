@@ -1,0 +1,12 @@
+# T-FUP: non-blocking review findings kept for one follow-up task
+
+Status: not started. Each item came from a review that passed (only P0 to P2 block, AGENTS.md section 13); the full text is in the named task file or review report. One worker takes them as one task after T-TAGS, with a class sweep per item.
+
+| Source | Item | Where |
+| --- | --- | --- |
+| T-011b review | F1 to F4 (P3) and the S4 `vram_check` | `tasks/active/T-011b-faiss-gpu-build.md` |
+| T-022 piece 1 review | N1 `config_hash` scope, N2 overlay restore | `tasks/active/T-022-fit-mode.md` |
+| T-012 piece 2 review | the P3 list | `tasks/active/T-012-2-router-and-vlm-stage.md` |
+| T-012 piece 1 review | the `_band` check | `tasks/active/T-012-1-s5-flags-and-rep.md` |
+| T-008c review | F1 no test changes only `min_nsfw_level` and expects a new stage hash (mutant survived); F2 `preload_dlls` falls back to the system DLL path and prints to stdout; F3 the S5 doc sentence "NudeNet did not run -> review" read literally sends every gated-out image to review; F4 onnxruntime CUDA memory has no cap and is outside the VRAM budget check; F5 `curation validate` accepts combinations only the stage refuses (an `onnx` block on another adapter, `vram_gb: 0` with cuda; mutant survived) | `tasks/active/T-008c-nudenet-second-nsfw.md` |
+| T-008c worker | the spawned-worker test allows 60 s per shard including model load; a timeout kill is reported as "worker died" | same |
