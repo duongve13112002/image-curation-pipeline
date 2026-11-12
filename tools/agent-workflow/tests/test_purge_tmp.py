@@ -1420,9 +1420,12 @@ def test_a_nul_in_a_manifest_path_is_a_refusal_line_not_a_traceback(pt: ModuleTy
 def test_a_replayed_marker_of_a_removed_tree_never_verifies_again(
     pt: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Round 1 finding 7. Labelled double: `_identity` returns one constant, as when ext4 or tmpfs gives a re-created
-    directory the inode number of the removed one. The PM ledger's `removed` line consumes the nonce."""
+    """Round 1 finding 7. Labelled double: `_identity` and `_ctime_ns` return constants, as when ext4 or tmpfs gives
+    a re-created directory and marker the inode numbers of the removed ones within one timestamp granule. The PM
+    ledger's `removed` line consumes the nonce. T-TOOL-4L: the removal compares identities through `_identity` on
+    every platform, so the double holds on POSIX too (CI window 24 refused the first removal)."""
     monkeypatch.setattr(pt, "_identity", lambda info: [1, 2])
+    monkeypatch.setattr(pt, "_ctime_ns", lambda info: 3)
     target = new_base_temp(pt)
     saved = (target / pt.MARKER_NAME).read_bytes()
     assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 0 and not target.exists()
@@ -1436,3 +1439,95 @@ def test_a_replayed_marker_of_a_removed_tree_never_verifies_again(
     )
     assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 1
     assert target.exists()
+
+
+# ---- T-TOOL-4L: identity is not unique over time on POSIX (CI window 24) ----------------------------------------------
+
+
+def test_a_recreated_tree_with_a_reused_identity_never_verifies(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Labelled double: `_identity` returns one constant on every platform, as when ext4 or tmpfs hands the removed
+    directory's and marker's inode numbers to their re-created namesakes. The tree is removed outside the purge (no
+    `removed` line), as `rm -rf` or a worker's cleanup would. Only the marker file's change time, bound in the ledger,
+    tells the copy from the original."""
+    monkeypatch.setattr(pt, "_identity", lambda info: [1, 2])
+    tree = new_base_temp(pt)
+    saved = (tree / pt.MARKER_NAME).read_bytes()
+    assert pt._remove(str(tree)) and not tree.exists()
+    tree.mkdir()
+    (tree / pt.MARKER_NAME).write_bytes(saved)
+    fill_fixtures(tree)
+    assert pt._base_temp_problem(tree, pt._LedgerCache()) == (
+        "the marker file was replaced or changed after it was marked"
+    )
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 1
+    assert all(f.exists() for f in (tree / "bt").rglob("f.txt"))
+
+
+def test_a_mark_returns_only_after_the_file_system_clock_passed_the_marker(pt: ModuleType) -> None:
+    """Any file written after `create` returns, a re-created marker included, gets a later change time than the one
+    bound in the ledger, even on a file system with a coarse timestamp granule."""
+    tree = new_base_temp(pt)
+    record = ledger_lines(pt)[0]
+
+    # handle-based, as the code reads it (an NTFS by-name stat may report another creation time)
+    def opened(path: Path) -> os.stat_result:
+        with open(path, "rb") as stream:
+            return os.fstat(stream.fileno())
+
+    marker = opened(tree / pt.MARKER_NAME)
+    assert record["marker"] == [int(marker.st_dev), int(marker.st_ino), int(marker.st_ctime_ns)]
+    later = tree / "later.txt"
+    later.write_bytes(b"x")
+    assert opened(later).st_ctime_ns > record["marker"][2]
+    assert not list(tree.glob(f"{pt.CLOCK_PROBE_NAME}*"))  # the probes are gone
+
+
+@pytest.mark.parametrize("failure", ["clock never passes", "ledger append fails"])
+def test_a_failed_mark_leaves_no_marker_and_no_ledger_line(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Labelled doubles: the file-system clock stands still (`_fs_clock_ns` returns 0), or the ledger cannot be
+    written. Either way the create refuses and the new directory stays unmarked."""
+    target = pt.PROJECT / ".tmp" / "bt-a"
+    if failure == "clock never passes":
+        monkeypatch.setattr(pt, "_fs_clock_ns", lambda directory: 0)
+        monkeypatch.setattr(pt, "CLOCK_WAIT_SECONDS", 0.05)
+        with pytest.raises(SystemExit, match="file-system clock .* did not pass"):
+            pt.base_temp_create(str(target), "pytest")
+    else:
+
+        def broken(record: dict) -> None:
+            raise OSError("disk full (double)")
+
+        monkeypatch.setattr(pt, "_append_ledger", broken)
+        with pytest.raises(OSError, match="double"):
+            pt.base_temp_create(str(target), "pytest")
+    assert target.is_dir() and not os.path.lexists(target / pt.MARKER_NAME)
+    assert ledger_lines(pt) == []
+    assert not list(target.glob(f"{pt.CLOCK_PROBE_NAME}*"))
+
+
+def test_a_marker_of_the_previous_schema_no_longer_verifies(pt: ModuleType) -> None:
+    """`base-temp/1` bound only the directory identity; such markers are refused with a clear reason."""
+    tree = new_base_temp(pt)
+    marker = tree / pt.MARKER_NAME
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    marker.unlink()
+    marker.write_text(json.dumps({**record, "schema": "base-temp/1"}), encoding="utf-8")
+    assert pt._base_temp_problem(tree, pt._LedgerCache()) == "marker does not match base-temp/2"
+
+
+@pytest.mark.parametrize("live", [[1, 2], [3, 4]])
+def test_the_held_identity_comes_from_identity_on_every_platform(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch, live: list[int]
+) -> None:
+    """Labelled double on `_identity`: the held-handle comparison in `_remove_tree` uses the same identity source as
+    `_checked_identity` on POSIX and Windows (round 1 compared the raw descriptor identity on POSIX only)."""
+    tree = pt.PROJECT / ".tmp" / "t"
+    tree.mkdir()
+    (tree / "f.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(pt, "_identity", lambda info: live)
+    assert pt._remove_tree(tree, [1, 2]) is (live == [1, 2])
+    assert tree.exists() is (live != [1, 2])

@@ -10,8 +10,9 @@ Usage:
 
 Never deletes a protected tree: ledgers, evidence, credentials, models and environments (PROTECTED_NAMES at any depth
 below a target, links excluded) and any path that is, contains or lies inside the `cwd` of a busy CLI worker; each
-refusal is reported. A verified base temp (marker file at its root bound to its path, directory identity and a nonce
-in `.tmp/pm-state/base-temps.jsonl` of this checkout only, never a worktree's) is the exception for nested names only:
+refusal is reported. A verified base temp (marker file at its root bound to its path, directory identity and a nonce,
+and the marker file's own identity and change time, in `.tmp/pm-state/base-temps.jsonl` of this checkout only, never
+a worktree's) is the exception for nested names only:
 what it holds are test fixtures. Its own name, its ancestors, busy workers and the candidate manifests of the enclosing
 checkout and of every checkout inside the target are checked as for every target. A path through a link is refused.
 Each target's identity is taken before the checks and compared again under a held handle before removal; directories
@@ -80,11 +81,17 @@ PLACEHOLDER_FILES = frozenset({"README.md"})
 # Base temps (T-TOOL-4 D4). Protocol-bound: the marker file name and schema, and the ledger location under the
 # protected `pm-state` tree. Safety-bound: the nonce size and the largest marker read.
 MARKER_NAME = ".base-temp-marker.json"
-MARKER_SCHEMA = "base-temp/1"
+# `/2` (T-TOOL-4L): the ledger also binds the marker file's identity and change time; `/1` markers never verify.
+MARKER_SCHEMA = "base-temp/2"
 MARKER_EVENTS = frozenset({"create", "adopt"})
 LISTING_SCHEMA = "base-temp-listing/2"
 NONCE_BYTES = 16
 MAX_MARKER_BYTES = 64 * 1024
+# Protocol-bound: prefix of the probe files that read the file-system clock while a marker is bound. Safety-bound:
+# how long a mark waits for that clock to pass the marker's change time, and how often it looks.
+CLOCK_PROBE_NAME = ".base-temp-clock-probe"
+CLOCK_WAIT_SECONDS = 5.0
+CLOCK_POLL_SECONDS = 0.01
 # Layout: lines printed per section of `base-temp list`; the digest covers every entry.
 LISTED_PER_SECTION = 40
 GLOB_CHARS = frozenset("*?[")
@@ -523,10 +530,9 @@ def _remove_tree(target: Path, expected: list[int] | None = None) -> bool:
             parent = anchored.open_chain(stack, _long(str(PROJECT)), parts)
             held = parent.open_dir(target.name)
             with held:
-                if held.ident is not None:  # POSIX: the held descriptor's own (dev, inode)
-                    now = [int(held.ident[0]), int(held.ident[1])]
-                else:  # Windows: the held handle pins the entry, so its path names the same directory
-                    now = _identity(os.lstat(held.path))
+                # One identity source on every platform (T-TOOL-4L): the held directory's own status through
+                # `_identity`, as `_checked_identity` took it.
+                now = _identity(held.stat())
                 if expected is not None and now != expected:
                     raise anchored.Unsafe(f"{target}: replaced after it was checked; not removed")
                 _clear_readonly(held.path)
@@ -582,7 +588,21 @@ class _LedgerCache:
 
 
 def _identity(info: os.stat_result) -> list[int]:
+    """(device, file number). Unique over time on NTFS (the file reference number carries a sequence number bumped
+    on reuse), NOT on ext4 or tmpfs, which hand a freed inode number to the next new entry (CI window 24)."""
     return [int(info.st_dev), int(info.st_ino)]
+
+
+def _ctime_ns(info: os.stat_result) -> int:
+    """POSIX: the status-change time, set when the entry is created and on every write, chmod, chown, link, unlink
+    and rename of it, never settable by its owner (inode(7)). Windows (Python 3.11 and 3.12): the creation time."""
+    return int(info.st_ctime_ns)
+
+
+def _marker_stamp(info: os.stat_result) -> list[int]:
+    """What the ledger binds of the marker file: a re-created marker is a new file, whose change time is later than
+    the bound one because `_mark` waited for the file-system clock to pass it (`_await_clock`)."""
+    return [*_identity(info), _ctime_ns(info)]
 
 
 def _holds_checkout_state(target: Path) -> str | None:
@@ -600,9 +620,10 @@ def _holds_checkout_state(target: Path) -> str | None:
 def _base_temp_check(target: Path, ledger: _LedgerCache) -> tuple[dict[str, Any] | None, str]:
     """(the PM ledger record, "") when `target` is a verified base temp: a regular marker file at its root whose path
     and directory identity equal the live directory, and a record in this checkout's ledger with the same nonce,
-    path and identity whose nonce no removal has consumed. Otherwise (None, why not; "" when there is no marker).
-    Copying a marker, moving or re-creating the tree, writing a marker by hand or replaying the marker of a removed
-    tree (a reused inode number) never verifies."""
+    path and identity whose nonce no removal has consumed and whose marker stamp (identity and change time of the
+    marker file) equals the live marker's. Otherwise (None, why not; "" when there is no marker). Copying a marker,
+    moving or re-creating the tree (a reused inode number included), writing a marker by hand or replaying the
+    marker of a removed tree never verifies."""
     marker = os.path.join(_long(str(target)), MARKER_NAME)
     try:
         info = os.lstat(marker)
@@ -618,9 +639,15 @@ def _base_temp_check(target: Path, ledger: _LedgerCache) -> tuple[dict[str, Any]
     try:
         tree = os.lstat(_long(str(target)))
         with open(marker, "rb") as stream:
+            opened = os.fstat(stream.fileno())
             record = json.loads(stream.read(MAX_MARKER_BYTES + 1))
     except (OSError, ValueError) as error:
         return None, f"marker cannot be read: {error.__class__.__name__}"
+    if _identity(opened) != _identity(info):
+        return None, "marker was replaced while it was read"
+    # From the open file, as `_mark` took it: on NTFS a by-name `lstat` can report another creation time for a fresh
+    # file than its handle does (experiment, T-TOOL-4L: 21 of 400 files, about 11 ms apart).
+    stamp = _marker_stamp(opened)
     if _is_link(_long(str(target))) or not stat.S_ISDIR(tree.st_mode):
         return None, "the marked path is not a plain directory"
     state = _holds_checkout_state(target)
@@ -646,6 +673,9 @@ def _base_temp_check(target: Path, ledger: _LedgerCache) -> tuple[dict[str, Any]
             and _key(entry["path"]) == _key(target)
             and entry.get("identity") == identity
         ):
+            # a new marker file in a tree whose directory identity was reused
+            if entry.get("marker") != stamp:
+                return None, "the marker file was replaced or changed after it was marked"
             return entry, ""
     return None, "marker is not in the base-temp ledger"
 
@@ -680,17 +710,48 @@ def _append_ledger(record: dict[str, Any]) -> None:
         os.fsync(stream.fileno())
 
 
-def _write_marker(target: Path, record: dict[str, Any]) -> None:
-    """Exclusive create: an existing marker, file or link of that name refuses."""
+def _write_marker(target: Path, record: dict[str, Any]) -> os.stat_result:
+    """Exclusive create: an existing marker, file or link of that name refuses. Returns the written file's status,
+    taken after the last write (closing changes no timestamp)."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(os.path.join(_long(str(target)), MARKER_NAME), flags, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         json.dump(record, stream, ensure_ascii=False, sort_keys=True, indent=1)
+        stream.flush()
+        return os.fstat(stream.fileno())
+
+
+def _fs_clock_ns(target: Path) -> int:
+    """The change time the file system gives a new file in `target` now: a probe with a fresh random name (so no
+    name tunnelling can lend it an old timestamp) is created, read and removed."""
+    probe = os.path.join(_long(str(target)), f"{CLOCK_PROBE_NAME}-{secrets.token_hex(8)}")
+    fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        # the real clock, never the `_ctime_ns` a test may double
+        return int(os.fstat(fd).st_ctime_ns)
+    finally:
+        os.close(fd)
+        os.unlink(probe)
+
+
+def _await_clock(target: Path, bound_ns: int) -> None:
+    """Return once a new file in `target` gets a change time later than `bound_ns`, so that no marker written after
+    the mark (a re-created one included) can share the bound change time, even within one coarse timestamp
+    granule. Refuses after `CLOCK_WAIT_SECONDS`."""
+    deadline = time.monotonic() + CLOCK_WAIT_SECONDS
+    while _fs_clock_ns(target) <= bound_ns:
+        if time.monotonic() >= deadline:
+            raise SystemExit(
+                f"refusing: the file-system clock of {target} did not pass the marker's change time within "
+                f"{CLOCK_WAIT_SECONDS} s; the directory is left unmarked"
+            )
+        time.sleep(CLOCK_POLL_SECONDS)
 
 
 def _mark(target: Path, event: str, extra: dict[str, Any]) -> dict[str, Any]:
-    """Bind `target` (an existing plain directory) by ledger line first, marker second: a marker without its
-    ledger line never verifies, so a failure between the two leaves the tree unmarked (fail closed)."""
+    """Bind `target` (an existing plain directory): marker first, then (after the file-system clock passed the
+    marker's change time) the ledger line, which also binds the marker file's stamp. A marker without its ledger
+    line never verifies; on any failure the marker is removed again, so the tree stays unmarked (fail closed)."""
     info = os.lstat(_long(str(target)))
     record = {
         "schema": MARKER_SCHEMA,
@@ -701,9 +762,16 @@ def _mark(target: Path, event: str, extra: dict[str, Any]) -> dict[str, Any]:
         "time": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         **extra,
     }
-    _append_ledger(record)
-    _write_marker(target, record)
-    return record
+    written = _write_marker(target, record)
+    try:
+        _await_clock(target, int(written.st_ctime_ns))
+        bound = {**record, "marker": _marker_stamp(written)}
+        _append_ledger(bound)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(_long(str(target)), MARKER_NAME))
+        raise
+    return bound
 
 
 def _base_temp_target(raw: str) -> Path:

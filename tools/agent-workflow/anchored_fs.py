@@ -267,6 +267,15 @@ class Dir:
     def child(self, name: str) -> str:
         return os.path.join(self.path, name)
 
+    def stat(self) -> os.stat_result:
+        """This directory's own status: `fstat` of the held descriptor on POSIX; on Windows the held handle shares no
+        delete or rename, so its path still names this directory. A closed `Dir` raises `OSError` (`EBADF`)."""
+        if not self._open:
+            raise OSError(errno.EBADF, "directory is no longer held", self.path)
+        if IS_WINDOWS:
+            return os.lstat(self.path)
+        return os.fstat(self._token)
+
     def lstat(self, name: str) -> os.stat_result:
         """Raw `OSError` for the caller to classify."""
         component(name)
