@@ -293,8 +293,9 @@ def test_a_backend_that_rejects_every_request_stops_after_one_block_and_commits_
         and "404" in rep.stopped
         and "answered yet" in rep.stopped
     )
-    # Every pair of the first block is held and fails with no answer: one block paid (pair_block = 5), not all pairs.
-    assert rig.double.count == 5 and rep.calls_sent == 5 < rep.n_pairs
+    # Pairs that share no concept are held until none is left (8 concepts: 4 pairs, under pair_block = 5), not all pairs.
+    spent = rig.double.count
+    assert 2 <= spent <= 5 and rep.calls_sent == spent < rep.n_pairs
     assert rep.blocks_ran == 0 and not rep.review_batches and rep.n_unlabelled == 0
     assert (
         rig.p.store.read_state(STAGE_RELATIONS, block_shard_id("main", 0, 5)) is None
@@ -302,7 +303,7 @@ def test_a_backend_that_rejects_every_request_stops_after_one_block_and_commits_
     rig.double.default = labeler()  # the route is fixed: the rerun asks every pair, none was marked as failed
     again = run(rig).sources["main"]
     assert again.stopped is None and again.n_labelled == again.n_pairs and again.n_unlabelled == 0
-    assert rig.double.count == 5 + again.n_pairs
+    assert rig.double.count == spent + again.n_pairs
 
 
 def test_a_backend_that_answers_every_request_with_a_malformed_body_stops_and_is_asked_again_when_fixed(
@@ -314,14 +315,15 @@ def test_a_backend_that_answers_every_request_with_a_malformed_body_stops_and_is
     rep = run(rig).sources["main"]
     assert rep.stopped is not None and "MalformedResponse" in rep.stopped and "answered yet" in rep.stopped
     assert (
-        rig.double.count == 5 and rep.blocks_ran == 0 and rep.n_unlabelled == 0
-    )  # one block paid, nothing committed
+        2 <= rig.double.count <= 5 and rep.blocks_ran == 0 and rep.n_unlabelled == 0
+    )  # at most pair_block calls paid, nothing committed
+    spent = rig.double.count
     rig.double.default = (
         labeler()
     )  # fixed behind the same URL: every pair is asked, none was marked as failed
     again = run(rig).sources["main"]
     assert again.stopped is None and again.n_labelled == again.n_pairs and again.n_unlabelled == 0
-    assert rig.double.count == 5 + again.n_pairs
+    assert rig.double.count == spent + again.n_pairs
 
 
 def test_a_stored_probe_record_does_not_prove_another_endpoint_and_the_labels_are_asked_when_it_is_fixed(
@@ -345,7 +347,7 @@ def test_a_stored_probe_record_does_not_prove_another_endpoint_and_the_labels_ar
     assert rep.stopped is not None and "404" in rep.stopped and rep.blocks_ran == 0
     assert (
         wrong.double.count == 2
-    )  # the one block of two pairs, held until it is exhausted; nothing is committed
+    )  # the least evidence, max(pair_block, 2) pairs sharing no concept; nothing is committed
     fixed = replace(rig, double=make_double(ok))
     done = run(fixed, pair_block=2).sources["main"]
     assert done.stopped is None and done.n_unlabelled == 0 and done.blocks_ran == done.n_blocks - 1
@@ -353,11 +355,128 @@ def test_a_stored_probe_record_does_not_prove_another_endpoint_and_the_labels_ar
     assert {c["status"] for c in calls} == {"ok"} and len(calls) == done.n_pairs
 
 
-def test_a_failure_with_no_pair_left_to_answer_does_not_commit(rig: Rig) -> None:
-    rig.double.default, _ = rejecting(labeler(), 1)  # block 0 holds one pair, and it is rejected
+def test_a_wrong_route_with_blocks_of_one_pair_costs_two_calls_and_the_stop_names_the_concept_texts(
+    rig: Rig,
+) -> None:
+    rig.double.default = lambda rec: Reply(404, {"error": {"message": "no route"}})
     rep = run(rig, pair_block=1).sources["main"]
-    assert rep.stopped is not None and "400" in rep.stopped and "answered yet" in rep.stopped
-    assert rep.blocks_ran == 0 and rig.double.count == 1
+    assert rep.stopped is not None and "404" in rep.stopped and "answered yet" in rep.stopped
+    assert (
+        rep.blocks_ran == 0 and rig.double.count == 2
+    )  # max(pair_block, 2): two pairs that share no concept
+    texts = {shown(i) for i in rig.infos(rig.inputs())}
+    # The four concepts of the two held pairs are named (two folders share a text, so three distinct texts here).
+    assert sum(1 for t in texts if t in rep.stopped) >= 3
+
+
+def test_a_concept_text_the_provider_rejects_does_not_stall_the_stage_when_it_leads_the_first_block(
+    rig: Rig,
+) -> None:
+    inputs = rig.inputs(neighbors=7)
+    poison = shown(rig.infos(inputs)[0])
+    base = labeler()
+
+    def handle(rec: Any) -> Reply:
+        if poison in pair_of(rec):  # every request that shows concept 0's text is rejected, now and later
+            return Reply(400, {"error": {"message": "text rejected"}})
+        return base(rec)
+
+    rig.double.default = handle
+    rep = run(rig, neighbors=7).sources[
+        "main"
+    ]  # concept 0 has 7 pairs: more than pair_block (5), so block 0 is all it
+    assert rep.stopped is None and rep.blocks_ran == rep.n_blocks
+    chain = open_tree(rig.p.store, inputs, "main")
+    infos = rig.infos(inputs)
+    calls = read_calls(rig.p.store, chain).to_pylist()
+    failed = [c for c in calls if c["status"] != "ok"]
+    assert failed and {c["status"] for c in failed} == {"provider_rejected"}
+    assert all(poison in (shown(infos[c["a"]]), shown(infos[c["b"]])) for c in failed)
+    assert not any(
+        c["status"] == "ok" and poison in (shown(infos[c["a"]]), shown(infos[c["b"]])) for c in calls
+    )
+    sent = rig.double.count
+    assert run(rig, neighbors=7).sources["main"].calls_sent == 0 and rig.double.count == sent  # reasks is 0
+
+
+def test_a_poison_first_pair_with_blocks_of_one_pair_does_not_stall_the_stage(rig: Rig) -> None:
+    rig.double.default, seen = rejecting(
+        labeler(), 1
+    )  # the very first request is rejected, and so is its text
+    rep = run(rig, pair_block=1).sources["main"]
+    assert rep.stopped is None and rep.blocks_ran == rep.n_blocks
+    inputs = rig.inputs(pair_block=1)
+    infos = rig.infos(inputs)
+    failed = [
+        c
+        for c in read_calls(rig.p.store, open_tree(rig.p.store, inputs, "main")).to_pylist()
+        if c["status"] != "ok"
+    ]
+    assert failed and {(shown(infos[c["a"]]), shown(infos[c["b"]])) for c in failed} == {seen["victim"]}
+
+
+def test_a_rejected_pair_is_asked_again_up_to_the_profile_limit_and_the_count_is_stored(rig: Rig) -> None:
+    rig.double.default, seen = rejecting(labeler(), 3)
+    run(rig)  # rejected_reasks is 0 in the rig: the failures are committed and never asked again
+    inputs = rig.inputs()
+    chain = open_tree(rig.p.store, inputs, "main")
+    failed = {(c["a"], c["b"]) for c in read_calls(rig.p.store, chain).to_pylist() if c["status"] != "ok"}
+    assert failed
+    sent = rig.double.count
+    assert run(rig).sources["main"].calls_sent == 0
+    for spent in (1, 2):  # a limit of 2: two more asks, each pays one call per rejected pair and is stored
+        before = rig.double.count
+        rep = run(rig, rejected_reasks=2).sources["main"]
+        assert (
+            rep.stopped is None and rep.n_reasked == len(failed) and rig.double.count - before == len(failed)
+        )
+        calls = read_calls(
+            rig.p.store, open_tree(rig.p.store, rig.inputs(rejected_reasks=2), "main")
+        ).to_pylist()
+        rows = {(c["a"], c["b"]): c for c in calls if (c["a"], c["b"]) in failed}
+        assert {c["status"] for c in rows.values()} == {"provider_rejected"}
+        assert {c["reasks"] for c in rows.values()} == {spent}
+    before = rig.double.count
+    rep = run(rig, rejected_reasks=2).sources["main"]  # the limit is reached: nothing is paid twice
+    assert rig.double.count == before and rep.n_reasked == 0 and sent < before
+    rep = run(rig, rejected_reasks=3).sources["main"]  # a higher limit asks once more
+    assert rig.double.count - before == len(failed) and rep.n_reasked == len(failed)
+    assert {
+        c["reasks"]
+        for c in read_calls(rig.p.store, open_tree(rig.p.store, rig.inputs(), "main")).to_pylist()
+        if c["status"] != "ok"
+    } == {3}
+    assert seen["victim"] is not None
+
+
+def test_a_rejected_pair_the_backend_accepts_on_a_rerun_is_labelled_with_the_count_kept(rig: Rig) -> None:
+    rig.double.default, _ = rejecting(labeler(), 3)
+    run(rig, rejected_reasks=1)
+    chain = open_tree(rig.p.store, rig.inputs(rejected_reasks=1), "main")
+    failed = {(c["a"], c["b"]) for c in read_calls(rig.p.store, chain).to_pylist() if c["status"] != "ok"}
+    assert failed
+    rig.double.default = labeler()  # the provider accepts the text now, behind the same URL
+    rep = run(rig, rejected_reasks=1).sources["main"]
+    assert rep.stopped is None and rep.n_reasked == len(failed) and rep.blocks_reasked >= 1
+    chain = open_tree(rig.p.store, rig.inputs(rejected_reasks=1), "main")
+    calls = read_calls(rig.p.store, chain).to_pylist()
+    assert {c["status"] for c in calls} == {"ok"} and read_relations(rig.p.store, chain).num_rows == len(
+        calls
+    )
+    assert {c["reasks"] for c in calls if (c["a"], c["b"]) in failed} == {1}
+    assert {c["reasks"] for c in calls if (c["a"], c["b"]) not in failed} == {0}
+    before = rig.double.count
+    assert run(rig, rejected_reasks=1).sources["main"].calls_sent == 0 and rig.double.count == before
+
+
+def test_the_rerun_of_a_rejected_pair_is_a_counted_call(rig: Rig) -> None:
+    rig.double.default, _ = rejecting(labeler(), 3)
+    first = run(rig)
+    spent = first.sources["main"].calls_sent
+    rep = run(rig, rejected_reasks=1, budget=spent).sources[
+        "main"
+    ]  # the budget is spent: the re-ask is refused
+    assert rep.stopped is not None and "BudgetExhausted" in rep.stopped
 
 
 def test_a_rerun_against_another_endpoint_asks_only_the_pairs_the_first_endpoint_rejected(

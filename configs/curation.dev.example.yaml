@@ -62,6 +62,7 @@ concepts:
       index: {factory: "IVF16,Flat", nprobe: 4, train_rows: 2000}
     pair_block: 20
     review_batch_pairs: 20
+    rejected_reasks: 1                   # a provider-rejected pair is asked once more on a rerun (PM decision pending user review)
 
 storage:
   data_root: data

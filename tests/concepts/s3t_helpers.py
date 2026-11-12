@@ -38,6 +38,7 @@ TREE: dict[str, Any] = {
     },
     "pair_block": 5,
     "review_batch_pairs": 4,
+    "rejected_reasks": 0,  # the tests that re-ask a rejected pair set it
 }
 
 

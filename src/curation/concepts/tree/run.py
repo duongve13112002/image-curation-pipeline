@@ -90,7 +90,9 @@ from .review import export_review
 SKIP_SINGLE_CONCEPT = (
     "single_concept"  # protocol-bound: the reason in the report of a source with one concept
 )
-NO_ANSWER_NOTE = "no request of this run has been answered yet: check the endpoint and the model"
+# safety-bound: the least evidence that tells one rejected text from a wrong route is two failed pairs that share no
+# concept. The cap on failures held before the first answer is `max(pair_block, this)` (`_prove`).
+MIN_DISJOINT_FAILURES = 2
 # Resume reasons that mean committed work exists but no longer matches (everything else is "never ran").
 RECOMPUTE_REASONS = ("stage_hash_mismatch", "input_digest_mismatch")
 
@@ -198,7 +200,7 @@ def _run_source(
                 recompute[verdict.reason] = recompute.get(verdict.reason, 0) + 1
             continue
         rep.blocks_done_before += 1
-        if verdict.state is not None and _asked_another_backend(store, verdict.state, backend_id):
+        if verdict.state is not None and _reask_due(store, verdict.state, backend_id, tree.rejected_reasks):
             todo.append((lo, hi, shard, digest, verdict.state))
     if recompute:
         why = ", ".join(f"{n} {reason}" for reason, n in sorted(recompute.items()))
@@ -210,13 +212,26 @@ def _run_source(
         ab = read_listed_table(store, pairs, FILE_PAIRS, ["a", "b"])
         pair_list = list(zip(ab["a"].to_pylist(), ab["b"].to_pylist(), strict=True))
         proof = _Proof()
+        plans: dict[str, _Reask] = {}
+        for (
+            lo,
+            hi,
+            shard,
+            _,
+            held,
+        ) in todo:  # the pairs this run will ask, in block order: the proof picks from them
+            if held is None:
+                proof.pending.extend(pair_list[lo:hi])
+            else:
+                plans[shard] = _reask_plan(store, inputs, held)
+                proof.pending.extend(p for p in pair_list[lo:hi] if p in plans[shard].needs_proof)
         for lo, hi, shard, digest, held in todo:
             try:
                 if held is None:
                     tables = _label_block(inputs, client, src.infos, pair_list[lo:hi], hash_, rep, proof)
                 else:
                     tables = _reask_block(
-                        store, inputs, client, src, held, pair_list[lo:hi], hash_, rep, proof
+                        inputs, client, src.infos, plans[shard], pair_list[lo:hi], hash_, rep, proof
                     )
             except _Stop as stop:
                 rep.stopped = str(stop)
@@ -234,61 +249,100 @@ def _run_source(
     _contradictions_and_review(store, inputs, chain, rep, run_id)
 
 
-def _asked_another_backend(store: Storage, state: ShardState, backend_id: str) -> bool:
-    """True for a committed block that holds failures a backend fault could have caused (`REASK_STATUSES`) and that
-    were recorded against another backend identity than the current one. Blocks without failures carry no marker."""
+def _reask_due(store: Storage, state: ShardState, backend_id: str, reasks: int) -> bool:
+    """True for a committed block that has something to ask again: failures recorded against another backend identity
+    than the current one (`REASK_STATUSES`), or a `provider_rejected` pair with fewer than `reasks` re-asks spent
+    (`concepts.tree.rejected_reasks`). The marker keeps this cheap: blocks without failures carry none, and no calls
+    table is read here."""
     name = next((f.key for f in state.files if f.key.rpartition("/")[2] == FILE_REASK), None)
     if name is None:
         return False
     marker = json.loads(store.read_listed(state, name).decode("utf-8"))
-    return bool(marker["backend_id"] != backend_id)
+    spent = marker["min_reasks"]
+    return bool(marker["backend_id"] != backend_id or (spent is not None and spent < reasks))
 
 
 def _reask_marker(calls: pa.Table, backend_id: str) -> dict[str, bytes]:
-    """The marker blob of a block, present when any pair of it ended in a status of `REASK_STATUSES`."""
-    if not any(s in REASK_STATUSES for s in calls["status"].to_pylist()):
+    """The marker blob of a block, present when any pair of it ended in a status of `REASK_STATUSES`: the backend
+    identity of the commit and the fewest re-asks spent on a `provider_rejected` pair (null when there is none)."""
+    statuses = calls["status"].to_pylist()
+    if not any(s in REASK_STATUSES for s in statuses):
         return {}
-    return {FILE_REASK: json.dumps({"backend_id": backend_id}, sort_keys=True).encode("utf-8")}
+    spent = [r for s, r in zip(statuses, calls["reasks"].to_pylist(), strict=True) if s == STATUS_REJECTED]
+    body = {"backend_id": backend_id, "min_reasks": min(spent) if spent else None}
+    return {FILE_REASK: json.dumps(body, sort_keys=True).encode("utf-8")}
+
+
+@dataclass
+class _Reask:
+    """What a committed block asks again in this run: its tables and, per pair, the `reasks` its new row carries."""
+
+    relations: pa.Table
+    calls: pa.Table
+    stale: dict[tuple[int, int], int]
+    # The pairs whose failure was recorded against another backend identity: they need an answer of this run before
+    # they are believed. A `provider_rejected` pair of the current identity does not: the row exists only because this
+    # identity answered in the run that committed it (the identity holds the base URLs, the stored probe record does not).
+    needs_proof: set[tuple[int, int]]
+
+
+def _reask_plan(store: Storage, inputs: TreeInputs, held: ShardState) -> _Reask:
+    backend_id = backend_identity(inputs)
+    limit = inputs.tree.rejected_reasks
+    relations = read_listed_table(store, held, FILE_RELATIONS).cast(RELATIONS_SCHEMA)
+    calls = read_listed_table(store, held, FILE_CALLS).cast(CALLS_SCHEMA)
+    stale: dict[tuple[int, int], int] = {}
+    needs_proof: set[tuple[int, int]] = set()
+    for a, b, status, held_id, spent in zip(
+        calls["a"].to_pylist(),
+        calls["b"].to_pylist(),
+        calls["status"].to_pylist(),
+        calls["backend_id"].to_pylist(),
+        calls["reasks"].to_pylist(),
+        strict=True,
+    ):
+        if status in REASK_STATUSES and held_id != backend_id:
+            stale[(a, b)] = 0  # another backend: a fresh count
+            needs_proof.add((a, b))
+        elif status == STATUS_REJECTED and spent < limit:
+            stale[(a, b)] = spent + 1
+    return _Reask(relations, calls, stale, needs_proof)
 
 
 def _reask_block(
-    store: Storage,
     inputs: TreeInputs,
     client: VlmClient,
-    src: TreeSource,
-    held: ShardState,
+    infos: Sequence[ConceptInfo],
+    plan: _Reask,
     block: Sequence[tuple[int, int]],
     stage_hash: str,
     rep: TreeSourceReport,
     proof: _Proof,
 ) -> Mapping[str, pa.Table]:
     """The tables of a committed block with its re-askable failures asked again. Every answer the block holds stays as
-    it is (an answer does not depend on the URL it came from); only the pairs whose failure was recorded against
-    another backend identity are sent, and their new rows replace the old ones."""
-    backend_id = backend_identity(inputs)
-    relations = read_listed_table(store, held, FILE_RELATIONS).cast(RELATIONS_SCHEMA)
-    calls = read_listed_table(store, held, FILE_CALLS).cast(CALLS_SCHEMA)
-    stale = {
-        (a, b)
-        for a, b, status, held_id in zip(
-            calls["a"].to_pylist(),
-            calls["b"].to_pylist(),
-            calls["status"].to_pylist(),
-            calls["backend_id"].to_pylist(),
-            strict=True,
-        )
-        if status in REASK_STATUSES and held_id != backend_id
-    }
-    asked = [p for p in block if p in stale]
+    it is (an answer does not depend on the URL it came from); only the pairs in `plan.stale` are sent, and their new
+    rows replace the old ones and carry the re-asks spent (`reasks`)."""
+    asked = [p for p in block if p in plan.stale]
     rep.n_reasked += len(asked)
-    fresh = _label_block(inputs, client, src.infos, asked, stage_hash, rep, proof)
+    trusted = not any(
+        p in plan.needs_proof for p in asked
+    )  # only rejections of this identity: no new proof needed
+    fresh = _label_block(inputs, client, infos, asked, stage_hash, rep, proof, trusted=trusted)
+    rows = fresh[FILE_CALLS].to_pylist()
+    for row in rows:
+        row["reasks"] = plan.stale[(row["a"], row["b"])]
+    fresh_calls = pa.Table.from_pylist(rows, schema=CALLS_SCHEMA)
+    calls = plan.calls
     keep = pa.array(
-        [(a, b) not in stale for a, b in zip(calls["a"].to_pylist(), calls["b"].to_pylist(), strict=True)]
+        [
+            (a, b) not in plan.stale
+            for a, b in zip(calls["a"].to_pylist(), calls["b"].to_pylist(), strict=True)
+        ]
     )
     order = [("a", "ascending"), ("b", "ascending")]
     return {
-        FILE_RELATIONS: pa.concat_tables([relations, fresh[FILE_RELATIONS]]).sort_by(order),
-        FILE_CALLS: pa.concat_tables([calls.filter(keep), fresh[FILE_CALLS]]).sort_by(order),
+        FILE_RELATIONS: pa.concat_tables([plan.relations, fresh[FILE_RELATIONS]]).sort_by(order),
+        FILE_CALLS: pa.concat_tables([calls.filter(keep), fresh_calls]).sort_by(order),
     }
 
 
@@ -323,9 +377,28 @@ def _ensure_pairs(store: Storage, inputs: TreeInputs, src: TreeSource, rep: Tree
 class _Proof:
     """Whether any request of this run has been answered (a result of any status, `refused` and `schema_invalid`
     included). A 4xx or malformed body is believed to be about one pair only after that: before it, a wrong route and a
-    poison pair look the same (`_ask`)."""
+    poison pair look the same (`_prove`)."""
 
     answered: bool = False
+    # The pairs this run will ask, in block order: the proof chooses its pairs among them, from any block.
+    pending: list[tuple[int, int]] = field(default_factory=list)
+    # Outcomes of pairs asked alone for the proof (held failures and the answer), kept for the block of each pair so a
+    # paid call is not paid again.
+    known: dict[tuple[int, int], Outcome] = field(default_factory=dict)
+
+
+def _request(inputs: TreeInputs, infos: Sequence[ConceptInfo], a: int, b: int) -> VlmRequest:
+    return VlmRequest(
+        request_id=f"tree:{a}:{b}",
+        role=inputs.tree.role,
+        prompt_text=build_prompt(
+            infos[a].keywords,
+            infos[a].description,
+            infos[b].keywords,
+            infos[b].description,
+            inputs.tree.relations,
+        ),
+    )
 
 
 def _label_block(
@@ -336,24 +409,21 @@ def _label_block(
     stage_hash: str,
     rep: TreeSourceReport,
     proof: _Proof,
+    *,
+    trusted: bool = False,
 ) -> Mapping[str, pa.Table]:
-    """Ask the role about every pair of `block` and return the tables of the shard, or raise `_Stop`."""
-    tree = inputs.tree
-    requests = [
-        VlmRequest(
-            request_id=f"tree:{a}:{b}",
-            role=tree.role,
-            prompt_text=build_prompt(
-                infos[a].keywords,
-                infos[a].description,
-                infos[b].keywords,
-                infos[b].description,
-                tree.relations,
-            ),
-        )
-        for a, b in block
-    ]
-    outcomes = _ask(client, requests, rep, proof)
+    """Ask the role about every pair of `block` and return the tables of the shard, or raise `_Stop`. `trusted`: the
+    block holds only rejections of the current backend identity, which answered when they were committed."""
+    if not proof.answered:
+        _prove(inputs, client, infos, block, rep, proof, trusted=trusted)
+    ask = [p for p in block if p not in proof.known]
+    got: list[Outcome] = []
+    if ask:  # the backend answered: the rest of the block runs concurrently
+        got = client.run([_request(inputs, infos, a, b) for a, b in ask])
+        rep.calls_sent += sum(o.attempts_sent for o in got)
+    by_pair = {p: proof.known.pop(p) for p in block if p in proof.known}
+    by_pair.update(zip(ask, got, strict=True))
+    outcomes = [by_pair[p] for p in block]
     backend_id = backend_identity(inputs)
     answers: list[Mapping[str, Any] | None] = []
     calls: list[dict[str, Any]] = []
@@ -372,7 +442,7 @@ def _label_block(
 
 def _pair_failure(outcome: Outcome) -> str | None:
     """The status of a failure that belongs to this pair alone, else None; valid only for a role that has answered in
-    this run (`_ask` guarantees it before it returns). Only an attempt that reached the transport can be the pair's own:
+    this run (`_prove` guarantees it before a block is labelled). Only an attempt that reached the transport can be the pair's own:
     an error with no attempt is the client handing another request's error on (a tripped breaker). Per pair: a 2xx body
     of the wrong shape, and a 4xx answer other than the statuses that refuse the whole backend (400, 404, 413, 422 ...:
     the same text is rejected on every rerun). Stage-wide, so never here: budget, ledger, key, 401/402/403, 3xx, rate
@@ -391,40 +461,58 @@ def _pair_failure(outcome: Outcome) -> str | None:
     return None
 
 
-def _ask(
-    client: VlmClient, requests: Sequence[VlmRequest], rep: TreeSourceReport, proof: _Proof
-) -> list[Outcome]:
-    """One outcome per request, or `_Stop`. Until some request of this run has been answered, the pairs are asked one
-    alone, in order (the first of a role is the capability probe anyway). A failure that looks like the pair's own (a
-    4xx, a malformed body) is held, because a wrong route or a wrong model fails the same way; the next pair is asked.
-    An answer proves the role (`proof.answered`), the held failures are then the pairs' own and the rest of the block
-    runs concurrently. A block with no answer at all stops the stage with nothing committed: a wrong backend costs at
-    most one block of calls (`pair_block`, the documented price of a stop), and a poison text shared by several
-    leading pairs (two folders with the same concept text) cannot stall the stage, which a fixed count of held
-    failures would. The proof comes from answers of this run only, never from a stored probe record, which holds no
-    base URL. Any other error (budget, key, outage, transport, a bug) stops at once."""
-    outcomes: list[Outcome] = []
-    rest = list(requests)
-    held: Exception | None = None
-    while rest and not proof.answered:
-        got = client.run(rest[:1])
-        rep.calls_sent += got[0].attempts_sent
-        outcomes.append(got[0])
-        rest = rest[1:]
-        failure = got[0].error
-        if failure is None:
-            proof.answered = True
+def _prove(
+    inputs: TreeInputs,
+    client: VlmClient,
+    infos: Sequence[ConceptInfo],
+    block: Sequence[tuple[int, int]],
+    rep: TreeSourceReport,
+    proof: _Proof,
+    *,
+    trusted: bool,
+) -> None:
+    """Until some request of this run has been answered, ask pairs one alone (the first of a role is the capability
+    probe anyway) and set `proof.answered` at the first answer, or raise `_Stop`. A failure that looks like the pair's
+    own (a 4xx, a malformed body) is held, because a wrong route, a wrong model and a rejected concept text fail the
+    same way. Each next pair is the first pending pair of the whole source, in any block, that shares no concept with a
+    held failure: one rejected text (a hub concept leads the first block, and `pair_block` can be 1) cannot stall the
+    stage. Held failures are the pairs' own once an answer comes. The proof stops after `max(pair_block,
+    MIN_DISJOINT_FAILURES)` held failures, or when no such pair is left, with nothing committed and a note that names
+    the held concept texts as a possible cause besides the endpoint: a wrong route costs at most that many calls.
+    The proof comes from answers of this run only, never from a stored probe record, which holds no base URL. Any other
+    error (budget, key, outage, transport, a bug) stops at once. `trusted` (see `_label_block`) asks the pairs of
+    `block` in order until the first answer and commits what fails."""
+    candidates = block if trusted else proof.pending
+    limit = max(inputs.tree.pair_block, MIN_DISJOINT_FAILURES)
+    touched: set[int] = set()  # concepts shown by a held failure
+    held: list[Exception] = []
+    for a, b in candidates:
+        if (a, b) in proof.known or (not trusted and (a in touched or b in touched)):
             continue
-        if _pair_failure(got[0]) is None:
-            raise _Stop(failure)
-        held = failure
-    if held is not None and not proof.answered:  # the block ran out of pairs before one was answered
-        raise _Stop(held, NO_ANSWER_NOTE)
-    if rest:
-        got = client.run(rest)
-        rep.calls_sent += sum(o.attempts_sent for o in got)
-        outcomes.extend(got)
-    return outcomes
+        got = client.run([_request(inputs, infos, a, b)])[0]
+        rep.calls_sent += got.attempts_sent
+        proof.known[(a, b)] = got
+        if got.error is None:
+            proof.answered = True
+            return
+        if _pair_failure(got) is None:
+            raise _Stop(got.error)
+        held.append(got.error)
+        touched.update((a, b))
+        if not trusted and len(held) >= limit:
+            break
+    if trusted:
+        return
+    if (
+        not held
+    ):  # unreachable while `pending` holds the pairs of every block this run asks; never commit unproven
+        raise _Stop(RuntimeError("no pending pair is left to prove the backend with"))
+    texts = "; ".join(" | ".join(infos[c].keywords) for c in sorted(touched))
+    raise _Stop(
+        held[-1],
+        "no request of this run has been answered yet: check the endpoint and the model, or the text of the "
+        f"concepts every failed request showed: {texts}",
+    )
 
 
 def _classify(
@@ -436,7 +524,7 @@ def _classify(
     backend_id: str,
 ) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
     """One pair: its audit row and its answer (None when there is no usable label). Raises `_Stop` for an error that
-    only a later run can fix (budget, quota, key, provider outage, transport, a bug). `_ask` has already proven the
+    only a later run can fix (budget, quota, key, provider outage, transport, a bug). `_prove` has already proven the
     role, so a 4xx or malformed body here is the pair's own (`_pair_failure`)."""
     base: dict[str, Any] = {
         "a": a,
@@ -454,6 +542,7 @@ def _classify(
         "probe": False,
         "error": None,
         "backend_id": backend_id,
+        "reasks": 0,  # a re-ask of a rejected pair sets the count on the row it replaces (`_reask_block`)
         "stage_hash": stage_hash,
     }
     if outcome.error is not None:

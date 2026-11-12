@@ -29,7 +29,7 @@ from .neighbors import engine_name
 from .prompt import template_sha256
 from .settings import SCHEMA_ID, TreeSettings, check_role
 
-CODE_VERSION = "concept_tree.v2"  # bump when a table layout or a row rule changes: it enters every stage hash
+CODE_VERSION = "concept_tree.v3"  # bump when a table layout or a row rule changes: it enters every stage hash
 
 
 @dataclass(frozen=True, slots=True)

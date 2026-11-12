@@ -507,6 +507,9 @@ def build_profile_spec() -> Obj:
                     DES, min=1
                 ),  # concept pairs per shard: after a budget stop the open block is paid again
                 review_batch_pairs=integer(DES, min=1),  # pairs per agent review batch
+                rejected_reasks=integer(
+                    DES, min=0
+                ),  # times a provider-rejected pair is asked again on reruns (0: never; each is a counted call)
             ),
             max_tags=integer(min=1, nullable=True),
             add_parent_tag=Bool(),

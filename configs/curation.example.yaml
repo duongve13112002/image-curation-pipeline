@@ -224,7 +224,8 @@ concepts:
       index: {factory: design_required, nprobe: design_required, train_rows: design_required}   # FAISS index_factory string, probes, training rows
     pair_block: design_required          # concept pairs per shard; a budget or provider stop leaves the open block uncommitted and its paid calls are paid again on the rerun, so a small block loses less
     review_batch_pairs: design_required  # pairs per agent review batch
-  max_tags: null                         # R-016: null = unlimited, else an integer >= 1
+    rejected_reasks: design_required     # times a pair the provider rejected (4xx) is asked again on reruns; 0 never, each is a counted call, the count is stored per pair
+  max_tags: null                        # R-016: null = unlimited, else an integer >= 1
   add_parent_tag: false                  # decision 68
 
 dedup:

@@ -256,6 +256,70 @@ Literals kept: the six relation names and the `child` -> `parent` inversion (pro
 - **What the next agent must do:** review the delta; decide open points (a) to (c); run `tests/profile` once on the final bytes if the PM wants it.
 - **What must not be repeated:** the reviewer's two-failure limit (it stalls on a poison text shared by two leading pairs); mutating a `PYTHONPATH` copy (the editable install wins).
 
+## Fix round 4 (QA retest 3 of c2b404f: one P2; decision 155; counted round 4 of 5)
+
+**Root cause (P2).** Round 3 chose the pairs asked alone before the proof from the front of the block being labelled. Pairs are sorted by `a`, so the first block starts with concept 0 and its pairs: concept 0 has at least `neighbors` pairs, plus every concept that lists it as a neighbour. When that count reaches `pair_block` the whole first block shows one concept text, one text rejected by the provider means "no answer in the block", and the stage stops on every rerun (probe D: neighbors 7, pair_block 5: 5 calls, 0 blocks, three reruns; with `pair_block: 1` any poison first pair does the same). The held failures were also treated as independent evidence while they share a concept, and the stop note blamed only the endpoint.
+
+**Class sweep.** (1) `_ask` pair choice before the proof: fixed (see Plan). (2) `_label_block` assembly of outcomes: changed to reuse the outcomes of pairs asked alone for the proof (an answered pair of a later block is not paid twice). (3) `_reask_block` stale-set choice and its proof: a re-ask of `provider_rejected` rows recorded by the same backend identity needs no new proof (the row exists only because that identity answered in the run that committed it); a re-ask against another identity still needs an answer of this run. (4) `_asked_another_backend` / marker: extended to say whether a block still holds a `provider_rejected` row with re-asks left (`min_reasks`). (5) the commit of `provider_rejected`: only after the gate (unchanged), now with a per-pair `reasks` count. (6) `review.py` export of unlabelled pairs: reads statuses only; unchanged and correct.
+
+**Plan.** (a) Until the first answer, `_prove` asks one pair at a time, each the first pair of the source's pending pairs (any block) that shares no concept with a held failure; it stops after `max(pair_block, 2)` held failures or when no such pair is left, naming the held concept texts in the stop note as a possible cause besides the endpoint. The 2 is the least evidence that separates one poison text from a wrong route (`safety-bound`); `pair_block` is the profile value that sets the cost bound otherwise. An answered pair of another block is kept for its block. (b) New required key `concepts.tree.rejected_reasks` (integer >= 0; 0 keeps the round-3 behaviour): a `provider_rejected` pair is asked again on a rerun while its `reasks` (new column of `concept_relation_calls`) is below the key; each is a counted call; the count is in the committed row, so a resume never pays twice. Not in any stage hash (a policy of the rerun, like a budget). `CODE_VERSION` -> `concept_tree.v3` (new column).
+
+### Configuration impact (fix round 4)
+
+| Setting | Source | Note |
+|---|---|---|
+| `concepts.tree.rejected_reasks` (new) | profile spec `src/curation/profile/model.py` (`concepts.tree`), `contracts/schemas/profile.v0.schema.json`, both example profiles | integer >= 0, required, no default in source; main example `design_required`, dev example a value; not a hash input |
+| `concepts.tree.pair_block` | existing | now also the bound of held failures before the proof (`max(pair_block, 2)`) |
+| call budget | existing `vlm` budget | re-asks go through the client, so they are counted |
+
+**What changed (fix round 4).** `run.py`: `_prove` replaces `_ask` (pairs asked alone, each the first pending pair of the source that shares no concept with a held failure; cap `max(pair_block, MIN_DISJOINT_FAILURES)`; stop note names the held concept texts); `_Proof` gained `pending` and `known`; `_label_block` reuses the outcomes of pairs asked for the proof and takes `trusted`; `_reask_plan`, `_Reask`, `_reask_due`, `_reask_marker` (`min_reasks`), `_reask_block` for decision 155. `relations.py`: `reasks` column. `plan.py`: `CODE_VERSION` v3. `settings.py`, `profile/model.py`, `profile.v0.schema.json` (regenerated with `python -m curation.profile.export --dir contracts/schemas --write`), both example profiles: `concepts.tree.rejected_reasks`.
+
+**Result (fix round 4).**
+
+| Point | Fixed | Proof |
+|---|---|---|
+| P2 hub text leads the first block | yes | `test_a_concept_text_the_provider_rejects_does_not_stall_the_stage_when_it_leads_the_first_block` (neighbors 7, pair_block 5: committed, failures are exactly the pairs showing that text, rerun sends 0) |
+| P2 open point (a), `pair_block: 1` poison first pair | yes | `test_a_poison_first_pair_with_blocks_of_one_pair_does_not_stall_the_stage` |
+| wrong route still bounded | yes | the 404-everywhere and malformed-everywhere tests (2 to 5 calls, at most `pair_block`, nothing committed); `test_a_wrong_route_with_blocks_of_one_pair_costs_two_calls_and_the_stop_names_the_concept_texts` (2 calls, texts named) |
+| Decision 155 re-asks | yes | `test_a_rejected_pair_is_asked_again_up_to_the_profile_limit_and_the_count_is_stored` (counts 1, 2, then nothing at the limit, a raised limit asks once more), `test_a_rejected_pair_the_backend_accepts_on_a_rerun_is_labelled_with_the_count_kept`, `test_the_rerun_of_a_rejected_pair_is_a_counted_call` (spent budget refuses it) |
+| New key | yes | `test_s3t_settings` override rows (4, 0), sentinel row, refusal rows (-1, true, "1"), missing-key row; `tests/profile/test_validation.py` rows (3, 0 valid; -1 refused); both example profiles load |
+
+**Class sweep (round 4).**
+
+| Place | Verdict |
+|---|---|
+| `_prove`: which pair is asked next before the proof | fixed: first pending pair of the source, in any block, sharing no concept with a held failure; cap `max(pair_block, 2)` |
+| `_label_block`: outcomes of pairs asked for the proof | fixed: kept in `proof.known` and used by the pair's own block, a paid call is never repaid; stale entries cannot be committed because a run that ends without proof stops |
+| `_reask_block` / `_reask_plan` stale set | extended: another identity's `provider_rejected`/`malformed_response` (fresh count, needs a proof of this run), or this identity's `provider_rejected` with `reasks` below the key (count + 1, no new proof: the row exists only because this identity answered in the run that committed it) |
+| `_reask_due` / marker | extended: `min_reasks` lets a rerun find blocks with re-asks left without reading any calls table; N = 0 never selects a block for this reason |
+| commit of `provider_rejected` (`_classify`) | unchanged and reachable only after `_prove` (untrusted) or for a pair of this identity (trusted); the row now carries `reasks` |
+| `review.py` unlabelled export | reads status only; unchanged, a rejected pair at its limit stays in review as before |
+| `malformed_response` | re-asked only on another identity (decision 155 names `provider_rejected` only): open point for the PM |
+
+**Checks, each once after the last edit:** `ruff check`, `ruff format --check`, `mypy` (configured list, 249 files): clean. `tests/concepts -n 2 --basetemp .tmp/b/c2`: 289 passed (3m09s). `tests/vlm/test_vlm_client.py -n 2`: 114 passed. Config suites: `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth` and digest-pin suites do not exist in this branch's `tests/` (they are not in this worktree); `tests/profile` (loads both example profiles, validation rows for the new key) is the suite that covers the key here.
+
+**Configuration audit (new row).**
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| re-asks of a `provider_rejected` pair | `concepts.tree.rejected_reasks` | int >= 0 (bool and string refused), required, sentinel refused naming the key | main `design_required`; dev 1 (PM decision pending user review) | override rows (4, 0) + the three stage tests above; refusal rows (-1, true, "1"), sentinel, missing key; `tests/profile` rows | Configurable |
+
+Retained literals in the changed path: `MIN_DISJOINT_FAILURES = 2` (`safety-bound`: the least evidence that separates one rejected text from a wrong route; the cap otherwise is the profile value `pair_block`), `CODE_VERSION` v3 (`artifact-bound`), the `reask.json` field names (`protocol-bound`). The key is in no stage hash (a policy of the rerun, like a budget), so changing it recomputes nothing.
+
+**More checks:** `tests/profile -n 2`: 1262 passed, 2 skipped (examples load, validation rows for the new key).
+**Mutants (6, in place on `run.py`, restored byte for byte, sha256 checked):** N1 the skip rule dropped, N2 no cap on held failures, N4 the re-ask row keeps count 0, N5 the marker ignores re-asks left, N6 the stop note does not name the texts: all **killed**. N3 (`spent < limit` dropped in `_reask_plan`) **survived**: equivalent in every reachable state, because `min_reasks` in the marker already keeps a block at its limit from being selected and all rejected rows of a block are re-asked together, so counts never mix; the check stays as a defence. Report: `.tmp/f4/mutants-report.txt`.
+
+**not_run:** Windows CI, Linux, Hypothesis `explore`, a real backend, the dev-GPU smoke, a two-source run, the config sweep and digest-pin suites named in the brief (absent from this branch).
+
+**Open for the PM:** (a) `malformed_response` pairs are re-asked only on another backend identity, not by the new key (decision 155 names `provider_rejected`); (b) the dev example value 1 is a pre-release choice pending your review; (c) a `max(pair_block, 2)` cap means a wrong route costs up to `pair_block` sequential calls on large blocks (the dev example has `pair_block: 20`).
+
+### Handoff (fix round 4)
+
+- **Current status:** the P2 and decision 155 are implemented in the worktree, uncommitted; checks above.
+- **What was already done:** `_prove`, `known`/`pending`, re-ask plan, marker, `reasks` column, `rejected_reasks` key (settings, spec, schema, both examples), tests, S3 doc, N140, implementation notes, contracts, test plan, class sweep, audit row.
+- **What the next agent must do:** review the delta; decide open points (a) to (c); commit.
+- **What must not be repeated:** choosing the proof pairs from the front of a block; a fixed count of held failures with no skip rule; mutating a `PYTHONPATH` copy.
+
 ## AUTO PROGRESS 2026-11-12T09:47:58+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010):

@@ -100,6 +100,9 @@ CALLS_SCHEMA = pa.schema(
         # Which backend (provider, model, revision, base URLs) was asked. In no stage hash: a changed URL keeps the
         # answers and only re-asks the pairs in `REASK_STATUSES` (`plan.backend_identity`).
         pa.field("backend_id", S, nullable=False),
+        # How many times this pair was asked again after a `provider_rejected` outcome (`concepts.tree.rejected_reasks`
+        # bounds it). Stored in the committed row, so a resumed run never pays a re-ask twice.
+        pa.field("reasks", pa.int32(), nullable=False),
         pa.field("stage_hash", S, nullable=False),
     ]
 )

@@ -741,7 +741,16 @@
         "tree": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["neighbors", "relations", "role", "agent_review", "search", "pair_block", "review_batch_pairs"],
+          "required": [
+            "neighbors",
+            "relations",
+            "role",
+            "agent_review",
+            "search",
+            "pair_block",
+            "review_batch_pairs",
+            "rejected_reasks"
+          ],
           "properties": {
             "neighbors": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
             "relations": {
@@ -773,7 +782,8 @@
               }
             },
             "pair_block": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
-            "review_batch_pairs": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]}
+            "review_batch_pairs": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+            "rejected_reasks": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]}
           }
         },
         "max_tags": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},

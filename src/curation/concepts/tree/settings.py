@@ -45,6 +45,7 @@ class TreeSettings:
     search: SearchSettings
     pair_block: int
     review_batch_pairs: int
+    rejected_reasks: int  # times a `provider_rejected` pair is asked again on reruns (0 = never)
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> TreeSettings:
@@ -83,6 +84,7 @@ class TreeSettings:
             ),
             pair_block=_int(tree, "concepts.tree", "pair_block", 1),
             review_batch_pairs=_int(tree, "concepts.tree", "review_batch_pairs", 1),
+            rejected_reasks=_int(tree, "concepts.tree", "rejected_reasks", 0),
         )
 
     @classmethod

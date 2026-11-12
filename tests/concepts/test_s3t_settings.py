@@ -33,6 +33,8 @@ OVERRIDES = [
     ("search.index.train_rows", 77, "search.train_rows"),
     ("pair_block", 9, "pair_block"),
     ("review_batch_pairs", 13, "review_batch_pairs"),
+    ("rejected_reasks", 4, "rejected_reasks"),
+    ("rejected_reasks", 0, "rejected_reasks"),  # zero is a valid choice: never ask a rejected pair again
 ]
 
 
@@ -54,6 +56,7 @@ SENTINEL_KEYS = [
     "search.index.train_rows",
     "pair_block",
     "review_batch_pairs",
+    "rejected_reasks",
 ]
 
 
@@ -84,6 +87,9 @@ REFUSALS: list[tuple[str, Any]] = [
     ("search.method", "annoy"),
     ("pair_block", 0),
     ("review_batch_pairs", 0),
+    ("rejected_reasks", -1),
+    ("rejected_reasks", True),
+    ("rejected_reasks", "1"),
     ("agent_review", "yes"),
     ("role", ""),
 ]
