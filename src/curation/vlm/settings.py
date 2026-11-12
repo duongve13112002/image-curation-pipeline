@@ -110,6 +110,7 @@ class VlmSettings:
     roles: Mapping[str, RoleSettings]
     image_max_side: int | None
     image_resample: str  # the name of a PIL.Image.Resampling member
+    max_image_pixels: int  # `integrity.max_image_pixels`, applied per call
     ledger_folder: str
     project_root: Path
 
@@ -130,12 +131,14 @@ class VlmSettings:
         if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
             raise VlmConfigError(f"vlm.image_max_side: expected null or a positive integer, got {side!r}")
         resample = _resample(_get(config, "vlm.image_resample"))
+        max_pixels = _int(config, "integrity.max_image_pixels", 1)
         folder = _text(config, "vlm.budget_ledger")
         return cls(
             backends=backends,
             roles=role_settings,
             image_max_side=side,
             image_resample=resample,
+            max_image_pixels=max_pixels,
             ledger_folder=folder,
             project_root=Path(project_root),
         )

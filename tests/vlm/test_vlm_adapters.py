@@ -66,6 +66,7 @@ def make_input(
             image,
             max_side=s.image_max_side,
             resample=s.image_resample,
+            max_image_pixels=s.max_image_pixels,
             fmt=r.image.format,
             jpeg_quality=r.image.jpeg_quality,
         )

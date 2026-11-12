@@ -393,3 +393,11 @@ All items below are **PM decisions pending user review** unless marked otherwise
 - **Rejected:** a code skeleton (CLAUDE.md forbids stubs and implementation before an explicit command); the sibling's task history (1,500 files of old evidence).
 - **Risk:** 66 of 79 research notes are agent-read and not re-read by the PM; seven are source-verified; six are assumptions ([note index](note/README.md)).
 - **Not done:** no tool, hook or test of `tools/agent-workflow` was run here (`not_run`); the hook settings template was not registered.
+
+## T-PIL: process-global decode settings and the VLM pixel limit
+
+- **Decision (PM decision pending user review, 2026-11-12):** S7 reuses `integrity.max_image_pixels` (one hard pixel rule for decode and VLM) instead of a second key. `profile/reads.py` lists it for S0 and S7, the S7 stage hash includes it (S7 digests and resume fingerprints change once), `VlmSettings.max_image_pixels` refuses an absent or invalid value, and `prepare_image` takes it as a required argument. Rejected: a separate `vlm.image_max_pixels` key (a second value to keep in sync); leaving the process's Pillow default (a hidden material default, AGENTS.md section 5).
+- **Root cause (reproduced):** `InlinePool` called `configure_process` in the test process and never restored the Pillow limit, so later tests (three in `tests/vlm`) inherited the 200000-pixel fixture limit. `scoped_process` restores them; `InlinePool.close()` uses it. `configure_process` is unchanged for workers.
+- **Deviation recorded:** the `cv2` import and `OPENCV_IO_MAX_IMAGE_PIXELS` are not restored (import-once, N125); the OpenCV thread count is. `prepare_image` holds a process-wide lock for its whole open, load, resize and encode (Pillow's limit is a global, so concurrent calls in one process are serialised; no speed-up is claimed).
+- **Noticed, not done:** `analyse._header_size` and `_retry_truncated` swap Pillow globals and race between `InlinePool` threads (test double only; a worker decodes one file at a time); `concepts/kernels.py:101` sets `torch.set_float32_matmul_precision` process-wide.
+

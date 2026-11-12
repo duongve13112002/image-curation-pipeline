@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps
@@ -46,14 +49,35 @@ class PreparedImage:
     warnings: tuple[ClientWarning, ...] = ()
 
 
+# Pillow reads its pixel limit from a process global. Image preparation threads share one process, so the limit is set
+# only while one call opens and loads its image, and that whole span holds this lock (it serialises the decode of
+# concurrent preparations in one process; the HTTP request stays outside).
+_LIMIT_LOCK = threading.RLock()
+
+
+@contextmanager
+def _pixel_limit(limit: int) -> Iterator[None]:
+    """`Image.MAX_IMAGE_PIXELS` is `limit` inside the block and what it was before after it, also on an error."""
+    with _LIMIT_LOCK:
+        previous = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = limit
+        try:
+            yield
+        finally:
+            Image.MAX_IMAGE_PIXELS = previous
+
+
 def prepare_image(
-    data: bytes, *, max_side: int | None, resample: str, fmt: str, jpeg_quality: int
+    data: bytes, *, max_side: int | None, resample: str, max_image_pixels: int, fmt: str, jpeg_quality: int
 ) -> PreparedImage:
-    """See the module text. `resample` is the name of a `PIL.Image.Resampling` member, `fmt` a role image format."""
+    """See the module text. `resample` is the name of a `PIL.Image.Resampling` member, `fmt` a role image format,
+    `max_image_pixels` the profile's `integrity.max_image_pixels` (Pillow's decompression-bomb rule for this call)."""
     if max_side is not None and (isinstance(max_side, bool) or max_side < 1):
         raise ImageError(f"image_max_side must be null or a positive integer, got {max_side!r}")
+    if isinstance(max_image_pixels, bool) or not isinstance(max_image_pixels, int) or max_image_pixels < 1:
+        raise ImageError(f"max_image_pixels must be a positive integer, got {max_image_pixels!r}")
     try:
-        with Image.open(io.BytesIO(data)) as probe:
+        with _pixel_limit(max_image_pixels), Image.open(io.BytesIO(data)) as probe:
             source_format = probe.format
             width, height = probe.size
             probe.verify()
@@ -75,7 +99,7 @@ def prepare_image(
             ),
         )
     try:
-        with Image.open(io.BytesIO(data)) as img:
+        with _pixel_limit(max_image_pixels), Image.open(io.BytesIO(data)) as img:
             img.load()
             oriented = ImageOps.exif_transpose(img)  # the copy has no EXIF: bake the orientation in
             if within or max_side is None:

@@ -15,6 +15,7 @@ import stage_helpers as h
 from curation.decode import analyse, features
 from curation.decode.settings import DecodeSettings
 from curation.storage import Storage
+from stage_helpers import ConfigureProcess
 
 pillow_heif.register_heif_opener()
 
@@ -175,10 +176,10 @@ def test_zero_variance_is_a_fact_of_the_decoded_image_whatever_the_thumbnail_col
 
 
 def test_open_time_error_goes_to_the_fallbacks_and_a_decline_is_recorded(
-    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch, configure_process: ConfigureProcess
 ) -> None:
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
 
     def refused(data: bytes) -> Any:
         raise OSError("unsupported layout")  # the class Pillow raises for a layout it does not implement
@@ -203,11 +204,11 @@ def test_open_time_error_goes_to_the_fallbacks_and_a_decline_is_recorded(
 )  # Pillow's own TIFF warnings
 @pytest.mark.parametrize("fmt", ["JPEG", "PNG", "GIF", "BMP", "TIFF", "WEBP"])
 def test_a_file_cut_inside_its_header_is_never_ok_through_the_fallback(
-    root: Path, inp: Path, fmt: str
+    root: Path, inp: Path, fmt: str, configure_process: ConfigureProcess
 ) -> None:
     """R-003: the fallback now also sees open-time errors, so a header-truncated file must still never become `ok`."""
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
     data = h.encode(h.noise(40, 30, 4), fmt)
     for cut in (4, 12, 20, 30, 45, 60):
         got = analyse.analyse(data[:cut], settings)
@@ -215,11 +216,11 @@ def test_a_file_cut_inside_its_header_is_never_ok_through_the_fallback(
 
 
 def test_opencv_fallback_flags_an_image_above_the_pixel_limit(
-    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch, configure_process: ConfigureProcess
 ) -> None:
     """The fallback path applies the same comparison as the Pillow path (limit 200000 pixels in the test profile)."""
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
 
     def unidentified(data: bytes) -> Any:
         raise UnidentifiedImageError("test double")
@@ -423,10 +424,10 @@ def settings_for(root: Path, inp: Path) -> DecodeSettings:
 
 
 def test_opencv_fallback_only_when_pillow_cannot_identify(
-    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch, configure_process: ConfigureProcess
 ) -> None:
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
     jpg = h.jpeg(1)
     calls: list[int] = []
     real = analyse._opencv_decode
@@ -452,14 +453,14 @@ def test_opencv_fallback_only_when_pillow_cannot_identify(
 
 
 def test_opencv_path_measures_zero_variance_on_the_raw_16_bit_array(
-    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch, configure_process: ConfigureProcess
 ) -> None:
     """The narrowed 8-bit copy of a 16-bit array 0..128 is all zeros; the fact is measured on the raw values."""
     import cv2
     import numpy as np
 
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
 
     def unidentified(data: bytes) -> Any:
         raise UnidentifiedImageError("test double")  # TEST DOUBLE: force the fallback path
@@ -486,9 +487,11 @@ def test_opencv_unsupported_pixel_type_is_unprocessed_not_a_verdict() -> None:
     assert analyse._array_to_image(np.zeros((4, 4, 2), np.uint8)) == "unsupported"
 
 
-def test_decoder_exception_is_unprocessed(root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_decoder_exception_is_unprocessed(
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch, configure_process: ConfigureProcess
+) -> None:
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
 
     def boom(im: Image.Image) -> Image.Image:
         raise RuntimeError("plugin bug")
@@ -498,9 +501,11 @@ def test_decoder_exception_is_unprocessed(root: Path, inp: Path, monkeypatch: py
     assert (out.facts.status, out.facts.problem) == ("unprocessed", "decoder_exception")
 
 
-def test_pixel_limit_set_per_process_and_header_read_leaves_it(root: Path, inp: Path) -> None:
+def test_pixel_limit_set_per_process_and_header_read_leaves_it(
+    root: Path, inp: Path, configure_process: ConfigureProcess
+) -> None:
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
     assert Image.MAX_IMAGE_PIXELS == settings.max_image_pixels
     analyse.analyse(h.encode(Image.new("L", (900, 900)), "PNG"), settings)
     assert (
@@ -508,19 +513,21 @@ def test_pixel_limit_set_per_process_and_header_read_leaves_it(root: Path, inp: 
     )  # lifted only while reading the header, then restored
 
 
-def test_truncation_tolerance_is_restored_after_a_failure(root: Path, inp: Path) -> None:
+def test_truncation_tolerance_is_restored_after_a_failure(
+    root: Path, inp: Path, configure_process: ConfigureProcess
+) -> None:
     from PIL import ImageFile
 
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
     jpg = h.jpeg(1)
     analyse.analyse(jpg[: len(jpg) // 2], settings)
     assert ImageFile.LOAD_TRUNCATED_IMAGES is False
 
 
-def test_decode_entry_counts(root: Path, inp: Path) -> None:
+def test_decode_entry_counts(root: Path, inp: Path, configure_process: ConfigureProcess) -> None:
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
     assert analyse.analyse(h.png(1), settings).decode_calls == 1
     jpg = h.jpeg(1)
     assert (
@@ -591,7 +598,7 @@ def test_a_file_no_decoder_recognises_stays_non_image_through_the_real_opencv(ro
 
 
 def test_an_opencv_error_that_is_not_the_size_refusal_is_unprocessed_never_a_verdict(
-    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch, configure_process: ConfigureProcess
 ) -> None:
     """TEST DOUBLE of `cv2.imdecode`: an error without the size-refusal fields (any other, or a build that names them
     differently) cannot be classed with certainty, so it is neither `too_large` nor `non_image`. Platform and Python
@@ -599,7 +606,7 @@ def test_an_opencv_error_that_is_not_the_size_refusal_is_unprocessed_never_a_ver
     import cv2
 
     settings = settings_for(root, inp)
-    analyse.configure_process(settings)
+    configure_process(settings)
 
     def failing(*args: Any, **kwargs: Any) -> Any:
         raise cv2.error("a decoder complained")

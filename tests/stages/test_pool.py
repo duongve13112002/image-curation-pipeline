@@ -21,6 +21,7 @@ from curation.decode import shard as shard_mod
 from curation.decode.settings import DecodeSettings
 from curation.storage import Storage
 from pool_workers import cue_main, hang_before_ready_main, hang_first_start_main, never_ready_main
+from stage_helpers import ConfigureProcess
 
 HERE = Path(__file__).resolve().parent
 
@@ -82,9 +83,11 @@ def settings(root: Path, inp: Path) -> DecodeSettings:
     return h.settings_of(values)
 
 
-def test_workers_give_the_same_answers_as_the_in_process_decode(settings: DecodeSettings) -> None:
+def test_workers_give_the_same_answers_as_the_in_process_decode(
+    settings: DecodeSettings, configure_process: ConfigureProcess
+) -> None:
     payloads = [h.png(1), h.jpeg(2), b"junk" * 40, h.jpeg(3)[:300], h.solid(), b""]
-    analyse.configure_process(settings)
+    configure_process(settings)
     expected = [analyse.analyse(p, settings) for p in payloads]
     with DecodePool(settings, workers=2) as pool:
         got = [f.result(timeout=60) for f in [pool.submit(p) for p in payloads]]

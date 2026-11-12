@@ -502,6 +502,7 @@ class VlmClient:
             request.image,
             max_side=self.settings.image_max_side,
             resample=self.settings.image_resample,
+            max_image_pixels=self.settings.max_image_pixels,
             fmt=role.image.format,
             jpeg_quality=role.image.jpeg_quality,
         )

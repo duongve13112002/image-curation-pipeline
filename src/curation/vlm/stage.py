@@ -291,6 +291,7 @@ def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
         "keyword_p_min": settings.keyword_p_min,
         "image_max_side": v.image_max_side,
         "image_resample": v.image_resample,
+        "max_image_pixels": v.max_image_pixels,  # decides which images are refused, so which rows exist
         "image_source": IMAGE_SOURCE_ORIGINAL,
         "roles": _plain(dict(v.roles)),
         "backends": _plain({b.name: backend_identity(b) for b in v.backends.values()}),

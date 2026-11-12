@@ -8,6 +8,7 @@ import copy
 import io
 import struct
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,9 @@ from curation.storage import ShardState, Storage, StorageSettings
 
 # test-only: the default test profile's `integrity.max_image_pixels` (conftest preloads OpenCV with twice this)
 MAX_IMAGE_PIXELS = 200000
+
+# the `configure_process` fixture of tests/stages/conftest.py: applies the settings for the rest of the test only
+ConfigureProcess = Callable[[DecodeSettings], None]
 
 
 def storage_block(root: Path) -> dict[str, Any]:
