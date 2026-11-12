@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.profile.enums import (
+    DETECTOR_LEVELS,
     GPU_ADAPTERS,
     GPU_COMPUTE,
     GPU_PRECISIONS,
@@ -17,6 +18,8 @@ from curation.profile.enums import (
     GPU_RESIZES,
     GPU_SOURCES,
     GPU_VECTOR_ADAPTERS,
+    NUDENET_RUN_MODES,
+    ONNX_PROVIDERS,
 )
 from curation.profile.paths import secret_may_travel
 from curation.profile.sentinels import Sentinel
@@ -30,8 +33,16 @@ SLOT_ADAPTERS: dict[str, tuple[str, ...]] = {
     "iqa": ("pyiqa_metric",),
     "nsfw_level": ("hf_image_classifier",),
     "watermark_p": ("hf_image_classifier",),
+    "nudenet": ("onnx_detector",),  # T-008c: writes the signals `nudenet_suggestive` and `nudenet_explicit`
 }
-HEAD_SLOTS = ("iqa", "nsfw_level", "watermark_p")
+HEAD_SLOTS = (
+    "iqa",
+    "nsfw_level",
+    "watermark_p",
+    "nudenet",
+)  # nudenet after nsfw_level: its gate reads that score
+# protocol-bound: the level names of the detector that S2c writes as signals, in the order of `DETECTOR_LEVELS`
+DETECTOR_SIGNALS: dict[str, str] = {"suggestive": "nudenet_suggestive", "explicit": "nudenet_explicit"}
 SLOT_ORDER = ("main_embedding", "copy_descriptor", *HEAD_SLOTS)
 _SHA256_CHARS = frozenset("0123456789abcdef")
 
@@ -61,6 +72,26 @@ class InputSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class OnnxOptions:
+    """`models.<id>.onnx` (adapter `onnx_detector`): how onnxruntime runs the file."""
+
+    provider: str  # `cpu` or `cuda`; a provider that did not load is refused, never replaced
+    intra_op_threads: int
+
+
+@dataclass(frozen=True, slots=True)
+class DetectorHead:
+    """`gpu_pass.heads.nudenet`: what each class of the detector counts as, and where the detector runs."""
+
+    class_levels: tuple[tuple[str, str], ...]  # (class name, level) sorted by class name
+    run_mode: str  # `all` or `nsfw_level_at_least`
+    min_nsfw_level: float | None  # the gate of `nsfw_level_at_least`, None for `all`
+
+    def level_of(self) -> dict[str, str]:
+        return dict(self.class_levels)
+
+
+@dataclass(frozen=True, slots=True)
 class ModelSpec:
     model_id: str  # the key in `models`
     adapter: str
@@ -75,9 +106,18 @@ class ModelSpec:
     input: InputSpec
     metric: str | None
     output_dim: int | None
+    onnx: OnnxOptions | None = None
 
     def identity(self) -> dict[str, Any]:
         """The values that change a result; hashed into the stage hash. Batch size and the declared VRAM do not."""
+        identity = self._identity()
+        if self.onnx is not None:  # only when set, so the hashes of the other adapters stay as they were
+            identity["onnx"] = {
+                "provider": self.onnx.provider
+            }  # the thread count is a resource, not a result
+        return identity
+
+    def _identity(self) -> dict[str, Any]:
         return {
             "adapter": self.adapter,
             "source": self.source,  # the folder (`path`) is a location, not a result: it stays out
@@ -117,6 +157,7 @@ class SlotSpec:
     slot: str
     model: ModelSpec
     positive_label: str | None = None  # watermark_p only
+    detector: DetectorHead | None = None  # nudenet only
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +285,12 @@ class GpuPassSettings:
             shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
             slots=slots,
         )
+        for slot in slots:
+            onnx = slot.model.onnx
+            if compute == "cpu" and onnx is not None and onnx.provider == "cuda":
+                raise GpuPassConfigError(
+                    f"models.{slot.model.model_id}.onnx.provider is cuda but gpu_pass.compute is cpu"
+                )
         if compute == "gpu":
             for (
                 slot
@@ -271,12 +318,21 @@ class GpuPassSettings:
     def hash_view(self) -> dict[str, Any]:
         """The values that change a result; hashed into the stage hash (docs/execution.md#stage-hash). Devices,
         workers, budgets, retries, threads and batch sizes are not results and stay out."""
-        return {
-            "slots": {
-                s.slot: {"model": s.model.model_id, "identity": s.model.identity(), "label": s.positive_label}
-                for s in self.slots
+        slots: dict[str, Any] = {}
+        for s in self.slots:
+            view: dict[str, Any] = {
+                "model": s.model.model_id,
+                "identity": s.model.identity(),
+                "label": s.positive_label,
             }
-        }
+            if s.detector is not None:  # only when set, so the hashes of the other slots stay as they were
+                view["detector"] = {
+                    "class_levels": [list(pair) for pair in s.detector.class_levels],
+                    "run_mode": s.detector.run_mode,
+                    "min_nsfw_level": s.detector.min_nsfw_level,
+                }
+            slots[s.slot] = view
+        return {"slots": slots}
 
 
 def _slots(
@@ -298,6 +354,8 @@ def _slots(
         ),
     ]
     heads = _block(gp, "gpu_pass", name="heads")
+    details: dict[str, DetectorHead] = {}
+    on: set[str] = set()
     for slot in HEAD_SLOTS:
         head = _block(heads, "gpu_pass.heads", name=slot)
         enabled = head.get("enabled")
@@ -305,6 +363,9 @@ def _slots(
             raise GpuPassConfigError(f"gpu_pass.heads.{slot}.enabled must be true or false")
         if not enabled:
             continue
+        on.add(slot)
+        if slot == "nudenet":
+            details[slot] = _detector_head(head, "nsfw_level" in on)
         label: str | None = None
         if slot == "watermark_p":
             label = _get(head, f"gpu_pass.heads.{slot}", "positive_label")
@@ -331,8 +392,44 @@ def _slots(
             raise GpuPassConfigError(
                 f"{key}: models.{model_id}.adapter is {spec.adapter!r}, the slot {slot} needs {need}"
             )
-        out.append(SlotSpec(slot, spec, label))
+        out.append(SlotSpec(slot, spec, label, details.get(slot)))
     return tuple(sorted(out, key=lambda s: SLOT_ORDER.index(s.slot)))
+
+
+def _detector_head(head: Mapping[str, Any], nsfw_level_on: bool) -> DetectorHead:
+    """`gpu_pass.heads.nudenet` beyond `enabled` and `model`. The class names are the artifact's: they are compared with
+    the loaded file's own list by the pass (`shard._check_detector_classes`), here only the shape is checked."""
+    where = "gpu_pass.heads.nudenet"
+    raw = _get(head, where, "class_levels")
+    if not isinstance(raw, Mapping) or not raw:
+        raise GpuPassConfigError(f"{where}.class_levels must be a non-empty mapping of class name to level")
+    for name, level in raw.items():
+        if not isinstance(name, str) or not name:
+            raise GpuPassConfigError(f"{where}.class_levels has a key that is not a class name: {name!r}")
+        if level not in DETECTOR_LEVELS:
+            raise GpuPassConfigError(
+                f"{where}.class_levels.{name} must be one of {', '.join(DETECTOR_LEVELS)}, got {level!r}"
+            )
+    if "explicit" not in raw.values():
+        raise GpuPassConfigError(
+            f"{where}.class_levels maps no class to explicit: the signal nudenet_explicit would never exist"
+        )
+    run = _block(head, where, name="run_on")
+    mode = _enum(run, f"{where}.run_on", "mode", NUDENET_RUN_MODES)
+    cut_raw = run.get("min_nsfw_level", Ellipsis)
+    if cut_raw is Ellipsis:
+        raise GpuPassConfigError(f"{where}.run_on.min_nsfw_level is missing")
+    if mode == "all":
+        if cut_raw is not None:
+            raise GpuPassConfigError(f"{where}.run_on.min_nsfw_level must be null when mode is all")
+        cut = None
+    else:
+        if not nsfw_level_on:
+            raise GpuPassConfigError(
+                f"{where}.run_on.mode nsfw_level_at_least needs gpu_pass.heads.nsfw_level.enabled (the gate reads it)"
+            )
+        cut = _number(run, f"{where}.run_on", "min_nsfw_level", allow_zero=True)
+    return DetectorHead(tuple(sorted((str(k), str(v)) for k, v in raw.items())), mode, cut)
 
 
 def _download(block: Mapping[str, Any]) -> DownloadSettings:
@@ -460,6 +557,28 @@ def _model(name: str, raw: Any) -> ModelSpec:
         )
     if metric is not None and (not isinstance(metric, str) or not metric):
         raise GpuPassConfigError(f"{where}.metric must be a metric name")
+    onnx_raw = raw.get("onnx")
+    if (adapter == "onnx_detector") != (onnx_raw is not None):
+        raise GpuPassConfigError(
+            f"{where}.onnx is required by the adapter onnx_detector and refused by the others"
+        )
+    onnx = _onnx(onnx_raw, f"{where}.onnx") if onnx_raw is not None else None
+    if onnx is not None:
+        # the detector's file is a float32 graph with a [0, 1] input: no half precision, no mean and std, one fixed square
+        if len(files) != 1:
+            raise GpuPassConfigError(
+                f"{where}.files must list exactly one file for the adapter onnx_detector"
+            )
+        if raw.get("precision") != "fp32":
+            raise GpuPassConfigError(f"{where}.precision must be fp32 for the adapter onnx_detector")
+        if (
+            input_spec.resize not in ("squash", "pad")
+            or input_spec.mean is not None
+            or input_spec.std is not None
+        ):
+            raise GpuPassConfigError(
+                f"{iwhere} for the adapter onnx_detector needs resize squash or pad and null mean and std"
+            )
     dim_raw = raw.get("output_dim")
     if (adapter in EMBEDDING_ADAPTERS) != (dim_raw is not None):
         raise GpuPassConfigError(
@@ -492,10 +611,21 @@ def _model(name: str, raw: Any) -> ModelSpec:
         files=tuple(files),
         precision=_enum(raw, where, "precision", GPU_PRECISIONS),
         batch_size=_int(raw, where, "batch_size", 1),
-        vram_gb=_number(raw, where, "vram_gb"),
+        # a CPU provider holds no VRAM: only then is a declared working set of 0 accepted
+        vram_gb=_number(raw, where, "vram_gb", allow_zero=onnx is not None and onnx.provider == "cpu"),
         input=input_spec,
         metric=metric,
         output_dim=_int(raw, where, "output_dim", 1) if dim_raw is not None else None,
+        onnx=onnx,
+    )
+
+
+def _onnx(raw: Any, where: str) -> OnnxOptions:
+    if not isinstance(raw, Mapping):
+        raise GpuPassConfigError(f"{where} must be a mapping")
+    return OnnxOptions(
+        provider=_enum(raw, where, "provider", ONNX_PROVIDERS),
+        intra_op_threads=_int(raw, where, "intra_op_threads", 1),
     )
 
 

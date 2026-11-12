@@ -6,3 +6,9 @@ pytest==9.2.0
 pytest-xdist==3.8.0
 PyYAML==6.0.3
 ruff==0.17.4
+
+# S2c detector adapter, TEST ONLY (T-008c): `onnx` builds the tiny synthetic ONNX graph of tests/gpu_pass/test_t008c_onnx_adapter.py;
+# never imported by src/curation. PyPI JSON (2026-11-12, documented): wheels cp311 win_amd64 and manylinux x86_64, cp312 abi3 win_amd64
+# and manylinux x86_64; installed in the dev .venv on 2026-11-12 (experiment). `ml_dtypes` is its dependency.
+onnx==1.23.2
+ml_dtypes==0.6.0

@@ -8,3 +8,10 @@
 # measured by the PM 2026-11-12, experiment): cp310-abi3 manylinux_2_27/2_28 x86_64 for Linux on Python 3.11 and 3.12, cp311 and cp312
 # win_amd64 for Windows. Resolving is not installing: the first CI run is the install proof, and a missing wheel fails the install step.
 faiss-cpu==1.16.0
+
+# S2c second NSFW model (T-008c, docs/note/N158): the `onnx_detector` adapter runs the pinned NudeNet ONNX file with onnxruntime (MIT).
+# This profile pins the CPU build; requirements-gpu.txt pins the GPU build instead, because `onnxruntime` and `onnxruntime-gpu`
+# provide the same import name (install exactly one; they are never listed together). PyPI JSON of 1.31.1 (2026-11-12,
+# documented): wheels cp311 and cp312 for win_amd64 and manylinux_2_28 x86_64; installed in the dev .venv on 2026-11-12
+# (win_amd64, Python 3.12.10, experiment). Its dependencies `flatbuffers` and `protobuf` are in requirements-base.txt.
+onnxruntime==1.31.1

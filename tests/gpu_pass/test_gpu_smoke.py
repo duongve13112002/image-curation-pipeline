@@ -89,7 +89,8 @@ def test_the_real_pass_runs_on_the_gpu_and_the_vram_returns_to_the_baseline() ->
         "timm",
         "pyiqa",
         "facexlib",
-    ):  # the last two: iqa is on, decision 130
+        "onnxruntime",
+    ):  # pyiqa and facexlib: iqa is on, decision 130; onnxruntime: the detector head is on (T-008c)
         if importlib.util.find_spec(name) is None:
             pytest.skip(f"{name} is not installed (GPU profile)")
     cfg = load_profile(REPO / "configs" / "curation.dev.example.yaml", project_root=REPO)
@@ -170,7 +171,9 @@ def test_the_real_pass_runs_on_the_gpu_and_the_vram_returns_to_the_baseline() ->
             "iqa",
             "nsfw_level",
             "watermark_p",
-        }  # iqa is on in the dev profile (decision 130)
+            "nudenet_suggestive",
+            "nudenet_explicit",
+        }  # iqa is on in the dev profile (decision 130), the detector too (T-008c, cpu provider)
         assert all(0.0 <= r["value"] <= 3.0 for r in scores if r["signal"] != "iqa")
         iqa = [r["value"] for r in scores if r["signal"] == "iqa"]
         assert len(iqa) == IMAGES and all(

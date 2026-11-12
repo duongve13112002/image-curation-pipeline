@@ -54,6 +54,7 @@ def test_the_factory_builds_the_class_of_the_registry_kind_without_loading_anyth
         "torchscript_descriptor",
         "hf_image_classifier",
         "pyiqa_metric",
+        "onnx_detector",  # T-008c: the NudeNet detector, run by onnxruntime
         "siglip2_text",  # S3's text tower of the main embedding checkpoint
         "qwen3vl_embedding_vision",  # T-020a: the A4 candidate's two sides
         "qwen3vl_embedding_text",

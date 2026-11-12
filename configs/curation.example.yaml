@@ -223,6 +223,37 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     batch_size: fit_from_bench
     vram_gb: fit_from_bench
     input: {resize: squash, size: 224, resample: BILINEAR, mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5]}   # the file's preprocessor_config.json: 224x224, resample 2 = BILINEAR, mean and std 0.5; labels from config id2label ("No Watermark", "Watermark")
+  # S2c second NSFW model (T-008c, decision 143, N157): NudeNet v3, a YOLOv8 detector with 18 body-part classes, run with onnxruntime.
+  # The release assets have no revision: the file's SHA-256 is its identity (source url). Hashes and sizes are the PM's download
+  # (class: experiment, N157). Both files sit in models/nudenet/, so the folder is given (a given folder is never downloaded into).
+  # LICENCE: AGPL-3.0 (the repository's LICENSE and the file's own metadata); accepted for research under decision 129 (N157, N035).
+  # The class names, the trained size (`imgsz`) and the graph shapes are read from the file at load and checked against this entry.
+  nudenet-320n:                          # the smaller detector, the dev example's smoke choice
+    adapter: onnx_detector
+    source: url
+    path: models/nudenet
+    repository: https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx   # release v3.4-weights (tag commit 5bd18dcc50c8f7cd23c93f49418c67beefde8e0f) of notAI-tech/NudeNet
+    revision: sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f
+    files: [{path: 320n.onnx, size_bytes: 12150158, sha256: c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f}]
+    precision: fp32                      # the graph is float32; onnxruntime runs it as is
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench              # 0 is accepted only with onnx.provider cpu
+    # Reference preprocessing: pad the image to a square (bottom and right, black), resize to the trained size, divide by 255, RGB. `pad` centres the
+    # image instead (a translation; unmeasured, docs/implementation-notes.md). No mean and std: the input is in [0, 1].
+    input: {resize: pad, size: 320, resample: BILINEAR, mean: null, std: null}
+    onnx: {provider: cpu, intra_op_threads: 4}   # cpu | cuda; a provider that did not load is refused (no silent CPU run); threads: example value, a resource bound
+  nudenet-640m:                          # the larger detector (an experiment, which of the two is better is measured, not assumed)
+    adapter: onnx_detector
+    source: url
+    path: models/nudenet
+    repository: https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx
+    revision: sha256:04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb
+    files: [{path: 640m.onnx, size_bytes: 103538690, sha256: 04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb}]
+    precision: fp32
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: pad, size: 640, resample: BILINEAR, mean: null, std: null}
+    onnx: {provider: cpu, intra_op_threads: 4}
 
 model_store:                             # decision 122 (T-008): where model files come from; the libraries themselves stay offline
   download:                              # only for models with no `path`, only into the default folder, only from the pinned source
@@ -264,6 +295,32 @@ gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and ret
     iqa: {enabled: true, model: topiq-nr}
     nsfw_level: {enabled: true, model: freepik-nsfw}
     watermark_p: {enabled: true, model: watermark-siglip2, positive_label: Watermark}   # the label of the model's own id2label that means "watermark" (config.json of the checkpoint: "No Watermark", "Watermark")
+    nudenet:                             # T-008c: the second NSFW model (decision 143); writes nudenet_suggestive and nudenet_explicit (docs/stages/S2-gpu-pass.md)
+      enabled: true
+      model: nudenet-320n
+      # Every class of the file maps to a level; a signal is the highest confidence among the classes of its level. EXAMPLE MAPPING (PM
+      # decision pending user review): exposed genitals, anus, breast and buttocks are explicit, covered ones are suggestive (swimwear and
+      # underwear, N035), the rest is ignored. No class weights; the cut points are fitted (filters.nsfw.nudenet_cuts, T-022).
+      class_levels:
+        FEMALE_GENITALIA_COVERED: suggestive
+        FACE_FEMALE: ignore
+        BUTTOCKS_EXPOSED: explicit
+        FEMALE_BREAST_EXPOSED: explicit
+        FEMALE_GENITALIA_EXPOSED: explicit
+        MALE_BREAST_EXPOSED: ignore
+        ANUS_EXPOSED: explicit
+        FEET_EXPOSED: ignore
+        BELLY_COVERED: ignore
+        FEET_COVERED: ignore
+        ARMPITS_COVERED: ignore
+        ARMPITS_EXPOSED: ignore
+        FACE_MALE: ignore
+        BELLY_EXPOSED: ignore
+        MALE_GENITALIA_EXPOSED: explicit
+        ANUS_COVERED: suggestive
+        FEMALE_BREAST_COVERED: suggestive
+        BUTTOCKS_COVERED: suggestive
+      run_on: {mode: all, min_nsfw_level: null}   # all: every image (the fits need both scores on every image); nsfw_level_at_least: only images whose nsfw_level reaches min_nsfw_level (fit_from_gt until T-022)
 
 concepts:
   top_k: 10                              # stored width of top-K; K = min(top_k, number of concepts); a design value (no threshold), PM decision pending user review
@@ -305,7 +362,7 @@ filters:                                 # each filter maps levels to actions: f
   aesthetic:   {enabled: false}                                                 # N027
   watermark:   {enabled: true, slight_min: fit_from_gt, medium_min: fit_from_gt, obvious_min: fit_from_gt, actions: {watermark_slight: flag, watermark_medium: flag, watermark_obvious: flag}}   # decision 148: one score watermark_p in [0, 1], one fitted cut point per level (slight_min < medium_min < obvious_min, checked at load); an image gets the highest level it reaches; flag-only by default
   text_heavy:  {enabled: true, threshold: fit_from_gt, actions: {text_heavy: flag, screenshot_document: flag}}   # decision 41: set screenshot_document: reject to exclude
-  nsfw:        {enabled: true, level_map: fit_from_gt, actions: {nsfw_suggestive: flag, nsfw_explicit: reject}, uncertain: review, reject_requires_two_models: true}   # level_map (fitted, A12) = {<label of the NSFW model>: none | nsfw_suggestive | nsfw_explicit | review} for every label the model stores; `uncertain` is the action of a label mapped to review (flag | review)
+  nsfw:        {enabled: true, level_map: fit_from_gt, nudenet_cuts: {suggestive: fit_from_gt, explicit: fit_from_gt}, actions: {nsfw_suggestive: flag, nsfw_explicit: reject}, uncertain: review, reject_requires_two_models: true}   # level_map (fitted, A12) = {<label of the NSFW model>: none | nsfw_suggestive | nsfw_explicit | review} for every label the model stores; `uncertain` is the action of a label mapped to review (flag | review)
   ai_metadata: {enabled: true, actions: {ai_metadata: reject}}
   ai_detected: {enabled: true, threshold: fit_from_gt, actions: {ai_detected: flag}}   # action configurable (decision 42)
 

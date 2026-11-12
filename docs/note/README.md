@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts (recounted 2026-11-12 from the 131 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 17, experiment 22. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11. N155 and N156 (T-011b) were added after this recount and are not in these numbers.
+Counts (recounted 2026-11-12 from the 131 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 17, experiment 22. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11. Notes added after this recount (N155 to N158 among them) are not in these numbers.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -151,3 +151,5 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N154 | [Qwen3-VL-Embedding in the installed transformers 5.22.2, and the A4 run facts](N154-qwen3-vl-embedding-installed-loader-and-a4-run.md) | source-verified, experiment | src/curation/gpu_pass/adapters/qwen3vl_embedding*.py, runs/a4/report.md |
 | N155 | [Which faiss GPU builds exist per platform, and what installs into the project `.venv`](N155-faiss-gpu-distributions-per-platform.md) | documented, source-verified, experiment, assumption | requirements-base.txt, requirements-cpu.txt, requirements-gpu.txt, docs/dependencies-and-environments.md |
 | N156 | [The faiss 1.16.0 GPU index API that S4 relies on (library sources)](N156-faiss-gpu-index-api-v1-16-0.md) | source-verified, experiment | src/curation/dedup/search.py, src/curation/profile/rules.py |
+| N157 | [NudeNet v3: the official artifact, its metadata, the reference implementation and the licence](N157-nudenet-v3-artifact-and-reference.md) | source-verified, experiment | S2c, S5, src/curation/gpu_pass/adapters/onnx_detector.py |
+| N158 | [onnxruntime 1.31.1: wheels, CPU and CUDA builds, and how the adapter checks the provider](N158-onnxruntime-1-31-1-wheels-and-cuda-provider.md) | source-verified, documented, experiment | src/curation/gpu_pass/adapters/onnx_detector.py, requirements-cpu.txt |

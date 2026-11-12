@@ -37,6 +37,8 @@ models:
   sscd-disc-mixup: {batch_size: 16, vram_gb: 0.5}
   topiq-nr: {batch_size: 16, vram_gb: 1.0}          # ResNet-50 CFANet at the thumbnails' native size, fp32 (about 0.2 GB of weights); the value is a guess until the smoke measures it
   freepik-nsfw: {batch_size: 16, vram_gb: 1.0}
+  nudenet-320n: {batch_size: 8, vram_gb: 0}        # T-008c: the CPU provider holds no VRAM; batch size is a smoke value (decision 78 pending review)
+  nudenet-640m: {batch_size: 4, vram_gb: 0}        # the larger detector, an experiment; same status
   watermark-siglip2: {batch_size: 16, vram_gb: 0.5}
 
 model_store:
@@ -52,6 +54,7 @@ gpu_pass:
   worker_stop_s: 30                      # smoke-run resource bound
   heads:
     iqa: {enabled: true, model: topiq-nr}   # decision 130: on by default; `enabled: false` skips loading the model, or point `model` at another pyiqa_metric entry
+    nudenet: {run_on: {mode: all, min_nsfw_level: null}}   # T-008c: every image, because the fits (T-022) need both NSFW scores on all gold images; the CPU provider and the class mapping come from the full profile
 
 concepts:
   stats: {host_memory_gb: 4.0}           # smoke-run resource bound

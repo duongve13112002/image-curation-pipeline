@@ -87,6 +87,7 @@ _FILTER_THRESHOLDS = (
     "medium_min",
     "obvious_min",
     "level_map",
+    "nudenet_cuts",  # T-008c
 )
 
 READ_RULES: tuple[ReadRule, ...] = (

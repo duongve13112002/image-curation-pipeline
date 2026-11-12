@@ -23,6 +23,8 @@ ADAPTER_LIBRARIES: dict[str, tuple[str, ...]] = {
     "torchscript_descriptor": ("torch",),
     "hf_image_classifier": ("torch", "transformers", "safetensors"),
     "pyiqa_metric": ("torch", "pyiqa", "timm"),
+    # the CPU and the GPU build are one import name: whichever is installed is hashed, the other reads `absent`
+    "onnx_detector": ("onnxruntime", "onnxruntime-gpu"),
 }
 COMMON_LIBRARIES = ("numpy", "pyarrow", "Pillow")
 

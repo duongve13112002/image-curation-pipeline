@@ -487,7 +487,8 @@
               "pyiqa_metric",
               "siglip2_text",
               "qwen3vl_embedding_vision",
-              "qwen3vl_embedding_text"
+              "qwen3vl_embedding_text",
+              "onnx_detector"
             ]
           },
           "source": {"enum": ["huggingface", "url"]},
@@ -517,7 +518,7 @@
           },
           "precision": {"enum": ["fp16", "bf16", "fp32"]},
           "batch_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
-          "vram_gb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["fit_from_bench"]}]},
+          "vram_gb": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["fit_from_bench"]}]},
           "input": {
             "type": "object",
             "additionalProperties": false,
@@ -545,7 +546,13 @@
             }
           },
           "metric": {"type": "string", "minLength": 1},
-          "output_dim": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["pin_required"]}]}
+          "output_dim": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["pin_required"]}]},
+          "onnx": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provider", "intra_op_threads"],
+            "properties": {"provider": {"enum": ["cpu", "cuda"]}, "intra_op_threads": {"type": "integer", "minimum": 1}}
+          }
         }
       },
       "minProperties": 1
@@ -707,7 +714,7 @@
         "heads": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["iqa", "nsfw_level", "watermark_p"],
+          "required": ["iqa", "nsfw_level", "watermark_p", "nudenet"],
           "properties": {
             "iqa": {
               "type": "object",
@@ -729,6 +736,30 @@
                 "enabled": {"type": "boolean"},
                 "model": {"type": "string", "minLength": 1},
                 "positive_label": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]}
+              }
+            },
+            "nudenet": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled", "model", "class_levels", "run_on"],
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "model": {"type": "string", "minLength": 1},
+                "class_levels": {
+                  "type": "object",
+                  "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
+                  "additionalProperties": {"enum": ["ignore", "suggestive", "explicit"]},
+                  "minProperties": 1
+                },
+                "run_on": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["mode", "min_nsfw_level"],
+                  "properties": {
+                    "mode": {"enum": ["all", "nsfw_level_at_least"]},
+                    "min_nsfw_level": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}, {"enum": ["fit_from_gt"]}]}
+                  }
+                }
               }
             }
           }
@@ -1050,7 +1081,7 @@
         "nsfw": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "level_map", "uncertain", "reject_requires_two_models", "actions"],
+          "required": ["enabled", "level_map", "nudenet_cuts", "uncertain", "reject_requires_two_models", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
             "level_map": {
@@ -1063,6 +1094,15 @@
                 },
                 {"enum": ["fit_from_gt"]}
               ]
+            },
+            "nudenet_cuts": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["suggestive", "explicit"],
+              "properties": {
+                "suggestive": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+                "explicit": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+              }
             },
             "uncertain": {"enum": ["flag", "review"]},
             "reject_requires_two_models": {"type": "boolean"},
@@ -1947,6 +1987,14 @@
     {
       "id": "watermark_cuts",
       "rule": "filters.watermark.slight_min < medium_min < obvious_min (a level above another needs a higher cut point)"
+    },
+    {
+      "id": "nudenet_cuts",
+      "rule": "filters.nsfw.nudenet_cuts.suggestive does not exceed .explicit (a suggestive cut above the explicit one never fires)"
+    },
+    {
+      "id": "vram_zero_only_for_cpu_onnx",
+      "rule": "models.<id>.vram_gb is 0 only for an onnx_detector entry whose onnx.provider is cpu (it holds no VRAM)"
     },
     {
       "id": "paths_contained",

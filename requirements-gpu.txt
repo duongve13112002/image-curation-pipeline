@@ -21,6 +21,14 @@
 faiss-gpu==1.16.0 ; sys_platform == "linux" and platform_machine == "x86_64"
 faiss-cpu==1.16.0 ; sys_platform != "linux" or platform_machine != "x86_64"
 
+# S2c second NSFW model (T-008c, docs/note/N158): the GPU build of onnxruntime 1.31.1 (MIT, a CUDA 13.0 build) for
+# `models.<id>.onnx.provider: cuda`. It shares the import name with the CPU build of requirements-cpu.txt, which this file never
+# includes. The dev-GPU smoke passed with it (decision 151: CUDA provider used, parity within 1e-3 of the CPU provider); on Windows the
+# adapter loads the CUDA 13 DLLs that torch 2.14.0+cu130 ships, through `onnxruntime.preload_dlls()`. GPU wheels exist only for
+# win_amd64 and manylinux_2_28 x86_64 (PyPI JSON, documented); every other platform gets the CPU build. Linux with CUDA: not_run.
+onnxruntime-gpu==1.31.1 ; (sys_platform == "win32" and platform_machine == "AMD64") or (sys_platform == "linux" and platform_machine == "x86_64")
+onnxruntime==1.31.1 ; not ((sys_platform == "win32" and platform_machine == "AMD64") or (sys_platform == "linux" and platform_machine == "x86_64"))
+
 --extra-index-url https://download.pytorch.org/whl/cu130
 torch==2.14.0+cu130          # also sourced from docs/note/N016-vllm-torch-pin.md (2.14.0 is the version vLLM 0.33.0 pins)
 torchvision==0.29.0+cu130

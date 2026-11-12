@@ -23,7 +23,8 @@ class ModelAdapter(Protocol):
 
     `run` takes float32 arrays (channels first, preprocessed by `preprocess.prepare`) and returns float32 rows: a
     vector per image for the vector adapters, class probabilities for `hf_image_classifier` (then `labels` names the
-    columns, in the model's own order), one number per image (shape `(n,)`) for `pyiqa_metric`."""
+    columns, in the model's own order), one number per image (shape `(n,)`) for `pyiqa_metric`, the highest confidence
+    per class (shape `(n, len(labels))`, in [0, 1]) for `onnx_detector`."""
 
     labels: tuple[str, ...] | None
 
@@ -50,6 +51,7 @@ ADAPTER_CLASSES: dict[str, tuple[str, str]] = {
     "torchscript_descriptor": ("sscd", "SscdAdapter"),
     "hf_image_classifier": ("hf_classifier", "HfImageClassifierAdapter"),
     "pyiqa_metric": ("pyiqa_metric", "PyiqaMetricAdapter"),
+    "onnx_detector": ("onnx_detector", "OnnxDetectorAdapter"),
 }
 
 

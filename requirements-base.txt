@@ -59,3 +59,7 @@ opencv-python-headless==5.0.0.93
 
 # S4 (T-011): the dependency both faiss builds share (pure Python, docs/note/N135)
 packaging==26.3
+
+# S2c (T-008c): the dependencies both onnxruntime builds share, pinned as installed (docs/note/N158)
+flatbuffers==25.12.19
+protobuf==7.36.2

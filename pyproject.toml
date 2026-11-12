@@ -60,7 +60,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 # The GPU libraries are installed only by requirements-gpu.txt; the adapters import them inside functions, so a machine
 # without them (CI) must still pass mypy. Where they are installed, their own types are used.
-module = ["torch", "torch.*", "transformers", "transformers.*", "timm", "timm.*", "pyiqa", "pyiqa.*"]
+module = ["torch", "torch.*", "transformers", "transformers.*", "timm", "timm.*", "pyiqa", "pyiqa.*", "onnxruntime", "onnxruntime.*"]  # onnxruntime (T-008c) ships no py.typed marker
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

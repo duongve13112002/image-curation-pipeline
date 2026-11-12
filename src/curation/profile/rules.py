@@ -199,7 +199,7 @@ def _registry(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     refs = [
         "embedding.main_model.chosen",
         "embedding.copy_descriptor.model",
-        *(f"gpu_pass.heads.{h}.model" for h in ("iqa", "nsfw_level", "watermark_p")),
+        *(f"gpu_pass.heads.{h}.model" for h in ("iqa", "nsfw_level", "watermark_p", "nudenet")),
     ]
     for ref in refs:
         value = g(v, ref)
@@ -602,6 +602,42 @@ def _watermark(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 "the three levels are ordered slight < medium < obvious",
             )
         previous = (key, float(value))
+
+
+@rule(
+    "nudenet_cuts",
+    "filters.nsfw.nudenet_cuts.suggestive does not exceed .explicit (a suggestive cut above the explicit one never fires)",
+)
+def _nudenet_cuts(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    low, high = g(v, "filters.nsfw.nudenet_cuts.suggestive"), g(v, "filters.nsfw.nudenet_cuts.explicit")
+    if isinstance(low, float) and isinstance(high, float) and low > high:
+        _err(ctx, "cross", "filters.nsfw.nudenet_cuts", "suggestive must not exceed explicit")
+
+
+@rule(
+    "vram_zero_only_for_cpu_onnx",
+    "models.<id>.vram_gb is 0 only for an onnx_detector entry whose onnx.provider is cpu (it holds no VRAM)",
+)
+def _vram_zero(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    for name, entry in registry.items():
+        if not isinstance(entry, dict):
+            continue
+        vram, onnx = entry.get("vram_gb"), entry.get("onnx")
+        on_cpu = (
+            entry.get("adapter") == "onnx_detector"
+            and isinstance(onnx, dict)
+            and onnx.get("provider") == "cpu"
+        )
+        if isinstance(vram, float) and vram == 0.0 and not on_cpu:
+            _err(
+                ctx,
+                "cross",
+                f"models.{name}.vram_gb",
+                "0 is accepted only with the adapter onnx_detector on the cpu provider",
+            )
 
 
 def _check_location(kind: str, text: str, backend: str, root: Path) -> str | None:

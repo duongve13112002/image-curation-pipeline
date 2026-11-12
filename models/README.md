@@ -22,6 +22,19 @@ Public repositories, fetched without a token. SigLIP 2 So400m is a provisional s
 | | | | `model.safetensors` | 371567992 | `c0cbfb77eb98b584a4f5d3aabe2ad6d96b546958cd2d9a0587f4c9793b4a42ff` | |
 | `sscd-disc-mixup` | `https://dl.fbaipublicfiles.com/sscd-copy-detection/sscd_disc_mixup.torchscript.pt`, the URL in the model table of the `facebookresearch/sscd-copy-detection` README read at commit `95902662f2217a5f4aa45f2a3fc70a01dfd3b66a` | the file's SHA-256 (not versioned upstream) | `sscd_disc_mixup.torchscript.pt` | 98791638 | `9f26bd4c848cc19b73d2ae92eea6e04886f61a7b764ceb7a13aeee62e6a6db56` | mit (SSCD codebase, per its README) |
 | `topiq-nr` | Hugging Face `chaofengc/IQA-PyTorch-Weights` (used by `pyiqa 0.1.16`, code licence PolyForm-Noncommercial-1.0.0) | `f480f1d8f73dfa374670097cb4098d4a13704165` | `cfanet_nr_koniq_res50-9a73138b.pth` | 181196009 | `9a73138beb3748dd6a83365610ac88fa1cd53225342c77fc9ed44a3be461354c` | cc-by-nc-sa-4.0 (non-commercial; accepted for this research project, decision 129) |
+| `qwen3-vl-embedding-2b` (qwen3-vl-embedding-2b) | Hugging Face `Qwen/Qwen3-VL-Embedding-2B` | `9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda` | `config.json` | 1570 | `9172f55b0b9cce70b7f67b10c58a408ccf3ec15c587e6efd4d5f41631237fded` | apache-2.0 (model card front matter at the pinned revision) |
+| | | | `preprocessor_config.json` | 783 | `d75c1f9f474add87cb0188d43c4fbf5c232d2af64f156fcefc5311089049100d` | |
+| | | | `video_preprocessor_config.json` | 817 | `59c5c9eb52182eb14c06ffb10ca9effd29adce5f238a95de23ca14a38dbd2cb1` | |
+| | | | `tokenizer.json` | 11423705 | `def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a` | |
+| | | | `tokenizer_config.json` | 5404 | `355f2b4e5bad7b01f11ef6cb68ebc176f61b95c3276092ea225b1bea0e01e95c` | |
+| | | | `vocab.json` | 2776833 | `ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910` | |
+| | | | `merges.txt` | 1671853 | `8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5` | |
+| | | | `special_tokens_map.json` | 613 | `76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd` | |
+| | | | `added_tokens.json` | 707 | `c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680` | |
+| | | | `chat_template.jinja` | 5519 | `a47e6afb389f86f45be7810f17d2686fd42b2bec7ba6e6958abf85845af258c5` | |
+| | | | `model.safetensors` | 4255140312 | `c73fa9caeddeb3ff831d46c085a7a5708343248ca777e90f2d486964464509c1` | |
+| `nudenet` (nudenet-320n) | `https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx` | `sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f` | `320n.onnx` | 12150158 | `c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f` | AGPL-3.0 (N157; accepted for research use, PM answer pending user review) |
+| `nudenet` (nudenet-640m) | `https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx` | `sha256:04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb` | `640m.onnx` | 103538690 | `04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb` | AGPL-3.0 (N157) |
 
 The TOPIQ-NR file is a pickle; the `pyiqa_metric` adapter loads it with `torch.load(..., weights_only=True)` and only after its size and SHA-256 match. `facexlib 0.3.0` is installed with `--no-deps` because pyiqa's TOPIQ module imports it.
 

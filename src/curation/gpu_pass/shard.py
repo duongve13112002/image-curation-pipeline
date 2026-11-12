@@ -30,7 +30,7 @@ from .errors import ModelContractError, VramBudgetExceeded
 from .host import ModelHost
 from .plan import STAGE, ShardJob
 from .preprocess import decode_thumbnail, prepare
-from .settings import EMBEDDING_ADAPTERS, GpuPassSettings, ModelSpec, SlotSpec
+from .settings import DETECTOR_SIGNALS, EMBEDDING_ADAPTERS, GpuPassSettings, ModelSpec, SlotSpec
 from .stagehash import CODE_VERSION
 
 QUEUE_POLL_S = 0.2  # safety-bound: how often a waiting thread rechecks the stop flag
@@ -276,6 +276,15 @@ class ShardProcessor:
         for slot in self._settings.slots:
             slots_of.setdefault(slot.model.model_id, []).append(slot)
         chunk_size = max(m.batch_size for m in group)
+        gates: dict[
+            str, float
+        ] = {}  # model id -> the nsfw_level an image needs before the detector runs on it
+        for spec in group:
+            for slot in slots_of.get(spec.model_id, ()):
+                if slot.detector is not None:
+                    _check_detector_classes(slot, adapters[spec.model_id])
+                    if slot.detector.min_nsfw_level is not None:
+                        gates[spec.model_id] = slot.detector.min_nsfw_level
         with Prefetcher(
             readable, group, chunk_size, self._settings.decode_threads, self._settings.prefetch_batches
         ) as chunks:
@@ -288,6 +297,13 @@ class ShardProcessor:
                             status[chunk.ids[i]] = (tables.STATUS_UNREADABLE, "thumbnail_not_decodable")
                     if not ok:
                         continue
+                    cut = gates.get(spec.model_id)
+                    if (
+                        cut is not None
+                    ):  # the classifier ran before the detector (slot order): its rows are in `outputs`
+                        ok = [i for i in ok if _gate_passes(outputs["nsfw_level"].get(chunk.ids[i]), cut)]
+                        if not ok:
+                            continue
                     adapter = adapters[spec.model_id]
                     rows = self._run_batches(spec, adapter, [arrays[i] for i in ok])  # type: ignore[misc]
                     for slot in slots_of.get(spec.model_id, ()):
@@ -334,12 +350,12 @@ class ShardProcessor:
                 )
             else:
                 for c in ids:
-                    row = _score_row(slot, got[c], labels.get(slot.slot), c)
-                    if row is None:
+                    made = _score_rows(slot, got[c], labels.get(slot.slot), c)
+                    if made is None:
                         if status[c][0] == tables.STATUS_OK:
                             status[c] = (tables.STATUS_BAD_OUTPUT, f"{slot.slot}: non-finite output")
                     else:
-                        score_rows.append(row)
+                        score_rows.extend(made)
         files[tables.SCORES_FILE] = tables.scores_table(score_rows, self._hash)
         files[tables.INDEX_FILE] = tables.index_table([(c, *status[c]) for c in order])
         return files
@@ -385,6 +401,57 @@ def _check_output(slot: SlotSpec, spec: ModelSpec, adapter: ModelAdapter, rows: 
             )
 
 
+def nsfw_level_value(probs: np.ndarray) -> float:
+    """The probability-weighted level of the NSFW classifier: the label's position in the model's own order times its
+    probability, summed. One formula for the score row and for the gate of the detector."""
+    return float(sum(i * float(p) for i, p in enumerate(probs)))
+
+
+def _check_detector_classes(slot: SlotSpec, adapter: ModelAdapter) -> None:
+    """The profile maps every class of the artifact and names no other: the artifact's own list is the truth."""
+    assert slot.detector is not None
+    labels = adapter.labels
+    if labels is None:
+        raise ModelContractError(f"slot {slot.slot}: the detector reported no class names")
+    mapped = set(slot.detector.level_of())
+    missing, unknown = sorted(set(labels) - mapped), sorted(mapped - set(labels))
+    if missing or unknown:
+        raise ModelContractError(
+            f"gpu_pass.heads.{slot.slot}.class_levels must name exactly the classes of models.{slot.model.model_id}: "
+            f"not mapped {missing[:5]}, not in the file {unknown[:5]}"
+        )
+
+
+def _gate_passes(nsfw_row: np.ndarray | None, cut: float) -> bool:
+    """Whether the detector runs on an image under `run_on.mode: nsfw_level_at_least`. An image with no usable
+    classifier score runs it: doubt never skips a check (R-001)."""
+    if nsfw_row is None or not np.isfinite(nsfw_row).all():
+        return True
+    return nsfw_level_value(nsfw_row) >= cut
+
+
+def _score_rows(
+    slot: SlotSpec, row: np.ndarray, labels: tuple[str, ...] | None, content_id: str
+) -> list[tables.ScoreRow] | None:
+    """The score rows of one image and slot: two for the detector (one per level that has a class), one otherwise."""
+    if slot.detector is None:
+        single = _score_row(slot, row, labels, content_id)
+        return None if single is None else [single]
+    if not np.isfinite(row).all():
+        return None
+    assert labels is not None
+    level_of = slot.detector.level_of()
+    best = {name: float(v) for name, v in zip(labels, row, strict=True)}
+    ref = slot.model.model_ref
+    rows: list[tables.ScoreRow] = []
+    for level, signal in DETECTOR_SIGNALS.items():
+        values = [v for name, v in best.items() if level_of[name] == level]
+        if values:  # the whole class vector rides with the explicit row, for the fit (T-022) and for audits
+            extra = {"classes": best} if level == "explicit" else None
+            rows.append(tables.ScoreRow(content_id, signal, ref, max(values), extra))
+    return rows
+
+
 def _score_row(
     slot: SlotSpec, row: np.ndarray, labels: tuple[str, ...] | None, content_id: str
 ) -> tables.ScoreRow | None:
@@ -400,5 +467,6 @@ def _score_row(
             content_id, "watermark_p", ref, probs[labels.index(slot.positive_label or "")], None
         )
     # nsfw_level: the probability-weighted level, the level being the label's position in the model's own order
-    value = float(sum(i * p for i, p in enumerate(probs)))
-    return tables.ScoreRow(content_id, "nsfw_level", ref, value, {"labels": list(labels), "p": probs})
+    return tables.ScoreRow(
+        content_id, "nsfw_level", ref, nsfw_level_value(row), {"labels": list(labels), "p": probs}
+    )
