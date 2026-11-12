@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pytest
 from s8_helpers import MemInputs, settings, world
 from s9_helpers import decision_row, decisions_table, export_settings
 
@@ -145,6 +146,25 @@ def test_a_partial_publish_is_republished_from_the_commit_without_rebuilding(roo
     (_data(root) / LATEST_KEY).write_text(json.dumps(doc), encoding="utf-8")
     assert run_export(store, export_settings(), S8, w, run_id="r3").status == "republished"
     assert run_export(store, export_settings(), S8, w, run_id="r3").status == "resumed"
+
+
+@pytest.mark.parametrize("damage", ["truncated", "same_size_altered"])
+@pytest.mark.parametrize("name", ["exports/r1/a/manifest.parquet", "exports/r1/report.json"])
+def test_a_damaged_published_file_is_republished_from_the_commit(root: Path, damage: str, name: str) -> None:
+    store, w = _decided(root)
+    run_export(store, export_settings(), S8, w, run_id="r1")
+    path, state = _data(root) / name, _state_bytes(root, STAGE)
+    original = path.read_bytes()
+    if damage == "truncated":
+        path.write_bytes(original[:-7])
+    else:  # one byte flipped in the middle: the size check alone cannot see it
+        mid = len(original) // 2
+        path.write_bytes(original[:mid] + bytes([original[mid] ^ 0xFF]) + original[mid + 1 :])
+        assert path.stat().st_size == len(original)
+    summary = run_export(store, export_settings(), S8, w, run_id="r2")
+    assert summary.status == "republished"
+    assert path.read_bytes() == original and _state_bytes(root, STAGE) == state
+    assert run_export(store, export_settings(), S8, w, run_id="r2").status == "resumed"
 
 
 def test_new_decisions_rebuild_the_export(root: Path) -> None:

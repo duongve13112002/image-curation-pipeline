@@ -115,7 +115,7 @@ No new profile key is planned. `manifest.v0` changes (Q3), so the schema is rege
 
 - **Work completed:** package `src/curation/export/` (`settings.py`, `manifest.py`, `report.py`, `run.py`, `errors.py`, `__init__.py`); tests `tests/export/` (`conftest.py`, `s9_helpers.py`, `test_s9_settings.py`, `test_s9_manifest.py`, `test_s9_stage.py`); `MANIFEST_SPEC.content_id` nullable (`src/curation/profile/records.py`) and `contracts/schemas/manifest.v0.schema.json` regenerated; docs `docs/stages/S9-export.md`, `contracts/README.md` (Manifest), N159, `docs/test-plan.md`, `docs/implementation-notes.md`.
 - **Result and evidence:** see `## Checks` below.
-- **Important changes and reasons:** the five PM decisions (Step 0 Q1-Q5, pending user review), recorded in `docs/implementation-notes.md` (T-013 entry); the S9 stage hash is the export block only (reason in the same entry).
+- **Important changes and reasons:** the five Step 0 answers (Q1-Q5, confirmed by the user, decision 167), recorded in `docs/implementation-notes.md` (T-013 entry); the S9 stage hash is the export block only (reason in the same entry).
 - **Problems, risks and remaining work:** CI does not run `tests/export` yet (the PM adds it; Linux is `not_run`); object-store backend `not_run`; see `Noticed, not done`.
 
 ## Checks
@@ -130,7 +130,7 @@ Environment: project `.venv` (Python 3.12.10, pyarrow 26.0.1, hypothesis 6.170.1
 - `tests/decision`, `tests/review`: not run, because no module they import changed (S8 and the review export are only imported by S9, not edited).
 - Hypothesis: `ci` profile (derandomized, 60 examples) for the reader and the vectorised remove. One `explore` hunt was not run (reviewers hunt with `explore`).
 
-### Decisions recorded (PM decisions pending user review)
+### Decisions recorded (confirmed by the user, decision 167)
 
 Q1 stage `export`, shard `all`, publish by checked byte copy, `latest.json` last. Q2 no-op even under a new run id; republish of partial publishing (tested). Q3 extras verbatim in contract order, `content_id` nullable, `manifest.v0` regenerated, contracts updated. Q4 folder health and re-crawl from `decisions` only; warnings as proposed. Q5 `keep`, `no_match`, `review` refused in `export.remove.outcomes`; one `report.json` (`export_report.v1`) plus `text()`.
 
@@ -156,6 +156,26 @@ Q1 stage `export`, shard `all`, publish by checked byte copy, `latest.json` last
 
 No new profile key; no runtime value is hard-coded; no `defect` row.
 
+## QA round 1 (verdict PASS, two P3 fixed in one attempt)
+
+1. **P3 `run.py` `_current_latest`.** It checked only the size of a published file. It now also compares the SHA-256 of the state entry: each published file is read back, since these are small tables and one report.
+   - Tests: `test_a_damaged_published_file_is_republished_from_the_commit`, covering {truncated, same-size byte flip} x {manifest, report}. Each case must republish the committed bytes, leave the S9 state unchanged, then resume.
+2. **P3 `manifest.py`.** `build_manifest` now refuses an outcome outside `OUTCOMES`.
+   - Class sweep: every enum column the builder reads is checked the same way: `outcome`, `flags` (FLAGS, used by remove) and `reasons` (REASON_CODES, used by the report). `reasons` is now a required column. Each message names the value, the row and its path.
+   - Every reason literal in `src/curation/decision/policy.py` is in `REASON_CODES` (Grep).
+   - Tests: three new cases in `test_builder_refuses_broken_decisions`.
+   - Rest of the sweep: `publish` already checked size and SHA-256 (`read_listed` on the committed bytes and the writer's `WriteResult`); the `latest.json` read already requires equality with the expected document.
+3. **Decision 167.** "Pending user review" for Q1-Q5 is replaced in this file, `docs/implementation-notes.md`, `docs/stages/S9-export.md` and the docstrings of `run.py`, `report.py` and `settings.py`. The S9 doc and `docs/test-plan.md` also gained the new checks.
+
+**Checks (round 1):**
+- `tests/export`: **110 passed** (11.4 s). After that run, one parametrize entry in `test_s9_manifest.py` was rewrapped by hand to satisfy `ruff format` (whitespace only); the suite was not rerun on those final bytes.
+- `ruff check src tests`: `All checks passed!`
+- `ruff format --check src tests`: `408 files already formatted`
+- `python -m mypy`: `Success: no issues found in 374 source files`
+- Schema drift: exit 0.
+- Mutants (scratch copies of the final bytes): (r1) SHA-256 comparison removed, killed (`1 failed, 60 passed`); (r2) outcome enum check removed, killed (`1 failed, 47 passed`).
+- No profile key, schema or hash scope changed, so `tests/profile` was not run.
+
 ## Noticed, not done
 
 - No command-line entry (T-013a) and no apply script (T-013b): `read_manifest` is ready for both; `latest.json` carries the attempt, stage hash and per-file sha256 for T-013b's checks.
@@ -167,11 +187,11 @@ No new profile key; no runtime value is hard-coded; no `defect` row.
 
 ## Handoff
 
-- **Current status:** built and checked; ready for review. Five PM decisions are pending user review.
+- **Current status:** QA round 1 PASS; both P3 findings fixed (see `## QA round 1`); ready to merge. The Q1-Q5 decisions are confirmed by the user (decision 167).
 - **What was already done:** `src/curation/export/` and `tests/export/` (103 tests); `manifest.v0` with a nullable `content_id`; docs (S9, contracts Manifest, N159 with three new experiment rows, test plan, implementation notes); 9 of 9 mutants killed; lint, format, mypy, drift and EOL clean.
 - **What the next agent must do:**
   - Reviewer: check the publish and republish logic (`run.py`), the S9 hash scope, and the reader refusals.
-  - PM: add `tests/export` to CI, merge, and record the Q1-Q5 decisions in STATUS as pending user review.
+  - PM: add `tests/export` to CI, merge, and record the merge in STATUS (Q1-Q5 are decision 167).
   - T-013a and T-013b: import `run_export` and `read_manifest`.
 - **What must not be repeated:** the pyarrow probes (now `test_n159_facts_hold_on_the_installed_pyarrow`); the S8 and storage research (table above).
 
@@ -189,7 +209,7 @@ No new profile key; no runtime value is hard-coded; no `defect` row.
 
 ## Steps
 
-Approved by the PM 2026-11-12 ("[PM APPROVAL: T-013 Step 0]"); Q1-Q5 accepted as PM decisions pending user review.
+Approved by the PM 2026-11-12 ("[PM APPROVAL: T-013 Step 0]"); Q1-Q5 accepted, later confirmed by the user (decision 167).
 
 1. Settings: `src/curation/export/settings.py` (`ExportSettings`, refusals, stage hash = `export.v1` + export block). Tests `tests/export/test_s9_settings.py`.
    Result: every key has an override and a refusal test; the stage hash ignores keys outside `export`.

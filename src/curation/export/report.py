@@ -2,7 +2,7 @@
 
 Everything in it is derived from the `decisions` shards S9 read, the `remove` column it computed and the S8 rows those
 shards are bound to (`vlm_calls` warnings, `decide_counts.json`, `review_queue.warnings`), so a rebuild from the same
-inputs writes the same bytes (T-013 Q4, PM decision pending user review). Folder health and the re-crawl list come from
+inputs writes the same bytes (T-013 Q4, decision 167). Folder health and the re-crawl list come from
 `decisions` only: an unhealthy folder's rows carry the reason `FOLDER_UNHEALTHY` (S3 health, S6 `folder_review`, S8), and
 those folders are the re-crawl list; S3's coherence numbers stay in the S3 report."""
 

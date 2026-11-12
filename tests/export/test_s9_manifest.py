@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import io
+import re
 from typing import Any
 
 import pyarrow as pa
@@ -154,10 +155,25 @@ def test_rows_keep_the_listing_order_of_the_shards() -> None:
         ([decision_row("1.jpg", "keep", ["x", "x"])], "repeats an element"),
         ([decision_row("1.jpg", "keep", ["x", ""])], "empty element"),
         ([decision_row("1.jpg", "keep", source="b")], "rows of another source"),
+        (
+            [decision_row("1.jpg", "keep"), decision_row("2.jpg", "removed")],
+            "column 'outcome' holds the unknown value 'removed' in row 1 ('2.jpg')",
+        ),
+        (
+            [
+                decision_row("1.jpg", "keep", flags=["blur"]),
+                decision_row("2.jpg", "keep", flags=["blur", "fuzzy"]),
+            ],
+            "column 'flags' holds the unknown value 'fuzzy' in row 1 ('2.jpg')",
+        ),
+        (
+            [decision_row("1.jpg", "reject", reasons=["SPAM"])],
+            "column 'reasons' holds the unknown value 'SPAM' in row 0 ('1.jpg')",
+        ),
     ],
 )
 def test_builder_refuses_broken_decisions(rows: list[dict[str, Any]], message: str) -> None:
-    with pytest.raises(ManifestError, match=message):
+    with pytest.raises(ManifestError, match=re.escape(message)):
         build_manifest("a", [decisions_table(rows)], export_settings(), where=["k/decisions.parquet"])
 
 

@@ -1,8 +1,8 @@
 """Validated settings of stage S9 (docs/stages/S9-export.md). Every value comes from the `export` block of the profile; a
 missing, mistyped, unknown or sentinel value is refused with its dotted key (AGENTS.md section 5).
 
-The S9 stage hash covers the whole `export` block and the code version, nothing else (T-013, PM decision Q1 pending user
-review): the decisions S9 reads are bound by the input digest, and through their own stage hash and input digest by
+The S9 stage hash covers the whole `export` block and the code version, nothing else (T-013 Q1, decision 167): the
+decisions S9 reads are bound by the input digest, and through their own stage hash and input digest by
 every profile key and table S8 read. A storage, runtime or model key therefore never rebuilds the manifest."""
 
 from __future__ import annotations

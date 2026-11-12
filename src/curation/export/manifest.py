@@ -22,7 +22,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from curation.profile.enums import MANIFEST_EXTRA_COLUMNS
+from curation.profile.enums import FLAGS, MANIFEST_EXTRA_COLUMNS, OUTCOMES, REASON_CODES
 from curation.storage.errors import StorageError
 from curation.storage.tables import read_table
 
@@ -129,7 +129,7 @@ def build_manifest(
 def _manifest_part(
     source_id: str, table: pa.Table, settings: ExportSettings, schema: pa.Schema, name: str
 ) -> pa.Table:
-    for col in ("occurrence_id", "outcome", "tags", "flags", *settings.extra_columns):
+    for col in ("occurrence_id", "outcome", "tags", "flags", "reasons", *settings.extra_columns):
         if col not in table.column_names:
             raise ManifestError(f"{name}: the decisions table has no column {col!r}")
     tags_type = table.schema.field("tags").type
@@ -142,9 +142,18 @@ def _manifest_part(
         raise ManifestError(f"{name}: rows of another source than {source_id!r}")
     paths = pc.struct_field(occ, "relative_path")
     outcome = table["outcome"]
-    for col, arr in (("relative_path", paths), ("outcome", outcome), ("flags", table["flags"])):
+    for col, arr in (
+        ("relative_path", paths),
+        ("outcome", outcome),
+        ("flags", table["flags"]),
+        ("reasons", table["reasons"]),
+    ):
         if arr.null_count:
             raise ManifestError(f"{name}: column {col!r} has null rows")
+    # every enum-valued column S9 reads (remove rule and report) holds only contract values (contracts/README.md, Enums)
+    _check_enum(outcome, OUTCOMES, "outcome", paths, name)
+    _check_enum(table["flags"], FLAGS, "flags", paths, name)
+    _check_enum(table["reasons"], REASON_CODES, "reasons", paths, name)
     columns: dict[str, Any] = {
         "relative_path": paths,
         "remove": _remove_column(outcome, table["flags"], settings),
@@ -157,6 +166,28 @@ def _manifest_part(
             raise ManifestError(f"{name}: column {col!r} has null rows")
         columns[col] = arr.cast(field.type)
     return pa.Table.from_pydict(columns, schema=schema)
+
+
+def _check_enum(
+    arr: pa.ChunkedArray, allowed: Sequence[str], col: str, paths: pa.ChunkedArray, name: str
+) -> None:
+    """Refuse a value outside `allowed` in a string or list<string> column, naming the value and the row's path."""
+    data = arr.combine_chunks()
+    is_list = pa.types.is_list(data.type)
+    values = pc.list_flatten(data) if is_list else data
+    if not len(values):
+        return
+    bad = np.flatnonzero(
+        ~pc.is_in(values, value_set=pa.array(list(allowed), S)).to_numpy(zero_copy_only=False).astype(bool)
+    )
+    if not len(bad):
+        return
+    first = int(bad[0])
+    row = int(pc.list_parent_indices(data)[first].as_py()) if is_list else first
+    raise ManifestError(
+        f"{name}: column {col!r} holds the unknown value {values[first].as_py()!r} in row {row} "
+        f"({paths[row].as_py()!r}); allowed: {', '.join(allowed)}"
+    )
 
 
 def _is_string_list(t: pa.DataType) -> bool:

@@ -2,7 +2,7 @@
 current committed `decisions` and the export profile only (R-002, R-029). The pipeline never moves, copies or deletes an
 image; this stage writes tables and two small JSON documents.
 
-Storage (T-013 Q1 and Q2, PM decisions pending user review):
+Storage (T-013 Q1 and Q2, decision 167):
 - One global shard (`export`, `all`) committed with `shard_writer`: `<source_id>/manifest.<parquet|arrow>` per configured
   source and `report.json`. That commit is the resume truth: its stage hash is the `export` block (settings.py), its input
   digest binds every `decisions` shard read (id, attempt, stage hash, input digest, file checksums).
@@ -10,11 +10,12 @@ Storage (T-013 Q1 and Q2, PM decisions pending user review):
   `exports/<run_id>/<source_id>/manifest.<ext>` and `exports/<run_id>/report.json`, each checked against the size and
   sha256 of its state entry, and `exports/latest.json` is written last (one atomic replace or PUT).
 - A rerun whose inputs and export block are unchanged writes nothing, even under a new run id; `latest.json` keeps naming
-  the run that built the export. A committed shard whose publishing is missing or partial (killed after the commit,
-  files deleted) is published again from the committed bytes, under the run that built it, without rebuilding."""
+  the run that built the export. A committed shard whose publishing is missing, partial or altered (killed after the
+  commit, files deleted, a file of another size or SHA-256) is published again from the committed bytes, under the run that built it, without rebuilding."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -185,9 +186,10 @@ def _latest_doc(state: ShardState, report: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _current_latest(store: Storage, state: ShardState, want: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """The `latest.json` in force when it names exactly this commit and every published file it lists exists with its
-    size; otherwise None (publishing is missing, partial or of another commit). This checks the published view only;
-    whether S9 must rebuild is decided by `resume_check` on the committed shard."""
+    """The `latest.json` in force when it names exactly this commit and every published file it lists exists with the
+    size and SHA-256 of its state entry; otherwise None (publishing is missing, partial, altered in place or of another
+    commit). Published files are small tables and one report, so reading them back costs little. This checks the
+    published view only; whether S9 must rebuild is decided by `resume_check` on the committed shard."""
     if store.stat(LATEST_KEY) is None:
         return None
     try:
@@ -200,6 +202,8 @@ def _current_latest(store: Storage, state: ShardState, want: Mapping[str, Any]) 
         info = store.stat(key)
         if info is None or info.size != entry["size"]:
             return None
+        if hashlib.sha256(store.backend.read(key)).hexdigest() != entry["sha256"]:
+            return None  # same size, other bytes: changed in place
     return want
 
 
