@@ -56,14 +56,52 @@ function Emit([string]$s) { [Console]::Out.WriteLine("$(Get-Date -Format HH:mm) 
 # A persistent fault is reported once, not on every poll.
 function EmitOnce([string]$s) { if (-not $reported.ContainsKey($s)) { $reported[$s] = $true; Emit $s } }
 
+# Bounded child run (docs/note N164). This process reads the child's stdout and stderr itself and waits for its exit
+# AND the end of both streams under one deadline. `Start-Process -RedirectStandardOutput` is not used: on Unix
+# PowerShell copies the output into the file asynchronously and `WaitForExit(<ms>)` returns before that copy ends, so a
+# read right after it could find the file empty (CI window 26). The captured text is also written to $OutFile and
+# "$OutFile.err" for diagnostics. Returns @{ error } when the child cannot start, @{ timed_out } past the deadline
+# (the child is killed, as before), else @{ exit; text }. The arguments are joined with spaces, as Start-Process did.
+function Invoke-Bounded([string]$FilePath, [string[]]$Arguments, [string]$OutFile, [int]$TimeoutMs) {
+    $utf8 = New-Object Text.UTF8Encoding $false
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $utf8
+    $psi.StandardErrorEncoding = $utf8
+    try { $p = [Diagnostics.Process]::Start($psi) } catch { return @{ error = $_.Exception.Message } }
+    try {
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $done = $p.WaitForExit($TimeoutMs)
+        if ($done) {
+            $left = [int][Math]::Max(0, $TimeoutMs - $clock.ElapsedMilliseconds)
+            $done = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), $left)
+        }
+        if (-not $done) { try { $p.Kill() } catch {} ; return @{ timed_out = $true } }
+        $text = $outTask.Result
+        try {
+            [IO.File]::WriteAllText($OutFile, $text, $utf8)
+            [IO.File]::WriteAllText("$OutFile.err", $errTask.Result, $utf8)
+        } catch {}
+        return @{ exit = $p.ExitCode; text = $text }
+    } finally {
+        $p.Dispose()
+    }
+}
+
 function Get-CodexStatus($job) {
     # Bounded call: a hung `node status` must surface as an event, never block the loop.
     if (-not $companion) { return @{ state = 'status_unavailable' } }
     $out = Join-Path $state "status-$($job.id).out"
-    $p = Start-Process -FilePath node -ArgumentList @($companion, 'status', $job.id, '--cwd', $job.cwd) `
-        -RedirectStandardOutput $out -RedirectStandardError "$out.err" -NoNewWindow -PassThru
-    if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch {} ; return @{ state = 'status_timeout' } }
-    $text = Get-Content $out -Raw -ErrorAction SilentlyContinue
+    $r = Invoke-Bounded 'node' @($companion, 'status', $job.id, '--cwd', $job.cwd) $out 45000
+    if ($r.error) { return @{ state = 'status_unavailable' } }
+    if ($r.timed_out) { return @{ state = 'status_timeout' } }
+    $text = $r.text
     if ($text -match "$([regex]::Escape($job.id)) \| (\w+)") {
         $log = if ($text -match 'Log: (.+)') { $Matches[1].Trim() } else { $null }
         $phase = if ($text -match 'Phase: (.+)') { $Matches[1].Trim() } else { '' }
@@ -76,12 +114,11 @@ function Get-CliRows {
     # Bounded call: a hung status command must surface as an event, never block the loop. Returns $null on failure.
     if (-not (Test-Path -LiteralPath $Python)) { EmitOnce "EVENT cli_watch_unavailable python not found: $Python"; return $null }
     $out = Join-Path $state 'cli-status.out'
-    $p = Start-Process -FilePath $Python -ArgumentList @('-B', "`"$cliWorker`"", 'status', '--all', '--json') `
-        -RedirectStandardOutput $out -RedirectStandardError "$out.err" -NoNewWindow -PassThru
-    $null = $p.Handle  # Windows PowerShell 5.1: ExitCode reads $null for a -PassThru process unless the handle is cached
-    if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch {} ; EmitOnce 'EVENT cli_status_timeout'; return $null }
-    if ($p.ExitCode -ne 0) { EmitOnce "EVENT cli_status_failed exit=$($p.ExitCode)"; return $null }
-    try { return @(Get-Content -LiteralPath $out -Raw -Encoding UTF8 | ConvertFrom-Json | ForEach-Object { $_ }) } catch { EmitOnce "EVENT cli_status_unreadable $($_.Exception.Message)"; return $null }
+    $r = Invoke-Bounded $Python @('-B', "`"$cliWorker`"", 'status', '--all', '--json') $out 45000
+    if ($r.error) { EmitOnce "EVENT cli_status_failed cannot start: $($r.error)"; return $null }
+    if ($r.timed_out) { EmitOnce 'EVENT cli_status_timeout'; return $null }
+    if ($r.exit -ne 0) { EmitOnce "EVENT cli_status_failed exit=$($r.exit)"; return $null }
+    try { return @($r.text | ConvertFrom-Json | ForEach-Object { $_ }) } catch { EmitOnce "EVENT cli_status_unreadable $($_.Exception.Message)"; return $null }
 }
 
 function Check-Cli {

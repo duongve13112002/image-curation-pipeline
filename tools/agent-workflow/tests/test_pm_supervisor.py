@@ -117,6 +117,40 @@ def test_a_busy_worker_with_an_idle_log_is_reported_stalled_only_past_the_thresh
     assert "stalled" not in out and "HEARTBEAT" in out and "w1=running" in out
 
 
+# Labelled test double of `cli_worker.py status --all --json`: the JSON leaves in two pieces, the second from a
+# grandchild that holds the same stdout and writes after this process has exited, so the output is complete only
+# when the stream ends, later than the child's exit. The grandchild's delay orders the two events; it ends by itself.
+STATUS_DOUBLE = """
+import subprocess, sys
+text = {text!r}
+half = len(text) // 2
+sys.stdout.write(text[:half])
+sys.stdout.flush()
+code = "import sys, time; time.sleep(1.5); sys.stdout.write(sys.argv[1]); sys.stdout.flush()"
+subprocess.Popen([sys.executable, "-c", code, text[half:]], stdout=sys.stdout)
+"""
+
+
+def test_one_poll_reads_the_status_output_only_after_the_stream_ended(tree: Path) -> None:
+    """CI window 26: a single poll must not read the status output before it is complete (N164)."""
+    row = {
+        "name": "w1",
+        "status": "busy",
+        "label": "T1",
+        "launcher_pid": os.getpid(),
+        "launcher_alive": None,
+        "worker_alive": None,
+        "current_log": "001.jsonl",
+        "log_idle_minutes": None,
+    }
+    double = STATUS_DOUBLE.format(text=json.dumps([row]))
+    (tree / "tools" / "agent-workflow" / "cli_worker.py").write_text(double, encoding="utf-8")
+    # max 0: exactly one poll, as in the flaky second run
+    out = finish(start(tree, max_minutes="0"))
+    assert "HEARTBEAT" in out and "w1=running" in out, out
+    assert "cli_status" not in out, out
+
+
 def test_a_worker_that_was_busy_and_is_now_idle_is_reported_finished(tree: Path) -> None:
     write_registry(
         tree, {"w1": worker(status="busy", launcher_pid=os.getpid(), current_log="001.jsonl")}

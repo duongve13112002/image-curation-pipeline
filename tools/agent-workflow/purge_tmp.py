@@ -522,7 +522,12 @@ def _remove_tree(target: Path, expected: list[int] | None = None) -> bool:
     without following links, a link or junction inside is removed as an entry, and paths use the long form. The
     target is held first (on Windows the held handle also blocks its rename or replacement) and its identity is
     compared with `expected` before anything inside is removed. True only when nothing is left; what could not be
-    removed is printed with its path."""
+    removed is printed with its path.
+
+    Residual (accepted, T-FUP-A): the checks read the target by path before it is held, so the held contents may
+    differ from what they saw; and `_identity` is (device, inode), so on ext4 or tmpfs a target deleted and re-created
+    between `_checked_identity` and `open_dir` may reuse the number and pass. The marker's change-time binding
+    (`_marker_stamp`) covers base-temp verification only, not this window."""
     failed: list[str] = []
     try:
         parts = target.parent.relative_to(PROJECT).parts
@@ -572,14 +577,16 @@ class _LedgerCache:
     ledger is written by its worker and never trusted for a deletion (round 1, finding 1): a worker's base temp goes
     only after the PM adopts it. An unreadable ledger verifies nothing (fail closed)."""
 
-    def __init__(self) -> None:
+    def __init__(self, root: Path | None = None) -> None:
+        # `root`: another checkout's ledger, read ONLY by `_archive_reports` to skip reports (never for a deletion)
+        self._root = root
         self._records: list[dict[str, Any]] | None = None
 
     def records(self) -> list[dict[str, Any]]:
         if self._records is None:
             self._records = []
             with contextlib.suppress(OSError):
-                for line in _ledger_path().read_text(encoding="utf-8").splitlines():
+                for line in _ledger_path(self._root).read_text(encoding="utf-8").splitlines():
                     with contextlib.suppress(ValueError):
                         record = json.loads(line)
                         if isinstance(record, dict):
@@ -686,19 +693,30 @@ def _base_temp_problem(target: Path, ledger: _LedgerCache) -> str | None:
     return None if record is not None else problem
 
 
-def _consume(records: list[dict[str, Any]]) -> None:
-    """After a removal: one `removed` line per base temp it took, so its nonce never verifies again."""
+def _consume(records: list[dict[str, Any]]) -> list[str]:
+    """After a removal: one `removed` line per base temp it took, so its nonce never verifies again. Returns one
+    problem line per `removed` line that could not be written (T-FUP-A, re-review P3 e): the caller prints it, goes on
+    with its other targets and exits 1. Such a nonce stays unretired, but the tree is gone and a re-created marker
+    never matches the bound marker stamp, so it cannot verify again either."""
     now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    problems: list[str] = []
     for record in records:
-        _append_ledger(
-            {
-                "schema": MARKER_SCHEMA,
-                "event": "removed",
-                "nonce": record.get("nonce"),
-                "path": record.get("path"),
-                "time": now,
-            }
-        )
+        try:
+            _append_ledger(
+                {
+                    "schema": MARKER_SCHEMA,
+                    "event": "removed",
+                    "nonce": record.get("nonce"),
+                    "path": record.get("path"),
+                    "time": now,
+                }
+            )
+        except OSError as error:
+            problems.append(
+                f"removed {record.get('path')} but its `removed` line was not written to "
+                f"{_ledger_path()}: {error.__class__.__name__}"
+            )
+    return problems
 
 
 def _append_ledger(record: dict[str, Any]) -> None:
@@ -912,6 +930,15 @@ def base_temp_list(raw: str) -> int:
         "links (removed as links, never entered)": [
             r for r in rows if r[0] == "link" and not _under_secrets(r[1])
         ],
+        # A `.git` below the root (T-FUP-A, re-review P3 c): once adopted, the checkout's protected trees and
+        # manifests no longer protect anything, so the PM must see it before giving the digest to `adopt`.
+        "nested checkouts (not protected once adopted)": [
+            r
+            for r in rows
+            if "/" in r[1]
+            and r[1].rpartition("/")[2].casefold() == ".git"
+            and not _under_secrets(r[1])
+        ],
     }
     for title, section in sections.items():
         print(f"{title}: {len(section)}")
@@ -927,16 +954,22 @@ def base_temp_list(raw: str) -> int:
         if len(section) > LISTED_PER_SECTION:
             print(f"  ... {len(section) - LISTED_PER_SECTION} more")
     digest = _listing_digest(target, rows)
-    _append_ledger(
-        {
-            "schema": MARKER_SCHEMA,
-            "event": "listing",
-            "path": str(target),
-            "identity": list(rows[0][4:6]),
-            "listing_sha256": digest,
-            "time": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-        }
-    )
+    try:
+        _append_ledger(
+            {
+                "schema": MARKER_SCHEMA,
+                "event": "listing",
+                "path": str(target),
+                "identity": list(rows[0][4:6]),
+                "listing_sha256": digest,
+                "time": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+        )
+    except OSError as error:  # `adopt` accepts only a logged digest: print none
+        raise SystemExit(
+            f"refusing: the listing line was not written to {_ledger_path()}: {error.__class__.__name__}; "
+            "no digest printed"
+        ) from None
     print(f"listing sha256 {digest}")
     return 0
 
@@ -1009,6 +1042,9 @@ def _archive_reports(worktree: Path, problems: list[str] | None = None) -> int:
         return 0
     target_root = ARCHIVE / worktree.name
     ledger = _LedgerCache()
+    # A base temp the worker marked in its own ledger is skipped too (T-FUP-A, re-review P3 d). Archive only: skipping
+    # reports never removes anything, and deletion still trusts the PM ledger alone (`_refusal`).
+    own = _LedgerCache(worktree)
     for root, dirs, files in _walk(tmp, problems):
         # Skip credentials, mutant copies and basetemps (named or marked); reports live at shallow levels.
         dirs[:] = [
@@ -1018,6 +1054,7 @@ def _archive_reports(worktree: Path, problems: list[str] | None = None) -> int:
             and "mutant" not in d
             and not d.startswith(("mypy", "pytest", "tests"))
             and _base_temp_problem(Path(root) / d, ledger) is not None
+            and _base_temp_problem(Path(root) / d, own) is not None
         ]
         for name in files:
             source = Path(root) / name
@@ -1089,13 +1126,17 @@ def archive_remove(paths: list[str]) -> int:
             refused += 1
             continue
         # Same removal path as the purge commands: a junction is removed as a link, never followed.
+        unrecorded: list[str] = []
         if _remove(str(worktree), identity):
-            _consume(verified)
+            unrecorded = _consume(verified)
             state = "removed (link only)" if is_link else "removed"
         else:
             state = "left partially"
             refused += 1
         print(f"{worktree.name}: archived {archived} reports, {state}, ~{before / 2**30:.2f} GB")
+        for line in unrecorded:
+            print(f"  {line}")
+        refused += 1 if unrecorded else 0
     return refused
 
 
@@ -1145,9 +1186,12 @@ def purge_children(directory: str, patterns: list[str], problems: list[str] | No
             print(f"  kept {child.name} ({'link' if is_link else 'left partially'})")
             kept += 1
             continue
-        _consume(verified)
+        unrecorded = _consume(verified)
         freed += size
         print(f"  removed {child.name} ({size / 2**30:.2f} GB){' (link only)' if is_link else ''}")
+        for line in unrecorded:
+            print(f"  {line}")
+        problems.extend(unrecorded)
     print(f"{parent}: freed ~{freed / 2**30:.2f} GB")
     return kept
 
@@ -1189,7 +1233,10 @@ def purge_older(directory: str, hours: float, problems: list[str] | None = None)
             print(f"  refused {child.name}: {reason}")
             refused += 1
         elif _remove(str(child), identity):
-            _consume(verified)
+            unrecorded = _consume(verified)
+            for line in unrecorded:
+                print(f"  {line}")
+            problems.extend(unrecorded)
             removed += 1
         else:
             print(f"  kept {child.name} (could not remove: link or left partially)")
