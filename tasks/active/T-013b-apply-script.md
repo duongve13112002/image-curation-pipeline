@@ -78,7 +78,7 @@ Finish checks map one to one to the Done check of the brief.
 | Manifest `config_hash` scope | `src/curation/decision/settings.py:43,95`, `profile/config.py:128` | raw | hash of the whole canonical profile, so `apply.*` changes it | source-verified |
 | `StorageDecisionInputs` for check (d) in the command | `src/curation/decision/inputs.py:156-235` | raw | needs `ConceptsSettings` and the relations provider; the relations enter the global digest, so the command cannot build it faithfully (T-013a) | source-verified |
 | Containment helpers | `src/curation/fspath.py`, `profile/paths.py:59-126`, `profile/rules.py:875-912` | raw | `resolve`/`is_under`/`is_nested` on plain forms; `paths_contained` already refuses writable paths in input roots | source-verified |
-| `os.link`/`os.rename`/`os.replace`/`shutil.copy2`/`msvcrt.locking` | CPython 3.12.10 docstrings and dev-machine experiment, [N165](../../docs/note/N165-python-no-clobber-file-operations.md) | raw | link and Windows rename refuse an existing target; replace and copy2 overwrite; POSIX claims are assumptions covered by the Linux CI run | source-verified, experiment, assumption |
+| `os.link`/`os.rename`/`os.replace`/`shutil.copy2`/`msvcrt.locking` | CPython 3.12.10 docstrings and dev-machine experiment, [N168](../../docs/note/N168-python-no-clobber-file-operations.md) | raw | link and Windows rename refuse an existing target; replace and copy2 overwrite; POSIX claims are assumptions covered by the Linux CI run | source-verified, experiment, assumption |
 | Worker bound from the profile | `src/curation/flags/settings.py:97` | raw | `"auto"` resolves to `os.cpu_count() or 1` | source-verified |
 
 ### Configuration audit
@@ -115,7 +115,7 @@ PM approval 2026-11-13: Q1 to Q5 approved as proposed (Q5 tightened: a row witho
    Next: naming and plan property tests, settings override/refusal, kill-and-resume subprocess, path hazards; profile tests; docs.
 4. Tests added: `test_apply_plan.py` (names, plan, two Hypothesis properties), `test_apply_settings.py`, `test_apply_paths.py`, `test_apply_kill.py` + `kill_child.py`, `test_apply_cli.py`. The plan property found quarantine paths differing only in case → collision suffix extended to quarantine destinations (`plan.py`).
    Next: profile cases, schema, docs, lint, mutants.
-5. `apply.chunk_ops` in profile OVERRIDES/REFUSALS; `profile.v0` regenerated; docs (`execution.md`, `S9-export.md`, `contracts/README.md`, `implementation-notes.md`, N165) updated; 3 more tests for mutant gaps; 10/10 mutants killed; lint clean.
+5. `apply.chunk_ops` in profile OVERRIDES/REFUSALS; `profile.v0` regenerated; docs (`execution.md`, `S9-export.md`, `contracts/README.md`, `implementation-notes.md`, N168, then numbered N165) updated; 3 more tests for mutant gaps; 10/10 mutants killed; lint clean.
    Next: handoff.
 
 ## Completion report
@@ -133,9 +133,80 @@ PM approval 2026-11-13: Q1 to Q5 approved as proposed (Q5 tightened: a row witho
 - **Cleanup (rule slip, reported):** `.tmp/T-013b` was removed with `rm -rf` while it still held five test-made junctions; every target (`outside`, `in/a`, `elsewhere`) lay inside the same pytest temp root, so nothing outside the scratch could be touched. The path tests should end by removing their junctions (`os.rmdir` on the link) before teardown; not changed here.
 - **Noticed, not done:** the CI step for `tests/apply` (PM); undo for kept rows moved in `move` mode (not requested); the composition root building `S8Check` for the command (T-013a).
 
+### Fix round 1
+
+Review: `.tmp/r013b/review.md` (Codex, FAIL, F1-F8). Plan written before edits (S31: root cause and class sweep first).
+
+**Root-cause classes and sweep.**
+- A. Destructive or creating action decided by a path name rather than proven identity/containment: F1 (source removed after a size check), F3 (undo endpoints checked lexically), F6 (`ensure_dir` creates before checking), F7 (`.part` removed by name), F8 (`--plan` joined unchecked). Sweep: every `fsops.remove`/`remove_if_exists`, `os.makedirs`/`ensure_dir`, `hard_link`, `publish`, `copy_to_part`, journal writes and the lock's `makedirs` in `execute.py`, `undo.py`, `journal.py`, `lock.py`.
+- B. Published metadata trusted without binding to the commit: F4. Sweep: every `latest.json` field `currency.py` reads (manifests map, files checksums, attempt, stage hash, input digest).
+- C. Effects done before they are journalled: F2. Sweep: execute chunks (move, quarantine, delete) and undo chunks.
+- D. Dry-run side effects: F5. Sweep: CLI `Storage.open`/`close`; undo dry run takes the lock (writes the lock file).
+
+**Fix design (fail closed).**
+- F4: `latest.json` must equal the document S9 derives from the committed `export/all` state (new public `curation.export.run.expected_latest`, reason: the reader gap the review found; report read through `read_listed`, so checked against the state); manifest bytes are checked against that bound entry.
+- F1: hash the source before acting (must equal `content_id`, or becomes the reference when null); before removing it, rename it to a private tomb in its directory, re-hash the tomb against the reference and re-hash every destination; remove only on match, otherwise rename back (no clobber) and report `source_changed`.
+- F7 + F2: before a chunk acts, an intent segment (Arrow, atomic) lists each operation and the unique per-attempt temp and tomb names it may create; resume removes only temp files named by an intent, restores a leftover tomb to its source path (no clobber); temp names carry a random token and are opened `xb`, never pre-deleted. Undo refuses while any intent lacks an outcome record (rerun `run --execute` first).
+- F3 + F6 + F8: one `fsops.check_under(path, root)` (lexically under, no link or junction in any existing component below the root, resolved parent inside the resolved root) used before every action; `ensure_dir` validates existing ancestors and creates one level at a time, re-checking each; `--plan` accepts only `sha256:<64 hex>` or `<64 hex>`, and the derived directory is checked under `apply.journal`.
+- F5: the command never opens `Storage` (dry run or execute): it reads `latest.json`, the state and the manifests through `apply.readonly.ReadOnlyExport` over the posix backend (no probe, no record, no scratch); `--run-id` is dropped (nothing names a storage run any more); an object-store data root is refused by the command (limit, PM decision pending); the library still accepts a `Storage` (check d needs it). Undo dry run takes no lock.
+- Unsafe paths become `conflict` (`unsafe_path: ...`), not retried OS errors. Journal layout changes, so `CODE_VERSION` becomes `apply.v2`.
+
+**Fixes made.**
+- `fsops`: `UnsafePath`; `check_under` (lexical, no link/junction in any existing component below the root, resolved inside); `ensure_dir` checks each level before creating the next; `remove_verified` (rename to the attempt's tomb, re-hash, delete or rename back without clobber); `remove_if_exists` deleted (nothing is removed by name).
+- `journal`: `token` in outcome records; `INTENT_SCHEMA` and `intents/`; strict `plan_hex` (fullmatch `(sha256:)?[0-9a-f]{64}`); `make_dirs` (journal directories through `ensure_dir`, an unsafe one is `ApplyRefused`); `write_atomic` no longer creates directories.
+- `recover.py` (new): attempts with a 64-bit random token in every `.part` and tomb name; `reconcile` removes only intent-named parts, restores tombs (no clobber, `tomb_kept` otherwise), closes each intent with a `failed` record; a failed clean-up keeps the intent open.
+- `execute`: the source hash must equal `content_id` before anything; existing destinations must hold those bytes; before removal every destination is re-hashed and the source goes through `remove_verified`; intents written before each chunk; reconcile before pending chunks; an unsafe path is a `conflict` (`unsafe_path: ...`); a dry run creates only the plan directory (no `intents/`/`segments/`).
+- `undo`: refused while an apply intent is unreconciled; both endpoints `check_under`; restore through `remove_verified`; intents and outcomes under `undo/intents`, `undo/segments`; dry run takes no lock.
+- `currency`: `latest.json` must equal `expected_latest(store, state)`, then check (b); (d) needs a `Storage`.
+- `export/run.py`: public `expected_latest` (the binder S9 itself uses for `latest.json`).
+- `readonly.py` (new) and `__main__`: the command reads through `ReadOnlyExport` (posix data root only, refused otherwise); `--run-id` removed.
+- `lock`: a lock file that is a link is refused. `plan.CODE_VERSION` `apply.v2`; report layouts `.v2`.
+
+**Regression tests (each fails on d2b2117, passes now).** Shown failing on a scratch copy of `src` with the d2b2117 `curation/apply/*` and `export/run.py` (`-o pythonpath=.tmp/T-013b/old/src`):
+
+| Finding | Test | Failure on d2b2117 |
+| --- | --- | --- |
+| F1 | `test_apply_fix_round1::test_a_same_size_changed_source_is_never_removed_even_if_destinations_hold_the_old_bytes[move,copy]` | `assert {} == {... source_changed}` (sources removed/accepted) |
+| F2 | `::test_undo_refuses_an_interrupted_apply_until_execute_reconciles_it` | `DID NOT RAISE ApplyRefused` |
+| F3 | `::test_undo_never_follows_a_link_below_the_quarantine_root` | `assert {} == {'dogs/3.jpg': unsafe_path}` |
+| F4 | `::test_an_altered_manifest_with_a_matching_altered_latest_json_is_refused` | `DID NOT RAISE ApplyRefused` |
+| F5 | `test_apply_cli::test_the_command_writes_nothing_under_the_data_root_but_the_journal_and_its_outputs[False,True]` | with `--run-id` added (scratch wrapper): `registry/probes/cli1`, `registry/storage/cli1` appear |
+| F6 | `::test_ensure_dir_creates_nothing_through_a_link`, `::test_a_journal_plan_directory_that_is_a_link_is_refused` | `assert [foreign/sub] == []`; `DID NOT RAISE ApplyRefused` |
+| F7 | `test_apply_run::test_a_lost_journal_resumes_from_identical_destinations_and_keeps_a_foreign_part[lost0,lost1]` | the foreign `.{op_id}.0.part` was deleted (`FileNotFoundError` reading it) |
+| F8 | `::test_undo_refuses_a_plan_that_is_not_a_plan_id[7 cases]` | absolute path: `DID NOT RAISE`; others: other message or `FileNotFoundError` on `journal/plan.parquet` |
+
+Unit tests of the new helpers: `test_apply_recover.py` (link inside the root, reconcile, `tomb_kept`, `ReadOnlyExport` refusals, `remove_verified`). Updated: path tests expect `conflict unsafe_path`; `kill_child` wraps `_do_op(op, attempt, settings)`; CLI tests drop `--run-id`; the dry-run test still sees only `plan.parquet` and `plan_report.json`.
+
+**Mutants** (scratch copy, `.tmp/T-013b/mutants.py`; unmutated baseline: 18 passed): 10/10 killed: M1 source-hash check dropped (F1), M2 `remove_verified` ignores the hash, M3 `unfinished` inverted (F2), M4 undo gate dropped (F2), M5 `check_under` link test dropped (F3), M6 `makedirs` before checks (F6), M7 latest binding dropped (F4), M8 plan id `search` not `fullmatch` (F8), M9 reconcile keeps intent-named parts (F7), M10 command opens `Storage` (F5).
+
+**Checks on the final bytes** (`test_slot.py`, `-n 2`): `tests/apply` 109 passed, 1 skipped (file symlink: WinError 1314, not_run here); `test_apply_recover.py` rerun after an import sort: 5 passed; `tests/export` 110 passed; `tests/profile` four suites (`test_validation`, `test_config_key_effect`, `test_examples_and_modes`, `test_schema_export`): 970 passed in 1016.68 s. `ruff check src tests`: All checks passed; `ruff format --check src tests`: 433 files already formatted; `mypy`: no issues in 388 source files; schema `--check` exit 0.
+
+**Audit delta.** No profile key added, removed or re-hashed (configs sweep and pin suites not run: not triggered). Command: `--run-id` removed (CLI argument, not a profile value). `ReadOnlyExport` reads the existing validated `storage.backend`, `storage.data_root`, `storage.posix` (`StorageSettings.from_config`); refusal tests: object-store and missing data root (`test_apply_recover`). New literals: `_TOKEN = 16` hex digits (protocol-bound), `_PLAN_ID` regex (protocol-bound), `apply.v2`, `apply_report.v2`, `apply_undo_report.v2` (artifact-bound), `.part`/`.tomb` suffixes (protocol-bound).
+
+**Docs.** `docs/execution.md` (command, check c, safety, resume), `contracts/README.md` (intents, tokens, v2), `docs/implementation-notes.md` (round 1, command limit, known limits revised), N165 renumbered to `docs/note/N168-python-no-clobber-file-operations.md` (junction fact added) with its README row. **Open:** the tracked file `docs/note/N165-python-no-clobber-file-operations.md` still exists: the worker guard blocks deleting a tracked file from the shell, so the PM must `git rm` it.
+
 ## Handoff
 
-- **Current status:** built and self-checked; ready for the two reviews.
-- **What was already done:** everything in Steps 1-5; the scratch tree removed.
-- **What the next agent must do:** review `src/curation/apply/` (focus: `execute._place`, `fsops.publish`, `currency.check_current`, `plan.build_plan`), the profile read map change and the docs; the PM adds the CI step and records Q1-Q5 and the `config_hash` deviation as PM decisions pending user review.
-- **What must not be repeated:** the Step 0 research; re-running the mutants or the unchanged test trees on the same bytes; running `--execute` on real data.
+- **Current status:** fix round 1 done (F1-F8 fixed, fail closed); ready for the delta re-review.
+- **What was already done:** Steps 1-5; fix round 1 (fixes, F1-F8 regressions proven failing on d2b2117, 10/10 mutants, docs, N168); scratch removed.
+- **What the next agent must do:** re-review the round 1 delta (`fsops`, `journal`, `recover`, `readonly`, `currency`, `execute`, `undo`, `__main__`, `export/run.expected_latest`, tests, docs); the PM runs `git rm docs/note/N165-python-no-clobber-file-operations.md` and records the `ReadOnlyExport` posix-only limit and the `--run-id` removal as PM decisions pending user review.
+- **What must not be repeated:** the Step 0 research; the round 0 design for removal by name or size; re-running the mutants or the unchanged test trees on the same bytes; running `--execute` on real data.
+
+## AUTO PROGRESS 2026-11-13T03:08:46+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b):
+  - `## t013b`
+  - `M src/curation/apply/__main__.py`
+  - `M src/curation/apply/currency.py`
+  - `M src/curation/apply/execute.py`
+  - `M src/curation/apply/fsops.py`
+  - `M src/curation/apply/journal.py`
+  - `M src/curation/apply/lock.py`
+  - `M src/curation/apply/plan.py`
+  - `M src/curation/apply/undo.py`
+  - `M src/curation/export/run.py`
+  - `M tasks/active/T-013b-apply-script.md`
+  - `?? src/curation/apply/readonly.py`
+  - `?? src/curation/apply/recover.py`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\__main__.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\tasks\active\T-013b-apply-script.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\plan.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\lock.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\undo.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\execute.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\recover.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\currency.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\readonly.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\export\run.py`
+- last assistant text: Lock hardening (refuse a lock file that is a link), plan code version bump, then the CLI.

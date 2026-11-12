@@ -28,8 +28,8 @@ def main() -> None:
     settings = ApplySettings.from_values(json.loads(values_file.read_text("utf-8")), project_root=root)
     real = ex._do_op
 
-    def slowed(op, s):  # type: ignore[no-untyped-def]  # TEST DOUBLE wrapper around the real operation
-        rec = real(op, s)
+    def slowed(op, attempt, s):  # type: ignore[no-untyped-def]  # TEST DOUBLE wrapper around the real operation
+        rec = real(op, attempt, s)
         with open(progress, "a", encoding="utf-8") as fh:
             fh.write(op.op_id + "\n")
         time.sleep(PAUSE_S)

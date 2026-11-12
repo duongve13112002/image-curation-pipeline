@@ -9,7 +9,9 @@ import pytest
 from apply_helpers import make_world, snapshot
 from test_apply_run import _expected_out
 
+from curation.apply import ApplySettings
 from curation.apply.__main__ import main
+from curation.profile import load_profile
 from profile_helpers import make_root, ready_data, set_path, write_profile
 
 
@@ -33,7 +35,46 @@ def _profile(root: Path, **changes: object) -> Path:
 
 
 def _args(root: Path, profile: Path, *rest: str) -> list[str]:
-    return ["--profile", str(profile), "--project-root", str(root), "--run-id", "cli1", *rest]
+    return ["--profile", str(profile), "--project-root", str(root), *rest]
+
+
+def _tree(base: Path, skip: Path) -> dict[str, bytes | None]:
+    """Every path under `base` outside `skip` (directories as None, files with their bytes)."""
+    return {
+        str(p): (p.read_bytes() if p.is_file() else None)
+        for p in sorted(base.rglob("*"))
+        if p != skip and skip not in p.parents
+    }
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_the_command_writes_nothing_under_the_data_root_but_the_journal_and_its_outputs(
+    root: Path, execute: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # F5: the command reads the export through `ReadOnlyExport`; it never opens the storage layer, so no probe,
+    # registry or run record is written (round 0 called `Storage.open`, which wrote them even on a dry run)
+    make_root(root)
+    make_world(root)
+    profile = _profile(root)
+    root_r = root.resolve()
+    settings = ApplySettings.from_config(
+        load_profile(profile, project_root=root_r, mode="apply"), project_root=root_r
+    )
+    skip_out = {settings.journal, settings.output_root, settings.quarantine_root}
+    data = root_r / "data"
+
+    def tree() -> dict[str, bytes | None]:
+        out = _tree(data, settings.journal)
+        return {
+            k: v for k, v in out.items() if not any(Path(k) == s or s in Path(k).parents for s in skip_out)
+        }
+
+    before = tree()
+    rest = ("--execute",) if execute else ()
+    assert main(["run", *_args(root, profile, *rest)]) == 0, capsys.readouterr()
+    assert tree() == before
+    if not execute:
+        assert not settings.output_root.exists() and not settings.quarantine_root.exists()
 
 
 def test_the_command_plans_executes_and_undoes(root: Path, capsys: pytest.CaptureFixture[str]) -> None:

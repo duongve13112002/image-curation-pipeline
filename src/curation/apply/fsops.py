@@ -77,13 +77,65 @@ def hash_file(path: Path) -> tuple[str, int]:
     return "sha256:" + h.hexdigest(), n
 
 
+class UnsafePath(ValueError):
+    """A path that leaves its root, or passes through a link or junction below it: nothing was done there."""
+
+
+def _below(path: Path, root: Path) -> tuple[str, ...]:
+    if not fspath.is_under(path, root):
+        raise UnsafePath(f"{path} is not below {root}")
+    return Path(fspath.plain(path)).relative_to(fspath.plain(root)).parts
+
+
+def check_under(path: Path, root: Path) -> None:
+    """Refuse `path` unless it is lexically below `root`, no existing component below `root` (the leaf included) is a
+    link, junction or other reparse point, and its resolved location is inside the resolved root. Checked at use,
+    before every action; the root itself may be reached through a link (the profile compares resolved roots)."""
+    cur = root
+    for part in _below(path, root):
+        cur = cur / part
+        if not lexists(cur):
+            break
+        if is_link(cur):
+            raise UnsafePath(f"{cur} is a link or junction")
+    if not fspath.is_under(fspath.resolve(path), fspath.resolve(root)):
+        raise UnsafePath(f"{path} resolves (links included) outside {root}")
+
+
 def ensure_dir(directory: Path, root: Path) -> None:
-    """Create `directory` (and parents) and check that it resolves, links included, inside `root`."""
-    if not fspath.is_under(directory, root):
-        raise OSError(f"{directory} is not below {root}")
-    os.makedirs(native(directory), exist_ok=True)
+    """Create `directory` below `root` one level at a time. Every existing component is checked (a directory, not a
+    link) before anything below it is created, and each created level is checked again, so nothing is ever created
+    through a link or junction. Residual race: a component replaced by a link between its check and the next
+    `mkdir`; the final resolved check refuses the result, but the one directory made there stays."""
+    parts = _below(directory, root)
+    os.makedirs(native(root), exist_ok=True)
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if not lexists(cur):
+            try:
+                os.mkdir(native(cur))
+            except FileExistsError:
+                pass
+        if is_link(cur) or not os.path.isdir(native(cur)):
+            raise UnsafePath(f"{cur} is a link, a junction or not a directory")
     if not fspath.is_under(fspath.resolve(directory), fspath.resolve(root)):
-        raise OSError(f"{directory} resolves (links included) outside {root}")
+        raise UnsafePath(f"{directory} resolves (links included) outside {root}")
+
+
+def remove_verified(path: Path, tomb: Path, expect: str) -> bool:
+    """Remove `path` only if its bytes still hash to `expect`. The file is first renamed to `tomb` (a name of this
+    attempt, journalled before, in the same directory), so a writer that recreates `path` meanwhile never loses its
+    file, then hashed and deleted. On a mismatch it is renamed back without clobbering and False is returned; if
+    `path` was recreated meanwhile the tomb stays (its name is in the intent journal) and `UnsafePath` is raised."""
+    os.rename(native(path), native(tomb))
+    sha, _ = hash_file(tomb)
+    if sha == expect:
+        remove(tomb)
+        return True
+    if not publish(tomb, path):
+        raise UnsafePath(f"{path} was recreated while being removed; the changed file is kept as {tomb}")
+    return False
 
 
 def copy_to_part(src: Path, part: Path) -> tuple[str, int]:
@@ -104,13 +156,6 @@ def copy_to_part(src: Path, part: Path) -> tuple[str, int]:
 
 def remove(path: Path) -> None:
     os.unlink(native(path))
-
-
-def remove_if_exists(path: Path) -> None:
-    try:
-        os.unlink(native(path))
-    except FileNotFoundError:
-        pass
 
 
 def hard_link(src: Path, dst: Path) -> str:

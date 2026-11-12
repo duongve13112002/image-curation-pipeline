@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import ApplyLocked
-from .fsops import native
+from .fsops import is_link, native
 
 LOCK_FILE = "apply.lock"
 
@@ -23,6 +23,10 @@ LOCK_FILE = "apply.lock"
 def journal_lock(journal: Path) -> Iterator[None]:
     os.makedirs(native(journal), exist_ok=True)
     path = journal / LOCK_FILE
+    if is_link(path):
+        raise ApplyLocked(
+            f"{path} is a link or junction; remove it (the apply script never opens a lock through one)"
+        )
     fd = os.open(native(path), os.O_RDWR | os.O_CREAT, 0o644)
     try:
         try:

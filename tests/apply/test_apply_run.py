@@ -88,18 +88,27 @@ def test_a_rerun_is_a_resume_that_changes_nothing(root: Path) -> None:
     assert {p: Path(p).stat().st_mtime_ns for p in snapshot(root / "out", root / "quar")} == tree
 
 
-def test_a_lost_journal_resumes_from_identical_destinations_and_removes_stale_parts(root: Path) -> None:
+@pytest.mark.parametrize(
+    "lost", [("segments",), ("segments", "intents")]
+)  # journal.SEGMENTS, journal.INTENTS
+def test_a_lost_journal_resumes_from_identical_destinations_and_keeps_a_foreign_part(
+    root: Path, lost: tuple[str, ...]
+) -> None:
     w = make_world(root)
     first = run_apply(w.store, apply_settings(root), execute=True)
-    for seg in (first.directory / SEGMENTS).iterdir():
-        seg.unlink()  # a kill after the file operations, before any segment was written
+    for sub in lost:
+        for seg in (first.directory / sub).iterdir():
+            seg.unlink()  # a kill after the file operations, before any outcome segment was written
     dest = root / "out" / "Dog" / "1.jpg"
     op = next(o for o in first.plan.ops if o.relative_path == "dogs/1.jpg")
-    stale = dest.parent / f".{op.op_id}.0.part"
-    stale.write_bytes(b"half")
+    # F7: a file with the deterministic name the round-0 code used (`.{op_id}.0.part`) is not proven ours by any
+    # intent of this journal, so it is kept, whoever wrote it
+    foreign = dest.parent / f".{op.op_id}.0.part"
+    foreign.write_bytes(b"someone's file")
     again = run_apply(w.store, apply_settings(root), execute=True)
     assert again.counts["done"] == 9 and again.counts["conflict"] == 0, again.text()
-    assert not stale.exists()
+    assert foreign.read_bytes() == b"someone's file"
+    foreign.unlink()
     assert snapshot(root / "out") == _expected_out(root)
     assert snapshot(root / "quar") == _expected_quarantine(root, first.plan.apply_run_id)
 

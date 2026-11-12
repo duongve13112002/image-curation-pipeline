@@ -185,6 +185,14 @@ def _latest_doc(state: ShardState, report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def expected_latest(store: Any, state: ShardState) -> dict[str, Any]:
+    """The `latest.json` document the committed S9 shard `state` publishes (its report read through `read_listed`, so
+    checked against the state). The apply script requires the published `latest.json` to equal it (T-013b F4), which
+    binds every published manifest key, size and sha256 to the committed file entries. `store` needs only `read_listed`
+    (a `Storage` or the apply script's read-only reader)."""
+    return _latest_doc(state, _report_of(store, state))
+
+
 def _current_latest(store: Storage, state: ShardState, want: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """The `latest.json` in force when it names exactly this commit and every published file it lists exists with the
     size and SHA-256 of its state entry; otherwise None (publishing is missing, partial, altered in place or of another

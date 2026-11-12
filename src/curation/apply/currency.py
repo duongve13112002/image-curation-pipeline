@@ -2,7 +2,8 @@
 
 (a) the manifest bytes have the size and sha256 that `exports/latest.json` lists for the source;
 (b) `latest.json`'s stage hash is the S9 stage hash of the current profile's export block;
-(c) the committed `export/all` state names the attempt, stage hash and input digest of `latest.json`;
+(c) `latest.json` equals the document S9 derives from the committed `export/all` state (`expected_latest`): attempt,
+    hashes, every manifest key and every published size and sha256 are bound to the committed file entries (F4);
 (d) when the caller passes the S8 settings and inputs, the current committed `decisions` shards hash to
     `latest.json`'s input digest (`committed_shards` + `input_digest`, the functions S9 itself uses).
 Delete mode refuses to run without (d). The manifest is read only through `curation.export.read_manifest`.
@@ -18,7 +19,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import pyarrow as pa
 
@@ -26,8 +27,9 @@ from curation.decision import DecisionInputs, DecisionNotRun, DecisionSettings
 from curation.decision.run import committed_shards
 from curation.export import LATEST_KEY, read_manifest
 from curation.export.errors import ManifestError
-from curation.export.run import LATEST_LAYOUT, SHARD, STAGE, input_digest
-from curation.storage import Storage
+from curation.export.run import LATEST_LAYOUT, SHARD, STAGE, expected_latest, input_digest
+from curation.storage import ObjectInfo, ShardState, Storage
+from curation.storage.errors import StorageError
 
 from .errors import ApplyRefused
 from .settings import ApplySettings
@@ -53,7 +55,20 @@ class CurrentExport:
     run_ids: dict[str, list[str]] = field(default_factory=dict)
 
 
-def _read_latest(store: Storage) -> Mapping[str, Any]:
+class ExportStore(Protocol):
+    """What the checks read: a `Storage`, or the command's `readonly.ReadOnlyExport` (no probes, no records)."""
+
+    @property
+    def backend(self) -> Any: ...
+
+    def stat(self, key: str) -> ObjectInfo | None: ...
+
+    def read_state(self, stage: str, shard: str) -> ShardState | None: ...
+
+    def read_listed(self, state: ShardState, key: str) -> bytes: ...
+
+
+def _read_latest(store: ExportStore) -> Mapping[str, Any]:
     if store.stat(LATEST_KEY) is None:
         raise ApplyRefused(f"no {LATEST_KEY} under the data root: no S9 export exists; run `decide` first")
     try:
@@ -66,7 +81,7 @@ def _read_latest(store: Storage) -> Mapping[str, Any]:
 
 
 def check_current(
-    store: Storage,
+    store: ExportStore,
     settings: ApplySettings,
     *,
     source_ids: Sequence[str] | None = None,
@@ -77,24 +92,32 @@ def check_current(
     must be byte-equal to the manifest `latest.json` lists for one source; it then selects that source."""
     latest = _read_latest(store)
     checks: dict[str, str] = {}
-    if latest.get("stage_hash") != settings.export.stage_hash:
-        raise ApplyRefused(
-            "the export block of the profile changed since S9 built the published manifests "
-            f"(latest.json stage hash {latest.get('stage_hash')!r}, profile {settings.export.stage_hash!r}); {_REBUILD}"
-        )
-    checks["b_export_stage_hash"] = "passed"
     state = store.read_state(STAGE, SHARD)
-    if state is None or (state.attempt_id, state.stage_hash, state.input_digest) != (
-        latest.get("attempt_id"),
-        latest.get("stage_hash"),
-        latest.get("input_digest"),
-    ):
+    if state is None:
+        raise ApplyRefused(f"there is no committed S9 shard ({STAGE}/{SHARD}); {_REBUILD}")
+    try:
+        want = expected_latest(
+            store, state
+        )  # the report is read through `read_listed`: checked against the state
+    except StorageError as exc:
+        raise ApplyRefused(f"the committed S9 shard cannot be read back ({exc}); {_REBUILD}") from exc
+    if latest != want:
+        # binds attempt, stage hash, input digest, every manifest key and every published size and sha256 to the
+        # committed file entries (F4): an altered manifest with an altered checksum in latest.json is refused here
         raise ApplyRefused(
-            f"{LATEST_KEY} does not name the committed S9 shard ({STAGE}/{SHARD}); a newer or interrupted S9 run "
-            f"left them apart; {_REBUILD}"
+            f"{LATEST_KEY} does not name the committed S9 shard ({STAGE}/{SHARD}) exactly (attempt, hashes or the "
+            f"size and sha256 of a published file differ from the state); {_REBUILD}"
         )
     checks["c_committed_shard"] = "passed"
+    if state.stage_hash != settings.export.stage_hash:
+        raise ApplyRefused(
+            "the export block of the profile changed since S9 built the published manifests "
+            f"(committed stage hash {state.stage_hash!r}, profile {settings.export.stage_hash!r}); {_REBUILD}"
+        )
+    checks["b_export_stage_hash"] = "passed"
     if s8 is not None:
+        if not isinstance(store, Storage):
+            raise ApplyRefused("check (d) needs the storage layer (`Storage`), not a read-only view")
         try:
             digest = input_digest(committed_shards(store, s8.settings, s8.inputs))
         except DecisionNotRun as exc:

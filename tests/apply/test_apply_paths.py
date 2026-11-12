@@ -16,6 +16,7 @@ from test_apply_run import _expected_out, _expected_quarantine
 from curation.apply import fsops, run_apply
 from curation.apply.execute import _do_op
 from curation.apply.plan import Op
+from curation.apply.recover import new_attempt
 
 _dir_link = dir_link
 
@@ -28,8 +29,8 @@ def test_a_destination_folder_that_is_a_link_leaving_the_output_root_is_never_wr
     _dir_link(root / "out" / "Dog", outside)
     result = run_apply(w.store, apply_settings(root, **{"apply.mode": "move"}), execute=True)
     (problem,) = result.problems
-    assert problem["relative_path"] == "dogs/1.jpg" and problem["status"] == "failed"
-    assert "outside" in problem["detail"]
+    assert problem["relative_path"] == "dogs/1.jpg" and problem["status"] == "conflict"
+    assert problem["detail"].startswith("unsafe_path:") and "link or junction" in problem["detail"]
     assert list(outside.iterdir()) == []
     assert (root / "in" / "a" / "dogs" / "1.jpg").read_bytes() == file_bytes("a", "dogs/1.jpg")
 
@@ -40,12 +41,8 @@ def test_a_source_below_a_link_leaving_the_input_root_is_not_touched(root: Path)
     shutil.move(str(root / "in" / "a" / "dogs"), str(elsewhere))
     _dir_link(root / "in" / "a" / "dogs", elsewhere)
     result = run_apply(w.store, apply_settings(root, **{"apply.mode": "move"}), execute=True)
-    details = {p["relative_path"]: p["detail"] for p in result.problems}
-    assert details == {
-        "dogs/1.jpg": "source_outside_input_root",
-        "dogs/2.jpg": "source_outside_input_root",
-        "dogs/3.jpg": "source_outside_input_root",
-    }
+    details = {p["relative_path"]: (p["status"], p["detail"].split(":", 1)[0]) for p in result.problems}
+    assert details == {rel: ("conflict", "unsafe_path") for rel in ("dogs/1.jpg", "dogs/2.jpg", "dogs/3.jpg")}
     assert sorted(p.name for p in elsewhere.iterdir()) == ["1.jpg", "2.jpg", "3.jpg"]
 
 
@@ -59,8 +56,8 @@ def test_a_source_that_is_a_file_link_is_not_touched(root: Path) -> None:
     except OSError as exc:
         pytest.skip(f"not_run: this account cannot create a file symlink ({exc})")
     result = run_apply(w.store, apply_settings(root, **{"apply.mode": "move"}), execute=True)
-    details = {p["relative_path"]: p["detail"] for p in result.problems}
-    assert details == {"dogs/1.jpg": "source_is_link_or_not_a_file"}
+    details = {p["relative_path"]: p["detail"].split(":", 1)[0] for p in result.problems}
+    assert details == {"dogs/1.jpg": "unsafe_path"}
     assert os.path.islink(target) and real.read_bytes() == file_bytes("a", "dogs/1.jpg")
 
 
@@ -127,6 +124,6 @@ def test_a_path_longer_than_260_characters_is_copied_and_moved(root: Path) -> No
     dest = s.output_root.joinpath("t" * 60, "u" * 60, "v" * 60, "w" * 60, "file.jpg")
     assert len(str(dest)) > 260 and len(str(src)) > 260
     op = Op("op1", "a", "/".join([*deep, "file.jpg"]), "move", src, (dest,), ("t",), sha)
-    rec = _do_op(op, s)
+    rec = _do_op(op, new_attempt(op.op_id, op.destinations, src, removes_source=True), s)
     assert rec["status"] == "done", rec
     assert not fsops.lexists(src) and fsops.hash_file(dest)[0] == sha
