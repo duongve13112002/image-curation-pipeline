@@ -61,3 +61,13 @@ opencv-python-headless==5.0.0.93
 # `packaging` is its second dependency (pure Python).
 faiss-cpu==1.16.0
 packaging==26.3
+
+# S2c second NSFW model (T-008c, docs/note/N158): the `onnx_detector` adapter runs the pinned NudeNet ONNX file with the CPU build of
+# onnxruntime (MIT). PyPI JSON of 1.31.1 (2026-11-12, documented): wheels cp311 and cp312 for win_amd64 and manylinux_2_28 x86_64;
+# installed in the dev .venv on 2026-11-12 (win_amd64, Python 3.12.10, experiment). Its other dependencies are pinned as installed.
+# `onnxruntime` and `onnxruntime-gpu` provide the same import name: install exactly one. The GPU build is NOT pinned here (it needs
+# a CUDA smoke first): to use `models.<id>.onnx.provider: cuda`, run `python -m pip uninstall onnxruntime` and then
+# `python -m pip install onnxruntime-gpu==1.31.1` in the project .venv (cp312 win_amd64 and manylinux x86_64 wheels exist).
+onnxruntime==1.31.1
+flatbuffers==25.12.19
+protobuf==7.36.2

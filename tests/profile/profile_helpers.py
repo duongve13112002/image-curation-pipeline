@@ -156,6 +156,14 @@ for _model in ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr", "freepik-nsfw", 
         READY_VALUES[f"{_prefix}.input.std"] = [0.5, 0.5, 0.5]
     if _model in ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr"):
         READY_VALUES[f"{_prefix}.repository"] = "repo-test"
+for _model in (
+    "nudenet-320n",
+    "nudenet-640m",
+):  # T-008c: identity and input are real values; only the benchmarked ones are filled
+    READY_VALUES[f"models.{_model}.batch_size"] = 4
+    READY_VALUES[f"models.{_model}.vram_gb"] = 1.0
+READY_VALUES["filters.nsfw.nudenet_cuts.suggestive"] = 0.3
+READY_VALUES["filters.nsfw.nudenet_cuts.explicit"] = 0.7
 for _role in ("teacher", "relation_labeler"):
     for _key, _val in _SAMPLING.items():
         READY_VALUES[f"vlm.roles.{_role}.sampling.{_key}"] = _val

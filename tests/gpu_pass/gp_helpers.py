@@ -164,6 +164,9 @@ def gp_values(root: Path, **overrides: Any) -> dict[str, Any]:
                 "iqa": {"enabled": True, "model": "topiq-nr"},
                 "nsfw_level": {"enabled": True, "model": "freepik-nsfw"},
                 "watermark_p": {"enabled": True, "model": "watermark-siglip2", "positive_label": "watermark"},
+                "nudenet": {
+                    "enabled": False
+                },  # T-008c: the tests of the detector switch it on (test_t008c_*)
             },
         },
     }

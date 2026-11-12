@@ -11,6 +11,7 @@ from .enums import (
     ACTIONS,
     CONCEPT_QUERY_KINDS,
     DEDUP_INDEX_METHODS,
+    DETECTOR_LEVELS,
     FLAGS,
     GPU_ADAPTERS,
     GPU_COMPUTE,
@@ -18,6 +19,8 @@ from .enums import (
     GPU_RESIZES,
     GPU_SOURCES,
     MANIFEST_EXTRA_COLUMNS,
+    NUDENET_RUN_MODES,
+    ONNX_PROVIDERS,
     OUTCOMES,
     RELATIONS,
     STORAGE_BACKENDS,
@@ -147,7 +150,7 @@ def _model_entry() -> Obj:
     load, and everything the loader needs. The values that come from the model's own files are artifact-bound and
     stay `pin_required` until the downloaded artifact is read."""
     return obj(
-        optional=("metric", "output_dim"),
+        optional=("metric", "output_dim", "onnx"),
         adapter=enum(*GPU_ADAPTERS),
         # where a missing file is downloaded from (decision 122): `huggingface` = `repository` is a hub repository id,
         # `url` = `repository` is the one pinned file URL (a single-file model)
@@ -170,8 +173,8 @@ def _model_entry() -> Obj:
         precision=enum(*GPU_PRECISIONS),
         batch_size=integer(FB, min=1),
         vram_gb=number(
-            FB, min=0, min_open=True
-        ),  # declared working set at this batch size, measured by a smoke run
+            FB, min=0
+        ),  # declared working set at this batch size, measured by a smoke run; 0 only for `onnx.provider: cpu` (the stage checks)
         input=obj(
             resize=enum(*GPU_RESIZES),
             size=integer(PIN, min=1, nullable=True),  # square side after resize; null for resize none
@@ -183,6 +186,9 @@ def _model_entry() -> Obj:
         output_dim=integer(
             PIN, min=1
         ),  # vector width of the embedding adapters, checked against the real output
+        # T-008c: how onnxruntime runs the model; required by the adapter onnx_detector and refused by the others
+        # (the stage checks). `provider` cpu or cuda; `intra_op_threads` is a resource bound of the CPU provider
+        onnx=obj(provider=enum(*ONNX_PROVIDERS), intra_op_threads=integer(min=1)),
     )
 
 
@@ -451,6 +457,18 @@ def build_profile_spec() -> Obj:
                 iqa=obj(enabled=Bool(), model=text()),
                 nsfw_level=obj(enabled=Bool(), model=text()),
                 watermark_p=obj(enabled=Bool(), model=text(), positive_label=text(PIN)),
+                # T-008c (decision 143): the second NSFW model. `class_levels` maps every detector class to a level;
+                # the class names are checked against the artifact at load. `run_on.mode` all: every image
+                # (`min_nsfw_level` null); nsfw_level_at_least: only images whose `nsfw_level` reaches `min_nsfw_level`
+                nudenet=obj(
+                    enabled=Bool(),
+                    model=text(),
+                    class_levels=MapOf(value=enum(*DETECTOR_LEVELS), min_items=1),
+                    run_on=obj(
+                        mode=enum(*NUDENET_RUN_MODES),
+                        min_nsfw_level=Num(sentinels=(FG,), min=0, nullable=True),
+                    ),
+                ),
             ),
         ),
         concepts=obj(
@@ -549,6 +567,8 @@ def build_profile_spec() -> Obj:
             text_heavy=_filter(threshold=number(FG), actions=("text_heavy", "screenshot_document")),
             nsfw=_filter(
                 level_map=Opaque(sentinels=(FG,)),
+                # T-008c: cut points of the two NudeNet level scores (S5 combines them with `level_map`, fitted by T-022)
+                nudenet_cuts=obj(suggestive=number(FG, min=0, max=1), explicit=number(FG, min=0, max=1)),
                 actions=("nsfw_suggestive", "nsfw_explicit"),
                 uncertain=action(),
                 reject_requires_two_models=Bool(),

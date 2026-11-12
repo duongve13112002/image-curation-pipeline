@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts (recounted 2026-11-12 from the 131 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 17, experiment 22. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11.
+Counts (recounted 2026-11-12 from the 131 rows below, then N157 and N158 added by T-008c; a note with several classes counts under each): assumption 14, documented 93, source-verified 19, experiment 24. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -142,3 +142,5 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N136 | [The SigLIP text tower in the installed transformers and the numeric facts S3 relies on](N136-siglip-text-tower-and-s3-numerics.md) | source-verified, experiment | src/curation/gpu_pass/adapters/siglip2_text.py, src/curation/concepts/, tests/concepts |
 | N137 | [What a platform accepts as a wait: Timer, Event.wait, socket.settimeout, a process join, time.sleep](N137-platform-limits-of-timers-sockets-and-waits.md) | experiment | src/curation/profile/waits.py, tests/profile/test_wait_limits.py |
 | N138 | [urllib3 2.8.0 releases the connection inside resp.read(); a closed pooled connection fails the next request](N138-urllib3-releases-the-connection-inside-the-read.md) | source-verified, experiment | src/curation/vlm/transport.py |
+| N157 | [NudeNet v3: the official artifact, its metadata, the reference implementation and the licence](N157-nudenet-v3-artifact-and-reference.md) | source-verified, experiment | S2c, S5, src/curation/gpu_pass/adapters/onnx_detector.py |
+| N158 | [onnxruntime 1.31.1: wheels, CPU and CUDA builds, and how the adapter checks the provider](N158-onnxruntime-1-31-1-wheels-and-cuda-provider.md) | source-verified, documented, experiment | src/curation/gpu_pass/adapters/onnx_detector.py, requirements-cpu.txt |

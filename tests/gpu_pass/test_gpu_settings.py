@@ -631,6 +631,7 @@ def _values_for_property() -> dict[str, Any]:
                 "iqa": {"enabled": True, "model": "topiq-nr"},
                 "nsfw_level": {"enabled": True, "model": "freepik-nsfw"},
                 "watermark_p": {"enabled": True, "model": "watermark-siglip2", "positive_label": "watermark"},
+                "nudenet": {"enabled": False},
             },
         },
     }

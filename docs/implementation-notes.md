@@ -2,6 +2,20 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-12 T-008c NudeNet as the second NSFW model of S2c
+
+Answers of the PM to the Step 0 questions (each a **PM decision pending user review**). Provenance: decision 143, [N157](note/N157-nudenet-v3-artifact-and-reference.md), [N158](note/N158-onnxruntime-1-31-1-wheels-and-cuda-provider.md).
+
+- **Runtime: onnxruntime on the pinned ONNX file, no `nudenet` package.** The adapter `onnx_detector` reads the class names (`names`) and the trained size (`imgsz`) from the file's own metadata and checks the graph's shapes at load; the profile maps every class to `ignore`, `suggestive` or `explicit` and the mapping must name exactly the file's classes. Rejected: the `nudenet` package (unpinned transitive dependencies), class names typed in the profile (the file says them), per-class numeric weights (a hand-typed score).
+- **Score: a maximum, no NMS, no reference literals.** Per class the highest confidence over all candidate boxes, per level the maximum over the classes mapped to it; two signals per image, `nudenet_suggestive` and `nudenet_explicit` (a level with no class has no row). The reference thresholds (0.2, NMS 0.25 and 0.45, class-agnostic) are not used; the only difference from the reference is that a box hidden behind a higher-scoring box of another class counts here (more recall, R-001).
+- **Padding deviation (unmeasured).** The reference pads bottom and right with black; the profile's `pad` mode centres the image. For a score this is a translation of the content in a convolutional detector; not measured, an experiment for later (a `pad_end` mode would give parity). The resize filter is a profile value (`BILINEAR` in the example); the reference's `cv2.dnn.blobFromImage` interpolation was not verified.
+- **Gate.** `run_on.mode: all` (example profiles, because the fits of T-022 need both NSFW scores on every gold image) or `nsfw_level_at_least` with `min_nsfw_level` (a `fit_from_gt` sentinel until T-022; the gate reads the classifier row of the same shard, so `nsfw_level` must be enabled and sorts first; an image with no usable classifier score runs the detector). Rejected: a single-value mode (section 5).
+- **Provider.** `models.<id>.onnx.provider` is `cpu` or `cuda` per model; a requested provider the build does not offer, or that did not load (`get_providers()[0]` differs), is a load error, never a CPU run. The dev machine starts with the CPU build and `provider: cpu` (`vram_gb: 0` is accepted only there; a rule and the settings both refuse it elsewhere). onnxruntime's device memory is invisible to torch: `peak_vram_mb` is None for this adapter and the pass-level `nvidia-smi` baseline check is the evidence. Not done, `not_run`: any CUDA load.
+- **Example values that are mine (PM decision pending user review):** the class mapping of the example profile (exposed genitals, anus, breast and buttocks explicit; covered genitals, breast, buttocks and anus suggestive; faces, feet, belly, armpits and male breast ignored), `intra_op_threads: 4`, `batch_size: 8` and `4` of the dev smoke entries, `class_levels` and the model folder `models/nudenet` (the PM's layout; a given folder is never downloaded into).
+- **S5 combination (specification, the S5 code is not built):** [docs/stages/S5-soft-flags.md](stages/S5-soft-flags.md). The cut points `filters.nsfw.nudenet_cuts` are `fit_from_gt` (R-004).
+- **Licence:** AGPL-3.0 accepted for research (decision 129 reading), see N157, N035 and the registry entry; `models/README.md` gets its row from the PM at the merge.
+- **Not safety screening:** NudeNet is a body-part detector. There is no known-content hash list and no CSAM screening (R-009).
+
 ## 2026-11-12 T-012c S7 client and S3 follow-ups
 
 Answers of the PM to the Step 0 questions (each a **PM decision pending user review** where it changes behaviour).

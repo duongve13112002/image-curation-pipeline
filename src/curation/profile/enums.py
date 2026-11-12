@@ -64,7 +64,16 @@ GPU_ADAPTERS: tuple[str, ...] = (
     "hf_image_classifier",
     "pyiqa_metric",
     "siglip2_text",  # S3 (T-009): the text tower of the main embedding artifact, one embedding space with `siglip2_vision`
+    "onnx_detector",  # T-008c: a YOLO-style body-part detector in an ONNX file, run with onnxruntime (NudeNet v3)
 )
+# protocol-bound (T-008c): the onnxruntime execution providers the adapter `onnx_detector` can request; the profile
+# chooses one per model, a provider that did not load is refused (never a silent CPU run)
+ONNX_PROVIDERS: tuple[str, ...] = ("cpu", "cuda")
+# protocol-bound (T-008c): what a detector class counts as in the per-image NSFW signals of S2c; the profile maps every
+# class of the artifact to one of them (`gpu_pass.heads.nudenet.class_levels`)
+DETECTOR_LEVELS: tuple[str, ...] = ("ignore", "suggestive", "explicit")
+# protocol-bound (T-008c): on which images the detector runs: every image, or those whose `nsfw_level` is high enough
+NUDENET_RUN_MODES: tuple[str, ...] = ("all", "nsfw_level_at_least")
 # protocol-bound: the query texts S3 can build for a concept (docs/stages/S3-concept-scores.md): its keywords joined, or
 # its keywords joined with its description.
 CONCEPT_QUERY_KINDS: tuple[str, ...] = ("name", "name_and_description")

@@ -74,7 +74,7 @@ _PEND_S1 = _P.format(doc="S1-features.md")
 _PEND_S3 = _P.format(doc="S3-concept-scores.md")
 _PEND_S5 = _P.format(doc="S5-soft-flags.md")
 
-_FILTER_THRESHOLDS = ("flag_below", "flag_above", "threshold", "thresholds", "level_map")
+_FILTER_THRESHOLDS = ("flag_below", "flag_above", "threshold", "thresholds", "level_map", "nudenet_cuts")
 
 READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("schema_version", ("CORE",)),

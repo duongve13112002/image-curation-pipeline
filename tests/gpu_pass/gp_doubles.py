@@ -23,6 +23,8 @@ from curation.gpu_pass.settings import ModelSpec
 
 NSFW_LABELS = ("neutral", "low", "medium", "high")
 WATERMARK_LABELS = ("clean", "watermark")
+# test-only class names of the detector double (T-008c): neutral words, the double never sees a real image
+DETECTOR_LABELS = ("COVER_A", "COVER_B", "EXPOSED_A", "EXPOSED_B", "FACE")
 
 # how long an injected hang blocks; a test that ends a hang asserts that it ended in well under this
 HANG_S = 600.0
@@ -78,6 +80,11 @@ def probs_of(arr: np.ndarray, k: int) -> np.ndarray:
     return np.asarray(e / e.sum(), dtype=np.float32)
 
 
+def detector_scores_of(arr: np.ndarray, k: int) -> np.ndarray:
+    """The detector double's per-class maximum: the sampled pixel values of the array, which lie in [0, 1]."""
+    return np.asarray(np.clip(sample(arr, k) - 1.0, 0.0, 1.0), dtype=np.float32)
+
+
 def labels_of(model_id: str) -> tuple[str, ...]:
     return WATERMARK_LABELS if "watermark" in model_id else NSFW_LABELS
 
@@ -89,6 +96,8 @@ class DoubleAdapter:
         self.labels: tuple[str, ...] | None = (
             labels_of(spec.model_id) if spec.adapter == "hf_image_classifier" else None
         )
+        if spec.adapter == "onnx_detector":
+            self.labels = DETECTOR_LABELS
         self._loaded = False
 
     def load(self, files: Mapping[str, Path], device: str) -> None:
@@ -123,6 +132,8 @@ class DoubleAdapter:
         elif self._spec.adapter == "hf_image_classifier":
             assert self.labels is not None
             out = np.stack([probs_of(a, len(self.labels)) for a in batch])
+        elif self._spec.adapter == "onnx_detector":
+            out = np.stack([detector_scores_of(a, len(DETECTOR_LABELS)) for a in batch])
         else:
             out = np.asarray([float(np.mean(a)) for a in batch], dtype=np.float32)
         if self._spec.model_id == plan.fail_model and plan.nan_on_run == number:
