@@ -35,7 +35,8 @@ def _manifest() -> Obj:
         tags=ListOf(item=text(), unique=True),
         outcome=enum(*OUTCOMES),
         reasons=ListOf(item=enum(*REASON_CODES)),
-        content_id=Str(pattern=HASH_PATTERN),
+        # T-013: null for a file that was never decoded (`non_image`, `unprocessed`), as in `decisions.content_id`
+        content_id=Str(pattern=HASH_PATTERN, nullable=True),
         run_id=text(),
         config_hash=Str(pattern=HASH_PATTERN),
     )

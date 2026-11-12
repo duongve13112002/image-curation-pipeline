@@ -190,16 +190,16 @@ A keyword may hold any character, `;`, `,` and the keyword separator itself (a f
 
 ## Manifest (S9)
 
-`data_root/exports/<run_id>/<source_id>/manifest.parquet` (or `.arrow`), plus `data_root/exports/latest.json` naming the newest run. One row per occurrence, including non-images; configured concept files (`info.txt`, the mapping CSV) are never listed.
+`data_root/exports/<run_id>/<source_id>/manifest.parquet` (or `.arrow`), plus `data_root/exports/latest.json` naming the run that built the current export (layout `exports_latest.v1`: `run_id`, `attempt_id`, `stage_hash`, `input_digest`, `format`, `manifests` by source id, `report`, and `files` with the size and sha256 of every published file) and `data_root/exports/<run_id>/report.json` (layout `export_report.v1`, [S9](../docs/stages/S9-export.md)). The published files are byte copies of the committed S9 shard (`export`, `all`), which is the resume truth. One row per occurrence, including non-images, in the decode listing order; configured concept files (`info.txt`, the mapping CSV) are never listed.
 
 | Column | Type | Content |
 | --- | --- | --- |
 | `relative_path` | string | as in Identity |
 | `remove` | bool | from the export profile |
 | `tags` | `list<string>` (Parquet and Arrow) | the kept keywords of the occurrence, one per element, verbatim, in the order of `decisions.tags`; distinct elements (`uniqueItems`), none empty; `[]` is the only untagged value and the column is never null (decision 152) |
-| `outcome`, `reasons`, `content_id`, `run_id`, `config_hash` | string, list | optional (`export.extra_columns`) |
+| `outcome`, `reasons`, `content_id`, `run_id`, `config_hash` | string, `list<string>` (`reasons`) | optional (`export.extra_columns`), written in this order whatever the profile's order; each is the same-named `decisions` column of the row, verbatim (`run_id` and `config_hash` are those of the S8 run that computed the decision); `content_id` is null for a file that was never decoded (`non_image`, `unprocessed`), the others are never null |
 
-**Writing and reading `tags`.** A writer passes the explicit type `pa.list_(pa.string())` with `nullable=False`: a column of only empty lists otherwise infers `list<null>` ([N159](../docs/note/N159-pyarrow-list-string-columns-in-parquet-and-arrow.md), experiment on one pyarrow version). A reader (the apply script, review export, any validator) checks that the column type equals `list<string>` and that no row is null; a manifest whose `tags` is a string (written before decision 152) or any other type is **refused with a message naming the file, the column and the type found**, and the fix is to rebuild it with S9 from the stored decisions. A reader never splits the old string and never accepts both shapes.
+**Writing and reading `tags`.** A writer passes the explicit type `pa.list_(pa.string())` with `nullable=False`: a column of only empty lists otherwise infers `list<null>` ([N159](../docs/note/N159-pyarrow-list-string-columns-in-parquet-and-arrow.md), experiment on one pyarrow version). The schema flag is not a check: pyarrow accepts a null row in a `nullable=False` field and Parquet writes it as `[]` without an error, so the writer counts nulls before encoding (N159). A reader (the apply script, review export, any validator) checks that the column type equals `list<string>` and that no row is null; a manifest whose `tags` is a string (written before decision 152) or any other type is **refused with a message naming the file, the column and the type found**, and the fix is to rebuild it with S9 from the stored decisions. A reader never splits the old string and never accepts both shapes. The reader is `curation.export.read_manifest` / `check_manifest` (T-013); type equality ignores the inner field's name and nullability, and a `large_list` is refused.
 
 ## Schemas
 
