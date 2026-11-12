@@ -18,9 +18,13 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+from process_doubles import Stubborn
 from s8_helpers import MemInputs, jpeg, set_in, settings, values, world
 
 import curation.decode
+import curation.review.process as process
 from curation.decision import run_decisions
 from curation.review import (
     AgentSettings,
@@ -31,12 +35,16 @@ from curation.review import (
     import_verdicts,
     run_review,
 )
+from curation.review.agent_settings import PLACEHOLDERS
 from curation.review.export import VERDICT_FILE, numbered, read_parquet
 from curation.review.process import is_same_process, own_start, process_start
 from curation.review.run import (
     BUDGET_SPENT,
     CROSS_FAMILY_CHECK_PENDING,
     NO_ELIGIBLE_PROVIDER,
+    PROVIDER_STOPPED,
+    TEARDOWN_FAILED,
+    expand_command,
     load_attempts,
 )
 from curation.storage import Storage
@@ -251,6 +259,10 @@ def test_the_prompt_can_come_by_standard_input(root: Path) -> None:
         ("bad_numbers", "answer_mismatch"),
         ("bad_tag", "import_refused"),
         ("bad_verdict", "schema_invalid"),
+        # review round 1, F2: an answer that is cut short, given twice or ambiguous is never a verdict
+        ("truncated", "malformed_json"),
+        ("two_answers", "ambiguous_answer"),
+        ("dup_key", "duplicate_key"),
     ],
 )
 def test_a_failed_answer_is_retried_then_reported_and_no_verdict_is_written(
@@ -507,6 +519,142 @@ def test_cancel_stops_the_running_child_and_leaves_the_batch_not_run(root: Path)
     attempt = load_attempts(store, PREFIX)[(1, 1)]
     assert attempt.done is not None and attempt.done["outcome"] == "cancelled" and attempt.child is not None
     assert process_start(int(attempt.child["pid"])) is None
+
+
+# ---- review round 1: ownership of the tree (F1), teardown that fails (F3), one-pass placeholders (F4) --------------------
+
+
+def double_command(mode: str, log: Path, pids: Path | None = None, who: str = "A") -> list[str]:
+    cmd = [sys.executable, str(DOUBLE), "--mode", mode, "--log", str(log), "--who", who]
+    cmd += ["--prompt-file", "{prompt_file}"]
+    return cmd + (["--pids", str(pids)] if pids is not None else [])
+
+
+def end_by_pid(pid: int) -> None:
+    """Cleanup of a process of the double that the test knows by PID only: the runner's own identity-checked kill."""
+    created = own_start(pid)
+    if created is not None:
+        process.kill_tree(pid, created, 10)
+
+
+def test_a_process_the_cli_leaves_behind_does_not_outlive_the_call(root: Path) -> None:
+    """F1: the CLI answers and exits at once, leaving a background process; the call must not end with it running."""
+    store, w = prepared(root, batch_size=2)
+    log, pids = root / "c.log", root / "leftover.pid"
+    leftover = 0
+    try:
+        report = go(
+            store, w, root, {"A": provider("A", "leave", log, command=double_command("leave", log, pids))}
+        )
+        leftover = int(pids.read_text(encoding="utf-8").split()[0])
+        assert report.answered == [1] and report.failed == {}  # the answer was valid and is kept
+        done = load_attempts(store, PREFIX)[(1, 1)].done
+        assert done is not None and done["outcome"] == "answered"
+        assert done["gone"] is True and done["tree_stopped"] is True  # something was left, and was ended
+        deadline = time.monotonic() + 10
+        while process_start(leftover) is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert process_start(leftover) is None
+    finally:
+        if leftover:
+            end_by_pid(leftover)
+
+
+def test_a_teardown_that_fails_stops_the_provider_keeps_the_attempt_open_and_a_resume_recovers_it(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3: the kill does not take effect. The call must not be closed as done, its slot stays taken (no second live call of
+    the provider), the other provider goes on, and the next run stops the child by its recorded identity."""
+    store, w = prepared(root)  # two batches
+    log, pids = root / "c.log", root / "child.pid"
+    holder: list[Stubborn] = []
+    real = process.open_container
+
+    def stubborn() -> process.Container:
+        holder.append(Stubborn(real()))
+        return holder[-1]
+
+    monkeypatch.setattr(process, "open_container", stubborn)
+    child = 0
+    try:
+        report = go(
+            store,
+            w,
+            root,
+            {
+                "A": provider(
+                    "A", "sleep", log, command=double_command("sleep", log, pids), timeout_s=0.5, retries=3
+                ),
+                "B": provider("B", "ok", log),
+            },
+            kill_wait_s=0.5,
+        )
+        attempt = load_attempts(store, PREFIX)[(1, 1)]
+        assert attempt.child is not None and attempt.done is None  # open: not closed as done
+        child = int(attempt.child["pid"])
+        assert is_same_process(child, attempt.child["created"])  # it still runs, as the report says
+        assert called(log).count("A 1") == 1 and not [
+            c for c in called(log) if c.startswith("A") and c != "A 1"
+        ]
+        assert report.failed == {1: TEARDOWN_FAILED} and len(report.unstopped) == 1
+        assert report.answered == [2] and report.calls["A"] == 1  # provider B took the other batch
+        assert report.spent["A"] == 1
+        monkeypatch.undo()  # a real scope again: the next run recovers by identity
+        again = go(store, w, root, {"A": provider("A", "ok", log)})
+        assert again.recovered == ["attempt 1-1: stopped"] and again.answered == [1]
+        assert process_start(child) is None or not is_same_process(child, attempt.child["created"])
+    finally:
+        if child:
+            end_by_pid(child)
+        for scope in holder:
+            scope.inner.close()
+
+
+def test_a_provider_stopped_by_a_failed_teardown_leaves_its_other_batches_not_run(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, w = prepared(root)
+    log, pids = root / "c.log", root / "child.pid"
+    holder: list[Stubborn] = []
+    real = process.open_container
+
+    def stubborn() -> process.Container:
+        holder.append(Stubborn(real()))
+        return holder[-1]
+
+    monkeypatch.setattr(process, "open_container", stubborn)
+    try:
+        report = go(
+            store,
+            w,
+            root,
+            {"A": provider("A", "sleep", log, command=double_command("sleep", log, pids), timeout_s=0.5)},
+            kill_wait_s=0.5,
+        )
+        assert report.failed == {1: TEARDOWN_FAILED} and report.not_run == {PROVIDER_STOPPED: [2]}
+        assert called(log) == ["A 1"]  # batch 2 was never sent: its provider is stopped for this run
+    finally:
+        attempt = load_attempts(store, PREFIX).get((1, 1))
+        if attempt is not None and attempt.child is not None:
+            end_by_pid(int(attempt.child["pid"]))
+        for scope in holder:
+            scope.inner.close()
+
+
+@given(
+    prompt=st.text(max_size=60),
+    model=st.text(max_size=20),
+    sheet=st.text(max_size=20),
+    inject=st.sampled_from(["{" + name + "}" for name in PLACEHOLDERS]),
+)
+def test_property_a_value_put_into_a_command_is_never_expanded_again(
+    prompt: str, model: str, sheet: str, inject: str
+) -> None:
+    """F4: the prompt holds the user's text verbatim, including literal `{model}` tokens; it must reach the CLI unchanged."""
+    values_ = {name: f"<{name}>" for name in PLACEHOLDERS}
+    values_.update({"prompt": prompt + inject, "model": model, "sheet": sheet})
+    argv = expand_command(["tool", "{prompt}", "--m={model}", "{sheet}:{prompt_file}"], values_)
+    assert argv == ["tool", prompt + inject, f"--m={model}", f"{sheet}:<prompt_file>"]
 
 
 # ---- start-up refusals and the cross-family report ------------------------------------------------------------------

@@ -6,7 +6,10 @@ finds the batch JSON the runner appended, and answers in the mode it is given.
 
 Each call appends one line `<who> <batch_id>` to `--log` so a test can tell which provider got which batch.
 Modes: ok, prose (JSON inside text), envelope (`{"result": "<json text>"}`), no_json, exit1, bad_numbers (an item missing),
-bad_tag (a `keep` whose tag is not a keyword), bad_verdict, sleep (spawns a grandchild, records both PIDs, never ends)."""
+bad_tag (a `keep` whose tag is not a keyword), bad_verdict, truncated (an envelope left open), two_answers (two conflicting
+answers), dup_key (a verdict names `verdict` twice), sleep (spawns a grandchild, records its PID, waits), leave (spawns a
+grandchild, records its PID, answers validly and exits at once). Every process the double starts ends by itself after
+`BOUND_S` seconds, whatever the runner does."""
 
 from __future__ import annotations
 
@@ -17,6 +20,9 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+
+BOUND_S = 120  # every sleeping process of the double ends by itself within this
+SLEEPER = f"import time; time.sleep({BOUND_S})"
 
 
 def batch_of(prompt: str) -> dict[str, Any]:
@@ -41,6 +47,8 @@ def answer(batch: dict[str, Any], mode: str) -> dict[str, Any]:
         verdicts[0]["verdict"] = "keep"
     elif mode == "bad_verdict":
         verdicts[0]["verdict"] = "maybe"
+    elif mode == "all_unsure":
+        verdicts = [{**v, "verdict": "unsure", "tags": []} for v in verdicts]
     return {"batch_id": batch["batch_id"], "verdicts": verdicts}
 
 
@@ -61,12 +69,19 @@ def main() -> int:
     with log.open("a", encoding="utf-8") as handle:
         handle.write(f"{args.who} {batch['batch_id']}\n")
     mode = "exit1" if len(previous) < args.fail_first else args.mode
-    if mode == "sleep":
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    if mode in ("sleep", "leave"):
+        child = subprocess.Popen(
+            [sys.executable, "-c", SLEEPER],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         if args.pids:
             Path(args.pids).write_text(f"{child.pid}\n", encoding="utf-8")
-        time.sleep(600)
-        return 0
+        if mode == "sleep":
+            time.sleep(BOUND_S)
+            return 0
+        mode = "ok"  # `leave`: a valid answer, then exit at once and leave the background process running
     if mode == "exit1":
         sys.stderr.write("double: failing on purpose\n")
         return 1
@@ -74,6 +89,17 @@ def main() -> int:
         print("I am not able to help with this request.")
         return 0
     text = json.dumps(answer(batch, mode))
+    if (
+        mode == "truncated"
+    ):  # an envelope left open: the answer is complete inside it, the outer object never closes
+        print('{"result": ' + text)
+        return 0
+    if mode == "two_answers":  # two conflicting answers, one after the other
+        print(text + "\n" + json.dumps(answer(batch, "all_unsure")))
+        return 0
+    if mode == "dup_key":  # every verdict names `verdict` twice: `unsure`, then `keep`
+        print(text.replace('"verdict": "keep"', '"verdict": "unsure", "verdict": "keep"'))
+        return 0
     if mode == "prose":
         print("Here is my answer: " + text + " Hope it helps.")
     elif mode == "envelope":

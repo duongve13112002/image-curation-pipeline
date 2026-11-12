@@ -16,7 +16,7 @@ from hypothesis import strategies as st
 
 from curation.decision.verdicts import JUDGE_COLUMNS, VERDICTS
 from curation.review.agent_settings import ProviderSettings
-from curation.review.answer import AnswerError, candidates, judge_rows, pick, validator_for
+from curation.review.answer import AnswerError, extract, judge_rows, pick, validator_for
 from curation.review.export import BATCH_SCHEMA
 
 SCHEMA = json.loads(
@@ -51,11 +51,20 @@ verdict_entry = st.fixed_dictionaries(
 answers = st.fixed_dictionaries(
     {"batch_id": st.just("1"), "verdicts": st.lists(verdict_entry, min_size=1, max_size=6)}
 )
-prefix_text = st.text(alphabet=st.characters(blacklist_characters="{", codec="utf-8"), max_size=40)
+before_text = st.text(alphabet=st.characters(blacklist_characters="{}[", codec="utf-8"), max_size=40)
+after_text = st.text(alphabet=st.characters(blacklist_characters="{}", codec="utf-8"), max_size=40)
+CODES = {
+    "not_text",
+    "no_json",
+    "malformed_json",
+    "ambiguous_answer",
+    "duplicate_key",
+    "schema_invalid",
+}
 
 
-@given(answer=answers, before=prefix_text, after=st.text(max_size=40))
-def test_property_a_valid_answer_is_found_inside_any_text_around_it(
+@given(answer=answers, before=before_text, after=after_text)
+def test_property_a_valid_answer_is_found_inside_text_without_braces_around_it(
     answer: dict[str, Any], before: str, after: str
 ) -> None:
     out = f"{before}{json.dumps(answer)}{after}".encode()
@@ -73,14 +82,72 @@ def test_property_an_envelope_key_holds_the_answer_as_text_or_as_an_object(
 
 @given(blob=st.binary(max_size=200))
 def test_property_any_bytes_give_an_answer_or_an_answer_error_and_nothing_else(blob: bytes) -> None:
-    try:
-        pick(blob, None, V)
-    except AnswerError as exc:
-        assert exc.code in {"not_text", "no_json", "schema_invalid"}
-    try:
-        pick(blob, "result", V)
-    except AnswerError:
-        pass
+    for key in (None, "result"):
+        try:
+            pick(blob, key, V)
+        except AnswerError as exc:
+            assert exc.code in CODES
+
+
+@given(first=answers, second=answers, between=before_text)
+def test_property_two_answers_are_never_one_answer(
+    first: dict[str, Any], second: dict[str, Any], between: str
+) -> None:
+    """Review round 1, F2: the first of two (conflicting) answers used to win."""
+    out = f"{json.dumps(first)}{between}{json.dumps(second)}".encode()
+    with pytest.raises(AnswerError) as exc:
+        pick(out, None, V)
+    assert exc.value.code == "ambiguous_answer"
+
+
+@given(answer=answers, data=st.data())
+def test_property_a_truncated_answer_is_never_an_answer(answer: dict[str, Any], data: st.DataObject) -> None:
+    """Review round 1, F2: an answer cut short, or an envelope left open, used to be salvaged from the inside."""
+    for text, key in ((json.dumps(answer), None), (json.dumps({"result": answer}), "result")):
+        cut = data.draw(st.integers(min_value=0, max_value=len(text) - 1))
+        with pytest.raises(AnswerError):
+            pick(text[:cut].encode(), key, V)
+    open_envelope = ('{"result": ' + json.dumps(answer)).encode()  # the outer object is never closed
+    with pytest.raises(AnswerError):
+        pick(open_envelope, "result", V)
+    with pytest.raises(AnswerError):
+        pick(open_envelope, None, V)
+
+
+@given(answer=answers, key=st.sampled_from(["batch_id", "verdicts"]), other=st.text(max_size=5))
+def test_property_a_key_given_twice_is_refused_whichever_value_comes_last(
+    answer: dict[str, Any], key: str, other: str
+) -> None:
+    """Review round 1, F2: `json.loads` keeps the last of two members with one name."""
+    body = json.dumps(answer)
+    twice = "{" + f"{json.dumps(key)}: {json.dumps(other)}, " + body[1:]
+    for text in (twice, body[:-1] + f", {json.dumps(key)}: {json.dumps(other)}" + "}"):
+        with pytest.raises(AnswerError) as exc:
+            pick(text.encode(), None, V)
+        assert exc.value.code == "duplicate_key"
+
+
+def test_a_duplicate_key_inside_a_verdict_is_refused() -> None:
+    text = '{"batch_id": "1", "verdicts": [{"sheet_index": 1, "verdict": "unsure", "verdict": "reject", "tags": []}]}'
+    with pytest.raises(AnswerError) as exc:
+        pick(text.encode(), None, V)
+    assert exc.value.code == "duplicate_key"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["[" + '{"batch_id": "1", "verdicts": [{"sheet_index": 1, "verdict": "reject", "tags": []}]}' + "]"],
+)
+def test_an_answer_inside_an_array_is_not_taken_from_it(text: str) -> None:
+    with pytest.raises(AnswerError) as exc:
+        pick(text.encode(), None, V)
+    assert exc.value.code == "no_json"
+
+
+def test_prose_around_one_complete_answer_is_still_accepted() -> None:
+    answer = {"batch_id": "1", "verdicts": [{"sheet_index": 1, "verdict": "unsure", "tags": []}]}
+    text = f"Here is the verdict you asked for:\n```json\n{json.dumps(answer, indent=1)}\n```\nGood luck."
+    assert pick(text.encode(), None, V) == answer
 
 
 @given(entry=verdict_entry.filter(lambda e: e["verdict"] != "keep"), extra=tags)
@@ -118,7 +185,7 @@ def test_a_cli_that_names_its_own_identity_cannot_change_who_signed() -> None:
 
 def test_output_that_is_not_text_or_has_no_json_is_named() -> None:
     with pytest.raises(AnswerError) as not_text:
-        candidates(b"\xff\xfe", None)
+        extract(b"\xff\xfe", None)
     assert not_text.value.code == "not_text"
     with pytest.raises(AnswerError) as none:
         pick(b"I cannot judge these images.", None, V)

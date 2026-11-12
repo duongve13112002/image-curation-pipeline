@@ -132,31 +132,64 @@ Residuals: (1) family-level exclusion (R-007) relies on a provider's `annotator_
 
 Noticed, not done: (a) the cross-family second judge has no storage in the contract; a decision is needed whether a `crosscheck-<n>.parquet` (or extra `verdicts` rows with an `agent` of another family) is the target; until then such batches are reported `not_run: cross_family_check_pending`. (b) `pyproject.toml`: `"tests/review"` added to `mypy_path` (outside the stated scope, one line). (c) No command-line entry point for mode `review-run` exists yet; `run_review` is a library call. (d) `tests/review/schema_helpers.py` (test-only converter) is kept and used; the shell guard did not allow deleting it. (e) The PM-named suites above are absent at this commit.
 
-## Handoff
+### Fix round 1 (QA of 2026-11-13, review `.tmp/r013c/review.md`, findings F1-F4) — done, one attempt
 
+Root causes and class sweep (S31):
+- F1 (process ownership): `gone` described the direct child only and nothing held descendants. Class: every place that stops or reports on a runner-started process. Fix: one ownership scope per call (`process.Container`): Windows job object kill-on-close, created suspended, assigned, resumed (`src/curation/review/winjob.py`, all Win32 code in that module under `sys.platform == "win32"` so `mypy --platform linux` passes); POSIX own session + `killpg` sweep before the root is reaped (`waitid(WNOWAIT)` keeps the group id reserved) and a live-member check through `/proc` (zombies ignored). `run_child` ends and checks the scope after EVERY call (normal exit too); `ChildResult.gone` = root reaped and scope empty; `tree_stopped` = something still ran at the end and was killed. Residuals in note N170 (POSIX launcher that dies abruptly; descendant that `setsid()`s or a Windows WMI/service start; stated, not detectable). On POSIX `stop_recorded` answers `orphans` (root gone, group members left, cannot be shown to be ours) and the runner refuses to go on.
+- F2 (answers): `pick` took the first schema-valid object among every `{` in the text and `json.loads` collapses duplicate keys. Fix: `answer.one_object` = span from first `{` to last `}` must decode as ONE object (strict decoder: duplicate keys refused, NaN refused); an output that is a JSON array is refused; two objects -> `ambiguous_answer`; truncated/open -> `malformed_json`; duplicate -> `duplicate_key`; `MAX_CANDIDATES` removed.
+- F3 (failed teardown): kill helper result ignored and unbounded, done record written with `gone: false`, slot freed, retry. Fix: in-run kill has no helper on Windows (job) and checks emptiness; `kill_tree(pid, created, timeout_s)` bounds and checks `taskkill`; `_attempt` returns `UNSTOPPED` BEFORE judging when `not result.gone` (records stay open, job folder kept); dispatch keeps the slot taken, blocks the provider and the batch for this run, reports `RunReport.unstopped` and `failed[n] = teardown_failed` / `not_run: provider_stopped`; next run recovers by identity (`stop_recorded`).
+- F4 (placeholders): sequential `str.replace` -> one `re.sub` pass over each original element (`run._TOKEN`).
+Fixes (files): `src/curation/review/process.py` (ownership scope, `kill_tree` bounded and checked, `stop_recorded` with `orphans`), new `winjob.py` (Windows job object), `answer.py` (`one_object`, `extract`, `pick`), `run.py` (`expand_command`, `UNSTOPPED`, `blocked`/`stuck`, `RunReport.unstopped`, codes `teardown_failed`/`provider_stopped`); tests `test_rvw_process.py` (15 incl. the six Windows lifecycle tests that call `taskkill /T` from runtime code, kept), `test_rvw_run.py`, `test_rvw_answer.py`, `process_doubles.py` (labelled doubles `Stubborn`, `Refusing`), `cli_double.py` modes `leave`/`truncated`/`two_answers`/`dup_key` (`sleep` bounded 120 s); docs `execution.md`, `implementation-notes.md`, `prompts/README.md`, `S8-policy.md`, note N170 + index row.
+
+Failing on c30bcbd, passing after (scratch probe `.tmp/T-013c/probe_fix1.py`, 6 tests, run against a copy of the c30bcbd sources and against the fixed tree):
+
+| Finding | On c30bcbd | After |
+| --- | --- | --- |
+| F1 | the background process the CLI left was still alive while `gone` was True | ended; `gone` False if the scope cannot be emptied |
+| F2 (truncated, two answers, duplicate key) | `DID NOT RAISE` x3 (each became a verdict) | `malformed_json`, `ambiguous_answer`, `duplicate_key` |
+| F3 | two calls of the provider while the first was unstopped (`['double 1','double 1']`) | one call, provider blocked, attempt stays open, `teardown_failed` / `provider_stopped` |
+| F4 | literal `{model}` inside the prompt rewritten | kept verbatim |
+
+Mutants (applied one at a time to a scratch copy, the three changed test files, `-x`; the first driver run was void because the scratch interpreter lacked pytest, and one early "kill" was a flaky assertion, see "Found on the way"): M0 sanity import error; M1 duplicate keys accepted; M2 `Extra data` not named ambiguous; M3 array output accepted; M4 placeholders expanded twice; M5 not-gone call judged and closed; M6 provider not blocked after a failed teardown; M7 leftovers not killed after a normal exit; M8 emptiness of the scope not checked; M9 job without kill-on-close; M10 failed kill-helper result counted as success: all 11 killed, each by the test named for it.
+
+Found on the way: `taskkill /T /F` exits 255 for about 12 of 30 just-started venv interpreters although the whole tree is gone afterwards (the launcher shim ends by itself during the walk). `stop_recorded` already ignored the helper's code and judged by the process; the test asserted `kill_tree(...) is True` and flaked, so it now checks that the process is gone; the `kill_tree` docstring and N170 say the exit code is a hint. This also shows why the verify-after-kill step of F3 matters.
+
+Checks on the final bytes (each separately, `-n 2`, through `test_slot.py`, short basetemp): `tests/review` 241 passed, 3 skipped (POSIX-only tests and the symlink test); `tests/decision` 146 passed; `tests/profile/test_t013c_profile.py` + `test_wait_limits.py` + `test_schema_export.py` 596 passed; `tests/profile/test_t012p3_profile.py` (the only other importer of `curation.review`) 35 passed; `ruff check`, `ruff format --check` (411 files), `mypy` (379 files) on the host platform and with `--platform linux --no-incremental`, `profile.export --check` (exit 0). `not_run`: Linux execution of the POSIX paths and tests (CI only); real CLIs and GPU (none involved); the config sweep, `test_config_key_effect` and digest-pin suites (no profile key changed; `test_json_depth` and `test_evidence_hash_scopes` do not exist at this commit).
+
+Audit delta (profile keys unchanged): `review.agents.kill_wait_s` now also bounds the `taskkill` helper and the post-kill emptiness check (still validated, in the example profile, with override and refusal tests). New retained literals: Win32 constants in `winjob.py` (`protocol-bound`), `POLL_S`, `CANCEL_POLL_S` (`safety-bound`, poll cadence of bounded waits), `IDENTITY_TOLERANCE_S` (`safety-bound`), `_TOKEN` placeholder grammar (`protocol-bound`), report codes `UNSTOPPED` / `teardown_failed` / `provider_stopped` (`protocol-bound`), `BOUND_S = 120` in `cli_double.py` (`test-only`). Removed: `MAX_CANDIDATES` (a cap that decided answers), `GONE_POLL_S` (renamed). No `defect` rows.
+
+Residuals: (1) POSIX launcher that dies abruptly leaves the child (and its group) running; the next run finds it by recorded identity and stops it, or refuses with `orphans`; (2) a descendant that `setsid()`s or a Windows WMI/service start escapes the scope and is not detectable (N170); (3) a CLI answer that contains braces in prose now fails the attempt and is retried (cost of "exactly one object"); (4) the Linux paths are untested on this machine.
+
+Noticed, not done: none beyond items (a)-(e) above.
+
+Scratch: `.tmp/T-013c/` removed at handoff; the PM's `cli_worker.py send` processes are not mine.
+
+## Handoff (updated after Fix round 1)
+
+- **Fix round 1:** F1-F4 fixed in one attempt, all checks in "Fix round 1" green; delta re-review should cover `process.py`, `winjob.py`, `answer.py`, `run.py` and their tests; Linux paths run in CI only.
 - **Current status:** build complete; the runner, schemas, profile keys, prompt, docs and tests are in the worktree, uncommitted (workers never commit).
 - **What was already done:** `agent_review.v0` and `review_batch.v0` schemas, `review.agents.*` profile and mode `review-run`, `review/{agent_settings,process,answer,run}.py`, prompt `review_batch_v0`, tests and docs; Configuration audit above; mutants M0-M9 killed.
 - **What the next agent must do:** review once (high-risk: process lifecycle), then rerun `tests/profile` in full on the final bytes; decide the cross-family storage contract; add a CLI entry point for `review-run` if wanted.
 - **What must not be repeated:** research above; the long-basetemp `ground_truth` run (use a short basetemp); running pytest outside `test_slot.py`.
 
-## AUTO PROGRESS 2026-11-13T00:08:04+07:00 (PreCompact, trigger=auto)
+## AUTO PROGRESS 2026-11-13T03:37:35+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (worktree t013c):
+- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c):
   - `## t013c`
-  - `M configs/curation.example.yaml`
-  - `M contracts/README.md`
-  - `M contracts/schemas/profile.v0.schema.json`
   - `M docs/execution.md`
   - `M docs/implementation-notes.md`
+  - `M docs/note/README.md`
   - `M docs/stages/S8-policy.md`
   - `M prompts/README.md`
-  - `M pyproject.toml`
-  - `M src/curation/profile/model.py`
-  - `M src/curation/profile/reads.py`
-  - `M src/curation/profile/rules.py`
-  - `M src/curation/profile/waits.py`
-  - `M src/curation/review/__init__.py`
-  - `M tests/profile/test_wait_limits.py`
-  - `... 17 more lines`
-- last changed files: `tasks/active/T-013c-agent-review-stage.md`; `.tmp/T-013c/mutants.py`; `.tmp/T-013c/run_sets.sh`; `docs/implementation-notes.md`; `prompts/README.md`; `pyproject.toml`; `tests/review/test_rvw_schemas.py`; `tests/review/test_rvw_run.py`; `tests/review/test_rvw_answer.py`; `tests/review/test_rvw_process.py`
-- last assistant text: Now the cleanup edits. First I'll find every use of 'family', 'TAIL_CHARS' and the poll literal.
+  - `M src/curation/review/answer.py`
+  - `M src/curation/review/process.py`
+  - `M src/curation/review/run.py`
+  - `M tasks/active/T-013c-agent-review-stage.md`
+  - `M tests/review/cli_double.py`
+  - `M tests/review/test_rvw_answer.py`
+  - `M tests/review/test_rvw_process.py`
+  - `M tests/review/test_rvw_run.py`
+  - `?? docs/note/N170-process-tree-ownership-job-objects-and-process-groups.md`
+  - `... 2 more lines`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\.tmp\T-013c\mutants.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\tests\review\test_rvw_process.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\docs\stages\S8-policy.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\tasks\active\T-013c-agent-review-stage.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\prompts\README.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\docs\execution.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\.tmp\T-013c\probe_fix1.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\tests\review\test_rvw_run.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013c\src\curation\review\run.py`
+- last assistant text: Updating the docs for the new behaviour (S8 stage doc, execution, implementation notes, prompt README).

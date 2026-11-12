@@ -1,9 +1,10 @@
 """The answer of an agent CLI to one review batch (T-013c, R-034): find the JSON object in what the CLI wrote, validate it
 against `agent_review.v0` and against the batch, and turn it into the `verdicts-<n>.parquet` rows `import_verdicts` reads.
 
-Structure only decides here (R-030: no keyword lists or per-language rules): an answer is a JSON object that the schema
-accepts, whatever words the CLI printed around it. A CLI that refuses, rambles or answers in another shape gives an answer
-that fails a structural check and is a failed attempt; it never becomes a verdict. Every rule `import_verdicts` applies to a
+Structure only decides here (R-030: no keyword lists or per-language rules): an answer is exactly ONE complete JSON object
+(no key named twice) that the schema accepts, whatever words the CLI printed around it. A CLI that refuses, rambles, answers
+twice, stops half-way or answers in another shape gives an answer that fails a structural check and is a failed attempt; it
+never becomes a verdict, and nothing is salvaged from a broken or ambiguous output (R-001). Every rule `import_verdicts` applies to a
 verdict file (tags are keywords of the run, an excluded agent, one row per occurrence...) is applied by the same code
 (`import_._rows_of`) before the file is written, so a bad answer is retried and never blocks the import of the others."""
 
@@ -26,8 +27,6 @@ from curation.decision.verdicts import AGENT, JUDGE_SCHEMA
 from .agent_settings import ProviderSettings
 from .import_ import _rows_of
 
-MAX_CANDIDATES = 64  # protocol-bound: the `{` positions tried when a CLI prints text around its JSON object
-
 
 class AnswerError(Exception):
     """The answer cannot be used. `code` is a short stable label for the attempt record; the message names the cause."""
@@ -37,69 +36,80 @@ class AnswerError(Exception):
         self.code = code
 
 
-def _objects(text: str) -> list[Any]:
-    """JSON objects in `text`: the whole text when it is one, else the object that starts at each `{` (the first
-    `MAX_CANDIDATES`), in order. A hostile nesting (RecursionError) is skipped like any other damaged candidate."""
-    found: list[Any] = []
+class _DuplicateKey(ValueError):
+    """A JSON object names one key twice: which value is meant cannot be known (`json.loads` would keep the last)."""
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise _DuplicateKey(key)
+        out[key] = value
+    return out
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")  # NaN and the infinities are not JSON numbers
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_no_duplicates, parse_constant=_refuse_constant)
+
+
+def one_object(text: str, where: str) -> dict[str, Any]:
+    """The single JSON object `text` holds. The answer is the span from the first `{` to the last `}` and that span must be
+    ONE complete object with no key named twice: text around it is allowed, but a second object, a span that is not complete
+    (a truncated answer, an enclosing structure left open) or a text that is itself an array is refused, never salvaged
+    (R-001: in doubt the items stay in review, a retry costs one call)."""
+    if text.lstrip().startswith("["):
+        raise AnswerError("no_json", f"{where} is a JSON array, not an object")
+    first, last = text.find("{"), text.rfind("}")
+    if first == -1 or last < first:
+        raise AnswerError("no_json", f"no JSON object in {where}")
     try:
-        whole = json.loads(text)
-    except (ValueError, RecursionError):
-        whole = None
-    if isinstance(whole, dict):
-        return [whole]
-    decoder = json.JSONDecoder()
-    start = text.find("{")
-    tried = 0
-    while start != -1 and tried < MAX_CANDIDATES:
-        tried += 1
-        try:
-            obj, _ = decoder.raw_decode(text, start)
-        except (ValueError, RecursionError):
-            start = text.find("{", start + 1)
-            continue
-        if isinstance(obj, dict):
-            found.append(obj)
-        start = text.find("{", start + 1)
-    return found
+        obj = _DECODER.decode(text[first : last + 1])
+    except _DuplicateKey as exc:
+        raise AnswerError("duplicate_key", f"{where}: the key {exc.args[0]!r} is given twice") from exc
+    except json.JSONDecodeError as exc:
+        if (
+            exc.msg == "Extra data"
+        ):  # the span holds a complete object and then more: two answers or one and a stray brace
+            raise AnswerError("ambiguous_answer", f"{where} holds more than one JSON object") from exc
+        raise AnswerError("malformed_json", f"{where}: the JSON object is not complete ({exc.msg})") from exc
+    except (ValueError, RecursionError) as exc:
+        raise AnswerError("malformed_json", f"{where}: the JSON object cannot be read ({exc})") from exc
+    return obj  # type: ignore[no-any-return]  # the span starts with `{`, so a complete decode is an object
 
 
-def candidates(stdout: bytes, answer_key: str | None) -> list[Any]:
-    """The JSON objects that may be the answer. With `answer_key` the output is an envelope (an object whose key holds the
-    answer, as text or as an object); without it the output itself is the answer."""
+def extract(stdout: bytes, answer_key: str | None) -> dict[str, Any]:
+    """The one JSON object that is the answer. With `answer_key` the output is an envelope (an object whose key holds the
+    answer, as an object or as text around one); without it the output itself is the answer."""
     try:
         text = stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise AnswerError("not_text", f"the output is not UTF-8 text ({exc})") from exc
-    outer = _objects(text)
+    outer = one_object(text, "the output")
     if answer_key is None:
         return outer
-    out: list[Any] = []
-    for envelope in outer:
-        if answer_key not in envelope:
-            continue
-        inner = envelope[answer_key]
-        if isinstance(inner, dict):
-            out.append(inner)
-        elif isinstance(inner, str):
-            out.extend(_objects(inner))
-    return out
+    if answer_key not in outer:
+        raise AnswerError("no_json", f"the output has no {answer_key!r} key")
+    inner = outer[answer_key]
+    if isinstance(inner, dict):
+        return inner
+    if isinstance(inner, str):
+        return one_object(inner, f"the {answer_key!r} of the output")
+    raise AnswerError("no_json", f"the {answer_key!r} of the output is neither an object nor text")
 
 
 def pick(stdout: bytes, answer_key: str | None, validator: Draft202012Validator) -> dict[str, Any]:
-    """The first candidate the schema accepts; with none, an `AnswerError` that names the nearest failure."""
-    found = candidates(stdout, answer_key)
-    if not found:
-        where = "the output" if answer_key is None else f"the {answer_key!r} of the output"
-        raise AnswerError("no_json", f"no JSON object in {where}")
-    first_error = ""
-    for obj in found:
-        errors = sorted(validator.iter_errors(obj), key=lambda e: list(e.absolute_path))
-        if not errors:
-            return obj  # type: ignore[no-any-return]
-        if not first_error:
-            e = errors[0]
-            first_error = f"{'/'.join(str(p) for p in e.absolute_path) or '<root>'}: {e.message}"
-    raise AnswerError("schema_invalid", f"the answer does not match the schema ({first_error[:300]})")
+    """The answer, when it is exactly one complete object that the schema accepts; else an `AnswerError`."""
+    answer = extract(stdout, answer_key)
+    errors = sorted(validator.iter_errors(answer), key=lambda e: list(e.absolute_path))
+    if errors:
+        e = errors[0]
+        detail = f"{'/'.join(str(p) for p in e.absolute_path) or '<root>'}: {e.message}"[:300]
+        raise AnswerError("schema_invalid", f"the answer does not match the schema ({detail})")
+    return answer
 
 
 def judge_rows(

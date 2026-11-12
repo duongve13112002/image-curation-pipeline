@@ -1,16 +1,30 @@
-"""The child-process layer of the review runner (T-013c): identity-checked tree kill, bounded capture, spawn failure. The
-children are `python -c` sleepers of the test, never an agent CLI."""
+"""The child-process layer of the review runner (T-013c): the ownership scope of a call, identity-checked stops, bounded
+capture, spawn failure. The children are `python -c` sleepers of the test (each ends by itself within 120 seconds), never an
+agent CLI."""
 
 from __future__ import annotations
 
+import contextlib
+import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
+import pytest
+from process_doubles import Refusing, Stubborn
+
+import curation.review.process as process
 from curation.review.process import (
     EXIT,
+    ORPHANS,
     SPAWN_FAILED,
+    STILL_RUNNING,
+    STOPPED,
     TIMEOUT,
+    Container,
     is_same_process,
     kill_tree,
     own_start,
@@ -19,11 +33,83 @@ from curation.review.process import (
     stop_recorded,
 )
 
-SLEEP = [sys.executable, "-c", "import time; time.sleep(600)"]
+SLEEP_CODE = "import time; time.sleep(120)"  # the bound of every test child: it ends by itself
+SLEEP = [sys.executable, "-c", SLEEP_CODE]
+WINDOWS = sys.platform == "win32"
+# a child that starts a descendant (a sleeper that ends by itself), writes its PID to argv[1] and exits at once
+LEAVER = (
+    "import pathlib, subprocess, sys\n"
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], stdin=subprocess.DEVNULL,\n"
+    "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "pathlib.Path(sys.argv[1]).write_text(str(p.pid))\n"
+)
+# a launcher that runs one call, writes `<pid> <created>` of the child to argv[1] and then waits for its own death
+LAUNCHER = (
+    "import pathlib, sys, time\n"
+    "from pathlib import Path\n"
+    "from curation.review.process import run_child\n"
+    "root = Path(sys.argv[2])\n"
+    "def started(pid, created):\n"
+    "    pathlib.Path(sys.argv[1]).write_text(f'{pid} {created}')\n"
+    "run_child([sys.executable, '-c', 'import time; time.sleep(120)'], cwd=root, env=None, stdin_file=None,\n"
+    "          stdout_file=root / 'o', stderr_file=root / 'e', timeout_s=120, kill_wait_s=10,\n"
+    "          max_capture_bytes=10, on_start=started)\n"
+)
 
 
 def sleeper() -> subprocess.Popen[bytes]:
     return subprocess.Popen(SLEEP)
+
+
+def call(tmp_path: Path, argv: list[str], **over: Any) -> process.ChildResult:
+    args: dict[str, Any] = {
+        "cwd": tmp_path,
+        "env": None,
+        "stdin_file": None,
+        "stdout_file": tmp_path / "out",
+        "stderr_file": tmp_path / "err",
+        "timeout_s": 60,
+        "kill_wait_s": 10,
+        "max_capture_bytes": 100,
+    }
+    args.update(over)
+    return run_child(argv, **args)
+
+
+def wait_for(path: Path, seconds: float = 30.0) -> str:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text(encoding="utf-8").strip():
+            return path.read_text(encoding="utf-8").strip()
+        time.sleep(0.05)
+    raise AssertionError(f"{path} did not appear")
+
+
+def gone_within(pid: int, seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if process_start(pid) is None:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def end_by_pid(pid: int) -> None:
+    """Test cleanup of a process the test knows by PID only (and has just seen run): by the runner's own identity-checked kill."""
+    created = own_start(pid)
+    if created is not None:
+        kill_tree(pid, created, 10)
+
+
+def end_group(pgid: int) -> None:
+    """POSIX test cleanup of a process group the test started in its own session."""
+    if sys.platform == "win32":
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+# ---- identity ---------------------------------------------------------------------------------------------------------------
 
 
 def test_a_kill_needs_the_creation_time_that_was_recorded() -> None:
@@ -33,9 +119,11 @@ def test_a_kill_needs_the_creation_time_that_was_recorded() -> None:
         assert created is not None and is_same_process(proc.pid, created)
         assert not is_same_process(proc.pid, created + 500)  # another process that has this PID
         assert not is_same_process(proc.pid, None)  # nothing recorded: never ours
-        assert kill_tree(proc.pid, created + 500) is False and proc.poll() is None
-        assert kill_tree(proc.pid, None) is False and proc.poll() is None
-        assert kill_tree(proc.pid, created) is True
+        assert kill_tree(proc.pid, created + 500, 10) is False and proc.poll() is None
+        assert kill_tree(proc.pid, None, 10) is False and proc.poll() is None
+        # the helper's exit code is not asserted: `taskkill /T` exits 255 when a launcher shim of the tree ends by itself
+        # between the walk and the kill (12 of 30 probe runs, N170); the process being gone is the check
+        kill_tree(proc.pid, created, 10)
         proc.wait(timeout=10)
         assert process_start(proc.pid) is None
     finally:
@@ -50,7 +138,7 @@ def test_stop_recorded_reports_gone_stopped_and_never_touches_a_stranger() -> No
         created = own_start(proc.pid)
         assert created is not None
         assert stop_recorded(proc.pid, created + 500, 1.0) == "gone" and proc.poll() is None
-        assert stop_recorded(proc.pid, created, 10.0) == "stopped"
+        assert stop_recorded(proc.pid, created, 10.0) == STOPPED
         proc.wait(timeout=10)
         assert stop_recorded(proc.pid, created, 1.0) == "gone"  # nothing of that identity runs any more
     finally:
@@ -59,19 +147,57 @@ def test_stop_recorded_reports_gone_stopped_and_never_touches_a_stranger() -> No
             proc.wait(timeout=10)
 
 
+@pytest.mark.skipif(not WINDOWS, reason="the Windows kill goes through `taskkill`")
+@pytest.mark.parametrize("failure", ["exit_code", "timeout"])
+def test_a_failed_or_stuck_kill_helper_is_not_a_kill(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    proc = sleeper()
+    seen: list[float] = []
+
+    def helper(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        seen.append(kwargs["timeout"])  # the helper's run time is bounded
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return subprocess.CompletedProcess(args, 1, b"", b"")
+
+    try:
+        created = own_start(proc.pid)
+        assert created is not None
+        monkeypatch.setattr("curation.review.process.subprocess.run", helper)
+        assert kill_tree(proc.pid, created, 7.5) is False and seen == [7.5]
+        assert stop_recorded(proc.pid, created, 0.3) == STILL_RUNNING and proc.poll() is None
+    finally:
+        monkeypatch.undo()
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+@pytest.mark.skipif(WINDOWS, reason="a process group of a dead root exists on POSIX only")
+def test_a_group_whose_root_is_gone_but_has_members_is_refused_not_guessed(tmp_path: Path) -> None:
+    pidfile = tmp_path / "grandchild"
+    root = subprocess.Popen([sys.executable, "-c", LEAVER, str(pidfile)], start_new_session=True)
+    try:
+        created = own_start(root.pid)
+        root.wait(timeout=30)
+        grandchild = int(wait_for(pidfile))
+        assert (
+            stop_recorded(root.pid, created, 1.0) == ORPHANS
+        )  # cannot be shown to be ours: no kill, no guess
+        assert process_start(grandchild) is not None
+    finally:
+        end_group(root.pid)  # the group id is still reserved by its live member
+
+
+# ---- one call ---------------------------------------------------------------------------------------------------------------
+
+
 def test_run_child_keeps_only_the_first_bytes_of_the_output(tmp_path: Path) -> None:
     code = "import sys; sys.stdout.write('x' * 5000); sys.stderr.write('e' * 5000)"
     seen: list[tuple[int, float | None]] = []
-    result = run_child(
+    result = call(
+        tmp_path,
         [sys.executable, "-c", code],
-        cwd=tmp_path,
-        env=None,
-        stdin_file=None,
-        stdout_file=tmp_path / "out",
-        stderr_file=tmp_path / "err",
         timeout_s=60,
         kill_wait_s=5,
-        max_capture_bytes=100,
         on_start=lambda pid, created: seen.append((pid, created)),
     )
     assert (result.outcome, result.returncode, result.gone, result.tree_stopped) == (EXIT, 0, True, False)
@@ -80,47 +206,157 @@ def test_run_child_keeps_only_the_first_bytes_of_the_output(tmp_path: Path) -> N
 
 
 def test_run_child_stops_a_child_that_outlives_its_timeout(tmp_path: Path) -> None:
-    result = run_child(
-        SLEEP,
-        cwd=tmp_path,
-        env=None,
-        stdin_file=None,
-        stdout_file=tmp_path / "out",
-        stderr_file=tmp_path / "err",
-        timeout_s=0.5,
-        kill_wait_s=10,
-        max_capture_bytes=100,
-    )
+    result = call(tmp_path, SLEEP, timeout_s=0.5)
     assert (result.outcome, result.tree_stopped, result.gone) == (TIMEOUT, True, True)
     assert result.pid is not None and process_start(result.pid) is None
 
 
-def test_a_program_that_cannot_start_is_an_outcome_not_a_crash(tmp_path: Path) -> None:
-    result = run_child(
-        [str(tmp_path / "no-such-program")],
-        cwd=tmp_path,
-        env=None,
-        stdin_file=None,
-        stdout_file=tmp_path / "out",
-        stderr_file=tmp_path / "err",
-        timeout_s=5,
-        kill_wait_s=5,
-        max_capture_bytes=100,
+def test_a_descendant_the_child_leaves_behind_after_a_normal_exit_is_ended_and_reported(
+    tmp_path: Path,
+) -> None:
+    """F1 of review round 1: `gone` used to describe the direct child only; a background process it started survived."""
+    pidfile = tmp_path / "grandchild"
+    grandchild = 0
+    try:
+        result = call(tmp_path, [sys.executable, "-c", LEAVER, str(pidfile)])
+        grandchild = int(wait_for(pidfile))
+        assert (result.outcome, result.returncode, result.gone) == (EXIT, 0, True)
+        assert (
+            result.tree_stopped is True
+        )  # something was still running at the end of the call, and was killed
+        assert gone_within(grandchild)  # not left to run for its 120 seconds
+    finally:
+        if grandchild:
+            end_by_pid(grandchild)
+
+
+@pytest.mark.skipif(
+    not WINDOWS, reason="a Windows job ends with its last handle; POSIX has the residual test below"
+)
+def test_the_whole_tree_ends_when_the_launcher_dies_abruptly(tmp_path: Path) -> None:
+    pidfile = tmp_path / "child"
+    launcher = subprocess.Popen(
+        [sys.executable, "-c", LAUNCHER, str(pidfile), str(tmp_path)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
     )
+    child = 0
+    try:
+        child = int(wait_for(pidfile).split()[0])
+        launcher.kill()  # no `finally` of the launcher runs: only the OS can end the child
+        launcher.wait(timeout=30)
+        assert gone_within(child)
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait(timeout=30)
+        if child:
+            end_by_pid(child)
+
+
+@pytest.mark.skipif(
+    WINDOWS, reason="the abrupt end of a POSIX launcher leaves the child: a stated residual (N170)"
+)
+def test_a_posix_child_survives_an_abruptly_dead_launcher_and_the_next_run_stops_it_by_identity(
+    tmp_path: Path,
+) -> None:
+    pidfile = tmp_path / "child"
+    launcher = subprocess.Popen(
+        [sys.executable, "-c", LAUNCHER, str(pidfile), str(tmp_path)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
+    )
+    child = 0
+    try:
+        text = wait_for(pidfile).split()
+        child, created = int(text[0]), float(text[1])
+        launcher.kill()
+        launcher.wait(timeout=30)
+        assert process_start(child) is not None  # the residual: nothing watched the launcher
+        assert (
+            stop_recorded(child, created, 10.0) == STOPPED
+        )  # the next run ends it, after the identity check
+        assert gone_within(child)
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait(timeout=30)
+        if child:
+            end_by_pid(child)
+
+
+def test_a_teardown_that_does_not_take_effect_is_reported_as_not_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3 of review round 1: the kill did not work; `gone` must say so, and the next run must still be able to stop it."""
+    holder: list[Stubborn] = []
+    real = process.open_container
+
+    def stubborn() -> Container:
+        holder.append(Stubborn(real()))
+        return holder[-1]
+
+    monkeypatch.setattr(process, "open_container", stubborn)
+    result = call(tmp_path, SLEEP, timeout_s=0.3, kill_wait_s=0.3)
+    pid, created = result.pid, result.created
+    try:
+        assert result.outcome == TIMEOUT and result.gone is False and result.tree_stopped is True
+        assert pid is not None and is_same_process(pid, created)  # it is still running, as reported
+        assert stop_recorded(pid, created, 10.0) == STOPPED  # a later run can end it: identity recorded
+    finally:
+        if pid is not None:
+            end_by_pid(pid)
+        for scope in holder:
+            scope.inner.close()
+
+
+def test_a_descendant_that_survives_a_failed_kill_is_not_gone_even_when_the_root_exited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The root exits normally and is reaped; the background process it left cannot be killed: `gone` must stay False."""
+    holder: list[Stubborn] = []
+    real = process.open_container
+
+    def stubborn() -> Container:
+        holder.append(Stubborn(real()))
+        return holder[-1]
+
+    monkeypatch.setattr(process, "open_container", stubborn)
+    pidfile = tmp_path / "grandchild"
+    grandchild = 0
+    try:
+        result = call(tmp_path, [sys.executable, "-c", LEAVER, str(pidfile)], kill_wait_s=0.3)
+        grandchild = int(wait_for(pidfile))
+        assert (result.outcome, result.returncode) == (EXIT, 0)
+        assert result.gone is False and result.tree_stopped is True
+        assert process_start(grandchild) is not None
+    finally:
+        if grandchild:
+            end_by_pid(grandchild)
+        for scope in holder:
+            scope.inner.close()
+
+
+def test_a_scope_that_refuses_the_child_means_the_child_does_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[int] = []
+    real = process.open_container
+    monkeypatch.setattr(process, "open_container", lambda: Refusing(real(), seen))
+    result = call(tmp_path, SLEEP)
+    assert result.outcome == SPAWN_FAILED and result.error and "refused on purpose" in result.error
+    assert len(seen) == 1 and gone_within(seen[0])  # the child that was started is ended, not left running
+
+
+def test_a_program_that_cannot_start_is_an_outcome_not_a_crash(tmp_path: Path) -> None:
+    result = call(tmp_path, [str(tmp_path / "no-such-program")], timeout_s=5, kill_wait_s=5)
     assert result.outcome == SPAWN_FAILED and result.pid is None and result.error
 
 
 def test_standard_input_comes_from_the_given_file(tmp_path: Path) -> None:
     (tmp_path / "in").write_bytes(b"hello")
-    result = run_child(
+    result = call(
+        tmp_path,
         [sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read().upper())"],
-        cwd=tmp_path,
-        env=None,
         stdin_file=tmp_path / "in",
-        stdout_file=tmp_path / "out",
-        stderr_file=tmp_path / "err",
-        timeout_s=60,
         kill_wait_s=5,
-        max_capture_bytes=100,
     )
     assert result.stdout == b"HELLO"

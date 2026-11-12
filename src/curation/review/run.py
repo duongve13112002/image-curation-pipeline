@@ -27,7 +27,7 @@ import shutil
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -45,7 +45,7 @@ from curation.storage import Storage
 from .agent_settings import PLACEHOLDERS, AgentSettings, ProviderSettings
 from .answer import AnswerError, checked_table, judge_rows, pick, validator_for
 from .export import BATCH_FILE, VERDICT_FILE, _put, _put_table, numbered, read_parquet, review_prefix
-from .process import CANCELLED, EXIT, ChildResult, run_child, stop_recorded
+from .process import CANCELLED, EXIT, ORPHANS, STILL_RUNNING, ChildResult, run_child, stop_recorded
 
 RECORD = re.compile(
     r"attempt-([0-9]+)-([0-9]+)-(started|child|done)\.json"
@@ -53,10 +53,20 @@ RECORD = re.compile(
 DISPATCH = "dispatch"  # protocol-bound: the folder of the records under `review/<run_id>/`
 SCHEMAS = ("contracts", "schemas")  # artifact-bound: where the repository keeps its JSON Schemas
 PROMPTS = "prompts"  # artifact-bound: where the repository keeps its runtime prompts
+_TOKEN = re.compile(
+    r"\{(" + "|".join(re.escape(name) for name in PLACEHOLDERS) + r")\}"
+)  # protocol-bound: the placeholder syntax of a command template (the names are `PLACEHOLDERS`)
 # protocol-bound: `done.outcome` besides a child outcome or an answer code
 ANSWERED, INTERRUPTED = "answered", "interrupted"
 NOT_A_FAILURE = (ANSWERED, INTERRUPTED, CANCELLED)  # outcomes that never count as a failed try of a batch
+UNSTOPPED = (
+    "unstopped"  # protocol-bound: what an attempt reports when its child tree could not be shown to be gone
+)
+TEARDOWN_FAILED = "teardown_failed"  # `RunReport.failed` code of a batch whose last call could not be stopped
 NO_ELIGIBLE_PROVIDER = "no_eligible_provider"
+PROVIDER_STOPPED = (
+    "provider_stopped"  # `not_run`: the providers left for the batch were stopped by a failed teardown
+)
 BUDGET_SPENT = "budget_spent"
 FAILED_AFTER_RETRIES = "failed_after_retries"
 CANCELLED_RUN = "cancelled"
@@ -80,6 +90,9 @@ class RunReport:
     recovered: list[str] = field(
         default_factory=list
     )  # interrupted calls found at the start and what was done to them
+    unstopped: list[str] = field(
+        default_factory=list
+    )  # calls of this run whose child tree could not be shown to be gone: left open, the next run stops them
     warnings: list[str] = field(default_factory=list)
 
 
@@ -132,6 +145,13 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def expand_command(command: Sequence[str], values: Mapping[str, str]) -> list[str]:
+    """The command with its placeholders replaced in ONE pass over each original element: a value that is put in (the prompt
+    holds the user's keywords and descriptions, in any language) is never searched for further placeholders (review round 1,
+    F4: a replacement chain used to rewrite a literal `{model}` inside the inserted prompt)."""
+    return [_TOKEN.sub(lambda m: values[m.group(1)], element) for element in command]
+
+
 class _Runner:
     def __init__(
         self,
@@ -179,6 +199,10 @@ class _Runner:
         self.next_k: dict[int, int] = defaultdict(int)
         self.inflight: set[int] = set()
         self.running: dict[str, int] = defaultdict(int)
+        # a call whose tree could not be stopped keeps its provider slot (a child may still run) and its provider gets no
+        # further call in this run; its batch is not given to anyone in this run either
+        self.blocked: set[str] = set()
+        self.stuck: set[int] = set()
 
     # ---- start ---------------------------------------------------------------------------------------------------
     def resolve_executables(self) -> None:
@@ -227,9 +251,14 @@ class _Runner:
         status = "unrecorded"
         if a.child is not None:
             status = stop_recorded(int(a.child["pid"]), a.child.get("created"), self.ags.kill_wait_s)
-            if status == "still_running":
+            if status == STILL_RUNNING:
                 raise ReviewRunError(
                     f"attempt {a.number}-{a.k}: the recorded child (pid {a.child['pid']}) still runs and could not be stopped"
+                )
+            if status == ORPHANS:
+                raise ReviewRunError(
+                    f"attempt {a.number}-{a.k}: the recorded child (pid {a.child['pid']}) is gone but processes of its "
+                    "process group remain; they cannot be shown to be the runner's, so none was touched: stop them by hand"
                 )
         self._write_done(
             a.number, a.k, {"outcome": INTERRUPTED, "child": status, "at": self.now().isoformat()}
@@ -254,6 +283,7 @@ class _Runner:
     def _may_take(self, p: ProviderSettings, b: _Batch) -> bool:
         return (
             b.number not in self.inflight
+            and b.number not in self.stuck
             and not (b.barred & p.barred_names())
             and self.failures[(b.number, p.name)] < p.retries + 1
             and self.spent[p.name] < p.call_budget
@@ -274,6 +304,15 @@ class _Runner:
                     n, p = futures.pop(future)
                     outcome, code = future.result()
                     self.inflight.discard(n)
+                    if outcome == UNSTOPPED:
+                        # a child may still run: its slot stays taken (`running` is not lowered), its provider is stopped
+                        # for this run and the open record is left for the next run to recover
+                        self.blocked.add(p.name)
+                        self.stuck.add(n)
+                        note = f"attempt {n}-{self.next_k[n]}: provider {p.name}, {code}"
+                        self.report.unstopped.append(note)
+                        self.report.warnings.append(f"{note}: the child tree could not be shown to be gone")
+                        continue
                     self.running[p.name] -= 1
                     if outcome == ANSWERED:
                         self.pending.remove(n)
@@ -294,6 +333,8 @@ class _Runner:
         self, pool: ThreadPoolExecutor, futures: dict[Future[tuple[str, str]], tuple[int, ProviderSettings]]
     ) -> None:
         for p in self.ags.providers:  # profile order is the priority
+            if p.name in self.blocked:
+                continue
             while self.running[p.name] < p.concurrency:
                 batch = next(
                     (self.batches[n] for n in self.pending if self._may_take(p, self.batches[n])), None
@@ -310,11 +351,8 @@ class _Runner:
 
     # ---- one call --------------------------------------------------------------------------------------------------
     def _argv(self, p: ProviderSettings, values: Mapping[str, str]) -> list[str]:
-        argv = []
-        for element in p.command:
-            for name in PLACEHOLDERS:
-                element = element.replace("{" + name + "}", values[name])
-            argv.append(element)
+        """The provider's command expanded (`expand_command`), its executable resolved on PATH."""
+        argv = expand_command(p.command, values)
         argv[0] = self.exe[p.name]
         return argv
 
@@ -332,6 +370,7 @@ class _Runner:
         job = self.ags.work_dir / self.run_id / f"{n}-{k}"
         shutil.rmtree(job, ignore_errors=True)
         (job / "tmp").mkdir(parents=True)
+        keep_job = False
         try:
             sheet_key = str(batch.table["sheet_file"][0].as_py())
             sheet = job / f"sheet{Path(sheet_key).suffix}"
@@ -367,6 +406,11 @@ class _Runner:
                 ),
                 cancel=self.cancel,
             )
+            if not result.gone:
+                # the tree is not shown to be gone: nothing is judged or closed, the records stay open (`started`, `child`,
+                # no `done`) so the next run finds the child by its recorded identity and stops it (review round 1, F3)
+                keep_job = True
+                return UNSTOPPED, f"pid {result.pid}"
             outcome, detail = self._judge(p, batch, result)
             done: dict[str, Any] = {
                 "outcome": outcome,
@@ -385,7 +429,8 @@ class _Runner:
             self._write_done(n, k, done)
             return (ANSWERED, "") if outcome == ANSWERED else ("failed", outcome)
         finally:
-            shutil.rmtree(job, ignore_errors=True)
+            if not keep_job:  # a child that may still run keeps its working folder
+                shutil.rmtree(job, ignore_errors=True)
 
     def _prompt(self, batch: _Batch, sheet: Path) -> str:
         items = []
@@ -441,10 +486,14 @@ class _Runner:
                 report.not_run.setdefault(NO_ELIGIBLE_PROVIDER, []).append(n)
                 continue
             tried_out = [p for p in allowed if self.failures[(n, p.name)] >= p.retries + 1]
-            if len(tried_out) == len(allowed):
+            if n in self.stuck:
+                report.failed[n] = TEARDOWN_FAILED
+            elif len(tried_out) == len(allowed):
                 report.failed[n] = self.last_failure.get(n, FAILED_AFTER_RETRIES)
             elif self.cancel.is_set():
                 report.not_run.setdefault(CANCELLED_RUN, []).append(n)
+            elif any(p.name in self.blocked for p in allowed):
+                report.not_run.setdefault(PROVIDER_STOPPED, []).append(n)
             else:
                 report.not_run.setdefault(BUDGET_SPENT, []).append(n)
         if self.cross_family:
