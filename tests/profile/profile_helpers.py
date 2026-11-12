@@ -152,6 +152,14 @@ READY_VALUES: dict[str, Any] = {
     "review.cross_family_check_fraction": 0.1,
     "ground_truth.min_items_per_class": 5,
     "fit.min_folders_per_class": 3,  # T-022a
+    # T-022a piece 2: test values, never a recommendation
+    "fit.precision_min.blur": 0.9,
+    "fit.precision_min.compression": 0.9,
+    "fit.precision_min.watermark_slight": 0.8,
+    "fit.precision_min.watermark_medium": 0.85,
+    "fit.precision_min.watermark_obvious": 0.9,
+    "fit.precision_min.nsfw_suggestive": 0.8,
+    "fit.precision_min.nsfw_explicit": 0.9,
 }
 # test-only: the S2 registry of the dev example, every pinned or benchmarked value replaced by an arbitrary valid one
 for _model in ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr", "freepik-nsfw", "watermark-siglip2"):

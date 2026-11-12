@@ -15,7 +15,7 @@ One command, `curate <mode> --profile <file>`; each mode refuses only the sentin
 | Mode | Stages | Needs |
 | --- | --- | --- |
 | `score` | S0/S1 (one decode pass), S2, S3, S4, S5 | models pinned, paths set; thresholds may still be `fit_from_*` |
-| `fit` | experiments over stored scores and `labels_gt` | ground truth; writes fitted values and an evidence report (R-004, decision 71) |
+| `fit` | experiments over stored scores and `labels_gt` | ground truth; writes fitted values and an evidence report (R-004, decision 71). With `--silver-run <id>` it also fits `blur`, `compression`, `watermark` and the NSFW label map and NudeNet cuts on gold plus the accepted silver labels of that run (`python -m curation.ground_truth silver`; needs S0/S1/S2 tables of the scenarios and `fit.precision_min.*`); a teacher of a scorer's own family is refused (R-007) |
 | `route` | S6, S7 | fitted router values, VLM backend, call budget |
 | `review-export` | writes `review_queue` batches for agent review | routed and scored items |
 | `decide` | S8 (rerun after every review import), S9 manifest | all values fitted |

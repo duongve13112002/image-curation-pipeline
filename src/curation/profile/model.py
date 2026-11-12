@@ -26,6 +26,7 @@ from .enums import (
     OUTCOMES,
     RELATIONS,
     STORAGE_BACKENDS,
+    TEACHER_NSFW_TARGETS,
 )
 from .roles import RoleSpec
 from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec, Str, Tagged, Union
@@ -751,6 +752,32 @@ def build_profile_spec() -> Obj:
             confirm=enum("point_estimate", "ci_lower"),
             report_root=Str(kind="relative"),
             evidence_root=Str(kind="relative"),
+            # T-022a piece 2: the precision a cut must reach against the silver labels of the teacher, one target per
+            # flag (the watermark targets may not fall from slight to obvious, rules.py `fit_precision_order`)
+            precision_min=obj(
+                blur=fraction(DES, lo_open=True),
+                compression=fraction(DES, lo_open=True),
+                watermark_slight=fraction(DES, lo_open=True),
+                watermark_medium=fraction(DES, lo_open=True),
+                watermark_obvious=fraction(DES, lo_open=True),
+                nsfw_suggestive=fraction(DES, lo_open=True),
+                nsfw_explicit=fraction(DES, lo_open=True),
+            ),
+            # which teacher levels of `blur` and `compression` count as "the image has the defect" when a share is fitted
+            positive_levels=obj(
+                blur=names(enum("mild", "severe")),
+                compression=names(enum("mild", "severe")),
+            ),
+            # what each level of the teacher's `nsfw_level` answer means as a flag (the fit maps the model's labels
+            # through it); the four level names are the teacher schema's, the targets are the profile's choice
+            nsfw=obj(
+                teacher_levels=obj(
+                    neutral=enum(*TEACHER_NSFW_TARGETS),
+                    low=enum(*TEACHER_NSFW_TARGETS),
+                    medium=enum(*TEACHER_NSFW_TARGETS),
+                    high=enum(*TEACHER_NSFW_TARGETS),
+                )
+            ),
         ),
         # T-022a: written by the `fit` mode into a dev-fitted profile; a production profile may not carry it
         fitted=obj(
@@ -803,6 +830,13 @@ def build_profile_spec() -> Obj:
                 method=enum("wilson", "normal"), confidence=number(min=0, max=1, min_open=True, max_open=True)
             ),
             min_items_per_class=integer(DES, min=1),
+            # T-022a piece 2: the teacher's silver labels (docs/stages/G-ground-truth.md step 3): how many images it
+            # labels (null: every image of the scenarios named) and which model ids count as one family (R-007)
+            silver=obj(
+                max_images=integer(min=1, nullable=True),
+                chunk_images=integer(min=1),  # images per resumable shard (two requests each)
+                families=MapOf(value=text()),
+            ),
         ),
     )
 

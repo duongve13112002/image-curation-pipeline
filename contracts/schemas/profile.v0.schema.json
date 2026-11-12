@@ -1464,13 +1464,85 @@
     "fit": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["dup_merge_precision_min", "min_folders_per_class", "confirm", "report_root", "evidence_root"],
+      "required": [
+        "dup_merge_precision_min",
+        "min_folders_per_class",
+        "confirm",
+        "report_root",
+        "evidence_root",
+        "precision_min",
+        "positive_levels",
+        "nsfw"
+      ],
       "properties": {
         "dup_merge_precision_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
         "confirm": {"enum": ["point_estimate", "ci_lower"]},
         "report_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
-        "evidence_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"}
+        "evidence_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+        "precision_min": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "blur",
+            "compression",
+            "watermark_slight",
+            "watermark_medium",
+            "watermark_obvious",
+            "nsfw_suggestive",
+            "nsfw_explicit"
+          ],
+          "properties": {
+            "blur": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            },
+            "compression": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            },
+            "watermark_slight": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            },
+            "watermark_medium": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            },
+            "watermark_obvious": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            },
+            "nsfw_suggestive": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            },
+            "nsfw_explicit": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            }
+          }
+        },
+        "positive_levels": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["blur", "compression"],
+          "properties": {
+            "blur": {"type": "array", "items": {"enum": ["mild", "severe"]}, "minItems": 1, "uniqueItems": true},
+            "compression": {"type": "array", "items": {"enum": ["mild", "severe"]}, "minItems": 1, "uniqueItems": true}
+          }
+        },
+        "nsfw": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["teacher_levels"],
+          "properties": {
+            "teacher_levels": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["neutral", "low", "medium", "high"],
+              "properties": {
+                "neutral": {"enum": ["none", "nsfw_suggestive", "nsfw_explicit"]},
+                "low": {"enum": ["none", "nsfw_suggestive", "nsfw_explicit"]},
+                "medium": {"enum": ["none", "nsfw_suggestive", "nsfw_explicit"]},
+                "high": {"enum": ["none", "nsfw_suggestive", "nsfw_explicit"]}
+              }
+            }
+          }
+        }
       }
     },
     "fitted": {
@@ -1568,7 +1640,7 @@
     "ground_truth": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["gold_source", "output", "seed", "scenarios", "split", "intervals", "min_items_per_class"],
+      "required": ["gold_source", "output", "seed", "scenarios", "split", "intervals", "min_items_per_class", "silver"],
       "properties": {
         "gold_source": {
           "type": "object",
@@ -1830,7 +1902,21 @@
             "confidence": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
           }
         },
-        "min_items_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]}
+        "min_items_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+        "silver": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_images", "chunk_images", "families"],
+          "properties": {
+            "max_images": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+            "chunk_images": {"type": "integer", "minimum": 1},
+            "families": {
+              "type": "object",
+              "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
+              "additionalProperties": {"type": "string", "minLength": 1}
+            }
+          }
+        }
       }
     }
   },
@@ -2062,6 +2148,10 @@
     {
       "id": "watermark_cuts",
       "rule": "filters.watermark.slight_min < medium_min < obvious_min (a level above another needs a higher cut point)"
+    },
+    {
+      "id": "fit_precision_order",
+      "rule": "fit.precision_min.watermark_slight <= watermark_medium <= watermark_obvious (the fit cuts rise only if the targets do not fall)"
     },
     {
       "id": "nudenet_cuts",

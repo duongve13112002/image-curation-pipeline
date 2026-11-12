@@ -36,6 +36,10 @@ Answer with one letter.
 
 The keyword (and the other placeholders) is put in verbatim, in any language, with the structured form as above. Contract: as `concept_visibility_abcd_v0` (one generated token, logprobs of A to D, swapped-order sample), calibrated on its own per (mode, provider, model, prompt id). The `subset_call` form has no prompt yet; it needs a schema-validated `structured_answer` contract written with the code task if A16 selects it.
 
+## `teacher_label_v0` (G step 3, silver labels), status: written (T-022a piece 2), not yet run on a real teacher
+
+One request per image and answer order. Code: `src/curation/ground_truth/silver_prompt.py` (`render_prompt`, `prompt_hash`). Content: an English introduction, `Concept: "<keywords of the image's gold folder joined with " | ">"` (verbatim, any language), then one line per field of `teacher_label.v0` (`concept`, `watermark`, `text_heavy`, `nsfw_level`, `blur`, `compression`, `image_type`) with its options, and the instruction to answer with the JSON object only. The options are listed in the schema's order (`forward`) and in the opposite order (`reverse`); a test compares the words with `contracts/schemas/teacher_label.v0.schema.json`, so the two cannot drift. Contract: mode `generate`, output `json_schema` (`teacher_label.v0`), thinking off (`vlm.roles.teacher.reasoning.mode`), no logprobs, so no probability. The template hash (both orders, the schema id) is recorded on every silver label; a changed sentence is a new prompt id and invalidates the labels made with the old one. Quality has not been measured: the gold check (concept recall on gold, order disagreement) is the only evidence a teacher gets, and it covers the `concept` field only.
+
 ## `concept_relation_v0` (S3 concept tree), status: written (T-010), not yet scored against relation ground truth
 
 Text-only prompt that labels a concept pair as `same`, `parent`, `child`, `sibling`, `related` or `unrelated`. Code: `src/curation/concepts/tree/prompt.py` (`build_prompt`, `template_sha256`). It is built by concatenation, not `str.format`, because concept text may hold braces.

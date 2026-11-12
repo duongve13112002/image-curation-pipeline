@@ -93,11 +93,17 @@ def render_markdown(
     overlay: str,
     bulk: str,
 ) -> str:
+    silver = info.get("silver")
     out: list[str] = [
         f"# Fit evidence, run {run_id}",
         "",
-        "Fits on gold only (no silver labels, no model call); fitted on `dev`, confirmed on `test`; origin `dev`: "
-        "values serve dev runs only (decisions 55, 61, 71).",
+        (
+            "Gold fits and silver-label fits (no model call in this run); fitted on `dev`, confirmed on `test`; origin "
+            "`dev`: values serve dev runs only (decisions 55, 61, 71)."
+            if isinstance(silver, Mapping)
+            else "Fits on gold only (no silver labels, no model call); fitted on `dev`, confirmed on `test`; origin `dev`: "
+            "values serve dev runs only (decisions 55, 61, 71)."
+        ),
         "",
         f"- Profile hash: `{config_hash}`; overlay target: `{overlay}`; bulky tables: `{bulk}/` (Git-ignored)",
         f"- Interval: {settings.interval_method}, confidence {settings.confidence}; confirmation rule `{settings.confirm}`; "
@@ -106,6 +112,21 @@ def render_markdown(
         f"split strategy: {', '.join(info.get('split_strategies', [])) or 'none'}",
         "- Scenarios: " + (", ".join(f"`{s}` ({k})" for s, k in info.get("scenarios", {}).items()) or "none"),
     ]
+    if isinstance(
+        silver, Mapping
+    ):  # T-022a piece 2: who wrote the labels, and why that teacher counts (R-007)
+        teacher = silver.get("teacher", {})
+        out += [
+            f"- Silver labels: run `{silver.get('run_id')}`, annotator `{teacher.get('annotator')}`, model "
+            f"`{teacher.get('model_id')}` (revision {teacher.get('model_revision')}), prompt `{silver.get('prompt_id')}` "
+            f"(hash `{silver.get('prompt_hash')}`), schema `{silver.get('schema_id')}`; "
+            f"{silver.get('labels')} accepted labels, {silver.get('review_items')} order disagreements held out "
+            f"(sent to agent review, never labels); join counts: {json.dumps(silver.get('join', {}), sort_keys=True)}",
+            "- Teacher gold check (passed; the profile keys that bound each part):",
+            *(f"  - {line}" for line in silver.get("gold_check", [])),
+            f"- Scored S2 models: {json.dumps(silver.get('score_models', {}), sort_keys=True)}; a scorer is never measured "
+            "on silver labels of its own family (`ground_truth.silver.families`, R-007)",
+        ]
     emb = info.get("embedding_model")
     if isinstance(emb, Mapping):  # T-020b: the model the S3 scores (and the values fitted on them) belong to
         out.append(
@@ -154,8 +175,17 @@ def render_markdown(
         "- Unlabelled audit pairs count as false merges (conservative); pairs across split sides or with a content "
         "the key does not name are excluded and counted.",
         "- Class sizes are small: read each interval before trusting a value outside the dev machine.",
-        "",
     ]
+    if isinstance(silver, Mapping):
+        out += [
+            "- Silver labels are a model's answers: gold checks only the teacher's `concept` answer, so the watermark, "
+            "NSFW, blur and compression labels rest on the trust that check earns; precision against them is precision "
+            "against the teacher, not against the truth (R-007).",
+            "- Every asked image is a hand-sorted gold image, so a fit sample holds few positives; a precision measured "
+            "here moves with the prevalence of the crawl it is applied to.",
+            "- A `blur` or `compression` value is a share of the run's own scores (S5 `lowest_fraction`), not a score cut.",
+        ]
+    out.append("")
     return "\n".join(out)
 
 

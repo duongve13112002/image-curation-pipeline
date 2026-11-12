@@ -3,7 +3,8 @@
 Each experiment (`technical`, `health`, `dedup`) is one resumable shard of the stage `fit` (R-031): its stage hash covers
 the fit settings and the format version, its input digest the extracted data it fits on, and its state file is written
 last; a rerun on the same bytes reads the committed results instead of computing them again. The experiments are
-independent, so they run concurrently (one thread each: three tiny CPU jobs, not a deployment choice).
+independent, so they run concurrently (one thread each: at most seven tiny CPU jobs, not a deployment choice). With a
+silver run (T-022a piece 2) four more experiments join them: `soft.blur`, `soft.compression`, `soft.watermark`, `soft.nsfw`.
 """
 
 from __future__ import annotations
@@ -17,16 +18,21 @@ from pathlib import Path
 from typing import Any
 
 from curation.ground_truth.build import listed_key
+from curation.ground_truth.silver import read_silver
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
 from .dedup import fit_dedup
+from .errors import FitError
 from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
 from .health import fit_health
 from .inputs import FitInputs, load_inputs
 from .overlay import check_overlay, write_overlay
 from .result import FitResult, not_run
 from .settings import FitSettings
+from .soft import fit_blur, fit_compression, fit_nsfw_level_map, fit_nsfw_nudenet, fit_watermark
+from .soft_inputs import load_soft_inputs
+from .soft_settings import SoftSettings
 from .technical import fit_technical
 
 STAGE = "fit"  # protocol-bound: the stage name in storage keys and state files
@@ -62,14 +68,14 @@ def _missing(names: tuple[str, ...], why: str) -> list[FitResult]:
 
 def _experiment(
     store: Storage,
-    settings: FitSettings,
+    view: Mapping[str, Any],
     name: str,
     data_for_digest: Any,
     compute: Callable[[], list[FitResult]],
     info: Mapping[str, Any],
 ) -> tuple[list[FitResult], bool]:
     shard = shard_id_for(name)
-    stage_hash = _digest(FORMAT_VERSION, name, settings.view())
+    stage_hash = _digest(FORMAT_VERSION, name, view)
     input_digest = _digest(FORMAT_VERSION, name, data_for_digest)
     verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
     if verdict.done and verdict.state is not None:
@@ -86,11 +92,29 @@ def _experiment(
 
 
 def run_experiments(
-    store: Storage, settings: FitSettings, inputs: FitInputs
+    store: Storage, settings: FitSettings, inputs: FitInputs, soft_settings: SoftSettings | None = None
 ) -> tuple[list[FitResult], list[str]]:
-    """Run (or resume) the three experiments; results come back in the order technical, health, dedup."""
+    """Run (or resume) the experiments; results come back in the order technical, health, dedup and, when the inputs
+    carry silver data, blur, compression, watermark, the NSFW label map and the NudeNet cuts (T-022a piece 2)."""
     info = inputs.info
     jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
+    soft_jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
+    if (inputs.soft is None) != (soft_settings is None):
+        raise FitError("the silver data and the soft settings are given together or not at all")
+    if inputs.soft is not None and soft_settings is not None:
+        soft, ss = inputs.soft, soft_settings
+        silver_id = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
+        digest = {
+            "images": [asdict(i) for i in soft.images],
+            "nsfw_labels": soft.nsfw_labels,
+            "silver": silver_id,
+        }
+        soft_jobs = [
+            ("blur", digest, lambda: [fit_blur(ss, soft, info)]),
+            ("compression", digest, lambda: [fit_compression(ss, soft, info)]),
+            ("watermark", digest, lambda: [fit_watermark(ss, soft, info)]),
+            ("nsfw", digest, lambda: [fit_nsfw_level_map(ss, soft, info), fit_nsfw_nudenet(ss, soft, info)]),
+        ]
     fixed: dict[str, list[FitResult]] = {}
     if inputs.gold_images is None:
         fixed["technical"] = _missing(TECHNICAL_NAMES, "no gold_baseline scenario was given")
@@ -113,17 +137,27 @@ def run_experiments(
         jobs.append(("dedup", asdict(dup), lambda: fit_dedup(dup, settings, info)))
     done: dict[str, list[FitResult]] = dict(fixed)
     resumed: list[str] = []
-    with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+    views: dict[str, Mapping[str, Any]] = {name: settings.view() for name, _, _ in jobs}
+    if soft_settings is not None:
+        views.update({f"soft.{name}": soft_settings.view() for name, _, _ in soft_jobs})
+    all_jobs = [*jobs, *((f"soft.{n}", d, c) for n, d, c in soft_jobs)]
+    with ThreadPoolExecutor(max_workers=max(1, len(all_jobs))) as pool:
         futures = {
-            name: pool.submit(_experiment, store, settings, name, digest, compute, info)
-            for name, digest, compute in jobs
+            name: pool.submit(_experiment, store, views[name], name, digest, compute, info)
+            for name, digest, compute in all_jobs
         }
         for name, future in futures.items():
             results, was_resumed = future.result()
             done[name] = results
             if was_resumed:
                 resumed.append(name)
-    return [r for group in ("technical", "health", "dedup") for r in done[group]], resumed
+    order = (
+        "technical",
+        "health",
+        "dedup",
+        *(f"soft.{n}" for n in ("blur", "compression", "watermark", "nsfw")),
+    )
+    return [r for group in order if group in done for r in done[group]], resumed
 
 
 def run_fit(
@@ -135,9 +169,17 @@ def run_fit(
     project_root: Path,
     run_id: str,
     overlay: Path,
+    silver_run: str | None = None,
 ) -> RunReport:
     inputs = load_inputs(store, config, scenario_ids)
-    results, resumed = run_experiments(store, settings, inputs)
+    soft_settings: SoftSettings | None = None
+    if silver_run is not None:
+        tables = read_silver(store, silver_run)
+        soft_settings = SoftSettings.from_config(config)
+        sources = sorted({r["source_id"] for r in (*tables.labels, *tables.review_items)})
+        inputs.soft, soft_info = load_soft_inputs(store, config, sources, tables, soft_settings)
+        inputs.info["silver"] = soft_info
+    results, resumed = run_experiments(store, settings, inputs, soft_settings)
     evidence = report_dir(project_root, settings.evidence_root, run_id)
     bulk = report_dir(project_root, settings.report_root, run_id)
     root = project_root.resolve()

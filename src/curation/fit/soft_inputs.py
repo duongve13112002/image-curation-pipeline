@@ -1,0 +1,224 @@
+"""What the silver-label fits read: the committed silver tables of one run joined to the committed S0/S1 (`files`,
+`features`) and S2 (`scores`) tables of the scenarios the teacher labelled (R-007, R-031).
+
+`join_soft_data` is a pure function of plain rows, tested without stores; `load_soft_inputs` reads the stores through the
+S5 input reader (`StorageFlagInputs`, read only) and refuses, naming the stage, a missing or stale table. A scorer is never
+measured on silver labels of its own family: `silver_for_scorer` raises before any fit runs.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import Any
+
+from curation.ground_truth.silver import SilverTables, silver_for_scorer
+
+from .errors import FitInputError
+from .soft import SoftData, SoftImage
+from .soft_settings import SoftSettings
+
+Row = Mapping[str, Any]
+# protocol-bound: the S2 signals the soft fits read (contracts/README.md `scores`) and the S1 `features` columns
+SCORE_SIGNALS = ("iqa", "watermark_p", "nsfw_level", "nudenet_suggestive", "nudenet_explicit")
+STATUS_OK = "ok"  # protocol-bound: `files.status` value
+
+
+def _finite(value: Any) -> float | None:
+    if value is None:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def argmax_label(extra: str | None, content_id: str) -> tuple[tuple[str, ...], str]:
+    """(labels, the label of the largest probability, the first on a tie) of an `nsfw_level` row: the rule of S5's `_nsfw`."""
+    try:
+        body: Any = json.loads(extra) if extra is not None else None
+        labels = tuple(body["labels"])
+        probs = [float(p) for p in body["p"]]
+    except (TypeError, KeyError, ValueError) as exc:
+        raise FitInputError(
+            f"the `nsfw_level` row of {content_id} has no labels and probabilities: {exc!r}"
+        ) from exc
+    if not labels or len(labels) != len(probs) or not all(isinstance(x, str) for x in labels):
+        raise FitInputError(
+            f"the `nsfw_level` row of {content_id} has {len(labels)} labels for {len(probs)} values"
+        )
+    return labels, labels[max(range(len(probs)), key=lambda i: (probs[i], -i))]
+
+
+def join_soft_data(
+    silver_labels: Sequence[Row],
+    review_items: Sequence[Row],
+    files: Sequence[Row],
+    features: Mapping[str, Row],
+    scores: Mapping[str, Mapping[str, tuple[float, str | None]]],
+) -> SoftData:
+    """The asked gold images with their scores and silver values. An image is asked when it has a silver label or a review
+    item; one with neither (invalid or refused answers) is not here and the caller counts it from the run record."""
+    by_occ = {(f["source_id"], f["relative_path"]): f for f in files}
+    labels: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
+    split_of: dict[tuple[str, str], str] = {}
+    for r in silver_labels:
+        key = (r["source_id"], r["relative_path"])
+        labels[key][r["field"]] = r["value"]
+        split_of[key] = r["split"]
+    for r in review_items:
+        key = (r["source_id"], r["relative_path"])
+        labels.setdefault(key, {})
+        split_of[key] = r["split"]
+    counts: dict[str, int] = {
+        "occurrences": len(split_of),
+        "not_decoded": 0,
+        "duplicate_content": 0,
+        "conflicting_labels": 0,
+    }
+    seen: dict[str, tuple[str, str]] = {}
+    merged: dict[str, dict[str, str | None]] = {}
+    for key in sorted(split_of):
+        f = by_occ.get(key)
+        if f is None:
+            raise FitInputError(
+                f"S0 `files` has no row for {key}: the decode pass did not list this scenario crawl; run the score mode on it"
+            )
+        content = f.get("content_id")
+        if f["status"] != STATUS_OK or content is None:
+            counts["not_decoded"] += 1
+            continue
+        if content in seen:
+            counts["duplicate_content"] += 1
+            if split_of[seen[content]] != split_of[key]:
+                raise FitInputError(
+                    f"content {content} is asked on both split sides ({seen[content]} and {key})"
+                )
+            mine = merged[content]
+            for name, value in labels[key].items():
+                if name in mine and mine[name] != value:
+                    mine[name] = None  # two copies of one image disagree: no label, never a negative
+                    counts["conflicting_labels"] += 1
+                elif name not in mine:
+                    mine[name] = value
+            continue
+        seen[content] = key
+        merged[content] = dict(labels[key])
+    nsfw_labels: tuple[str, ...] | None = None
+    images: list[SoftImage] = []
+    without_features = 0
+    for content in sorted(merged):
+        values: dict[str, float] = {}
+        feat = features.get(content)
+        if feat is None:
+            without_features += 1
+        else:
+            for signal, column in (("lap_fixed", "blur_lap"), ("bytes_per_pixel", "bytes_per_pixel")):
+                v = _finite(feat.get(column))
+                if v is not None:
+                    values[signal] = v
+        label: str | None = None
+        for signal in SCORE_SIGNALS:
+            row = scores.get(signal, {}).get(content)
+            if row is None:
+                continue
+            if signal == "nsfw_level":
+                got, label = argmax_label(row[1], content)
+                if nsfw_labels is None:
+                    nsfw_labels = got
+                elif got != nsfw_labels:
+                    raise FitInputError(f"the NSFW labels of {content} differ from the others; run S2 again")
+            else:
+                v = _finite(row[0])
+                if v is not None:
+                    values[signal] = v
+        images.append(
+            SoftImage(
+                split_of[seen[content]],
+                content,
+                values,
+                label,
+                {k: v for k, v in merged[content].items() if v is not None},
+            )
+        )
+    counts["without_features"] = without_features
+    return SoftData(tuple(images), nsfw_labels, counts)
+
+
+def scorer_models(settings: SoftSettings, models: Mapping[str, str]) -> list[str]:
+    """The model ids of the S2 heads whose scores the enabled fits read (the scorers to keep apart from the teacher)."""
+    used: list[str] = []
+    if settings.enabled["blur"] and "iqa" in settings.blur_signals and "iqa" in models:
+        used.append(models["iqa"])
+    if settings.enabled["watermark"] and "watermark_p" in models:
+        used.append(models["watermark_p"])
+    if settings.enabled["nsfw"]:
+        used += [models[s] for s in ("nsfw_level", "nudenet_suggestive", "nudenet_explicit") if s in models]
+    return sorted(set(used))
+
+
+def silver_info(tables: SilverTables, data: SoftData) -> dict[str, Any]:
+    rec = tables.record
+    return {
+        "run_id": tables.run_id,
+        "teacher": rec["teacher"],
+        "prompt_id": rec["prompt_id"],
+        "prompt_hash": rec["prompt_hash"],
+        "schema_id": rec["schema_id"],
+        "gold_check": list(rec["parts"]),
+        "candidates": rec["candidates"],
+        "labels": len(tables.labels),
+        "review_items": len(tables.review_items),
+        "join": dict(data.counts),
+    }
+
+
+def load_soft_inputs(
+    store: Any, config: Any, scenario_ids: Sequence[str], tables: SilverTables, settings: SoftSettings
+) -> tuple[SoftData, dict[str, Any]]:
+    """Read the stage tables of the scenarios, check the families, join. Returns the data and the evidence `info`."""
+    from curation.flags.errors import FlagsError
+    from curation.flags.inputs import StorageFlagInputs
+    from curation.flags.settings import FlagsSettings
+
+    class _Reader(StorageFlagInputs):
+        def soft_tables(self, source: str) -> tuple[list[Any], list[Any], list[Any]]:
+            return (
+                self._decode_tables(source, "files"),
+                self._decode_tables(source, "features"),
+                self._score_tables(source),
+            )
+
+    try:
+        flags = replace(FlagsSettings.from_config(config), source_ids=tuple(scenario_ids))
+        reader = _Reader(store, flags)
+        files: list[Row] = []
+        features: dict[str, Row] = {}
+        scores: dict[str, dict[str, tuple[float, str | None]]] = defaultdict(dict)
+        models: dict[str, str] = {}
+        for source in scenario_ids:
+            file_tables, feature_tables, score_tables = reader.soft_tables(source)
+            for table in file_tables:
+                files.extend(table.to_pylist())
+            for table in feature_tables:
+                for row in table.select(["content_id", "blur_lap", "bytes_per_pixel"]).to_pylist():
+                    features.setdefault(row["content_id"], row)
+            for table in score_tables:
+                for row in table.to_pylist():
+                    signal = row["signal"]
+                    if signal not in SCORE_SIGNALS:
+                        continue
+                    if models.setdefault(signal, row["model_id"]) != row["model_id"]:
+                        raise FitInputError(
+                            f"signal {signal!r} was written by two models ({models[signal]}, {row['model_id']}); run S2 again"
+                        )
+                    scores[signal].setdefault(row["content_id"], (float(row["value"]), row["extra"]))
+    except FlagsError as exc:
+        raise FitInputError(f"stage S0/S1/S2 (decode and GPU pass tables): {exc}") from exc
+    # raises SameFamilyError (R-007) when the teacher is of a scorer's family; the run is refused, nothing is filtered
+    silver_for_scorer(tables, scorer_models(settings, models), settings.families)
+    data = join_soft_data(tables.labels, tables.review_items, files, features, scores)
+    info = silver_info(tables, data)
+    info["score_models"] = dict(sorted(models.items()))
+    return data, info
