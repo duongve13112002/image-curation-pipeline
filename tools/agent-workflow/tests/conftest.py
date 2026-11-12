@@ -8,6 +8,7 @@ under the project-local `.tmp` (as tests/conftest.py).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -71,6 +72,52 @@ def make_link(link: Path, target: Path) -> bool:
     except OSError:
         return False
     return True
+
+
+def tracked_paths(root: Path) -> list[str]:
+    """Repository-relative paths Git lists as tracked or untracked-but-not-ignored (never an ignored file).
+    A missing or failing Git fails the test: there is no fallback that could copy ignored trees."""
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.fail(f"git is required to copy {root} (tracked files only): {exc}")
+    if proc.returncode != 0:
+        pytest.fail(f"git ls-files failed in {root}: {proc.stderr.decode(errors='replace')}")
+    return sorted({p for p in proc.stdout.decode("utf-8").split("\0") if p})
+
+
+def copy_tracked(root: Path, target: Path) -> list[str]:
+    """Copy only the files Git lists (links stay links, paths deleted from the working tree are skipped) and
+    return the copied relative paths. No Git-ignored tree (models, data, runs, caches, secrets) is ever read; the
+    only `.secrets` entry is the tracked README that AGENTS.md links to."""
+    copied: list[str] = []
+    for rel in tracked_paths(root):
+        src, dst = root / rel, target / rel
+        if not (src.exists() or src.is_symlink()):
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_symlink():
+            dst.symlink_to(os.readlink(src))
+        elif src.is_file():
+            shutil.copy2(src, dst)
+        else:  # a tracked submodule or gitlink directory: not file content, skipped
+            continue
+        copied.append(rel)
+    return copied
 
 
 @pytest.fixture(scope="session")
