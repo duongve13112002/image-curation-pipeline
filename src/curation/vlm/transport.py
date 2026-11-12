@@ -25,7 +25,9 @@ before `cancel`, used to close a connection that was already pooled (the next re
 or that another request had just taken. The pool classes now hand a connection back through `_hand_back`: under the
 watch's lock the watch lets go of it, and a deadline that had already closed its socket leaves the connection closed
 cleanly (`HTTPConnection.close`), so it reconnects. `fire` takes the same lock and touches only a connection the
-request still holds. The answer of a request whose deadline fired in that gap stands (the call is counted). Which
+request still holds. `let_go` also records, under that lock, whether the deadline had fired before the hand-back
+(`released_clean`): a deadline that fired only after it cut nothing, so the complete answer stands (the call is
+counted); one that fired before it may have cut the read, so the request ends as `read_timeout`. Which
 timer values a platform can take at all is checked at load (`curation.profile.waits`, N137)."""
 
 from __future__ import annotations
@@ -85,6 +87,9 @@ class _Deadline:
         self.connected = False
         # Guards `conn` (the connection this request still holds) against `fire` on the timer thread (T-012c, N138)
         self._lock = threading.Lock()
+        # Set by `let_go`: the connection went back to the pool before the deadline fired, so the whole answer had been
+        # read (urllib3 releases it inside `read()` once the body is complete) and a later `fire` cut nothing
+        self.released_clean = False
 
     def error(self, timeout_s: float) -> TransportError:
         kind = "read_timeout" if self.connected else "connect"
@@ -97,11 +102,14 @@ class _Deadline:
 
     def let_go(self, conn: Any) -> None:
         """`conn` goes back to the pool: no timer may touch it any more. If the deadline had already shut its socket,
-        the connection is closed properly now, so the pool never holds one with a dead descriptor."""
+        the connection is closed properly now, so the pool never holds one with a dead descriptor. Whether the deadline
+        had fired by then is recorded in `released_clean`, under the same lock `fire` takes, so exactly one of the two
+        orders is seen: fired first (the read may have been cut: not clean), or let go first (the answer is complete)."""
         with self._lock:
+            fired = self.expired.is_set()
             if self.conn is conn:
                 self.conn = None
-            fired = self.expired.is_set()
+                self.released_clean = not fired
         if fired:
             conn.close()
 
@@ -252,9 +260,9 @@ class Transport:
                 preload_content=False,
             )
             data = resp.read(self._max + 1)
-            if (
-                watch.expired.is_set()
-            ):  # a cut-off read can look like the clean end of a body without a length
+            # A cut-off read can look like the clean end of a body without a length. A deadline that fired only after
+            # the connection had gone back to the pool cut nothing: the answer is complete and stands (T-012c, N138)
+            if watch.expired.is_set() and not watch.released_clean:
                 raise watch.error(timeout_s)
             if len(data) > self._max:
                 raise TransportError("response_too_large", f"the answer is larger than {self._max} bytes")

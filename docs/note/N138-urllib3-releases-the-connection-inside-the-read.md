@@ -3,7 +3,7 @@
 - **Source:** the installed `urllib3` 2.8.0 in the project `.venv`, read raw at `response.py:810-815` (`release_conn`), `response.py:957-976` (`_error_catcher`, its `finally`), `response.py:1309-1319` (`close`), `connectionpool.py:262-298` (`_get_conn`, `is_connection_dropped`), `connectionpool.py:300-334` (`_put_conn`) and `connectionpool.py:855-870` (error path); plus a reproduction (T-012c).
 - **Class:** **source-verified** for the code reading, **experiment** for the reproduction (Windows 11, Python 3.12.10). **Not verified:** Linux, other urllib3 versions (N130 holds the other facts the transport relies on).
 - **Checked:** 2026-11-12
-- **Used in:** src/curation/vlm/transport.py (`_Deadline.hold`, `let_go`, `_hand_back`), tests/vlm/test_vlm_transport.py
+- **Used in:** src/curation/vlm/transport.py (`_Deadline.hold`, `let_go`, `released_clean`, `_hand_back`), tests/vlm/test_vlm_transport.py
 
 ## Facts
 
@@ -17,4 +17,6 @@
 
 ## Consequence
 
-The timer must not touch a connection that has gone back to the pool (it could also be in use by another request of the same pool). `_Deadline` keeps `conn` under a lock only while the request holds it; both pool classes override `_put_conn` so the watch lets go of the connection at the moment it is handed back, and a deadline that had already closed the socket makes the pool receive a properly closed (`conn.close()`) connection.
+The timer must not touch a connection that has gone back to the pool (it could also be in use by another request of the same pool). `_Deadline` keeps `conn` under a lock only while the request holds it; both pool classes override `_put_conn` so the watch lets go of the connection at the moment it is handed back. **The pooled connection is left untouched** when the deadline fires after the hand-back (a timer that fires in the gap before `cancel` closes nothing); the pool receives a properly closed (`conn.close()`) connection only when the deadline had already shut the socket before the hand-back.
+
+`let_go` records, under the lock `fire` takes, whether the deadline had fired before it (`released_clean = not fired`). Because urllib3 releases the connection only once the body is complete, a hand-back that precedes the deadline means the read was complete: `post` then returns the answer (the call is counted) instead of raising `read_timeout`. A deadline that fired before the hand-back may have cut the read, so the request still ends as `read_timeout` (the conservative side, R-001: a cut body can look like a clean end of a body without a length). Tests fire the deadline at each of the two orders by wrapping `_hand_back` (no sleep, no timer thread).

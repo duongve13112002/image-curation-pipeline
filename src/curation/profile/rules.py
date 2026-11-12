@@ -276,7 +276,7 @@ def _claim_waits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 )
 def _wait_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     for key in WAIT_KEYS:
-        if key.check not in ("wait", "socket", "chain"):
+        if key.check not in ("wait", "process", "socket", "chain"):
             continue
         names = list(g(v, "vlm.backends") or {}) if "<n>" in key.path else [""]
         for name in names:
@@ -290,7 +290,11 @@ def _wait_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                     continue
                 problem = retry_wait_problem(value, retries)
             else:
-                problem = wait_problem(value, socket_factor=key.factor if key.check == "socket" else 0.0)
+                problem = wait_problem(
+                    value,
+                    socket_factor=key.factor if key.check == "socket" else 0.0,
+                    process=key.check == "process",
+                )
             if problem is not None:
                 _err(ctx, "cross", path, problem)
 

@@ -1,20 +1,28 @@
 """The one validator for every duration of the profile that a platform call has to wait for (T-012c, N137).
 
-A bound checked on part of its inputs is the defect this module closes: each time-valued key of the profile is listed
-in `WAIT_KEYS` with where its value goes, and every key whose value reaches a platform wait is checked by the same two
-functions, at profile load (rule `wait_limits`, `rules.py`) and again by the VLM loader for its own keys.
+A bound taken from one primitive's limit and applied to waits that reach another is the defect this module closes. Each
+time-valued key of the profile is listed in `WAIT_KEYS` with where its value goes and the primitive it finally reaches;
+every key whose value reaches a platform wait is checked by `wait_problem` (or `retry_wait_problem`), at profile load
+(rule `wait_limits`, `rules.py`) and again by the VLM loader for its own keys. The primitives, read in the installed
+CPython 3.12.10 `Lib` (N137):
 
-- `wait_problem`: a duration a wait can take. `threading.TIMEOUT_MAX` is the platform's bound for `Event.wait`,
-  `Lock.acquire`, `Thread.join` and `threading.Timer` (an overflow raises `OverflowError`; inside a `Timer` the error
-  stays in the timer thread and the deadline never fires). The same bound is applied to `time.sleep` and to a process
-  join: one limit that every wait respects (on Windows `time.sleep` and `Process.join` accept more, read in N137, so
-  this is never looser than a platform wait). A socket timeout has its own limit that no constant names (Windows:
-  `INT_MAX` ms, half of `TIMEOUT_MAX`), so a key that reaches one is probed by asking the platform:
-  `socket.settimeout` on an unconnected socket, no network.
-- `retry_wait_problem`: the longest wait of a doubling retry chain, `backoff_s * 2 ** (retries - 1)`.
+- **`sleep` and `lock`.** `threading.TIMEOUT_MAX` is the platform's bound for `Lock.acquire`, `Event.wait`,
+  `Thread.join` and `threading.Timer` (an overflow raises `OverflowError`; inside a `Timer` the error stays in the timer
+  thread and the deadline never fires). `time.sleep` is held to the same bound: one limit no wait is known to pass.
+- **`process`.** A process join and a captured `subprocess` wait are not thread waits. On POSIX both end in
+  `selectors.PollSelector.select`, which gives `poll()` `math.ceil(timeout * 1e3)` as a C int (an overflow raises
+  `OverflowError`: `Lib/test/test_poll.py`); on Windows a join reaches `WaitForSingleObject` with a DWORD of
+  milliseconds that wraps silently above `TIMEOUT_MAX`. The key is therefore `TIMEOUT_MAX`-bounded and the platform is
+  asked: `multiprocessing.connection.wait` on a pipe that already holds a message, so nothing waits and nothing is
+  spawned.
+- **`socket`.** A blocking socket call also waits through an int of milliseconds (`poll()` on POSIX; Windows
+  `settimeout` raises `OverflowError` above `INT_MAX` ms). CPython clamps it only from gh-126876 on (3.12.x; its own
+  `test_socket.testLargeTimeout`), so `INT_MAX` ms (`POLL_MAX_S`) is a protocol-bound limit on every platform, and
+  the platform is asked as well: a blocking `recv` on a ready `socketpair` after `settimeout`.
 
-Keys that reach no wait are listed too, each with the reason, so the list is complete: a new time-valued key has to
-be added to the table (a test compares the table with the schema)."""
+`retry_wait_problem` checks the longest wait of a doubling retry chain, `backoff_s * 2 ** (retries - 1)`. Keys that
+reach no wait are listed too, each with the reason, so the list is complete: a new time-valued key has to be added to
+the table (a test compares the table with the schema)."""
 
 from __future__ import annotations
 
@@ -26,23 +34,70 @@ from dataclasses import dataclass
 TIMEOUT_MAX: float = (
     threading.TIMEOUT_MAX
 )  # the platform's bound of a wait, in seconds (documented by `threading`)
+INT_MAX_MS = 2**31 - 1  # protocol-bound: `poll(2)` and the Windows socket timeout take an int of milliseconds
+POLL_MAX_S: float = INT_MAX_MS / 1000  # the same limit in seconds (2147483.647, exactly what Windows accepts)
 
 
-def wait_problem(seconds: float, *, socket_factor: float = 0.0) -> str | None:
-    """Why a wait of `seconds` cannot be made on this platform, or `None` when it can.
+def wait_problem(seconds: float, *, socket_factor: float = 0.0, process: bool = False) -> str | None:
+    """Why a wait of `seconds` cannot be made on this platform, or `None` when it can. Never raises for a number.
 
-    `socket_factor` above 0 means that `seconds * socket_factor` also goes to `socket.settimeout` (a connect or read
-    timeout, or a backstop that is a multiple of the key); the platform decides by accepting or refusing it."""
-    if not seconds <= TIMEOUT_MAX:  # also false for NaN
+    `socket_factor` above 0 means that `seconds * socket_factor` also goes to a blocking socket call (a connect or
+    read timeout, or a backstop that is a multiple of the key); `process` means that `seconds` also goes to a process
+    join or a subprocess wait. In both cases the platform decides, by running the real primitive on a ready object."""
+    if not seconds >= 0:  # negative or NaN: not a duration, and no primitive may be asked about it
+        return f"{seconds:g} s is not a wait (a duration is zero or more seconds)"
+    if not seconds <= TIMEOUT_MAX:
         return f"{seconds:g} s is more than a wait can take (limit {TIMEOUT_MAX:g} s on this platform)"
+    if process:
+        problem = _process_probe(seconds)
+        if problem is not None:
+            return problem
     if socket_factor > 0:
-        value = seconds * socket_factor
+        return _socket_probe(seconds * socket_factor)
+    return None
+
+
+def _process_probe(seconds: float) -> str | None:
+    """Run the wait a process join uses on a pipe that is already readable: it returns at once or raises."""
+    from multiprocessing import Pipe
+    from multiprocessing.connection import wait
+
+    try:
+        reader, writer = Pipe(duplex=False)
+    except OSError as exc:  # no pipe could be made to ask: the value cannot be vouched for
+        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})"
+    try:
+        writer.send(1)
+        wait([reader], timeout=seconds)
+    except OverflowError:  # `poll()` takes an int of milliseconds
+        return f"{seconds:g} s is more than a process join or subprocess wait can take on this platform"
+    except OSError as exc:
+        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})"
+    finally:
+        reader.close()
+        writer.close()
+    return None
+
+
+def _socket_probe(value: float) -> str | None:
+    """`value` seconds as a socket timeout: the protocol limit, then a blocking `recv` on ready data (no network)."""
+    if value > POLL_MAX_S:
+        return (
+            f"{value:g} s is more than a socket timeout can take (limit {POLL_MAX_S:g} s: poll() takes an int of "
+            "milliseconds)"
+        )
+    try:
+        first, second = socket.socketpair()
+    except OSError as exc:  # no socket could be made to ask: the value cannot be vouched for
+        return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})"
+    with first, second:
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.settimeout(value)  # unconnected: asks the platform, sends nothing
+            second.send(b"x")
+            first.settimeout(value)
+            first.recv(1)  # ready: returns at once, but goes through the same timed wait as any blocking call
         except OverflowError:
             return f"{value:g} s is more than a socket timeout can take on this platform"
-        except OSError as exc:  # no socket could be made to ask: the value cannot be vouched for
+        except OSError as exc:
             return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})"
     return None
 
@@ -64,70 +119,102 @@ def retry_wait_problem(backoff_s: float, retries: int) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class WaitKey:
-    """One time-valued key. `check` is `wait`, `socket`, `chain`, `loader` or `none`."""
+    """One time-valued key. `check` is `wait`, `process`, `socket`, `chain`, `loader` or `none`; `primitive` is what
+    the value finally reaches (`sleep`, `lock`, `process`, `socket`; empty for `none`)."""
 
     path: str  # dotted; `<n>` stands for each backend name of `vlm.backends`
     check: str
     goes_to: str  # where the value goes (file and call), or why it reaches no wait
-    factor: float = 1.0  # `socket`: the multiple of the key that reaches `socket.settimeout`
+    factor: float = 1.0  # `socket`: the multiple of the key that reaches the blocking socket call
     retries: str = ""  # `chain`: the key of the retry count
+    primitive: str = ""
 
 
 WAIT_KEYS: tuple[WaitKey, ...] = (
-    # ---- a sleep, an event wait or a join: `wait_problem` ----------------------------------------------------------
+    # ---- a sleep or an event wait: `wait_problem` against `TIMEOUT_MAX` ---------------------------------------------
     WaitKey(
         "runtime.vram_check.poll_s",
         "wait",
         "`time.sleep` between two looks at a busy GPU (gpu_pass/devices.py)",
-    ),
-    WaitKey(
-        "runtime.vram_check.query_timeout_s",
-        "wait",
-        "`subprocess.run(timeout=)` of one nvidia-smi call: a process wait (gpu_pass/devices.py)",
+        primitive="sleep",
     ),
     WaitKey(
         "storage.scratch.claim_stale_s",
         "wait",
         "heartbeat `Event.wait(claim_stale_s / 3)` (storage/scratch.py); also compared with a file age",
+        primitive="lock",
     ),
-    WaitKey("storage.scratch.claim_poll_s", "wait", "`sleep` of a claim waiter (storage/scratch.py)"),
+    WaitKey(
+        "storage.scratch.claim_poll_s",
+        "wait",
+        "`sleep` of a claim waiter (storage/scratch.py)",
+        primitive="sleep",
+    ),
     WaitKey(
         "model_store.download.claim.stale_s",
         "wait",
         "heartbeat `Event.wait(stale_s / 4)` (gpu_pass/fetch.py); also compared with a file age",
+        primitive="lock",
     ),
-    WaitKey("model_store.download.claim.poll_s", "wait", "`sleep` of a claim waiter (gpu_pass/fetch.py)"),
+    WaitKey(
+        "model_store.download.claim.poll_s",
+        "wait",
+        "`sleep` of a claim waiter (gpu_pass/fetch.py)",
+        primitive="sleep",
+    ),
+    # ---- a process join or a captured subprocess wait: `wait_problem(process=True)` --------------------------------
+    WaitKey(
+        "runtime.vram_check.query_timeout_s",
+        "process",
+        "`subprocess.run(capture_output=True, timeout=)` of one nvidia-smi call (gpu_pass/devices.py:66): POSIX "
+        "`PollSelector.select`, Windows `Thread.join` and `WaitForSingleObject`",
+        primitive="process",
+    ),
     WaitKey(
         "gpu_pass.worker_stop_s",
-        "wait",
-        "`Process.join(deadline - now)` at teardown, never longer than the key (gpu_pass/run.py)",
+        "process",
+        "`Process.join(<= key)` at teardown, three joins (`deadline - now`, then the key twice: POSIX "
+        "`connection.wait` on the sentinel, Windows `WaitForSingleObject`; gpu_pass/run.py)",
+        primitive="process",
     ),
     WaitKey(
-        "concepts.run.worker_stop_s", "wait", "the same teardown as gpu_pass.worker_stop_s (concepts/run.py)"
+        "concepts.run.worker_stop_s",
+        "process",
+        "the same teardown as gpu_pass.worker_stop_s (concepts/run.py)",
+        primitive="process",
     ),
-    # ---- a socket timeout: `wait_problem` and the platform's own socket limit --------------------------------------
+    # ---- a socket timeout: `wait_problem` and the blocking-call probe ------------------------------------------------
     WaitKey(
         "storage.object.timeouts.connect_s",
         "socket",
         "botocore `Config(connect_timeout=)`, then urllib3 `Timeout`, then `socket.settimeout` (storage/object_store.py)",
+        primitive="socket",
     ),
     WaitKey(
         "storage.object.timeouts.read_s",
         "socket",
         "botocore `Config(read_timeout=)`, then `socket.settimeout` (storage/object_store.py)",
+        primitive="socket",
     ),
     WaitKey(
         "model_store.download.timeouts.connect_s",
         "socket",
         "`http.client` connection timeout, `socket.settimeout` (gpu_pass/fetch.py)",
+        primitive="socket",
     ),
-    WaitKey("model_store.download.timeouts.read_s", "socket", "`conn.sock.settimeout` (gpu_pass/fetch.py)"),
+    WaitKey(
+        "model_store.download.timeouts.read_s",
+        "socket",
+        "`conn.sock.settimeout` (gpu_pass/fetch.py)",
+        primitive="socket",
+    ),
     WaitKey(
         "vlm.backends.<n>.timeout_s",
         "socket",
-        "`threading.Timer(timeout_s)`, urllib3 `Timeout(connect=timeout_s, read=2 * timeout_s)`: the read backstop "
-        "`READ_BACKSTOP_FACTOR` is the factor (vlm/transport.py)",
+        "`threading.Timer(timeout_s)` (a lock wait), urllib3 `Timeout(connect=timeout_s, read=2 * timeout_s)`: the "
+        "read backstop `READ_BACKSTOP_FACTOR` is the factor (vlm/transport.py)",
         factor=2.0,
+        primitive="socket",
     ),
     # ---- a chain of doubling waits: `retry_wait_problem` -----------------------------------------------------------
     WaitKey(
@@ -135,32 +222,40 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
         "chain",
         "`sleep(backoff_s * 2 ** attempt)` (storage/pool.py)",
         retries="storage.object.request_retries.max",
+        primitive="sleep",
     ),
     WaitKey(
         "storage.posix.replace_retries.backoff_s",
         "chain",
         "`sleep(backoff_s * 2 ** attempt)` (storage/pool.py)",
         retries="storage.posix.replace_retries.max",
+        primitive="sleep",
     ),
     WaitKey(
         "model_store.download.retries.backoff_s",
         "chain",
         "`sleep(backoff_s * 2 ** (attempt - 1))` (gpu_pass/fetch.py)",
         retries="model_store.download.retries.max",
+        primitive="sleep",
     ),
     # ---- checked by the VLM loader with `wait_problem` (its waits also depend on shape, jitter and Retry-After) -----
     WaitKey(
         "vlm.backends.<n>.retries.backoff_s",
         "loader",
         "`_check_longest_wait` with `retries.max`, `backoff_shape`, `max_retry_after_s` (vlm/settings.py)",
+        primitive="sleep",
     ),
     WaitKey(
-        "vlm.backends.<n>.retries.max_retry_after_s", "loader", "`_check_longest_wait` (vlm/settings.py)"
+        "vlm.backends.<n>.retries.max_retry_after_s",
+        "loader",
+        "`_check_longest_wait` (vlm/settings.py)",
+        primitive="sleep",
     ),
     WaitKey(
         "vlm.backends.<n>.admission.pause_s",
         "loader",
         "`_check_settle_wait`: `pause_s * (max_tries + 1)` (vlm/settings.py)",
+        primitive="sleep",
     ),
     # ---- reach no wait --------------------------------------------------------------------------------------------
     WaitKey(
