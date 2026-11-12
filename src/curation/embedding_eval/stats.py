@@ -35,8 +35,8 @@ def interval(k: int, n: int, method: str, confidence: float) -> tuple[float, flo
 
 
 def paired_group_bootstrap(
-    a: Sequence[float],
-    b: Sequence[float],
+    a: Sequence[float] | np.ndarray,
+    b: Sequence[float] | np.ndarray,
     groups: Sequence[str],
     *,
     resamples: int,

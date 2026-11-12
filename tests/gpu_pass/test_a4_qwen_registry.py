@@ -4,6 +4,7 @@ adapter module's import and pooling behaviour. Pure validation plus labelled dou
 from __future__ import annotations
 
 import copy
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,8 @@ from curation.gpu_pass.adapters import ADAPTER_CLASSES
 from curation.gpu_pass.errors import ModelContractError
 from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings, parse_model_entry
 from gp_helpers import gp_values
+
+SRC = str(Path(__file__).resolve().parents[2] / "src")
 
 H = "a" * 64
 
@@ -126,8 +129,13 @@ def test_the_adapter_modules_import_without_a_gpu_library() -> None:
         "bad = [n for n in ('torch', 'transformers', 'torchvision') if n in sys.modules]\n"
         "sys.exit(1 if bad else 0)\n"
     )
+    # The package is not installed in CI: only the pytest process gets `src` through pyproject, so the child needs it too.
     done = subprocess.run(
-        [sys.executable, "-X", "faulthandler", "-c", code], capture_output=True, text=True, check=False
+        [sys.executable, "-X", "faulthandler", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": SRC},
     )
     assert done.returncode == 0, done.stderr
     assert {"qwen3vl_embedding_vision", "qwen3vl_embedding_text"} <= set(ADAPTER_CLASSES)

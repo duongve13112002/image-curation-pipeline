@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from statistics import NormalDist
+
 import numpy as np
 import pytest
 from hypothesis import given
@@ -20,6 +22,16 @@ from curation.embedding_eval import (
 def test_wilson_matches_the_textbook_value() -> None:
     lo, hi = interval(8, 10, "wilson", 0.95)  # hand value: centre 0.7167, half-width 0.2266 (z = 1.95996)
     assert lo == pytest.approx(0.4902, abs=2e-4) and hi == pytest.approx(0.9433, abs=2e-4)
+
+
+def test_wilson_is_exact_at_the_boundary_counts() -> None:
+    z2 = NormalDist().inv_cdf(0.975) ** 2
+    lo0, hi0 = interval(0, 40, "wilson", 0.95)
+    assert lo0 == pytest.approx(0.0, abs=1e-12) and hi0 == pytest.approx(
+        z2 / (40 + z2), abs=1e-12
+    )  # k = 0: closed form, lower bound clipped
+    lo_n, hi_n = interval(40, 40, "wilson", 0.95)
+    assert hi_n == pytest.approx(1.0, abs=1e-12) and lo_n == pytest.approx(40 / (40 + z2), abs=1e-12)  # k = n
 
 
 def test_the_normal_method_differs_from_wilson_and_confidence_widens_it() -> None:

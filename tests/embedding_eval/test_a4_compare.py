@@ -125,13 +125,17 @@ FOLDERS = ("f0", "f1", "f2", "f3")
 DIM = 8
 
 
-def make_arm(name: str, model: str, noise: float, seed: int, n_per: int = 12) -> Arm:
-    """Concept c is axis c; keyword texts: one per folder; an image is its axis plus `noise` times random vectors."""
+def make_arm(
+    name: str, model: str, noise: float, seed: int, n_per: int = 12, test_noise: float | None = None
+) -> Arm:
+    """Concept c is axis c; keyword texts: one per folder; an image is its axis plus `noise` times random vectors
+    (`test_noise` replaces it for the folders `make_key` puts on the test split)."""
     rng = np.random.default_rng(seed)
     paths, folders, rows = [], [], []
     for c, f in enumerate(FOLDERS):
         for i in range(n_per):
-            v = np.eye(DIM)[c] + noise * rng.standard_normal(DIM)
+            level = noise if test_noise is None or c < 2 else test_noise
+            v = np.eye(DIM)[c] + level * rng.standard_normal(DIM)
             paths.append(f"{f}/{i}.jpg")
             folders.append(f)
             rows.append(v / np.linalg.norm(v))
@@ -177,14 +181,15 @@ def test_two_equal_models_are_not_separated() -> None:
 
 
 def test_the_better_arm_of_one_model_is_chosen_on_dev_only() -> None:
+    """The dev-best arm is better on dev and clearly worse on test: a choice made on test would pick the other one."""
     arms = [
-        make_arm("m1-weak", "m1", 1.6, 4),
-        make_arm("m1-strong", "m1", 0.1, 5),
+        make_arm("m1-dev-best", "m1", 0.1, 4, test_noise=1.6),
+        make_arm("m1-test-best", "m1", 1.6, 5, test_noise=0.1),
         make_arm("m2", "m2", 0.8, 6),
     ]
     result = compare(arms, make_key(), BakeoffSettings.from_values(values()))
-    assert "m1-strong" in (result["chosen_arms"]["a"], result["chosen_arms"]["b"])
-    assert "m1-weak" not in (result["chosen_arms"]["a"], result["chosen_arms"]["b"])
+    assert "m1-dev-best" in (result["chosen_arms"]["a"], result["chosen_arms"]["b"])
+    assert "m1-test-best" not in (result["chosen_arms"]["a"], result["chosen_arms"]["b"])
 
 
 def test_the_verdict_needs_the_dev_interval_to_exclude_zero_and_the_same_sign_on_test() -> None:
@@ -202,6 +207,9 @@ def test_the_verdict_needs_the_dev_interval_to_exclude_zero_and_the_same_sign_on
     assert (
         verdict({"dev": d(0.1, 0.02, 0.2), "test": d(0.0, -0.1, 0.1)}, "a", "b")["winner"] is None
     )  # no replication
+    # an interval that only touches 0 does not separate: the edge is exclusive
+    assert verdict({"dev": d(0.1, 0.0, 0.2), "test": d(0.05, 0.01, 0.2)}, "a", "b")["winner"] is None
+    assert verdict({"dev": d(-0.1, -0.2, 0.0), "test": d(-0.05, -0.2, -0.01)}, "a", "b")["winner"] is None
 
 
 def test_a_comparison_needs_two_models_and_matching_concepts() -> None:

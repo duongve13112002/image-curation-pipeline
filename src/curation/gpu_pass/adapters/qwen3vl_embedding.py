@@ -70,7 +70,10 @@ class Qwen3VLEmbeddingCore:
 
         directory = _torch.model_directory(files)
         self._dtype = _torch.torch_dtype(self._spec.precision)
-        processor = AutoProcessor.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
+        auto_processor: Any = (
+            AutoProcessor  # typed as Any: its `from_pretrained` is untyped where transformers is installed
+        )
+        processor = auto_processor.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
         model = _torch.from_pretrained_checked(Qwen3VLModel, directory, self._spec.model_id, self._dtype)
         width = int(model.config.text_config.hidden_size)
         if self._spec.output_dim is not None and width != self._spec.output_dim:

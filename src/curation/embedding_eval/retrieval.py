@@ -26,7 +26,8 @@ def ranks_of(scores: np.ndarray, own: np.ndarray) -> np.ndarray:
     if scores.ndim != 2 or own.shape != (scores.shape[0],):
         raise ValueError("scores must be (n, m) and own one column per row")
     own_scores = scores[np.arange(scores.shape[0]), own]
-    return 1 + (scores > own_scores[:, None]).sum(axis=1)
+    ranks: np.ndarray = 1 + (scores > own_scores[:, None]).sum(axis=1)
+    return ranks
 
 
 def keyword_ranks(images: np.ndarray, keyword_vectors: np.ndarray, own_keyword: np.ndarray) -> np.ndarray:

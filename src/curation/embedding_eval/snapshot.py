@@ -75,12 +75,12 @@ def save_arm(arm: Arm, directory: Path) -> None:
         "kinds": sorted(arm.concept_vectors),
     }
     (directory / META_FILE).write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-    np.savez(
-        directory / ARRAYS_FILE,
-        images=arm.images.astype(np.float32),
-        keyword_vectors=arm.keyword_vectors.astype(np.float32),
+    arrays: dict[str, Any] = {
+        "images": arm.images.astype(np.float32),
+        "keyword_vectors": arm.keyword_vectors.astype(np.float32),
         **{f"kind_{k}": v.astype(np.float32) for k, v in arm.concept_vectors.items()},
-    )
+    }
+    np.savez(directory / ARRAYS_FILE, **arrays)
 
 
 def load_arm(directory: Path) -> Arm:
