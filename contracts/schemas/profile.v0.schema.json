@@ -648,15 +648,20 @@
         "bakeoff": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["scenario", "primary", "top_ks", "query_forms", "bootstrap"],
+          "required": ["scenario", "primary", "verdict_on", "top_ks", "query_forms", "bootstrap"],
           "properties": {
             "scenario": {"type": "string", "minLength": 1},
             "primary": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["level", "k"],
-              "properties": {"level": {"enum": ["keyword", "concept"]}, "k": {"type": "integer", "minimum": 1}}
+              "required": ["level", "k", "siblings"],
+              "properties": {
+                "level": {"enum": ["keyword", "concept"]},
+                "k": {"type": "integer", "minimum": 1},
+                "siblings": {"enum": ["count", "exclude"]}
+              }
             },
+            "verdict_on": {"enum": ["pooled", "unpinned"]},
             "top_ks": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "uniqueItems": true},
             "query_forms": {
               "type": "array",
@@ -1784,10 +1789,11 @@
         "split": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["strategy", "dev_fraction"],
+          "required": ["strategy", "dev_fraction", "pinned"],
           "properties": {
             "strategy": {"enum": ["keyword_components", "per_folder"]},
-            "dev_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+            "dev_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+            "pinned": {"anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "relative"}, {"type": "null"}]}
           }
         },
         "intervals": {
@@ -1965,6 +1971,14 @@
       "rule": "embedding.main_model.chosen, embedding.copy_descriptor.model and every gpu_pass.heads.*.model name a key of models"
     },
     {
+      "id": "main_text_pair",
+      "rule": "the adapter of models.<embedding.main_model.chosen> is a main-embedding adapter (a key of enums.EMBEDDING_TEXT_PAIRS) and models.<concepts.text_model> has its text twin (T-020b: a model switch that forgets the text side fails at load, not after the S2 pass)"
+    },
+    {
+      "id": "bakeoff_options_apply",
+      "rule": "embedding.bakeoff.primary.siblings is exclude only with primary.level keyword; embedding.bakeoff.verdict_on is unpinned only with a ground_truth.split.pinned file (T-020b: no option is accepted where it would be ignored)"
+    },
+    {
       "id": "metric_only_for_pyiqa",
       "rule": "models.<id>.metric is present exactly for the adapter pyiqa_metric"
     },
@@ -2010,7 +2024,7 @@
     },
     {
       "id": "fitted_origin",
-      "rule": "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile"
+      "rule": "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b)"
     },
     {
       "id": "dedup_search_limits",

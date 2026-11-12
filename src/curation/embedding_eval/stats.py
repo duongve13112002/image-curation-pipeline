@@ -65,3 +65,14 @@ def paired_group_bootstrap(
     tail = (1 - confidence) / 2 * 100
     low, high = np.percentile(means, [tail, 100 - tail])
     return float(diff.mean()), float(low), float(high)
+
+
+def group_interval(
+    a: Sequence[float] | np.ndarray, groups: Sequence[str], *, resamples: int, seed: int, confidence: float
+) -> tuple[float, float]:
+    """Percentile interval of the mean of `a` from resampling whole groups with replacement (T-020b, review F7 of
+    T-020a): the per-arm counterpart of the paired bootstrap, the same draws as a difference against zeros."""
+    _, low, high = paired_group_bootstrap(
+        a, np.zeros(len(a)), groups, resamples=resamples, seed=seed, confidence=confidence
+    )
+    return low, high

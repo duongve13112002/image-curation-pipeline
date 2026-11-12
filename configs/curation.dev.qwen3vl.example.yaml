@@ -1,0 +1,26 @@
+# Dev-machine profile with Qwen3-VL-Embedding-2B as the main embedding (T-020b, decision 156): the dev example with the
+# keys a main-model switch changes together, and nothing else. SigLIP 2 stays the main model of curation.dev.example.yaml
+# until the A4 rerun decides; this file only makes the other candidate runnable through the normal S2 and S3 stages.
+#
+# What a switch changes (and why it is one file, not an overlay: an overlay may carry only deployment, storage, runtime,
+# paths and pvc, contracts/README.md#profile-contract):
+# - embedding.main_model.chosen and concepts.text_model: one embedding space, checked at load (rules.py `main_text_pair`);
+# - embedding.query_instruction: null = the model card's default system prompt (the A4 arm `qwen-instr` did not help);
+# - concepts.query_text.lowercase: false = the A4 arm `qwen-cased`, the best Qwen arm on dev in run 1 (evidence/a4/report.md).
+# embedding.concept_queries and query_pooling stay the dev example's (PROVISIONAL for both models, PM decision pending).
+#
+# What a switch costs: every S2 slot reruns (S2 has one stage hash, follow-up recorded in T-020b) and so do S3 and the
+# stages after it; values fitted on SigLIP 2 scores (concepts.health.*, router.*) are refused under this profile until
+# they are refitted on this model (rules.py `fitted_origin`), and S6 refuses a calibrator fitted on another model.
+schema_version: 1
+extends: curation.dev.example.yaml
+status: template
+purpose: smoke
+
+embedding:
+  main_model: {chosen: qwen3-vl-embedding-2b}
+  query_instruction: null
+
+concepts:
+  text_model: qwen3-vl-embedding-2b-text
+  query_text: {lowercase: false}

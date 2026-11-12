@@ -33,6 +33,8 @@ class SplitResult:
     group: Mapping[str, str]  # folder name -> split_group id
     components: Mapping[str, tuple[str, ...]]  # group id -> member folder names
     strategy: str
+    # SHA-256 of the pinned-split file the assignment kept (T-020b); None: no pin
+    pin_digest: str | None = None
 
     def image_share(self, units: Sequence[FolderUnit]) -> dict[str, int]:
         out = {DEV: 0, TEST: 0}
@@ -70,10 +72,23 @@ def components_of(units: Sequence[FolderUnit]) -> list[list[str]]:
     return sorted((sorted(g) for g in groups.values()), key=lambda g: g[0])
 
 
+class PinError(ValueError):
+    """A pinned side the current gold set cannot keep (a pinned folder is gone, or a new folder links two pinned
+    folders of different sides into one keyword component, which would leak a keyword across the split)."""
+
+
 def assign_split(
-    units: Sequence[FolderUnit], strategy: str, dev_fraction: float, stream: Stream
+    units: Sequence[FolderUnit],
+    strategy: str,
+    dev_fraction: float,
+    stream: Stream,
+    pinned: Mapping[str, str] | None = None,
 ) -> SplitResult:
-    """Assign every folder to a side; both sides get at least one unit when there are two or more units."""
+    """Assign every folder to a side; both sides get at least one unit when there are two or more units.
+
+    `pinned` (T-020b) maps folder names to the side an earlier split gave them: a block holding a pinned folder keeps
+    that side, and only the other blocks are shuffled, filling toward `dev_fraction` of all images. With no pin the
+    assignment is exactly the one before T-020b."""
     if strategy == "keyword_components":
         blocks = components_of(units)
         prefix = "kc"
@@ -83,8 +98,26 @@ def assign_split(
     weight = {u.name: u.n_images for u in units}
     total = sum(weight.values())
     target = dev_fraction * total
-    order = stream.shuffled(blocks)
-    dev_images = 0
+    fixed: list[tuple[list[str], str]] = []
+    free = blocks
+    if pinned:
+        missing = sorted(set(pinned) - set(weight))
+        if missing:
+            raise PinError(f"pinned folders are not in the gold set: {missing[:10]}")
+        free = []
+        for block in blocks:
+            got = {pinned[n] for n in block if n in pinned}
+            if len(got) > 1:
+                raise PinError(
+                    f"one {strategy} block joins pinned folders of both sides (a shared keyword would cross the "
+                    f"split): {sorted(n for n in block if n in pinned)[:10]}"
+                )
+            if got:
+                fixed.append((block, got.pop()))
+            else:
+                free.append(block)
+    order = stream.shuffled(free)
+    dev_images = sum(weight[n] for block, s in fixed for n in block if s == DEV)
     sides: list[str] = []
     for block in order:
         size = sum(weight[n] for n in block)
@@ -92,12 +125,15 @@ def assign_split(
         sides.append(DEV if take_dev else TEST)
         if take_dev:
             dev_images += size
-    if len(order) >= 2 and len(set(sides)) == 1:  # keep both sides non-empty: flip the last unit
+    every = [s for _, s in fixed] + sides
+    # keep both sides non-empty: flip the last free unit
+    if len(every) >= 2 and len(set(every)) == 1 and order:
         sides[-1] = TEST if sides[-1] == DEV else DEV
     side: dict[str, str] = {}
     group: dict[str, str] = {}
     components: dict[str, tuple[str, ...]] = {}
-    for block, block_side in zip(order, sides, strict=True):
+    placed = [*fixed, *zip(order, sides, strict=True)]
+    for block, block_side in placed:
         gid = _group_id(prefix, block)
         components[gid] = tuple(block)
         for n in block:

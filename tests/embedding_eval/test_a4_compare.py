@@ -29,7 +29,8 @@ VALUES: dict[str, Any] = {
     "embedding": {
         "bakeoff": {
             "scenario": "gold_baseline",
-            "primary": {"level": "keyword", "k": 1},
+            "primary": {"level": "keyword", "k": 1, "siblings": "count"},
+            "verdict_on": "pooled",
             "top_ks": [1, 3],
             "query_forms": [
                 {"kinds": ["name"], "pooling": "max"},
@@ -38,7 +39,7 @@ VALUES: dict[str, Any] = {
             "bootstrap": {"resamples": 200, "seed": 5},
         }
     },
-    "ground_truth": {"intervals": {"method": "wilson", "confidence": 0.95}},
+    "ground_truth": {"intervals": {"method": "wilson", "confidence": 0.95}, "split": {"pinned": None}},
 }
 
 
@@ -62,7 +63,7 @@ def test_the_settings_expose_every_value_and_accept_non_default_ones() -> None:
         values(
             **{
                 "embedding.bakeoff.scenario": "split_folder",
-                "embedding.bakeoff.primary": {"level": "concept", "k": 3},
+                "embedding.bakeoff.primary": {"level": "concept", "k": 3, "siblings": "count"},
                 "embedding.bakeoff.bootstrap": {"resamples": 7, "seed": 9},
                 "ground_truth.intervals": {"method": "normal", "confidence": 0.9},
             }
@@ -83,8 +84,8 @@ def test_the_settings_expose_every_value_and_accept_non_default_ones() -> None:
     ("path", "bad", "key"),
     [
         ("embedding.bakeoff.scenario", "", "scenario"),
-        ("embedding.bakeoff.primary", {"level": "language", "k": 1}, "primary.level"),
-        ("embedding.bakeoff.primary", {"level": "keyword", "k": 2}, "primary.k"),
+        ("embedding.bakeoff.primary", {"level": "language", "k": 1, "siblings": "count"}, "primary.level"),
+        ("embedding.bakeoff.primary", {"level": "keyword", "k": 2, "siblings": "count"}, "primary.k"),
         ("embedding.bakeoff.top_ks", [], "top_ks"),
         ("embedding.bakeoff.top_ks", [1, 1], "top_ks"),
         ("embedding.bakeoff.top_ks", [0, 1], "top_ks"),
@@ -161,7 +162,7 @@ def make_key(n_per: int = 12) -> dict[str, KeyRow]:
     key: dict[str, KeyRow] = {}
     for c, f in enumerate(FOLDERS):
         for i in range(n_per):
-            key[f"{f}/{i}.jpg"] = KeyRow("dev" if c < 2 else "test", f"grp{c}-{i // 4}")
+            key[f"{f}/{i}.jpg"] = KeyRow("dev" if c < 2 else "test", f"grp{c}-{i // 4}", f)
     return key
 
 

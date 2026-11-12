@@ -274,7 +274,8 @@ embedding:
   query_instruction: null                # system prompt of the query side for qwen3vl_embedding_text (English advised by the model card); null = the model's default prompt, i.e. the raw concept text; must be null for siglip2_text; compared with the default in experiment A4 (T-020a)
   bakeoff:                               # experiment A4 (T-020a), `python -m curation.embedding_eval`; values declared before the run, not tuned on its result
     scenario: gold_baseline              # the scenario kind of labels_gt whose gold-exact rows are scored
-    primary: {level: keyword, k: 1}      # the metric that picks an arm per model and the winner: top-1 retrieval of the image's own keyword among the distinct keyword texts (R-004: declared here, before any result)
+    primary: {level: keyword, k: 1, siblings: count}   # the metric that picks an arm per model and the winner: top-1 retrieval of the image's own keyword among the distinct keyword texts (R-004: declared here, before any result); siblings: count = the image's other gold keywords compete (the pre-registered A4 metric), exclude = they are removed from the competitors (keyword level only; T-020b, PM decision pending user review)
+    verdict_on: pooled                   # pooled = the verdict uses every scored unit; unpinned = only the folders added after ground_truth.split.pinned (needs that file); the other scope is reported as a reading (T-020b, PM decision pending user review)
     top_ks: [1, 5]                       # k values reported for every metric (the primary k must be one of them)
     query_forms:                         # concept-level scoring forms computed from the S3 text vectors (the best on dev is reported)
       - {kinds: [name], pooling: max}
@@ -324,7 +325,7 @@ gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and ret
 
 concepts:
   top_k: 10                              # stored width of top-K; K = min(top_k, number of concepts); a design value (no threshold), PM decision pending user review
-  text_model: siglip2-so400m-text        # S3 text encoder: a key of `models` with adapter siglip2_text; its repository and revision must equal the main model's (one embedding space)
+  text_model: siglip2-so400m-text        # S3 text encoder: a key of `models` whose adapter is the text twin of the main model's (enums.EMBEDDING_TEXT_PAIRS, checked at load); its repository and revision must equal the main model's (one embedding space). Switching the main model changes together: embedding.main_model.chosen, this key, embedding.query_instruction and concepts.query_text.lowercase (configs/curation.dev.qwen3vl.example.yaml shows the Qwen set)
   query_text: {keyword_join: ", ", description_join: ". ", lowercase: true}   # query text format: keywords joined, then the description; lowercase because the text tower was trained on lowercased text (N008); PM decision pending user review
   stats: {mad_scale: 1.4826, concept_block: auto, host_memory_gb: design_required}   # z = (s - median) / (mad_scale * MAD); 1.4826 makes MAD comparable to a standard deviation of a normal distribution; concept_block auto = as many concepts per pass as host_memory_gb holds (R-037: exact median and MAD, several passes when needed)
   run: {compute: gpu, cpu_processes: 1, score_block: 1024, shard_timeout_s: design_required, worker_stop_s: design_required}   # S3 workers: gpu uses runtime.gpus (never a CPU fallback), cpu is a profile choice for tests and small runs; score_block = images per matrix product (a resource bound)
@@ -572,6 +573,6 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
         - {op: reencode, format: jpeg, quality: 70}
         - {op: crop, keep_fraction: 0.9}
       folders_fraction: 0.2             # share of the remaining folders the free_style_mix step flattens
-  split: {strategy: keyword_components, dev_fraction: 0.5}   # keyword_components | per_folder (PM proposal, decision pending)
+  split: {strategy: keyword_components, dev_fraction: 0.5, pinned: null}   # keyword_components | per_folder (PM proposal, decision pending); pinned: null or a project-relative Parquet (folder, split) from `python -m curation.ground_truth pin-split` that keeps the listed folders on their side when gold grows (T-020b)
   intervals: {method: wilson, confidence: 0.95}              # wilson | normal
   min_items_per_class: design_required   # from the confidence-interval width the experiment needs

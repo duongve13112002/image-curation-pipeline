@@ -20,7 +20,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -33,10 +33,11 @@ from curation.storage.state import ShardState, state_key
 from .config import BASELINE, GroundTruthSettings, ScenarioSettings
 from .errors import BuildError, GoldChangedError, GroundTruthConfigError
 from .gold import GoldSet, listing_signature, read_verified, scan_gold
+from .pins import read_pins
 from .plan import GOLD_SOURCE_ID, KEEP, TASK_CONCEPT, Ctx, Plan
 from .rng import Stream, derive_seed, digest_hex
 from .scenarios import SCENARIO_FUNCS, units_of
-from .split import assign_split
+from .split import PinError, assign_split
 from .tables import FILES_SCHEMA, LABELS_SCHEMA, SCENARIOS_SCHEMA, make_table
 from .transforms import validate_format, validate_resample
 
@@ -323,7 +324,7 @@ def build_instance(
     gold = ctx.gold
     scenario_id = scenario_id_for(settings, kind, index, gold.fingerprint)
     shard = shard_id_for(scenario_id)
-    stage_hash = settings.stage_hash(kind)
+    stage_hash = settings.stage_hash(kind, ctx.split.pin_digest)
     verdict = store.resume_check(STAGE, shard, stage_hash, gold.fingerprint)
     if verdict.done and verdict.state is not None and crawl_intact(store, verdict.state):
         row = read_rows(store, verdict.state, SCENARIOS_FILE)[0]
@@ -357,6 +358,7 @@ def build_instance(
                 "strategy": ctx.split.strategy,
                 "image_share": ctx.split.image_share(units_of(ctx.folders)),
                 "components": {g: len(m) for g, m in sorted(ctx.split.components.items())},
+                "pinned_sha256": ctx.split.pin_digest,  # T-020b: the pin file kept, None without one
             },
             **_class_report(labels, settings.min_items_per_class),
         }
@@ -389,14 +391,26 @@ def build_instance(
     return ScenarioResult(scenario_id, kind, index, status, len(labels), crawl, plan.skipped_reason)
 
 
-def build_context(settings: GroundTruthSettings, gold: GoldSet) -> Ctx:
-    split = assign_split(
-        units_of(gold.folders),
-        settings.split_strategy,
-        settings.dev_fraction,
-        Stream(settings.seed, "split"),
-    )
-    return Ctx(settings, gold, split)
+def build_context(settings: GroundTruthSettings, gold: GoldSet, project_root: Path | None = None) -> Ctx:
+    """The split of the gold folders; with `ground_truth.split.pinned` the listed folders keep their side (T-020b),
+    which needs the project root to find the pin file."""
+    pins: dict[str, str] | None = None
+    digest: str | None = None
+    if settings.split_pinned is not None:
+        if project_root is None:
+            raise GroundTruthConfigError("ground_truth.split.pinned is set but no project root was given")
+        pins, digest = read_pins(project_root, settings.split_pinned)
+    try:
+        split = assign_split(
+            units_of(gold.folders),
+            settings.split_strategy,
+            settings.dev_fraction,
+            Stream(settings.seed, "split"),
+            pins,
+        )
+    except PinError as exc:
+        raise GroundTruthConfigError(f"ground_truth.split.pinned ({settings.split_pinned}): {exc}") from exc
+    return Ctx(settings, gold, replace(split, pin_digest=digest))
 
 
 def build_all(
@@ -410,7 +424,7 @@ def build_all(
     gold_root, prefix = preflight(settings, store, project_root)
     gold = scan_gold(gold_root, settings.exclude, settings.folder_mode)
     signature = listing_signature(gold)
-    ctx = build_context(settings, gold)
+    ctx = build_context(settings, gold, project_root)
     results: list[ScenarioResult] = []
     for scenario, index in jobs_of(settings):
         result = build_instance(settings, store, ctx, prefix, scenario, index, signature)

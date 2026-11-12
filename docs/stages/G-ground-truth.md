@@ -45,6 +45,14 @@ If the gold set holds no structure for an instance (no single-keyword folder ins
 
 `ground_truth.split.strategy` has two validated options: `keyword_components` (default) puts folders that share a keyword into one connected component (union-find over a keyword index, never all pairs) and assigns whole components to `dev` or `test` by a seeded shuffle that approximates `split.dev_fraction` by image count; `per_folder` assigns each folder alone, so a keyword may sit on both sides. Every scenario operation combines only folders of the same side, and a copy inherits the side of its original. Thresholds are fitted on `dev` and confirmed on `test`; every reported number states its `split_strategy` (a column of `labels_gt`). The report lists component sizes and the image share per side; one large component leaves a small side, in which case the user chooses `per_folder` and the report says the numbers can leak shared-keyword evidence.
 
+**Pinned split (T-020b).** Adding folders to gold changes the seeded shuffle, so earlier folders could cross sides. `python -m curation.ground_truth pin-split --profile P --project-root R --out <relative path>` writes the current split as a Parquet table (`folder`, `split`, `split_group`). It never overwrites an existing file. `ground_truth.split.pinned` names that file, or is null. When it is set:
+- every block that holds a pinned folder keeps that side;
+- only the other blocks are shuffled, and they fill toward `dev_fraction` of all images, the pinned dev images included;
+- a block that joins pinned folders of both sides is refused, and so is a pinned folder that is no longer in gold;
+- the file's SHA-256 enters the stage hash and the report (`split.pinned_sha256`).
+
+With `null`, the assignment and the stage hash are exactly those before T-020b.
+
 ## Use, metrics and intervals
 
 | Step | Content |
@@ -78,6 +86,7 @@ This table is the one owner of the per-key tests (the test plan and the implemen
 | `folders_per_merge`, `parts`, `copies_per_image` | integer, 2 or more for the first two, 1 or more for the last | `test_gt_merge_parts_copies_override` | `test_gt_merge_parts_below_two_refused`, `test_gt_copies_per_image_zero_refused` |
 | `near_duplicates.transforms[]` | each has `op` in `resize`, `reencode`, `crop` and its parameters (`scale` in (0, 1) and `resample`, the name of a resampling filter the installed Pillow offers, required for `resize` and refused by name at build start when unknown; `format` and `quality`; `keep_fraction` in (0, 1)); the filter used is recorded in `steps` and is part of the scenario's stage hash; the image library is Pillow 13.0.0 ([N113](../note/N113-pillow-13-save-behaviour.md)); `resize` and `crop` write a lossless PNG (the profile gives them no quality), `reencode` writes the configured format at the configured quality; a mode the format cannot hold falls back to RGB and the fallback is recorded in `steps` | `test_gt_transform_params_override`, `test_gt_transform_resample_override` | `test_gt_transform_op_unknown_refused`, `test_gt_transform_scale_out_of_range_refused`, `test_gt_transform_resample_unknown_refused` |
 | `split.strategy`, `split.dev_fraction` | `keyword_components` or `per_folder`; `dev_fraction` in (0, 1) | `test_gt_split_per_folder_override`, `test_gt_dev_fraction_override` | `test_gt_split_strategy_unknown_refused`, `test_gt_dev_fraction_out_of_range_refused` |
+| `split.pinned` | null, or a project-relative path with `/` separators (no `..`, no drive, no leading `/`) to a pin table inside the project root after resolving links; the table needs string columns `folder` and `split` (`dev` or `test`), at least one row, no empty or repeated folder | `test_pinned_folders_keep_their_side_and_new_folders_are_split`, `test_a_build_keeps_the_pinned_sides_after_gold_grows_and_the_pin_enters_the_stage_hash` | `test_a_pinned_value_that_is_not_a_project_relative_path_is_refused`, `test_a_missing_pinned_key_is_refused_not_defaulted`, `test_a_bad_pin_table_is_refused`, `test_a_build_with_a_pin_gold_cannot_keep_is_refused_before_any_write` |
 | `min_items_per_class` | integer, 1 or more, or the sentinel `design_required` (refused by modes that fit) | `test_gt_min_items_override` | `test_gt_min_items_zero_refused`, `test_gt_min_items_sentinel_refused_by_fit` |
 | `intervals.method`, `intervals.confidence` | `wilson` or `normal`; confidence in (0, 1) | `test_gt_interval_normal_override`, `test_gt_confidence_override` | `test_gt_interval_method_unknown_refused`, `test_gt_confidence_out_of_range_refused` |
 

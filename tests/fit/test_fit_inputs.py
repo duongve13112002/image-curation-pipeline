@@ -221,6 +221,10 @@ def test_a_content_on_both_split_sides_is_refused() -> None:
 
 
 # ---- load_inputs ---------------------------------------------------------------------------------------------------
+# test-only: the embedding identity the S3 double stands for (T-020b)
+TEST_EMBEDDING = {"model": "emb-test", "repository": "repo-test", "revision": "rev-test"}
+
+
 class NoConfig:
     values: dict[str, Any] = {}
 
@@ -256,6 +260,7 @@ def _run_two_builds(
     monkeypatch.setattr(
         fit_inputs, "_read_files", lambda store, sid: [fit_file(sid, "x/1.jpg", folder="x", content="c1")]
     )
+    monkeypatch.setattr(fit_inputs, "embedding_identity", lambda config: dict(TEST_EMBEDDING))
     monkeypatch.setattr(
         fit_inputs,
         "_read_health_tables",
@@ -367,6 +372,7 @@ def test_load_inputs_routes_scenarios_by_kind_and_reports_the_rest(
     monkeypatch.setattr(
         fit_inputs, "_read_files", lambda store, sid: [fit_file(sid, "x/1.jpg", folder="x", content="c1")]
     )
+    monkeypatch.setattr(fit_inputs, "embedding_identity", lambda config: dict(TEST_EMBEDDING))
     monkeypatch.setattr(
         fit_inputs,
         "_read_health_tables",
@@ -384,3 +390,4 @@ def test_load_inputs_routes_scenarios_by_kind_and_reports_the_rest(
     assert got.info["ignored_scenarios"] == ["sc-s"] and got.info["skipped_scenarios"] == ["sc-k"]
     assert got.info["scenarios"]["sc-m"] == "merged_folders" and got.info["gold_fingerprints"] == ["fp-1"]
     assert got.info["split_strategies"] == ["keyword_components"]
+    assert got.info["embedding_model"] == TEST_EMBEDDING  # T-020b: the model the S3 tables were scored with

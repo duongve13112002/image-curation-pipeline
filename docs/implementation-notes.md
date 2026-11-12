@@ -2,6 +2,18 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-12 T-020b main embedding as a profile choice, A4 rerun harness
+
+Task file: `tasks/active/T-020b-a4-rerun-and-embedding-choice.md`. Stage docs: [S2](stages/S2-gpu-pass.md), [S3](stages/S3-concept-scores.md), [G](stages/G-ground-truth.md#split-pm-proposal-pending-the-users-review).
+
+- **The switch is a full profile, not an overlay.** Overlays may carry only deployment, storage, runtime, paths and pvc, and the coupled keys (`embedding.main_model.chosen`, `concepts.text_model`, `embedding.query_instruction`, `concepts.query_text.lowercase`) are none of those. `configs/curation.dev.qwen3vl.example.yaml` extends the dev example and holds the A4 arm `qwen-cased`. `embedding.concept_queries` and `query_pooling` stay the dev example's provisional values. The arm was not fitted for S3 use.
+- **`main_text_pair` checks only the adapter twin at load.** Repository, revision and output width stay S3's check before any model loads. This is because the READY test profile pins only the SigLIP pair with test identities (`repo-test`, `rev-test`, width 16), so a load-time identity check would need every Qwen registry entry in every fixture. Rejected: copying S3's identity check into the rule.
+- **Fitted values are bound to the embedding model.** The fit record gains `embedding_model` (model, repository, revision of `embedding.main_model.chosen` when the S3 scores were read). `fitted_origin` refuses a record that adopted `concepts.health.*` or `router.*` values (prefix list `EMBEDDING_FITTED_PREFIXES`, protocol-bound) and names no model or another one. A record written before T-020b names no model, so it is refused for those keys: a refit is required, by design (R-004). Values that do not depend on the embedding need no binding.
+- **Pinned split.** The pins are a separate Parquet file, not a field of the profile, so they can be written once from a known build (`pin-split`) and cited by digest. With `pinned: null`, nothing changes: `test_no_pin_gives_exactly_the_earlier_assignment` checks the assignment, and `test_no_pin_keeps_the_stage_hash_written_before_the_pinned_key_existed` checks that the stage hash equals that of the block without the key. `pin-split` creates its file exclusively, so a concurrent run is refused rather than overwritten.
+- **Q2 and Q3 are options, both pending user decision (PM decision pending user review).** `embedding.bakeoff.primary.siblings` (`count` = the pre-registered `keyword@k`; `exclude` = the image's other gold keywords removed from the competitors, keyword level only) and `embedding.bakeoff.verdict_on` (`pooled` = verdict on all units; `unpinned` = only folders not in the pin, which needs a pin). Every example profile keeps `count` and `pooled`. The per-arm table always lists both keyword forms (`keyword@k`, `keyword-nosib@k`). With a pin, the report also shows the other scope's difference as a reading, never as the verdict.
+- **Per-arm intervals (review F7 of T-020a).** Each arm's metric now has a `split_group` bootstrap interval beside the Wilson one. No new key: it reuses `embedding.bakeoff.bootstrap.*`.
+- **Follow-up, not done (Q5):** S2 has one stage hash over all slots, so a main-model switch reruns SSCD and the heads too. Split the hash per slot only if switching becomes frequent.
+
 ## 2026-11-12 T-008c NudeNet as the second NSFW model of S2c
 
 Answers of the PM to the Step 0 questions (each a **PM decision pending user review**). Provenance: decision 143, [N157](note/N157-nudenet-v3-artifact-and-reference.md), [N158](note/N158-onnxruntime-1-31-1-wheels-and-cuda-provider.md).

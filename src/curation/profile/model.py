@@ -456,9 +456,15 @@ def build_profile_spec() -> Obj:
             query_instruction=text(nullable=True),
             # T-020a: the A4 bake-off (`python -m curation.embedding_eval`): scored scenario kind, the primary metric
             # (level and k, declared before the run), the k values and concept query forms reported, the paired bootstrap
+            # T-020b: `primary.siblings` count (the pre-registered metric: the image's other gold keywords compete) or
+            # exclude (they are removed from the competitors, keyword level only); `verdict_on` pooled (every scored
+            # unit) or unpinned (only the folders added after the pinned split, ground_truth.split.pinned)
             bakeoff=obj(
                 scenario=text(),
-                primary=obj(level=enum("keyword", "concept"), k=integer(min=1)),
+                primary=obj(
+                    level=enum("keyword", "concept"), k=integer(min=1), siblings=enum("count", "exclude")
+                ),
+                verdict_on=enum("pooled", "unpinned"),
                 top_ks=names(integer(min=1)),
                 query_forms=ListOf(
                     item=obj(kinds=names(enum(*CONCEPT_QUERY_KINDS)), pooling=enum("max", "mean")),
@@ -763,6 +769,9 @@ def build_profile_spec() -> Obj:
             split=obj(
                 strategy=enum("keyword_components", "per_folder"),
                 dev_fraction=number(min=0, max=1, min_open=True, max_open=True),
+                # T-020b: null, or a project-relative Parquet file (folder, split) that fixes the side of the folders
+                # it lists (written by `python -m curation.ground_truth pin-split`); added folders are split as usual
+                pinned=Str(kind="relative", nullable=True),
             ),
             intervals=obj(
                 method=enum("wilson", "normal"), confidence=number(min=0, max=1, min_open=True, max_open=True)

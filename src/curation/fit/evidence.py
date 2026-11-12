@@ -23,6 +23,8 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.profile.enums import EMBEDDING_FITTED_PREFIXES
+
 from .errors import FitConfigError
 from .overlay import ORIGIN
 from .result import FitResult
@@ -104,6 +106,11 @@ def render_markdown(
         f"split strategy: {', '.join(info.get('split_strategies', [])) or 'none'}",
         "- Scenarios: " + (", ".join(f"`{s}` ({k})" for s, k in info.get("scenarios", {}).items()) or "none"),
     ]
+    emb = info.get("embedding_model")
+    if isinstance(emb, Mapping):  # T-020b: the model the S3 scores (and the values fitted on them) belong to
+        out.append(
+            f"- Embedding model of the S3 scores: `{emb.get('model')}` ({emb.get('repository')}@{emb.get('revision')})"
+        )
     for key, label in (
         ("ignored_scenarios", "Ignored (kind not used by these fits)"),
         ("skipped_scenarios", "Skipped (no structure)"),
@@ -188,11 +195,19 @@ def write_report(
     for r in results:
         if r.adopted:
             adopted.update(r.values)
+    # T-020b: values fitted on the main embedding's scores name that model; the loader refuses them under another one
+    dependent = sorted(k for k in adopted if k.startswith(EMBEDDING_FITTED_PREFIXES))
+    embedding_model = info.get("embedding_model") if dependent else None
+    if dependent and not isinstance(embedding_model, Mapping):
+        raise FitConfigError(
+            f"the fit adopted {dependent}, fitted on embedding scores, but the inputs name no embedding model"
+        )
     summary = {
         "run_id": run_id,
         "config_hash": config_hash,
         "origin": ORIGIN,
         "values": adopted,
+        "embedding_model": None if embedding_model is None else dict(embedding_model),
         "info": dict(info),
         "results": [r.to_json() for r in results],
     }

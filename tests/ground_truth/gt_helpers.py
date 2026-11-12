@@ -141,7 +141,7 @@ def gt_values(*, scenarios: dict[str, dict[str, Any]] | None = None, **top: Any)
                 "folders_fraction": 0.25,
             },
         },
-        "split": {"strategy": "keyword_components", "dev_fraction": 0.5},
+        "split": {"strategy": "keyword_components", "dev_fraction": 0.5, "pinned": None},
         "intervals": {"method": "wilson", "confidence": 0.95},
         "min_items_per_class": 3,
     }

@@ -480,9 +480,9 @@ def test_gt_transform_resample_unknown_refused(project: Path, store: Storage, na
 # ---- split --------------------------------------------------------------------------------------------------
 def test_gt_split_per_folder_override(project: Path, store: Storage) -> None:
     kc = run(project, store, baseline_only())["gold_baseline"][0][1].labels
-    pf = run(project, store, baseline_only(split={"strategy": "per_folder", "dev_fraction": 0.5}))[
-        "gold_baseline"
-    ][0][1].labels
+    pf = run(
+        project, store, baseline_only(split={"strategy": "per_folder", "dev_fraction": 0.5, "pinned": None})
+    )["gold_baseline"][0][1].labels
     assert {r["split_strategy"] for r in kc} == {"keyword_components"} and {
         r["split_strategy"] for r in pf
     } == {"per_folder"}
@@ -499,7 +499,7 @@ def test_gt_split_per_folder_override(project: Path, store: Storage) -> None:
 
 def test_gt_dev_fraction_override(project: Path, store: Storage) -> None:
     def dev_images(frac: float) -> int:
-        values = baseline_only(split={"strategy": "per_folder", "dev_fraction": frac})
+        values = baseline_only(split={"strategy": "per_folder", "dev_fraction": frac, "pinned": None})
         snap = run(project, store, values)["gold_baseline"][0]
         return int(snap[1].report["split"]["image_share"]["dev"])
 
@@ -508,13 +508,13 @@ def test_gt_dev_fraction_override(project: Path, store: Storage) -> None:
 
 def test_gt_split_strategy_unknown_refused() -> None:
     with pytest.raises(GroundTruthConfigError, match="split.strategy"):
-        settings_of(baseline_only(split={"strategy": "random", "dev_fraction": 0.5}))
+        settings_of(baseline_only(split={"strategy": "random", "dev_fraction": 0.5, "pinned": None}))
 
 
 @pytest.mark.parametrize("bad", [0, 1, -0.1, 1.5, True, "0.5"])
 def test_gt_dev_fraction_out_of_range_refused(bad: Any) -> None:
     with pytest.raises(GroundTruthConfigError, match="dev_fraction"):
-        settings_of(baseline_only(split={"strategy": "per_folder", "dev_fraction": bad}))
+        settings_of(baseline_only(split={"strategy": "per_folder", "dev_fraction": bad, "pinned": None}))
 
 
 # ---- min_items_per_class and intervals ------------------------------------------------------------------------------
