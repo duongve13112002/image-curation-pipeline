@@ -63,13 +63,11 @@ def generated_block(results: Sequence[FitResult], evidence: Sequence[str]) -> tu
     return text, values
 
 
-def write_overlay(
-    path: Path,
-    project_root: Path,
-    results: Sequence[FitResult],
-    evidence: Sequence[str],
-) -> dict[str, Any]:
-    """Rewrite the generated region of `path`; returns {dotted key: value} written."""
+def _plan(
+    path: Path, results: Sequence[FitResult], evidence: Sequence[str]
+) -> tuple[bytes, str, dict[str, Any]]:
+    """(old bytes, new text, {dotted key: value}) of a rewrite; refuses a hand-written header that sets a generated
+    key. Pure: nothing is written."""
     old = path.read_bytes()
     text = old.decode("utf-8")
     head = text.split(MARKER, 1)[0].rstrip("\n")
@@ -80,7 +78,23 @@ def write_overlay(
         raise FitError(
             f"the hand-written part of {path.name} already sets {clash}; the fit mode owns those keys"
         )
-    new = f"{head}\n\n{MARKER}\n{body}"
+    return old, f"{head}\n\n{MARKER}\n{body}", values
+
+
+def check_overlay(path: Path, results: Sequence[FitResult], evidence: Sequence[str]) -> None:
+    """Refuse a rewrite that `write_overlay` would refuse before it looks at the profile, so the caller can do it
+    before it touches the evidence record the overlay will cite (T-FUP-C, review N2)."""
+    _plan(path, results, evidence)
+
+
+def write_overlay(
+    path: Path,
+    project_root: Path,
+    results: Sequence[FitResult],
+    evidence: Sequence[str],
+) -> dict[str, Any]:
+    """Rewrite the generated region of `path`; returns {dotted key: value} written."""
+    old, new, values = _plan(path, results, evidence)
     tmp = path.with_name(path.name + ".part")
     tmp.write_bytes(new.encode("utf-8"))
     os.replace(tmp, path)

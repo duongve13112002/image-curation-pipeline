@@ -486,17 +486,24 @@ def fetch_file(
         problem = inspect_file(spec.model_id, entry, dest, deep=True)
         if problem is None:
             return FetchResult(dest, "present", waited_s=clock() - started)
-        if problem.kind != "missing":
+        # `unreadable` is not final while another owner may be installing the file: on Windows a reader that meets the
+        # `os.replace` of the owner's part gets `PermissionError` for a moment (T-FUP-C, the flaky same-file test). Only
+        # the claim decides who may judge: the holder of the claim sees the file alone, and an unreadable file it still
+        # sees then is refused; a waiter does what it does for a missing file and looks again after one poll.
+        if problem.kind not in ("missing", "unreadable"):
             raise ArtifactError(
                 f"{problem.line()}; the file is never overwritten, remove it to download again"
             )
         owner = _try_claim(claim)
         if owner is not None:
             try:
-                if (
-                    inspect_file(spec.model_id, entry, dest, deep=True) is None
-                ):  # another process just finished
+                alone = inspect_file(spec.model_id, entry, dest, deep=True)
+                if alone is None:  # another process just finished
                     return FetchResult(dest, "present", waited_s=clock() - started)
+                if alone.kind != "missing":
+                    raise ArtifactError(
+                        f"{alone.line()}; the file is never overwritten, remove it to download again"
+                    )
                 return _download(
                     spec, entry, dest, claim, owner, token, cfg, sleep, clock, wall, started, dead_token
                 )

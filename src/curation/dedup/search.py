@@ -115,7 +115,8 @@ class FaissIndex:
     """An approximate index over the whole search space, built once per process (`index_factory`, trained on an evenly
     spaced sample of `train_rows` rows, filled block by block). On `compute: gpu` the filled CPU index is copied to the
     configured GPUs; every refusal that does not need the data (no GPU support, a bad device id, an index that does not
-    fit `runtime.vram_budget_gb`) happens before the first training or add."""
+    fit `runtime.vram_budget_gb`) happens before the first training or add. The one that cannot is a factory with no GPU
+    implementation: only the clone knows, and it runs last (`DedupConfigError` naming the factory, review F4)."""
 
     def __init__(self, corpus: Corpus, space: I64, settings: DedupSettings) -> None:
         faiss = _import_faiss()
@@ -145,7 +146,16 @@ class FaissIndex:
         if gpu_ids is not None:
             options = faiss.GpuMultipleClonerOptions()
             options.shard = settings.gpu_layout == "shard"
-            index = faiss.index_cpu_to_gpus_list(index, co=options, gpus=gpu_ids)
+            try:
+                index = faiss.index_cpu_to_gpus_list(index, co=options, gpus=gpu_ids)
+            except RuntimeError as exc:
+                # review F4: only the clone knows whether this factory has a GPU implementation (a probe clone of the
+                # untrained index is unverified on the real library, N156), so this refusal comes after train and add
+                raise DedupConfigError(
+                    f"the GPU copy of the faiss index {settings.index_factory!r} failed after the corpus was trained "
+                    f"and added ({exc}): the factory may have no GPU implementation (dedup.candidate_search.index."
+                    "factory), or a device ran out of memory; use another factory or compute: cpu"
+                ) from exc
         self.index: Any = index
 
     @staticmethod

@@ -13,13 +13,13 @@ import json
 import multiprocessing
 import multiprocessing.connection
 import re
-import shutil
 import socket
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import yaml
+from tracked_copy import copy_tracked
 
 from curation.profile import Config, Problem, ProfileError, load_profile
 from curation.profile.waits import POLL_MAX_S, sleep_limit_s
@@ -248,8 +248,9 @@ def read_yaml(root: Path, name: str) -> dict[str, Any]:
 def make_root(target: Path) -> Path:
     """A project root with the shipped configs and schemas, plus a dummy `agent_review.v0` schema."""
     (target / "contracts").mkdir(parents=True)
-    shutil.copytree(REPO / "contracts" / "schemas", target / "contracts" / "schemas")
-    shutil.copytree(REPO / "configs", target / "configs")
+    copy_tracked(
+        REPO, target, ("contracts/schemas", "configs")
+    )  # Git-listed files only, never an ignored local one
     dummy = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "agent_review.v0",

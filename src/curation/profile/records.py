@@ -28,7 +28,7 @@ def _decision() -> Obj:
 
 def _manifest() -> Obj:
     return obj(
-        optional=MANIFEST_EXTRA_COLUMNS,
+        _optional=MANIFEST_EXTRA_COLUMNS,
         relative_path=text(),
         remove=Bool(),
         # decision 152: one keyword per element, verbatim; `[]` is the only untagged value (never null)

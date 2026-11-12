@@ -306,11 +306,22 @@ def test_a_different_gold_fingerprint_alone_marks_another_build(
         _run_two_builds(monkeypatch, project, ("gold_baseline", "merged_folders"), "dev", fingerprint="fp-2")
 
 
-def test_a_different_config_hash_alone_marks_another_build(
+def test_a_different_config_hash_alone_is_no_reason_to_refuse(
     monkeypatch: pytest.MonkeyPatch, project: Path
 ) -> None:
-    with pytest.raises(FitInputError, match="config hashes differ"):
-        _run_two_builds(monkeypatch, project, ("gold_baseline", "merged_folders"), "dev", config_hash="cfg-2")
+    # review N1: one scenario's block was edited and only it was rebuilt; the splits still agree (the same content on
+    # `dev` in both), so the fit runs
+    _run_two_builds(monkeypatch, project, ("gold_baseline", "merged_folders"), "dev", config_hash="cfg-2")
+
+
+@pytest.mark.parametrize("kinds", [("gold_baseline", "gold_baseline"), ("gold_baseline", "merged_folders")])
+def test_scenarios_of_two_configs_that_split_one_content_both_ways_are_still_refused(
+    monkeypatch: pytest.MonkeyPatch, project: Path, kinds: tuple[str, str]
+) -> None:
+    # the guard the config-hash comparison stood for: another seed or split setting moved a content to the other side;
+    # the config hashes differ here and only `content_splits` can (and does) refuse it
+    with pytest.raises(FitInputError, match="both split sides"):
+        _run_two_builds(monkeypatch, project, kinds, "test", config_hash="cfg-2")
 
 
 def test_no_scenario_and_a_repeated_scenario_are_refused(project: Path) -> None:

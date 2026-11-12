@@ -170,6 +170,29 @@ def test_t011b_a_factory_without_nprobe_is_refused_before_any_training(root: Pat
     assert "train" not in fake.log
 
 
+class FakeNoGpuClone(FakeFaiss):
+    """TEST DOUBLE of a factory the library can build on the CPU but not copy to a GPU (review F4: `IVF4,PQ2x4fs` sets
+    `nprobe` and reports a `code_size`, so every check that needs no data passes)."""
+
+    def index_cpu_to_gpus_list(self, *a: Any, **k: Any) -> Any:
+        self.log.append("clone")
+        raise RuntimeError("labelled double: this index type is not implemented on the GPU")
+
+
+def test_t011b_a_factory_with_no_gpu_clone_is_refused_after_train_and_add_naming_the_factory(
+    root: Path, use_faiss: Any
+) -> None:
+    fake = use_faiss(FakeNoGpuClone(gpus=1))
+    corpus = corpus_of(20)
+    with pytest.raises(
+        DedupConfigError, match=r"'IVF4,Flat' failed after the corpus was trained and added"
+    ) as caught:
+        make_searcher(corpus, corpus.ok_nodes, gpu_settings(root))
+    assert "not implemented on the GPU" in str(caught.value)  # the library's own words are kept
+    # the limit the message states: the clone runs last, after the training and every add
+    assert fake.log[-1] == "clone" and "train" in fake.log and fake.log.count("add") >= 1
+
+
 # --- the GPU path: ids, layout, nprobe order ---------------------------------------------------------------------------
 
 

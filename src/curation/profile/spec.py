@@ -377,6 +377,17 @@ class Obj(Spec):
     # Keys that existed once: still refused as unknown, but the message says why they went (a user decision).
     retired: dict[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        # a dead entry would pass unnoticed: a retired name that is also a live field is never reported as retired, an
+        # optional name that is not a field never relaxes anything
+        both = sorted(set(self.retired) & set(self.fields))
+        if both:
+            raise ValueError(f"retired keys {both} are also live fields")
+        stray = sorted(self.optional - set(self.fields))
+        if stray:
+            raise ValueError(f"optional keys {stray} are not fields")
+
     def describe(self) -> str:
         return "a mapping"
 

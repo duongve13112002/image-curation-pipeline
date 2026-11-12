@@ -36,8 +36,10 @@ PIN, DEP, DES, ASK = "pin_required", "deploy_required", "design_required", "ask_
 ROUTER_FEATURES = ("rank_fraction", "z", "margin", "proto_cos", "is_own")
 
 
-def obj(optional: tuple[str, ...] = (), retired: dict[str, str] | None = None, **fields: Spec) -> Obj:
-    return Obj(fields=dict(fields), optional=frozenset(optional), retired=dict(retired or {}))
+def obj(*, _optional: tuple[str, ...] = (), _retired: dict[str, str] | None = None, **fields: Spec) -> Obj:
+    """An object spec whose keys are the keyword arguments. The two meta parameters start with an underscore, which no
+    profile key does, so every plain name (`optional`, `retired`, ...) stays free for a profile key."""
+    return Obj(fields=dict(fields), optional=frozenset(_optional), retired=dict(_retired or {}))
 
 
 def text(*sentinels: str, nullable: bool = False) -> Str:
@@ -89,7 +91,7 @@ def _filter(
 def _backend() -> Obj:
     # base_urls: contracts/vlm-request.md makes it optional for the cloud providers (T-012a decides)
     return obj(
-        optional=("base_urls",),
+        _optional=("base_urls",),
         provider=enum("openai_compatible", "anthropic", "gemini"),
         base_urls=ListOf(item=Str(kind="url", sentinels=(DEP,)), min_items=1),
         # T-012a: which request dialect an openai_compatible engine speaks (field names differ between engines,
@@ -154,7 +156,7 @@ def _model_entry() -> Obj:
     load, and everything the loader needs. The values that come from the model's own files are artifact-bound and
     stay `pin_required` until the downloaded artifact is read."""
     return obj(
-        optional=("metric", "output_dim", "onnx"),
+        _optional=("metric", "output_dim", "onnx"),
         adapter=enum(*GPU_ADAPTERS),
         # where a missing file is downloaded from (decision 122): `huggingface` = `repository` is a hub repository id,
         # `url` = `repository` is the one pinned file URL (a single-file model)
@@ -180,7 +182,7 @@ def _model_entry() -> Obj:
             FB, min=0
         ),  # declared working set at this batch size, measured by a smoke run; 0 only for `onnx.provider: cpu` (the stage checks)
         input=obj(
-            optional=("max_pixels", "system_prompt"),
+            _optional=("max_pixels", "system_prompt"),
             resize=enum(*GPU_RESIZES),
             size=integer(PIN, min=1, nullable=True),  # square side after resize; null for resize none
             resample=text(),  # a name of PIL.Image.Resampling, checked by the stage
@@ -259,7 +261,7 @@ def build_profile_spec() -> Obj:
     """The full-profile schema. `extends` and `overlay_of` are consumed by the loader and are not keys here."""
     posix_or_object = tuple(STORAGE_BACKENDS)
     return obj(
-        optional=("pvc", "fitted"),
+        _optional=("pvc", "fitted"),
         schema_version=Const(value=1),  # artifact-bound: the schema generation this file describes
         status=enum("template", "ready"),
         purpose=enum("production", "smoke"),
@@ -580,7 +582,7 @@ def build_profile_spec() -> Obj:
                 block_rows=integer(FB, min=1),  # query rows per block: the shard of the pairs phase
                 hash_chunks=integer(FB, min=1),  # multi-index hashing: m substrings (exact for any m, N134)
                 index=obj(
-                    optional=(
+                    _optional=(
                         "gpu_layout",
                     ),  # required when compute is gpu (rules.py `dedup_search_limits`), unused on cpu
                     factory=text(DES),  # FAISS index_factory string, for example an IVF form
@@ -757,7 +759,7 @@ def build_profile_spec() -> Obj:
             keys=ListOf(item=Str(), min_items=1, unique=True),
         ),
         export=obj(
-            retired={
+            _retired={
                 "tag_separator": "decision 152: the manifest `tags` column is a list, one keyword per element; "
                 "delete this key (`input.folder_mode.keyword_separator` still splits the input text)"
             },

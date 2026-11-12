@@ -375,6 +375,121 @@ def test_run_fit_writes_the_report_then_the_overlay(
     )
 
 
+class OtherConfig:
+    def config_hash(self) -> str:
+        return "sha256:other"  # a second run on another profile hash: its record differs byte for byte
+
+
+def _first_run(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, dict[str, bytes]]:
+    """A successful run r1 (labelled double of S0-S4 readers); returns the overlay, the evidence directory and the
+    bytes of the record and the report it wrote."""
+    monkeypatch.setattr(fit_run, "load_inputs", lambda store, config, ids: world())
+    overlay = configs / "curation.dev.fitted.yaml"
+    store = fit_open_store(project)
+    try:
+        run_fit(
+            store, StubConfig(), fit_settings(), ["sc-b"], project_root=project, run_id="r1", overlay=overlay
+        )
+    finally:
+        store.close("run-1")
+    directory = project / "evidence" / "fit" / "r1"
+    return overlay, directory, {n: (directory / n).read_bytes() for n in (REPORT_MD, REPORT_JSON)}
+
+
+def test_a_refused_rerun_of_the_same_run_id_leaves_the_record_and_the_overlay_loadable(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # review N2, header clash: refused before the record is touched
+    overlay, directory, record = _first_run(project, configs, monkeypatch)
+    overlay_before = overlay.read_bytes()
+    clashing = overlay_before.decode("utf-8").replace(
+        "fit:\n", "filters:\n  aspect: {enabled: true}\nfit:\n", 1
+    )
+    overlay.write_bytes(clashing.encode("utf-8"))
+    store = fit_open_store(project)
+    try:
+        with pytest.raises(FitError, match="already sets"):
+            run_fit(
+                store,
+                OtherConfig(),
+                fit_settings(),
+                ["sc-b"],
+                project_root=project,
+                run_id="r1",
+                overlay=overlay,
+            )
+    finally:
+        store.close("run-2")
+    assert {n: (directory / n).read_bytes() for n in record} == record
+    assert overlay.read_bytes() == clashing.encode("utf-8")
+
+
+def test_an_overlay_that_does_not_load_back_restores_the_old_record_too(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # review N2, reload failure: the overlay is restored by `write_overlay`, the record by `run_fit`
+    overlay, directory, record = _first_run(project, configs, monkeypatch)
+    overlay_before = overlay.read_bytes()
+    results = fitted_results(project)
+    bad = [
+        r.__class__(**{**r.__dict__, "values": {"dedup.near_dup.sscd_cosine_min": 0.1}})
+        if r.name == "dedup.near_dup"
+        else r
+        for r in results
+    ]  # 0.1 is below the envelope 0.86
+    monkeypatch.setattr(fit_run, "run_experiments", lambda store, settings, inputs: (bad, []))
+    store = fit_open_store(project)
+    try:
+        with pytest.raises(FitError, match="file restored"):
+            run_fit(
+                store,
+                OtherConfig(),
+                fit_settings(),
+                ["sc-b"],
+                project_root=project,
+                run_id="r1",
+                overlay=overlay,
+            )
+    finally:
+        store.close("run-3")
+    assert {n: (directory / n).read_bytes() for n in record} == record
+    assert overlay.read_bytes() == overlay_before
+    thaw(
+        load_profile(overlay, project_root=project).values
+    )  # the old overlay still loads against the old record
+
+
+def test_a_failed_first_run_keeps_its_report_as_evidence_of_the_failure(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fit_run, "load_inputs", lambda store, config, ids: world())
+    overlay = configs / "curation.dev.fitted.yaml"
+    before = overlay.read_bytes()
+    monkeypatch.setattr(
+        fit_run, "write_overlay", lambda *a, **k: (_ for _ in ()).throw(FitError("labelled double: refused"))
+    )
+    store = fit_open_store(project)
+    try:
+        with pytest.raises(FitError, match="labelled double"):
+            run_fit(
+                store,
+                StubConfig(),
+                fit_settings(),
+                ["sc-b"],
+                project_root=project,
+                run_id="r9",
+                overlay=overlay,
+            )
+    finally:
+        store.close("run-1")
+    assert (
+        project / "evidence" / "fit" / "r9" / REPORT_MD
+    ).is_file()  # no old record existed: the new one stays
+    assert overlay.read_bytes() == before
+
+
 LOCAL = """schema_version: 1
 extends: {parent}
 status: ready
