@@ -21,7 +21,6 @@ from curation.concepts.discover import (
     SourceInput,
     discover,
     parse_csv,
-    refuse_tag_separator,
     root_folder_name,
 )
 from curation.concepts.errors import ConceptsConfigError, ConceptsInputError
@@ -172,15 +171,23 @@ def test_an_undecodable_csv_is_refused_with_its_name() -> None:
         _discover({"mapping.csv": b"\xff\xfe\xfd"}, {"a": 1})
 
 
-def test_a_keyword_with_the_tag_separator_is_refused_with_every_offender() -> None:
-    files = {"a/info.txt": b"one, two | fine", "b/info.txt": b"x,y"}
-    disc = _discover(files, {"a": 1, "b": 1, "c": 1})
-    with pytest.raises(ConceptsInputError) as info:
-        refuse_tag_separator(disc.concepts, ",")
-    text = str(info.value)
-    assert "3 keyword(s)" not in text and "2 keyword(s)" in text
-    assert "main:a: 'one, two'" in text and "main:b: 'x,y'" in text and "main:c" not in text
-    refuse_tag_separator(disc.concepts, ";")  # another separator: nothing to refuse
+def test_a_keyword_with_a_former_tag_separator_stays_one_keyword_verbatim() -> None:
+    """Decision 152: manifest tags are a list, so `,`, `;` and a folder name holding the keyword separator are data."""
+    files = {"a/info.txt": b"one, two | a;b | fine", "b/info.txt": b"x,y"}
+    disc = _discover(files, {"a": 1, "b": 1, "c": 1, "p|q;r": 1})
+    by_folder = {c.folder: list(c.keywords) for c in disc.concepts}
+    assert by_folder["a"] == ["one, two", "a;b", "fine"]
+    assert by_folder["b"] == ["x,y"]
+    assert by_folder["c"] == ["c"]
+    assert by_folder["p|q;r"] == ["p|q;r"]  # the folder-name fallback is one keyword and is never split
+
+
+def test_case_folding_still_applies_to_keywords_that_contain_a_semicolon() -> None:
+    (c,) = _discover({"f/info.txt": "A;B | a;b | Ä;B | Ä;B".encode()}, {"f": 1}).concepts
+    assert list(c.keywords) == [
+        "A;B",
+        "Ä;B",
+    ]  # `a;b` folds into the first; the composed and decomposed Ä are one
 
 
 def test_the_csv_parser_reads_quotes_headers_and_short_rows() -> None:
@@ -197,7 +204,6 @@ def test_configuration_refusals() -> None:
         ("input.folder_mode.csv_match.by", ["leaf_name", "leaf_name"], "csv_match.by"),
         ("input.folder_mode.csv_match.trim", "yes", "trim"),
         ("input.folder_mode.csv_match.unicode_normalization", "NFX", "unicode_normalization"),
-        ("export.tag_separator", "", "tag_separator"),
     ):
         with pytest.raises(ConceptsConfigError, match=message):
             _rules(**{dotted: value})
@@ -219,10 +225,10 @@ def test_the_hash_view_changes_with_every_rule_that_changes_concepts() -> None:
         ("input.folder_mode.keyword_compare.case_fold", False),
         ("input.folder_mode.precedence", ["csv", "text_file", "folder_name"]),
         ("input.folder_mode.csv_match.trim", False),
-        ("export.tag_separator", ";"),
     ):
         assert _rules(**{dotted: value}).hash_view() != base, dotted
     assert copy.deepcopy(FOLDER_MODE) == FOLDER_MODE
+    assert "tag_separator" not in base  # decision 152: the key is gone, not ignored
 
 
 # keyword text without the separator and without characters that str.strip would remove at an edge
@@ -248,3 +254,14 @@ def test_discovery_keywords_equal_the_reference_model_of_the_rules(pieces: list[
     (c,) = _discover({"f/info.txt": line.encode()}, {"f": 1}).concepts
     assert list(c.keywords) == expect
     assert list(c.keywords) == list(split_keywords(line, "|", compare).keywords)
+
+
+# decision 152: punctuation that used to be a candidate tag separator is plain keyword text
+_punct_piece = st.text(alphabet=st.sampled_from(list(";,:~/.-ab1")), min_size=1, max_size=8)
+
+
+@given(st.lists(_punct_piece, min_size=1, max_size=5, unique=True))
+def test_a_keyword_holding_former_separators_is_one_element_in_order(pieces: list[str]) -> None:
+    line = " | ".join(pieces)
+    (c,) = _discover({"f/info.txt": line.encode()}, {"f": 1}).concepts
+    assert list(c.keywords) == pieces

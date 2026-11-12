@@ -2,6 +2,15 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-12 T-TAGS the manifest `tags` column is a list
+
+Full report: `tasks/active/T-TAGS-tags-list-column.md`. Decision 152 (supersedes 150, amends 44): `tags` is `list<string>`, one keyword per element, verbatim; `export.tag_separator` and its keyword refusal are gone (a gold scan found `;` inside 8 input keywords, `,` inside one, so no in-string separator is safe). `input.folder_mode.keyword_separator` still splits the input text.
+
+- **PM answers to Step 0 (each a PM decision pending user review where marked):** the key is removed outright, and a profile that still has it is refused as an unknown key with a message that names decision 152 (`Obj.retired`); the reader check for an old string-typed manifest (refuse, never split) lands with the first reader, T-013; `manifest.v0` keeps its id (nothing shipped); manifest `tags` has `uniqueItems`; `[]` is the only untagged value and `null` is never valid.
+- **Consequence for runs:** the S3 `concepts`, `stats`, `scores` and `health` stage hashes change (the rules view lost `tag_separator`), so a resumed S3 recomputes them once on CPU; the `text` stage, S2 and decode keep their state. `CODE_VERSION` is unchanged: no table layout changed. The Git-ignored `runs/a4/a4.base.yaml` of a past run still holds `export.tag_separator: "~"` and is not edited.
+- **For T-013:** write the column with an explicit `pa.list_(pa.string())` and `nullable=False`, because an all-empty column infers `list<null>` ([N159](note/N159-pyarrow-list-string-columns-in-parquet-and-arrow.md), experiment on pyarrow 26.0.1); the apply script copies one tag folder per element and must handle two tags that map to one folder name after `apply.unsafe_char_replacement` (not decided here).
+- **Superseded:** the A4 note "`export.tag_separator` is `~`" below and the decision 84 refusal of a keyword that contains the tag separator; both are history.
+
 ## 2026-11-12 T-020b main embedding as a profile choice, A4 rerun harness
 
 Task file: `tasks/active/T-020b-a4-rerun-and-embedding-choice.md`. Stage docs: [S2](stages/S2-gpu-pass.md), [S3](stages/S3-concept-scores.md), [G](stages/G-ground-truth.md#split-pm-proposal-pending-the-users-review).

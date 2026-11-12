@@ -53,6 +53,9 @@ OVERRIDES = [
     case("deployment.agent_runs_kubectl", True, "true"),
     case("input.sources[0].mode", "free_style", "free_style"),
     case("input.folder_mode.keyword_separator", ";", "semicolon"),
+    case(
+        "input.folder_mode.keyword_separator", ",", "comma (decision 152: no tag separator to collide with)"
+    ),
     case("input.folder_mode.keyword_compare.unicode_normalization", "NFKC", "NFKC"),
     case("input.folder_mode.precedence", ["csv", "folder_name"], "two"),
     case("input.listing.decode_to_detect", False, "false"),
@@ -241,7 +244,6 @@ REFUSALS = [
     case("input.sources[0].mode", "both", "unknown mode"),
     case("input.sources[0].root", "../outside", "dotdot root"),
     case("input.folder_mode.keyword_separator", "", "empty separator"),
-    case("input.folder_mode.keyword_separator", ",", "equals tag separator"),
     case("input.folder_mode.precedence", [], "empty precedence"),
     case("input.listing.decode_to_detect", 1, "int for bool"),
     case("paths.thumb_jpeg_quality", 101, "quality 101"),
@@ -484,7 +486,6 @@ REFUSALS = [
     case("decision.recall_target", 0, "zero"),
     case("decision.review_budget_fraction", -0.1, "negative"),
     case("export.format", "csv", "unknown format"),
-    case("export.tag_separator", "|", "equals keyword separator"),
     case("export.extra_columns", ["bogus"], "unknown column"),
     case("export.remove.outcomes", ["maybe"], "unknown outcome"),
     case("apply.mode", "link", "unknown mode"),
@@ -506,7 +507,6 @@ REFUSALS = [
 
 # (path, repr(value)) -> the key the cross-field rule names (it reports once, at the first key of the pair)
 REPORTED_AT = {
-    ("export.tag_separator", "'|'"): "input.folder_mode.keyword_separator",
     # the ordering rule reports at the key that fails to rise above its predecessor
     ("filters.watermark.slight_min", "0.9"): "filters.watermark.medium_min",
     ("filters.watermark.medium_min", "0.8"): "filters.watermark.obvious_min",
@@ -736,6 +736,24 @@ def test_every_map_refuses_an_unknown_key(root: Path, ready: dict[str, Any]) -> 
         if not has_problem(problems_of(root, data), full, "unknown_key"):
             failures.append(full)
     assert not failures, failures
+
+
+def test_the_removed_tag_separator_is_refused_as_an_unknown_key_that_names_decision_152(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    data = _copy(ready)
+    assert "tag_separator" not in data["export"]  # the example no longer carries it
+    data["export"]["tag_separator"] = ","
+    problems = problems_of(root, data)
+    assert has_problem(problems, "export.tag_separator", "unknown_key")
+    (message,) = [p.message for p in problems if p.path == "export.tag_separator"]
+    assert "decision 152" in message and "removed" in message
+    data["export"].pop("tag_separator")
+    assert not has_problem(problems_of(root, data), "export.tag_separator")
+    # an unknown key that was never a profile key gets the plain message
+    data["export"]["zz_unknown"] = 1
+    (plain,) = [p.message for p in problems_of(root, data) if p.path == "export.zz_unknown"]
+    assert "decision 152" not in plain
 
 
 def _copy(data: dict[str, Any]) -> dict[str, Any]:

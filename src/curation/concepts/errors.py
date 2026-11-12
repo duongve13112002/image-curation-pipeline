@@ -12,8 +12,8 @@ class ConceptsError(RuntimeError):
 
 
 class ConceptsInputError(ConceptsError):
-    """The inputs of S3 are not usable: no concepts, no embeddings, a keyword that contains the tag separator (the
-    message lists every offender), or a missing earlier stage."""
+    """The inputs of S3 are not usable: no concepts, no embeddings, an undecodable concept file, or a missing earlier
+    stage."""
 
 
 class ConceptsMemoryError(ConceptsError):

@@ -187,16 +187,14 @@ def test_loader_refuses_a_top_level_list_and_an_empty_file(root: Path) -> None:
 
 
 def test_keyword_look_alikes_survive_a_full_profile_load(root: Path, ready: dict[str, Any]) -> None:
-    """A keyword separator, tag separator or source id that reads as a bool or number stays exact text."""
+    """A keyword separator or source id that reads as a bool or number stays exact text."""
     from profile_helpers import load_data
 
     ready["input"]["folder_mode"]["keyword_separator"] = "010"
     ready["input"]["sources"][0]["id"] = "off"
-    ready["export"]["tag_separator"] = "no"
     config = load_data(root, ready)
     assert config["input"]["folder_mode"]["keyword_separator"] == "010"
     assert config["input"]["sources"][0]["id"] == "off"
-    assert config["export"]["tag_separator"] == "no"
 
 
 def test_plain_unquoted_octal_look_alike_in_a_text_key_is_exact_text(root: Path) -> None:

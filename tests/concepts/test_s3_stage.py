@@ -497,12 +497,20 @@ def test_a_failed_scoring_shard_is_retried_and_a_rerun_resumes_at_the_unfinished
     assert open_chain(proj.store, proj.settings(), "main")  # everything current
 
 
-def test_the_tag_separator_is_refused_before_any_worker_starts(proj: Project) -> None:
-    (proj.root / "in" / "dogs" / "info.txt").write_bytes(b"Dogs, big | Puppies")
-    launcher = ThreadLauncher()
-    with pytest.raises(ConceptsInputError, match="tag_separator"):
-        run(proj, launcher=launcher)
-    assert launcher.started == [] and proj.store.read_state(STAGE_TEXT, "x") is None
+def test_keywords_with_former_tag_separators_run_to_completion_verbatim(proj: Project) -> None:
+    """Decision 152: the manifest `tags` is a list, so `,` and `;` inside a keyword are no longer refused."""
+    (proj.root / "in" / "dogs" / "info.txt").write_bytes(b"Dogs, big | Pup;pies")
+    report = run(proj)
+    assert report.sources["main"].ran == [
+        STAGE_TEXT,
+        STAGE_CONCEPTS,
+        STAGE_STATS,
+        STAGE_SCORES,
+        "concept_health",
+    ]
+    chain = open_chain(proj.store, proj.settings(), "main")
+    rows = {r["folder"]: r for r in read_concepts(proj.store, chain).to_pylist()}
+    assert rows["dogs"]["keywords"] == ["Dogs, big", "Pup;pies"]
 
 
 def test_the_memory_refusals_name_what_is_needed(proj: Project) -> None:

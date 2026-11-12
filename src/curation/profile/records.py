@@ -31,7 +31,8 @@ def _manifest() -> Obj:
         optional=MANIFEST_EXTRA_COLUMNS,
         relative_path=text(),
         remove=Bool(),
-        tags=Str(min_len=0),
+        # decision 152: one keyword per element, verbatim; `[]` is the only untagged value (never null)
+        tags=ListOf(item=text(), unique=True),
         outcome=enum(*OUTCOMES),
         reasons=ListOf(item=enum(*REASON_CODES)),
         content_id=Str(pattern=HASH_PATTERN),

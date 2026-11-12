@@ -1465,10 +1465,9 @@
     "export": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["format", "tag_separator", "untagged_folder", "extra_columns", "remove"],
+      "required": ["format", "untagged_folder", "extra_columns", "remove"],
       "properties": {
         "format": {"enum": ["parquet", "arrow"]},
-        "tag_separator": {"type": "string", "minLength": 1},
         "untagged_folder": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
         "extra_columns": {
           "type": "array",
@@ -1944,10 +1943,6 @@
     "ask_user"
   ],
   "x-cross-field-rules": [
-    {
-      "id": "separators_differ",
-      "rule": "input.folder_mode.keyword_separator must differ from export.tag_separator (decision 79)"
-    },
     {"id": "source_ids_unique", "rule": "input.sources[].id values are unique (they name export folders)"},
     {"id": "pvc_matches_tier", "rule": "the pvc block exists exactly when storage.scratch.tier is pvc_rwx"},
     {

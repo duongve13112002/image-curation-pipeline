@@ -52,21 +52,6 @@ def _err(ctx: Ctx, code: str, path: str, message: str) -> None:
     ctx.error(code, path, ctx.marks.get(path), message)
 
 
-@rule(
-    "separators_differ",
-    "input.folder_mode.keyword_separator must differ from export.tag_separator (decision 79)",
-)
-def _separators(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
-    a, b = g(v, "input.folder_mode.keyword_separator"), g(v, "export.tag_separator")
-    if isinstance(a, str) and a == b:
-        _err(
-            ctx,
-            "cross",
-            "input.folder_mode.keyword_separator",
-            f"equals export.tag_separator ({b!r}); a keyword could not be told from the tag list",
-        )
-
-
 @rule("source_ids_unique", "input.sources[].id values are unique (they name export folders)")
 def _source_ids(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     sources = g(v, "input.sources") or []

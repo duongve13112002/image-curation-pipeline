@@ -9,7 +9,7 @@
   "properties": {
     "relative_path": {"type": "string", "minLength": 1},
     "remove": {"type": "boolean"},
-    "tags": {"type": "string", "minLength": 0},
+    "tags": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
     "outcome": {"enum": ["keep", "no_match", "review", "reject", "duplicate", "non_image", "invalid"]},
     "reasons": {
       "type": "array",
