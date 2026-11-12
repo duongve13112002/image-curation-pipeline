@@ -44,3 +44,87 @@ None of these blocks the pipeline. Items marked **guard** or **delete** change a
 - D5. **delete** `purge_tmp.py:114-115`: a manifest whose `files` value is a number or `null` ends in a `TypeError` traceback (before any removal); a manifest caught half-written blocks every purge until it is complete (T-TOOL-3 review record, two P4).
 - D6. **guard** `process_guard` accepts any literal numeric PID, so a PID copied from a command-line search passes (2026-11-12: worker t012-s67-dev ran `taskkill /PID <n> /T /F` on PIDs from `CommandLine -like '*r2*mut*'` and killed another project's processes). Refuse tree kills (`taskkill /T`, `Stop-Process` over a child query, `kill -- -<pgid>`) and any kill in the same command as a process search (`Get-CimInstance Win32_Process`, `Get-Process`, `pgrep`, `ps`, `wmic`); a PID ledger written by the worker at spawn is the allowed source.
 - D7. **gate** `run_approval_gate.py record` exits 2 here: `.agents/project.json` binds no `python.runtime_config_module` (seen 2026-11-12 for the A4 run); bind the project's profile loader so live runs can pass the gate.
+
+## Pieces P4 and P5
+
+Developer, worktree `ttool4`, HEAD b88b1c0. High-risk (deletion path, approval gate): pre-mortem below, two reviewers. Order: P4 (D5, D7) then P5 (D4), same file `purge_tmp.py`.
+
+### Step 0
+
+Root causes (one line each):
+- D5: `_protected_paths` (`purge_tmp.py:114-118`) assumes `files` is a list and treats a non-object manifest, a non-object entry or a non-string `path` as "binds nothing" (the number/null case crashes; the other shapes fail open silently).
+- D7: the binding is `null`, and the only loader in `src/curation` (`curation.profile.load_profile(path, *, project_root, mode=None) -> Config`, `src/curation/profile/load.py:161`) does not have the interface the gate calls (`loader(profile, root)` then `.settings.model_dump(mode="json")`, `run_approval_gate.py:165-168`): `project_root` is keyword-only, `Config` (`config.py:98`) has `.values` (a `FrozenDict` holding `Sentinel` objects, JSON only via `canonical_json()`), no `.settings`. Per PM answer 2 the gate keeps refusing; no binding change.
+- D4: `_find_protected` (`:264-278`) refuses on any nested directory named like a protected tree at any depth and has no way to tell a fixture folder from a real one; `_remove` (`:327-336`) uses path-based `shutil.rmtree` with no `\\?\` prefix, so trees past 259 characters on Windows are left partially.
+
+Class sweep:
+- Deletion entry points sharing the protected-name or manifest logic: only `purge_tmp.py` (`archive-remove`, `purge-children`, `purge-older`). Finding: `archive_remove` (`:394-428`) never calls `_protected_paths`, so a project candidate manifest binding a file inside a worktree target does not protect it (fix in P4). Other removers (`agy_purge.py` via `anchored_fs`, `cli_worker.py`/`codex_backend.py` = D3/C12 in P8, `setup_project.py:704-716` skill sync) share none of this logic; not touched.
+- Readers of `python.runtime_config_module`: `project_config.py:131-171` (validation), `run_approval_gate.py:147-163`, tests `test_project_config.py`, `test_run_approval_gate.py:218-225` (its live profile `configs/evaluation/r3-gen-8gb.example.yaml` does not exist here), docs `.agents/skills/agent-setup/SKILL.md:24`, `config-audit/SKILL.md:14`. No change needed while the binding stays `null`.
+
+Plan:
+1. P4/D5: any manifest that is not an object, lacks a list `files`, or has an entry that is not an object with a string `path` -> `SystemExit("refusing: malformed candidate manifest <path>: <what>")`, before any removal; half-written JSON keeps refusing.
+2. P4/class: `archive-remove` checks manifest-bound files like the other two commands (kept, reported, exit 1).
+3. P4/D7: no code or binding change; record the interface mismatch here; one test proves a bound loader of the wrong signature still exits 2 (never 0).
+4. P5/D4 marker: new `purge_tmp.py base-temp create <dir> --creator "<command>"` makes the directory exclusively (refuses an existing path), writes `<dir>/.base-temp-marker.json` {schema, absolute path, directory identity (st_dev, st_ino), 128-bit nonce, creator, time} and appends the same record to `.tmp/pm-state/base-temps.jsonl`. pytest gets `--basetemp <dir>/bt`, because pytest 9.2.0 deletes and recreates the given basetemp (`_pytest/tmpdir.py:194-198`, source-verified), which would erase a marker stored inside it. A marked tree is valid only when the marker is a regular file at the tree root, its path and identity equal the live directory, and the ledger holds the same nonce, path and identity. In a valid marked tree, nested protected names are fixtures; it is removed through `anchored_fs` `open_chain` + `Dir.remove_tree` (links removed as entries, never entered). Every other guard stays: inside `.tmp`, no protected ancestor, top-level name not protected, busy-cwd, manifest binding; the walk skips only the verified marked subtree. Unmarked trees behave as today.
+5. P5/long paths: containment is checked on the normalized absolute path first, the `\\?\` form is built after that; if `anchored_fs._win_open` lacks long-path support, fix it there (adds `test_anchored_fs`, `test_agy_purge` to the test set).
+6. P5/adoption of today's trees (`.tmp/pm-bt`, `pm-bt2`..`pm-bt8`, `ci-baseline`, `pm-verify`, base temps inside worktree `vlm-dev`): `base-temp list <dir>` prints a bounded listing (top-level entries, every protected-name occurrence with its kind: directory, link, placeholder; size) and its SHA-256; `base-temp adopt <dir> --listing-sha <sha> --by "<decision/user words>"` takes one path (no glob), recomputes the listing, writes the marker and an `adopt` ledger line only if the digest matches. A worktree itself is never adopted; its marked base temps go first, then `archive-remove` of the worktree.
+
+Pre-mortem (each item has a test, synthetic trees under `--basetemp`):
+- D5: null/number/string/object/true `files`, entry `{"path": 5}` or `"x"`, top-level list -> refusal naming the file, no traceback, a sentinel file in a sibling child survives; truncated JSON still refuses; the refusal comes before the first removal (three children, manifest seen after two sort first).
+- class: project manifest binds a file inside an `archive-remove` target -> kept, exit 1.
+- D7: binding `null` -> exit 2; binding to a wrong-signature loader (temp binding, labelled double module) -> exit 2, manifest not written.
+- D4 forged marker: copied to another directory (path mismatch), nonce missing from the ledger, directory removed and re-created at the same path (identity change), marker that is a link or a directory, hand-written marker without ledger line -> refused as today.
+- D4 `create` on an existing directory, or a path outside `.tmp` / under `pm-state` -> refused, nothing written.
+- D4 links: a junction (Windows, skip if refused) or symlink inside a marked tree, also one named `.secrets`, pointing at an outside directory with a sentinel -> link gone, sentinel intact.
+- D4 guards kept: marked tree under `.tmp/pm-state/x`, a marked tree named `models`, busy cwd inside, manifest-bound file inside -> refused or kept.
+- D4 walk skip: a worktree with a marked base temp holding `.secrets` fixtures plus an unmarked sibling `models/` with real content -> refused for the sibling.
+- D4 long path: a tree deeper than 300 characters is removed fully; `..` and a `\\?\`-prefixed outside path are refused.
+- D4 adoption: tree changed after `list` -> refused; two paths or a glob -> refused; ledger `adopt` line written once.
+- D4 partial removal (a labelled double makes one entry fail) -> "left partially", exit 1, never "removed".
+
+Research required before code: `anchored_fs` `remove_tree` link handling and `_win_open` long-path behaviour (source); `os.stat(dir).st_ino` on Windows NTFS in Python 3.12.10 (source plus experiment); `os.scandir`/`lstat` with `\\?\` paths (experiment). Notes go in `docs/note/` only if an external claim is used.
+
+Configuration impact: tooling outside the runtime profile; no profile key. New literals: marker file name, ledger path, schema id (protocol-bound); `PROTECTED_NAMES` unchanged (safety-bound); nonce size (safety-bound). Configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest-pin suites: not applicable (tooling outside the runtime profile).
+
+Tests (once, after the last edit, through `test_slot.py`): `tools/agent-workflow/tests/test_purge_tmp.py`, `test_run_approval_gate.py`, `test_project_config.py`, plus `test_anchored_fs.py`, `test_agy_purge.py` if `anchored_fs.py` changes; ruff check and format check on changed files; 3-10 targeted mutants.
+
+Finish line: every pre-mortem test passes, the mutants are killed, `ruff` clean, and `base-temp list` runs on a synthetic copy of a `pm-bt`-like tree and prints a digest. No deletion runs against a real tree.
+
+Questions (default applied if no answer):
+1. A manifest without a `files` key: refuse (default) or treat as binding nothing?
+2. D7: keep refusing (default, per answer 2), or add an adapter `curation.profile.load_runtime_settings(profile, root)` returning resolved settings (runtime code, config audit)?
+3. `adopt` is PM-only by convention plus the ledger log (default); should a worker-mode `tool_guard` rule block it as well (a guard change, outside P4/P5)?
+4. Fold the `archive-remove` manifest gap into P4 (default yes)?
+5. If long paths need it, may `anchored_fs.py` (shared with `agy_purge.py`) change (default yes, with its tests)?
+
+PM answers (2026-11-12): 1 refuse; 2 keep refusing, adapter later; 3 convention plus log, worker-mode `tool_guard` block goes to P7; 4 yes; 5 yes if needed.
+
+### Build log
+
+- Research: probe `.tmp/T-TOOL-4/probe_long.py`: `anchored_fs.open_chain("\\\\?\\<scratch>")` + `remove_tree` removed a 478-character tree (14 entries, no failure), so `anchored_fs.py` needs no change; NTFS directory `st_ino` differs after rmdir + mkdir at the same path (experiment); `LongPathsEnabled` = 1 on this machine, so the `\\?\` form is what keeps other machines working.
+- P4 done in code: `_bound_paths` refuses every malformed manifest shape; `archive_remove` checks manifest-bound files. P5 in code: marker, ledger, `base-temp create|list|adopt`, verified-subtree skip in `_find_protected` and `_archive_reports`, `_remove_tree` through `anchored_fs` for every directory (replaces `shutil.rmtree` + `_on_error`; read-only files cleared first, as `_on_error` did). Next: tests.
+- Tests written (every pre-mortem group); dev run found `\\?\` paths refuse `/` (fixed in `_inventory`). Self-review found a fail-closed gap: a worker's `create` writes its worktree's ledger, which the PM's purge did not read; fixed (`_checkout_of`, ledger of the worktree holding the target) with a test both ways. Docs updated. Next: final checks.
+
+### Handoff (P4 and P5)
+
+**Result.** D5: every malformed candidate manifest (not an object, `files` missing, `null`, a number, a string, an object or `true`, an entry that is not an object with a string `path`) is `refusing: malformed candidate manifest <path>: <what>` before any removal, for all three commands; a half-written one still refuses (`cannot parse`). Class sweep: `archive-remove` now keeps a target holding a manifest-bound file (exit 1). D7: no code or binding change. The binding stays `null` because `curation.profile.load_profile(path, *, project_root, mode=None)` takes `project_root` by keyword only and returns a `Config` with `.values` (a `FrozenDict` holding non-JSON `Sentinel` objects, JSON only via `canonical_json()`), not `.settings.model_dump()`; a test proves that binding it still exits 2 and writes nothing. D4: `base-temp create|list|adopt` as planned; verified base temps are removable with protected-name fixtures; every directory removal goes through `anchored_fs` with the `\\?\` form on Windows.
+
+**Checks (final bytes, once):** `test_slot.py` + `pytest -q -n 2` on `test_purge_tmp.py`, `test_run_approval_gate.py`, `test_anchored_fs.py`, `test_agy_purge.py`, `test_project_config.py`: `332 passed, 7 skipped in 7.57s` (skips pre-existing: gate live profile, 5 anchored_fs/agy_purge platform or symlink-privilege skips). `ruff check` on the 3 changed Python files: `All checks passed!`; `ruff format --check`: `3 files already formatted`. Mutants (scratch copies via `.tmp/T-TOOL-4/mutants.py`, tracked file never edited; result `.tmp/T-TOOL-4/mutants.txt`): 11/11 killed (M1 `files` not a list read as nothing, M2 missing key, M3 archive-remove ignores manifest, M4 marker path, M5 identity, M6 ledger, M7 create on existing dir, M8 adopt digest, M9 adopt a checkout, M10 nested protected name inside a marked dir skipped, M11 any ancestor's ledger trusted). CLI smoke: `base-temp list` on a synthetic tree in this worktree's `.tmp` printed the listing and digest, exit 0. No deletion, `create` or `adopt` ran outside test base temps.
+
+**Tests added (pre-mortem group -> test):** D5 shapes x 3 commands (27 cases), half-written x 3, empty list passes, Hypothesis property on `_bound_paths` (150 derandomized examples); class: archive-remove keeps a bound file; D7: null binding, wrong-signature real loader; create refusals (existing, `pm-state/x`, `models`, `..` escape into `pm-archive`, glob, outside, `.tmp` itself, link, empty creator); 7 forgeries (copied, moved, ledger line missing, re-created, hand-written, marker directory, marker junction); links inside (one named `.secrets`) removed, sentinel intact; guards kept (protected ancestor, protected own name, busy cwd, manifest-bound file); walk skips only the marked subtree; worker ledger verified only inside a checkout; long path (> 300 characters) marked tree and plain `_remove`; `\\?\` outside path refused; adoption happy path (logged once, no `.secrets` names printed, second adopt refused), changed tree x 4, one path / glob / empty `--by` / checkout; partial removal (labelled double on `anchored_fs.Dir.unlink`) reported as "left partially", exit 1.
+
+**Configuration audit.** No runtime profile key (tooling outside the profile); the configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth` and digest-pin suites do not apply. CLI values: `--creator`, `--by`, `--listing-sha`, `<dir>`: validated, override (happy-path) and refusal tests above. Literals: `MARKER_NAME`, `MARKER_SCHEMA`, `MARKER_EVENTS`, ledger path, `GLOB_CHARS`, `\\?\`/`\\?\UNC\` prefixes, pytest `<dir>/bt` hint: protocol-bound; `NONCE_BYTES` (16), `MAX_MARKER_BYTES` (64 KiB), `PROTECTED_NAMES` (unchanged): safety-bound; `LISTED_PER_SECTION` (40): protocol-bound (report layout; the digest covers every entry).
+
+**Deviations (reasons):** (1) `_remove` uses `anchored_fs` for every directory, not only marked ones: one removal path, no link followed anywhere from the project root down, long paths everywhere, and it retires the deprecated `shutil.rmtree(onerror=)`. (2) Ledger lookup also reads the worktree holding the target (found in self-review; without it worker base temps never verify). (3) `_archive_reports` skips verified base temps (fixtures are not reports). (4) The protected-name walk of an unmarked tree keeps plain paths (the T-TOOL-3 denial tests match plain paths); past 259 characters with the system long-path setting off it fails closed ("cannot list"), never open.
+
+**Risks.** Marker plus ledger trust equals write access to the tree and the ledger (same model as the worker registry); `adopt` is PM-only by convention plus the ledger line. `_clear_readonly` is path-based (lstat then chmod): a file swapped for a link in between gets its target's read-only attribute cleared, never deleted.
+
+**not_run:** POSIX run of the new tests (Linux CI covers it: symlink branches of `make_link`); the PM's adoption of today's trees (after the merge, by the PM).
+
+**Noticed, not done:** a `load_runtime_settings` adapter in `curation.profile` (later runtime task with its own configuration audit); a worker-mode `tool_guard` block for `base-temp adopt` (new P7 item); `test_run_approval_gate.py` live-profile test names `configs/evaluation/r3-gen-8gb.example.yaml`, which does not exist here (C6); `git worktree remove` "Filename too long" comes from Git (`core.longpaths`), so a hint `git -c core.longpaths=true worktree remove <path>` in ORCHESTRATION is the PM's call.
+
+**Changed files:** `tools/agent-workflow/purge_tmp.py`, `tools/agent-workflow/tests/test_purge_tmp.py`, `tools/agent-workflow/tests/test_run_approval_gate.py`, `tools/agent-workflow/README.md` (purge_tmp row), `.agents/ORCHESTRATION.md` (section 4 Step 0), this file. Git: uncommitted, no Git writes.
+
+- **Current status:** P4 and P5 built and checked; awaiting two reviewers (high-risk).
+- **What was already done:** D5, the archive-remove gap, D7 record, D4 marker/ledger/adoption/long paths, tests, 11 mutants, docs.
+- **What the next agent must do:** review `purge_tmp.py` (`_bound_paths`, `archive_remove`, `_find_protected`, `_base_temp_problem`, `_checkout_of`, `_remove_tree`, `base_temp_*`) and the new tests; after merge the PM adopts `.tmp/pm-bt`, `pm-bt2`..`pm-bt8`, `ci-baseline`, `pm-verify` and the base temps inside `vlm-dev` one by one (`base-temp list`, read, `adopt`), then purges.
+- **What must not be repeated:** the long-path probe (`anchored_fs` needs no change); binding `curation.profile.load_profile` to the gate (proven not to fit).

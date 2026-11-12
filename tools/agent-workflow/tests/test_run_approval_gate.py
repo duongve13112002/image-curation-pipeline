@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import shutil
@@ -238,6 +239,40 @@ def test_a_real_profile_records_and_checks_clean(area: Path, capsys) -> None:
     (area / "real.json").write_text(json.dumps(data), encoding="utf-8")
     assert cli(area, "check", "--run", "real", "--profile", PROFILE) == 1
     assert key in capsys.readouterr().out
+
+
+# ---- T-TOOL-4 D7: the gate keeps refusing until a loader with its interface is bound ----
+CURATION_PROFILE = "configs/curation.example.yaml"
+
+
+def bind(monkeypatch: pytest.MonkeyPatch, module: str | None, loader: str) -> None:
+    """A binding that differs from the live one only in the runtime loader (the live file is never edited)."""
+    binding = dataclasses.replace(
+        _BINDING, runtime_config_module=module, runtime_config_loader=loader
+    )
+    monkeypatch.setattr(gate.project_config, "load", lambda root=None: binding)
+
+
+def test_a_null_runtime_module_refuses_whatever_the_live_binding_says(
+    area: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bind(monkeypatch, None, "load_runtime_settings")
+    code = cli(area, "record", "--run", "d7", "--profile", CURATION_PROFILE, "--approved-by", "t")
+    assert code == 2 and not (area / "d7.json").exists()
+    assert "python.runtime_config_module" in capsys.readouterr().err
+
+
+def test_the_project_profile_loader_does_not_fit_the_gate_so_it_stays_refused(
+    area: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`curation.profile.load_profile(path, *, project_root, mode)` takes `project_root` by keyword only and
+    returns a `Config` without `.settings`: binding it must never make `record` pass (exit 2, nothing written)."""
+    if not (REPO / CURATION_PROFILE).exists() or not (REPO / "src" / "curation").is_dir():
+        pytest.skip("needs this project's src/curation and its example profile")
+    bind(monkeypatch, "curation.profile", "load_profile")
+    code = cli(area, "record", "--run", "d7", "--profile", CURATION_PROFILE, "--approved-by", "t")
+    assert code == 2 and not (area / "d7.json").exists()
+    assert "does not load" in capsys.readouterr().err
 
 
 # ---- property tests (decision 130) ----
