@@ -1,0 +1,182 @@
+"""Helpers of the S7 stage tests (test-only code, never imported by the package).
+
+LABELLED DOUBLES and synthetic tables: the routing tables are built with the stage's own row type, the calibration file is a
+hand-made identity map (`vlm_calibration.v0` isotonic from [0, 1] to [0, 1], so the calibrated probability equals the raw
+`P_present` and a test sets it through the double server's letter probabilities), the inputs are in memory, and the backend is
+the loopback double of `doubles.py`. Nothing here is a fit and no number is a recommendation."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+
+from curation.router.artifact import body_sha256
+from curation.router.tables import RoutingRow, routing_table
+from curation.storage import Storage
+from curation.storage.base import write_bytes
+from curation.vlm.stage import ConceptInfo
+from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL
+from curation.vlm.stage_prompts import ConceptText
+from curation.vlm.stage_settings import StageSettings
+from vlm_helpers import dict_config, image_bytes
+
+SRC = "dataset"  # the input source id of the dev example, the one the ready profile has
+CAL_NAME = "vlm_calibration.json"
+# concepts: ordinal -> (folder, keywords, description)
+CONCEPTS: dict[int, tuple[str, tuple[str, ...], str | None]] = {
+    0: ("cat", ("cat",), "A domestic cat."),
+    1: ("dog", ("dog",), None),
+    2: ("bird", ("bird",), "Тест: птица"),  # verbatim, any language
+    3: ("duo", ("red", "blue"), "Two colours."),
+}
+
+
+def s7s_config(
+    root: Path,
+    *,
+    urls: dict[str, str] | None = None,
+    budget: int = 100,
+    over: Mapping[str, Any] | None = None,
+) -> Any:
+    """A `DictConfig` of the ready profile with the stage values set; `over` are dotted overrides applied last."""
+    cfg = dict_config(root, urls=urls, budgets={"main": budget})
+    cfg.set("vlm.keyword_verification.form", "per_keyword_calls")
+    cfg.set("vlm.keyword_verification.p_min", 0.6)
+    cfg.set("vlm.max_calls_per_cluster", 3)
+    cfg.set("vlm.stage.chunk_requests", 4)
+    cfg.set("vlm.stage.calibration_artifact", CAL_NAME)
+    cfg.set("vlm.image_max_side", None)
+    cfg.set("input.sources", [{"id": SRC, "root": "in", "mode": "folder"}])
+    cfg.values["vlm"]["backends"]["main"]["max_concurrency"] = 4
+    for dotted, value in (over or {}).items():
+        cfg.set(dotted, value)
+    return cfg
+
+
+def s7s_settings(root: Path, **kw: Any) -> StageSettings:
+    return StageSettings.from_config(s7s_config(root, over=kw), root)
+
+
+def s7s_calibration_doc(
+    settings: StageSettings, *, modes: tuple[str, ...] = ("score_first_token", "structured_answer")
+) -> dict[str, Any]:
+    """An identity calibration DOUBLE for both roles in the given modes (isotonic x = y on [0, 1])."""
+    entries = []
+    for role in ("scorer", "keyword_scorer"):
+        r = settings.vlm.roles[role]
+        b = settings.vlm.backends[r.backend]
+        for mode in modes:
+            entries.append(
+                {
+                    "key": {
+                        "scoring_mode": mode,
+                        "provider": b.provider,
+                        "model_id": b.model_id,
+                        "prompt_id": r.prompt_id,
+                        "image_max_side": settings.vlm.image_max_side,
+                        "image_source": IMAGE_SOURCE_ORIGINAL,
+                    },
+                    "method": "isotonic",
+                    "x": [0.0, 1.0],
+                    "y": [0.0, 1.0],
+                }
+            )
+    doc: dict[str, Any] = {
+        "schema": "vlm_calibration.v0",
+        "identity": {"fit_id": "fit-test", "evidence_report": "reports/test.md"},
+        "entries": entries,
+    }
+    doc["sha256"] = body_sha256(doc)
+    return doc
+
+
+def s7s_write_calibration(store: Storage, doc: Mapping[str, Any]) -> None:
+    write_bytes(store.backend, CAL_NAME, json.dumps(doc).encode("utf-8"))
+
+
+def s7s_row(
+    cluster: str,
+    band: str,
+    priority: float | None,
+    *,
+    ordinal: int | None = 0,
+    folder_review: bool = False,
+    keyword_p: list[tuple[int, float | None, bool]] | None = None,
+    candidates: list[tuple[int, float | None]] | None = None,
+    path: str | None = None,
+) -> RoutingRow:
+    return RoutingRow(
+        cluster_id=cluster,
+        content_id=f"sha256:{cluster}",
+        source_id=SRC,
+        relative_path=path or f"{cluster}.png",
+        band=band,
+        priority=priority,
+        concept_ordinal=ordinal,
+        n_keywords=None if ordinal is None else len(CONCEPTS[ordinal][1]),
+        p_present=None,
+        proto_cos_own=None,
+        folder_review=folder_review,
+        keyword_p=[
+            {"keyword_index": i, "p_present": p, "present_by_score": f} for i, p, f in (keyword_p or [])
+        ],
+        candidates=[
+            {
+                "source_id": SRC,
+                "concept_ordinal": o,
+                "folder": CONCEPTS[o][0],
+                "p_present": p,
+                "via": "topk",
+            }
+            for o, p in (candidates or [])
+        ],
+    )
+
+
+def s7s_tables(rows: list[RoutingRow]) -> list[pa.Table]:
+    return [routing_table(rows, "stage-hash-test")]
+
+
+class S7Inputs:
+    """A labelled in-memory provider of `StageInputs` (TEST DOUBLE of `StorageStageInputs`)."""
+
+    def __init__(
+        self,
+        rows: list[RoutingRow],
+        images: Mapping[str, bytes] | None = None,
+        *,
+        digest: str = "routing-1",
+        size: tuple[int, int] = (64, 32),
+    ) -> None:
+        self.rows, self.digest = rows, digest
+        self.images = (
+            dict(images) if images is not None else {r.relative_path: image_bytes(size, "PNG") for r in rows}
+        )
+        self.reads: list[str] = []
+
+    def routing(self) -> tuple[list[pa.Table], str]:
+        return s7s_tables(self.rows), self.digest
+
+    def concept(self, source_id: str, ordinal: int) -> ConceptInfo:
+        folder, keywords, description = CONCEPTS[ordinal]
+        return ConceptInfo(folder, ConceptText(keywords, description))
+
+    def read_image(self, source_id: str, relative_path: str) -> bytes:
+        self.reads.append(relative_path)
+        return self.images[relative_path]
+
+
+def prompts_of(received: list[Any]) -> list[str]:
+    """The text part of every request the double got, in arrival order."""
+    return [r.json["messages"][0]["content"][1]["text"] for r in received]
+
+
+def only(table_rows: list[dict[str, Any]], **where: Any) -> list[dict[str, Any]]:
+    return [r for r in table_rows if all(r[k] == v for k, v in where.items())]
+
+
+Maker = Callable[..., Any]

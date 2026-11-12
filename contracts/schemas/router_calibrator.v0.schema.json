@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "router_calibrator.v0",
+  "title": "Fitted calibrator of the S6 router (p_present of a concept and of one keyword)",
+  "$comment": "Written by the fit mode (T-022b), read by S6 (src/curation/router/calibrator.py). JSON with plain arrays, no pickle. `sha256` is `sha256:` plus the hex digest of the canonical body (every member except `sha256`, keys sorted, separators ',' and ':', UTF-8, no NaN). S6 refuses the file on any mismatch: schema, members, hash, kind against router.calibrator.kind, the embedding model against the one S3 scored with, a head's feature list against the profile's (same names, same order), a missing or extra fill, a malformed tree. A feature that can be null in the S3 tables (z, margin, proto_cos) carries its fitted fill value; nothing is imputed at run time. A tree node is a leaf when left is -1 (then right is -1 and value is the leaf's log-odds step); an internal node sends a row left when x[feature] <= threshold, and both children have a larger index than the node.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kind", "identity", "heads", "sha256"],
+  "properties": {
+    "schema": {"const": "router_calibrator.v0"},
+    "kind": {"enum": ["logistic", "gbm"]},
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["embedding_model_id", "fit_id", "evidence_report"],
+      "properties": {
+        "embedding_model_id": {"type": "string", "minLength": 1},
+        "fit_id": {"type": "string", "minLength": 1},
+        "evidence_report": {"type": "string", "minLength": 1}
+      }
+    },
+    "heads": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["concept", "keyword"],
+      "properties": {
+        "concept": {"$ref": "#/$defs/head"},
+        "keyword": {"$ref": "#/$defs/head"}
+      }
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  },
+  "$defs": {
+    "head": {
+      "$comment": "`features` must equal router.calibrator.features (concept head) or router.calibrator.keyword_features (keyword head). `fill` holds exactly the head's features that can be null (z, margin, proto_cos). The member set depends on the file's kind: a logistic file's heads hold coef and intercept, a gbm file's heads hold init, learning_rate and trees.",
+      "type": "object",
+      "required": ["features", "fill"],
+      "properties": {
+        "features": {"type": "array", "items": {"enum": ["z", "margin", "proto_cos", "rank_fraction", "is_own"]}},
+        "fill": {
+          "type": "object",
+          "propertyNames": {"enum": ["z", "margin", "proto_cos"]},
+          "additionalProperties": {"type": "number"}
+        },
+        "coef": {"type": "array", "items": {"type": "number"}},
+        "intercept": {"type": "number"},
+        "init": {"type": "number"},
+        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
+        "trees": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/tree"}}
+      },
+      "oneOf": [
+        {
+          "required": ["coef", "intercept"],
+          "additionalProperties": false,
+          "properties": {
+            "features": {}, "fill": {}, "coef": {}, "intercept": {}
+          }
+        },
+        {
+          "required": ["init", "learning_rate", "trees"],
+          "additionalProperties": false,
+          "properties": {
+            "features": {}, "fill": {}, "init": {}, "learning_rate": {}, "trees": {}
+          }
+        }
+      ]
+    },
+    "tree": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["feature", "threshold", "left", "right", "value"],
+      "properties": {
+        "feature": {"type": "array", "minItems": 1, "items": {"type": "integer"}},
+        "threshold": {"type": "array", "minItems": 1, "items": {"type": "number"}},
+        "left": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": -1}},
+        "right": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": -1}},
+        "value": {"type": "array", "minItems": 1, "items": {"type": "number"}}
+      }
+    }
+  }
+}

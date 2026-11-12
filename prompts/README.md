@@ -17,7 +17,7 @@ D) Clearly visible and the main subject
 Answer with one letter.
 ```
 
-Contract: thinking off; one generated token; read logprobs of A, B, C, D; normalise over the four letters and also record the probability mass outside them; `P_present = p_C + p_D`, prominence `p_D`; a second pass with the option order swapped on a sample to measure position bias. Variants to test: with or without the concept description (text file or CSV), with or without the sibling line, four options versus Yes/No.
+Contract: thinking off; one generated token; read logprobs of A, B, C, D; normalise over the four letters and also record the probability mass outside them; `P_present = p_C + p_D`, prominence `p_D`; a second pass with the option order swapped on a sample to measure position bias. Structured form (a backend without token logprobs, or a role in mode `structured_answer`; the S7 stage code, `src/curation/vlm/stage_prompts.py`): the same text, but the last line is `Answer with a JSON object: {"choice": <one letter>, "confidence": {"A": <number from 0 to 1>, "B": <number from 0 to 1>, "C": <number from 0 to 1>, "D": <number from 0 to 1>}}.` validated by [structured_answer.v0](../contracts/schemas/structured_answer.v0.schema.json); the verbal confidences are calibrated as their own mode. Variants to test: with or without the concept description (text file or CSV), with or without the sibling line, four options versus Yes/No.
 
 ## `keyword_visibility_abcd_v0` (S7 partial band, form `per_keyword_calls`), status: unvalidated
 
@@ -34,7 +34,7 @@ D) Clearly visible and the main subject
 Answer with one letter.
 ```
 
-Contract: as `concept_visibility_abcd_v0` (one generated token, logprobs of A to D, swapped-order sample), calibrated on its own per (mode, provider, model, prompt id). The `subset_call` form has no prompt yet; it needs a schema-validated `structured_answer` contract written with the code task if A16 selects it.
+The keyword (and the other placeholders) is put in verbatim, in any language, with the structured form as above. Contract: as `concept_visibility_abcd_v0` (one generated token, logprobs of A to D, swapped-order sample), calibrated on its own per (mode, provider, model, prompt id). The `subset_call` form has no prompt yet; it needs a schema-validated `structured_answer` contract written with the code task if A16 selects it.
 
 ## `concept_relation_v0` (S3 concept tree), status: not written
 

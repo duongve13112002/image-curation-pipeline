@@ -82,6 +82,9 @@ vlm:
       image: {format: jpeg, jpeg_quality: 90, transport: data_uri}   # format and quality apply only to a downscaled copy
       # llama.cpp server defaults are not neutral (temperature 0.8, top_k 40, top_p 0.95, min_p 0.05, repeat_penalty 1.1), so every value is explicit
       logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: false}   # llama.cpp has no allowed-token restriction
+    keyword_scorer:
+      image: {format: jpeg, jpeg_quality: 90, transport: data_uri}
+      logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: false}
 
 apply:
   output_root: data/apply-output
