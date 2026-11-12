@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from conftest import copy_tracked, git, tracked_paths  # noqa: E402
+
 import project_config  # noqa: E402
 import setup_project as sp  # noqa: E402
 
@@ -33,17 +35,60 @@ def test_the_real_checkout_has_no_failures() -> None:
 
 @pytest.fixture
 def copy(tmp_path: Path) -> Path:
-    """A disposable copy of the repository's text (no venv, Git, scratch or local settings)."""
+    """A disposable copy of the tracked files only (no Git-ignored tree, venv, Git, scratch or local settings)."""
     target = tmp_path / "proj"
-    shutil.copytree(
-        ROOT,
-        target,
-        ignore=shutil.ignore_patterns(
-            ".venv*", ".git", ".tmp", "__pycache__", ".pytest_cache", "settings.local.json"
-        ),
-        symlinks=True,
-    )
+    copy_tracked(ROOT, target)
     return target
+
+
+def _tree_bytes(root: Path) -> int:
+    return sum(p.lstat().st_size for p in root.rglob("*") if p.is_file() or p.is_symlink())
+
+
+def test_the_copy_holds_only_tracked_files_and_stays_within_their_size(copy: Path) -> None:
+    """Regression (T-DISK): no Git-ignored top-level directory, no `.secrets`, size bounded by the tracked total."""
+    listed = tracked_paths(ROOT)
+    # `.secrets/README.md` is tracked documentation that AGENTS.md links to; nothing else may be there.
+    secret_files = {
+        p.relative_to(copy).as_posix() for p in (copy / ".secrets").rglob("*") if p.is_file()
+    }
+    assert secret_files <= {p for p in listed if p.startswith(".secrets/")}, sorted(secret_files)
+    tracked_total = sum(
+        (ROOT / p).lstat().st_size
+        for p in listed
+        if (ROOT / p).is_file() or (ROOT / p).is_symlink()
+    )
+    assert _tree_bytes(copy) <= tracked_total
+    top_listed = {p.split("/", 1)[0] for p in listed}
+    ignored_top = [
+        d.name
+        for d in ROOT.iterdir()
+        if d.is_dir() and d.name not in top_listed and d.name != ".git"
+    ]
+    for name in ignored_top:  # every top-level directory Git does not list stays out of the copy
+        assert not (copy / name).exists(), f"copy contains {name}/"
+
+
+def test_copy_tracked_skips_ignored_trees_in_a_synthetic_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "keep").mkdir(parents=True)
+    (repo / "models").mkdir()
+    (repo / ".secrets").mkdir()
+    (repo / ".gitignore").write_text("models/\n.secrets/\n", encoding="utf-8")
+    (repo / "keep" / "a.txt").write_text("a", encoding="utf-8")
+    (repo / "models" / "big.bin").write_bytes(b"x" * 1000)
+    (repo / ".secrets" / "k").write_text("s", encoding="utf-8")
+    git(repo, "init", "-q")
+    git(repo, "add", "-A")
+    out = tmp_path / "out"
+    copied = copy_tracked(repo, out)
+    assert (out / "keep" / "a.txt").is_file() and ".gitignore" in copied
+    assert not (out / "models").exists() and not (out / ".secrets").exists()
+
+
+def test_copy_tracked_fails_clearly_without_git(tmp_path: Path) -> None:
+    with pytest.raises(pytest.fail.Exception, match="git ls-files failed|git is required"):
+        copy_tracked(tmp_path / "not-a-repo", tmp_path / "out")
 
 
 def test_apply_binds_a_copy_and_is_idempotent(copy: Path) -> None:
