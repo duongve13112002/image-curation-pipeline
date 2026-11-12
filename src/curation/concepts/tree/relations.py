@@ -56,6 +56,12 @@ FILE_RELATIONS = "relations.parquet"
 FILE_CALLS = "calls.parquet"
 FILE_VERDICTS = "verdicts.parquet"
 FILE_REPORT = "report.json"
+# A block that holds a pair in `REASK_STATUSES` carries this small marker (`{"backend_id": ...}`), so a rerun finds the
+# blocks to look at from the listed files of the state, without reading every calls table.
+FILE_REASK = "reask.json"
+# The failures that can come from the backend and not from the pair (a wrong route answers 4xx or a wrong body for
+# everything): a rerun against another backend identity asks these pairs again and keeps every answer.
+REASK_STATUSES = (STATUS_REJECTED, STATUS_MALFORMED)
 
 S = pa.string()
 RELATIONS_SCHEMA = pa.schema(
@@ -91,6 +97,9 @@ CALLS_SCHEMA = pa.schema(
             "probe", pa.bool_(), nullable=False
         ),  # the first request of the role is the capability probe
         pa.field("error", S),  # the named error of a request that ended without an answer
+        # Which backend (provider, model, revision, base URLs) was asked. In no stage hash: a changed URL keeps the
+        # answers and only re-asks the pairs in `REASK_STATUSES` (`plan.backend_identity`).
+        pa.field("backend_id", S, nullable=False),
         pa.field("stage_hash", S, nullable=False),
     ]
 )

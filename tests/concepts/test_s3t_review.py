@@ -387,8 +387,12 @@ def test_verdicts_written_for_other_concept_text_are_never_applied(rig: Rig) -> 
     write_parquet(writer, stale)
     writer.commit()
     write_verdicts(rig, inputs, "run-tree", 1, [verdict(r["a"], r["b"], "same") for r in batch.to_pylist()])
-    with pytest.raises(ConceptsInputError, match="other concept text than the current one"):
-        import_verdicts(rig.p.store, inputs, chain.src, "run-tree")
+    skipped = import_verdicts(
+        rig.p.store, inputs, chain.src, "run-tree"
+    )  # never applied: skipped, with a note
+    key1 = f"{review_prefix('run-tree', 'main')}/verdicts-1.parquet"
+    assert skipped.skipped == [key1] and skipped.files == [] and not skipped.committed and skipped.n_new == 0
+    assert "other concept text than the current one" in skipped.notes[0]
 
 
 def test_the_judge_writes_the_documented_columns_and_the_import_adds_the_binding(rig: Rig) -> None:
@@ -502,6 +506,32 @@ def test_an_edit_of_the_concept_text_after_an_import_does_not_strand_the_stage(r
     assert {d.source for d in decisions.values()} == {"model", "agent"}
     assert sum(1 for d in decisions.values() if d.source == "agent") == 3
     assert not find_contradictions({k: d.relation for k, d in decisions.items()}, chain2.src.n_concepts)
+
+
+def test_a_stale_verdict_file_is_skipped_and_the_valid_file_of_the_same_run_is_imported(rig: Rig) -> None:
+    with_cycle(rig)
+    report, inputs = run(rig)
+    (batch,) = batch_tables(rig, report.sources["main"].review_batches)
+    old_key = write_verdicts(
+        rig, inputs, "run-tree", 1, [verdict(r["a"], r["b"], "same") for r in batch.to_pylist()]
+    )  # the judge answered batch 1, exported for the text before the edit
+    cycle_through(rig, edit_cats(rig))
+    report2, inputs2 = run(
+        rig
+    )  # the same run id: batch 2 is exported for the new text next to the old batch 1
+    chain2 = open_tree(rig.p.store, inputs2, "main")
+    (batch2,) = batch_tables(rig, report2.sources["main"].review_batches)
+    new_key = write_verdicts(
+        rig, inputs2, "run-tree", 2, [verdict(r["a"], r["b"], "sibling") for r in batch2.to_pylist()]
+    )
+    imported = import_verdicts(rig.p.store, inputs2, chain2.src, "run-tree")  # refused as a whole before
+    assert imported.committed and imported.n_new == 3
+    assert imported.skipped == [old_key] and imported.files == [new_key]
+    assert "skipped" in imported.notes[0] and "[2]" in imported.notes[0]  # names the batch that is current
+    decisions = effective_relations(rig.p.store, inputs2, chain2)
+    assert sum(1 for d in decisions.values() if d.source == "agent" and d.relation == "sibling") == 3
+    again = import_verdicts(rig.p.store, inputs2, chain2.src, "run-tree")
+    assert not again.committed and again.skipped == [old_key]  # idempotent, the stale file stays skipped
 
 
 def test_a_batch_of_older_text_in_the_same_run_does_not_block_the_export_for_the_new_text(rig: Rig) -> None:

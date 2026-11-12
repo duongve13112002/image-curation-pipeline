@@ -195,9 +195,17 @@ def export_review(store: Storage, inputs: TreeInputs, chain: TreeChain, run_id: 
 class ImportReport:
     committed: bool = False
     files: list[str] = field(default_factory=list)  # verdict files read
+    skipped: list[str] = field(default_factory=list)  # verdict files whose batch is for older concept text
     n_new: int = 0  # rows new or changed since the last import
     n_unsure: int = 0
     notes: list[str] = field(default_factory=list)
+
+
+def _current_batches(store: Storage, batches: dict[int, str], digest: str) -> list[int]:
+    """The numbers of the batches of this run that were exported for the current concept text."""
+    return [
+        n for n, key in batches.items() if set(_read(store, key)["inputs_digest"].to_pylist()) == {digest}
+    ]
 
 
 def _verdict_rows(
@@ -219,10 +227,6 @@ def _verdict_rows(
         )
     batch_ids = set(batch["batch_id"].to_pylist())
     exported = set(zip(batch["a"].to_pylist(), batch["b"].to_pylist(), strict=True))
-    if set(batch["inputs_digest"].to_pylist()) != {digest}:
-        raise ConceptsInputError(
-            f"{name}: its batch was written for other concept text than the current one; export a new batch"
-        )
     seen: set[tuple[int, int]] = set()
     rows: list[dict[str, Any]] = []
     for row in table.to_pylist():
@@ -260,13 +264,23 @@ def import_verdicts(store: Storage, inputs: TreeInputs, src: TreeSource, run_id:
     for n in sorted(files):
         if n not in batches:
             raise ConceptsInputError(f"{files[n]}: there is no batch-{n}.parquet of the same run to answer")
+        batch = _read(store, batches[n])
+        if set(batch["inputs_digest"].to_pylist()) != {src.digest}:
+            # The judge answered a batch that was exported for older concept text: its verdicts say nothing about the
+            # current pairs. The file is skipped and counted; the valid files of the run are still imported.
+            report.skipped.append(files[n])
+            report.notes.append(
+                f"{files[n]}: its batch was written for other concept text than the current one; skipped "
+                f"(the current batches of this run are {sorted(_current_batches(store, batches, src.digest))})"
+            )
+            continue
         raw = store.backend.read(files[n])
         digests.append(hashlib.sha256(raw).hexdigest())
         table = pq.read_table(pa.BufferReader(raw))
         fresh.extend(
             _verdict_rows(
                 table,
-                _read(store, batches[n]),
+                batch,
                 files[n],
                 inputs.tree.relations,
                 run_id,

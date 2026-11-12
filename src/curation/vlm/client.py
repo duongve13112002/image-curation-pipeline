@@ -228,6 +228,25 @@ class VlmClient:
         with self._lock:
             return list(self._run_warnings)
 
+    def role_proven(self, role_name: str) -> bool:
+        """True once the role has an answered request on record: its probe succeeded in this client's life, or a stored
+        probe record of the same configured request, provider and model exists (the record key holds no base URL, so a
+        record written against another URL of the same model counts). Read-only: no request is sent. A role without a
+        probe (`capability_probe` false) has no such record, so this is False for it. An unreadable record reads as
+        False: the caller then treats a 4xx answer as a fault of the whole backend, the cautious side."""
+        role = self._role(role_name)
+        with self._lock:
+            plan = self._plans.get(role_name)
+        if plan is not None:
+            return plan.probed
+        backend = self.settings.backends[role.backend]
+        if not backend.capability_probe:
+            return False
+        try:
+            return self._ledger.load_probe(backend, self._shape(role, backend)) is not None
+        except LedgerError:
+            return False
+
     def call(self, request: VlmRequest) -> VlmResult:
         """One request; every error is raised as its named exception."""
         role = self._role(request.role)

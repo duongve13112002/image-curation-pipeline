@@ -23,6 +23,7 @@ from .plan import block_shard_id, pairs_shard_id, review_slug, verdicts_shard_id
 from .relations import (
     FILE_CALLS,
     FILE_PAIRS,
+    FILE_REASK,
     FILE_RELATIONS,
     FILE_REPORT,
     FILE_VERDICTS,
@@ -42,7 +43,7 @@ def tree_keys(store: Storage, source_ids: Sequence[str], run_id: str) -> list[st
     for source_id in source_ids:
         shards = (
             (STAGE_PAIRS, pairs_shard_id(source_id), (FILE_PAIRS, FILE_REPORT)),
-            (STAGE_RELATIONS, block_shard_id(source_id, 0, 1), (FILE_RELATIONS, FILE_CALLS)),
+            (STAGE_RELATIONS, block_shard_id(source_id, 0, 1), (FILE_RELATIONS, FILE_CALLS, FILE_REASK)),
             (STAGE_VERDICTS, verdicts_shard_id(source_id), (FILE_VERDICTS,)),
         )
         for stage, shard, names in shards:

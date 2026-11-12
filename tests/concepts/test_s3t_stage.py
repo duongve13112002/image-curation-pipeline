@@ -26,6 +26,8 @@ from curation.concepts.tree import (
     run_concept_tree,
 )
 from curation.concepts.tree.paths import check_paths, tree_keys
+from curation.concepts.tree.plan import block_shard_id
+from curation.concepts.tree.relations import STAGE_RELATIONS
 from doubles import Reply, openai_reply
 from s3t_helpers import Rig, labeler, make_rig, pair_of, prompt_of, run_s3, shown
 
@@ -229,11 +231,9 @@ def test_a_malformed_probe_answer_is_that_pairs_failure_and_the_rest_of_the_bloc
     assert rig.double.count == sent  # a plain rerun sends nothing: the block is committed
 
 
-@pytest.mark.parametrize("probe_pair", [True, False])
-def test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_commits(
-    rig: Rig, probe_pair: bool
-) -> None:
-    base = labeler()
+def rejecting(base: Any, nth: int) -> tuple[Any, dict[str, Any]]:
+    """A handler that answers like `base`, except that the text pair of the `nth` request is rejected (400) on every
+    request, now and later. Returns the handler and its record (`victim` is that text pair once it is chosen)."""
     seen: dict[str, Any] = {"n": 0, "victim": None}
     lock = threading.Lock()
 
@@ -241,14 +241,18 @@ def test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_
         pair = pair_of(rec)
         with lock:
             seen["n"] += 1
-            if seen["n"] == (1 if probe_pair else 3):  # the first request is the capability probe, alone
+            if seen["n"] == nth:
                 seen["victim"] = pair
             rejected = pair == seen["victim"]
         if rejected:  # a deterministic answer for this text: the same on every rerun
             return Reply(400, {"error": {"message": "prompt rejected"}})
-        return base(rec)
+        return base(rec)  # type: ignore[no-any-return]
 
-    rig.double.default = handle
+    return handle, seen
+
+
+def test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_commits(rig: Rig) -> None:
+    rig.double.default, seen = rejecting(labeler(), 3)  # the first request is the capability probe, alone
     report = run(rig, neighbors=7)
     rep = report.sources["main"]
     assert rep.stopped is None and not report.stopped  # later sources would run
@@ -271,6 +275,100 @@ def test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_
     sent = rig.double.count
     again = run(rig, neighbors=7).sources["main"]
     assert rig.double.count == sent and again.calls_sent == 0  # the committed block is never repaid
+
+
+def test_a_backend_that_rejects_every_request_stops_after_the_probe_and_commits_nothing(rig: Rig) -> None:
+    rig.double.default = lambda rec: Reply(404, {"error": {"message": "no route"}})  # a wrong base URL
+    report = run(rig)
+    rep = report.sources["main"]
+    assert (
+        report.stopped
+        and rep.stopped is not None
+        and "ProviderRejected" in rep.stopped
+        and "404" in rep.stopped
+    )
+    assert (
+        rig.double.count == 1 and rep.calls_sent == 1
+    )  # the probe pair only: one call paid, not one per pair
+    assert rep.blocks_ran == 0 and not rep.review_batches and rep.n_unlabelled == 0
+    assert (
+        rig.p.store.read_state(STAGE_RELATIONS, block_shard_id("main", 0, 5)) is None
+    )  # nothing is committed
+    rig.double.default = labeler()  # the route is fixed: the rerun asks every pair, none was marked as failed
+    again = run(rig).sources["main"]
+    assert again.stopped is None and again.n_labelled == again.n_pairs and again.n_unlabelled == 0
+    assert rig.double.count == 1 + again.n_pairs
+
+
+def test_a_poison_pair_asked_first_in_a_rerun_is_its_own_failure_because_the_backend_answered_before(
+    rig: Rig,
+) -> None:
+    ok = labeler()
+    state = {"n": 0}
+
+    def first_run(rec: Any) -> Reply:
+        state["n"] += 1
+        return ok(rec) if state["n"] <= 2 else Reply(429, {"error": {"message": "slow down"}})
+
+    rig.double.default = first_run
+    first = run(rig, pair_block=1).sources["main"]  # blocks of one pair: two committed, then a provider stop
+    assert first.stopped is not None and first.blocks_ran == 2
+    rig.double.default, seen = rejecting(
+        ok, 1
+    )  # the first request of the new run is rejected, alone in its call
+    second = run(rig, pair_block=1).sources[
+        "main"
+    ]  # a new client: no probe in its life, the stored record proves it
+    assert second.stopped is None
+    inputs = rig.inputs(pair_block=1)
+    chain = open_tree(rig.p.store, inputs, "main")
+    infos = rig.infos(inputs)
+    failed = [c for c in read_calls(rig.p.store, chain).to_pylist() if c["status"] != "ok"]
+    assert failed and {c["status"] for c in failed} == {"provider_rejected"}
+    assert {(shown(infos[c["a"]]), shown(infos[c["b"]])) for c in failed} == {seen["victim"]}
+
+
+def test_the_client_knows_a_role_is_proven_after_an_answer_and_from_a_stored_probe_record(rig: Rig) -> None:
+    inputs = rig.inputs()
+    with rig.client(inputs) as client:
+        assert client.role_proven("relation_labeler") is False  # nothing sent, nothing stored
+        run_concept_tree(rig.p.store, inputs, client, run_id="run-tree")
+        assert client.role_proven("relation_labeler") is True  # the probe was answered
+    with rig.client(inputs) as fresh:
+        assert fresh.role_proven("relation_labeler") is True  # a new life: the stored probe record counts
+
+
+def test_a_rerun_against_another_endpoint_asks_only_the_pairs_the_first_endpoint_rejected(
+    rig: Rig, make_double: Any, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    rig.double.default, seen = rejecting(labeler(), 3)
+    first = run(rig).sources["main"]
+    inputs = rig.inputs()
+    chain = open_tree(rig.p.store, inputs, "main")
+    failed = [c for c in read_calls(rig.p.store, chain).to_pylist() if c["status"] != "ok"]
+    assert failed and first.n_unlabelled == len(failed) and first.blocks_reasked == 0
+    old_ids = {c["backend_id"] for c in read_calls(rig.p.store, chain).to_pylist()}
+    assert len(old_ids) == 1
+    same = rig.double.count
+    run(rig)  # the same endpoint: nothing to ask again
+    assert rig.double.count == same
+    other = make_rig(rig.p, make_double(labeler()), tmp_path_factory.mktemp("v2"))  # another base URL
+    again = run(other).sources["main"]
+    assert again.stopped is None and again.blocks_ran == 0 and again.blocks_reasked >= 1
+    assert again.n_reasked == len(failed) and other.double.count == len(failed)  # only the rejected pairs
+    chain = open_tree(other.p.store, other.inputs(), "main")
+    calls = read_calls(other.p.store, chain).to_pylist()
+    assert {c["status"] for c in calls} == {"ok"} and read_relations(other.p.store, chain).num_rows == len(
+        calls
+    )
+    new_ids = {c["backend_id"] for c in calls if (c["a"], c["b"]) in {(f["a"], f["b"]) for f in failed}}
+    assert len(new_ids) == 1 and not (
+        new_ids & old_ids
+    )  # the re-asked rows carry the new identity, the rest the old
+    assert {c["backend_id"] for c in calls} == old_ids | new_ids
+    done = other.double.count
+    third = run(other).sources["main"]
+    assert other.double.count == done and third.blocks_reasked == 0  # nothing is left to ask
 
 
 @pytest.mark.parametrize("status", [401, 403])

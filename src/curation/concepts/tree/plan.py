@@ -29,7 +29,7 @@ from .neighbors import engine_name
 from .prompt import template_sha256
 from .settings import SCHEMA_ID, TreeSettings, check_role
 
-CODE_VERSION = "concept_tree.v1"  # bump when a table layout or a row rule changes: it enters every stage hash
+CODE_VERSION = "concept_tree.v2"  # bump when a table layout or a row rule changes: it enters every stage hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +123,16 @@ def relations_stage_hash(inputs: TreeInputs) -> str:
         "code_version": CODE_VERSION,
     }
     return "sha256:" + hashlib.sha256(canonical(view)).hexdigest()
+
+
+def backend_identity(inputs: TreeInputs) -> str:
+    """Which backend answered: provider, model, revision and the sorted base URLs. It is in no stage hash (an answer
+    stays valid when only the URL changes) and is stored with every call so that a rerun can tell a pair that a
+    different endpoint rejected from one that this endpoint rejected."""
+    b = inputs.backend
+    return digest_of(
+        "concept-tree-backend", b.provider, b.model_id, b.model_revision or "", *sorted(b.base_urls)
+    )
 
 
 def verdicts_stage_hash(inputs: TreeInputs) -> str:
