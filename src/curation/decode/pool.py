@@ -20,11 +20,12 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection, wait
 from typing import Any, Protocol
 
-from .analyse import Analysis, analyse, configure_process, unknown_facts
+from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .settings import DecodeSettings
 
 KILL_GRACE_S = 5.0  # safety-bound: how long a terminated worker may take to exit before it is killed outright
@@ -371,10 +372,12 @@ class DecodePool:
 
 class InlinePool:
     """TEST DOUBLE of `DecodePool`: runs `analyse` in threads of this process (no deadline, no kill). It lets tests
-    count calls to the decoder entry, which a spawned worker would hide."""
+    count calls to the decoder entry, which a spawned worker would hide. It shares the process, so `close()` puts the
+    library settings `configure_process` changed back (`scoped_process`)."""
 
     def __init__(self, settings: DecodeSettings, *, workers: int = 2) -> None:
-        configure_process(settings)
+        self._scope = ExitStack()
+        self._scope.enter_context(scoped_process(settings))
         self._settings = settings
         self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="inline-decode")
 
@@ -382,4 +385,7 @@ class InlinePool:
         return self._executor.submit(analyse, data, self._settings)
 
     def close(self) -> None:
-        self._executor.shutdown(wait=True)
+        try:
+            self._executor.shutdown(wait=True)
+        finally:
+            self._scope.close()  # a second close does nothing

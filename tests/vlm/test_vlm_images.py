@@ -16,11 +16,22 @@ from curation.vlm import ImageError
 from curation.vlm.images import PreparedImage, prepare_image
 from vlm_helpers import image_bytes, make_profile
 
+# test-only: the example profile's `integrity.max_image_pixels` (it equals Pillow's own default)
+PIXELS = 89478485
+
 
 def prep(
-    data: bytes, side: int | None, *, fmt: str = "jpeg", quality: int = 90, resample: str = "LANCZOS"
+    data: bytes,
+    side: int | None,
+    *,
+    fmt: str = "jpeg",
+    quality: int = 90,
+    resample: str = "LANCZOS",
+    pixels: int = PIXELS,
 ) -> PreparedImage:
-    return prepare_image(data, max_side=side, resample=resample, fmt=fmt, jpeg_quality=quality)
+    return prepare_image(
+        data, max_side=side, resample=resample, max_image_pixels=pixels, fmt=fmt, jpeg_quality=quality
+    )
 
 
 def size_of(p: PreparedImage) -> tuple[int, int]:
@@ -187,3 +198,66 @@ def test_vlm_image_size_invariants_property(w: int, h: int, n: int) -> None:
         assert p.resized and max(out_w, out_h) == n and out_w >= 1 and out_h >= 1
         long_src, short_src = max(w, h), min(w, h)
         assert abs(min(out_w, out_h) - short_src * n / long_src) <= 1.0
+
+
+# ---- the pixel limit comes from the call, never from the process (T-PIL) ----------------------------------------------------
+def test_vlm_image_pixel_limit_is_the_argument_and_a_wide_process_value_does_not_matter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    big = image_bytes((700, 700), "PNG")  # 490000 pixels: over twice 200000, under the profile value
+    for process_value in (None, 100, PIXELS):  # whatever the process holds, the argument decides
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", process_value)
+        assert prep(big, None, pixels=PIXELS).source_width == 700
+        assert prep(big, 100, pixels=PIXELS).resized  # the second open (the resize path) uses the argument too
+        with pytest.raises(ImageError, match="DecompressionBombError"):
+            prep(big, None, pixels=200000)
+        with pytest.raises(ImageError, match="DecompressionBombError"):
+            prep(big, 100, pixels=200000)  # the resize path opens it again under the same limit
+
+
+def test_vlm_image_pixel_limit_boundary_is_pillows_two_times_rule() -> None:
+    at_limit = image_bytes((500, 400), "PNG")  # 200000 pixels: at the limit, allowed
+    twice_over = image_bytes((501, 801), "PNG")  # 401301 pixels: more than twice 200000
+    assert prep(at_limit, None, pixels=200000).source_height == 400
+    with pytest.raises(ImageError, match="DecompressionBombError"):
+        prep(twice_over, None, pixels=200000)
+
+
+def test_vlm_image_pixel_limit_is_scoped_to_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    for process_value in (None, 4242):
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", process_value)
+        prep(image_bytes((20, 20), "PNG"), 10, pixels=50000)
+        with pytest.raises(ImageError):
+            prep(b"not an image", None, pixels=50000)  # an error leaves it restored too
+        with pytest.raises(ImageError):
+            prep(image_bytes((700, 700), "PNG"), None, pixels=1000)
+        assert Image.MAX_IMAGE_PIXELS == process_value
+
+
+def test_vlm_image_pixel_limit_of_concurrent_calls_does_not_cross() -> None:
+    """Threads share one process: each call must see its own limit (the lock covers the span the limit is read in)."""
+    import threading
+
+    big = image_bytes((700, 700), "PNG")
+    outcomes: dict[str, list[str]] = {"low": [], "high": []}
+
+    def work(name: str, pixels: int) -> None:
+        for _ in range(25):
+            try:
+                prep(big, 64, pixels=pixels)
+                outcomes[name].append("ok")
+            except ImageError:
+                outcomes[name].append("refused")
+
+    threads = [threading.Thread(target=work, args=a) for a in (("low", 200000), ("high", PIXELS))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    assert set(outcomes["low"]) == {"refused"} and set(outcomes["high"]) == {"ok"}
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "9", None])
+def test_vlm_image_pixel_limit_must_be_a_positive_integer(bad: Any) -> None:
+    with pytest.raises(ImageError, match="max_image_pixels"):
+        prep(image_bytes(), None, pixels=bad)

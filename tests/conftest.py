@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
+from PIL import Image, ImageFile
 
 import checkout_guard
 
@@ -20,3 +21,37 @@ def _checkout_is_left_untouched() -> Iterator[None]:
     before = checkout_guard.snapshot()
     yield
     checkout_guard.assert_unchanged(before)
+
+
+# artifact-bound: the format name pillow_heif registers in Pillow's tables (`HeifImageFile.format`)
+_HEIF = "HEIF"
+
+
+def _pillow_state() -> dict[str, object]:
+    """The process-global Pillow settings a decode pass writes and a later test would silently inherit (T-PIL)."""
+    return {
+        "Image.MAX_IMAGE_PIXELS": Image.MAX_IMAGE_PIXELS,
+        "ImageFile.LOAD_TRUNCATED_IMAGES": ImageFile.LOAD_TRUNCATED_IMAGES,
+        "HEIF in Image.ID": _HEIF in Image.ID,
+        "HEIF in Image.OPEN": _HEIF in Image.OPEN,
+        "HEIF in Image.MIME": _HEIF in Image.MIME,
+        "HEIF in Image.SAVE": _HEIF in Image.SAVE,
+        "HEIF in Image.SAVE_ALL": _HEIF in Image.SAVE_ALL,
+        "HEIF extensions": frozenset(e for e, n in Image.EXTENSION.items() if n == _HEIF),
+    }
+
+
+@pytest.fixture(autouse=True)
+def _a_test_leaves_pillow_settings_as_it_found_them() -> Iterator[None]:
+    """Fail a test that leaves Pillow's pixel limit, truncation switch or HEIF opener changed, then put the two attributes
+    back so one leak names one test instead of breaking later, unrelated ones (the T-012-3 leak: a decode double left a
+    200000-pixel limit that failed three VLM tests). The HEIF entries are compared, not rewound; the tables Pillow's lazy
+    `init()` fills on its own are not compared."""
+    before = _pillow_state()
+    yield
+    after = _pillow_state()
+    changed = {k: (before[k], after[k]) for k in before if before[k] != after[k]}
+    if changed:
+        Image.MAX_IMAGE_PIXELS = before["Image.MAX_IMAGE_PIXELS"]  # type: ignore[assignment]
+        ImageFile.LOAD_TRUNCATED_IMAGES = bool(before["ImageFile.LOAD_TRUNCATED_IMAGES"])
+        pytest.fail(f"the test left process-global Pillow state changed (was, now): {changed}", pytrace=False)

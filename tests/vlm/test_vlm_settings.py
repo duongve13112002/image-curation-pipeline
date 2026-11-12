@@ -107,6 +107,10 @@ REFUSALS: list[tuple[str, Any]] = [
     ("vlm.image_max_side", 0),
     ("vlm.image_max_side", "big"),
     ("vlm.image_max_side", True),
+    ("integrity.max_image_pixels", 0),
+    ("integrity.max_image_pixels", "many"),
+    ("integrity.max_image_pixels", True),
+    ("integrity.max_image_pixels", 1.5),
     ("vlm.image_resample", "nearest_neighbour_deluxe"),
     ("vlm.image_resample", Sentinel("design_required")),
     ("vlm.budget_calls.main", -1),
@@ -144,6 +148,7 @@ def test_vlm_settings_missing_keys_are_refused_not_defaulted(root: Path) -> None
         "vlm.budget_ledger",
         "vlm.budget_calls",
         "vlm.image_resample",
+        "integrity.max_image_pixels",
     ):
         cfg = dict_config(root).delete(path)
         with pytest.raises(VlmConfigError, match="missing from the profile"):
@@ -184,6 +189,7 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     cfg.set("vlm.budget_ledger", "ledger-x")
     cfg.set("vlm.image_max_side", 333)
     cfg.set("vlm.image_resample", "bicubic")
+    cfg.set("integrity.max_image_pixels", 333000)
     s = build(cfg, root)
     b = s.backends["main"]
     assert (b.timeout_s, b.max_concurrency, b.retries_max, b.backoff_s) == (7.5, 3, 4, 0.25)
@@ -193,6 +199,7 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     assert b.base_urls == ("http://127.0.0.1:9/v1", "https://models.example.invalid/v1")
     assert dict(b.extra_headers) == {"x-team": "a"} and dict(b.extra_body) == {"k": [1, 2]}
     assert (s.ledger_folder, s.image_max_side, s.image_resample) == ("ledger-x", 333, "BICUBIC")
+    assert s.max_image_pixels == 333000  # `integrity.max_image_pixels`, the one pixel rule of decode and VLM
 
 
 def test_vlm_settings_the_backoff_shape_gives_linear_and_exponential_waits(root: Path) -> None:

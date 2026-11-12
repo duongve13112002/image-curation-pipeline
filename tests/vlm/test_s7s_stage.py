@@ -140,6 +140,7 @@ def test_s7s_the_calibration_and_the_image_size_enter_the_stage_hash(
     base = stage_hash(s, cal)
     for dotted, value in [
         ("vlm.image_max_side", 1024),
+        ("integrity.max_image_pixels", 1234567),  # decides which images are refused (T-PIL)
         ("vlm.stage.chunk_requests", 9),
         ("vlm.max_calls_per_cluster", 1),
         ("vlm.keyword_verification.p_min", 0.9),

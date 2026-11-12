@@ -8,7 +8,11 @@ Pillow plugin identifies goes to the configured fallbacks, one call each.
 from __future__ import annotations
 
 import io
+import sys
+import threading
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -70,7 +74,15 @@ def unknown_facts(status: str, problem: str | None) -> FileFacts:
 
 
 def configure_process(settings: DecodeSettings) -> None:
-    """Per-process library settings, applied inside every worker (never left at a library default)."""
+    """Per-process library settings, applied inside every worker (never left at a library default).
+
+    A spawned worker owns its process, so nothing is restored there. A caller that shares its process with other code
+    (the `InlinePool` double, a test) uses `scoped_process`, which puts every restorable setting back."""
+    _apply(settings)
+
+
+def _apply(settings: DecodeSettings) -> int | None:
+    """`configure_process` body; returns OpenCV's thread count before it was set to 1 (None: OpenCV not in use)."""
     Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
     ImageFile.LOAD_TRUNCATED_IMAGES = False
     warnings.simplefilter("ignore", Image.DecompressionBombWarning)
@@ -82,7 +94,119 @@ def configure_process(settings: DecodeSettings) -> None:
         # module sets it before that import and REFUSES (`OpenCVLimitError`) when `cv2` was loaded earlier without it
         # (docs/note/N125), never running unguarded.
         cv2 = load_opencv(opencv_pixel_limit(settings.max_image_pixels), enforce=True)
+        before: int = cv2.getNumThreads()
         cv2.setNumThreads(1)  # the pool already uses one process per core
+        return before
+    return None
+
+
+# artifact-bound: the format name `pillow_heif.register_heif_opener` registers in Pillow's tables
+# (pillow_heif/as_plugin.py: `HeifImageFile.format`)
+_HEIF = "HEIF"
+_HeifEntries = tuple[bool, bool, bool, bool, bool, frozenset[str]]
+
+
+def _heif_entries() -> _HeifEntries:
+    """Which of Pillow's registry tables hold the HEIF opener (id list, open, mime, save, save-all) and its extensions."""
+    return (
+        _HEIF in Image.ID,
+        _HEIF in Image.OPEN,
+        _HEIF in Image.MIME,
+        _HEIF in Image.SAVE,
+        _HEIF in Image.SAVE_ALL,
+        frozenset(ext for ext, name in Image.EXTENSION.items() if name == _HEIF),
+    )
+
+
+def _forget_heif(before: _HeifEntries) -> None:
+    """Remove only the HEIF entries that were absent in `before`. Never a whole-table restore: Pillow's lazy `init()`
+    adds other plugins to the same tables and marks itself done, so a rewound table would stop them opening."""
+    was_id, was_open, was_mime, was_save, was_save_all, was_ext = before
+    if not was_id and _HEIF in Image.ID:
+        Image.ID.remove(_HEIF)
+    for table, was in (
+        (Image.OPEN, was_open),
+        (Image.MIME, was_mime),
+        (Image.SAVE, was_save),
+        (Image.SAVE_ALL, was_save_all),
+    ):
+        if not was:
+            table.pop(_HEIF, None)
+    for ext in [e for e, name in Image.EXTENSION.items() if name == _HEIF and e not in was_ext]:
+        del Image.EXTENSION[ext]
+
+
+@dataclass(slots=True)
+class _Baseline:
+    """What the process held before the first open scope applied the decode settings."""
+
+    limit: int | None
+    truncated: bool
+    heif: _HeifEntries
+    warnings_scope: warnings.catch_warnings
+    threads: int | None = None  # OpenCV's thread count before it was first set to 1
+
+
+# Scopes are shared, not stacked: threads or tests may open and close them in any order (two `InlinePool`s alive at once),
+# so the baseline is taken by the first scope to open and put back by the last one to close.
+_SCOPE_LOCK = threading.Lock()
+_scope_depth = 0
+_baseline: _Baseline | None = None
+
+
+def _open_scope(settings: DecodeSettings) -> None:
+    global _scope_depth, _baseline
+    with _SCOPE_LOCK:
+        if _scope_depth == 0:
+            cm = warnings.catch_warnings()  # puts the filter list back when the last scope closes
+            cm.__enter__()
+            _baseline = _Baseline(
+                Image.MAX_IMAGE_PIXELS, ImageFile.LOAD_TRUNCATED_IMAGES, _heif_entries(), cm
+            )
+        _scope_depth += 1
+        try:
+            threads = _apply(settings)
+        except BaseException:
+            _close_scope_locked()
+            raise
+        if _baseline is not None and _baseline.threads is None:
+            _baseline.threads = threads
+
+
+def _close_scope() -> None:
+    with _SCOPE_LOCK:
+        _close_scope_locked()
+
+
+def _close_scope_locked() -> None:
+    global _scope_depth, _baseline
+    _scope_depth -= 1
+    if _scope_depth > 0 or _baseline is None:
+        return
+    base, _baseline = _baseline, None
+    try:
+        if base.threads is not None and "cv2" in sys.modules:
+            sys.modules["cv2"].setNumThreads(base.threads)
+        _forget_heif(base.heif)
+        Image.MAX_IMAGE_PIXELS, ImageFile.LOAD_TRUNCATED_IMAGES = base.limit, base.truncated
+    finally:
+        base.warnings_scope.__exit__(None, None, None)
+
+
+@contextmanager
+def scoped_process(settings: DecodeSettings) -> Iterator[None]:
+    """`configure_process` for a caller that shares its process: when the last open scope closes, Pillow's pixel limit,
+    its truncation switch, the warning filters, the HEIF opener (when a scope added it) and OpenCV's thread count are
+    what they were before the first one opened. Scopes may close in any order; while several are open, the settings of
+    the latest one to open apply.
+
+    Not restorable, and left alone on purpose: the `cv2` import and `OPENCV_IO_MAX_IMAGE_PIXELS` (OpenCV reads it once
+    at import and an import cannot be undone, docs/note/N125; `opencv_guard` refuses a mismatched limit instead)."""
+    _open_scope(settings)
+    try:
+        yield
+    finally:
+        _close_scope()
 
 
 def decode_pixels(im: Image.Image) -> Image.Image:

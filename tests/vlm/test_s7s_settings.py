@@ -38,6 +38,7 @@ def test_s7s_the_ready_profile_loads_with_the_stage_values(root: Path) -> None:
         ("vlm.keyword_verification.p_min", 0.9, lambda s: s.keyword_p_min == 0.9),
         ("vlm.image_max_side", 1024, lambda s: s.vlm.image_max_side == 1024),
         ("vlm.image_max_side", 512, lambda s: s.vlm.image_max_side == 512),
+        ("integrity.max_image_pixels", 333000, lambda s: s.vlm.max_image_pixels == 333000),
         (
             "input.sources",
             [{"id": "z", "root": "elsewhere", "mode": "folder"}],
@@ -103,6 +104,8 @@ def test_s7s_an_unset_call_budget_refuses_the_stage(root: Path) -> None:
         ("vlm.keyword_verification.form", "both"),
         ("vlm.image_max_side", 0),
         ("vlm.image_max_side", 1.5),
+        ("integrity.max_image_pixels", 0),
+        ("integrity.max_image_pixels", True),
         ("input.sources", []),
         ("input.sources", [{"id": "a", "mode": "folder"}]),  # no root
     ],

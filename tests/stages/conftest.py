@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, settings
 
+from curation.decode import DecodeSettings
+from curation.decode.analyse import scoped_process
 from curation.decode.opencv_guard import load_opencv, opencv_pixel_limit
 from curation.storage import Storage
-from stage_helpers import MAX_IMAGE_PIXELS, open_store
+from stage_helpers import MAX_IMAGE_PIXELS, ConfigureProcess, open_store
 
 settings.register_profile(
     "ci",
@@ -39,6 +42,18 @@ def pytest_configure(config: pytest.Config) -> None:
     loads it, and this hook leaves it alone)."""
     if not config.getoption("--hypothesis-profile", default=None):
         settings.load_profile("ci")
+
+
+@pytest.fixture
+def configure_process() -> Iterator[ConfigureProcess]:
+    """`analyse.configure_process` for an in-process test, undone at the end of the test (`scoped_process`): the
+    decode pass's Pillow settings must not outlive the test that applied them (T-PIL)."""
+    with ExitStack() as stack:
+
+        def apply(settings: DecodeSettings) -> None:
+            stack.enter_context(scoped_process(settings))
+
+        yield apply
 
 
 @pytest.fixture
