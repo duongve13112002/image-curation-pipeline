@@ -18,10 +18,6 @@ from curation.vlm.transport import READ_BACKSTOP_FACTOR
 from profile_helpers import LINUX_TIMEOUT_MAX, largest_accepted_socket_s, patch_linux_sleep_limits
 from vlm_helpers import dict_config, make_settings
 
-# The longest sleep this machine can start, read once at collection: the same function the loader uses (it falls with the
-# clock by microseconds a second, so rows with 10 % of margin either side hold for the whole run).
-SLEEP_LIMIT = sleep_limit_s()
-
 
 def build(cfg: Any, root: Path, roles: tuple[str, ...] = ("scorer",)) -> VlmSettings:
     return VlmSettings.from_config(cfg, root, roles)
@@ -234,23 +230,28 @@ def test_vlm_settings_a_wait_no_sleep_can_take_is_refused_at_load(
             build(cfg, root)
 
 
+# Rows hold a fixed factor of the sleep limit, never the limit itself: the limit falls with the machine's clock, so a
+# value read at collection would put a different number in every parameter id per process (xdist needs identical ids).
 @pytest.mark.parametrize(
-    ("max_retry_after_s", "ok"),
+    ("limit_factor", "max_retry_after_s", "ok"),
     [
-        (1e6, True),  # 2e6 s: inside the sleep bound of both platforms
-        (SLEEP_LIMIT / 2 * 0.9, True),  # the jitter can double the floor: 90 % of the bound loads
-        (SLEEP_LIMIT / 2 * 1.1, False),  # the doubled floor passes the bound on THIS platform
-        (1e12, False),  # refused on Windows (about 4.29e6) and Linux (about 4.6e9) alike
-        (1e300, False),
+        (None, 1e6, True),  # 2e6 s: inside the sleep bound of both platforms
+        (0.45, None, True),  # the jitter can double the floor: 90 % of the bound loads
+        (0.55, None, False),  # the doubled floor passes the bound on THIS platform
+        (None, 1e12, False),  # refused on Windows (about 4.29e6) and Linux (about 4.6e9) alike
+        (None, 1e300, False),
     ],
 )
 def test_vlm_settings_a_retry_after_floor_no_sleep_can_take_is_refused_at_load(
-    root: Path, max_retry_after_s: float, ok: bool
+    root: Path, limit_factor: float | None, max_retry_after_s: float | None, ok: bool
 ) -> None:
     """F4: the `Retry-After` floor (`retries.max_retry_after_s`) is part of the longest wait, not only the backoff.
     The sleep limit differs by platform and falls with the machine's clock (`waits.sleep_limit_s`, N139), so the
     boundary rows are written in terms of it, with 10 % either side; the same profile can load on one platform and be
     refused on another (`_check_longest_wait`)."""
+    if limit_factor is not None:
+        max_retry_after_s = sleep_limit_s() * limit_factor  # read here, in the test body
+    assert max_retry_after_s is not None
     cfg = dict_config(root).set("vlm.backends.main.retries.max_retry_after_s", max_retry_after_s)
     if ok:
         assert build(cfg, root).backends["main"].max_retry_after_s == max_retry_after_s
@@ -271,14 +272,17 @@ def test_vlm_settings_a_retry_after_floor_no_sleep_can_take_is_refused_at_load(
         (1.0, 10**400, False),  # an integer too large for a float: refused, not an OverflowError
         # the `+ 1` of `pause_s * (max_tries + 1)` (T-012c item 5): five factors, not four, so 4.5 and 5.5 fall
         # on either side of the bound only when the settle wait counts the extra pause
-        (SLEEP_LIMIT / 5.5, 4, True),
-        (SLEEP_LIMIT / 4.5, 4, False),
+        # a string row is a divisor of the sleep limit, resolved in the test body (see the note above the earlier list)
+        ("5.5", 4, True),
+        ("4.5", 4, False),
     ],
 )
 def test_vlm_settings_a_settle_wait_no_sleep_can_take_is_refused_at_load(
-    root: Path, pause_s: float, max_tries: int, ok: bool
+    root: Path, pause_s: float | str, max_tries: int, ok: bool
 ) -> None:
     """The settle wait `pause_s * (max_tries + 1)` is a wait like the retry waits and is checked the same way."""
+    if isinstance(pause_s, str):
+        pause_s = sleep_limit_s() / float(pause_s)
     cfg = dict_config(root)
     cfg.set("vlm.backends.main.admission.pause_s", pause_s)
     cfg.set("vlm.backends.main.admission.max_tries", max_tries)
