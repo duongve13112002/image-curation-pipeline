@@ -97,15 +97,14 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("deployment.**", ("GUIDE",)),
     ReadRule("pvc.**", ("GUIDE",)),
     # input
-    ReadRule(
-        "input.sources[].root", ("S0", "S1", "S7")
-    ),  # S7 reads the representative's original (decision 89)
-    ReadRule("input.sources[].id", ("S0", "S2", "S3", "S5", "S6", "S8", "S9")),
-    ReadRule("input.sources[].mode", ("S0", "S3", "S5", "S6", "S8", "S9")),
-    ReadRule("input.sources[].concept_csv", ("S0", "S3")),
+    # S7 reads the representative's original (decision 89); APPLY acts on the originals and never on concept files
+    ReadRule("input.sources[].root", ("S0", "S1", "S7", "APPLY")),
+    ReadRule("input.sources[].id", ("S0", "S2", "S3", "S5", "S6", "S8", "S9", "APPLY")),
+    ReadRule("input.sources[].mode", ("S0", "S3", "S5", "S6", "S8", "S9", "APPLY")),
+    ReadRule("input.sources[].concept_csv", ("S0", "S3", "APPLY")),
     # G (ground-truth builder, docs/stages/G-ground-truth.md) reads concept files and keywords the way S3 does
-    ReadRule("input.folder_mode.concept_text_file.**", ("S0", "S3", "G")),
-    ReadRule("input.folder_mode.concept_csv.**", ("S0", "S3", "G")),
+    ReadRule("input.folder_mode.concept_text_file.**", ("S0", "S3", "G", "APPLY")),
+    ReadRule("input.folder_mode.concept_csv.**", ("S0", "S3", "G", "APPLY")),
     ReadRule("input.folder_mode.keyword_separator", ("S3", "G")),
     ReadRule("input.folder_mode.keyword_compare.**", ("S3", "S8", "G")),
     ReadRule("input.folder_mode.csv_match.**", ("S3",)),
@@ -244,9 +243,10 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("decision.vlm_absent_p_max", ("S8",)),
     ReadRule("decision.run.workers", ("S8",)),
     ReadRule("export.untagged_folder", ("S9", "APPLY")),
-    ReadRule("export.format", ("S9",)),
-    ReadRule("export.extra_columns", ("S9",)),
-    ReadRule("export.remove.**", ("S9",)),
+    # APPLY compares the S9 stage hash (the whole export block) with `exports/latest.json` (T-013b check b)
+    ReadRule("export.format", ("S9", "APPLY")),
+    ReadRule("export.extra_columns", ("S9", "APPLY")),
+    ReadRule("export.remove.**", ("S9", "APPLY")),
     ReadRule("apply.**", ("APPLY",)),
     ReadRule("ground_truth.**", ("G", "FIT")),
     # T-022a: the fit mode's own block, and the provenance of the values it wrote (checked by every mode at load)

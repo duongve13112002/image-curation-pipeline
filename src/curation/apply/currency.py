@@ -1,0 +1,183 @@
+"""Is the manifest the current S9 export of the current profile? (T-013b Q1, PM decision pending user review.)
+
+(a) the manifest bytes have the size and sha256 that `exports/latest.json` lists for the source;
+(b) `latest.json`'s stage hash is the S9 stage hash of the current profile's export block;
+(c) the committed `export/all` state names the attempt, stage hash and input digest of `latest.json`;
+(d) when the caller passes the S8 settings and inputs, the current committed `decisions` shards hash to
+    `latest.json`'s input digest (`committed_shards` + `input_digest`, the functions S9 itself uses).
+Delete mode refuses to run without (d). The manifest is read only through `curation.export.read_manifest`.
+
+The manifest's `config_hash` is the hash of the whole profile of the S8 run that wrote each decision, so it changes
+with any key (an `apply.*` key included) and a manifest can hold decisions of several S8 runs after a partial rerun;
+its distinct values are reported, not compared (deviation from the Step 0 wording, docs/implementation-notes.md).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import pyarrow as pa
+
+from curation.decision import DecisionInputs, DecisionNotRun, DecisionSettings
+from curation.decision.run import committed_shards
+from curation.export import LATEST_KEY, read_manifest
+from curation.export.errors import ManifestError
+from curation.export.run import LATEST_LAYOUT, SHARD, STAGE, input_digest
+from curation.storage import Storage
+
+from .errors import ApplyRefused
+from .settings import ApplySettings
+
+_REBUILD = "rerun `decide` (S9) and plan again"
+
+
+@dataclass(frozen=True, slots=True)
+class S8Check:
+    """What check (d) needs: the settings and inputs of the S8 run, as the composition root builds them."""
+
+    settings: DecisionSettings
+    inputs: DecisionInputs
+
+
+@dataclass(slots=True)
+class CurrentExport:
+    latest: Mapping[str, Any]
+    manifests: dict[str, pa.Table]  # by source id, in source order
+    manifest_sha256: dict[str, str]
+    checks: dict[str, str] = field(default_factory=dict)
+    config_hashes: dict[str, list[str]] = field(default_factory=dict)
+    run_ids: dict[str, list[str]] = field(default_factory=dict)
+
+
+def _read_latest(store: Storage) -> Mapping[str, Any]:
+    if store.stat(LATEST_KEY) is None:
+        raise ApplyRefused(f"no {LATEST_KEY} under the data root: no S9 export exists; run `decide` first")
+    try:
+        doc = json.loads(store.backend.read(LATEST_KEY))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ApplyRefused(f"{LATEST_KEY} cannot be parsed ({exc}); {_REBUILD}") from exc
+    if not isinstance(doc, dict) or doc.get("layout") != LATEST_LAYOUT:
+        raise ApplyRefused(f"{LATEST_KEY} is not layout {LATEST_LAYOUT}; {_REBUILD}")
+    return doc
+
+
+def check_current(
+    store: Storage,
+    settings: ApplySettings,
+    *,
+    source_ids: Sequence[str] | None = None,
+    manifest_bytes: bytes | None = None,
+    s8: S8Check | None = None,
+) -> CurrentExport:
+    """Run checks (a) to (d) and read the manifests through the S9 reader. `manifest_bytes` (a file the user named)
+    must be byte-equal to the manifest `latest.json` lists for one source; it then selects that source."""
+    latest = _read_latest(store)
+    checks: dict[str, str] = {}
+    if latest.get("stage_hash") != settings.export.stage_hash:
+        raise ApplyRefused(
+            "the export block of the profile changed since S9 built the published manifests "
+            f"(latest.json stage hash {latest.get('stage_hash')!r}, profile {settings.export.stage_hash!r}); {_REBUILD}"
+        )
+    checks["b_export_stage_hash"] = "passed"
+    state = store.read_state(STAGE, SHARD)
+    if state is None or (state.attempt_id, state.stage_hash, state.input_digest) != (
+        latest.get("attempt_id"),
+        latest.get("stage_hash"),
+        latest.get("input_digest"),
+    ):
+        raise ApplyRefused(
+            f"{LATEST_KEY} does not name the committed S9 shard ({STAGE}/{SHARD}); a newer or interrupted S9 run "
+            f"left them apart; {_REBUILD}"
+        )
+    checks["c_committed_shard"] = "passed"
+    if s8 is not None:
+        try:
+            digest = input_digest(committed_shards(store, s8.settings, s8.inputs))
+        except DecisionNotRun as exc:
+            raise ApplyRefused(f"the S8 decisions are not current ({exc}); {_REBUILD}") from exc
+        if digest != latest.get("input_digest"):
+            raise ApplyRefused(
+                f"the current S8 decisions are not the ones S9 published (input digest {digest!r}, latest.json "
+                f"{latest.get('input_digest')!r}); {_REBUILD}"
+            )
+        checks["d_decisions_current"] = "passed"
+    else:
+        if settings.remove_mode == "delete":
+            raise ApplyRefused(
+                "apply.remove_mode is delete, which needs check (d): the caller must pass the S8 settings and inputs "
+                "so the decisions are proven current before any file is deleted"
+            )
+        checks["d_decisions_current"] = "not_run: the caller passed no S8 settings and inputs"
+    manifests_doc = latest.get("manifests")
+    files_doc = latest.get("files")
+    if not isinstance(manifests_doc, Mapping) or not isinstance(files_doc, Mapping):
+        raise ApplyRefused(f"{LATEST_KEY} lists no manifests; {_REBUILD}")
+    wanted = _select(manifests_doc, files_doc, settings, source_ids, manifest_bytes)
+    out = CurrentExport(latest=latest, manifests={}, manifest_sha256={}, checks=checks)
+    for sid in wanted:
+        key = str(manifests_doc[sid])
+        entry = files_doc.get(key)
+        data = store.backend.read(key) if store.stat(key) is not None else None
+        if not isinstance(entry, Mapping) or data is None:
+            raise ApplyRefused(f"the manifest {key} of source {sid!r} is missing; {_REBUILD}")
+        sha = hashlib.sha256(data).hexdigest()
+        if len(data) != entry.get("size") or sha != entry.get("sha256"):
+            raise ApplyRefused(
+                f"the manifest {key} of source {sid!r} is not the published one (size or sha256 differ from "
+                f"{LATEST_KEY}); {_REBUILD}"
+            )
+        try:
+            table = read_manifest(data, name=key)
+        except ManifestError as exc:
+            raise ApplyRefused(str(exc)) from exc
+        if "content_id" not in table.column_names:
+            raise ApplyRefused(
+                f"the manifest {key} has no content_id column, which the apply script needs to see a source that "
+                "changed after the manifest was written: add content_id to export.extra_columns and rerun `decide`"
+            )
+        out.manifests[sid] = table
+        out.manifest_sha256[sid] = "sha256:" + sha
+        for col, sink in (("config_hash", out.config_hashes), ("run_id", out.run_ids)):
+            if col in table.column_names:
+                sink[sid] = sorted({str(v) for v in table[col].to_pylist()})
+    checks["a_manifest_bytes"] = "passed"
+    return out
+
+
+def _select(
+    manifests: Mapping[str, Any],
+    files: Mapping[str, Any],
+    settings: ApplySettings,
+    source_ids: Sequence[str] | None,
+    manifest_bytes: bytes | None,
+) -> list[str]:
+    if manifest_bytes is not None:
+        sha = hashlib.sha256(manifest_bytes).hexdigest()
+        hits = [
+            sid
+            for sid, key in manifests.items()
+            if isinstance(files.get(key), Mapping) and files[key].get("sha256") == sha
+        ]
+        if not hits:
+            raise ApplyRefused(
+                f"the given manifest is not one of the manifests {LATEST_KEY} publishes (stale or altered); {_REBUILD}"
+            )
+        chosen = hits[:1]
+        if source_ids and chosen[0] not in source_ids:
+            raise ApplyRefused(
+                f"the given manifest belongs to source {chosen[0]!r}, not to {list(source_ids)}"
+            )
+    elif source_ids:
+        missing = [s for s in source_ids if s not in manifests]
+        if missing:
+            raise ApplyRefused(f"{LATEST_KEY} has no manifest for source(s) {missing}")
+        chosen = list(dict.fromkeys(source_ids))
+    else:
+        chosen = sorted(manifests)
+    for sid in chosen:
+        settings.source(sid)  # refuses a source the profile does not configure
+    return chosen

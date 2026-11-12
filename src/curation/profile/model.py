@@ -781,6 +781,8 @@ def build_profile_spec() -> Obj:
             workers=Union(options=(enum("auto"), integer(min=1))),
             journal=Str(kind="data_path"),
             unsafe_char_replacement=Str(kind="filename"),
+            # T-013b: file operations per worker task and per journal segment (resource bound)
+            chunk_ops=integer(min=1),
         ),
         ground_truth=obj(
             gold_source=obj(

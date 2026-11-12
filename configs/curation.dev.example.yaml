@@ -120,3 +120,4 @@ vlm:
 apply:
   output_root: data/apply-output
   quarantine_root: data/quarantine
+  chunk_ops: 1000                        # resource bound (example value, PM decision pending user review)
