@@ -264,6 +264,45 @@ Checks on the final bytes: `ruff check`, `ruff format --check`, `eol_check`, `my
 
 Noticed, not done: the 3-handle difference the reviewer left unattributed in round 3 (284 -> 287 in two success-path probes) is explained by the reference cycle found here (a handle count taken while an error's frames were still alive); the `Job.close` cycle is fixed and asserted. I did not re-run the reviewer's probes.
 
+### Fix round 5 (QA of 2026-11-13 on `a7f63a9`: F7, Codex P2 / Sonnet P3, taken as P2; review `.tmp/r013c/review.md` "F7", `.tmp/r013c2/review.md`) — done, F7 only, the last counted round (decision 170)
+
+Root cause (S31). The recorded `scratch` was VALIDATED as a `PurePosixPath` (a backslash and `D:` are ordinary characters there, so `prefix/D:\x\run-a\1-1-<token>` is a relative path with two-plus components, no `..`) and USED through `Path.joinpath` of the platform that runs, which on Windows reads the same text as separators and a drive: a component with a drive or a root resets the join, so the project root was discarded and a matching marker let recovery delete a folder outside the project, with no warning. Validation and use disagreed because the check and the join interpret the string by different path flavours, and no check was made on the RESULT (the docstring and `docs/execution.md` promised the boundary; nothing enforced it).
+
+Class audit: every place that turns a recorded or configured string into a path that is later deleted, moved or written.
+
+| Site | String source | Interpreted by | Result |
+| --- | --- | --- | --- |
+| `_release_scratch` (delete) | durable record (`scratch`) | validated as POSIX, joined as the host flavour | **defect fixed (F7)** |
+| `_attempt` job folder (create, write, delete in `finally`) | `work_dir` (validated at load by `_work_dir`: resolved with the host `Path`, `is_relative_to(project root)`, so validation and use share one flavour), `run_id` (`review_prefix`: letters, digits, `-`, `_`, `.`, not leading `.`: no separator, drive or colon), `<n>-<k>` (ints), token (hex) | host `Path` only | held; the recorded text is built here as `job.relative_to(root.resolve()).as_posix()` and only read back by the fixed site |
+| files in the job folder (`sheet<suffix>`, `prompt.txt`, `stdout.txt`, `stderr.txt`, `tmp`) | constants, and the suffix of a storage key (`Path(key).suffix`, which cannot hold a separator) | host `Path` | held |
+| `process.run_child` files | paths the runner passes (inside the job folder) | host `Path` | held |
+| `stop_recorded` | PID and creation time from the record (numbers, not paths) | OS | held |
+| prompt and schema reads (`prompt_id`, `verdict_schema`) | profile strings | host `Path`, read only | not a deletion or write; out of scope, noted for the follow-up |
+
+Fix (one, in `run.py`). New `recorded_parts(text)`: refuses the text when EITHER `PurePosixPath` or `PureWindowsPath` sees an absolute path, a drive, a root or `..`, and refuses a component that is empty, `.`, holds a backslash, or is a drive or rooted form under `PureWindowsPath` (`D:`, `D:x`, `\x`). `_release_scratch` uses it (a refusal keeps the folder and reports a warning), and, independently of that grammar, requires `root.joinpath(*parts).is_relative_to(root)` before anything else and `path.resolve().is_relative_to(root)` before the marker is read and the tree deleted. The attempt, marker, token, plain-folder and no-link checks are unchanged. No other behaviour added; no profile key, schema or default changed (audit rows unchanged; no new literal).
+
+Pre-mortem of the new code: how it could break a valid case, and the test that shows it holds.
+
+| Possible failure | Why it could happen | Test |
+| --- | --- | --- |
+| A legitimate relative path with spaces or dots refused | component rules too strict | `test_a_valid_recorded_path_is_still_released...[dotted and spaced names]` (`my jobs.v1/run-a/<n>-<k>-<token>` is released) |
+| A relative project root fails the containment check | `root` is made absolute by `resolve()` from the current directory; the record is project-relative | `[relative root]` (`chdir`, `project_root=Path("p")`: released) |
+| A project root reached through a link | the join is made on the resolved root, so it holds; a link INSIDE the recorded path is still refused | `[root through a link]` (symlink, or junction where symlinks are refused: released); the existing `test_a_recorded_folder_that_is_a_link_is_not_followed` still refuses an inner link |
+| Case differences on Windows | `is_relative_to` and equality are case-insensitive for `WindowsPath`; `resolve()` returns the true case | `[other case]` (Windows; skipped elsewhere, where paths are case-sensitive and the same text is the same path) |
+| A legitimate Linux folder name that holds `:` or `\` is refused | `a:b` reads as a drive-relative path on Windows; a backslash is a separator there | accepted as the price of one rule on both platforms: the folder is KEPT and reported, never deleted (cases `a drive-relative first component`, `backslash separators`); the runner itself creates names from `work_dir` segments only, so it is a user-chosen `work_dir` containing `:` or `\` that cannot be recovered by the runner; stated, to the follow-up if wanted |
+| An already-written `scratch` with `//` or `./` | `PurePosixPath` normalises them | accepted as the same relative path; the name and marker checks still hold |
+
+Tests. Failing on `a7f63a9` (7 of 75 in `test_rvw_run.py`, the new tests against its `run.py`): `test_a_recorded_windows_absolute_component_never_deletes_outside_the_project` (Codex's form: `prefix/<absolute Windows path>`; Windows only, where the join discards the root), `test_the_joined_and_the_resolved_path_must_both_lie_inside_the_project` (Sonnet's form: the grammar is bypassed by a labelled double, the boundary check alone must refuse), and five cases of the refusal table (`a drive component`, `a bare drive component`, `a drive-relative first component`, `a rooted component`, `a rooted text`). Passing before and after: the valid cases above, `backslash separators`. 
+
+Mutants (changed lines, one at a time, `test_rvw_run.py`): S1 the Windows reading of the text is not checked: SURVIVED, an equivalent mutant (the component rule already refuses every backslash, drive and root form, so the second flavour only repeats it; kept because the brief asks for the rule under either flavour); S2 the components are not checked: KILLED (`a bare drive component`); S3 the joined path is not required to stay in the project: KILLED (the boundary test). The resolved-path check cannot be reached by any case that passes the plain-folder check (a link is refused first), so it is a second wall and has no mutant.
+
+Checks on the final bytes: `ruff check`, `ruff format --check`, `eol_check`, `mypy` host and `--platform linux`, the profile schema drift check clean; `tests/review` + `tests/profile/test_t012p3_profile.py` + `test_t013c_profile.py` (the two other test files that import `curation.review`; the rest are in `tests/review`) through `test_slot.py`, `-n 2`, once: 396 passed, 3 skipped. Class sets: `tests/profile/test_config_key_effect.py` exists but does not import the changed module and no profile key changed (not applicable); `test_evidence_hash_scopes` and `test_json_depth` are not present in this tree. The configs sweep and digest-pin suites were not run: nothing in `configs/` or a pinned file changed. `not_run`: Linux paths (CI only: on Linux the Windows-form case runs as a refusal test, the Windows-only reproduction is skipped), real agent CLIs, GPU. Docs: `docs/execution.md` sentence updated.
+
+- **Current status:** F7 fixed in the worktree, uncommitted; F5, F6 closed by both reviewers in round 4. Open for the follow-up (PM list): the marker as a plain file (P3), the single `int(duplicate.value or 0)` residual, read-only `prompt_id`/`verdict_schema` path strings.
+- **What was already done:** `recorded_parts`, the two containment checks, 17 new test cases, three mutants, the class audit, the pre-mortem.
+- **What the next agent must do:** commit and push (orchestrator); a delta re-review needs only `run.py` (`recorded_parts`, `_release_scratch`) and the new tests in `test_rvw_run.py`.
+- **What must not be repeated:** validating a recorded string on one path flavour and using it on another; deleting on a path whose containment was not checked on the joined result.
+
 ## Handoff (updated after Fix round 4)
 
 - **Fix round 4:** F5 (ownership committed only after the registration succeeds, registration failures and job set-up release at once) and F6 (scratch location and ownership marker recorded; recovery deletes only the proven recorded tree; pre-create `rmtree` removed) fixed in one attempt, with the class sweeps above; delta re-review should cover `winjob.py` (`spawn`, `_owned`, `Job.__init__`, `close`), `run.py` (`_attempt`, `_release_scratch`) and the new tests; Linux paths run in CI only.

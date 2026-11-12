@@ -838,6 +838,13 @@ def test_a_changed_work_dir_neither_redirects_the_deletion_nor_spares_the_record
         ("a token that is not the folder's", {"scratch_token": "ffffffffffffffff"}, True),
         ("a location that is a single name", {"scratch": f"1-1-{TOKEN}"}, True),
         ("a location that is not text", {"scratch": ["work"]}, True),
+        # review round 5, F7: strings a POSIX reading accepts and a Windows reading turns into another place
+        ("backslash separators", {"scratch": "work\\run-a\\1-1-" + TOKEN}, True),
+        ("a drive component", {"scratch": "work/D:\\x/run-a/1-1-" + TOKEN}, True),
+        ("a bare drive component", {"scratch": "work/D:/run-a/1-1-" + TOKEN}, True),
+        ("a drive-relative first component", {"scratch": "C:work/run-a/1-1-" + TOKEN}, True),
+        ("a rooted component", {"scratch": "work/\\run-a/1-1-" + TOKEN}, True),
+        ("a rooted text", {"scratch": "\\work/run-a/1-1-" + TOKEN}, True),
     ],
 )
 def test_a_scratch_folder_that_the_record_does_not_prove_is_left_in_place_and_reported(
@@ -852,6 +859,85 @@ def test_a_scratch_folder_that_the_record_does_not_prove_is_left_in_place_and_re
     assert report.recovered == ["attempt 1-1: unrecorded"], label
     assert dead.exists() and decoy.exists(), label  # never deleted on a guess
     assert len(report.warnings) == 1 and "scratch left in place" in report.warnings[0], label
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="the joined absolute path is how Windows reads the record"
+)
+def test_a_recorded_windows_absolute_component_never_deletes_outside_the_project(root: Path) -> None:
+    """Review round 5, F7 (Codex form): `prefix/<absolute Windows path>` is a relative path to POSIX and an absolute one to
+    Windows, where the join discarded the project root and a matching marker let recovery delete a folder outside it."""
+    store, w = prepared(root, batch_size=2)
+    victim = root.parent / "victim" / "run-a" / f"1-1-{TOKEN}"
+    (victim / "tmp").mkdir(parents=True)
+    (victim / ".scratch-owner.json").write_text(
+        json.dumps({"run_id": "run-a", "attempt": "1-1", "token": TOKEN}), encoding="utf-8"
+    )
+    dead = interrupted_attempt(store, root, scratch=f"prefix/{victim}")
+    report = resume(store, w, root)
+    assert victim.exists() and (victim / "tmp").exists() and dead.exists()
+    assert len(report.warnings) == 1 and "scratch left in place" in report.warnings[0]
+
+
+def test_the_joined_and_the_resolved_path_must_both_lie_inside_the_project(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 5, F7 (Sonnet form): the boundary is checked on its own, whatever the text grammar let through. The
+    grammar is bypassed here (a labelled double returns the components of an absolute path)."""
+    outside = root.parent / "victim" / "run-a" / f"1-1-{TOKEN}"
+    (outside / "tmp").mkdir(parents=True)
+    (outside / ".scratch-owner.json").write_text(
+        json.dumps({"run_id": "run-a", "attempt": "1-1", "token": TOKEN}), encoding="utf-8"
+    )
+    store, w = prepared(root, batch_size=2)
+    interrupted_attempt(store, root)
+    monkeypatch.setattr("curation.review.run.recorded_parts", lambda text: outside.parts)
+    report = resume(store, w, root)
+    assert (outside / "tmp").exists()
+    assert len(report.warnings) == 1 and "leaves the project root" in report.warnings[0]
+
+
+def link_to(target: Path, link: Path) -> None:
+    """TEST SETUP: a symlink, or a directory junction where the host refuses symlinks; skips when neither can be made."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            pytest.skip("this host cannot create a symbolic link")
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+        if made.returncode != 0:
+            pytest.skip("this host can create neither a symbolic link nor a junction")
+
+
+def resume_at(store: Storage, w: MemInputs, root: Path, project_root: Path) -> RunReport:
+    a = agents(root, {"A": provider("A", "ok", root / "c.log", call_budget=5)})
+    return run_review(store, D, a, w, "run-a", project_root=project_root, now=lambda: FIXED)
+
+
+@pytest.mark.parametrize(
+    "how", ["relative root", "root through a link", "other case", "dotted and spaced names"]
+)
+def test_a_valid_recorded_path_is_still_released_whatever_way_the_project_root_is_named(
+    root: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Pre-mortem of the new check: it must not refuse the legitimate cases."""
+    store, w = prepared(root, batch_size=2)
+    project(root)
+    work = "my jobs.v1" if how == "dotted and spaced names" else "work"
+    dead = interrupted_attempt(store, root, work=work)
+    given = root
+    if how == "relative root":
+        monkeypatch.chdir(root.parent)
+        given = Path(root.name)
+    elif how == "root through a link":
+        given = root.parent / "root-link"
+        link_to(root, given)
+    elif how == "other case":
+        if sys.platform != "win32":
+            pytest.skip("paths are case-sensitive here")
+        given = Path(str(root).swapcase())
+    report = resume_at(store, w, root, given)
+    assert not dead.exists() and not report.warnings, how
 
 
 @pytest.mark.parametrize(

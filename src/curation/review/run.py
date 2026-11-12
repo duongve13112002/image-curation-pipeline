@@ -33,7 +33,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import pyarrow as pa
@@ -165,6 +165,25 @@ def load_attempts(store: Storage, prefix: str) -> dict[tuple[int, int], _Attempt
         if a.started is None:
             raise ReviewRunError(f"{folder}: attempt {n}-{k} has records but no `started` record")
     return found
+
+
+def recorded_parts(text: str) -> tuple[str, ...] | None:
+    """The components of a recorded project-relative path, or None when the text is not one on EVERY platform. The record is
+    written on one machine and may be read on another, and `Path` interprets a string by the platform that runs: a
+    `PurePosixPath` check alone accepted `prefix/D:\\x\\run-a\\1-1-<token>` (a plain relative path to POSIX) which Windows
+    joins as an absolute path that discards the project root (review round 4, F7). So the text is refused when either
+    flavour sees a drive, a root or `..`, and a component is refused when it is empty, `.`, holds a backslash or is a
+    drive or rooted form (`D:`, `D:x`, `\\x`)."""
+    for flavour in (PurePosixPath, PureWindowsPath):
+        path = flavour(text)
+        if path.is_absolute() or path.drive or path.root or ".." in path.parts:
+            return None
+    parts = PurePosixPath(text).parts
+    for part in parts:
+        windows = PureWindowsPath(part)
+        if part in ("", ".") or "\\" in part or windows.drive or windows.root:
+            return None
+    return parts
 
 
 def _now() -> datetime:
@@ -311,7 +330,8 @@ class _Runner:
     def _release_scratch(self, a: _Attempt) -> str | None:
         """Delete the scratch tree that the interrupted attempt itself created and recorded; None when it is gone, else the
         reason it was left. Nothing is derived from the current profile: the path is the record's (a changed `work_dir` cannot
-        redirect it), it must still lie inside the project root, be the plain folder the record names (no link on the way),
+        redirect it), it must be a relative path on every platform (`recorded_parts`), the joined and the resolved path must
+        both lie inside the project root, it must be the plain folder the record names (no link on the way),
         and carry the marker the attempt wrote when it created the folder. Anything else is left alone and reported."""
         assert a.started is not None
         record = a.started
@@ -320,17 +340,23 @@ class _Runner:
         scratch, token = record.get("scratch"), record.get("scratch_token")
         if not (isinstance(scratch, str) and isinstance(token, str) and token):
             return "its started record holds no valid scratch location"
-        relative = PurePosixPath(scratch)
-        if relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 2:
+        parts = recorded_parts(scratch)
+        if parts is None or len(parts) < 2:
             return f"the recorded location {scratch!r} is not a project-relative path"
         root = self.project_root.resolve()
-        path = root.joinpath(*relative.parts)
+        path = root.joinpath(*parts)
+        # independent of the grammar above: the join itself must stay inside the project
+        if not path.is_relative_to(root):
+            return f"the recorded location {scratch!r} leaves the project root"
         if path.name != f"{a.number}-{a.k}-{token}" or path.parent.name != self.run_id:
             return f"the recorded location {scratch!r} does not name this attempt"
         if not os.path.lexists(path):
             return None  # nothing left to release
         if path.is_symlink() or path.resolve() != path or not path.is_dir():
             return f"{scratch!r} is not the plain folder the attempt created (a link or a file)"
+        # a link in the way was refused above; this is the boundary itself
+        if not path.resolve().is_relative_to(root):
+            return f"{scratch!r} resolves outside the project root"
         marker = path / SCRATCH_MARKER
         try:
             found = json.loads(marker.read_text(encoding="utf-8"))
