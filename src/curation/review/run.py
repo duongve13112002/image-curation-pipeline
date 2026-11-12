@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -32,7 +33,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pyarrow as pa
@@ -51,6 +52,15 @@ RECORD = re.compile(
     r"attempt-([0-9]+)-([0-9]+)-(started|child|done)\.json"
 )  # protocol-bound: the record file names
 DISPATCH = "dispatch"  # protocol-bound: the folder of the records under `review/<run_id>/`
+RECORD_VERSION = (
+    2  # protocol-bound: version of the `started` record (2 adds `scratch` and `scratch_token`; absent = 1)
+)
+SCRATCH_MARKER = (
+    ".scratch-owner.json"  # protocol-bound: the file an attempt writes first in the folder it created
+)
+SCRATCH_TOKEN_BYTES = (
+    8  # protocol-bound: random bytes in a scratch folder name (a uniqueness token, not a deployment choice)
+)
 SCHEMAS = ("contracts", "schemas")  # artifact-bound: where the repository keeps its JSON Schemas
 PROMPTS = "prompts"  # artifact-bound: where the repository keeps its runtime prompts
 _TOKEN = re.compile(
@@ -292,9 +302,44 @@ class _Runner:
             a.number, a.k, {"outcome": INTERRUPTED, "child": status, "at": self.now().isoformat()}
         )
         # the scratch folder of the dead call (a sheet copy, the prompt, the captured output) was kept for this recovery
-        # and nothing else would ever remove it; the child is gone, so it is released now
-        shutil.rmtree(self.ags.work_dir / self.run_id / f"{a.number}-{a.k}", ignore_errors=True)
+        # and nothing else would ever remove it; the child is gone, so it is released now, but only if the record proves it
+        leftover = self._release_scratch(a)
+        if leftover is not None:
+            self.report.warnings.append(f"attempt {a.number}-{a.k}: scratch left in place: {leftover}")
         self.report.recovered.append(f"attempt {a.number}-{a.k}: {status}")
+
+    def _release_scratch(self, a: _Attempt) -> str | None:
+        """Delete the scratch tree that the interrupted attempt itself created and recorded; None when it is gone, else the
+        reason it was left. Nothing is derived from the current profile: the path is the record's (a changed `work_dir` cannot
+        redirect it), it must still lie inside the project root, be the plain folder the record names (no link on the way),
+        and carry the marker the attempt wrote when it created the folder. Anything else is left alone and reported."""
+        assert a.started is not None
+        record = a.started
+        if record.get("record_version") != RECORD_VERSION:
+            return "its started record predates the scratch record (nothing is deleted on a guess)"
+        scratch, token = record.get("scratch"), record.get("scratch_token")
+        if not (isinstance(scratch, str) and isinstance(token, str) and token):
+            return "its started record holds no valid scratch location"
+        relative = PurePosixPath(scratch)
+        if relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 2:
+            return f"the recorded location {scratch!r} is not a project-relative path"
+        root = self.project_root.resolve()
+        path = root.joinpath(*relative.parts)
+        if path.name != f"{a.number}-{a.k}-{token}" or path.parent.name != self.run_id:
+            return f"the recorded location {scratch!r} does not name this attempt"
+        if not os.path.lexists(path):
+            return None  # nothing left to release
+        if path.is_symlink() or path.resolve() != path or not path.is_dir():
+            return f"{scratch!r} is not the plain folder the attempt created (a link or a file)"
+        marker = path / SCRATCH_MARKER
+        try:
+            found = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return f"{scratch!r} carries no readable ownership marker"
+        if found != {"run_id": self.run_id, "attempt": f"{a.number}-{a.k}", "token": token}:
+            return f"the ownership marker of {scratch!r} names another attempt"
+        shutil.rmtree(path, ignore_errors=True)
+        return f"{scratch!r} could not be removed completely" if os.path.lexists(path) else None
 
     # ---- records -------------------------------------------------------------------------------------------------
     def _record_key(self, n: int, k: int, kind: str) -> str:
@@ -399,19 +444,31 @@ class _Runner:
     def _attempt(self, p: ProviderSettings, batch: _Batch, k: int) -> tuple[str, str]:
         """One CLI call for one batch: (`answered`, "") or (`failed`, code). Writes its records and leaves no child running."""
         n = batch.number
+        token = secrets.token_hex(
+            SCRATCH_TOKEN_BYTES
+        )  # makes the folder name new: nothing earlier can own it
+        job = self.ags.work_dir / self.run_id / f"{n}-{k}-{token}"
         started = {
+            "record_version": RECORD_VERSION,
             "provider": p.name,
             "agent": p.agent,
             "config_hash": self.ags.config_hash,
             "prompt_sha256": self.prompt_sha,
             "started_at": self.now().isoformat(),
+            "scratch": job.relative_to(self.project_root.resolve()).as_posix(),
+            "scratch_token": token,
         }
         self._put_record(n, k, "started", started)
-        job = self.ags.work_dir / self.run_id / f"{n}-{k}"
-        shutil.rmtree(job, ignore_errors=True)
-        (job / "tmp").mkdir(parents=True)
         keep_job = False
+        created = False  # True once THIS call made the folder: only then may it be deleted
         try:
+            job.parent.mkdir(parents=True, exist_ok=True)
+            job.mkdir()  # exclusive: an existing path is an error, never adopted or emptied
+            created = True
+            (job / SCRATCH_MARKER).write_text(
+                json.dumps({"run_id": self.run_id, "attempt": f"{n}-{k}", "token": token}), encoding="utf-8"
+            )
+            (job / "tmp").mkdir()
             sheet_key = str(batch.table["sheet_file"][0].as_py())
             sheet = job / f"sheet{Path(sheet_key).suffix}"
             sheet.write_bytes(self.store.backend.read(sheet_key))
@@ -477,7 +534,7 @@ class _Runner:
             self._write_done(n, k, done)
             return (ANSWERED, "") if outcome == ANSWERED else ("failed", outcome)
         finally:
-            if not keep_job:  # a child that may still run keeps its working folder
+            if created and not keep_job:  # a child that may still run keeps its working folder
                 shutil.rmtree(job, ignore_errors=True)
 
     def _prompt(self, batch: _Batch, sheet: Path) -> str:

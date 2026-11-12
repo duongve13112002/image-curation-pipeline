@@ -5,12 +5,14 @@ agent CLI."""
 from __future__ import annotations
 
 import contextlib
+import gc
 import importlib
 import os
 import signal
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -568,6 +570,131 @@ def test_a_failure_after_the_process_was_created_closes_its_handles_and_the_job_
     for _ in range(4):
         result = call(tmp_path, SLEEP, timeout_s=5)
         assert result.outcome == SPAWN_FAILED and "injected after the creation" in (result.error or "")
+    assert native_handles() == before
+
+
+class RefusingList(list[Any]):
+    """TEST DOUBLE: a list that cannot grow (a labelled allocation failure at the registration of a child)."""
+
+    def append(self, item: Any) -> None:
+        raise MemoryError("labelled list allocation failure while registering the child")
+
+
+@pytest.mark.skipif(not WINDOWS, reason="native Windows handles")
+def test_a_failure_to_register_the_created_child_keeps_the_guard_responsible_for_its_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 4, F5: the guard skipped the process handle as soon as a `_WinChild` existed, but the job holds the child
+    only once the append succeeded: a failing append leaked one process handle per call (284 -> 287 in the reviewer's probe)."""
+    winjob = winjob_module()
+    original = winjob.Job.__init__
+
+    def refusing(self: Any) -> None:
+        original(self)
+        self._children = RefusingList()
+
+    call(tmp_path, SLEEP, timeout_s=5)
+    before = native_handles()
+    monkeypatch.setattr(winjob.Job, "__init__", refusing)
+    for _ in range(4):
+        with pytest.raises(MemoryError):
+            call(tmp_path, SLEEP, timeout_s=5)
+    monkeypatch.undo()
+    assert native_handles() == before
+    assert (
+        call(tmp_path, SLEEP, timeout_s=0.5).outcome == TIMEOUT
+    )  # the success path still keeps its handle until the close
+
+
+@pytest.mark.skipif(not WINDOWS, reason="native Windows handles")
+@pytest.mark.parametrize("position", [1, 2, 3, 4, 5])
+def test_a_failure_of_the_registration_itself_releases_the_resource_just_acquired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, position: int
+) -> None:
+    """Review round 4, sweep (a): between an acquisition and the guard that releases it there is the registration; when that
+    fails (positions: the three stream duplicates, the attribute list, the process guard) the resource is released at once."""
+    winjob = winjob_module()
+
+    class FailingStack(contextlib.ExitStack):
+        """TEST DOUBLE: the `position`th registration of each stack raises (a labelled allocation failure)."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._registered = 0
+
+        def callback(self, callback: Any, /, *args: Any, **kwds: Any) -> Any:
+            self._registered += 1
+            if self._registered == position:
+                raise MemoryError("labelled allocation failure while registering a release")
+            return super().callback(callback, *args, **kwds)
+
+    call(tmp_path, SLEEP, timeout_s=5)
+    before = native_handles()
+    monkeypatch.setattr(
+        winjob, "contextlib", types.SimpleNamespace(ExitStack=FailingStack, suppress=contextlib.suppress)
+    )
+    for _ in range(4):
+        with pytest.raises(MemoryError):
+            call(tmp_path, SLEEP, timeout_s=5)
+    monkeypatch.undo()
+    assert native_handles() == before
+
+
+@pytest.mark.skipif(not WINDOWS, reason="native Windows handles")
+def test_a_failure_while_the_job_is_being_set_up_closes_the_job_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    winjob = winjob_module()
+
+    def refusing() -> Any:
+        raise MemoryError("labelled allocation failure after the job object exists")
+
+    call(tmp_path, SLEEP, timeout_s=5)
+    before = native_handles()
+    monkeypatch.setattr(winjob, "_ExtendedLimits", refusing)
+    for _ in range(4):
+        with pytest.raises(MemoryError):
+            call(tmp_path, SLEEP, timeout_s=5)
+    monkeypatch.undo()
+    assert native_handles() == before
+
+
+@pytest.mark.skipif(not WINDOWS, reason="native Windows handles")
+def test_closing_the_job_closes_every_child_even_when_one_close_fails(tmp_path: Path) -> None:
+    winjob = winjob_module()
+
+    def cycle() -> None:
+        job = winjob.Job()
+        children = []
+        with (
+            (tmp_path / "in").open("wb") as stdin,
+            (tmp_path / "out").open("wb") as out,
+            (tmp_path / "err").open("wb") as err,
+        ):
+            for _ in range(3):
+                children.append(job.spawn(SLEEP, cwd=tmp_path, env=None, stdin=stdin, stdout=out, stderr=err))
+            real_close = children[1].close
+
+            def failing() -> None:
+                real_close()
+                raise OSError("injected: this child's close failed")
+
+            children[1].close = failing
+            try:
+                with pytest.raises(OSError, match="injected"):
+                    job.close()
+            finally:
+                del children[
+                    1
+                ].close  # the double's own reference cycle (child <-> closure) must not outlive the test
+        assert job._job is None and all(c._h is None for c in children) and job._children == []
+
+    cycle()
+    gc.collect()
+    before = native_handles()
+    for _ in range(3):
+        cycle()
+    # the error that leaves `Job.close` must not sit in a reference cycle that keeps the frames (and what they hold) alive
     assert native_handles() == before
 
 

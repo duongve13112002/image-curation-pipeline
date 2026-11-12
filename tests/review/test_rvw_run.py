@@ -705,7 +705,13 @@ def test_the_child_gets_its_own_temp_folders_inside_the_job_folder(root: Path) -
     line = next(entry for entry in called(log) if entry.startswith("ENV "))
     seen = line.removeprefix("ENV ").split("|")
     assert len(seen) == 3 and len(set(seen)) == 1 and seen[0] != ""
-    assert Path(seen[0]).parts[-4:] == ("work", "run-a", "1-1", "tmp")
+    job = Path(seen[0]).parent
+    assert job.parts[-3] == "work" and job.parts[-2] == "run-a" and job.name.startswith("1-1-")
+    assert Path(seen[0]).name == "tmp"
+    started = load_attempts(store, PREFIX)[(1, 1)].started
+    assert started is not None  # the record names the folder the attempt made, before it exists
+    assert started["scratch"] == job.relative_to(root.resolve()).as_posix()
+    assert job.name == f"1-1-{started['scratch_token']}" and started["record_version"] == 2
     assert os.path.normcase(seen[0]) != os.path.normcase(os.environ.get("TEMP", os.environ.get("TMPDIR", "")))
 
 
@@ -754,24 +760,192 @@ def test_a_cmd_shim_that_gets_the_prompt_by_file_runs_and_its_arguments_arrive_w
 # ---- review round 3: the scratch folder of a dead call ---------------------------------------------------------------------
 
 
+TOKEN = "0123456789abcdef"
+
+
+def interrupted_attempt(
+    store: Storage, root: Path, *, work: str = "work", marker: bool = True, **over: Any
+) -> Path:
+    """TEST SETUP: what an interrupted attempt 1-1 left behind: its `started` record (version 2, naming its scratch folder)
+    and the folder with the ownership marker the attempt writes first. `over` replaces record fields."""
+    name = f"1-1-{TOKEN}"
+    dead = root / work / "run-a" / name
+    (dead / "tmp").mkdir(parents=True)
+    (dead / "stdout.txt").write_text("left behind", encoding="utf-8")
+    if marker:
+        (dead / ".scratch-owner.json").write_text(
+            json.dumps({"run_id": "run-a", "attempt": "1-1", "token": TOKEN}), encoding="utf-8"
+        )
+    record: dict[str, Any] = {
+        "record_version": 2,
+        "provider": "A",
+        "agent": "A",
+        "config_hash": agents(root, {"A": provider("A", "ok", root / "c.log")}).config_hash,
+        "started_at": "x",
+        "scratch": f"{work}/run-a/{name}",
+        "scratch_token": TOKEN,
+    }
+    record.update(over)
+    writer = store.open_writer(f"{PREFIX}/dispatch/attempt-1-1-started.json")
+    writer.write(json.dumps(record).encode())
+    writer.commit()
+    return dead
+
+
+def resume(store: Storage, w: MemInputs, root: Path, **over: Any) -> RunReport:
+    return go(store, w, root, {"A": provider("A", "ok", root / "c.log", call_budget=5)}, **over)
+
+
 def test_the_scratch_folder_of_a_recovered_attempt_is_removed_and_no_other_is_touched(root: Path) -> None:
     """The folder (sheet copy, prompt, captured output) is kept while a child may still run; once the next run has stopped
     the recorded child nothing else would ever remove it."""
     store, w = prepared(root, batch_size=2)
-    log = root / "c.log"
-    a = agents(root, {"A": provider("A", "ok", log, call_budget=5)})
-    started = {"provider": "A", "agent": "A", "config_hash": a.config_hash, "started_at": "x"}
-    writer = store.open_writer(f"{PREFIX}/dispatch/attempt-1-1-started.json")
-    writer.write(json.dumps(started).encode())
-    writer.commit()
-    dead = root / "work" / "run-a" / "1-1"
-    (dead / "tmp").mkdir(parents=True)
-    (dead / "stdout.txt").write_text("left behind", encoding="utf-8")
+    dead = interrupted_attempt(store, root)
     stranger = root / "work" / "run-a" / "9-9"
     stranger.mkdir(parents=True)
-    report = go(store, w, root, {"A": provider("A", "ok", log, call_budget=5)})
+    report = resume(store, w, root)
     assert report.recovered == ["attempt 1-1: unrecorded"] and report.answered == [1]
-    assert not dead.exists() and stranger.exists()
+    assert not dead.exists() and stranger.exists() and not report.warnings
+
+
+def test_a_changed_work_dir_neither_redirects_the_deletion_nor_spares_the_recorded_folder(root: Path) -> None:
+    """Review round 4, F6: the path came from the CURRENT profile, so after a `work_dir` change the resume deleted a same-name
+    tree under the new root (not the attempt's) and left the original one."""
+    store, w = prepared(root, batch_size=2)
+    dead = interrupted_attempt(store, root, work="old-jobs")
+    unowned = (
+        root / "new-jobs" / "run-a" / f"1-1-{TOKEN}"
+    )  # the very name the old attempt used, under the new root
+    (unowned / "mine").mkdir(parents=True)
+    plain = root / "new-jobs" / "run-a" / "1-1"
+    plain.mkdir()
+    report = resume(store, w, root, work_dir="new-jobs")
+    assert report.recovered == ["attempt 1-1: unrecorded"]
+    assert not dead.exists()  # the recorded tree, proved by its marker, is released
+    assert (unowned / "mine").exists() and plain.exists()  # nothing derived from the new profile was deleted
+
+
+@pytest.mark.parametrize(
+    ("label", "over", "marker"),
+    [
+        ("an older record without a scratch location", {"record_version": 1}, True),
+        ("no version at all", {"record_version": None}, True),
+        ("no marker in the folder", {}, False),
+        ("a location outside the project", {"scratch": "../elsewhere/run-a/1-1-" + TOKEN}, True),
+        ("an absolute location", {"scratch": "/abs/run-a/1-1-" + TOKEN}, True),
+        ("a location that names another attempt", {"scratch": "work/run-a/2-1-" + TOKEN}, True),
+        ("a location of another run", {"scratch": "work/run-b/1-1-" + TOKEN}, True),
+        ("a token that is not the folder's", {"scratch_token": "ffffffffffffffff"}, True),
+        ("a location that is a single name", {"scratch": f"1-1-{TOKEN}"}, True),
+        ("a location that is not text", {"scratch": ["work"]}, True),
+    ],
+)
+def test_a_scratch_folder_that_the_record_does_not_prove_is_left_in_place_and_reported(
+    root: Path, label: str, over: dict[str, Any], marker: bool
+) -> None:
+    store, w = prepared(root, batch_size=2)
+    dead = interrupted_attempt(store, root, marker=marker, **over)
+    decoy = root / "work" / "run-b" / f"1-1-{TOKEN}"
+    (decoy / "tmp").mkdir(parents=True)
+    (decoy / ".scratch-owner.json").write_text("{}", encoding="utf-8")
+    report = resume(store, w, root)
+    assert report.recovered == ["attempt 1-1: unrecorded"], label
+    assert dead.exists() and decoy.exists(), label  # never deleted on a guess
+    assert len(report.warnings) == 1 and "scratch left in place" in report.warnings[0], label
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"run_id": "run-a", "attempt": "9-9", "token": TOKEN}),
+        json.dumps({"run_id": "run-z", "attempt": "1-1", "token": TOKEN}),
+        json.dumps({"run_id": "run-a", "attempt": "1-1", "token": "ffffffffffffffff"}),
+        "{not json",
+    ],
+)
+def test_a_marker_that_names_another_attempt_or_cannot_be_read_keeps_the_folder(
+    root: Path, text: str
+) -> None:
+    store, w = prepared(root, batch_size=2)
+    dead = interrupted_attempt(store, root)
+    (dead / ".scratch-owner.json").write_text(text, encoding="utf-8")
+    report = resume(store, w, root)
+    assert dead.exists() and len(report.warnings) == 1
+
+
+def test_a_recorded_folder_that_is_a_link_is_not_followed(root: Path) -> None:
+    store, w = prepared(root, batch_size=2)
+    target = root / "elsewhere"
+    (target / "keep").mkdir(parents=True)
+    (target / ".scratch-owner.json").write_text(
+        json.dumps({"run_id": "run-a", "attempt": "1-1", "token": TOKEN}), encoding="utf-8"
+    )
+    link = root / "work" / "run-a" / f"1-1-{TOKEN}"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            pytest.skip("this host cannot create a symbolic link")
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+        if made.returncode != 0:  # a directory junction needs no privilege on Windows
+            pytest.skip("this host can create neither a symbolic link nor a junction")
+    interrupted_attempt_record_only(store, root)
+    report = resume(store, w, root)
+    assert (target / "keep").exists() and link.exists()
+    assert (
+        len(report.warnings) == 1 and "not the plain folder" in report.warnings[0]
+    )  # refused by the check, not by luck
+
+
+def interrupted_attempt_record_only(store: Storage, root: Path) -> None:
+    """TEST SETUP: the `started` record of attempt 1-1 for the default scratch name, without creating any folder."""
+    record = {
+        "record_version": 2,
+        "provider": "A",
+        "agent": "A",
+        "config_hash": agents(root, {"A": provider("A", "ok", root / "c.log")}).config_hash,
+        "started_at": "x",
+        "scratch": f"work/run-a/1-1-{TOKEN}",
+        "scratch_token": TOKEN,
+    }
+    writer = store.open_writer(f"{PREFIX}/dispatch/attempt-1-1-started.json")
+    writer.write(json.dumps(record).encode())
+    writer.commit()
+
+
+def test_a_folder_that_is_already_gone_is_not_a_leftover(root: Path) -> None:
+    store, w = prepared(root, batch_size=2)
+    interrupted_attempt_record_only(store, root)
+    report = resume(store, w, root)
+    assert report.recovered == ["attempt 1-1: unrecorded"] and not report.warnings
+
+
+def test_a_new_call_never_deletes_or_adopts_a_folder_it_did_not_create(root: Path) -> None:
+    """Review round 4, sweep (b): the call used to `rmtree` its `<work_dir>/<run>/<n>-<k>` path before creating it."""
+    store, w = prepared(root, batch_size=2)
+    foreign = root / "work" / "run-a" / "1-1"
+    foreign.mkdir(parents=True)
+    (foreign / "theirs.txt").write_text("not the runner's", encoding="utf-8")
+    report = resume(store, w, root)
+    assert report.answered == [1]
+    assert (foreign / "theirs.txt").read_text(encoding="utf-8") == "not the runner's"
+    assert sorted(p.name for p in (root / "work" / "run-a").iterdir()) == ["1-1"]  # its own folders are gone
+
+
+def test_a_folder_that_exists_under_the_name_of_a_new_call_is_refused_and_survives(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The name is exclusive: an existing path (a token collision, or a planted folder) is an error, never adopted, emptied or
+    removed by the failed call's own cleanup."""
+    monkeypatch.setattr("curation.review.run.secrets.token_hex", lambda nbytes: TOKEN)
+    store, w = prepared(root, batch_size=2)
+    planted = root / "work" / "run-a" / f"1-1-{TOKEN}"
+    planted.mkdir(parents=True)
+    (planted / "theirs.txt").write_text("not the runner's", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        resume(store, w, root)
+    assert (planted / "theirs.txt").read_text(encoding="utf-8") == "not the runner's"
 
 
 # ---- start-up refusals and the cross-family report ------------------------------------------------------------------

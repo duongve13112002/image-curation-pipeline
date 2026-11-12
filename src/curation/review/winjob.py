@@ -18,7 +18,7 @@ if sys.platform == "win32":
     import math
     import msvcrt
     import subprocess
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from ctypes import wintypes
     from pathlib import Path
     from typing import IO, Any
@@ -244,6 +244,15 @@ if sys.platform == "win32":
             parts.append(f"{name}={value}\0")
         return ctypes.create_string_buffer(("".join(parts) + "\0").encode("utf-16-le") + b"\0\0")
 
+    def _owned(release: contextlib.ExitStack, undo: Callable[..., Any], *args: Any) -> None:
+        """Register `undo(*args)` with `release`; when the registration itself fails (an allocation failure), run it now, so no
+        resource is left between its acquisition and the guard that releases it."""
+        try:
+            release.callback(undo, *args)
+        except BaseException:
+            undo(*args)
+            raise
+
     class Job:
         """A job object that ends every process in it when its last handle closes (the launcher's death included)."""
 
@@ -252,16 +261,21 @@ if sys.platform == "win32":
             handle = self._k.CreateJobObjectW(None, None)
             if not handle:
                 raise ContainmentError(f"CreateJobObject failed (error {ctypes.get_last_error()})")
-            limits = _ExtendedLimits()
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE  # no breakaway flag
-            if not self._k.SetInformationJobObject(
-                handle, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
-            ):
-                error = ctypes.get_last_error()
+            try:  # until `self._job` holds the handle, this block is the only owner of it
+                limits = _ExtendedLimits()
+                limits.BasicLimitInformation.LimitFlags = (
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE  # no breakaway flag
+                )
+                if not self._k.SetInformationJobObject(
+                    handle, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+                ):
+                    error = ctypes.get_last_error()
+                    raise ContainmentError(f"SetInformationJobObject failed (error {error})")
+                self._children: list[_WinChild] = []
+                self._job: int | None = handle
+            except BaseException:
                 self._k.CloseHandle(handle)
-                raise ContainmentError(f"SetInformationJobObject failed (error {error})")
-            self._job: int | None = handle
-            self._children: list[_WinChild] = []
+                raise
 
         def _inheritable(self, stream: IO[bytes], release: contextlib.ExitStack) -> int:
             """A duplicate of the stream's OS handle that the child may inherit (the original stays non-inheritable). The
@@ -274,7 +288,7 @@ if sys.platform == "win32":
             ):
                 raise OSError(f"DuplicateHandle failed (error {ctypes.get_last_error()})")
             handle = int(duplicate.value or 0)
-            release.callback(self._k.CloseHandle, handle)
+            _owned(release, self._k.CloseHandle, handle)
             return handle
 
         def spawn(
@@ -297,17 +311,23 @@ if sys.platform == "win32":
             environment = None if env is None else _environment_block(env)
             k = self._k
             child: _WinChild | None = None
+            registered = False  # True only once the job's own list holds the child: the hand-over is complete
             created = _ProcessInformation()
             with (
                 contextlib.ExitStack() as release
             ):  # every native resource is registered the moment it is acquired
 
                 def drop_unowned() -> None:
-                    """The handles of a created process that no `_WinChild` owns (the thread handle never is)."""
+                    """The handles of a created process the job does not own yet (the thread handle never is owned). Until the
+                    child is registered this guard is responsible for the process handle, whether or not a `_WinChild` was built
+                    around it (`close` is idempotent)."""
                     if created.hThread:
                         k.CloseHandle(created.hThread)
-                    if child is None and created.hProcess:
-                        k.CloseHandle(created.hProcess)
+                    if not registered:
+                        if child is not None:
+                            child.close()
+                        elif created.hProcess:
+                            k.CloseHandle(created.hProcess)
 
                 inherited: list[int] = []
                 for stream in (stdin, stdout, stderr):
@@ -319,7 +339,7 @@ if sys.platform == "win32":
                     raise OSError(
                         f"InitializeProcThreadAttributeList failed (error {ctypes.get_last_error()})"
                     )
-                release.callback(k.DeleteProcThreadAttributeList, attributes)
+                _owned(release, k.DeleteProcThreadAttributeList, attributes)
                 jobs = (wintypes.HANDLE * 1)(self._job)
                 if not k.UpdateProcThreadAttribute(
                     attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, ctypes.sizeof(jobs), None, None
@@ -345,7 +365,7 @@ if sys.platform == "win32":
                     inherited
                 )
                 info.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
-                release.callback(drop_unowned)  # before the call: it fills `created`, whatever happens next
+                _owned(release, drop_unowned)  # before the call: it fills `created`, whatever happens next
                 if not k.CreateProcessW(
                     None,
                     command,
@@ -361,6 +381,9 @@ if sys.platform == "win32":
                     raise ctypes.WinError(ctypes.get_last_error())
                 child = _WinChild(k, created.hProcess, int(created.dwProcessId), argv)
                 self._children.append(child)
+                registered = (
+                    True  # committed only after the append: from here `Job.close` owns the process handle
+                )
             return child
 
         def active(self) -> int | None:
@@ -393,8 +416,24 @@ if sys.platform == "win32":
 
         def close(self) -> None:
             """Close the job, then every child handle; a failure of one step never skips the others."""
-            children, self._children = self._children, []
-            with contextlib.ExitStack() as release:
-                for child in children:
-                    release.callback(child.close)
-                release.callback(self._close_job)  # last registered, first run
+            errors: list[Exception] = []
+            try:
+                self._close_job()
+            except Exception as exc:
+                errors.append(exc)
+            # a child leaves the list only as it is closed: no step can drop one unclosed
+            while self._children:
+                child = self._children.pop()
+                try:
+                    child.close()
+                except Exception as exc:
+                    errors.append(exc)
+            if errors:
+                first = errors[0]
+                # the traceback holds this frame: a local that still held the error would make a reference cycle, and
+                # whatever the frames reference would then live until the next garbage collection
+                del errors
+                try:
+                    raise first
+                finally:
+                    del first
