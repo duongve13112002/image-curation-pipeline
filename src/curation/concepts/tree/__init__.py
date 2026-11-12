@@ -20,6 +20,7 @@ from .reader import (
     read_pairs,
     read_relations,
     read_verdicts,
+    read_verdicts_checked,
 )
 from .relations import Decision, invert, oriented
 from .review import ImportReport, export_review, import_verdicts
@@ -53,5 +54,6 @@ __all__ = [
     "read_pairs",
     "read_relations",
     "read_verdicts",
+    "read_verdicts_checked",
     "run_concept_tree",
 ]

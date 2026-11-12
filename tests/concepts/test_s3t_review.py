@@ -4,16 +4,17 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from s3t_helpers import Rig, labeler, make_rig, run_s3, shown
 
 from c_helpers import Project, build_project
-from curation.concepts import ConceptsInputError, ConceptsStale
+from curation.concepts import ConceptsInputError
 from curation.concepts.tree import (
     RelationGraph,
     TreeReport,
@@ -24,13 +25,15 @@ from curation.concepts.tree import (
     invert,
     open_tree,
     read_verdicts,
+    read_verdicts_checked,
     run_concept_tree,
 )
 from curation.concepts.tree.plan import verdicts_shard_id
-from curation.concepts.tree.relations import STAGE_VERDICTS, VERDICTS_SCHEMA
-from curation.concepts.tree.review import VERDICT_COLUMNS, review_prefix
+from curation.concepts.tree.relations import STAGE_VERDICTS, UNSURE, VERDICTS_SCHEMA
+from curation.concepts.tree.review import JUDGES, VERDICT_COLUMNS, review_prefix
 from curation.storage.tables import write_parquet
 from doubles import Reply, openai_reply
+from s3t_helpers import RELATIONS, Rig, labeler, make_rig, run_s3, shown
 
 ALL: dict[str, Any] = {"neighbors": 7}  # every other concept is a neighbour: all 28 pairs are asked
 
@@ -370,8 +373,10 @@ def test_verdicts_written_for_other_concept_text_are_never_applied(rig: Rig) -> 
     )
     import_verdicts(rig.p.store, inputs, chain.src, "run-tree")
     changed = dataclasses.replace(chain.src, digest="sha256:other-text")  # the concepts' text changed since
-    with pytest.raises(ConceptsStale, match="other concept text"):
-        read_verdicts(rig.p.store, inputs, changed)
+    table, stale = read_verdicts_checked(rig.p.store, inputs, changed)
+    assert table.num_rows == 0 and stale == batch.num_rows  # read as none, and the count is told
+    assert read_verdicts(rig.p.store, inputs, changed).num_rows == 0
+    assert read_verdicts_checked(rig.p.store, inputs, chain.src)[1] == 0  # the current text: nothing is stale
     key = f"{review_prefix('run-tree', 'main')}/batch-1.parquet"
     old = pq.read_table(pa.BufferReader(rig.p.store.backend.read(key)))
     stale = old.set_column(
@@ -400,3 +405,113 @@ def test_the_judge_writes_the_documented_columns_and_the_import_adds_the_binding
         "batch_id",
     ]
     assert VERDICTS_SCHEMA.names == [*VERDICT_COLUMNS, "run_id", "inputs_digest", "stage_hash"]
+
+
+SCHEMA_FILE = (
+    Path(__file__).resolve().parents[2] / "contracts" / "schemas" / "concept_relation_verdict.v0.schema.json"
+)
+
+
+def test_a_file_the_importer_accepts_satisfies_the_published_schema_and_a_row_it_refuses_does_not(
+    rig: Rig,
+) -> None:
+    schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    assert schema["required"] == list(VERDICT_COLUMNS) and set(schema["properties"]) == set(VERDICT_COLUMNS)
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["verdict"]["enum"] == [*RELATIONS, UNSURE]  # the importer's allowed set
+    assert schema["properties"]["source"]["enum"] == list(JUDGES)
+    validator = jsonschema.Draft202012Validator(schema)
+    with_cycle(rig)
+    report, inputs = run(rig)
+    chain = open_tree(rig.p.store, inputs, "main")
+    (batch,) = batch_tables(rig, report.sources["main"].review_batches)
+    rows = [
+        verdict(r["a"], r["b"], v, s, reason=reason)
+        for r, (v, s, reason) in zip(
+            batch.to_pylist(),
+            [("sibling", "agent", None), ("unsure", "user", "no idea"), ("same", "agent", "x")],
+            strict=True,
+        )
+    ]
+    key = write_verdicts(rig, inputs, "run-tree", 1, rows)
+    written = pq.read_table(pa.BufferReader(rig.p.store.backend.read(key))).to_pylist()
+    for row in written:
+        validator.validate(row)  # what the importer will accept, the schema accepts
+    imported = import_verdicts(rig.p.store, inputs, chain.src, "run-tree")
+    assert imported.committed and imported.files == [key] and imported.n_unsure == 1
+    for bad in (
+        {**written[0], "verdict": "friend"},
+        {**written[0], "source": "model"},
+        {**written[0], "extra": 1},
+    ):
+        assert not validator.is_valid(bad)  # and what the importer refuses, the schema refuses
+    rig.p.store.delete(key)
+    write_verdicts(rig, inputs, "run-tree", 1, [verdict(written[0]["a"], written[0]["b"], "friend")])
+    with pytest.raises(ConceptsInputError, match="is not one of"):
+        import_verdicts(rig.p.store, inputs, chain.src, "run-tree")
+
+
+def edit_cats(rig: Rig) -> str:
+    """Change one keyword of the cats folder, rerun S3, and return the concept's new shown text."""
+    (rig.p.root / "in" / "cats" / "info.txt").write_bytes(
+        "﻿Cats | Kitties | cats\r\nSmall domestic cats.\r\n".encode()
+    )
+    run_s3(rig.p)
+    return "Cats | Kitties"
+
+
+def cycle_through(rig: Rig, cats: str) -> None:
+    infos = rig.infos(rig.inputs(**ALL))
+    rig.double.default = labeler(
+        table_for(infos, {(cats, DOGS): "parent", (DOGS, NEKO): "parent", (NEKO, cats): "parent"})
+    )
+
+
+def test_an_edit_of_the_concept_text_after_an_import_does_not_strand_the_stage(rig: Rig) -> None:
+    with_cycle(rig)
+    report, inputs = run(rig)
+    chain = open_tree(rig.p.store, inputs, "main")
+    (batch,) = batch_tables(rig, report.sources["main"].review_batches)
+    write_verdicts(
+        rig, inputs, "run-tree", 1, [verdict(r["a"], r["b"], "sibling") for r in batch.to_pylist()]
+    )
+    assert import_verdicts(rig.p.store, inputs, chain.src, "run-tree").committed
+    cycle_through(
+        rig, edit_cats(rig)
+    )  # the text of one concept changed: the held verdicts are for other text
+    report2, inputs2 = run(rig, run_id="run-2")  # raised ConceptsStale at the end of the stage before
+    rep2 = report2.sources["main"]
+    assert rep2.stopped is None and not report2.stopped
+    assert any("3 held verdict rows" in n and "not applied" in n for n in rep2.notes)
+    assert (
+        len(rep2.contradictions) == 1 and len(rep2.review_batches) == 1
+    )  # the new cycle goes to review again
+    chain2 = open_tree(rig.p.store, inputs2, "main")
+    assert read_verdicts_checked(rig.p.store, inputs2, chain2.src)[1] == 3
+    again = import_verdicts(
+        rig.p.store, inputs2, chain2.src, "run-2"
+    )  # no new file: the stale shard is replaced
+    assert again.committed and again.n_new == 0 and "dropped" in again.notes[0]
+    table, stale = read_verdicts_checked(rig.p.store, inputs2, chain2.src)
+    assert table.num_rows == 0 and stale == 0
+    (batch2,) = batch_tables(rig, rep2.review_batches)
+    write_verdicts(rig, inputs2, "run-2", 1, [verdict(r["a"], r["b"], "sibling") for r in batch2.to_pylist()])
+    assert import_verdicts(rig.p.store, inputs2, chain2.src, "run-2").n_new == 3
+    decisions = effective_relations(rig.p.store, inputs2, chain2)
+    assert {d.source for d in decisions.values()} == {"model", "agent"}
+    assert sum(1 for d in decisions.values() if d.source == "agent") == 3
+    assert not find_contradictions({k: d.relation for k, d in decisions.items()}, chain2.src.n_concepts)
+
+
+def test_a_batch_of_older_text_in_the_same_run_does_not_block_the_export_for_the_new_text(rig: Rig) -> None:
+    with_cycle(rig)
+    report, _ = run(rig)
+    (old_key,) = report.sources["main"].review_batches
+    cycle_through(rig, edit_cats(rig))
+    report2, inputs2 = run(rig)  # the same run id: batch-1 of the old text is still in its folder
+    (new_key,) = report2.sources["main"].review_batches
+    assert new_key != old_key and new_key.endswith("batch-2.parquet")
+    (table,) = batch_tables(rig, [new_key])
+    assert set(table["inputs_digest"].to_pylist()) == {open_tree(rig.p.store, inputs2, "main").src.digest}
+    assert table.num_rows == 3

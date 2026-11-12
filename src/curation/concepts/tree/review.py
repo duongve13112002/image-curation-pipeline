@@ -31,7 +31,15 @@ from ..plan import digest_of
 from .graph import contradicted_pairs, find_contradictions
 from .merge import labels_of, merge_decisions, settled_pairs
 from .plan import TreeInputs, review_slug, verdicts_shard_id, verdicts_stage_hash
-from .reader import TreeChain, TreeSource, read_calls, read_pairs, read_relations, read_verdicts
+from .reader import (
+    TreeChain,
+    TreeSource,
+    read_calls,
+    read_pairs,
+    read_relations,
+    read_verdicts,
+    read_verdicts_checked,
+)
 from .relations import (
     FILE_VERDICTS,
     SOURCE_AGENT,
@@ -133,7 +141,9 @@ def export_review(store: Storage, inputs: TreeInputs, chain: TreeChain, run_id: 
     already: set[tuple[int, int]] = set()
     for key in held.values():
         t = _read(store, key)
-        already.update(zip(t["a"].to_pylist(), t["b"].to_pylist(), strict=True))
+        current = set(t["inputs_digest"].to_pylist()) == {chain.src.digest}
+        if current:  # a batch for older text answers nothing now
+            already.update(zip(t["a"].to_pylist(), t["b"].to_pylist(), strict=True))
     todo = [p for p in wanted if p not in already]
     if not todo:
         return []
@@ -265,12 +275,14 @@ def import_verdicts(store: Storage, inputs: TreeInputs, src: TreeSource, run_id:
             )
         )
         report.files.append(files[n])
-    try:
-        held = read_verdicts(store, inputs, src).to_pylist()
-    except LookupError:  # stale verdicts of earlier concept text: not applied, replaced by the new ones
-        held = []
-        report.notes.append("earlier verdicts were written for other concept text and were dropped")
-    keyed = {(r["run_id"], r["batch_id"], r["a"], r["b"]): r for r in held}
+    current, stale = read_verdicts_checked(store, inputs, src)
+    if (
+        stale
+    ):  # verdicts of earlier concept text or relations: never applied, replaced here even when nothing is new
+        report.notes.append(
+            f"{stale} earlier verdict rows were written for other concept text or relations and were dropped"
+        )
+    keyed = {(r["run_id"], r["batch_id"], r["a"], r["b"]): r for r in current.to_pylist()}
     before = dict(keyed)
     for row in fresh:
         key = (row["run_id"], row["batch_id"], row["a"], row["b"])
@@ -278,7 +290,7 @@ def import_verdicts(store: Storage, inputs: TreeInputs, src: TreeSource, run_id:
             continue  # the same verdict again: nothing changes
         keyed.pop(key, None)  # a changed verdict moves to the end: the later one wins
         keyed[key] = row
-    if keyed == before:
+    if keyed == before and not stale:
         return report
     report.n_new = sum(1 for k, v in keyed.items() if before.get(k) != v)
     report.n_unsure = sum(1 for r in keyed.values() if r["verdict"] == UNSURE)

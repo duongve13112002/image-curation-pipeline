@@ -127,7 +127,7 @@ def relations_stage_hash(inputs: TreeInputs) -> str:
 
 def verdicts_stage_hash(inputs: TreeInputs) -> str:
     view = {
-        "stage": "concept_relation_verdicts",
+        "stage": "concept_verdicts",
         "relations": list(inputs.tree.relations),
         "code_version": CODE_VERSION,
     }

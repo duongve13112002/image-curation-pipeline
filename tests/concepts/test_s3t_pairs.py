@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from s3t_helpers import RELATIONS
 from test_s3t_neighbors import unit
 
 from curation.concepts.tree import invert, oriented
 from curation.concepts.tree.neighbors import NO_NODE, exact_neighbors
 from curation.concepts.tree.pairs import canonical_pairs
 from curation.concepts.tree.relations import INVERSE
+from s3t_helpers import RELATIONS
 
 
 def test_a_pair_found_from_both_sides_is_one_row_with_both_ranks() -> None:

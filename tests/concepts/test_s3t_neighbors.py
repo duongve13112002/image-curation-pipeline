@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from s3t_helpers import tree_settings
 
 from curation.concepts import ConceptsConfigError
 from curation.concepts.tree.neighbors import (
@@ -22,6 +21,7 @@ from curation.concepts.tree.neighbors import (
     exact_neighbors,
     find_neighbors,
 )
+from s3t_helpers import tree_settings
 
 
 def unit(rng: np.random.Generator, n: int, d: int = 8) -> np.ndarray:

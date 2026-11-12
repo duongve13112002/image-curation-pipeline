@@ -40,15 +40,22 @@ SOURCE_RANK: Mapping[str, int] = {SOURCE_MODEL: 0, SOURCE_AGENT: 1, SOURCE_USER:
 STATUS_OK = "ok"
 STATUS_NOT_ALLOWED = "relation_not_allowed"  # a valid answer that `concepts.tree.relations` does not allow
 STATUS_MALFORMED = "malformed_response"  # the provider's 2xx body was not the documented shape
+# A 4xx answer that belongs to this request (400, 404, 413, 422 ...), never one of the statuses that refuse the whole
+# backend (401, 402, 403): the pair is recorded as failed, goes to review, and the block commits.
+STATUS_REJECTED = "provider_rejected"
 
+# Shard stage and file names are short on purpose: a shard key is `shards/<32>/<stage>/<32>/<file>` and the Windows path
+# limit (259 characters, with a 37-character temporary suffix) is spent mostly on it (`paths.py` checks it before the
+# first request). The tables keep their contract names (contracts/README.md); the stage and the file name only say
+# which part of the shard they hold.
 STAGE_PAIRS = "concept_pairs"
 STAGE_RELATIONS = "concept_relations"
-STAGE_VERDICTS = "concept_relation_verdicts"
-FILE_PAIRS = "concept_pairs.parquet"
-FILE_RELATIONS = "concept_relations.parquet"
-FILE_CALLS = "concept_relation_calls.parquet"
-FILE_VERDICTS = "concept_relation_verdicts.parquet"
-FILE_REPORT = "concept_tree_report.json"
+STAGE_VERDICTS = "concept_verdicts"
+FILE_PAIRS = "pairs.parquet"
+FILE_RELATIONS = "relations.parquet"
+FILE_CALLS = "calls.parquet"
+FILE_VERDICTS = "verdicts.parquet"
+FILE_REPORT = "report.json"
 
 S = pa.string()
 RELATIONS_SCHEMA = pa.schema(
@@ -69,7 +76,7 @@ CALLS_SCHEMA = pa.schema(
         pa.field("b", pa.int32(), nullable=False),
         pa.field(
             "status", S, nullable=False
-        ),  # ok, refused, schema_invalid, relation_not_allowed, malformed_response
+        ),  # ok, refused, schema_invalid, relation_not_allowed, malformed_response, provider_rejected
         pa.field("relation", S),  # the parsed answer when there was one (also when it was not allowed)
         pa.field("request_hash", S),
         pa.field("scoring_mode", S),

@@ -4,14 +4,17 @@ failure handling, budget and provider stops, the contracts of the tables."""
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from s3t_helpers import Rig, labeler, make_rig, pair_of, prompt_of, run_s3, shown
 
 from c_helpers import Project, build_project, s3_values
-from curation.concepts import ConceptsInputError, ConceptsSettings, ConceptsStale
+from curation.concepts import ConceptsConfigError, ConceptsInputError, ConceptsSettings, ConceptsStale
 from curation.concepts.tree import (
     TreeInputs,
     TreeReport,
@@ -22,7 +25,9 @@ from curation.concepts.tree import (
     read_relations,
     run_concept_tree,
 )
+from curation.concepts.tree.paths import check_paths, tree_keys
 from doubles import Reply, openai_reply
+from s3t_helpers import Rig, labeler, make_rig, pair_of, prompt_of, run_s3, shown
 
 
 @pytest.fixture
@@ -207,11 +212,98 @@ def test_a_malformed_body_is_a_recorded_failure_of_that_pair_only(rig: Rig) -> N
     assert [c["status"] for c in calls if c["status"] != "ok"] == ["malformed_response"]
 
 
-def test_a_malformed_probe_answer_stops_the_stage_instead_of_labelling_the_block_unlabelled(rig: Rig) -> None:
+def test_a_malformed_probe_answer_is_that_pairs_failure_and_the_rest_of_the_block_is_sent(rig: Rig) -> None:
     rig.double.script.append(Reply(200, {"unexpected": True}))  # the first request is the capability probe
+    report = run(rig)
+    rep = report.sources["main"]
+    assert rep.stopped is None and not report.stopped and rep.n_unlabelled == 1
+    chain = open_tree(rig.p.store, rig.inputs(), "main")
+    calls = read_calls(rig.p.store, chain).to_pylist()
+    assert [c["status"] for c in calls if c["status"] != "ok"] == ["malformed_response"]
+    assert rig.double.count == len(
+        calls
+    )  # every pair was sent once: the probe pair, then the rest of its block
+    assert sum(c["probe"] for c in calls) == 1  # the next pair probed in its place
+    sent = rig.double.count
+    run(rig)
+    assert rig.double.count == sent  # a plain rerun sends nothing: the block is committed
+
+
+@pytest.mark.parametrize("probe_pair", [True, False])
+def test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_commits(
+    rig: Rig, probe_pair: bool
+) -> None:
+    base = labeler()
+    seen: dict[str, Any] = {"n": 0, "victim": None}
+    lock = threading.Lock()
+
+    def handle(rec: Any) -> Reply:
+        pair = pair_of(rec)
+        with lock:
+            seen["n"] += 1
+            if seen["n"] == (1 if probe_pair else 3):  # the first request is the capability probe, alone
+                seen["victim"] = pair
+            rejected = pair == seen["victim"]
+        if rejected:  # a deterministic answer for this text: the same on every rerun
+            return Reply(400, {"error": {"message": "prompt rejected"}})
+        return base(rec)
+
+    rig.double.default = handle
+    report = run(rig, neighbors=7)
+    rep = report.sources["main"]
+    assert rep.stopped is None and not report.stopped  # later sources would run
+    inputs = rig.inputs(neighbors=7)
+    chain = open_tree(rig.p.store, inputs, "main")
+    failed = [c for c in read_calls(rig.p.store, chain).to_pylist() if c["status"] != "ok"]
+    # the fake rejects a text pair, and two folders show the same text: every pair of that text fails, no other
+    assert failed and rep.n_unlabelled == len(failed) and rep.blocks_ran == rep.n_blocks
+    assert {c["status"] for c in failed} == {"provider_rejected"}
+    assert all("ProviderRejected" in c["error"] and "400" in c["error"] for c in failed)
+    infos = rig.infos(inputs)
+    assert {(shown(infos[c["a"]]), shown(infos[c["b"]])) for c in failed} == {seen["victim"]}
+    rows = [
+        r
+        for key in rep.review_batches
+        for r in pq.read_table(pa.BufferReader(rig.p.store.backend.read(key))).to_pylist()
+    ]
+    assert sorted((r["a"], r["b"]) for r in rows) == sorted((c["a"], c["b"]) for c in failed)
+    assert all(r["reasons"] == ["unlabelled"] and r["model_status"] == "provider_rejected" for r in rows)
+    sent = rig.double.count
+    again = run(rig, neighbors=7).sources["main"]
+    assert rig.double.count == sent and again.calls_sent == 0  # the committed block is never repaid
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_key_on_the_last_request_of_a_block_does_not_commit_the_block(
+    rig: Rig, status: int
+) -> None:
+    base = labeler()
+    seen = {"n": 0}
+    lock = threading.Lock()
+
+    def handle(rec: Any) -> Reply:
+        with lock:
+            seen["n"] += 1
+            last = (
+                seen["n"] == 5
+            )  # the fifth and last request of block 1: every other one is already answered
+        return Reply(status, {"error": {"message": "refused"}}) if last else base(rec)
+
+    rig.double.default = handle
     rep = run(rig).sources["main"]
-    assert rep.stopped is not None and "MalformedResponse" in rep.stopped
-    assert rep.blocks_ran == 0 and rig.double.count == 1  # the other requests of the block were never sent
+    assert rep.stopped is not None and f"{status}" in rep.stopped
+    assert (
+        rep.blocks_ran == 0
+    )  # the key is refused for the whole backend, not for that pair: nothing is committed
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+def test_a_status_that_refuses_the_whole_backend_still_stops_the_stage(rig: Rig, status: int) -> None:
+    rig.double.default = lambda rec: Reply(status, {"error": {"message": "refused"}})
+    report = run(rig)
+    rep = report.sources["main"]
+    assert report.stopped and rep.stopped is not None and f"{status}" in rep.stopped
+    assert rep.blocks_ran == 0 and rig.double.count == 1  # the probe only: nothing else was sent
 
 
 def test_a_provider_stop_leaves_the_block_uncommitted_and_the_rerun_resumes(rig: Rig) -> None:
@@ -360,3 +452,36 @@ def test_a_missing_s3_result_is_refused_before_any_request(
     with pytest.raises(ConceptsInputError, match="run the concepts stage first"):
         run(rig)
     assert rig.double.count == 0
+
+
+def _needed(rig: Rig) -> tuple[int, str]:
+    """The characters the longest tree key needs under this storage root, temporary suffix included, and that key."""
+    from curation import fspath
+    from curation.storage.posix import TEMP_SUFFIX_CHARS
+
+    longest = max(tree_keys(rig.p.store, ["main"], "run-tree"), key=len)
+    path = fspath.resolve(rig.p.store.backend.root.joinpath(*longest.split("/")))  # type: ignore[attr-defined]
+    return len(str(path)) + TEMP_SUFFIX_CHARS, longest
+
+
+def test_a_storage_root_too_long_for_the_tree_keys_is_refused_before_any_request(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curation.storage import keys
+
+    monkeypatch.setattr(
+        keys, "os", SimpleNamespace(name="nt")
+    )  # the Windows rule applies on every platform here
+    need, longest = _needed(rig)
+    monkeypatch.setattr(keys, "WINDOWS_MAX_PATH_CHARS", need)  # exactly the longest key fits
+    assert check_paths(rig.p.store, ["main"], "run-tree") == len(longest)
+    monkeypatch.setattr(keys, "WINDOWS_MAX_PATH_CHARS", need - 1)  # one character short
+    with pytest.raises(ConceptsConfigError, match="too long for the concept tree"):
+        run(rig)
+    assert rig.double.count == 0  # nothing was paid for a block that could not be written
+
+
+def test_the_longest_tree_key_is_short_enough_for_a_normal_windows_workspace(rig: Rig) -> None:
+    # `shards/<32>/<stage>/<32>/<file>`: with the names of this version the longest key is 108 characters, so a storage
+    # root of about 100 characters still fits with the temporary suffix (round 1 of the review measured 132 before)
+    assert max(len(k) for k in tree_keys(rig.p.store, ["main"], "run-tree")) <= 112

@@ -10,7 +10,8 @@ Per source (each step commits its own shard, so a killed run resumes at the firs
    the review batches (contradictions and pairs with no label; `review.py`).
 
 A block is committed only when every pair of it has an outcome of its own: a label, or a recorded failure (refused,
-invalid answer, malformed body) that is counted and never repaired. A budget, quota, key, transport or provider stop
+invalid answer, malformed body, a 4xx rejection of that pair) that is counted and never repaired. A budget, quota, key
+(401, 402, 403), transport or provider-outage stop
 leaves the block uncommitted and ends the stage cleanly; the calls already paid for that block are paid again on the
 rerun (the ledger gives no refunds), which is the price of `pair_block` (profile value: a small block loses less).
 Blocks run one after the other; the requests of one block run concurrently through the client's pool
@@ -29,7 +30,8 @@ import numpy as np
 import pyarrow as pa
 
 from curation.storage import ShardState, Storage
-from curation.vlm import MalformedResponse, Outcome, VlmClient, VlmRequest, VlmResult
+from curation.vlm import MalformedResponse, Outcome, ProviderRejected, VlmClient, VlmRequest, VlmResult
+from curation.vlm.client import BACKEND_STOP_STATUSES
 from curation.vlm.types import OK
 
 from ..compute import commit_shard
@@ -42,6 +44,7 @@ from .graph import Contradiction, find_contradictions
 from .merge import labels_of, merge_decisions
 from .neighbors import find_neighbors
 from .pairs import canonical_pairs
+from .paths import check_paths
 from .plan import (
     ConceptInfo,
     TreeInputs,
@@ -54,7 +57,15 @@ from .plan import (
     relations_stage_hash,
 )
 from .prompt import build_prompt
-from .reader import TreeChain, TreeSource, locate, open_tree, pairs_state, read_verdicts
+from .reader import (
+    TreeChain,
+    TreeSource,
+    locate,
+    open_tree,
+    pairs_state,
+    read_relations,
+    read_verdicts_checked,
+)
 from .relations import (
     CALLS_SCHEMA,
     FILE_CALLS,
@@ -66,6 +77,7 @@ from .relations import (
     STATUS_MALFORMED,
     STATUS_NOT_ALLOWED,
     STATUS_OK,
+    STATUS_REJECTED,
     relation_rows,
 )
 from .review import export_review
@@ -138,6 +150,7 @@ def run_concept_tree(store: Storage, inputs: TreeInputs, client: VlmClient, *, r
     the inputs (S3 not current, a role the tree cannot use) come before any request is sent."""
     report = TreeReport()
     located = [(s, locate(store, inputs, s)) for s in inputs.settings.sources]
+    check_paths(store, [s.id for s, _ in located], run_id)  # before any request is paid
     for source, src in located:
         rep = report.sources[source.id] = TreeSourceReport(source.id, n_concepts=src.n_concepts)
         if report.stopped:
@@ -237,8 +250,7 @@ def _label_block(
         )
         for a, b in block
     ]
-    outcomes = client.run(requests)
-    rep.calls_sent += sum(o.attempts_sent for o in outcomes)
+    outcomes = _ask(client, requests, rep)
     answers: list[Mapping[str, Any] | None] = []
     calls: list[dict[str, Any]] = []
     for (a, b), outcome in zip(block, outcomes, strict=True):
@@ -252,6 +264,49 @@ def _label_block(
         FILE_RELATIONS: relation_rows(block, answers, stage_hash),
         FILE_CALLS: pa.table(cols, schema=CALLS_SCHEMA),
     }
+
+
+def _pair_failure(outcome: Outcome) -> str | None:
+    """The status of a failure that belongs to this pair alone, else None. Only an attempt that reached the transport
+    can be the pair's own: an error with no attempt is the client handing another request's error on (the failed
+    capability probe, a tripped breaker). Per pair: a 2xx body of the wrong shape, and a 4xx answer other than the
+    statuses that refuse the whole backend (400, 404, 413, 422 ...: the same text is rejected on every rerun).
+    Stage-wide, so never here: budget, ledger, key, 401/402/403, 3xx, rate limit or outage after the retries, transport,
+    configuration and bugs."""
+    error = outcome.error
+    if error is None or outcome.attempts_sent < 1:
+        return None
+    if isinstance(error, MalformedResponse):
+        return STATUS_MALFORMED
+    if (
+        isinstance(error, ProviderRejected)
+        and 400 <= error.status < 500
+        and error.status not in BACKEND_STOP_STATUSES
+    ):
+        return STATUS_REJECTED
+    return None
+
+
+def _ask(client: VlmClient, requests: Sequence[VlmRequest], rep: TreeSourceReport) -> list[Outcome]:
+    """One outcome per request. The first request of a role is the capability probe, and the client hands a failed
+    probe's error to every other request of the same call without sending it. When that error belongs to the probe
+    pair alone (`_pair_failure`), the pair keeps it and the rest is asked again in a new call, which probes with the
+    next pair: every pass settles at least one pair, so the loop ends. Any other error is returned for `_classify`
+    to stop on."""
+    outcomes: list[Outcome] = []
+    rest = list(requests)
+    while rest:
+        got = client.run(rest)
+        rep.calls_sent += sum(o.attempts_sent for o in got)
+        head = got[0]
+        handed_on = len(got) > 1 and all(o.error is head.error and o.attempts_sent == 0 for o in got[1:])
+        if handed_on and _pair_failure(head) is not None:
+            outcomes.append(head)
+            rest = rest[1:]
+            continue
+        outcomes.extend(got)
+        break
+    return outcomes
 
 
 def _classify(
@@ -277,10 +332,11 @@ def _classify(
         "stage_hash": stage_hash,
     }
     if outcome.error is not None:
-        # A body the provider sent for this pair is counted, never retried: the pair has no label. The same error with
-        # no attempt sent is the failed capability probe handed on to the rest of the block: that is a stop.
-        if isinstance(outcome.error, MalformedResponse) and outcome.attempts_sent > 0:
-            base.update(status=STATUS_MALFORMED, error=f"{type(outcome.error).__name__}: {outcome.error}")
+        # An answer the provider gave for this pair alone is counted, never retried: the pair has no label, goes to
+        # review, and the block commits. Anything else can only be fixed by a later run (`_pair_failure`).
+        status = _pair_failure(outcome)
+        if status is not None:
+            base.update(status=status, error=f"{type(outcome.error).__name__}: {outcome.error}")
             return base, None
         raise _Stop(outcome.error)
     result: VlmResult = outcome.result  # type: ignore[assignment]  # exactly one of result and error is set
@@ -314,9 +370,13 @@ def _classify(
 def _contradictions_and_review(
     store: Storage, inputs: TreeInputs, chain: TreeChain, rep: TreeSourceReport, run_id: str
 ) -> None:
-    from .reader import read_relations
-
-    decisions = merge_decisions(read_relations(store, chain), [read_verdicts(store, inputs, chain.src)])
+    verdicts, stale = read_verdicts_checked(store, inputs, chain.src)
+    if stale:
+        rep.notes.append(
+            f"{stale} held verdict rows were written for other concept text or relations and are not applied; "
+            f"import_verdicts replaces them"
+        )
+    decisions = merge_decisions(read_relations(store, chain), [verdicts])
     rep.contradictions = find_contradictions(labels_of(decisions), chain.src.n_concepts)
     if inputs.tree.agent_review:
         rep.review_batches = export_review(store, inputs, chain, run_id)

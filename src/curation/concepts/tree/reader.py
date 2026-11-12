@@ -151,20 +151,26 @@ def read_calls(store: Storage, chain: TreeChain) -> pa.Table:
     return _concat([read_listed_table(store, s, FILE_CALLS) for s in chain.blocks], CALLS_SCHEMA)
 
 
-def read_verdicts(store: Storage, inputs: TreeInputs, src: TreeSource) -> pa.Table:
-    """The accumulated `concept_relation_verdicts` of the source: empty when none was imported, `ConceptsStale` when
-    they were imported for other concept text than the current one (never applied to the wrong pairs)."""
+def read_verdicts_checked(store: Storage, inputs: TreeInputs, src: TreeSource) -> tuple[pa.Table, int]:
+    """(the current verdicts, the number of held verdict rows that are stale). Verdicts imported for other concept text
+    or under another allowed set are never applied to the current pairs: they read as no verdicts, and their count is
+    returned so the caller can say so. `import_verdicts` replaces the stale shard (an edit never strands the stage)."""
     state = store.read_state(STAGE_VERDICTS, verdicts_shard_id(src.source_id))
     if state is None:
-        return VERDICTS_SCHEMA.empty_table()
+        return VERDICTS_SCHEMA.empty_table(), 0
+    table = read_listed_table(store, state, FILE_VERDICTS)
     if state.stage_hash != verdicts_stage_hash(inputs):
-        raise ConceptsStale(f"{STAGE_VERDICTS}: stage_hash_mismatch")
-    table = read_listed_table(store, state, FILE_VERDICTS).cast(VERDICTS_SCHEMA)
+        return VERDICTS_SCHEMA.empty_table(), table.num_rows
+    table = table.cast(VERDICTS_SCHEMA)
     if any(d != src.digest for d in set(table["inputs_digest"].to_pylist())):
-        raise ConceptsStale(
-            f"{STAGE_VERDICTS}: the verdicts were imported for other concept text than the current one"
-        )
-    return table
+        return VERDICTS_SCHEMA.empty_table(), table.num_rows
+    return table, 0
+
+
+def read_verdicts(store: Storage, inputs: TreeInputs, src: TreeSource) -> pa.Table:
+    """The accumulated `concept_relation_verdicts` of the source: empty when none was imported, and also empty when the
+    held ones are stale (`read_verdicts_checked` tells how many)."""
+    return read_verdicts_checked(store, inputs, src)[0]
 
 
 def effective_relations(

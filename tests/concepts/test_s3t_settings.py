@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from s3t_helpers import tree_settings, tree_values
 
 from curation.concepts import ConceptsConfigError
 from curation.concepts.tree import TreeInputs, TreeSettings
 from curation.concepts.tree.settings import check_role
+from s3t_helpers import tree_settings, tree_values
 from vlm_helpers import make_settings, new_root
 
 
