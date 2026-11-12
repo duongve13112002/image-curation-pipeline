@@ -1051,28 +1051,72 @@ def test_only_the_marked_subtree_is_skipped_by_the_protected_name_walk(pt: Modul
     assert not (pt.ARCHIVE / "wt1" / "T-1").exists()  # a base temp is not archived as reports
 
 
-@pytest.mark.parametrize("has_git", [True, False])
-def test_a_base_temp_a_worker_marked_in_its_worktree_ledger_verifies_only_inside_that_worktree(
-    pt: ModuleType, monkeypatch: pytest.MonkeyPatch, has_git: bool
-) -> None:
-    """A worker runs `base-temp create` from its worktree copy: the record is in `<worktree>/.tmp/pm-state`, and the
-    PM's purge (main checkout) must read that ledger, and only for trees inside that worktree."""
+def worker_forgery(pt: ModuleType, tree: Path) -> None:
+    """What a worker can write without the PM: a marker and a ledger line in its own worktree (any nonce)."""
+    record = {
+        "schema": pt.MARKER_SCHEMA,
+        "event": "create",
+        "path": str(tree),
+        "identity": pt._identity(os.lstat(tree)),
+        "nonce": "f" * 32,
+    }
+    wt = pt.PROJECT / ".tmp" / "worktrees" / "wt1"
+    ledger = wt / ".tmp" / "pm-state" / "base-temps.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with open(ledger, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\n")
+    (tree / pt.MARKER_NAME).write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("where", ["a tree in the worktree", "the worktree's .tmp"])
+def test_a_worktree_ledger_never_blesses_a_tree(pt: ModuleType, where: str) -> None:
+    """Round 1 finding 1 (P2): only the ledger of the checkout where the purge runs is trusted. A worker's own
+    marker plus ledger line (`<worktree>/.tmp/pm-state`) must not let protected data go."""
     wt = make_worktree(pt.PROJECT)
-    if has_git:
-        (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
-    base = wt / ".tmp" / "T-1" / "bt-dev"
-    base.mkdir(parents=True)
-    wt_ledger = wt / ".tmp" / "pm-state" / "base-temps.jsonl"
-    # Only this patch (the fixture's PROJECT patch stays): the ledger as the worktree copy writes it.
-    with monkeypatch.context() as scoped:
-        scoped.setattr(pt, "_ledger_path", lambda root=None: wt_ledger)
-        pt._mark(base, "create", {"creator": "pytest (worker)"})
-    fill_fixtures(base)
-    assert wt_ledger.exists() and not pt._ledger_path().exists()
-    problem = pt._base_temp_problem(base, pt._LedgerCache())
-    assert (problem is None) is has_git
-    assert pt.purge_children(str(wt / ".tmp" / "T-1"), ["bt-*"]) == (0 if has_git else 1)
-    assert base.exists() is not has_git
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    jobs = wt / ".tmp" / "cli-jobs" / "result.txt"
+    jobs.parent.mkdir(parents=True)
+    jobs.write_text("evidence", encoding="utf-8")
+    tree = wt / ".tmp" if where == "the worktree's .tmp" else wt / ".tmp" / "data"
+    if where == "a tree in the worktree":
+        victim = tree / "models" / "weights.bin"
+        victim.parent.mkdir(parents=True)
+        victim.write_bytes(b"real")
+    else:
+        victim = jobs
+    worker_forgery(pt, tree)
+    assert pt._base_temp_problem(tree, pt._LedgerCache())  # a reason: never verified
+    assert pt.archive_remove([str(wt)]) == 1
+    assert pt.purge_children(str(tree.parent), [tree.name]) == 1
+    assert victim.exists() and jobs.exists()
+
+
+@pytest.mark.parametrize(
+    "where", ["checkout .tmp", "checkout", "holds .tmp/pm-state ledger", "holds pm-state ledger"]
+)
+def test_a_checkout_its_tmp_or_a_ledger_holder_never_verifies_even_in_the_pm_ledger(
+    pt: ModuleType, where: str
+) -> None:
+    """Round 1 finding 1: even a PM ledger record never makes these a base temp (their content is state)."""
+    wt = make_worktree(pt.PROJECT)
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    if where == "checkout .tmp":
+        tree = wt / ".tmp"
+    elif where == "checkout":
+        tree = wt
+    else:
+        tree = pt.PROJECT / ".tmp" / "holder"
+        inner = ("pm-state",) if where == "holds pm-state ledger" else (".tmp", "pm-state")
+        ledger = tree.joinpath(*inner, "base-temps.jsonl")
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text("", encoding="utf-8")
+    jobs = wt / ".tmp" / "cli-jobs" / "result.txt"  # state a blessed tree would take with it
+    jobs.parent.mkdir(parents=True)
+    jobs.write_text("evidence", encoding="utf-8")
+    pt._mark(tree, "create", {"creator": "test"})  # a PM-ledger record, written directly
+    assert pt._base_temp_problem(tree, pt._LedgerCache())
+    assert pt.archive_remove([str(tree)]) == 1
+    assert tree.is_dir() and jobs.exists()
 
 
 def deep_tree(top: Path, depth: int = 14) -> Path:
@@ -1154,10 +1198,19 @@ def test_adopt_after_listing_marks_the_tree_logs_it_once_and_lets_it_go(
     assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["pm-bt"]) == 0 and not tree.exists()
 
 
-@pytest.mark.parametrize("change", ["added", "removed", "resized", "wrong digest"])
+def marks(pt: ModuleType) -> list[dict]:
+    return [r for r in ledger_lines(pt) if r["event"] in ("create", "adopt")]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["added", "removed", "resized", "rewritten, same size", "touched", "replaced, same layout"],
+)
 def test_adopt_refuses_a_tree_that_changed_after_its_listing(
     pt: ModuleType, capsys: pytest.CaptureFixture[str], change: str
 ) -> None:
+    """Round 1 finding 2: the digest binds each entry's identity and modification time, not only kind, path and
+    size (a same-size rewrite and a replaced tree of the same layout passed on a3be4c5)."""
     tree = old_tree(pt)
     digest = listed_digest(pt, tree, capsys)
     some = tree / "bt" / "test_x0" / "proj" / "runs" / "f.txt"
@@ -1167,11 +1220,42 @@ def test_adopt_refuses_a_tree_that_changed_after_its_listing(
         some.unlink()
     elif change == "resized":
         some.write_text("fixture plus", encoding="utf-8")
+    elif change == "rewritten, same size":
+        info = os.stat(some)
+        some.write_text("FIXTURE", encoding="utf-8")
+        assert os.stat(some).st_size == info.st_size
+        os.utime(some, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    elif change == "touched":
+        os.utime(some, ns=(1_000_000_000, 2_000_000_000))
     else:
-        digest = "0" * 64
+        tree.rename(tree.with_name("pm-bt-reviewed"))
+        old_tree(pt)  # same names and sizes, other files
     with pytest.raises(SystemExit, match="not the tree that was listed"):
         pt.main(["base-temp", "adopt", str(tree), "--listing-sha", digest, "--by", "d"])
-    assert not (tree / pt.MARKER_NAME).exists() and ledger_lines(pt) == []
+    assert not (tree / pt.MARKER_NAME).exists() and marks(pt) == []
+
+
+def test_adopt_refuses_a_digest_of_another_path_one_not_listed_or_an_older_listing(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 1 finding 2: only the latest `base-temp list` digest of this very path is accepted."""
+    reviewed, other = old_tree(pt, "pm-bt2"), old_tree(pt, "pm-bt3")
+    reviewed_digest = listed_digest(pt, reviewed, capsys)
+    with pytest.raises(SystemExit, match="not the latest"):  # the digest of another path
+        pt.main(["base-temp", "adopt", str(other), "--listing-sha", reviewed_digest, "--by", "d"])
+    unlisted = pt._listing_digest(other, pt._inventory(other))  # right value, but nobody listed it
+    with pytest.raises(SystemExit, match="not the latest"):
+        pt.main(["base-temp", "adopt", str(other), "--listing-sha", unlisted, "--by", "d"])
+    (reviewed / "late.txt").write_text("x", encoding="utf-8")
+    newer = listed_digest(pt, reviewed, capsys)
+    assert newer != reviewed_digest
+    older = ["--listing-sha", reviewed_digest, "--by", "d"]
+    with pytest.raises(SystemExit, match="not the latest"):  # an older listing of the same path
+        pt.main(["base-temp", "adopt", str(reviewed), *older])
+    with pytest.raises(SystemExit, match="not the latest"):
+        pt.main(["base-temp", "adopt", str(reviewed), "--listing-sha", "0" * 64, "--by", "d"])
+    assert marks(pt) == []
+    assert pt.main(["base-temp", "adopt", str(reviewed), "--listing-sha", newer, "--by", "d"]) == 0
 
 
 def test_adopt_takes_one_listed_path_never_a_glob_two_paths_or_a_checkout(
@@ -1191,7 +1275,7 @@ def test_adopt_takes_one_listed_path_never_a_glob_two_paths_or_a_checkout(
     wt_digest = listed_digest(pt, wt, capsys)
     with pytest.raises(SystemExit, match="checkout"):
         pt.main(["base-temp", "adopt", str(wt), "--listing-sha", wt_digest, "--by", "d"])
-    assert ledger_lines(pt) == []
+    assert marks(pt) == []
     assert not any((p / pt.MARKER_NAME).exists() for p in (first, second, wt))
 
 
@@ -1213,3 +1297,142 @@ def test_a_removal_that_leaves_something_is_reported_never_as_removed(
     out = capsys.readouterr().out
     assert "left partially" in out and "could not remove" in out and "stuck.txt" in out
     assert (target / "bt" / "stuck.txt").exists()
+
+
+# ---- T-TOOL-4 round 1: removal race, nested checkout manifests, aliases, NUL, replayed markers ------------------------
+
+
+@pytest.mark.parametrize("command", ["archive-remove", "purge-children", "purge-older"])
+def test_a_tree_replaced_between_the_checks_and_the_removal_is_kept(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """Round 1 finding 3: the checks passed for the marked original; a replacement swapped in just before the removal
+    (here at the very start of `_remove`) must be kept, as must the original."""
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    tree = new_base_temp(pt, "box/created")
+    age(tree)
+    original_remove = pt._remove
+    replacement: list[Path] = []
+
+    def swap_then_remove(raw: str, *args: object) -> bool:
+        tree.rename(tree.with_name("marked-original"))
+        replacement.append(models_file(tree))
+        return original_remove(raw, *args)
+
+    monkeypatch.setattr(pt, "_remove", swap_then_remove)
+    argv = {
+        "archive-remove": ["archive-remove", str(tree)],
+        "purge-children": ["purge-children", str(box), "created"],
+        "purge-older": ["purge-older", str(box), "24"],
+    }[command]
+    pt.main(argv)
+    assert replacement and replacement[0].exists()
+    assert (tree.with_name("marked-original") / pt.MARKER_NAME).exists()
+
+
+def models_file(tree: Path) -> Path:
+    path = tree / "models" / "weights.bin"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"NEW")
+    return path
+
+
+def test_the_removal_refuses_an_identity_other_than_the_checked_one(pt: ModuleType) -> None:
+    """Round 1 finding 3, inside `_remove_tree`: the identity is compared under the held handle."""
+    tree = pt.PROJECT / ".tmp" / "t"
+    tree.mkdir()
+    (tree / "f.txt").write_text("x", encoding="utf-8")
+    stale = pt._checked_identity(tree)
+    stale = [stale[0], stale[1] + 1]
+    assert pt._remove_tree(tree, stale) is False and (tree / "f.txt").exists()
+    assert pt._remove_tree(tree, pt._checked_identity(tree)) is True and not tree.exists()
+
+
+@pytest.mark.parametrize("content", ['{"files": null}', '{"files": [{"path": 5}]}', "{not json"])
+@pytest.mark.parametrize("command", ["archive-remove", "purge-children"])
+def test_a_malformed_manifest_of_a_checkout_inside_the_target_refuses_it(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str], content: str, command: str
+) -> None:
+    """Round 1 finding 4: a checkout inside the target (the worktree itself) has its own candidate manifests;
+    one that is malformed refuses the target and the command exits 1 (it was skipped on a3be4c5)."""
+    wt = make_worktree(pt.PROJECT)
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    manifest = wt / ".tmp" / "review" / "candidate-manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text(content, encoding="utf-8")
+    argv = (
+        ["archive-remove", str(wt)]
+        if command == "archive-remove"
+        else ["purge-children", str(wt.parent), "wt1"]
+    )
+    assert pt.main(argv) == 1
+    assert wt.is_dir() and str(manifest) in capsys.readouterr().out
+
+
+def test_a_file_bound_by_a_checkout_inside_the_target_keeps_it(pt: ModuleType) -> None:
+    """Round 1 (Codex probe): the target worktree's own valid manifest binding was ignored on a3be4c5."""
+    wt = make_worktree(pt.PROJECT)
+    (wt / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    manifest = wt / ".tmp" / "review" / "candidate-manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text(json.dumps({"files": [{"path": ".tmp/report.md"}]}), encoding="utf-8")
+    assert pt.archive_remove([str(wt)]) == 1
+    assert pt.purge_children(str(wt.parent), ["wt1"]) == 1
+    assert (wt / ".tmp" / "report.md").exists()
+
+
+ALIAS_COMMANDS = ["archive-remove", "purge-children", "purge-older", "base-temp"]
+
+
+@pytest.mark.parametrize("command", ALIAS_COMMANDS)
+def test_a_path_through_a_linked_ancestor_is_refused(pt: ModuleType, command: str) -> None:
+    """Round 1 finding 5: `alias` is a junction (symlink on POSIX) to `actual`; a path through it names a tree other
+    than the one spelled, so it is refused (on a3be4c5 `archive-remove alias/unapproved` deleted `actual/unapproved`)."""
+    actual = pt.PROJECT / ".tmp" / "actual"
+    tree = actual / "unapproved"
+    tree.mkdir(parents=True)
+    (tree / "sentinel.bin").write_bytes(b"keep")
+    age(tree)
+    alias = pt.PROJECT / ".tmp" / "alias"
+    make_link(alias, actual)
+    argv = {
+        "archive-remove": ["archive-remove", str(alias / "unapproved")],
+        "purge-children": ["purge-children", str(alias), "*"],
+        "purge-older": ["purge-older", str(alias), "24"],
+        "base-temp": ["base-temp", "list", str(alias / "unapproved")],
+    }[command]
+    with pytest.raises(SystemExit, match="goes through a link"):
+        pt.main(argv)
+    assert (tree / "sentinel.bin").exists()
+
+
+def test_a_nul_in_a_manifest_path_is_a_refusal_line_not_a_traceback(pt: ModuleType) -> None:
+    """Round 1 finding 6: `ValueError: embedded null character` escaped as a traceback."""
+    box, manifest = box_with_manifest(pt, json.dumps({"files": [{"path": ".tmp/box/a\u0000x"}]}))
+    with pytest.raises(SystemExit) as refused:
+        pt.main(["purge-children", str(box), "*"])
+    assert isinstance(refused.value.code, str)
+    assert refused.value.code.startswith(f"refusing: cannot resolve {manifest}: ValueError")
+    assert all((box / name / "f.txt").exists() for name in ("a", "b", "c"))
+
+
+def test_a_replayed_marker_of_a_removed_tree_never_verifies_again(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 1 finding 7. Labelled double: `_identity` returns one constant, as when ext4 or tmpfs gives a re-created
+    directory the inode number of the removed one. The PM ledger's `removed` line consumes the nonce."""
+    monkeypatch.setattr(pt, "_identity", lambda info: [1, 2])
+    target = new_base_temp(pt)
+    saved = (target / pt.MARKER_NAME).read_bytes()
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 0 and not target.exists()
+    removed = [r for r in ledger_lines(pt) if r["event"] == "removed"]
+    assert len(removed) == 1 and removed[0]["nonce"] == json.loads(saved)["nonce"]
+    target.mkdir()  # the same path again; with the double, the same "inode"
+    (target / pt.MARKER_NAME).write_bytes(saved)
+    fill_fixtures(target)
+    assert pt._base_temp_problem(target, pt._LedgerCache()) == (
+        "marker belongs to a tree that was already removed"
+    )
+    assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["bt-*"]) == 1
+    assert target.exists()
