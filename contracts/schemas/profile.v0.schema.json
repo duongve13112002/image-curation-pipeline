@@ -817,7 +817,16 @@
         "tree": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["neighbors", "relations", "role", "agent_review"],
+          "required": [
+            "neighbors",
+            "relations",
+            "role",
+            "agent_review",
+            "search",
+            "pair_block",
+            "review_batch_pairs",
+            "rejected_reasks"
+          ],
           "properties": {
             "neighbors": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
             "relations": {
@@ -827,7 +836,30 @@
               "uniqueItems": true
             },
             "role": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
-            "agent_review": {"type": "boolean"}
+            "agent_review": {"type": "boolean"},
+            "search": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["method", "exact_below_concepts", "block_rows", "index"],
+              "properties": {
+                "method": {"enum": ["faiss"]},
+                "exact_below_concepts": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
+                "block_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+                "index": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["factory", "nprobe", "train_rows"],
+                  "properties": {
+                    "factory": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
+                    "nprobe": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+                    "train_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]}
+                  }
+                }
+              }
+            },
+            "pair_block": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+            "review_batch_pairs": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+            "rejected_reasks": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]}
           }
         },
         "max_tags": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
@@ -1983,6 +2015,10 @@
     {
       "id": "dedup_search_limits",
       "rule": "dedup.candidate_search: hash_chunks within features.phash_bits; on compute gpu: index.gpu_layout present, k + 1 and nprobe within the FAISS GPU limit"
+    },
+    {
+      "id": "tree_relations_pair",
+      "rule": "concepts.tree.relations lists both parent and child (a pair is asked once; the other direction is the inverse)"
     },
     {
       "id": "watermark_cuts",

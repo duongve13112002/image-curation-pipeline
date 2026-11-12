@@ -579,6 +579,22 @@ def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         )
 
 
+@rule(
+    "tree_relations_pair",
+    "concepts.tree.relations lists both parent and child (a pair is asked once; the other direction is the inverse)",
+)
+def _tree_relations(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    relations = g(v, "concepts.tree.relations")
+    if isinstance(relations, list) and not ("parent" in relations and "child" in relations):
+        _err(
+            ctx,
+            "cross",
+            "concepts.tree.relations",
+            "must hold both parent and child: a pair is labelled once from the lower ordinal and the "
+            "other direction is its inverse",
+        )
+
+
 WATERMARK_CUTS = ("slight_min", "medium_min", "obvious_min")
 
 

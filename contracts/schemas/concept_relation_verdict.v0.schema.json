@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "concept_relation_verdict.v0",
+  "title": "Verdict of a reviewer on one concept pair (concept tree review, decision 72)",
+  "$comment": "Draft v0 (T-010). One row of the judge's file verdicts-<n>.parquet per pair of batch-<n>.parquet; a is the lower concept ordinal and the verdict says how concept a relates to concept b. The judge writes exactly these ten columns (a null is allowed where the type says so); the importer checks every row against its batch and adds run_id, inputs_digest and stage_hash (src/curation/concepts/tree/review.py, VERDICT_COLUMNS). A test keeps this file and the importer in step.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "a",
+    "b",
+    "verdict",
+    "source",
+    "agent",
+    "model",
+    "effort",
+    "reason",
+    "reviewed_at",
+    "batch_id"
+  ],
+  "properties": {
+    "a": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "b": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "verdict": {
+      "enum": [
+        "same",
+        "parent",
+        "child",
+        "sibling",
+        "related",
+        "unrelated",
+        "unsure"
+      ]
+    },
+    "source": {
+      "enum": [
+        "agent",
+        "user"
+      ]
+    },
+    "agent": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "model": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "effort": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reviewed_at": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "batch_id": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

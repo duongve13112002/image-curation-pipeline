@@ -54,6 +54,7 @@ S3 skips them (no concepts), S6 writes band `general_only`, S7 is not called, S8
 1. `review-export` writes `data_root/review/<run_id>/batch-<n>.parquet` (occurrence, content id, thumbnail reference, candidate tags with keywords and descriptions, flags, scores, reason) and a contact sheet per batch (numbered thumbnails).
 2. On the dev machine the orchestrator assigns each batch as a read-only job to an agent CLI per [PM_POLICY](../.agents/policy/PM_POLICY.md) sections 1 and 2 (quota first); the agent returns one JSON verdict per item (`agent_review.v0`), written to `data_root/review/<run_id>/verdicts-<n>.parquet`.
 3. `decide` imports verdicts and reruns S8. Batches are resumable (a batch with verdicts is never re-sent). When every provider's quota is out, the remaining items stay `review` (`UNRESOLVED_REVIEW`).
+   The concept tree uses the same hand-off for concept pairs (T-010): `data_root/review/<run_id>/concept-tree/<source slug>/batch-<n>.parquet` and `verdicts-<n>.parquet`; `import_verdicts` appends to `concept_relation_verdicts` and a verdict file always belongs to the batch of the same number ([S3](stages/S3-concept-scores.md)).
 4. A double check sends a sample of batches to a second agent of another family (`review.cross_family_check_fraction`, fitted on `dataset/` scenarios).
 
 ## Apply script (separate, decision 66, 67)
