@@ -19,6 +19,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from checkout_guard import refuse_checkout_target
 from curation.decode import read_current_rows, read_thumbnail
 from curation.gpu_pass import GpuPassConfigError, GpuPassSettings, read_tables, stage_hash_of
 from curation.gpu_pass import tables as T
@@ -56,6 +57,7 @@ assert tuple(LEVELS) == DETECTOR_LABELS  # the mapping names exactly the double'
 
 def _entry(root: Path) -> dict[str, Any]:
     data = b"detector weights"
+    refuse_checkout_target(root)  # T-012e: never the repository's own `models/`
     path = root / "models" / DET / "weights.bin"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)

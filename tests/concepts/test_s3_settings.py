@@ -14,7 +14,8 @@ from curation.concepts.errors import ConceptsConfigError
 from curation.concepts.settings import ConceptsSettings
 from curation.profile.sentinels import Sentinel
 
-ROOT = Path(".")
+ROOT = Path(".")  # the working directory: a temporary one (`temp_cwd`), never the checkout (T-012e)
+pytestmark = pytest.mark.usefixtures("temp_cwd")
 
 
 def load(**overrides: Any) -> ConceptsSettings:

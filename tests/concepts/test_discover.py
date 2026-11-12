@@ -7,6 +7,7 @@ involved, so the tests use Vietnamese, Japanese, Cyrillic and accented text as d
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -41,10 +42,12 @@ class View:
 
 
 def _rules(**overrides: Any) -> FolderRules:
-    values = s3_values(__import__("pathlib").Path("."), **overrides)
+    values = s3_values(ROOT, **overrides)
     return FolderRules.from_values(values)
 
 
+ROOT = Path(".")  # the working directory: a temporary one (`temp_cwd`), never the checkout (T-012e)
+pytestmark = pytest.mark.usefixtures("temp_cwd")
 SOURCE = SourceInput("main", "/data/photos", "folder", "auto")
 
 
@@ -198,7 +201,7 @@ def test_configuration_refusals() -> None:
     ):
         with pytest.raises(ConceptsConfigError, match=message):
             _rules(**{dotted: value})
-    values = s3_values(__import__("pathlib").Path("."))
+    values = s3_values(ROOT)
     values["input"]["sources"][0]["root"] = (
         "deploy_required"  # a text is fine; the sentinel itself is refused below
     )

@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from checkout_guard import refuse_checkout_target
 from curation.decode import DecodeSettings, PassReport
 from curation.gpu_pass import GpuPassSettings, run_gpu_pass
 from curation.gpu_pass import PassReport as GpuReport
@@ -37,6 +38,7 @@ _ADAPTER = {
 
 def write_model_files(root: Path) -> dict[str, dict[str, Any]]:
     """One tiny weight file per model under `<root>/models/<id>/weights.bin`; returns the registry entries."""
+    refuse_checkout_target(root)  # T-012e: never the repository's own `models/`
     registry: dict[str, dict[str, Any]] = {}
     for n, model_id in enumerate(MODEL_IDS):
         data = f"weights of {model_id}".encode() * (n + 1)
