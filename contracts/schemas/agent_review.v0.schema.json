@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent_review.v0",
+  "title": "Answer of an agent CLI to one review batch",
+  "$comment": "T-013c. The agent answers by the number drawn on the contact sheet (`sheet_index`, 1-based); the runner maps it to the occurrence of the batch row, so the agent never names a path and cannot name an item outside the batch. `agent`, `model`, `effort`, `prompt_id`, `source` and `reviewed_at` of a stored verdict come from the profile and the clock, never from this answer. `verdict` values are the contract's (contracts/README.md Enums): only `keep` carries tags. The checks a schema cannot state (every number of the batch answered exactly once, tags are keywords of the run) are made by the runner against the batch.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["batch_id", "verdicts"],
+  "properties": {
+    "batch_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verdicts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sheet_index", "verdict", "tags"],
+        "properties": {
+          "sheet_index": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "verdict": {
+            "enum": ["keep", "reject", "unsure", "refused"]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "reason": {
+            "type": ["string", "null"]
+          }
+        },
+        "if": {
+          "properties": {
+            "verdict": {
+              "not": {
+                "const": "keep"
+              }
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "tags": {
+              "maxItems": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -192,7 +192,7 @@ class WaitKey:
     """One time-valued key. `check` is `wait`, `process`, `socket`, `chain`, `loader` or `none`; `primitive` is what
     the value finally reaches (`sleep`, `lock`, `process`, `socket`; empty for `none`)."""
 
-    path: str  # dotted; `<n>` stands for each backend name of `vlm.backends`
+    path: str  # dotted; `<n>` stands for each name of the map before it (`vlm.backends`, `review.agents.providers`)
     check: str
     goes_to: str  # where the value goes (file and call), or why it reaches no wait
     factor: float = 1.0  # `socket`: the multiple of the key that reaches the blocking socket call
@@ -251,6 +251,18 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
         "concepts.run.worker_stop_s",
         "process",
         "the same teardown as gpu_pass.worker_stop_s (concepts/run.py)",
+        primitive="process",
+    ),
+    WaitKey(
+        "review.agents.providers.<n>.timeout_s",
+        "process",
+        "`Popen.wait(timeout=)` of one agent CLI job (review/process.py)",
+        primitive="process",
+    ),
+    WaitKey(
+        "review.agents.kill_wait_s",
+        "process",
+        "`Popen.wait(timeout=)` after a stopped job's process tree was killed (review/process.py)",
         primitive="process",
     ),
     # ---- a socket timeout: `wait_problem` and the blocking-call probe ------------------------------------------------

@@ -558,6 +558,36 @@ review:                                  # R-034, decision 72: batches reviewed 
   cross_family_check_fraction: fit_from_pilot
   cross_family_seed: 0                   # decides which batches the cross-family check samples (example value; recorded in the batch index)
   run: {workers: 4}                      # threads that read the thumbnails of one batch (resource bound, example value)
+  agents:                                # T-013c, `review-run` mode: agent CLI jobs on the exported batches. EXAMPLE VALUES, live behaviour of the commands not_run (PM decision pending user review); no account, key or secret path belongs here
+    prompt_id: review_batch_v0           # prompts/review_batch_v0.md; recorded in every verdict
+    work_dir: .tmp/review-jobs           # local scratch of one job, inside the project (a copy of the sheet and the prompt)
+    max_capture_bytes: 1048576           # bound of the stdout and stderr kept per attempt; a stdout that passes it ends the call (`output_limit`) and is never read as an answer; stderr is kept to the bound and flagged (example value)
+    kill_wait_s: 10                      # how long a stopped job's process tree may take to be gone (example value)
+    providers:                           # order = dispatch priority; a provider takes no batch whose exclude_agents names its agent or an alias (R-007)
+      claude_example:
+        agent: claude_example            # written verbatim into verdicts.agent
+        annotator_aliases: []            # other `annotator` strings of the same agent or family: family exclusion holds only while this list is complete
+        command: [claude, -p, --model, "{model}", --effort, "{effort}", --tools, Read, --permission-mode, dontAsk, --add-dir, "{work_dir}", --output-format, json]
+        stdin: prompt                    # prompt | none
+        answer_key: result               # null: stdout is the answer; else the key of the JSON object on stdout that holds it
+        model: sonnet
+        effort: medium
+        timeout_s: 600
+        concurrency: 1
+        call_budget: 0                   # CLI calls this provider may start for the run (retries included); 0 sends nothing: the user sets the quota to spend
+        retries: 1
+      agy_example:
+        agent: agy_example
+        annotator_aliases: []
+        command: [agy, -p, "{prompt}", --model, "{model}", --output-format, json]  # {prompt} is dataset text on the command line: the runner refuses it when `agy` resolves to a .cmd/.bat shim (Windows runs those through cmd.exe); use `stdin: prompt` or {prompt_file} there
+        stdin: none
+        answer_key: null
+        model: gemini-3.8-flash-high
+        effort: null
+        timeout_s: 600
+        concurrency: 1
+        call_budget: 0
+        retries: 1
 
 decision:
   recall_target: 0.98                    # R-036 (user decision)
