@@ -38,6 +38,8 @@ class CiConfig:
     forbidden_tracked_paths: tuple[str, ...]
     command_timeout_seconds: float
     poll_interval_seconds: float
+    run_view_retry_limit: int
+    diagnostic_limit: int
     run_appearance_timeout_seconds: float
     run_wait_timeout_seconds: float
     cancel_wait_timeout_seconds: float
@@ -143,6 +145,8 @@ FIELDS = (
     "forbidden_tracked_paths",
     "command_timeout_seconds",
     "poll_interval_seconds",
+    "run_view_retry_limit",
+    "diagnostic_limit",
     "run_appearance_timeout_seconds",
     "run_wait_timeout_seconds",
     "cancel_wait_timeout_seconds",
@@ -203,6 +207,8 @@ def parse(data: Any, root: Path) -> CiConfig:
             data["command_timeout_seconds"], "command_timeout_seconds", minimum=0
         ),
         poll_interval_seconds=poll,
+        run_view_retry_limit=_integer(data["run_view_retry_limit"], "run_view_retry_limit", minimum=1),
+        diagnostic_limit=_integer(data["diagnostic_limit"], "diagnostic_limit", minimum=1),
         run_appearance_timeout_seconds=_number(
             data["run_appearance_timeout_seconds"], "run_appearance_timeout_seconds", minimum=0
         ),

@@ -20,6 +20,8 @@
   ],
   "command_timeout_seconds": 60,
   "poll_interval_seconds": 15,
+  "run_view_retry_limit": 5,
+  "diagnostic_limit": 4096,
   "run_appearance_timeout_seconds": 180,
   "run_wait_timeout_seconds": 3600,
   "cancel_wait_timeout_seconds": 300,

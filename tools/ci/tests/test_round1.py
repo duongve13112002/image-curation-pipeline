@@ -69,10 +69,11 @@ def runs(env: Env) -> dict:
 def test_crash_leftovers_at_each_phase_end_private_with_ensure_private(
     make_env: Make, hang: dict, expect_cancel: bool
 ) -> None:
-    env = make_env({"hang": hang, "run_completes_after_views": 1000})
+    env = make_env({"hang": hang, "run_completes_after_views": 1000}, run_appearance_timeout_seconds=0.1)
     kill_tool_at_hang(env)
     assert env.lock_file().exists()  # the killed tool could not release it
-    assert main(env, "ensure-private") == gh_ci.EXIT_OK  # at once: no age gate, no flag
+    expected = gh_ci.EXIT_ERROR if hang["key"] == "dispatch" else gh_ci.EXIT_OK
+    assert main(env, "ensure-private") == expected  # no age gate, no flag
     assert env.fake_state()["visibility"] == "private"
     assert not env.state_file().exists() and not env.lock_file().exists()
     if expect_cancel:
@@ -88,14 +89,14 @@ def test_lock_of_a_dead_pid_with_a_damaged_time_is_cleared_at_once(make_env: Mak
     assert env.fake_state()["visibility"] == "private" and not env.lock_file().exists()
 
 
-def test_own_run_is_cancelled_when_run_view_fails_after_dispatch(
+def test_unknown_run_view_after_dispatch_keeps_state(
     make_env: Make, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # Reviewer probe test_probe_orphan_run_when_run_view_fails_right_after_dispatch, now a regression test.
     env = make_env({"delay_seconds": {"run view": 4}}, command_timeout_seconds=1)
-    assert main(env, "run") == gh_ci.EXIT_ERROR
-    assert runs(env)["1001"].get("cancel_requested") is True
-    assert env.fake_state()["visibility"] == "private" and not env.state_file().exists()
+    assert main(env, "run") == gh_ci.EXIT_RESTORE_FAILED
+    assert not runs(env)["1001"].get("cancel_requested")
+    assert env.fake_state()["visibility"] == "public" and env.state_file().exists()
     assert "not dispatched by this invocation" not in capsys.readouterr().err
 
 
@@ -229,6 +230,7 @@ def test_session_line_is_accurate_when_the_repository_is_private(make_env: Make)
     env.state_file().write_text(json.dumps({"repository": "OWNER/REPO"}), encoding="utf-8")
     message = gh_ci.session_warning(ci_config.load(env.config, env.root), env.root) or ""
     assert "is private (live read)" in message and "PUBLIC" not in message and "ensure-private" in message
+    assert "after it ends" in message
 
 
 def test_second_ctrl_c_is_ignored_once_the_first_was_seen(make_env: Make) -> None:

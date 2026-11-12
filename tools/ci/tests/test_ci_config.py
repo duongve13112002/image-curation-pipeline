@@ -23,7 +23,7 @@ NUMERIC = [
     "visibility_poll_timeout_seconds",
     "session_check_timeout_seconds",
 ]
-INTEGER = ["restore_retries", "run_list_limit"]
+INTEGER = ["restore_retries", "run_list_limit", "diagnostic_limit"]
 
 
 def shipped() -> dict[str, Any]:
@@ -33,6 +33,12 @@ def shipped() -> dict[str, Any]:
 def test_shipped_configuration_is_valid(tmp_path: Path) -> None:
     cfg = ci_config.parse(shipped(), tmp_path)
     assert cfg.ref is None and cfg.workflow_file == "ci.yml"
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "3"])
+def test_invalid_run_view_retry_limit_is_refused(tmp_path: Path, bad: Any) -> None:
+    with pytest.raises(ci_config.ConfigError, match="run_view_retry_limit"):
+        ci_config.parse({**shipped(), "run_view_retry_limit": bad}, tmp_path)
 
 
 @pytest.mark.parametrize("key", ci_config.FIELDS)

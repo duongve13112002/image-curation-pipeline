@@ -236,3 +236,133 @@ PM answers (2026-11-12): approved as planned; 1 bump to `base-temp/2`, one READM
 
 - Tests: reused-identity test now copies the marker with `shutil.copy2` plus `os.utime` to the bound mtime; new `test_a_mark_waits_through_a_clock_reading_equal_to_the_marker_change_time` (`_fs_clock_ns` double: bound, then bound+1) and `test_a_marker_whose_open_file_is_not_the_inspected_entry_is_refused` (module `open` double opens a same-bytes decoy, plus a real control). Mutants on scratch copies: R-a mtime binding, R-b `<` clock wait, R-c lstat-vs-fstat check deleted, S-1 schema `/1`: all killed, each by its pinning test. Final bytes: `309 passed, 6 skipped` (`-n 2`, three files); ruff `All checks passed!`, format `1 file already formatted`. No source change.
 - Guards and pinning tests (fails when removed or weakened): clock wait: M3 (no wait), R-b (`<`); stamp binding: M2 (ignored), M5 (no ctime), R-a (mtime); one identity source: M1, `test_the_held_identity_comes_from_identity_on_every_platform`; `Dir.stat`: M6 (closed handle), `test_stat_of_a_held_directory_names_that_directory`; lstat-vs-fstat check: R-c; `/1` refusal: S-1; marker removal on failure: M4.
+
+## Piece P1
+
+### Step 0
+
+**Goal and finish:** R-040, R-031; fix A1-A4 and D8 in the scoped CI tooling, with fake-CLI regression tests, the requested suite, lint and scratch mutants; no real GitHub calls or Git writes.
+
+**Root causes:** A1/D8: `verify_bound` immediately propagates `run_view` errors; `restore` treats an unreadable status as unfinished, ignores the cancellation result, and makes the repository private without confirmed completion. `wait_completed` also conflates expired polling with unknown status. A2: `_exec` joins successful stdout and stderr, so a JSON parse error loses the stderr context; unsuccessful commands retain only the final stderr line without a length bound. A3: both `run_view` and the check request `displayTitle`, and the workflow declares the expected run name; the cause of the observed warning remains unverified and needs a faithful fake-CLI or installed-source investigation. A4: shared fixture deadlines of 0.2-0.5 seconds can expire before slow subprocesses reach injected faults.
+
+**Class sweep:** `verify_bound`, `wait_completed`, `restore`, `cancel_run`, `find_run` and `own_run_from_state` all read run state or correlate dispatch; errors, ambiguous dispatch and failed cancellation must not be interpreted as confirmed completion. `run` always calls `restore`; `ensure_private` also calls it and clears state if already private. `wait_visibility` retries failed reads, `make_private` retries edits/read-back, and `run` switches public; inspect each transition and preserve state whenever an owned run may still exist. `unfinished_runs` failure currently becomes an empty list in `restore`; it cannot prove completion. Other runs remain outside this task's cancellation scope.
+
+**Research and unknowns:** `ci_config.json` is the required-key example/profile, validated by `ci_config.py`; add retry bounds there, with override and refusal tests. `fake_cli.py:63-67` injects counted or permanent failures, but `run view` currently only returns exit 1 for a missing fake run without stderr; extend its scenarios. `gh --version` and `gh run view --help` both failed before execution because the environment denied access to GitHub CLI configuration; actual installed-version exit code and stderr remain unverified, not evidence of a 404 format. The project `.venv/Scripts/python.exe` is absent, so required recall and tests cannot currently run. No retry of the denied access was attempted.
+
+**Configuration impact:** CI tool only, outside the runtime profile. Add validated required operational retry limit(s) to `CiConfig` and `tools/ci/ci_config.json`; reuse configured polling interval, command and lifecycle deadlines where applicable. Audit each changed bound, example, non-default effect, missing/invalid refusal, and retained literal before handoff.
+
+**Plan:** (1) Resolve the installed `gh` research and interpreter availability, then establish A3 with a faithful fake/source evidence; (2) implement bounded transient retries and confirmed-completion gating for all owned-run recovery paths, preserving unknown state and nonzero exit; separate JSON stdout from bounded stderr diagnostics; (3) sweep shared test deadlines and add regressions, update scoped docs; (4) run `tools/ci/tests` once after final edits through the test slot with `-n 2`, ruff checks and 3-10 scratch mutants, then audit and remove scratch.
+
+**Pre-mortem tests:** 404 then visible; persistent 404 until configured limit; one 500 then success; cancel failure or unknown status never makes private; normal green and red runs become private and visibility is confirmed; ambiguous dispatch and `ensure_private` recovery retain state; stderr with successful JSON and malformed JSON; non-default retry effect and missing/invalid limits; slow fake subprocess reaches injected faults; A3 title check with actual requested fields and realistic response.
+
+**Questions (ranked, proposed defaults; approval required before implementation):** 1. Can PM provide an accessible project `.venv` and the installed `gh` version/help and missing-run stderr/exit evidence from an authorized environment? Default: leave these as blockers, never guess or make a live request. 2. Approve the plan, including leaving visibility unchanged and state retained whenever completion of a possibly dispatched run is unconfirmed? Default: yes, as required by D8.
+
+### Build log
+
+- Step 0: inspected the code, profile, workflow and fake-CLI fault mechanism; identified the access and interpreter blockers. Next: PM review and resolution of the evidence/environment gaps.
+
+### Handoff
+
+- **Current status:** Step 0 awaiting PM approval; implementation not started.
+- **What was already done:** scoped source inspection and hazard map; no GitHub API call or Git write.
+- **What the next agent must do:** resolve the recorded research/environment blockers, then implement only after approval and explicit implementation command.
+- **What must not be repeated:** treat failed run lookup or cancellation as completion, or assume the installed CLI's 404 format.
+
+### Build log and interim audit (PM approval, 2026-11-13)
+
+- Added required `run_view_retry_limit`, HTTP 404/5xx view retries, bounded diagnostics, a completion guard, fake failures, initial tests and README text. A3 remains open: the workflow sets `CI ${{ inputs.correlation_id }}` and `run_view` requests `displayTitle`; the fake constructs that title, which cannot establish the real warning's cause. Warning retained.
+- The mandated test-slot command failed before pytest: main checkout `test_slot.py` tried to unlink `<main checkout>\.tmp\pm-state\test-slots\slot-0.lock` and got `PermissionError: [WinError 5] Access is denied`. No retry or bypass. Suite and mutants are **not_run**; implementation is incomplete and must not be accepted. Ruff on six changed Python files: `All checks passed!`; format: `6 files already formatted`. Empty scratch directory removed; no test process started.
+
+### Research evidence
+
+| Question | Source | Read | Finding | Class |
+|---|---|---|---|---|
+| Installed gh and missing run | PM report of gh 2.100.0 (2026-09-03), CI window 30 log line 2, 2026-11-12 | PM-provided experiment, not independently read | exit 1, stderr `failed to get run: HTTP 404: Not Found (https://api.github.com/repos/<owner>/<repo>/actions/runs/<id>?exclude_pull_requests=true)` | experiment |
+| Fake fault injection | `tools/ci/tests/fake_cli.py` | source | counted or permanent failures, extended to view 404/500 | source-verified |
+| Correlation warning | workflow and `gh_ci.py` | source | matching requested title field and workflow expression; real discrepancy unresolved | source-verified / open question |
+
+### Configuration audit (interim; not accepted)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| View retry attempts | `CiConfig.run_view_retry_limit` | integer >= 1, required | `tools/ci/ci_config.json` | `test_retry_limit_override_changes_effect`, `test_invalid_run_view_retry_limit_is_refused`, `test_missing_key_is_refused`; all not_run | configurable |
+| Retry interval | `CiConfig.poll_interval_seconds` | existing positive finite validation | `tools/ci/ci_config.json` | retry effect not yet verified; existing refusal tests not_run | configurable |
+| Diagnostic length | `DIAGNOSTIC_LIMIT` | 4096-character output bound | source | bounded stderr tests still needed | protocol-bound, pending review |
+| HTTP 404/5xx and completion status | wire responses | recognized HTTP status / `completed` | wire protocol | tests added, not_run; further failure-path review required | protocol-bound |
+
+**Remaining:** restore behavior and all existing tests need review, including ambiguous dispatch, cancellation errors, already-private recovery, stderr JSON, and the contradictory earlier README paragraph; run the suite once on final bytes after the slot permission issue is resolved, 3-10 mutants, full audit and handoff. This is an unverified intermediate patch, not a completed fix.
+
+### Continuation result and configuration audit
+
+PM corrected the limiter path to this worktree; the prior denial concerned the main checkout's slot directory. Reviewed ambiguous dispatch, unreadable/corrupt state, run-view errors, unconfirmed cancellation and already-private recovery. Unknown completion retains state and visibility; a known completed run restores private and verifies read-back. A3 remains unresolved: the local fake models the expected title but cannot establish GitHub's actual cause; warning retained.
+
+Checks on final Python bytes: `python -B tools/agent-workflow/test_slot.py -- <project-python> -m pytest tools/ci/tests -q -n 2 --basetemp <scratch>/pytest`: `225 passed in 87.80s (0:01:27)`. An earlier suite had 224 passed before the retry-interval test was added. `ruff check` on the seven changed Python files: `All checks passed!`; `ruff format --check`: `7 files already formatted`. Three scratch-copy mutants, each run through the worktree test slot and the JSON diagnostics tests: unbounded failed-command stderr, combined stderr and stdout for JSON, and discarded malformed-JSON stderr: 3/3 killed. Scratch removed after checking for reparse points; test-slot directory empty.
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override and refusal tests | Retained-literal class |
+|---|---|---|---|---|---|
+| Run-view attempts | `CiConfig.run_view_retry_limit` | required integer >= 1 | `ci_config.json`: 5 | `test_retry_limit_override_changes_effect`; `test_invalid_run_view_retry_limit_is_refused`, `test_missing_key_is_refused` | configurable |
+| Retry interval | `CiConfig.poll_interval_seconds` | required finite positive number and no greater than wait | `ci_config.json`: 15 | `test_retry_uses_overridden_poll_interval`; `test_interval_above_its_limit_is_refused`, `test_missing_key_is_refused` | configurable |
+| stderr diagnostic bound | `DIAGNOSTIC_LIMIT` | 4096 characters | source | `test_json_error_preserves_bounded_stderr` for failed command and malformed JSON | protocol-bound: bounds diagnostic text, not a deployment choice |
+| HTTP transient and completion values | GitHub response protocol | 404/5xx retry; only `completed` proves termination | fake CLI and wire fields | `test_transient_view_error_recovers`, `test_persistent_404_retains_public_and_state`, existing green/red tests | protocol-bound |
+| Fixture time limits | `base_config` test fixtures | test-only | `conftest.py` | suite above | test-only |
+
+**Research evidence:** PM-provided gh 2.100.0 and missing-run experiment and the source/fake findings remain in the table above; no live GitHub call was made. `not_run`: real GitHub API and real CI window, prohibited by brief; A3 real warning cause remains an open question. Configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest pins are not applicable to this tooling per brief. No Git write or push.
+
+- **Current status:** P1 implemented and locally checked; A3 warning cause remains open.
+- **What was already done:** retry/diagnostics, confirmed-completion recovery, tests, docs, audit, 225 tests and 3 mutants.
+- **What the next agent must do:** independently review failure paths and audit, including already-private recovery and ambiguous dispatch; resolve A3 when evidence becomes available.
+- **What must not be repeated:** treating unknown state or a failed cancel as completion; using the main checkout's test-slot path from this sandbox.
+
+### P1 QA round 1: root cause and class sweep
+
+- F1/F4: recovery equates a missing correlation hit or corrupt state with permanent uncertainty; distinguish a bounded successful empty lookup from failed or ambiguous queries, and use the unfinished-run listing conservatively when state is corrupt.
+- F2: `run_view` retries only selected stderr text and the general exception path may cancel after a later read; all read errors must exhaust the configured retry budget and leave the run untouched when the budget is exhausted.
+- F3: the title is judged only at binding, before a later response can carry the correlation value; defer its warning until completion.
+- F5: already-private recovery enters the same cancel path as public recovery; inspect state and never cancel while private.
+- F6: a source diagnostic bound is an operator-facing choice; move it into the strict CI profile and cover override and refusal. Successful JSON stderr also needs a bounded warning.
+- Sweep: `dispatch`/`find_run`/`own_run_from_state` handle missing or ambiguous runs; `run_view`, `verify_bound`, `wait_completed`, `cancel_run`, and `restore` handle status errors; `ensure_private` covers corrupt/private states; `gh_json`/`_exec` handle stderr; README, fake CLI and config tests must match. Preserve unknown on failed list queries or multiple matches. No GitHub call.
+
+### P1 QA round 1: fix and handoff
+
+- F1: a successful empty correlation search through the configured appearance window records `no_run`, restores private with read-back, and returns a nonzero reason for both `run` and `ensure-private`; lookup errors or multiple matches retain state. F2: every command failure in `run view` uses the configured retry limit; exhausted reads mark the status unknown so the restore path cannot cancel the run. F3: title warning is deferred to completion, where the current title is checked; real GitHub cause remains unknown. F4/F5: corrupt state checks unfinished runs conservatively; already-private recovery never cancels. F6: diagnostic length is a required profile setting, and successful JSON stderr is logged with that bound.
+- Final checks: worktree `test_slot.py -- <project-python> -m pytest tools/ci/tests -q -n 2 --basetemp <scratch>/pytest-final`: `237 passed in 122.00s (0:02:02)`; earlier intermediate bytes: `236 passed in 99.24s`. Ruff check: `All checks passed!`; format check: `6 files already formatted`. Three scratch mutants, each run through the slot, killed: first-error abort (`test_connection_error_during_poll_does_not_cancel`), absent-run lookup failure (`test_run_that_never_appears_ends_private`), unbounded diagnostics (`test_json_error_preserves_bounded_stderr`). Mutation checks preceded the final exit-code adjustment and exercised unchanged fixed lines. Scratch removed after reparse-point inspection; no slot lock remains.
+
+**Configuration audit delta** (supersedes the prior diagnostic-bound row):
+
+| Value / behavior | Validated path | Validation | Example | Override and refusal tests | Class |
+|---|---|---|---|---|---|
+| Diagnostic character limit | `CiConfig.diagnostic_limit` | required integer >= 1 | `ci_config.json`: 4096 | `test_json_error_preserves_bounded_stderr` uses 24 and checks truncation; `test_bad_value_is_refused`, `test_missing_key_is_refused` | configurable |
+| Retry attempts and interval | `CiConfig.run_view_retry_limit`, `CiConfig.poll_interval_seconds` | existing required integer/finite interval checks | `ci_config.json` | `test_retry_limit_override_changes_effect`, `test_retry_uses_overridden_poll_interval`, `test_invalid_run_view_retry_limit_is_refused`, `test_missing_key_is_refused` | configurable |
+| No-run observation window | `CiConfig.run_appearance_timeout_seconds` | existing required finite positive value | `ci_config.json` | `test_run_that_never_appears_ends_private`, `test_bad_value_is_refused`, `test_missing_key_is_refused` | configurable |
+| Status and HTTP response handling | GitHub response protocol | all command errors retried; `completed` confirms termination | fake CLI | `test_connection_error_during_poll_does_not_cancel`, `test_persistent_404_retains_public_and_state` | protocol-bound |
+
+Research evidence unchanged: gh 2.100.0 missing-run shape is the PM-provided experiment; fake CLI tests are doubles. `not_run`: real GitHub and live CI, forbidden; actual A3 warning cause remains open. No Git writes or push. Changed files: `tools/ci/gh_ci.py`, `ci_config.py`, `ci_config.json`, `README.md`, `tests/fake_cli.py`, `tests/test_ci_config.py`, `tests/test_gh_ci.py`, `tests/test_round1.py`, and this task file.
+
+- **Current status:** round 1 fixes and checks complete, awaiting delta review.
+- **What was already done:** all six findings addressed, final suite and lint passed, 3 mutants killed, audit updated.
+- **What the next agent must do:** review the delta, especially no-run evidence, retry exhaustion and corrupt/private recovery; A3 real cause remains open.
+- **What must not be repeated:** treating a failed read as completion or cancelling on retry exhaustion; treating one empty lookup as a completed appearance window.
+
+### P1 QA round 2: root cause and class sweep
+
+F7: the private recovery branch returns before checking the recorded run, so completed runs leave state indefinitely. Use read-only correlation lookup when needed and retried `run_view`: clear only after `completed`, retain on running or unknown, never cancel. The hook must describe this conditional recovery. Sweep: `run` calls restore after its own public window, `status` is read-only, and the SessionStart hook only reports state; `ensure-private` is the only already-private recovery path. Corrupt state retains its separate unfinished-run check; a dispatched state with no resolvable identity remains unknown.
+
+### P1 QA round 2: fix and handoff
+
+F7 fixed: already-private recovery resolves the recorded id (or correlation), reads the run with configured retries and clears state only for `completed`; active or unknown runs retain state and exit nonzero, with the active run id and rerun instruction. No cancellation occurs. The SessionStart message now describes the conditional check; `status` is read-only and `run` handles its own public window. Tests cover completed, active, unknown and correlation-only states and the hook message.
+
+Final checks: worktree `test_slot.py -- <project-python> -m pytest tools/ci/tests -q -n 2 --basetemp <scratch>/pytest`: `240 passed in 113.91s (0:01:53)`; ruff `All checks passed!`; format `3 files already formatted`. Two scratch mutants killed by `test_already_private_checks_owned_run_without_cancelling`: inverted completion condition (2 failed), omitted state clear (1 failed). Scratch removed after reparse-point inspection; test-slot directory empty. No Git writes or real GitHub calls.
+
+Configuration audit delta: no new setting or changed profile. Private recovery reuses validated `CiConfig.run_view_retry_limit` and `poll_interval_seconds` (example `ci_config.json`, override tests `test_retry_limit_override_changes_effect` and `test_retry_uses_overridden_poll_interval`, refusal tests `test_invalid_run_view_retry_limit_is_refused` and `test_missing_key_is_refused`); completion status `completed` remains protocol-bound. Tests above exercise completed, active and retry-exhausted outcomes. `not_run`: live GitHub/CI (forbidden); A3 real warning cause remains open. Changed: `tools/ci/gh_ci.py`, `tools/ci/README.md`, `tools/ci/tests/test_gh_ci.py`, `tools/ci/tests/test_round1.py`, this task file.
+
+- **Current status:** F7 fixed and checked; awaiting delta review.
+- **What was already done:** private read-only recovery, hook wording, regression tests, suite, lint and two mutants.
+- **What the next agent must do:** review the delta, including correlation-only and unknown states.
+- **What must not be repeated:** clear state for an unfinished or unknown run, or cancel an already-private run.
+
+## Worker completion
+
+- [x] Changes: F7 private recovery, hook message, tests and README; see round 2 audit delta above.
+- [x] Checks: 240 passed; ruff and format passed; 2/2 round 2 mutants killed.
+- [x] Cleanup: scratch removed and test-slot directory empty.
+- [x] Remaining: F7 delta review; A3 correlation warning cause remains open pending real evidence.
