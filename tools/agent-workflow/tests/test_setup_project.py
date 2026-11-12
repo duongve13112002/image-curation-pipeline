@@ -10,10 +10,9 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from conftest import copy_tracked, git, tracked_paths  # noqa: E402
-
 import project_config  # noqa: E402
 import setup_project as sp  # noqa: E402
+from conftest import copy_tracked, git, tracked_paths  # noqa: E402
 
 ROOT = sp.ROOT
 
