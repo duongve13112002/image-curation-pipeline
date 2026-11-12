@@ -8,3 +8,40 @@ line-length = 100
 [lint]
 select = ["E", "F", "W", "I", "B", "UP"]
 extend-ignore = ["E501"]
+
+[lint.isort]
+# The top-level modules of this tree, named so that first-party detection does not depend on the project root ruff
+# infers (by discovery it is tools/agent-workflow, with `--config` from the repository root it is the working
+# directory: `ruff check --config tools/agent-workflow/ruff.toml tools/agent-workflow` reported I001 in
+# hooks/tool_monitor.py). Hook modules are not listed: they were never first-party. A drift test
+# (tests/test_ruff_config.py) keeps this list equal to the top-level `*.py` files.
+known-first-party = [
+    "agy_purge",
+    "agy_sanitize",
+    "anchored_fs",
+    "audit_extract",
+    "brief_lint",
+    "cache_check",
+    "cli_worker",
+    "codex_backend",
+    "codex_hook_probe",
+    "codex_hooks",
+    "context_audit",
+    "decisions_applied",
+    "doc_id_unique",
+    "eol_check",
+    "fs_links",
+    "memory_hooks_config",
+    "prepush_mark",
+    "project_config",
+    "purge_tmp",
+    "recall",
+    "run_approval_gate",
+    "settings_drift",
+    "setup_project",
+    "supervisor_events",
+    "test_slot",
+    "usage_breakdown",
+    "usage_snapshot",
+    "workflow_metrics",
+]

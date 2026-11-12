@@ -4,11 +4,17 @@ Usage: python -B test_slot.py -- <command> [args...]
 At most N test commands run at once, N read from .tmp/pm-state/test-slots/max
 (4 normally, 2 while a GPU job runs). The command waits for a free slot, runs,
 and its exit code is returned. A slot whose owner process is gone is reclaimed.
+
+A bare command name (`python`, `pytest`, `ruff`) is looked up first in the directory of the interpreter that runs
+this script (a virtual environment's `Scripts`/`bin`, never resolved through its link), then on PATH, and that
+directory leads PATH for the child too: `<venv python> test_slot.py -- python -m pytest` runs the venv, not the
+first `python` on PATH (T-TOOL-4 C3). A command that names a path is used as given.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -71,14 +77,29 @@ def _acquire() -> Path:
         time.sleep(POLL_SECONDS)
 
 
+def _prepare(command: list[str]) -> tuple[list[str], dict[str, str]]:
+    """The command with a bare first name resolved against this interpreter's directory, and the child's environment."""
+    own = os.path.dirname(sys.executable)
+    path = own + os.pathsep + os.environ.get("PATH", "")
+    env = {**os.environ, "PATH": path}
+    first = command[0]
+    if os.sep in first or (os.altsep is not None and os.altsep in first):
+        return command, env
+    found = shutil.which(first, path=path)
+    return ([found, *command[1:]] if found else command), env
+
+
 def main(argv: list[str]) -> int:
     if "--" not in argv or argv.index("--") == len(argv) - 1:
         print("usage: test_slot.py -- <command> [args...]", file=sys.stderr)
         return 2
-    command = argv[argv.index("--") + 1 :]
+    command, env = _prepare(argv[argv.index("--") + 1 :])
     slot = _acquire()
     try:
-        return subprocess.call(command)
+        return subprocess.call(command, env=env)
+    except OSError as exc:  # no such program: say so and give the slot back (shell convention 127)
+        print(f"test_slot: cannot run {command[0]!r}: {exc}", file=sys.stderr)
+        return 127
     finally:
         slot.unlink(missing_ok=True)
 

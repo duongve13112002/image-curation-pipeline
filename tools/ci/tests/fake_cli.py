@@ -144,6 +144,9 @@ def gh(args: list[str], scenario: dict, state: dict) -> int:
             print(f"https://github.com/{REPO}/actions/runs/{run_id}")
         return 0
     if args[:2] == ["run", "list"]:
+        if fail_now(scenario, state, "run_list"):
+            print("failed to list runs: HTTP 500: Internal Server Error", file=sys.stderr)
+            return 1
         state["list_calls"] += 1
         commit = option(args, "--commit", "-c")
         runs = []

@@ -147,6 +147,44 @@ def test_next_log_number_never_reuses_a_log_of_a_retired_namesake(reg: Path) -> 
     assert cw.next_log_number(job, 5) == 6  # registry ahead of the logs
 
 
+def test_next_log_number_of_a_missing_job_directory_is_one(reg: Path) -> None:
+    assert cw.next_log_number(reg / "jobs" / "never-started", 0) == 1
+    assert cw.next_log_number(reg / "jobs" / "never-started", 4) == 5
+
+
+def test_next_log_number_counts_only_numbered_logs(reg: Path) -> None:
+    job = reg / "jobs" / "w"
+    job.mkdir(parents=True)
+    for name in (
+        "007.jsonl",
+        "009.result.md",
+        "010.prompt.md",
+        "notes.jsonl",
+        "12.jsonl",
+        "0011.jsonl",
+    ):
+        (job / name).write_text("", encoding="utf-8")
+    assert cw.next_log_number(job, 0) == 8
+
+
+def test_next_log_number_refuses_an_unlistable_job_directory(
+    reg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C9: a listing error is not "no logs yet" (that would restart the numbering and overwrite a log)."""
+    job = reg / "jobs" / "w"
+    job.mkdir(parents=True)
+    (job / "003.jsonl").write_text("", encoding="utf-8")
+
+    def denied(path: object) -> object:
+        raise PermissionError(13, "Access is denied")  # labelled double of an unreadable directory
+
+    monkeypatch.setattr(cw.os, "scandir", denied)
+    with pytest.raises(SystemExit) as caught:
+        cw.next_log_number(job, 0)
+    message = str(caught.value)
+    assert str(job) in message and "PermissionError" in message and "no turn was started" in message
+
+
 def test_live_log_reads_context_from_the_tail_of_a_growing_log(reg: Path) -> None:
     log = reg / "001.jsonl"
     log.write_text(assistant(10) + "\n" + assistant(777) + "\n" + '{"type": "us', encoding="utf-8")
@@ -222,6 +260,22 @@ def test_run_turn_records_the_result_and_clears_the_launcher_fields(
     assert stored["status"] == "idle" and stored["context_tokens"] == 125 and stored["turns"] == 1
     assert "launcher_pid" not in stored and "current_log" not in stored
     assert (reg / "jobs" / "w" / "003.result.md").read_text(encoding="utf-8") == "done"
+
+
+def test_run_turn_names_the_worker_for_its_command_but_never_stores_the_name_key(
+    reg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C8: the command builder sees `_name` (so the progress hook can carry `--worker`); the registry never does."""
+    cw.save({"w": worker(status="busy", launcher_pid=1, current_log="001.jsonl")})
+    seen: list[dict] = []
+
+    def builder(w: dict, m: str, r: bool) -> list[str]:
+        seen.append(w)
+        return [sys.executable, "-c", FAKE_CLAUDE]
+
+    monkeypatch.setattr(cw, "build_command", builder)
+    assert cw.run_turn("w", cw.load()["w"], "hi", False, 5, log_number=1) == 0
+    assert seen[0]["_name"] == "w" and "_name" not in cw.load()["w"]
 
 
 def test_a_launcher_that_cannot_start_the_worker_leaves_it_in_error_not_busy(

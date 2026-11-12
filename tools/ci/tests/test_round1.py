@@ -69,7 +69,7 @@ def runs(env: Env) -> dict:
 def test_crash_leftovers_at_each_phase_end_private_with_ensure_private(
     make_env: Make, hang: dict, expect_cancel: bool
 ) -> None:
-    env = make_env({"hang": hang, "run_completes_after_views": 1000}, run_appearance_timeout_seconds=0.1)
+    env = make_env({"hang": hang, "run_completes_after_views": 1000}, run_appearance_timeout_seconds=2)
     kill_tool_at_hang(env)
     assert env.lock_file().exists()  # the killed tool could not release it
     expected = gh_ci.EXIT_ERROR if hang["key"] == "dispatch" else gh_ci.EXIT_OK

@@ -1039,6 +1039,43 @@ def test_child_env_is_an_allowlist_and_exports_the_configured_home(world: World)
     assert env["PYTHONPATH"] == (world.cwd / "src").as_posix()
 
 
+def test_tool_caches_leave_no_tree_in_the_checkout_root(world: World) -> None:
+    """C10: pytest and ruff write no cache; hypothesis and mypy write under the worker's scratch directory."""
+    worker = worker_dict(world)
+    env = cb.child_env(worker, {"PATH": os.environ.get("PATH", "")}, world.root)
+    scratch = Path(worker["codex"]["scratch"])
+    assert env["PYTEST_ADDOPTS"] == "-p no:cacheprovider"
+    assert env["RUFF_NO_CACHE"] == "true"
+    for key in ("HYPOTHESIS_STORAGE_DIRECTORY", "MYPY_CACHE_DIR"):
+        path = Path(env[key])
+        assert path.parent == scratch, key  # under the scratch directory, not the checkout root
+
+
+def test_an_allowed_ambient_pytest_option_string_is_kept_in_front(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.write_config(put(RUNTIME + ["env_allow"], ["PYTEST_ADDOPTS"]))
+    worker = worker_dict(world)
+    env = cb.child_env(worker, {"PYTEST_ADDOPTS": "-x --tb=short", "PATH": "p"}, world.root)
+    assert env["PYTEST_ADDOPTS"] == "-x --tb=short -p no:cacheprovider"
+
+
+def test_an_ambient_cache_location_never_wins_over_the_scratch_redirects(world: World) -> None:
+    worker = worker_dict(world)
+    scratch = Path(worker["codex"]["scratch"])
+    ambient = {
+        "RUFF_NO_CACHE": "false",
+        "MYPY_CACHE_DIR": "elsewhere",
+        "HYPOTHESIS_STORAGE_DIRECTORY": "x",
+    }
+    env = cb.child_env(worker, {**ambient, "PATH": "p"}, world.root)
+    assert env["RUFF_NO_CACHE"] == "true"
+    assert (
+        Path(env["MYPY_CACHE_DIR"]).parent == scratch
+        and Path(env["HYPOTHESIS_STORAGE_DIRECTORY"]).parent == scratch
+    )
+
+
 def test_without_a_configured_home_codex_home_is_not_exported(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2476,6 +2513,61 @@ def test_a_finished_turn_is_recorded_when_scratch_cleanup_cannot_inspect_an_entr
     assert (
         left / "tmp" / "left-behind.txt"
     ).exists()  # the fake's TEMP is `<scratch>/tmp`; never touched
+
+
+SEPARATOR = "\n\n---\n\n"
+
+
+def test_a_turn_that_spoke_several_times_keeps_every_message_in_the_result_file(
+    world: World,
+) -> None:
+    """C2: `codex exec -o` keeps only the closing message; the findings reported before it must stay."""
+    world.plan(
+        turns=[
+            {
+                "thread_id": THREAD_A,
+                "usage": USAGE_1,
+                "earlier_messages": ["checking the diff", "FINDINGS: P2 in a.py:10"],
+                "message": "done, see above",
+            }
+        ]
+    )
+    assert world.start() == 0
+    text = (cw.JOBS / "w1" / "001.result.md").read_text(encoding="utf-8")
+    assert text == SEPARATOR.join(
+        ["checking the diff", "FINDINGS: P2 in a.py:10", "done, see above"]
+    )
+
+
+def test_a_turn_with_one_message_keeps_the_file_codex_wrote_byte_for_byte(world: World) -> None:
+    world.plan(turns=[{"thread_id": THREAD_A, "usage": USAGE_1, "message": "only line"}])
+    assert world.start() == 0
+    # The double writes the -o file; the launcher must not rewrite it for a single message (same bytes, same time).
+    result = cw.JOBS / "w1" / "001.result.md"
+    assert result.read_bytes() == b"only line"
+
+
+def test_the_result_file_falls_back_to_the_codex_file_when_the_log_has_no_message(
+    world: World,
+) -> None:
+    """No `agent_message` event but a file written by `-o` (labelled double: the fake writes it and emits none)."""
+    world.plan(turns=[{"thread_id": THREAD_A, "usage": USAGE_1, "mode": "log_without_message"}])
+    assert world.start() == 0
+    assert (cw.JOBS / "w1" / "001.result.md").read_text(encoding="utf-8") == "written by -o only"
+
+
+def test_parse_log_returns_every_non_empty_message_and_the_last_as_result() -> None:
+    cb = cw.sibling("codex_backend")
+    events = [
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "one"}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "  "}},
+        {"type": "item.completed", "item": {"type": "command_execution", "text": "ls"}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "two"}},
+    ]
+    parsed = cb.parse_log("\n".join(json.dumps(e) for e in events))
+    assert parsed["messages"] == ["one", "two"] and parsed["result"] == "two"
+    assert cb.result_text(parsed["messages"]) == "one" + SEPARATOR + "two"
+    assert cb.result_text(["solo"]) is None and cb.result_text([]) is None
 
 
 def test_a_finished_turn_is_recorded_even_when_scratch_cleanup_raises(

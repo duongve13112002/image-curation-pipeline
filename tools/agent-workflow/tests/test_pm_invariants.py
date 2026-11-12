@@ -18,7 +18,7 @@ from typing import Any
 
 import pm_invariants as pi
 import pytest
-from conftest import git
+from conftest import git, make_link
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
@@ -706,6 +706,26 @@ def test_read_is_recorded_even_when_the_check_is_rate_limited(world: Path) -> No
 def test_relative_read_path_resolves_against_the_event_cwd(world: Path) -> None:
     path = result(world, "001.result.md")
     quiet(world, event=read_event(path.relative_to(world), cwd=world))
+
+
+def test_read_through_a_linked_spelling_of_the_result_is_a_read_of_it(world: Path) -> None:
+    """C1: a junction or symlink to the job directory is another spelling of the same file."""
+    result(world, "001.result.md")
+    alias = world / "alias-jobs"
+    if not make_link(alias, world / ".tmp" / "cli-jobs"):
+        pytest.skip("this platform refuses directory links")
+    quiet(world, event=read_event(alias / "dev-1" / "001.result.md"))
+
+
+def test_read_of_a_different_result_through_a_link_stays_unread(world: Path) -> None:
+    result(world, "001.result.md")
+    other = result(world, "002.result.md")
+    alias = world / "alias-jobs"
+    if not make_link(alias, world / ".tmp" / "cli-jobs"):
+        pytest.skip("this platform refuses directory links")
+    out = go(world, event=read_event(alias / "dev-1" / "001.result.md"))
+    assert "002.result.md" in out and "001.result.md" not in out
+    assert other.exists()
 
 
 def test_read_of_another_file_is_not_a_read_of_the_result(world: Path) -> None:

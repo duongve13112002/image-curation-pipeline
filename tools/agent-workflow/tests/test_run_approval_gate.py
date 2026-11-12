@@ -1,8 +1,8 @@
-"""Tests for run_approval_gate.py: flatten/diff/approval logic, the CLI, and one real profile."""
+"""Tests for run_approval_gate.py: flatten/diff/approval logic, the CLI, and a fixture project with its own binding."""
 
 from __future__ import annotations
 
-import dataclasses
+import importlib
 import importlib.util
 import json
 import shutil
@@ -17,12 +17,8 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import project_config  # noqa: E402
-
 TOOLS = Path(__file__).resolve().parents[1]
 REPO = TOOLS.parents[1]
-PROFILE = "configs/evaluation/r3-gen-8gb.example.yaml"
 
 
 def load() -> ModuleType:
@@ -206,73 +202,195 @@ def test_bad_arguments_and_paths_are_gate_errors_not_tracebacks(
     assert cli(area, "approve", "--run", "r1", "--key", "/a", "--to", "{bad", "--source", "s") == 2
 
 
-def test_an_unloadable_profile_is_exit_2(area: Path) -> None:
-    code = cli(area, "record", "--run", "r", "--profile", "configs/none.yaml", "--approved-by", "x")
-    assert code == 2
+# ---- binding-dependent behaviour (T-TOOL-4 C6): every test builds its own project root and runtime module ----
+# Nothing below reads the live `.agents/project.json`, the live profile or `src/curation`: the binding, the loader
+# and the profile belong to a temporary project, and the loaders are labelled test doubles.
+PROJECT_JSON = {
+    "schema_version": 1,
+    "project": {"name": "gate-fixture", "summary": "fixture project of the approval gate tests"},
+    "python": {
+        "min_version": "3.11",
+        "venv_dir": ".venv",
+        "src_dir": "src",
+        "package": "fixture_pkg",
+        "runtime_config_module": "fixture_runtime",
+        "runtime_config_loader": "load_runtime_settings",
+    },
+    "git": {"default_branch": "main", "integration_branch": "main"},
+    "agents": {
+        "claude": {"enabled": True, "cli": "claude"},
+        "codex": {"enabled": True, "cli": "codex"},
+        "antigravity": {"enabled": False, "cli": "agy"},
+    },
+    "foreign_bindings": [],
+    "foreign_scan_exclude": [],
+}
+GOOD_LOADER = '''
+class _Settings:
+    def __init__(self, values):
+        self._values = values
+
+    def model_dump(self, mode="json"):
+        return dict(self._values)
 
 
-_BINDING = project_config.load()
+class _Resolved:
+    def __init__(self, values):
+        self.settings = _Settings(values)
 
 
-def test_an_unbound_runtime_module_is_a_clear_setup_error(area: Path, capsys) -> None:
-    """Before the project has code, `.agents/project.json` binds no runtime module: refuse with a setup message."""
-    if _BINDING.runtime_config_module is not None:
-        pytest.skip("this checkout binds a runtime configuration module")
-    assert cli(area, "record", "--run", "real", "--profile", PROFILE, "--approved-by", "test") == 2
-    assert "python.runtime_config_module" in capsys.readouterr().err
+STATE = {"n": 3}
 
 
-@pytest.mark.skipif(
-    _BINDING.runtime_config_module is None or not (_BINDING.root / PROFILE).exists(),
-    reason="needs a bound runtime configuration module and the example profile",
-)
-def test_a_real_profile_records_and_checks_clean(area: Path, capsys) -> None:
-    assert cli(area, "record", "--run", "real", "--profile", PROFILE, "--approved-by", "test") == 0
-    assert cli(area, "check", "--run", "real", "--profile", PROFILE) == 0
-    data = json.loads((area / "real.json").read_text(encoding="utf-8"))
-    assert len(data["values"]) > 100
-    # a hand-edit of one stored value (as if the profile had been changed) is refused
-    key = next(
-        k for k, v in data["values"].items() if isinstance(v, int) and not isinstance(v, bool)
-    )
-    data["values"][key] = data["values"][key] + 1
-    (area / "real.json").write_text(json.dumps(data), encoding="utf-8")
-    assert cli(area, "check", "--run", "real", "--profile", PROFILE) == 1
-    assert key in capsys.readouterr().out
+def load_runtime_settings(profile, root):
+    """Labelled double of a project's profile loader: the interface the gate calls."""
+    if str(profile).endswith("broken.yaml"):
+        raise ValueError("labelled double: the profile does not load")
+    return _Resolved({"vlm": {"n": STATE["n"], "models": ["a", "b"]}, "device": "cuda:0"})
+'''
+# The shape of the project's real `curation.profile.load_profile`: `project_root` by keyword only, a result
+# without `.settings` (the D7 mismatch). A labelled double, never the project's code.
+MISFIT_LOADER = """
+class _Config:
+    values = {"vlm": {"n": 3}}
 
 
-# ---- T-TOOL-4 D7: the gate keeps refusing until a loader with its interface is bound ----
-CURATION_PROFILE = "configs/curation.example.yaml"
+def load_runtime_settings(path, *, project_root, mode=None):
+    return _Config()
+"""
 
 
-def bind(monkeypatch: pytest.MonkeyPatch, module: str | None, loader: str) -> None:
-    """A binding that differs from the live one only in the runtime loader (the live file is never edited)."""
-    binding = dataclasses.replace(
-        _BINDING, runtime_config_module=module, runtime_config_loader=loader
-    )
-    monkeypatch.setattr(gate.project_config, "load", lambda root=None: binding)
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A temporary project root with its own binding and runtime module; the gate imports from its `src`."""
+    root = tmp_path / "proj"
+    (root / ".agents").mkdir(parents=True)
+    (root / "src").mkdir()
+    (root / "configs").mkdir()
+    (root / "configs" / "p.yaml").write_text("x: 1\n", encoding="utf-8")
+    (root / "configs" / "broken.yaml").write_text("x: 1\n", encoding="utf-8")
+    (root / "src" / "fixture_runtime.py").write_text(GOOD_LOADER, encoding="utf-8")
+    bind(root)
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the gate puts the project's src on sys.path
+    sys.modules.pop("fixture_runtime", None)
+    yield root
+    sys.modules.pop("fixture_runtime", None)
 
 
-def test_a_null_runtime_module_refuses_whatever_the_live_binding_says(
-    area: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def bind(
+    root: Path, module: str | None = "fixture_runtime", loader: str = "load_runtime_settings"
 ) -> None:
-    bind(monkeypatch, None, "load_runtime_settings")
-    code = cli(area, "record", "--run", "d7", "--profile", CURATION_PROFILE, "--approved-by", "t")
-    assert code == 2 and not (area / "d7.json").exists()
-    assert "python.runtime_config_module" in capsys.readouterr().err
+    data = json.loads(json.dumps(PROJECT_JSON))
+    data["python"]["runtime_config_module"] = module
+    data["python"]["runtime_config_loader"] = loader
+    (root / ".agents" / "project.json").write_text(json.dumps(data), encoding="utf-8")
 
 
-def test_the_project_profile_loader_does_not_fit_the_gate_so_it_stays_refused(
-    area: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def gate_cli(root: Path, *args: str) -> int:
+    return gate.main(
+        ["--project-root", str(root), "--approvals-dir", str(root / "approvals"), *args]
+    )
+
+
+def gate_record(root: Path, run: str = "r", profile: str = "configs/p.yaml") -> int:
+    return gate_cli(root, "record", "--run", run, "--profile", profile, "--approved-by", "t")
+
+
+def test_the_gate_reads_only_the_binding_of_the_root_it_is_given(
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`curation.profile.load_profile(path, *, project_root, mode)` takes `project_root` by keyword only and
-    returns a `Config` without `.settings`: binding it must never make `record` pass (exit 2, nothing written)."""
-    if not (REPO / CURATION_PROFILE).exists() or not (REPO / "src" / "curation").is_dir():
-        pytest.skip("needs this project's src/curation and its example profile")
-    bind(monkeypatch, "curation.profile", "load_profile")
-    code = cli(area, "record", "--run", "d7", "--profile", CURATION_PROFILE, "--approved-by", "t")
-    assert code == 2 and not (area / "d7.json").exists()
+    """C6: these tests never depend on this checkout's `.agents/project.json`: every binding read names the
+    temporary project's root."""
+    roots: list[Path | None] = []
+    real = gate.project_config.load
+
+    def spy(root: Path | None = None) -> Any:
+        roots.append(root)
+        return real(root)
+
+    monkeypatch.setattr(gate.project_config, "load", spy)
+    assert gate_record(project) == 0
+    assert roots and all(r is not None and Path(r).resolve() == project.resolve() for r in roots)
+
+
+def test_a_bound_loader_records_and_checks_clean(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert gate_record(project) == 0
+    assert gate_cli(project, "check", "--run", "r", "--profile", "configs/p.yaml") == 0
+    data = json.loads((project / "approvals" / "r.json").read_text(encoding="utf-8"))
+    assert data["values"] == {"/device": "cuda:0", "/vlm/models": ["a", "b"], "/vlm/n": 3}
+    # a hand-edit of one stored value (as if the profile had been changed) is refused and named
+    data["values"]["/vlm/n"] = 4
+    (project / "approvals" / "r.json").write_text(json.dumps(data), encoding="utf-8")
+    assert gate_cli(project, "check", "--run", "r", "--profile", "configs/p.yaml") == 1
+    assert "/vlm/n" in capsys.readouterr().out
+
+
+def test_a_changed_profile_value_is_refused_until_it_is_approved(project: Path) -> None:
+    assert gate_record(project) == 0
+    module = importlib.import_module("fixture_runtime")
+    module.STATE["n"] = 9  # the profile changed after the approval
+    assert gate_cli(project, "check", "--run", "r", "--profile", "configs/p.yaml") == 1
+    assert (
+        gate_cli(
+            project,
+            "approve",
+            "--run",
+            "r",
+            "--key",
+            "/vlm/n",
+            "--to",
+            "9",
+            "--source",
+            "user said so",
+        )
+        == 0
+    )
+    assert gate_cli(project, "check", "--run", "r", "--profile", "configs/p.yaml") == 0
+
+
+def test_an_unbound_runtime_module_is_a_clear_setup_error(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before the project has code the binding names no runtime module: refuse with a setup message, write nothing."""
+    bind(project, module=None)
+    assert gate_record(project) == 2
+    assert "python.runtime_config_module" in capsys.readouterr().err
+    assert not (project / "approvals" / "r.json").exists()
+
+
+def test_a_malformed_binding_is_a_gate_error_not_a_traceback(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (project / ".agents" / "project.json").write_text("{not json", encoding="utf-8")
+    assert gate_record(project) == 2
+    assert "project binding" in capsys.readouterr().err
+
+
+def test_an_unloadable_profile_is_exit_2(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert gate_record(project, profile="configs/broken.yaml") == 2
     assert "does not load" in capsys.readouterr().err
+    assert not (project / "approvals" / "r.json").exists()
+
+
+def test_a_loader_that_is_not_importable_is_exit_2(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bind(project, loader="no_such_loader")
+    assert gate_record(project) == 2
+    assert "is not importable" in capsys.readouterr().err
+
+
+def test_a_loader_of_the_wrong_signature_stays_refused(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """D7: a loader that takes `project_root` by keyword and returns no `.settings` (the project's real
+    `load_profile` shape) must never make `record` pass: exit 2, nothing written."""
+    (project / "src" / "fixture_runtime.py").write_text(MISFIT_LOADER, encoding="utf-8")
+    assert gate_record(project) == 2
+    assert "does not load" in capsys.readouterr().err
+    assert not (project / "approvals" / "r.json").exists()
 
 
 # ---- property tests (decision 130) ----

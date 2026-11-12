@@ -782,9 +782,23 @@ class Tool:
                     self.clear_state()
                     return EXIT_OK
                 if state.get("dispatched") or state.get("run_id"):
+                    if state.get("no_run"):
+                        # Same reading as the public path: the window already ended without a matching run.
+                        self.clear_state()
+                        self.log("repository private; no dispatched run appeared; state cleared")
+                        return EXIT_ERROR
                     try:
                         own_run = self.own_run_from_state(target, state)
                         if own_run is None:
+                            if isinstance(state.get("correlation"), str) and isinstance(
+                                state.get("head_sha"), str
+                            ):
+                                # A lookup that returned without error and found nothing (as `restore` reads it).
+                                self.clear_state()
+                                self.log(
+                                    "repository private; no matching dispatched run appeared; state cleared"
+                                )
+                                return EXIT_ERROR
                             self.log("repository private; run identity unknown; retaining state")
                             return EXIT_RESTORE_FAILED
                         view = self.run_view(target, own_run)
