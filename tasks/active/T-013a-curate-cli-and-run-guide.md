@@ -162,6 +162,30 @@ Retained literals in the changed path: the mode names and the `PROFILE_MODES` ta
 - The requested sets `test_evidence_hash_scopes` and `test_json_depth` do not exist in this tree (only `tools/agent-workflow/brief_lint.py` mentions them); `tests/profile` (the sweep and `test_config_key_effect` included) ran instead.
 - `tests/ground_truth/test_t020b_pins.py` (digest pins) not run: no pinned digest or example key changed.
 
+## Fix round 1 (QA finding P2-1, review `.tmp/r013a/review.md`)
+
+**Root cause (S31).** Two places decided what the mode is: the `fit`/`apply` shortcuts tested `args_in[:1]` (a mode written first), while the argparse parser took the mode as a positional anywhere and offered `fit` as a choice; `PROFILE_MODES` has no `fit` entry, so a `fit` found by the parser (after the options) reached `PROFILE_MODES["fit"]` and raised `KeyError`.
+
+**Audit of the class (every reader of the mode or of the raw argument list).** `args_in[:1]` for `apply` and for `fit`: first position only. Parser positional `mode` (choices `MODES`): any position, including `fit` (the defect) and `apply` (already exit 2 by invalid choice). Help: argparse. Unknown mode: parser choice error. Mode twice: the parser gave "unrecognized arguments". Mode word as an option value (`--run-id fit`): the parser took the value for the option, so no defect, but only by luck of position. `fit`'s own arguments: passed `args_in[1:]` verbatim. No other reader (`main` is the only one; `compose` receives the mode already checked).
+
+**Fix (the simplest that keeps the documented behaviour).** The command refuses any ordering but mode-first, with exit 2 and a message, never a traceback: `main()` takes `mode = args_in[0]` once and nothing else decides it. `apply` first: pointer, exit 2; `fit` first: pass-through of `args_in[1:]` unchanged; `-h/--help` first: help; anything else not in `PROFILE_MODES`: `parser.error` (exit 2, "the first argument must be a mode (...); the mode is written before the options"). The parser no longer has the positional, it parses `args_in[1:]` (options only), and `PROFILE_MODES[mode]` is reached only with a checked mode. Rejected alternative: finding the mode token anywhere (`parse_known_args`), because it must guess which token is a mode when a mode word is an option value (`--run-id fit`) and would make `fit`'s pass-through reorder its arguments. `docs/run-guide.md` says the mode is the first argument.
+
+**Pre-mortem of the new code.**
+
+| How it could fail | Test that shows it does not |
+|---|---|
+| `fit`'s own options swallowed, reordered or reinterpreted on pass-through | `test_fit_passes_its_arguments_through_verbatim_including_a_mode_word_value` (list equal to the input, with `--run-id fit` and `--scenario apply`) |
+| `--run-id fit` or `apply` or `score` misread as the mode | `test_a_mode_word_as_an_option_value_is_data_not_the_mode` (stage receives that run id) |
+| mode after the options reaches a stage or a traceback | `test_a_mode_after_the_options_is_a_usage_error_not_a_traceback[fit, score, route, apply, frobnicate]` (exit 2, no stage call, no `Traceback`) |
+| a second mode word runs something | `test_a_mode_written_twice_is_refused[score, fit, apply]` |
+| a second `fit` word accepted by the pass-through | `test_a_second_fit_word_reaches_the_real_fit_parser_and_is_refused_there` (real `curation.fit` parser, exit 2) |
+| empty line crashes, `--help` lost its mode list, `<mode> --help` broken | `test_empty_command_line_and_help` |
+| the help of the removed positional makes the usage unreadable | explicit `usage=` and `epilog=` listing the modes; checked by the same test |
+
+**Tests and mutants.** `tests/cli`: 64 passed (14 new in `test_curate_mode_position.py`, which failed before the fix: 6 of them on the old code). Mutants on the changed lines, all killed: no up-front mode check (2 failed), `fit_main(args_in)` instead of `args_in[1:]` (verbatim test), `apply` pointer dropped (`test_command_line_refusals`). ruff check, `ruff format --check` and mypy clean; schema drift exit 0. Reproduction after the fix: `python -m curation --profile ... --run-id r fit` prints the usage error, exit 2.
+
+**Not fixed (follow-up list, as ordered).** The six P3 of the review file. `not_run`: the full `tests/profile` suite (nothing under `configs/` or a pinned file changed), a real `score` run.
+
 ## Handoff
 
 - **Current status:** built and checked on CPU with doubles; waiting for review; a real `score` on the dev GPU not run (PM, with the VRAM check).

@@ -21,9 +21,11 @@ from .compose import MODES, PROFILE_MODES, Refused, Runners, default_runners, ru
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m curation", description=__doc__)
-    parser.add_argument(
-        "mode", choices=MODES, help="run mode; `fit` takes the arguments of `python -m curation.fit`"
+    parser = argparse.ArgumentParser(
+        prog="python -m curation",
+        usage="python -m curation <mode> --profile PROFILE --project-root PROJECT_ROOT --run-id RUN_ID",
+        description=__doc__,
+        epilog=f"modes (the first argument): {', '.join(MODES)}; `fit` takes the arguments of `python -m curation.fit`",
     )
     parser.add_argument(
         "--profile",
@@ -49,27 +51,36 @@ def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> in
         if reconfigure is not None:
             reconfigure(errors="backslashreplace")
     args_in = list(sys.argv[1:] if argv is None else argv)
-    if args_in[:1] == ["apply"]:
+    # The mode is decided here and nowhere else: the first argument. The parser below never sees it, so a mode word anywhere
+    # else is an option value or an unrecognized argument, never a second opinion about what to run.
+    mode = args_in[0] if args_in else ""
+    if mode in ("-h", "--help"):
+        _parser().parse_args(args_in)  # prints the help and exits 0
+    if mode == "apply":
         print(
             "error: `apply` is not a mode of this command: it is the separate apply script (docs/execution.md#apply-script)",
             file=sys.stderr,
         )
         return oc.EXIT_USAGE
-    if args_in[:1] == ["fit"]:
+    if mode == "fit":
         from curation.fit.__main__ import main as fit_main
 
         return (
             oc.EXIT_OK if fit_main(args_in[1:]) == 0 else oc.EXIT_REFUSED
         )  # its 2 (refusal) is this command's 1
-
-    args = _parser().parse_args(args_in)
+    if mode not in PROFILE_MODES:
+        _parser().error(
+            f"the first argument must be a mode ({', '.join(MODES)}), got {mode!r}; "
+            "the mode is written before the options"
+        )  # exits 2
+    args = _parser().parse_args(args_in[1:])
     root = args.project_root
     profile = args.profile if args.profile.is_absolute() else Path.cwd() / args.profile
     try:
         config = load_profile(profile, project_root=root)
         problems: list[Problem] = []
         seen: set[str] = set()
-        for profile_mode in PROFILE_MODES[args.mode]:
+        for profile_mode in PROFILE_MODES[mode]:
             for p in config.check_mode(profile_mode, root.resolve()):
                 if p.format() not in seen:  # a key read by two of the profile modes is named once
                     seen.add(p.format())
@@ -85,13 +96,13 @@ def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> in
     ) as exc:  # a missing library of the environment profile: nothing ran, not a stage failure
         return _refuse(f"a stage module cannot be imported: {type(exc).__name__}: {exc}")
     try:
-        outcomes = run_mode(args.mode, config, root.resolve(), args.run_id, stage_runners)
+        outcomes = run_mode(mode, config, root.resolve(), args.run_id, stage_runners)
     except Refused as exc:
         return _refuse(str(exc))
     for o in outcomes:
         print(o.text())
     code = oc.exit_code(outcomes)
-    print(f"curate {args.mode}: exit {code} ({_MEANING[code]})")
+    print(f"curate {mode}: exit {code} ({_MEANING[code]})")
     return code
 
 

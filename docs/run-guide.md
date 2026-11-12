@@ -8,7 +8,7 @@ Run every command from the project root with the project environment's Python: `
 python -m curation <mode> --profile <file> --project-root <dir> --run-id <id>
 ```
 
-`--project-root` is the project root (use `.` from the root), `--run-id` is one path component that names this run in the registry (`registry/storage/<run id>/`) and in the review folder. Use one id per working session and reuse it across modes. A relative `--profile` is read against the current directory.
+The mode is always the first argument (a mode after the options is refused with exit 2). `--project-root` is the project root (use `.` from the root), `--run-id` is one path component that names this run in the registry (`registry/storage/<run id>/`) and in the review folder. Use one id per working session and reuse it across modes. A relative `--profile` is read against the current directory.
 
 ## Modes in order
 
