@@ -230,21 +230,22 @@ dedup:
     recall_probe: {queries: 256, seed: 0}   # sampled queries re-run exactly to measure the approximate recall; 0 queries = off (example values, not measured)
     max_resident_gb: deploy_required     # RAM for the fp16 descriptor matrix (1 GB per million); a larger corpus is refused
   near_dup: {phash_hamming_max: fit_from_audit, sscd_cosine_min: fit_from_audit, start: {phash_hamming_max: 16, sscd_cosine_min: 0.86}}   # `start` = N001 evidence AND the search envelope of S4; the fitted values (A7) must lie inside it
-  possible_dup_band: fit_from_audit      # read by S5 (the possible_dup flag), not by S4
+  possible_dup_band: fit_from_audit      # read by S5 (the possible_dup flag), not by S4; fitted form {phash_hamming_max: <int>, sscd_cosine_min: <cosine in (-1, 1]>} with the distance below features.phash_bits: a `possible` edge is flagged when its hash distance is within the first or its cosine reaches the second
+  possible_dup_action: flag              # flag | review, never reject (one signal only, R-001)
   max_cluster_size: fit_from_audit       # chaining guard: cap on distinct content ids of one near-edge component
   medoid_cosine_min: fit_from_audit      # chaining guard: members below this cosine to the approximate medoid are split off
   representative_order: [folder_mode_first, not_rejected, resolution, iqa, file_bytes]
 
 filters:                                 # each filter maps levels to actions: flag | review | reject (contracts/README.md#enums)
-  min_side:    {enabled: true, flag_below: fit_from_gt, start: 256}            # N005
-  aspect:      {enabled: true, flag_above: fit_from_gt, start: 3.0}            # N028, N029
-  file_bytes:  {enabled: true, flag_below: fit_from_gt, start: 5120}           # N029, N030
-  blur:        {enabled: true, signals: [lap_fixed, iqa], threshold: fit_from_gt, actions: {blur: flag}}
-  compression: {enabled: true, threshold: fit_from_gt, actions: {over_compressed: flag}}
+  min_side:    {enabled: true, flag_below: fit_from_gt, start: 256, actions: {low_quality: flag}}   # N005; the shorter side in pixels
+  aspect:      {enabled: true, flag_above: fit_from_gt, start: 3.0, actions: {low_quality: flag}}   # N028, N029; long side over short side
+  file_bytes:  {enabled: true, flag_below: fit_from_gt, start: 5120, actions: {low_quality: flag}}  # N029, N030
+  blur:        {enabled: true, signals: [lap_fixed, iqa], threshold: fit_from_gt, actions: {blur: flag}}   # threshold = fraction strictly between 0 and 1 of the run's own scores flagged, lowest first, when every listed signal agrees; no image-type model yet
+  compression: {enabled: true, threshold: fit_from_gt, actions: {over_compressed: flag}}   # fraction strictly between 0 and 1 of the run's own bytes_per_pixel flagged, lowest first
   aesthetic:   {enabled: false}                                                 # N027
-  watermark:   {enabled: true, thresholds: fit_from_gt, actions: {watermark_slight: flag, watermark_medium: review, watermark_obvious: reject}}   # one score, two fitted cut points
+  watermark:   {enabled: true, slight_min: fit_from_gt, medium_min: fit_from_gt, obvious_min: fit_from_gt, actions: {watermark_slight: flag, watermark_medium: flag, watermark_obvious: flag}}   # decision 148: one score watermark_p in [0, 1], one fitted cut point per level (slight_min < medium_min < obvious_min, checked at load); an image gets the highest level it reaches; flag-only by default
   text_heavy:  {enabled: true, threshold: fit_from_gt, actions: {text_heavy: flag, screenshot_document: flag}}   # decision 41: set screenshot_document: reject to exclude
-  nsfw:        {enabled: true, level_map: fit_from_gt, actions: {nsfw_suggestive: flag, nsfw_explicit: reject}, uncertain: review, reject_requires_two_models: true}
+  nsfw:        {enabled: true, level_map: fit_from_gt, actions: {nsfw_suggestive: flag, nsfw_explicit: reject}, uncertain: review, reject_requires_two_models: true}   # level_map (fitted, A12) = {<label of the NSFW model>: none | nsfw_suggestive | nsfw_explicit | review} for every label the model stores; `uncertain` is the action of a label mapped to review (flag | review)
   ai_metadata: {enabled: true, actions: {ai_metadata: reject}}
   ai_detected: {enabled: true, threshold: fit_from_gt, actions: {ai_detected: flag}}   # action configurable (decision 42)
 

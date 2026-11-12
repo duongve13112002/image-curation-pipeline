@@ -32,7 +32,8 @@ Append-only Parquet or Arrow (R-030), partitioned by shard, written by resumable
 | `folder_health` | `concept_ordinal` | `n_scored`, `n_coherent`, `coherence`, `healthy` | S3 |
 | `concept_relations` | `a`, `b` | `relation` (`same`, `parent`, `child`, `sibling`, `related`, `unrelated`), `source` (`model`, `agent`, `user`), `confidence` | S3 |
 | `dup_edges`, `clusters` | `a`, `b` / `content_id` | `kind` (`near`, `possible`; an exact duplicate is one `content_id` with `n_occurrences` above 1, not an edge), `phash_dist`, `sscd_cos`, `via`, `in_cluster`; `cluster_id`, `cluster_size`, `n_occurrences`, `guard`, `embedding_status` (the representative columns `is_rep`, `rep_occurrence_id` come from a later stage after S5; see [S4 tables](#s4-tables)) | S4 |
-| `flags` | `content_id`, `flag` | `level`, `action` (`flag`, `review`, `reject`), `signal_value` | S5 |
+| `flags` | `content_id`, `flag` | `filter`, `level`, `action` (`flag`, `review`, `reject`), `signal_value` (columns and rules in [S5 tables](#s5-tables)) | S5 |
+| `clusters_rep` | `occurrence_id` | `content_id`, `cluster_id`, `is_rep`, `rep_occurrence_id` ([S5 tables](#s5-tables)) | `dedup_rep` |
 | `routing` | `cluster_id` | `priority` (VLM queue order, by uncertainty), `band` (`present`, `absent`, `uncertain`, `partial`, `general_only`), `candidates[]` with `p_present` per (concept), `keyword_p[]` per keyword for the own concept in band `partial` | S6 |
 | `vlm_calls` | `call_id` | `content_id`, `concept_id`, `prompt_id`, `provider`, `model_id`, `scoring_mode` (`score_first_token`, `structured_answer`), `p_a`..`p_d`, `incomplete_letters`, `warnings[]`, `request_hash`, `latency_ms` | S7 |
 | `decisions` | `occurrence_id`, `run_id` | `outcome`, `tags[]`, `flags[]`, `reasons[]`, `config_hash` | S8 |
@@ -115,7 +116,18 @@ Written by `src/curation/dedup/` (T-011; [S4](../docs/stages/S4-dedup.md)), all 
 | `dedup_clusters` `dup_edges.parquet` | `a`, `b` (`content_id`, `a` < `b`), `kind` (`near`: both signals pass; `possible`: exactly one passes, never merged), `phash_dist`, `sscd_cos`, `via`, `in_cluster` | no `exact` rows: identical bytes are one `content_id`, see `clusters.n_occurrences`; `in_cluster` is false for a `near` edge cut by the chaining guard |
 | `dedup_clusters` `clusters.parquet`, `dedup_report.json` | `content_id`, `cluster_id` (the smallest `content_id` of the cluster), `cluster_size` (distinct `content_id`), `n_occurrences`, `guard` (`none`, `kept_after_guard`, `split_off`, `dissolved`), `embedding_status` | one row per node, so every image has a cluster; no `is_rep` or `rep_occurrence_id` |
 
-**Interface of the later representative stage (after S5; not built in T-011).** It reads `clusters` and S5 `flags`, orders the members by `dedup.representative_order` and writes the representative columns `is_rep` and `rep_occurrence_id` for each occurrence, so S6 to S8 decide on the representative and propagate. S4 never needs S5.
+The representative columns `is_rep` and `rep_occurrence_id` are not in `clusters`: the stage after S5 writes them into its own table, `clusters_rep` ([S5 tables](#s5-tables)). S4 never needs S5.
+
+## S5 tables
+
+Written by `src/curation/flags/` (T-012 piece 1; [S5](../docs/stages/S5-soft-flags.md)), Parquet, global (one shard named `all` of the stage in the first column). Profile keys: `filters.*`, `dedup.possible_dup_band`, `dedup.possible_dup_action`, `dedup.representative_order`, `input.sources[].mode`.
+
+| Stage and file | Columns | Notes |
+| --- | --- | --- |
+| `flags` `flags.parquet`, `flags_report.json` | `content_id`, `flag` (the key; [Flags](#enums)), `filter` (the filter or filters that raised it, joined with `+`), `level` (the level inside the filter: an NSFW label, `uncertain:<label>`, `slight`, `medium`, `obvious` (watermark: one flag per image, the highest level its score reaches), `below`, `above`, the blur signals joined with `+`, `phash`, `sscd`), `action` (`flag`, `review`, `reject`, from `filters.<name>.actions`), `signal_value` (float64) | sparse: a row only where a filter fired, sorted by `content_id` then `flag`; where two filters raise one flag (`min_side`, `aspect`, `file_bytes` all write `low_quality`) the row joins their names and levels, keeps the most severe action and the first signal value. The report lists every filter as `ran`, `not_run` with its reason, or `disabled`. S5 never writes a technical fact (`too_large`, `multi_frame` stay in `files`) |
+| `dedup_rep` `clusters_rep.parquet`, `rep_report.json` | `occurrence_id` (struct `{source_id, relative_path}`, the key), `content_id`, `cluster_id`, `is_rep`, `rep_occurrence_id` (struct, the representative of the cluster) | one row per occurrence of every image in `clusters`, sorted by `occurrence_id`; exactly one `is_rep` row per cluster; S4's `clusters` is never rewritten |
+
+**Input digests.** `flags` binds the decode-pass index, the GPU-pass shard states and the S4 `clusters` state (or "no clusters"). `dedup_rep` binds the S4 `clusters` state and the `flags` commit (its attempt id), so a recomputed `flags` makes it, and every stage that binds it, stale. While a fitted value is still a `fit_from_*` sentinel its filter is `not_run` and `flags` commits what can run; `dedup_rep` is `not_run` only while S4's `clusters` is absent.
 
 ## Enums
 

@@ -53,6 +53,8 @@ REASON_CODES: tuple[str, ...] = (
 )
 
 ACTIONS: tuple[str, ...] = ("flag", "review", "reject")
+# targets of `filters.nsfw.level_map`: what the model's own label stands for (docs/stages/S5-soft-flags.md)
+NSFW_LEVEL_TARGETS: tuple[str, ...] = ("none", "nsfw_suggestive", "nsfw_explicit", "review")
 RELATIONS: tuple[str, ...] = ("same", "parent", "child", "sibling", "related", "unrelated")
 MANIFEST_EXTRA_COLUMNS: tuple[str, ...] = ("outcome", "reasons", "content_id", "run_id", "config_hash")
 

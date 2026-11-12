@@ -132,9 +132,23 @@ OVERRIDES = [
     case("dedup.candidate_search.recall_probe.seed", 7, "7"),
     case("dedup.candidate_search.max_resident_gb", 2.5, "2.5"),
     case("dedup.representative_order", ["resolution"], "one"),
-    case("filters.blur.threshold", 20.0, "20"),
+    case("filters.blur.threshold", 0.2, "0.2"),
+    case("dedup.possible_dup_band", {"phash_hamming_max": 3, "sscd_cosine_min": 0.5}, "other band"),
+    case("dedup.possible_dup_action", "review", "review"),
+    case("filters.min_side.actions.low_quality", "review", "review"),
+    case("filters.aspect.actions.low_quality", "review", "review"),
+    case("filters.file_bytes.actions.low_quality", "review", "review"),
     case("filters.blur.enabled", False, "disabled"),
-    case("filters.watermark.thresholds", [0.2, 0.6], "0.2-0.6"),
+    case("filters.nsfw.level_map", {"a": "none", "b": "review", "c-d": "nsfw_explicit"}, "other labels"),
+    case("filters.aspect.flag_above", 1.0, "a square image is the only one not flagged"),
+    case("filters.min_side.flag_below", 2, "two pixels"),
+    case("filters.compression.threshold", 0.999, "almost every image"),
+    case("filters.watermark.slight_min", 0.01, "slight 0.01"),
+    case("dedup.possible_dup_band", {"phash_hamming_max": 143, "sscd_cosine_min": -0.99}, "widest band"),
+    case("filters.watermark.slight_min", 0.1, "slight 0.1"),
+    case("filters.watermark.medium_min", 0.6, "medium 0.6"),
+    case("filters.watermark.obvious_min", 0.95, "obvious 0.95"),
+    case("filters.watermark.actions.watermark_slight", "review", "slight review"),
     case("filters.nsfw.uncertain", "flag", "flag"),
     case("router.present_p_min", 0.95, "0.95"),
     case("vlm.image_max_side", None, "null"),
@@ -310,9 +324,48 @@ REFUSALS = [
     case("dedup.representative_order", ["alphabet"], "unknown order"),
     case("filters.blur.threshold", "high", "text"),
     case("filters.blur.actions.blur", "delete", "unknown action"),
-    case("filters.watermark.thresholds", [0.7, 0.3], "descending"),
-    case("filters.watermark.thresholds", [0.5], "one cut point"),
+    case("filters.watermark.slight_min", 0.9, "slight above medium"),
+    case("filters.watermark.medium_min", 0.1, "medium below slight"),
+    case("filters.watermark.medium_min", 0.8, "medium equal to obvious"),
+    case("filters.watermark.obvious_min", 0.5, "obvious equal to medium"),
+    case("filters.watermark.obvious_min", 1.5, "a cut point above 1"),
+    case("filters.watermark.slight_min", -0.1, "a negative cut point"),
+    case("filters.watermark.medium_min", "high", "text"),
+    case("filters.watermark.actions.watermark_slight", "delete", "unknown action"),
     case("filters.nsfw.uncertain", "maybe", "unknown action"),
+    case("filters.nsfw.uncertain", "reject", "a doubtful level is never an automatic reject"),
+    # values that make a filter flag every image or nothing, whatever the data
+    case("filters.nsfw.level_map", {"neutral": "none", "high": "nsfw_explict"}, "a target that is no target"),
+    case("filters.nsfw.level_map", {"neutral": "reject"}, "an action is not a target"),
+    case("filters.nsfw.level_map", {"neutral": "fit_from_gt"}, "a sentinel as a target"),
+    case("filters.nsfw.level_map", {"a.b": "none"}, "a label that is no plain name"),
+    case("filters.nsfw.level_map", {}, "no label"),
+    case("filters.nsfw.level_map", ["none"], "a list"),
+    case("filters.aspect.flag_above", 0.5, "below 1 flags every image"),
+    case("filters.aspect.flag_above", 0, "zero"),
+    case("filters.min_side.flag_below", 1, "one pixel flags nothing"),
+    case("filters.blur.threshold", 0, "a share of 0 flags nothing"),
+    case("filters.blur.threshold", 1, "a share of 1 flags every image"),
+    case("filters.compression.threshold", 0, "a share of 0 flags nothing"),
+    case("filters.compression.threshold", 1, "a share of 1 flags every image"),
+    case("filters.watermark.slight_min", 0, "a cut of 0 flags every scored image"),
+    case(
+        "dedup.possible_dup_band", {"phash_hamming_max": 3, "sscd_cosine_min": -1}, "cosine -1 is every edge"
+    ),
+    case(
+        "dedup.possible_dup_band", {"phash_hamming_max": 144, "sscd_cosine_min": 0.5}, "as wide as the hash"
+    ),
+    case("filters.blur.threshold", 1.5, "a fraction above 1"),
+    case("filters.compression.threshold", -0.1, "a negative fraction"),
+    case("dedup.possible_dup_action", "reject", "one signal is never a reject"),
+    case("dedup.possible_dup_band", {"phash_hamming_max": -1, "sscd_cosine_min": 0.5}, "negative distance"),
+    case("dedup.possible_dup_band", {"phash_hamming_max": 3, "sscd_cosine_min": 1.5}, "cosine above 1"),
+    case("dedup.possible_dup_band", {"phash_hamming_max": 3}, "missing cosine"),
+    case(
+        "dedup.possible_dup_band", {"phash_hamming_max": 200, "sscd_cosine_min": 0.5}, "above the hash width"
+    ),
+    case("filters.min_side.actions.low_quality", "delete", "unknown action"),
+    case("filters.aspect.actions", {}, "no action for low_quality"),
     case("router.present_p_min", 1.5, "above 1"),
     case("router.absent_p_max", 0.95, "not below present_p_min"),
     case(
@@ -390,7 +443,12 @@ REFUSALS = [
 
 
 # (path, repr(value)) -> the key the cross-field rule names (it reports once, at the first key of the pair)
-REPORTED_AT = {("export.tag_separator", "'|'"): "input.folder_mode.keyword_separator"}
+REPORTED_AT = {
+    ("export.tag_separator", "'|'"): "input.folder_mode.keyword_separator",
+    # the ordering rule reports at the key that fails to rise above its predecessor
+    ("filters.watermark.slight_min", "0.9"): "filters.watermark.medium_min",
+    ("filters.watermark.medium_min", "0.8"): "filters.watermark.obvious_min",
+}
 
 
 def blocks_of(params: list[Any]) -> set[str]:
