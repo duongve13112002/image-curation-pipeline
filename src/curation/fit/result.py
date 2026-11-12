@@ -76,6 +76,9 @@ class FitResult:
     data: Mapping[str, Any] = field(default_factory=dict)
     notes: tuple[str, ...] = ()
     tables: Mapping[str, tuple[Mapping[str, Any], ...]] = field(default_factory=dict)  # extra Parquet exports
+    # fitted artifact files (plain name directly under the data root -> JSON document without its run identity); kept in
+    # the resume record, written by `artifacts.write_artifacts` once the run id and the evidence path are known (T-022b)
+    artifacts: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -104,6 +107,7 @@ class FitResult:
         if full:
             body["curve"] = [dict(r) for r in self.curve]
             body["tables"] = {k: [dict(r) for r in rows] for k, rows in self.tables.items()}
+            body["artifacts"] = {k: dict(v) for k, v in self.artifacts.items()}
         return body
 
     @classmethod
@@ -122,6 +126,7 @@ class FitResult:
             data=body["data"],
             notes=tuple(body["notes"]),
             tables={k: tuple(rows) for k, rows in body.get("tables", {}).items()},
+            artifacts=dict(body.get("artifacts", {})),
         )
 
 

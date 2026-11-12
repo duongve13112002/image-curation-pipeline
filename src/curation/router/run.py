@@ -366,6 +366,9 @@ def _feature_row(
     return [values[name] for name in names]
 
 
+feature_row = _feature_row  # public for the fit mode (T-022b): it must build the rows exactly as S6 does
+
+
 @dataclass(slots=True)
 class _Pending:
     """One cluster while its probabilities are computed."""

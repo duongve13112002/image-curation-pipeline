@@ -1,0 +1,137 @@
+"""Validated settings of the calibration fits (T-022b): S6's calibrator and band limits, S7's calibration, the keyword
+verification cut and S8's two VLM limits.
+
+Same contract as `settings.py`: validated from a plain mapping, a missing or sentinel value is refused with its dotted key,
+nothing has a default (AGENTS.md section 5). The router targets are read only when the router fit runs and the VLM
+precision targets only when the VLM fit runs, so a run that fits one never needs the other's (user-supplied) numbers.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .intervals import METHODS
+from .settings import CONFIRM_RULES, _block, _get, _int, _number, _text_in
+
+NULLABLE = (
+    "z",
+    "margin",
+    "proto_cos",
+)  # protocol-bound: features the S3 tables can leave null (router_calibrator.v0)
+
+
+@dataclass(frozen=True)
+class CalSettings:
+    recall_target: float
+    interval_method: str
+    confidence: float
+    min_items_per_class: int
+    confirm: str
+    seed: int
+    l2: float
+    max_iter: int
+    tolerance: float
+    cv_folds: int
+    isotonic_min_per_class: int
+    reliability_bins: int
+    bootstrap_resamples: int
+    ece_max: float
+    features: tuple[str, ...]  # router.calibrator.features
+    keyword_features: tuple[str, ...]  # router.calibrator.keyword_features
+    top_k: int
+    router_artifact: str
+    vlm_artifact: str
+    precision_target: float | None  # router.precision_target; read only for the router fit
+    vlm_precision_present: float | None  # fit.vlm_precision_min.present; read only for the VLM fit
+    vlm_precision_keyword: float | None
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, Any], *, router: bool, vlm: bool) -> CalSettings:
+        decision = _block(values, "", "decision")
+        truth = _block(values, "", "ground_truth")
+        intervals = _block(truth, "ground_truth", "intervals")
+        fit = _block(values, "", "fit")
+        cal = _block(fit, "fit", "calibration")
+        rtr = _block(values, "", "router")
+        calibrator = _block(rtr, "router", "calibrator")
+        stage = _block(_block(values, "", "vlm"), "vlm", "stage")
+        concepts = _block(values, "", "concepts")
+        where = "fit.calibration"
+
+        def names(key: str, allowed: tuple[str, ...]) -> tuple[str, ...]:
+            raw = _get(calibrator, "router.calibrator", key)
+            if (
+                not isinstance(raw, list | tuple)
+                or not raw
+                or len(set(raw)) != len(raw)
+                or any(n not in allowed for n in raw)
+            ):
+                from .settings import _bad
+
+                raise _bad(
+                    f"router.calibrator.{key}", f"must be distinct names of {list(allowed)}, got {raw!r}"
+                )
+            return tuple(raw)
+
+        def fraction(block: Mapping[str, Any], path: str, key: str) -> float:
+            return _number(block, path, key, lambda v: 0 < v <= 1, "a number in (0, 1]")
+
+        vp = _block(fit, "fit", "vlm_precision_min") if vlm else {}
+        return cls(
+            recall_target=fraction(decision, "decision", "recall_target"),
+            interval_method=_text_in(intervals, "ground_truth.intervals", "method", METHODS),
+            confidence=_number(
+                intervals, "ground_truth.intervals", "confidence", lambda v: 0 < v < 1, "a number in (0, 1)"
+            ),
+            min_items_per_class=_int(truth, "ground_truth", "min_items_per_class", 1),
+            confirm=_text_in(fit, "fit", "confirm", CONFIRM_RULES),
+            seed=_int(truth, "ground_truth", "seed", 0),
+            l2=_number(cal, where, "l2", lambda v: v > 0, "a number above 0"),
+            max_iter=_int(cal, where, "max_iter", 1),
+            tolerance=_number(cal, where, "tolerance", lambda v: v > 0, "a number above 0"),
+            cv_folds=_int(cal, where, "cv_folds", 2),
+            isotonic_min_per_class=_int(cal, where, "isotonic_min_per_class", 1),
+            reliability_bins=_int(cal, where, "reliability_bins", 2),
+            bootstrap_resamples=_int(cal, where, "bootstrap_resamples", 1),
+            ece_max=fraction(cal, where, "ece_max"),
+            features=names("features", ("rank_fraction", "z", "margin", "proto_cos", "is_own")),
+            keyword_features=names("keyword_features", ("rank_fraction", "z", "is_own")),
+            top_k=_int(concepts, "concepts", "top_k", 1),
+            router_artifact=_plain_name(calibrator, "router.calibrator", "artifact"),
+            vlm_artifact=_plain_name(stage, "vlm.stage", "calibration_artifact"),
+            precision_target=fraction(rtr, "router", "precision_target") if router else None,
+            vlm_precision_present=fraction(vp, "fit.vlm_precision_min", "present") if vlm else None,
+            vlm_precision_keyword=fraction(vp, "fit.vlm_precision_min", "keyword") if vlm else None,
+        )
+
+    @classmethod
+    def from_config(cls, config: Any, *, router: bool, vlm: bool) -> CalSettings:
+        from curation.profile import thaw
+
+        return cls.from_values(thaw(config.values), router=router, vlm=vlm)
+
+    def view(self) -> dict[str, Any]:
+        """Every value that changes a calibration fit result (hashed into the stage hash of each fit shard)."""
+        return {
+            "recall_target": self.recall_target,
+            "interval": [self.interval_method, self.confidence],
+            "min_items_per_class": self.min_items_per_class,
+            "confirm": self.confirm,
+            "seed": self.seed,
+            "solver": [self.l2, self.max_iter, self.tolerance],
+            "choice": [self.cv_folds, self.isotonic_min_per_class],
+            "reliability": [self.reliability_bins, self.bootstrap_resamples, self.ece_max],
+            "features": [list(self.features), list(self.keyword_features), self.top_k],
+            "precision": [self.precision_target, self.vlm_precision_present, self.vlm_precision_keyword],
+        }
+
+
+def _plain_name(block: Mapping[str, Any], path: str, key: str) -> str:
+    from .settings import _bad
+
+    value = _get(block, path, key)
+    if not isinstance(value, str) or not value or "/" in value or "\\" in value or value in (".", ".."):
+        raise _bad(f"{path}.{key}", f"must be a plain file name directly under the data root, got {value!r}")
+    return value

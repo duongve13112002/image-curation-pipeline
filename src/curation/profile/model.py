@@ -805,6 +805,31 @@ def build_profile_spec() -> Obj:
                 nsfw_suggestive=fraction(DES, lo_open=True),
                 nsfw_explicit=fraction(DES, lo_open=True),
             ),
+            # T-022b: the calibration solvers and the check of the fitted calibrator on the test split (fit/calibration.py)
+            calibration=obj(
+                l2=number(
+                    min=0, min_open=True
+                ),  # ridge weight of the logistic fits (strictly above 0: separable data)
+                max_iter=integer(min=1),  # Newton steps before a fit is reported as not converged
+                tolerance=number(
+                    min=0, min_open=True
+                ),  # largest Newton step at which a fit counts as converged
+                cv_folds=integer(min=2),  # folds of the Platt-or-isotonic choice (S7)
+                isotonic_min_per_class=integer(min=1),  # fewer items of a class: Platt only
+                reliability_bins=integer(min=2),  # equal-width bins of the reliability table and the ECE
+                bootstrap_resamples=integer(
+                    min=1
+                ),  # resamples of the ECE interval (seeded by ground_truth.seed)
+                ece_max=fraction(
+                    lo_open=True
+                ),  # a design bound: the expected calibration error the test split may show
+            ),
+            # T-022b: the precision the VLM cuts must reach (per-keyword `p_min` and S8's `vlm_present_p_min`); the user's
+            # numbers, so the main example asks for them
+            vlm_precision_min=obj(
+                present=fraction(ASK, lo_open=True),
+                keyword=fraction(ASK, lo_open=True),
+            ),
             # which teacher levels of `blur` and `compression` count as "the image has the defect" when a share is fitted
             positive_levels=obj(
                 blur=names(enum("mild", "severe")),

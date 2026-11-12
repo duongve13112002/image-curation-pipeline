@@ -1,0 +1,348 @@
+"""The labelled pairs of the calibration fits (T-022b): (image, concept) pairs for S6 and (call, concept or keyword) rows for
+S7, joined to the gold answer key. Pure functions of plain rows (what `to_pylist` returns), tested without stores.
+
+Labels (R-007: gold and construction only, no teacher or silver label is read):
+- present: every keyword of the concept is a tag the key supports for the image (`known_present_tags`, `expected_tags`);
+- unknown (excluded, counted): a keyword is in `unknown_tags` (gold cannot judge it), or only some keywords are supported;
+- absent: **a construction negative**: the concept shares no keyword with what the key supports or cannot judge for the
+  image, that is, a concept of another gold folder. Gold never says "absent"; the evidence report states this assumption.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from curation.router.run import feature_row
+from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL, Key
+
+from .errors import FitInputError
+from .inputs import STATUS_OK, files_by_occurrence, occurrence, split_of
+
+Row = Mapping[str, Any]
+GOLD_CERTAINTY = (
+    "gold_exact",
+    "gold_partial",
+)  # protocol-bound: `labels_gt.label_certainty` of an untouched gold image
+SCORER, KEYWORD_SCORER = "scorer", "keyword_scorer"  # protocol-bound: the S7 roles
+KIND_OWN, KIND_CANDIDATE, KIND_KEYWORD = (
+    "own",
+    "candidate",
+    "keyword",
+)  # protocol-bound: `vlm_calls.request_kind`
+CONCEPT_HEAD, KEYWORD_HEAD = "concept", "keyword"  # protocol-bound: the heads of router_calibrator.v0
+
+
+@dataclass(frozen=True)
+class ImageTruth:
+    split: str
+    folder: str
+    present: frozenset[str]
+    unknown: frozenset[str]
+
+
+def label_concept(keywords: Sequence[str], truth: ImageTruth) -> bool | None:
+    """True, False (construction negative) or None (unknown or partial: left out and counted)."""
+    kw = set(keywords)
+    if not kw or kw & truth.unknown:
+        return None
+    if kw <= truth.present:
+        return True
+    return None if kw & truth.present else False
+
+
+def label_keyword(keyword: str, truth: ImageTruth) -> bool | None:
+    if keyword in truth.unknown:
+        return None
+    return keyword in truth.present
+
+
+def truth_of(
+    scenario_id: str, labels: Iterable[Row], files: Iterable[Row]
+) -> tuple[dict[str, ImageTruth], dict[str, int]]:
+    """Per decoded gold content of one scenario: its split, folder and the tags the key supports or cannot judge. A
+    content named twice with different tags is dropped (counted), never guessed."""
+    by_occ = files_by_occurrence(files)
+    truth: dict[str, ImageTruth] = {}
+    dropped: set[str] = set()
+    counts: Counter[str] = Counter()
+    for row in labels:
+        if (
+            row["tier"] != "gold"
+            or row["annotator"] != "user"
+            or row["label_certainty"] not in GOLD_CERTAINTY
+        ):
+            continue
+        f = by_occ.get(occurrence(row))
+        if f is None:
+            raise FitInputError(
+                f"S0 `files` has no row for {occurrence(row)}: the decode pass did not list this scenario crawl"
+            )
+        content = f.get("content_id")
+        if f["status"] != STATUS_OK or content is None:
+            counts["not_decoded"] += 1
+            continue
+        item = ImageTruth(
+            split_of(row),
+            str(f["folder"]),
+            frozenset(row["known_present_tags"]) | frozenset(row["expected_tags"]),
+            frozenset(row["unknown_tags"]),
+        )
+        if content in dropped:
+            continue
+        if content in truth and truth[content] != item:
+            del truth[content]
+            dropped.add(content)
+            counts["conflicting_labels"] += 1
+        else:
+            truth.setdefault(content, item)
+    counts["images"] = len(truth)
+    return truth, dict(counts)
+
+
+@dataclass(frozen=True)
+class PairRow:
+    scenario: str
+    content_id: str
+    split: str
+    head: str  # concept | keyword
+    role: str  # own | candidate | keyword
+    ordinal: int
+    keyword_index: int | None
+    features: tuple[float, ...]  # in the head's feature order, NaN for a null
+    proto: float | None  # the own prototype cosine (own pairs only): the second signal of `absent`
+    label: bool
+
+
+def router_pairs(
+    scenario_id: str,
+    truth: Mapping[str, ImageTruth],
+    concepts: Sequence[Row],
+    score_rows: Iterable[Row],
+    keyword_rows: Iterable[Row],
+    *,
+    features: Sequence[str],
+    keyword_features: Sequence[str],
+    top_k: int,
+    n_keyword_texts: int,
+) -> tuple[list[PairRow], dict[str, int]]:
+    """The own pair and the top-K candidate pairs of every labelled image, and its keyword pairs, with the features S6 would
+    hand its calibrator (the same `feature_row`, the same index rules as `router/run.py` `_own_features`)."""
+    by_ordinal = {int(c["concept_ordinal"]): c for c in concepts}
+    ordinal_of = {c["folder"]: int(c["concept_ordinal"]) for c in concepts}
+    n_concepts = len(by_ordinal)
+    out: list[PairRow] = []
+    counts: Counter[str] = Counter()
+    seen: set[str] = set()
+
+    def add(
+        content: str,
+        item: ImageTruth,
+        role: str,
+        ordinal: int,
+        feats: list[float],
+        proto: float | None,
+    ) -> None:
+        label = label_concept(by_ordinal[ordinal]["keywords"], item)
+        if label is None:
+            counts[f"{role}_unknown_or_partial"] += 1
+            return
+        out.append(
+            PairRow(
+                scenario_id,
+                content,
+                item.split,
+                CONCEPT_HEAD,
+                role,
+                ordinal,
+                None,
+                tuple(feats),
+                proto,
+                label,
+            )
+        )
+
+    for row in score_rows:
+        content = row["content_id"]
+        item = truth.get(content)
+        if item is None:
+            counts["scored_without_label"] += 1
+            continue
+        if content in seen:  # one row per S2 shard that holds the content: the first is used (as S6 does)
+            continue
+        seen.add(content)
+        own = ordinal_of.get(item.folder)
+        if own is not None and own in row["own_concept_ids"]:
+            i = row["own_concept_ids"].index(own)
+            proto = row["proto_cos_own"][i]
+            add(
+                content,
+                item,
+                KIND_OWN,
+                own,
+                feature_row(
+                    tuple(features),
+                    rank=row["own_rank"][i],
+                    n=n_concepts,
+                    z=row["own_z"][i],
+                    margin=row["own_margin"][i],
+                    proto=proto,
+                    own=True,
+                ),
+                None if proto is None else float(proto),
+            )
+        elif own is None:
+            counts["folder_without_concept"] += 1
+        ids, sc, zz = row["topk_concept_ids"][:top_k], row["topk_scores"], row["topk_z"]
+        for j, cid in enumerate(ids):
+            if cid == own:
+                continue
+            nxt = sc[j + 1] if j + 1 < len(sc) and j + 1 < len(ids) else None
+            margin = None if nxt is None else float(sc[j]) - float(nxt)
+            add(
+                content,
+                item,
+                KIND_CANDIDATE,
+                int(cid),
+                feature_row(
+                    tuple(features), rank=j + 1, n=n_concepts, z=zz[j], margin=margin, proto=None, own=False
+                ),
+                None,
+            )
+    seen_kw: set[tuple[str, int, int]] = set()
+    for r in keyword_rows:
+        content, ordinal, k = r["content_id"], int(r["concept_ordinal"]), int(r["keyword_index"])
+        item = truth.get(content)
+        if item is None or (content, ordinal, k) in seen_kw:
+            continue
+        seen_kw.add((content, ordinal, k))
+        words = by_ordinal[ordinal]["keywords"] if ordinal in by_ordinal else []
+        if not 0 <= k < len(words):
+            counts["keyword_index_out_of_range"] += 1
+            continue
+        label = label_keyword(words[k], item)
+        if label is None:
+            counts["keyword_unknown"] += 1
+            continue
+        feats = feature_row(
+            tuple(keyword_features),
+            rank=r["rank"],
+            n=n_keyword_texts,
+            z=r["z"],
+            margin=None,
+            proto=None,
+            own=True,
+        )
+        out.append(
+            PairRow(
+                scenario_id,
+                content,
+                item.split,
+                KEYWORD_HEAD,
+                KIND_KEYWORD,
+                ordinal,
+                k,
+                tuple(feats),
+                None,
+                label,
+            )
+        )
+    counts["pairs"] = len(out)
+    return out, dict(counts)
+
+
+# ---- S7 answers ---------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class RoleIdentity:
+    """What the calibration key takes from the profile for one role (the rest comes from the answer's own row)."""
+
+    prompt_id: str
+    revision: str | None
+    image_max_side: int | None
+    mode: str  # the role's configured scoring mode (the cuts are fitted on that mode's calibration only)
+
+
+@dataclass(frozen=True)
+class VlmRow:
+    source_id: str
+    content_id: str
+    split: str
+    role: str
+    kind: str
+    key: Key
+    raw: float
+    label: bool
+
+
+def calibration_key_of(role: RoleIdentity, scoring_mode: str, provider: str, model_id: str) -> Key:
+    """The exact key of `vlm/stage.py` `calibration_key` (a test pins the equality)."""
+    return (
+        scoring_mode,
+        provider,
+        model_id,
+        role.revision,
+        role.prompt_id,
+        role.image_max_side,
+        IMAGE_SOURCE_ORIGINAL,
+    )
+
+
+def vlm_rows(
+    calls: Iterable[Row],
+    truth: Mapping[str, Mapping[str, ImageTruth]],
+    keywords_of: Mapping[tuple[str, int], Sequence[str]],
+    roles: Mapping[str, RoleIdentity],
+) -> tuple[list[VlmRow], dict[str, int]]:
+    """The raw `P_present` of every answered call with its construction label, keyed like S7's calibration entry.
+
+    Refused (`FitInputError`): a call with a calibrated `p_present` (the run was not a collection run: its answers went
+    through a real map, and a fit on them would calibrate a calibration), and a call whose prompt is not its role's."""
+    out: list[VlmRow] = []
+    counts: Counter[str] = Counter()
+    for c in calls:
+        if c["p_present"] is not None:
+            raise FitInputError(
+                f"stage S7 (vlm_calls): call {c['call_id']} has a calibrated p_present: the rows are not from a "
+                "collection run (a real calibration was applied); fit on the raw answers of a collection run"
+            )
+        if c["raw_p_present"] is None:
+            counts["no_raw_probability"] += 1
+            continue
+        kind = c["request_kind"]
+        role_name = KEYWORD_SCORER if kind == KIND_KEYWORD else SCORER
+        role = roles[role_name]
+        if c["prompt_id"] != role.prompt_id:
+            raise FitInputError(
+                f"stage S7 (vlm_calls): call {c['call_id']} used prompt {c['prompt_id']!r}, the profile's "
+                f"role {role_name!r} names {role.prompt_id!r}: another prompt is another calibration key"
+            )
+        item = truth.get(c["source_id"], {}).get(c["content_id"])
+        words = keywords_of.get((c["concept_source_id"], int(c["concept_ordinal"])))
+        if item is None or words is None:
+            counts["without_label"] += 1
+            continue
+        if kind == KIND_KEYWORD:
+            k = c["keyword_index"]
+            label = label_keyword(words[k], item) if k is not None and 0 <= k < len(words) else None
+        else:
+            label = label_concept(words, item)
+        if label is None:
+            counts["unknown_or_partial"] += 1
+            continue
+        key = calibration_key_of(role, c["scoring_mode"], c["provider"], c["model_id"])
+        out.append(
+            VlmRow(
+                c["source_id"],
+                c["content_id"],
+                item.split,
+                role_name,
+                kind,
+                key,
+                float(c["raw_p_present"]),
+                label,
+            )
+        )
+    counts["rows"] = len(out)
+    return out, dict(counts)

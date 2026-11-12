@@ -21,6 +21,7 @@ IMAGE_SOURCE_ORIGINAL = (
     "original"  # protocol-bound: S7 sends the original image, prepared by `vlm.image_max_side`
 )
 METHODS = ("platt", "isotonic")  # protocol-bound: the maps the artifact format carries
+COLLECT_FIT_ID = "collect-identity"  # artifact-bound: `identity.fit_id` of the collection file (T-022b)
 KEY_FIELDS = (
     "scoring_mode",
     "provider",
@@ -64,10 +65,17 @@ class Calibration:
     def has(self, key: Key) -> bool:
         return key in self.entries
 
+    @property
+    def collect(self) -> bool:
+        """The identity map of a collection run (`python -m curation.fit collect-artifact`): it exists so the stage can
+        start and keep the raw answers for the fit. It never gives a probability, so no decision can read one from it."""
+        return self.fit_id == COLLECT_FIT_ID
+
     def calibrate(self, key: Key, raw: float) -> float | None:
-        """The calibrated probability, or None when no entry exists for exactly this key."""
+        """The calibrated probability, or None when no entry exists for exactly this key (and always None for the
+        collection file: the rows keep `raw_p_present` and stay unadjudicated)."""
         entry = self.entries.get(key)
-        return None if entry is None else entry.apply(raw)
+        return None if entry is None or self.collect else entry.apply(raw)
 
 
 def load_calibration(store: Storage, name: str) -> Calibration:

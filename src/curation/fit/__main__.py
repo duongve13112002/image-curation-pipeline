@@ -32,6 +32,11 @@ def _smoke(config: object, what: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if argv is None else argv
+    if args_in and args_in[0] == "collect-artifact":  # T-022b: the identity-map file of a VLM collection run
+        from .collect import main as collect_main
+
+        return collect_main(args_in[1:])
     parser = argparse.ArgumentParser(prog="python -m curation.fit", description=__doc__)
     parser.add_argument(
         "--profile", required=True, type=Path, help="profile of the score run (extends allowed)"
@@ -47,7 +52,19 @@ def main(argv: list[str] | None = None) -> int:
         "compression, watermark and NSFW fits; without it those values are not fitted and a rewrite of the overlay "
         "drops them",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--router",
+        action="store_true",
+        help="fit the S6 calibrator and band limits (T-022b) from the S3 tables of the scenarios (gold and construction "
+        "labels); needs router.precision_target in the profile",
+    )
+    parser.add_argument(
+        "--vlm-calls",
+        action="store_true",
+        help="fit the S7 calibration, vlm.keyword_verification and decision.vlm_* limits (T-022b) from the committed raw "
+        "answers of a collection run (see `collect-artifact`); needs fit.vlm_precision_min in the profile",
+    )
+    args = parser.parse_args(args_in)
     root = args.project_root.resolve()
     overlay = args.overlay if args.overlay.is_absolute() else root / args.overlay
     try:
@@ -69,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id,
             overlay=overlay,
             silver_run=args.silver_run,
+            router=args.router,
+            vlm_calls=args.vlm_calls,
         )
     except (FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)

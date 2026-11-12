@@ -1497,6 +1497,8 @@
         "report_root",
         "evidence_root",
         "precision_min",
+        "calibration",
+        "vlm_precision_min",
         "positive_levels",
         "nsfw"
       ],
@@ -1540,6 +1542,39 @@
             "nsfw_explicit": {
               "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
             }
+          }
+        },
+        "calibration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "l2",
+            "max_iter",
+            "tolerance",
+            "cv_folds",
+            "isotonic_min_per_class",
+            "reliability_bins",
+            "bootstrap_resamples",
+            "ece_max"
+          ],
+          "properties": {
+            "l2": {"type": "number", "exclusiveMinimum": 0},
+            "max_iter": {"type": "integer", "minimum": 1},
+            "tolerance": {"type": "number", "exclusiveMinimum": 0},
+            "cv_folds": {"type": "integer", "minimum": 2},
+            "isotonic_min_per_class": {"type": "integer", "minimum": 1},
+            "reliability_bins": {"type": "integer", "minimum": 2},
+            "bootstrap_resamples": {"type": "integer", "minimum": 1},
+            "ece_max": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+          }
+        },
+        "vlm_precision_min": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["present", "keyword"],
+          "properties": {
+            "present": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["ask_user"]}]},
+            "keyword": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["ask_user"]}]}
           }
         },
         "positive_levels": {
