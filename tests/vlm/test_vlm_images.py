@@ -208,7 +208,9 @@ def test_vlm_image_pixel_limit_is_the_argument_and_a_wide_process_value_does_not
     for process_value in (None, 100, PIXELS):  # whatever the process holds, the argument decides
         monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", process_value)
         assert prep(big, None, pixels=PIXELS).source_width == 700
-        assert prep(big, 100, pixels=PIXELS).resized  # the second open (the resize path) uses the argument too
+        assert prep(
+            big, 100, pixels=PIXELS
+        ).resized  # the second open (the resize path) uses the argument too
         with pytest.raises(ImageError, match="DecompressionBombError"):
             prep(big, None, pixels=200000)
         with pytest.raises(ImageError, match="DecompressionBombError"):
