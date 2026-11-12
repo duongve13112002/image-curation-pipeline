@@ -19,6 +19,7 @@ import multiprocessing.connection
 import socket
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from curation.profile.waits import (
     POLL_MAX_S,
     WAIT_KEYS,
     WaitKey,
+    clear_probe_cache,
     retry_wait_problem,
     sleep_limit_s,
     wait_problem,
@@ -42,6 +44,7 @@ from profile_helpers import (
     get_path,
     largest_accepted_socket_s,
     largest_process_wait_s,
+    largest_socket_timeout_s,
     load_data,
     patch_linux_sleep_limits,
     problems_of,
@@ -193,7 +196,16 @@ def test_the_first_float_above_the_largest_accepted_process_wait_is_refused_wher
 
 
 @pytest.fixture
-def posix_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+def fresh_probes() -> Iterator[None]:
+    """The validator keeps what the platform answered per value (`waits._ANSWERS`). A test that replaces a primitive a
+    probe calls must neither see an answer the real primitive gave earlier nor leave the double's answers behind."""
+    clear_probe_cache()
+    yield
+    clear_probe_cache()
+
+
+@pytest.fixture
+def posix_poll(monkeypatch: pytest.MonkeyPatch, fresh_probes: None) -> None:
     """TEST DOUBLE of the POSIX process wait, so the Linux behaviour is exercised on every platform (the real one runs
     on Linux only): `PollSelector.select` hands `poll()` `math.ceil(timeout * 1e3)` as a C int, and `poll()` raises
     `OverflowError` above `INT_MAX` (`Lib/test/test_poll.py`)."""
@@ -250,7 +262,7 @@ def test_wait_problem_answers_a_negative_or_nan_wait_with_a_problem_and_never_an
 
 
 def test_a_platform_that_clamps_a_socket_timeout_silently_is_still_held_to_the_poll_limit(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fresh_probes: None
 ) -> None:
     """TEST DOUBLE of a CPython that takes any `settimeout` and clamps it inside the call (gh-126876): a probe on ready
     data sees nothing wrong, so the protocol limit alone must refuse, to the last float, on every platform."""
@@ -307,6 +319,106 @@ def test_the_longest_wait_of_a_retry_chain_is_checked_with_its_exact_exponent() 
         retry_wait_problem(1.0, 10**400) is not None
     )  # an integer no float holds: refused, not an OverflowError
     assert retry_wait_problem(0.0, 10**400) is None  # a zero base waits nothing however often it doubles
+
+
+def counting(real: Callable[..., Any], calls: list[int]) -> Callable[..., Any]:
+    """The real primitive, wrapped so that each call is counted (nothing is replaced)."""
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    return call
+
+
+def test_the_platform_is_asked_once_per_value_not_once_per_call(
+    monkeypatch: pytest.MonkeyPatch, fresh_probes: None
+) -> None:
+    """Round 3 (port exhaustion): a socket pair is a loopback TCP connection on Windows and leaves a port in TIME_WAIT,
+    so a probe that opens one per profile load exhausted the ephemeral range of a CI job. Counted with the real
+    primitives wrapped (nothing is replaced)."""
+    pairs: list[int] = []
+    pipes: list[int] = []
+    monkeypatch.setattr(socket, "socketpair", counting(socket.socketpair, pairs))
+    monkeypatch.setattr(multiprocessing, "Pipe", counting(multiprocessing.Pipe, pipes))
+    for _ in range(5):
+        assert wait_problem(1.5, socket_factor=2.0, process=True) is None
+    assert (len(pairs), len(pipes)) == (1, 1)
+    assert wait_problem(2.5, socket_factor=2.0, process=True) is None  # another value is another question
+    assert (len(pairs), len(pipes)) == (2, 2)
+    # the question is the socket timeout (key times factor): 1.5 s at factor 2 and 3.0 s at factor 1 are one question
+    assert wait_problem(3.0, socket_factor=1.0) is None
+    assert len(pairs) == 2
+    assert wait_problem(7.0, socket_factor=1.0) is None
+    assert wait_problem(7.0, socket_factor=1.0) is None
+    assert len(pairs) == 3
+    # the protocol limit is a comparison, no socket is opened for it (and nothing is kept)
+    assert wait_problem(POLL_MAX_S * 2, socket_factor=1.0) is not None
+    assert (len(pairs), len(pipes)) == (3, 2)
+
+
+def test_a_refusal_the_platform_gave_is_kept_and_stays_identical(posix_poll: None) -> None:
+    value = 3e6  # above what `poll()` takes, as a process wait
+    first = wait_problem(value, process=True)
+    assert first is not None and "process join" in first
+    assert wait_problem(value, process=True) == first  # from the kept answer, same text
+    clear_probe_cache()
+    assert wait_problem(value, process=True) == first  # asked again: same text
+
+
+def test_clearing_the_kept_answers_makes_the_next_call_ask_the_platform_again(
+    monkeypatch: pytest.MonkeyPatch, fresh_probes: None
+) -> None:
+    """What a test that replaces a primitive relies on (`posix_poll`, the clamping double): after the clear, the real or
+    replaced primitive is called again for a value that was answered before."""
+    pipes: list[int] = []
+    monkeypatch.setattr(multiprocessing, "Pipe", counting(multiprocessing.Pipe, pipes))
+    assert wait_problem(1.75, process=True) is None
+    assert wait_problem(1.75, process=True) is None
+    assert len(pipes) == 1
+    clear_probe_cache()
+    assert wait_problem(1.75, process=True) is None
+    assert len(pipes) == 2
+
+
+def test_a_failure_to_ask_is_not_kept_so_the_next_call_asks_again(
+    monkeypatch: pytest.MonkeyPatch, fresh_probes: None
+) -> None:
+    """No socket could be made (an `OSError`): the answer says nothing about the value, and a later call may succeed."""
+    real_pair = socket.socketpair
+
+    def exhausted() -> Any:
+        raise OSError(10048, "no port to give")
+
+    monkeypatch.setattr(socket, "socketpair", exhausted)
+    problem = wait_problem(1.25, socket_factor=1.0)
+    assert problem is not None and "cannot be checked" in problem
+    monkeypatch.setattr(socket, "socketpair", real_pair)
+    assert wait_problem(1.25, socket_factor=1.0) is None
+
+
+def test_the_sleep_limit_is_never_kept_it_falls_with_the_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The kept answers are the constant ones; a sleep is judged against the clock at each call."""
+    clock = patch_linux_sleep_limits(monkeypatch)
+    value = 4.0e9  # below half the room at `START_NS` (about 4.6e9 s)
+    assert wait_problem(value, sleep=True) is None
+    clock[0] = INT64_MAX_NS - int(6e9 * 1e9)  # the room is 6e9 s now: half of it is 3e9 s
+    problem = wait_problem(value, sleep=True)
+    assert problem is not None and "sleep can start" in problem
+
+
+@pytest.mark.parametrize("helper", [largest_socket_timeout_s, largest_process_wait_s])
+def test_a_test_helper_bisects_the_platform_once_per_process(helper: Any) -> None:
+    """Each bisection opens about 200 pairs or pipes: kept per process (asked through `cache_info`, so the test itself
+    opens none: it would otherwise re-bisect after clearing)."""
+    first = helper()  # a miss the first time in this process, a hit afterwards
+    misses = helper.cache_info().misses
+    assert helper() == first and helper() == first
+    assert helper.cache_info().misses == misses  # the two calls above asked the platform nothing
+    assert largest_accepted_socket_s() == min(largest_socket_timeout_s(), POLL_MAX_S)
+    assert (
+        largest_socket_timeout_s.cache_info().misses <= 1 and largest_process_wait_s.cache_info().misses <= 1
+    )
 
 
 @pytest.fixture

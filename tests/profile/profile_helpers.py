@@ -8,6 +8,7 @@ with the real loader. The dictionary merge here is written independently of the 
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import multiprocessing
 import multiprocessing.connection
@@ -283,15 +284,24 @@ def _bisect_largest(accepted: Callable[[float], bool]) -> float:
     return low
 
 
+# The real primitives, taken at import: a test double that replaces `socket.socketpair` or `multiprocessing.connection.wait`
+# for one test must not decide the platform bound the helpers below keep for the whole process.
+_REAL_SOCKETPAIR = socket.socketpair
+_REAL_CONNECTION_WAIT = multiprocessing.connection.wait
+
+
+@functools.cache
 def largest_socket_timeout_s() -> float:
     """TEST-ONLY: the largest value a blocking socket call takes on this machine, found by bisection with `recv` on a
     ready `socketpair` after `settimeout` (no constant names it: Windows takes up to 2147483.647 s, N137). The
     wait-limit tests build their boundary rows from it, so they hold on every platform without a typed-in limit. When
     the platform takes everything up to 1e12 s the helper returns 1e12, which is above `threading.TIMEOUT_MAX`, so
-    callers clamp it with `min()`; it is not the platform's true limit then."""
+    callers clamp it with `min()`; it is not the platform's true limit then. Kept per process: the limit cannot change
+    while it runs, and each bisection opens about 200 socket pairs (on Windows loopback TCP connections that leave
+    ports in TIME_WAIT: the port exhaustion of CI window 20, T-012c round 3)."""
 
     def accepted(value: float) -> bool:
-        first, second = socket.socketpair()
+        first, second = _REAL_SOCKETPAIR()
         with first, second:
             second.send(b"x")
             try:
@@ -343,16 +353,18 @@ def unstartable_sleep_s() -> float:
     return sleep_limit_s() * (1 + SLEEP_SLACK)
 
 
+@functools.cache
 def largest_process_wait_s() -> float:
     """TEST-ONLY: the largest timeout `multiprocessing.connection.wait` takes on a ready pipe (the primitive of a process
     join and, on POSIX, of a captured subprocess wait), by bisection. Windows takes any value here (it wraps), so the
-    helper returns 1e12 and callers clamp it to `threading.TIMEOUT_MAX`; Linux stops at the `poll()` limit."""
+    helper returns 1e12 and callers clamp it to `threading.TIMEOUT_MAX`; Linux stops at the `poll()` limit. Kept per
+    process, like `largest_socket_timeout_s`."""
 
     def accepted(value: float) -> bool:
         reader, writer = multiprocessing.Pipe(duplex=False)
         try:
             writer.send(1)
-            multiprocessing.connection.wait([reader], timeout=value)
+            _REAL_CONNECTION_WAIT([reader], timeout=value)
         except OverflowError:
             return False
         finally:

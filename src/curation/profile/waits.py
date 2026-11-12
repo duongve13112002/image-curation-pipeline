@@ -27,6 +27,10 @@ CPython 3.12.10 `Lib` (N137):
   `test_socket.testLargeTimeout`), so `INT_MAX` ms (`POLL_MAX_S`) is a protocol-bound limit on every platform, and
   the platform is asked as well: a blocking `recv` on a ready `socketpair` after `settimeout`.
 
+The platform's answer for a value is kept for the process (`_ANSWERS`, only a definite answer): a probe opens a real
+socket pair or pipe, and on Windows a socket pair is a loopback TCP connection that leaves a port in TIME_WAIT, so one
+per profile load exhausted the ephemeral ports of a CI job (T-012c round 3). `sleep_limit_s` is never kept.
+
 `retry_wait_problem` checks the longest wait of a doubling retry chain, `backoff_s * 2 ** (retries - 1)`. Keys that
 reach no wait are listed too, each with the reason, so the list is complete: a new time-valued key has to be added to
 the table (a test compares the table with the schema)."""
@@ -36,6 +40,7 @@ from __future__ import annotations
 import math
 import socket
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from time import monotonic_ns
 
@@ -87,7 +92,37 @@ def wait_problem(
     return None
 
 
+# What the platform answered, per value (T-012c round 3). A platform's socket and process wait limits cannot change while
+# the process runs, so a value is asked once; asking again opens a real resource each time (on Windows `socketpair` is a
+# loopback TCP connection that leaves a port in TIME_WAIT: thousands of profile loads in a test run exhausted the
+# ephemeral range). Only a definite answer is kept (accepted, or refused with `OverflowError`); a failure to ask (no
+# resource could be made, an `OSError`) is transient and is asked again. `sleep_limit_s` is never kept: it falls with the
+# clock. The cache is bounded by the number of distinct values a process validates, which a profile fixes (about 30).
+_ANSWERS: dict[tuple[str, float], str | None] = {}
+
+
+def clear_probe_cache() -> None:
+    """Forget every kept answer (for a test that replaces the primitive a probe calls; no production caller)."""
+    _ANSWERS.clear()
+
+
+def _answered(kind: str, value: float, probe: Callable[[float], tuple[str | None, bool]]) -> str | None:
+    """The kept answer for (`kind`, `value`), or ask `probe` (answer, definite) and keep a definite answer."""
+    key = (kind, value)
+    if key in _ANSWERS:
+        return _ANSWERS[key]
+    answer, definite = probe(value)
+    if definite:
+        _ANSWERS[key] = answer
+    return answer
+
+
 def _process_probe(seconds: float) -> str | None:
+    """Whether a process join accepts `seconds`: the answer of the platform, asked once per value (`_ANSWERS`)."""
+    return _answered("process", seconds, _ask_process)
+
+
+def _ask_process(seconds: float) -> tuple[str | None, bool]:
     """Run the wait a process join uses on a pipe that is already readable: it returns at once or raises."""
     from multiprocessing import Pipe
     from multiprocessing.connection import wait
@@ -95,41 +130,46 @@ def _process_probe(seconds: float) -> str | None:
     try:
         reader, writer = Pipe(duplex=False)
     except OSError as exc:  # no pipe could be made to ask: the value cannot be vouched for
-        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})"
+        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})", False
     try:
         writer.send(1)
         wait([reader], timeout=seconds)
     except OverflowError:  # `poll()` takes an int of milliseconds
-        return f"{seconds:g} s is more than a process join or subprocess wait can take on this platform"
+        return f"{seconds:g} s is more than a process join or subprocess wait can take on this platform", True
     except OSError as exc:
-        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})"
+        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})", False
     finally:
         reader.close()
         writer.close()
-    return None
+    return None, True
 
 
 def _socket_probe(value: float) -> str | None:
-    """`value` seconds as a socket timeout: the protocol limit, then a blocking `recv` on ready data (no network)."""
-    if value > POLL_MAX_S:
+    """`value` seconds as a socket timeout: the protocol limit, then the platform's answer, asked once per value."""
+    if value > POLL_MAX_S:  # a pure comparison: nothing is opened, nothing is kept
         return (
             f"{value:g} s is more than a socket timeout can take (limit {POLL_MAX_S:g} s: poll() takes an int of "
             "milliseconds)"
         )
+    return _answered("socket", value, _ask_socket)
+
+
+def _ask_socket(value: float) -> tuple[str | None, bool]:
+    """A blocking `recv` on ready data after `settimeout(value)` (no network): (answer, whether it is definite)."""
     try:
         first, second = socket.socketpair()
     except OSError as exc:  # no socket could be made to ask: the value cannot be vouched for
-        return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})"
+        return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})", False
     with first, second:
         try:
             second.send(b"x")
             first.settimeout(value)
             first.recv(1)  # ready: returns at once, but goes through the same timed wait as any blocking call
         except OverflowError:
-            return f"{value:g} s is more than a socket timeout can take on this platform"
+            return f"{value:g} s is more than a socket timeout can take on this platform", True
         except OSError as exc:
-            return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})"
-    return None
+            return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})", False
+    return None, True
 
 
 def retry_wait_problem(backoff_s: float, retries: int) -> str | None:

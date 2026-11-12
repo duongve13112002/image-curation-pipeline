@@ -295,9 +295,70 @@ Counts: 19 bounded = 3 sleeps + 6 chains and loader keys (sleep) + 2 lock waits 
 
 **Round 2 progress (written at the context nudge).** Done: `waits.py` (`INT64_MAX_NS`, `sleep_limit_s`, `wait_problem(sleep=)`, chains pass `sleep=True`), `rules.py` (`sleep=key.primitive == "sleep"`), `vlm/settings.py` (settle and longest-wait checks use `sleep=True`, messages name `sleep_limit_s`), tests: `profile_helpers.py` (`largest_accepted_socket_s`, `startable_sleep_s`, `unstartable_sleep_s`), `test_wait_limits.py` (boundary helpers from the rule's own functions, POSIX `time.sleep` double with a running clock, real-sleep agreement test, chain test), `test_vlm_settings.py` (rows in terms of `SLEEP_LIMIT`, socket helper). Evidence for 3 (Windows `WinError 10048`): all 62 occurrences are `sock.connect(...)` with no `bind`, on two moto servers (ports 59907, 60254) inside one 25 s window of the `-n 2` run, then recovery (progress 76-100% clean); Windows 3.12 passed the same suite in the same run. Still to do: mypy fix in the new helpers, notes N139 + N137 row, docs sweep (S7-vlm, vlm-request, contracts/README, implementation-notes, N137), run the changed tests, 2-4 mutants, finish report. No Git writes so far; scratch is `.tmp/ci20` (CPython sources, deleted at the end).
 
-## AUTO PROGRESS 2026-11-12T12:09:19+07:00 (PreCompact, trigger=auto)
+## Fix round 3 (port exhaustion; reviewer's `.tmp/r12c/retest3.md`, check 5)
+
+**Root cause (written before any edit; the reviewer's finding is a lead until measured here).** On Windows `socket.socketpair()` is a loopback TCP connection (listener, connect, accept), so each call leaves a socket in `TIME_WAIT` (about 120 s, assumption) from a dynamic range of 16384 ports. This branch opens one per call and caches nothing: `waits._socket_probe` (one pair per `wait_problem(..., socket_factor>0)`: 4 socket keys in the load rule plus the VLM `timeout_s`, so about 5 per profile load) and the test helper `profile_helpers.largest_socket_timeout_s` (a 200-step bisection, about 201 pairs per call, called from `largest_accepted_socket_s` in every socket row). `waits._process_probe` opens a `multiprocessing.Pipe` per call (a named pipe on Windows, no TCP port; counted anyway). `tests/profile` runs right before `tests/storage` in the same CI job. Causation is not proven (Windows 3.12 passed the same suites). Plan: a scratch counting plugin (`.tmp/pe/count_pairs.py`) patches `socket.socketpair` and `multiprocessing.Pipe`, records calls per test module and calling function; measure at `38ade82` (before) and after the fix.
+
+**Class sweep plan.** (a) every probe in `waits.py` and `vlm/settings.py` that opens a socket, process or timer per call: `_socket_probe`, `_process_probe`, their callers (rule `wait_limits`, `retry_wait_problem`, VLM `_check_request_timeout`, `_check_settle_wait`, `_check_longest_wait`), `sleep_limit_s` (a clock read, never cacheable: it falls with time). (b) every test helper that recomputes a platform bound: `largest_socket_timeout_s`, `largest_process_wait_s`, `largest_accepted_socket_s`, `startable_sleep_s`, `unstartable_sleep_s`, and inline probes in `test_wait_limits.py` and `test_vlm_settings.py`. Verdicts: cache (constant per process), leave (clock read or the real primitive that is the subject of the test), or not needed.
+
+### Fix round 3: measurement (counting plugin `.tmp/pe/count_pairs.py`: wraps `socket.socketpair` and `multiprocessing.Pipe`, real call kept; pytest `-n 4`, Windows 11, CPython 3.12.10)
+
+| Set | Before (`38ade82`, scratch copy) | After (this change) |
+|---|---|---|
+| `test_wait_limits.py` + `test_vlm_settings.py` | 4846 pairs, 608 pipes (the reviewer's 4846 reproduced) | 1059 pairs, 27 pipes |
+| the 10 profile-loading modules (`test_wait_limits`, `test_validation`, `test_examples_and_modes`, `test_schema_export`, `test_roles`, `test_paths`, `test_canonical_and_cli`, `test_reserved_words`, `test_yaml_strict`, `test_vlm_settings`) | 8703 pairs, 2279 pipes | 458 pairs, 27 pipes |
+| whole `tests/profile` + `tests/vlm` (final bytes) | not measured (the baseline run stalled at 78 % after 25 min; I stopped it) | 666 pairs, 31 pipes; 1737 passed, 3 skipped in 143 s |
+
+Code paths before, per site (10 modules): `waits._socket_probe` 5281 pairs (the profile loads: `test_validation` 1147, `test_schema_export` 1273, `test_reserved_words` 1099, `test_roles` 161, `test_paths` 98, `test_canonical_and_cli` 72), `profile_helpers` bisection 3417 pairs (`largest_socket_timeout_s`, 201 per call, one call per socket row), `waits._process_probe` 2265 pipes, `pass_the_primitive_of` 5 pairs + 3 pipes. After: the remaining pairs are the one-time bisection per xdist worker (201 each: 603 of 666), 51 distinct-value probes, 5 `pass_the_primitive_of` and 4 in `test_vlm_transport`/`adapters`/`client` (their own real sockets, not probes). A whole CI job now opens a bounded number per process (about 201 + 250), independent of the number of profile loads. Observation, not proof: the unfixed code on this machine drove TIME_WAIT from about 4700 to over 8000 during one run and ran an order of magnitude slower than the fixed code on the same modules (98 s for 1379 tests); both runs shared a loaded machine. The Windows `WinError 10048` in `tests/storage` remains unreproduced here (not_run: it would disturb other sessions); causation is still not proven.
+
+### Fix round 3: class sweep (verdicts)
+
+| Site | Opens per call | Verdict |
+|---|---|---|
+| `waits._socket_probe` (rule `wait_limits`, VLM `timeout_s`) | one socket pair (loopback TCP on Windows) | **cache** per value (`_ANSWERS`), only definite answers |
+| `waits._process_probe` (3 process keys) | one `Pipe` (a named pipe on Windows, no TCP port) | **cache** per value, same rule |
+| `waits.sleep_limit_s`, `retry_wait_problem`, VLM `_check_settle_wait`, `_check_longest_wait` | a clock read only (no resource) | **leave, never cache**: the limit falls with the clock (test `test_the_sleep_limit_is_never_kept_it_falls_with_the_clock`) |
+| the `value > POLL_MAX_S` branch of `_socket_probe` | none (a comparison) | leave |
+| `profile_helpers.largest_socket_timeout_s`, `largest_process_wait_s` | about 201 pairs or pipes each | **cache** once per process (`functools.cache`); they use the primitives taken at import, so a test double cannot decide the kept bound |
+| `profile_helpers.largest_accepted_socket_s`, `startable_sleep_s`, `unstartable_sleep_s` | none themselves (the first calls the cached bisection; the other two read the clock) | leave |
+| `test_wait_limits.pass_the_primitive_of` | 1 pair or pipe per row, 8 in all | leave: the real primitive is the subject of the test |
+| `test_wait_limits` doubles `posix_poll` and the clamping `socketpair` (they replace the primitives a probe calls) | none | `fresh_probes` fixture clears the kept answers before and after (a kept real answer would hide the double; a double's answer must not leak) |
+| the real-sleep daemon threads of `test_the_real_time_sleep_...` and `Timer` keys | a thread per row (no port) | leave |
+| `test_vlm_transport.py:306-339` (2 tests, 3 pairs) and src runtime (`decode/pool.py` Pipes, `gpu_pass/fetch.py` `settimeout`) | their own transport or pool objects, not validators | not a probe, leave |
+
+### Fix round 3: completion report
+
+- **Change.** `waits.py`: `_ANSWERS`, `_answered`, `clear_probe_cache`, probes split into `_process_probe`/`_ask_process` and `_socket_probe`/`_ask_socket` (the asking code and every refusal text are unchanged; only a definite answer is kept: accepted, or refused by `OverflowError`; an `OSError` while opening or asking is asked again); docstring and N137 say it. Tests: `profile_helpers.py` (`functools.cache` on the two bisections, real primitives taken at import), `test_wait_limits.py` (`fresh_probes`, 5 new tests: once per value, a refusal kept and identical, clearing asks again, a failure to ask not kept, the sleep limit never kept, helper bisects once per process).
+- **Checks (after the last edit, each through `test_slot.py`):** `tests/profile` + `tests/vlm` (everything that imports `waits.py` or the helpers): 1737 passed, 3 skipped, 143 s; the same run included the 10 profile-loading modules. `python -m curation.profile.export --dir contracts/schemas --check` exit 0; ruff check and ruff format --check clean; mypy clean on `waits.py`, `rules.py`, `profile_helpers.py`, `test_wait_limits.py`. **Not run:** the configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth` and the digest-pin suites (no key, hash scope, reader or digest changed; `test_config_key_effect` ran inside `tests/profile` anyway), `tests/storage`, `tests/gpu_pass`, Linux and Python 3.11 (no host).
+- **Mutants (6, scratch copies, control 7 passed, all killed):** m1 answers never kept (`..._asked_once_per_value_not_once_per_call`); m2 key ignores the value (same test); m3 a failure to ask is kept (`..._failure_to_ask_is_not_kept...`); m4 `sleep_limit_s` cached (`..._sleep_limit_is_never_kept...`); m5 `clear_probe_cache` does nothing (`..._clearing_the_kept_answers...`); m6 an accepted answer not marked definite (the once-per-value test).
+- **Processes:** my stalled baseline run (test_slot wrapper 26616 and its 10 descendants, found by parent link from the recorded PID) was stopped by number and its slot file removed; the orchestrator's 8148 and 28640 untouched.
+
+### Fix round 3: Research evidence
+
+| Question | Source | Read raw or summary | Finding | Class |
+|---|---|---|---|---|
+| R19 How many pairs did the branch open? | counting plugin here (`.tmp/pe`), the reviewer's `.tmp/r12c/retest3.md` | measured | 4846 in the two modules (reviewer: the same); 8703 in 10 modules; after 458 | experiment |
+| R20 Does a pair leave TIME_WAIT on Windows? | reviewer's `tw_probe.py` (500 probes, 500 entries); here `netstat` count rose during the unfixed run | measured by the reviewer; observed here | loopback TCP | experiment |
+| R21 Did exhaustion cause the CI failure? | CI log only | not reproduced | unproven | assumption |
+
+### Fix round 3: Configuration audit (rows that changed)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| the 5 socket-kind and 3 process-kind wait keys | unchanged (their existing paths) | unchanged; the platform's answer is asked once per value and kept (definite answers only) | unchanged | unchanged rows (`..._loads_and_reaches_the_config`, `..._refused_at_load_naming_the_key`); new: `test_the_platform_is_asked_once_per_value_not_once_per_call`, `test_a_refusal_the_platform_gave_is_kept_and_stays_identical`, `test_a_failure_to_ask_is_not_kept_...` | configurable; `_ANSWERS` is state, not a literal; no new literal in `src` |
+| the sleep keys | unchanged | unchanged, never kept | unchanged | `test_the_sleep_limit_is_never_kept_it_falls_with_the_clock` | configurable; `INT64_MAX_NS` protocol-bound (unchanged) |
+| test helpers `_REAL_SOCKETPAIR`, `_REAL_CONNECTION_WAIT`, bisection bounds 1 and 1e12 | none | n/a | n/a | `test_a_test_helper_bisects_the_platform_once_per_process` | test-only |
+
+### Fix round 3: handoff
+
+- **Current status:** change is in the worktree, nothing committed; checks above; Linux and 3.11 `not_run`.
+- **What was already done:** measurement (before and after), class sweep, caching of both probes and both bisections, 5 new tests, 6 mutants, N137 and the `waits.py` docstring.
+- **What the next agent must do:** commit and run CI window 21; if `WinError 10048` still appears in `tests/storage`, the profile suites are no longer a plausible source (about 700 pairs per run) and the moto double's per-request connections (round 2, hypothesis 4) is the next lead.
+- **What must not be repeated:** a probe that opens a real resource per call, a test helper that recomputes a platform bound per call, a cache that a test double can poison or that hides a double (clear it in the fixture), caching a clock-dependent limit or a transient failure.
+
+## AUTO PROGRESS 2026-11-12T12:26:18+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c):
   - `## t012c`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\b\clean.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\T-012c-review\review.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\b\run.sh`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\b\m3\src\curation\profile\waits.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\b\m2\src\curation\profile\waits.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\b\m1\src\curation\vlm\transport.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\b\setup.sh`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\T-012c-review\unlink_links.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\T-012c-review\scan_links.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\T-012c-review\cleanup.py`
-- last assistant text: You've hit your 5-hour limit · resets 11:30am (Asia/Ho_Chi_Minh)
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\pe\summarize.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\pe\count_pairs.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\tasks\active\T-012c-vlm-and-s3-follow-ups.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\T-012c-clean\clean.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\src\curation\profile\rules.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\ci20\mut.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\docs\stages\S7-vlm.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\contracts\vlm-request.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\contracts\README.md`
+- last assistant text: Writing the plan and root-cause hypothesis into the task file first, before any measurement or edit.
