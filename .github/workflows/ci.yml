@@ -124,6 +124,11 @@ jobs:
         shell: bash
         run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/flags tests/flags
 
+      - name: Tests of tests/fit
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/fit tests/fit
+
       - name: ruff check src tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash

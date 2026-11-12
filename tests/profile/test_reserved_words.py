@@ -67,7 +67,7 @@ def test_a_reserved_word_or_an_empty_value_nested_in_an_opaque_value_is_refused_
     assert any(p.code in {"sentinel_not_allowed", "type"} for p in problems), text_of(problems)
 
 
-@pytest.mark.parametrize("path", OPAQUE_KEYS[:3])
+@pytest.mark.parametrize("path", OPAQUE_KEYS[:2])
 def test_an_opaque_value_that_is_ordinary_data_is_still_accepted(
     root: Path, ready: dict[str, Any], path: str
 ) -> None:

@@ -1,0 +1,215 @@
+"""The evidence report of a fit run (decision 71): data, metric, interval, chosen value, written below the project root.
+
+Two directories, both below the project root (R-004: the evidence is committed with the value):
+- `<fit.evidence_root>/<run_id>/` (tracked, small): `fit_evidence.md` (for the PM) and `fit_result.json` (every result,
+  machine readable, with the `origin` and the adopted `values`: the profile loader compares them with the overlay, so a
+  hand-edited value or a relabelled origin is refused, rules.py `fitted_origin`);
+- `<fit.report_root>/<run_id>/` (Git-ignored, bulky): one Parquet per experiment with its candidate curve
+  (`curve_<name>.parquet`) and per exported table (`<table>.parquet`, for example the unlabelled pairs of the
+  near-duplicate fits).
+All writes go to a temporary name and are renamed, so a killed run leaves no half-written report. Before writing, the
+files a run owns (`*.parquet`, `*.part` of the bulky directory, the two evidence names) are removed from a rerun's
+directory, so no stale table stays beside a report that no longer lists it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from .errors import FitConfigError
+from .overlay import ORIGIN
+from .result import FitResult
+from .settings import FitSettings
+
+REPORT_MD = "fit_evidence.md"  # protocol-bound: file names of the report directory
+REPORT_JSON = "fit_result.json"
+
+
+def report_dir(project_root: Path, report_root: str, run_id: str) -> Path:
+    """`<project root>/<report_root>/<run_id>` (for the evidence root and the bulky root alike), links resolved,
+    refused when it leaves the project root."""
+    if not run_id or any(c in run_id for c in "/\\") or run_id in (".", ".."):
+        raise FitConfigError(f"run id {run_id!r} must be one plain path component")
+    root = project_root.resolve()
+    target = (root / report_root / run_id).resolve()
+    if root != target and root not in target.parents:
+        raise FitConfigError(f"fit root {report_root!r} resolves outside the project root")
+    return target
+
+
+OWNED_SUFFIXES = (".parquet", ".part")  # protocol-bound: what a run writes into the bulky directory
+
+
+def clear_owned(
+    directory: Path, names: Sequence[str] = (), suffixes: Sequence[str] = OWNED_SUFFIXES
+) -> list[str]:
+    """Remove from `directory` (not recursively) the plain files a fit run owns: the given names and the given
+    suffixes. A link, a directory or any other file stays; nothing is followed."""
+    removed: list[str] = []
+    if not directory.is_dir():
+        return removed
+    for entry in sorted(directory.iterdir()):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if entry.name in names or entry.name.endswith(tuple(suffixes)):
+            entry.unlink()
+            removed.append(entry.name)
+    return removed
+
+
+def _atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _parquet(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    tmp = path.with_name(path.name + ".part")
+    pq.write_table(pa.Table.from_pylist([dict(r) for r in rows]), tmp)
+    os.replace(tmp, path)
+
+
+def _fmt(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:.4f}"
+
+
+def render_markdown(
+    results: Sequence[FitResult],
+    *,
+    run_id: str,
+    config_hash: str,
+    settings: FitSettings,
+    info: Mapping[str, Any],
+    overlay: str,
+    bulk: str,
+) -> str:
+    out: list[str] = [
+        f"# Fit evidence, run {run_id}",
+        "",
+        "Fits on gold only (no silver labels, no model call); fitted on `dev`, confirmed on `test`; origin `dev`: "
+        "values serve dev runs only (decisions 55, 61, 71).",
+        "",
+        f"- Profile hash: `{config_hash}`; overlay target: `{overlay}`; bulky tables: `{bulk}/` (Git-ignored)",
+        f"- Interval: {settings.interval_method}, confidence {settings.confidence}; confirmation rule `{settings.confirm}`; "
+        f"recall target {settings.recall_target}, review budget {settings.review_budget_fraction}",
+        f"- Gold fingerprint(s): {', '.join(f'`{f}`' for f in info.get('gold_fingerprints', [])) or 'none'}; "
+        f"split strategy: {', '.join(info.get('split_strategies', [])) or 'none'}",
+        "- Scenarios: " + (", ".join(f"`{s}` ({k})" for s, k in info.get("scenarios", {}).items()) or "none"),
+    ]
+    for key, label in (
+        ("ignored_scenarios", "Ignored (kind not used by these fits)"),
+        ("skipped_scenarios", "Skipped (no structure)"),
+    ):
+        if info.get(key):
+            out.append(f"- {label}: {', '.join(f'`{s}`' for s in info[key])}")
+    out += ["", "| Experiment | Status | Values |", "|---|---|---|"]
+    for r in results:
+        values = ", ".join(f"`{k}` = {json.dumps(v)}" for k, v in r.values.items()) or "sentinel stays"
+        out.append(f"| `{r.name}` | {r.status} | {values} |")
+    for r in results:
+        out += ["", f"## `{r.name}`", "", f"- Status: **{r.status}**", f"- Reason: {r.reason}"]
+        if r.values:
+            out.append("- Chosen: " + ", ".join(f"`{k}` = {json.dumps(v)}" for k, v in r.values.items()))
+        if r.target:
+            out.append("- Targets (from the profile): " + json.dumps(dict(r.target), sort_keys=True))
+        if r.counts:
+            out.append("- Counts: " + json.dumps(dict(r.counts), sort_keys=True))
+        if r.metrics:
+            out += [
+                "",
+                f"| Metric | Split | k / n | Rate | {settings.interval_method} {round(settings.confidence * 100, 2):g}% interval |",
+                "|---|---|---|---|---|",
+            ]
+            for m in r.metrics:
+                out.append(
+                    f"| {m.name} | {m.split} | {m.k} / {m.n} | {_fmt(m.rate)} | [{_fmt(m.lower)}, {_fmt(m.upper)}] |"
+                )
+        for note in r.notes:
+            out.append(f"- Note: {note}")
+        if r.curve:
+            out.append(f"- Candidate curve: `curve_{r.name}.parquet` ({len(r.curve)} rows)")
+        for table, rows in r.tables.items():
+            out.append(f"- Table `{table}.parquet` ({len(rows)} rows)")
+    out += [
+        "",
+        "## Limits",
+        "",
+        "- Gold holds clean, hand-sorted images only: technical cuts are bounded, not proven right; "
+        "`start_retained` means not contradicted by gold.",
+        "- Unlabelled audit pairs count as false merges (conservative); pairs across split sides or with a content "
+        "the key does not name are excluded and counted.",
+        "- Class sizes are small: read each interval before trusting a value outside the dev machine.",
+        "",
+    ]
+    return "\n".join(out)
+
+
+def write_report(
+    directory: Path,
+    bulk_directory: Path,
+    results: Sequence[FitResult],
+    *,
+    run_id: str,
+    config_hash: str,
+    settings: FitSettings,
+    info: Mapping[str, Any],
+    overlay: str,
+    bulk: str,
+) -> list[Path]:
+    """Write the evidence files into `directory` and the bulky tables into `bulk_directory`; returns the paths
+    written (the markdown report first). `overlay` and `bulk` are the project-relative texts the report prints."""
+    written: list[Path] = []
+    clear_owned(directory, names=(REPORT_MD, REPORT_JSON), suffixes=(".part",))
+    clear_owned(bulk_directory)
+    bulk_directory.mkdir(parents=True, exist_ok=True)
+    md = directory / REPORT_MD
+    _atomic(
+        md,
+        render_markdown(
+            results,
+            run_id=run_id,
+            config_hash=config_hash,
+            settings=settings,
+            info=info,
+            overlay=overlay,
+            bulk=bulk,
+        ).encode("utf-8"),
+    )
+    written.append(md)
+    adopted: dict[str, Any] = {}
+    for r in results:
+        if r.adopted:
+            adopted.update(r.values)
+    summary = {
+        "run_id": run_id,
+        "config_hash": config_hash,
+        "origin": ORIGIN,
+        "values": adopted,
+        "info": dict(info),
+        "results": [r.to_json() for r in results],
+    }
+    js = directory / REPORT_JSON
+    _atomic(js, json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8"))
+    written.append(js)
+    for r in results:
+        if r.curve:
+            p = bulk_directory / f"curve_{r.name}.parquet"
+            _parquet(p, r.curve)
+            written.append(p)
+    exported: dict[str, list[Mapping[str, Any]]] = {}
+    for r in results:
+        for table, rows in r.tables.items():
+            exported.setdefault(table, []).extend(rows)
+    for table, table_rows in exported.items():
+        p = bulk_directory / f"{table}.parquet"
+        _parquet(p, table_rows)
+        written.append(p)
+    return written

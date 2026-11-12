@@ -9,6 +9,7 @@ the PVC tier, so keys that are read only under those settings are covered too.
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,22 @@ def variant(root: Path, ready: dict[str, Any]) -> Config:
     )
     set_path(ready, "vlm.roles.teacher.backend", "cloud_claude")
     set_path(ready, "vlm.roles.relation_labeler.backend", "cloud_gemini")
+    evidence = root / "evidence" / "fit" / "r1" / "fit_evidence.md"  # the `fitted` block cites a report
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text("# evidence", encoding="utf-8")
+    start = ready["filters"]["min_side"]["start"]  # and the record of the run that adopted the listed value
+    (evidence.parent / "fit_result.json").write_text(
+        json.dumps({"origin": "dev", "values": {"filters.min_side.start": start}}), encoding="utf-8"
+    )
+    set_path(
+        ready,
+        "fitted",
+        {
+            "origin": "dev",
+            "evidence": ["evidence/fit/r1/fit_evidence.md"],
+            "keys": ["filters.min_side.start"],
+        },
+    )
     return load_data(root, ready)
 
 

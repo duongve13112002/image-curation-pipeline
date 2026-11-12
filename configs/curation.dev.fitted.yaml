@@ -1,0 +1,29 @@
+# Dev-fitted profile (T-022a, decisions 55, 61, 71): the dev profile plus the values the `fit` mode fitted on the dev
+# machine, each with its evidence report. purpose: smoke means these values serve dev runs only; a production profile
+# that inherits them is refused at load (rules.py `fitted_origin`). Never copy a value from here into
+# curation.example.yaml by hand: a production value comes from a production fit.
+#
+# status: ready here means the `fit` mode accepts this profile (the keys that mode reads are set); the other modes still
+# refuse the sentinels they read, so a score run needs a local profile that extends this file and sets those.
+#
+# Everything above the marker is written by hand (design choices, PM decisions pending user review); everything below
+# it is rewritten by `python -m curation.fit` and must not be edited.
+schema_version: 1
+extends: curation.dev.example.yaml
+status: ready
+purpose: smoke
+
+ground_truth:
+  # Design choice, not a measurement: Wilson 95% interval of a proportion at the recall target (0.98). At 30 items and
+  # k = 29 successes the interval is about [0.83, 0.99] (width about 0.16): wide, but it separates a recall of 0.98
+  # from one of 0.8; at 15 items it spans about [0.70, 0.99]. 30 is the smallest class size the PM accepts for a dev fit.
+  min_items_per_class: 30
+
+fit:
+  # Design choice, not a measurement: a folder is one item, and gold has 43 folders (about 21 per split side). With 8
+  # folders and 8 of 8 healthy, the Wilson 95% lower bound is about 0.68; with 7 of 8 it is about 0.53: a very wide
+  # interval, so a health value fitted at this size is a dev smoke value and says so in its evidence report. 8 is what
+  # the PM accepts because merged and wrong-folder instances give few mixed folders per side.
+  min_folders_per_class: 8
+
+# --- below this line: written by `python -m curation.fit` ---

@@ -246,7 +246,7 @@ def build_profile_spec() -> Obj:
     """The full-profile schema. `extends` and `overlay_of` are consumed by the loader and are not keys here."""
     posix_or_object = tuple(STORAGE_BACKENDS)
     return obj(
-        optional=("pvc",),
+        optional=("pvc", "fitted"),
         schema_version=Const(value=1),  # artifact-bound: the schema generation this file describes
         status=enum("template", "ready"),
         purpose=enum("production", "smoke"),
@@ -529,7 +529,8 @@ def build_profile_spec() -> Obj:
             ),
             # S5 (T-012, PM decision pending user review): a `possible` edge of S4 raises `possible_dup` when its hash
             # distance is within `phash_hamming_max` or its descriptor cosine is at least `sscd_cosine_min`; one
-            # experiment (A7) fits both, so the sentinel stands for the whole mapping
+            # experiment (A7) fits both, so the sentinel stands for the whole mapping. T-022a: the band is looser
+            # than `near_dup` on both signals and inside its `start` envelope (rules.py `possible_dup_band_bounds`)
             possible_dup_band=Obj(
                 # a cosine of -1 would put every possible edge in the band, so the bound stays open
                 fields={
@@ -633,6 +634,21 @@ def build_profile_spec() -> Obj:
             cross_family_check_fraction=fraction(FP),
         ),
         decision=obj(recall_target=fraction(lo_open=True), review_budget_fraction=fraction()),
+        # T-022a: the `fit` mode (docs/execution.md); operating points other than the decision block's, the
+        # smallest class size for a folder-level fit, the confirmation rule and the evidence directory
+        fit=obj(
+            dup_merge_precision_min=fraction(lo_open=True),
+            min_folders_per_class=integer(DES, min=1),
+            confirm=enum("point_estimate", "ci_lower"),
+            report_root=Str(kind="relative"),
+            evidence_root=Str(kind="relative"),
+        ),
+        # T-022a: written by the `fit` mode into a dev-fitted profile; a production profile may not carry it
+        fitted=obj(
+            origin=enum("dev", "production"),
+            evidence=ListOf(item=Str(kind="relative"), min_items=1, unique=True),
+            keys=ListOf(item=Str(), min_items=1, unique=True),
+        ),
         export=obj(
             format=enum("parquet", "arrow"),
             tag_separator=text(),

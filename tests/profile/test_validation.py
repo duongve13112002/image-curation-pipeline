@@ -141,7 +141,7 @@ OVERRIDES = [
     case("dedup.candidate_search.max_resident_gb", 2.5, "2.5"),
     case("dedup.representative_order", ["resolution"], "one"),
     case("filters.blur.threshold", 0.2, "0.2"),
-    case("dedup.possible_dup_band", {"phash_hamming_max": 3, "sscd_cosine_min": 0.5}, "other band"),
+    case("dedup.possible_dup_band", {"phash_hamming_max": 14, "sscd_cosine_min": 0.87}, "other band"),
     case("dedup.possible_dup_action", "review", "review"),
     case("filters.min_side.actions.low_quality", "review", "review"),
     case("filters.aspect.actions.low_quality", "review", "review"),
@@ -152,7 +152,8 @@ OVERRIDES = [
     case("filters.min_side.flag_below", 2, "two pixels"),
     case("filters.compression.threshold", 0.999, "almost every image"),
     case("filters.watermark.slight_min", 0.01, "slight 0.01"),
-    case("dedup.possible_dup_band", {"phash_hamming_max": 143, "sscd_cosine_min": -0.99}, "widest band"),
+    # the widest band T-022a's envelope rule allows: the `start` envelope edges (16, 0.86) of the helper profile
+    case("dedup.possible_dup_band", {"phash_hamming_max": 16, "sscd_cosine_min": 0.86}, "widest band"),
     case("filters.watermark.slight_min", 0.1, "slight 0.1"),
     case("filters.watermark.medium_min", 0.6, "medium 0.6"),
     case("filters.watermark.obvious_min", 0.95, "obvious 0.95"),
@@ -203,6 +204,11 @@ OVERRIDES = [
     case("ground_truth.seed", 7, "7"),
     case("ground_truth.scenarios.wrong_folder.instances", 5, "5"),
     case("ground_truth.split.strategy", "per_folder", "per_folder"),
+    case("fit.dup_merge_precision_min", 0.95, "0.95"),
+    case("fit.min_folders_per_class", 4, "4"),
+    case("fit.confirm", "ci_lower", "ci_lower"),
+    case("fit.report_root", "runs/other", "other root"),
+    case("fit.evidence_root", "ev/other", "other evidence root"),
 ]
 
 # (path, invalid value or DELETE, label). The loader must name `path` (or a key below it).
@@ -447,6 +453,11 @@ REFUSALS = [
     case("ground_truth.scenarios.wrong_folder.images_moved_fraction", 0, "zero"),
     case("ground_truth.scenarios.invented", {"enabled": True}, "unknown scenario"),
     case("ground_truth.split.dev_fraction", 1, "one"),
+    case("fit.dup_merge_precision_min", 0, "zero"),
+    case("fit.min_folders_per_class", 0, "zero"),
+    case("fit.confirm", "always", "unknown rule"),
+    case("fit.report_root", "../outside", "dotdot"),
+    case("fit.evidence_root", "/abs/ev", "absolute"),
 ]
 
 
@@ -566,7 +577,8 @@ def test_a_token_file_needs_an_https_or_loopback_hub(
 
 
 def test_every_block_has_an_override_and_a_refusal_row() -> None:
-    blocks = {name for name in PROFILE_SPEC.fields} - {"schema_version", "status", "pvc"}
+    # `pvc` and `fitted` are optional blocks with their own tests (test_the_pvc_block_..., tests/fit/test_fit_profile.py)
+    blocks = {name for name in PROFILE_SPEC.fields} - {"schema_version", "status", "pvc", "fitted"}
     assert blocks <= blocks_of(REFUSALS), blocks - blocks_of(REFUSALS)
     assert blocks <= blocks_of(OVERRIDES), blocks - blocks_of(OVERRIDES)
 

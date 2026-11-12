@@ -1,0 +1,353 @@
+"""What the fit reads: committed stage tables of scenario runs, joined to the answer key (R-007, R-031).
+
+The fit never runs a model or a stage: `load_inputs` reads the committed tables (S0/S1 `files`, S3 `concepts` and
+`concept_scores`, S4 audit export) and refuses, naming the stage, when one is missing or stale. The input source of a
+scenario run is named after the scenario id (`labels_gt.occurrence_id.source_id`; the pilot profile names the source
+after it, ground_truth/tables.py), so a label joins a `files` row on `(scenario_id, relative_path)`.
+
+The builders below are pure functions of plain rows (what `to_pylist` returns) so the joins are tested without stores.
+Scenario kinds the fits use (docs/stages/G-ground-truth.md, "Feeds"): technical fits `gold_baseline`; folder health
+`gold_baseline`, `merged_folders`, `wrong_folder`; near duplicates `near_duplicates`. Another kind is listed as ignored.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from itertools import combinations
+from typing import Any
+
+from curation.ground_truth import LoadedScenario, load_scenario
+from curation.ground_truth.hooks import concept_reference_rows
+
+from .dedup import DupData, DupPair
+from .errors import FitInputError
+from .health import FolderItem
+from .result import DEV, TEST
+from .technical import GoldImage, fold_aspect
+
+KIND_BASELINE = "gold_baseline"  # protocol-bound: scenario kinds of docs/stages/G-ground-truth.md
+KIND_MERGED = "merged_folders"
+KIND_WRONG = "wrong_folder"
+KIND_NEAR_DUP = "near_duplicates"
+TECHNICAL_KINDS = (KIND_BASELINE,)
+HEALTH_KINDS = (KIND_BASELINE, KIND_MERGED, KIND_WRONG)
+USED_KINDS = (KIND_BASELINE, KIND_MERGED, KIND_WRONG, KIND_NEAR_DUP)
+KEEP = "keep"  # protocol-bound: `labels_gt.expected_outcome` value
+STATUS_OK = "ok"  # protocol-bound: `files.status` value (contracts/README.md)
+SPLITS = (DEV, TEST)
+
+Row = Mapping[str, Any]
+
+
+def occurrence(row: Row) -> tuple[str, str]:
+    occ = row["occurrence_id"]
+    return occ["source_id"], occ["relative_path"]
+
+
+def _split_of(row: Row) -> str:
+    split = row["split"]
+    if split not in SPLITS:
+        raise FitInputError(
+            f"labels_gt row {occurrence(row)} has split {split!r}, expected one of {list(SPLITS)}"
+        )
+    return str(split)
+
+
+def files_by_occurrence(files: Iterable[Row]) -> dict[tuple[str, str], Row]:
+    return {(f["source_id"], f["relative_path"]): f for f in files}
+
+
+# ---- technical fits ---------------------------------------------------------------------------------------------
+def gold_images(labels: Sequence[Row], files: Iterable[Row]) -> tuple[list[GoldImage], dict[str, int]]:
+    """Kept gold images (user labels, `gold_exact`, `expected_outcome` keep) that decoded: their sides and byte size.
+    A row with a hard technical reason (`files.status` not `ok`) is counted and left out, as the G document says."""
+    by_occ = files_by_occurrence(files)
+    images: list[GoldImage] = []
+    not_decoded = 0
+    for row in concept_reference_rows([dict(r) for r in labels]):
+        if row["expected_outcome"] != KEEP:
+            continue
+        f = by_occ.get(occurrence(row))
+        if f is None:
+            raise FitInputError(
+                f"S0 `files` has no row for {occurrence(row)}: the decode pass did not list this scenario crawl"
+            )
+        if f["status"] != STATUS_OK:
+            not_decoded += 1
+            continue
+        w, h, size = f["width"], f["height"], f["size_bytes"]
+        if w is None or h is None or size is None:
+            raise FitInputError(
+                f"S0 `files` row {occurrence(row)} has status ok but no width, height or size"
+            )
+        images.append(GoldImage(_split_of(row), min(int(w), int(h)), fold_aspect(int(w), int(h)), int(size)))
+    return images, {"kept_gold_images": len(images), "not_decoded_excluded": not_decoded}
+
+
+# ---- folder health ----------------------------------------------------------------------------------------------
+def folder_items(
+    scenario_id: str,
+    labels: Sequence[Row],
+    files: Iterable[Row],
+    concepts: Iterable[Row],
+    scores: Iterable[Row],
+) -> tuple[list[FolderItem], dict[str, int]]:
+    """One item per folder of the scenario that S3 scored: its own ranks, its truth (`mixed_folder` of any image row)
+    and its split. `concepts` are the S3 `concepts` rows, `scores` the `concept_scores` rows (own ranks per concept)."""
+    concept_rows = sorted(concepts, key=lambda c: c["concept_ordinal"])
+    n_concepts = len(concept_rows)
+    ordinal_of = {c["folder"]: c["concept_ordinal"] for c in concept_rows}
+    ranks: dict[int, dict[str, int]] = defaultdict(
+        dict
+    )  # ordinal -> {content_id: own rank}, distinct contents
+    for s in scores:
+        for ordinal, rank in zip(s["own_concept_ids"], s["own_rank"], strict=True):
+            ranks[int(ordinal)][s["content_id"]] = int(rank)
+    by_occ = files_by_occurrence(files)
+    mixed: dict[str, bool] = {}
+    split: dict[str, str] = {}
+    for row in labels:
+        f = by_occ.get(occurrence(row))
+        if f is None or f.get("content_id") is None or f["status"] != STATUS_OK:
+            continue  # side files, orphans and hard technical reasons say nothing about a folder's images
+        folder = f["folder"]
+        mixed[folder] = mixed.get(folder, False) or bool(row["mixed_folder"])
+        side = _split_of(row)
+        if split.setdefault(folder, side) != side:
+            raise FitInputError(
+                f"folder {folder!r} of scenario {scenario_id} has images on both split sides; the builder never mixes sides"
+            )
+    items: list[FolderItem] = []
+    without_concept = without_scores = 0
+    for folder in sorted(mixed):
+        ordinal = ordinal_of.get(folder)
+        if ordinal is None:
+            without_concept += 1
+            continue
+        own = ranks.get(int(ordinal))
+        if not own:
+            without_scores += 1
+            continue
+        items.append(
+            FolderItem(
+                scenario_id, folder, split[folder], mixed[folder], n_concepts, tuple(sorted(own.values()))
+            )
+        )
+    return items, {
+        "folders": len(items),
+        "without_concept": without_concept,
+        "without_scores": without_scores,
+    }
+
+
+# ---- near duplicates --------------------------------------------------------------------------------------------
+@dataclass
+class ScenarioRows:
+    """One scenario's key rows and the S0 `files` rows of its crawl."""
+
+    scenario_id: str
+    kind: str
+    labels: Sequence[Row]
+    files: Sequence[Row]
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def content_splits(scenarios: Sequence[ScenarioRows]) -> dict[str, str]:
+    """The one split side of every decoded content over ALL scenarios a fit reads (R-007).
+
+    The shared invariant of every fit: a content is on one side only, whatever the scenario. Scenarios of one build
+    keep it (a copy inherits its original's side); scenarios of two builds need not, so a content found on both sides
+    is refused here, for the technical, health and duplicate fits alike."""
+    content_split: dict[str, str] = {}
+    for sc in scenarios:
+        by_occ = files_by_occurrence(sc.files)
+        for row in sc.labels:
+            f = by_occ.get(occurrence(row))
+            content = None if f is None else f.get("content_id")
+            if f is None or content is None or f["status"] != STATUS_OK:
+                continue
+            side = _split_of(row)
+            if content_split.setdefault(content, side) != side:
+                raise FitInputError(
+                    f"content {content} is on both split sides in the answer keys (seen again in scenario "
+                    f"{sc.scenario_id}): the scenarios come from different ground-truth builds; list the scenario "
+                    "ids of one build"
+                )
+    return content_split
+
+
+def one_build(scenarios: Mapping[str, Mapping[str, Any]]) -> None:
+    """Refuse scenarios of different builds: one gold fingerprint and one ground-truth config hash.
+
+    A rebuild with another `ground_truth.seed`, or after the gold changed, writes new scenario shards beside the old
+    ones; their split assignments differ, so a fit on both would count one image twice, once on each side."""
+    for key, what in (
+        ("gold_fingerprint", "gold fingerprints"),
+        ("config_hash", "ground-truth config hashes"),
+    ):
+        values = {sid: str(row[key]) for sid, row in scenarios.items()}
+        if len(set(values.values())) > 1:
+            raise FitInputError(
+                f"scenarios of different ground-truth builds ({what} differ: "
+                f"{dict(sorted(values.items()))}); list the scenario ids of one build"
+            )
+
+
+def dup_data(scenarios: Sequence[ScenarioRows], audit: Iterable[Row]) -> DupData:
+    """True pairs from `near_dup_group`s of `near_duplicates` scenarios; every audit pair judged against them."""
+    content_split = content_splits(scenarios)
+    groups: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for sc in scenarios:
+        if sc.kind != KIND_NEAR_DUP:
+            continue
+        by_occ = files_by_occurrence(sc.files)
+        for row in sc.labels:
+            f = by_occ.get(occurrence(row))
+            content = None if f is None else f.get("content_id")
+            if f is None or content is None or f["status"] != STATUS_OK:
+                continue
+            if row["near_dup_group"] is not None:
+                groups[(sc.scenario_id, row["near_dup_group"])].add(content)
+    positive: set[frozenset[str]] = set()
+    for members in groups.values():
+        positive.update(frozenset(pair) for pair in combinations(sorted(members), 2))
+    positives = {s: 0 for s in SPLITS}
+    for pair in positive:
+        a, b = sorted(pair)
+        if content_split[a] != content_split[b]:
+            raise FitInputError(f"near-duplicate group members {a} and {b} are on different split sides")
+        positives[content_split[a]] += 1
+    pairs: list[DupPair] = []
+    excluded = {"cross_split": 0, "unlabelled_content": 0}
+    for r in audit:
+        a, b = r["a_content_id"], r["b_content_id"]
+        if a not in content_split or b not in content_split:
+            excluded["unlabelled_content"] += 1
+        elif content_split[a] != content_split[b]:
+            excluded["cross_split"] += 1
+        else:
+            pairs.append(
+                DupPair(
+                    a,
+                    b,
+                    int(r["phash_dist"]),
+                    float(r["sscd_cos"]),
+                    frozenset((a, b)) in positive,
+                    content_split[a],
+                )
+            )
+    contents = {s: sum(1 for v in content_split.values() if v == s) for s in SPLITS}
+    return DupData(
+        tuple(pairs), positives, contents, excluded, max((len(m) for m in groups.values()), default=0)
+    )
+
+
+# ---- reading the stores -----------------------------------------------------------------------------------------
+@dataclass
+class FitInputs:
+    gold_images: list[GoldImage] | None  # None: no scenario of the kind was given
+    folder_items: list[FolderItem] | None
+    dup: DupData | None
+    info: dict[str, Any]
+    digests: dict[str, Any] = field(default_factory=dict)
+
+
+def _read_files(store: Any, scenario_id: str) -> list[Row]:
+    from curation.decode.index import IndexStale, read_current_rows
+
+    try:
+        return list(read_current_rows(store, scenario_id, "files"))
+    except (LookupError, IndexStale) as exc:
+        raise FitInputError(
+            f"stage S0/S1 (decode pass): no current `files` table for source {scenario_id!r}: {exc}; "
+            "run the score mode on this scenario first"
+        ) from exc
+
+
+def _read_health_tables(store: Any, config: Any, scenario_id: str) -> tuple[list[Row], list[Row]]:
+    from curation.concepts import open_chain, read_concept_scores, read_concepts
+    from curation.concepts.errors import ConceptsError, ConceptsStale
+    from curation.concepts.settings import ConceptsSettings
+
+    try:
+        settings = ConceptsSettings.from_config(config)
+        chain = open_chain(store, settings, scenario_id)
+        concepts = read_concepts(store, chain).to_pylist()
+        scores: list[Row] = []
+        for _ref, table in read_concept_scores(store, chain):
+            scores.extend(table.select(["content_id", "own_concept_ids", "own_rank"]).to_pylist())
+    except (ConceptsStale, ConceptsError, ValueError) as exc:
+        raise FitInputError(
+            f"stage S3 (concept scores): no current tables for source {scenario_id!r}: {exc}; run the score mode "
+            "on this scenario with a profile whose input.sources names it"
+        ) from exc
+    return concepts, scores
+
+
+def _read_audit(store: Any, config: Any) -> list[Row]:
+    from curation.dedup.audit import read_audit
+    from curation.dedup.errors import DedupError
+    from curation.dedup.settings import DedupSettings
+
+    try:
+        table = read_audit(store, DedupSettings.from_config(config))
+    except (DedupError, ValueError) as exc:
+        raise FitInputError(f"stage S4 (dedup pairs): no current audit export: {exc}") from exc
+    rows: list[Row] = table.select(["a_content_id", "b_content_id", "phash_dist", "sscd_cos"]).to_pylist()
+    return rows
+
+
+def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInputs:
+    """Read every scenario the fits use; a missing stage output is a `FitInputError` naming the stage."""
+    if not scenario_ids:
+        raise FitInputError("no scenario id given: name the finished ground-truth scenarios to fit on")
+    if len(set(scenario_ids)) != len(scenario_ids):
+        raise FitInputError("a scenario id is listed twice")
+    loaded: dict[str, LoadedScenario] = {}
+    for sid in scenario_ids:
+        sc = load_scenario(store, sid)
+        if sc is None:
+            raise FitInputError(
+                f"stage G (ground truth): scenario {sid!r} is not built; run `python -m curation.ground_truth build`"
+            )
+        loaded[sid] = sc
+    kinds = {sid: str(sc.scenario["kind"]) for sid, sc in loaded.items()}
+    ignored = sorted(sid for sid, k in kinds.items() if k not in USED_KINDS)  # scenario ids of unused kinds
+    skipped = sorted(
+        sid for sid, sc in loaded.items() if sc.scenario["skipped_reason"] and kinds[sid] in USED_KINDS
+    )
+    live = [sid for sid in scenario_ids if kinds[sid] in USED_KINDS and sid not in skipped]
+    one_build({sid: loaded[sid].scenario for sid in live})
+    files = {sid: _read_files(store, sid) for sid in live}
+    rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
+    content_splits(rows)  # before any fit: one split side per content across every scenario read
+    info: dict[str, Any] = {
+        "scenarios": {sid: kinds[sid] for sid in scenario_ids},
+        "ignored_scenarios": ignored,
+        "skipped_scenarios": skipped,
+        "gold_fingerprints": sorted({str(loaded[sid].scenario["gold_fingerprint"]) for sid in scenario_ids}),
+        "split_strategies": sorted({str(r["split_strategy"]) for sid in live for r in loaded[sid].labels}),
+    }
+    technical = [sid for sid in live if kinds[sid] in TECHNICAL_KINDS]
+    images: list[GoldImage] | None = None
+    if technical:
+        images = []
+        for sid in technical:
+            got, counts = gold_images(loaded[sid].labels, files[sid])
+            images.extend(got)
+            info.setdefault("technical", {})[sid] = counts
+    items: list[FolderItem] | None = None
+    health = [sid for sid in live if kinds[sid] in HEALTH_KINDS]
+    if health:
+        items = []
+        for sid in health:
+            concepts, scores = _read_health_tables(store, config, sid)
+            got_items, counts = folder_items(sid, loaded[sid].labels, files[sid], concepts, scores)
+            items.extend(got_items)
+            info.setdefault("health", {})[sid] = counts
+    dup: DupData | None = None
+    if any(kinds[sid] == KIND_NEAR_DUP for sid in live):
+        dup = dup_data(rows, _read_audit(store, config))
+    return FitInputs(images, items, dup, info)

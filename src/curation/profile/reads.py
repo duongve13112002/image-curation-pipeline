@@ -219,6 +219,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("export.remove.**", ("S9",)),
     ReadRule("apply.**", ("APPLY",)),
     ReadRule("ground_truth.**", ("G", "FIT")),
+    # T-022a: the fit mode's own block, and the provenance of the values it wrote (checked by every mode at load)
+    ReadRule("fit.**", ("FIT",)),
+    ReadRule("fitted.**", ("CORE",)),
 )
 
 _INDEX = re.compile(r"\[\d+\]")

@@ -27,6 +27,7 @@
     "vlm",
     "review",
     "decision",
+    "fit",
     "export",
     "apply",
     "ground_truth"
@@ -1293,6 +1294,33 @@
         "review_budget_fraction": {"type": "number", "minimum": 0, "maximum": 1}
       }
     },
+    "fit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dup_merge_precision_min", "min_folders_per_class", "confirm", "report_root", "evidence_root"],
+      "properties": {
+        "dup_merge_precision_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+        "confirm": {"enum": ["point_estimate", "ci_lower"]},
+        "report_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+        "evidence_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"}
+      }
+    },
+    "fitted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin", "evidence", "keys"],
+      "properties": {
+        "origin": {"enum": ["dev", "production"]},
+        "evidence": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "keys": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true}
+      }
+    },
     "export": {
       "type": "object",
       "additionalProperties": false,
@@ -1835,6 +1863,14 @@
     {
       "id": "dedup_envelope",
       "rule": "dedup.near_dup thresholds lie inside the search envelope dedup.near_dup.start (a pair outside it is never searched)"
+    },
+    {
+      "id": "possible_dup_band_bounds",
+      "rule": "dedup.possible_dup_band lies inside the search envelope dedup.near_dup.start and is looser than dedup.near_dup on both signals"
+    },
+    {
+      "id": "fitted_origin",
+      "rule": "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile"
     },
     {
       "id": "dedup_search_limits",

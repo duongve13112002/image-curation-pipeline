@@ -1,0 +1,79 @@
+"""`python -m curation.fit --profile P --project-root R --run-id ID --overlay O --scenario ID [--scenario ID ...]`.
+
+Fits the gold-only values of docs/execution.md (mode `fit`) on finished ground-truth scenarios whose stages S0 to S4
+already ran, writes the evidence (`fit.evidence_root`, small, tracked) and the bulky tables (`fit.report_root`) and the dev-fitted values into the overlay file `O`
+(`configs/curation.dev.fitted.yaml`). Both the profile and the overlay must have `purpose: smoke`: values fitted here
+serve dev runs only (decisions 55 and 61). Exit code 0 when the run finished (a fit that is `not_run` is a result, not a
+failure), 2 for a refusal.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from curation.profile import ProfileError, load_profile
+from curation.storage import Storage, StorageError, StorageSettings
+
+from .errors import FitError
+from .run import run_fit
+from .settings import FitSettings
+
+
+def _smoke(config: object, what: str) -> None:
+    purpose = config.get("purpose")  # type: ignore[attr-defined]
+    if purpose != "smoke":
+        raise FitError(
+            f"{what} has purpose {purpose!r}: the fit mode of T-022a writes dev-fitted values and refuses a "
+            "production profile (they would serve dev runs only)"
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m curation.fit", description=__doc__)
+    parser.add_argument(
+        "--profile", required=True, type=Path, help="profile of the score run (extends allowed)"
+    )
+    parser.add_argument("--project-root", required=True, type=Path)
+    parser.add_argument("--run-id", required=True, help="one path component naming this run in the registry")
+    parser.add_argument("--overlay", required=True, type=Path, help="the dev-fitted profile file to update")
+    parser.add_argument("--scenario", required=True, action="append", dest="scenarios", help="a scenario id")
+    args = parser.parse_args(argv)
+    root = args.project_root.resolve()
+    overlay = args.overlay if args.overlay.is_absolute() else root / args.overlay
+    try:
+        config = load_profile(args.profile, project_root=root, mode="fit")
+        _smoke(config, f"profile {args.profile}")
+        _smoke(load_profile(overlay, project_root=root), f"overlay {args.overlay}")
+        settings = FitSettings.from_config(config)
+        store = Storage.open(StorageSettings.from_config(config), root, args.run_id)
+    except (ProfileError, FitError, StorageError, OSError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    try:
+        report = run_fit(
+            store,
+            config,
+            settings,
+            list(args.scenarios),
+            project_root=root,
+            run_id=args.run_id,
+            overlay=overlay,
+        )
+    except (FitError, StorageError, OSError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        store.close(args.run_id)
+    for r in report.results:
+        print(f"{r.name}: {r.status}: {r.reason}")
+    if report.resumed:
+        print(f"resumed from committed shards: {', '.join(report.resumed)}")
+    print(f"report: {report.report_files[0]}")
+    print(f"overlay {overlay}: {len(report.overlay_values)} value(s) written")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
