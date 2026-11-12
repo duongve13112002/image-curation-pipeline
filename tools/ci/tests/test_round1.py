@@ -69,14 +69,11 @@ def runs(env: Env) -> dict:
 def test_crash_leftovers_at_each_phase_end_private_with_ensure_private(
     make_env: Make, hang: dict, expect_cancel: bool
 ) -> None:
-    env = make_env({"hang": hang, "run_completes_after_views": 1000})
+    env = make_env({"hang": hang, "run_completes_after_views": 1000}, run_appearance_timeout_seconds=0.1)
     kill_tool_at_hang(env)
     assert env.lock_file().exists()  # the killed tool could not release it
-    if hang["key"] == "dispatch":
-        assert main(env, "ensure-private") == gh_ci.EXIT_RESTORE_FAILED
-        assert env.fake_state()["visibility"] == "public" and env.state_file().exists()
-        return
-    assert main(env, "ensure-private") == gh_ci.EXIT_OK  # at once: no age gate, no flag
+    expected = gh_ci.EXIT_ERROR if hang["key"] == "dispatch" else gh_ci.EXIT_OK
+    assert main(env, "ensure-private") == expected  # no age gate, no flag
     assert env.fake_state()["visibility"] == "private"
     assert not env.state_file().exists() and not env.lock_file().exists()
     if expect_cancel:

@@ -158,6 +158,10 @@ def gh(args: list[str], scenario: dict, state: dict) -> int:
         print(json.dumps(runs))
         return 0
     if args[:2] == ["run", "view"]:
+        view_call = bump(state, "run_view_calls")
+        if view_call == scenario.get("net_error_at_view"):
+            print("error connecting to api.github.com", file=sys.stderr)
+            return 1
         if fail_now(scenario, state, "run_view_404"):
             print(
                 f"failed to get run: HTTP 404: Not Found (https://api.github.com/repos/{REPO}/actions/runs/{args[2]}?exclude_pull_requests=true)",
@@ -177,7 +181,12 @@ def gh(args: list[str], scenario: dict, state: dict) -> int:
                 run["conclusion"] = scenario.get("run_conclusion", "success")
             else:
                 run["status"] = "in_progress"
-        print(json.dumps(fields(args, run)))
+        record = dict(run)
+        if scenario.get("title_missing_first_view") and run["views"] == 1:
+            record["displayTitle"] = "CI"
+        if scenario.get("title_always_missing"):
+            record["displayTitle"] = "CI"
+        print(json.dumps(fields(args, record)))
         return 0
     if args[:2] == ["run", "cancel"]:
         run = state["runs"].get(args[2])

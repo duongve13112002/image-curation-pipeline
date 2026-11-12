@@ -23,7 +23,7 @@ NUMERIC = [
     "visibility_poll_timeout_seconds",
     "session_check_timeout_seconds",
 ]
-INTEGER = ["restore_retries", "run_list_limit"]
+INTEGER = ["restore_retries", "run_list_limit", "diagnostic_limit"]
 
 
 def shipped() -> dict[str, Any]:

@@ -65,6 +65,24 @@ def test_retry_limit_override_changes_effect(make_env: Make) -> None:
     assert_private_and_clean(env)
 
 
+def test_connection_error_during_poll_does_not_cancel(make_env: Make) -> None:
+    env = make_env({"net_error_at_view": 3, "run_completes_after_views": 5})
+    assert run(env) == gh_ci.EXIT_OK
+    assert not cancelled_ids(env)
+    assert_private_and_clean(env)
+
+
+@pytest.mark.parametrize(
+    "scenario,warn", [({"title_missing_first_view": True}, False), ({"title_always_missing": True}, True)]
+)
+def test_title_checked_at_completion(
+    make_env: Make, capsys: pytest.CaptureFixture[str], scenario: dict, warn: bool
+) -> None:
+    env = make_env({**scenario, "run_completes_after_views": 2})
+    assert run(env) == gh_ci.EXIT_OK
+    assert ("does not show the correlation value" in capsys.readouterr().err) is warn
+
+
 def test_retry_uses_overridden_poll_interval(make_env: Make, monkeypatch: pytest.MonkeyPatch) -> None:
     env = make_env(poll_interval_seconds=0.25)
     tool = gh_ci.Tool(ci_config.load(env.config, env.root), env.root)
@@ -87,9 +105,9 @@ def test_retry_uses_overridden_poll_interval(make_env: Make, monkeypatch: pytest
 def test_json_error_preserves_bounded_stderr(
     make_env: Make, monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str
 ) -> None:
-    env = make_env()
+    env = make_env(diagnostic_limit=24)
     tool = gh_ci.Tool(ci_config.load(env.config, env.root), env.root)
-    stderr = "diagnostic " + "x" * (gh_ci.DIAGNOSTIC_LIMIT + 10)
+    stderr = "diagnostic " + "x" * 30
     monkeypatch.setattr(
         gh_ci.subprocess,
         "run",
@@ -97,11 +115,13 @@ def test_json_error_preserves_bounded_stderr(
     )
     with pytest.raises(gh_ci.CommandError) as error:
         tool.gh_json("run", "view")
-    assert stderr[: gh_ci.DIAGNOSTIC_LIMIT] in str(error.value)
+    assert stderr[:24] in str(error.value)
     assert stderr not in str(error.value)
 
 
-def test_json_success_ignores_stderr(make_env: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_json_success_reports_bounded_stderr(
+    make_env: Make, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     env = make_env()
     tool = gh_ci.Tool(ci_config.load(env.config, env.root), env.root)
     monkeypatch.setattr(
@@ -110,6 +130,7 @@ def test_json_success_ignores_stderr(make_env: Make, monkeypatch: pytest.MonkeyP
         lambda *a, **k: types.SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="warning"),
     )
     assert tool.gh_json("run", "view") == {"ok": True}
+    assert "warning" in capsys.readouterr().err
 
 
 # ---- happy path and binding ---------------------------------------------------------------------------------
@@ -149,12 +170,12 @@ def test_run_bound_by_correlation_when_dispatch_prints_no_url(make_env: Make) ->
     assert_private_and_clean(env)
 
 
-def test_run_that_never_appears_retains_state(make_env: Make) -> None:
+def test_run_that_never_appears_ends_private(make_env: Make) -> None:
     env = make_env(
         {"dispatch_prints_url": False, "run_appears_after_lists": -1}, run_appearance_timeout_seconds=0.1
     )
-    assert run(env) == gh_ci.EXIT_RESTORE_FAILED
-    assert env.fake_state()["visibility"] == "public" and env.state_file().exists()
+    assert run(env) == gh_ci.EXIT_ERROR
+    assert_private_and_clean(env)
 
 
 def test_head_mismatch_is_an_error_even_when_green(make_env: Make) -> None:
@@ -220,10 +241,10 @@ def test_public_read_back_that_never_flips_is_an_error(make_env: Make) -> None:
     assert not any(c[:2] == ["workflow", "run"] for c in env.gh_calls())
 
 
-def test_dispatch_failure_after_switch_retains_unknown_state(make_env: Make) -> None:
-    env = make_env({"fail": {"dispatch": "always"}})
-    assert run(env) == gh_ci.EXIT_RESTORE_FAILED
-    assert env.fake_state()["visibility"] == "public" and env.state_file().exists()
+def test_dispatch_failure_after_switch_ends_private(make_env: Make) -> None:
+    env = make_env({"fail": {"dispatch": "always"}}, run_appearance_timeout_seconds=0.1)
+    assert run(env) == gh_ci.EXIT_ERROR
+    assert_private_and_clean(env)
 
 
 def test_failed_run_exits_one_and_ends_private(make_env: Make) -> None:
@@ -458,12 +479,42 @@ def test_ensure_private_without_state_never_cancels_foreign_runs(make_env: Make)
     assert_private_and_clean(env)
 
 
-def test_ensure_private_when_state_corrupt_retains_it(make_env: Make) -> None:
+def test_ensure_private_when_state_corrupt_and_no_runs_clears_it(make_env: Make) -> None:
     env = make_env()
     env.state_file().parent.mkdir(parents=True)
     env.state_file().write_text("{not json", encoding="utf-8")
+    assert run(env, command="ensure-private") == gh_ci.EXIT_OK
+    assert env.edits() == [] and not env.state_file().exists()
+
+
+def test_ensure_private_absent_run_reports_error_after_restoring(make_env: Make) -> None:
+    env = make_env({"visibility": "public"}, run_appearance_timeout_seconds=0.1)
+    env.state_file().parent.mkdir(parents=True)
+    env.state_file().write_text(
+        json.dumps({"dispatched": True, "correlation": "n", "head_sha": HEAD}), encoding="utf-8"
+    )
+    assert run(env, command="ensure-private") == gh_ci.EXIT_ERROR
+    assert_private_and_clean(env)
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_corrupt_public_state_checks_unfinished_runs(make_env: Make, active: bool) -> None:
+    runs = [{"databaseId": 42, "status": "in_progress"}] if active else []
+    env = make_env({"visibility": "public", "foreign_runs": runs})
+    env.state_file().parent.mkdir(parents=True)
+    env.state_file().write_text("{bad", encoding="utf-8")
+    assert run(env, command="ensure-private") == (gh_ci.EXIT_RESTORE_FAILED if active else gh_ci.EXIT_OK)
+    assert env.fake_state()["visibility"] == ("public" if active else "private")
+    assert env.state_file().exists() is active
+    assert not cancelled_ids(env)
+
+
+def test_already_private_with_run_never_cancels(make_env: Make) -> None:
+    env = make_env({"visibility": "private"})
+    env.state_file().parent.mkdir(parents=True)
+    env.state_file().write_text(json.dumps({"dispatched": True, "run_id": 1001}), encoding="utf-8")
     assert run(env, command="ensure-private") == gh_ci.EXIT_RESTORE_FAILED
-    assert env.edits() == [] and env.state_file().exists()
+    assert not cancelled_ids(env) and env.state_file().exists()
 
 
 def test_ensure_private_failure_is_loud(make_env: Make) -> None:

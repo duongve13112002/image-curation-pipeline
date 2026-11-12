@@ -39,6 +39,7 @@ class CiConfig:
     command_timeout_seconds: float
     poll_interval_seconds: float
     run_view_retry_limit: int
+    diagnostic_limit: int
     run_appearance_timeout_seconds: float
     run_wait_timeout_seconds: float
     cancel_wait_timeout_seconds: float
@@ -145,6 +146,7 @@ FIELDS = (
     "command_timeout_seconds",
     "poll_interval_seconds",
     "run_view_retry_limit",
+    "diagnostic_limit",
     "run_appearance_timeout_seconds",
     "run_wait_timeout_seconds",
     "cancel_wait_timeout_seconds",
@@ -206,6 +208,7 @@ def parse(data: Any, root: Path) -> CiConfig:
         ),
         poll_interval_seconds=poll,
         run_view_retry_limit=_integer(data["run_view_retry_limit"], "run_view_retry_limit", minimum=1),
+        diagnostic_limit=_integer(data["diagnostic_limit"], "diagnostic_limit", minimum=1),
         run_appearance_timeout_seconds=_number(
             data["run_appearance_timeout_seconds"], "run_appearance_timeout_seconds", minimum=0
         ),

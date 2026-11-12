@@ -313,9 +313,39 @@ Checks on final Python bytes: `python -B tools/agent-workflow/test_slot.py -- <p
 - **What the next agent must do:** independently review failure paths and audit, including already-private recovery and ambiguous dispatch; resolve A3 when evidence becomes available.
 - **What must not be repeated:** treating unknown state or a failed cancel as completion; using the main checkout's test-slot path from this sandbox.
 
+### P1 QA round 1: root cause and class sweep
+
+- F1/F4: recovery equates a missing correlation hit or corrupt state with permanent uncertainty; distinguish a bounded successful empty lookup from failed or ambiguous queries, and use the unfinished-run listing conservatively when state is corrupt.
+- F2: `run_view` retries only selected stderr text and the general exception path may cancel after a later read; all read errors must exhaust the configured retry budget and leave the run untouched when the budget is exhausted.
+- F3: the title is judged only at binding, before a later response can carry the correlation value; defer its warning until completion.
+- F5: already-private recovery enters the same cancel path as public recovery; inspect state and never cancel while private.
+- F6: a source diagnostic bound is an operator-facing choice; move it into the strict CI profile and cover override and refusal. Successful JSON stderr also needs a bounded warning.
+- Sweep: `dispatch`/`find_run`/`own_run_from_state` handle missing or ambiguous runs; `run_view`, `verify_bound`, `wait_completed`, `cancel_run`, and `restore` handle status errors; `ensure_private` covers corrupt/private states; `gh_json`/`_exec` handle stderr; README, fake CLI and config tests must match. Preserve unknown on failed list queries or multiple matches. No GitHub call.
+
+### P1 QA round 1: fix and handoff
+
+- F1: a successful empty correlation search through the configured appearance window records `no_run`, restores private with read-back, and returns a nonzero reason for both `run` and `ensure-private`; lookup errors or multiple matches retain state. F2: every command failure in `run view` uses the configured retry limit; exhausted reads mark the status unknown so the restore path cannot cancel the run. F3: title warning is deferred to completion, where the current title is checked; real GitHub cause remains unknown. F4/F5: corrupt state checks unfinished runs conservatively; already-private recovery never cancels. F6: diagnostic length is a required profile setting, and successful JSON stderr is logged with that bound.
+- Final checks: worktree `test_slot.py -- <project-python> -m pytest tools/ci/tests -q -n 2 --basetemp <scratch>/pytest-final`: `237 passed in 122.00s (0:02:02)`; earlier intermediate bytes: `236 passed in 99.24s`. Ruff check: `All checks passed!`; format check: `6 files already formatted`. Three scratch mutants, each run through the slot, killed: first-error abort (`test_connection_error_during_poll_does_not_cancel`), absent-run lookup failure (`test_run_that_never_appears_ends_private`), unbounded diagnostics (`test_json_error_preserves_bounded_stderr`). Mutation checks preceded the final exit-code adjustment and exercised unchanged fixed lines. Scratch removed after reparse-point inspection; no slot lock remains.
+
+**Configuration audit delta** (supersedes the prior diagnostic-bound row):
+
+| Value / behavior | Validated path | Validation | Example | Override and refusal tests | Class |
+|---|---|---|---|---|---|
+| Diagnostic character limit | `CiConfig.diagnostic_limit` | required integer >= 1 | `ci_config.json`: 4096 | `test_json_error_preserves_bounded_stderr` uses 24 and checks truncation; `test_bad_value_is_refused`, `test_missing_key_is_refused` | configurable |
+| Retry attempts and interval | `CiConfig.run_view_retry_limit`, `CiConfig.poll_interval_seconds` | existing required integer/finite interval checks | `ci_config.json` | `test_retry_limit_override_changes_effect`, `test_retry_uses_overridden_poll_interval`, `test_invalid_run_view_retry_limit_is_refused`, `test_missing_key_is_refused` | configurable |
+| No-run observation window | `CiConfig.run_appearance_timeout_seconds` | existing required finite positive value | `ci_config.json` | `test_run_that_never_appears_ends_private`, `test_bad_value_is_refused`, `test_missing_key_is_refused` | configurable |
+| Status and HTTP response handling | GitHub response protocol | all command errors retried; `completed` confirms termination | fake CLI | `test_connection_error_during_poll_does_not_cancel`, `test_persistent_404_retains_public_and_state` | protocol-bound |
+
+Research evidence unchanged: gh 2.100.0 missing-run shape is the PM-provided experiment; fake CLI tests are doubles. `not_run`: real GitHub and live CI, forbidden; actual A3 warning cause remains open. No Git writes or push. Changed files: `tools/ci/gh_ci.py`, `ci_config.py`, `ci_config.json`, `README.md`, `tests/fake_cli.py`, `tests/test_ci_config.py`, `tests/test_gh_ci.py`, `tests/test_round1.py`, and this task file.
+
+- **Current status:** round 1 fixes and checks complete, awaiting delta review.
+- **What was already done:** all six findings addressed, final suite and lint passed, 3 mutants killed, audit updated.
+- **What the next agent must do:** review the delta, especially no-run evidence, retry exhaustion and corrupt/private recovery; A3 real cause remains open.
+- **What must not be repeated:** treating a failed read as completion or cancelling on retry exhaustion; treating one empty lookup as a completed appearance window.
+
 ## Worker completion
 
-- [x] Changes: CI tool, profile, fake CLI, tests and README; see continuation audit above.
-- [x] Checks: 225 passed; ruff and format passed; 3/3 diagnostic mutants killed.
+- [x] Changes: round 1 fixes to CI tool, profile, fake CLI, tests and README; see audit delta above.
+- [x] Checks: 237 passed; ruff and format passed; 3/3 round 1 mutants killed.
 - [x] Cleanup: scratch removed and test-slot directory empty.
-- [x] Remaining: independent review; A3 correlation warning cause remains open pending real evidence.
+- [x] Remaining: delta review; A3 correlation warning cause remains open pending real evidence.
