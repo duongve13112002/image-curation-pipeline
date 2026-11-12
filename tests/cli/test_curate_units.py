@@ -3,6 +3,7 @@ points. A double here is named as one."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tomllib
@@ -121,6 +122,11 @@ def test_the_console_script_target_exists() -> None:
     assert module == "curation.cli" and callable(getattr(__import__(module, fromlist=[attr]), attr))
 
 
+def _child_env() -> dict[str, str]:
+    # the child does not inherit pytest's `pythonpath` setting, only the environment (CI does not install the package)
+    return {**os.environ, "PYTHONPATH": str(Path(__file__).parents[2] / "src")}
+
+
 def test_the_entry_imports_no_model_or_image_library() -> None:
     # decode workers re-import the launching module: a `cv2` or `torch` pulled in by the entry would load in every worker (N125)
     code = "import sys, curation.cli; assert not {'cv2', 'torch', 'faiss'} & set(sys.modules), sorted(sys.modules)"
@@ -130,13 +136,19 @@ def test_the_entry_imports_no_model_or_image_library() -> None:
         text=True,
         timeout=60,
         check=False,
+        env=_child_env(),
     )
     assert run.returncode == 0, run.stderr[-400:]
 
 
 def test_python_dash_m_curation_prints_help_and_exits_zero() -> None:
     run = subprocess.run(
-        [sys.executable, "-m", "curation", "--help"], capture_output=True, text=True, timeout=60, check=False
+        [sys.executable, "-m", "curation", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=_child_env(),
     )
     assert run.returncode == 0 and "score,route,decide,review-export,review-import,fit" in run.stdout.replace(
         "\n", ""
