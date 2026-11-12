@@ -1565,7 +1565,9 @@
             "isotonic_min_per_class": {"type": "integer", "minimum": 1},
             "reliability_bins": {"type": "integer", "minimum": 2},
             "bootstrap_resamples": {"type": "integer", "minimum": 1},
-            "ece_max": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+            "ece_max": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            }
           }
         },
         "vlm_precision_min": {

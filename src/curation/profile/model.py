@@ -821,8 +821,8 @@ def build_profile_spec() -> Obj:
                     min=1
                 ),  # resamples of the ECE interval (seeded by ground_truth.seed)
                 ece_max=fraction(
-                    lo_open=True
-                ),  # a design bound: the expected calibration error the test split may show
+                    DES, lo_open=True
+                ),  # an acceptance bound, the user's choice like fit.precision_min: the expected calibration error the test split may show
             ),
             # T-022b: the precision the VLM cuts must reach (per-keyword `p_min` and S8's `vlm_present_p_min`); the user's
             # numbers, so the main example asks for them

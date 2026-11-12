@@ -191,7 +191,7 @@ def fit_router(s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any]
         NAMES[0],
         "fitted",
         "ridge logistic regression per head fitted on dev; calibration on test within the ECE bound",
-        values={"router.calibrator.kind": LOGISTIC},
+        values={"router.calibrator.kind": LOGISTIC, "router.calibrator.artifact": s.router_artifact},
         target=target,
         counts=counts,
         notes=(

@@ -161,6 +161,7 @@ READY_VALUES: dict[str, Any] = {
     "fit.precision_min.nsfw_suggestive": 0.8,
     "fit.precision_min.nsfw_explicit": 0.9,
     # T-022b: the user's numbers (`ask_user` in the main example); test values, never a recommendation
+    "fit.calibration.ece_max": 0.05,  # design_required in the main example (T-022b fix round 1)
     "fit.vlm_precision_min.present": 0.9,
     "fit.vlm_precision_min.keyword": 0.9,
 }

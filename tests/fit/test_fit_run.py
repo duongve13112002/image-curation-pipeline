@@ -636,7 +636,7 @@ def test_cli_refuses_a_production_overlay(
         text
         + "\nground_truth: {min_items_per_class: 30}\n"
         + f"fit: {{min_folders_per_class: 8, precision_min: {{{precision}}}, "
-        + "vlm_precision_min: {present: 0.9, keyword: 0.9}}\n",
+        + "vlm_precision_min: {present: 0.9, keyword: 0.9}, calibration: {ece_max: 0.05}}\n",
         encoding="utf-8",
     )
     profile = "configs/dev.yaml"

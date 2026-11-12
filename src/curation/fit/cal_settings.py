@@ -9,7 +9,7 @@ precision targets only when the VLM fit runs, so a run that fits one never needs
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 from .intervals import METHODS
@@ -113,19 +113,13 @@ class CalSettings:
         return cls.from_values(thaw(config.values), router=router, vlm=vlm)
 
     def view(self) -> dict[str, Any]:
-        """Every value that changes a calibration fit result (hashed into the stage hash of each fit shard)."""
-        return {
-            "recall_target": self.recall_target,
-            "interval": [self.interval_method, self.confidence],
-            "min_items_per_class": self.min_items_per_class,
-            "confirm": self.confirm,
-            "seed": self.seed,
-            "solver": [self.l2, self.max_iter, self.tolerance],
-            "choice": [self.cv_folds, self.isotonic_min_per_class],
-            "reliability": [self.reliability_bins, self.bootstrap_resamples, self.ece_max],
-            "features": [list(self.features), list(self.keyword_features), self.top_k],
-            "precision": [self.precision_target, self.vlm_precision_present, self.vlm_precision_keyword],
-        }
+        """Every value that changes a calibration fit result (hashed into the stage hash of each fit shard).
+
+        Derived from the dataclass fields, so a value this class reads cannot be left out of the hash (T-022b fix round 1:
+        the two artifact names were, and a renamed artifact resumed and was written under the old name). Every field is
+        read by a fit shard or names the file it writes, so none is excluded.
+        """
+        return {f.name: list(v) if isinstance(v := getattr(self, f.name), tuple) else v for f in fields(self)}
 
 
 def _plain_name(block: Mapping[str, Any], path: str, key: str) -> str:

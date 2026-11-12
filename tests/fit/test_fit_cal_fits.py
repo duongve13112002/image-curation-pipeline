@@ -185,7 +185,8 @@ def test_the_router_fit_writes_a_calibrator_the_reader_loads_and_limits_inside_t
     cal = results["router.calibrator"]
     assert (
         cal.status == FITTED
-        and cal.values == {"router.calibrator.kind": "logistic"}
+        and cal.values
+        == {"router.calibrator.kind": "logistic", "router.calibrator.artifact": "router_cal.json"}
         and "router_cal.json" in cal.artifacts
     )
     assert any("no calibrator-family comparison" in n for n in cal.notes) and any(
