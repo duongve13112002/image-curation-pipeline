@@ -25,5 +25,17 @@ fit:
   # interval, so a health value fitted at this size is a dev smoke value and says so in its evidence report. 8 is what
   # the PM accepts because merged and wrong-folder instances give few mixed folders per side.
   min_folders_per_class: 8
+  # Dev smoke values (T-022a piece 2, confirmed by decision 167): 0.99 for all seven, the figure of
+  # docs/stages/S4-dedup.md ("at least 99% [A]"), not a measurement. A higher target flags fewer images, the recall-first
+  # direction (R-001). Production values are in the main example (decision 166); these never leave the dev machine
+  # (purpose: smoke).
+  precision_min:
+    blur: 0.99
+    compression: 0.99
+    watermark_slight: 0.99
+    watermark_medium: 0.99
+    watermark_obvious: 0.99
+    nsfw_suggestive: 0.99
+    nsfw_explicit: 0.99
 
 # --- below this line: written by `python -m curation.fit` ---

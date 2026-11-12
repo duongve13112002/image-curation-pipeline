@@ -3,7 +3,10 @@ ground-truth scenario of a profile (docs/stages/G-ground-truth.md). Exit code 0 
 resumed or skipped for lack of structure; a refusal prints its message and exits 2.
 
 `python -m curation.ground_truth pin-split --profile P --project-root R --out PATH` (T-020b): write the current side of
-every gold folder to a new Parquet pin file, for `ground_truth.split.pinned` once gold grows."""
+every gold folder to a new Parquet pin file, for `ground_truth.split.pinned` once gold grows.
+
+`python -m curation.ground_truth silver --profile P --project-root R --run-id ID --scenario SID [--plan-only]`
+(T-022a piece 2): the teacher's silver labels and gold check; see `silver_cli.py`."""
 
 from __future__ import annotations
 
@@ -37,9 +40,26 @@ def main(argv: list[str] | None = None) -> int:
     pin.add_argument(
         "--out", required=True, help="project-relative path of the new pin file (never overwritten)"
     )
+    silver = sub.add_parser(
+        "silver",
+        help="label gold images with the teacher VLM in two answer orders and gold-check it (T-022a piece 2)",
+    )
+    silver.add_argument("--profile", required=True, type=Path, help="profile file (extends allowed)")
+    silver.add_argument("--project-root", required=True, type=Path)
+    silver.add_argument("--run-id", required=True, help="one path component naming this silver run")
+    silver.add_argument(
+        "--scenario", action="append", required=True, help="a finished scenario id to ask about; repeatable"
+    )
+    silver.add_argument(
+        "--plan-only", action="store_true", help="print the images and calls the run would use; call nothing"
+    )
     args = parser.parse_args(argv)
     if args.command == "pin-split":
         return _pin_split(args.profile, args.project_root.resolve(), args.out)
+    if args.command == "silver":
+        from .silver_cli import run_silver_command
+
+        return run_silver_command(args.profile, args.project_root, args.run_id, args.scenario, args.plan_only)
     try:
         config = load_profile(args.profile, project_root=args.project_root)
         settings = GroundTruthSettings.from_config(config)

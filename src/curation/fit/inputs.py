@@ -25,6 +25,7 @@ from .dedup import DupData, DupPair
 from .errors import FitInputError
 from .health import FolderItem
 from .result import DEV, TEST
+from .soft import SoftData
 from .technical import GoldImage, fold_aspect
 
 KIND_BASELINE = "gold_baseline"  # protocol-bound: scenario kinds of docs/stages/G-ground-truth.md
@@ -251,6 +252,9 @@ class FitInputs:
     dup: DupData | None
     info: dict[str, Any]
     digests: dict[str, Any] = field(default_factory=dict)
+    soft: SoftData | None = (
+        None  # the silver-label data (T-022a piece 2), set by `run_fit` when a silver run is given
+    )
 
 
 def _read_files(store: Any, scenario_id: str) -> list[Row]:

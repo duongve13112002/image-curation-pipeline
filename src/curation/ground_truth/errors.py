@@ -23,3 +23,15 @@ class GoldChangedError(GoldError):
 
 class BuildError(GroundTruthError):
     """A scenario cannot be built as configured (for example an unwritable image format)."""
+
+
+class SilverError(GroundTruthError):
+    """The silver-label step cannot run or read as specified (missing input, a chunk whose calls failed)."""
+
+
+class TeacherRejected(SilverError):
+    """The teacher failed its gold check: no silver label is accepted from this run (R-007, decision 55)."""
+
+
+class SameFamilyError(SilverError):
+    """A scorer was about to be measured on silver labels written by its own model family (R-007)."""

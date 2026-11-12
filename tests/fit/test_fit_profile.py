@@ -66,6 +66,18 @@ def test_the_main_example_keeps_the_design_sentinels_and_the_dev_fitted_file_set
     assert fitted["ground_truth"]["min_items_per_class"] == 30 and fitted["fit"]["min_folders_per_class"] == 8
     assert fitted["purpose"] == "smoke" and fitted["status"] == "ready"
     text = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8")
+    # decision 166: production precision targets in the main example, 0.99 for all seven in the dev smoke overlay
+    production = {
+        "blur": 0.95,
+        "compression": 0.95,
+        "watermark_slight": 0.95,
+        "watermark_medium": 0.95,
+        "watermark_obvious": 0.99,
+        "nsfw_suggestive": 0.95,
+        "nsfw_explicit": 0.99,
+    }
+    assert {k: main_cfg.get(f"fit.precision_min.{k}") for k in production} == production
+    assert fitted["fit"]["precision_min"] == dict.fromkeys(production, 0.99)
     assert "fitted:" not in text.split(MARKER, 1)[0]  # the hand-written header never claims provenance
     for rel in fitted.get("fitted", {}).get(
         "evidence", []

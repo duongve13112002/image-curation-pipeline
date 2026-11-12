@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "teacher_label.v0",
   "title": "Ground-truth teacher label for one image and one concept",
-  "$comment": "Draft v0: the label sets follow docs/stages/G-ground-truth.md; the blur and image_type values are a PM proposal pending user review.",
+  "$comment": "Draft v0: the label sets follow docs/stages/G-ground-truth.md; the blur and image_type values are a PM proposal pending user review. T-022a piece 2 (confirmed by decision 167) extended the draft in place, no answer was stored under it yet: watermark gained `medium` (the profile has three positive levels) and `compression` was added.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -11,6 +11,7 @@
     "text_heavy",
     "nsfw_level",
     "blur",
+    "compression",
     "image_type"
   ],
   "properties": {
@@ -26,6 +27,7 @@
       "enum": [
         "none",
         "slight",
+        "medium",
         "obvious"
       ]
     },
@@ -41,6 +43,13 @@
       ]
     },
     "blur": {
+      "enum": [
+        "none",
+        "mild",
+        "severe"
+      ]
+    },
+    "compression": {
       "enum": [
         "none",
         "mild",

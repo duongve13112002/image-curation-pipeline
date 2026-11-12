@@ -734,6 +734,32 @@ def _watermark(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         previous = (key, float(value))
 
 
+PRECISION_ORDER = ("watermark_slight", "watermark_medium", "watermark_obvious")
+
+
+@rule(
+    "fit_precision_order",
+    "fit.precision_min.watermark_slight <= watermark_medium <= watermark_obvious (the fit cuts rise only if the targets do not fall)",
+)
+def _precision_order(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    # the set of images at or above a level contains the set at the next level, so with equal or rising targets the
+    # loosest cut that meets each target cannot fall from one level to the next; a falling target could
+    previous: tuple[str, float] | None = None
+    for key in PRECISION_ORDER:
+        value = g(v, f"fit.precision_min.{key}")
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        if previous is not None and value < previous[1]:
+            _err(
+                ctx,
+                "cross",
+                f"fit.precision_min.{key}",
+                f"{value} must not be below fit.precision_min.{previous[0]} ({previous[1]}): "
+                "the watermark levels are ordered slight <= medium <= obvious",
+            )
+        previous = (key, float(value))
+
+
 @rule(
     "nudenet_cuts",
     "filters.nsfw.nudenet_cuts.suggestive does not exceed .explicit (a suggestive cut above the explicit one never fires)",

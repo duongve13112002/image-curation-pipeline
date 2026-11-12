@@ -231,6 +231,21 @@ OVERRIDES = [
     case("fit.confirm", "ci_lower", "ci_lower"),
     case("fit.report_root", "runs/other", "other root"),
     case("fit.evidence_root", "ev/other", "other evidence root"),
+    # T-022a piece 2
+    case("fit.precision_min.blur", 0.95, "blur 0.95"),
+    case("fit.precision_min.compression", 0.97, "compression 0.97"),
+    case("fit.precision_min.watermark_slight", 0.82, "slight 0.82"),
+    case("fit.precision_min.watermark_medium", 0.86, "medium 0.86"),
+    case("fit.precision_min.watermark_obvious", 0.97, "obvious 0.97"),
+    case("fit.precision_min.nsfw_suggestive", 0.7, "suggestive 0.7"),
+    case("fit.precision_min.nsfw_explicit", 1.0, "explicit 1.0"),
+    case("fit.positive_levels.blur", ["mild", "severe"], "mild counts"),
+    case("fit.positive_levels.compression", ["mild"], "only mild"),
+    case("fit.nsfw.teacher_levels.low", "nsfw_suggestive", "low is suggestive"),
+    case("fit.nsfw.teacher_levels.high", "none", "high is none"),
+    case("ground_truth.silver.max_images", 100, "100 images"),
+    case("ground_truth.silver.chunk_images", 5, "5 images per chunk"),
+    case("ground_truth.silver.families", {"model-a": "family-1"}, "one family"),
 ]
 
 # (path, invalid value or DELETE, label). The loader must name `path` (or a key below it).
@@ -502,6 +517,23 @@ REFUSALS = [
     case("fit.confirm", "always", "unknown rule"),
     case("fit.report_root", "../outside", "dotdot"),
     case("fit.evidence_root", "/abs/ev", "absolute"),
+    case("fit.precision_min.blur", 0, "blur zero"),
+    case("fit.precision_min.compression", 1.5, "compression above one"),
+    case("fit.precision_min.nsfw_explicit", "high", "not a number"),
+    case("fit.precision_min.nsfw_suggestive", DELETE, "missing target"),
+    case("fit.precision_min.watermark_slight", 0.95, "slight above medium"),
+    case("fit.precision_min.watermark_medium", 0.7, "medium below slight"),
+    case("fit.precision_min.watermark_obvious", 0.8, "obvious below medium"),
+    case("fit.positive_levels.blur", [], "no level counts"),
+    case("fit.positive_levels.compression", ["none"], "none is not a defect level"),
+    case("fit.positive_levels.blur", ["severe", "severe"], "repeated level"),
+    case("fit.nsfw.teacher_levels.high", "review", "review is not a teacher meaning"),
+    case("fit.nsfw.teacher_levels.low", "explicit", "unknown target"),
+    case("fit.nsfw.teacher_levels", DELETE, "missing mapping"),
+    case("ground_truth.silver.max_images", 0, "zero images"),
+    case("ground_truth.silver.chunk_images", 0, "zero images per chunk"),
+    case("ground_truth.silver.families", {"model-a": 3}, "family name not text"),
+    case("ground_truth.silver", DELETE, "missing silver block"),
 ]
 
 
@@ -510,6 +542,7 @@ REPORTED_AT = {
     # the ordering rule reports at the key that fails to rise above its predecessor
     ("filters.watermark.slight_min", "0.9"): "filters.watermark.medium_min",
     ("filters.watermark.medium_min", "0.8"): "filters.watermark.obvious_min",
+    ("fit.precision_min.watermark_slight", "0.95"): "fit.precision_min.watermark_medium",
 }
 
 

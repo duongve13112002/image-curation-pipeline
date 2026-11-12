@@ -115,6 +115,11 @@ vlm:
     keyword_scorer:
       image: {format: jpeg, jpeg_quality: 90, transport: data_uri}
       logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: false}
+    teacher:                             # G silver labels (T-022a piece 2); example values, not measured; thinking off confirmed by decision 167
+      prompt_id: teacher_label_v0       # prompts/README.md; the template is in src/curation/ground_truth/silver_prompt.py
+      max_tokens: 256                    # the answer object of teacher_label.v0 with a 400-character `evidence` is about 190 tokens at one token per two characters (an estimate); spare for the rest
+      sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: 0, stop: []}   # explicit: llama.cpp server defaults are not neutral
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}   # thinking off (R-006), dev profile only: the main example keeps its sentinels
     relation_labeler:                    # concept tree (T-010); example values, not measured; PM decision pending user review
       max_tokens: 32                     # the longest answer {"relation":"unrelated"} is 24 characters, so at most 24 tokens at one token per character; 8 spare for a trailing newline
       sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: 0, stop: []}   # explicit: llama.cpp server defaults are not neutral

@@ -440,7 +440,7 @@ def test_an_overlay_that_does_not_load_back_restores_the_old_record_too(
         else r
         for r in results
     ]  # 0.1 is below the envelope 0.86
-    monkeypatch.setattr(fit_run, "run_experiments", lambda store, settings, inputs: (bad, []))
+    monkeypatch.setattr(fit_run, "run_experiments", lambda store, settings, inputs, soft=None: (bad, []))
     store = fit_open_store(project)
     try:
         with pytest.raises(FitError, match="file restored"):
@@ -471,7 +471,7 @@ def _second_run_with_another_value(project: Path, monkeypatch: pytest.MonkeyPatc
         else r
         for r in fitted_results(project)
     ]
-    monkeypatch.setattr(fit_run, "run_experiments", lambda store, settings, inputs: (shifted, []))
+    monkeypatch.setattr(fit_run, "run_experiments", lambda store, settings, inputs, soft=None: (shifted, []))
 
 
 def test_an_interrupt_during_the_overlay_reload_restores_the_overlay_and_the_record(
@@ -611,10 +611,25 @@ def test_cli_refuses_a_production_overlay(
     project: Path, configs: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     text = LOCAL.format(parent="curation.dev.example.yaml", purpose="").rstrip("\n")
+    # test values: the profile does not inherit the overlay, so it sets the keys the fit mode reads itself
+    precision = ", ".join(
+        f"{f}: 0.9"
+        for f in (
+            "blur",
+            "compression",
+            "watermark_slight",
+            "watermark_medium",
+            "watermark_obvious",
+            "nsfw_suggestive",
+            "nsfw_explicit",
+        )
+    )
     (
         configs / "dev.yaml"
     ).write_text(  # a smoke profile that does not inherit the overlay, so only the overlay is production
-        text + "\nground_truth: {min_items_per_class: 30}\nfit: {min_folders_per_class: 8}\n",
+        text
+        + "\nground_truth: {min_items_per_class: 30}\n"
+        + f"fit: {{min_folders_per_class: 8, precision_min: {{{precision}}}}}\n",
         encoding="utf-8",
     )
     profile = "configs/dev.yaml"

@@ -13,6 +13,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from curation.ground_truth.errors import GroundTruthError
 from curation.profile import ProfileError, load_profile
 from curation.storage import Storage, StorageError, StorageSettings
 
@@ -39,6 +40,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", required=True, help="one path component naming this run in the registry")
     parser.add_argument("--overlay", required=True, type=Path, help="the dev-fitted profile file to update")
     parser.add_argument("--scenario", required=True, action="append", dest="scenarios", help="a scenario id")
+    parser.add_argument(
+        "--silver-run",
+        default=None,
+        help="id of a finished, accepted silver run (python -m curation.ground_truth silver): adds the blur, "
+        "compression, watermark and NSFW fits; without it those values are not fitted and a rewrite of the overlay "
+        "drops them",
+    )
     args = parser.parse_args(argv)
     root = args.project_root.resolve()
     overlay = args.overlay if args.overlay.is_absolute() else root / args.overlay
@@ -48,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         _smoke(load_profile(overlay, project_root=root), f"overlay {args.overlay}")
         settings = FitSettings.from_config(config)
         store = Storage.open(StorageSettings.from_config(config), root, args.run_id)
-    except (ProfileError, FitError, StorageError, OSError) as exc:
+    except (ProfileError, FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     try:
@@ -60,8 +68,9 @@ def main(argv: list[str] | None = None) -> int:
             project_root=root,
             run_id=args.run_id,
             overlay=overlay,
+            silver_run=args.silver_run,
         )
-    except (FitError, StorageError, OSError) as exc:
+    except (FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     finally:

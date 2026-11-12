@@ -572,6 +572,12 @@ fit:                                     # `fit` mode (docs/execution.md, T-022a
   confirm: point_estimate                # point_estimate | ci_lower: the test split confirms a value when its point estimate (or the lower bound of its interval) meets the target
   report_root: runs/fit                  # bulky tables (curves, audit samples, Parquet) go to <report_root>/<run_id>/ below the project root (Git-ignored)
   evidence_root: evidence/fit            # the small committed evidence (fit_evidence.md, fit_result.json) goes to <evidence_root>/<run_id>/; tracked, so an overlay that cites it loads on CI and a fresh clone (R-004)
+  # T-022a piece 2: the precision a cut must reach against the teacher's silver labels, one per flag; a higher target flags fewer images (the recall-first direction, R-001); the watermark targets may not fall from slight to obvious (checked at load). Production values are the user's decision 166: 0.99 for the two strongest flags (watermark_obvious, nsfw_explicit), 0.95 for the other five; the dev-fitted file keeps 0.99 for all seven (dev smoke)
+  precision_min: {blur: 0.95, compression: 0.95, watermark_slight: 0.95, watermark_medium: 0.95, watermark_obvious: 0.99, nsfw_suggestive: 0.95, nsfw_explicit: 0.99}
+  # which teacher levels of `blur` and `compression` count as the defect when a share is fitted (example values, user review pending: only the strongest level counts, which flags fewer images, the recall-first direction)
+  positive_levels: {blur: [severe], compression: [severe]}
+  # what each level of the teacher's `nsfw_level` answer means as a flag, used to turn the model's labels into `filters.nsfw.level_map` (example values, user review pending)
+  nsfw: {teacher_levels: {neutral: none, low: none, medium: nsfw_suggestive, high: nsfw_explicit}}
 
 # `fitted:` (origin, evidence, keys) is written only by the fit mode into a dev-fitted profile (configs/curation.dev.fitted.yaml); a production profile never carries it
 
@@ -634,3 +640,4 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
   split: {strategy: keyword_components, dev_fraction: 0.5, pinned: null}   # keyword_components | per_folder (PM proposal, decision pending); pinned: null or a project-relative Parquet (folder, split) from `python -m curation.ground_truth pin-split` that keeps the listed folders on their side when gold grows (T-020b)
   intervals: {method: wilson, confidence: 0.95}              # wilson | normal
   min_items_per_class: design_required   # from the confidence-interval width the experiment needs
+  silver: {max_images: null, chunk_images: 16, families: {}}   # G step 3 (T-022a piece 2): max_images = how many images the teacher labels (null: every image of the scenarios named; a cloud teacher needs a cap inside its call budget, 2 calls per image); chunk_images = images per resumable shard (example value, not measured: a finished chunk is kept when a run is interrupted); families = {<model id>: <family name>}, models of one family never score each other's silver labels, {} = every model id is its own family (R-007)
