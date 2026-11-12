@@ -1199,6 +1199,93 @@ def test_adopt_after_listing_marks_the_tree_logs_it_once_and_lets_it_go(
     assert pt.purge_children(str(pt.PROJECT / ".tmp"), ["pm-bt"]) == 0 and not tree.exists()
 
 
+def test_the_listing_names_checkouts_nested_inside_the_tree(
+    pt: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """T-FUP-A, re-review P3 c: a `.git` below the root is shown before the PM adopts the tree."""
+    tree = old_tree(pt)
+    (tree / "bt" / "test_x1" / "repo" / ".git").mkdir(parents=True)  # a test repository
+    (tree / "bt" / "test_x2" / "wt").mkdir(parents=True)
+    (tree / "bt" / "test_x2" / "wt" / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    assert pt.main(["base-temp", "list", str(tree)]) == 0
+    out = capsys.readouterr().out
+    assert "nested checkouts (not protected once adopted): 2" in out
+    assert "bt/test_x1/repo/.git" in out and "bt/test_x2/wt/.git" in out
+    assert "has .git" not in out  # the root itself is no checkout
+
+
+@pytest.mark.parametrize("command", ["purge-children", "purge-older", "archive-remove"])
+def test_a_removed_line_that_cannot_be_written_is_reported_and_the_rest_goes_on(
+    pt: ModuleType,
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """T-FUP-A, re-review P3 e: a failed `removed` append after a removal is a reported problem (exit 1), never a
+    traceback that stops the other targets."""
+    box = pt.PROJECT / ".tmp" / "box"
+    box.mkdir()
+    first, second = new_base_temp(pt, "box/bt-a"), new_base_temp(pt, "box/bt-b")
+    age(first)
+    age(second)
+    real = pt._append_ledger
+
+    def failing(record: dict) -> None:
+        if record.get("event") == "removed" and record.get("path") == str(first):
+            raise PermissionError(13, "denied by test")
+        real(record)
+
+    monkeypatch.setattr(pt, "_append_ledger", failing)
+    argv = {
+        "purge-children": ["purge-children", str(box), "bt-*"],
+        "purge-older": ["purge-older", str(box), "24"],
+        "archive-remove": ["archive-remove", str(first), str(second)],
+    }[command]
+    assert pt.main(argv) == 1
+    assert not first.exists() and not second.exists()  # the second target was still handled
+    out = capsys.readouterr().out
+    assert f"removed {first} but its `removed` line was not written" in out
+    removed = [r["path"] for r in ledger_lines(pt) if r["event"] == "removed"]
+    assert removed == [str(second)]
+
+
+def test_a_listing_line_that_cannot_be_written_refuses_and_prints_no_digest(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tree = old_tree(pt)
+
+    def failing(record: dict) -> None:
+        raise PermissionError(13, "denied by test")
+
+    monkeypatch.setattr(pt, "_append_ledger", failing)
+    with pytest.raises(SystemExit, match="refusing: the listing line was not written"):
+        pt.main(["base-temp", "list", str(tree)])
+    assert "listing sha256" not in capsys.readouterr().out
+
+
+def test_reports_inside_a_base_temp_the_worker_marked_are_not_archived(
+    pt: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-FUP-A, re-review P3 d: archive only. A worker's own mark skips the tree's reports; it still never lets the
+    tree be deleted (`test_a_worktree_ledger_never_blesses_a_tree`)."""
+    wt = make_worktree(pt.PROJECT)
+    base = wt / ".tmp" / "T-1" / "bt"
+    base.parent.mkdir()
+    project = pt.PROJECT
+    # the worker's own `base-temp create`, in its worktree ledger
+    monkeypatch.setattr(pt, "PROJECT", wt)
+    assert pt.base_temp_create(str(base), "pytest") == 0
+    monkeypatch.setattr(pt, "PROJECT", project)
+    (base / "test_x0").mkdir()
+    (base / "test_x0" / "out.json").write_text("{}", encoding="utf-8")
+    (wt / ".tmp" / "T-1" / "report.md").write_text("kept", encoding="utf-8")
+    assert pt._base_temp_problem(base, pt._LedgerCache())  # not verified for a deletion
+    assert pt._archive_reports(wt) >= 2
+    archived = pt.ARCHIVE / "wt1" / "T-1"
+    assert (archived / "report.md").read_text(encoding="utf-8") == "kept"
+    assert not (archived / "bt").exists()
+
+
 def marks(pt: ModuleType) -> list[dict]:
     return [r for r in ledger_lines(pt) if r["event"] in ("create", "adopt")]
 

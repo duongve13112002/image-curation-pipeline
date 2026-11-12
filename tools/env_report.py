@@ -237,10 +237,7 @@ def cpu_items() -> list[Item]:
             reason = ""
         else:
             value = ""
-            reason = (
-                "lscpu did not give one model name and a CPU,CORE,SOCKET table "
-                "in the expected form"
-            )
+            reason = "lscpu did not give one model name and a CPU,CORE,SOCKET table in the expected form"
         items.append(
             Item(
                 "CPU model and physical or logical core counts",
@@ -283,8 +280,7 @@ def cpu_items() -> list[Item]:
 def ram_items() -> list[Item]:
     if IS_WINDOWS:
         total_ev = ps(
-            "Get-CimInstance Win32_ComputerSystem | "
-            "Select-Object TotalPhysicalMemory | Format-List"
+            "Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory | Format-List"
         )
         free_ev = ps(
             "Get-CimInstance Win32_OperatingSystem | "
@@ -366,19 +362,15 @@ def python_items() -> list[Item]:
             f"venv active: {venv_active}",
             f"sys.flags.no_user_site: {sys.flags.no_user_site}",
             f"PYTHONNOUSERSITE: {os.environ.get('PYTHONNOUSERSITE', '(unset)')}",
-            "PYTHONDONTWRITEBYTECODE: "
-            + os.environ.get("PYTHONDONTWRITEBYTECODE", "(unset)"),
+            "PYTHONDONTWRITEBYTECODE: " + os.environ.get("PYTHONDONTWRITEBYTECODE", "(unset)"),
         ]
     )
     return [
         Item(
             "Python version and interpreter",
             "value",
-            f"{platform.python_version()} at {sys.executable} "
-            f"(venv active: {venv_active})",
-            evidence=[
-                local("sys.version, sys.executable, sys.prefix, sys.flags", facts)
-            ],
+            f"{platform.python_version()} at {sys.executable} (venv active: {venv_active})",
+            evidence=[local("sys.version, sys.executable, sys.prefix, sys.flags", facts)],
         )
     ]
 
@@ -387,18 +379,13 @@ def pip_items(wheelhouse: Path) -> list[Item]:
     items = []
     ver = run([sys.executable, "-m", "pip", "--version"])
     first_line = ver.stdout.strip().splitlines()[:1]
-    ver_ok = (
-        ver.exit_code == 0 and bool(first_line) and first_line[0].startswith("pip ")
-    )
+    ver_ok = ver.exit_code == 0 and bool(first_line) and first_line[0].startswith("pip ")
     items.append(
         Item(
             "pip version",
             "value" if ver_ok else "unknown",
             first_line[0] if ver_ok else "",
-            ""
-            if ver_ok
-            else f"pip --version did not print a 'pip <version>' line "
-            f"(exit {ver.exit_code})",
+            "" if ver_ok else f"pip --version did not print a 'pip <version>' line (exit {ver.exit_code})",
             [ver],
         )
     )
@@ -407,9 +394,7 @@ def pip_items(wheelhouse: Path) -> list[Item]:
         Item(
             "pip configuration (index URLs, credentials redacted)",
             "value" if cfg.exit_code == 0 else "unknown",
-            cfg.output
-            if cfg.exit_code == 0 and len(cfg.output) < 300
-            else "see output",
+            cfg.output if cfg.exit_code == 0 and len(cfg.output) < 300 else "see output",
             "" if cfg.exit_code == 0 else f"pip config failed (exit {cfg.exit_code})",
             [cfg],
         )
@@ -423,9 +408,7 @@ def pip_items(wheelhouse: Path) -> list[Item]:
     )
     if wheelhouse.is_dir():
         wheels = sorted(p.name for p in wheelhouse.glob("*.whl"))
-        listing = local(
-            f"list *.whl in {wheelhouse}", "\n".join(wheels) or "(no .whl files)"
-        )
+        listing = local(f"list *.whl in {wheelhouse}", "\n".join(wheels) or "(no .whl files)")
         items.append(
             Item(
                 "wheelhouse directory in the repository",
@@ -453,14 +436,9 @@ def gpu_items(skip_gpu: bool) -> list[Item]:
         "VRAM in use per GPU",
     ]
     if skip_gpu:
-        return [
-            Item(name, "not_run", reason="skipped by --skip-gpu") for name in names_list
-        ]
+        return [Item(name, "not_run", reason="skipped by --skip-gpu") for name in names_list]
     if shutil.which("nvidia-smi") is None:
-        return [
-            Item(name, "unknown", reason="nvidia-smi not found on PATH")
-            for name in names_list
-        ]
+        return [Item(name, "unknown", reason="nvidia-smi not found on PATH") for name in names_list]
     # One read-only query call: machine-readable CSV, one row per GPU, no units.
     ev = run(
         [
@@ -475,9 +453,7 @@ def gpu_items(skip_gpu: bool) -> list[Item]:
             f"nvidia-smi query output was not {len(GPU_QUERY_FIELDS)}-column CSV "
             f"with unique GPU indexes (exit {ev.exit_code})"
         )
-        return [
-            Item(name, "unknown", reason=reason, evidence=[ev]) for name in names_list
-        ]
+        return [Item(name, "unknown", reason=reason, evidence=[ev]) for name in names_list]
 
     names = "; ".join(f"GPU{r['index']} {r['name']}" for r in rows)
     gpu_item = Item(
@@ -487,9 +463,7 @@ def gpu_items(skip_gpu: bool) -> list[Item]:
         evidence=[ev],
     )
     drivers = sorted({r["driver_version"] for r in rows})
-    driver_txt = (
-        f"driver {drivers[0]}" if len(drivers) == 1 else f"drivers {', '.join(drivers)}"
-    )
+    driver_txt = f"driver {drivers[0]}" if len(drivers) == 1 else f"drivers {', '.join(drivers)}"
     cuda_item = Item(
         "GPU driver and CUDA version",
         "unknown",
@@ -499,11 +473,7 @@ def gpu_items(skip_gpu: bool) -> list[Item]:
         ),
         evidence=[ev],
     )
-    bad = [
-        r["index"]
-        for r in rows
-        if not (r["memory.used"].isdigit() and r["memory.total"].isdigit())
-    ]
+    bad = [r["index"] for r in rows if not (r["memory.used"].isdigit() and r["memory.total"].isdigit())]
     if bad:
         vram_item = Item(
             "VRAM in use per GPU",
@@ -516,9 +486,7 @@ def gpu_items(skip_gpu: bool) -> list[Item]:
             "VRAM in use per GPU",
             "value",
             "; ".join(
-                f"GPU{r['index']}: {r['memory.used']} MiB used of "
-                f"{r['memory.total']} MiB"
-                for r in rows
+                f"GPU{r['index']}: {r['memory.used']} MiB used of {r['memory.total']} MiB" for r in rows
             ),
             evidence=[ev],
         )
@@ -556,9 +524,7 @@ def library_items() -> list[Item]:
             version = importlib_metadata.version(pkg)
         except importlib_metadata.PackageNotFoundError:
             reason = f"not installed in {sys.executable}"
-            items.append(
-                Item(name, "unknown", reason=reason, evidence=[local(label, reason)])
-            )
+            items.append(Item(name, "unknown", reason=reason, evidence=[local(label, reason)]))
             continue
         items.append(Item(name, "value", version, evidence=[local(label, version)]))
     return items
@@ -588,8 +554,7 @@ def disk_items(label: str, path: Path) -> list[Item]:
             Item(
                 f"free disk on {label}",
                 "value",
-                f"{usage.free / GIB:.2f} GiB free of {usage.total / GIB:.2f} GiB "
-                f"({path}{note})",
+                f"{usage.free / GIB:.2f} GiB free of {usage.total / GIB:.2f} GiB ({path}{note})",
                 evidence=[local(f"shutil.disk_usage({str(anchor)!r})", repr(usage))],
             )
         )
@@ -609,8 +574,7 @@ def disk_items(label: str, path: Path) -> list[Item]:
                 Item(
                     f"file system type of {label}",
                     "unknown",
-                    reason=f"not a drive-letter path (got {drive or 'no drive'!r}; "
-                    "UNC or relative)",
+                    reason=f"not a drive-letter path (got {drive or 'no drive'!r}; UNC or relative)",
                 )
             )
             return items
@@ -635,11 +599,7 @@ def disk_items(label: str, path: Path) -> list[Item]:
         df_ev = Evidence("df --output=fstype", "df not found on PATH", None)
     # `--output=fstype` prints a header line "Type" and one value line.
     lines = [line.strip() for line in df_ev.stdout.splitlines() if line.strip()]
-    fs_type = (
-        lines[1]
-        if df_ev.exit_code == 0 and len(lines) == 2 and lines[0] == "Type"
-        else None
-    )
+    fs_type = lines[1] if df_ev.exit_code == 0 and len(lines) == 2 and lines[0] == "Type" else None
     items.append(
         Item(
             f"file system type of {label}",
@@ -647,8 +607,7 @@ def disk_items(label: str, path: Path) -> list[Item]:
             fs_type or "",
             ""
             if fs_type
-            else f"df --output=fstype did not give a Type header and one value "
-            f"(exit {df_ev.exit_code})",
+            else f"df --output=fstype did not give a Type header and one value (exit {df_ev.exit_code})",
             [df_ev],
         )
     )
@@ -657,10 +616,7 @@ def disk_items(label: str, path: Path) -> list[Item]:
 
 def limit_items() -> list[Item]:
     if IS_WINDOWS:
-        reason = (
-            "cgroups are Linux-only; Windows job-object limits are not queried "
-            "by this report"
-        )
+        reason = "cgroups are Linux-only; Windows job-object limits are not queried by this report"
         return [
             Item("process CPU limit (cgroup)", "unknown", reason=reason),
             Item("process memory limit (cgroup)", "unknown", reason=reason),
@@ -715,9 +671,7 @@ def limit_items() -> list[Item]:
             )
         )
     except (ImportError, ValueError, OSError) as exc:
-        items.append(
-            Item("process address-space limit (RLIMIT_AS)", "unknown", reason=str(exc))
-        )
+        items.append(Item("process address-space limit (RLIMIT_AS)", "unknown", reason=str(exc)))
     return items
 
 
@@ -737,8 +691,7 @@ def collect(data_root: Path, skip_gpu: bool) -> list[Item]:
         Item(
             "throughput of decode, storage, embedding or VLM stages",
             "not_run",
-            reason="benchmarks and model loads are out of scope for T-002; "
-            "deferred to T-002b",
+            reason="benchmarks and model loads are out of scope for T-002; deferred to T-002b",
         ),
         Item(
             "VRAM return to baseline after a GPU job",
@@ -804,9 +757,7 @@ def is_inside(path: Path, root: Path) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Read-only environment report (T-002)."
-    )
+    parser = argparse.ArgumentParser(description="Read-only environment report (T-002).")
     parser.add_argument(
         "--data-root",
         default=None,
@@ -829,10 +780,7 @@ def main(argv: list[str] | None = None) -> int:
         data_root = REPO_ROOT / data_root
 
     items = collect(data_root, args.skip_gpu)
-    counts = {
-        k: sum(1 for it in items if it.status == k)
-        for k in ("value", "unknown", "not_run")
-    }
+    counts = {k: sum(1 for it in items if it.status == k) for k in ("value", "unknown", "not_run")}
     stamp = datetime.now(UTC).isoformat(timespec="seconds")
     gpu_note = "skipped" if args.skip_gpu else "run once"
     meta = [
@@ -841,14 +789,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Interpreter: {sys.executable}",
         f"Repository root: {REPO_ROOT}",
         f"Intended data_root: {data_root}",
-        (
-            f"Read-only: queries only; nvidia-smi {gpu_note}; "
-            "no installs, no network probe, no model load."
-        ),
-        (
-            f"Counts: value {counts['value']}, unknown {counts['unknown']}, "
-            f"not_run {counts['not_run']}"
-        ),
+        (f"Read-only: queries only; nvidia-smi {gpu_note}; no installs, no network probe, no model load."),
+        (f"Counts: value {counts['value']}, unknown {counts['unknown']}, not_run {counts['not_run']}"),
     ]
     text = render(items, meta)
 
