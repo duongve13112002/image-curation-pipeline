@@ -160,7 +160,7 @@ def gp_values(root: Path, **overrides: Any) -> dict[str, Any]:
             "cpu_processes": 2,
             "decode_threads": 2,
             "prefetch_batches": 2,
-            "shard_timeout_s": 60,
+            "shard_timeout_s": 300,  # test-only: the clock includes a cold spawned worker's model load, 60 s flaked under load
             "worker_stop_s": 10,
             "heads": {
                 "iqa": {"enabled": True, "model": "topiq-nr"},

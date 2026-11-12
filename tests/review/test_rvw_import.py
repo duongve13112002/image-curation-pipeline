@@ -281,6 +281,31 @@ def test_a_keep_with_no_tags_is_still_refused_when_the_batch_row_lists_a_concept
         import_verdicts(store, D, RS, w, "run-a")
 
 
+@pytest.mark.parametrize("status", ["unprocessed", "too_large"])
+def test_a_folder_item_without_a_route_must_be_tagged_with_its_folder_concept(
+    root: Path, status: str
+) -> None:
+    """T-FUP-B: the batch row of `dogs/9.jpg` (no route) lists the concept of its folder, so a `keep` with no tag is refused
+    and a `keep` naming that concept's keyword tags the item (before the fix: accepted and left untagged)."""
+    from s8_helpers import file_row, set_in
+
+    store, w = open_store(root), world()
+    w.data["s1"].files.append(file_row("a", "dogs/9.jpg", None, status=status))
+    run_decisions(store, D, w, run_id="r1")
+    big = ReviewSettings.from_values(
+        set_in(set_in(values(), "review.batch_size", 5), "review.contact_sheet.grid", [1, 5])
+    )
+    export_review(store, D, big, w, "run-a")
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/9.jpg", "keep", [])])
+    with pytest.raises(DecisionInputError, match="at least one tag"):
+        import_verdicts(store, D, big, w, "run-a")
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/9.jpg", "keep", ["Dog"])])
+    assert import_verdicts(store, D, big, w, "run-a").committed
+    w.verdict_rows, w.digest = stored(store), "g1+v"
+    run_decisions(store, D, w, run_id="r2")
+    assert _outcomes(store, w)[("a", "dogs/9.jpg")] == ("keep", ["Dog"])
+
+
 def _recrawl(w: MemInputs, path: str, old: str, new: str) -> None:
     """The bytes at `path` changed between two crawls: a new content id everywhere S8 reads one (TEST helper)."""
     shard = w.data["s1"]

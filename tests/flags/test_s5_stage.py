@@ -154,6 +154,7 @@ def test_s5_a_profile_change_reruns_only_the_stage_that_reads_it(root: Path) -> 
         {"dedup.possible_dup_band": {"phash_hamming_max": 1, "sscd_cosine_min": 0.99}},
         {"filters.blur.signals": ["iqa"]},
         {"filters.blur.enabled": False},
+        {"features.phash_bits": 256},  # T-FUP-B: the band is bounded by it, so it is a read key of S5
     ],
     ids=lambda o: next(iter(o)),
 )

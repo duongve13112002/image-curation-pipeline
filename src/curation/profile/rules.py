@@ -740,6 +740,92 @@ def _nudenet_cuts(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "onnx_block_matches_adapter",
+    "models.<id>.onnx is required by the adapter onnx_detector and refused by the others; an onnx_detector entry lists "
+    "one file, precision fp32, resize squash or pad and null mean and std (what the S2 stage enforces at load)",
+)
+def _onnx_by_adapter(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    for name, entry in registry.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("adapter"), str):
+            continue
+        where = f"models.{name}"
+        detector = entry["adapter"] == "onnx_detector"
+        if detector != (entry.get("onnx") is not None):
+            _err(
+                ctx,
+                "cross",
+                f"{where}.onnx",
+                "is required by the adapter onnx_detector and refused by the others",
+            )
+        if not detector:
+            continue
+        files = entry.get("files")
+        if isinstance(files, list) and len(files) != 1:
+            _err(ctx, "cross", f"{where}.files", "must list exactly one file for the adapter onnx_detector")
+        precision = entry.get("precision")
+        if isinstance(precision, str) and precision != "fp32":
+            _err(ctx, "cross", f"{where}.precision", "must be fp32 for the adapter onnx_detector")
+        inp = entry.get("input")
+        if isinstance(inp, dict) and (
+            inp.get("resize") not in ("squash", "pad")
+            or inp.get("mean") is not None
+            or inp.get("std") is not None
+        ):
+            _err(
+                ctx,
+                "cross",
+                f"{where}.input",
+                "for the adapter onnx_detector needs resize squash or pad and null mean and std",
+            )
+
+
+@rule(
+    "nudenet_head_consistent",
+    "an enabled gpu_pass.heads.nudenet maps a class to explicit, holds min_nsfw_level null exactly when run_on.mode is "
+    "all, and needs the nsfw_level head for the gate (what the S2 stage enforces at load)",
+)
+def _nudenet_head(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    head = g(v, "gpu_pass.heads.nudenet")
+    if (
+        not isinstance(head, dict) or head.get("enabled") is not True
+    ):  # a disabled head is not read by the stage
+        return
+    where = "gpu_pass.heads.nudenet"
+    levels = head.get("class_levels")
+    if isinstance(levels, dict) and INVALID not in levels.values() and "explicit" not in levels.values():
+        _err(
+            ctx,
+            "cross",
+            f"{where}.class_levels",
+            "maps no class to explicit: the signal nudenet_explicit would never exist",
+        )
+    run = head.get("run_on")
+    if not isinstance(run, dict) or run.get("mode") not in ("all", "nsfw_level_at_least"):
+        return
+    cut = run.get("min_nsfw_level")
+    if cut is INVALID:
+        return
+    if run["mode"] == "all":
+        if cut is not None:
+            _err(ctx, "cross", f"{where}.run_on.min_nsfw_level", "must be null when mode is all")
+    else:
+        if cut is None:
+            _err(
+                ctx, "cross", f"{where}.run_on.min_nsfw_level", "is required when mode is nsfw_level_at_least"
+            )
+        if g(v, "gpu_pass.heads.nsfw_level.enabled") is False:
+            _err(
+                ctx,
+                "cross",
+                f"{where}.run_on.mode",
+                "nsfw_level_at_least needs gpu_pass.heads.nsfw_level.enabled (the gate reads it)",
+            )
+
+
+@rule(
     "vram_zero_only_for_cpu_onnx",
     "models.<id>.vram_gb is 0 only for an onnx_detector entry whose onnx.provider is cpu (it holds no VRAM)",
 )

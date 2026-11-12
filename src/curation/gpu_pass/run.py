@@ -187,6 +187,7 @@ def drive(
     since: dict[int, float] = {}  # worker -> when it got its shard
     idle: set[int] = set()
     alive: set[int] = set(workers)
+    timed_out: set[int] = set()  # killed here for the shard timeout: the dead-worker path reports that reason
     last_error: list[str] = []
 
     def attempt_failed(job: ShardJob, text: str) -> None:
@@ -249,15 +250,13 @@ def drive(
             continue
         except queue.Empty:
             pass
-        for wid, job in list(in_flight.items()):
-            if wid in alive and clock() - since[wid] > shard_timeout_s:
+        for wid in list(in_flight):
+            if wid in alive and wid not in timed_out and clock() - since[wid] > shard_timeout_s:
+                timed_out.add(wid)
                 workers[
                     wid
                 ].handle.terminate()  # a hung kernel never answers; the dead-worker path below takes over
                 workers[wid].handle.kill()
-                last_error.append(
-                    f"worker {wid} held shard {job.shard_id} longer than gpu_pass.shard_timeout_s"
-                )
         dead = [w for w in sorted(alive) if not workers[w].handle.is_alive()]
         if dead:
             drain()  # a final message may still be in the pipe
@@ -267,7 +266,15 @@ def drive(
                     idle.discard(wid)
                     died = in_flight.pop(wid, None)
                     if died is not None:
-                        attempt_failed(died, f"worker {wid} died with the shard in progress")
+                        # the clock starts at hand-out, so a model load in a fresh process counts
+                        if wid in timed_out:
+                            reason = (
+                                f"worker {wid} was killed: shard {died.shard_id} ran longer than "
+                                f"gpu_pass.shard_timeout_s ({shard_timeout_s:g} s, model loading included)"
+                            )
+                        else:
+                            reason = f"worker {wid} died with the shard in progress"
+                        attempt_failed(died, reason)
         if not alive and (pending or in_flight):
             report.unfinished = sorted({j.shard_id for j in (*pending, *in_flight.values())})
             if not report.failed and last_error:

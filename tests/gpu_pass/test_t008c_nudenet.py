@@ -324,6 +324,17 @@ def test_t008c_the_stage_hash_follows_what_changes_a_result(
     assert (base != other) is changes
 
 
+def test_t008c_the_gate_cut_alone_changes_the_stage_hash(root: Path) -> None:
+    """T-FUP-B (T-008c review F1): the cut moves with the mode in the other rows, so a hash that forgot `min_nsfw_level`
+    passed; here the mode stays `nsfw_level_at_least` and only the cut changes (1.0 to 1.5)."""
+    key = "gpu_pass.heads.nudenet.run_on"
+    gated = _settings(root, **{key: {"mode": "nsfw_level_at_least", "min_nsfw_level": 1.0}})
+    moved = _settings(root, **{key: {"mode": "nsfw_level_at_least", "min_nsfw_level": 1.5}})
+    assert _det(gated).run_mode == _det(moved).run_mode == "nsfw_level_at_least"
+    assert stage_hash_of(gated, {"numpy": "x"}) != stage_hash_of(moved, {"numpy": "x"})
+    assert gated.hash_view()["slots"]["nudenet"]["detector"]["min_nsfw_level"] == 1.0
+
+
 def test_t008c_the_hash_of_the_other_slots_does_not_know_the_detector(root: Path) -> None:
     off = _settings(root, **{"gpu_pass.heads.nudenet": {"enabled": False}})
     view = off.hash_view()

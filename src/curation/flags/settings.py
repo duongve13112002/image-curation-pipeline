@@ -84,6 +84,7 @@ class FlagsSettings:
     possible_band: PossibleBand | None  # None while `dedup.possible_dup_band` is a sentinel
     possible_action: str
     representative_order: tuple[str, ...]
+    phash_bits: int  # bounds `possible_dup_band.phash_hamming_max`; a different width is a different run
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> FlagsSettings:
@@ -118,6 +119,9 @@ class FlagsSettings:
                 "dedup.representative_order must be a non-empty list of distinct names from "
                 f"{', '.join(REPRESENTATIVE_KEYS)}, got {order!r}"
             )
+        phash_bits = _get(_block(values, "features"), "features", "phash_bits")
+        if not _is_int(phash_bits) or phash_bits < 1:
+            raise FlagsConfigError(f"features.phash_bits must be an integer >= 1, got {phash_bits!r}")
         filters_block = _block(values, "filters")
         unknown = sorted(set(filters_block) - set(FILTER_NAMES))
         if unknown:
@@ -130,7 +134,8 @@ class FlagsSettings:
             source_modes=_source_modes(values, gpu.source_ids),
             workers=workers,
             filters={name: _filter(filters_block, name) for name in FILTER_NAMES},
-            possible_band=_band(dedup),
+            possible_band=_band(dedup, phash_bits),
+            phash_bits=phash_bits,
             possible_action=str(action),
             representative_order=tuple(order),
         )
@@ -160,7 +165,7 @@ def _source_modes(values: Mapping[str, Any], source_ids: tuple[str, ...]) -> dic
     return modes
 
 
-def _band(dedup: Mapping[str, Any]) -> PossibleBand | None:
+def _band(dedup: Mapping[str, Any], phash_bits: int) -> PossibleBand | None:
     where = "dedup.possible_dup_band"
     if "possible_dup_band" not in dedup:
         raise FlagsConfigError(f"{where} is missing")
@@ -177,6 +182,11 @@ def _band(dedup: Mapping[str, Any]) -> PossibleBand | None:
     ham = _get(raw, where, "phash_hamming_max")
     if not _is_int(ham) or ham < 0:
         raise FlagsConfigError(f"{where}.phash_hamming_max must be an integer >= 0, got {ham!r}")
+    # a distance never exceeds the hash width: a band that wide puts every possible edge inside it
+    if ham >= phash_bits:
+        raise FlagsConfigError(
+            f"{where}.phash_hamming_max {ham} must be below features.phash_bits ({phash_bits})"
+        )
     cos = _get(raw, where, "sscd_cosine_min")
     if not _is_number(cos) or not -1 < cos <= 1:  # -1 would put every possible edge in the band
         raise FlagsConfigError(f"{where}.sscd_cosine_min must be a number in (-1, 1], got {cos!r}")
