@@ -103,7 +103,13 @@ def write_overlay(
         for key, value in values.items():
             if _get(loaded, key) != value:
                 raise FitError(f"{key} reloads as {_get(loaded, key)!r}, not {value!r}")
-    except (ProfileError, FitError, KeyError) as exc:
+    except BaseException as exc:
+        # whatever interrupts the reload (an interrupt, memory exhaustion included) leaves the old overlay in place,
+        # so it keeps matching the record `run_fit` restores (T-FUP-C fix 1, R1)
         path.write_bytes(old)
-        raise FitError(f"the fitted values do not load back from {path.name} (file restored): {exc}") from exc
+        if isinstance(exc, (ProfileError, FitError, KeyError)):
+            raise FitError(
+                f"the fitted values do not load back from {path.name} (file restored): {exc}"
+            ) from exc
+        raise
     return values

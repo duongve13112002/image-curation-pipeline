@@ -181,6 +181,31 @@ No changed key lacks an override row and a refusal row; no new profile key, no n
 - The pre-existing S4 `vram_check` placement is in process: a real GPU run will show the CUDA context of the process in the after reading; `tolerance_mb` must cover it (documented in `docs/stages/S4-dedup.md`).
 - `docs/execution.md` / `docs/implementation-notes.md` not updated (docs once, at acceptance); text for them is the Result section above.
 
+### Fix 1 (review of `5eb953a..30ba2fa`: R1, R2, both P3, row 2 N2 only)
+
+Step 0: unknowns none (the PM named the files and both fixes). Plan: the overlay restores itself on any exception (`overlay.py`); `run_fit` starts its `try` before `write_report` (`run.py`); one failing-before test per finding; then `tests/fit`, lint, mypy. Finish line: both tests fail on `30ba2fa` and pass now; `tests/fit` green; lint and mypy clean.
+
+- Step 1 (R1): `write_overlay` restores `old` on `BaseException` and still wraps `ProfileError`/`FitError`/`KeyError` in `FitError`.
+  Test `test_an_interrupt_during_the_overlay_reload_restores_the_overlay_and_the_record` (`KeyboardInterrupt` in `load_profile`; the second run adopts 0.99, so a new overlay left behind differs from the old one).
+- Step 2 (R2): the `try` in `run_fit` now spans `write_report` and `write_overlay`; the except puts the old record bytes back.
+  Test `test_a_report_that_fails_after_deleting_the_old_record_gets_the_old_record_back` (double clears the record, then raises `OSError`).
+- Failing before: against the `30ba2fa` sources (scratch copy, `-o pythonpath=`, because `pyproject.toml` `pythonpath` otherwise wins) both new tests fail (overlay bytes differ; record file missing); on the fix both pass. Mutants on scratch copies: M1 overlay `except` narrowed back, KILLED (R1 test); M2 record restore inverted, KILLED (3 tests). `tests/fit` 240 passed (`-n 2`, through `test_slot.py`).
+
+Class sweep (every write of `run_fit` from the first deletion to the final reload; pair = overlay + record on disk):
+
+| Step | Failure | Pair after the fix |
+|---|---|---|
+| `check_overlay` (pure) | `FitError` header clash | untouched, consistent (unchanged) |
+| `write_report`: `clear_owned` deletes the old record | any exception, `BaseException` included | old record restored, overlay untouched: consistent (R2) |
+| `write_report`: new `fit_evidence.md` / `fit_result.json` (`FitConfigError` at `evidence.py:202`, lock, I/O) | any exception | old record restored: consistent (R2) |
+| `write_overlay`: `.part` write or `os.replace` | any exception | overlay not replaced; record restored: consistent |
+| `write_overlay`: reload | `ProfileError`/`FitError`/`KeyError` | `FitError`; overlay and record restored (unchanged) |
+| `write_overlay`: reload | any other, e.g. `KeyboardInterrupt`, `MemoryError` | overlay restored by the new `except BaseException`, record by `run_fit`: consistent (R1) |
+| any step, no old record existed | any exception | the new report stays as the evidence of the failed fit (approved N2 rule) |
+
+Not covered, named: a second interrupt or an I/O error while the restore itself writes; a partial old record (one of the two files) is restored file by file, not completed.
+Config audit: no key, hash, schema or literal added or changed (restore paths only); rows unchanged. Noticed, not done: none.
+
 ## Handoff
 
 - **Current status:** built and checked on CPU doubles; faiss GPU behaviour, a real S4 VRAM check and the real Windows race beyond the repro are `not_run` or doubled as stated; nothing committed; no process of mine left running (burners stopped, pids in `.tmp/T-FUP-C/burn_pids.txt`).

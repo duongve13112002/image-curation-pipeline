@@ -147,23 +147,24 @@ def run_fit(
     check_overlay(overlay, results, [md_rel])
     # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
     old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}
-    files = write_report(
-        evidence,
-        bulk,
-        results,
-        run_id=run_id,
-        config_hash=config.config_hash(),
-        settings=settings,
-        info=inputs.info,
-        overlay=overlay_rel,
-        bulk=bulk.relative_to(root).as_posix(),
-    )
     try:
+        files = write_report(
+            evidence,
+            bulk,
+            results,
+            run_id=run_id,
+            config_hash=config.config_hash(),
+            settings=settings,
+            info=inputs.info,
+            overlay=overlay_rel,
+            bulk=bulk.relative_to(root).as_posix(),
+        )
         values = write_overlay(overlay, root, results, [md_rel])
     except BaseException:
-        # the overlay was refused and restored to its old bytes: put the old record back too, or an old overlay that
-        # cites this run id would disagree with the new record and fail to load (review N2). A record that did not
-        # exist before stays: it is the evidence of the fit that failed.
+        # the report deletes the old record before it writes the new one and the overlay restores itself on any
+        # failure, so here the old record goes back: an old overlay that cites this run id would disagree with a new
+        # or missing record and fail to load (review N2, fix 1). A record that did not exist before stays: it is the
+        # evidence of the fit that failed.
         for name, old in old_record.items():
             if old is not None:
                 write_atomic(evidence / name, old)

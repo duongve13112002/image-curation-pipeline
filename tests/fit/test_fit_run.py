@@ -15,9 +15,10 @@ import pyarrow.parquet as pq
 import pytest
 
 from curation.fit import FitError
+from curation.fit import overlay as fit_overlay
 from curation.fit import run as fit_run
 from curation.fit.__main__ import main
-from curation.fit.evidence import REPORT_JSON, REPORT_MD, report_dir, write_report
+from curation.fit.evidence import REPORT_JSON, REPORT_MD, clear_owned, report_dir, write_report
 from curation.fit.inputs import FitInputs
 from curation.fit.overlay import MARKER, write_overlay
 from curation.fit.result import FITTED, NOT_RUN
@@ -459,6 +460,79 @@ def test_an_overlay_that_does_not_load_back_restores_the_old_record_too(
     thaw(
         load_profile(overlay, project_root=project).values
     )  # the old overlay still loads against the old record
+
+
+def _second_run_with_another_value(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The second run adopts a value (0.99, valid in the envelope) other than the first run's, so a new overlay or
+    record that is left behind differs from the old one and the loader refuses the pair."""
+    shifted = [
+        r.__class__(**{**r.__dict__, "values": {"dedup.near_dup.sscd_cosine_min": 0.99}})
+        if r.name == "dedup.near_dup"
+        else r
+        for r in fitted_results(project)
+    ]
+    monkeypatch.setattr(fit_run, "run_experiments", lambda store, settings, inputs: (shifted, []))
+
+
+def test_an_interrupt_during_the_overlay_reload_restores_the_overlay_and_the_record(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # fix 1, R1: a failure outside ProfileError/FitError/KeyError (labelled double: an interrupt) in the reload
+    overlay, directory, record = _first_run(project, configs, monkeypatch)
+    overlay_before = overlay.read_bytes()
+    _second_run_with_another_value(project, monkeypatch)
+    monkeypatch.setattr(
+        fit_overlay, "load_profile", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
+    )
+    store = fit_open_store(project)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_fit(
+                store,
+                OtherConfig(),
+                fit_settings(),
+                ["sc-b"],
+                project_root=project,
+                run_id="r1",
+                overlay=overlay,
+            )
+    finally:
+        store.close("run-4")
+    assert {n: (directory / n).read_bytes() for n in record} == record
+    assert overlay.read_bytes() == overlay_before
+    thaw(load_profile(overlay, project_root=project).values)
+
+
+def test_a_report_that_fails_after_deleting_the_old_record_gets_the_old_record_back(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # fix 1, R2: `write_report` removes the old record first; a later failure (labelled double: a locked file)
+    overlay, directory, record = _first_run(project, configs, monkeypatch)
+    overlay_before = overlay.read_bytes()
+    _second_run_with_another_value(project, monkeypatch)
+
+    def failing_report(directory: Path, *args: Any, **kwargs: Any) -> list[Path]:
+        clear_owned(directory, names=(REPORT_MD, REPORT_JSON))
+        raise OSError("labelled double: the record is locked")
+
+    monkeypatch.setattr(fit_run, "write_report", failing_report)
+    store = fit_open_store(project)
+    try:
+        with pytest.raises(OSError, match="locked"):
+            run_fit(
+                store,
+                OtherConfig(),
+                fit_settings(),
+                ["sc-b"],
+                project_root=project,
+                run_id="r1",
+                overlay=overlay,
+            )
+    finally:
+        store.close("run-5")
+    assert {n: (directory / n).read_bytes() for n in record} == record
+    assert overlay.read_bytes() == overlay_before
+    thaw(load_profile(overlay, project_root=project).values)
 
 
 def test_a_failed_first_run_keeps_its_report_as_evidence_of_the_failure(
