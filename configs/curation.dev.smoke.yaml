@@ -1,0 +1,64 @@
+# Runnable dev profile (T-013a; PM decision pending user review): extends the dev example and fills ONLY resource, path and runtime keys,
+# so `python -m curation score` is accepted on the dev machine. It is an `extends` child, not an `overlay_of` one, because an
+# overlay may not carry the `input`, `features`, `dedup`, `concepts` and `vlm` blocks (contracts/README.md#profile-contract).
+# Every outcome threshold stays a `fit_from_*` sentinel (R-004): `route` and `decide` refuse until `fit` has produced them.
+# Source of every filled value: the T-DEMO-1 demo profile (tasks/active/T-DEMO-1-s0-s4-demo-run.md; decision 147 confirmed
+# `dedup.candidate_search.compute: cpu` and `features.working_size_long_side: 512`), whose values are the arbitrary valid
+# test values of tests/profile/profile_helpers.py READY_VALUES. "smoke value, not measured" = no experiment backs it.
+schema_version: 1
+extends: curation.dev.example.yaml
+status: ready                      # a run mode needs `ready`; it does not mean the profile is tuned (the sentinels below stay)
+purpose: smoke
+
+input:
+  # placeholder: set `root` to the crawl folder of a scenario built by `python -m curation.ground_truth`, never to `dataset/`
+  sources:
+    - {id: crawl, root: data/curate-input, mode: folder, concept_csv: auto}
+
+storage:
+  posix:
+    replace_retries: {max: 5, backoff_s: 0.05}          # smoke value, not measured
+  scratch:
+    tier: node_local                                    # smoke value, not measured
+    path: .tmp/curate-scratch                           # under the project root, outside `storage.data_root` (the layer refuses nesting)
+    max_gb: 20                                          # smoke value, not measured
+    claim_stale_s: 600                                  # smoke value, not measured
+    claim_poll_s: 5                                     # smoke value, not measured
+  read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 8}                       # smoke value, not measured
+  write: {shard_target_mb: 64, parallel_writes: 4, orphan_min_age_s: 3600}              # smoke value, not measured
+
+paths:
+  thumb_long_side: 256               # smoke value, not measured (the T-008 GPU smoke used 256)
+  thumb_jpeg_quality: 85             # smoke value, not measured
+
+features:
+  working_size_long_side: 512        # decision 147; smoke value, not measured
+
+concepts:
+  tree: {neighbors: 8}               # smoke value, not measured; set so the profile loads, `score` does not run the concept tree
+
+dedup:
+  candidate_search:
+    compute: cpu                     # decision 147: the pinned faiss is the CPU build; S4 refuses a gpu search with it (never a silent fallback)
+    k: 10                            # smoke value, not measured
+    hash_k: 10                       # smoke value, not measured
+    exact_below_occurrences: 1000    # smoke value, not measured
+    block_rows: 256                  # smoke value, not measured
+    hash_chunks: 8                   # smoke value, not measured
+    index: {factory: "IVF16,Flat", nprobe: 4, train_rows: 1000}   # smoke value, not measured
+    max_resident_gb: 4.0             # smoke value, not measured
+
+vlm:
+  # The next two blocks are load-only, replaced by the user's server profile; `route` refuses until `fit`. S3 reads the backend
+  # bound to the relation labeler, so these keys must hold values for `score` to load; `score` makes no VLM call.
+  backends:
+    main:
+      base_urls: ["http://127.0.0.1:8080/v1"]   # load-only, replaced by the user's server profile; `route` refuses until `fit`
+      model: {revision: rev-test}                # load-only, replaced by the user's server profile; `route` refuses until `fit`
+      timeout_s: 60                              # load-only, replaced by the user's server profile; `route` refuses until `fit`
+      retries: {max: 2, backoff_s: 1.0, max_retry_after_s: 30, jitter: 0.25}   # load-only, replaced by the user's server profile; `route` refuses until `fit`
+  roles:
+    relation_labeler:
+      max_tokens: 256                            # load-only, replaced by the user's server profile; `route` refuses until `fit`
+      sampling: {temperature: 0.2, top_p: 0.9, top_k: 40, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: 1}   # load-only (same note)
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null}   # load-only (same note)

@@ -1,0 +1,102 @@
+"""`python -m curation <mode> --profile P --project-root R --run-id ID`: run one mode of docs/execution.md#run-modes.
+
+Modes: score, route, review-export, review-import, decide (stage chains of `compose.py`) and fit (passed through, unchanged
+arguments, to `python -m curation.fit`). `apply` is the separate apply script and is not a mode here. A mode refuses, with the
+key paths named, only the sentinels of keys its own stages read (`curation.profile.MODES`). The command never moves, copies or
+deletes an image. Exit codes: 0 every stage done or resumed, 1 refused, 2 bad command line, 3 a stage failed, 4 a `not_run`
+is present (docs/run-guide.md).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from curation.profile import ProfileError, load_profile
+from curation.profile.problems import Problem
+
+from . import outcome as oc
+from .compose import MODES, PROFILE_MODES, Refused, Runners, default_runners, run_mode
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m curation", description=__doc__)
+    parser.add_argument(
+        "mode", choices=MODES, help="run mode; `fit` takes the arguments of `python -m curation.fit`"
+    )
+    parser.add_argument(
+        "--profile",
+        required=True,
+        type=Path,
+        help="profile file (a relative path is read against the current directory)",
+    )
+    parser.add_argument("--project-root", required=True, type=Path, help="project root (never searched for)")
+    parser.add_argument("--run-id", required=True, help="one path component naming this run in the registry")
+    return parser
+
+
+def _refuse(message: str) -> int:
+    print(f"refused: {message}", file=sys.stderr)
+    return oc.EXIT_REFUSED
+
+
+def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> int:
+    """`runners` replaces the stage run functions (tests pass labelled doubles); by default the real ones are loaded."""
+    for stream in (sys.stdout, sys.stderr):
+        # a folder or file name in any language (R-011) must never crash the report on a console that cannot encode it
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
+    args_in = list(sys.argv[1:] if argv is None else argv)
+    if args_in[:1] == ["apply"]:
+        print(
+            "error: `apply` is not a mode of this command: it is the separate apply script (docs/execution.md#apply-script)",
+            file=sys.stderr,
+        )
+        return oc.EXIT_USAGE
+    if args_in[:1] == ["fit"]:
+        from curation.fit.__main__ import main as fit_main
+
+        return (
+            oc.EXIT_OK if fit_main(args_in[1:]) == 0 else oc.EXIT_REFUSED
+        )  # its 2 (refusal) is this command's 1
+
+    args = _parser().parse_args(args_in)
+    root = args.project_root
+    profile = args.profile if args.profile.is_absolute() else Path.cwd() / args.profile
+    try:
+        config = load_profile(profile, project_root=root)
+        problems: list[Problem] = []
+        seen: set[str] = set()
+        for profile_mode in PROFILE_MODES[args.mode]:
+            for p in config.check_mode(profile_mode, root.resolve()):
+                if p.format() not in seen:  # a key read by two of the profile modes is named once
+                    seen.add(p.format())
+                    problems.append(p)
+        if problems:
+            raise ProfileError(problems)
+    except ProfileError as exc:
+        return _refuse(str(exc))
+    try:
+        stage_runners = runners or default_runners()
+    except (
+        ImportError
+    ) as exc:  # a missing library of the environment profile: nothing ran, not a stage failure
+        return _refuse(f"a stage module cannot be imported: {type(exc).__name__}: {exc}")
+    try:
+        outcomes = run_mode(args.mode, config, root.resolve(), args.run_id, stage_runners)
+    except Refused as exc:
+        return _refuse(str(exc))
+    for o in outcomes:
+        print(o.text())
+    code = oc.exit_code(outcomes)
+    print(f"curate {args.mode}: exit {code} ({_MEANING[code]})")
+    return code
+
+
+_MEANING = {
+    oc.EXIT_OK: "every stage done or resumed",
+    oc.EXIT_FAILED: "a stage failed",
+    oc.EXIT_NOT_RUN: "no failure, at least one stage or filter is not_run",
+}

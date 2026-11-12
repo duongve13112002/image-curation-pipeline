@@ -1,0 +1,176 @@
+"""What a `curate` run reports: one `Outcome` per stage (or phase), the exit-code rule and the converters from the stages'
+own summary objects (duck-typed on their attributes, so this module imports no stage and no model library).
+
+Exit codes (protocol-bound, documented in docs/run-guide.md): 0 every stage done or resumed, 1 refused before any work,
+2 bad command line, 3 a stage failed (a later stage that needs it is `skipped`), 4 no failure but a `not_run` is present.
+A failure beats a `not_run`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_FAILED, EXIT_NOT_RUN = 0, 1, 2, 3, 4
+
+DONE, RESUMED, NOT_RUN, FAILED, SKIPPED = "done", "resumed", "not_run", "failed", "skipped"  # protocol-bound
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    stage: str
+    status: str
+    detail: str = ""
+    lines: tuple[str, ...] = ()  # sub-results shown under the stage (for example one line per filter)
+    sub_not_run: int = (
+        0  # `not_run` items inside a stage that itself finished (filters without a fitted threshold)
+    )
+
+    def text(self) -> str:
+        head = f"{self.stage}: {self.status}" + (f": {self.detail}" if self.detail else "")
+        return "\n".join([head, *(f"  {line}" for line in self.lines)])
+
+
+def exit_code(outcomes: Iterable[Outcome]) -> int:
+    items = list(outcomes)
+    if any(o.status == FAILED for o in items):
+        return EXIT_FAILED
+    if any(o.status == NOT_RUN or o.sub_not_run > 0 for o in items):
+        return EXIT_NOT_RUN
+    return EXIT_OK
+
+
+def _first_line(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}".rstrip(": ")
+
+
+def failed(stage: str, exc: BaseException) -> Outcome:
+    return Outcome(stage, FAILED, _first_line(exc))
+
+
+def _done_or_resumed(total: int, skipped: int) -> str:
+    return RESUMED if total > 0 and skipped == total else DONE
+
+
+# ---- converters: one per stage summary -----------------------------------------------------------------------------
+def from_decode(report: Any) -> Outcome:
+    total = len(report.shards)
+    return Outcome(
+        "S0/S1 decode",
+        _done_or_resumed(total, report.skipped),
+        f"{total} shard(s), {report.skipped} already committed",
+    )
+
+
+def from_gpu_pass(report: Any) -> Outcome:
+    n_done, n_before = len(report.shards), len(report.already_done)
+    if report.failed or report.unfinished:
+        shards = sorted([*report.failed, *report.unfinished])
+        reasons = "; ".join(f"{k}: {v}" for k, v in sorted(report.failed.items()))
+        return Outcome(
+            "S2 gpu_pass",
+            FAILED,
+            f"{len(report.failed)} shard(s) failed, {len(report.unfinished)} not taken ({', '.join(shards)}); {reasons}",
+        )
+    if report.vram_error:
+        return Outcome("S2 gpu_pass", FAILED, f"VRAM check: {report.vram_error}")
+    status = RESUMED if n_done == 0 and n_before > 0 else DONE
+    return Outcome("S2 gpu_pass", status, f"{n_done} shard(s) written, {n_before} already committed")
+
+
+def from_concepts(report: Any) -> Outcome:
+    if not report.sources:
+        return Outcome("S3 concepts", DONE, "no folder-mode source: S3 has nothing to do")
+    ran = {sid: list(r.ran) for sid, r in report.sources.items()}
+    status = DONE if any(ran.values()) else RESUMED
+    detail = "; ".join(
+        f"{sid}: ran {', '.join(r.ran) or 'nothing'}, committed before {', '.join(r.done_before) or 'nothing'}"
+        for sid, r in sorted(report.sources.items())
+    )
+    return Outcome("S3 concepts", status, detail)
+
+
+def from_phases(prefix: str, summary: Any) -> list[Outcome]:
+    """S4 and S5 summaries: one outcome per phase; `not_run` carries the phase's reason, filters that could not run count too."""
+    out: list[Outcome] = []
+    for p in summary.phases:
+        out.append(
+            Outcome(
+                f"{prefix} {p.name}",
+                p.status,
+                p.detail,
+                lines=tuple(getattr(p, "lines", ())),
+                sub_not_run=int(p.counts.get("not_run", 0)) if p.status != NOT_RUN else 0,
+            )
+        )
+    return out
+
+
+def from_router(summary: Any) -> Outcome:
+    n = len(summary.shards)
+    skipped = sum(1 for s in summary.shards if s.status == RESUMED)
+    bands = ", ".join(f"{k} {v}" for k, v in sorted(summary.band_counts().items()))
+    lines = tuple(f"warning: {w}" for w in summary.warnings)
+    return Outcome(
+        "S6 router", _done_or_resumed(n, skipped), f"{n} shard(s), bands: {bands or 'none'}", lines
+    )
+
+
+def from_adjudication(summary: Any) -> Outcome:
+    if summary.stopped is not None or summary.chunks_not_run:
+        return Outcome(
+            "S7 vlm",
+            NOT_RUN,
+            f"stopped: {summary.stopped}; {summary.chunks_not_run} chunk(s) not run, {summary.n_asked} request(s) sent",
+        )
+    resumed = sum(1 for c in summary.chunks if c.status == RESUMED)
+    return Outcome(
+        "S7 vlm",
+        _done_or_resumed(len(summary.chunks), resumed),
+        f"{summary.n_queued} queued, {summary.n_asked} request(s) sent",
+        tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
+    )
+
+
+def from_decisions(summary: Any) -> Outcome:
+    if summary.status == NOT_RUN:
+        return Outcome("S8 decisions", NOT_RUN, summary.detail)
+    resumed = sum(1 for s in summary.shards if s.status == RESUMED)
+    lines = tuple(f"{k}: {v}" for k, v in sorted(summary.counts.items()))
+    return Outcome(
+        "S8 decisions",
+        _done_or_resumed(len(summary.shards), resumed),
+        f"{len(summary.shards)} shard(s), {resumed} already committed",
+        lines,
+    )
+
+
+def from_export(summary: Any) -> Outcome:
+    if summary.status == NOT_RUN:
+        return Outcome("S9 export", NOT_RUN, summary.detail)
+    run = summary.latest["run_id"] if summary.latest else "?"
+    status = RESUMED if summary.status == RESUMED else DONE
+    return Outcome("S9 export", status, f"{summary.status}, manifest of run {run}")
+
+
+def from_review_export(report: Any) -> Outcome:
+    status = DONE if report.written else RESUMED
+    return Outcome(
+        "review-export",
+        status,
+        f"{len(report.written)} batch file(s) written, {report.items} item(s) sent, "
+        f"{report.skipped_in_batch} already in a batch, {report.skipped_unresolved} unresolved",
+        tuple(f"warning: {w}" for w in report.warnings),
+    )
+
+
+def from_review_import(report: Any) -> Outcome:
+    status = DONE if report.committed else RESUMED
+    return Outcome(
+        "review-import",
+        status,
+        f"{len(report.files)} verdict file(s), {report.n_rows} row(s), {report.n_new} new or changed, "
+        f"{report.n_unsure} unsure",
+        tuple(report.notes),
+    )

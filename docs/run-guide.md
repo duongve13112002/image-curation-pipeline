@@ -1,0 +1,96 @@
+# Run guide
+
+How to run the pipeline with `python -m curation <mode>` on the dev machine or on your server. Design: [execution](execution.md); the stages: [stages](stages/README.md). The apply script is separate (T-013b) and is not a mode of this command.
+
+Run every command from the project root with the project environment's Python: `.venv/Scripts/python` on Windows, `.venv/bin/python` on Linux (the commands below write it as `python`). The command line has no shell syntax, so the same line works in `cmd`, PowerShell and a POSIX shell. Once the project is installed into its own `.venv` (`python -m pip install -e .` there), `curate` is the same command as `python -m curation`.
+
+```
+python -m curation <mode> --profile <file> --project-root <dir> --run-id <id>
+```
+
+`--project-root` is the project root (use `.` from the root), `--run-id` is one path component that names this run in the registry (`registry/storage/<run id>/`) and in the review folder. Use one id per working session and reuse it across modes. A relative `--profile` is read against the current directory.
+
+## Modes in order
+
+| Step | Command | Stages | Needs |
+| --- | --- | --- | --- |
+| 1 | `score` | S0/S1 decode, S2 GPU pass, S3 concepts and S4 dedup (together when `runtime.parallel_stages: true`), S5 flags | paths, resources and model pins set; thresholds may still be `fit_from_*` |
+| 2 | `fit` | experiments on ground truth, writes fitted values and an evidence report | finished `score` tables of the ground-truth scenarios; arguments of `python -m curation.fit` (`--overlay`, `--scenario`, `--silver-run`) |
+| 3 | `route` | S6 router, S7 VLM verifier | every router and VLM value fitted, a backend, a call budget |
+| 4 | `decide` | S8 decisions, S9 manifest | every value fitted |
+| 5 | `review-export`, agent jobs, `review-import`, `decide` again | review hand-off | a current `decisions` table |
+| 6 | apply script | copy or move kept files by tag | the manifest; dry-run by default (T-013b) |
+
+Each mode refuses, with the key paths named, only the sentinels in keys its own stages read. A mode before its turn therefore refuses by design: on the dev smoke profile `route` and `decide` name the router, filter and VLM keys that `fit` must produce. Check without running anything:
+
+```
+python -m curation.profile configs/curation.dev.smoke.yaml --project-root . --mode route
+```
+
+## Profile for your server
+
+Start from the shipped dev smoke profile, [configs/curation.dev.smoke.yaml](../configs/curation.dev.smoke.yaml): it extends the dev example, fills only resource, path and runtime keys (each line says where its value comes from: smoke values, not measured) and keeps every outcome threshold a sentinel. Copy it to `configs/curation.server.local.yaml` (`*.local.yaml` stays out of Git), keep `extends:` pointing at the file you copied from, and set:
+
+| You set | Keys | Notes |
+| --- | --- | --- |
+| Input | `input.sources[].root`, `id`, `mode` | never `dataset/`; a folder under the project root or `data_root` (input roots are read only) |
+| Storage | `storage.data_root`, `storage.scratch.path` (not inside `data_root`, and not the reverse), `storage.read.*`, `storage.write.*` | an object store needs the `storage.object.*` block |
+| Compute | `runtime.gpus`, `runtime.vram_budget_gb`, `runtime.cpu_workers`, `runtime.shard_size`, `runtime.parallel_stages`, `dedup.candidate_search.compute` | `compute: gpu` needs the GPU faiss build; the CPU build refuses a GPU search, it never falls back |
+| Sizes | `paths.thumb_long_side`, `paths.thumb_jpeg_quality`, `features.working_size_long_side`, `dedup.candidate_search.*` | the smoke values are not measured; replace them from your benchmark |
+| VLM backend | `vlm.backends.main.base_urls`, `model.revision`, `timeout_s`, `retries`, `vlm.budget_calls` | the smoke profile's values are load-only placeholders (`rev-test`, loopback URL); `route` needs yours and a call budget you decided |
+| Models | `models.*`, `model_store.*`, `paths.models_dir` | pinned in the example; a missing file is acquired only as `model_store` permits |
+
+Not typed by hand, never: the values `fit` produces (`router.*`, `filters.*` thresholds, `dedup.near_dup.*` and `dedup.possible_dup_band`, `concepts.health.*`, `integrity.min_side_px`, `decision.vlm_*`, `vlm.keyword_verification.*`, `fit_from_gt` and `fit_from_audit` keys) and the review values from a pilot (`review.batch_size`, `review.contact_sheet.*`, `review.cross_family_check_fraction`, `fit_from_pilot` keys). `fit` writes the dev-fitted values into `configs/curation.dev.fitted.yaml` and refuses a `purpose: production` profile today: values fitted on the dev machine serve dev runs only.
+
+Load a profile alone with `python -m curation.profile <file> --project-root . --mode score`; it lists every remaining sentinel with its hint.
+
+## Commands
+
+```
+python -m curation score --profile configs/curation.server.local.yaml --project-root . --run-id run-001
+python -m curation fit --profile configs/curation.server.local.yaml --project-root . --run-id fit-001 --overlay configs/curation.dev.fitted.yaml --scenario <scenario id>
+python -m curation route --profile configs/curation.server.local.yaml --project-root . --run-id run-001
+python -m curation decide --profile configs/curation.server.local.yaml --project-root . --run-id run-001
+```
+
+`route` reads the concept tree as absent (the tree has no mode yet): candidates stay unfiltered, which costs calls, never a concept (the router prints the `relations_absent` warning).
+
+### VRAM check around a GPU mode
+
+`score` (S2, S3 and a GPU S4) and `route` against a local VLM server use the GPU. Before: `nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv` and `nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv`; if another session holds the GPU, wait. After the command ends: the same two commands; each device must be back at the first reading and no process of yours may hold one. A difference is a defect to report, not to clear. The stages also check this themselves (`runtime.vram_check`), and S2 refuses a busy device instead of switching to the CPU ([GPU execution](gpu-execution.md#vram-discipline)).
+
+## Agent review hand-off
+
+1. `python -m curation review-export --profile ... --project-root . --run-id run-001` writes `data_root/review/run-001/batch-<n>.parquet` and a contact sheet per batch. It needs a current `decisions` table, so run `decide` first; without one it prints `review-export: not_run: <reason>` (exit 4).
+2. On the dev machine the orchestrator gives each batch to an agent CLI as a read-only job, never to an agent in the batch's `exclude_agents` ([PM policy](../.agents/policy/PM_POLICY.md) sections 1 and 2); each job writes `verdicts-<n>.parquet` into the same folder. The agent review runner is T-013c.
+3. `python -m curation review-import --profile ... --project-root . --run-id run-001` adds the verdict files (importing twice commits nothing; a refused file is named and nothing is committed).
+4. `python -m curation decide ...` again: only the shards whose inputs changed are recomputed. Items with no verdict stay `review`.
+
+## Resume after an interruption
+
+Run the same command again with the same profile and `--run-id`. Every stage keeps a state file per shard under `data_root/registry/state/<stage>/`, written after its outputs; a rerun skips each shard whose stage hash, input digest and listed files still match and prints `resumed`, and redoes any shard without a state file (a half-written one). A changed profile value that a stage reads changes that stage's hash, so it and its dependants recompute; `runtime.resume: false` redoes everything. If a stage failed, fix the cause and rerun: the stages after it show `skipped` until it has finished. Two passes over one source at the same time are unsupported.
+
+## Expected outputs under `data_root`
+
+| Mode | Outputs | Check |
+| --- | --- | --- |
+| `score` | `registry/state/decode/`, `decode_index/`, `gpu_pass/`, `concepts/`, `concept_text/`, `concept_stats/`, `concept_scores/`, `concept_health/`, `dedup_center/`, `dedup_pairs/`, `dedup_recall/`, `dedup_clusters/`, `flags/`, `dedup_rep/` (one JSON per shard), and the shard data they list | one output line per stage; `dedup_clusters` and `dedup_rep` stay `not_run` until the near-duplicate thresholds are fitted |
+| `route` | `registry/state/router/`, `vlm_calls/` | `S6 router: done`, `S7 vlm: done` (a stop for budget, key or backend shows `not_run: stopped: ...` and the next run continues) |
+| `decide` | `registry/state/decisions/`, `exports/latest.json` and the manifest it names (`relative_path`, `remove`, `tags`) | `S8 decisions` and `S9 export` lines; the manifest is the truth, folders are views |
+| `review-export` | `review/<run id>/batch-<n>.parquet` and `.png` or `.jpg` sheets | the line names the batch files written |
+| `review-import` | the `agent_reviews` table | the line counts verdict files and new rows |
+| any | `registry/storage/<run id>/<process id>.json` (storage probe record) | |
+
+The command never moves, copies or deletes an image; only the apply script does, and only with `--execute`.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | every stage `done` or `resumed` |
+| 1 | refused before any work: profile, a sentinel the mode reads (key paths listed), a stage's settings, storage, a missing stage library; no stage ran and no image or table was touched (opening the storage may have written its run record under `registry/storage/`) |
+| 2 | bad command line (unknown mode, missing argument, `apply`) |
+| 3 | a stage failed; the stages that needed it are `skipped`; committed shards stay and a rerun resumes |
+| 4 | no failure, but a `not_run` is present: a stage or a filter without its fitted value, or a stop for budget; the output says why |
+
+A failure outranks `not_run`. `fit` is passed through unchanged: its exit 0 stays 0 (a `not_run` experiment is one of its own result lines) and its refusal (2) is reported as 1.
