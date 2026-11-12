@@ -259,11 +259,14 @@ def test_t008c_a_missing_key_is_refused(root: Path, dotted: str, text: str) -> N
 def test_t008c_the_onnx_block_belongs_to_the_detector_adapter_only(root: Path) -> None:
     values = _values(root)
     values["models"]["freepik-nsfw"]["onnx"] = {"provider": "cpu", "intra_op_threads": 1}
-    with pytest.raises(GpuPassConfigError, match="onnx is required by the adapter onnx_detector and refused"):
+    with pytest.raises(
+        GpuPassConfigError,
+        match="onnx is required by the adapters onnx_detector, onnx_text_detector and refused",
+    ):
         GpuPassSettings.from_values(values)
     values = _values(root)
     del values["models"][DET]["onnx"]
-    with pytest.raises(GpuPassConfigError, match="onnx is required by the adapter onnx_detector"):
+    with pytest.raises(GpuPassConfigError, match="onnx is required by the adapters onnx_detector"):
         GpuPassSettings.from_values(values)
 
 

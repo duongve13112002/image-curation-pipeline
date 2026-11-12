@@ -1,5 +1,41 @@
 # T-008b: optional text-area signal in S2c
 
+## Step 0 (approach scout, read-only)
+
+- **Unknowns:** (1) exact ONNX tensor names, dynamic axes and resize rule of the PP-OCRv6 detectors (not loadable in this role; the adapter must read them at load and refuse a mismatch); (2) the licences of the candidate text-box datasets; (3) whether `paddleocr` with `engine=onnxruntime` needs `paddlepaddle` (the docs do not say); (4) whether the 640 px thumbnail (`thumb_long_side`) keeps enough text for detection; (5) which ground truth carries a `text_heavy` label.
+- **Questions for the PM (none block the scout; defaults taken, logged for review):** Q1 may the developer install `paddleocr` into `.venv` once, only for the parity run, then remove it? Default: no; parity uses the PaddleX source read plus a synthetic-graph test. Q2 name of the profile key: default is the head `gpu_pass.heads.text_area_ratio` plus `filters.text_heavy.signal` (section Approach 4), not `filters.text_area.*`.
+- **Plan and finish line:** read the S2c code path, the ORT adapter, the S5 flag path and the candidate repositories; write the Approach, the evidence table and the ranked recommendation here; done when this file holds them and no other tracked file changed.
+
+## Step 0 (build, 2026-11-12, awaiting PM approval; no runtime file edited yet)
+
+Read so far (source-verified, this worktree at a78fd54): `gpu_pass/settings.py`, `shard.py`, `stagehash.py`, `preprocess.py`, `adapters/__init__.py`, `adapters/onnx_detector.py`, `flags/filters.py`, `flags/settings.py`, `flags/inputs.py`, grep of `profile/{enums,model,rules}.py` and the two example profiles. Experiment (CPU ORT 1.31.1, `.tmp/T-008b/introspect.py`, nothing else run): all three tiers load on `CPUExecutionProvider`; input `x` float `[dyn, 3, dyn, dyn]`; output `fetch_name_0` float `[dyn, 1, dyn, dyn]`; `custom_metadata_map` is empty, producer empty (so, unlike NudeNet, the file says nothing about itself: identity rests on registry repository, revision and sha256 only). `inference.yml` (all tiers): `PostProcess` `thresh` 0.2, `box_thresh` 0.4 (tiny) or 0.45 (small, medium), `unclip_ratio` 1.4, `max_candidates` 3000; `PreProcess`: `DecodeImage img_mode: BGR`, `DetResizeForTest: null`, `NormalizeImage` mean 0.485/0.456/0.406, std 0.229/0.224/0.225, scale 1/255, order hwc, then CHW. `cv2` 5.0.0 from `opencv-python-headless==5.0.0.93`; `onnx` 1.23.2 is a tooling dependency (test graphs).
+
+**1. Unknowns and failure modes**
+- **U1 (blocks the example profile values, not the code):** `DetResizeForTest` is `null` in every yml, so `limit_side_len`, `limit_type`, `max_side_limit` are not in the artifact; they are defaults in the PaddleX source, and the scout read release 3.3, not the release the v6 card names. I have no network, so I cannot re-read it. Without it the resize values and the parity test (scout section 6b) would be guesses.
+- U2: the files are BGR-trained (`img_mode: BGR`); `prepare()` yields RGB. A missed swap silently lowers the fraction. Needs a registry `channel_order` and a test (a red-channel-only image must differ between orders).
+- U3: `onnx_detector` stacks a batch; images now have different shapes, so the adapter must group by shape. `Prefetcher` and `_run_batches` pass lists of arrays already, so no change there, but a one-image-per-shape stream means batch size 1 in practice.
+- U4: `shard._score_row` falls through to `nsfw_level` for any unknown slot, and `_check_output` expects one column per label: both need an explicit `text_area_ratio` branch or the new head would write an `nsfw_level` row (silent wrong data).
+- U5: unclip without pyclipper: the DB rule offsets a polygon by `area*ratio/perimeter` with round joins; with `cv2` only I will grow the `minAreaRect` by that distance on every side (square corners). It is a documented deviation, and the fit absorbs a monotone bias; the parity test (U1) bounds it.
+- U6: hooks and CI read the profile: new keys touch `profile/model.py`, `rules.py`, `contracts/schemas/profile.v0.schema.json` (generated, drift check), `tests/profile/*` digest pins and the config-key sweep; every example profile must stay valid.
+- U7: GPU arena growth per distinct input shape (scout risk b). Not measurable on CPU; I will not add a bucket list now (no evidence it is needed), the no-padding mode rounds each side to a multiple of 32 only; arena behaviour is recorded as a GPU-smoke item.
+
+**2. Questions (ranked; Q2-Q5 defaults were accepted and, with the example choices, confirmed by the user in decision 167)**
+1. **U1:** may I make one raw read of the PaddleX source (`processors.py` and the text-detection predictor defaults) for the release named on the v6 card, through WebFetch, to take `limit_side_len`, `limit_type`, `max_side_limit`, and write the parity test against it? Default if you say no: the profile keeps the three keys in the registry with test-only values in the tests, the example profiles ship the PM-supplied values (please give them, with the source line), and the parity test is `not_run`.
+2. A disabled text head with `filters.text_heavy.enabled: true`: default is S5 `not_run` ("no `text_area_ratio` scores"), like `watermark`, not a profile refusal (the scout wrote a refusal; that would make the "artifact not downloaded" profile invalid). `signal` is refused only when it is not a signal S5 can read.
+3. `filters.text_heavy.signal` enum today is the single protocol name `text_area_ratio` (a tuple `TEXT_SIGNALS`, extendable when the probe or VLM option is built); it names what S2 writes, not a deployment choice. Default: yes.
+4. `filters.text_heavy.threshold` kind changes from `number` to a cut in (0, 1] (a fraction; 0 would flag every image). Default: yes.
+5. `CODE_VERSION` stays `gpu_pass.v1` (the new column is additive and only exists when the head is on; enabling the head already changes the hash). Default: yes.
+
+**3. Plan (one owner per file; two task-file lines per step under `## Steps`)**
+1. `profile/enums.py`, `model.py`, `rules.py`: adapter `onnx_text_detector`, resize `multiple_of`, `input.{multiple_of, limit_side_len, limit_type, max_side_limit, channel_order}` (only with that resize), `models.<id>.postprocess` (`binarize_thresh`, `box_thresh`, `unclip_ratio`, `min_box_side`, `max_candidates`, `area_mode`; only with the adapter), head `text_area_ratio`, `filters.text_heavy.signal` and the threshold range; regenerate `profile.v0`.
+2. `gpu_pass/settings.py` (`InputSpec`, `PostprocessSpec`, slot `text_area_ratio`, refusals, `identity()` adds `input` extras and `postprocess` only when set), `preprocess.py` (`multiple_of`: scale so the long side meets the limit rule, round each side to a multiple of 32, no padding; BGR swap before normalisation), `stagehash.py` (`onnx_text_detector`: `onnxruntime`, `onnxruntime-gpu`, `opencv-python-headless`).
+3. `adapters/_onnx_runtime.py` (the provider block extracted from `onnx_detector`, which then uses it; its own tests must stay green), `adapters/onnx_text_detector.py` (load-time graph checks, group by shape, map -> fraction, `bad_output` for non-finite, range check [0, 1]), `adapters/__init__.py` registration, `shard.py` text branch.
+4. `flags/settings.py` + `filters.py`: `signal`, `_text_heavy` (reads the named column; `fit_from_gt` stays `not_run`; flag when value >= cut; action `actions.text_heavy`), `NO_MODEL` loses `text_heavy`, `screenshot_document` stays validated and unused (recorded).
+5. Example profiles (`configs/curation.example.yaml`: head `enabled: true`, `ppocrv6-small-det` marked as an example pending the experiment, plus tiny and medium entries; `curation.dev.example.yaml` overrides), docs S2, S5, `docs/model-storage.md`, `contracts/README.md` line.
+6. Tests: `tests/gpu_pass/test_t008b_*.py` (synthetic-graph double, real-file CPU checks skipped when `models/` is absent: graph facts, text vs plain fraction per tier, Hypothesis `ci` for resize and area), settings override and refusal rows, hash tests (disabled head writes no column and changes the hash; each postprocess key changes it), `tests/flags` (not_run on sentinel, flag in an overlay, action override), profile tests. Then 3 to 10 mutants on a scratch copy, lint, mypy, schema drift, each tree run separately with `-n 2` through `test_slot.py`.
+
+**Finish line:** the Done check of the brief; plus the audit table below filled; `not_run`: the dev-GPU smoke, the deciding experiment, the T-022 fit (input it needs: the `scores` rows `signal=text_area_ratio` plus a gold `text_heavy` label per image and the `signal` name in the overlay), the S7 VLM option (interface recorded only, no code).
+
 ## Task brief
 
 - **Task name:** T-008b (decision 142): the text-area signal (`text_heavy` in S5) is optional and chosen in the profile: PaddleOCR text detection by default, an embedding probe or the VLM as options ([docs/stages/S2-gpu-pass.md](../../docs/stages/S2-gpu-pass.md) S2c, [docs/stages/S5-soft-flags.md](../../docs/stages/S5-soft-flags.md)). R-IDs: R-003, R-035.
@@ -16,34 +52,207 @@
 
 ### Research required before code
 
-To be listed in the brief after the approach scout.
+The developer (Sonnet) reads or runs, in this order, and records each in `docs/note/` (the PM files the notes from the draft list below):
+
+1. Download the chosen PP-OCRv6 `inference.onnx` (the PM downloads, pinned by repository, commit, file, size, sha256 below; re-read the hashes from the primary source, they came through a summarising fetch) and `inference.yml`; load it with `onnxruntime` on CPU and print the input and output names, types, shapes and dynamic axes plus `custom_metadata_map`; `source-verified` or `experiment`.
+2. Read the installed `onnxruntime` 1.31.1 behaviour for a dynamic-shape input with the CUDA provider (arena growth per new shape; whether `enable_mem_pattern` or `arena_extend_strategy` matter): `.venv\Lib\site-packages\onnxruntime`, source-verified. Decide the shape policy (a small set of buckets, below) with that evidence.
+3. Re-read the DB post-processing (`DBPostProcess`, `DetResizeForTest`) in the PaddleX release the v6 model card names, not only release 3.3; confirm `limit_side_len`, `limit_type`, `thresh`, `box_thresh`, `unclip_ratio`, `max_side_limit` from the shipped `inference.yml`.
+4. Licence of each text-box dataset used for the fit (COCO-Text, TextOCR, ICDAR2019 ArT): read the licence text on the primary page before any download; none is verified yet.
+5. Ground-truth availability: whether the user's `dataset/` has a `text_heavy` or `screenshot_document` folder (PM question); without it the fit needs a silver label set and the report says so (R-007).
+6. VLM option only if chosen: `docs/stages/S7-vlm.md` and `contracts/vlm-request.md`, read before any prompt.
 
 ### Configuration impact
 
-To be completed in Step 0.
+Draft (the developer completes it in Step 0 of the build, after the PM's answers):
+
+- **New operational values:** the head `gpu_pass.heads.text_area_ratio` (`enabled`, `model`); registry entries `models.<id>` for the detector (repository, revision, file, size, sha256, `onnx.provider`, `onnx.intra_op_threads`, `vram_gb`, `input` block with a new resize `multiple_of`, `postprocess` block: `binarize_thresh`, `box_thresh`, `unclip_ratio`, `limit_side_len`, `limit_type`, `max_side_limit`, `min_box_side`, `area_mode`); S5 `filters.text_heavy.signal` (enum) and `threshold` (`fit_from_gt` until T-022 fits it, per signal); probe option: `models.<id>` with adapter `embedding_probe` and a fitted weight file; VLM option: an S7 task key, not S2c.
+- **Validated by:** `src/curation/gpu_pass/settings.py` (new slot and adapter rows), `src/curation/flags/settings.py` (`text_heavy` kinds), `profile/model.py`; refusals for a missing key, a sentinel in a post-processing key, a non-multiple of 32, `signal` not matching an enabled head.
+- **Retained literals expected:** the DB 32-pixel stride (artifact-bound, read from the model's own sides check), the probability range [0, 1] of the map (protocol-bound), ONNX provider name map (protocol-bound, existing). Every post-processing number is a registry value copied from the artifact's `inference.yml`, never a code constant.
+- **Hardcoding to avoid:** a typed `text_heavy` threshold; a model path inferred from a filename; a fixed resize limit; a `Literal` that pins the detector.
+
+## Approach (scout result, 2026-11-12)
+
+Facts about this repository come from reading the code (source-verified); facts about the models come from the sources in the evidence table; nothing was loaded or run.
+
+### 1. Detector candidates
+
+| Candidate | Repository / files / size | Licence | Runtime | Faithful on ORT? | Verdict |
+|---|---|---|---|---|---|
+| **PP-OCRv6 det, tiny / small / medium (official ONNX)** | `PaddlePaddle/PP-OCRv6_{tiny,small,medium}_det_onnx`; `inference.onnx` 1.78 / 9.88 / 62.0 MB plus `inference.yml` (revisions and sha256 in the evidence table) | Apache-2.0 | onnxruntime 1.31.1 (already in both profiles); no PaddlePaddle | Yes by construction: exported by the model's authors; proof still required (section 6) | **Default**; the tier is chosen by the experiment |
+| PP-OCRv5 mobile / server det | `PaddlePaddle/PP-OCRv5_{mobile,server}_det` | Apache-2.0 | Paddle format only (needs PaddlePaddle or a conversion) | Only through a third-party conversion (`monkt/paddleocr-onnx`, `SWHL/RapidOCR`, `ilaylow/...`): no faithfulness proof | Rejected: v6 has an official ONNX |
+| PaddleOCR + PaddlePaddle runtime | `paddlepaddle` / `paddlepaddle-gpu` wheels | Apache-2.0 | a second deep-learning runtime next to torch and ORT, per-OS CUDA wheels, CPU and GPU profiles diverge further | n/a | Rejected: heavy new dependency for no extra fidelity |
+| docTR / OnnxTR DB MobileNetV3 | `Felix92/onnxtr-db-mobilenet-v3-large`, about 16 MB | Apache-2.0 | ORT | Community export | Fallback only, if v6 fails the experiment |
+
+- **Input:** float32 `(N, 3, H, W)`, RGB or BGR and the mean/std per the shipped `inference.yml` (the adapter checks the channel order with a parity test, section 6), `H` and `W` multiples of 32 (DB stride). **Output:** `(N, 1, H, W)` probability map in [0, 1] (the adapter checks rank 4, one channel, float, values in [0, 1] and refuses otherwise, like `class_maxima`). Exact tensor names and dynamic axes: Research item 1 (read at load, not hard-coded).
+- **Per-image text-area fraction.** The input is the S2 working thumbnail (`thumb_long_side`, start 640) so there is no second decode. Resize the thumbnail without padding so that both sides are the nearest multiple of 32 (PaddleX `DetResizeForTest` shape, parameters from the registry). Compute on the probability map `p` (numpy plus `cv2`, both already in `requirements-base.txt`; pyclipper and shapely are not installed and are not needed):
+  - `area_mode: map` (cheap): `mean(p > binarize_thresh)` over the whole map. The map is a shrunken kernel (DB shrinks text), so it under-estimates the area by a roughly constant factor; the S5 cut point is fitted per signal, so a monotone bias is absorbed.
+  - `area_mode: boxes`: `cv2.findContours` on the binary map, `cv2.minAreaRect`, drop boxes with a side below `min_box_side` or a mean `p` below `box_thresh`, dilate each by `unclip_distance = area * unclip_ratio / perimeter` (the DB rule, done with `cv2` instead of pyclipper), rasterise the union with `cv2.fillPoly` into one mask, fraction = mask area / map area. Union, not a sum, so overlaps are not double counted.
+  - Both modes write one float per image in [0, 1]; the mode is a registry value, and the experiment compares them. Detection gives area, never content (R-032): the text is never recognised or read.
+- **Cost (estimates, not measured):** the v6 pages report end-to-end latency per tier in an in-house benchmark; no VRAM figure is published, so VRAM is `not_run` until the dev-GPU smoke. At 640 px on an 8 GB GPU the tiny and small tiers are far below one gigabyte of weights; the CUDA arena is outside the VRAM budget check as for NudeNet (`onnx_detector` docstring), so `models.<id>.vram_gb` is a packing declaration only. The pass-level `nvidia-smi` baseline check is the evidence (AGENTS.md section 8). CPU run is supported (the adapter takes `onnx.provider: cpu`).
+- **Windows and Linux:** ORT and `cv2` run on both; the CUDA DLL preload path of `onnx_detector` (`ort.preload_dlls()`) is reused unchanged.
+- **Risks:** (a) thumbnails at 640 px lose small text, which lowers recall for small captions but not for the large-text pages (screenshots, documents) that `text_heavy` targets: the experiment includes `thumb_long_side` as a variable; (b) dynamic shapes grow the CUDA arena per new shape: bucket the resize target to a small set of shapes (below).
+
+### 2. Alternatives (profile options)
+
+- **Embedding probe** (`method` = probe): a linear probe (logistic regression) on the main image embedding S2 already computes (provisional SigLIP 2, final choice from T-020). Cost: no new model, no extra pass, tiny CPU compute. Needs: labelled images (text-heavy yes/no) from the gold `dataset/` or a silver set, a fitted weight vector stored as a small artifact bound to one embedding model and revision (`(model, revision)` in its identity; a changed embedding invalidates it), calibration on held-out data. Output is a probability `text_heavy_p`, not an area; it cannot give "how much of the picture is text" and is not comparable to the detector's fraction, hence a separate signal name. Fitting it is a T-022-style experiment and depends on T-020's embedding decision; if there is no labelled text class, it cannot ship.
+- **VLM** (`method` = vlm): not an S2c head. It belongs to S7 as a verifier on the uncertain band only (R-006, `docs/rules/VLM_VERIFIER_RULES.md`: thinking off, `score_first_token` with logprobs else `structured_answer`, calibrated, a `prompt_id` that is new on any change, under `budget_calls`, remainder to review). Prompt shape: Yes/No ("does this image mainly consist of text, such as a document, a screenshot of text or a poster?") with the answer-letter logprobs; cost is one VLM call per image in the band, i.e. the most expensive and the only one that spends S7 budget. It cannot run on every image (call budget), so it needs a cheap first-stage signal anyway: the detector or the probe. Treat it as a refiner of a detector-flagged band, not as a stand-alone signal, and record that in S7 before any prompt is written.
+
+### 3. How the signal enters the pipeline
+
+- **S2c (`src/curation/gpu_pass/`):** new slot `text_area_ratio` in `HEAD_SLOTS`/`SLOT_ORDER`/`SLOT_ADAPTERS` (`settings.py`, `adapters/__init__.py`), a new adapter `adapters/onnx_text_detector.py` (class `OnnxTextDetectorAdapter`, adapter name `onnx_text_detector`). `onnx_detector` is not reusable as is: it reads YOLO `names`/`imgsz` metadata, expects `(batch, 4 + classes, candidates)` and takes the class maximum. The new adapter reuses its provider logic (provider-name map, `preload_dlls`, the "requested provider must be the one running" check, `peak_vram_mb` None); extract that block to a small shared helper in the adapters package rather than copy it. `labels` is a single column, `("text_area_ratio",)`. `run` returns `(batch, 1)`; the post-processing above runs in `run` on the CPU, per image (the maps differ in size when sides differ; same-shape images are batched).
+- **Preprocess (`preprocess.py`):** a fifth resize mode `multiple_of` driven by registry values (`multiple_of: 32`, `limit_side_len`, `limit_type`, `max_side_limit`), no padding, so every image keeps its aspect ratio. To bound ORT's per-shape arena, round the long side to a registry-given bucket list; the adapter feeds each bucket as one batch. The `InputSpec` validation (`settings.py`) gains the mode and its keys with refusals.
+- **Stage hash:** `ModelSpec.identity()` already feeds the single S2 hash, so the registry entry (repository, revision, file, sha256, `postprocess` block, `area_mode`, input spec) changes the hash when any of them changes; add `postprocess` to `identity()` and add the adapter's library versions (`onnxruntime`, `opencv`) in `stagehash.py` beside the existing adapters. Enabling or disabling the head changes the hash (the head set is already part of it, to be confirmed by a test).
+- **Scores table:** `text_area_ratio` is already named in `contracts/README.md` as "later (T-008b)"; the column becomes real, float in [0, 1], null when the head is off or the image is dropped as `bad_output`; `shard.py` `_score_rows` and the detector-signal checks (`DETECTOR_SIGNALS`, `_check_detector_classes`) must treat the new slot as a scalar head, not a class-maxima detector.
+- **S5 (`src/curation/flags/`):** today `filters.py` `NO_MODEL` forces `text_heavy` to `not_run`. Remove it from `NO_MODEL` and add `_text_heavy` modelled on `_watermark`: read the column named by `filters.text_heavy.signal`; a `fit_from_*` threshold gives `not_run` with the key (R-004); level `text_heavy` when the value reaches `threshold`, action from `actions.text_heavy` (default `flag`, R-003: soft, never hard); `screenshot_document` keeps its own action key but stays `not_run` until an `image_type` head exists (phase 2): the scout recommends not wiring it to the text signal, since area alone cannot tell a screenshot from a poster (R-001 recall, R-032). Settings validation in `flags/settings.py` `_KINDS` gets `signal` (enum `text_area_ratio | text_probe_p | vlm_text_p`) and the existing `threshold` ("number" or sentinel); `profile/model.py` rejects a `signal` whose head is not enabled.
+- **Profile keys (proposal; the brief allowed a better name than `filters.text_area.method`):** the method is the model in the head, not a filter property, so no `filters.text_area.method`:
+  - `gpu_pass.heads.text_area_ratio: {enabled: true, model: ppocrv6-small-det}` in the main example (decision 142: the default is PaddleOCR detection); a profile without the downloaded artifact sets `enabled: false` and S5 reports `text_heavy` as `not_run`. Tier `small` is the example's default, confirmed by the user (decision 167); the deciding experiment may still change it.
+  - `gpu_pass.models.ppocrv6-small-det: {adapter: onnx_text_detector, repository, revision, files, size, sha256, platform: any, onnx: {provider, intra_op_threads}, vram_gb, input: {resize: multiple_of, multiple_of: 32, limit_side_len, limit_type, max_side_limit, mean, std, resample, channel_order}, postprocess: {binarize_thresh, box_thresh, unclip_ratio, min_box_side, area_mode}}`.
+  - `filters.text_heavy: {enabled, signal: text_area_ratio, threshold: fit_from_gt, actions: {...}}`.
+  - Probe option: `gpu_pass.models.<id>.adapter: embedding_probe` (a post-S2 head on stored embeddings, not a model pass) with `signal: text_probe_p`. VLM option: `s7` task key, out of this task.
+- **`fit_from_*` sentinels and T-022:** `threshold: fit_from_gt` stays a sentinel until the fit mode (T-022, `python -m curation.fit`, the `fit_*` functions, evidence report with data, metric, confidence interval and chosen value, written to `fit.evidence_root`) fits it from the labelled `text_heavy` set; T-022 needs a new fit function `fit_text_heavy` consuming the `text_area_ratio` column and the label, recall-first (R-001: the cut point is the highest value that keeps the target recall of images that must not be flagged wrongly: the fit chooses the point from the ground-truth recall target in `decision`, never typed). The detector's own `binarize_thresh`, `box_thresh` and `unclip_ratio` are artifact-bound values copied from `inference.yml`; the experiment may tune them only through a profile override with its own evidence report. The fitted overlay records the signal name, so a changed `signal` makes the fitted threshold invalid and S5 returns `not_run`.
+
+### 4. Ranked recommendation
+
+1. **PP-OCRv6 official ONNX detector (default, tier by experiment) with the new `onnx_text_detector` adapter.** Reasons: official export, Apache-2.0, ORT already pinned, no PaddlePaddle, an area (not content) output by design (R-032), CPU and GPU, tiny weights, one S2c pass over the existing thumbnail, matches decision 142.
+2. **Linear probe on the main embedding.** Reasons: no extra model or pass; weakness: needs labels, bound to the embedding choice (T-020), gives a probability rather than an area.
+3. **VLM refiner in S7 on the detector-flagged band.** Reasons: most expensive, spends the S7 budget, only meaningful after a cheap first stage.
+
+### 5. Deciding experiment (decision 161: experiment, not assumption)
+
+Compare rank 1 (tiers tiny, small, medium; `area_mode` map and boxes) with rank 2, same images, same labels, criteria declared before the run and committed with the evidence report:
+
+- **Data:** the user's `dataset/` text-heavy and non-text folders if present (gold, R-007); otherwise public text-box sets after a licence check (COCO-Text, TextOCR or ICDAR2019 ArT for positives; images without text boxes from the same collections as negatives), labelled as silver; never score on labels the same model produced. Split by content so the probe is scored on held-out images.
+- **Metric:** area under the precision-recall curve for "text-heavy" and recall at the recall target of `decision` (R-001), each with a Wilson interval (T-022's closed forms); rank agreement (Spearman) of the detector's fraction against the ground-truth box-area fraction where boxes exist.
+- **Decision rule:** the detector stays the default unless the probe is better with a non-overlapping interval at the same recall target; a tier is chosen as the smallest whose interval overlaps the best one's. Report also latency per image on CPU and on the GPU, plus VRAM before, during and after (`nvidia-smi` baseline rule, S07).
+- **Run:** CPU tests in the default suite; the real-model run is a dev-GPU smoke with the PM's authorisation (`gpu-live-run` skill).
+
+### 6. Faithfulness proof for the ONNX path
+
+(a) Load-time checks in the adapter (input rank 4 and three channels, one output of rank 4 with one channel, values in [0, 1], sides multiple of 32, repository and sha256 equal to the registry); (b) a parity test against the published reference: the PaddleX `DetResizeForTest` and `DBPostProcess` code of the release the model card names, re-implemented with numpy and `cv2` and compared on a few real images with a Dice or IoU target declared before the run; (c) optionally, only if the PM allows installing `paddleocr` into `.venv` for one run, `TextDetection(engine="onnxruntime")` as the reference; (d) CPU tests use a synthetic ONNX graph (a labelled test double) that outputs a known probability map, so the post-processing and the S2/S5 path are tested without a model; this double proves plumbing only, not the model.
+
+### 7. Files a developer would touch
+
+`src/curation/gpu_pass/adapters/onnx_text_detector.py` (new), a shared provider helper in the adapters package, `adapters/__init__.py`, `settings.py` (slot, `InputSpec` mode, `postprocess` block, model rules), `preprocess.py`, `stagehash.py`, `shard.py`; `src/curation/flags/filters.py` and `settings.py`; `src/curation/profile/model.py` and `enums.py`; `src/curation/fit/` (a `fit_text_heavy` function, T-022 coordination); `configs/curation.example.yaml` and the dev profile (model entry, head, `text_heavy.signal`); `docs/stages/S2-gpu-pass.md`, `S5-soft-flags.md`, `docs/model-storage.md`, `contracts/README.md`; `tests/` as below; model manifest entry under `models/` is downloaded by the PM.
+
+### 8. Test plan
+
+- Settings: override and refusal rows for each new key (missing field, sentinel in `postprocess`, side not a multiple of 32, unknown `area_mode`, `signal` with its head disabled, `threshold` sentinel).
+- Adapter: synthetic-graph double (rank, range, channel, bucket handling), a provider test that refuses a silent CPU fallback (reuse the `onnx_detector` pattern), `bad_output` for NaN maps.
+- Post-processing: `area_mode: map` and `boxes` on hand-made probability maps with known area (empty map 0, full map 1, two overlapping boxes counted once); Hypothesis property tests (derandomized `ci` profile): the fraction lies in [0, 1], is monotone in the map (raising a pixel never lowers it) and invariant to image order in a batch.
+- Stage hash: a change of any `postprocess` value, the model revision or `area_mode` changes the S2 hash; shard resume unchanged.
+- S5: `not_run` while the threshold is a sentinel, `flag` above it, none below, the action override, `screenshot_document` still `not_run`.
+- Mutation: the implementer mutates the changed lines (about 3 to 10), e.g. the `>` in the binarisation, the union versus sum, the clip to 1.
+- Real model: dev-GPU smoke `not_run` until authorised; VRAM baseline recorded.
+
+### 9. Draft `docs/note/` entries (the PM files them; class per the evidence table)
+
+N-A PP-OCRv6 det ONNX repositories (documented / source-verified); N-B PP-OCRv6 benchmark and latencies (documented, in-house); N-C PP-OCRv5 model list and Paddle-only repos (documented); N-D community ONNX conversions (assumption: no faithfulness proof); N-E PaddleX `DetResizeForTest` and `DBPostProcess` (source-verified, release 3.3, re-read for the release named on the v6 card); N-F PaddleOCR inference-engine doc (documented; the `paddlepaddle` requirement for `engine=onnxruntime` is open); N-G PaddleOCR licence Apache-2.0 (source-verified); N-H candidate text-box datasets (documented sizes, licences unverified); N-I ORT dynamic-shape behaviour (to read in the installed 1.31.1).
 
 ## Completion report
 
-- **Work completed:**
-- **Result and evidence:**
-- **Important changes and reasons:**
-- **Problems, risks and remaining work:**
+- **Work completed:** the approach scout only; no runtime code, no model loaded, nothing downloaded or installed.
+- **Result and evidence:** the Approach section above; the evidence table below; models are described from web pages (summaries), the repository facts from the code read in this worktree.
+- **Important changes and reasons:** this file only.
+- **Problems, risks and remaining work:** items under Step 0 (unknowns); the hashes and sizes of the v6 files came through a summarising fetch and must be re-read on download; the `fit_text_heavy` function needs T-022's coordination; thumbnails at 640 px may hurt small-text recall (experiment variable).
 
 ### Research evidence
 
 | Question | Source (URL or file plus version, commit or tag) | Read raw or summary | Finding | Class: documented / source-verified / experiment / assumption |
 |---|---|---|---|---|
-|  |  |  |  |  |
+| Does a PP-OCRv6 detector exist as an official ONNX? | `https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx` and the `tiny` and `medium` equivalents (file lists, model JSON, commit SHAs) | summary (fetch tool), not raw | Yes: `inference.onnx` 1.78 MB (tiny), 9.88 MB (small), 62.0 MB (medium) plus `inference.yml`; small yml: `thresh` 0.2, `box_thresh` 0.45, `unclip_ratio` 1.4; Apache-2.0 | source-verified (hashes and sizes must be re-read raw on download) |
+| v6 accuracy and latency | `https://www.paddleocr.ai/latest/en/version3.x/algorithm/PP-OCRv6/PP-OCRv6.html` and the HF README | summary | in-house Hmean and end-to-end latencies only; no VRAM and no detection-only number; not re-derived | documented |
+| What older official detectors exist | `https://www.paddleocr.ai/latest/en/version3.x/model_list.html`, `https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det` and `..._server_det` | summary | v5 repos are Paddle format only | documented / source-verified |
+| Community ONNX conversions | `monkt/paddleocr-onnx`, `ilaylow/PP_OCRv5_mobile_onnx`, `SWHL/RapidOCR`, `Felix92/onnxtr-db-mobilenet-v3-large` | summary | exist; no faithfulness proof; docTR one about 16 MB, Apache-2.0 | documented; faithfulness is assumption |
+| DB pre/post-processing | `https://raw.githubusercontent.com/PaddlePaddle/PaddleX/release/3.3/paddlex/inference/models/text_detection/processors.py` | raw | resize to multiples of 32 with `limit_side_len`/`limit_type`/`max_side_limit`; binarise `p > thresh`; contours; min-rect; box score; `box_thresh`; unclip by `area * ratio / length` with pyclipper; rescale | source-verified (release 3.3, not 3.7) |
+| Is `paddlepaddle` needed with `engine=onnxruntime`? | `https://www.paddleocr.ai/latest/en/version3.x/inference_deployment/local_inference/inference_engine.html` | summary | the page does not say | assumption (open) |
+| PaddleOCR licence | `https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/LICENSE` | raw | Apache-2.0 (decision 129 allows non-commercial licences anyway) | source-verified |
+| Candidate text-box datasets | COCO-Text (arXiv 1601.07140), TextOCR, ICDAR2019 ArT (arXiv 1909.07145) | summary | word or box annotations exist; licences not found | documented; licences unverified |
+| Why `onnx_detector` is not reusable; where S2c, S5 and the profile take a new signal | `src/curation/gpu_pass/adapters/onnx_detector.py`, `gpu_pass/settings.py`, `preprocess.py`, `stagehash.py`, `shard.py`, `flags/filters.py` (`NO_MODEL`, `_watermark`), `flags/settings.py`, `configs/curation.example.yaml` (lines 295 and 377), `contracts/README.md` (lines 26, 171) in this worktree at a78fd54 | raw | YOLO-only metadata and output shape; no dynamic-size resize mode; `text_heavy` is forced `not_run`; `text_area_ratio` is already named in the contract | source-verified |
+| Runtime installed in the project | `.venv` (`onnxruntime-gpu` 1.31.1, providers TensorRT/CUDA/CPU; `cv2` 5.0.0.93; numpy 2.4.6; pyclipper, shapely, scipy absent) and `requirements-*.txt` (CPU `onnxruntime==1.31.1`, GPU `onnxruntime-gpu==1.31.1`) | raw | the ORT path needs no new package; DB unclip must use `cv2` | source-verified |
+| Thumbnail size seen by the detector | `configs/curation.example.yaml` line 33 `thumb_long_side: fit_from_bench`, start 640 | raw | small text may vanish at 640 px | assumption (experiment variable) |
+| VLM verifier rules for a text question | `docs/rules/VLM_VERIFIER_RULES.md` (points 3, 7, 9) | raw | logprob first-token scoring or structured answer, `prompt_id`, `budget_calls`, remainder to review | source-verified |
+| Fit-mode conventions | `tasks/active/T-022-fit-mode.md` | raw | evidence report with data, metric, interval, chosen value; sentinels; overlay | source-verified |
+| (build) Resize defaults of the v6 detector names | PaddleX tag v3.7.2 (commit `ffb64904d23708863ff5b8da312a5cbd52a7f462`), `paddlex/inference/models/text_detection/predictor.py` lines 28-38, 56-59, 84, 96 | raw (curl; WebFetch only summarises) | `limit_side_len` 960, `limit_type` max, `max_side_limit` 4000 for the three v6 names (their yml has `DetResizeForTest: null`) | source-verified (the v6 card names no tag; latest tag used, PM approved) |
+| (build) Resize and post-process rule | same tag, `text_detection/processors.py` `resize_image_type0` lines 126-177, `DBPostProcess` lines 279-540 | raw | ratio by limit_type, `int()` truncation, cap by `max_side_limit`, `max(round(x/32)*32, 32)`; `min_size` 3, `box_type` quad, `score_mode` fast, `use_dilation` false; unclip `area*ratio/perimeter` with pyclipper (not installed: replaced by a grown min-area rectangle, a deviation) | source-verified |
+| (build) Graph facts of the three det ONNX files | `models/ppocrv6-{tiny,small,medium}-det/inference.onnx` in the main checkout, `onnxruntime` 1.31.1 CPU, `.tmp/T-008b/introspect.py` | experiment | input `x` float `[N,3,H,W]` dynamic, output `fetch_name_0` float `[N,1,H,W]`; empty metadata and producer; all load on `CPUExecutionProvider` | experiment |
+| (build) Text vs plain fraction per tier (CPU) | `tests/gpu_pass/test_t008b_real_detector.py` (`-m real_models`, `T008B_MODELS_DIR`), synthetic text image, white page, gradient | experiment | `map`: tiny 0.1425/0/0, small 0.1402/0/0.1160, medium 0.1509/0/0; `boxes`: tiny 0.3743, small 0.3628, medium 0.3859, plain 0 for all. Finding: small tier `map` mode scores a smooth gradient 0.116 (no box-score filter in `map`) | experiment (one synthetic image, no accuracy claim) |
+| (build) Libraries used | `.venv`: `opencv-python-headless==5.0.0.93` (`cv2` 5.0.0), `onnx` 1.23.2 (tests only), `onnxruntime` 1.31.1 | raw (`pip`/import) | no new package; no pyclipper or shapely | source-verified |
 
 ### Configuration audit
 
+Build audit (T-008b developer). Profile rows: override + refusal tests in `tests/profile/test_t008b_profile.py` (P), runtime settings in `tests/gpu_pass/test_t008b_text_signal.py` (G), adapter in `tests/gpu_pass/test_t008b_text_adapter.py` (A), S5 in `tests/flags/test_t008b_text_heavy.py` and `test_s5_settings.py` (F). Example: `configs/curation.example.yaml` (dev overrides: `curation.dev.example.yaml`).
+
 | Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
 |---|---|---|---|---|---|
-|  |  |  |  |  | Configurable / protocol-bound / artifact-bound / safety-bound / test-only / defect |
+| Text head on/off | `gpu_pass.heads.text_area_ratio.enabled` | bool, required | `true` | P off / "yes"; G disabled head writes no column and changes the stage hash | configurable |
+| Detector tier | `gpu_pass.heads.text_area_ratio.model` | must be a registry id (`models_in_registry`), required | `ppocrv6-small-det` (example choice confirmed by decision 167; the deciding experiment may change it) | P tiny, medium / "ghost"; G model re-pin changes the hash | configurable |
+| Model identity | `models.ppocrv6-{tiny,small,medium}-det.{adapter,source,repository,revision,files[]}` | registry schema; size and sha256 verified at load; one file | PM pins (revisions, sizes, sha256) | existing registry/modelstore suites; G refusal of a second file / non-onnx file | artifact-bound |
+| Resize rule | `...input.resize: multiple_of`, `input.size: null` | `multiple_of` allowed only for `onnx_text_detector` and the reverse; size must be null | `multiple_of` | P "none" / other adapter with `multiple_of`; G prepare tests | configurable |
+| Side multiple (DB stride) | `...input.multiple_of` | int > 0, <= `max_side_limit` | 32 | P 16 / 0, 64 over cap 32; G/Hypothesis resize | configurable (the 32 is a registry value, not a source constant) |
+| Resize limit | `...input.limit_side_len`, `limit_type`, `max_side_limit` | int > 0; enum `TEXT_LIMIT_TYPES`; required together | 960, `max`, 4000 (PaddleX v3.7.2 defaults, source-verified) | P 640, min, resize_long, 2000 / 0, "longest", 0; G resize rows | configurable |
+| Channel order | `...input.channel_order` | enum `bgr`/`rgb`, required | `bgr` (yml `img_mode: BGR`) | P rgb / "gbr"; G red-channel image differs per order | configurable |
+| Mean, std, resample | `...input.mean`, `input.std`, `input.resample` | mean and std required for the text detector; resample enum | ImageNet values, BILINEAR | P missing mean; G prepare values | configurable |
+| Binarisation cut | `...postprocess.binarize_thresh` | number in (0, 1), required | 0.2 (yml `thresh`) | P 0.3 / 0, 1, sentinel; A map-area property tests | configurable |
+| Box score cut | `...postprocess.box_thresh` | number in [0, 1], required | 0.4 / 0.45 per tier (yml) | P 0.6 / 1.5; A boxes below the cut dropped | configurable |
+| Unclip | `...postprocess.unclip_ratio` | number > 0, required | 1.4 | P 2.0 / 0; A larger ratio gives larger area | configurable |
+| Minimum box side | `...postprocess.min_box_side` | int/number > 0, required | 3 (PaddleX `min_size`) | P 5 / 0; A small boxes dropped | configurable |
+| Candidate cap | `...postprocess.max_candidates` | int >= 1, required | 3000 (yml) | P 1000 / 0; A cap | configurable |
+| Area mode | `...postprocess.area_mode` | enum `map`/`boxes`, required | `map` | P boxes / "poly"; A both modes | configurable |
+| Postprocess block presence | `models.<id>.postprocess` | required for `onnx_text_detector`, refused for other adapters | present on the three det entries | P add to nsfw / delete | configurable |
+| ORT provider, threads | `...onnx.provider`, `onnx.intra_op_threads` | shared onnx block rules (`cuda` needs `vram_gb` > 0; cpu may be 0) | `cpu`, 4 | P threads 8 / "tpu"; zero-vram rule test | configurable |
+| Batch and VRAM | `...batch_size`, `...vram_gb` | `fit_from_bench` sentinel or number | sentinel (dev: 0) | existing batch/vram suites, P zero-vram + cuda | configurable |
+| Precision | `...precision` | fp32 only for ONNX adapters | fp32 | P fp16 refused | artifact-bound |
+| S5 signal | `filters.text_heavy.signal` | enum `TEXT_HEAVY_SIGNALS` | `text_area_ratio` | P / F; refusal "text_probe_p", sentinel | protocol-bound (name of what S2 writes; extendable enum) |
+| S5 cut | `filters.text_heavy.threshold` | `fit_from_gt` sentinel or number in (0, 1] | `fit_from_gt` | F 0.3 / 1 override, refusals inf, 0, 1.5, -3; P same; S5 `not_run` while sentinel; flags by a fitted cut in a test overlay | configurable (R-004: fitted, never typed) |
+| S5 action | `filters.text_heavy.actions.text_heavy` | `flag`/`review`/`reject` | `flag` | P review; F action override | configurable |
+| Retained literal: score range [0, 1] check on the map | adapter | protocol of a probability map | n/a | A out-of-range output raises `ModelContractError` | protocol-bound |
+| Retained literal: one output channel, signal name `text_area_ratio` | adapter, `shard._score_row` | graph contract / scores table value | n/a | A wrong channel count refused | protocol-bound |
+| Retained literal: enums `TEXT_LIMIT_TYPES`, `CHANNEL_ORDERS`, `TEXT_AREA_MODES` | `profile/enums.py` | vocabularies of implemented behaviours | n/a | P refusals | protocol-bound |
+| Defect check | any single-value Literal or hidden default for a deployment choice | none found in the changed path | n/a | grep of changed files for numeric defaults; every key above is required with no fallback | (no defects) |
 
 ## Handoff
 
-- **Current status:**
-- **What was already done:**
-- **What the next agent must do:**
-- **What must not be repeated:**
+**Build handoff (T-008b developer, 2026-11-13; supersedes the scout text that stood here).**
+- **Current status:** build done and checked on CPU (see Checks under Steps); uncommitted in this worktree; PM commits. S2c has the `onnx_text_detector` adapter, the `multiple_of` no-padding resize, three registry entries, the head `text_area_ratio`, and the hash coverage; S5 has `text_heavy` (`not_run` while the cut is a sentinel, flags by a fitted cut). Docs: S2, S5, model-storage, contracts line.
+- **What was already done:** all of the above plus 10 targeted mutants (all killed after two added tests), lint, mypy, schema drift. Confirmed by the user (decision 167): Q2 (disabled head with `text_heavy` on gives `not_run`), Q3 (`signal` is the protocol name `text_area_ratio`), Q4 (cut in (0, 1]), Q5 (`CODE_VERSION` stays `gpu_pass.v1`, proven by the hash tests); example choices: tier `small`, `area_mode: map`, provider `cpu`, `limit_*` values of PaddleX v3.7.2 (the deciding experiment may still change tier and mode).
+- **What the next agent must do:** the deciding experiment (tier and `area_mode` on labelled data; `map` scored a smooth gradient 0.116 on the small tier, so decide with real thumbnails), the dev-GPU smoke (CUDA arena growth per distinct input shape, no bucket list yet), T-022 `fit_text_heavy` (inputs: `scores` rows `signal = text_area_ratio` of one model plus a gold `text_heavy` label per image; record the `signal` name with the value), S7 VLM option (interface only: the same `text_heavy` filter could name another signal through `filters.text_heavy.signal`; no code), the PM files the draft notes (PaddleX v3.7.2 source facts and graph facts, see the evidence table).
+- **What must not be repeated:** the PaddleX source read and the graph introspection (recorded above); typing a threshold; reading text; installing pyclipper (the unclip is a grown min-area rectangle, a recorded deviation); running the ground_truth tree with a long basetemp on Windows (264 > 259 characters).
+- **`not_run`:** dev-GPU smoke; deciding experiment; T-022 fit; S7 VLM option; parity against the PaddleX reference implementation (no paddleocr install, so the unclip deviation is unmeasured against it).
+- **Noticed, not done:** `inference.yml` is not hash-pinned (its numbers are copied into the registry); no shape bucket list for the CUDA arena; unclip deviation (rectangle growth, second min-size check after unclip dropped); `screenshot_document` still has no signal; the `map` mode has no box-score filter (a smooth gradient gives 0.116 on the small tier).
+
+## Steps (build, T-008b; PM approved Step 0 on 2026-11-12)
+
+- **Q1 research (done):** the v6 card names no PaddleX tag; used the latest tag v3.7.2 (commit `ffb64904d23708863ff5b8da312a5cbd52a7f462`), fetched RAW with curl to `.tmp/T-008b/src/` (WebFetch only summarises). Values for the three v6 names: `text_detection/predictor.py` lines 28-38 (v6 names are in `_TEXT_DET_MAX_LIMIT_MODELS`) and 56-59: `limit_side_len` 960, `limit_type` max (the yml has `DetResizeForTest: null`, so the defaults apply); `max_side_limit` 4000 (lines 84, 96); `processors.py` `resize_image_type0` lines 126-177 (ratio by limit_type, `int()` truncation, cap by max_side_limit, `max(round(x/32)*32, 32)`); `DBPostProcess` lines 279-540 (`min_size` 3, `box_type` quad, `score_mode` fast, `use_dilation` false, unclip = area*ratio/length with pyclipper JT_ROUND). Class: source-verified (raw file, tag v3.7.2).
+- **Steps 1-4 done (code):** enums, `profile/{model,rules,reads}.py` (head `text_area_ratio`, `input.{multiple_of,limit_side_len,limit_type,max_side_limit,channel_order}`, `postprocess`, `filters.text_heavy.signal`, threshold (0, 1]); `gpu_pass/{settings,preprocess,stagehash,shard}.py`; `adapters/_onnx_runtime.py` (shared provider block, `onnx_detector` uses it), `adapters/onnx_text_detector.py`; `profile.v0` regenerated; example and dev profiles; S5 `_text_heavy`.
+- **Tests written:** `tests/gpu_pass/test_t008b_{text_signal,text_adapter,real_detector}.py`. text_adapter: 24 passed, 1 skipped (this onnxruntime build offers CUDA). Real files on CPU (`-m real_models`, `T008B_MODELS_DIR`), fractions text / white page / gradient: `map` mode tiny 0.1425/0/0, small 0.1402/0/0.1160, medium 0.1509/0/0; `boxes` mode tiny 0.3743, small 0.3628, medium 0.3859, plain 0 for all. FINDING (experiment): the small tier's `map` mode scores a smooth gradient 0.116 (no box-score filter in `map`); ordering text > plain holds, the gap rule is required only against the white page.
+- **Next:** run the test sets (profile, flags, gpu_pass, sweeps), S5 tests, docs (S2, S5, model-storage, contracts line), mutants, lint, mypy, schema check, audit table, cleanup of `.tmp/T-008b/`. A background `tests/profile` run I started (PIDs 17976, 17428, 12000, 14056) had printed nothing after 10 minutes.
+
+- **Progress (context checkpoint):** tests/flags 213 passed (`-n 2`); tests/gpu_pass 635 passed, 14 skipped, 2 failed on old message/adapter-set assertions, since updated (`test_adapters.py` adapter-kind set, `test_t008c_nudenet.py` regex), rerun still needed; tests/profile run in the background (log `.tmp/T-008b/profile.log`, started PID 21877 wrapper; python PIDs 14312, 18848, 29348, 7532 plus xdist workers; an earlier hung `-n 2 -x` run was stopped by PID). Docs edited: S2, S5, model-storage, `contracts/README.md` (one line). Existing tests touched: `tests/flags/s5_helpers.py` (signal, `text` score), `test_s5_settings.py` (threshold range), `tests/gpu_pass/{gp_helpers,gp_doubles}.py`, `test_adapters.py`, `test_t008c_nudenet.py`. New tests: `tests/flags/test_t008b_text_heavy.py`. STILL TO DO: `tests/profile/test_t008b_profile.py`; sweeps (`test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest pins) via the profile tree; other trees importing changed modules (router, dedup, concepts, decision); lint (`ruff check src tests`, `ruff format --check src tests`, `python -m mypy`, schema `--check`); 3-10 mutants on a scratch copy; Configuration audit table; research table rows; cleanup `.tmp/T-008b/`; reply under 15 lines.
+
+- **Checks (this worktree, each tree separately, `-n 2` through `test_slot.py`):** `tests/gpu_pass` 637 passed, 14 skipped; `tests/flags` 213 passed; `tests/fit` 240 passed; `tests/router` 60 passed; `tests/stages` 164 passed; `tests/vlm` 298 passed, 1 skipped; `tests/embedding_eval` 591 passed, 1 skipped; `tests/profile/test_t008b_profile.py` 65 passed. `tests/ground_truth` first run: 35 failed, 20 errors, all `StorageKeyError ... 264 characters, over the Windows limit of 259` (my basetemp path was too long, not a code defect); rerun with a short basetemp recorded below. Full `tests/profile` tree: see below.
+- **Lint (CI commands, worktree root):** `ruff check src tests`: "All checks passed!"; `ruff format --check src tests`: "404 files already formatted"; `python -m mypy`: "Success: no issues found in 374 source files" (the first run found 6 errors in `profile/rules.py:843` and `test_t008b_text_adapter.py:257`, fixed); `python -B -m curation.profile.export --dir contracts/schemas --check`: exit 0.
+- **Targeted mutants (10, scratch copy of `src`, via `-o pythonpath`):** killed: M1 binarise `>` to `>=`, M2 min box side compare, M3 box score compare, M6 BGR swap, M7 S5 cut `>=` to `>`, M8 hash drops `min_box_side`, M9 score-row label, M10 non-finite map returns 0.0; M4 (unclip distance, perimeter halved) and M5 (`round` to `int` in `multiple_of_size`) SURVIVED the first set, so I added `test_t008b_the_unclip_distance_is_area_times_ratio_over_perimeter` and two `multiple_of_size` rows (120 and 110 px squares); rerun: both KILLED.
+
+- **Notes task (2026-11-13, after acceptance for review):** filed `docs/note/N165` (hub pins, `inference.onnx` and `inference.yml` sizes and SHA-256, Apache-2.0; source-verified), `N166` (PaddleX v3.7.2 resize defaults and DB post-processing with file and line; source-verified, one assumption for the unclip deviation), `N167` (ONNX graph facts and the measured fractions; experiment), and added the three rows to `docs/note/README.md`. The `inference.yml` SHA-256 values were re-computed from the PM's downloads in the main checkout's `models/` (all three match the brief). **The registry does not list `inference.yml`** and I did not add it: no code reads the file (its numbers are copied into `postprocess` and `input` and hashed through the entry), the entry contract for this adapter allows one file, and listing it would make the model store fetch and hash a file nothing uses; the hashes are recorded in N165 for a reviewer. User decision 167 confirmed Q2-Q5 and the example choices: the "pending user review" text about them is updated in `configs/curation.example.yaml` (comment only, no value changed) and in this file. Absolute paths in this file were replaced by repository-relative ones.
+
+## AUTO PROGRESS 2026-11-12T23:43:06+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (worktree root):
+  - `## t008b`
+  - `M configs/curation.dev.example.yaml`
+  - `M configs/curation.example.yaml`
+  - `M contracts/README.md`
+  - `M contracts/schemas/profile.v0.schema.json`
+  - `M docs/model-storage.md`
+  - `M docs/stages/S2-gpu-pass.md`
+  - `M docs/stages/S5-soft-flags.md`
+  - `M src/curation/flags/filters.py`
+  - `M src/curation/flags/settings.py`
+  - `M src/curation/gpu_pass/adapters/__init__.py`
+  - `M src/curation/gpu_pass/adapters/onnx_detector.py`
+  - `M src/curation/gpu_pass/preprocess.py`
+  - `M src/curation/gpu_pass/settings.py`
+  - `M src/curation/gpu_pass/shard.py`
+  - `... 19 more lines`
+- last changed files: `tests/profile/test_t008b_profile.py`; `tasks/active/T-008b-text-area-signal.md`; `contracts/README.md`; `docs/model-storage.md`; `docs/stages/S5-soft-flags.md`; `docs/stages/S2-gpu-pass.md`; `tests/gpu_pass/test_t008c_nudenet.py`; `tests/gpu_pass/test_adapters.py`; `tests/flags/test_t008b_text_heavy.py`; `tests/flags/test_s5_settings.py`
+- last assistant text: Saving progress to the task file first.

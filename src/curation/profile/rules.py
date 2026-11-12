@@ -19,7 +19,9 @@ from .enums import (
     EMBEDDING_TEXT_PAIRS,
     GPU_PROMPTED_ADAPTERS,
     GPU_VECTOR_ADAPTERS,
+    ONNX_ADAPTERS,
     STORAGE_BACKENDS,
+    TEXT_DETECTOR_ADAPTERS,
 )
 from .problems import Ctx
 from .sentinels import Sentinel
@@ -190,7 +192,10 @@ def _registry(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     refs = [
         "embedding.main_model.chosen",
         "embedding.copy_descriptor.model",
-        *(f"gpu_pass.heads.{h}.model" for h in ("iqa", "nsfw_level", "watermark_p", "nudenet")),
+        *(
+            f"gpu_pass.heads.{h}.model"
+            for h in ("iqa", "nsfw_level", "watermark_p", "text_area_ratio", "nudenet")
+        ),
     ]
     for ref in refs:
         value = g(v, ref)
@@ -741,8 +746,9 @@ def _nudenet_cuts(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "onnx_block_matches_adapter",
-    "models.<id>.onnx is required by the adapter onnx_detector and refused by the others; an onnx_detector entry lists "
-    "one file, precision fp32, resize squash or pad and null mean and std (what the S2 stage enforces at load)",
+    "models.<id>.onnx is required by the adapters onnx_detector and onnx_text_detector and refused by the others; an "
+    "ONNX entry lists one file and precision fp32; an onnx_detector entry has resize squash or pad and null mean and "
+    "std (what the S2 stage enforces at load)",
 )
 def _onnx_by_adapter(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     registry = g(v, "models")
@@ -752,27 +758,32 @@ def _onnx_by_adapter(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         if not isinstance(entry, dict) or not isinstance(entry.get("adapter"), str):
             continue
         where = f"models.{name}"
-        detector = entry["adapter"] == "onnx_detector"
-        if detector != (entry.get("onnx") is not None):
+        adapter = entry["adapter"]
+        runs_onnx = adapter in ONNX_ADAPTERS
+        if runs_onnx != (entry.get("onnx") is not None):
             _err(
                 ctx,
                 "cross",
                 f"{where}.onnx",
-                "is required by the adapter onnx_detector and refused by the others",
+                f"is required by the adapters {', '.join(ONNX_ADAPTERS)} and refused by the others",
             )
-        if not detector:
+        if not runs_onnx:
             continue
         files = entry.get("files")
         if isinstance(files, list) and len(files) != 1:
-            _err(ctx, "cross", f"{where}.files", "must list exactly one file for the adapter onnx_detector")
+            _err(ctx, "cross", f"{where}.files", f"must list exactly one file for the adapter {adapter}")
         precision = entry.get("precision")
         if isinstance(precision, str) and precision != "fp32":
-            _err(ctx, "cross", f"{where}.precision", "must be fp32 for the adapter onnx_detector")
+            _err(ctx, "cross", f"{where}.precision", f"must be fp32 for the adapter {adapter}")
         inp = entry.get("input")
-        if isinstance(inp, dict) and (
-            inp.get("resize") not in ("squash", "pad")
-            or inp.get("mean") is not None
-            or inp.get("std") is not None
+        if (
+            adapter == "onnx_detector"
+            and isinstance(inp, dict)
+            and (
+                inp.get("resize") not in ("squash", "pad")
+                or inp.get("mean") is not None
+                or inp.get("std") is not None
+            )
         ):
             _err(
                 ctx,
@@ -780,6 +791,61 @@ def _onnx_by_adapter(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 f"{where}.input",
                 "for the adapter onnx_detector needs resize squash or pad and null mean and std",
             )
+
+
+_TEXT_INPUT_KEYS = ("multiple_of", "limit_side_len", "limit_type", "max_side_limit", "channel_order")
+
+
+@rule(
+    "text_detector_entry",
+    "the adapter onnx_text_detector needs resize multiple_of, the input keys multiple_of, limit_side_len, limit_type, "
+    "max_side_limit and channel_order, a mean and std, and a postprocess block; the other adapters take none of them "
+    "(enums.TEXT_DETECTOR_ADAPTERS)",
+)
+def _text_detector_entry(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    for name, entry in registry.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("adapter"), str):
+            continue
+        where, adapter = f"models.{name}", entry["adapter"]
+        needs = adapter in TEXT_DETECTOR_ADAPTERS
+        if needs != ("postprocess" in entry):
+            _err(
+                ctx,
+                "cross",
+                f"{where}.postprocess",
+                f"is required by the adapter {TEXT_DETECTOR_ADAPTERS[0]} and refused by the others",
+            )
+        inp = entry.get("input")
+        if not isinstance(inp, dict):
+            continue
+        for key in _TEXT_INPUT_KEYS:
+            if needs and key not in inp:
+                _err(ctx, "cross", f"{where}.input.{key}", f"the adapter {adapter} needs it")
+            if not needs and key in inp:
+                _err(ctx, "cross", f"{where}.input.{key}", f"the adapter {adapter} takes no {key}")
+        resize = inp.get("resize")
+        if resize is not INVALID and needs != (resize == "multiple_of"):
+            _err(
+                ctx,
+                "cross",
+                f"{where}.input.resize",
+                "multiple_of is the resize of the adapter onnx_text_detector and of no other adapter",
+            )
+        if needs and (inp.get("mean") is None or inp.get("std") is None):
+            _err(ctx, "cross", f"{where}.input", f"the adapter {adapter} needs a mean and std")
+        cap, step = inp.get("max_side_limit"), inp.get("multiple_of")
+        if (
+            needs
+            and isinstance(cap, int)
+            and isinstance(step, int)
+            and not isinstance(cap, bool)
+            and not isinstance(step, bool)
+            and step > cap
+        ):
+            _err(ctx, "cross", f"{where}.input.multiple_of", "must not exceed input.max_side_limit")
 
 
 @rule(
@@ -827,7 +893,7 @@ def _nudenet_head(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "vram_zero_only_for_cpu_onnx",
-    "models.<id>.vram_gb is 0 only for an onnx_detector entry whose onnx.provider is cpu (it holds no VRAM)",
+    "models.<id>.vram_gb is 0 only for an ONNX-adapter entry whose onnx.provider is cpu (it holds no VRAM)",
 )
 def _vram_zero(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     registry = g(v, "models")
@@ -838,16 +904,14 @@ def _vram_zero(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             continue
         vram, onnx = entry.get("vram_gb"), entry.get("onnx")
         on_cpu = (
-            entry.get("adapter") == "onnx_detector"
-            and isinstance(onnx, dict)
-            and onnx.get("provider") == "cpu"
+            entry.get("adapter") in ONNX_ADAPTERS and isinstance(onnx, dict) and onnx.get("provider") == "cpu"
         )
         if isinstance(vram, float) and vram == 0.0 and not on_cpu:
             _err(
                 ctx,
                 "cross",
                 f"models.{name}.vram_gb",
-                "0 is accepted only with the adapter onnx_detector on the cpu provider",
+                f"0 is accepted only with an ONNX adapter ({', '.join(ONNX_ADAPTERS)}) on the cpu provider",
             )
 
 

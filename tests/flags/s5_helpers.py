@@ -60,6 +60,7 @@ def s5_filters() -> dict[str, Any]:
         },
         "text_heavy": {
             "enabled": True,
+            "signal": "text_area_ratio",
             "threshold": 0.5,
             "actions": {"text_heavy": "flag", "screenshot_document": "flag"},
         },
@@ -147,6 +148,7 @@ class S5Image:
     zero: bool = False
     iqa: float | None = None
     watermark: float | None = None
+    text: float | None = None  # the stored `text_area_ratio`
     nsfw: tuple[float, ...] | None = None  # probabilities in the order of NSFW_LABELS
     files: tuple[tuple[str, str, str], ...] | None = None  # (source id, relative path, status)
 
@@ -197,6 +199,7 @@ def s5_inputs(
         for signal, col in (
             ("iqa", column(lambda m: m.iqa)),
             ("watermark_p", column(lambda m: m.watermark)),
+            ("text_area_ratio", column(lambda m: m.text)),
             (
                 "nsfw_level",
                 column(lambda m: m.nsfw, lambda p: json.dumps({"labels": list(NSFW_LABELS), "p": list(p)})),

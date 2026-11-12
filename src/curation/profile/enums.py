@@ -69,7 +69,22 @@ GPU_ADAPTERS: tuple[str, ...] = (
     "qwen3vl_embedding_vision",  # T-020a (A4): image side of Qwen3-VL-Embedding (one decoder serves both sides)
     "qwen3vl_embedding_text",  # T-020a (A4): its S3 query side, same checkpoint
     "onnx_detector",  # T-008c: a YOLO-style body-part detector in an ONNX file, run with onnxruntime (NudeNet v3)
+    "onnx_text_detector",  # T-008b: a DB text detector (PP-OCRv6 det) in an ONNX file; writes the text-area fraction
 )
+# protocol-bound (T-008b): the adapters that run an ONNX file (`models.<id>.onnx` is required for them, refused for the others)
+ONNX_ADAPTERS: tuple[str, ...] = ("onnx_detector", "onnx_text_detector")
+# protocol-bound (T-008b): the adapter whose `input` block carries the no-padding resize keys and the channel order, and
+# whose entry carries a `postprocess` block (required there, refused elsewhere)
+TEXT_DETECTOR_ADAPTERS: tuple[str, ...] = ("onnx_text_detector",)
+# protocol-bound (T-008b): the DB pre-processing vocabulary of the PaddleX source the detector was trained with
+# (`limit_type`: how `limit_side_len` bounds the image) and the channel order of the model's input
+TEXT_LIMIT_TYPES: tuple[str, ...] = ("max", "min", "resize_long")
+CHANNEL_ORDERS: tuple[str, ...] = ("rgb", "bgr")
+# protocol-bound (T-008b): how a probability map becomes the per-image text-area fraction (docs/stages/S2-gpu-pass.md)
+TEXT_AREA_MODES: tuple[str, ...] = ("map", "boxes")
+# protocol-bound (T-008b): the signals `filters.text_heavy.signal` can name, i.e. what S2 writes for that filter; the
+# embedding probe and the VLM refiner would add their names here when they are built
+TEXT_HEAVY_SIGNALS: tuple[str, ...] = ("text_area_ratio",)
 # protocol-bound: the adapters that write a vector (`output_dim` is required for them, refused for the others), and the
 # image/text pairs that share one embedding space: the S2 main-embedding adapter and the S3 adapter that must go with it.
 GPU_VECTOR_ADAPTERS: tuple[str, ...] = (
@@ -104,7 +119,8 @@ CONCEPT_QUERY_KINDS: tuple[str, ...] = ("name", "name_and_description")
 # Hugging Face repository at a pinned revision, or one pinned URL (a file the authors publish outside the hub).
 GPU_SOURCES: tuple[str, ...] = ("huggingface", "url")
 GPU_PRECISIONS: tuple[str, ...] = ("fp16", "bf16", "fp32")
-GPU_RESIZES: tuple[str, ...] = ("squash", "short_side", "pad", "none")
+# `multiple_of` (T-008b): no padding, each side rounded to a multiple of `input.multiple_of` (the DB detector's stride)
+GPU_RESIZES: tuple[str, ...] = ("squash", "short_side", "pad", "none", "multiple_of")
 GPU_COMPUTE: tuple[str, ...] = ("gpu", "cpu")
 # protocol-bound: the approximate nearest-neighbour engines S4 implements (src/curation/dedup/search.py); a new engine adds its name here
 DEDUP_INDEX_METHODS: tuple[str, ...] = ("faiss",)

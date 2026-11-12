@@ -34,7 +34,6 @@ B8 = NDArray[np.bool_]
 NSFW_SIGNALS = ("nsfw_level",)
 # protocol-bound: signals no head writes yet, so their filters cannot run (docs/stages/S2-gpu-pass.md)
 NO_MODEL = {
-    "text_heavy": "no head writes `text_area_ratio` or `image_type` yet (T-008b, phase 2)",
     "ai_detected": "no head writes `aigc_p` yet (phase 2)",
     "aesthetic": "ranking or oversampling only, no flag rule (N027)",
 }
@@ -169,6 +168,20 @@ def _watermark(f: FilterSettings, x: Inputs) -> list[FlagRow]:
     )
 
 
+def _text_heavy(f: FilterSettings, x: Inputs) -> list[FlagRow]:
+    """`text_heavy` when the stored text-area fraction reaches the fitted cut point (R-003: soft, the action is the
+    profile's). The signal is the one `filters.text_heavy.signal` names; a run without that head has no scores and the
+    filter is `not_run`. `screenshot_document` has no signal yet (it needs an image-type head, phase 2): it writes
+    nothing, and area alone cannot tell a screenshot from a poster (R-001, R-032)."""
+    assert f.signal is not None
+    if f.signal not in x.scores:
+        raise _NotRun(f"no `{f.signal}` scores (gpu_pass.heads.{f.signal})")
+    value = dense(x.scores[f.signal], len(x.content_ids))
+    with np.errstate(invalid="ignore"):  # a missing score (NaN) compares false: it never flags (R-001)
+        hit = value >= f.thresholds["threshold"]
+    return _rows(hit, "text_heavy", f, f.signal, f.actions["text_heavy"], value)
+
+
 def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
     models = [s for s in NSFW_SIGNALS if s in x.scores]
     if not models:
@@ -292,6 +305,7 @@ _SIMPLE: dict[str, Callable[[FilterSettings, Inputs], list[FlagRow]]] = {
     "blur": _blur,
     "compression": _compression,
     "watermark": _watermark,
+    "text_heavy": _text_heavy,
     "ai_metadata": _ai_metadata,
 }
 

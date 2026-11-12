@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings
-from curation.profile.enums import ACTIONS, NSFW_LEVEL_TARGETS
+from curation.profile.enums import ACTIONS, NSFW_LEVEL_TARGETS, TEXT_HEAVY_SIGNALS
 from curation.profile.sentinels import Sentinel
 
 from .errors import FlagsConfigError
@@ -46,7 +46,8 @@ _KINDS: dict[str, tuple[dict[str, str], tuple[str, ...]]] = {
         {"slight_min": "unit_above_0", "medium_min": "unit", "obvious_min": "unit"},
         ("watermark_slight", "watermark_medium", "watermark_obvious"),
     ),
-    "text_heavy": ({"threshold": "number"}, ("text_heavy", "screenshot_document")),
+    # T-008b: a fraction of the image area; 0 would flag every scored image
+    "text_heavy": ({"threshold": "unit_above_0"}, ("text_heavy", "screenshot_document")),
     "nsfw": ({"level_map": "level_map"}, ("nsfw_suggestive", "nsfw_explicit")),
     "ai_metadata": ({}, ("ai_metadata",)),
     "ai_detected": ({"threshold": "number"}, ("ai_detected",)),
@@ -63,6 +64,7 @@ class FilterSettings:
     signals: tuple[str, ...] = ()  # blur only
     uncertain: str | None = None  # nsfw only
     reject_requires_two_models: bool | None = None  # nsfw only
+    signal: str | None = None  # text_heavy only: the stored score the cut point applies to
 
     def unfitted(self) -> list[str]:
         return [f"filters.{self.name}.{key}" for key, value in self.thresholds.items() if value is None]
@@ -245,7 +247,14 @@ def _filter(block: Mapping[str, Any], name: str) -> FilterSettings:
         both = _get(raw, where, "reject_requires_two_models")
         if not isinstance(both, bool):
             raise FlagsConfigError(f"{where}.reject_requires_two_models must be true or false, got {both!r}")
-    return FilterSettings(name, enabled, thresholds, actions, signals, uncertain, both)
+    signal: str | None = None
+    if name == "text_heavy":
+        signal = _get(raw, where, "signal")
+        if signal not in TEXT_HEAVY_SIGNALS:
+            raise FlagsConfigError(
+                f"{where}.signal must be one of {', '.join(TEXT_HEAVY_SIGNALS)}, got {signal!r}"
+            )
+    return FilterSettings(name, enabled, thresholds, actions, signals, uncertain, both, signal)
 
 
 def _require_rising(where: str, cuts: Mapping[str, Any]) -> None:

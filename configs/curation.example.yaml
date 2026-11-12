@@ -254,6 +254,53 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     vram_gb: fit_from_bench
     input: {resize: pad, size: 640, resample: BILINEAR, mean: null, std: null}
     onnx: {provider: cpu, intra_op_threads: 4}
+  # S2c text-area signal (T-008b, decision 142): the PP-OCRv6 text detector (DB, official ONNX export, Apache-2.0), three tiers; the head
+  # `gpu_pass.heads.text_area_ratio` picks one. The detector gives an area, never content (R-032). Pins are the PM's download of
+  # 2026-11-12 (models/ppocrv6-*-det/, hub API `blobs=true`); `inference.yml` (883-886 bytes) is not listed: its values are copied below.
+  # ARTIFACT-BOUND (each tier's inference.yml): `binarize_thresh` = PostProcess.thresh, `box_thresh`, `unclip_ratio`, `max_candidates`;
+  # input mean, std and BGR order = PreProcess (NormalizeImage, DecodeImage img_mode BGR). The resize values are NOT in the yml
+  # (`DetResizeForTest: null`): they are the PaddleX v3.7.2 defaults for these three model names (limit_side_len 960, limit_type max,
+  # max_side_limit 4000; predictor.py lines 28-38 and 56-59, processors.py lines 126-177). `min_box_side` is PaddleX `min_size` 3.
+  # EXAMPLE CHOICES (confirmed by the user, decision 167; the deciding experiment may still change them): tier small and `area_mode: map`; the provider and threads.
+  ppocrv6-tiny-det:
+    adapter: onnx_text_detector
+    source: huggingface
+    path: null
+    repository: PaddlePaddle/PP-OCRv6_tiny_det_onnx
+    revision: 2ba1506c0380b8f0b03dd142459aac66d4421f6c
+    files: [{path: inference.onnx, size_bytes: 1780590, sha256: 193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8}]
+    precision: fp32
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench              # 0 is accepted only with onnx.provider cpu
+    input: {resize: multiple_of, size: null, resample: BILINEAR, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], multiple_of: 32, limit_side_len: 960, limit_type: max, max_side_limit: 4000, channel_order: bgr}
+    onnx: {provider: cpu, intra_op_threads: 4}   # cpu | cuda; a provider that did not load is refused (no silent CPU run)
+    postprocess: {binarize_thresh: 0.2, box_thresh: 0.4, unclip_ratio: 1.4, min_box_side: 3, max_candidates: 3000, area_mode: map}   # area_mode: map | boxes
+  ppocrv6-small-det:                     # the example's default tier
+    adapter: onnx_text_detector
+    source: huggingface
+    path: null
+    repository: PaddlePaddle/PP-OCRv6_small_det_onnx
+    revision: 28fe5895c24fd108c19eb3e8479f4ab385fbfc62
+    files: [{path: inference.onnx, size_bytes: 9880512, sha256: d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e}]
+    precision: fp32
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: multiple_of, size: null, resample: BILINEAR, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], multiple_of: 32, limit_side_len: 960, limit_type: max, max_side_limit: 4000, channel_order: bgr}
+    onnx: {provider: cpu, intra_op_threads: 4}
+    postprocess: {binarize_thresh: 0.2, box_thresh: 0.45, unclip_ratio: 1.4, min_box_side: 3, max_candidates: 3000, area_mode: map}
+  ppocrv6-medium-det:
+    adapter: onnx_text_detector
+    source: huggingface
+    path: null
+    repository: PaddlePaddle/PP-OCRv6_medium_det_onnx
+    revision: 61323801669c338b7891481ec7bac61ce31b576a
+    files: [{path: inference.onnx, size_bytes: 62032837, sha256: eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1}]
+    precision: fp32
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: multiple_of, size: null, resample: BILINEAR, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], multiple_of: 32, limit_side_len: 960, limit_type: max, max_side_limit: 4000, channel_order: bgr}
+    onnx: {provider: cpu, intra_op_threads: 4}
+    postprocess: {binarize_thresh: 0.2, box_thresh: 0.45, unclip_ratio: 1.4, min_box_side: 3, max_candidates: 3000, area_mode: map}
 
 model_store:                             # decision 122 (T-008): where model files come from; the libraries themselves stay offline
   download:                              # only for models with no `path`, only into the default folder, only from the pinned source
@@ -296,6 +343,7 @@ gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and ret
     iqa: {enabled: true, model: topiq-nr}
     nsfw_level: {enabled: true, model: freepik-nsfw}
     watermark_p: {enabled: true, model: watermark-siglip2, positive_label: Watermark}   # the label of the model's own id2label that means "watermark" (config.json of the checkpoint: "No Watermark", "Watermark")
+    text_area_ratio: {enabled: true, model: ppocrv6-small-det}   # T-008b (decision 142): the share of the image that text covers, from a text detector (a key of `models` with adapter onnx_text_detector); enabled: false when the model files are not downloaded, S5 then reports text_heavy not_run
     nudenet:                             # T-008c: the second NSFW model (decision 143); writes nudenet_suggestive and nudenet_explicit (docs/stages/S2-gpu-pass.md)
       enabled: true
       model: nudenet-320n
@@ -374,7 +422,7 @@ filters:                                 # each filter maps levels to actions: f
   compression: {enabled: true, threshold: fit_from_gt, actions: {over_compressed: flag}}   # fraction strictly between 0 and 1 of the run's own bytes_per_pixel flagged, lowest first
   aesthetic:   {enabled: false}                                                 # N027
   watermark:   {enabled: true, slight_min: fit_from_gt, medium_min: fit_from_gt, obvious_min: fit_from_gt, actions: {watermark_slight: flag, watermark_medium: flag, watermark_obvious: flag}}   # decision 148: one score watermark_p in [0, 1], one fitted cut point per level (slight_min < medium_min < obvious_min, checked at load); an image gets the highest level it reaches; flag-only by default
-  text_heavy:  {enabled: true, threshold: fit_from_gt, actions: {text_heavy: flag, screenshot_document: flag}}   # decision 41: set screenshot_document: reject to exclude
+  text_heavy:  {enabled: true, signal: text_area_ratio, threshold: fit_from_gt, actions: {text_heavy: flag, screenshot_document: flag}}   # signal: the stored score the cut applies to (text_area_ratio); threshold: a fraction of the image area in (0, 1], fitted (T-022); decision 41: set screenshot_document: reject to exclude (no signal writes it yet: image_type is phase 2)
   nsfw:        {enabled: true, level_map: fit_from_gt, nudenet_cuts: {suggestive: fit_from_gt, explicit: fit_from_gt}, actions: {nsfw_suggestive: flag, nsfw_explicit: reject}, uncertain: review, reject_requires_two_models: true}   # level_map (fitted, A12) = {<label of the NSFW model>: none | nsfw_suggestive | nsfw_explicit | review} for every label the model stores; `uncertain` is the action of a label mapped to review (flag | review)
   ai_metadata: {enabled: true, actions: {ai_metadata: reject}}
   ai_detected: {enabled: true, threshold: fit_from_gt, actions: {ai_detected: flag}}   # action configurable (decision 42)

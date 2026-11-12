@@ -1,0 +1,17 @@
+# N166 PaddleX v3.7.2: the text-detection resize defaults for the PP-OCRv6 names and the DB post-processing
+
+- **Source:** https://github.com/PaddlePaddle/PaddleX, tag `v3.7.2` (commit `ffb64904d23708863ff5b8da312a5cbd52a7f462`, the latest tag on 2026-11-12), raw files fetched with `curl` from `https://raw.githubusercontent.com/PaddlePaddle/PaddleX/v3.7.2/paddlex/inference/models/text_detection/predictor.py` and `.../processors.py` (a summarising fetch tool was not used for the values). The PP-OCRv6 model card names no PaddleX tag; the latest tag was used (PM approved this read in the T-008b Step 0).
+- **Class:** **source-verified** (raw source of the tag above). The approach scout had read release `release/3.3` earlier (N039 covers the product); the values below are from `v3.7.2`, not from 3.3.
+- **Checked:** 2026-11-12
+- **Used in:** S2c (`src/curation/gpu_pass/preprocess.py` `multiple_of_size`, `src/curation/gpu_pass/adapters/onnx_text_detector.py`), configs/curation.example.yaml (`models.ppocrv6-*-det.input` and `.postprocess`), docs/stages/S2-gpu-pass.md, tasks/active/T-008b-text-area-signal.md
+
+## Facts
+
+- **Resize defaults are in the source, not in the model files.** The shipped `inference.yml` of every v6 tier has `DetResizeForTest: null` (N165), so the values come from `predictor.py`: the three v6 names are in the set of models that take the "max" limit (`_TEXT_DET_MAX_LIMIT_MODELS`, lines 28-38); default `limit_side_len` **960** and `limit_type` **max** (lines 56-59); `max_side_limit` **4000** (lines 84 and 96).
+- **Resize rule** (`processors.py`, `resize_image_type0`, lines 126-177): the ratio comes from `limit_type` (`max`: `limit_side_len / longest side` only when the longest side exceeds the limit, else 1; `min`: the shorter side is raised to the limit; `resize_long`: the longest side is set to the limit); the new sides are truncated with `int()`; when the longer new side exceeds `max_side_limit` both are scaled down to it; then each side becomes `max(round(x / 32) * 32, 32)`. No padding. This repository keeps the 32, the limit and the cap as registry values (`input.multiple_of`, `limit_side_len`, `limit_type`, `max_side_limit`).
+- **DB post-processing** (`DBPostProcess`, lines 279-540): `min_size` 3, `box_type` quad, `score_mode` fast, `use_dilation` false; binarise the probability map with `thresh`; contours; minimum-area rectangle; the box score is the mean map value inside the box; boxes below `box_thresh` are dropped; the box is unclipped by `distance = area * unclip_ratio / perimeter` with `pyclipper` (round joins); a second minimum-size check follows; boxes are rescaled to the source size.
+
+## Deviations in this repository (recorded, not verified against the reference)
+
+- `pyclipper` and `shapely` are not installed and nothing was installed for this task: the unclip is the minimum-area rectangle grown by the same distance on every side (square corners), and the second minimum-size check after the unclip is dropped. The expected effect is a different box shape at corners and rare small boxes, and the hope is that the fit (T-022) absorbs a monotone bias: that is an **assumption**, no parity run against PaddleX was made (`not_run`).
+- The area modes are `map` (the share of pixels above `binarize_thresh`) and `boxes` (the union of the grown boxes after the box-score and size filters). Both are this repository's choices; PaddleX returns boxes and scores only.

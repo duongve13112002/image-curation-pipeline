@@ -27,8 +27,8 @@ import numpy as np
 from curation.gpu_pass.errors import ModelContractError, ModelLoadError
 from curation.gpu_pass.settings import ModelSpec
 
-# protocol-bound: the registry's provider names and the onnxruntime execution provider that implements each
-_PROVIDER_NAMES = {"cpu": "CPUExecutionProvider", "cuda": "CUDAExecutionProvider"}
+from ._onnx_runtime import open_session
+
 # protocol-bound: an Ultralytics detect head answers (batch, 4 box values + one score per class, candidates)
 _BOX_VALUES = 4
 _INPUT_RANK = 4  # (batch, 3, height, width)
@@ -47,38 +47,9 @@ class OnnxDetectorAdapter:
         self._fixed_batch = False
 
     def load(self, files: Mapping[str, Path], device: str) -> None:
-        try:
-            import onnxruntime as ort
-        except ImportError as exc:
-            raise ModelLoadError(
-                f"models.{self._spec.model_id}: the adapter onnx_detector needs onnxruntime ({exc})"
-            ) from exc
-        spec, onnx = self._spec, self._spec.onnx
-        assert onnx is not None
-        where = f"models.{spec.model_id}"
+        where = f"models.{self._spec.model_id}"
         (path,) = files.values()  # the settings allow one file
-        wanted = _PROVIDER_NAMES[onnx.provider]
-        if wanted not in ort.get_available_providers():
-            raise ModelLoadError(
-                f"{where}.onnx.provider {onnx.provider!r} needs {wanted}, which this onnxruntime build does not "
-                f"offer (it offers {ort.get_available_providers()}); install the build for that provider"
-            )
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = onnx.intra_op_threads
-        provider: Any = wanted
-        if onnx.provider == "cuda":
-            provider = (wanted, {"device_id": _cuda_index(device, where)})
-            # Windows: the provider DLL needs the CUDA 13 and cuDNN 9 DLLs, which a CUDA torch ships in its `lib`
-            # folder; preload_dlls (documented, N158) searches there. Without it the provider failed to load in the
-            # T-008c smoke and the session fell back to the CPU, which the check below refuses. Its search order
-            # (installed 1.31.1 source, read in T-FUP-B): torch `lib` (Windows), the nvidia site-packages, then the
-            # default DLL path (`PATH`, a system CUDA), i.e. the loader ORT itself would use without the call; it also
-            # prints to stdout. A wrong or missing DLL still ends in the provider check below, never in a silent CPU run.
-            getattr(ort, "preload_dlls", lambda: None)()
-        session = ort.InferenceSession(str(path), sess_options=options, providers=[provider])
-        running = list(session.get_providers())
-        if running[:1] != [wanted]:  # a provider that failed to load is replaced by the CPU's: refuse that
-            raise ModelLoadError(f"{where}: {wanted} was requested but the session runs on {running}")
+        session = open_session(self._spec, path, device)  # the requested provider runs, or this raises
         try:
             self.labels = self._read_labels(session, where)
             self._check_graph(session, where, len(self.labels))
@@ -168,10 +139,3 @@ def _literal(meta: Mapping[str, str], key: str, where: str) -> Any:
         return ast.literal_eval(meta[key])  # a Python literal as Ultralytics writes it; nothing is executed
     except (ValueError, SyntaxError, MemoryError, RecursionError) as exc:
         raise ModelLoadError(f"{where}: the metadata `{key}` is not a literal: {exc}") from exc
-
-
-def _cuda_index(device: str, where: str) -> int:
-    name, _, index = device.partition(":")
-    if name != "cuda" or not index.isdigit():
-        raise ModelLoadError(f"{where}.onnx.provider is cuda but the pass device is {device!r}")
-    return int(index)

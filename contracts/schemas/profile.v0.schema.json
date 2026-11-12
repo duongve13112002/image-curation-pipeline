@@ -488,7 +488,8 @@
               "siglip2_text",
               "qwen3vl_embedding_vision",
               "qwen3vl_embedding_text",
-              "onnx_detector"
+              "onnx_detector",
+              "onnx_text_detector"
             ]
           },
           "source": {"enum": ["huggingface", "url"]},
@@ -524,7 +525,7 @@
             "additionalProperties": false,
             "required": ["resize", "size", "resample", "mean", "std"],
             "properties": {
-              "resize": {"enum": ["squash", "short_side", "pad", "none"]},
+              "resize": {"enum": ["squash", "short_side", "pad", "none", "multiple_of"]},
               "size": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}, {"enum": ["pin_required"]}]},
               "resample": {"type": "string", "minLength": 1},
               "mean": {
@@ -542,7 +543,12 @@
                 ]
               },
               "max_pixels": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["pin_required"]}]},
-              "system_prompt": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]}
+              "system_prompt": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
+              "multiple_of": {"type": "integer", "minimum": 1},
+              "limit_side_len": {"type": "integer", "minimum": 1},
+              "limit_type": {"enum": ["max", "min", "resize_long"]},
+              "max_side_limit": {"type": "integer", "minimum": 1},
+              "channel_order": {"enum": ["rgb", "bgr"]}
             }
           },
           "metric": {"type": "string", "minLength": 1},
@@ -552,6 +558,19 @@
             "additionalProperties": false,
             "required": ["provider", "intra_op_threads"],
             "properties": {"provider": {"enum": ["cpu", "cuda"]}, "intra_op_threads": {"type": "integer", "minimum": 1}}
+          },
+          "postprocess": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["binarize_thresh", "box_thresh", "unclip_ratio", "min_box_side", "max_candidates", "area_mode"],
+            "properties": {
+              "binarize_thresh": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+              "box_thresh": {"type": "number", "minimum": 0, "maximum": 1},
+              "unclip_ratio": {"type": "number", "exclusiveMinimum": 0},
+              "min_box_side": {"type": "number", "exclusiveMinimum": 0},
+              "max_candidates": {"type": "integer", "minimum": 1},
+              "area_mode": {"enum": ["map", "boxes"]}
+            }
           }
         }
       },
@@ -719,7 +738,7 @@
         "heads": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["iqa", "nsfw_level", "watermark_p", "nudenet"],
+          "required": ["iqa", "nsfw_level", "watermark_p", "text_area_ratio", "nudenet"],
           "properties": {
             "iqa": {
               "type": "object",
@@ -742,6 +761,12 @@
                 "model": {"type": "string", "minLength": 1},
                 "positive_label": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]}
               }
+            },
+            "text_area_ratio": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled", "model"],
+              "properties": {"enabled": {"type": "boolean"}, "model": {"type": "string", "minLength": 1}}
             },
             "nudenet": {
               "type": "object",
@@ -1100,10 +1125,11 @@
         "text_heavy": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "threshold", "actions"],
+          "required": ["enabled", "threshold", "signal", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
-            "threshold": {"anyOf": [{"type": "number"}, {"enum": ["fit_from_gt"]}]},
+            "threshold": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "signal": {"enum": ["text_area_ratio"]},
             "actions": {
               "type": "object",
               "additionalProperties": false,
@@ -2069,7 +2095,11 @@
     },
     {
       "id": "onnx_block_matches_adapter",
-      "rule": "models.<id>.onnx is required by the adapter onnx_detector and refused by the others; an onnx_detector entry lists one file, precision fp32, resize squash or pad and null mean and std (what the S2 stage enforces at load)"
+      "rule": "models.<id>.onnx is required by the adapters onnx_detector and onnx_text_detector and refused by the others; an ONNX entry lists one file and precision fp32; an onnx_detector entry has resize squash or pad and null mean and std (what the S2 stage enforces at load)"
+    },
+    {
+      "id": "text_detector_entry",
+      "rule": "the adapter onnx_text_detector needs resize multiple_of, the input keys multiple_of, limit_side_len, limit_type, max_side_limit and channel_order, a mean and std, and a postprocess block; the other adapters take none of them (enums.TEXT_DETECTOR_ADAPTERS)"
     },
     {
       "id": "nudenet_head_consistent",
@@ -2077,7 +2107,7 @@
     },
     {
       "id": "vram_zero_only_for_cpu_onnx",
-      "rule": "models.<id>.vram_gb is 0 only for an onnx_detector entry whose onnx.provider is cpu (it holds no VRAM)"
+      "rule": "models.<id>.vram_gb is 0 only for an ONNX-adapter entry whose onnx.provider is cpu (it holds no VRAM)"
     },
     {
       "id": "paths_contained",
