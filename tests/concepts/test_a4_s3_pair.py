@@ -14,7 +14,8 @@ from curation.concepts.errors import ConceptsConfigError
 from curation.concepts.settings import ConceptsSettings
 from curation.gpu_pass.settings import GpuPassConfigError
 
-ROOT = Path(".")
+ROOT = Path(".")  # the working directory: a temporary one (`temp_cwd`), never the checkout (T-012e)
+pytestmark = pytest.mark.usefixtures("temp_cwd")
 DEFAULT_PROMPT = "Represent the user's input."  # test value (the model card's default prompt)
 
 

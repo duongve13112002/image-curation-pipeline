@@ -54,6 +54,15 @@ def root(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture
+def temp_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """T-012e: run the test with an empty temporary directory as the working directory. The settings-only tests build
+    their values for the relative root `Path(".")`, and `gp_values` writes tiny model files below that root: without this
+    fixture it is the checkout itself (`checkout_guard` refuses that write)."""
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
 def make_double() -> Iterator[Callable[..., Any]]:
     """Factory of started loopback doubles of an OpenAI-compatible backend (`tests/vlm/doubles.py`, a labelled TEST
     DOUBLE); every one is stopped after the test and its thread must be gone."""
