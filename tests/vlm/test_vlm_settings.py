@@ -12,10 +12,15 @@ from typing import Any
 import pytest
 
 from curation.profile.sentinels import Sentinel
+from curation.profile.waits import sleep_limit_s
 from curation.vlm import VlmConfigError, VlmSettings
 from curation.vlm.transport import READ_BACKSTOP_FACTOR
-from profile_helpers import largest_socket_timeout_s
+from profile_helpers import LINUX_TIMEOUT_MAX, largest_accepted_socket_s, patch_linux_sleep_limits
 from vlm_helpers import dict_config, make_settings
+
+# The longest sleep this machine can start, read once at collection: the same function the loader uses (it falls with the
+# clock by microseconds a second, so rows with 10 % of margin either side hold for the whole run).
+SLEEP_LIMIT = sleep_limit_s()
 
 
 def build(cfg: Any, root: Path, roles: tuple[str, ...] = ("scorer",)) -> VlmSettings:
@@ -233,9 +238,9 @@ def test_vlm_settings_a_wait_no_sleep_can_take_is_refused_at_load(
     ("max_retry_after_s", "ok"),
     [
         (1e6, True),  # 2e6 s: inside the sleep bound of both platforms
-        (threading.TIMEOUT_MAX / 2, True),  # the jitter can double the floor: exactly at the bound is allowed
-        (threading.TIMEOUT_MAX, False),  # the doubled floor passes the bound on THIS platform
-        (1e12, False),  # refused on Windows (about 4.29e6) and Linux (about 9.2e9) alike
+        (SLEEP_LIMIT / 2 * 0.9, True),  # the jitter can double the floor: 90 % of the bound loads
+        (SLEEP_LIMIT / 2 * 1.1, False),  # the doubled floor passes the bound on THIS platform
+        (1e12, False),  # refused on Windows (about 4.29e6) and Linux (about 4.6e9) alike
         (1e300, False),
     ],
 )
@@ -243,8 +248,9 @@ def test_vlm_settings_a_retry_after_floor_no_sleep_can_take_is_refused_at_load(
     root: Path, max_retry_after_s: float, ok: bool
 ) -> None:
     """F4: the `Retry-After` floor (`retries.max_retry_after_s`) is part of the longest wait, not only the backoff.
-    `threading.TIMEOUT_MAX` differs by platform, so the boundary rows are written in terms of it; the same profile
-    can load on one platform and be refused on another (`_check_longest_wait`)."""
+    The sleep limit differs by platform and falls with the machine's clock (`waits.sleep_limit_s`, N139), so the
+    boundary rows are written in terms of it, with 10 % either side; the same profile can load on one platform and be
+    refused on another (`_check_longest_wait`)."""
     cfg = dict_config(root).set("vlm.backends.main.retries.max_retry_after_s", max_retry_after_s)
     if ok:
         assert build(cfg, root).backends["main"].max_retry_after_s == max_retry_after_s
@@ -265,8 +271,8 @@ def test_vlm_settings_a_retry_after_floor_no_sleep_can_take_is_refused_at_load(
         (1.0, 10**400, False),  # an integer too large for a float: refused, not an OverflowError
         # the `+ 1` of `pause_s * (max_tries + 1)` (T-012c item 5): five factors, not four, so 4.5 and 5.5 fall
         # on either side of the bound only when the settle wait counts the extra pause
-        (threading.TIMEOUT_MAX / 5.5, 4, True),
-        (threading.TIMEOUT_MAX / 4.5, 4, False),
+        (SLEEP_LIMIT / 5.5, 4, True),
+        (SLEEP_LIMIT / 4.5, 4, False),
     ],
 )
 def test_vlm_settings_a_settle_wait_no_sleep_can_take_is_refused_at_load(
@@ -281,6 +287,25 @@ def test_vlm_settings_a_settle_wait_no_sleep_can_take_is_refused_at_load(
     else:
         with pytest.raises(VlmConfigError, match=r"admission: pause_s .*settle wait no sleep can take"):
             build(cfg, root)
+
+
+def test_vlm_settings_a_sleep_between_the_linux_sleep_limit_and_the_thread_limit_is_refused_at_load(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CI window 20: on Linux `time.sleep` stops at about half of `TIMEOUT_MAX` (the deadline `monotonic + timeout` leaves
+    the int64 of nanoseconds, N139), so the settle wait and the retry waits are held to that, not to `TIMEOUT_MAX`. A
+    labelled double of the Linux limits (thread limit and clock) makes the Windows run exercise it too."""
+    patch_linux_sleep_limits(monkeypatch)
+    big = 0.75 * LINUX_TIMEOUT_MAX  # above half the room, below the thread limit
+    settle = dict_config(root).set("vlm.backends.main.admission", {"max_tries": 4, "pause_s": big / 5})
+    with pytest.raises(VlmConfigError, match=r"admission: pause_s .*settle wait no sleep can take"):
+        build(settle, root)
+    floor = dict_config(root).set("vlm.backends.main.retries.max_retry_after_s", big / 2)
+    with pytest.raises(VlmConfigError, match=r"retries: backoff_s .*max_retry_after_s .*no sleep can take"):
+        build(floor, root)
+    fine = sleep_limit_s() * 0.9
+    ok = dict_config(root).set("vlm.backends.main.admission", {"max_tries": 4, "pause_s": fine / 5})
+    assert build(ok, root).backends["main"].admission_pause_s == fine / 5
 
 
 def test_vlm_settings_the_jitter_is_a_closed_fraction_both_ends_load_and_the_next_float_is_refused(
@@ -305,8 +330,10 @@ def test_vlm_settings_a_request_timeout_the_platform_cannot_take_is_refused_at_l
     """T-012c item 1: `timeout_s` reaches `threading.Timer(timeout_s)` and urllib3's connect and read timeouts
     (`READ_BACKSTOP_FACTOR * timeout_s`), the last two through `socket.settimeout`. The boundary is what the platform
     takes (the tighter of the timer bound and half the socket limit; on Windows the socket limit, N137), found with
-    the platform's own calls, so the rows hold on every platform. Both sides of it, and the extremes."""
-    limit = min(threading.TIMEOUT_MAX, largest_socket_timeout_s() / READ_BACKSTOP_FACTOR)
+    the platform's own calls and the protocol limit the source applies first (`largest_accepted_socket_s`: on Linux
+    the bisection alone answers 1e12, CPython clamps silently), so the rows hold on every platform. Both sides of it,
+    and the extremes."""
+    limit = min(threading.TIMEOUT_MAX, largest_accepted_socket_s() / READ_BACKSTOP_FACTOR)
     cfg = dict_config(root)
     assert build(cfg.set("vlm.backends.main.timeout_s", limit), root).backends["main"].timeout_s == limit
     for value in (math.nextafter(limit, math.inf), threading.TIMEOUT_MAX * 1.01, 1e12, 1e300):

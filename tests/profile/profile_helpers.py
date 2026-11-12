@@ -8,6 +8,7 @@ with the real loader. The dictionary merge here is written independently of the 
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import multiprocessing
 import multiprocessing.connection
@@ -21,6 +22,7 @@ from typing import Any
 import yaml
 
 from curation.profile import Config, Problem, ProfileError, load_profile
+from curation.profile.waits import POLL_MAX_S, sleep_limit_s
 
 REPO = Path(__file__).resolve().parents[2]
 EXAMPLE = "configs/curation.example.yaml"
@@ -292,15 +294,24 @@ def _bisect_largest(accepted: Callable[[float], bool]) -> float:
     return low
 
 
+# The real primitives, taken at import: a test double that replaces `socket.socketpair` or `multiprocessing.connection.wait`
+# for one test must not decide the platform bound the helpers below keep for the whole process.
+_REAL_SOCKETPAIR = socket.socketpair
+_REAL_CONNECTION_WAIT = multiprocessing.connection.wait
+
+
+@functools.cache
 def largest_socket_timeout_s() -> float:
     """TEST-ONLY: the largest value a blocking socket call takes on this machine, found by bisection with `recv` on a
     ready `socketpair` after `settimeout` (no constant names it: Windows takes up to 2147483.647 s, N137). The
     wait-limit tests build their boundary rows from it, so they hold on every platform without a typed-in limit. When
     the platform takes everything up to 1e12 s the helper returns 1e12, which is above `threading.TIMEOUT_MAX`, so
-    callers clamp it with `min()`; it is not the platform's true limit then."""
+    callers clamp it with `min()`; it is not the platform's true limit then. Kept per process: the limit cannot change
+    while it runs, and each bisection opens about 200 socket pairs (on Windows loopback TCP connections that leave
+    ports in TIME_WAIT: the port exhaustion of CI window 20, T-012c round 3)."""
 
     def accepted(value: float) -> bool:
-        first, second = socket.socketpair()
+        first, second = _REAL_SOCKETPAIR()
         with first, second:
             second.send(b"x")
             try:
@@ -313,16 +324,57 @@ def largest_socket_timeout_s() -> float:
     return _bisect_largest(accepted)
 
 
+LINUX_TIMEOUT_MAX = 9.223372036854775e9  # TEST-ONLY: the figure the CI log printed for Linux (9.22337e+09 s)
+START_NS = 10**15  # TEST-ONLY: a fake monotonic clock, a machine up for about 11.6 days
+
+
+def patch_linux_sleep_limits(monkeypatch: Any) -> list[int]:
+    """TEST DOUBLE of a Linux machine for the sleep limit: the thread limit is Linux's and the monotonic clock `waits`
+    reads is a fake that starts at `START_NS`. Returns the one-item list that holds the clock (nanoseconds), so a
+    test can run it on. Used by every test that needs the Linux-only limit on any platform."""
+    from curation.profile import waits as waits_module
+
+    clock = [START_NS]
+    monkeypatch.setattr(waits_module, "monotonic_ns", lambda: clock[0])
+    monkeypatch.setattr(waits_module, "TIMEOUT_MAX", LINUX_TIMEOUT_MAX)
+    return clock
+
+
+def largest_accepted_socket_s() -> float:
+    """TEST-ONLY: the largest socket timeout the load rule accepts on this machine, the one every socket boundary row
+    uses: the bisected platform limit, never above the protocol limit the source applies first (`waits.POLL_MAX_S`:
+    a CPython that clamps silently answers 1e12 to the bisection, so the raw helper alone is a bound the source no
+    longer uses; the CI failure of T-012c round 2)."""
+    return min(largest_socket_timeout_s(), POLL_MAX_S)
+
+
+# TEST-ONLY slack for the sleep rows: the sleep limit falls with the machine's clock, so a value read now must still be
+# startable a moment later (1e-9 of 4.6e9 s is about 4 s; the clock moves microseconds between two reads).
+SLEEP_SLACK = 1e-9
+
+
+def startable_sleep_s() -> float:
+    """TEST-ONLY: a sleep the rule accepts now and a moment later (the limit minus the slack)."""
+    return sleep_limit_s() * (1 - SLEEP_SLACK)
+
+
+def unstartable_sleep_s() -> float:
+    """TEST-ONLY: a sleep the rule refuses now and later (the limit only falls)."""
+    return sleep_limit_s() * (1 + SLEEP_SLACK)
+
+
+@functools.cache
 def largest_process_wait_s() -> float:
     """TEST-ONLY: the largest timeout `multiprocessing.connection.wait` takes on a ready pipe (the primitive of a process
     join and, on POSIX, of a captured subprocess wait), by bisection. Windows takes any value here (it wraps), so the
-    helper returns 1e12 and callers clamp it to `threading.TIMEOUT_MAX`; Linux stops at the `poll()` limit."""
+    helper returns 1e12 and callers clamp it to `threading.TIMEOUT_MAX`; Linux stops at the `poll()` limit. Kept per
+    process, like `largest_socket_timeout_s`."""
 
     def accepted(value: float) -> bool:
         reader, writer = multiprocessing.Pipe(duplex=False)
         try:
             writer.send(1)
-            multiprocessing.connection.wait([reader], timeout=value)
+            _REAL_CONNECTION_WAIT([reader], timeout=value)
         except OverflowError:
             return False
         finally:

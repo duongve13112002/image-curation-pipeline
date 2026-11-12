@@ -6,9 +6,16 @@ every key whose value reaches a platform wait is checked by `wait_problem` (or `
 (rule `wait_limits`, `rules.py`) and again by the VLM loader for its own keys. The primitives, read in the installed
 CPython 3.12.10 `Lib` (N137):
 
-- **`sleep` and `lock`.** `threading.TIMEOUT_MAX` is the platform's bound for `Lock.acquire`, `Event.wait`,
-  `Thread.join` and `threading.Timer` (an overflow raises `OverflowError`; inside a `Timer` the error stays in the timer
-  thread and the deadline never fires). `time.sleep` is held to the same bound: one limit no wait is known to pass.
+- **`lock`.** `threading.TIMEOUT_MAX` is the platform's bound for `Lock.acquire`, `Event.wait`, `Thread.join` and
+  `threading.Timer` (an overflow raises `OverflowError`; inside a `Timer` the error stays in the timer thread and the
+  deadline never fires).
+- **`sleep`.** `time.sleep` is **not** held by `TIMEOUT_MAX` on POSIX: `pysleep` computes `deadline = monotonic +
+  timeout` as a plain int64 of nanoseconds and sleeps to that absolute time with `clock_nanosleep` (`Modules/
+  timemodule.c`, CPython 3.11.18 and 3.12.16 at `v3.11.18:2136` and `v3.12.16:2216`), so a timeout near `INT64_MAX` ns
+  wraps and the call raises `OSError(EINVAL)` at once (found by CI, run 43133342297: `TIMEOUT_MAX` is 9.22e9 s there).
+  The limit is `INT64_MAX - monotonic_now`, which shrinks as the uptime grows; `sleep_limit_s` reads the same clock and
+  holds a value to half of the room left (a chain's earlier, shorter sleeps run first), so it is still startable when
+  its turn comes. On Windows the clock is small and `TIMEOUT_MAX` binds.
 - **`process`.** A process join and a captured `subprocess` wait are not thread waits. On POSIX both end in
   `selectors.PollSelector.select`, which gives `poll()` `math.ceil(timeout * 1e3)` as a C int (an overflow raises
   `OverflowError`: `Lib/test/test_poll.py`); on Windows a join reaches `WaitForSingleObject` with a DWORD of
@@ -20,6 +27,10 @@ CPython 3.12.10 `Lib` (N137):
   `test_socket.testLargeTimeout`), so `INT_MAX` ms (`POLL_MAX_S`) is a protocol-bound limit on every platform, and
   the platform is asked as well: a blocking `recv` on a ready `socketpair` after `settimeout`.
 
+The platform's answer for a value is kept for the process (`_ANSWERS`, only a definite answer): a probe opens a real
+socket pair or pipe, and on Windows a socket pair is a loopback TCP connection that leaves a port in TIME_WAIT, so one
+per profile load exhausted the ephemeral ports of a CI job (T-012c round 3). `sleep_limit_s` is never kept.
+
 `retry_wait_problem` checks the longest wait of a doubling retry chain, `backoff_s * 2 ** (retries - 1)`. Keys that
 reach no wait are listed too, each with the reason, so the list is complete: a new time-valued key has to be added to
 the table (a test compares the table with the schema)."""
@@ -29,25 +40,49 @@ from __future__ import annotations
 import math
 import socket
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic_ns
 
 TIMEOUT_MAX: float = (
     threading.TIMEOUT_MAX
 )  # the platform's bound of a wait, in seconds (documented by `threading`)
 INT_MAX_MS = 2**31 - 1  # protocol-bound: `poll(2)` and the Windows socket timeout take an int of milliseconds
 POLL_MAX_S: float = INT_MAX_MS / 1000  # the same limit in seconds (2147483.647, exactly what Windows accepts)
+INT64_MAX_NS = (
+    2**63 - 1
+)  # protocol-bound: CPython's `_PyTime_t` (`pytime.h`), the clock and the sleep deadline
 
 
-def wait_problem(seconds: float, *, socket_factor: float = 0.0, process: bool = False) -> str | None:
+def sleep_limit_s() -> float:
+    """The longest `time.sleep` this platform can start now, in seconds (see the module docstring, `sleep`).
+
+    `pysleep` adds the monotonic clock to the timeout in an int64 of nanoseconds, so the room is `INT64_MAX_NS` minus the
+    clock, read with the function `time.sleep` itself reads. The clock keeps running: a sleep that starts later (after
+    the shorter sleeps of its chain, which total less than it) needs room for them too, hence half of what is left
+    (safety-bound, derived above). The limit only falls with time, so a value refused now is refused later. Windows
+    reads a small clock here and `TIMEOUT_MAX` binds; so it does on any platform with a smaller room than that."""
+    room_s = max(0.0, (INT64_MAX_NS - monotonic_ns()) / 1e9)
+    return min(TIMEOUT_MAX, room_s / 2)
+
+
+def wait_problem(
+    seconds: float, *, socket_factor: float = 0.0, process: bool = False, sleep: bool = False
+) -> str | None:
     """Why a wait of `seconds` cannot be made on this platform, or `None` when it can. Never raises for a number.
 
     `socket_factor` above 0 means that `seconds * socket_factor` also goes to a blocking socket call (a connect or
     read timeout, or a backstop that is a multiple of the key); `process` means that `seconds` also goes to a process
-    join or a subprocess wait. In both cases the platform decides, by running the real primitive on a ready object."""
+    join or a subprocess wait. In both cases the platform decides, by running the real primitive on a ready object.
+    `sleep` means that `seconds` goes to `time.sleep`: it is held to `sleep_limit_s()`, never above `TIMEOUT_MAX`."""
     if not seconds >= 0:  # negative or NaN: not a duration, and no primitive may be asked about it
         return f"{seconds:g} s is not a wait (a duration is zero or more seconds)"
     if not seconds <= TIMEOUT_MAX:
         return f"{seconds:g} s is more than a wait can take (limit {TIMEOUT_MAX:g} s on this platform)"
+    if sleep:
+        limit = sleep_limit_s()
+        if seconds > limit:
+            return f"{seconds:g} s is more than a sleep can start on this platform (limit {limit:g} s now)"
     if process:
         problem = _process_probe(seconds)
         if problem is not None:
@@ -57,7 +92,37 @@ def wait_problem(seconds: float, *, socket_factor: float = 0.0, process: bool = 
     return None
 
 
+# What the platform answered, per value (T-012c round 3). A platform's socket and process wait limits cannot change while
+# the process runs, so a value is asked once; asking again opens a real resource each time (on Windows `socketpair` is a
+# loopback TCP connection that leaves a port in TIME_WAIT: thousands of profile loads in a test run exhausted the
+# ephemeral range). Only a definite answer is kept (accepted, or refused with `OverflowError`); a failure to ask (no
+# resource could be made, an `OSError`) is transient and is asked again. `sleep_limit_s` is never kept: it falls with the
+# clock. The cache is bounded by the number of distinct values a process validates, which a profile fixes (about 30).
+_ANSWERS: dict[tuple[str, float], str | None] = {}
+
+
+def clear_probe_cache() -> None:
+    """Forget every kept answer (for a test that replaces the primitive a probe calls; no production caller)."""
+    _ANSWERS.clear()
+
+
+def _answered(kind: str, value: float, probe: Callable[[float], tuple[str | None, bool]]) -> str | None:
+    """The kept answer for (`kind`, `value`), or ask `probe` (answer, definite) and keep a definite answer."""
+    key = (kind, value)
+    if key in _ANSWERS:
+        return _ANSWERS[key]
+    answer, definite = probe(value)
+    if definite:
+        _ANSWERS[key] = answer
+    return answer
+
+
 def _process_probe(seconds: float) -> str | None:
+    """Whether a process join accepts `seconds`: the answer of the platform, asked once per value (`_ANSWERS`)."""
+    return _answered("process", seconds, _ask_process)
+
+
+def _ask_process(seconds: float) -> tuple[str | None, bool]:
     """Run the wait a process join uses on a pipe that is already readable: it returns at once or raises."""
     from multiprocessing import Pipe
     from multiprocessing.connection import wait
@@ -65,41 +130,46 @@ def _process_probe(seconds: float) -> str | None:
     try:
         reader, writer = Pipe(duplex=False)
     except OSError as exc:  # no pipe could be made to ask: the value cannot be vouched for
-        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})"
+        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})", False
     try:
         writer.send(1)
         wait([reader], timeout=seconds)
     except OverflowError:  # `poll()` takes an int of milliseconds
-        return f"{seconds:g} s is more than a process join or subprocess wait can take on this platform"
+        return f"{seconds:g} s is more than a process join or subprocess wait can take on this platform", True
     except OSError as exc:
-        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})"
+        return f"cannot be checked against the process wait limit ({type(exc).__name__}: {exc})", False
     finally:
         reader.close()
         writer.close()
-    return None
+    return None, True
 
 
 def _socket_probe(value: float) -> str | None:
-    """`value` seconds as a socket timeout: the protocol limit, then a blocking `recv` on ready data (no network)."""
-    if value > POLL_MAX_S:
+    """`value` seconds as a socket timeout: the protocol limit, then the platform's answer, asked once per value."""
+    if value > POLL_MAX_S:  # a pure comparison: nothing is opened, nothing is kept
         return (
             f"{value:g} s is more than a socket timeout can take (limit {POLL_MAX_S:g} s: poll() takes an int of "
             "milliseconds)"
         )
+    return _answered("socket", value, _ask_socket)
+
+
+def _ask_socket(value: float) -> tuple[str | None, bool]:
+    """A blocking `recv` on ready data after `settimeout(value)` (no network): (answer, whether it is definite)."""
     try:
         first, second = socket.socketpair()
     except OSError as exc:  # no socket could be made to ask: the value cannot be vouched for
-        return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})"
+        return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})", False
     with first, second:
         try:
             second.send(b"x")
             first.settimeout(value)
             first.recv(1)  # ready: returns at once, but goes through the same timed wait as any blocking call
         except OverflowError:
-            return f"{value:g} s is more than a socket timeout can take on this platform"
+            return f"{value:g} s is more than a socket timeout can take on this platform", True
         except OSError as exc:
-            return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})"
-    return None
+            return f"cannot be checked against the socket timeout limit ({type(exc).__name__}: {exc})", False
+    return None, True
 
 
 def retry_wait_problem(backoff_s: float, retries: int) -> str | None:
@@ -111,7 +181,7 @@ def retry_wait_problem(backoff_s: float, retries: int) -> str | None:
         longest = math.ldexp(backoff_s, retries - 1)
     except OverflowError:  # a huge integer `retries`, or a result no float holds
         longest = math.inf
-    problem = wait_problem(longest)
+    problem = wait_problem(longest, sleep=True)  # every chain of the profile sleeps between its tries
     if problem is None:
         return None
     return f"backoff_s {backoff_s:g} with {retries} retries waits {longest:g} s at the last one: {problem}"
@@ -131,7 +201,7 @@ class WaitKey:
 
 
 WAIT_KEYS: tuple[WaitKey, ...] = (
-    # ---- a sleep or an event wait: `wait_problem` against `TIMEOUT_MAX` ---------------------------------------------
+    # ---- a sleep (`wait_problem(sleep=True)`, `sleep_limit_s`) or an event wait (`TIMEOUT_MAX`) --------------------
     WaitKey(
         "runtime.vram_check.poll_s",
         "wait",

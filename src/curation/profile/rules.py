@@ -295,6 +295,8 @@ def _wait_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                     value,
                     socket_factor=key.factor if key.check == "socket" else 0.0,
                     process=key.check == "process",
+                    # a lock wait keeps `TIMEOUT_MAX`; a `time.sleep` has its own limit (N139)
+                    sleep=key.primitive == "sleep",
                 )
             if problem is not None:
                 _err(ctx, "cross", path, problem)

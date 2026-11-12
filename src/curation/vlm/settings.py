@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ipaddress
 import math
-import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +17,7 @@ from urllib.parse import urlsplit
 from PIL import Image
 
 from curation.profile.sentinels import SENTINEL_HINTS, Sentinel
-from curation.profile.waits import wait_problem
+from curation.profile.waits import sleep_limit_s, wait_problem
 
 from .errors import VlmConfigError
 from .transport import READ_BACKSTOP_FACTOR
@@ -420,31 +419,32 @@ def _check_settle_wait(backend: BackendSettings, path: str) -> None:
         settle = backend.admission_pause_s * (backend.admission_max_tries + 1)
     except OverflowError:  # a huge integer `max_tries`
         settle = math.inf
-    if wait_problem(settle) is not None:
+    if wait_problem(settle, sleep=True) is not None:
         raise VlmConfigError(
             f"{path}: pause_s {backend.admission_pause_s:g} with max_tries {backend.admission_max_tries} gives a "
-            f"settle wait no sleep can take (limit {threading.TIMEOUT_MAX:g} s on this platform)"
+            f"settle wait no sleep can take (limit {sleep_limit_s():g} s on this platform now)"
         )
 
 
 def _check_longest_wait(backend: BackendSettings, path: str) -> None:
-    """Refuse a profile whose longest retry wait is more than a sleep can take (`threading.TIMEOUT_MAX`), so it fails
-    at load and not as an `OverflowError` after the first provider error. The longest wait is the larger of the last
-    retry's backoff and the `Retry-After` floor (`max_retry_after_s`, the longest server hint that is waited for),
-    with the jitter at most doubling it. The exponential shape reaches it with a large `max`.
+    """Refuse a profile whose longest retry wait is more than a sleep can start (`waits.sleep_limit_s`), so it fails
+    at load and not as an `OverflowError` or an `OSError` after the first provider error. The longest wait is the
+    larger of the last retry's backoff and the `Retry-After` floor (`max_retry_after_s`, the longest server hint that
+    is waited for), with the jitter at most doubling it. The exponential shape reaches it with a large `max`.
 
-    `TIMEOUT_MAX` is the platform's bound (4294967 s on Windows, a much larger value on 64-bit Linux), so one profile
-    can load on one platform and be refused on the other: the refusal is truthful for the machine that loads it."""
+    The limit is the platform's (4294967 s on Windows; on Linux about half of what `INT64_MAX` nanoseconds leave after
+    the machine's uptime, N139), so one profile can load on one platform and be refused on the other: the refusal is
+    truthful for the machine that loads it."""
     try:
         backoff = backend.retry_backoff(max(backend.retries_max, 1))
     except OverflowError:
         backoff = math.inf
     longest = max(backoff, backend.max_retry_after_s) * 2
-    if wait_problem(longest) is not None:
+    if wait_problem(longest, sleep=True) is not None:
         raise VlmConfigError(
             f"{path}: backoff_s {backend.backoff_s:g} with backoff_shape {backend.backoff_shape!r}, max "
             f"{backend.retries_max} and max_retry_after_s {backend.max_retry_after_s:g} give a wait no sleep can "
-            f"take (limit {threading.TIMEOUT_MAX:g} s on this platform)"
+            f"take (limit {sleep_limit_s():g} s on this platform now)"
         )
 
 

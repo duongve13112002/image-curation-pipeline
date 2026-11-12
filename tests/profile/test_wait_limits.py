@@ -1,10 +1,13 @@
 """Every time-valued key of the profile that reaches a platform wait is bounded at load by one shared validator
 (`curation.profile.waits`, rule `wait_limits`; T-012c, N137).
 
-The boundary rows are built from the platform itself (`threading.TIMEOUT_MAX` and the bisected limits of a socket
-call and of a process wait), never from a typed-in number, so they hold on Windows and Linux alike: on Linux a process
-join and a socket call stop at the `poll()` limit, far below `TIMEOUT_MAX`, and the refusal rows fail there when a key
-is bounded by `TIMEOUT_MAX` alone (the defect of Opus F1). Each checked key gets an override row (the largest accepted
+The boundary rows are built from the platform itself (`threading.TIMEOUT_MAX`, the bisected limits of a socket call and
+of a process wait, and `waits.sleep_limit_s` for a sleep), never from a typed-in number, so they hold on Windows and
+Linux alike: on Linux a process join and a socket call stop at the `poll()` limit, far below `TIMEOUT_MAX`, and a
+`time.sleep` stops where the deadline `monotonic + timeout` leaves the int64 of nanoseconds (about half of `TIMEOUT_MAX`
+and falling with the uptime, N139). The refusal rows fail there when a key is bounded by `TIMEOUT_MAX` alone (the
+defects of Opus F1 and of CI window 20). A boundary the source no longer uses must not stay in a helper: every row
+takes it from the same functions the rule uses. Each checked key gets an override row (the largest accepted
 value loads and reaches the config), a refusal row (the next float, and a huge value, are refused naming the key) and a
 primitive row (the largest accepted value really passes the primitive of its kind without waiting)."""
 
@@ -16,29 +19,40 @@ import multiprocessing.connection
 import socket
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from curation.profile import thaw
+from curation.profile import waits as waits_module
 from curation.profile.waits import (
+    INT64_MAX_NS,
     POLL_MAX_S,
     WAIT_KEYS,
     WaitKey,
+    clear_probe_cache,
     retry_wait_problem,
+    sleep_limit_s,
     wait_problem,
 )
 from curation.vlm.transport import READ_BACKSTOP_FACTOR
 from profile_helpers import (
+    LINUX_TIMEOUT_MAX,
+    START_NS,
     get_path,
+    largest_accepted_socket_s,
     largest_process_wait_s,
     largest_socket_timeout_s,
     load_data,
+    patch_linux_sleep_limits,
     problems_of,
     ready_data,
     set_path,
+    startable_sleep_s,
     text_of,
+    unstartable_sleep_s,
 )
 
 CHECKED = [k for k in WAIT_KEYS if k.check in ("wait", "process", "socket", "chain")]
@@ -49,21 +63,28 @@ def concrete(key: WaitKey) -> str:
     return key.path.replace("<n>", "main")
 
 
-def socket_limit_s() -> float:
-    """The largest socket timeout of this platform: the bisected limit, never above the protocol limit (CPython clamps
-    a larger value on some platforms and versions, which a probe on ready data cannot see)."""
-    return min(largest_socket_timeout_s(), POLL_MAX_S)
-
-
 def largest_accepted(key: WaitKey) -> float:
-    """The largest value of `key` this platform can wait for."""
+    """The largest value of `key` this platform can wait for (a sleep: the limit minus the test slack, because the
+    limit falls with the clock)."""
     if key.check == "chain":
-        return float(threading.TIMEOUT_MAX / 2 ** (RETRIES_USED - 1))  # exact: a power of two
+        return math.ldexp(startable_sleep_s(), -(RETRIES_USED - 1))  # exact: a power of two
     if key.check == "socket":
-        return min(threading.TIMEOUT_MAX, socket_limit_s() / key.factor)
+        return min(threading.TIMEOUT_MAX, largest_accepted_socket_s() / key.factor)
     if key.check == "process":
         return min(threading.TIMEOUT_MAX, largest_process_wait_s())
+    if key.primitive == "sleep":
+        return startable_sleep_s()
     return threading.TIMEOUT_MAX
+
+
+def smallest_refused(key: WaitKey) -> float:
+    """A value of `key` this platform cannot wait for. A sleep's limit moves, so the value is read above it with the
+    slack and stays above it (the limit only falls)."""
+    if key.check == "chain":
+        return math.ldexp(unstartable_sleep_s(), -(RETRIES_USED - 1))
+    if key.check == "wait" and key.primitive == "sleep":
+        return unstartable_sleep_s()
+    return math.nextafter(largest_accepted(key), math.inf)
 
 
 def prepare(data: dict[str, Any], key: WaitKey) -> None:
@@ -91,7 +112,7 @@ def test_the_largest_wait_the_platform_can_take_loads_and_reaches_the_config(
 
 @pytest.mark.parametrize("key", CHECKED, ids=[k.path for k in CHECKED])
 def test_a_wait_the_platform_cannot_take_is_refused_at_load_naming_the_key(root: Path, key: WaitKey) -> None:
-    for value in (math.nextafter(largest_accepted(key), math.inf), 1e300):
+    for value in (smallest_refused(key), 1e300):
         data = ready_data(root)
         prepare(data, key)
         set_path(data, concrete(key), value)
@@ -152,7 +173,7 @@ def test_the_largest_accepted_value_really_passes_the_primitive_of_its_key(key: 
 
 def test_the_first_float_above_the_largest_accepted_socket_timeout_is_refused_by_the_platform() -> None:
     """The bisection and the validator agree to the last float: the limit comes from the platform, not from us."""
-    limit = socket_limit_s()
+    limit = largest_accepted_socket_s()
     assert wait_problem(limit, socket_factor=1.0) is None
     assert wait_problem(math.nextafter(limit, math.inf), socket_factor=1.0) is not None
     assert wait_problem(threading.TIMEOUT_MAX) is None
@@ -175,7 +196,16 @@ def test_the_first_float_above_the_largest_accepted_process_wait_is_refused_wher
 
 
 @pytest.fixture
-def posix_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+def fresh_probes() -> Iterator[None]:
+    """The validator keeps what the platform answered per value (`waits._ANSWERS`). A test that replaces a primitive a
+    probe calls must neither see an answer the real primitive gave earlier nor leave the double's answers behind."""
+    clear_probe_cache()
+    yield
+    clear_probe_cache()
+
+
+@pytest.fixture
+def posix_poll(monkeypatch: pytest.MonkeyPatch, fresh_probes: None) -> None:
     """TEST DOUBLE of the POSIX process wait, so the Linux behaviour is exercised on every platform (the real one runs
     on Linux only): `PollSelector.select` hands `poll()` `math.ceil(timeout * 1e3)` as a C int, and `poll()` raises
     `OverflowError` above `INT_MAX` (`Lib/test/test_poll.py`)."""
@@ -232,7 +262,7 @@ def test_wait_problem_answers_a_negative_or_nan_wait_with_a_problem_and_never_an
 
 
 def test_a_platform_that_clamps_a_socket_timeout_silently_is_still_held_to_the_poll_limit(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fresh_probes: None
 ) -> None:
     """TEST DOUBLE of a CPython that takes any `settimeout` and clamps it inside the call (gh-126876): a probe on ready
     data sees nothing wrong, so the protocol limit alone must refuse, to the last float, on every platform."""
@@ -277,7 +307,9 @@ def test_a_wait_of_zero_and_a_small_wait_are_fine() -> None:
 
 
 def test_the_longest_wait_of_a_retry_chain_is_checked_with_its_exact_exponent() -> None:
-    m = threading.TIMEOUT_MAX
+    m = (
+        0.9 * sleep_limit_s()
+    )  # a chain sleeps, so its bound is the sleep limit (which falls with the clock: 10 % slack)
     assert retry_wait_problem(m, 1) is None  # one retry waits `backoff_s`
     assert retry_wait_problem(m, 2) is not None  # the second waits twice as long
     assert retry_wait_problem(m / 2, 2) is None
@@ -287,6 +319,233 @@ def test_the_longest_wait_of_a_retry_chain_is_checked_with_its_exact_exponent() 
         retry_wait_problem(1.0, 10**400) is not None
     )  # an integer no float holds: refused, not an OverflowError
     assert retry_wait_problem(0.0, 10**400) is None  # a zero base waits nothing however often it doubles
+
+
+def counting(real: Callable[..., Any], calls: list[int]) -> Callable[..., Any]:
+    """The real primitive, wrapped so that each call is counted (nothing is replaced)."""
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    return call
+
+
+def test_the_platform_is_asked_once_per_value_not_once_per_call(
+    monkeypatch: pytest.MonkeyPatch, fresh_probes: None
+) -> None:
+    """Round 3 (port exhaustion): a socket pair is a loopback TCP connection on Windows and leaves a port in TIME_WAIT,
+    so a probe that opens one per profile load exhausted the ephemeral range of a CI job. Counted with the real
+    primitives wrapped (nothing is replaced)."""
+    pairs: list[int] = []
+    pipes: list[int] = []
+    monkeypatch.setattr(socket, "socketpair", counting(socket.socketpair, pairs))
+    monkeypatch.setattr(multiprocessing, "Pipe", counting(multiprocessing.Pipe, pipes))
+    for _ in range(5):
+        assert wait_problem(1.5, socket_factor=2.0, process=True) is None
+    assert (len(pairs), len(pipes)) == (1, 1)
+    assert wait_problem(2.5, socket_factor=2.0, process=True) is None  # another value is another question
+    assert (len(pairs), len(pipes)) == (2, 2)
+    # the question is the socket timeout (key times factor): 1.5 s at factor 2 and 3.0 s at factor 1 are one question
+    assert wait_problem(3.0, socket_factor=1.0) is None
+    assert len(pairs) == 2
+    assert wait_problem(7.0, socket_factor=1.0) is None
+    assert wait_problem(7.0, socket_factor=1.0) is None
+    assert len(pairs) == 3
+    # the protocol limit is a comparison, no socket is opened for it (and nothing is kept)
+    assert wait_problem(POLL_MAX_S * 2, socket_factor=1.0) is not None
+    assert (len(pairs), len(pipes)) == (3, 2)
+
+
+def test_a_refusal_the_platform_gave_is_kept_and_stays_identical(posix_poll: None) -> None:
+    value = 3e6  # above what `poll()` takes, as a process wait
+    first = wait_problem(value, process=True)
+    assert first is not None and "process join" in first
+    assert wait_problem(value, process=True) == first  # from the kept answer, same text
+    clear_probe_cache()
+    assert wait_problem(value, process=True) == first  # asked again: same text
+
+
+def test_clearing_the_kept_answers_makes_the_next_call_ask_the_platform_again(
+    monkeypatch: pytest.MonkeyPatch, fresh_probes: None
+) -> None:
+    """What a test that replaces a primitive relies on (`posix_poll`, the clamping double): after the clear, the real or
+    replaced primitive is called again for a value that was answered before."""
+    pipes: list[int] = []
+    monkeypatch.setattr(multiprocessing, "Pipe", counting(multiprocessing.Pipe, pipes))
+    assert wait_problem(1.75, process=True) is None
+    assert wait_problem(1.75, process=True) is None
+    assert len(pipes) == 1
+    clear_probe_cache()
+    assert wait_problem(1.75, process=True) is None
+    assert len(pipes) == 2
+
+
+def test_a_failure_to_ask_is_not_kept_so_the_next_call_asks_again(
+    monkeypatch: pytest.MonkeyPatch, fresh_probes: None
+) -> None:
+    """No socket could be made (an `OSError`): the answer says nothing about the value, and a later call may succeed."""
+    real_pair = socket.socketpair
+
+    def exhausted() -> Any:
+        raise OSError(10048, "no port to give")
+
+    monkeypatch.setattr(socket, "socketpair", exhausted)
+    problem = wait_problem(1.25, socket_factor=1.0)
+    assert problem is not None and "cannot be checked" in problem
+    monkeypatch.setattr(socket, "socketpair", real_pair)
+    assert wait_problem(1.25, socket_factor=1.0) is None
+
+
+def test_the_sleep_limit_is_never_kept_it_falls_with_the_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The kept answers are the constant ones; a sleep is judged against the clock at each call."""
+    clock = patch_linux_sleep_limits(monkeypatch)
+    value = 4.0e9  # below half the room at `START_NS` (about 4.6e9 s)
+    assert wait_problem(value, sleep=True) is None
+    clock[0] = INT64_MAX_NS - int(6e9 * 1e9)  # the room is 6e9 s now: half of it is 3e9 s
+    problem = wait_problem(value, sleep=True)
+    assert problem is not None and "sleep can start" in problem
+
+
+@pytest.mark.parametrize("helper", [largest_socket_timeout_s, largest_process_wait_s])
+def test_a_test_helper_bisects_the_platform_once_per_process(helper: Any) -> None:
+    """Each bisection opens about 200 pairs or pipes: kept per process (asked through `cache_info`, so the test itself
+    opens none: it would otherwise re-bisect after clearing)."""
+    first = helper()  # a miss the first time in this process, a hit afterwards
+    misses = helper.cache_info().misses
+    assert helper() == first and helper() == first
+    assert helper.cache_info().misses == misses  # the two calls above asked the platform nothing
+    assert largest_accepted_socket_s() == min(largest_socket_timeout_s(), POLL_MAX_S)
+    assert (
+        largest_socket_timeout_s.cache_info().misses <= 1 and largest_process_wait_s.cache_info().misses <= 1
+    )
+
+
+@pytest.fixture
+def posix_sleep(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """TEST DOUBLE of POSIX `time.sleep` on a Linux machine, so the CI defect is exercised on every platform. CPython
+    (`Modules/timemodule.c`, `pysleep`, v3.11.18:2136 and v3.12.16:2216) computes `deadline = monotonic + timeout` as an
+    int64 of nanoseconds and sleeps to it with `clock_nanosleep(TIMER_ABSTIME)`; an overflowed (negative) deadline
+    comes back as `EINVAL`. The fake clock starts at `START_NS` and runs on by every sleep that is made; the thread
+    limit is Linux's. Returns the one-item list that holds the clock, in nanoseconds."""
+    clock = patch_linux_sleep_limits(monkeypatch)
+
+    def fake_sleep(seconds: float) -> None:
+        deadline = clock[0] + int(
+            seconds * 1e9
+        )  # Python ints do not wrap: the C int64 does, so compare with its range
+        if deadline > INT64_MAX_NS:
+            raise OSError(22, "Invalid argument")
+        clock[0] = deadline  # the sleep is made: the clock has run on
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    return clock
+
+
+SLEEP_KEYS = [k for k in WAIT_KEYS if k.check in ("wait", "chain") and k.primitive == "sleep"]
+LOCK_KEYS = [k for k in WAIT_KEYS if k.check == "wait" and k.primitive == "lock"]
+
+
+@pytest.mark.parametrize("key", SLEEP_KEYS, ids=[k.path for k in SLEEP_KEYS])
+def test_a_sleep_key_between_the_sleep_limit_and_the_thread_limit_is_refused_at_load(
+    root: Path, key: WaitKey, posix_sleep: list[int]
+) -> None:
+    """On a Linux machine (the double) the rule hands every sleep key to the sleep limit: a value the thread limit would
+    take, and `time.sleep` refuses, never loads (CI window 20). A chain's longest wait is its base times 4 here."""
+    refused = (
+        0.75 * LINUX_TIMEOUT_MAX / (4 if key.check == "chain" else 1)
+    )  # above half the room, below the thread limit
+    data = ready_data(root)
+    prepare(data, key)
+    set_path(data, concrete(key), refused)
+    problems = [p for p in problems_of(root, data) if p.path == concrete(key)]
+    assert problems and problems[0].code == "cross" and "sleep" in problems[0].message
+    accepted = 0.9 * sleep_limit_s() / (4 if key.check == "chain" else 1)  # inside the sleep limit
+    data = ready_data(root)
+    prepare(data, key)
+    set_path(data, concrete(key), accepted)
+    assert not [p for p in problems_of(root, data) if p.path == concrete(key)]
+
+
+@pytest.mark.parametrize("key", LOCK_KEYS, ids=[k.path for k in LOCK_KEYS])
+def test_a_lock_wait_key_keeps_the_thread_limit_on_a_linux_machine(
+    root: Path, key: WaitKey, posix_sleep: list[int]
+) -> None:
+    """A heartbeat `Event.wait` is not a `time.sleep`: it has no clock to add (its Linux rows passed in CI)."""
+    data = ready_data(root)
+    set_path(data, concrete(key), 0.75 * LINUX_TIMEOUT_MAX)
+    assert not [p for p in problems_of(root, data) if p.path == concrete(key)]
+
+
+def test_a_sleep_is_held_to_the_room_the_clock_leaves_not_to_the_thread_limit(posix_sleep: list[int]) -> None:
+    """The CI defect (run 43133342297, Linux): `TIMEOUT_MAX` itself was accepted and `time.sleep` raised `EINVAL`."""
+    limit = sleep_limit_s()
+    assert limit == (INT64_MAX_NS - START_NS) / 1e9 / 2 < LINUX_TIMEOUT_MAX
+    assert wait_problem(LINUX_TIMEOUT_MAX, sleep=True) is not None  # what the platform refuses
+    assert wait_problem(LINUX_TIMEOUT_MAX) is None  # as a lock wait the same value is fine
+    assert wait_problem(limit, sleep=True) is None
+    assert wait_problem(math.nextafter(limit, math.inf), sleep=True) is not None
+    with pytest.raises(OSError, match="Invalid argument"):
+        time.sleep(LINUX_TIMEOUT_MAX)  # the double is what the real call does at the thread limit
+    assert posix_sleep == [START_NS]  # the refused call made no time pass
+    time.sleep(limit)  # accepted, as the validator promises
+
+
+def test_every_sleep_the_validator_accepts_is_one_the_platform_takes(posix_sleep: list[int]) -> None:
+    """The implication that matters, over a spread of values: accepted by the validator implies not refused by the
+    sleep. (The reverse need not hold: the validator keeps half the room for the clock to run on.)"""
+    room = (INT64_MAX_NS - START_NS) / 1e9
+    for value in (0.0, 1.0, 3600.0, 1e6, room / 4, room / 2, room * 0.51, room, LINUX_TIMEOUT_MAX):
+        posix_sleep[0] = START_NS  # every value is tried from the same clock
+        if wait_problem(value, sleep=True) is None:
+            time.sleep(value)  # raises in the double when the platform would refuse
+
+
+def test_the_longest_sleep_of_a_chain_still_starts_after_its_shorter_sleeps(posix_sleep: list[int]) -> None:
+    """A chain that doubles starts its longest sleep after the shorter ones, which total less than it and run the clock
+    on: the value the rule accepted at load must still start (the reason the limit keeps half the room)."""
+    longest = sleep_limit_s()  # read at load, from the clock at `START_NS`
+    assert (
+        retry_wait_problem(longest / 4, 3) is None
+    )  # backoff 1/4, 1/2, 1 of the limit: the last is the longest
+    for step in (longest / 4, longest / 2, longest):
+        time.sleep(step)  # the clock has run on by 0.75 * limit when the last one starts, and it still fits
+
+
+def test_a_small_clock_leaves_the_thread_limit_in_charge_as_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(waits_module, "monotonic_ns", lambda: 10**12)  # a machine up for 17 minutes
+    monkeypatch.setattr(waits_module, "TIMEOUT_MAX", 4294967.0)  # Windows' figure
+    assert sleep_limit_s() == 4294967.0
+    assert wait_problem(4294967.0, sleep=True) is None
+    assert wait_problem(math.nextafter(4294967.0, math.inf), sleep=True) is not None
+
+
+def test_a_sleep_limit_never_goes_below_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(waits_module, "monotonic_ns", lambda: INT64_MAX_NS + 5)  # a clock past its range
+    assert sleep_limit_s() == 0.0
+    assert wait_problem(0.0, sleep=True) is None and wait_problem(1.0, sleep=True) is not None
+
+
+def test_the_real_time_sleep_refuses_nothing_the_validator_accepts() -> None:
+    """On the machine that runs the suite (Linux in CI): start the real `time.sleep` on a daemon thread with the
+    thread-limit value and with the largest value the validator accepts. If the platform refuses a value (it raises at
+    once, as `EINVAL` did in CI), the validator must refuse it too."""
+    for value in (threading.TIMEOUT_MAX, startable_sleep_s(), unstartable_sleep_s()):
+        failure: list[BaseException] = []
+
+        def sleeper(v: float = value, box: list[BaseException] = failure) -> None:
+            try:
+                time.sleep(v)
+            except BaseException as exc:  # noqa: BLE001 - the test reports whatever the call raised
+                box.append(exc)
+
+        thread = threading.Thread(target=sleeper, daemon=True)
+        thread.start()
+        thread.join(0.2)
+        if failure:  # the platform refused it
+            assert wait_problem(value, sleep=True) is not None, f"{value!r}: {failure[0]!r}"
 
 
 def test_every_time_valued_key_of_the_profile_is_in_the_table_and_every_table_row_is_a_key(
@@ -320,6 +579,8 @@ def test_the_table_is_consistent() -> None:
     assert all(k.primitive == "" for k in WAIT_KEYS if k.check == "none")
     assert all(k.primitive == "process" for k in WAIT_KEYS if k.check == "process")
     assert all(k.primitive == "socket" for k in WAIT_KEYS if k.check == "socket")
+    # a retry chain and a VLM loader key each end in a `time.sleep`; the rule and the loader pass `sleep=True` for them
+    assert all(k.primitive == "sleep" for k in WAIT_KEYS if k.check in ("chain", "loader"))
     assert all(k.goes_to.strip() for k in WAIT_KEYS), (
         "every key says where its value goes or why it reaches no wait"
     )
