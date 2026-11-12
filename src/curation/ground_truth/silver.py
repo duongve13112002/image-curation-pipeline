@@ -68,7 +68,9 @@ from .silver_tables import (
 )
 
 STAGE = "silver"  # protocol-bound: the stage name in storage keys and state files
-FORMAT_VERSION = "silver-1"  # artifact-bound: changes when a stored layout or a rule of this step changes
+# artifact-bound: changes when a stored layout or a rule of this step changes (silver-2: the `request_fingerprint` column of
+# the label and check tables; the fingerprint also sits in the teacher identity, so a run of silver-1 never resumes)
+FORMAT_VERSION = "silver-2"
 SPLITS = ("dev", "test")  # protocol-bound: `labels_gt.split` values
 CONFIRM_RULES = ("point_estimate", "ci_lower")  # protocol-bound: the two rules `fit.confirm` names
 METHODS = ("wilson", "normal")  # protocol-bound: `ground_truth.intervals.method`

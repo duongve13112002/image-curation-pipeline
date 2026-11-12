@@ -36,7 +36,23 @@ from .soft_settings import SoftSettings
 from .technical import fit_technical
 
 STAGE = "fit"  # protocol-bound: the stage name in storage keys and state files
-FORMAT_VERSION = "fit-1"  # artifact-bound: changes when the stored result layout or a fit rule changes
+FORMAT_VERSION = (
+    "fit-1"  # artifact-bound: changes when the stored result layout changes (every experiment recomputes)
+)
+# artifact-bound: the revision of each experiment's fit rule, in its stage hash. Advance the entry of every experiment
+# whose algorithm, guard or evidence changes (a result committed under an older revision never resumes: it was computed by
+# another rule). An experiment with no entry is refused, so a new one declares its first revision.
+# History: soft.* 2 = exclusive watermark bands, per-split recall guards for every reject flag, NSFW label-share intervals
+# (T-022a piece 2 fix 1; the blur and compression fits share the per-split guard helper and its message).
+RULE_REVISIONS: dict[str, int] = {
+    "technical": 1,
+    "health": 1,
+    "dedup": 1,
+    "soft.blur": 2,
+    "soft.compression": 2,
+    "soft.watermark": 2,
+    "soft.nsfw": 2,
+}
 RESULTS_FILE = "results.json"
 
 TECHNICAL_NAMES = ("technical.min_side", "technical.aspect", "technical.file_bytes")
@@ -75,7 +91,9 @@ def _experiment(
     info: Mapping[str, Any],
 ) -> tuple[list[FitResult], bool]:
     shard = shard_id_for(name)
-    stage_hash = _digest(FORMAT_VERSION, name, view)
+    if name not in RULE_REVISIONS:
+        raise FitError(f"experiment {name!r} has no entry in RULE_REVISIONS: declare its fit-rule revision")
+    stage_hash = _digest(FORMAT_VERSION, name, RULE_REVISIONS[name], view)
     input_digest = _digest(FORMAT_VERSION, name, data_for_digest)
     verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
     if verdict.done and verdict.state is not None:

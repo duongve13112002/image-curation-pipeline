@@ -7,14 +7,14 @@ report files, the overlay rewrite and the profile reload are real."""
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from soft_helpers import data, image, soft_settings
 from test_fit_run import INFO, StubConfig, evidence_file
-from test_fit_soft_fits import KEY, nsfw_world, share_world, wm_world
+from test_fit_soft_fits import FLAG_ONLY, KEY, LABELS, PLAN, band_world, nsfw_world, share_world, wm_world
 
 from curation.fit import FitError
 from curation.fit import run as fit_run
@@ -22,7 +22,7 @@ from curation.fit.errors import FitInputError
 from curation.fit.evidence import REPORT_JSON, REPORT_MD
 from curation.fit.inputs import FitInputs
 from curation.fit.overlay import write_overlay
-from curation.fit.result import FITTED
+from curation.fit.result import FITTED, FitResult, metric, not_run
 from curation.fit.run import run_experiments, run_fit
 from curation.fit.soft import SOFT_NAMES, SoftData, SoftImage, share_for
 from curation.fit.soft_inputs import argmax_label, join_soft_data, scorer_models, silver_info
@@ -30,6 +30,7 @@ from curation.fit.soft_settings import SoftSettings
 from curation.ground_truth.errors import SameFamilyError
 from curation.ground_truth.silver import SilverTables
 from curation.profile import load_profile, thaw
+from curation.storage.keys import shard_id_for
 from fit_helpers import fit_open_store
 from fit_helpers import fit_settings as base_settings
 
@@ -268,6 +269,130 @@ def test_a_rerun_resumes_the_soft_fits_and_only_their_own_inputs_recompute(proje
         assert (
             sorted(run_experiments(store, fit_settings(), other_teacher, ss())[1]) == []
         )  # another prompt: all again
+    finally:
+        store.close("run-1")
+
+
+# ---- a changed fit rule never resumes an older rule's result (F5) -------------------------------------------------------------
+def legacy_inputs() -> FitInputs:
+    """The band fixture and the NSFW fixture in one population, with the info of an accepted silver run."""
+    soft = data([*band_world().images, *nsfw_world(PLAN).images], LABELS)
+    return FitInputs(None, None, None, {**INFO, "silver": dict(SILVER)}, soft=soft)
+
+
+def legacy_settings() -> SoftSettings:
+    return soft_settings(**FLAG_ONLY, **{"fit.precision_min.watermark_slight": 0.75})
+
+
+def legacy_results() -> dict[str, list[FitResult]]:
+    """What the fits of commit 3b0e624 computed on `legacy_inputs` with `legacy_settings` (recorded by running that
+    commit's `fit/soft.py` in a scratch copy): cuts of cumulative sets (slight 0.07 measured 40 of 53 where the emitted band
+    is 10 of 23) and a level map with no metrics. A recorded historical result, not a double of current behaviour."""
+    cuts = {
+        "filters.watermark.slight_min": 0.07,
+        "filters.watermark.medium_min": 0.37,
+        "filters.watermark.obvious_min": 0.58,
+    }
+    precision = (("slight", 40, 53), ("medium", 30, 33), ("obvious", 20, 22))
+    metrics = tuple(
+        metric(f"watermark_{level}_precision", split, k, n, "wilson", 0.95)
+        for level, k, n in precision
+        for split in ("dev", "test")
+    )
+    watermark = FitResult(
+        "soft.watermark",
+        FITTED,
+        "loosest cut per level on dev that reaches its precision target, confirmed on test: "
+        "watermark_slight 0.07, watermark_medium 0.37, watermark_obvious 0.58",
+        values=cuts,
+        metrics=metrics,
+    )
+    level_map = {
+        "sfw": "none",
+        "suggestive": "nsfw_suggestive",
+        "explicit": "nsfw_explicit",
+        "mixed": "review",
+    }
+    nsfw = [
+        FitResult(
+            "soft.nsfw_level_map",
+            FITTED,
+            "per model label: ...",
+            values={"filters.nsfw.level_map": level_map},
+        ),
+        not_run("soft.nsfw_nudenet", "no asked image has a `nudenet_suggestive` row"),
+    ]
+    return {"soft.watermark": [watermark], "soft.nsfw": nsfw}
+
+
+def commit_as_fit_1(
+    store: Any, name: str, results: list[FitResult], settings: SoftSettings, inputs: FitInputs
+) -> None:
+    """Commit `results` under the identity 3b0e624 wrote: `fit-1`, the experiment name and the settings view, with no fit-rule
+    revision. The real store and the real state files; only the identity formula is the old one."""
+    assert inputs.soft is not None
+    silver_id = {k: inputs.info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
+    digest = {
+        "images": [asdict(i) for i in inputs.soft.images],
+        "nsfw_labels": inputs.soft.nsfw_labels,
+        "silver": silver_id,
+    }
+    stage_hash = fit_run._digest("fit-1", name, settings.view())
+    input_digest = fit_run._digest("fit-1", name, digest)
+    body = json.dumps([r.to_json(full=True) for r in results], ensure_ascii=False, sort_keys=True).encode(
+        "utf-8"
+    )
+    with store.shard_writer(fit_run.STAGE, shard_id_for(name), stage_hash, input_digest) as writer:
+        writer.write_bytes(fit_run.RESULTS_FILE, body)
+
+
+def test_results_committed_by_the_earlier_rules_are_recomputed_not_resumed(project: Path) -> None:
+    inputs, settings = legacy_inputs(), legacy_settings()
+    store = fit_open_store(project)
+    try:
+        for name, results in legacy_results().items():
+            commit_as_fit_1(store, name, results, settings, inputs)
+        results, resumed = run_experiments(store, fit_settings(), inputs, settings)
+        assert "soft.watermark" not in resumed and "soft.nsfw" not in resumed
+        by = {r.name: r for r in results}
+        fresh = by["soft.watermark"]
+        # the cuts of the cumulative sets (0.07, 0.37, 0.58) are not the ones the emitted bands support
+        assert fresh.values != legacy_results()["soft.watermark"][0].values
+        assert "emitted" in fresh.counts
+        assert len(by["soft.nsfw_level_map"].metrics) > 0  # the earlier level map carried none
+        again, resumed_again = run_experiments(store, fit_settings(), inputs, settings)
+        assert sorted(resumed_again) == ["soft.blur", "soft.compression", "soft.nsfw", "soft.watermark"]
+        assert [r.to_json(full=True) for r in again] == [r.to_json(full=True) for r in results]
+    finally:
+        store.close("run-1")
+
+
+def test_a_fit_rule_revision_invalidates_only_its_own_experiment(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = fit_open_store(project)
+    try:
+        run_experiments(store, fit_settings(), soft_world(), ss())
+        monkeypatch.setitem(
+            fit_run.RULE_REVISIONS, "soft.watermark", fit_run.RULE_REVISIONS["soft.watermark"] + 1
+        )
+        _, resumed = run_experiments(store, fit_settings(), soft_world(), ss())
+        assert sorted(resumed) == ["soft.blur", "soft.compression", "soft.nsfw"]
+    finally:
+        store.close("run-1")
+
+
+def test_every_experiment_declares_a_fit_rule_revision_and_an_unknown_one_is_refused(project: Path) -> None:
+    assert set(fit_run.RULE_REVISIONS) == {
+        "technical",
+        "health",
+        "dedup",
+        *(f"soft.{n}" for n in ("blur", "compression", "watermark", "nsfw")),
+    }
+    store = fit_open_store(project)
+    try:
+        with pytest.raises(FitError, match="RULE_REVISIONS"):
+            fit_run._experiment(store, {}, "soft.invented", {}, lambda: [], {})
     finally:
         store.close("run-1")
 

@@ -57,7 +57,7 @@ from curation.ground_truth.silver_prompt import (
     render_prompt,
 )
 from curation.ground_truth.silver_review import SILVER_BATCH_FILE, export_silver_review
-from curation.ground_truth.silver_tables import CHECK_FILE
+from curation.ground_truth.silver_tables import CHECK_FILE, RUN_FILE
 from curation.review.export import BATCH_FILE, read_parquet
 from curation.review.settings import ReviewSettings
 from curation.storage import Storage
@@ -203,6 +203,9 @@ ANSWER_SETTINGS: dict[str, dict[str, Any]] = {
     "sampling": {"sampling": {"temperature": 0.7, "seed": 1}},
     "sampling_seed": {"sampling": {"temperature": 0.0, "seed": 2}},
     "logprobs": {"logprobs": {"enabled": True}},
+    "reasoning_effort": {
+        "reasoning": {"mode": "off", "effort": "low"}
+    },  # the role may still carry other reasoning keys
     "image_quality": {"image": SimpleNamespace(format="jpeg", jpeg_quality=70, transport="data_uri")},
     "image_transport": {"image": SimpleNamespace(format="jpeg", jpeg_quality=90, transport="file_url")},
     "image_format": {"image": SimpleNamespace(format="png", jpeg_quality=90, transport="data_uri")},
@@ -438,6 +441,10 @@ def test_a_teacher_that_misses_gold_images_is_rejected_but_its_check_is_written(
     assert check["recall_target"] == 0.9 and check["prompt_hash"] == prompt_hash()
     with pytest.raises(TeacherRejected, match="failed its gold check"):
         read_silver(store, "s1")  # a rejected teacher's labels are never read
+    # and none were written: its shard lists the check and the run record only (R-007), although every other field agreed
+    state = store.read_state("silver", _final_shard("s1"))
+    assert state is not None
+    assert {e.key.rsplit("/", 1)[-1] for e in state.files} == {CHECK_FILE, RUN_FILE}
 
 
 def test_the_confirm_rule_decides_a_recall_that_is_close(store: Storage) -> None:
