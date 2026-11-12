@@ -111,6 +111,7 @@ def test_an_item_a_verdict_settled_is_not_resent_but_an_unusable_one_is(root: Pa
 def _verdict(path: str, v: str, tags: list[str]) -> dict[str, Any]:
     return {
         "occurrence_id": {"source_id": "a", "relative_path": path},
+        "content_id": "c4",  # the content of `dogs/2.jpg` in `world()`
         "batch_id": "1",
         "verdict": v,
         "tags": tags,
@@ -253,3 +254,42 @@ def test_each_cell_carries_a_number_drawn_on_the_thumbnail() -> None:
 def test_an_unreadable_thumbnail_is_an_error_not_a_blank_cell() -> None:
     with pytest.raises(Exception, match="cannot identify"):
         contact_sheet([b"not an image"], rs())
+
+
+# ---- an item with no thumbnail (T-012 piece 3 fix round 1, F1) ------------------------------------------------------------------
+def test_an_item_without_a_thumbnail_gets_a_labelled_outlined_cell_and_never_blocks_the_sheet() -> None:
+    thumbs: list[bytes | None] = [None, jpeg((10, 200, 10), (32, 32))]
+    img = Image.open(io.BytesIO(contact_sheet(thumbs, rs()))).convert("RGB")
+    assert img.getpixel((0, 0)) == (255, 255, 255)  # the number box of cell 1 is still drawn
+    assert img.getpixel((31, 31)) == (0, 0, 0)  # the outline that tells an empty cell from a blank one
+    assert img.getpixel((63, 31)) != (0, 0, 0)  # the second cell holds its thumbnail
+    assert contact_sheet(thumbs, rs()) == contact_sheet(thumbs, rs())
+
+
+@pytest.mark.parametrize("status", ["unprocessed", "too_large"])
+@pytest.mark.parametrize("content", ["c8", None])
+def test_a_queued_file_with_no_thumbnail_is_exported_and_the_others_still_go(
+    root: Path, status: str, content: str | None
+) -> None:
+    """`unprocessed` and `too_large` files go to review (policy) and have no `features` row; the content id may be null."""
+    from s8_helpers import file_row
+
+    store, w = open_store(root), world()
+    w.data["s1"].files.append(file_row("a", "dogs/9.jpg", content, status=status))
+    run_decisions(store, D, w, run_id="r1")
+    report = export_review(store, D, rs(review__contact_sheet__grid=[1, 3], review__batch_size=3), w, "run-a")
+    assert report.items == 3
+    rows = {r["occurrence_id"]["relative_path"]: r for r in batch_rows(store, 1)}
+    blind = rows["dogs/9.jpg"]
+    assert (blind["thumb_shard"], blind["thumb_offset"], blind["queue_reason"]) == (None, None, status)
+    assert blind["content_id"] == content and blind["concepts"] == []
+    assert rows["dogs/2.jpg"]["thumb_shard"] is not None and rows["free/2.jpg"]["thumb_offset"] is not None
+    sheet = Image.open(io.BytesIO(store.backend.read("review/run-a/batch-1.png")))
+    assert sheet.size == (96, 32)
+
+
+def test_an_ok_file_whose_thumbnail_is_missing_is_still_a_stale_decode_table(root: Path) -> None:
+    store, w = ready(root)
+    del w.data["s1"].features["c4"]  # `dogs/2.jpg` is `ok`: its features row must exist
+    with pytest.raises(DecisionInputError, match="no `features` row with a thumbnail"):
+        export_review(store, D, rs(), w, "run-a")

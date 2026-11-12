@@ -11,7 +11,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from curation.decision import DecisionInputError
-from curation.decision.verdicts import check_row, effective, key_of, merged, parse_time
+from curation.decision.verdicts import bound_key, check_row, effective, key_of, merged, parse_time
 
 
 def row(
@@ -23,6 +23,7 @@ def row(
 ) -> dict[str, Any]:
     base: dict[str, Any] = {
         "occurrence_id": {"source_id": "a", "relative_path": path},
+        "content_id": "c",
         "batch_id": "1",
         "verdict": verdict,
         "tags": ["T"] if verdict == "keep" else [],
@@ -76,14 +77,35 @@ def test_a_malformed_row_is_refused(bad: dict[str, Any], message: str) -> None:
         check_row(row(**bad), name="f")
 
 
+def test_a_keep_without_tags_is_refused_unless_the_caller_knows_the_item_has_no_concept() -> None:
+    bare = row(verdict="keep", tags=[])
+    with pytest.raises(DecisionInputError, match="at least one tag"):
+        check_row(bare, name="f")
+    check_row(bare, name="f", tags_required=False)
+    for bad in ({"verdict": "reject", "tags": ["T"]}, {"tags": [" "]}):  # the other rules stay on
+        with pytest.raises(DecisionInputError):
+            check_row(row(**bad), name="f", tags_required=False)
+
+
+def test_the_effective_verdict_is_chosen_per_content_not_per_path() -> None:
+    old_user = row(source="user", at="2026-01-01T00:00:00+00:00", verdict="reject", tags=[], content_id="old")
+    new_agent = row(source="agent", at="2026-12-01T00:00:00+00:00", content_id="new")
+    best = effective([old_user, new_agent], key=bound_key)
+    assert best[("a", "p", "old")]["verdict"] == "reject" and best[("a", "p", "new")]["verdict"] == "keep"
+    assert effective([new_agent, old_user], key=bound_key) == best
+    assert (
+        effective([old_user, new_agent])[("a", "p")]["verdict"] == "reject"
+    )  # by path alone, the old one hid it
+
+
 def test_parse_time_accepts_null() -> None:
     assert parse_time(None) is None
 
 
 times = st.one_of(st.none(), st.integers(0, 5).map(lambda d: f"2026-11-0{d + 1}T00:00:00+00:00"))
 rows = st.builds(
-    lambda path, verdict, source, at, agent, batch, run: row(
-        path, verdict, source, at, agent=agent, batch_id=batch, run_id=run
+    lambda path, verdict, source, at, agent, batch, run, content: row(
+        path, verdict, source, at, agent=agent, batch_id=batch, run_id=run, content_id=content
     ),
     st.sampled_from(["p", "q"]),
     st.sampled_from(["keep", "reject", "unsure", "refused"]),
@@ -92,6 +114,7 @@ rows = st.builds(
     st.sampled_from(["x", "y"]),
     st.sampled_from(["1", "2"]),
     st.sampled_from(["r", "s"]),
+    st.sampled_from(["c1", "c2", None]),
 )
 
 
@@ -101,6 +124,7 @@ def test_merge_is_order_independent_and_idempotent(items: list[dict[str, Any]], 
     rnd.shuffle(shuffled)
     assert merged([], items) == merged([], shuffled)
     assert effective(items) == effective(shuffled)
+    assert effective(items, key=bound_key) == effective(shuffled, key=bound_key)
     once = merged([], items)
     assert merged(once, items) == once and merged(once, []) == once
     half = len(items) // 2

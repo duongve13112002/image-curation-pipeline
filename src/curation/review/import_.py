@@ -5,8 +5,9 @@ changed file commits the same bytes whatever came first. One importer at a time 
 
 Refused, with the file named (a verdict is final evidence and is never repaired by guessing): other columns than the
 contract's, an occurrence outside the batch or repeated, a `batch_id` that is not the batch's, an unknown verdict or
-source, `keep` without tags or tags that are not keywords of the run, an agent verdict without its agent name, a verdict
-whose `agent` is listed in the batch's `exclude_agents` (R-007), and a verdict file with no batch."""
+source, `keep` without tags (unless the batch row lists no concept: a free-style item) or tags that are not keywords of the
+run, an agent verdict without its agent name, a verdict whose `agent` is listed in the batch's `exclude_agents` (R-007), and a
+verdict file with no batch. Each stored verdict carries the batch row's `content_id`: S8 applies it only to that content."""
 
 from __future__ import annotations
 
@@ -62,7 +63,7 @@ def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str)
         table = table.cast(JUDGE_SCHEMA)
     except (pa.ArrowException, ValueError) as exc:
         raise DecisionInputError(f"{name}: a column has the wrong type ({exc})") from exc
-    in_batch = {(o["source_id"], o["relative_path"]) for o in batch["occurrence_id"].to_pylist()}
+    in_batch = {key_of(r): r for r in batch.select(["occurrence_id", "content_id", "concepts"]).to_pylist()}
     batch_id = set(batch["batch_id"].to_pylist())
     excluded = {a for row in batch["exclude_agents"].to_pylist() for a in row}
     digests = set(batch["inputs_digest"].to_pylist())
@@ -77,7 +78,8 @@ def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str)
         seen.add(k)
         if row["batch_id"] not in batch_id:
             raise DecisionInputError(f"{name}: batch_id {row['batch_id']!r} is not the batch's")
-        check_row(row, name=f"{name}: occurrence {k}")
+        # a `keep` names a tag unless the item had no concept to choose from (a free-style item: contracts, `tags`)
+        check_row(row, name=f"{name}: occurrence {k}", tags_required=bool(in_batch[k]["concepts"]))
         if row["source"] == AGENT:
             if row["agent"] is None:
                 raise DecisionInputError(f"{name}: occurrence {k}: an agent verdict names its `agent`")
@@ -92,7 +94,16 @@ def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str)
                 bad = next(t for t, m in zip(tags, mapped, strict=True) if m is None)
                 raise DecisionInputError(f"{name}: occurrence {k}: tag {bad!r} is not a keyword of this run")
             row["tags"] = book.distinct([m for m in mapped if m is not None])
-        out.append({**row, "run_id": run_id, "inputs_digest": next(iter(digests)), "stage_hash": ""})
+        content_id = in_batch[k]["content_id"]  # what the judge saw: from the batch, never from the judge
+        out.append(
+            {
+                **row,
+                "run_id": run_id,
+                "content_id": content_id,
+                "inputs_digest": next(iter(digests)),
+                "stage_hash": "",
+            }
+        )
     return out
 
 
@@ -109,7 +120,9 @@ def import_verdicts(
     prefix = review_prefix(run_id)
     batches = numbered(store, prefix, BATCH_FILE)
     files = numbered(store, prefix, VERDICT_FILE)
-    stage_hash = digest_parts("agent_reviews.stage.v1", rs.verdict_schema)
+    stage_hash = digest_parts(
+        "agent_reviews.stage.v2", rs.verdict_schema
+    )  # v2: the table gained `content_id`
     book = TagBook(inputs.concept_keywords(), dsettings.compare)
     fresh: list[dict[str, Any]] = []
     for n in sorted(files):

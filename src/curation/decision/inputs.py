@@ -299,6 +299,11 @@ class StorageDecisionInputs:
         if state is None:
             return []
         table = self.store.read_table(state, _need_file(state, REVIEWS_FILE, "agent_reviews"))
+        if "content_id" not in table.column_names:
+            raise DecisionInputError(
+                f"{REVIEWS_FILE} has no `content_id` column (written before verdicts were bound to content): "
+                "delete the `agent_reviews` shard and import the verdict files again"
+            )
         return list(table.to_pylist())
 
 

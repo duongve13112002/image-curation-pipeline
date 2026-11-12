@@ -5,7 +5,9 @@ Files, under `review/<run_id>/` of the data root (outside the shard folders, lik
 `verdicts-<n>.parquet` written by whoever judged batch `n`; a verdict file always belongs to the batch of the same number.
 
 What goes out: the items of `review_queue` whose status is `pending`, from the current committed `decisions` shards (a stale
-shard is refused). An item already in a batch that has no verdict yet is not sent twice; one in an answered batch is sent
+shard is refused). A file the decode pass could not describe (`unprocessed`, `too_large`) has no thumbnail: it goes out with
+null thumbnail columns and an outlined, labelled cell, and never blocks the others. An item is an occurrence AND its content
+(the bytes at a path can change between crawls); an item already in a batch that has no verdict yet is not sent twice; one in an answered batch is sent
 again only when its verdict was unusable (`STALE_VERDICT`). `unresolved` items (`unsure`, `refused`) are never re-sent, so a
 batch with verdicts is never re-sent (R-034). Each batch carries `exclude_agents[]`: the verbatim `annotator` of the silver
 labels of its items, so the dispatcher never gives a scenario item to the agent that wrote its answer key (R-007)."""
@@ -54,8 +56,10 @@ BATCH_SCHEMA = pa.schema(
         pa.field("occurrence_id", OCCURRENCE, nullable=False),
         pa.field("content_id", S),
         pa.field("cluster_id", S),
-        pa.field("thumb_shard", S, nullable=False),
-        pa.field("thumb_offset", pa.int64(), nullable=False),
+        pa.field(
+            "thumb_shard", S
+        ),  # null with `thumb_offset`: the file has no thumbnail (`unprocessed`, `too_large`)
+        pa.field("thumb_offset", pa.int64()),
         pa.field("queue_reason", S, nullable=False),
         pa.field("reasons", STR_LIST, nullable=False),
         pa.field("flags", STR_LIST, nullable=False),
@@ -123,20 +127,28 @@ def exclude_agents(labels_gt: pa.Table | None, occurrences: Sequence[tuple[str, 
     return sorted(found)
 
 
-def contact_sheet(thumbs: Sequence[bytes], rs: ReviewSettings) -> bytes:
+NO_THUMBNAIL = "none"  # protocol-bound: the word drawn in the cell of an item that has no thumbnail
+
+
+def contact_sheet(thumbs: Sequence[bytes | None], rs: ReviewSettings) -> bytes:
     """One numbered sheet: `rows x cols` cells of `thumb_long_side` pixels, the thumbnail fitted and centred in its cell, its
     number (1-based, the `sheet_index` of the batch row) drawn in the top-left corner on a white box so it reads on any
-    image. The bytes are a pure function of the thumbnails and the settings."""
+    image. An item with no thumbnail (`None`) gets an outlined cell that says so, so the judge sees it is empty and not a
+    blank image. The bytes are a pure function of the thumbnails and the settings."""
     cell = rs.thumb_long_side
     sheet = Image.new("RGB", (rs.cols * cell, rs.rows * cell), rs.background_rgb)
     font = ImageFont.load_default(size=rs.label_px)
     draw = ImageDraw.Draw(sheet)
     for i, data in enumerate(thumbs):
-        with Image.open(io.BytesIO(data)) as raw:
-            tile = raw.convert("RGB")
-        tile.thumbnail((cell, cell))
         x0, y0 = (i % rs.cols) * cell, (i // rs.cols) * cell
-        sheet.paste(tile, (x0 + (cell - tile.width) // 2, y0 + (cell - tile.height) // 2))
+        if data is None:
+            draw.rectangle((x0, y0, x0 + cell - 1, y0 + cell - 1), outline=(0, 0, 0))
+            draw.text((x0 + 2, y0 + cell // 2), NO_THUMBNAIL, fill=(0, 0, 0), font=font)
+        else:
+            with Image.open(io.BytesIO(data)) as raw:
+                tile = raw.convert("RGB")
+            tile.thumbnail((cell, cell))
+            sheet.paste(tile, (x0 + (cell - tile.width) // 2, y0 + (cell - tile.height) // 2))
         label = str(i + 1)
         left, top, right, bottom = draw.textbbox((x0 + 1, y0 + 1), label, font=font)
         draw.rectangle((x0, y0, right + 1, bottom + 1), fill=(255, 255, 255))
@@ -192,18 +204,32 @@ def _pending(
     return rows
 
 
-def _thumb_refs(inputs: DecisionInputs, wanted: set[str]) -> dict[str, tuple[str, int]]:
-    out: dict[str, tuple[str, int]] = {}
+def _thumb_refs(inputs: DecisionInputs, todo: Sequence[dict[str, Any]]) -> list[tuple[str, int] | None]:
+    """The thumbnail of every item, in order; None for a file the decode pass could not describe (`unprocessed`,
+    `too_large`: no `features` row, the content id may be null). An `ok` file without a thumbnail is a stale decode table."""
+    wanted = {r["content_id"] for r in todo if r["content_id"] is not None}
+    keys = {(r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]) for r in todo}
+    found: dict[str, tuple[str, int]] = {}
+    status: dict[tuple[str, str], str] = {}
     for ref in inputs.shards():
-        if len(out) == len(wanted):
+        if len(found) == len(wanted) and len(status) == len(keys):
             break
         data = inputs.shard(ref)
+        for f in data.files:
+            if (f["source_id"], f["relative_path"]) in keys:
+                status[(f["source_id"], f["relative_path"])] = f["status"]
         for cid, feat in data.features.items():
-            if cid in wanted and cid not in out:
-                out[cid] = (feat["thumb_shard"], int(feat["thumb_offset"]))
-    missing = sorted(wanted - set(out))
-    if missing:
-        raise DecisionInputError(f"{missing[0]} has no `features` row with a thumbnail (stale decode tables)")
+            if cid in wanted and cid not in found:
+                found[cid] = (feat["thumb_shard"], int(feat["thumb_offset"]))
+    out: list[tuple[str, int] | None] = []
+    for r in todo:
+        key = (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"])
+        thumb = found.get(r["content_id"]) if r["content_id"] is not None else None
+        if thumb is None and status.get(key, "ok") == "ok":
+            raise DecisionInputError(
+                f"{r['content_id'] or key} has no `features` row with a thumbnail (stale decode tables)"
+            )
+        out.append(thumb)
     return out
 
 
@@ -224,17 +250,19 @@ def export_review(
     pending = _pending(store, dsettings, inputs, report)
     held = numbered(store, prefix, BATCH_FILE)
     answered = set(numbered(store, prefix, VERDICT_FILE))
-    outstanding: set[tuple[str, str]] = set()
-    sent: set[tuple[str, str]] = set()
+    # an item is (occurrence, content): the bytes at a path can change, and the new image was never in those batches
+    outstanding: set[tuple[str, str, str | None]] = set()
+    sent: set[tuple[str, str, str | None]] = set()
     for n, key in held.items():
+        table = read_parquet(store, key).select(["occurrence_id", "content_id"])
         keys = {
-            (o["source_id"], o["relative_path"])
-            for o in read_parquet(store, key)["occurrence_id"].to_pylist()
+            (o["source_id"], o["relative_path"], c)
+            for o, c in zip(table["occurrence_id"].to_pylist(), table["content_id"].to_pylist(), strict=True)
         }
         (sent if n in answered else outstanding).update(keys)
     todo: list[dict[str, Any]] = []
     for r in pending:
-        k = (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"])
+        k = (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"], r["content_id"])
         if k in outstanding or (k in sent and STALE_VERDICT not in r["warnings"]):
             report.skipped_in_batch += 1
         else:
@@ -242,7 +270,7 @@ def export_review(
     if not todo:
         return report
     digest = digest_parts("review.export.v1", inputs.global_digest(), dsettings.stage_hash)
-    thumbs = _thumb_refs(inputs, {r["content_id"] for r in todo if r["content_id"] is not None})
+    thumbs = _thumb_refs(inputs, todo)
     folders, keywords = inputs.concept_folders(), inputs.concept_keywords()
     routes: dict[str, dict[str, Any]] = {}
     for table in inputs.routing():
@@ -256,10 +284,10 @@ def export_review(
     for start in range(0, len(todo), rs.batch_size):
         number += 1
         chunk = todo[start : start + rs.batch_size]
-        refs = [thumbs[r["content_id"]] for r in chunk]
+        refs = thumbs[start : start + rs.batch_size]
 
-        def read(ref: tuple[str, int]) -> bytes:
-            return read_thumbnail(store, ref[0], ref[1])[1]
+        def read(ref: tuple[str, int] | None) -> bytes | None:
+            return None if ref is None else read_thumbnail(store, ref[0], ref[1])[1]
 
         with ThreadPoolExecutor(max_workers=max(1, min(rs.workers, len(refs)))) as pool:
             images = list(pool.map(read, refs))
@@ -292,7 +320,8 @@ def export_review(
                             "role": role,
                         }
                     )
-            shard, offset = refs[i]
+            thumb = refs[i]
+            shard, offset = (None, None) if thumb is None else thumb
             rows.append(
                 {
                     "batch_id": str(number),

@@ -50,11 +50,11 @@ from .tables import (
     table_of,
 )
 from .tags import TagBook
-from .verdicts import REFUSED, effective
+from .verdicts import REFUSED, bound_key, effective, key_of
 
 # protocol-bound: warning codes of the S8 report and of a queue row (contracts/README.md, Warnings)
 RELATIONS_ABSENT = "RELATIONS_ABSENT"
-ORPHAN_VERDICT = "ORPHAN_VERDICT"  # a verdict on an occurrence that is not the current representative
+ORPHAN_VERDICT = "ORPHAN_VERDICT"  # a verdict on an occurrence that is no longer the representative or whose content changed
 STALE_VERDICT = "STALE_VERDICT"  # a `keep` verdict whose tags are not keywords of this run
 PROVIDER_REFUSED = "PROVIDER_REFUSED"
 REVIEW_BUDGET_EXCEEDED = "REVIEW_BUDGET_EXCEEDED"
@@ -120,7 +120,10 @@ class _Ctx:
     flags: Mapping[str, Any]
     routes: Mapping[str, RouteFact]
     clusters: pa.Table
-    verdicts: Mapping[tuple[str, str], Mapping[str, Any]]
+    verdicts: Mapping[
+        tuple[str, str, str | None], Mapping[str, Any]
+    ]  # by (source, path, content id the judge saw)
+    verdict_paths: frozenset[tuple[str, str]]  # every path a verdict names, whatever content it judged
     run_id: str
     binding: dict[str, int]
 
@@ -166,6 +169,12 @@ def _facts(
         if cluster is None:
             raise DecisionInputError(
                 f"occurrence {row['relative_path']!r} has no `clusters_rep` row (stale inputs): run S4 and S5 again"
+            )
+        # the bytes changed after S5 ran: its cluster describes other pixels
+        if cluster["content_id"] != content_id:
+            raise DecisionInputError(
+                f"occurrence {row['relative_path']!r} is {content_id} in the decode tables but "
+                f"{cluster['content_id']} in `clusters_rep` (stale inputs): run S4 and S5 again"
             )
     is_rep = True if cluster is None else bool(cluster["is_rep"])
     route = None
@@ -221,8 +230,14 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
         cluster = by_path.get(row["relative_path"])
         facts, route = _facts(row, data, cluster, rep_content, ctx)
         d = decide(facts, ctx.policy)
-        v_row = ctx.verdicts.get((row["source_id"], row["relative_path"]))
-        warnings: list[str] = []
+        path_key = (row["source_id"], row["relative_path"])
+        v_row = ctx.verdicts.get((*path_key, row["content_id"]))
+        # a verdict names this path but judged other bytes: it says nothing about these pixels, so it is reported and the
+        # item stays queued (a re-crawl must never turn an old `reject` into a removal of a new image)
+        other_content = v_row is None and path_key in ctx.verdict_paths
+        warnings: list[str] = [ORPHAN_VERDICT] if other_content and d.outcome == REVIEW else []
+        if other_content:
+            counts[f"warning:{ORPHAN_VERDICT}"] += 1
         if d.outcome == REVIEW:
             verdict = None if v_row is None else Verdict(v_row["verdict"], tuple(v_row["tags"]))
             final, state = apply_verdict(d, verdict, ctx.policy)
@@ -328,13 +343,15 @@ def run_decisions(
             scorer_prompt=settings.scorer_prompt_id,
             keyword_prompt=settings.keyword_prompt_id,
         )
+        verdict_rows = inputs.verdicts()
         ctx = _Ctx(
             settings,
             policy,
             bind_flags(inputs.flags()),
             routes,
             inputs.clusters(),
-            effective(inputs.verdicts()),
+            effective(verdict_rows, key=bound_key),
+            frozenset(key_of(r) for r in verdict_rows),
             run_id,
             binding,
         )

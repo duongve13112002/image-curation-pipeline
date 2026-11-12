@@ -156,7 +156,7 @@ def test_the_files_in_any_order_give_the_same_bytes(tmp_path_factory: pytest.Tem
         put(
             store,
             "review/run-b/verdicts-2.parquet",
-            [judged("free/2.jpg", batch_id="2", tags=["Dog"], verdict="keep")],
+            [judged("free/2.jpg", batch_id="2", tags=[], verdict="keep")],  # a free-style item has no keyword
         )
         for run in ("run-a", "run-b")[:: 1 if order == (1, 2) else -1]:
             import_verdicts(store, D, RS, w, run)
@@ -257,6 +257,87 @@ def test_wrong_columns_a_missing_batch_and_unreadable_bytes_are_refused(root: Pa
     writer.commit()
     with pytest.raises(DecisionInputError):
         import_verdicts(store, D, RS, w, "run-a")
+
+
+# ---- free-style items and the content a verdict judged (T-012 piece 3 fix round 1, F2 and F3) --------------------------------------
+def test_a_keep_with_no_tags_is_accepted_for_an_item_whose_batch_row_lists_no_concept(root: Path) -> None:
+    store, w = ready(root)
+    put(store, "review/run-a/verdicts-1.parquet", [judged("free/2.jpg", "keep", [])])
+    assert import_verdicts(store, D, RS, w, "run-a").committed
+    rows = stored(store)
+    assert [(r["occurrence_id"]["relative_path"], r["verdict"], r["tags"]) for r in rows] == [
+        ("free/2.jpg", "keep", [])
+    ]
+    w.verdict_rows, w.digest = rows, "g1+v"
+    run_decisions(store, D, w, run_id="r2")
+    assert _outcomes(store, w)[("f", "free/2.jpg")] == ("keep", [])
+    assert export_review(store, D, RS, w, "run-a").items == 0  # an answered batch is never sent again
+
+
+def test_a_keep_with_no_tags_is_still_refused_when_the_batch_row_lists_a_concept(root: Path) -> None:
+    store, w = ready(root)
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg", "keep", [])])
+    with pytest.raises(DecisionInputError, match="at least one tag"):
+        import_verdicts(store, D, RS, w, "run-a")
+
+
+def _recrawl(w: MemInputs, path: str, old: str, new: str) -> None:
+    """The bytes at `path` changed between two crawls: a new content id everywhere S8 reads one (TEST helper)."""
+    shard = w.data["s1"]
+    for row in shard.files:
+        if row["relative_path"] == path:
+            row["content_id"] = new
+    shard.features[new] = {**shard.features.pop(old), "content_id": new}
+    for row in w.cluster_rows:
+        if row["occurrence_id"]["relative_path"] == path:
+            row["content_id"] = new
+    rows = w.routing_tables[0].to_pylist()
+    for r in rows:
+        if r["content_id"] == old:
+            r["content_id"] = new
+    w.routing_tables = [pa.Table.from_pylist(rows, schema=w.routing_tables[0].schema)]
+    w.digest += "+recrawl"
+
+
+def test_a_verdict_judges_the_content_of_its_batch_and_not_a_later_file_at_the_same_path(root: Path) -> None:
+    store, w = ready(root)
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg", "reject", [])])
+    import_verdicts(store, D, RS, w, "run-a")
+    rows = stored(store)
+    assert [r["content_id"] for r in rows] == ["c4"]  # copied from the batch row
+    w.verdict_rows, w.digest = rows, "g1+v"
+    run_decisions(store, D, w, run_id="r2")
+    assert _outcomes(store, w)[("a", "dogs/2.jpg")][0] == "reject"
+    _recrawl(w, "dogs/2.jpg", "c4", "c9")
+    summary = run_decisions(store, D, w, run_id="r3")
+    assert _outcomes(store, w)[("a", "dogs/2.jpg")][0] == "review"  # the new pixels were never judged
+    assert summary.warnings["ORPHAN_VERDICT"] == 1 and summary.counts.get("verdict:applied") is None
+    resent = export_review(store, D, RS, w, "run-a")  # the item goes back to review, with its new content
+    assert resent.items == 1
+    assert [(r["occurrence_id"]["relative_path"], r["content_id"]) for r in batch_rows_of(store, 2)] == [
+        ("dogs/2.jpg", "c9")
+    ]
+
+
+def batch_rows_of(store: Storage, n: int) -> list[dict[str, Any]]:
+    return list(read_parquet(store, f"review/run-a/batch-{n}.parquet").to_pylist())
+
+
+def test_a_verdict_of_the_new_content_is_not_outranked_by_a_user_verdict_of_the_old_one(root: Path) -> None:
+    store, w = ready(root)
+    old = {**judged("dogs/2.jpg", "reject", [], source="user", agent=None), "content_id": "c4"}
+    new = {
+        **judged("dogs/2.jpg", "keep", ["Dog"], reviewed_at="2026-11-01T00:00:00+00:00"),
+        "content_id": "c9",
+    }
+    rows = [{**r, "run_id": "run-a", "inputs_digest": "d", "stage_hash": "h"} for r in (old, new)]
+    _recrawl(w, "dogs/2.jpg", "c4", "c9")
+    w.verdict_rows, w.digest = rows, w.digest + "+v"
+    run_decisions(store, D, w, run_id="r2")
+    assert _outcomes(store, w)[("a", "dogs/2.jpg")] == (
+        "keep",
+        ["Dog"],
+    )  # the old user verdict is another image's
 
 
 def test_a_verdict_file_must_belong_to_the_batch_of_the_same_number(root: Path) -> None:

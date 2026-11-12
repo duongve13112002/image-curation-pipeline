@@ -35,9 +35,11 @@ def verdict(
     *,
     source: str = "agent",
     at: str | None = "2026-11-12T10:00:00+00:00",
+    content: str = "c4",  # the content of `dogs/2.jpg` in `world()`
 ) -> dict[str, Any]:
     return {
         "occurrence_id": {"source_id": "a", "relative_path": path},
+        "content_id": content,
         "batch_id": "1",
         "verdict": v,
         "tags": tags or [],
@@ -189,12 +191,55 @@ def test_a_user_verdict_outranks_a_later_agent_verdict_whatever_the_order(
 
 def test_a_verdict_on_a_non_representative_is_an_orphan_and_changes_nothing(root: Path) -> None:
     store, w = open_store(root), world()
-    w.verdict_rows = [verdict("cats/3.jpg", "reject")]
+    w.verdict_rows = [verdict("cats/3.jpg", "reject", content="c1")]
     summary = run_decisions(store, S, w, run_id="r1")
     d = rows_of(store, w, DECISIONS_FILE)
     assert d[("a", "cats/3.jpg")]["outcome"] == "duplicate" and d[("a", "cats/1.jpg")]["outcome"] == "keep"
     assert summary.warnings["ORPHAN_VERDICT"] == 1
     assert ("a", "dogs/2.jpg") in rows_of(store, w, QUEUE_FILE)  # the representative is still queued
+
+
+# ---- a verdict binds the content it judged (T-012 piece 3 fix round 1, F3) ------------------------------------------------------
+def test_a_verdict_of_other_content_is_an_orphan_and_the_item_stays_queued(root: Path) -> None:
+    store, w = open_store(root), world()
+    w.verdict_rows = [verdict("dogs/2.jpg", "reject", content="an-older-content")]
+    summary = run_decisions(store, S, w, run_id="r1")
+    assert rows_of(store, w, DECISIONS_FILE)[("a", "dogs/2.jpg")]["outcome"] == "review"
+    q = rows_of(store, w, QUEUE_FILE)[("a", "dogs/2.jpg")]
+    assert (q["status"], q["verdict"], q["warnings"]) == ("pending", None, ["ORPHAN_VERDICT"])
+    assert summary.warnings["ORPHAN_VERDICT"] == 1 and "verdict:applied" not in summary.counts
+
+
+def test_a_verdict_of_the_same_content_still_applies(root: Path) -> None:
+    store, w = open_store(root), world()
+    w.verdict_rows = [verdict("dogs/2.jpg", "reject")]
+    summary = run_decisions(store, S, w, run_id="r1")
+    assert rows_of(store, w, DECISIONS_FILE)[("a", "dogs/2.jpg")]["outcome"] == "reject"
+    assert "ORPHAN_VERDICT" not in summary.warnings
+
+
+def test_a_null_content_verdict_binds_only_a_file_with_no_content_id(root: Path) -> None:
+    from s8_helpers import file_row
+
+    store, w = open_store(root), world()
+    w.data["s1"].files.append(file_row("a", "dogs/9.jpg", None, status="unprocessed"))
+    w.verdict_rows = [
+        {**verdict("dogs/9.jpg", "reject"), "content_id": None},
+        {**verdict("dogs/2.jpg", "reject"), "content_id": None},
+    ]
+    summary = run_decisions(store, S, w, run_id="r1")
+    d = rows_of(store, w, DECISIONS_FILE)
+    assert d[("a", "dogs/9.jpg")]["outcome"] == "reject"  # nothing is known of either file: the pair matches
+    assert d[("a", "dogs/2.jpg")]["outcome"] == "review" and summary.warnings["ORPHAN_VERDICT"] == 1
+
+
+def test_a_clusters_rep_row_of_other_content_is_stale_inputs(root: Path) -> None:
+    store, w = open_store(root), world()
+    for r in w.cluster_rows:
+        if r["occurrence_id"]["relative_path"] == "dogs/2.jpg":
+            r["content_id"] = "c-other"
+    with pytest.raises(DecisionInputError, match="clusters_rep"):
+        run_decisions(store, S, w, run_id="r1")
 
 
 def test_a_new_verdict_import_reruns_only_through_the_digest(root: Path) -> None:
