@@ -42,6 +42,15 @@ Full report: `tasks/active/T-011b-faiss-gpu-build.md`. Every point is a PM answe
 - **The dev example sets `dedup.candidate_search.compute: cpu`;** the base example stays the GPU-server template. A CPU-only environment (CI, Windows) that loads the base example gets the existing refusal, by design (the demo's S4 refusal was this).
 - **Test double:** `tests/dedup/test_t011b_faiss_gpu.py` uses a labelled fake `faiss`; it proves call order and arguments only, never GPU behaviour.
 
+## 2026-11-12 T-020a A4 embedding bake-off
+
+Full report: `tasks/active/T-020a-a4-embedding-bakeoff.md`, evidence `evidence/a4/report.md` (tracked copy of the small run files; the bulky run tree stays in the Git-ignored `runs/a4/`). Result: no winner by the pre-registered rule; point estimates favour SigLIP.
+
+- **Deviation from Step 0 (review F9): arm set.** Step 0 (question 4) planned lowercase on/off for SigLIP and raw / instruction for Qwen. The run used one SigLIP arm (`siglip`) and three Qwen arms (`qwen-raw`, `qwen-instr`, `qwen-cased`; the cased arm was added). The arm profiles were fixed at 08:18, before the first GPU job (09:44) and before any number existed. Choosing the best of three Qwen arms on dev favours Qwen on dev, so the deviation is conservative for the "no winner" outcome.
+- **Limitations (review F7, F8; no rerun, the verdict does not change).** (F7) The per-arm Wilson intervals are unclustered and descriptive: they treat the 664 dev and 476 test keyword units as independent although they come from 19 and 15 `split_group` groups, so they are too narrow; only the A - B difference uses the group bootstrap. (F8) `keyword@1` ranks an image's own sibling keywords of the same concept among the competitors: 294 of 664 dev units belong to concepts with 2 to 4 keywords against 24 of 476 test units, so dev has a lower ceiling than test (SigLIP 54.7 against 70.4). With the siblings excluded the reviewer's probe gives a dev difference of -13.6 [-32.2, 1.4]: the same verdict (no winner). The next bake-off should define the metric over distinct concepts or exclude the siblings in advance.
+- **Decision pending user review:** `export.tag_separator` is `~` in the A4 base profile only (`,` is inside a gold keyword, `;` inside 8 gold inputs); the example default is unchanged.
+
+
 ## 2026-11-12 T-011 S4 duplicate clusters
 
 Full report: `tasks/active/T-011-s4-dedup-clusters.md`. The first five points are PM answers to Step 0 (applied); the rest are implementer choices for the PM to confirm (decision 78).

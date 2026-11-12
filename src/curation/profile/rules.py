@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import paths as P
-from .enums import STORAGE_BACKENDS
+from .enums import GPU_PROMPTED_ADAPTERS, GPU_VECTOR_ADAPTERS, STORAGE_BACKENDS
 from .problems import Ctx
 from .sentinels import Sentinel
 from .spec import INVALID
@@ -304,7 +304,7 @@ def _wait_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "output_dim_for_embeddings",
-    "models.<id>.output_dim is present exactly for the adapters that write a vector (siglip2_vision, torchscript_descriptor)",
+    "models.<id>.output_dim is present exactly for the adapters that write a vector (enums.GPU_VECTOR_ADAPTERS)",
 )
 def _output_dim(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     registry = g(v, "models")
@@ -314,7 +314,7 @@ def _output_dim(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         if not isinstance(entry, dict) or not isinstance(entry.get("adapter"), str):
             continue
         vector, has = (
-            entry["adapter"] in ("siglip2_vision", "torchscript_descriptor", "siglip2_text"),
+            entry["adapter"] in GPU_VECTOR_ADAPTERS,
             "output_dim" in entry,
         )
         if vector and not has:
@@ -325,6 +325,31 @@ def _output_dim(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             _err(
                 ctx, "cross", f"models.{name}.output_dim", f"the adapter {entry['adapter']} writes no vector"
             )
+
+
+@rule(
+    "prompted_input_keys",
+    "models.<id>.input.max_pixels and .system_prompt are present exactly for the adapters that run a Qwen-style processor (enums.GPU_PROMPTED_ADAPTERS)",
+)
+def _prompted_input(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    for name, entry in registry.items():
+        inp = entry.get("input") if isinstance(entry, dict) else None
+        if not isinstance(inp, dict) or not isinstance(entry.get("adapter"), str):
+            continue
+        needs = entry["adapter"] in GPU_PROMPTED_ADAPTERS
+        for key in ("max_pixels", "system_prompt"):
+            if needs and inp.get(key) is None:
+                _err(ctx, "cross", f"models.{name}.input.{key}", f"the adapter {entry['adapter']} needs it")
+            if not needs and key in inp:
+                _err(
+                    ctx,
+                    "cross",
+                    f"models.{name}.input.{key}",
+                    f"the adapter {entry['adapter']} takes no {key}",
+                )
 
 
 @rule("router_bands", "router.absent_p_max is below router.present_p_min (the bands must not overlap)")

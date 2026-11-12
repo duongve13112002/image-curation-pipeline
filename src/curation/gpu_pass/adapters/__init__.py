@@ -45,6 +45,8 @@ AdapterFactory = Callable[[ModelSpec], ModelAdapter]
 ADAPTER_CLASSES: dict[str, tuple[str, str]] = {
     "siglip2_vision": ("siglip2", "Siglip2VisionAdapter"),
     "siglip2_text": ("siglip2_text", "Siglip2TextAdapter"),
+    "qwen3vl_embedding_vision": ("qwen3vl_embedding", "Qwen3VLEmbeddingVisionAdapter"),
+    "qwen3vl_embedding_text": ("qwen3vl_embedding_text", "Qwen3VLEmbeddingTextAdapter"),
     "torchscript_descriptor": ("sscd", "SscdAdapter"),
     "hf_image_classifier": ("hf_classifier", "HfImageClassifierAdapter"),
     "pyiqa_metric": ("pyiqa_metric", "PyiqaMetricAdapter"),

@@ -18,6 +18,8 @@ CODE_VERSION = (
 ADAPTER_LIBRARIES: dict[str, tuple[str, ...]] = {
     "siglip2_vision": ("torch", "transformers", "safetensors"),
     "siglip2_text": ("torch", "transformers", "safetensors", "tokenizers"),
+    "qwen3vl_embedding_vision": ("torch", "transformers", "safetensors", "torchvision"),
+    "qwen3vl_embedding_text": ("torch", "transformers", "safetensors", "tokenizers", "torchvision"),
     "torchscript_descriptor": ("torch",),
     "hf_image_classifier": ("torch", "transformers", "safetensors"),
     "pyiqa_metric": ("torch", "pyiqa", "timm"),

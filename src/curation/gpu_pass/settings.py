@@ -9,23 +9,27 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from curation.profile.enums import GPU_ADAPTERS, GPU_COMPUTE, GPU_PRECISIONS, GPU_RESIZES, GPU_SOURCES
+from curation.profile.enums import (
+    GPU_ADAPTERS,
+    GPU_COMPUTE,
+    GPU_PRECISIONS,
+    GPU_PROMPTED_ADAPTERS,
+    GPU_RESIZES,
+    GPU_SOURCES,
+    GPU_VECTOR_ADAPTERS,
+)
 from curation.profile.paths import secret_may_travel
 from curation.profile.sentinels import Sentinel
 
 # protocol-bound: the slots of this task (docs/stages/S2-gpu-pass.md) and what each one writes. `signal` is the
 # `scores.signal` value of a head (contracts/README.md); the main embedding and the copy descriptor have their own tables.
-EMBEDDING_ADAPTERS = (
-    "siglip2_vision",
-    "torchscript_descriptor",
-    "siglip2_text",
-)  # siglip2_text is S3's, never a slot of S2
-SLOT_ADAPTERS: dict[str, str] = {
-    "main_embedding": "siglip2_vision",
-    "copy_descriptor": "torchscript_descriptor",
-    "iqa": "pyiqa_metric",
-    "nsfw_level": "hf_image_classifier",
-    "watermark_p": "hf_image_classifier",
+EMBEDDING_ADAPTERS = GPU_VECTOR_ADAPTERS  # the text adapters are S3's, never a slot of S2
+SLOT_ADAPTERS: dict[str, tuple[str, ...]] = {
+    "main_embedding": ("siglip2_vision", "qwen3vl_embedding_vision"),  # T-020a: the A4 candidates
+    "copy_descriptor": ("torchscript_descriptor",),
+    "iqa": ("pyiqa_metric",),
+    "nsfw_level": ("hf_image_classifier",),
+    "watermark_p": ("hf_image_classifier",),
 }
 HEAD_SLOTS = ("iqa", "nsfw_level", "watermark_p")
 SLOT_ORDER = ("main_embedding", "copy_descriptor", *HEAD_SLOTS)
@@ -50,6 +54,10 @@ class InputSpec:
     resample: str
     mean: tuple[float, float, float] | None
     std: tuple[float, float, float] | None
+    # the qwen3vl_embedding_* adapters only (None for every other kind): the pixel budget of the dynamic-resolution
+    # processor and the system prompt that wraps every input
+    max_pixels: int | None = None
+    system_prompt: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +91,13 @@ class ModelSpec:
                 "resample": self.input.resample,
                 "mean": list(self.input.mean) if self.input.mean is not None else None,
                 "std": list(self.input.std) if self.input.std is not None else None,
+                # present only where the adapter takes them, so the identity of the other models is unchanged
+                **({"max_pixels": self.input.max_pixels} if self.input.max_pixels is not None else {}),
+                **(
+                    {"system_prompt": self.input.system_prompt}
+                    if self.input.system_prompt is not None
+                    else {}
+                ),
             },
             "metric": self.metric,
             "output_dim": self.output_dim,
@@ -310,9 +325,11 @@ def _slots(
         if raw is None:
             raise GpuPassConfigError(f"{key}: {model_id!r} is not a key of models")
         spec = parsed.get(model_id) or parsed.setdefault(model_id, _model(model_id, raw))
-        if spec.adapter != SLOT_ADAPTERS[slot]:
+        if spec.adapter not in SLOT_ADAPTERS[slot]:
+            allowed = SLOT_ADAPTERS[slot]
+            need = repr(allowed[0]) if len(allowed) == 1 else f"one of {list(allowed)}"
             raise GpuPassConfigError(
-                f"{key}: models.{model_id}.adapter is {spec.adapter!r}, the slot {slot} needs {SLOT_ADAPTERS[slot]!r}"
+                f"{key}: models.{model_id}.adapter is {spec.adapter!r}, the slot {slot} needs {need}"
             )
         out.append(SlotSpec(slot, spec, label))
     return tuple(sorted(out, key=lambda s: SLOT_ORDER.index(s.slot)))
@@ -405,12 +422,31 @@ def _model(name: str, raw: Any) -> ModelSpec:
         size = None
     else:
         size = _int(inp, iwhere, "size", 1)
+    prompted = adapter in GPU_PROMPTED_ADAPTERS
+    for key in ("max_pixels", "system_prompt"):
+        if not prompted and inp.get(key) is not None:
+            raise GpuPassConfigError(f"{iwhere}.{key} is refused by the adapter {adapter} (it takes none)")
+    max_pixels: int | None = None
+    system_prompt: str | None = None
+    if prompted:
+        if resize != "none" or input_mean_or_std_set(inp):
+            # the checkpoint's processor resizes (dynamic resolution) and normalises itself: a second resize or
+            # normalisation here would be applied twice
+            raise GpuPassConfigError(
+                f"{iwhere}: the adapter {adapter} needs resize none and null mean and std (its processor does both)"
+            )
+        max_pixels = _int(inp, iwhere, "max_pixels", 1)
+        system_prompt = _get(inp, iwhere, "system_prompt")
+        if not isinstance(system_prompt, str) or not system_prompt.strip():
+            raise GpuPassConfigError(f"{iwhere}.system_prompt must be a non-empty text")
     input_spec = InputSpec(
         resize=resize,
         size=size,
         resample=_resample(_get(inp, iwhere, "resample"), f"{iwhere}.resample"),
         mean=_triple(inp, iwhere, "mean"),
         std=_triple(inp, iwhere, "std"),
+        max_pixels=max_pixels,
+        system_prompt=system_prompt,
     )
     if input_spec.std is not None and any(s == 0 for s in input_spec.std):
         raise GpuPassConfigError(f"{iwhere}.std must not contain zero")
@@ -461,6 +497,10 @@ def _model(name: str, raw: Any) -> ModelSpec:
         metric=metric,
         output_dim=_int(raw, where, "output_dim", 1) if dim_raw is not None else None,
     )
+
+
+def input_mean_or_std_set(inp: Mapping[str, Any]) -> bool:
+    return inp.get("mean") is not None or inp.get("std") is not None
 
 
 def _resample(value: Any, key: str) -> str:

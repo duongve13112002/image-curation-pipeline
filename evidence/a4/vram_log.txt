@@ -1,0 +1,18 @@
+== baseline 2026-11-12T09:44:42+07:00 before SigLIP S2 smoke
+0 MiB, 8151 MiB
+== SigLIP S2 smoke (1 shard, 144 images) 2026-11-12T09:49:23+07:00: baseline 0 MiB; after 0 MiB, no compute apps; worker peak 1802 MB, sampled 1956 MiB
+0 MiB
+== baseline before SigLIP S2 rest
+== SigLIP S2 rest 2026-11-12T09:51:44+07:00: 788 ok, worker peak 1804 MB, sampled 1958 MiB, after 0 MiB no compute apps
+== SigLIP S3 2026-11-12T12:10:29+07:00: ok, sampled peak 1718 MiB (worker 1574 MB), after 0 MiB, no compute apps
+== baseline before Qwen S2 smoke 2026-11-12T12:10:36+07:00
+0 MiB
+== Qwen S2 smoke (1 shard, 144) 2026-11-12T12:12:09+07:00: worker peak 5030 MB, sampled 5186 MiB; after 0 MiB no compute apps; load ok, no missing keys
+== Qwen S2 rest 2026-11-12T12:16:07+07:00: 788 ok, worker peak 5158 MB, sampled 5314 MiB, after 0 MiB no compute apps
+== baseline before S3 qwen-raw 2026-11-12T12:16:10+07:00: 0 MiB
+== after S3 qwen-raw 2026-11-12T12:17:08+07:00: 0 MiB, apps: 
+== baseline before S3 qwen-instr 2026-11-12T12:17:09+07:00: 0 MiB
+== after S3 qwen-instr 2026-11-12T12:17:48+07:00: 0 MiB, apps: 
+== baseline before S3 qwen-cased 2026-11-12T12:17:49+07:00: 0 MiB
+== after S3 qwen-cased 2026-11-12T12:18:31+07:00: 0 MiB, apps: 
+== final after compare 2026-11-12T12:19:27+07:00: 0 MiB, 8151 MiB; apps: []

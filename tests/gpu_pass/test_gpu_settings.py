@@ -284,7 +284,11 @@ REFUSALS: list[Any] = [
     ("gpu_pass.heads.iqa.model", "freepik-nsfw", "needs 'pyiqa_metric'"),  # wrong adapter for the slot
     ("gpu_pass.heads.watermark_p.positive_label", "", "positive_label"),
     ("embedding.main_model.chosen", "ghost", "not a key of models"),
-    ("embedding.main_model.chosen", "sscd-disc-mixup", "needs 'siglip2_vision'"),
+    (
+        "embedding.main_model.chosen",
+        "sscd-disc-mixup",
+        "needs one of ['siglip2_vision', 'qwen3vl_embedding_vision']",
+    ),
     ("embedding.copy_descriptor.model", "topiq-nr", "needs 'torchscript_descriptor'"),
     ("models.siglip2-so400m.adapter", "guess", "adapter"),
     ("models.siglip2-so400m.repository", "", "repository"),

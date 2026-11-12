@@ -177,11 +177,16 @@ def _model_entry() -> Obj:
             FB, min=0, min_open=True
         ),  # declared working set at this batch size, measured by a smoke run
         input=obj(
+            optional=("max_pixels", "system_prompt"),
             resize=enum(*GPU_RESIZES),
             size=integer(PIN, min=1, nullable=True),  # square side after resize; null for resize none
             resample=text(),  # a name of PIL.Image.Resampling, checked by the stage
             mean=_triple(),
             std=_triple(),
+            # T-020a: only the qwen3vl_embedding_* adapters (rules.py `prompted_input_keys`): the pixel budget of the
+            # model's dynamic-resolution processor, and the system prompt that wraps every input (the model card's own)
+            max_pixels=integer(PIN, min=1),
+            system_prompt=text(PIN),
         ),
         metric=text(),  # the pyiqa metric name; only the pyiqa_metric adapter takes it
         output_dim=integer(
@@ -440,6 +445,21 @@ def build_profile_spec() -> Obj:
             main_model=obj(candidates=names(text()), chosen=text(FG)),
             concept_queries=names(enum(*CONCEPT_QUERY_KINDS)),
             query_pooling=enum("max", "mean", sentinels=(FG,)),
+            # T-020a: system prompt of the query side for an instruction-aware text tower (qwen3vl_embedding_text);
+            # null = the model's default prompt (`models.<text>.input.system_prompt`), i.e. the raw concept text
+            query_instruction=text(nullable=True),
+            # T-020a: the A4 bake-off (`python -m curation.embedding_eval`): scored scenario kind, the primary metric
+            # (level and k, declared before the run), the k values and concept query forms reported, the paired bootstrap
+            bakeoff=obj(
+                scenario=text(),
+                primary=obj(level=enum("keyword", "concept"), k=integer(min=1)),
+                top_ks=names(integer(min=1)),
+                query_forms=ListOf(
+                    item=obj(kinds=names(enum(*CONCEPT_QUERY_KINDS)), pooling=enum("max", "mean")),
+                    min_items=1,
+                ),
+                bootstrap=obj(resamples=integer(min=1), seed=integer(min=0)),
+            ),
             copy_descriptor=obj(model=text()),
         ),
         gpu_pass=obj(
@@ -459,7 +479,7 @@ def build_profile_spec() -> Obj:
         ),
         concepts=obj(
             top_k=integer(DES, min=1),
-            text_model=text(),  # a key of `models` whose adapter is siglip2_text; same repository and revision as the main model
+            text_model=text(),  # a key of `models` whose adapter is the text twin of the main model's adapter (enums.EMBEDDING_TEXT_PAIRS); same repository and revision as the main model
             query_text=obj(
                 keyword_join=text(),  # joins the keywords of a concept into its `name` query
                 description_join=text(),  # joins the name and the description into the `name_and_description` query

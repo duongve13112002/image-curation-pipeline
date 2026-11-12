@@ -121,6 +121,55 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     batch_size: fit_from_bench           # queries per forward pass
     vram_gb: fit_from_bench
     input: {resize: none, size: null, resample: BILINEAR, mean: null, std: null}   # image preprocessing does not apply to a text tower; required by the registry shape and ignored by the adapter
+  # A4 candidate (T-020a, N152): one Qwen3-VL-Embedding checkpoint serves both sides (no separate towers). Files, sizes and hashes of the
+  # PM's download (the PM's hash list of 2026-11-12, equal to the dev worker's own SHA-256 of the small files; model.safetensors and
+  # tokenizer.json carry the hub's LFS hashes); only the files the loaders read are listed.
+  qwen3-vl-embedding-2b:                 # S2a image side of the A4 candidate
+    adapter: qwen3vl_embedding_vision
+    source: huggingface
+    path: null
+    repository: Qwen/Qwen3-VL-Embedding-2B
+    revision: 9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda
+    files:
+      - {path: config.json, size_bytes: 1570, sha256: 9172f55b0b9cce70b7f67b10c58a408ccf3ec15c587e6efd4d5f41631237fded}
+      - {path: preprocessor_config.json, size_bytes: 783, sha256: d75c1f9f474add87cb0188d43c4fbf5c232d2af64f156fcefc5311089049100d}
+      - {path: video_preprocessor_config.json, size_bytes: 817, sha256: 59c5c9eb52182eb14c06ffb10ca9effd29adce5f238a95de23ca14a38dbd2cb1}
+      - {path: tokenizer.json, size_bytes: 11423705, sha256: def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a}
+      - {path: tokenizer_config.json, size_bytes: 5404, sha256: 355f2b4e5bad7b01f11ef6cb68ebc176f61b95c3276092ea225b1bea0e01e95c}
+      - {path: vocab.json, size_bytes: 2776833, sha256: ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910}
+      - {path: merges.txt, size_bytes: 1671853, sha256: 8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5}
+      - {path: special_tokens_map.json, size_bytes: 613, sha256: 76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd}
+      - {path: added_tokens.json, size_bytes: 707, sha256: c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680}
+      - {path: chat_template.jinja, size_bytes: 5519, sha256: a47e6afb389f86f45be7810f17d2686fd42b2bec7ba6e6958abf85845af258c5}
+      - {path: model.safetensors, size_bytes: 4255140312, sha256: c73fa9caeddeb3ff831d46c085a7a5708343248ca777e90f2d486964464509c1}
+    output_dim: 2048                     # text_config.hidden_size; pooling_mode lasttoken (1_Pooling/config.json embedding_dimension 2048)
+    precision: bf16                      # the checkpoint's own dtype (config.json); fp16 is untested (N152)
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: none, size: null, resample: BICUBIC, mean: null, std: null, max_pixels: 1310720, system_prompt: "Represent the user's input."}   # the checkpoint's own preprocessor_config.json (resample 3 = BICUBIC, max_pixels 1310720; its processor resizes and normalises) and the model card's default system prompt
+  qwen3-vl-embedding-2b-text:            # S3 query side of the SAME checkpoint: shares the folder of qwen3-vl-embedding-2b
+    adapter: qwen3vl_embedding_text
+    source: huggingface
+    path: models/qwen3-vl-embedding-2b   # the folder of the image entry, used as is (decision 122)
+    repository: Qwen/Qwen3-VL-Embedding-2B
+    revision: 9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda
+    files:                               # the same list as qwen3-vl-embedding-2b (the one checkpoint)
+      - {path: config.json, size_bytes: 1570, sha256: 9172f55b0b9cce70b7f67b10c58a408ccf3ec15c587e6efd4d5f41631237fded}
+      - {path: preprocessor_config.json, size_bytes: 783, sha256: d75c1f9f474add87cb0188d43c4fbf5c232d2af64f156fcefc5311089049100d}
+      - {path: video_preprocessor_config.json, size_bytes: 817, sha256: 59c5c9eb52182eb14c06ffb10ca9effd29adce5f238a95de23ca14a38dbd2cb1}
+      - {path: tokenizer.json, size_bytes: 11423705, sha256: def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a}
+      - {path: tokenizer_config.json, size_bytes: 5404, sha256: 355f2b4e5bad7b01f11ef6cb68ebc176f61b95c3276092ea225b1bea0e01e95c}
+      - {path: vocab.json, size_bytes: 2776833, sha256: ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910}
+      - {path: merges.txt, size_bytes: 1671853, sha256: 8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5}
+      - {path: special_tokens_map.json, size_bytes: 613, sha256: 76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd}
+      - {path: added_tokens.json, size_bytes: 707, sha256: c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680}
+      - {path: chat_template.jinja, size_bytes: 5519, sha256: a47e6afb389f86f45be7810f17d2686fd42b2bec7ba6e6958abf85845af258c5}
+      - {path: model.safetensors, size_bytes: 4255140312, sha256: c73fa9caeddeb3ff831d46c085a7a5708343248ca777e90f2d486964464509c1}
+    output_dim: 2048
+    precision: bf16
+    batch_size: fit_from_bench           # queries per forward pass
+    vram_gb: fit_from_bench
+    input: {resize: none, size: null, resample: BICUBIC, mean: null, std: null, max_pixels: 1310720, system_prompt: "Represent the user's input."}   # system_prompt is the default of the query side; embedding.query_instruction replaces it when set; max_pixels is required by the registry shape and unused by a text tower
   sscd-disc-mixup:                       # S2b copy descriptor (N002); TorchScript file from the authors, not Hugging Face
     adapter: torchscript_descriptor
     source: url                          # one pinned file; the token of model_store.download is never sent to it
@@ -191,6 +240,17 @@ embedding:
   main_model: {candidates: [siglip2-so400m, qwen3-vl-embedding-2b, qwen3-vl-embedding-8b, meta-clip-2-h14], chosen: fit_from_gt}   # experiment A4; `chosen` names a key of `models`
   concept_queries: [name, name_and_description]   # truncated to the text encoder's token limit (technical)
   query_pooling: mean                    # max (best of a concept's queries) or mean (their normalised mean); PROVISIONAL until the text-query bake-off of T-020 (experiment A4), PM decision pending user review
+  query_instruction: null                # system prompt of the query side for qwen3vl_embedding_text (English advised by the model card); null = the model's default prompt, i.e. the raw concept text; must be null for siglip2_text; compared with the default in experiment A4 (T-020a)
+  bakeoff:                               # experiment A4 (T-020a), `python -m curation.embedding_eval`; values declared before the run, not tuned on its result
+    scenario: gold_baseline              # the scenario kind of labels_gt whose gold-exact rows are scored
+    primary: {level: keyword, k: 1}      # the metric that picks an arm per model and the winner: top-1 retrieval of the image's own keyword among the distinct keyword texts (R-004: declared here, before any result)
+    top_ks: [1, 5]                       # k values reported for every metric (the primary k must be one of them)
+    query_forms:                         # concept-level scoring forms computed from the S3 text vectors (the best on dev is reported)
+      - {kinds: [name], pooling: max}
+      - {kinds: [name_and_description], pooling: max}
+      - {kinds: [name, name_and_description], pooling: max}
+      - {kinds: [name, name_and_description], pooling: mean}
+    bootstrap: {resamples: 2000, seed: 0}   # paired bootstrap of the difference of the two models over split_group (example values; interval level and method are ground_truth.intervals)
   copy_descriptor: {model: sscd-disc-mixup}   # a key of `models`; S2 stores the L2-normalised raw descriptor, centering is a global step of S4 (docs/implementation-notes.md)
 
 gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and retries are the runtime.* keys
