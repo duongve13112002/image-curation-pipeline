@@ -321,7 +321,8 @@ def compare(
         reading = {
             "scope": other,
             "difference_a_minus_b": other_diff,
-            "verdict_if_it_decided": None if other_diff is None else verdict(other_diff, name_a, name_b),
+            # the arms stay those chosen on the verdict scope's dev; they are not re-chosen on this scope
+            "verdict_with_these_arms": None if other_diff is None else verdict(other_diff, name_a, name_b),
         }
     # the query form of the S3 concept level, per chosen arm: highest primary-k rate on dev (reported, frozen for test)
     forms: dict[str, Any] = {}

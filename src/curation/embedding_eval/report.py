@@ -27,7 +27,7 @@ def render(result: dict[str, Any], *, confidence: float, method: str) -> str:
     lines = [
         "# A4 main embedding bake-off: numbers",
         "",
-        f"Primary metric: `{result['metric']}` (share of units whose own item is within the top k; units: "
+        f"Primary metric: `{result['metric']}` (share of units whose own item is within the top k; units in all scopes: "
         f"{result['n_keyword_units']} image-keyword pairs, {result['n_images']} images). Siblings: "
         f"`{result['siblings']}` (`keyword@k` counts the image's other gold keywords as competitors, `keyword-nosib@k` "
         f"removes them; both are reported). Verdict scope: `{scope}`"
@@ -62,8 +62,12 @@ def render(result: dict[str, Any], *, confidence: float, method: str) -> str:
             lines.append("No unit of that scope on one of the splits.")
         else:
             lines += _difference_table(reading["difference_a_minus_b"])
-            w = reading["verdict_if_it_decided"]
-            lines += ["", f"The rule applied to this scope would give: winner `{w['winner']}`."]
+            w = reading["verdict_with_these_arms"]
+            lines += [
+                "",
+                f"With the arms `{a}` and `{b}` chosen on the verdict scope's dev (not re-chosen on this "
+                f"scope), the interval test on this scope gives: winner `{w['winner']}`.",
+            ]
     lines += [
         "",
         f"## Per arm (percent, scope `{scope}`; {method} interval, then the `split_group` bootstrap interval)",
@@ -83,7 +87,11 @@ def render(result: dict[str, Any], *, confidence: float, method: str) -> str:
                     f"{_pct(c['group_high'])}] n={c['n']} g={c['groups']}"
                 )
             lines.append(f"| {arm} | {m} | " + " | ".join(cells) + " |")
-    lines += ["", "## Concept query form of the chosen arms (best on dev, frozen for test)", ""]
+    lines += [
+        "",
+        f"## Concept query form of the chosen arms (best on dev of scope `{scope}`, frozen for test)",
+        "",
+    ]
     for arm, form in result["concept_query_form_of_chosen_arms"].items():
         lines.append(f"- `{arm}`: `{form}`")
     lines += ["", f"Per language: {result['per_language']}.", ""]

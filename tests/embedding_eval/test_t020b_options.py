@@ -176,5 +176,13 @@ def test_every_arm_rate_carries_a_group_interval_and_the_report_shows_the_option
         "Verdict scope: `pooled` (2 pinned folders)",
         "Reading, not the verdict",
         "groups [",
+        # the reading keeps the verdict scope's arms; the report must say so (review F2)
+        "With the arms `bad` and `good` chosen on the verdict scope's dev (not re-chosen on this scope)",
+        "units in all scopes:",  # n_images and n_keyword_units count every scope
+        "best on dev of scope `pooled`",  # the query form is chosen on the verdict scope's summaries
     ):
         assert needle in text, needle
+    assert "would give" not in text
+    reading = result["reading"]
+    assert set(reading) == {"scope", "difference_a_minus_b", "verdict_with_these_arms"}
+    assert reading["verdict_with_these_arms"]["winner"] in {"good", "bad", None}

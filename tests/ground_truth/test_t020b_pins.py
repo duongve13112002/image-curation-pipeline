@@ -3,6 +3,7 @@ no pin gives exactly the earlier assignment and stage hash; a bad pin file or a 
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,41 @@ def test_write_then_read_round_trips_and_never_overwrites(project: Path) -> None
         write_pins(project, PIN, split)
 
 
+def test_a_pin_created_by_a_concurrent_run_is_never_overwritten(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import curation.ground_truth.pins as pins_module
+
+    split = assign_split(units(), "keyword_components", 0.5, Stream(3, "split"))
+    target = project / PIN
+    real_table = pins_module.pin_table
+
+    def racing_table(s: Any) -> pa.Table:  # another run creates the file while this one builds its table
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"the other run's pin")
+        return real_table(s)
+
+    monkeypatch.setattr(pins_module, "pin_table", racing_table)
+    with pytest.raises(GroundTruthConfigError, match="never overwritten"):
+        write_pins(project, PIN, split)
+    assert target.read_bytes() == b"the other run's pin"
+    assert sorted(p.name for p in target.parent.iterdir()) == ["run1.parquet"]  # no temporary file left
+
+
+def test_a_failed_write_removes_only_its_own_partial_pin(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    def broken_fsync(fd: int) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", broken_fsync)  # restored by monkeypatch when the test ends
+    with pytest.raises(OSError, match="disk full"):
+        write_pins(project, PIN, assign_split(units(), "keyword_components", 0.5, Stream(3, "split")))
+    assert not (project / PIN).exists()
+
+
 @pytest.mark.parametrize(
     ("table", "needle"),
     [
@@ -116,6 +152,20 @@ def test_a_pinned_value_that_is_not_a_project_relative_path_is_refused(bad: Any)
         settings_of(
             baseline_only(split={"strategy": "keyword_components", "dev_fraction": 0.5, "pinned": bad})
         )
+
+
+@pytest.mark.parametrize("kind", ["gold_baseline", "merged_folders", "composed_crawl"])
+def test_no_pin_keeps_the_stage_hash_written_before_the_pinned_key_existed(kind: str) -> None:
+    # before T-020b the split block had no `pinned` key; `pinned: null` must hash exactly as that block did, so
+    # scenarios built earlier stay current (review F1)
+    current = settings_of(baseline_only())
+    assert current.raw["split"]["pinned"] is None
+    before = replace(
+        current,
+        raw={**current.raw, "split": {k: v for k, v in current.raw["split"].items() if k != "pinned"}},
+    )
+    assert "pinned" not in before.raw["split"]
+    assert current.stage_hash(kind) == before.stage_hash(kind)
 
 
 def test_a_missing_pinned_key_is_refused_not_defaulted() -> None:

@@ -91,16 +91,26 @@ def pin_table(split: SplitResult) -> pa.Table:
 
 def write_pins(project_root: Path, rel: str, split: SplitResult) -> Path:
     """Write the pin table of `split` to `<project root>/<rel>`; an existing file is never replaced (a pin of an
-    earlier run is evidence). Written to a temporary name, then renamed."""
+    earlier run is evidence). The bytes are built first, then the file is created exclusively (`xb`), so of two
+    concurrent runs only one creates it and the other is refused; a failed write removes its own partial file."""
     path = pin_path(project_root, rel)
-    if path.exists():
+    buf = io.BytesIO()
+    pq.write_table(pin_table(split), buf)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        handle = open(path, "xb")  # noqa: SIM115 - closed below; the except must know the file is ours
+    except FileExistsError:
         raise GroundTruthConfigError(
             f"pin-split: {rel!r} exists; a pin is never overwritten (choose a new name)"
-        )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".part")
-    pq.write_table(pin_table(split), tmp)
-    os.replace(tmp, path)
+        ) from None
+    try:
+        with handle:
+            handle.write(buf.getvalue())
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)  # only the file this call created
+        raise
     return path
 
 

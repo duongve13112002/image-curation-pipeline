@@ -153,6 +153,20 @@ The smoke profiles fill only resource and runtime keys: run 1's `a4.base.yaml` v
   1. The worker-reported S2 peak (3226 MB for Qwen) is below the sampled 5186 MiB. It probably covers only the last model group (Qwen needs two groups under the 7 GB budget, and `process_loads` is 6). Not proven; a follow-up for `gpu_pass` peak reporting.
   2. The SigLIP text-tower warning `eos_token_id … got 49407` also appears in run 1's log (pre-existing, no effect seen).
 
+## Fix round 1 (review of `fd14228`, `.tmp/r20b/review.md`: PASS, three P3)
+
+| finding | root cause | fix | test |
+|---|---|---|---|
+| F1 hash-equality claim had no test | the doc stated a stage-hash equality, but I wrote only the assignment-equality test; the hash tests compared pinned against unpinned, never against the pre-T-020b block | `test_no_pin_keeps_the_stage_hash_written_before_the_pinned_key_existed` (3 kinds: the hash with `pinned: null` equals the hash of the block without the key); the implementation note names both tests | the reviewer's mutant C (`split.pop` → `pass`) is now killed |
+| F2 reading mislabelled | the other-scope reading reuses the arms chosen on the verdict scope, but the field and the report line were named as if the whole rule had run on that scope | field `verdict_if_it_decided` → `verdict_with_these_arms`; the report line says the arms come from the verdict scope's dev and are not re-chosen | report needles and the field set in `test_every_arm_rate_carries_a_group_interval_and_the_report_shows_the_options` |
+| F3 pin overwrite race | an existence check followed by `os.replace` is not atomic | the table bytes are built first, then the file is created with `open(path, "xb")`; a failed write removes only its own file | `test_a_pin_created_by_a_concurrent_run_is_never_overwritten`, `test_a_failed_write_removes_only_its_own_partial_pin` |
+
+- **Class sweep:**
+  - Claims of tests: all 6 test names that my doc changes cite exist; the only claim sentence was F1's.
+  - Scope labels: the per-arm table and the images/groups line were already labelled with the verdict scope. Two more fields were fixed in the same way: the unit counts now say "units in all scopes", and the query-form heading names the scope its dev choice used (both asserted in the report test). `evidence/a4/a4_numbers.md` is run-1 output and is left as written.
+- **Mutants** (scratch copy, restored byte for byte, rerun on the final test bytes): `split.pop` → `pass`; `xb` → `wb`; the partial-file unlink → `pass`; the field renamed back. All 4 killed.
+- **Checks:** `pytest tests/ground_truth tests/embedding_eval -n 2`: 307 passed, 1 skipped, 40.3 s (once, after the last edit). `ruff check`: clean. `ruff format --check`: 338 formatted. mypy on the 5 changed files: no issues. The configs sweep, `test_config_key_effect` and the digest-pin suites are not applicable (no key, hash input or digest changed).
+
 ## Handoff (build, 2026-11-12)
 
 - **Current status:** (a) to (c) are done on the CPU and green. Stopped at (d), waiting for the PM's peer notice. (e) waits for the user's Q1 to Q3. No Git writes; the worktree is uncommitted (29 modified, 7 new files).
