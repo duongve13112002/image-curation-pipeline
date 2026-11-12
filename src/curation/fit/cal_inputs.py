@@ -1,0 +1,206 @@
+"""What the calibration fits read (T-022b): the committed S0 `files`, S3 `concepts`, `concept_scores`, `keyword_scores` and S7
+`vlm_calls` tables of the scenario runs, joined to the answer key by `pairs.py`. Nothing runs: a missing or stale stage
+output is a `FitInputError` naming the stage (R-031). The S7 rows are the raw answers of a collection run
+(`python -m curation.fit collect-artifact`); `pairs.vlm_rows` refuses rows that went through a real calibration.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from curation.ground_truth import LoadedScenario, load_scenario
+from curation.storage.keys import shard_id_for
+
+from .cal_settings import CalSettings
+from .errors import FitInputError
+from .inputs import (
+    ScenarioRows,
+    _read_files,
+    content_splits,
+    embedding_identity,
+    one_build,
+)
+from .pairs import (
+    KEYWORD_SCORER,
+    SCORER,
+    ImageTruth,
+    PairRow,
+    RoleIdentity,
+    VlmRow,
+    router_pairs,
+    truth_of,
+    vlm_rows,
+)
+
+# protocol-bound: the scenario kinds whose answer key says which concepts an image shows (docs/stages/G-ground-truth.md
+# "Feeds": the S6/S8 threshold fit and the keyword-level evidence of A16)
+CAL_KINDS = (
+    "gold_baseline",
+    "merged_folders",
+    "wrong_folder",
+    "split_folder",
+    "composite_split_by_keyword",
+    "composite_receives_single",
+)
+
+
+@dataclass
+class CalData:
+    pairs: list[PairRow] | None = None
+    vlm: list[VlmRow] | None = None
+    roles: dict[str, RoleIdentity] = field(default_factory=dict)
+    info: dict[str, Any] = field(default_factory=dict)
+
+
+def _scenarios(store: Any, scenario_ids: Sequence[str]) -> dict[str, LoadedScenario]:
+    if not scenario_ids:
+        raise FitInputError("no scenario id given: name the finished ground-truth scenarios to fit on")
+    out: dict[str, LoadedScenario] = {}
+    for sid in scenario_ids:
+        sc = load_scenario(store, sid)
+        if sc is None:
+            raise FitInputError(
+                f"stage G (ground truth): scenario {sid!r} is not built; run `python -m curation.ground_truth build`"
+            )
+        out[sid] = sc
+    return out
+
+
+def _s3_tables(
+    store: Any, config: Any, sid: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int, str]:
+    """(concepts, concept_scores rows, keyword_scores rows, distinct keyword texts, the embedding model id) of one source."""
+    from curation.concepts import ConceptsSettings
+    from curation.concepts.errors import ConceptsError, ConceptsStale
+    from curation.router.errors import RouterInputError
+    from curation.router.inputs import StorageInputs
+
+    try:
+        reader = StorageInputs(store, ConceptsSettings.from_config(config))
+        concepts = reader.concepts(sid).to_pylist()
+        scores: list[dict[str, Any]] = []
+        keywords: list[dict[str, Any]] = []
+        for shard in reader.score_shards(sid):
+            scores += reader.concept_scores(sid, shard).to_pylist()
+            keywords += reader.keyword_scores(sid, shard).to_pylist()
+        n_texts = reader.n_keyword_texts(sid)
+    except (ConceptsStale, ConceptsError, RouterInputError, ValueError) as exc:
+        raise FitInputError(
+            f"stage S3 (concept scores): no current tables for source {sid!r}: {exc}; run the score mode on this "
+            "scenario with a profile whose input.sources names it"
+        ) from exc
+    models = {c["model_id"] for c in concepts}
+    if len(models) != 1:
+        raise FitInputError(
+            f"S3 scored source {sid!r} with {len(models)} embedding models ({sorted(models)}); need one"
+        )
+    return concepts, scores, keywords, n_texts, models.pop()
+
+
+def _vlm_calls(store: Any) -> list[dict[str, Any]]:
+    """Every row of the committed `vlm_calls` chunks (`vlm/0`, `vlm/1`, ... until a state is missing)."""
+    from curation.concepts.inputs import read_listed_table
+    from curation.vlm.stage_tables import CALLS_FILE, STAGE
+
+    rows: list[dict[str, Any]] = []
+    index = 0
+    while (state := store.read_state(STAGE, shard_id_for("vlm", str(index)))) is not None:
+        rows += read_listed_table(store, state, CALLS_FILE).to_pylist()
+        index += 1
+    if index == 0:
+        raise FitInputError(
+            "stage S7 (vlm_calls): no committed chunk; run the collection (S7 with the collect-artifact calibration) first"
+        )
+    return rows
+
+
+def load_cal_inputs(
+    store: Any,
+    config: Any,
+    project_root: Path,
+    scenario_ids: Sequence[str],
+    s: CalSettings,
+    *,
+    router: bool,
+    vlm: bool,
+) -> CalData:
+    loaded = _scenarios(store, scenario_ids)
+    kinds = {sid: str(sc.scenario["kind"]) for sid, sc in loaded.items()}
+    live = [
+        sid for sid in scenario_ids if kinds[sid] in CAL_KINDS and not loaded[sid].scenario["skipped_reason"]
+    ]
+    if not live:
+        raise FitInputError(
+            f"none of the scenarios {dict(kinds)} has a kind the calibration fits use: {list(CAL_KINDS)}"
+        )
+    one_build({sid: loaded[sid].scenario for sid in live})
+    files = {sid: _read_files(store, sid) for sid in live}
+    content_splits([ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live])
+    truth: dict[str, dict[str, ImageTruth]] = {}
+    info: dict[str, Any] = {
+        "scenarios": {sid: kinds[sid] for sid in scenario_ids},
+        "ignored_scenarios": sorted(sid for sid in scenario_ids if sid not in live),
+        "gold_fingerprints": sorted({str(loaded[sid].scenario["gold_fingerprint"]) for sid in live}),
+        "split_strategies": sorted({str(r["split_strategy"]) for sid in live for r in loaded[sid].labels}),
+        "construction_negatives": True,
+        "calibration": {"truth": {}},
+    }
+    for sid in live:
+        truth[sid], counts = truth_of(sid, loaded[sid].labels, files[sid])
+        info["calibration"]["truth"][sid] = counts
+    data = CalData(info=info)
+    tables = {sid: _s3_tables(store, config, sid) for sid in live}
+    if router:
+        data.pairs = []
+        models = {t[4] for t in tables.values()}
+        if len(models) != 1:
+            raise FitInputError(f"the scenarios were scored with {len(models)} embedding models; need one")
+        info["embedding_model_id"] = models.pop()
+        info["embedding_model"] = embedding_identity(config)
+        counts_by: dict[str, Any] = {}
+        for sid in live:
+            concepts, scores, keywords, n_texts, _ = tables[sid]
+            got, counts = router_pairs(
+                sid,
+                truth[sid],
+                concepts,
+                scores,
+                keywords,
+                features=s.features,
+                keyword_features=s.keyword_features,
+                top_k=s.top_k,
+                n_keyword_texts=n_texts,
+            )
+            data.pairs += got
+            counts_by[sid] = counts
+        info["calibration"]["router_pairs"] = counts_by
+    if vlm:
+        from curation.vlm.settings import VlmSettings
+
+        settings = VlmSettings.from_config(config, project_root, (SCORER, KEYWORD_SCORER))
+        for name in (SCORER, KEYWORD_SCORER):
+            role = settings.roles[name]
+            data.roles[name] = RoleIdentity(
+                role.prompt_id,
+                settings.backends[role.backend].model_revision,
+                settings.image_max_side,
+                role.mode,
+            )
+        keywords_of = {
+            (sid, int(c["concept_ordinal"])): tuple(c["keywords"]) for sid in live for c in tables[sid][0]
+        }
+        data.vlm, counts = vlm_rows(_vlm_calls(store), truth, keywords_of, data.roles)
+        info["calibration"]["vlm_rows"] = counts
+        info["calibration"]["vlm_roles"] = {
+            n: {
+                "prompt_id": r.prompt_id,
+                "revision": r.revision,
+                "image_max_side": r.image_max_side,
+                "mode": r.mode,
+            }
+            for n, r in data.roles.items()
+        }
+    return data

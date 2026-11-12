@@ -37,5 +37,21 @@ fit:
     watermark_obvious: 0.99
     nsfw_suggestive: 0.99
     nsfw_explicit: 0.99
+  # Dev smoke values (T-022b, PM decision pending user review): the precision the VLM cuts must reach, 0.99 as above; the
+  # main example asks the user for production numbers (ask_user).
+  vlm_precision_min:
+    present: 0.99
+    keyword: 0.99
+  # Dev smoke value (T-022b fix round 1, PM decision pending user review): the expected calibration error a fitted
+  # calibrator may show on the test split before it is refused; an acceptance bound, not a measurement. The main
+  # example holds design_required.
+  calibration:
+    ece_max: 0.05
+
+router:
+  # Dev smoke value (T-022b, PM decision pending user review): 0.99, as decision 166 did for the seven `fit.precision_min`
+  # values; the precision "present" must reach on gold and construction labels. Not a measurement; never leaves the dev
+  # machine (purpose: smoke).
+  precision_target: 0.99
 
 # --- below this line: written by `python -m curation.fit` ---

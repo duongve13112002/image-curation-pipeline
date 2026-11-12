@@ -1,0 +1,330 @@
+"""The S6 fit (T-022b): the `router_calibrator.v0` artifact (a ridge logistic regression per head) and the band limits.
+
+One shard, five results: `router.calibrator`, `router.present`, `router.absent`, `router.candidate`,
+`router.keyword_present`. The limits are probabilities of the fitted calibrator, so they are fitted only when it is.
+
+Calibrator rule (decision 161: an experiment decides, not an assumption): fitted on `dev`; its calibration on `test` is
+checked by the expected calibration error (`fit.calibration.reliability_bins` equal-width bins, a seeded bootstrap
+interval) against the design bound `fit.calibration.ece_max` by the `fit.confirm` rule. A calibrator that fails the check,
+or whose data cannot be fitted, is `not_run` with the reason and no file is written. Only the logistic family exists (no
+tree trainer, no scikit-learn in the project environment), so no family comparison runs; the report says so.
+
+Limits (R-001, R-004): `present_p_min` and `keyword_present_p_min` by the precision rule against
+`router.precision_target`; `absent_p_max` and `absent_proto_cos_max` by the recall rule (each signal alone loses at most
+`1 - decision.recall_target` of the present items, and so do the two together); `candidate_p_min` by the recall rule on
+candidate pairs. Labels are gold plus construction negatives (pairs.py); the reports say so.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from .cal_cuts import Point, precision_cut, recall_cut, recall_result, small_reason
+from .cal_settings import NULLABLE, CalSettings
+from .calibration import (
+    CalibrationRefused,
+    Logistic,
+    Reliability,
+    ece_confirms,
+    fit_logistic,
+    predict_logistic,
+    reliability,
+)
+from .pairs import CONCEPT_HEAD, KEYWORD_HEAD, KIND_CANDIDATE, KIND_OWN, PairRow
+from .result import DEV, EPS, TEST, FitResult, not_run
+
+LOGISTIC = "logistic"  # protocol-bound: the only calibrator family this fit builds (`router.calibrator.kind`)
+SCHEMA_ID = "router_calibrator.v0"  # protocol-bound: the artifact format id
+NAMES = ("router.calibrator", "router.present", "router.absent", "router.candidate", "router.keyword_present")
+NO_FAMILY_COMPARISON = (
+    "only the logistic family is built (no tree trainer, no scikit-learn in the project environment): no calibrator-family "
+    "comparison ran; a gradient-boosted comparison is a listed follow-up"
+)
+CONSTRUCTION_NOTE = (
+    "labels: gold present pairs and construction negatives (a concept of another gold folder, sharing no keyword with what "
+    "the answer key supports or cannot judge for the image); gold never says 'absent', so a sibling topic that is in fact "
+    "visible counts as a negative and the share is unmeasured (an audit sample for agent review is exported)"
+)
+
+
+@dataclass(frozen=True)
+class HeadFit:
+    features: tuple[str, ...]
+    fill: dict[str, float]
+    coef: tuple[float, ...]
+    intercept: float
+    rel: Reliability
+    ok: bool  # the test-split calibration check passed
+
+    def matrix(self, rows: Sequence[PairRow]) -> np.ndarray:
+        x = np.array([r.features for r in rows], dtype=np.float64).reshape(len(rows), len(self.features))
+        for j, name in enumerate(self.features):
+            if name in self.fill:
+                col = x[:, j]
+                col[np.isnan(col)] = self.fill[name]
+        return x
+
+    def predict(self, rows: Sequence[PairRow]) -> np.ndarray:
+        out: np.ndarray = predict_logistic(Logistic(self.coef, self.intercept, 0), self.matrix(rows))
+        return out
+
+
+def _fit_head(
+    name: str, names: tuple[str, ...], rows: Sequence[PairRow], s: CalSettings
+) -> tuple[HeadFit | None, str, dict[str, Any]]:
+    dev = [r for r in rows if r.split == DEV]
+    test = [r for r in rows if r.split == TEST]
+    counts: dict[str, Any] = {
+        f"{split}_{kind}": sum(1 for r in part if r.label is flag)
+        for split, part in ((DEV, dev), (TEST, test))
+        for kind, flag in (("present", True), ("absent", False))
+    }
+    small = small_reason([(0.0, r.label) for r in dev], [(0.0, r.label) for r in test], s, f"{name} head")
+    if small is not None:
+        return None, small, counts
+    fill: dict[str, float] = {}
+    for j, feature in enumerate(names):
+        if feature in NULLABLE:
+            seen = [r.features[j] for r in dev if not math.isnan(r.features[j])]
+            if not seen:
+                return (
+                    None,
+                    f"{name} head: feature {feature!r} is null on every dev pair, so it has no fill value",
+                    counts,
+                )
+            fill[feature] = float(np.median(seen))
+    shell = HeadFit(names, fill, (), 0.0, Reliability(0.0, 0.0, 0.0, ()), False)
+    try:
+        model = fit_logistic(
+            shell.matrix(dev),
+            [r.label for r in dev],
+            l2=s.l2,
+            max_iter=s.max_iter,
+            tolerance=s.tolerance,
+        )
+        fitted = HeadFit(names, fill, model.coef, model.intercept, shell.rel, False)
+        p_test = fitted.predict(test)
+        rel = reliability(
+            p_test,
+            [r.label for r in test],
+            bins=s.reliability_bins,
+            resamples=s.bootstrap_resamples,
+            seed=s.seed,
+            method=s.interval_method,
+            confidence=s.confidence,
+        )
+    except CalibrationRefused as exc:
+        return None, f"{name} head: {exc}", counts
+    ok = ece_confirms(rel, s.ece_max, s.confirm)
+    counts.update({"test_ece": rel.ece, "test_ece_lower": rel.lower, "test_ece_upper": rel.upper})
+    return HeadFit(names, fill, model.coef, model.intercept, rel, ok), "", counts
+
+
+def _head_doc(h: HeadFit) -> dict[str, Any]:
+    return {
+        "features": list(h.features),
+        "fill": dict(h.fill),
+        "coef": list(h.coef),
+        "intercept": h.intercept,
+    }
+
+
+def _points(rows: Sequence[PairRow], p: np.ndarray, split: str, role: str | None = None) -> list[Point]:
+    return [
+        (float(v), r.label)
+        for r, v in zip(rows, p, strict=True)
+        if r.split == split and (role is None or r.role == role)
+    ]
+
+
+def fit_router(s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any]) -> list[FitResult]:
+    """The five results of the router shard. `info["embedding_model_id"]` names the model S3 scored with."""
+    assert s.precision_target is not None, "the router fit reads router.precision_target"
+    concept = [r for r in pairs if r.head == CONCEPT_HEAD]
+    keyword = [r for r in pairs if r.head == KEYWORD_HEAD]
+    c_fit, c_why, c_counts = _fit_head("concept", s.features, concept, s)
+    k_fit, k_why, k_counts = _fit_head("keyword", s.keyword_features, keyword, s)
+    counts = {"concept": c_counts, "keyword": k_counts}
+    tables = {
+        f"reliability_router_{name}_test": tuple(h.rel.rows)
+        for name, h in (("concept", c_fit), ("keyword", k_fit))
+        if h is not None
+    }
+    notes = (NO_FAMILY_COMPARISON, CONSTRUCTION_NOTE)
+    target = {
+        "ece_max": s.ece_max,
+        "confirm": s.confirm,
+        "reliability_bins": s.reliability_bins,
+        "bootstrap_resamples": s.bootstrap_resamples,
+        "min_items_per_class": s.min_items_per_class,
+    }
+    failures = [why for why in (c_why, k_why) if why]
+    for name, h in (("concept", c_fit), ("keyword", k_fit)):
+        if h is not None and not h.ok:
+            failures.append(
+                f"{name} head: test-split ECE {h.rel.ece:.4f} (interval [{h.rel.lower:.4f}, {h.rel.upper:.4f}]) "
+                f"fails fit.calibration.ece_max {s.ece_max} by the `{s.confirm}` rule"
+            )
+    if failures or c_fit is None or k_fit is None:
+        reason = "; ".join(failures)
+        why_cuts = "the calibrator was not fitted: " + reason
+        return [
+            not_run(NAMES[0], reason, target=target, counts=counts, notes=notes, tables=tables),
+            *(not_run(n, why_cuts) for n in NAMES[1:]),
+        ]
+    doc = {
+        "schema": SCHEMA_ID,
+        "kind": LOGISTIC,
+        "identity": {
+            "embedding_model_id": str(info["embedding_model_id"]),
+            "fit_id": "",
+            "evidence_report": "",
+        },
+        "heads": {"concept": _head_doc(c_fit), "keyword": _head_doc(k_fit)},
+    }
+    calibrator = FitResult(
+        NAMES[0],
+        "fitted",
+        "ridge logistic regression per head fitted on dev; calibration on test within the ECE bound",
+        values={"router.calibrator.kind": LOGISTIC, "router.calibrator.artifact": s.router_artifact},
+        target=target,
+        counts=counts,
+        notes=(
+            *notes,
+            f"test ECE concept {c_fit.rel.ece:.4f} [{c_fit.rel.lower:.4f}, {c_fit.rel.upper:.4f}], keyword "
+            f"{k_fit.rel.ece:.4f} [{k_fit.rel.lower:.4f}, {k_fit.rel.upper:.4f}]; bound {s.ece_max} is a design value "
+            "(`fit.calibration.ece_max`, not a measurement)",
+        ),
+        tables=tables,
+        artifacts={s.router_artifact: doc},
+    )
+    p = c_fit.predict(concept)
+    both = [(float(v), r) for r, v in zip(concept, p, strict=True)]
+    dev: list[Point] = [(v, r.label) for v, r in both if r.split == DEV]
+    test: list[Point] = [(v, r.label) for v, r in both if r.split == TEST]
+    present = precision_cut(
+        NAMES[1],
+        "router.present_p_min",
+        dev,
+        test,
+        s.precision_target,
+        s,
+        what="router_present",
+        notes=(CONSTRUCTION_NOTE,),
+    )
+    return [
+        calibrator,
+        present,
+        _absent(s, concept, p, present),
+        _candidate(s, concept, p),
+        _keyword(s, keyword, k_fit),
+    ]
+
+
+def _absent(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray, present: FitResult) -> FitResult:
+    """`absent_p_max` and `absent_proto_cos_max`, each by the recall rule, then both together (R-001: two signals agree)."""
+    dev = _points(concept, p, DEV)
+    test = _points(concept, p, TEST)
+    own = [
+        (r, float(v)) for r, v in zip(concept, p, strict=True) if r.role == KIND_OWN and r.proto is not None
+    ]
+    dev_proto: list[Point] = [(r.proto, r.label) for r, _ in own if r.split == DEV and r.proto is not None]
+    test_proto: list[Point] = [(r.proto, r.label) for r, _ in own if r.split == TEST and r.proto is not None]
+    small = small_reason(dev, test, s, "absent_p_max")
+    if small is None:
+        for name, pts in (("dev", dev_proto), ("test", test_proto)):
+            if sum(1 for _, label in pts if label) < s.min_items_per_class:
+                small = (
+                    f"absent_proto_cos_max, {name}: fewer than ground_truth.min_items_per_class "
+                    f"{s.min_items_per_class} present own pairs with a prototype cosine"
+                )
+    if small is not None:
+        return not_run(NAMES[2], small)
+    present_cut = present.values.get("router.present_p_min")
+    if present_cut is None:
+        return not_run(
+            NAMES[2],
+            f"present_p_min is not fitted ({present.status}): absent_p_max is capped below it, so it needs it",
+        )
+    p_cut = recall_cut(
+        dev, test, below=True, s=s, limit=present_cut
+    )  # strictly below `present`: no overlap (S6 load rule)
+    c_cut = recall_cut(dev_proto, test_proto, below=True, s=s)
+    if p_cut.reason or c_cut.reason:
+        return not_run(
+            NAMES[2], f"absent_p_max: {p_cut.reason or 'ok'}; absent_proto_cos_max: {c_cut.reason or 'ok'}"
+        )
+    joint = {
+        split: (
+            sum(
+                1
+                for r, v in own
+                if r.split == split and r.label and v <= p_cut.value and (r.proto or 0.0) <= c_cut.value
+            ),
+            sum(1 for r, _ in own if r.split == split and r.label),
+        )
+        for split in (DEV, TEST)
+    }
+    allowed = {split: math.floor((1 - s.recall_target) * n + EPS) for split, (_, n) in joint.items()}
+    if any(joint[sp][0] > allowed[sp] for sp in joint):
+        return not_run(NAMES[2], f"the two absent signals together lose too many present items: {joint}")
+    first = recall_result(
+        NAMES[2],
+        {"router.absent_p_max": p_cut.value, "router.absent_proto_cos_max": c_cut.value},
+        p_cut,
+        dev,
+        test,
+        s,
+        what="router_absent_p_max",
+        below=True,
+        notes=(
+            CONSTRUCTION_NOTE,
+            f"absent_proto_cos_max {c_cut.value:.6g}: present own pairs kept on dev {c_cut.dev_kept[0]}/{c_cut.dev_kept[1]}, "
+            f"on test {c_cut.test_kept[0]}/{c_cut.test_kept[1]}, confirmed {c_cut.confirmed}; both signals together lose "
+            f"{joint[DEV][0]}/{joint[DEV][1]} (dev) and {joint[TEST][0]}/{joint[TEST][1]} (test) present own pairs. Gold has "
+            "no absent own pair, so the benefit of the prototype signal is not measured, only its guard",
+        ),
+    )
+    if first.adopted and not c_cut.confirmed:
+        return not_run(NAMES[2], f"absent_proto_cos_max {c_cut.value:.6g} is not confirmed on test")
+    return first
+
+
+def _candidate(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray) -> FitResult:
+    dev = _points(concept, p, DEV, KIND_CANDIDATE)
+    test = _points(concept, p, TEST, KIND_CANDIDATE)
+    small = small_reason(dev, test, s, "candidate_p_min")
+    if small is not None:
+        return not_run(NAMES[3], small)
+    cut = recall_cut(dev, test, below=False, s=s)
+    return recall_result(
+        NAMES[3],
+        {"router.candidate_p_min": cut.value},
+        cut,
+        dev,
+        test,
+        s,
+        what="router_candidate_p_min",
+        below=False,
+        notes=(CONSTRUCTION_NOTE,),
+    )
+
+
+def _keyword(s: CalSettings, keyword: Sequence[PairRow], head: HeadFit) -> FitResult:
+    assert s.precision_target is not None
+    p = head.predict(keyword)
+    return precision_cut(
+        NAMES[4],
+        "router.keyword_present_p_min",
+        _points(keyword, p, DEV),
+        _points(keyword, p, TEST),
+        s.precision_target,
+        s,
+        what="router_keyword_present",
+        notes=(CONSTRUCTION_NOTE,),
+    )

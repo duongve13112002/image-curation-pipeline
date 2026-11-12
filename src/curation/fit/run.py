@@ -22,6 +22,9 @@ from curation.ground_truth.silver import read_silver
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
+from .artifacts import write_artifacts
+from .cal_inputs import load_cal_inputs
+from .cal_settings import CalSettings
 from .dedup import fit_dedup
 from .errors import FitError
 from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
@@ -29,11 +32,13 @@ from .health import fit_health
 from .inputs import FitInputs, load_inputs
 from .overlay import check_overlay, write_overlay
 from .result import FitResult, not_run
+from .router import fit_router
 from .settings import FitSettings
 from .soft import fit_blur, fit_compression, fit_nsfw_level_map, fit_nsfw_nudenet, fit_watermark
 from .soft_inputs import load_soft_inputs
 from .soft_settings import SoftSettings
 from .technical import fit_technical
+from .vlm import fit_vlm
 
 STAGE = "fit"  # protocol-bound: the stage name in storage keys and state files
 FORMAT_VERSION = (
@@ -52,6 +57,9 @@ RULE_REVISIONS: dict[str, int] = {
     "soft.compression": 2,
     "soft.watermark": 2,
     "soft.nsfw": 2,
+    # T-022b: one shard per stage family, because the limits are probabilities of the calibrator fitted in the same shard
+    "router": 1,
+    "vlm": 1,
 }
 RESULTS_FILE = "results.json"
 
@@ -110,13 +118,42 @@ def _experiment(
 
 
 def run_experiments(
-    store: Storage, settings: FitSettings, inputs: FitInputs, soft_settings: SoftSettings | None = None
+    store: Storage,
+    settings: FitSettings,
+    inputs: FitInputs,
+    soft_settings: SoftSettings | None = None,
+    *,
+    cal_settings: CalSettings | None = None,
 ) -> tuple[list[FitResult], list[str]]:
     """Run (or resume) the experiments; results come back in the order technical, health, dedup and, when the inputs
-    carry silver data, blur, compression, watermark, the NSFW label map and the NudeNet cuts (T-022a piece 2)."""
+    carry silver data, blur, compression, watermark, the NSFW label map and the NudeNet cuts (T-022a piece 2), then the
+    router and VLM calibration fits (T-022b)."""
     info = inputs.info
     jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
     soft_jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
+    cal_jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
+    if (inputs.cal is None) != (cal_settings is None):
+        raise FitError("the calibration data and the calibration settings are given together or not at all")
+    if inputs.cal is not None and cal_settings is not None:
+        cal, cs = inputs.cal, cal_settings
+        if cal.pairs is not None:
+            pairs = cal.pairs
+            cal_jobs.append(
+                (
+                    "router",
+                    {"pairs": [asdict(p) for p in pairs], "model": info.get("embedding_model_id")},
+                    lambda: fit_router(cs, pairs, info),
+                )
+            )
+        if cal.vlm is not None:
+            vrows, roles = cal.vlm, cal.roles
+            cal_jobs.append(
+                (
+                    "vlm",
+                    {"rows": [asdict(r) for r in vrows], "roles": {k: asdict(v) for k, v in roles.items()}},
+                    lambda: fit_vlm(cs, vrows, roles, info),
+                )
+            )
     if (inputs.soft is None) != (soft_settings is None):
         raise FitError("the silver data and the soft settings are given together or not at all")
     if inputs.soft is not None and soft_settings is not None:
@@ -158,7 +195,9 @@ def run_experiments(
     views: dict[str, Mapping[str, Any]] = {name: settings.view() for name, _, _ in jobs}
     if soft_settings is not None:
         views.update({f"soft.{name}": soft_settings.view() for name, _, _ in soft_jobs})
-    all_jobs = [*jobs, *((f"soft.{n}", d, c) for n, d, c in soft_jobs)]
+    if cal_settings is not None:
+        views.update({name: cal_settings.view() for name, _, _ in cal_jobs})
+    all_jobs = [*jobs, *((f"soft.{n}", d, c) for n, d, c in soft_jobs), *cal_jobs]
     with ThreadPoolExecutor(max_workers=max(1, len(all_jobs))) as pool:
         futures = {
             name: pool.submit(_experiment, store, views[name], name, digest, compute, info)
@@ -174,6 +213,8 @@ def run_experiments(
         "health",
         "dedup",
         *(f"soft.{n}" for n in ("blur", "compression", "watermark", "nsfw")),
+        "router",
+        "vlm",
     )
     return [r for group in order if group in done for r in done[group]], resumed
 
@@ -188,8 +229,21 @@ def run_fit(
     run_id: str,
     overlay: Path,
     silver_run: str | None = None,
+    router: bool = False,
+    vlm_calls: bool = False,
 ) -> RunReport:
     inputs = load_inputs(store, config, scenario_ids)
+    cal_settings: CalSettings | None = None
+    if router or vlm_calls:
+        cal_settings = CalSettings.from_config(config, router=router, vlm=vlm_calls)
+        inputs.cal = load_cal_inputs(
+            store, config, project_root, scenario_ids, cal_settings, router=router, vlm=vlm_calls
+        )
+        for key, value in inputs.cal.info.items():
+            if key == "embedding_model":
+                inputs.info.setdefault(key, value)
+            else:
+                inputs.info[key] = value
     soft_settings: SoftSettings | None = None
     if silver_run is not None:
         tables = read_silver(store, silver_run)
@@ -197,7 +251,7 @@ def run_fit(
         sources = sorted({r["source_id"] for r in (*tables.labels, *tables.review_items)})
         inputs.soft, soft_info = load_soft_inputs(store, config, sources, tables, soft_settings)
         inputs.info["silver"] = soft_info
-    results, resumed = run_experiments(store, settings, inputs, soft_settings)
+    results, resumed = run_experiments(store, settings, inputs, soft_settings, cal_settings=cal_settings)
     evidence = report_dir(project_root, settings.evidence_root, run_id)
     bulk = report_dir(project_root, settings.report_root, run_id)
     root = project_root.resolve()
@@ -207,6 +261,11 @@ def run_fit(
     check_overlay(overlay, results, [md_rel])
     # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
     old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}
+    # the artifacts go first and are put back with the record: a calibrator must not outlive the report and overlay that cite
+    # it (T-022b); a result that is not adopted writes nothing, and the old file of a refit that is `not_run` stays as it was
+    written = (
+        write_artifacts(store, results, cal_settings, run_id, md_rel) if cal_settings is not None else None
+    )
     try:
         files = write_report(
             evidence,
@@ -221,6 +280,8 @@ def run_fit(
         )
         values = write_overlay(overlay, root, results, [md_rel])
     except BaseException:
+        if written is not None:
+            written.undo()
         # the report deletes the old record before it writes the new one and the overlay restores itself on any
         # failure, so here the old record goes back: an old overlay that cites this run id would disagree with a new
         # or missing record and fail to load (review N2, fix 1). A record that did not exist before stays: it is the

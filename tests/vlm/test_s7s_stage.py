@@ -191,6 +191,28 @@ def test_s7s_a_mode_with_no_calibration_entry_gives_a_null_probability_and_a_war
     assert "CALIBRATION_MISSING" in row["warnings"] and summary.warnings["CALIBRATION_MISSING"] == 1
 
 
+def test_s7s_the_collection_file_starts_the_stage_but_gives_no_probability_to_any_row(
+    root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    # T-022b: the identity map of a collection run keeps the raw answers for the fit and no decision can read a probability
+    from curation.router.artifact import body_sha256
+    from curation.vlm.stage_calibration import COLLECT_FIT_ID
+
+    d = make_double(OK)
+    s = settings_for(root, posix_store, d, calibrate=False)
+    doc = s7s_calibration_doc(s, modes=("score_first_token",))
+    doc["identity"]["fit_id"] = COLLECT_FIT_ID
+    doc["sha256"] = body_sha256({k: v for k, v in doc.items() if k != "sha256"})
+    s7s_write_calibration(posix_store, doc)
+    run_adjudication(posix_store, s, S7Inputs(uncertain(2)))
+    rows = calls(posix_store)
+    assert rows and all(
+        (r["status"], r["reason"], r["p_present"]) == ("unadjudicated", "CALIBRATION_MISSING", None)
+        for r in rows
+    )
+    assert all(r["raw_p_present"] == pytest.approx(RAW) for r in rows)
+
+
 def test_s7s_a_configuration_without_a_calibration_entry_is_refused_before_any_request(
     root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:

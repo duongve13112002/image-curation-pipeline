@@ -1,0 +1,142 @@
+"""Writing the fitted artifacts (T-022b): `router_calibrator.v0` and `vlm_calibration.v0` files directly under the data root,
+and the collection file of the VLM collection run.
+
+A fit result carries each document without its run identity and hash (`FitResult.artifacts`): the document survives a
+resume, the identity (`fit_id`, `evidence_report`) is the CURRENT run's and is filled here, then the hash is computed over
+the canonical body (`router/artifact.py`). Every file is checked by the reader that will load it (`parse_calibrator`,
+`parse_calibration`) before it is written and read back through the reader's own loader afterwards. The previous bytes of
+each file are kept, so a run that fails after the write puts them back (`Written.undo`): an artifact must never outlive the
+report and the overlay that cite it.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, cast
+
+from curation.router.artifact import body_sha256, canonical
+from curation.router.calibrator import SCHEMA_ID as ROUTER_SCHEMA
+from curation.router.calibrator import load_calibrator, parse_calibrator
+from curation.router.settings import RouterSettings
+from curation.storage import ObjectNotFound, Storage
+from curation.storage.base import write_bytes
+from curation.vlm.stage_calibration import (
+    COLLECT_FIT_ID,
+    IMAGE_SOURCE_ORIGINAL,
+    KEY_FIELDS,
+    load_calibration,
+    parse_calibration,
+)
+from curation.vlm.stage_calibration import SCHEMA_ID as VLM_SCHEMA
+
+from .cal_settings import CalSettings
+from .errors import FitError
+from .result import FitResult
+
+
+@dataclass(frozen=True)
+class _Shape:
+    """The three members of `RouterSettings` the artifact reader looks at (`router/calibrator.py` `parse_calibrator`):
+    the profile's other router values are still sentinels while the fit runs, so the reader is given only these."""
+
+    kind: str
+    features: tuple[str, ...]
+    keyword_features: tuple[str, ...]
+    artifact: str
+
+
+@dataclass
+class Written:
+    names: list[str]
+    _undo: list[Callable[[], None]]
+
+    def undo(self) -> None:
+        for step in reversed(self._undo):
+            step()
+        self._undo.clear()
+
+
+def finalize(doc: dict[str, Any], run_id: str, evidence_report: str) -> dict[str, Any]:
+    """The document with the current run's identity and its body hash."""
+    out = json.loads(json.dumps(doc))
+    out["identity"]["fit_id"] = run_id
+    out["identity"]["evidence_report"] = evidence_report
+    out["sha256"] = body_sha256(out)
+    return cast(dict[str, Any], out)
+
+
+def _previous(store: Storage, name: str) -> bytes | None:
+    try:
+        return store.backend.read(name)
+    except ObjectNotFound:
+        return None
+
+
+def _put(store: Storage, name: str, data: bytes) -> Callable[[], None]:
+    old = _previous(store, name)
+    write_bytes(store.backend, name, data)
+
+    def undo() -> None:
+        if old is None:
+            store.backend.delete(name)
+        else:
+            write_bytes(store.backend, name, old)
+
+    return undo
+
+
+def write_artifacts(
+    store: Storage, results: Sequence[FitResult], s: CalSettings, run_id: str, evidence_report: str
+) -> Written:
+    """Write the artifact of every adopted result; verified by the real reader before and after the write."""
+    written = Written([], [])
+    try:
+        for r in results:
+            if not r.adopted:
+                continue
+            for name, doc in r.artifacts.items():
+                final = finalize(dict(doc), run_id, evidence_report)
+                data = canonical(final)
+                if final["schema"] == ROUTER_SCHEMA:
+                    shape = cast(RouterSettings, _Shape(final["kind"], s.features, s.keyword_features, name))
+                    model = final["identity"]["embedding_model_id"]
+                    parse_calibrator(final, shape, model_id=model)
+                    written._undo.append(_put(store, name, data))
+                    load_calibrator(store, shape, model_id=model)
+                elif final["schema"] == VLM_SCHEMA:
+                    parse_calibration(final)
+                    written._undo.append(_put(store, name, data))
+                    load_calibration(store, name)
+                else:
+                    raise FitError(f"artifact {name!r} has the unknown schema {final['schema']!r}")
+                written.names.append(name)
+    except BaseException:
+        written.undo()
+        raise
+    return written
+
+
+def collect_document(keys: Sequence[tuple[Any, ...]]) -> dict[str, Any]:
+    """The identity map of a collection run: one isotonic entry (x = y = [0, 1]) per distinct key. S7 never turns it into a
+    probability (`Calibration.collect`): the rows keep the raw answer and stay unadjudicated."""
+    seen: list[tuple[Any, ...]] = []
+    for key in keys:
+        if key not in seen:
+            seen.append(key)
+    if not seen:
+        raise FitError("a collection file needs at least one calibration key")
+    for key in seen:
+        if key[-1] != IMAGE_SOURCE_ORIGINAL:
+            raise FitError(f"unexpected image source in the calibration key {key!r}")
+    doc: dict[str, Any] = {
+        "schema": VLM_SCHEMA,
+        "identity": {"fit_id": COLLECT_FIT_ID, "evidence_report": "none: identity map of a collection run"},
+        "entries": [
+            {"key": dict(zip(KEY_FIELDS, key, strict=True)), "method": "isotonic", "x": [0, 1], "y": [0, 1]}
+            for key in seen
+        ],
+    }
+    doc["sha256"] = body_sha256(doc)
+    return doc

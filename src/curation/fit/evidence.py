@@ -185,6 +185,16 @@ def render_markdown(
             "here moves with the prevalence of the crawl it is applied to.",
             "- A `blur` or `compression` value is a share of the run's own scores (S5 `lowest_fraction`), not a score cut.",
         ]
+    if info.get("construction_negatives"):  # T-022b: what the S6 and S7 fits can and cannot say
+        out += [
+            "- S6 and S7 fits (T-022b): present labels are gold; absent labels are construction negatives, an ASSUMPTION "
+            "(a concept or keyword of another gold folder that the answer key neither supports nor cannot judge for the "
+            "image): gold never says 'absent', so a visible-but-unlabelled sibling topic counts as a negative and that "
+            "share is unmeasured. No teacher or silver label is used (R-007); the VLM fit reads the raw answers of the "
+            "dev backend only, per answer mode, and the limits hold for that backend, prompt and image size alone.",
+            "- Calibrators are checked on the test split by reliability bins and an expected calibration error with a seeded "
+            "bootstrap interval against the design bound `fit.calibration.ece_max` (a design value, not a measurement).",
+        ]
     out.append("")
     return "\n".join(out)
 

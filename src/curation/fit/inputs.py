@@ -56,6 +56,9 @@ def _split_of(row: Row) -> str:
     return str(split)
 
 
+split_of = _split_of  # the calibration fits (pairs.py) share the split check
+
+
 def files_by_occurrence(files: Iterable[Row]) -> dict[tuple[str, str], Row]:
     return {(f["source_id"], f["relative_path"]): f for f in files}
 
@@ -255,6 +258,7 @@ class FitInputs:
     soft: SoftData | None = (
         None  # the silver-label data (T-022a piece 2), set by `run_fit` when a silver run is given
     )
+    cal: Any = None  # the router and VLM calibration data (T-022b, `cal_inputs.CalData`), set by `run_fit` on request
 
 
 def _read_files(store: Any, scenario_id: str) -> list[Row]:
