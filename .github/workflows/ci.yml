@@ -201,6 +201,11 @@ jobs:
         shell: bash
         run: python -B -I tools/agent-workflow/decisions_applied.py check
 
+      - name: Environment report smoke (no GPU query)
+        if: ${{ !cancelled() && steps.public.outcome == 'success' }}
+        shell: bash
+        run: python -B -I tools/env_report.py --skip-gpu --out .tmp/ci/env-report.md
+
       - name: Settings and docs drift
         if: ${{ !cancelled() && steps.public.outcome == 'success' }}
         shell: bash

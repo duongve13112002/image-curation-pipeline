@@ -150,6 +150,10 @@ SCRATCH_ROOT_MARKER = ".codex-scratch-root"
 SCRATCH_WORKER_MARKER = ".codex-worker-scratch"
 THREAD_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ROLLOUT = re.compile(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(?P<id>[0-9a-f-]{36})\.jsonl$")
+# Layout of a result file that holds several agent messages (protocol-bound: report layout, not a deployment choice).
+RESULT_SEPARATOR = "\n\n---\n\n"
+# pytest option that keeps `.pytest_cache` from being created (protocol-bound: the tool's own switch).
+PYTEST_NO_CACHE = "-p no:cacheprovider"
 USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
 PROFILE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 EFFORT_NAME = re.compile(r"^[a-z][a-z0-9_-]*$")
@@ -1071,10 +1075,19 @@ def child_env(worker: Mapping[str, Any], base: Mapping[str, str], root: Path) ->
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if cx["export_home"]:
         env["CODEX_HOME"] = cx["home"]
-    tmp = prepare_scratch(cx, Path(worker["cwd"])) / "tmp"
+    scratch = prepare_scratch(cx, Path(worker["cwd"]))
+    tmp = scratch / "tmp"
     tmp.mkdir(exist_ok=True)
     for key in ("TEMP", "TMP", "TMPDIR"):
         env[key] = str(tmp)
+    # Tool caches default to the checkout root (`.pytest_cache`, `.ruff_cache`, `.hypothesis`, `.mypy_cache`), where
+    # the sandbox account owns them and no launcher cleanup reaches them (T-TOOL-4 C10): pytest and ruff write none,
+    # hypothesis and mypy write under the scratch directory that the launcher empties after the turn.
+    addopts = env.get("PYTEST_ADDOPTS", "")
+    env["PYTEST_ADDOPTS"] = f"{addopts} {PYTEST_NO_CACHE}".strip()
+    env["RUFF_NO_CACHE"] = "true"
+    env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(scratch / "hypothesis")
+    env["MYPY_CACHE_DIR"] = str(scratch / "mypy")
     scripts, _ = venv_layout(Path(cx["venv_dir"]))
     env["PATH"] = str(scripts) + os.pathsep + env.get("PATH", "")
     env["PYTHONPATH"] = (Path(worker["cwd"]) / "src").as_posix()
@@ -1208,13 +1221,15 @@ def startup_check(
 
 
 def parse_log(text: str) -> dict[str, Any]:
-    """Thread id, last agent message, last cumulative usage and failures from a `codex exec --json` log.
+    """Thread id, agent messages, last cumulative usage and failures from a `codex exec --json` log.
 
-    A turn succeeded only when `turn.completed` was seen and no `turn.failed` or `error` event came after it
+    `result` is the last agent message and `messages` every non-empty one in order (`codex exec -o` keeps only the
+    last, which loses the findings a turn reported before its closing line: T-TOOL-4 C2). A turn succeeded only when `turn.completed` was seen and no `turn.failed` or `error` event came after it
     (`fatal`); earlier `error` events are retries (`failures`). Result text is never searched for words."""
     found: dict[str, Any] = {
         "thread_id": None,
         "result": None,
+        "messages": [],
         "usage": None,
         "completed": False,
         "failures": [],
@@ -1234,6 +1249,8 @@ def parse_log(text: str) -> dict[str, Any]:
             item = event["item"]
             if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                 found["result"] = item["text"]
+                if item["text"].strip():
+                    found["messages"].append(item["text"])
         elif kind == "turn.completed":
             found["completed"] = True
             found["fatal"] = []
@@ -1247,6 +1264,12 @@ def parse_log(text: str) -> dict[str, Any]:
             found["failures"].append(message)
             found["fatal"].append(message)
     return found
+
+
+def result_text(messages: list[str]) -> str | None:
+    """The result file text for a turn that spoke more than once (every message, in order, `---` between them);
+    None for zero or one message, where the file `codex exec -o` wrote is already the whole reply."""
+    return RESULT_SEPARATOR.join(messages) if len(messages) > 1 else None
 
 
 def usage_fields(usage: Mapping[str, Any]) -> dict[str, int | None]:

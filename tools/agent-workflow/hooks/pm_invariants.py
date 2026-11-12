@@ -306,10 +306,13 @@ def read_json(path: Path) -> Any:
 
 
 def norm(path: str | Path, base: Path | None = None) -> str:
+    """One key per file: links, junctions and 8.3 short names are resolved (`realpath`), so a Read through another
+    spelling of a result file counts as a Read of that file (T-TOOL-4 C1). A path that does not exist keeps its
+    lexical form."""
     p = Path(path)
     if not p.is_absolute() and base is not None:
         p = base / p
-    return os.path.normcase(os.path.normpath(p))
+    return os.path.normcase(os.path.realpath(p))
 
 
 def read_marker(state: Path, path: str) -> Path:

@@ -212,8 +212,10 @@ _RCA_MIN_CHARS = 20
 # Same layout reason for the approach note: shortest value that can name a project path or `none: <reason>`.
 _APPROACH_MIN_CHARS = 20
 _APPROACH_NONE = re.compile(r"none\b", re.IGNORECASE)
-# A skipped scout is justified by a file actually read, not by a phrase.
-_APPROACH_READ_FILE = re.compile(r"[\w./-]+\.(?:py|md|yaml|yml|json|ps1)\b")
+# A skipped scout is justified by a file actually read, not by a phrase. A file is a token shaped like one: path
+# characters, a dot and an extension of 2-8 alphanumerics that starts with a letter (`brief_lint.py`, `ci.log`,
+# `.tmp/x/report.txt`, `evidence.csv`). `e.g.`, `i.e.` and version numbers (`v1.2`, `3.4`) are not (T-TOOL-4 C4).
+_APPROACH_READ_FILE = re.compile(r"[\w./-]+\.[A-Za-z][A-Za-z0-9]{1,7}\b")
 _RID = re.compile(r"(?<![\w-])R-\d+[a-z]?(?![\w-])")
 _SETS_WAIVER = re.compile(
     r"^\s*(?:[-*]\s+)?\*{0,2}Test sets\*{0,2}\s*:\s*\*{0,2}\s*not applicable\s*:\s*(\S.{9,})$",

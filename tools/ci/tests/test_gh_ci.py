@@ -51,8 +51,8 @@ def test_persistent_404_retains_public_and_state(make_env: Make) -> None:
 def test_unconfirmed_cancel_retains_public_and_state(make_env: Make) -> None:
     env = make_env(
         {"run_never_completes": True, "cancel_completes": False},
-        run_wait_timeout_seconds=0.1,
-        cancel_wait_timeout_seconds=0.1,
+        run_wait_timeout_seconds=2,
+        cancel_wait_timeout_seconds=2,
     )
     assert run(env) != gh_ci.EXIT_OK
     assert env.fake_state()["visibility"] == "public"
@@ -172,7 +172,7 @@ def test_run_bound_by_correlation_when_dispatch_prints_no_url(make_env: Make) ->
 
 def test_run_that_never_appears_ends_private(make_env: Make) -> None:
     env = make_env(
-        {"dispatch_prints_url": False, "run_appears_after_lists": -1}, run_appearance_timeout_seconds=0.1
+        {"dispatch_prints_url": False, "run_appears_after_lists": -1}, run_appearance_timeout_seconds=2
     )
     assert run(env) == gh_ci.EXIT_ERROR
     assert_private_and_clean(env)
@@ -242,7 +242,7 @@ def test_public_read_back_that_never_flips_is_an_error(make_env: Make) -> None:
 
 
 def test_dispatch_failure_after_switch_ends_private(make_env: Make) -> None:
-    env = make_env({"fail": {"dispatch": "always"}}, run_appearance_timeout_seconds=0.1)
+    env = make_env({"fail": {"dispatch": "always"}}, run_appearance_timeout_seconds=2)
     assert run(env) == gh_ci.EXIT_ERROR
     assert_private_and_clean(env)
 
@@ -265,8 +265,8 @@ def test_wait_limit_cancels_exactly_our_run_then_private(make_env: Make) -> None
 def test_cancel_that_never_finishes_keeps_state(make_env: Make) -> None:
     env = make_env(
         {"run_never_completes": True, "cancel_completes": False},
-        run_wait_timeout_seconds=0.1,
-        cancel_wait_timeout_seconds=0.1,
+        run_wait_timeout_seconds=2,
+        cancel_wait_timeout_seconds=2,
     )
     assert run(env) == gh_ci.EXIT_RESTORE_FAILED
     assert "1001" in cancelled_ids(env)
@@ -349,10 +349,10 @@ def test_private_switch_fails_every_retry_is_loud_and_keeps_state(
 
 
 def test_slow_gh_call_is_bounded_by_command_timeout(make_env: Make) -> None:
-    env = make_env({"delay_seconds": {"auth status": 3}}, command_timeout_seconds=0.5)
+    env = make_env({"delay_seconds": {"auth status": 20}}, command_timeout_seconds=1)
     started = time.monotonic()
     assert run(env) == gh_ci.EXIT_REFUSED
-    assert time.monotonic() - started < 3
+    assert time.monotonic() - started < 15  # the delay is 20 s: only the timeout can end it sooner
 
 
 # ---- lock ----------------------------------------------------------------------------------------------------
@@ -488,7 +488,7 @@ def test_ensure_private_when_state_corrupt_and_no_runs_clears_it(make_env: Make)
 
 
 def test_ensure_private_absent_run_reports_error_after_restoring(make_env: Make) -> None:
-    env = make_env({"visibility": "public"}, run_appearance_timeout_seconds=0.1)
+    env = make_env({"visibility": "public"}, run_appearance_timeout_seconds=2)
     env.state_file().parent.mkdir(parents=True)
     env.state_file().write_text(
         json.dumps({"dispatched": True, "correlation": "n", "head_sha": HEAD}), encoding="utf-8"
@@ -552,6 +552,46 @@ def test_already_private_finds_completed_run_by_correlation(make_env: Make) -> N
     )
     assert run(env, command="ensure-private") == gh_ci.EXIT_OK
     assert not env.state_file().exists() and not cancelled_ids(env)
+
+
+PRIVATE_NO_RUN = {"visibility": "private", "dispatch_prints_url": False, "run_appears_after_lists": -1}
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"dispatched": True, "no_run": True, "correlation": "n", "head_sha": HEAD},
+        {"dispatched": True, "correlation": "n", "head_sha": HEAD},
+    ],
+    ids=["no-run-recorded", "zero-hit-lookup"],
+)
+def test_already_private_state_of_a_run_that_never_appeared_is_cleared(make_env: Make, state: dict) -> None:
+    """F8: the private path reads "no run" like the public path: state cleared, error exit, nothing cancelled."""
+    env = make_env(PRIVATE_NO_RUN, run_appearance_timeout_seconds=2)
+    env.state_file().parent.mkdir(parents=True)
+    env.state_file().write_text(json.dumps(state), encoding="utf-8")
+    assert run(env, command="ensure-private") == gh_ci.EXIT_ERROR
+    assert not env.state_file().exists() and not cancelled_ids(env) and env.edits() == []
+
+
+def test_already_private_lookup_error_keeps_the_state(make_env: Make) -> None:
+    """A lookup that failed is not a zero-hit lookup: the state stays."""
+    env = make_env({**PRIVATE_NO_RUN, "fail": {"run_list": "always"}}, run_appearance_timeout_seconds=2)
+    env.state_file().parent.mkdir(parents=True)
+    env.state_file().write_text(
+        json.dumps({"dispatched": True, "correlation": "n", "head_sha": HEAD}), encoding="utf-8"
+    )
+    assert run(env, command="ensure-private") == gh_ci.EXIT_RESTORE_FAILED
+    assert env.state_file().exists() and not cancelled_ids(env)
+
+
+def test_already_private_unknown_run_identity_keeps_the_state(make_env: Make) -> None:
+    """F9: dispatched but no run id and no correlation value: nothing can be looked up, so nothing is cleared."""
+    env = make_env({"visibility": "private"})
+    env.state_file().parent.mkdir(parents=True)
+    env.state_file().write_text(json.dumps({"dispatched": True}), encoding="utf-8")
+    assert run(env, command="ensure-private") == gh_ci.EXIT_RESTORE_FAILED
+    assert env.state_file().exists() and not cancelled_ids(env) and env.edits() == []
 
 
 def test_ensure_private_failure_is_loud(make_env: Make) -> None:

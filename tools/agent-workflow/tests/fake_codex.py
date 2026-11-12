@@ -138,7 +138,16 @@ def main() -> int:
         (record / "child.pid").write_text(str(child.pid), encoding="utf-8")
         time.sleep(120)
     message = turn.get("message", "done")
-    emit({"type": "item.completed", "item": {"type": "agent_message", "text": message}})
+    for earlier in turn.get(
+        "earlier_messages", []
+    ):  # a real turn often speaks before its last message
+        emit({"type": "item.completed", "item": {"type": "agent_message", "text": earlier}})
+    if mode == "log_without_message":
+        message = (
+            "written by -o only"  # the event stream carries no agent message, the -o file does
+        )
+    else:
+        emit({"type": "item.completed", "item": {"type": "agent_message", "text": message}})
     if output is not None and mode != "no_output":
         output.write_text(message, encoding="utf-8")
     if mode == "fail":

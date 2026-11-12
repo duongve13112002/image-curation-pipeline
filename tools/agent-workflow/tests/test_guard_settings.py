@@ -112,6 +112,32 @@ def test_merge_worker_and_task_file(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
 
 
+def test_a_named_worker_gets_a_named_progress_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C8: the PreCompact hook carries `--worker <name>` so two workers on one task file keep one block each."""
+    monkeypatch.setattr(cw, "venv_python", lambda: "py")
+    cfg = {"tool_guard": True, "cwd": "D:/p", "task_file": "D:/p/tasks/T.md"}
+    unnamed = commands(cw.hook_settings(cfg), "PreCompact")[0][1]
+    assert "--worker" not in unnamed
+    named = commands(cw.hook_settings({**cfg, "worker_name": "rev-1"}), "PreCompact")[0][1]
+    assert named[-2:] == ["--worker", "rev-1"] and "--task-file" in named
+
+
+def test_build_command_passes_the_worker_name_to_the_progress_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cw, "venv_python", lambda: "py")
+    worker = {
+        "model": "haiku",
+        "effort": "low",
+        "session_id": "s",
+        "cwd": "D:/p",
+        "hooks": {"tool_guard": True, "task_file": "D:/p/tasks/T.md"},
+    }
+    cmd = cw.build_command({**worker, "_name": "dev-7"}, "go", False)
+    settings = json.loads(cmd[cmd.index("--settings") + 1])
+    assert commands(settings, "PreCompact")[0][1][-2:] == ["--worker", "dev-7"]
+
+
 def test_worker_without_tool_guard_keeps_the_prefix_denies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cw, "venv_python", lambda: "py")
     settings = cw.hook_settings({"process_guard": True, "tool_guard": False})

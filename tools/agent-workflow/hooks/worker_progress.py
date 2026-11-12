@@ -1,9 +1,11 @@
 """PreCompact hook for cli_worker workers (WP-14): write a progress block into the worker's task file.
 
-`worker_progress.py --task-file <file> [--config F]` replaces the task file's `worker_progress.heading` section (it
-runs to the next `## ` heading) with: time and compaction trigger, `git status --short` of the worker's cwd, the files
+`worker_progress.py --task-file <file> [--worker NAME] [--config F]` replaces the task file's `worker_progress.heading`
+section (it runs to the next `## ` heading) with: time and compaction trigger, `git status --short` of the worker's cwd, the files
 the session last changed with Write/Edit (from the transcript tail) and an excerpt of its last assistant text.
-Mechanical facts only; the worker's own sections stay authoritative. Runs only in workers (the cli_worker
+Mechanical facts only; the worker's own sections stay authoritative. With `--worker NAME` the heading reads
+`<heading> [NAME] <time> ...` and only that worker's own block is replaced, so a developer and a reviewer that share a
+task file (and a worktree) keep one block each (T-TOOL-4 C8); without it the hook owns the unnamed legacy block. Runs only in workers (the cli_worker
 environment flag), only for a task file inside the project root; never blocks compaction (always exits 0).
 """
 
@@ -12,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -96,7 +99,12 @@ def _single_line(text: str) -> str:
     return " ".join(text.split()).replace("`", "'")
 
 
-def build_block(event: dict[str, Any], cfg: dict[str, Any]) -> str:
+def worker_label(name: str) -> str:
+    """The worker name as it appears inside a heading: characters outside `[A-Za-z0-9._-]` become `_`."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
+
+
+def build_block(event: dict[str, Any], cfg: dict[str, Any], worker: str | None = None) -> str:
     wp = cfg["worker_progress"]
     cwd = Path(event["cwd"]) if isinstance(event.get("cwd"), str) and event["cwd"] else Path.cwd()
     transcript = event.get("transcript_path")
@@ -105,8 +113,9 @@ def build_block(event: dict[str, Any], cfg: dict[str, Any]) -> str:
     if len(excerpt) > wp["max_excerpt_chars"]:
         excerpt = excerpt[: wp["max_excerpt_chars"]] + " ..."
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    who = f" [{worker_label(worker)}]" if worker else ""
     lines = [
-        f"{wp['heading']} {stamp} (PreCompact, trigger={event.get('trigger', '?')})",
+        f"{wp['heading']}{who} {stamp} (PreCompact, trigger={event.get('trigger', '?')})",
         "Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.",
         f"- git status ({cwd}):",
         *[f"  - `{_single_line(line)}`" for line in git_status(cwd, cfg)],
@@ -118,23 +127,30 @@ def build_block(event: dict[str, Any], cfg: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def replace_section(text: str, heading: str, block: str) -> str:
-    """Drop every earlier `heading` section (to the next `## ` heading) and append the new block."""
+def replace_section(text: str, heading: str, block: str, worker: str | None = None) -> str:
+    """Drop every earlier section of this writer (to the next `## ` heading) and append the new block.
+
+    A named writer owns the sections headed `<heading> [<label>]`; an unnamed one owns the sections that carry no
+    `[` after the heading (the legacy form), so neither removes the other's block."""
+    own = f"{heading} [{worker_label(worker)}]" if worker else None
     kept: list[str] = []
     skipping = False
     for line in text.split("\n"):  # not splitlines(): that also splits at U+2028, form feeds, ...
         line = line.removesuffix("\r")
         if line.startswith("## "):
-            skipping = line.startswith(heading)
+            if own is not None:
+                skipping = line == own or line.startswith(own + " ")
+            else:
+                skipping = line.startswith(heading) and not line.startswith(heading + " [")
         if not skipping:
             kept.append(line)
     body = "\n".join(kept).rstrip("\n")
     return (body + "\n\n" if body else "") + block
 
 
-def write_task_file(path: Path, heading: str, block: str) -> None:
+def write_task_file(path: Path, heading: str, block: str, worker: str | None = None) -> None:
     old = path.read_text(encoding="utf-8-sig", errors="surrogateescape") if path.exists() else ""
-    data = replace_section(old, heading, block).encode("utf-8", errors="surrogateescape")
+    data = replace_section(old, heading, block, worker).encode("utf-8", errors="surrogateescape")
     tmp = path.with_name(f".{path.name}.{os.getpid()}.progress")
     try:
         tmp.write_bytes(data)
@@ -162,6 +178,9 @@ def task_path(text: str, root: Path = gc.ROOT) -> Path:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--task-file", required=True)
+    parser.add_argument(
+        "--worker", help="the worker's name: its block is headed `<heading> [name]`"
+    )
     parser.add_argument("--config")
     args = parser.parse_args(argv)
     if os.environ.get(WORKER_ENV_FLAG) != "1":
@@ -176,7 +195,8 @@ def main(argv: list[str] | None = None) -> int:
         write_task_file(
             path,
             cfg["worker_progress"]["heading"],
-            build_block(event if isinstance(event, dict) else {}, cfg),
+            build_block(event if isinstance(event, dict) else {}, cfg, args.worker),
+            args.worker,
         )
     except Exception as exc:  # never block compaction
         print(f"worker_progress: cannot write the progress block: {exc!r}", file=sys.stderr)

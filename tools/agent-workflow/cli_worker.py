@@ -394,9 +394,11 @@ def hook_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         hooks["PostToolUseFailure"] = [{"matcher": "*", "hooks": [_hook(py, "tool_monitor.py")]}]
         hooks["SessionStart"] = [{"hooks": [_hook(py, "tool_health.py", "session-start")]}]
     if cfg.get("task_file"):
-        hooks["PreCompact"] = [
-            {"hooks": [_hook(py, "worker_progress.py", "--task-file", str(cfg["task_file"]))]}
-        ]
+        progress_args = ["--task-file", str(cfg["task_file"])]
+        if cfg.get("worker_name"):
+            # A named block: workers sharing a task file (developer and reviewer) keep one block each.
+            progress_args += ["--worker", str(cfg["worker_name"])]
+        hooks["PreCompact"] = [{"hooks": [_hook(py, "worker_progress.py", *progress_args)]}]
     if wants_nudge:
         hooks.setdefault("PostToolUse", []).insert(
             0,
@@ -919,7 +921,8 @@ def model_usage_summary(result_event: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_command(worker: dict[str, Any], message: str, resume: bool) -> list[str]:
-    """The `claude -p` command line of one worker turn (the message is the last argument)."""
+    """The `claude -p` command line of one worker turn (the message is the last argument). `worker["_name"]`, set by
+    `run_turn` (a transient key like `_usage`, never stored), names the worker in its progress hook."""
     cmd = [
         "claude",
         "-p",
@@ -938,6 +941,7 @@ def build_command(worker: dict[str, Any], message: str, resume: bool) -> list[st
                     **(worker.get("hooks") or {}),
                     "autocompact_window": worker.get("autocompact_window"),
                     "cwd": worker.get("cwd"),
+                    "worker_name": worker.get("_name"),
                 }
             )
         ),
@@ -1212,8 +1216,21 @@ def unverifiable_message(name: str, found: list[str]) -> str:
 
 
 def next_log_number(job_dir: Path, turns: int) -> int:
-    """First unused log number: a worker name started again after `retire` must not overwrite its predecessor's logs."""
-    used = [int(p.stem) for p in job_dir.glob("[0-9][0-9][0-9].jsonl")]
+    """First unused log number: a worker name started again after `retire` must not overwrite its predecessor's logs.
+
+    The directory is listed with `os.scandir`: `Path.glob` drops a listing error and would answer "no logs yet", so an
+    unreadable job directory restarted the numbering and overwrote an earlier log. A missing directory means no logs;
+    any other error refuses the turn before it starts (T-TOOL-4 C9)."""
+    try:
+        with os.scandir(job_dir) as it:
+            names = [entry.name for entry in it]
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:
+        raise SystemExit(
+            f"cannot list {job_dir} to number the log: {type(exc).__name__}: {exc}; no turn was started"
+        ) from exc
+    used = [int(n[:3]) for n in names if re.fullmatch(r"[0-9]{3}\.jsonl", n)]
     return max(turns, max(used, default=0)) + 1
 
 
@@ -1586,7 +1603,11 @@ def run_codex_turn(
         )
     except OSError:
         text = ""
-    if not text.strip():
+    several = backend.result_text(parsed["messages"])
+    if several is not None:
+        # `-o` keeps only the last message: a turn that reported findings and then a closing line would lose them.
+        result_file.write_text(several, encoding="utf-8")
+    elif not text.strip():
         result_file.write_text(
             parsed["result"]
             or f"(no agent message; {'; '.join(problems) or 'empty'}; see {log.name})",
@@ -1654,7 +1675,7 @@ def run_turn(
     turn = worker.get("turns", 0) + 1
     log = job_dir / f"{log_number:03d}.jsonl"
     result_file = job_dir / f"{log_number:03d}.result.md"
-    cmd = build_command(worker, message, resume)
+    cmd = build_command({**worker, "_name": name}, message, resume)
     started = time.monotonic()
     rc = launch_turn(
         name,

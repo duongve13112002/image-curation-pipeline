@@ -120,6 +120,36 @@ def test_a_none_approach_note_must_name_the_file_read() -> None:
     assert rules(brief("code", SETS, approach=vague)) == {"approach-note"}
 
 
+@pytest.mark.parametrize(
+    "file_read",
+    [
+        ".tmp/pm-state/ci-window-30.log",
+        "evidence.txt",
+        "tools/ci/ci_config.toml",
+        "runs/r1/table.csv",
+        "jobs.jsonl",
+        "tools/agent-workflow/brief_lint.py",
+    ],
+)
+def test_a_none_approach_note_accepts_any_file_shaped_evidence(file_read: str) -> None:
+    note = f"Approach note: none: PM read {file_read} and found the cause\n"
+    assert rules(brief("code", SETS, approach=note)) == set()
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    ["e.g. the usual way", "i.e. nothing to add", "version v1.2 and 3.4 only", "etc. and so on."],
+)
+def test_a_none_approach_note_refuses_phrases_that_are_not_file_names(phrase: str) -> None:
+    note = f"Approach note: none: one-line fix, {phrase} here\n"
+    assert rules(brief("code", SETS, approach=note)) == {"approach-note"}
+
+
+def test_a_feature_still_cannot_skip_the_scout_with_a_log_file() -> None:
+    note = "Approach note: none: PM read .tmp/pm-state/ci-window-30.log\n"
+    assert rules(brief("feature", SETS, rids="R-261", approach=note)) == {"approach-note"}
+
+
 def test_a_review_brief_needs_no_approach_note() -> None:
     assert rules(brief("review", SETS, approach="")) == set()
 
