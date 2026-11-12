@@ -5,6 +5,7 @@ failure handling, budget and provider stops, the contracts of the tables."""
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -251,8 +252,12 @@ def rejecting(base: Any, nth: int) -> tuple[Any, dict[str, Any]]:
     return handle, seen
 
 
-def test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_commits(rig: Rig) -> None:
-    rig.double.default, seen = rejecting(labeler(), 3)  # the first request is the capability probe, alone
+@pytest.mark.parametrize("probe_pair", [True, False])
+def test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_commits(
+    rig: Rig, probe_pair: bool
+) -> None:
+    # The first request is the capability probe, alone: a rejected probe pair is held until the next pair answers.
+    rig.double.default, seen = rejecting(labeler(), 1 if probe_pair else 3)
     report = run(rig, neighbors=7)
     rep = report.sources["main"]
     assert rep.stopped is None and not report.stopped  # later sources would run
@@ -277,7 +282,7 @@ def test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_
     assert rig.double.count == sent and again.calls_sent == 0  # the committed block is never repaid
 
 
-def test_a_backend_that_rejects_every_request_stops_after_the_probe_and_commits_nothing(rig: Rig) -> None:
+def test_a_backend_that_rejects_every_request_stops_after_one_block_and_commits_nothing(rig: Rig) -> None:
     rig.double.default = lambda rec: Reply(404, {"error": {"message": "no route"}})  # a wrong base URL
     report = run(rig)
     rep = report.sources["main"]
@@ -286,10 +291,10 @@ def test_a_backend_that_rejects_every_request_stops_after_the_probe_and_commits_
         and rep.stopped is not None
         and "ProviderRejected" in rep.stopped
         and "404" in rep.stopped
+        and "answered yet" in rep.stopped
     )
-    assert (
-        rig.double.count == 1 and rep.calls_sent == 1
-    )  # the probe pair only: one call paid, not one per pair
+    # Every pair of the first block is held and fails with no answer: one block paid (pair_block = 5), not all pairs.
+    assert rig.double.count == 5 and rep.calls_sent == 5 < rep.n_pairs
     assert rep.blocks_ran == 0 and not rep.review_batches and rep.n_unlabelled == 0
     assert (
         rig.p.store.read_state(STAGE_RELATIONS, block_shard_id("main", 0, 5)) is None
@@ -297,11 +302,30 @@ def test_a_backend_that_rejects_every_request_stops_after_the_probe_and_commits_
     rig.double.default = labeler()  # the route is fixed: the rerun asks every pair, none was marked as failed
     again = run(rig).sources["main"]
     assert again.stopped is None and again.n_labelled == again.n_pairs and again.n_unlabelled == 0
-    assert rig.double.count == 1 + again.n_pairs
+    assert rig.double.count == 5 + again.n_pairs
 
 
-def test_a_poison_pair_asked_first_in_a_rerun_is_its_own_failure_because_the_backend_answered_before(
+def test_a_backend_that_answers_every_request_with_a_malformed_body_stops_and_is_asked_again_when_fixed(
     rig: Rig,
+) -> None:
+    rig.double.default = lambda rec: Reply(
+        200, {"unexpected": True}
+    )  # a 2xx body of the wrong shape, for every pair
+    rep = run(rig).sources["main"]
+    assert rep.stopped is not None and "MalformedResponse" in rep.stopped and "answered yet" in rep.stopped
+    assert (
+        rig.double.count == 5 and rep.blocks_ran == 0 and rep.n_unlabelled == 0
+    )  # one block paid, nothing committed
+    rig.double.default = (
+        labeler()
+    )  # fixed behind the same URL: every pair is asked, none was marked as failed
+    again = run(rig).sources["main"]
+    assert again.stopped is None and again.n_labelled == again.n_pairs and again.n_unlabelled == 0
+    assert rig.double.count == 5 + again.n_pairs
+
+
+def test_a_stored_probe_record_does_not_prove_another_endpoint_and_the_labels_are_asked_when_it_is_fixed(
+    rig: Rig, make_double: Any
 ) -> None:
     ok = labeler()
     state = {"n": 0}
@@ -311,31 +335,29 @@ def test_a_poison_pair_asked_first_in_a_rerun_is_its_own_failure_because_the_bac
         return ok(rec) if state["n"] <= 2 else Reply(429, {"error": {"message": "slow down"}})
 
     rig.double.default = first_run
-    first = run(rig, pair_block=1).sources["main"]  # blocks of one pair: two committed, then a provider stop
-    assert first.stopped is not None and first.blocks_ran == 2
-    rig.double.default, seen = rejecting(
-        ok, 1
-    )  # the first request of the new run is rejected, alone in its call
-    second = run(rig, pair_block=1).sources[
+    first = run(rig, pair_block=2).sources[
         "main"
-    ]  # a new client: no probe in its life, the stored record proves it
-    assert second.stopped is None
-    inputs = rig.inputs(pair_block=1)
-    chain = open_tree(rig.p.store, inputs, "main")
-    infos = rig.infos(inputs)
-    failed = [c for c in read_calls(rig.p.store, chain).to_pylist() if c["status"] != "ok"]
-    assert failed and {c["status"] for c in failed} == {"provider_rejected"}
-    assert {(shown(infos[c["a"]]), shown(infos[c["b"]])) for c in failed} == {seen["victim"]}
+    ]  # one block committed and the probe record stored, then a stop
+    assert first.stopped is not None and first.blocks_ran == 1
+    # Another base URL of the same model (the ledger, hence the stored probe record, is the same): a wrong route.
+    wrong = replace(rig, double=make_double(lambda rec: Reply(404, {"error": {"message": "no route"}})))
+    rep = run(wrong, pair_block=2).sources["main"]
+    assert rep.stopped is not None and "404" in rep.stopped and rep.blocks_ran == 0
+    assert (
+        wrong.double.count == 2
+    )  # the one block of two pairs, held until it is exhausted; nothing is committed
+    fixed = replace(rig, double=make_double(ok))
+    done = run(fixed, pair_block=2).sources["main"]
+    assert done.stopped is None and done.n_unlabelled == 0 and done.blocks_ran == done.n_blocks - 1
+    calls = read_calls(rig.p.store, open_tree(rig.p.store, rig.inputs(pair_block=2), "main")).to_pylist()
+    assert {c["status"] for c in calls} == {"ok"} and len(calls) == done.n_pairs
 
 
-def test_the_client_knows_a_role_is_proven_after_an_answer_and_from_a_stored_probe_record(rig: Rig) -> None:
-    inputs = rig.inputs()
-    with rig.client(inputs) as client:
-        assert client.role_proven("relation_labeler") is False  # nothing sent, nothing stored
-        run_concept_tree(rig.p.store, inputs, client, run_id="run-tree")
-        assert client.role_proven("relation_labeler") is True  # the probe was answered
-    with rig.client(inputs) as fresh:
-        assert fresh.role_proven("relation_labeler") is True  # a new life: the stored probe record counts
+def test_a_failure_with_no_pair_left_to_answer_does_not_commit(rig: Rig) -> None:
+    rig.double.default, _ = rejecting(labeler(), 1)  # block 0 holds one pair, and it is rejected
+    rep = run(rig, pair_block=1).sources["main"]
+    assert rep.stopped is not None and "400" in rep.stopped and "answered yet" in rep.stopped
+    assert rep.blocks_ran == 0 and rig.double.count == 1
 
 
 def test_a_rerun_against_another_endpoint_asks_only_the_pairs_the_first_endpoint_rejected(
@@ -487,6 +509,9 @@ def test_a_changed_role_value_redoes_every_label_but_not_the_pairs(rig: Rig) -> 
     assert rep.pairs_done_before and rep.blocks_done_before == 0
     assert rig.double.count - sent == first.n_pairs
     assert all(r.json["temperature"] == 0.9 for r in rig.double.received[sent:])
+    # The recompute is said once, with its reason, not silent.
+    assert any("stage_hash_mismatch" in n and "no longer match" in n for n in rep.notes)
+    assert not any("no longer match" in n for n in first.notes)
 
 
 def test_another_engine_is_another_stage_hash_and_the_exact_probe_of_all_lists_agrees(rig: Rig) -> None:

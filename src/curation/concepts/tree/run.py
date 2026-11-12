@@ -46,6 +46,7 @@ from .neighbors import find_neighbors
 from .pairs import canonical_pairs
 from .paths import check_paths
 from .plan import (
+    CODE_VERSION,
     ConceptInfo,
     TreeInputs,
     backend_identity,
@@ -89,6 +90,9 @@ from .review import export_review
 SKIP_SINGLE_CONCEPT = (
     "single_concept"  # protocol-bound: the reason in the report of a source with one concept
 )
+NO_ANSWER_NOTE = "no request of this run has been answered yet: check the endpoint and the model"
+# Resume reasons that mean committed work exists but no longer matches (everything else is "never ran").
+RECOMPUTE_REASONS = ("stage_hash_mismatch", "input_digest_mismatch")
 
 
 @dataclass
@@ -130,8 +134,8 @@ class TreeReport:
 class _Stop(Exception):
     """A request ended with an error that no other request can fix: the block is not committed."""
 
-    def __init__(self, error: Exception) -> None:
-        super().__init__(f"{type(error).__name__}: {error}")
+    def __init__(self, error: Exception, note: str = "") -> None:
+        super().__init__(f"{type(error).__name__}: {error}" + (f" ({note})" if note else ""))
 
 
 def concept_vectors(store: Storage, inputs: TreeInputs, src: TreeSource) -> np.ndarray:
@@ -183,16 +187,25 @@ def _run_source(
     hash_ = relations_stage_hash(inputs)
     backend_id = backend_identity(inputs)
     todo: list[tuple[int, int, str, str, ShardState | None]] = []  # (lo, hi, shard, digest, state to repair)
+    recompute: dict[str, int] = {}
     for lo, hi in blocks:
         shard = block_shard_id(src.source_id, lo, hi)
         digest = block_digest(pairs.attempt_id, src.digest, lo, hi)
         verdict = store.resume_check(STAGE_RELATIONS, shard, hash_, digest)
         if not verdict.done:
             todo.append((lo, hi, shard, digest, None))
+            if verdict.reason in RECOMPUTE_REASONS:
+                recompute[verdict.reason] = recompute.get(verdict.reason, 0) + 1
             continue
         rep.blocks_done_before += 1
         if verdict.state is not None and _asked_another_backend(store, verdict.state, backend_id):
             todo.append((lo, hi, shard, digest, verdict.state))
+    if recompute:
+        why = ", ".join(f"{n} {reason}" for reason, n in sorted(recompute.items()))
+        rep.notes.append(
+            f"committed label blocks are asked again because they no longer match the inputs ({why}): the profile, the "
+            f"concept text, the pairs or the stage code version ({CODE_VERSION}) changed since they were committed"
+        )
     if todo:
         ab = read_listed_table(store, pairs, FILE_PAIRS, ["a", "b"])
         pair_list = list(zip(ab["a"].to_pylist(), ab["b"].to_pylist(), strict=True))
@@ -308,9 +321,9 @@ def _ensure_pairs(store: Storage, inputs: TreeInputs, src: TreeSource, rep: Tree
 
 @dataclass
 class _Proof:
-    """Whether the role has been answered in this run. A 4xx answer is believed to be about one pair only after an
-    answer was seen (or the client knows one from a stored probe record, `VlmClient.role_proven`): before that, a wrong
-    route and a poison pair look the same, and the stage stops instead of committing a block of rejections."""
+    """Whether any request of this run has been answered (a result of any status, `refused` and `schema_invalid`
+    included). A 4xx or malformed body is believed to be about one pair only after that: before it, a wrong route and a
+    poison pair look the same (`_ask`)."""
 
     answered: bool = False
 
@@ -340,12 +353,12 @@ def _label_block(
         )
         for a, b in block
     ]
-    outcomes = _ask(client, tree.role, requests, rep, proof)
+    outcomes = _ask(client, requests, rep, proof)
     backend_id = backend_identity(inputs)
     answers: list[Mapping[str, Any] | None] = []
     calls: list[dict[str, Any]] = []
     for (a, b), outcome in zip(block, outcomes, strict=True):
-        row, answer = _classify(inputs, outcome, a, b, stage_hash, backend_id, proof.answered)
+        row, answer = _classify(inputs, outcome, a, b, stage_hash, backend_id)
         calls.append(row)
         answers.append(answer)
     rep.n_labelled += sum(1 for x in answers if x is not None)
@@ -357,22 +370,20 @@ def _label_block(
     }
 
 
-def _pair_failure(outcome: Outcome, answered: bool) -> str | None:
-    """The status of a failure that belongs to this pair alone, else None. Only an attempt that reached the transport
-    can be the pair's own: an error with no attempt is the client handing another request's error on (the failed
-    capability probe, a tripped breaker). Per pair: a 2xx body of the wrong shape, and, once the role has been answered
-    (`answered`), a 4xx answer other than the statuses that refuse the whole backend (400, 404, 413, 422 ...: the same
-    text is rejected on every rerun). A 4xx before any answer may be a wrong route, so it is not the pair's.
-    Stage-wide, so never here: budget, ledger, key, 401/402/403, 3xx, rate limit or outage after the retries, transport,
-    configuration and bugs."""
+def _pair_failure(outcome: Outcome) -> str | None:
+    """The status of a failure that belongs to this pair alone, else None; valid only for a role that has answered in
+    this run (`_ask` guarantees it before it returns). Only an attempt that reached the transport can be the pair's own:
+    an error with no attempt is the client handing another request's error on (a tripped breaker). Per pair: a 2xx body
+    of the wrong shape, and a 4xx answer other than the statuses that refuse the whole backend (400, 404, 413, 422 ...:
+    the same text is rejected on every rerun). Stage-wide, so never here: budget, ledger, key, 401/402/403, 3xx, rate
+    limit or outage after the retries, transport, configuration and bugs."""
     error = outcome.error
     if error is None or outcome.attempts_sent < 1:
         return None
     if isinstance(error, MalformedResponse):
         return STATUS_MALFORMED
     if (
-        answered
-        and isinstance(error, ProviderRejected)
+        isinstance(error, ProviderRejected)
         and 400 <= error.status < 500
         and error.status not in BACKEND_STOP_STATUSES
     ):
@@ -381,29 +392,38 @@ def _pair_failure(outcome: Outcome, answered: bool) -> str | None:
 
 
 def _ask(
-    client: VlmClient, role: str, requests: Sequence[VlmRequest], rep: TreeSourceReport, proof: _Proof
+    client: VlmClient, requests: Sequence[VlmRequest], rep: TreeSourceReport, proof: _Proof
 ) -> list[Outcome]:
-    """One outcome per request. The first request of a role is the capability probe, and the client hands a failed
-    probe's error to every other request of the same call without sending it. When that error belongs to the probe
-    pair alone (`_pair_failure`), the pair keeps it and the rest is asked again in a new call, which probes with the
-    next pair: every pass settles at least one pair, so the loop ends. Any other error is returned for `_classify`
-    to stop on. `proof.answered` is set as soon as any request of this run, or the client's stored probe record, shows
-    that the backend answers this role."""
+    """One outcome per request, or `_Stop`. Until some request of this run has been answered, the pairs are asked one
+    alone, in order (the first of a role is the capability probe anyway). A failure that looks like the pair's own (a
+    4xx, a malformed body) is held, because a wrong route or a wrong model fails the same way; the next pair is asked.
+    An answer proves the role (`proof.answered`), the held failures are then the pairs' own and the rest of the block
+    runs concurrently. A block with no answer at all stops the stage with nothing committed: a wrong backend costs at
+    most one block of calls (`pair_block`, the documented price of a stop), and a poison text shared by several
+    leading pairs (two folders with the same concept text) cannot stall the stage, which a fixed count of held
+    failures would. The proof comes from answers of this run only, never from a stored probe record, which holds no
+    base URL. Any other error (budget, key, outage, transport, a bug) stops at once."""
     outcomes: list[Outcome] = []
     rest = list(requests)
-    while rest:
+    held: Exception | None = None
+    while rest and not proof.answered:
+        got = client.run(rest[:1])
+        rep.calls_sent += got[0].attempts_sent
+        outcomes.append(got[0])
+        rest = rest[1:]
+        failure = got[0].error
+        if failure is None:
+            proof.answered = True
+            continue
+        if _pair_failure(got[0]) is None:
+            raise _Stop(failure)
+        held = failure
+    if held is not None and not proof.answered:  # the block ran out of pairs before one was answered
+        raise _Stop(held, NO_ANSWER_NOTE)
+    if rest:
         got = client.run(rest)
         rep.calls_sent += sum(o.attempts_sent for o in got)
-        if not proof.answered:
-            proof.answered = any(o.result is not None for o in got) or client.role_proven(role)
-        head = got[0]
-        handed_on = len(got) > 1 and all(o.error is head.error and o.attempts_sent == 0 for o in got[1:])
-        if handed_on and _pair_failure(head, proof.answered) is not None:
-            outcomes.append(head)
-            rest = rest[1:]
-            continue
         outcomes.extend(got)
-        break
     return outcomes
 
 
@@ -414,11 +434,10 @@ def _classify(
     b: int,
     stage_hash: str,
     backend_id: str,
-    answered: bool,
 ) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
     """One pair: its audit row and its answer (None when there is no usable label). Raises `_Stop` for an error that
-    only a later run can fix (budget, quota, key, provider outage, transport, a bug) and for a 4xx answer before the
-    role has been answered at all (`_pair_failure`)."""
+    only a later run can fix (budget, quota, key, provider outage, transport, a bug). `_ask` has already proven the
+    role, so a 4xx or malformed body here is the pair's own (`_pair_failure`)."""
     base: dict[str, Any] = {
         "a": a,
         "b": b,
@@ -440,7 +459,7 @@ def _classify(
     if outcome.error is not None:
         # An answer the provider gave for this pair alone is counted, never retried: the pair has no label, goes to
         # review, and the block commits. Anything else can only be fixed by a later run (`_pair_failure`).
-        status = _pair_failure(outcome, answered)
+        status = _pair_failure(outcome)
         if status is not None:
             base.update(status=status, error=f"{type(outcome.error).__name__}: {outcome.error}")
             return base, None

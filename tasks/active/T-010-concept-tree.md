@@ -211,24 +211,55 @@ Literals kept: the six relation names and the `child` -> `parent` inversion (pro
 - **What the next agent must do:** review the delta; run the full `tests/concepts` and `tests/profile` once on the final bytes (not rerun in this round); decide open points (a) to (c).
 - **What must not be repeated:** the 404-everywhere and stale-verdict reproductions; deep basetemps on Windows.
 
-## AUTO PROGRESS 2026-11-12T06:19:29+07:00 (PreCompact, trigger=auto)
+## Fix round 3 (QA retest 2 of 0a40246: three P2 with one root cause, one P3; counted round 3 of 3)
+
+**Root cause.** The stage decided from one call, or from a probe record stored by an earlier run, whether a failure belongs to the pair or to the backend. Round 2 proved the role from a result in the call or `role_proven`; so (1) the probe is always pair 0 and a fresh backend that always rejects pair 0 is never proven (stall), (2) a malformed 200 body was committed per pair with no answer behind it, (3) a record stored for URL A proved URL B (the key holds no base URL). Common fault: a failure that looks like the pair's own was committed before this run had any answer from this backend.
+
+**Fix.** `run.py::_ask`: until a request of this run has been answered, the pairs of a block are asked one alone, in order; a pair-looking failure (4xx other than 401/402/403, malformed body, attempts above 0) is held and the next pair is asked; the first answer (a result of any status) sets `proof.answered`, the held failures are then committed as their pairs' own and the rest runs concurrently; a stop-kind error stops at once; a block that ends with no answer raises `_Stop` and commits nothing (note "no request of this run has been answered yet"). `_pair_failure` and `_classify` lost the `answered` argument; `VlmClient.role_proven` and its two tests were removed (the stored record is never proof). P3: a block whose resume verdict is `stage_hash_mismatch` or `input_digest_mismatch` adds one report note with the count, the reason and `CODE_VERSION`.
+**Deviation from the reviewer's minimal fix (PM to confirm):** the reviewer stops at the second failure with no answer (2 calls). On the shipped fixture the restored `probe_pair=True` test failed under that rule: pairs 0 and 1 carry the same concept text (two folders), both rejected, stage stopped. So the stage holds until the block is exhausted: a wrong route costs at most one block (`pair_block`, sequential), a poison text on fewer than `pair_block` leading pairs cannot stall. Evidence: the failing run before the change (`stopped = ProviderRejected: ... 400 ... (no request of this run has been answered yet ...)`).
+
+**Class sweep (`src/curation/concepts/`, S3 parts of `src/curation/vlm/`): places that commit a non-answer outcome or read the stored probe record.**
+
+| Place | Verdict |
+|---|---|
+| `run.py::_ask` first-answer gate (both `client.run` calls) | fixed: the gate, as above |
+| `run.py::_pair_failure` (`provider_rejected`, `malformed_response`) | correct now: only reachable after `_ask` proved the role; 401/402/403, 3xx, budget, outage, transport stay stops |
+| `run.py::_classify` statuses `refused`, `schema_invalid`, `relation_not_allowed` | correct by design: the backend answered (a result), so they are answers and also the proof |
+| `run.py::_reask_block` (asks stale rejected/malformed pairs of a committed block) | correct: goes through `_label_block` -> `_ask` with the same proof, so a wrong endpoint stops it after a block and commits nothing |
+| `review.py` verdict import and the S3 text/scores stages | no backend call; no non-answer outcome |
+| stored probe record readers (`vlm/client.py` probe reuse via `ledger.load_probe`) | the only reader is the client itself (its own probe reuse, unchanged); the tree no longer reads it (`role_proven` removed) |
+| `capability_probe: false` backend | correct: no probe, the first pair is still asked alone, so the proof rule is the same |
+
+**Result.**
+
+| Point | Fixed | Proof |
+|---|---|---|
+| P2 1 first pair always rejected stalls | yes | `test_a_pair_the_provider_always_rejects_is_that_pairs_failure_and_the_block_commits[True/False]` (restored); `test_a_failure_with_no_pair_left_to_answer_does_not_commit` for the limit |
+| P2 2 wrong 200 body for everything | yes | `test_a_backend_that_answers_every_request_with_a_malformed_body_stops_and_is_asked_again_when_fixed` (5 calls, nothing committed, fixed rerun asks every pair and labels all) |
+| P2 3 stored record from URL A proves URL B | yes | `test_a_stored_probe_record_does_not_prove_another_endpoint_and_the_labels_are_asked_when_it_is_fixed` (same ledger via `replace(rig, double=...)`) |
+| 404 everywhere | adjusted | `test_a_backend_that_rejects_every_request_stops_after_one_block_and_commits_nothing` (5 calls, was 1) |
+| P3 silent recompute | yes | assertion added in `test_a_changed_role_value_redoes_every_label_but_not_the_pairs` |
+
+**Checks, each once after the last edit:** `ruff check`, `ruff format --check`, `mypy` (configured list, 249 files): clean. `tests/concepts -n 2 --basetemp .tmp/b/c`: 277 passed (4m14s). `tests/vlm/test_vlm_client.py -n 2`: 114 passed. Config sweeps, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest-pin suites: not run, no config key, hash scope or pinned digest changed (`CODE_VERSION` stays `concept_tree.v2`; committed v2 blocks stay valid).
+**Mutants (5, in place on `run.py` with a byte-for-byte restore, selected tests of `test_s3t_stage.py`), all killed:** M1 `_Proof.answered` starts true (gate dropped); M2 block that ends with no answer commits; M3 two-failure limit (the reviewer's rule); M4 recompute note dropped; M5 malformed body is a stop. The first attempt ran copies on `PYTHONPATH`, all five survived because the editable install wins; discarded, not counted.
+
+**Configuration audit delta:** no new user value, no config key, no hash scope. Literals in the changed path: `NO_ANSWER_NOTE` (message text, `test-only`-checked wording, no behaviour), `RECOMPUTE_REASONS` (`protocol-bound`: the storage layer's reason codes), the count of pairs asked alone before the proof (derived: until the first answer or the end of the block; no constant). Hold bound = `pair_block` (`configurable`, existing).
+
+**not_run:** `tests/profile` and older S3 modules (no file they cover changed), Windows CI, Linux, Hypothesis `explore`, a real backend, the dev-GPU smoke, a two-source run.
+
+**Open for the PM:** (a) `pair_block: 1` with a poison first block stalls (no later pair in the block to prove the backend); (b) a backend that answered once and then flaps is recorded per pair with no rate guard, re-asked only when `backend_id` changes; (c) the deviation above (hold to the end of the block instead of 2 calls).
+
+### Handoff (fix round 3)
+
+- **Current status:** the three P2 and the P3 fixed in the worktree, nothing committed; all checks above green.
+- **What was already done:** gate in `_ask`, `role_proven` removed, recompute note, tests (restored and three new), five docs (S3 stage doc, N140, implementation notes, test plan, this file), class sweep, 5 mutants.
+- **What the next agent must do:** review the delta; decide open points (a) to (c); run `tests/profile` once on the final bytes if the PM wants it.
+- **What must not be repeated:** the reviewer's two-failure limit (it stalls on a poison text shared by two leading pairs); mutating a `PYTHONPATH` copy (the editable install wins).
+
+## AUTO PROGRESS 2026-11-12T09:47:58+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010):
   - `## t010`
-  - `M configs/curation.dev.example.yaml`
-  - `M configs/curation.example.yaml`
-  - `M contracts/schemas/concept_relation.v0.schema.json`
-  - `M contracts/schemas/profile.v0.schema.json`
-  - `M src/curation/profile/model.py`
-  - `M src/curation/profile/rules.py`
   - `M tasks/active/T-010-concept-tree.md`
-  - `M tests/concepts/conftest.py`
-  - `M tests/profile/test_validation.py`
-  - `?? contracts/schemas/concept_relation_verdict.v0.schema.json`
-  - `?? src/curation/concepts/tree/`
-  - `?? tests/concepts/s3t_helpers.py`
-  - `?? tests/concepts/test_s3t_graph.py`
-  - `?? tests/concepts/test_s3t_neighbors.py`
-  - `... 5 more lines`
-- last changed files: `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/contracts/schemas/concept_relation_verdict.v0.schema.json`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tasks/active/T-010-concept-tree.md`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_stage.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_review.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/src/curation/concepts/tree/neighbors.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_neighbors.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_tags.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_graph.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_pairs.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t010/tests/concepts/test_s3t_settings.py`
-- last assistant text: Adding the resume-identity and engine tests to the stage module.
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\tasks\active\T-010-concept-tree.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\docs\test-plan.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\docs\note\N140-s7-client-generate-mode-as-the-concept-tree-uses-it.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\contracts\README.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\docs\stages\S3-concept-scores.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\.tmp\b\mutants.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\tests\concepts\test_s3t_review.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\tests\concepts\test_s3t_stage.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010\src\curation\concepts\tree\paths.py`
+- last assistant text: Both points are fixed in the worktree, nothing is committed. All changed test modules, ruff and the configured mypy pass, and the 4 mutants on the new gate were killed. **P2: backend-wide 4xx committed as per-pair failures** - **Root cause:** round 1 treated a 4xx as the pair's own before the backend had answered once. A wrong route and a poison pair look the same until then. The base URL is in no hash, so a rerun after the fix saw every block as done. - **Gate:** a 4xx is the pair's failure only once the role has been answered, either by any result in this run or by the new read-only 'VlmClie ...
