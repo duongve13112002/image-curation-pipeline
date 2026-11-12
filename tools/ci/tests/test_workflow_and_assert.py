@@ -94,6 +94,7 @@ def test_tests_run_through_the_slot_limiter(workflow: dict[Any, Any]) -> None:
     assert [t for t in trees if t.startswith("tests/")] == found
     assert trees == [
         "tests/apply",
+        "tests/cli",
         "tests/concepts",
         "tests/decision",
         "tests/dedup",

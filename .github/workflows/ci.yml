@@ -154,6 +154,11 @@ jobs:
         shell: bash
         run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/apply tests/apply
 
+      - name: Tests of tests/cli
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/cli tests/cli
+
       - name: Tests of tests/embedding_eval
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
