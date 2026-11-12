@@ -1,0 +1,122 @@
+"""`DecisionSettings`: every value comes from the profile fragment, each refusal names its dotted key, a `fit_from_*` sentinel
+is refused (R-004), and a non-default value reaches the policy (override test)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from s8_helpers import CONFIG_HASH, STAGE_INPUT, set_in, settings, values
+
+from curation.decision import DecisionConfigError, DecisionSettings
+from curation.profile.sentinels import Sentinel
+
+
+def test_values_are_read_from_the_profile() -> None:
+    s = settings()
+    assert (s.vlm_present_p_min, s.vlm_absent_p_max, s.router_absent_p_max) == (0.8, 0.2, 0.1)
+    assert (s.workers, s.max_tags, s.add_parent_tag, s.review_budget_fraction) == (2, None, False, 0.5)
+    assert (s.scorer_prompt_id, s.keyword_prompt_id, s.max_calls_per_cluster) == ("score_v1", "kw_v1", 4)
+    assert s.source_mode("a") == "folder" and s.source_mode("f") == "free_style"
+    assert s.verdict_schema == "agent_review.v0" and s.config_hash == CONFIG_HASH
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "check"),
+    [
+        ("decision.vlm_present_p_min", 0.9, lambda s: s.vlm_present_p_min == 0.9),
+        ("decision.vlm_absent_p_max", 0.05, lambda s: s.vlm_absent_p_max == 0.05),
+        ("decision.run.workers", 7, lambda s: s.workers == 7),
+        ("decision.review_budget_fraction", 0.01, lambda s: s.review_budget_fraction == 0.01),
+        ("router.absent_p_max", 0.3, lambda s: s.router_absent_p_max == 0.3),
+        ("concepts.max_tags", 3, lambda s: s.max_tags == 3),
+        ("concepts.add_parent_tag", True, lambda s: s.add_parent_tag is True),
+        ("vlm.max_calls_per_cluster", 9, lambda s: s.max_calls_per_cluster == 9),
+        ("vlm.roles.scorer.prompt_id", "other_prompt", lambda s: s.scorer_prompt_id == "other_prompt"),
+        ("review.verdict_schema", "agent_review.v1", lambda s: s.verdict_schema == "agent_review.v1"),
+        ("input.folder_mode.keyword_compare.case_fold", False, lambda s: not s.compare.case_fold),
+        (
+            "input.folder_mode.keyword_compare.unicode_normalization",
+            "NFKC",
+            lambda s: s.compare.normalization == "NFKC",
+        ),
+    ],
+)
+def test_a_non_default_value_is_taken(path: str, value: Any, check: Any) -> None:
+    assert check(settings(set_in(values(), path, value)))
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        ("decision.vlm_present_p_min", Sentinel("fit_from_gt"), "sentinel"),
+        ("decision.vlm_absent_p_max", Sentinel("fit_from_gt"), "sentinel"),
+        ("decision.vlm_present_p_min", None, "must not be null"),
+        ("decision.vlm_present_p_min", 1.5, "in \\[0, 1\\]"),
+        ("decision.vlm_absent_p_max", -0.1, "in \\[0, 1\\]"),
+        ("decision.vlm_absent_p_max", float("nan"), "in \\[0, 1\\]"),
+        ("decision.vlm_present_p_min", True, "in \\[0, 1\\]"),
+        ("decision.vlm_present_p_min", "0.8", "in \\[0, 1\\]"),
+        ("decision.run.workers", 0, ">= 1"),
+        ("decision.run.workers", 1.5, ">= 1"),
+        ("decision.review_budget_fraction", 2, "in \\[0, 1\\]"),
+        ("concepts.max_tags", 0, "null or an integer >= 1"),
+        ("concepts.add_parent_tag", "yes", "true or false"),
+        ("vlm.max_calls_per_cluster", -1, ">= 0"),
+        ("vlm.roles.scorer.prompt_id", "  ", "non-empty text"),
+        ("input.sources", [], "non-empty list"),
+        ("input.sources", [{"id": "a", "mode": "wild"}], "folder or free_style"),
+        ("input.sources", [{"id": "a", "mode": "folder"}, {"id": "a", "mode": "folder"}], "unique"),
+        ("input.folder_mode.keyword_compare.unicode_normalization", "NFX", "one of NFC"),
+        ("input.folder_mode.keyword_compare.case_fold", "no", "true or false"),
+    ],
+)
+def test_a_bad_value_is_refused_with_its_key(path: str, value: Any, message: str) -> None:
+    with pytest.raises(DecisionConfigError, match=message):
+        settings(set_in(values(), path, value))
+
+
+def test_the_vlm_bands_must_not_overlap() -> None:
+    bad = set_in(set_in(values(), "decision.vlm_present_p_min", 0.4), "decision.vlm_absent_p_max", 0.4)
+    with pytest.raises(DecisionConfigError, match="must be below decision.vlm_present_p_min"):
+        settings(bad)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["decision", "router", "concepts", "vlm", "input", "review"],
+)
+def test_a_missing_block_is_refused(missing: str) -> None:
+    v = values()
+    del v[missing]
+    with pytest.raises(DecisionConfigError, match="is missing"):
+        settings(v)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "decision.vlm_present_p_min",
+        "decision.run",
+        "concepts.max_tags",
+        "concepts.add_parent_tag",
+        "vlm.max_calls_per_cluster",
+        "review.verdict_schema",
+    ],
+)
+def test_a_missing_key_is_refused_and_never_defaulted(path: str) -> None:
+    v = values()
+    *head, last = path.split(".")
+    cur = v
+    for part in head:
+        cur = cur[part]
+    del cur[last]
+    with pytest.raises(DecisionConfigError, match="missing"):
+        settings(v)
+
+
+def test_the_stage_hash_follows_the_stage_view_only() -> None:
+    a = DecisionSettings.from_values(values(), config_hash="h1", stage_input=STAGE_INPUT)
+    b = DecisionSettings.from_values(values(), config_hash="h2", stage_input=STAGE_INPUT)
+    c = DecisionSettings.from_values(values(), config_hash="h1", stage_input=b"other")
+    assert a.stage_hash == b.stage_hash != c.stage_hash

@@ -715,11 +715,32 @@ def build_profile_spec() -> Obj:
         ),
         review=obj(
             batch_size=integer(FP, min=1),
-            contact_sheet=obj(grid=Opaque(sentinels=(FP,)), thumb_long_side=integer(FP, min=1)),
+            # T-012 piece 3 (review export): `grid` is [rows, columns] (checked by the stage), the rest is how the
+            # numbered contact sheet is drawn; `jpeg_quality` is read only while `format` is `jpeg`
+            contact_sheet=obj(
+                grid=Opaque(sentinels=(FP,)),
+                thumb_long_side=integer(FP, min=1),
+                format=enum("png", "jpeg"),
+                jpeg_quality=integer(min=1, max=100),
+                background_rgb=ListOf(item=integer(min=0, max=255), min_items=3),
+                label_px=integer(min=1),
+            ),
             verdict_schema=Str(kind="filename"),
             cross_family_check_fraction=fraction(FP),
+            cross_family_seed=integer(
+                min=0
+            ),  # which batches the cross-family check samples (never a hidden seed)
+            run=obj(workers=integer(min=1)),  # threads that read thumbnails for one batch
         ),
-        decision=obj(recall_target=fraction(lo_open=True), review_budget_fraction=fraction()),
+        decision=obj(
+            recall_target=fraction(lo_open=True),
+            review_budget_fraction=fraction(),
+            # T-012 piece 3 (S8): the calibrated VLM probability of an own or candidate request is `present` at or above
+            # the first and `absent` at or below the second (R-006: fitted per mode and model, never 0.5)
+            vlm_present_p_min=fraction(FG),
+            vlm_absent_p_max=fraction(FG),
+            run=obj(workers=integer(min=1)),  # decode shards decided in parallel
+        ),
         # T-022a: the `fit` mode (docs/execution.md); operating points other than the decision block's, the
         # smallest class size for a folder-level fit, the confirmation rule and the evidence directory
         fit=obj(

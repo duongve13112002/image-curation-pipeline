@@ -1,0 +1,369 @@
+"""Every row of the S8 decision table (docs/stages/S8-policy.md) on the pure policy, plus the failure paths and the verdict
+application. The policy is called with plain facts: no storage, no profile (the bands are arbitrary valid values)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import pytest
+
+from curation.decision import Decision, Facts, Policy, RouteFact, TagBook, Verdict, apply_verdict, decide
+from curation.decision.errors import DecisionInputError
+from curation.decision.policy import CandidateFact, FlagFact, KeywordFact, VlmFact
+from curation.ground_truth.keywords import Compare
+
+CAT, DOG, BIRD, FISH = ("a", 0), ("a", 1), ("a", 2), ("a", 3)
+BOOK = TagBook(
+    {CAT: ("Cat", "Feline"), DOG: ("Dog",), BIRD: ("Bird", "cat"), FISH: ("Fish",)},
+    Compare("NFC", True),
+)
+PRESENT_MIN, ABSENT_MAX, ROUTER_ABSENT = 0.8, 0.2, 0.1  # test-only band values
+
+
+class Related:
+    """TEST DOUBLE of the tree: CAT and DOG are parent and child; BIRD and FISH are related."""
+
+    def allowed_together(self, a: tuple[str, int], b: tuple[str, int]) -> bool:
+        return {a, b} not in ({CAT, DOG}, {BIRD, FISH})
+
+    def parents(self, c: tuple[str, int]) -> Sequence[tuple[str, int]]:
+        return (CAT,) if c == DOG else ()
+
+
+def policy(**over: object) -> Policy:
+    base: dict[str, object] = {
+        "vlm_present_p_min": PRESENT_MIN,
+        "vlm_absent_p_max": ABSENT_MAX,
+        "router_absent_p_max": ROUTER_ABSENT,
+        "max_tags": None,
+        "add_parent_tag": False,
+        "book": BOOK,
+    }
+    base.update(over)
+    return Policy(**base)  # type: ignore[arg-type]
+
+
+def route(band: str, own: int | None = 0, **kw: object) -> RouteFact:
+    base: dict[str, object] = {
+        "band": band,
+        "folder_review": False,
+        "source_id": "a",
+        "ordinal": own,
+        "p_present": 0.5,
+    }
+    base.update(kw)
+    return RouteFact(**base)  # type: ignore[arg-type]
+
+
+def facts(r: RouteFact | None = None, /, **kw: object) -> Facts:
+    base: dict[str, object] = {
+        "status": "ok",
+        "source_mode": "folder",
+        "zero_variance": False,
+        "below_min_side": False,
+    }
+    base.update(kw)
+    return Facts(route=r, **base)  # type: ignore[arg-type]
+
+
+def ask(kind: str, c: tuple[str, int], kw: int | None = None) -> tuple[str, str, int, int | None]:
+    return (kind, c[0], c[1], kw)
+
+
+def ok(p: float, verified: bool | None = None) -> VlmFact:
+    return VlmFact("ok", p, verified)
+
+
+# ---- hard reasons and duplicates -------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("status", "outcome", "reason"),
+    [
+        ("non_image", "non_image", "NON_IMAGE"),
+        ("corrupt", "invalid", "CORRUPT"),
+        ("truncated", "invalid", "TRUNCATED"),
+        ("animated", "invalid", "ANIMATED"),
+    ],
+)
+def test_file_status_gives_a_hard_outcome_that_outranks_everything(
+    status: str, outcome: str, reason: str
+) -> None:
+    f = facts(status=status, is_rep=False, flags=(FlagFact("watermark_obvious", "reject"),))
+    d = decide(f, policy())
+    assert (d.outcome, d.reasons, d.tags) == (outcome, (reason,), ())
+
+
+@pytest.mark.parametrize(
+    ("kw", "reason"), [({"zero_variance": True}, "ZERO_VARIANCE"), ({"below_min_side": True}, "TOO_SMALL")]
+)
+def test_features_give_invalid_before_duplicate_and_filters(kw: dict[str, bool], reason: str) -> None:
+    d = decide(facts(is_rep=False, flags=(FlagFact("blur", "reject"),), **kw), policy())
+    assert (d.outcome, d.reasons) == ("invalid", (reason,))
+
+
+@pytest.mark.parametrize("status", ["unprocessed", "too_large"])
+def test_undecided_file_goes_to_review_never_reject(status: str) -> None:
+    d = decide(facts(status=status), policy())
+    assert d.outcome == "review" and d.reasons == ("UNRESOLVED_REVIEW",) and d.queue_reason == status
+
+
+def test_unknown_file_status_is_refused() -> None:
+    with pytest.raises(DecisionInputError, match="files.status"):
+        decide(facts(status="weird"), policy())
+
+
+@pytest.mark.parametrize(("exact", "reason"), [(True, "EXACT_DUP"), (False, "NEAR_DUP")])
+def test_non_representative_is_duplicate(exact: bool, reason: str) -> None:
+    d = decide(facts(is_rep=False, exact_duplicate_of_rep=exact), policy())
+    assert (d.outcome, d.reasons, d.tags) == ("duplicate", (reason,), ())
+
+
+# ---- filters -----------------------------------------------------------------------------------------------------
+def test_reject_action_gives_reject_with_reason_codes() -> None:
+    fl = (
+        FlagFact("nsfw_explicit", "reject"),
+        FlagFact("blur", "review"),
+        FlagFact("watermark_slight", "flag"),
+    )
+    d = decide(facts(flags=fl), policy())
+    assert d.outcome == "reject" and d.reasons == ("NSFW",)
+    assert d.flags == ("blur", "nsfw_explicit", "watermark_slight")
+
+
+def test_review_action_queues_the_item_with_its_reason() -> None:
+    d = decide(facts(flags=(FlagFact("text_heavy", "review"),)), policy())
+    assert (d.outcome, d.reasons, d.queue_reason) == ("review", ("TEXT_HEAVY",), "filter")
+
+
+def test_flag_action_only_records_the_flag_and_file_flags_are_listed() -> None:
+    d = decide(
+        facts(None, source_mode="free_style", flags=(FlagFact("blur", "flag"),), file_flags=("multi_frame",)),
+        policy(),
+    )
+    assert (d.outcome, d.tags, d.flags) == ("keep", (), ("blur", "multi_frame"))
+
+
+@pytest.mark.parametrize(("flag", "action"), [("blur", "delete"), ("made_up", "flag")])
+def test_unknown_flag_or_action_is_refused(flag: str, action: str) -> None:
+    with pytest.raises(DecisionInputError):
+        decide(facts(flags=(FlagFact(flag, action),)), policy())
+
+
+def test_free_style_has_no_tags_whatever_the_route() -> None:
+    d = decide(facts(route("present"), source_mode="free_style"), policy())
+    assert d == Decision("keep")
+
+
+# ---- concepts: the table rows -------------------------------------------------------------------------------------------
+def test_own_present_keeps_every_keyword() -> None:
+    d = decide(facts(route("present")), policy())
+    assert (d.outcome, d.tags, d.reasons) == ("keep", ("Cat", "Feline"), ())
+
+
+def test_own_present_adds_other_present_concepts_highest_first_with_multi_concept() -> None:
+    cands = (CandidateFact("a", 1, 0.5), CandidateFact("a", 3, 0.9))
+    r = route(
+        "present",
+        candidates=cands,
+        asked=frozenset({ask("candidate", DOG), ask("candidate", FISH)}),
+        answers={ask("candidate", DOG): ok(0.85), ask("candidate", FISH): ok(0.95)},
+    )
+    d = decide(facts(r), policy())
+    assert d.outcome == "keep" and d.reasons == ("MULTI_CONCEPT",)
+    assert d.tags == ("Cat", "Feline", "Fish", "Dog")  # candidates by routing probability
+
+
+def test_related_and_parent_child_concepts_are_not_added_but_unlabelled_ones_are() -> None:
+    cands = (CandidateFact("a", 1, 0.9), CandidateFact("a", 2, 0.8))
+    r = route(
+        "present",
+        candidates=cands,
+        asked=frozenset({ask("candidate", DOG), ask("candidate", BIRD)}),
+        answers={ask("candidate", DOG): ok(0.9), ask("candidate", BIRD): ok(0.9)},
+    )
+    d = decide(facts(r), policy(relations=Related()))
+    assert d.tags == ("Cat", "Feline", "Bird") and d.reasons == (
+        "MULTI_CONCEPT",
+    )  # DOG is the child of CAT; "cat" folds to Cat
+
+
+def test_max_tags_caps_the_list_and_parent_tag_is_added_only_when_configured() -> None:
+    r = route("present", own=1)
+    assert decide(facts(r), policy(relations=Related())).tags == ("Dog",)
+    assert decide(facts(r), policy(relations=Related(), add_parent_tag=True)).tags == ("Dog", "Cat", "Feline")
+    assert decide(facts(r), policy(relations=Related(), add_parent_tag=True, max_tags=2)).tags == (
+        "Dog",
+        "Cat",
+    )
+
+
+def test_absent_with_no_other_present_is_no_match_with_empty_tags() -> None:
+    d = decide(facts(route("absent")), policy())
+    assert (d.outcome, d.tags, d.reasons) == ("no_match", (), ("NO_MATCH",))
+
+
+def test_absent_with_another_concept_present_is_retagged() -> None:
+    r = route(
+        "absent",
+        candidates=(CandidateFact("a", 1, 0.7),),
+        asked=frozenset({ask("candidate", DOG)}),
+        answers={ask("candidate", DOG): ok(0.9)},
+    )
+    d = decide(facts(r), policy())
+    assert (d.outcome, d.tags, d.reasons) == ("keep", ("Dog",), ("RETAGGED",))
+
+
+def test_absent_with_a_candidate_that_has_no_usable_answer_is_review_not_no_match() -> None:
+    for answers in (
+        {},
+        {ask("candidate", DOG): VlmFact("failed", None)},
+        {ask("candidate", DOG): VlmFact("ok", None)},
+        {ask("candidate", DOG): ok(0.5)},
+    ):  # unadjudicated, failed, uncalibrated, between the cut points
+        r = route(
+            "absent",
+            candidates=(CandidateFact("a", 1, 0.7),),
+            asked=frozenset({ask("candidate", DOG)}),
+            answers=answers,
+        )
+        d = decide(facts(r), policy())
+        assert (d.outcome, d.reasons) == ("review", ("UNCERTAIN_CONCEPT",)), answers
+
+
+def test_a_candidate_the_queue_never_held_is_not_doubt() -> None:
+    r = route(
+        "absent", candidates=(CandidateFact("a", 1, 0.7),)
+    )  # cut by vlm.max_calls_per_cluster: not asked
+    assert decide(facts(r), policy()).outcome == "no_match"
+
+
+def test_a_candidate_with_a_confident_no_does_not_block_no_match() -> None:
+    r = route(
+        "absent",
+        candidates=(CandidateFact("a", 1, 0.7),),
+        asked=frozenset({ask("candidate", DOG)}),
+        answers={ask("candidate", DOG): ok(0.05)},
+    )
+    assert decide(facts(r), policy()).outcome == "no_match"
+
+
+# ---- the uncertain band ------------------------------------------------------------------------------------------------
+OWN_Q = ask("own", CAT)
+
+
+@pytest.mark.parametrize(
+    ("answer", "router_p", "outcome"),
+    [
+        (ok(0.8), 0.5, "keep"),  # at the present cut point
+        (ok(0.79), 0.5, "review"),  # just below it
+        (ok(0.2), 0.1, "no_match"),  # a confident VLM no and the router's low score: two signals
+        (ok(0.2), 0.11, "review"),  # the VLM alone is one signal
+        (ok(0.5), 0.0, "review"),  # between the cut points
+        (None, 0.0, "review"),  # unadjudicated (no row)
+        (VlmFact("refused", None), 0.0, "review"),
+        (VlmFact("schema_invalid", None), 0.0, "review"),
+        (VlmFact("non_letter_first_token", None), 0.0, "review"),
+        (VlmFact("unadjudicated", None), 0.0, "review"),
+        (VlmFact("ok", None), 0.0, "review"),  # no calibrated probability
+    ],
+)
+def test_uncertain_band_follows_the_vlm_answer_and_needs_two_signals_for_absent(
+    answer: VlmFact | None, router_p: float, outcome: str
+) -> None:
+    r = route(
+        "uncertain",
+        p_present=router_p,
+        asked=frozenset({OWN_Q}),
+        answers={} if answer is None else {OWN_Q: answer},
+    )
+    d = decide(facts(r), policy())
+    assert d.outcome == outcome
+    if outcome == "keep":
+        assert d.tags == ("Cat", "Feline")
+    if outcome == "review":
+        assert d.reasons == ("UNCERTAIN_CONCEPT",) and d.queue_reason == "uncertain_concept"
+
+
+# ---- the partial band --------------------------------------------------------------------------------------------------
+def test_partial_keeps_the_keywords_present_by_score_or_verified() -> None:
+    kws = (KeywordFact(0, True), KeywordFact(1, False))
+    asked = frozenset({ask("keyword", CAT, 1)})
+    d = decide(
+        facts(route("partial", keywords=kws, asked=asked, answers={ask("keyword", CAT, 1): ok(0.9, True)})),
+        policy(),
+    )
+    assert (d.outcome, d.tags, d.reasons) == ("keep", ("Cat", "Feline"), ())  # every keyword: not a subset
+    d = decide(
+        facts(route("partial", keywords=kws, asked=asked, answers={ask("keyword", CAT, 1): ok(0.1, False)})),
+        policy(),
+    )
+    assert (d.outcome, d.tags, d.reasons) == ("keep", ("Cat",), ("KEYWORD_SUBSET",))
+
+
+def test_partial_with_a_verified_keyword_of_another_concept_is_also_retagged() -> None:
+    kws = (KeywordFact(0, True), KeywordFact(1, False))
+    r = route(
+        "partial",
+        keywords=kws,
+        candidates=(CandidateFact("a", 1, 0.8),),
+        asked=frozenset({ask("keyword", CAT, 1), ask("candidate", DOG)}),
+        answers={ask("keyword", CAT, 1): ok(0.1, False), ask("candidate", DOG): ok(0.9)},
+    )
+    d = decide(facts(r), policy())
+    assert (d.tags, d.reasons) == (("Cat", "Dog"), ("KEYWORD_SUBSET", "RETAGGED"))
+
+
+def test_partial_with_none_verified_or_budget_spent_is_review_never_reject_or_no_match() -> None:
+    kws = (KeywordFact(0, False), KeywordFact(1, False))
+    no_answers: dict[tuple[str, str, int, int | None], VlmFact] = {}
+    for asked in (frozenset[tuple[str, str, int, int | None]](), frozenset({ask("keyword", CAT, 0)})):
+        d = decide(facts(route("partial", keywords=kws, asked=asked, answers=no_answers)), policy())
+        assert (d.outcome, d.reasons) == ("review", ("UNCERTAIN_CONCEPT",))
+
+
+# ---- routing facts that send the item to review -----------------------------------------------------------------------------
+def test_unhealthy_folder_is_review_with_its_reason() -> None:
+    d = decide(facts(route("present", folder_review=True)), policy())
+    assert (d.outcome, d.reasons, d.queue_reason) == ("review", ("FOLDER_UNHEALTHY",), "folder_unhealthy")
+
+
+@pytest.mark.parametrize("r", [None, route("general_only", own=None)])
+def test_a_folder_mode_representative_without_concept_evidence_is_review(r: RouteFact | None) -> None:
+    assert decide(facts(r), policy()).reasons == ("UNCERTAIN_CONCEPT",)
+
+
+def test_a_concept_the_run_does_not_have_and_an_unknown_band_are_refused() -> None:
+    with pytest.raises(DecisionInputError, match="S3 concepts"):
+        decide(facts(route("present", own=9)), policy())
+    with pytest.raises(DecisionInputError, match="band"):
+        decide(facts(route("sideways")), policy())
+
+
+# ---- verdicts ------------------------------------------------------------------------------------------------------------
+def queued() -> Decision:
+    return decide(facts(route("uncertain")), policy())
+
+
+def test_keep_verdict_is_final_evidence_and_maps_tags_to_the_runs_spelling() -> None:
+    d, state = apply_verdict(queued(), Verdict("keep", ("DOG", "dog", "feline")), policy())
+    assert (d.outcome, d.tags, d.reasons, state) == ("keep", ("Dog", "Feline"), (), "applied")
+
+
+def test_keep_verdict_with_a_tag_outside_the_run_is_stale_and_the_item_stays_queued() -> None:
+    d, state = apply_verdict(queued(), Verdict("keep", ("Dog", "Unicorn")), policy())
+    assert d.outcome == "review" and state == "stale"
+
+
+def test_reject_unsure_and_refused_verdicts() -> None:
+    d, state = apply_verdict(queued(), Verdict("reject"), policy())
+    assert (d.outcome, d.reasons, state) == ("reject", ("REVIEW_REJECT",), "applied")
+    for v in ("unsure", "refused"):
+        d, state = apply_verdict(queued(), Verdict(v), policy())
+        assert (d.outcome, d.reasons, state) == ("review", ("UNRESOLVED_REVIEW",), "unresolved")
+
+
+def test_a_verdict_never_changes_a_decision_that_is_not_in_review() -> None:
+    d = decide(facts(route("present")), policy())
+    assert apply_verdict(d, Verdict("reject"), policy()) == (d, "none")
+    assert apply_verdict(queued(), None, policy())[1] == "none"
+    with pytest.raises(DecisionInputError):
+        apply_verdict(queued(), Verdict("maybe"), policy())

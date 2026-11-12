@@ -1,0 +1,67 @@
+"""Tag text of the run (contracts/README.md `Tags`): a tag is one keyword, verbatim. Keywords equal after the configured
+Unicode normalisation and case folding are one tag; the text written is the most frequent spelling among the concept
+files of the run, ties broken by the first in sorted order. Pure: no I/O."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+
+from curation.ground_truth.keywords import Compare
+
+Concept = tuple[str, int]  # (source_id, concept_ordinal)
+
+
+def _commonest(spellings: Counter[str]) -> str:
+    return min(spellings, key=lambda w: (-spellings[w], w))
+
+
+class TagBook:
+    """The keywords of every concept of the run and the canonical spelling of each folded keyword."""
+
+    def __init__(self, keywords: Mapping[Concept, Sequence[str]], compare: Compare) -> None:
+        self._compare = compare
+        self._keywords: dict[Concept, tuple[str, ...]] = {c: tuple(k) for c, k in keywords.items()}
+        counts: dict[str, Counter[str]] = defaultdict(Counter)
+        for words in self._keywords.values():
+            for word in words:
+                counts[compare.fold(word)][word] += 1
+        # most frequent spelling; a tie goes to the first in sorted (code point) order
+        self._spelling: dict[str, str] = {folded: _commonest(c) for folded, c in counts.items()}
+
+    def has(self, concept: Concept) -> bool:
+        return concept in self._keywords
+
+    def n_keywords(self, concept: Concept) -> int:
+        return len(self._keywords[concept])
+
+    def spelling(self, text: str) -> str | None:
+        """The canonical tag text of a keyword given in any spelling of the run, or None when the run has no such keyword."""
+        return self._spelling.get(self._compare.fold(text))
+
+    def tags_of(self, concept: Concept, indices: Iterable[int] | None = None) -> list[str]:
+        """The canonical tags of a concept's keywords (all, or the given indices), in keyword order, distinct."""
+        words = self._keywords[concept]
+        chosen = range(len(words)) if indices is None else sorted(set(indices))
+        out: list[str] = []
+        for i in chosen:
+            out.append(self._spelling[self._compare.fold(words[i])])
+        return list(dict.fromkeys(out))
+
+    def run_keywords(self) -> frozenset[str]:
+        """The canonical tag texts of the whole run (what a `keep` verdict may choose from)."""
+        return frozenset(self._spelling.values())
+
+    def fold(self, text: str) -> str:
+        return self._compare.fold(text)
+
+    def distinct(self, tags: Iterable[str]) -> list[str]:
+        """`tags` without repeats of one folded keyword, first spelling kept, order kept."""
+        seen: set[str] = set()
+        out: list[str] = []
+        for tag in tags:
+            key = self._compare.fold(tag)
+            if key not in seen:
+                seen.add(key)
+                out.append(tag)
+        return out

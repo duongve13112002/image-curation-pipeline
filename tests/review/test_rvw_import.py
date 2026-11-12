@@ -1,0 +1,267 @@
+"""The verdict import: idempotent, order independent, every refusal names its file, and the whole loop (export, judge, import,
+decide) resolves the queue."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pytest
+from s8_helpers import MemInputs, jpeg, settings, values, world
+
+import curation.decode
+from curation.decision import DecisionInputError, run_decisions
+from curation.decision.verdicts import JUDGE_SCHEMA
+from curation.review import ImportReport, ReviewSettings, export_review, import_verdicts
+from curation.review.export import read_parquet
+from curation.storage import Storage, shard_id_for
+from curation.storage.tables import write_parquet
+from stage_helpers import open_store
+
+D = settings()
+RS = ReviewSettings.from_values(values())
+
+
+@pytest.fixture(autouse=True)
+def thumbnails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TEST DOUBLE of `curation.decode.read_thumbnail`."""
+    monkeypatch.setattr(curation.decode, "read_thumbnail", lambda store, shard, offset: ("m.jpg", jpeg()))
+
+
+def judged(path: str, verdict: str = "keep", tags: list[str] | None = None, **kw: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "occurrence_id": {"source_id": "a" if path.startswith("dogs") else "f", "relative_path": path},
+        "batch_id": "1",
+        "verdict": verdict,
+        "tags": tags if tags is not None else (["Dog"] if verdict == "keep" else []),
+        "source": "agent",
+        "agent": "judge-1",
+        "model": "m",
+        "effort": "low",
+        "prompt_id": "p1",
+        "reason": "looks like a dog",
+        "reviewed_at": "2026-11-12T10:00:00+00:00",
+    }
+    base.update(kw)
+    return base
+
+
+def put(store: Storage, key: str, rows: list[dict[str, Any]], schema: pa.Schema = JUDGE_SCHEMA) -> None:
+    writer = store.open_writer(key)
+    write_parquet(writer, pa.Table.from_pylist(rows, schema=schema))
+    writer.commit()
+
+
+def ready(root: Path, **gt: Any) -> tuple[Storage, MemInputs]:
+    store, w = open_store(root), world()
+    run_decisions(store, D, w, run_id="r1")
+    export_review(store, D, RS, w, "run-a", **gt)
+    return store, w
+
+
+def reviews_bytes(store: Storage) -> bytes:
+    state = store.read_state("agent_reviews", shard_id_for("agent_reviews", "all"))
+    assert state is not None
+    return store.read_listed(
+        state, next(f.key for f in state.files if f.key.endswith("agent_reviews.parquet"))
+    )
+
+
+def stored(store: Storage) -> list[dict[str, Any]]:
+    state = store.read_state("agent_reviews", shard_id_for("agent_reviews", "all"))
+    assert state is not None
+    return list(
+        store.read_table(
+            state, next(f.key for f in state.files if f.key.endswith("agent_reviews.parquet"))
+        ).to_pylist()
+    )
+
+
+def test_the_loop_export_judge_import_decide_resolves_the_queue(root: Path) -> None:
+    store, w = ready(root)
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg"), judged("free/2.jpg", "reject", [])])
+    report = import_verdicts(store, D, RS, w, "run-a")
+    assert isinstance(report, ImportReport) and report.committed and (report.n_rows, report.n_new) == (2, 2)
+    rows = stored(store)
+    assert [(r["occurrence_id"]["relative_path"], r["verdict"], r["tags"], r["run_id"]) for r in rows] == [
+        ("dogs/2.jpg", "keep", ["Dog"], "run-a"),
+        ("free/2.jpg", "reject", [], "run-a"),
+    ]
+    batch_digest = set(read_parquet(store, "review/run-a/batch-1.parquet")["inputs_digest"].to_pylist())
+    assert {r["inputs_digest"] for r in rows} == batch_digest and len(
+        batch_digest
+    ) == 1  # copied from the batch
+    w.verdict_rows, w.digest = rows, "g1+v"
+    run_decisions(store, D, w, run_id="r2")
+    out = {k[1]: v for k, v in _outcomes(store, w).items()}
+    assert out["dogs/2.jpg"] == ("keep", ["Dog"]) and out["free/2.jpg"] == ("reject", [])
+    assert export_review(store, D, RS, w, "run-a").items == 0  # nothing left to send
+
+
+def _outcomes(store: Storage, w: MemInputs) -> dict[tuple[str, str], tuple[str, list[str]]]:
+    from curation.decision.run import shard_id
+
+    out = {}
+    for ref in w.shards():
+        state = store.read_state("decisions", shard_id(ref))
+        assert state is not None
+        key = next(f.key for f in state.files if f.key.endswith("decisions.parquet"))
+        for r in store.read_table(state, key).to_pylist():
+            out[(r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"])] = (
+                r["outcome"],
+                r["tags"],
+            )
+    return out
+
+
+def test_importing_the_same_files_twice_commits_nothing_the_second_time(root: Path) -> None:
+    store, w = ready(root)
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg")])
+    assert import_verdicts(store, D, RS, w, "run-a").committed
+    first = reviews_bytes(store)
+    state = store.read_state("agent_reviews", shard_id_for("agent_reviews", "all"))
+    w.verdict_rows = stored(store)
+    again = import_verdicts(store, D, RS, w, "run-a")
+    assert (again.committed, again.n_new) == (False, 0)
+    assert reviews_bytes(store) == first
+    assert store.read_state("agent_reviews", shard_id_for("agent_reviews", "all")) == state
+
+
+def test_the_files_in_any_order_give_the_same_bytes(tmp_path_factory: pytest.TempPathFactory) -> None:
+    results = []
+    for order in ((1, 2), (2, 1)):
+        project = tmp_path_factory.mktemp("o") / "p"
+        project.mkdir()
+        store, w = ready(project)
+        put(
+            store,
+            "review/run-a/verdicts-1.parquet",
+            [judged("dogs/2.jpg", reviewed_at="2026-11-12T09:00:00+00:00")],
+        )
+        # a second batch of the same run holds the other item
+        export_review(
+            store,
+            D,
+            ReviewSettings.from_values(values() | {"review": {**values()["review"], "batch_size": 1}}),
+            w,
+            "run-b",
+        )
+        put(
+            store,
+            "review/run-b/verdicts-1.parquet",
+            [judged("dogs/2.jpg", "reject", [], reviewed_at="2026-11-12T11:00:00+00:00")],
+        )
+        put(
+            store,
+            "review/run-b/verdicts-2.parquet",
+            [judged("free/2.jpg", batch_id="2", tags=["Dog"], verdict="keep")],
+        )
+        for run in ("run-a", "run-b")[:: 1 if order == (1, 2) else -1]:
+            import_verdicts(store, D, RS, w, run)
+            w.verdict_rows = stored(store)
+        results.append(hashlib.sha256(reviews_bytes(store)).hexdigest())
+    assert results[0] == results[1]
+
+
+def test_a_rejudged_file_with_a_later_date_replaces_the_verdict(root: Path) -> None:
+    store, w = ready(root)
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg", "unsure", [])])
+    import_verdicts(store, D, RS, w, "run-a")
+    w.verdict_rows = stored(store)
+    put(
+        store,
+        "review/run-a/verdicts-1.parquet",
+        [judged("dogs/2.jpg", reviewed_at="2026-11-13T10:00:00+00:00")],
+    )
+    report = import_verdicts(store, D, RS, w, "run-a")
+    assert report.committed and report.n_new == 1
+    assert [(r["verdict"], r["tags"]) for r in stored(store)] == [("keep", ["Dog"])]
+
+
+def test_tags_are_stored_in_the_runs_spelling_and_a_user_verdict_needs_no_agent(root: Path) -> None:
+    store, w = ready(root)
+    put(
+        store,
+        "review/run-a/verdicts-1.parquet",
+        [judged("dogs/2.jpg", tags=["dog", "DOG"], source="user", agent=None)],
+    )
+    import_verdicts(store, D, RS, w, "run-a")
+    assert [(r["tags"], r["source"], r["agent"]) for r in stored(store)] == [(["Dog"], "user", None)]
+
+
+def test_a_file_with_no_verdict_files_imports_nothing(root: Path) -> None:
+    store, w = ready(root)
+    report = import_verdicts(store, D, RS, w, "run-a")
+    assert (report.files, report.n_rows, report.committed) == (
+        [],
+        0,
+        True,
+    )  # an empty table is committed once
+    w.verdict_rows = []
+    assert not import_verdicts(store, D, RS, w, "run-a").committed
+
+
+# ---- refusals ------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        ([judged("dogs/1.jpg")], "not in the batch"),
+        ([judged("dogs/2.jpg"), judged("dogs/2.jpg")], "appears twice"),
+        ([judged("dogs/2.jpg", batch_id="9")], "batch_id"),
+        ([judged("dogs/2.jpg", "maybe", [])], "verdict 'maybe'"),
+        ([judged("dogs/2.jpg", source="robot")], "source 'robot'"),
+        ([judged("dogs/2.jpg", tags=["Unicorn"])], "not a keyword of this run"),
+        ([judged("dogs/2.jpg", tags=[])], "at least one tag"),
+        ([judged("dogs/2.jpg", agent=None)], "names its `agent`"),
+        ([judged("dogs/2.jpg", reviewed_at="soon")], "ISO 8601"),
+        ([judged("dogs/2.jpg", agent="annotator-x")], "answer key"),
+    ],
+)
+def test_a_bad_verdict_file_is_refused_with_the_file_named(
+    root: Path, rows: list[dict[str, Any]], message: str
+) -> None:
+    silver = {
+        "occurrence_id": {"source_id": "a", "relative_path": "dogs/2.jpg"},
+        "tier": "silver",
+        "annotator": "annotator-x",
+    }
+    store, w = ready(root, labels_gt=pa.Table.from_pylist([silver]))
+    put(store, "review/run-a/verdicts-1.parquet", rows)
+    with pytest.raises(DecisionInputError, match=message) as err:
+        import_verdicts(store, D, RS, w, "run-a")
+    assert "verdicts-1.parquet" in str(err.value)
+    assert (
+        store.read_state("agent_reviews", shard_id_for("agent_reviews", "all")) is None
+    )  # nothing was committed
+
+
+def test_wrong_columns_a_missing_batch_and_unreadable_bytes_are_refused(root: Path) -> None:
+    store, w = ready(root)
+    schema = JUDGE_SCHEMA.remove(JUDGE_SCHEMA.get_field_index("reason"))
+    put(
+        store,
+        "review/run-a/verdicts-1.parquet",
+        [{k: v for k, v in judged("dogs/2.jpg").items() if k != "reason"}],
+        schema,
+    )
+    with pytest.raises(DecisionInputError, match="columns must be exactly"):
+        import_verdicts(store, D, RS, w, "run-a")
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg")])
+    put(store, "review/run-a/verdicts-5.parquet", [judged("dogs/2.jpg")])
+    with pytest.raises(DecisionInputError, match="no batch-5.parquet"):
+        import_verdicts(store, D, RS, w, "run-a")
+    writer = store.open_writer("review/run-a/verdicts-5.parquet")
+    writer.write(b"junk")
+    writer.commit()
+    with pytest.raises(DecisionInputError):
+        import_verdicts(store, D, RS, w, "run-a")
+
+
+def test_a_verdict_file_must_belong_to_the_batch_of_the_same_number(root: Path) -> None:
+    store, w = ready(root)
+    assert read_parquet(store, "review/run-a/batch-1.parquet").num_rows == 2
+    put(store, "review/run-a/verdicts-2.parquet", [judged("dogs/2.jpg")])
+    with pytest.raises(DecisionInputError, match="no batch-2.parquet"):
+        import_verdicts(store, D, RS, w, "run-a")

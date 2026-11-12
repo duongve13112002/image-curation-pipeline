@@ -1,0 +1,332 @@
+"""Review batch export (R-034, decision 72): the items S8 sent to review become numbered batches an agent CLI judges.
+
+Files, under `review/<run_id>/` of the data root (outside the shard folders, like every review hand-off):
+`batch-<n>.parquet` (one row per item) and `batch-<n>.<png|jpg>` (the numbered contact sheet) written here, and
+`verdicts-<n>.parquet` written by whoever judged batch `n`; a verdict file always belongs to the batch of the same number.
+
+What goes out: the items of `review_queue` whose status is `pending`, from the current committed `decisions` shards (a stale
+shard is refused). An item already in a batch that has no verdict yet is not sent twice; one in an answered batch is sent
+again only when its verdict was unusable (`STALE_VERDICT`). `unresolved` items (`unsure`, `refused`) are never re-sent, so a
+batch with verdicts is never re-sent (R-034). Each batch carries `exclude_agents[]`: the verbatim `annotator` of the silver
+labels of its items, so the dispatcher never gives a scenario item to the agent that wrote its answer key (R-007)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+from collections import defaultdict
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from PIL import Image, ImageDraw, ImageFont
+
+from curation.decision.errors import DecisionInputError
+from curation.decision.inputs import DecisionInputs, digest_parts
+from curation.decision.run import STALE_VERDICT, committed_shards
+from curation.decision.settings import DecisionSettings
+from curation.decision.tables import OCCURRENCE, QUEUE_FILE, STR_LIST
+from curation.storage import Storage
+from curation.storage.tables import write_parquet
+
+from .settings import ReviewSettings
+
+S = pa.string()
+CONCEPT = pa.struct(
+    [
+        pa.field("source_id", S, nullable=False),
+        pa.field("concept_ordinal", pa.int32(), nullable=False),
+        pa.field("folder", S, nullable=False),
+        pa.field("keywords", STR_LIST, nullable=False),
+        pa.field("description", S),
+        pa.field("p_present", pa.float64()),
+        pa.field("role", S, nullable=False),  # `own` or `candidate`
+    ]
+)
+BATCH_SCHEMA = pa.schema(
+    [
+        pa.field("batch_id", S, nullable=False),
+        pa.field("sheet_index", pa.int32(), nullable=False),  # the number drawn on the thumbnail
+        pa.field("occurrence_id", OCCURRENCE, nullable=False),
+        pa.field("content_id", S),
+        pa.field("cluster_id", S),
+        pa.field("thumb_shard", S, nullable=False),
+        pa.field("thumb_offset", pa.int64(), nullable=False),
+        pa.field("queue_reason", S, nullable=False),
+        pa.field("reasons", STR_LIST, nullable=False),
+        pa.field("flags", STR_LIST, nullable=False),
+        pa.field("concepts", pa.list_(CONCEPT), nullable=False),
+        pa.field("exclude_agents", STR_LIST, nullable=False),
+        pa.field("cross_family_check", pa.bool_(), nullable=False),
+        pa.field("sheet_file", S, nullable=False),  # the key of the contact sheet, relative to the data root
+        pa.field(
+            "inputs_digest", S, nullable=False
+        ),  # of every table S8 read (the decisions the batch was made from)
+    ]
+)
+PENDING = "pending"  # protocol-bound: `review_queue.status`
+BATCH_FILE = re.compile(r"batch-([0-9]+)\.parquet")
+VERDICT_FILE = re.compile(r"verdicts-([0-9]+)\.parquet")
+_EXT = {"png": "png", "jpeg": "jpg"}  # protocol-bound: file extension of a contact sheet by format
+
+
+def review_prefix(run_id: str) -> str:
+    if not run_id or not all(c.isalnum() or c in "-_." for c in run_id) or run_id.startswith("."):
+        raise DecisionInputError(
+            f"run_id {run_id!r} must be letters, digits, '-', '_' or '.' (it names a folder)"
+        )
+    return f"review/{run_id}"
+
+
+def numbered(store: Storage, prefix: str, pattern: re.Pattern[str]) -> dict[int, str]:
+    """`<prefix>/<name>-<n>.<ext>` files directly under the prefix, by number."""
+    found: dict[int, str] = {}
+    for page in store.list_pages(prefix):
+        for item in page.items:
+            folder, _, name = item.key.rpartition("/")
+            m = pattern.fullmatch(name)
+            if m and folder == prefix:
+                found[int(m.group(1))] = item.key
+    return found
+
+
+def read_parquet(store: Storage, key: str) -> pa.Table:
+    return pq.read_table(pa.BufferReader(store.backend.read(key)))
+
+
+def cross_family_sampled(seed: int, run_id: str, number: int, fraction: float) -> bool:
+    """Whether batch `number` of the run goes to a second agent of another family: a pure function of the profile's seed,
+    the run and the batch number (no random state), so a rerun samples the same batches."""
+    h = hashlib.sha256(f"{seed}|{run_id}|{number}".encode()).digest()
+    return int.from_bytes(h[:8], "big") / 2**64 < fraction
+
+
+def exclude_agents(labels_gt: pa.Table | None, occurrences: Sequence[tuple[str, str]]) -> list[str]:
+    """The verbatim `annotator` of every silver label of these occurrences (R-007), sorted, distinct. Mapping an annotator to
+    an agent family stays with the dispatcher."""
+    if labels_gt is None:
+        return []
+    want = set(occurrences)
+    found: set[str] = set()
+    for occ, tier, who in zip(
+        labels_gt["occurrence_id"].to_pylist(),
+        labels_gt["tier"].to_pylist(),
+        labels_gt["annotator"].to_pylist(),
+        strict=True,
+    ):
+        if tier == "silver" and who is not None and (occ["source_id"], occ["relative_path"]) in want:
+            found.add(who)
+    return sorted(found)
+
+
+def contact_sheet(thumbs: Sequence[bytes], rs: ReviewSettings) -> bytes:
+    """One numbered sheet: `rows x cols` cells of `thumb_long_side` pixels, the thumbnail fitted and centred in its cell, its
+    number (1-based, the `sheet_index` of the batch row) drawn in the top-left corner on a white box so it reads on any
+    image. The bytes are a pure function of the thumbnails and the settings."""
+    cell = rs.thumb_long_side
+    sheet = Image.new("RGB", (rs.cols * cell, rs.rows * cell), rs.background_rgb)
+    font = ImageFont.load_default(size=rs.label_px)
+    draw = ImageDraw.Draw(sheet)
+    for i, data in enumerate(thumbs):
+        with Image.open(io.BytesIO(data)) as raw:
+            tile = raw.convert("RGB")
+        tile.thumbnail((cell, cell))
+        x0, y0 = (i % rs.cols) * cell, (i // rs.cols) * cell
+        sheet.paste(tile, (x0 + (cell - tile.width) // 2, y0 + (cell - tile.height) // 2))
+        label = str(i + 1)
+        left, top, right, bottom = draw.textbbox((x0 + 1, y0 + 1), label, font=font)
+        draw.rectangle((x0, y0, right + 1, bottom + 1), fill=(255, 255, 255))
+        draw.text((x0 + 1, y0 + 1), label, fill=(0, 0, 0), font=font)
+    buf = io.BytesIO()
+    if rs.format == "jpeg":
+        sheet.save(buf, "JPEG", quality=rs.jpeg_quality)
+    else:
+        sheet.save(buf, "PNG")
+    return buf.getvalue()
+
+
+@dataclass(slots=True)
+class ExportReport:
+    written: list[str] = field(default_factory=list)  # keys of the batch files written now
+    items: int = 0
+    skipped_in_batch: int = 0  # pending items already in a batch (unanswered, or answered and usable)
+    skipped_unresolved: int = 0  # not pending: `unsure` or `refused` is final for the export
+
+
+def _put(store: Storage, key: str, data: bytes) -> None:
+    writer = store.open_writer(key)
+    try:
+        writer.write(data)
+        writer.commit()
+    except BaseException:
+        writer.abort()
+        raise
+
+
+def _put_table(store: Storage, key: str, table: pa.Table) -> None:
+    writer = store.open_writer(key)
+    try:
+        write_parquet(writer, table)
+        writer.commit()
+    except BaseException:
+        writer.abort()
+        raise
+
+
+def _pending(
+    store: Storage, dsettings: DecisionSettings, inputs: DecisionInputs, report: ExportReport
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for _ref, state in committed_shards(store, dsettings, inputs):
+        key = next(f.key for f in state.files if f.key.rpartition("/")[2] == QUEUE_FILE)
+        for r in store.read_table(state, key).to_pylist():
+            if r["status"] == PENDING:
+                rows.append(r)
+            else:
+                report.skipped_unresolved += 1
+    rows.sort(key=lambda r: (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]))
+    return rows
+
+
+def _thumb_refs(inputs: DecisionInputs, wanted: set[str]) -> dict[str, tuple[str, int]]:
+    out: dict[str, tuple[str, int]] = {}
+    for ref in inputs.shards():
+        if len(out) == len(wanted):
+            break
+        data = inputs.shard(ref)
+        for cid, feat in data.features.items():
+            if cid in wanted and cid not in out:
+                out[cid] = (feat["thumb_shard"], int(feat["thumb_offset"]))
+    missing = sorted(wanted - set(out))
+    if missing:
+        raise DecisionInputError(f"{missing[0]} has no `features` row with a thumbnail (stale decode tables)")
+    return out
+
+
+def export_review(
+    store: Storage,
+    dsettings: DecisionSettings,
+    rs: ReviewSettings,
+    inputs: DecisionInputs,
+    run_id: str,
+    *,
+    labels_gt: pa.Table | None = None,
+) -> ExportReport:
+    """Write the batches of this run that are still missing; the report names the keys written."""
+    from curation.decode import read_thumbnail
+
+    prefix = review_prefix(run_id)
+    report = ExportReport()
+    pending = _pending(store, dsettings, inputs, report)
+    held = numbered(store, prefix, BATCH_FILE)
+    answered = set(numbered(store, prefix, VERDICT_FILE))
+    outstanding: set[tuple[str, str]] = set()
+    sent: set[tuple[str, str]] = set()
+    for n, key in held.items():
+        keys = {
+            (o["source_id"], o["relative_path"])
+            for o in read_parquet(store, key)["occurrence_id"].to_pylist()
+        }
+        (sent if n in answered else outstanding).update(keys)
+    todo: list[dict[str, Any]] = []
+    for r in pending:
+        k = (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"])
+        if k in outstanding or (k in sent and STALE_VERDICT not in r["warnings"]):
+            report.skipped_in_batch += 1
+        else:
+            todo.append(r)
+    if not todo:
+        return report
+    digest = digest_parts("review.export.v1", inputs.global_digest(), dsettings.stage_hash)
+    thumbs = _thumb_refs(inputs, {r["content_id"] for r in todo if r["content_id"] is not None})
+    folders, keywords = inputs.concept_folders(), inputs.concept_keywords()
+    routes: dict[str, dict[str, Any]] = {}
+    for table in inputs.routing():
+        for row in table.to_pylist():
+            routes[row["cluster_id"]] = row
+    flag_names: dict[str, list[str]] = defaultdict(list)
+    flags = inputs.flags()
+    for cid, flag in zip(flags["content_id"].to_pylist(), flags["flag"].to_pylist(), strict=True):
+        flag_names[cid].append(flag)
+    number = max(held, default=0)
+    for start in range(0, len(todo), rs.batch_size):
+        number += 1
+        chunk = todo[start : start + rs.batch_size]
+        refs = [thumbs[r["content_id"]] for r in chunk]
+
+        def read(ref: tuple[str, int]) -> bytes:
+            return read_thumbnail(store, ref[0], ref[1])[1]
+
+        with ThreadPoolExecutor(max_workers=max(1, min(rs.workers, len(refs)))) as pool:
+            images = list(pool.map(read, refs))
+        sheet_key = f"{prefix}/batch-{number}.{_EXT[rs.format]}"
+        occs = [(r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]) for r in chunk]
+        excluded = exclude_agents(labels_gt, occs)
+        cross = cross_family_sampled(rs.cross_family_seed, run_id, number, rs.cross_family_fraction)
+        rows = []
+        for i, r in enumerate(chunk):
+            route = routes.get(r["cluster_id"]) if r["cluster_id"] is not None else None
+            concepts = []
+            if route is not None:
+                found = []
+                if route["concept_ordinal"] is not None:
+                    found.append((route["source_id"], route["concept_ordinal"], route["p_present"], "own"))
+                found += [
+                    (c["source_id"], c["concept_ordinal"], c["p_present"], "candidate")
+                    for c in route["candidates"]
+                ]
+                for src, ordinal, p, role in found:
+                    folder, description = folders[(src, ordinal)]
+                    concepts.append(
+                        {
+                            "source_id": src,
+                            "concept_ordinal": ordinal,
+                            "folder": folder,
+                            "keywords": list(keywords[(src, ordinal)]),
+                            "description": description,
+                            "p_present": p,
+                            "role": role,
+                        }
+                    )
+            shard, offset = refs[i]
+            rows.append(
+                {
+                    "batch_id": str(number),
+                    "sheet_index": i + 1,
+                    "occurrence_id": r["occurrence_id"],
+                    "content_id": r["content_id"],
+                    "cluster_id": r["cluster_id"],
+                    "thumb_shard": shard,
+                    "thumb_offset": offset,
+                    "queue_reason": r["queue_reason"],
+                    "reasons": list(r["reasons"]),
+                    "flags": sorted(set(flag_names.get(r["content_id"], ()))),
+                    "concepts": concepts,
+                    "exclude_agents": excluded,
+                    "cross_family_check": cross,
+                    "sheet_file": sheet_key,
+                    "inputs_digest": digest,
+                }
+            )
+        _put(store, sheet_key, contact_sheet(images, rs))
+        key = f"{prefix}/batch-{number}.parquet"  # written last: its existence makes the batch
+        _put_table(store, key, pa.Table.from_pylist(rows, schema=BATCH_SCHEMA))
+        report.written.append(key)
+        report.items += len(chunk)
+    return report
+
+
+__all__ = [
+    "BATCH_SCHEMA",
+    "ExportReport",
+    "contact_sheet",
+    "cross_family_sampled",
+    "exclude_agents",
+    "export_review",
+    "numbered",
+    "review_prefix",
+]
