@@ -228,24 +228,9 @@ No row is a `defect`: no model, endpoint, device, threshold, budget, timeout, re
 - **Process incident:** a `taskkill /T` by command-line search hit other projects' processes (footer rule 12); reported by the PM; no further process was stopped. My own recorded PID list: `.tmp/r2/pids.txt`.
 - **Config audit delta:** no new profile key; the answer-store wave width is derived from the existing `max_concurrency` values; `model_revision` joins the calibration key (existing backend field). No new literal in the changed path other than protocol-bound ones (`vlm_answers.v1`, `ORPHAN_SOURCE`, reason codes).
 
-## AUTO PROGRESS 2026-11-12T09:21:03+07:00 (PreCompact, trigger=auto)
+## AUTO PROGRESS 2026-11-12T12:25:48+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67):
   - `## t012-s67`
-  - `M contracts/schemas/vlm_calibration.v0.schema.json`
-  - `M src/curation/router/__init__.py`
-  - `M src/curation/router/run.py`
-  - `M src/curation/vlm/stage.py`
-  - `M src/curation/vlm/stage_calibration.py`
-  - `M src/curation/vlm/stage_tables.py`
-  - `M tasks/active/T-012-2-router-and-vlm-stage.md`
-  - `M tests/router/test_s6_router.py`
-  - `M tests/router/test_s6_schemas.py`
-  - `M tests/vlm/s7s_helpers.py`
-  - `M tests/vlm/test_s7s_calibration_and_prompts.py`
-  - `M tests/vlm/test_s7s_queue.py`
-  - `M tests/vlm/test_s7s_stage.py`
-  - `?? src/curation/vlm/stage_answers.py`
-  - `... 1 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\vlm\test_s7s_answers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\edit11.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\s6_tests_add.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\edit5.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\stage_tail.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\src\curation\vlm\stage_answers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\splice1.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\fix1_head.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\t2\splice.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\t2\report_tail.md`
-- last assistant text: Now the F9 tests and the queue test for a cluster with no own concept but candidates.
+- last changed files: `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t012-s67/.tmp/r2/review.md`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t012-s67/.tmp/r2/m3/src/curation/vlm/stage.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t012-s67/.tmp/r2/m2/src/curation/vlm/stage.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t012-s67/.tmp/r2/m1/src/curation/router/bands.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t012-s67/.tmp/r2/pt/tests/router/test_r2_router_probe.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t012-s67/.tmp/r2/pt/tests/vlm/test_r2_probe.py`
+- last assistant text: **Review of T-012 piece 2 ('015619d..1cc0d5c'): FAIL. I found four P2 defects and proved each one with a scratch probe.** The full review is in '.tmp/r2/review.md'. **Top risks from the pre-mortem, and what the code showed:** - **A request paid twice: confirmed (F1, F2).** - **A correct tag lost: confirmed (F3, F4).** - **'absent' from one signal, a 0.5 or typed edge: not found.** 'absent' needs both the calibrated limit and a non-null prototype cosine at or below its limit ('router/bands.py:44-50'). Mutant M1 on that edge was killed. - **A contended admission dropped: not found.** It is recor ...
