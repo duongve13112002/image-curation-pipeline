@@ -320,6 +320,54 @@ Retained literals in the changed path: `MIN_DISJOINT_FAILURES = 2` (`safety-boun
 - **What the next agent must do:** review the delta; decide open points (a) to (c); commit.
 - **What must not be repeated:** choosing the proof pairs from the front of a block; a fixed count of held failures with no skip rule; mutating a `PYTHONPATH` copy.
 
+## Fix round 5 (QA retest 4 of 07deeb6: one P2, one P3 recorded; counted round 5 of 5, the last)
+
+**Root cause (P2).** `_prove` *removed* from the candidates every pair that shares a concept with a held failure. The first failed pair (a, b) puts two concepts on the skip list; in a small source every other pair touches a or b (3 concepts: (0,1) fails, then (0,2) and (1,2) are both skipped), so the loop has no candidate, the "no pair left" exit stops the source after one call with nothing committed, and a stopped source halts the stage (`run_concept_tree`: "not started: an earlier source stopped the stage"). The deeper fault: the rule used the held failures as a hard filter instead of a preference, so it turned "which pair is most informative" into "which pairs may be asked at all", and a cap of 2 failures left no room to reach the one pair without the bad text.
+
+**Smaller complete fix (deviation from the reviewer's "fall back to the remaining pairs in order", PM to confirm).** No pair is ever removed. Each next pair is the pending pair whose concepts have failed least (key: the highest failure count of its two concepts, then the sum, then its position in the pending list), so a pair that avoids every failed concept is asked first, then one that touches a single failed concept, and a pair of a twice-failed concept last. With one rejected text c this reaches a pair without c after at most two failures, so the floor of the failure cap goes from 2 to 3 (`MIN_FAILURES_BEFORE_STOP`, `safety-bound`, derived: three failures that the ordering could not route around are not one rejected text); the cap stays `max(pair_block, 3)`. The reviewer's fallback gives the same answer on the 3-concept probe but, with `pair_block: 1` (cap 2), still stops when (0,2) is tried before (1,2); the ordering plus the floor of 3 does not (the third call is (1,2) whichever pair failed first).
+
+**Class sweep: every exit of the pre-proof selection (`_prove` and its callers).**
+
+| Exit | Verdict |
+|---|---|
+| first answer | proof set, held failures are the pairs' own, the rest of the block runs concurrently; unchanged |
+| a stop-kind error (budget, key 401/402/403, 3xx, outage, transport, bug) | stops at once; unchanged |
+| cap reached: `max(pair_block, 3)` held failures | stops, nothing committed, note names the held concept texts; the floor was 2 and is 3 (the 3-concept source needs the third call) |
+| pending pairs exhausted, all failed (a source with fewer pairs than the cap) | each pair is asked once, in the ordering above, then the source stops with nothing committed: a 3-pair source costs at most 3 calls, a 1-pair source 1 call; the pairs cannot be told from a wrong route. This exit used to fire after the first failure of any small source; now it fires only when every pair failed |
+| pending empty with no failure | unreachable (`pending` holds every pair this run asks); stops with an internal error and commits nothing |
+| `trusted` re-ask of this identity's rejections | asks the block's pairs in order until the first answer, commits what fails; no ordering, no cap (the identity answered when the rows were committed); unchanged |
+| single-source run vs multi-source run | a stop ends the stage for later sources (unchanged, intended: the backend is unproven); the proof is per source, so a tiny source whose every pair is rejected stops the stage while earlier sources are all done (recorded, open point) |
+| `pair_block` 1 vs larger | cap = `max(pair_block, 3)`: 3 for `pair_block` 1 and 2, `pair_block` above that; a wrong route costs at most the cap |
+
+**P3 (recorded, no code).** The same-identity re-ask path (`_reask_block` with `trusted`) can spend `rejected_reasks` against a backend that answers nothing at the same URL: the rejection rows were committed when this identity answered, so no new proof is asked. Bounded by the key; the pair stays `provider_rejected` and goes to review (R-001 holds). A rule would trade against a run made only of truly poison pairs; the PM will ask the user.
+
+**What changed (fix round 5).** `run.py` only: `_next_proof_pair` (new; the candidate not asked yet whose concepts failed least: highest count, then sum, then position; nothing is removed), `_prove` loops on it and counts failures per concept (`failed`), `MIN_DISJOINT_FAILURES = 2` became `MIN_FAILURES_BEFORE_STOP = 3`, the stop note names `sorted(failed)` texts. No profile key, no hash input, no schema, no docstring-only profile text changed; `CODE_VERSION` stays v3.
+
+**Result (fix round 5).**
+
+| Point | Fixed | Proof |
+|---|---|---|
+| P2 3-concept source, one rejected text | yes | `test_one_rejected_concept_text_does_not_stall_a_source_of_three_concepts` (each of the 3 concepts poisoned in turn, `pair_block` 1 and 5): no stop, the poisoned concept's pairs `provider_rejected`, the rest `ok`, at most 3 calls, rerun sends 0 |
+| every pair fails (3 concepts) | stops within the cap | `test_a_source_of_three_concepts_where_every_pair_fails_stops_within_the_cap_and_commits_nothing` (3 calls, nothing committed, every concept text named, the fixed rerun labels all 3) |
+| hub text, wrong route, poison first pair | unchanged | the round-4 tests, with the call counts now `max(pair_block, 3)`: wrong route 5 calls at `pair_block` 5, 3 at `pair_block` 1 and 2 |
+| P3 trusted re-ask spends the allowance | recorded | task file (above), implementation notes, S3 doc; no code, as asked |
+
+**Checks, each once after the last edit:** `ruff check`, `ruff format --check`, `mypy` (configured list, 249 files): clean. `tests/concepts -n 2 --basetemp .tmp/b/c5`: 297 passed (3m26s). `tests/vlm/test_vlm_client.py -n 2`: 114 passed. `tests/profile` and the config sweeps, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest pins: not run, no profile key, profile text, schema or stage-hash input changed this round (the last full `tests/profile` run, 1262 passed, was on the round-4 bytes; `run.py` is the only source file that changed since).
+**Mutants (5, in place on `run.py`, restored byte for byte, sha256 checked before and after), all killed:** P1 the round-4 skip rule back (a pair that touches a failed concept is never asked), P2 the floor of the cap back to 2, P3 no ordering by failures, P4 no cap on held failures, P5 the stop note names no texts. Report: `.tmp/f5/mutants-report.txt`.
+
+**Configuration audit delta:** no new user value, no config key, no hash scope. Retained literal changed: `MIN_FAILURES_BEFORE_STOP = 3` (`safety-bound`, derived above; replaces the 2); the cost bound stays the profile value `pair_block`.
+
+**not_run:** Windows CI, Linux, Hypothesis `explore`, a real backend, the dev-GPU smoke, a two-source run, `tests/profile` on the final bytes (nothing it covers changed this round).
+
+**Open for the PM:** (a) the two known limits above (proof per source; the trusted re-ask path against a backend that answers nothing at the same URL); (b) two distinct rejected concept texts that both fail among the first pairs need `pair_block` above 3; (c) the deviation from the reviewer's fallback (ordering plus floor of 3).
+
+### Handoff (fix round 5)
+
+- **Current status:** the P2 is fixed and the P3 recorded, in the worktree, uncommitted; checks above green. This was the last counted round.
+- **What was already done:** `_next_proof_pair` and the floor of 3, the 3-concept tests (poisoned concept x `pair_block`, all-fail), updated call counts, S3 doc, N140, implementation notes, test plan, RCA, class sweep (7 exits), audit delta, 5 mutants.
+- **What the next agent must do:** review the delta; commit; the PM puts the recorded limits to the user.
+- **What must not be repeated:** removing pairs from the candidates; a cap of 2 failures; mutating a `PYTHONPATH` copy.
+
 ## AUTO PROGRESS 2026-11-12T09:47:58+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010):

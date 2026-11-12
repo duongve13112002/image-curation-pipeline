@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from c_helpers import Project, build_project, s3_values
+from c_helpers import Project, build_project, multi_files, s3_values
 from curation.concepts import ConceptsConfigError, ConceptsInputError, ConceptsSettings, ConceptsStale
 from curation.concepts.tree import (
     TreeInputs,
@@ -43,6 +43,15 @@ def proj(root: Path) -> Project:
 @pytest.fixture
 def rig(proj: Project, make_double: Any, tmp_path_factory: pytest.TempPathFactory) -> Rig:
     return make_rig(proj, make_double(labeler()), tmp_path_factory.mktemp("v"))
+
+
+@pytest.fixture
+def tri(root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory) -> Rig:
+    """A source of three concepts (folders a, b, c of the multi tree): three pairs, every pair touches every other."""
+    files = {k: v for k, v in multi_files().items() if not k.startswith("d/")}
+    p = build_project(root, files)
+    run_s3(p)
+    return make_rig(p, make_double(labeler()), tmp_path_factory.mktemp("v"))
 
 
 def run(rig: Rig, *, run_id: str = "run-tree", budget: int | None = None, **tree: Any) -> TreeReport:
@@ -293,9 +302,9 @@ def test_a_backend_that_rejects_every_request_stops_after_one_block_and_commits_
         and "404" in rep.stopped
         and "answered yet" in rep.stopped
     )
-    # Pairs that share no concept are held until none is left (8 concepts: 4 pairs, under pair_block = 5), not all pairs.
+    # Failures are held up to the cap, max(pair_block, 3) = 5 here: five calls, not one per pair.
     spent = rig.double.count
-    assert 2 <= spent <= 5 and rep.calls_sent == spent < rep.n_pairs
+    assert spent == 5 and rep.calls_sent == spent < rep.n_pairs
     assert rep.blocks_ran == 0 and not rep.review_batches and rep.n_unlabelled == 0
     assert (
         rig.p.store.read_state(STAGE_RELATIONS, block_shard_id("main", 0, 5)) is None
@@ -345,9 +354,7 @@ def test_a_stored_probe_record_does_not_prove_another_endpoint_and_the_labels_ar
     wrong = replace(rig, double=make_double(lambda rec: Reply(404, {"error": {"message": "no route"}})))
     rep = run(wrong, pair_block=2).sources["main"]
     assert rep.stopped is not None and "404" in rep.stopped and rep.blocks_ran == 0
-    assert (
-        wrong.double.count == 2
-    )  # the least evidence, max(pair_block, 2) pairs sharing no concept; nothing is committed
+    assert wrong.double.count == 3  # the cap, max(pair_block, 3); nothing is committed
     fixed = replace(rig, double=make_double(ok))
     done = run(fixed, pair_block=2).sources["main"]
     assert done.stopped is None and done.n_unlabelled == 0 and done.blocks_ran == done.n_blocks - 1
@@ -355,18 +362,16 @@ def test_a_stored_probe_record_does_not_prove_another_endpoint_and_the_labels_ar
     assert {c["status"] for c in calls} == {"ok"} and len(calls) == done.n_pairs
 
 
-def test_a_wrong_route_with_blocks_of_one_pair_costs_two_calls_and_the_stop_names_the_concept_texts(
+def test_a_wrong_route_with_blocks_of_one_pair_costs_three_calls_and_the_stop_names_the_concept_texts(
     rig: Rig,
 ) -> None:
     rig.double.default = lambda rec: Reply(404, {"error": {"message": "no route"}})
     rep = run(rig, pair_block=1).sources["main"]
     assert rep.stopped is not None and "404" in rep.stopped and "answered yet" in rep.stopped
-    assert (
-        rep.blocks_ran == 0 and rig.double.count == 2
-    )  # max(pair_block, 2): two pairs that share no concept
+    assert rep.blocks_ran == 0 and rig.double.count == 3  # max(pair_block, 3): the floor of the cap
     texts = {shown(i) for i in rig.infos(rig.inputs())}
-    # The four concepts of the two held pairs are named (two folders share a text, so three distinct texts here).
-    assert sum(1 for t in texts if t in rep.stopped) >= 3
+    # Three pairs of the least failed concepts: six concepts are named (two folders share a text, so fewer texts).
+    assert sum(1 for t in texts if t in rep.stopped) >= 4
 
 
 def test_a_concept_text_the_provider_rejects_does_not_stall_the_stage_when_it_leads_the_first_block(
@@ -397,6 +402,51 @@ def test_a_concept_text_the_provider_rejects_does_not_stall_the_stage_when_it_le
     )
     sent = rig.double.count
     assert run(rig, neighbors=7).sources["main"].calls_sent == 0 and rig.double.count == sent  # reasks is 0
+
+
+@pytest.mark.parametrize("pair_block", [1, 5])
+@pytest.mark.parametrize("poisoned", [0, 1, 2])
+def test_one_rejected_concept_text_does_not_stall_a_source_of_three_concepts(
+    tri: Rig, poisoned: int, pair_block: int
+) -> None:
+    inputs = tri.inputs(neighbors=2, pair_block=pair_block)
+    infos = tri.infos(inputs)
+    assert len(infos) == 3
+    poison = shown(infos[poisoned])
+    base = labeler()
+
+    def handle(rec: Any) -> Reply:
+        if poison in pair_of(rec):  # every pair that shows this concept's text is rejected, now and later
+            return Reply(400, {"error": {"message": "text rejected"}})
+        return base(rec)
+
+    tri.double.default = handle
+    rep = run(tri, neighbors=2, pair_block=pair_block).sources["main"]
+    assert rep.stopped is None and rep.n_pairs == 3 and rep.blocks_ran == rep.n_blocks
+    calls = read_calls(tri.p.store, open_tree(tri.p.store, inputs, "main")).to_pylist()
+    status = {(c["a"], c["b"]): c["status"] for c in calls}
+    assert len(status) == 3
+    assert {p for p, s in status.items() if s == "provider_rejected"} == {p for p in status if poisoned in p}
+    assert {s for p, s in status.items() if poisoned not in p} == {"ok"}  # the rest is labelled
+    sent = tri.double.count
+    assert sent <= 3 and run(tri, neighbors=2, pair_block=pair_block).sources["main"].calls_sent == 0
+
+
+@pytest.mark.parametrize("pair_block", [1, 5])
+def test_a_source_of_three_concepts_where_every_pair_fails_stops_within_the_cap_and_commits_nothing(
+    tri: Rig, pair_block: int
+) -> None:
+    tri.double.default = lambda rec: Reply(400, {"error": {"message": "rejected"}})
+    rep = run(tri, neighbors=2, pair_block=pair_block).sources["main"]
+    assert rep.stopped is not None and "400" in rep.stopped and "answered yet" in rep.stopped
+    assert (
+        rep.blocks_ran == 0 and tri.double.count == 3
+    )  # every pair once: the cap is 3, and so are the pairs
+    infos = tri.infos(tri.inputs(neighbors=2))
+    assert all(shown(i) in rep.stopped for i in infos)  # the held concept texts are named
+    tri.double.default = labeler()  # the provider is fixed: nothing was marked as failed
+    again = run(tri, neighbors=2, pair_block=pair_block).sources["main"]
+    assert again.stopped is None and again.n_labelled == 3 and tri.double.count == 6
 
 
 def test_a_poison_first_pair_with_blocks_of_one_pair_does_not_stall_the_stage(rig: Rig) -> None:

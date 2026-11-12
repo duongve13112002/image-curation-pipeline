@@ -90,9 +90,10 @@ from .review import export_review
 SKIP_SINGLE_CONCEPT = (
     "single_concept"  # protocol-bound: the reason in the report of a source with one concept
 )
-# safety-bound: the least evidence that tells one rejected text from a wrong route is two failed pairs that share no
-# concept. The cap on failures held before the first answer is `max(pair_block, this)` (`_prove`).
-MIN_DISJOINT_FAILURES = 2
+# safety-bound: the pairs asked before the first answer are ordered by how little their concepts failed, so one
+# rejected concept costs at most two failures before a pair without it is asked; three failures are therefore not one
+# rejected concept. The cap on failures held before the first answer is `max(pair_block, this)` (`_prove`).
+MIN_FAILURES_BEFORE_STOP = 3
 # Resume reasons that mean committed work exists but no longer matches (everything else is "never ran").
 RECOMPUTE_REASONS = ("stage_hash_mismatch", "input_digest_mismatch")
 
@@ -461,6 +462,29 @@ def _pair_failure(outcome: Outcome) -> str | None:
     return None
 
 
+def _next_proof_pair(
+    candidates: Sequence[tuple[int, int]],
+    known: Mapping[tuple[int, int], Outcome],
+    failed: Mapping[int, int],
+) -> tuple[int, int] | None:
+    """The pair to ask next before the first answer: the candidate not asked yet whose concepts have failed least
+    (the highest failure count of its two concepts, then the sum, then its position). Nothing is ever removed from the
+    candidates, so a small source (every pair touches a failed concept) still has its pairs asked. With no failure yet
+    this is the first candidate."""
+    best: tuple[int, int] | None = None
+    best_key = (0, 0)
+    for pair in candidates:
+        if pair in known:
+            continue
+        fa, fb = failed.get(pair[0], 0), failed.get(pair[1], 0)
+        key = (max(fa, fb), fa + fb)
+        if best is None or key < best_key:
+            best, best_key = pair, key
+            if key == (0, 0):
+                break  # no failed concept: nothing can rank below it
+    return best
+
+
 def _prove(
     inputs: TreeInputs,
     client: VlmClient,
@@ -474,31 +498,36 @@ def _prove(
     """Until some request of this run has been answered, ask pairs one alone (the first of a role is the capability
     probe anyway) and set `proof.answered` at the first answer, or raise `_Stop`. A failure that looks like the pair's
     own (a 4xx, a malformed body) is held, because a wrong route, a wrong model and a rejected concept text fail the
-    same way. Each next pair is the first pending pair of the whole source, in any block, that shares no concept with a
-    held failure: one rejected text (a hub concept leads the first block, and `pair_block` can be 1) cannot stall the
-    stage. Held failures are the pairs' own once an answer comes. The proof stops after `max(pair_block,
-    MIN_DISJOINT_FAILURES)` held failures, or when no such pair is left, with nothing committed and a note that names
-    the held concept texts as a possible cause besides the endpoint: a wrong route costs at most that many calls.
+    same way. Each next pair is chosen among the pending pairs of the whole source, in any block, by how little its
+    concepts have failed (`_next_proof_pair`): a hub concept that leads the first block, or `pair_block` 1, or a
+    3-concept source cannot stall the stage, because a pair without the rejected concept is reached after at most two
+    failures. Held failures are the pairs' own once an answer comes. The proof stops after `max(pair_block,
+    MIN_FAILURES_BEFORE_STOP)` held failures, or when every pair was asked and failed (a source with fewer pairs than
+    the cap), with nothing committed and a note that names the held concept texts as a possible cause besides the
+    endpoint: a wrong route costs at most that many calls.
     The proof comes from answers of this run only, never from a stored probe record, which holds no base URL. Any other
     error (budget, key, outage, transport, a bug) stops at once. `trusted` (see `_label_block`) asks the pairs of
-    `block` in order until the first answer and commits what fails."""
+    `block`, ordered the same way, until the first answer, has no cap and commits what fails."""
     candidates = block if trusted else proof.pending
-    limit = max(inputs.tree.pair_block, MIN_DISJOINT_FAILURES)
-    touched: set[int] = set()  # concepts shown by a held failure
+    limit = max(inputs.tree.pair_block, MIN_FAILURES_BEFORE_STOP)
+    failed: dict[int, int] = {}  # concept -> held failures that showed it
     held: list[Exception] = []
-    for a, b in candidates:
-        if (a, b) in proof.known or (not trusted and (a in touched or b in touched)):
-            continue
+    while True:
+        pair = _next_proof_pair(candidates, proof.known, failed)
+        if pair is None:  # every pair was asked and failed (a source with fewer pairs than the cap)
+            break
+        a, b = pair
         got = client.run([_request(inputs, infos, a, b)])[0]
         rep.calls_sent += got.attempts_sent
-        proof.known[(a, b)] = got
+        proof.known[pair] = got
         if got.error is None:
             proof.answered = True
             return
         if _pair_failure(got) is None:
             raise _Stop(got.error)
         held.append(got.error)
-        touched.update((a, b))
+        for c in pair:
+            failed[c] = failed.get(c, 0) + 1
         if not trusted and len(held) >= limit:
             break
     if trusted:
@@ -507,7 +536,7 @@ def _prove(
         not held
     ):  # unreachable while `pending` holds the pairs of every block this run asks; never commit unproven
         raise _Stop(RuntimeError("no pending pair is left to prove the backend with"))
-    texts = "; ".join(" | ".join(infos[c].keywords) for c in sorted(touched))
+    texts = "; ".join(" | ".join(infos[c].keywords) for c in sorted(failed))
     raise _Stop(
         held[-1],
         "no request of this run has been answered yet: check the endpoint and the model, or the text of the "
