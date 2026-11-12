@@ -236,6 +236,19 @@ def test_windows_held_chain_cannot_be_renamed_or_replaced(tmp_path: Path) -> Non
     os.rename(tmp_path / "a" / "b", tmp_path / "a" / "b2")  # released again
 
 
+def test_stat_of_a_held_directory_names_that_directory(tmp_path: Path) -> None:
+    """T-TOOL-4L: one identity source on both platforms (POSIX `fstat` of the descriptor, Windows the pinned path)."""
+    put(tmp_path / "d" / "f.txt")
+    with af.open_root(str(tmp_path)) as root, root.open_dir("d") as held:
+        info = held.stat()
+        live = os.lstat(tmp_path / "d")
+        assert (info.st_dev, info.st_ino) == (live.st_dev, live.st_ino)
+        if held.ident is not None:
+            assert (info.st_dev, info.st_ino) == held.ident
+    with pytest.raises(OSError):
+        held.stat()  # closed: no identity from a released descriptor or handle
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor semantics; proven by next CI run")
 def test_posix_held_descriptor_keeps_the_original_after_a_swap(tmp_path: Path) -> None:
     put(tmp_path / "d" / "f.txt")
