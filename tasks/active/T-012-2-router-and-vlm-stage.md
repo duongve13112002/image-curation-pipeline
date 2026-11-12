@@ -145,24 +145,107 @@ No row is a `defect`: no model, endpoint, device, threshold, budget, timeout, re
 - PM decisions pending user review: answers 2 to 6 above, including the `RELATIONS_ABSENT` unfiltered run and the retryable-reason set.
 
 
-## AUTO PROGRESS 2026-11-12T07:18:20+07:00 (PreCompact, trigger=auto)
+## Fix round 1 (QA FEEDBACK of 2026-11-12; review `.tmp/r2/review.md` of `015619d..1cc0d5c`; counted round 1 of 3)
+
+### Root cause (written before any edit)
+
+- **F1 and F2 (one cause).** The unit of durability of S7 was the chunk of the `vlm_calls` shard, and its identity (the routing attempt, the chunk index and the call ids, plus a stage hash that held `calibration.sha256`, `keyword_p_min` and `chunk_requests`) mixed two different things: what a request *asks* (prompt, image, model, sampling) and how an answer is *read* (calibration, policy limits, queue position). An answer reached the process, lived in memory until the whole chunk committed (F1), and was filed under a key that any S6 re-commit, refit or policy change invalidated (F2). The ledger has no refunds and no idempotency by request id (`ledger.py`), so a lost answer is a paid call lost. Fix: a durable per-request answer store (stage `vlm_answers`, Parquet, one writer per shard, one shard per wave of requests, decision 92) keyed by exactly what the request asks; the `vlm_calls` shard becomes a derived view of the store, rebuilt for free when calibration, thresholds or routing change.
+- **F3.** `free_row` was written for a cluster whose representative is a free-style image with no member in a folder; it never looked at `members`. `dedup.representative_order` is a profile value, so a free-style representative of a folder-mode cluster is a valid configuration (R-005: all members' folders are candidates). Fix: the member-folder candidate code is one helper used by the folder rows and by the free-style rows.
+- **F4.** The S6 shard digest was built from `inputs.digest()` (attempts of the S3 and representative tables) and the stage hash from settings and the calibrator; the injected `concept_relations` is a fourth input that was neither. Fix: a digest of the relation pairs per source (or `absent`) enters the digest of that source's shard.
+- **F5.** `route_shard` claims a representative only when a score shard's `files` list holds it, and nothing compared the routed set with `representatives()`. Fix: a post-run completeness check; the missing ones are routed `uncertain` with no own concept (member candidates kept), counted and reported with the warning `REPRESENTATIVE_UNROUTED`.
+- **F6.** The calibration key was designed without `model_revision`; the backend's identity has it. Fix: add it to the key, the loader, the schema and the stage checks.
+- **F7.** Docs written before decision 89 was applied kept "thumbnail", and the contract listed fewer statuses and codes than the code writes. Fix: docs and contract rows, and fixed reason codes (no dynamic `type(err).__name__` codes).
+- **F8.** `classify` treated every non-transient client error as final, including a failed *read* of the original (a transient storage error) and configuration-caused errors. Fix: decided per cause (table below).
+- **F9.** The M2 and M3 mutants survived because no test put a keyword answer exactly at `p_min` and the image-size test checked the pixels but not the row. Fix: two tests.
+
+### Class sweep (written before any edit)
+
+**A. Every place where a paid answer can be lost or re-bought** (verdict after the fix):
+
+| Place | Before | Verdict after the fix |
+|---|---|---|
+| answers held in memory until the chunk commit | lost on a kill (F1) | fixed: persisted per wave; a kill re-buys at most the requests of one wave (the pool width, the in-flight bound; a call in flight at a kill is re-bought by any design because the ledger has no idempotency) |
+| chunk digest holds the routing attempt, the chunk index, the call ids | an S6 re-commit or a shifted queue re-asks all (F2) | fixed: the digest only decides whether the *view* is rebuilt; answers are looked up by ask key |
+| stage hash holds `calibration.sha256`, `keyword_p_min`, `chunk_requests` | refit or policy change re-asks all (F2) | fixed: same; the view is rebuilt from stored raw answers at no cost |
+| `CALIBRATION_MISSING`, `INCOMPLETE_LETTERS`, `NO_CONFIDENCE` rows ("not asked again") | stuck for ever once written | fixed: the raw answer is stored; the row is recomputed at read time, so a later calibration fit gives `p_present` without a call |
+| refusal, `schema_invalid`, `non_letter_first_token`, a per-request rejection (400, 404, 413, 422), a malformed 2xx, an undecodable image | final in the chunk only | stored as final answers (counted calls are never repeated); re-asked only if the ask key changes |
+| request interrupted by an exception (`BaseException`) inside `client.run` | the whole chunk lost | bounded by one wave; the answers of earlier waves are stored |
+| a stop (budget, quota, refused key, backend down) in a wave | answers of the wave were committed with the chunk | every non-retryable answer of the wave is stored before the stage stops |
+| retryable outcomes (`LEDGER_CONTENTION`, `BUDGET_EXHAUSTED`, `PROVIDER_UNAVAILABLE` after retries, ...) | re-asked on resume | unchanged by design: no answer exists; the spent attempts are the client's retries |
+| the client's own probe call and its record | client | not mine; the probe record is stored by the client |
+| two `QueueItem`s with the same ask key in one run | would pay twice | asked once, the answer shared |
+| the answer store itself: two stage processes on one data root | n/a | documented single owner per data root (numbering of answer shards); a collision can only re-buy, never lose a stored answer silently (the later commit replaces one wave) |
+
+**B. Inputs of S6 and S7 that change the output** (verdict: in a hash or digest, or fixed now):
+
+| Input | Where it enters | Verdict |
+|---|---|---|
+| S6 settings (edges, features, kind, top_k, sources, artifact) | S6 stage hash | in |
+| S6 calibrator file and the S3 embedding model id | S6 stage hash | in |
+| S3 concepts, folder health, score shards (incl. keyword scores), representative table | `inputs.digest()` attempt ids | in |
+| `concept_relations` per source | none (F4) | **fixed**: per-source relation digest in the folder shard digest; the free-style shard does not use relations |
+| the set of representatives vs the routed set | none (F5) | **fixed**: completeness check, orphan shard |
+| S6 code version | `CODE_VERSION` | bumped to `router.v2` |
+| S7 concept text (keywords, description, sibling keywords), concept folder | not in the chunk digest | **fixed**: the prompt text hash is part of the ask key and the folder is part of the view digest |
+| S7 image identity (`content_id` of the routing row), `vlm.image_max_side`, `vlm.image_resample`, image source | stage hash only (and `content_id` via the routing digest) | **fixed**: all in the ask key |
+| S7 role settings (mode, max_tokens, sampling, logprobs, reasoning, output, prompt id), backend identity (provider, model id, revision, dialect, `extra_body`, thinking-off wire) and `capability_probe` | stage hash (no `capability_probe`) | **fixed**: in the ask key (`capability_probe` added) |
+| calibration file | stage hash | in the view hash only, on purpose (read-time) |
+| `vlm.keyword_verification.p_min`, `form`, `chunk_requests`, `max_calls_per_cluster` | stage hash | in the view hash only; the queue cut and the chunk size never change an answer |
+| calibration key (`model_revision`) | key lacked it (F6) | **fixed** |
+| endpoints, concurrency, timeouts, retries, budget | not in any hash | correct: how fast or how much, never what an answer means |
+
+**Decision table of F8** (reason codes are fixed constants now):
+
+| Cause | Row | Retryable | Stage stop |
+|---|---|---|---|
+| failed read of the original (any exception from the storage layer) | `unadjudicated`, `IMAGE_READ_FAILED` | yes (no call was spent) | no |
+| bytes the client cannot decode (`ImageError`) | `failed`, `IMAGE_UNDECODABLE` | no (stored; the bytes are the bytes; a changed file has a new `content_id`) | no |
+| `CapabilityMismatch` | `unadjudicated`, `CAPABILITY_MISMATCH` | yes (fix the profile) | yes, after the wave |
+| `ImageTransportUnsupported`, `CredentialError`, `VlmConfigError` from the client | `unadjudicated`, `CLIENT_CONFIG` | yes | yes, after the wave |
+| `MalformedResponse` | `failed`, `MALFORMED_RESPONSE` | no (stored; final per the client) | no |
+| `UnexpectedFailure` | `failed`, `UNEXPECTED_FAILURE` | no (stored) | no |
+| any other `VlmError` | `failed`, `CLIENT_ERROR` | no | no |
+
+### Fix round 1 progress (updated as I go)
+
+- Done: root cause and class sweep (above). `stage_answers.py` (durable answer store, stage `vlm_answers`, one shard per wave of the client's pool width); `stage.py` rewritten from `stage_hash` on (ask key, `Result`, `result_of`, `row_from_answer` at read time, `row_from_error`, waves in `_ask_in_waves`/`_run_wave`, F8 `classify` table, `CODE_VERSION` v2); `stage_tables.py` fixed reason codes; `stage_calibration.py` key has `model_revision` (F6).
+- Next: fix mypy in `stage.py` (a local named `role` shadows the loop variable), S6 F3/F4/F5 in `router/run.py` (`router.v2`), schemas and tests (calibration key helper adds `model_revision`; `IMAGE_UNREADABLE` tests move to `IMAGE_READ_FAILED` and `IMAGE_UNDECODABLE`), the five reviewer probes as tests, F9 tests, docs (S7 line 5, contract status and warning codes), 4 to 8 mutants, the final runs once.
+
+### Fix round 1 progress, state at the second checkpoint
+
+- Source done and lint/mypy clean: `src/curation/vlm/stage_answers.py` (new), `stage.py` (rewritten from `stage_hash`: `backend_identity`, `calibration_key` with `model_revision`, `ask_key_of`, `Result`/`result_of`, `row_from_answer`/`row_from_error`, `_ask_in_waves`/`_run_wave`, F8 `classify`, `CODE_VERSION` `vlm_stage.v2`), `stage_tables.py` (fixed reason codes), `stage_calibration.py` (key field `model_revision`), `router/run.py` (`router.v2`: `free_row`/`no_evidence_row`, shared `_add_member_candidates`, per-source relations digest in the folder shard digest, `unrouted_representatives`/`route_orphans`, `REPRESENTATIVE_UNROUTED`), `router/__init__.py`.
+- Tests done: `tests/router` 160 passed (new: F3, F4 both directions, F5); `tests/vlm/test_s7s_stage.py` + calibration tests 84 passed; new `tests/vlm/test_s7s_answers.py` (F1 kill at the chunk commit, kill between waves, S6 re-commit adds one cluster, refit and `p_min` and chunk size re-read without a call, calibration fitted later, duplicate ask key, key sensitivity per field, control). Helpers moved into `s7s_helpers.py` (`OK`, `RAW`, `uncertain`, `settings_for`, `calls`, `by_id`).
+- Still to do: F9 tests (keyword answer exactly at `p_min`; assert `status == ok` and `p_present` in the image-size test), an S7 queue test for a no-concept cluster with candidates, schema/README/docs (S7 line 5, statuses, warning codes, `model_revision`, new codes), confirm the new tests FAIL on `1cc0d5c` (scratch copy from `git archive`, read only), 4 to 8 mutants, final runs once (`tests/router`, `tests/vlm -k s7s`, changed `tests/profile` modules), ruff, mypy, eol, handoff and cleanup of `.tmp`.
+
+### Fix round 1 result (resume turn)
+
+- **Done:** all nine findings (F1-F9). F7: `docs/stages/S7-vlm.md` (original image, answer store, calibration key, F8 outcome table), `docs/stages/S6-router.md` (free-style representative, orphans, relations digest), `contracts/README.md` (`vlm_calls.status`, warning and reason codes, calibration key, `vlm_answers`). F9: keyword answer exactly at `p_min` is `verified` (kills M2); the image-size test asserts `status == ok` and `p_present` (kills M3); queue test for a no-concept cluster with candidates.
+- **Reviewer probes vs `1cc0d5c`** (scratch copy from read-only `git archive`, current tests; only the calibration-key line of the test helper removed in the scratch so the old loader accepts the document): `test_s7s_answers.py` 9 failed (behaviour: F1 8 calls instead of 4, F2 9 instead of 5, refit 4 instead of 2, duplicate 2 instead of 1) and 4 passed; `test_s6_router.py` F3, F4, F5 tests failed (`general_only` instead of `uncertain`; `resumed` instead of `done`). Scratch deleted.
+- **Tests after the F9 edits:** `tests/vlm/test_s7s_answers.py` + `test_s7s_stage.py` + `test_s7s_queue.py` 73 passed. Earlier in the round: `tests/router` 160 passed; `test_s7s_stage.py` + `test_s7s_calibration_and_prompts.py` 84 passed.
+- **Mutants (scratch copy, targeted tests, `-x`):** M1 `answers.put([])` KILLED (answers test); M2 `>=` to `>` on `verified` KILLED; M3 `content_id` out of the ask key KILLED; M4 `image_max_side` out of the ask key KILLED. M5 (calibration key without `model_revision`) KILLED; M6 (`CapabilityMismatch` made final) KILLED by the error-class verdict test; M7 (relations digest removed) KILLED by the relations resume test; M8 (`no_evidence_row` band forced to `general_only`) KILLED by the F3 test; M9 (no orphan rows) KILLED by the F5 test. All 9 killed (evidence `.tmp/r2/mut_out.txt`, `mut_out2.txt`).
+- **Final runs on the last bytes.** Started once through `test_slot.py` (`tests/router`, then `tests/vlm -k s7s`; one shell, PID 22572 in `.tmp/r2/pids.txt`; outputs `.tmp/r2/final2_router.txt` and `final2_vlm.txt`, basetemps `.tmp/b/f2r`, `.tmp/b/f2v`). `tests/router`: **160 passed in 50 s** (the long wait was for a test slot; the machine is saturated by other sessions). `tests/vlm -k s7s`: **143 passed, 420 deselected in 226 s** on the final bytes (the earlier "still running" note was only buffered output). The last full passes were before the final edits, which were test-only or doc-only apart from the type-ignore comment in `test_s7s_answers.py` (mypy clean). `tests/profile`: no module changed in this round, `not_run`.
+- **Lint:** `ruff check` clean, `ruff format --check` 271 files clean, `mypy` clean (254 files), `eol_check` clean.
+- **Process incident:** a `taskkill /T` by command-line search hit other projects' processes (footer rule 12); reported by the PM; no further process was stopped. My own recorded PID list: `.tmp/r2/pids.txt`.
+- **Config audit delta:** no new profile key; the answer-store wave width is derived from the existing `max_concurrency` values; `model_revision` joins the calibration key (existing backend field). No new literal in the changed path other than protocol-bound ones (`vlm_answers.v1`, `ORPHAN_SOURCE`, reason codes).
+
+## AUTO PROGRESS 2026-11-12T09:21:03+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67):
   - `## t012-s67`
-  - `M configs/curation.dev.example.yaml`
-  - `M configs/curation.example.yaml`
-  - `M contracts/schemas/profile.v0.schema.json`
-  - `M src/curation/profile/model.py`
-  - `M src/curation/profile/reads.py`
+  - `M contracts/schemas/vlm_calibration.v0.schema.json`
+  - `M src/curation/router/__init__.py`
+  - `M src/curation/router/run.py`
+  - `M src/curation/vlm/stage.py`
+  - `M src/curation/vlm/stage_calibration.py`
+  - `M src/curation/vlm/stage_tables.py`
   - `M tasks/active/T-012-2-router-and-vlm-stage.md`
-  - `M tests/profile/profile_helpers.py`
-  - `M tests/profile/test_roles.py`
-  - `M tests/profile/test_validation.py`
-  - `?? src/curation/router/`
-  - `?? src/curation/vlm/stage.py`
-  - `?? src/curation/vlm/stage_calibration.py`
-  - `?? src/curation/vlm/stage_prompts.py`
-  - `?? src/curation/vlm/stage_settings.py`
-  - `... 7 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\vlm\test_s7s_stage.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\vlm\test_s7s_queue.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\vlm\test_s7s_calibration_and_prompts.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\vlm\test_s7s_settings.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\vlm\s7s_helpers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\router\test_s6_router.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\router\test_s6_bands.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\router\test_s6_calibrator.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\router\test_s6_settings.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\router\s6_helpers.py`
-- last assistant text: Now the S7 helpers.
+  - `M tests/router/test_s6_router.py`
+  - `M tests/router/test_s6_schemas.py`
+  - `M tests/vlm/s7s_helpers.py`
+  - `M tests/vlm/test_s7s_calibration_and_prompts.py`
+  - `M tests/vlm/test_s7s_queue.py`
+  - `M tests/vlm/test_s7s_stage.py`
+  - `?? src/curation/vlm/stage_answers.py`
+  - `... 1 more lines`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\tests\vlm\test_s7s_answers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\edit11.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\s6_tests_add.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\edit5.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\stage_tail.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\src\curation\vlm\stage_answers.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\splice1.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\r2\fix1_head.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\t2\splice.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67\.tmp\t2\report_tail.md`
+- last assistant text: Now the F9 tests and the queue test for a cluster with no own concept but candidates.

@@ -10,6 +10,7 @@ from .errors import CalibratorError, RouterConfigError, RouterError, RouterInput
 from .inputs import REP_FILE, REP_SHARD, REP_STAGE, RouterInputs, StorageInputs, reps_from_rows
 from .run import (
     RELATIONS_ABSENT,
+    REPRESENTATIVE_UNROUTED,
     RouterSummary,
     ShardResult,
     read_routing,
@@ -25,6 +26,7 @@ __all__ = [
     "PARTIAL",
     "PRESENT",
     "RELATIONS_ABSENT",
+    "REPRESENTATIVE_UNROUTED",
     "REP_FILE",
     "REP_SHARD",
     "REP_STAGE",

@@ -389,3 +389,82 @@ def test_s6_the_missing_keys_of_the_profile_are_refused_before_any_work() -> Non
     for dotted in ("router.calibrator.artifact", "router.absent_proto_cos_max"):
         with pytest.raises(RouterConfigError):
             RouterSettings.from_values(s6_minus(s6_values(), dotted))
+
+
+# ---- fix round 1: free-style representative (F3), relations in the resume key (F4), unrouted representatives (F5) ---------
+def test_s6_a_free_style_representative_keeps_the_folder_concepts_of_its_members(store: Storage) -> None:
+    """R-005: the folders of every member are candidate concepts, whichever member represents the cluster (F3)."""
+    reps = [
+        s6_rep("k1", "c1", "x", source=FREE, path="x/k1.jpg", members=[(FREE, "x"), ("a", "cat")]),
+        s6_rep("k2", "c2", "x", source=FREE, path="x/k2.jpg", members=[(FREE, "x"), (FREE, "y")]),
+        s6_rep(
+            "k3", "c3", "x", source=FREE, path="x/k3.jpg", members=[(FREE, "x"), ("a", "dog"), ("a", "cat")]
+        ),
+    ]
+    summary = route(store, S6Inputs(reps, []))
+    rows = rows_of(store)
+    k1 = rows["k1"]
+    assert k1["band"] == "uncertain" and k1["concept_ordinal"] is None and k1["priority"] == 1.0
+    assert [(c["source_id"], c["folder"], c["via"], c["p_present"]) for c in k1["candidates"]] == [
+        ("a", "cat", "member_folder", None)
+    ]
+    assert rows["k2"]["band"] == "general_only" and rows["k2"]["candidates"] == []  # no folder-mode member
+    assert [c["folder"] for c in rows["k3"]["candidates"]] == ["cat", "dog"]
+    assert summary.band_counts() == {"uncertain": 2, "general_only": 1}
+
+
+def test_s6_a_changed_relation_is_seen_on_resume_in_both_directions(store: Storage) -> None:
+    """F4: `concept_relations` is an input of the folder shards: a change re-routes, the same relations resume."""
+    inputs = scenario()
+    first = route(store, inputs, relations=lambda sid: {frozenset((0, 1))})
+    assert {s.status for s in first.shards if s.source_id == "a"} == {"done"}
+    assert [c["folder"] for c in rows_of(store)["k9"]["candidates"]] == ["bird"]
+    same = route(
+        store, inputs, relations=lambda sid: {frozenset((1, 0))}, write=False
+    )  # the same pair, other order
+    assert {s.status for s in same.shards} == {"resumed"}
+    gone = route(store, inputs, relations=lambda sid: set(), write=False)  # the relation no longer holds
+    assert {s.status for s in gone.shards if s.source_id == "a"} == {"done"}
+    assert [c["folder"] for c in rows_of(store)["k9"]["candidates"]] == ["dog", "bird"]
+    absent = route(store, inputs, relations=None, write=False)  # no relations at all: unfiltered, and said so
+    assert {s.status for s in absent.shards if s.source_id == "a"} == {"done"}
+    assert absent.warnings == [RELATIONS_ABSENT]
+    back = route(store, inputs, relations=lambda sid: {frozenset((0, 1))}, write=False)
+    assert {s.status for s in back.shards if s.source_id == "a"} == {"done"}
+    assert back.warnings == [] and [c["folder"] for c in rows_of(store)["k9"]["candidates"]] == ["bird"]
+
+
+class HoldsNothingOf(S6Inputs):
+    """TEST DOUBLE: a provider whose score shards claim none of the occurrences in `lost` (a representative no shard holds)."""
+
+    lost: set[str] = set()
+
+    def shard_files(self, source_id: str, shard: str) -> pa.Table:
+        t = super().shard_files(source_id, shard)
+        keep = [i for i, p in enumerate(t["relative_path"].to_pylist()) if p not in self.lost]
+        return t.take(pa.array(keep, pa.int64()))
+
+
+def test_s6_a_representative_no_score_shard_holds_is_routed_uncertain_and_reported(store: Storage) -> None:
+    """F5: a cluster never vanishes silently (R-001): it is routed `uncertain`, counted, warned and listed in the index."""
+    base = scenario()
+    inputs = HoldsNothingOf(base.reps, base.scores, base.keywords, healthy={2: False})
+    inputs.lost = {"dog/k2.jpg"}
+    summary = route(store, inputs)
+    rows = rows_of(store)
+    assert summary.unrouted == ["k2"] and "REPRESENTATIVE_UNROUTED" in summary.warnings
+    k2 = rows["k2"]
+    assert (k2["band"], k2["concept_ordinal"], k2["priority"], k2["p_present"]) == (
+        "uncertain",
+        None,
+        1.0,
+        None,
+    )
+    assert len(rows) == 9  # every cluster has exactly one row
+    again = route(store, inputs, write=False)
+    assert {s.status for s in again.shards} == {"resumed"} and again.unrouted == ["k2"]
+    inputs.lost = set()  # the shard now holds it (a new S3 attempt): the orphan shard leaves the index
+    inputs.set_digest("digest-2")
+    fixed = route(store, inputs, write=False)
+    assert fixed.unrouted == [] and "REPRESENTATIVE_UNROUTED" not in fixed.warnings
+    assert rows_of(store)["k2"]["band"] == "absent"

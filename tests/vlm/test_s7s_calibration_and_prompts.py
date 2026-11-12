@@ -24,6 +24,7 @@ def key(**over: Any) -> tuple[Any, ...]:
         "scoring_mode": "score_first_token",
         "provider": "openai_compatible",
         "model_id": "m",
+        "model_revision": None,
         "prompt_id": "p",
         "image_max_side": None,
         "image_source": "original",
@@ -45,7 +46,15 @@ def doc_of(*entries: dict[str, Any]) -> dict[str, Any]:
 def entry(method: str = "platt", **over: Any) -> dict[str, Any]:
     k = dict(
         zip(
-            ("scoring_mode", "provider", "model_id", "prompt_id", "image_max_side", "image_source"),
+            (
+                "scoring_mode",
+                "provider",
+                "model_id",
+                "model_revision",
+                "prompt_id",
+                "image_max_side",
+                "image_source",
+            ),
             key(**over),
             strict=True,
         )
@@ -81,6 +90,7 @@ def test_s7s_property_a_platt_map_with_a_positive_slope_is_monotone_and_inside_t
         {"scoring_mode": "structured_answer"},
         {"provider": "anthropic"},
         {"model_id": "other"},
+        {"model_revision": "rev-2"},
         {"prompt_id": "other"},
         {"image_max_side": 1024},
         {"image_source": "thumbnail"},
@@ -116,6 +126,8 @@ def mutated(path: str, value: Any) -> dict[str, Any]:
         mutated("entries.0.key.image_max_side", 0),
         mutated("entries.0.key.image_max_side", 1.5),
         mutated("entries.0.key.model_id", ""),
+        mutated("entries.0.key.model_revision", ""),
+        mutated("entries.0.key.model_revision", 3),
         mutated("entries.0.key.extra", 1),
         mutated("entries.1.x", [0.0, 0.0, 1.0]),  # not strictly increasing
         mutated("entries.1.x", [0.0, 0.5, 1.5]),  # outside [0, 1]

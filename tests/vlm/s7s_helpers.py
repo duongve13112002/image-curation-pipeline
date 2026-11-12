@@ -8,7 +8,7 @@ the loopback double of `doubles.py`. Nothing here is a fit and no number is a re
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,11 +18,14 @@ from curation.router.artifact import body_sha256
 from curation.router.tables import RoutingRow, routing_table
 from curation.storage import Storage
 from curation.storage.base import write_bytes
+from curation.storage.keys import shard_id_for
 from curation.vlm.stage import ConceptInfo
 from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL
 from curation.vlm.stage_prompts import ConceptText
 from curation.vlm.stage_settings import StageSettings
-from vlm_helpers import dict_config, image_bytes
+from curation.vlm.stage_tables import STAGE
+from doubles import Double, Reply, openai_reply
+from vlm_helpers import FOUR, dict_config, image_bytes
 
 SRC = "dataset"  # the input source id of the dev example, the one the ready profile has
 CAL_NAME = "vlm_calibration.json"
@@ -76,6 +79,7 @@ def s7s_calibration_doc(
                         "scoring_mode": mode,
                         "provider": b.provider,
                         "model_id": b.model_id,
+                        "model_revision": b.model_revision,
                         "prompt_id": r.prompt_id,
                         "image_max_side": settings.vlm.image_max_side,
                         "image_source": IMAGE_SOURCE_ORIGINAL,
@@ -108,10 +112,11 @@ def s7s_row(
     keyword_p: list[tuple[int, float | None, bool]] | None = None,
     candidates: list[tuple[int, float | None]] | None = None,
     path: str | None = None,
+    content: str | None = None,
 ) -> RoutingRow:
     return RoutingRow(
         cluster_id=cluster,
-        content_id=f"sha256:{cluster}",
+        content_id=content or f"sha256:{cluster}",
         source_id=SRC,
         relative_path=path or f"{cluster}.png",
         band=band,
@@ -180,3 +185,44 @@ def only(table_rows: list[dict[str, Any]], **where: Any) -> list[dict[str, Any]]
 
 
 Maker = Callable[..., Any]
+
+
+def OK(r: Any) -> Reply:  # noqa: N802  (a reply the double gives: raw P_present = 0.7 + 0.15)
+    return Reply(200, openai_reply(FOUR))
+
+
+RAW = 0.85
+
+
+def uncertain(n: int, *, start: int = 0, ordinal: int = 0) -> list[RoutingRow]:
+    """`n` uncertain clusters with strictly decreasing priority, so the queue order is c00, c01, ..."""
+    return [s7s_row(f"c{start + i:02d}", "uncertain", 0.9 - 0.01 * i, ordinal=ordinal) for i in range(n)]
+
+
+def settings_for(
+    root: Path,
+    store: Storage,
+    d: Double,
+    *,
+    budget: int = 100,
+    calibrate: bool = True,
+    over: dict[str, Any] | None = None,
+) -> StageSettings:
+    s = StageSettings.from_config(s7s_config(root, urls={"main": d.url}, budget=budget, over=over), root)
+    if calibrate:
+        s7s_write_calibration(store, s7s_calibration_doc(s))
+    return s
+
+
+def calls(store: Storage) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    i = 0
+    while (state := store.read_state(STAGE, shard_id_for("vlm", str(i)))) is not None:
+        key = next(f.key for f in state.files if f.key.endswith("vlm_calls.parquet"))
+        out += store.read_table(state, key).to_pylist()
+        i += 1
+    return out
+
+
+def by_id(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {r["cluster_id"] + "/" + r["request_kind"] + str(r["keyword_index"]): r for r in rows}

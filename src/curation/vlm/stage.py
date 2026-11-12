@@ -33,27 +33,40 @@ from .client import BACKEND_STOP_STATUSES, VlmClient
 from .errors import (
     BudgetExhausted,
     BudgetNotSet,
+    CapabilityMismatch,
+    CredentialError,
     ImageError,
+    ImageTransportUnsupported,
     LedgerError,
+    MalformedResponse,
     ProviderRejected,
     ProviderUnavailable,
     QuotaExhausted,
     TransportError,
+    UnexpectedFailure,
+    VlmConfigError,
     VlmError,
 )
-from .stage_calibration import IMAGE_SOURCE_ORIGINAL, Calibration, CalibrationError, load_calibration
+from .stage_answers import LAYOUT as ANSWER_LAYOUT
+from .stage_answers import Answer, AnswerStore
+from .stage_calibration import IMAGE_SOURCE_ORIGINAL, Calibration, CalibrationError, Key, load_calibration
 from .stage_prompts import LETTERS, ConceptText, concept_prompt, keyword_prompt
 from .stage_settings import KEYWORD_SCORER, SCORER, StageSettings
 from .stage_tables import (
     BUDGET_EXHAUSTED,
     CALIBRATION_MISSING,
     CALLS_FILE,
-    IMAGE_UNREADABLE,
+    CAPABILITY_MISMATCH,
+    CLIENT_CONFIG,
+    CLIENT_ERROR,
+    IMAGE_READ_FAILED,
+    IMAGE_UNDECODABLE,
     INCOMPLETE_LETTERS,
     KIND_CANDIDATE,
     KIND_KEYWORD,
     KIND_OWN,
     LEDGER_CONTENTION,
+    MALFORMED_RESPONSE,
     PROVIDER_REFUSED,
     PROVIDER_STOPPED,
     PROVIDER_UNAVAILABLE,
@@ -71,9 +84,17 @@ from .stage_tables import (
     calls_table,
     row_of,
 )
-from .types import MODE_FIRST_TOKEN, MODE_STRUCTURED, NON_LETTER_FIRST_TOKEN, REFUSED, SCHEMA_INVALID, Outcome
+from .types import (
+    MODE_FIRST_TOKEN,
+    MODE_STRUCTURED,
+    NON_LETTER_FIRST_TOKEN,
+    REFUSED,
+    SCHEMA_INVALID,
+    Outcome,
+    VlmRequest,
+)
 
-CODE_VERSION = "vlm_stage.v1"  # bump when a table layout or a rule changes: it enters every stage hash
+CODE_VERSION = "vlm_stage.v2"  # bump when a table layout or a rule changes: it enters every stage hash
 BACKEND_DOWN = (
     "BACKEND_DOWN"  # protocol-bound: stop reason of a chunk in which no request reached the backend
 )
@@ -242,22 +263,25 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
-    """Everything that changes what a chunk holds: the stage values, the image preparation and its source (decision 89),
-    the two roles and their backends' model identity, and the calibration file. Not in it: endpoints, concurrency,
-    timeouts, retries and the call budget (how fast or how much, never what an answer means)."""
-    v = settings.vlm
-    backends = {
-        b.name: {
-            "provider": b.provider,
-            "model_id": b.model_id,
-            "revision": b.model_revision,
-            "dialect": b.dialect,
-            "extra_body": b.extra_body,
-            "thinking_off_wire": b.thinking_off_wire,
-        }
-        for b in v.backends.values()
+def backend_identity(b: Any) -> dict[str, Any]:
+    """What a backend contributes to what an answer means: never its endpoints, concurrency, timeouts, retries or budget
+    (how fast or how much, not what an answer means)."""
+    return {
+        "provider": b.provider,
+        "model_id": b.model_id,
+        "revision": b.model_revision,
+        "dialect": b.dialect,
+        "extra_body": b.extra_body,
+        "thinking_off_wire": b.thinking_off_wire,
+        "capability_probe": b.capability_probe,
     }
+
+
+def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
+    """Everything that changes what the `vlm_calls` view holds: the stage values, the image preparation and its source
+    (decision 89), the two roles and their backends' identity, and the calibration file. It decides only whether a chunk
+    of the view is rebuilt; an answer is never asked again because of it (the answer store has its own key)."""
+    v = settings.vlm
     body = {
         "stage": STAGE,
         "code_version": CODE_VERSION,
@@ -269,8 +293,65 @@ def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
         "image_resample": v.image_resample,
         "image_source": IMAGE_SOURCE_ORIGINAL,
         "roles": _plain(dict(v.roles)),
-        "backends": _plain(backends),
+        "backends": _plain({b.name: backend_identity(b) for b in v.backends.values()}),
         "calibration": calibration.sha256,
+    }
+    return "sha256:" + hashlib.sha256(canonical(body)).hexdigest()
+
+
+def calibration_key(
+    settings: StageSettings, role_name: str, scoring_mode: str, provider: str, model_id: str
+) -> Key:
+    """The exact key of a calibration entry (never a neighbour's): mode, provider, model id and revision, prompt id,
+    `vlm.image_max_side` and the image source."""
+    role = settings.vlm.roles[role_name]
+    return (
+        scoring_mode,
+        provider,
+        model_id,
+        settings.vlm.backends[role.backend].model_revision,
+        role.prompt_id,
+        settings.vlm.image_max_side,
+        IMAGE_SOURCE_ORIGINAL,
+    )
+
+
+def prompts_of(settings: StageSettings, item: QueueItem, info: ConceptInfo) -> tuple[str, str | None]:
+    """The prompt of a request and, for a first-token role, the structured-form prompt of the client's fallback."""
+    structured = settings.vlm.roles[item.role].mode == MODE_STRUCTURED
+    if item.kind == KIND_KEYWORD:
+        assert item.keyword_index is not None
+        kw = info.text.keywords[item.keyword_index]
+        return keyword_prompt(info.text, kw, structured=structured), (
+            None if structured else keyword_prompt(info.text, kw, structured=True)
+        )
+    return concept_prompt(info.text, structured=structured), (
+        None if structured else concept_prompt(info.text, structured=True)
+    )
+
+
+def _text_hash(text: str | None) -> str | None:
+    return None if text is None else hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def ask_key_of(settings: StageSettings, item: QueueItem, info: ConceptInfo) -> str:
+    """The key of an answer: exactly what the request asks (prompt text, image identity and preparation, role and backend
+    identity). Interpretation (calibration, limits) and position in the queue are not part of it."""
+    role = settings.vlm.roles[item.role]
+    prompt, fallback = prompts_of(settings, item, info)
+    body = {
+        "layout": ANSWER_LAYOUT,
+        "role": _plain(role),
+        "backend": backend_identity(settings.vlm.backends[role.backend]),
+        "prompt": _text_hash(prompt),
+        "fallback_prompt": _text_hash(fallback),
+        "letters": list(LETTERS),
+        "content_id": item.content_id,
+        "image": {
+            "max_side": settings.vlm.image_max_side,
+            "resample": settings.vlm.image_resample,
+            "source": IMAGE_SOURCE_ORIGINAL,
+        },
     }
     return "sha256:" + hashlib.sha256(canonical(body)).hexdigest()
 
@@ -282,13 +363,14 @@ class Verdict:
     status: str
     reason: str
     retryable: bool
-    stop: str | None = None  # the stage stops after this chunk: the reason a later chunk would meet again
+    stop: str | None = None  # the stage stops after this wave: the reason a later one would meet again
 
 
 def classify(err: Exception) -> Verdict:
-    """Decision 138.2 and 138.3: contention and a spent budget are retryable and leave the request unadjudicated; a
-    provider stop (401, 402, 403, a final 429) stops the stage; a deterministic per-request rejection is that request's
-    recorded failure and stops nothing."""
+    """Decision 138.2 and 138.3 and the fix round 1 table: contention and a spent budget are retryable and leave the request
+    unadjudicated; a provider stop (401, 402, 403, a final 429) stops the stage; a deterministic per-request rejection is
+    that request's recorded failure and stops nothing; an error that comes from the profile or the credential is retryable
+    and stops the stage (every request would meet it)."""
     if isinstance(err, LedgerError):
         return Verdict(ST_UNADJUDICATED, LEDGER_CONTENTION, True)
     if isinstance(err, BudgetExhausted):
@@ -303,10 +385,18 @@ def classify(err: Exception) -> Verdict:
         return Verdict(ST_FAILED, REQUEST_REJECTED, False)
     if isinstance(err, ProviderUnavailable | TransportError):
         return Verdict(ST_UNADJUDICATED, PROVIDER_UNAVAILABLE, True)
+    if isinstance(err, CapabilityMismatch):
+        return Verdict(ST_UNADJUDICATED, CAPABILITY_MISMATCH, True, CAPABILITY_MISMATCH)
+    if isinstance(err, ImageTransportUnsupported | CredentialError | VlmConfigError):
+        return Verdict(ST_UNADJUDICATED, CLIENT_CONFIG, True, CLIENT_CONFIG)
     if isinstance(err, ImageError):
-        return Verdict(ST_FAILED, IMAGE_UNREADABLE, False)
+        return Verdict(ST_FAILED, IMAGE_UNDECODABLE, False)
+    if isinstance(err, MalformedResponse):
+        return Verdict(ST_FAILED, MALFORMED_RESPONSE, False)
+    if isinstance(err, UnexpectedFailure):
+        return Verdict(ST_FAILED, UNEXPECTED_FAILURE, False)
     if isinstance(err, VlmError):
-        return Verdict(ST_FAILED, type(err).__name__.upper(), False)
+        return Verdict(ST_FAILED, CLIENT_ERROR, False)
     return Verdict(ST_FAILED, UNEXPECTED_FAILURE, False)
 
 
@@ -318,15 +408,68 @@ def _codes(warnings: Any) -> list[str]:
     return seen
 
 
-def row_from_outcome(
-    item: QueueItem,
-    folder: str,
-    outcome: Outcome,
-    settings: StageSettings,
-    calibration: Calibration,
-) -> tuple[CallRow, Verdict | None]:
-    """The `vlm_calls` row of one outcome and, for an error, its verdict (the chunk reads the stop from it)."""
-    row = CallRow(
+@dataclass(frozen=True, slots=True)
+class Result:
+    """What one request came to in a wave: a final answer (stored), or a retryable verdict (never stored)."""
+
+    answer: Answer | None
+    verdict: Verdict | None
+    attempts_sent: int
+
+
+def result_of(ask_key: str, outcome: Outcome) -> Result:
+    """The raw, calibration-free record of one outcome."""
+    if outcome.error is not None or outcome.result is None:
+        verdict = classify(outcome.error or VlmError("no result and no error"))
+        if verdict.retryable:
+            return Result(None, verdict, outcome.attempts_sent)
+        answer = Answer(ask_key, ST_FAILED, outcome.attempts_sent, reason=verdict.reason)
+        return Result(answer, verdict, outcome.attempts_sent)
+    res = outcome.result
+    common: dict[str, Any] = {
+        "attempts_sent": outcome.attempts_sent,
+        "provider": res.provider,
+        "model_id": res.model_id,
+        "scoring_mode": res.scoring_mode,
+        "request_hash": res.request_hash,
+        "latency_ms": res.latency_ms,
+        "warnings": tuple(_codes(res.warnings)),
+    }
+    if res.status == REFUSED:
+        return Result(Answer(ask_key, ST_REFUSED, **common), None, outcome.attempts_sent)
+    if res.status in (SCHEMA_INVALID, NON_LETTER_FIRST_TOKEN):
+        status = ST_SCHEMA_INVALID if res.status == SCHEMA_INVALID else ST_NON_LETTER
+        return Result(
+            Answer(ask_key, status, reason=res.status.upper(), **common), None, outcome.attempts_sent
+        )
+    letters: dict[str, float | None]
+    incomplete: tuple[str, ...] = ()
+    if res.scoring_mode == MODE_FIRST_TOKEN and res.first_token is not None:
+        incomplete = tuple(res.first_token.incomplete_letters)
+        p = res.first_token.p  # None: a letter is missing from the returned logprobs, no exact normaliser
+        letters = {x: (None if p is None else p[x]) for x in LETTERS}
+    elif res.scoring_mode == MODE_STRUCTURED and res.structured is not None:
+        # verbal confidences, stored as given; they are not token probabilities
+        letters = {x: res.structured.verbal_confidence.get(x, 0.0) for x in LETTERS}
+    else:
+        return Result(
+            Answer(ask_key, ST_FAILED, reason=UNEXPECTED_FAILURE, **common), None, outcome.attempts_sent
+        )
+    answer = Answer(
+        ask_key,
+        ST_OK,
+        p_a=letters["A"],
+        p_b=letters["B"],
+        p_c=letters["C"],
+        p_d=letters["D"],
+        incomplete_letters=incomplete,
+        **common,
+    )
+    return Result(answer, None, outcome.attempts_sent)
+
+
+def _row(item: QueueItem, folder: str, status: str, attempts_sent: int) -> CallRow:
+    return CallRow(
         call_id=item.call_id,
         cluster_id=item.cluster_id,
         content_id=item.content_id,
@@ -339,69 +482,74 @@ def row_from_outcome(
         keyword_index=item.keyword_index,
         priority=item.priority,
         prompt_id=item.prompt_id,
-        status=ST_OK,
+        status=status,
         retryable=False,
-        attempts_sent=outcome.attempts_sent,
+        attempts_sent=attempts_sent,
     )
-    if outcome.error is not None or outcome.result is None:
-        verdict = classify(outcome.error or VlmError("no result and no error"))
-        row.status, row.reason, row.retryable = verdict.status, verdict.reason, verdict.retryable
-        if verdict.reason is not None:
-            row.warnings = [verdict.reason]  # every error row names its reason in the stage warnings too
-        return row, verdict
-    res = outcome.result
-    row.provider, row.model_id, row.scoring_mode = res.provider, res.model_id, res.scoring_mode
-    row.request_hash, row.latency_ms = res.request_hash, res.latency_ms
-    row.warnings = _codes(res.warnings)
-    if res.status == REFUSED:
-        row.status, row.reason = ST_REFUSED, PROVIDER_REFUSED
+
+
+def row_from_error(item: QueueItem, folder: str, verdict: Verdict, attempts_sent: int) -> CallRow:
+    """A retryable outcome: no answer exists, the reason is the row's and its warning."""
+    row = _row(item, folder, verdict.status, attempts_sent)
+    row.reason, row.retryable, row.warnings = verdict.reason, verdict.retryable, [verdict.reason]
+    return row
+
+
+def row_from_answer(
+    item: QueueItem, folder: str, a: Answer, settings: StageSettings, calibration: Calibration
+) -> CallRow:
+    """The `vlm_calls` row of a stored answer. The calibration and the keyword limit are applied here, at read time."""
+    row = _row(item, folder, a.status, a.attempts_sent)
+    row.provider, row.model_id, row.scoring_mode = a.provider, a.model_id, a.scoring_mode
+    row.request_hash, row.latency_ms = a.request_hash, a.latency_ms
+    row.warnings = list(a.warnings)
+    if a.status == ST_FAILED:
+        row.reason = a.reason
+        if a.reason is not None:
+            row.warnings = [a.reason]
+        return row
+    if a.status == ST_REFUSED:
+        row.reason = PROVIDER_REFUSED
         if PROVIDER_REFUSED not in row.warnings:
             row.warnings.append(PROVIDER_REFUSED)
-        return row, None
-    if res.status in (SCHEMA_INVALID, NON_LETTER_FIRST_TOKEN):
-        row.status = ST_SCHEMA_INVALID if res.status == SCHEMA_INVALID else ST_NON_LETTER
-        row.reason = res.status.upper()
-        return row, None
-    if res.scoring_mode == MODE_FIRST_TOKEN and res.first_token is not None:
-        row.incomplete_letters = list(res.first_token.incomplete_letters)
-        if res.first_token.p is None:  # a letter missing from the returned logprobs: no exact normaliser
-            return _unusable(row, INCOMPLETE_LETTERS), None
-        letters = res.first_token.p
-        raw = letters["C"] + letters["D"]
-    elif res.scoring_mode == MODE_STRUCTURED and res.structured is not None:
-        # verbal confidences: stored as given, P_present is their normalised C + D share (never a token probability)
-        letters = {x: res.structured.verbal_confidence.get(x, 0.0) for x in LETTERS}
-        total = sum(letters.values())
-        row.p_a, row.p_b, row.p_c, row.p_d = (letters[x] for x in LETTERS)
+        return row
+    if a.status in (ST_SCHEMA_INVALID, ST_NON_LETTER):
+        row.reason = a.reason
+        return row
+    row.incomplete_letters = list(a.incomplete_letters)
+    row.p_a, row.p_b, row.p_c, row.p_d = a.p_a, a.p_b, a.p_c, a.p_d
+    letters = [a.p_a, a.p_b, a.p_c, a.p_d]
+    if a.scoring_mode == MODE_FIRST_TOKEN:
+        if any(p is None for p in letters):  # a letter missing from the logprobs: no exact normaliser
+            return _unusable(row, INCOMPLETE_LETTERS)
+        assert a.p_c is not None and a.p_d is not None
+        raw = a.p_c + a.p_d
+    elif a.scoring_mode == MODE_STRUCTURED and None not in letters:
+        total = sum(p for p in letters if p is not None)
         if total <= 0:
-            return _unusable(row, NO_CONFIDENCE), None
-        raw = (letters["C"] + letters["D"]) / total
+            return _unusable(row, NO_CONFIDENCE)
+        assert a.p_c is not None and a.p_d is not None
+        raw = (a.p_c + a.p_d) / total  # the normalised C + D share of the verbal confidences
     else:
         row.status, row.reason = ST_FAILED, UNEXPECTED_FAILURE
-        return row, None
-    row.p_a, row.p_b, row.p_c, row.p_d = (letters[x] for x in LETTERS)
+        return row
     row.raw_p_present = raw
-    key = (
-        res.scoring_mode,
-        res.provider,
-        res.model_id,
-        item.prompt_id,
-        settings.vlm.image_max_side,
-        IMAGE_SOURCE_ORIGINAL,
+    assert a.scoring_mode is not None and a.provider is not None and a.model_id is not None
+    calibrated = calibration.calibrate(
+        calibration_key(settings, item.role, a.scoring_mode, a.provider, a.model_id), raw
     )
-    calibrated = calibration.calibrate(key, raw)
     if calibrated is None:
         row.warnings.append(CALIBRATION_MISSING)
-        return _unusable(row, CALIBRATION_MISSING), None
+        return _unusable(row, CALIBRATION_MISSING)
     row.p_present = calibrated
     if item.kind == KIND_KEYWORD:
         row.verified = calibrated >= settings.keyword_p_min
-    return row, None
+    return row
 
 
 def _unusable(row: CallRow, reason: str) -> CallRow:
     """An answer that cannot be turned into a calibrated probability: unadjudicated, never guessed, not asked again (the
-    same answer would come back)."""
+    same answer would come back; the stored raw answer is read again when a calibration for its mode exists)."""
     row.status, row.reason, row.retryable = ST_UNADJUDICATED, reason, False
     return row
 
@@ -421,7 +569,8 @@ class StageSummary:
     n_queued: int
     stopped: str | None  # why the stage stopped before the last chunk, else None
     chunks_not_run: int
-    warnings: dict[str, int]  # stage warning code -> number of requests
+    warnings: dict[str, int]  # stage warning code -> number of rows of the chunks written in this run
+    n_asked: int = 0  # requests handed to the client in this run (answers found in the store are not asked)
 
     def status_counts(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
@@ -443,21 +592,16 @@ def run_adjudication(
     *,
     client: VlmClient | None = None,
 ) -> StageSummary:
-    """Ask the queue, chunk by chunk, and commit each chunk. Returns a summary; a stop (spent budget, refused key, backend
-    down) ends the run cleanly after recording the requests of the current chunk as unadjudicated, and the chunks after it
-    are not run (a resume runs them)."""
+    """Ask the queue, chunk by chunk, and commit each chunk as a view of the answer store. Every wave of requests is
+    stored as soon as it returns; a request whose answer is stored is never asked again, whatever changed in S6, the
+    calibration or the limits. A stop (spent budget, refused key, backend down, a configuration error) ends the run
+    cleanly after storing what the current wave answered and recording the rest of the chunk as unadjudicated; the chunks
+    after it are not run (a resume runs them)."""
     calibration = load_calibration(store, settings.calibration_artifact)
     for role in (SCORER, KEYWORD_SCORER):
         r = settings.vlm.roles[role]
         backend = settings.vlm.backends[r.backend]
-        key = (
-            r.mode,
-            backend.provider,
-            backend.model_id,
-            r.prompt_id,
-            settings.vlm.image_max_side,
-            IMAGE_SOURCE_ORIGINAL,
-        )
+        key = calibration_key(settings, role, r.mode, backend.provider, backend.model_id)
         if not calibration.has(key):
             raise CalibrationError(
                 f"vlm calibration: no entry for role {role!r} {key!r}; a calibration never transfers between modes, "
@@ -467,30 +611,77 @@ def run_adjudication(
     tables, routing_digest = inputs.routing()
     queue = build_queue(settings, tables)
     chunks = [queue[i : i + settings.chunk_requests] for i in range(0, len(queue), settings.chunk_requests)]
+    answers = AnswerStore(store)
+    wave_size = max(
+        1, sum(b.max_concurrency for b in settings.vlm.backends.values())
+    )  # the client's pool width
     own_client = client is None
     active = client if client is not None else VlmClient(settings.vlm, store)
     results: list[ChunkResult] = []
     warnings: dict[str, int] = defaultdict(int)
+    infos: dict[tuple[str, int], ConceptInfo] = {}
     stopped: str | None = None
+    n_asked = 0
     try:
         for index, items in enumerate(chunks):
             shard = shard_id_for("vlm", str(index))
-            digest = digest_parts(routing_digest, str(index), *(i.call_id for i in items))
+            for i in items:
+                if (i.concept_source_id, i.concept_ordinal) not in infos:
+                    infos[(i.concept_source_id, i.concept_ordinal)] = inputs.concept(
+                        i.concept_source_id, i.concept_ordinal
+                    )
+            keys = {
+                i.call_id: ask_key_of(settings, i, infos[(i.concept_source_id, i.concept_ordinal)])
+                for i in items
+            }
+            digest = digest_parts(
+                routing_digest,
+                str(index),
+                *(
+                    f"{i.call_id}|{keys[i.call_id]}|{infos[(i.concept_source_id, i.concept_ordinal)].folder}"
+                    for i in items
+                ),
+            )
             verdict = store.resume_check(STAGE, shard, shash, digest)
-            carried: dict[str, CallRow] = {}
             status = "done"
-            todo = items
             if verdict.done and verdict.state is not None:
                 kept = [row_of(r) for r in _read_rows(store, verdict.state)]
                 if not any(r.retryable for r in kept):
                     results.append(ChunkResult(shard, "resumed", len(items), _count(kept)))
                     continue
-                carried = {r.call_id: r for r in kept if not r.retryable}
-                todo = [i for i in items if i.call_id not in carried]
                 status = "retried"
-            rows, stop = _ask(store, settings, inputs, active, todo, calibration, warnings)
-            by_id = {**carried, **{r.call_id: r for r in rows}}
-            final = [by_id[i.call_id] for i in items]
+            answers.load()
+            rows: dict[str, CallRow] = {}
+            todo: list[QueueItem] = []
+            for i in items:
+                stored = answers.get(keys[i.call_id])
+                if stored is None:
+                    todo.append(i)
+                else:
+                    rows[i.call_id] = row_from_answer(
+                        i,
+                        infos[(i.concept_source_id, i.concept_ordinal)].folder,
+                        stored,
+                        settings,
+                        calibration,
+                    )
+            asked, stop, n = _ask_in_waves(
+                store, settings, inputs, active, answers, todo, keys, infos, wave_size
+            )
+            n_asked += n
+            for i in todo:
+                row = asked[i.call_id]
+                rows[i.call_id] = (
+                    row_from_answer(
+                        i, infos[(i.concept_source_id, i.concept_ordinal)].folder, row, settings, calibration
+                    )
+                    if isinstance(row, Answer)
+                    else row
+                )
+            final = [rows[i.call_id] for i in items]
+            for final_row in final:
+                for w in final_row.warnings:
+                    warnings[w] += 1  # every warning of a row is counted in the stage report
             with store.shard_writer(STAGE, shard, shash, digest) as writer:
                 writer.write_parquet(CALLS_FILE, calls_table(final, shash))
             results.append(ChunkResult(shard, status, len(items), _count(final)))
@@ -500,7 +691,9 @@ def run_adjudication(
     finally:
         if own_client:
             active.close()
-    return StageSummary(shash, results, len(queue), stopped, len(chunks) - len(results), dict(warnings))
+    return StageSummary(
+        shash, results, len(queue), stopped, len(chunks) - len(results), dict(warnings), n_asked
+    )
 
 
 def _count(rows: list[CallRow]) -> dict[str, int]:
@@ -510,59 +703,83 @@ def _count(rows: list[CallRow]) -> dict[str, int]:
     return dict(out)
 
 
-def _ask(
+def _ask_in_waves(
     store: Storage,
     settings: StageSettings,
     inputs: StageInputs,
     client: VlmClient,
-    items: list[QueueItem],
-    calibration: Calibration,
-    warnings: dict[str, int],
-) -> tuple[list[CallRow], str | None]:
-    """Build the requests of `items` (original images read through the storage layer, concepts verbatim), run them
-    concurrently and map every outcome to a row. The stop reason is the first one met, or `BACKEND_DOWN` when nothing
-    reached the backend successfully and everything that was sent failed on the connection."""
-    from .types import VlmRequest
+    answers: AnswerStore,
+    todo: list[QueueItem],
+    keys: dict[str, str],
+    infos: dict[tuple[str, int], ConceptInfo],
+    wave_size: int,
+) -> tuple[dict[str, Any], str | None, int]:
+    """Ask `todo` in waves of the client's pool width, storing each wave's final answers before the next wave starts.
+    Returns, per call id, either the stored `Answer` or a retryable row; the stop reason; the number of
+    requests handed to the client. A request whose ask key repeats inside `todo` is asked once."""
+    leaders: dict[str, QueueItem] = {}
+    for i in todo:
+        leaders.setdefault(keys[i.call_id], i)
+    order = list(leaders.items())
+    by_key: dict[str, Result] = {}
+    stop: str | None = None
+    n_asked = 0
+    for start in range(0, len(order), wave_size):
+        if stop is not None:
+            break
+        wave = order[start : start + wave_size]
+        wave_results, stop, sent = _run_wave(store, settings, inputs, client, wave, infos)
+        n_asked += sent
+        answers.put([r.answer for r in wave_results.values() if r.answer is not None])
+        by_key.update(wave_results)
+    out: dict[str, Any] = {}
+    reason = None if stop is None else (PROVIDER_UNAVAILABLE if stop == BACKEND_DOWN else stop)
+    for i in todo:
+        folder = infos[(i.concept_source_id, i.concept_ordinal)].folder
+        res = by_key.get(keys[i.call_id])
+        if (
+            res is None
+        ):  # not asked: the stage stopped before this wave (or a duplicate of a request that was not asked)
+            assert reason is not None
+            out[i.call_id] = row_from_error(i, folder, Verdict(ST_UNADJUDICATED, reason, True), 0)
+        elif res.answer is not None:
+            stored = answers.get(keys[i.call_id])
+            out[i.call_id] = stored if stored is not None else res.answer
+        else:
+            assert res.verdict is not None
+            out[i.call_id] = row_from_error(i, folder, res.verdict, res.attempts_sent)
+    return out, stop, n_asked
 
-    words: dict[tuple[str, int], ConceptInfo] = {}
-    for i in items:
-        if (i.concept_source_id, i.concept_ordinal) not in words:
-            words[(i.concept_source_id, i.concept_ordinal)] = inputs.concept(
-                i.concept_source_id, i.concept_ordinal
-            )
-    paths = sorted({(i.source_id, i.relative_path) for i in items})
+
+def _run_wave(
+    store: Storage,
+    settings: StageSettings,
+    inputs: StageInputs,
+    client: VlmClient,
+    wave: list[tuple[str, QueueItem]],
+    infos: dict[tuple[str, int], ConceptInfo],
+) -> tuple[dict[str, Result], str | None, int]:
+    """Build the requests of one wave (the originals are read through the storage layer, read only, and only for this
+    wave), run them concurrently and map every outcome. The stop reason is the first one met, or `BACKEND_DOWN` when
+    nothing reached the backend successfully and everything sent failed on the connection."""
+    paths = sorted({(i.source_id, i.relative_path) for _, i in wave})
 
     def fetch(p: tuple[str, str]) -> tuple[bytes | None, str | None]:
         try:
             return inputs.read_image(*p), None
-        except (
-            Exception
-        ) as exc:  # an unreadable original is that request's recorded failure, never a stage stop
+        except Exception as exc:  # a failed read is that request's retryable failure, never a stage stop
             return None, type(exc).__name__
 
     images = dict(zip(paths, store.map_reads(fetch, paths), strict=True))
-    rows: dict[str, CallRow] = {}
+    out: dict[str, Result] = {}
     requests: list[VlmRequest] = []
-    sendable: list[QueueItem] = []
-    for i in items:
-        data, problem = images[(i.source_id, i.relative_path)]
-        info = words[(i.concept_source_id, i.concept_ordinal)]
+    sendable: list[tuple[str, QueueItem]] = []
+    for key, i in wave:
+        data, _problem = images[(i.source_id, i.relative_path)]
         if data is None:
-            row = _failed_row(i, info.folder, IMAGE_UNREADABLE)
-            row.warnings = [IMAGE_UNREADABLE]
-            rows[i.call_id] = row
-            warnings[IMAGE_UNREADABLE] += 1
+            out[key] = Result(None, Verdict(ST_UNADJUDICATED, IMAGE_READ_FAILED, True), 0)
             continue
-        role = settings.vlm.roles[i.role]
-        structured = role.mode == MODE_STRUCTURED
-        if i.kind == KIND_KEYWORD:
-            assert i.keyword_index is not None
-            kw = info.text.keywords[i.keyword_index]
-            prompt = keyword_prompt(info.text, kw, structured=structured)
-            fallback = None if structured else keyword_prompt(info.text, kw, structured=True)
-        else:
-            prompt = concept_prompt(info.text, structured=structured)
-            fallback = None if structured else concept_prompt(info.text, structured=True)
+        prompt, fallback = prompts_of(settings, i, infos[(i.concept_source_id, i.concept_ordinal)])
         requests.append(
             VlmRequest(
                 request_id=i.call_id,
@@ -573,48 +790,23 @@ def _ask(
                 fallback_prompt_text=fallback,
             )
         )
-        sendable.append(i)
+        sendable.append((key, i))
     outcomes = client.run(requests) if requests else []
     stop: str | None = None
     sent = answered = connection_failures = 0
-    for i, out in zip(sendable, outcomes, strict=True):
-        row, verdict = row_from_outcome(
-            i, words[(i.concept_source_id, i.concept_ordinal)].folder, out, settings, calibration
-        )
-        rows[i.call_id] = row
-        for w in row.warnings:
-            warnings[w] += 1  # every warning of a row is counted in the stage report
-        if verdict is not None and verdict.stop is not None and stop is None:
-            stop = verdict.stop
-        if out.sent:
+    for (key, _i), out_i in zip(sendable, outcomes, strict=True):
+        result = result_of(key, out_i)
+        out[key] = result
+        if result.verdict is not None and result.verdict.stop is not None and stop is None:
+            stop = result.verdict.stop
+        if out_i.sent:
             sent += 1
-            if out.result is not None:
+            if out_i.result is not None:
                 answered += 1
-            elif isinstance(out.error, ProviderUnavailable | TransportError) and not isinstance(
-                out.error, QuotaExhausted
+            elif isinstance(out_i.error, ProviderUnavailable | TransportError) and not isinstance(
+                out_i.error, QuotaExhausted
             ):
                 connection_failures += 1
     if stop is None and sent > 0 and answered == 0 and connection_failures == sent:
         stop = BACKEND_DOWN
-    return [rows[i.call_id] for i in items], stop
-
-
-def _failed_row(item: QueueItem, folder: str, reason: str) -> CallRow:
-    return CallRow(
-        call_id=item.call_id,
-        cluster_id=item.cluster_id,
-        content_id=item.content_id,
-        source_id=item.source_id,
-        relative_path=item.relative_path,
-        request_kind=item.kind,
-        concept_source_id=item.concept_source_id,
-        concept_ordinal=item.concept_ordinal,
-        concept_folder=folder,
-        keyword_index=item.keyword_index,
-        priority=item.priority,
-        prompt_id=item.prompt_id,
-        status=ST_FAILED,
-        retryable=False,
-        attempts_sent=0,
-        reason=reason,
-    )
+    return out, stop, len(requests)

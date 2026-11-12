@@ -1,6 +1,6 @@
 """The calibration of the S7 verifier probability: a fitted artifact (`vlm_calibration.v0`, contracts/schemas) that maps the
-raw `P_present` of one answer to a calibrated probability, per (scoring mode, provider, model, prompt id,
-`vlm.image_max_side`, image source). A calibration never transfers between modes, models, prompts or image sizes
+raw `P_present` of one answer to a calibrated probability, per (scoring mode, provider, model id, model revision,
+prompt id, `vlm.image_max_side`, image source). A calibration never transfers between modes, models, prompts or image sizes
 (VLM_VERIFIER_RULES 3, 6 and 7; docs/stages/S7-vlm.md), so the key is exact and a missing entry is `None`, never a
 neighbour's. The `fit` mode (T-022b) writes the file; nothing here fits anything or thresholds at 0.5."""
 
@@ -21,9 +21,17 @@ IMAGE_SOURCE_ORIGINAL = (
     "original"  # protocol-bound: S7 sends the original image, prepared by `vlm.image_max_side`
 )
 METHODS = ("platt", "isotonic")  # protocol-bound: the maps the artifact format carries
-KEY_FIELDS = ("scoring_mode", "provider", "model_id", "prompt_id", "image_max_side", "image_source")
+KEY_FIELDS = (
+    "scoring_mode",
+    "provider",
+    "model_id",
+    "model_revision",
+    "prompt_id",
+    "image_max_side",
+    "image_source",
+)
 
-Key = tuple[str, str, str, str, int | None, str]
+Key = tuple[str, str, str, str | None, str, int | None, str]
 
 
 class CalibrationError(VlmConfigError):
@@ -105,10 +113,14 @@ def _entry(raw: Any, where: str) -> Entry:
     for f in ("scoring_mode", "provider", "model_id", "prompt_id", "image_source"):
         if not isinstance(key_raw[f], str) or not key_raw[f]:
             raise CalibrationError(f"{where}: key.{f} must be a non-empty text")
+    revision = key_raw["model_revision"]
+    if revision is not None and (not isinstance(revision, str) or not revision):
+        raise CalibrationError(f"{where}: key.model_revision must be null or a non-empty text")
     key: Key = (
         key_raw["scoring_mode"],
         key_raw["provider"],
         key_raw["model_id"],
+        revision,
         key_raw["prompt_id"],
         side,
         key_raw["image_source"],

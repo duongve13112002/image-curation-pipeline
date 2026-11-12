@@ -17,28 +17,39 @@ import pytest
 from PIL import Image
 from s7s_helpers import (
     CAL_NAME,
+    OK,
+    RAW,
     S7Inputs,
+    by_id,
+    calls,
     prompts_of,
     s7s_calibration_doc,
     s7s_config,
     s7s_row,
     s7s_write_calibration,
+    settings_for,
+    uncertain,
 )
 
-from curation.router.tables import RoutingRow
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 from curation.vlm import (
     BudgetExhausted,
+    CapabilityMismatch,
+    CredentialError,
     ImageError,
+    ImageTransportUnsupported,
     LedgerError,
+    MalformedResponse,
     Outcome,
     ProviderRejected,
     ProviderUnavailable,
     QuotaExhausted,
     TransportError,
+    UnexpectedFailure,
     VlmClient,
     VlmConfigError,
+    VlmError,
     VlmRequest,
 )
 from curation.vlm.stage import (
@@ -53,43 +64,6 @@ from curation.vlm.stage_settings import StageSettings
 from curation.vlm.stage_tables import STAGE
 from doubles import STRUCTURED_OK, Double, Received, Reply, openai_reply
 from vlm_helpers import FOUR, image_bytes
-
-OK = lambda r: Reply(200, openai_reply(FOUR))  # noqa: E731  (raw P_present = 0.7 + 0.15)
-RAW = 0.85
-
-
-def uncertain(n: int, *, start: int = 0, ordinal: int = 0) -> list[RoutingRow]:
-    """`n` uncertain clusters with strictly decreasing priority, so the queue order is c00, c01, ..."""
-    return [s7s_row(f"c{start + i:02d}", "uncertain", 0.9 - 0.01 * i, ordinal=ordinal) for i in range(n)]
-
-
-def settings_for(
-    root: Path,
-    store: Storage,
-    d: Double,
-    *,
-    budget: int = 100,
-    calibrate: bool = True,
-    over: dict[str, Any] | None = None,
-) -> StageSettings:
-    s = StageSettings.from_config(s7s_config(root, urls={"main": d.url}, budget=budget, over=over), root)
-    if calibrate:
-        s7s_write_calibration(store, s7s_calibration_doc(s))
-    return s
-
-
-def calls(store: Storage) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    i = 0
-    while (state := store.read_state(STAGE, shard_id_for("vlm", str(i)))) is not None:
-        key = next(f.key for f in state.files if f.key.endswith("vlm_calls.parquet"))
-        out += store.read_table(state, key).to_pylist()
-        i += 1
-    return out
-
-
-def by_id(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {r["cluster_id"] + "/" + r["request_kind"] + str(r["keyword_index"]): r for r in rows}
 
 
 def test_s7s_every_request_is_asked_and_recorded_with_a_calibrated_probability(
@@ -148,6 +122,8 @@ def test_s7s_the_original_image_is_prepared_by_vlm_image_max_side(
     s = settings_for(root, posix_store, d, over={"vlm.image_max_side": side})
     original = image_bytes((64, 32), "PNG")
     run_adjudication(posix_store, s, S7Inputs(uncertain(1), {"c00.png": original}))
+    (row,) = calls(posix_store)  # the calibration key holds the size: the row is calibrated for every value
+    assert row["status"] == "ok" and row["p_present"] == pytest.approx(RAW)
     url = d.received[0].json["messages"][0]["content"][0]["image_url"]["url"]
     sent = base64.b64decode(url.split(",", 1)[1])
     if side is None or side >= 64:
@@ -267,6 +243,14 @@ def test_s7s_the_partial_band_asks_each_keyword_with_the_keyword_prompt_and_mark
     assert all('Concept: "red | blue". Two colours.' in t for t in texts)
     over = settings_for(root, posix_store, d, over={"vlm.keyword_verification.p_min": 0.3})
     assert over.keyword_p_min == 0.3
+    # the limit is inclusive: a keyword answer exactly at `p_min` is verified (the stored raw answer is re-read, no call)
+    asked = d.count
+    exact = settings_for(
+        root, posix_store, d, calibrate=False, over={"vlm.keyword_verification.p_min": blue["p_present"]}
+    )
+    run_adjudication(posix_store, exact, S7Inputs([row]))
+    assert d.count == asked
+    assert by_id(calls(posix_store))["c00/keyword1"]["verified"] is True
 
 
 # ---- order, concurrency, exclusions -----------------------------------------------------------------------------------------
@@ -500,22 +484,33 @@ def test_s7s_a_backend_that_is_down_after_its_retries_stops_the_stage(
     }
 
 
-def test_s7s_an_unreadable_original_is_that_requests_failure_only(
+def test_s7s_a_failed_read_is_retryable_and_an_undecodable_image_is_final(
     root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
+    """F8: a read that failed (no call was spent) is asked again on a resume; bytes no decoder opens are final."""
     d = make_double(OK)
     s = settings_for(root, posix_store, d)
     rows_in = uncertain(3)
-    # c01 has no file at all, c02 has bytes no decoder opens: both are that request's failure, c00 is asked
+    # c01 has no file at all (a failed read), c02 has bytes no decoder opens (final)
     inputs = S7Inputs(rows_in, {"c00.png": image_bytes(), "c02.png": b"not an image"})
     summary = run_adjudication(posix_store, s, inputs)
     got = by_id(calls(posix_store))
     assert summary.stopped is None and got["c00/ownNone"]["status"] == "ok"
-    for cid in ("c01", "c02"):
-        row = got[f"{cid}/ownNone"]
-        assert (row["status"], row["reason"], row["retryable"]) == ("failed", "IMAGE_UNREADABLE", False)
-        assert row["attempts_sent"] == 0 and row["p_present"] is None
-    assert d.count == 1 and summary.warnings["IMAGE_UNREADABLE"] == 2
+    read = got["c01/ownNone"]
+    assert (read["status"], read["reason"], read["retryable"]) == ("unadjudicated", "IMAGE_READ_FAILED", True)
+    bad = got["c02/ownNone"]
+    assert (bad["status"], bad["reason"], bad["retryable"]) == ("failed", "IMAGE_UNDECODABLE", False)
+    assert read["attempts_sent"] == bad["attempts_sent"] == 0 and read["p_present"] is None
+    assert (
+        d.count == 1
+        and summary.warnings["IMAGE_READ_FAILED"] == 1
+        and summary.warnings["IMAGE_UNDECODABLE"] == 1
+    )
+    inputs.images["c01.png"] = image_bytes()  # the storage error is gone
+    again = run_adjudication(posix_store, s, inputs)
+    final = by_id(calls(posix_store))
+    assert d.count == 2 and again.n_asked == 1  # only the failed read is asked; the other two are not
+    assert final["c01/ownNone"]["status"] == "ok" and final["c02/ownNone"]["reason"] == "IMAGE_UNDECODABLE"
 
 
 @pytest.mark.parametrize(
@@ -539,8 +534,15 @@ def test_s7s_an_unreadable_original_is_that_requests_failure_only(
             ("unadjudicated", "PROVIDER_UNAVAILABLE", True, None),
         ),
         (TransportError("connect", "refused"), ("unadjudicated", "PROVIDER_UNAVAILABLE", True, None)),
-        (ImageError("x"), ("failed", "IMAGE_UNREADABLE", False, None)),
+        (ImageError("x"), ("failed", "IMAGE_UNDECODABLE", False, None)),
         (RuntimeError("bug"), ("failed", "UNEXPECTED_FAILURE", False, None)),
+        (CapabilityMismatch("x"), ("unadjudicated", "CAPABILITY_MISMATCH", True, "CAPABILITY_MISMATCH")),
+        (CredentialError("x"), ("unadjudicated", "CLIENT_CONFIG", True, "CLIENT_CONFIG")),
+        (ImageTransportUnsupported("x"), ("unadjudicated", "CLIENT_CONFIG", True, "CLIENT_CONFIG")),
+        (VlmConfigError("x"), ("unadjudicated", "CLIENT_CONFIG", True, "CLIENT_CONFIG")),
+        (MalformedResponse("x"), ("failed", "MALFORMED_RESPONSE", False, None)),
+        (UnexpectedFailure("x"), ("failed", "UNEXPECTED_FAILURE", False, None)),
+        (VlmError("x"), ("failed", "CLIENT_ERROR", False, None)),
     ],
 )
 def test_s7s_every_error_class_has_one_recorded_verdict(error: Exception, verdict: tuple[Any, ...]) -> None:

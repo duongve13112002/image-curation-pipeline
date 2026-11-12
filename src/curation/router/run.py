@@ -22,9 +22,10 @@ import pyarrow.compute as pc
 
 from curation.dedup.stagehash import library_versions
 from curation.storage import Storage
+from curation.storage.keys import shard_id_for
 
 from .artifact import canonical
-from .bands import GENERAL_ONLY, PARTIAL, Evidence, assign_band, present_by_score, priority
+from .bands import GENERAL_ONLY, PARTIAL, UNCERTAIN, Evidence, assign_band, present_by_score, priority
 from .calibrator import Calibrator, load_calibrator
 from .errors import RouterInputError
 from .inputs import RouterInputs, check_health, digest_parts, free_shard_id, route_shard_id
@@ -44,8 +45,10 @@ from .tables import (
     routing_table,
 )
 
-CODE_VERSION = "router.v1"  # bump when a table layout or a rule changes: it enters every stage hash
+CODE_VERSION = "router.v2"  # bump when a table layout or a rule changes: it enters every stage hash
 RELATIONS_ABSENT = "RELATIONS_ABSENT"  # protocol-bound: stage warning code (contracts/README.md, Warnings)
+REPRESENTATIVE_UNROUTED = "REPRESENTATIVE_UNROUTED"  # protocol-bound: a representative no score shard claimed
+ORPHAN_SOURCE = "*"  # protocol-bound: the index `source_id` of the shard of unrouted representatives
 # protocol-bound: `concept_relations.relation` values that remove a candidate (parent-child and related, S6 doc)
 DROPPING_RELATIONS = ("parent", "child", "related")
 
@@ -77,6 +80,9 @@ class RouterSummary:
     stage_hash: str
     shards: list[ShardResult]
     warnings: list[str]
+    unrouted: list[str] = field(
+        default_factory=list
+    )  # cluster ids no score shard claimed: routed `uncertain`
 
     def band_counts(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
@@ -165,6 +171,16 @@ def run_router(
         reps_by_source[row["source_id"]].append(row)
     related = {sid: relations(sid) for sid in folder_sources} if relations is not None else {}
     warnings = [RELATIONS_ABSENT] if relations is None and folder_sources else []
+    # the relations of a source decide which candidates are dropped, so they are an input of that source's shards
+    rel_digest = {
+        sid: digest_parts(
+            "relations.v1",
+            sid,
+            "absent" if relations is None else "present",
+            *sorted(",".join(str(o) for o in sorted(pair)) for pair in related.get(sid, set())),
+        )
+        for sid in folder_sources
+    }
 
     jobs: list[
         tuple[str, str | None, str, str]
@@ -173,7 +189,12 @@ def run_router(
         if src.mode == FOLDER:
             for shard in inputs.score_shards(src.id):
                 jobs.append(
-                    (src.id, shard, route_shard_id(src.id, shard), digest_parts(base_digest, src.id, shard))
+                    (
+                        src.id,
+                        shard,
+                        route_shard_id(src.id, shard),
+                        digest_parts(base_digest, src.id, shard, rel_digest[src.id]),
+                    )
                 )
         else:
             jobs.append((src.id, None, free_shard_id(src.id), digest_parts(base_digest, src.id, "free")))
@@ -184,7 +205,7 @@ def run_router(
         if verdict.done:
             return ShardResult(shard_id, sid, "resumed")
         if s3_shard is None:
-            rows = [free_row(r) for r in reps_by_source.get(sid, [])]
+            rows = [free_row(settings, ctxs, r) for r in reps_by_source.get(sid, [])]
         else:
             assert cal is not None
             rows = route_shard(
@@ -202,8 +223,56 @@ def run_router(
 
     with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(jobs) or 1))) as pool:
         results = list(pool.map(work, jobs))
+    unrouted = unrouted_representatives(store, reps, jobs)
+    if unrouted:
+        results.append(route_orphans(store, settings, ctxs, shash, base_digest, unrouted, jobs))
+        warnings.append(REPRESENTATIVE_UNROUTED)
     write_index(store, shash, jobs)
-    return RouterSummary(shash, results, warnings)
+    return RouterSummary(shash, results, warnings, [r["cluster_id"] for r in unrouted])
+
+
+def unrouted_representatives(
+    store: Storage, reps: pa.Table, jobs: list[tuple[str, str | None, str, str]]
+) -> list[dict[str, Any]]:
+    """The representatives no committed routing shard holds (R-001: a cluster never vanishes silently)."""
+    from curation.concepts.inputs import read_listed_table
+
+    routed: set[str] = set()
+    for _, _, shard_id, _ in jobs:
+        state = store.read_state(STAGE, shard_id)
+        if state is None:
+            raise RouterInputError(f"routing shard {shard_id} has no committed state after the run")
+        table = read_listed_table(store, state, ROUTING_FILE, columns=["cluster_id"])
+        routed.update(table["cluster_id"].to_pylist())
+    return [r for r in reps.to_pylist() if r["cluster_id"] not in routed]
+
+
+def route_orphans(
+    store: Storage,
+    settings: RouterSettings,
+    ctxs: dict[str, SourceCtx],
+    shash: str,
+    base_digest: str,
+    unrouted: list[dict[str, Any]],
+    jobs: list[tuple[str, str | None, str, str]],
+) -> ShardResult:
+    """Route the representatives no score shard claimed as `uncertain` with no own concept (no evidence is never `absent`),
+    keeping the folder concepts of their members as candidates, in a shard of their own that the index lists."""
+    shard_id = shard_id_for("route-orphans")
+    digest = digest_parts(base_digest, "orphans", *sorted(r["cluster_id"] for r in unrouted))
+    jobs.append((ORPHAN_SOURCE, None, shard_id, digest))
+    if store.resume_check(STAGE, shard_id, shash, digest).done:
+        return ShardResult(shard_id, ORPHAN_SOURCE, "resumed")
+    rows = [no_evidence_row(settings, ctxs, r, UNCERTAIN) for r in unrouted]
+    counts: dict[str, int] = defaultdict(int)
+    for row in rows:
+        counts[row.band] += 1
+    with store.shard_writer(STAGE, shard_id, shash, digest) as writer:
+        writer.write_parquet(ROUTING_FILE, routing_table(rows, shash))
+        writer.write_bytes(
+            REPORT_FILE, json.dumps({"counts": counts, "source_id": ORPHAN_SOURCE}, sort_keys=True).encode()
+        )
+    return ShardResult(shard_id, ORPHAN_SOURCE, "done", dict(counts))
 
 
 def write_index(store: Storage, shash: str, jobs: list[tuple[str, str | None, str, str]]) -> None:
@@ -243,20 +312,33 @@ def read_routing(store: Storage) -> tuple[list[pa.Table], str]:
     return tables, digest_parts(index_state.stage_hash, index_state.attempt_id)
 
 
-def free_row(rep: dict[str, Any]) -> RoutingRow:
-    """A free-style source: general filters only, no concept, never queued for the VLM."""
+def free_row(settings: RouterSettings, ctxs: dict[str, SourceCtx], rep: dict[str, Any]) -> RoutingRow:
+    """A cluster whose representative is a free-style image: general filters only, no own concept. When a member sits in a
+    folder-mode folder, that folder is a candidate concept of the cluster (R-005: the folders of every member), so the
+    cluster is `uncertain` with those candidates and S7 asks them; without any, it is `general_only` and never queued."""
+    return no_evidence_row(settings, ctxs, rep, GENERAL_ONLY)
+
+
+def no_evidence_row(
+    settings: RouterSettings, ctxs: dict[str, SourceCtx], rep: dict[str, Any], band_without_candidates: str
+) -> RoutingRow:
+    found: dict[tuple[str, int], dict[str, Any]] = {}
+    _add_member_candidates(found, ctxs, rep["members"], None, None, {}, lambda _o: False)
+    candidates = _sorted_candidates(found)
+    band = UNCERTAIN if candidates else band_without_candidates
     return RoutingRow(
         cluster_id=rep["cluster_id"],
         content_id=rep["content_id"],
         source_id=rep["source_id"],
         relative_path=rep["relative_path"],
-        band=GENERAL_ONLY,
-        priority=None,
+        band=band,
+        priority=priority(settings, None) if band == UNCERTAIN else None,
         concept_ordinal=None,
         n_keywords=None,
         p_present=None,
         proto_cos_own=None,
         folder_review=False,
+        candidates=candidates,
     )
 
 
@@ -435,8 +517,24 @@ def _candidates(
                 "p_present": pv,
                 "via": VIA_TOPK,
             }
-    own_key = (source_id, p.ordinal)
-    for member in p.rep["members"]:
+    _add_member_candidates(
+        found, ctxs, p.rep["members"], (source_id, p.ordinal), source_id, p.cand_p, dropped
+    )
+    return _sorted_candidates(found)
+
+
+def _add_member_candidates(
+    found: dict[tuple[str, int], dict[str, Any]],
+    ctxs: dict[str, SourceCtx],
+    members: list[dict[str, Any]],
+    own_key: tuple[str, int | None] | None,
+    source_id: str | None,
+    cand_p: dict[int, float],
+    dropped: Callable[[int], bool],
+) -> None:
+    """The folders of the cluster's members are candidate concepts (R-005). `source_id` is the representative's source when
+    it is a folder-mode source (then `cand_p` holds its probabilities and `dropped` its relations), else None."""
+    for member in members:
         mctx = ctxs.get(member["source_id"])
         if mctx is None:
             continue  # a free-style member has no concept
@@ -446,7 +544,8 @@ def _candidates(
         key = (member["source_id"], m_ord)
         if key == own_key:
             continue
-        if member["source_id"] == source_id and dropped(m_ord):
+        same = source_id is not None and member["source_id"] == source_id
+        if same and dropped(m_ord):
             continue
         if key in found:
             found[key]["via"] = VIA_BOTH
@@ -455,9 +554,12 @@ def _candidates(
                 "source_id": member["source_id"],
                 "concept_ordinal": m_ord,
                 "folder": member["folder"],
-                "p_present": p.cand_p.get(m_ord) if member["source_id"] == source_id else None,
+                "p_present": cand_p.get(m_ord) if same else None,
                 "via": VIA_MEMBER,
             }
+
+
+def _sorted_candidates(found: dict[tuple[str, int], dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(
         found.values(),
         key=lambda c: (

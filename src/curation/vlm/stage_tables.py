@@ -34,7 +34,16 @@ PROVIDER_REFUSED = "PROVIDER_REFUSED"
 PROVIDER_STOPPED = "PROVIDER_STOPPED"  # a refused key (401, 402, 403): the backend stopped for the run
 PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"  # retries of a transient failure were spent
 REQUEST_REJECTED = "REQUEST_REJECTED"  # a deterministic per-request rejection (400, 404, 413, 422, ...)
-IMAGE_UNREADABLE = "IMAGE_UNREADABLE"
+IMAGE_READ_FAILED = (
+    "IMAGE_READ_FAILED"  # the original could not be read (a storage error): no call was spent, retryable
+)
+IMAGE_UNDECODABLE = "IMAGE_UNDECODABLE"  # the client could not decode the bytes: final, stored
+CAPABILITY_MISMATCH = (
+    "CAPABILITY_MISMATCH"  # the backend gave less than the profile needs: fix the profile, retryable
+)
+CLIENT_CONFIG = "CLIENT_CONFIG"  # a client-side configuration or credential error: fix it, retryable
+MALFORMED_RESPONSE = "MALFORMED_RESPONSE"  # a malformed 2xx answer: final, stored
+CLIENT_ERROR = "CLIENT_ERROR"  # any other named client error: final, stored
 CALIBRATION_MISSING = "CALIBRATION_MISSING"
 INCOMPLETE_LETTERS = "INCOMPLETE_LETTERS"
 UNEXPECTED_FAILURE = "UNEXPECTED_FAILURE"

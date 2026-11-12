@@ -90,6 +90,12 @@ def test_s7s_free_style_unhealthy_and_conceptless_clusters_are_never_asked(root:
     assert queue(root, rows) == []
 
 
+def test_s7s_a_cluster_without_an_own_concept_still_asks_its_member_folder_candidates(root: Path) -> None:
+    """A free-style representative of a cluster with folder-mode members (R-005, S6 `no_evidence_row`)."""
+    rows = [s7s_row("f", "uncertain", 1.0, ordinal=None, candidates=[(1, None), (2, None)])]
+    assert kinds(queue(root, rows)) == [("f", "candidate", 1, None), ("f", "candidate", 2, None)]
+
+
 def test_s7s_call_ids_are_stable_and_distinguish_every_request(root: Path) -> None:
     rows = [
         s7s_row(

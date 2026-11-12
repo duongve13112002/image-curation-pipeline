@@ -39,6 +39,7 @@ def vlm_doc() -> dict[str, Any]:
         "scoring_mode": "score_first_token",
         "provider": "openai_compatible",
         "model_id": "m",
+        "model_revision": None,
         "prompt_id": "p",
         "image_max_side": None,
         "image_source": "original",
