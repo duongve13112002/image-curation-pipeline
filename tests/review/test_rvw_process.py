@@ -5,6 +5,7 @@ agent CLI."""
 from __future__ import annotations
 
 import contextlib
+import importlib
 import os
 import signal
 import subprocess
@@ -472,3 +473,146 @@ def test_a_flooded_standard_error_is_kept_to_the_bound_and_flagged_but_does_not_
     result = call(tmp_path, [sys.executable, "-c", code], max_capture_bytes=1000)
     assert result.outcome == EXIT and result.stdout == b"ok" and result.stdout_truncated is False
     assert result.stderr_truncated is True and len(result.stderr) == 1000
+
+
+# ---- native resources released at every failing step (review round 3, F5) ---------------------------------------------------
+
+
+def native_handles() -> int:
+    """Handles (Windows) or open file descriptors (Linux) of this process: what a leaking failure path would grow."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        k = ctypes.WinDLL("kernel32")
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        count = wintypes.DWORD()
+        assert k.GetProcessHandleCount(k.GetCurrentProcess(), ctypes.byref(count))
+        return int(count.value)
+    return len(os.listdir("/proc/self/fd"))
+
+
+class Faulty:
+    """TEST DOUBLE of kernel32: every call passes through to the real library, except the `nth` call of one function, which
+    fails (returns `failure`, a Win32 FALSE by default)."""
+
+    def __init__(self, real: Any, function: str, nth: int, failure: int = 0) -> None:
+        self._real, self._function, self._nth, self._failure, self._calls = real, function, nth, failure, 0
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._real, name)
+        if name != self._function:
+            return target
+
+        def call(*args: Any) -> Any:
+            self._calls += 1
+            return self._failure if self._calls == self._nth else target(*args)
+
+        return call
+
+
+def winjob_module() -> Any:
+    return importlib.import_module(
+        "curation.review.winjob"
+    )  # a Windows-only module: imported only by Windows tests
+
+
+# every acquisition of `Job.__init__` and `Job.spawn`, each failed in turn: the job, the three stream duplicates, the
+# attribute list (its second initialisation is the real one), the two attributes, the creation
+ACQUISITIONS = [
+    ("CreateJobObjectW", 1),
+    ("SetInformationJobObject", 1),
+    ("DuplicateHandle", 1),
+    ("DuplicateHandle", 2),
+    ("DuplicateHandle", 3),
+    ("InitializeProcThreadAttributeList", 2),
+    ("UpdateProcThreadAttribute", 1),
+    ("UpdateProcThreadAttribute", 2),
+    ("CreateProcessW", 1),
+]
+
+
+@pytest.mark.skipif(
+    not WINDOWS, reason="native Windows handles; the file-descriptor tests below run everywhere"
+)
+@pytest.mark.parametrize(("function", "nth"), ACQUISITIONS)
+def test_a_failure_at_any_native_acquisition_step_releases_everything_acquired_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, function: str, nth: int
+) -> None:
+    """Review round 3, F5: the stream duplicates were handed to the cleanup only after all three had succeeded, so a failure
+    of the second or third leaked the earlier ones (+1 and +2 handles per failed call)."""
+    winjob = winjob_module()
+    real = winjob._kernel32
+    monkeypatch.setattr(winjob, "_kernel32", lambda: Faulty(real(), function, nth))
+    call(tmp_path, SLEEP, timeout_s=5)  # warms up whatever the first call initialises
+    before = native_handles()
+    for _ in range(4):
+        result = call(tmp_path, SLEEP, timeout_s=5)
+        assert result.outcome == SPAWN_FAILED and result.pid is None
+    assert native_handles() == before
+
+
+@pytest.mark.skipif(not WINDOWS, reason="native Windows handles")
+def test_a_failure_after_the_process_was_created_closes_its_handles_and_the_job_ends_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Broken:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise OSError("injected after the creation")
+
+    winjob = winjob_module()
+    monkeypatch.setattr(winjob, "_WinChild", Broken)
+    call(tmp_path, SLEEP, timeout_s=5)
+    before = native_handles()
+    for _ in range(4):
+        result = call(tmp_path, SLEEP, timeout_s=5)
+        assert result.outcome == SPAWN_FAILED and "injected after the creation" in (result.error or "")
+    assert native_handles() == before
+
+
+@pytest.mark.skipif(not WINDOWS, reason="native Windows handles")
+def test_a_failed_look_at_the_child_while_closing_the_scope_does_not_keep_its_handle(tmp_path: Path) -> None:
+    winjob = winjob_module()
+
+    def cycle(faulty: bool) -> None:
+        job = winjob.Job()
+        with (
+            (tmp_path / "in").open("wb") as stdin,
+            (tmp_path / "out").open("wb") as out,
+            (tmp_path / "err").open("wb") as err,
+        ):
+            child = job.spawn(SLEEP, cwd=tmp_path, env=None, stdin=stdin, stdout=out, stderr=err)
+            if faulty:  # the wait inside `close` fails (WAIT_FAILED)
+                child._k = Faulty(child._k, "WaitForSingleObject", 1, failure=0xFFFFFFFF)
+            job.close()  # ends the sleeper: closing the last job handle kills it
+
+    cycle(False)
+    before = native_handles()
+    for _ in range(3):
+        cycle(True)
+    assert native_handles() == before
+
+
+def test_a_program_that_cannot_start_leaves_no_handle_or_descriptor_behind(tmp_path: Path) -> None:
+    call(tmp_path, [str(tmp_path / "no-such-program")], timeout_s=5, kill_wait_s=5)
+    before = native_handles()
+    for _ in range(4):
+        assert (
+            call(tmp_path, [str(tmp_path / "no-such-program")], timeout_s=5, kill_wait_s=5).outcome
+            == SPAWN_FAILED
+        )
+    assert native_handles() == before
+
+
+def test_an_output_file_that_cannot_be_opened_leaves_no_handle_or_descriptor_behind(tmp_path: Path) -> None:
+    """The input file and the scope were acquired before the output file failed: all of it is released."""
+    missing = tmp_path / "no-folder" / "out"
+    for _ in range(2):
+        with pytest.raises(OSError):
+            call(tmp_path, SLEEP, stdout_file=missing)
+    before = native_handles()
+    for _ in range(4):
+        with pytest.raises(OSError):
+            call(tmp_path, SLEEP, stdout_file=missing)
+    assert native_handles() == before

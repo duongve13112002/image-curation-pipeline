@@ -13,6 +13,7 @@ from __future__ import annotations
 import sys
 
 if sys.platform == "win32":
+    import contextlib
     import ctypes
     import math
     import msvcrt
@@ -223,8 +224,14 @@ if sys.platform == "win32":
                 self._k.TerminateProcess(self._h, JOB_KILL_EXIT_CODE)
 
         def close(self) -> None:
-            if self._h is not None:
-                self._look(0)  # keep the exit code of a child that ended
+            if self._h is None:
+                return
+            try:
+                with contextlib.suppress(OSError):
+                    self._look(
+                        0
+                    )  # keep the exit code of a child that ended; a failed look must not keep the handle open
+            finally:
                 self._k.CloseHandle(self._h)
                 self._h = None  # type: ignore[assignment]
 
@@ -256,8 +263,9 @@ if sys.platform == "win32":
             self._job: int | None = handle
             self._children: list[_WinChild] = []
 
-        def _inheritable(self, stream: IO[bytes]) -> int:
-            """A duplicate of the stream's OS handle that the child may inherit (the original stays non-inheritable)."""
+        def _inheritable(self, stream: IO[bytes], release: contextlib.ExitStack) -> int:
+            """A duplicate of the stream's OS handle that the child may inherit (the original stays non-inheritable). The
+            duplicate is registered with `release` the moment it exists, so a failure of any later step closes it."""
             source = msvcrt.get_osfhandle(stream.fileno())
             duplicate = wintypes.HANDLE()
             me = self._k.GetCurrentProcess()
@@ -265,7 +273,9 @@ if sys.platform == "win32":
                 me, source, me, ctypes.byref(duplicate), 0, True, DUPLICATE_SAME_ACCESS
             ):
                 raise OSError(f"DuplicateHandle failed (error {ctypes.get_last_error()})")
-            return int(duplicate.value or 0)
+            handle = int(duplicate.value or 0)
+            release.callback(self._k.CloseHandle, handle)
+            return handle
 
         def spawn(
             self,
@@ -286,10 +296,22 @@ if sys.platform == "win32":
             command = ctypes.create_unicode_buffer(subprocess.list2cmdline(list(argv)))
             environment = None if env is None else _environment_block(env)
             k = self._k
-            inherited: list[int] = []
-            attributes = None
-            try:
-                inherited = [self._inheritable(stream) for stream in (stdin, stdout, stderr)]
+            child: _WinChild | None = None
+            created = _ProcessInformation()
+            with (
+                contextlib.ExitStack() as release
+            ):  # every native resource is registered the moment it is acquired
+
+                def drop_unowned() -> None:
+                    """The handles of a created process that no `_WinChild` owns (the thread handle never is)."""
+                    if created.hThread:
+                        k.CloseHandle(created.hThread)
+                    if child is None and created.hProcess:
+                        k.CloseHandle(created.hProcess)
+
+                inherited: list[int] = []
+                for stream in (stdin, stdout, stderr):
+                    inherited.append(self._inheritable(stream, release))
                 size = ctypes.c_size_t(0)
                 k.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))  # asks for the size
                 attributes = ctypes.create_string_buffer(size.value)
@@ -297,54 +319,48 @@ if sys.platform == "win32":
                     raise OSError(
                         f"InitializeProcThreadAttributeList failed (error {ctypes.get_last_error()})"
                     )
-                try:
-                    jobs = (wintypes.HANDLE * 1)(self._job)
-                    if not k.UpdateProcThreadAttribute(
-                        attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, ctypes.sizeof(jobs), None, None
-                    ):
-                        raise ContainmentError(
-                            f"the job list attribute was refused (error {ctypes.get_last_error()}; it needs Windows 10 or newer)"
-                        )
-                    handles = (wintypes.HANDLE * len(inherited))(*inherited)
-                    if not k.UpdateProcThreadAttribute(
-                        attributes,
-                        0,
-                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                        handles,
-                        ctypes.sizeof(handles),
-                        None,
-                        None,
-                    ):
-                        raise OSError(f"UpdateProcThreadAttribute failed (error {ctypes.get_last_error()})")
-                    info = _StartupInfoEx()
-                    info.StartupInfo.cb = ctypes.sizeof(info)
-                    info.StartupInfo.dwFlags = STARTF_USESTDHANDLES
-                    info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError = (
-                        inherited
+                release.callback(k.DeleteProcThreadAttributeList, attributes)
+                jobs = (wintypes.HANDLE * 1)(self._job)
+                if not k.UpdateProcThreadAttribute(
+                    attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, ctypes.sizeof(jobs), None, None
+                ):
+                    raise ContainmentError(
+                        f"the job list attribute was refused (error {ctypes.get_last_error()}; it needs Windows 10 or newer)"
                     )
-                    info.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
-                    created = _ProcessInformation()
-                    if not k.CreateProcessW(
-                        None,
-                        command,
-                        None,
-                        None,
-                        True,
-                        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                        environment,
-                        str(cwd),
-                        ctypes.byref(info),
-                        ctypes.byref(created),
-                    ):
-                        raise ctypes.WinError(ctypes.get_last_error())
-                finally:
-                    k.DeleteProcThreadAttributeList(attributes)
-            finally:
-                for duplicate in inherited:
-                    k.CloseHandle(duplicate)
-            k.CloseHandle(created.hThread)
-            child = _WinChild(k, created.hProcess, int(created.dwProcessId), argv)
-            self._children.append(child)
+                handles = (wintypes.HANDLE * len(inherited))(*inherited)
+                if not k.UpdateProcThreadAttribute(
+                    attributes,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handles,
+                    ctypes.sizeof(handles),
+                    None,
+                    None,
+                ):
+                    raise OSError(f"UpdateProcThreadAttribute failed (error {ctypes.get_last_error()})")
+                info = _StartupInfoEx()
+                info.StartupInfo.cb = ctypes.sizeof(info)
+                info.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+                info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError = (
+                    inherited
+                )
+                info.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
+                release.callback(drop_unowned)  # before the call: it fills `created`, whatever happens next
+                if not k.CreateProcessW(
+                    None,
+                    command,
+                    None,
+                    None,
+                    True,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                    environment,
+                    str(cwd),
+                    ctypes.byref(info),
+                    ctypes.byref(created),
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                child = _WinChild(k, created.hProcess, int(created.dwProcessId), argv)
+                self._children.append(child)
             return child
 
         def active(self) -> int | None:
@@ -370,10 +386,15 @@ if sys.platform == "win32":
             if self._job is not None:
                 self._k.TerminateJobObject(self._job, JOB_KILL_EXIT_CODE)
 
-        def close(self) -> None:
+        def _close_job(self) -> None:
             if self._job is not None:  # closing the last handle ends whatever still runs in the job
-                self._k.CloseHandle(self._job)
-                self._job = None
-            for child in self._children:
-                child.close()
-            self._children.clear()
+                handle, self._job = self._job, None
+                self._k.CloseHandle(handle)
+
+        def close(self) -> None:
+            """Close the job, then every child handle; a failure of one step never skips the others."""
+            children, self._children = self._children, []
+            with contextlib.ExitStack() as release:
+                for child in children:
+                    release.callback(child.close)
+                release.callback(self._close_job)  # last registered, first run

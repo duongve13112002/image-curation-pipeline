@@ -751,6 +751,29 @@ def test_a_cmd_shim_that_gets_the_prompt_by_file_runs_and_its_arguments_arrive_w
     assert (root / "arg.txt").read_text(encoding="utf-8").strip().endswith("prompt.txt")
 
 
+# ---- review round 3: the scratch folder of a dead call ---------------------------------------------------------------------
+
+
+def test_the_scratch_folder_of_a_recovered_attempt_is_removed_and_no_other_is_touched(root: Path) -> None:
+    """The folder (sheet copy, prompt, captured output) is kept while a child may still run; once the next run has stopped
+    the recorded child nothing else would ever remove it."""
+    store, w = prepared(root, batch_size=2)
+    log = root / "c.log"
+    a = agents(root, {"A": provider("A", "ok", log, call_budget=5)})
+    started = {"provider": "A", "agent": "A", "config_hash": a.config_hash, "started_at": "x"}
+    writer = store.open_writer(f"{PREFIX}/dispatch/attempt-1-1-started.json")
+    writer.write(json.dumps(started).encode())
+    writer.commit()
+    dead = root / "work" / "run-a" / "1-1"
+    (dead / "tmp").mkdir(parents=True)
+    (dead / "stdout.txt").write_text("left behind", encoding="utf-8")
+    stranger = root / "work" / "run-a" / "9-9"
+    stranger.mkdir(parents=True)
+    report = go(store, w, root, {"A": provider("A", "ok", log, call_budget=5)})
+    assert report.recovered == ["attempt 1-1: unrecorded"] and report.answered == [1]
+    assert not dead.exists() and stranger.exists()
+
+
 # ---- start-up refusals and the cross-family report ------------------------------------------------------------------
 
 

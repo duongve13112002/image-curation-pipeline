@@ -186,7 +186,42 @@ Noticed, not done: the `Stubborn`-style tests prove failure handling with double
 
 Scratch: `.tmp/T-013c/` removed at handoff; PM-owned `cli_worker.py` processes are not mine.
 
-## Handoff (updated after Fix round 2)
+### Fix round 3 (QA of 2026-11-13 on `575bb38`: Codex F5 P2, Sonnet P3; review `.tmp/r013c/review.md` "## F5") — done, one attempt
+
+Root cause (F5): `Job.spawn` duplicated the three stream handles in one list comprehension and handed the finished list to the cleanup, so a failure of the second or third `DuplicateHandle` left the earlier duplicates open (+1 and +2 handles per failed call). The same shape was present at three more places the sweep found: (a) the handles `CreateProcessW` returned (`hProcess`, `hThread`) were closed only on the straight-line path, so a failure between the creation and the `_WinChild` hand-over leaked them; (b) `_WinChild.close` called `_look` before `CloseHandle`, so a failed look kept the process handle open, and `Job.close` stopped at the first failing child, skipping the rest and (order) the job handle; (c) the scratch folder of a dead call was never removed.
+
+Fix: every native resource is registered for release the moment it is acquired, through one `ExitStack` in `Job.spawn` (`_inheritable` registers each duplicate right after its `DuplicateHandle` succeeds, the attribute list is registered after its initialisation, the `PROCESS_INFORMATION` cleanup is registered BEFORE `CreateProcessW` fills it and closes whatever no `_WinChild` owns); `_WinChild.close` closes in a `finally` and a failed look is suppressed; `Job.close` runs every close through an `ExitStack` (job handle first); `run._recover` removes the scratch folder of a recovered attempt (the folder is kept only while a child may still run).
+
+Class sweep (acquired where -> released where -> failure at every later step):
+
+| Resource | Acquired | Released | Result |
+| --- | --- | --- | --- |
+| Job object handle | `Job.__init__` (`CreateJobObjectW`) | closed at once when `SetInformationJobObject` fails; else `Job.close` in `run_child`'s `finally` | held; tests `CreateJobObjectW-1`, `SetInformationJobObject-1` |
+| Stream duplicates (3) | `Job._inheritable` | `ExitStack` callback registered inside `_inheritable` | **gap fixed (F5)**; tests `DuplicateHandle-1..3` |
+| Attribute list (`InitializeProcThreadAttributeList`) | `Job.spawn` | `DeleteProcThreadAttributeList` registered after a successful initialisation; the buffer is Python memory | held; tests `InitializeProcThreadAttributeList-2`, both `UpdateProcThreadAttribute` positions; the delete is a contract call with no handle behind it, so no test can see a missing delete (stated, not provable by handle count) |
+| Process and thread handles of the child | `CreateProcessW` | thread handle: `drop_unowned` (registered before the call); process handle: owned by `_WinChild`, closed by `Job.close`, or by `drop_unowned` while no `_WinChild` owns it | **gap fixed**; tests `CreateProcessW-1`, `after_the_process_was_created` (the child itself is ended by the job) |
+| Child handle at close | `_WinChild.close` | `finally: CloseHandle`; `Job.close` closes every child through an `ExitStack` | **gap fixed**; test `failed_look` |
+| Input and output files | `run_child` `ExitStack` (`enter_context` per `open`) | `ExitStack`, whatever fails later | held; tests `cannot_be_opened`, `cannot_start` (handles on Windows, descriptors on Linux) |
+| POSIX session and group | `_Group.spawn` (the child's own session, created by `setsid` in the child) | `_Group.kill` in `_teardown`, also on any exception after the spawn | held, except one stated gap: between `Popen` returning and the store of the group id there is no statement; only an asynchronous exception in the main thread can land there, and the runner's pool runs calls in worker threads that never receive `KeyboardInterrupt`; not fixed, nothing to test |
+| `taskkill` helper process | `_taskkill` (`subprocess.run`, bounded, captured pipes closed by `run`) | by `run` | held |
+| Output spool files and the job folder | `_attempt` (`mkdir`, files written by the child) | `finally: rmtree` unless `keep_job`; **`_recover` now removes the kept folder** once the recorded child is stopped | **gap fixed**; test `scratch_folder_of_a_recovered_attempt`. A folder that `rmtree(ignore_errors=True)` cannot remove (a file held by a process outside the scope) stays; stated |
+| Identity probe handle (`OpenProcess`) | `_windows_start` | `finally: CloseHandle` | held |
+
+Failing on `575bb38`, passing now (scratch copy of the committed sources with the new tests): 5 failed (`DuplicateHandle-2`, `DuplicateHandle-3`, `after_the_process_was_created`, `failed_look`, `scratch_folder_of_a_recovered_attempt`); the other injected positions already held and now guard against regression. Handle counts are compared after a warm-up call, strictly equal after four failed calls (Windows `GetProcessHandleCount`; descriptors in `/proc/self/fd` on Linux for the two platform-neutral tests, which run in CI only).
+
+Mutants (one at a time on a scratch copy, the two test files, `-x`): P0 sanity; P1 stream duplicate not registered (`CreateProcessW-1` and the duplicate positions fail); P2 created-process cleanup not registered; P3 thread handle leaked; P4 process handle leaked when no child owns it; P5 failed look keeps the handle; P6 child handles not closed with the scope; P7 scratch folder of a recovered attempt kept: all 8 killed, each by the test named for it.
+
+Checks on the final bytes: see the Results line appended below. `tests/decision` not run (no module it imports changed; the review package imports it, not the reverse). No profile key changed; no audit row changes (no new setting or literal); `kill_wait_s` and `max_capture_bytes` rows unchanged.
+
+Residuals unchanged from round 2 except: the work folder of a call whose scope could not be ended stays until the next run recovers it (then removed).
+
+Noticed, not done: nothing new.
+
+Results (round 3, final bytes): `ruff check`, `ruff format --check`, `eol_check`, `mypy` (host and `--platform linux`) and the profile schema drift check are clean. `tests/review` + `test_t012p3_profile.py` + `test_t013c_profile.py` through `test_slot.py`, `-n 2`, run once: 357 passed, 3 skipped. `not_run`: Linux fd and process-group paths (CI only), real agent CLIs, GPU.
+
+## Handoff (updated after Fix round 3)
+
+- **Fix round 3:** F5 (stream duplicates leaked on a partial failure) and the class sweep gaps (created-process handles, close ordering, scratch folder of a recovered attempt) fixed in one attempt; delta re-review should cover `winjob.py` (`spawn`, `close`), `run.py` `_recover` and the new tests; Linux paths run in CI only.
 
 - **Fix round 2:** F1 (creation inside the job), F2 (whole-output framing, bounded capture), S1 (shim injection) and the P3 items fixed in one attempt; checks in "Fix round 2" green; delta re-review should cover `winjob.py`, `process.py`, `answer.py`, `run.py` and their tests; Linux paths run in CI only.
 
@@ -217,3 +252,15 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `... 2 more lines`
 - last changed files: `worktree t013c\.tmp\T-013c\mutants.py`; `worktree t013c\tests\review\test_rvw_process.py`; `worktree t013c\docs\stages\S8-policy.md`; `worktree t013c\tasks\active\T-013c-agent-review-stage.md`; `worktree t013c\prompts\README.md`; `worktree t013c\docs\implementation-notes.md`; `worktree t013c\docs\execution.md`; `worktree t013c\.tmp\T-013c\probe_fix1.py`; `worktree t013c\tests\review\test_rvw_run.py`; `worktree t013c\src\curation\review\run.py`
 - last assistant text: Updating the docs for the new behaviour (S8 stage doc, execution, implementation notes, prompt README).
+
+## AUTO PROGRESS [t013c-dev] 2026-11-13T05:12:56+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (worktree t013c):
+  - `## t013c`
+  - `M src/curation/review/run.py`
+  - `M src/curation/review/winjob.py`
+  - `M tasks/active/T-013c-agent-review-stage.md`
+  - `M tests/review/test_rvw_process.py`
+  - `M tests/review/test_rvw_run.py`
+- last changed files: `worktree t013c\.tmp\T-013c\swap3.py`; `worktree t013c\.tmp\T-013c\round3.txt`; `worktree t013c\.tmp\T-013c\mutants.py`; `worktree t013c\.tmp\T-013c\mkold.py`; `worktree t013c\.tmp\T-013c\insert.py`; `worktree t013c\.tmp\T-013c\new_run_tests2.txt`; `worktree t013c\tests\review\test_rvw_process.py`; `worktree t013c\.tmp\T-013c\append.py`; `worktree t013c\.tmp\T-013c\new_process_tests2.txt`; `worktree t013c\src\curation\review\run.py`
+- last assistant text: Starting the F5 fix in 'winjob.py': every native resource is registered for release the moment it is acquired.

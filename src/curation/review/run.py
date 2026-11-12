@@ -291,6 +291,9 @@ class _Runner:
         self._write_done(
             a.number, a.k, {"outcome": INTERRUPTED, "child": status, "at": self.now().isoformat()}
         )
+        # the scratch folder of the dead call (a sheet copy, the prompt, the captured output) was kept for this recovery
+        # and nothing else would ever remove it; the child is gone, so it is released now
+        shutil.rmtree(self.ags.work_dir / self.run_id / f"{a.number}-{a.k}", ignore_errors=True)
         self.report.recovered.append(f"attempt {a.number}-{a.k}: {status}")
 
     # ---- records -------------------------------------------------------------------------------------------------
