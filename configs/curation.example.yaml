@@ -513,7 +513,7 @@ review:                                  # R-034, decision 72: batches reviewed 
   agents:                                # T-013c, `review-run` mode: agent CLI jobs on the exported batches. EXAMPLE VALUES, live behaviour of the commands not_run (PM decision pending user review); no account, key or secret path belongs here
     prompt_id: review_batch_v0           # prompts/review_batch_v0.md; recorded in every verdict
     work_dir: .tmp/review-jobs           # local scratch of one job, inside the project (a copy of the sheet and the prompt)
-    max_capture_bytes: 1048576           # bound of the stdout and stderr kept per attempt (example value)
+    max_capture_bytes: 1048576           # bound of the stdout and stderr kept per attempt; a stdout that passes it ends the call (`output_limit`) and is never read as an answer; stderr is kept to the bound and flagged (example value)
     kill_wait_s: 10                      # how long a stopped job's process tree may take to be gone (example value)
     providers:                           # order = dispatch priority; a provider takes no batch whose exclude_agents names its agent or an alias (R-007)
       claude_example:
@@ -531,7 +531,7 @@ review:                                  # R-034, decision 72: batches reviewed 
       agy_example:
         agent: agy_example
         annotator_aliases: []
-        command: [agy, -p, "{prompt}", --model, "{model}", --output-format, json]
+        command: [agy, -p, "{prompt}", --model, "{model}", --output-format, json]  # {prompt} is dataset text on the command line: the runner refuses it when `agy` resolves to a .cmd/.bat shim (Windows runs those through cmd.exe); use `stdin: prompt` or {prompt_file} there
         stdin: none
         answer_key: null
         model: gemini-3.8-flash-high

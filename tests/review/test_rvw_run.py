@@ -4,6 +4,7 @@ real agent CLI, network or GPU is touched."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -263,6 +264,9 @@ def test_the_prompt_can_come_by_standard_input(root: Path) -> None:
         ("truncated", "malformed_json"),
         ("two_answers", "ambiguous_answer"),
         ("dup_key", "duplicate_key"),
+        # review round 2, F2: an unfinished structure after a complete answer, or an array wrapper after prose
+        ("open_tail", "ambiguous_answer"),
+        ("array_wrapped", "ambiguous_answer"),
     ],
 )
 def test_a_failed_answer_is_retried_then_reported_and_no_verdict_is_written(
@@ -531,9 +535,14 @@ def double_command(mode: str, log: Path, pids: Path | None = None, who: str = "A
 
 
 def end_by_pid(pid: int) -> None:
-    """Cleanup of a process of the double that the test knows by PID only: the runner's own identity-checked kill."""
+    """Cleanup of a process of the double that the test knows by PID only (identity-checked, that one process or group)."""
     created = own_start(pid)
-    if created is not None:
+    if created is None:
+        return
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)  # `TerminateProcess` of exactly that PID
+    else:
         process.kill_tree(pid, created, 10)
 
 
@@ -655,6 +664,91 @@ def test_property_a_value_put_into_a_command_is_never_expanded_again(
     values_.update({"prompt": prompt + inject, "model": model, "sheet": sheet})
     argv = expand_command(["tool", "{prompt}", "--m={model}", "{sheet}:{prompt_file}"], values_)
     assert argv == ["tool", prompt + inject, f"--m={model}", f"{sheet}:<prompt_file>"]
+
+
+# ---- review round 2: bounded output (F2), command lines through a shim (S1), the temp folders (P3) ------------------------
+
+
+@pytest.mark.parametrize("capture", [3000])
+def test_a_standard_output_longer_than_the_bound_is_never_read_as_an_answer(root: Path, capture: int) -> None:
+    """A complete answer, a long gap, a conflicting answer past the bound: the kept prefix is one complete object, and used
+    to be taken as the answer while the second one was cut off unseen."""
+    store, w = prepared(root, batch_size=2)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": provider("A", "padded_two_answers", log)}, max_capture_bytes=capture)
+    assert report.answered == [] and report.not_run == {}
+    assert report.failed[1] in (
+        "output_truncated",
+        "output_limit",
+    )  # the call is ended at the bound or has already exited
+    assert numbered(store, PREFIX, VERDICT_FILE) == {}
+
+
+def test_a_cli_that_floods_standard_output_is_stopped_at_the_bound_and_fails_the_try(root: Path) -> None:
+    store, w = prepared(root, batch_size=2)
+    log = root / "c.log"
+    started = time.monotonic()
+    report = go(store, w, root, {"A": provider("A", "flood", log)}, max_capture_bytes=100000)
+    assert report.failed == {1: "output_limit"} and report.answered == []
+    assert time.monotonic() - started < 60  # not the 60 s timeout of the provider
+    done = [a.done for a in load_attempts(store, PREFIX).values()]
+    assert [d["outcome"] for d in done if d] == ["output_limit"]
+    assert all(d["gone"] is True and d["stdout_truncated"] is True for d in done if d)
+
+
+def test_the_child_gets_its_own_temp_folders_inside_the_job_folder(root: Path) -> None:
+    """Review round 2 (P3): nothing proved that TEMP, TMP and TMPDIR are redirected."""
+    store, w = prepared(root, batch_size=2)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": provider("A", "env", log)})
+    assert report.answered == [1]
+    line = next(entry for entry in called(log) if entry.startswith("ENV "))
+    seen = line.removeprefix("ENV ").split("|")
+    assert len(seen) == 3 and len(set(seen)) == 1 and seen[0] != ""
+    assert Path(seen[0]).parts[-4:] == ("work", "run-a", "1-1", "tmp")
+    assert os.path.normcase(seen[0]) != os.path.normcase(os.environ.get("TEMP", os.environ.get("TMPDIR", "")))
+
+
+def shim(root: Path, body: str) -> Path:
+    """TEST DOUBLE of an npm-style launcher shim: a `.cmd` script (executable bit set for the POSIX run of the same test)."""
+    path = root / "agent-shim.cmd"
+    path.write_text(body, encoding="utf-8", newline="\r\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_the_prompt_on_the_command_line_of_a_cmd_shim_is_refused_before_anything_runs(root: Path) -> None:
+    """Review round 2, S1: a description `x" & echo pwned> INJECTED.txt & rem "` ran a command through cmd.exe."""
+    store, w = prepared(root)
+    path = shim(root, "@echo off\r\necho started> started.txt\r\n")
+    with pytest.raises(ReviewRunError, match=r"providers\.A\.command.*cmd\.exe.*prompt"):
+        go(store, w, root, {"A": provider("A", "ok", root / "c.log", command=[str(path), "-p", "{prompt}"])})
+    assert not (root / "started.txt").exists() and not (root / "work").exists()
+
+
+def test_a_value_with_a_cmd_metacharacter_fails_the_try_without_starting_a_shim(root: Path) -> None:
+    store, w = prepared(root)
+    path = shim(root, "@echo off\r\necho started> started.txt\r\n")
+    hostile = 'x" & echo pwned> INJECTED.txt & rem "'
+    command = [str(path), "--model", "{model}", "{prompt_file}"]
+    report = go(store, w, root, {"A": provider("A", "ok", root / "c.log", command=command, model=hostile)})
+    assert report.failed == {1: "unsafe_argument", 2: "unsafe_argument"} and report.answered == []
+    assert not list(root.rglob("started.txt")) and not list(root.rglob("INJECTED.txt"))
+    done = [a.done for a in load_attempts(store, PREFIX).values()]
+    assert {d["outcome"] for d in done if d} == {"unsafe_argument"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a .cmd script runs through cmd.exe on Windows only")
+def test_a_cmd_shim_that_gets_the_prompt_by_file_runs_and_its_arguments_arrive_whole(root: Path) -> None:
+    store, w = prepared(root, batch_size=2)
+    path = shim(root, '@echo off\r\necho %~1> "%~dp0arg.txt"\r\necho not json\r\n')
+    report = go(
+        store, w, root, {"A": provider("A", "ok", root / "c.log", command=[str(path), "{prompt_file}"])}
+    )
+    assert report.failed == {
+        1: "no_json"
+    }  # the shim ran and printed text: the answer check, not the launch, failed
+    assert (root / "arg.txt").read_text(encoding="utf-8").strip().endswith("prompt.txt")
 
 
 # ---- start-up refusals and the cross-family report ------------------------------------------------------------------

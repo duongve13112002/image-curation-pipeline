@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from process_doubles import Refusing, Stubborn
+from process_doubles import Recording, Refusing, Stubborn
 
 import curation.review.process as process
 from curation.review.process import (
@@ -95,9 +95,14 @@ def gone_within(pid: int, seconds: float = 10.0) -> bool:
 
 
 def end_by_pid(pid: int) -> None:
-    """Test cleanup of a process the test knows by PID only (and has just seen run): by the runner's own identity-checked kill."""
+    """Test cleanup of a process the test knows by PID only (and has just seen run): identity-checked, that one process or group."""
     created = own_start(pid)
-    if created is not None:
+    if created is None:
+        return
+    if WINDOWS:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)  # `TerminateProcess` of exactly that PID
+    else:
         kill_tree(pid, created, 10)
 
 
@@ -338,12 +343,15 @@ def test_a_descendant_that_survives_a_failed_kill_is_not_gone_even_when_the_root
 def test_a_scope_that_refuses_the_child_means_the_child_does_not_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen: list[int] = []
-    real = process.open_container
-    monkeypatch.setattr(process, "open_container", lambda: Refusing(real(), seen))
-    result = call(tmp_path, SLEEP)
+    seen: list[Any] = []
+    monkeypatch.setattr(process, "open_container", lambda: Refusing(seen))
+    marker = tmp_path / "ran"
+    result = call(tmp_path, [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"])
     assert result.outcome == SPAWN_FAILED and result.error and "refused on purpose" in result.error
-    assert len(seen) == 1 and gone_within(seen[0])  # the child that was started is ended, not left running
+    assert (
+        len(seen) == 1
+    )  # the creation was asked once and refused: nothing exists that could be left running
+    assert not marker.exists()
 
 
 def test_a_program_that_cannot_start_is_an_outcome_not_a_crash(tmp_path: Path) -> None:
@@ -360,3 +368,107 @@ def test_standard_input_comes_from_the_given_file(tmp_path: Path) -> None:
         kill_wait_s=5,
     )
     assert result.stdout == b"HELLO"
+
+
+# ---- creation inside the scope, bounded output (review round 2) -------------------------------------------------------------
+
+# a launcher that dies at the first instant after `CreateProcessW` has returned, before the creating function returns: the
+# real `CreateProcessW` is wrapped, the child's PID is written to argv[1], and the launcher exits at once
+CREATION_DEATH = (
+    "import os, sys\n"
+    "from pathlib import Path\n"
+    "from curation.review import winjob\n"
+    "from curation.review.process import run_child\n"
+    "real = winjob._kernel32\n"
+    "class Wrapped:\n"
+    "    def __init__(self, k):\n"
+    "        self._k = k\n"
+    "    def __getattr__(self, name):\n"
+    "        return getattr(self._k, name)\n"
+    "    def CreateProcessW(self, *args):\n"
+    "        ok = self._k.CreateProcessW(*args)\n"
+    "        Path(sys.argv[1]).write_text(str(args[-1]._obj.dwProcessId))\n"
+    "        os._exit(0)\n"
+    "winjob._kernel32 = lambda: Wrapped(real())\n"
+    "root = Path(sys.argv[2])\n"
+    "run_child([sys.executable, '-c', 'import time; time.sleep(120)'], cwd=root, env=None, stdin_file=None,\n"
+    "          stdout_file=root / 'o', stderr_file=root / 'e', timeout_s=120, kill_wait_s=10, max_capture_bytes=10)\n"
+)
+
+
+@pytest.mark.skipif(not WINDOWS, reason="the Windows job object; the POSIX equivalent is stated in N170")
+def test_a_launcher_that_dies_right_after_the_child_is_created_leaves_no_child(tmp_path: Path) -> None:
+    """Review round 2, F1: the child used to exist (suspended) outside the job until it was assigned to it."""
+    pidfile = tmp_path / "child"
+    launcher = subprocess.Popen(
+        [sys.executable, "-c", CREATION_DEATH, str(pidfile), str(tmp_path)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
+    )
+    child = 0
+    try:
+        launcher.wait(timeout=60)
+        child = int(wait_for(pidfile))
+        assert gone_within(child)  # the venv launcher shim of the child and the interpreter behind it
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait(timeout=30)
+        if child:
+            end_by_pid(child)
+
+
+def test_an_interrupt_right_after_the_child_exists_still_ends_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 2 (Sonnet P3): a `KeyboardInterrupt` between the creation and the first wait must not leave the child."""
+    pids: list[int] = []
+    real = process.open_container
+    holder: list[Recording] = []
+
+    def recording() -> Container:
+        holder.append(Recording(real(), pids))
+        return holder[-1]
+
+    def interrupted(pid: int) -> float | None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(process, "open_container", recording)
+    monkeypatch.setattr(process, "own_start", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        call(tmp_path, SLEEP)
+    assert len(pids) == 1 and gone_within(pids[0])
+
+
+def test_output_over_the_bound_is_flagged_and_exactly_the_bound_is_not(tmp_path: Path) -> None:
+    code = "import sys; sys.stdout.write('x' * int(sys.argv[1])); sys.stderr.write('y' * int(sys.argv[1]))"
+    over = call(tmp_path, [sys.executable, "-c", code, "101"], max_capture_bytes=100)
+    assert over.outcome == EXIT and over.stdout == b"x" * 100 and over.stderr == b"y" * 100
+    assert over.stdout_truncated is True and over.stderr_truncated is True
+    exact = call(tmp_path, [sys.executable, "-c", code, "100"], max_capture_bytes=100)
+    assert exact.stdout == b"x" * 100 and exact.stdout_truncated is False and exact.stderr_truncated is False
+
+
+def test_a_child_that_floods_standard_output_is_ended_when_the_file_passes_the_bound(tmp_path: Path) -> None:
+    flood = (
+        "import sys, time\n"
+        "end = time.monotonic() + 100\n"  # the child ends by itself within 100 seconds
+        "while time.monotonic() < end:\n"
+        "    sys.stdout.write('x' * 8192)\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(0.005)\n"
+    )
+    result = call(tmp_path, [sys.executable, "-c", flood], max_capture_bytes=1000, timeout_s=60)
+    assert result.outcome == process.OUTPUT_LIMIT and result.gone is True
+    assert result.stdout_truncated is True and len(result.stdout) == 1000
+    assert (
+        tmp_path / "out"
+    ).stat().st_size < 5_000_000  # stopped at the next look, not left to run until the timeout
+
+
+def test_a_flooded_standard_error_is_kept_to_the_bound_and_flagged_but_does_not_end_the_call(
+    tmp_path: Path,
+) -> None:
+    code = "import sys; sys.stderr.write('e' * 5000); sys.stdout.write('ok')"
+    result = call(tmp_path, [sys.executable, "-c", code], max_capture_bytes=1000)
+    assert result.outcome == EXIT and result.stdout == b"ok" and result.stdout_truncated is False
+    assert result.stderr_truncated is True and len(result.stderr) == 1000

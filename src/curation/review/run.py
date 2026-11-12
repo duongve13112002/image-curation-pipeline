@@ -68,6 +68,18 @@ PROVIDER_STOPPED = (
     "provider_stopped"  # `not_run`: the providers left for the batch were stopped by a failed teardown
 )
 BUDGET_SPENT = "budget_spent"
+OUTPUT_TRUNCATED = (
+    "output_truncated"  # `done.outcome`: the CLI wrote more than `max_capture_bytes` to standard output
+)
+UNSAFE_ARGUMENT = "unsafe_argument"  # `done.outcome`: a value for a `.cmd`/`.bat` command line holds a cmd.exe metacharacter
+SHELL_SCRIPTS = (
+    ".cmd",
+    ".bat",
+)  # protocol-bound: what Windows runs through `cmd.exe` (its quoting is not Python's)
+CMD_METACHARACTERS = '"&|<>^%!\r\n\0'  # protocol-bound: characters `cmd.exe` interprets inside a command line
+DATA_PLACEHOLDER = (
+    "prompt"  # the placeholder whose value is dataset text (keywords and descriptions, any language)
+)
 FAILED_AFTER_RETRIES = "failed_after_retries"
 CANCELLED_RUN = "cancelled"
 CROSS_FAMILY_CHECK_PENDING = "cross_family_check_pending"
@@ -75,6 +87,10 @@ CROSS_FAMILY_CHECK_PENDING = "cross_family_check_pending"
 
 class ReviewRunError(Exception):
     """The runner cannot go on and says why (a damaged record, a missing executable, a child that will not stop)."""
+
+
+class UnsafeArgument(ValueError):
+    """A value that goes onto the command line of a `.cmd`/`.bat` script holds a character `cmd.exe` would interpret."""
 
 
 @dataclass(slots=True)
@@ -152,6 +168,11 @@ def expand_command(command: Sequence[str], values: Mapping[str, str]) -> list[st
     return [_TOKEN.sub(lambda m: values[m.group(1)], element) for element in command]
 
 
+def placeholders_of(command: Sequence[str]) -> set[str]:
+    """The names of the placeholders a command template uses."""
+    return {m.group(1) for element in command for m in _TOKEN.finditer(element)}
+
+
 class _Runner:
     def __init__(
         self,
@@ -168,7 +189,6 @@ class _Runner:
         self.prefix = review_prefix(run_id)
         self.book = TagBook(inputs.concept_keywords(), dsettings.compare)
         self.project_root = project_root
-        self.lock = threading.Lock()
         self.report = RunReport()
         self.exe: dict[str, str] = {}
         schema_name = f"{ags.verdict_schema}.schema.json"
@@ -187,7 +207,7 @@ class _Runner:
                 f"review.agents.prompt_id: cannot read {prompt_path.as_posix()} ({exc})"
             ) from exc
         self.prompt_sha = sha256(self.template.encode("utf-8")).hexdigest()
-        # state of the dispatch; touched by the scheduling thread only, except the counters the attempts bump under the lock
+        # state of the dispatch; touched by the scheduling thread only (the attempts in the pool never write it)
         self.batches: dict[int, _Batch] = {}
         self.pending: list[int] = []
         self.cross_family: list[
@@ -211,6 +231,14 @@ class _Runner:
             if found is None:
                 raise ReviewRunError(
                     f"review.agents.providers.{p.name}.command: executable {p.command[0]!r} is not on PATH"
+                )
+            if Path(found).suffix.lower() in SHELL_SCRIPTS and DATA_PLACEHOLDER in placeholders_of(p.command):
+                # a `.cmd`/`.bat` runs through cmd.exe, which does not read the quoting Python writes: dataset text on the
+                # command line would be interpreted as commands (review round 2, S1)
+                raise ReviewRunError(
+                    f"review.agents.providers.{p.name}.command: {found!r} is a .cmd/.bat script, which Windows runs through "
+                    f"cmd.exe, and the command puts {{{DATA_PLACEHOLDER}}} (dataset text) on its command line; give the "
+                    "prompt by `stdin: prompt` or by {prompt_file}, or name the real executable instead of the shim"
                 )
             self.exe[p.name] = found
 
@@ -352,6 +380,15 @@ class _Runner:
     # ---- one call --------------------------------------------------------------------------------------------------
     def _argv(self, p: ProviderSettings, values: Mapping[str, str]) -> list[str]:
         """The provider's command expanded (`expand_command`), its executable resolved on PATH."""
+        if Path(self.exe[p.name]).suffix.lower() in SHELL_SCRIPTS:
+            for name in sorted(
+                placeholders_of(p.command)
+            ):  # cmd.exe would read these as commands, not as text
+                bad = sorted({c for c in values[name] if c in CMD_METACHARACTERS})
+                if bad:
+                    raise UnsafeArgument(
+                        f"{{{name}}} holds {bad!r}, which cmd.exe interprets on a .cmd/.bat command line"
+                    )
         argv = expand_command(p.command, values)
         argv[0] = self.exe[p.name]
         return argv
@@ -377,17 +414,23 @@ class _Runner:
             sheet.write_bytes(self.store.backend.read(sheet_key))
             prompt_file = job / "prompt.txt"
             prompt_file.write_text(self._prompt(batch, sheet), encoding="utf-8")
-            argv = self._argv(
-                p,
-                {
-                    "prompt": prompt_file.read_text(encoding="utf-8"),
-                    "prompt_file": str(prompt_file),
-                    "sheet": str(sheet),
-                    "model": p.model,
-                    "effort": p.effort or "",
-                    "work_dir": str(job),
-                },
-            )
+            try:
+                argv = self._argv(
+                    p,
+                    {
+                        "prompt": prompt_file.read_text(encoding="utf-8"),
+                        "prompt_file": str(prompt_file),
+                        "sheet": str(sheet),
+                        "model": p.model,
+                        "effort": p.effort or "",
+                        "work_dir": str(job),
+                    },
+                )
+            except UnsafeArgument as exc:  # nothing was started: a failed try, deterministic, never a crash
+                self._write_done(
+                    n, k, {"outcome": UNSAFE_ARGUMENT, "detail": str(exc)[:300], "at": self.now().isoformat()}
+                )
+                return "failed", UNSAFE_ARGUMENT
             tmp = str(job / "tmp")  # a child cannot fill the global temp folder
             env = {**os.environ, "TMPDIR": tmp, "TEMP": tmp, "TMP": tmp}
             t0 = time.monotonic()
@@ -418,6 +461,8 @@ class _Runner:
                 "seconds": round(time.monotonic() - t0, 3),
                 "tree_stopped": result.tree_stopped,
                 "gone": result.gone,
+                "stdout_truncated": result.stdout_truncated,
+                "stderr_truncated": result.stderr_truncated,
                 "detail": detail,
                 "stderr": result.stderr.decode(
                     "utf-8", errors="replace"
@@ -465,6 +510,10 @@ class _Runner:
             return result.outcome, "" if result.error is None else result.error
         if result.returncode != 0:
             return "nonzero_exit", f"exit code {result.returncode}"
+        if result.stdout_truncated:
+            # more than `max_capture_bytes` of output: what was kept may be a complete-looking prefix of a longer, conflicting
+            # text, so nothing is read from it (review round 2, F2)
+            return OUTPUT_TRUNCATED, f"standard output is longer than {self.ags.max_capture_bytes} bytes"
         n = batch.number
         try:
             answer = pick(result.stdout, p.answer_key, self.validator)

@@ -7,12 +7,13 @@ own small copy of spawn, identity check and tree end. The platform mechanisms an
 [N170](../../../docs/note/N170-process-tree-ownership-job-objects-and-process-groups.md).
 
 Ownership scope. Windows: one job object per call with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no breakaway flag; the child
-is created suspended, assigned to the job and only then resumed, so it cannot start a descendant outside the job; when the
-launcher dies, the OS closes the job handle and ends every process in it. POSIX: the child starts its own session (its process
-group id is its PID); the runner sweeps the group with SIGKILL before it reaps the child, so the group id cannot have been
-reused, and checks that no live member remains. What neither covers (a POSIX launcher that dies abruptly, a descendant that
-leaves the tree) is a residual the runner states: after a call, `gone` is True only when the root is reaped AND the scope holds
-no live process; anything else is False and the caller must not close the call as done.
+is created INSIDE the job (the job is in the creation call's process attribute list, so no instant exists in which it runs or
+exists outside the job); when the launcher dies at any moment, the OS closes the job handle and ends every process in it.
+POSIX: the child starts its own session between `fork` and `exec` (its process group id is its PID); the runner sweeps the
+group with SIGKILL before it reaps the child, so the group id cannot have been reused, and checks that no live member remains.
+What neither covers (a POSIX launcher that dies abruptly, a descendant that leaves the tree) is a residual the runner states:
+after a call, `gone` is True only when the root is reaped AND the scope holds no live process; anything else is False and the
+caller must not close the call as done.
 
 A recorded child of an earlier run is stopped only while the process with its PID still has the creation time recorded for it;
 anything else is not ours and is left alone. Windows and Linux share the logic; macOS is not a supported platform."""
@@ -30,7 +31,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol
 
 # safety-bound: a recorded creation time and a re-read one are the same process when they differ by less than this. The
 # platforms round differently (Linux clock ticks and `btime`, Windows FILETIME), and a reused PID must also have been created
@@ -41,11 +42,12 @@ WINDOWS_EPOCH_OFFSET_100NS = (
 )
 STILL_ACTIVE = 259  # protocol-bound: `GetExitCodeProcess` of a running process
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000  # protocol-bound: Win32 access right
-EXIT, TIMEOUT, SPAWN_FAILED, CANCELLED = (
+EXIT, TIMEOUT, SPAWN_FAILED, CANCELLED, OUTPUT_LIMIT = (
     "exit",
     "timeout",
     "spawn_failed",
     "cancelled",
+    "output_limit",
 )  # `ChildResult.outcome`
 CANCEL_POLL_S = (
     0.25  # safety-bound: how often a waiting job looks at the cancel request (it never delays a normal exit)
@@ -172,14 +174,34 @@ def is_same_process(pid: int, created: float | None) -> bool:
 # ---- the ownership scope of one call ----------------------------------------------------------------------------------------
 
 
+class Child(Protocol):
+    """The part of `subprocess.Popen` the runner uses on the root process of a call."""
+
+    pid: int
+    returncode: int | None
+
+    def poll(self) -> int | None: ...
+
+    def wait(self, timeout: float | None = None) -> int: ...
+
+    def kill(self) -> None: ...
+
+
 class Container(Protocol):
-    """The scope that holds every process of one call. `alive()` is True while any process of the scope runs (the root
+    """The scope that holds every process of one call, from the instant the root exists (`spawn` creates the root inside
+    the scope: no instant exists in which it runs unowned). `alive()` is True while any process of the scope runs (the root
     included); it answers True when it cannot tell (fail closed)."""
 
-    creationflags: int
-    new_session: bool
-
-    def adopt(self, proc: subprocess.Popen[bytes]) -> None: ...
+    def spawn(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str] | None,
+        stdin: IO[bytes],
+        stdout: IO[bytes],
+        stderr: IO[bytes],
+    ) -> Child: ...
 
     def alive(self) -> bool: ...
 
@@ -220,16 +242,34 @@ def _group_members(pgid: int) -> list[int]:
 
 
 class _Group:
-    """POSIX: the child's own session; its process group id is its PID."""
-
-    creationflags = 0
-    new_session = True
+    """POSIX: the child's own session; its process group id is its PID. The session is created by the child itself between
+    `fork` and `exec` (`start_new_session`), so the group exists from the child's first instruction and its id is known the
+    moment `Popen` returns; the only thing the launcher can still lose is its own life (stated residual, N170)."""
 
     def __init__(self) -> None:
         self._pgid: int | None = None
 
-    def adopt(self, proc: subprocess.Popen[bytes]) -> None:
+    def spawn(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str] | None,
+        stdin: IO[bytes],
+        stdout: IO[bytes],
+        stderr: IO[bytes],
+    ) -> Child:
+        proc = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=None if env is None else dict(env),
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
         self._pgid = proc.pid
+        return proc
 
     def alive(self) -> bool:
         return self._pgid is not None and bool(_group_members(self._pgid))
@@ -331,7 +371,7 @@ def stop_recorded(pid: int, created: float | None, wait_s: float) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ChildResult:
-    outcome: str  # `exit`, `timeout`, `cancelled` or `spawn_failed`
+    outcome: str  # `exit`, `timeout`, `cancelled`, `output_limit` or `spawn_failed`
     returncode: int | None
     stdout: bytes  # the first `max_capture_bytes` of the child's standard output
     stderr: bytes
@@ -341,14 +381,27 @@ class ChildResult:
     # a descendant it left behind after a normal exit) and a kill was issued to them
     gone: bool  # the root is reaped AND the whole scope holds no live process; False means the caller must not close the call
     error: str | None = None  # the spawn failure, for `spawn_failed`
+    # the child wrote more than `max_capture_bytes` to that stream, so `stdout` / `stderr` hold only its first bytes: an
+    # answer read from truncated output could hide a second, conflicting one and must never be used
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
 
 
-def _head(path: Path, limit: int) -> bytes:
+def _head(path: Path, limit: int) -> tuple[bytes, bool]:
+    """The first `limit` bytes of the file and whether it holds more. An unreadable file counts as truncated (fail closed)."""
     try:
         with path.open("rb") as handle:
-            return handle.read(limit)
+            data = handle.read(limit + 1)
     except OSError:
-        return b""
+        return b"", True
+    return data[:limit], len(data) > limit
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _spawn_failed(error: str) -> ChildResult:
@@ -370,7 +423,10 @@ def run_child(
     cancel: threading.Event | None = None,
 ) -> ChildResult:
     """Run one child to its end or its timeout. Output goes to files (no pipe can fill and block the child) and is read back
-    bounded. `on_start(pid, created)` runs right after the child is in its scope so the caller can record the identity before
+    bounded: `max_capture_bytes` bounds what is kept AND, for the standard output (the answer channel, useless once it is
+    over the bound), what the child may write: the call is ended as `output_limit` when the file passes it. Standard error is
+    diagnostic only: it is kept up to the bound and flagged when longer, and only the timeout stops a child that floods it.
+    `on_start(pid, created)` runs right after the child exists inside its scope so the caller can record the identity before
     the wait. However the call ends (exit, timeout, cancel, an exception in the caller's thread) its whole scope is ended and
     checked within `kill_wait_s`; the result says whether that held (`gone`)."""
     try:
@@ -379,36 +435,23 @@ def run_child(
         return _spawn_failed(f"ContainmentError: {exc}")
     try:
         with contextlib.ExitStack() as stack:
-            stdin = (
-                stack.enter_context(stdin_file.open("rb")) if stdin_file is not None else subprocess.DEVNULL
+            stdin = stack.enter_context(
+                (stdin_file if stdin_file is not None else Path(os.devnull)).open("rb")
             )
             out = stack.enter_context(stdout_file.open("wb"))
             err = stack.enter_context(stderr_file.open("wb"))
             try:
-                proc = subprocess.Popen(
-                    list(argv),
-                    cwd=cwd,
-                    env=None if env is None else dict(env),
-                    stdin=stdin,
-                    stdout=out,
-                    stderr=err,
-                    start_new_session=container.new_session,
-                    creationflags=container.creationflags,
-                )
+                proc = container.spawn(argv, cwd=cwd, env=env, stdin=stdin, stdout=out, stderr=err)
+            except ContainmentError as exc:
+                return _spawn_failed(f"ContainmentError: {exc}")
             except (OSError, ValueError) as exc:
                 return _spawn_failed(f"{type(exc).__name__}: {exc}")
-            created = own_start(proc.pid)
-            try:
-                container.adopt(proc)
-            except ContainmentError as exc:
-                proc.kill()  # not yet running (Windows: suspended) or just started: only the root exists
-                _reap(proc, kill_wait_s)
-                return _spawn_failed(f"ContainmentError: {exc}")
             outcome = EXIT
             try:
+                created = own_start(proc.pid)
                 if on_start is not None:
                     on_start(proc.pid, created)
-                outcome = _wait(proc, timeout_s, cancel)
+                outcome = _wait(proc, timeout_s, cancel, (stdout_file, max_capture_bytes))
             except BaseException:
                 with contextlib.suppress(Exception):
                     _teardown(
@@ -416,21 +459,26 @@ def run_child(
                     )  # an interrupted launcher never leaves the child running
                 raise
             gone, stopped = _teardown(proc, container, kill_wait_s)
+        stdout, stdout_cut = _head(stdout_file, max_capture_bytes)
+        stderr, stderr_cut = _head(stderr_file, max_capture_bytes)
         return ChildResult(
             outcome,
             proc.returncode,
-            _head(stdout_file, max_capture_bytes),
-            _head(stderr_file, max_capture_bytes),
+            stdout,
+            stderr,
             proc.pid,
             created,
             stopped,
             gone,
+            None,
+            stdout_cut,
+            stderr_cut,
         )
     finally:
         container.close()
 
 
-def _exited(proc: subprocess.Popen[bytes]) -> bool:
+def _exited(proc: Child) -> bool:
     """POSIX: whether the child has exited, without reaping it (a zombie keeps its PID, so its group id stays reserved
     until the sweep has run)."""
     if sys.platform == "win32":
@@ -441,9 +489,13 @@ def _exited(proc: subprocess.Popen[bytes]) -> bool:
         return True
 
 
-def _wait(proc: subprocess.Popen[bytes], timeout_s: float, cancel: threading.Event | None) -> str:
-    """`exit`, `timeout` or `cancelled`: waits in slices so a cancel request is seen within one slice."""
+def _wait(
+    proc: Child, timeout_s: float, cancel: threading.Event | None, watch: tuple[Path, int] | None = None
+) -> str:
+    """`exit`, `timeout`, `cancelled` or `output_limit` (the watched file passed its limit): waits in slices so a cancel
+    request or a flood is seen within one slice. A child that has exited is `exit` whatever it wrote."""
     deadline = time.monotonic() + timeout_s
+    sliced = cancel is not None or watch is not None
     while True:
         if cancel is not None and cancel.is_set():
             return CANCELLED
@@ -452,16 +504,19 @@ def _wait(proc: subprocess.Popen[bytes], timeout_s: float, cancel: threading.Eve
             return TIMEOUT
         if sys.platform == "win32":
             try:
-                proc.wait(timeout=min(left, CANCEL_POLL_S) if cancel is not None else left)
+                proc.wait(timeout=min(left, CANCEL_POLL_S) if sliced else left)
+                return EXIT
             except subprocess.TimeoutExpired:
-                continue
-            return EXIT
-        if _exited(proc):
-            return EXIT
-        time.sleep(min(POLL_S, left))
+                pass
+        else:
+            if _exited(proc):
+                return EXIT
+            time.sleep(min(POLL_S, left))
+        if watch is not None and _size(watch[0]) > watch[1]:
+            return OUTPUT_LIMIT
 
 
-def _reap(proc: subprocess.Popen[bytes], wait_s: float) -> bool:
+def _reap(proc: Child, wait_s: float) -> bool:
     try:
         proc.wait(timeout=wait_s)
     except subprocess.TimeoutExpired:
@@ -469,7 +524,7 @@ def _reap(proc: subprocess.Popen[bytes], wait_s: float) -> bool:
     return True
 
 
-def _teardown(proc: subprocess.Popen[bytes], container: Container, wait_s: float) -> tuple[bool, bool]:
+def _teardown(proc: Child, container: Container, wait_s: float) -> tuple[bool, bool]:
     """End whatever still runs in the scope and check it, all within `wait_s`. Returns (gone, killed): `killed` is True when
     something was still running and a kill was issued; `gone` only when the root is reaped and the scope holds no live
     process (a failed kill, a root that survives, or a scope that cannot be asked all give False)."""

@@ -1,10 +1,12 @@
-"""The Windows ownership scope of one agent CLI call (T-013c, review round 1 finding F1): a job object that ends every process
-in it when its last handle closes, so a descendant of the CLI cannot outlive the call or a launcher that died abruptly.
+"""The Windows ownership scope of one agent CLI call (T-013c, review rounds 1 and 2, findings F1): a job object that ends every
+process in it when its last handle closes, so a descendant of the CLI cannot outlive the call or a launcher that died abruptly.
 
-The child is created suspended (`CREATE_SUSPENDED`), assigned to the job and only then resumed, so it cannot start a
-descendant before it is in the job; the job carries `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and neither breakaway flag, so a
-descendant cannot leave it. Sources and what this does not cover (a process started through WMI or a service): note N170.
-The whole module body is Windows only; `process.open_container` imports it on Windows and nowhere else."""
+The child is created INSIDE the job: `CreateProcessW` gets the job in a process attribute list
+(`PROC_THREAD_ATTRIBUTE_JOB_LIST`, Windows 10 and newer), so no instant exists in which the child runs, or merely exists,
+outside the job (a launcher that dies between "created" and "assigned" used to leave an unowned process behind). The job
+carries `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and neither breakaway flag, so a descendant cannot leave it. Sources and what this
+does not cover (a process started through WMI or a service): note N170. The whole module body is Windows only;
+`process.open_container` imports it on Windows and nowhere else."""
 
 from __future__ import annotations
 
@@ -12,26 +14,31 @@ import sys
 
 if sys.platform == "win32":
     import ctypes
+    import math
+    import msvcrt
     import subprocess
+    from collections.abc import Mapping, Sequence
     from ctypes import wintypes
-    from typing import Any
+    from pathlib import Path
+    from typing import IO, Any
 
     from .process import ContainmentError
 
-    PROCESS_SET_QUOTA = (
-        0x0100  # protocol-bound: Win32 access right `AssignProcessToJobObject` needs on the process
+    PROC_THREAD_ATTRIBUTE_JOB_LIST = (
+        0x0002000D  # protocol-bound: `UpdateProcThreadAttribute` key (Windows 10 and newer)
     )
-    PROCESS_TERMINATE = (
-        0x0001  # protocol-bound: Win32 access right `AssignProcessToJobObject` needs on the process
-    )
-    THREAD_SUSPEND_RESUME = 0x0002  # protocol-bound: Win32 access right `ResumeThread` needs
-    CREATE_SUSPENDED = 0x00000004  # protocol-bound: `CreateProcess` creation flag (N170)
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002  # protocol-bound: `UpdateProcThreadAttribute` key
+    EXTENDED_STARTUPINFO_PRESENT = 0x00080000  # protocol-bound: `CreateProcess` creation flag
+    CREATE_UNICODE_ENVIRONMENT = 0x00000400  # protocol-bound: `CreateProcess` creation flag
+    STARTF_USESTDHANDLES = 0x00000100  # protocol-bound: `STARTUPINFO.dwFlags`
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000  # protocol-bound: `LimitFlags` value (N170)
     JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1  # protocol-bound: `JOBOBJECTINFOCLASS` value
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9  # protocol-bound: `JOBOBJECTINFOCLASS` value
-    TH32CS_SNAPTHREAD = 0x00000004  # protocol-bound: `CreateToolhelp32Snapshot` flag
     JOB_KILL_EXIT_CODE = 1  # protocol-bound: the exit code `TerminateJobObject` gives the processes it ends
-    RESUME_FAILED = 0xFFFFFFFF  # protocol-bound: `ResumeThread` returns (DWORD)-1 on failure
+    DUPLICATE_SAME_ACCESS = 0x00000002  # protocol-bound: `DuplicateHandle` option
+    WAIT_OBJECT_0 = 0x00000000  # protocol-bound: `WaitForSingleObject` result
+    WAIT_TIMEOUT = 0x00000102  # protocol-bound: `WaitForSingleObject` result
+    INFINITE = 0xFFFFFFFF  # protocol-bound: `WaitForSingleObject` timeout
 
     class _BasicLimits(ctypes.Structure):
         _fields_ = [
@@ -73,15 +80,37 @@ if sys.platform == "win32":
             ("TotalTerminatedProcesses", wintypes.DWORD),
         ]
 
-    class _ThreadEntry(ctypes.Structure):
+    class _StartupInfo(ctypes.Structure):
         _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ThreadID", wintypes.DWORD),
-            ("th32OwnerProcessID", wintypes.DWORD),
-            ("tpBasePri", wintypes.LONG),
-            ("tpDeltaPri", wintypes.LONG),
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
             ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class _StartupInfoEx(ctypes.Structure):
+        _fields_ = [("StartupInfo", _StartupInfo), ("lpAttributeList", ctypes.c_void_p)]
+
+    class _ProcessInformation(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
         ]
 
     def _kernel32() -> Any:
@@ -98,31 +127,118 @@ if sys.platform == "win32":
             wintypes.DWORD,
             ctypes.c_void_p,
         ]
-        k.AssignProcessToJobObject.restype = wintypes.BOOL
-        k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         k.TerminateJobObject.restype = wintypes.BOOL
         k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        k.OpenProcess.restype = wintypes.HANDLE
-        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k.OpenThread.restype = wintypes.HANDLE
-        k.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k.ResumeThread.restype = wintypes.DWORD
-        k.ResumeThread.argtypes = [wintypes.HANDLE]
+        k.TerminateProcess.restype = wintypes.BOOL
+        k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
         k.CloseHandle.restype = wintypes.BOOL
         k.CloseHandle.argtypes = [wintypes.HANDLE]
-        k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        k.Thread32First.restype = wintypes.BOOL
-        k.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
-        k.Thread32Next.restype = wintypes.BOOL
-        k.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.GetCurrentProcess.argtypes = []
+        k.DuplicateHandle.restype = wintypes.BOOL
+        k.DuplicateHandle.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.HANDLE),
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        k.WaitForSingleObject.restype = wintypes.DWORD
+        k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.GetExitCodeProcess.restype = wintypes.BOOL
+        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+        k.InitializeProcThreadAttributeList.argtypes = [
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        k.UpdateProcThreadAttribute.restype = wintypes.BOOL
+        k.UpdateProcThreadAttribute.argtypes = [
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        k.DeleteProcThreadAttributeList.restype = None
+        k.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+        k.CreateProcessW.restype = wintypes.BOOL
+        k.CreateProcessW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPWSTR,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
         return k
+
+    class _WinChild:
+        """The root process of a call, as the handle `CreateProcessW` returned (held until the scope closes, so its PID cannot be
+        reused while the runner looks at it). The part of the `subprocess.Popen` interface the runner uses."""
+
+        def __init__(self, k: Any, handle: int, pid: int, argv: Sequence[str]) -> None:
+            self._k, self._h, self._argv = k, handle, list(argv)
+            self.pid = pid
+            self.returncode: int | None = None
+
+        def _look(self, milliseconds: int) -> int | None:
+            if self.returncode is not None or self._h is None:
+                return self.returncode
+            result = self._k.WaitForSingleObject(self._h, milliseconds)
+            if result == WAIT_TIMEOUT:
+                return None
+            if result != WAIT_OBJECT_0:
+                raise ctypes.WinError(ctypes.get_last_error())
+            code = wintypes.DWORD()
+            if not self._k.GetExitCodeProcess(self._h, ctypes.byref(code)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.returncode = int(code.value)
+            return self.returncode
+
+        def poll(self) -> int | None:
+            return self._look(0)
+
+        def wait(self, timeout: float | None = None) -> int:
+            milliseconds = (
+                INFINITE if timeout is None else min(INFINITE - 1, math.ceil(max(0.0, timeout) * 1000))
+            )
+            code = self._look(milliseconds)
+            if code is None:
+                raise subprocess.TimeoutExpired(self._argv, timeout if timeout is not None else 0.0)
+            return code
+
+        def kill(self) -> None:
+            if self.returncode is None and self._h is not None:
+                self._k.TerminateProcess(self._h, JOB_KILL_EXIT_CODE)
+
+        def close(self) -> None:
+            if self._h is not None:
+                self._look(0)  # keep the exit code of a child that ended
+                self._k.CloseHandle(self._h)
+                self._h = None  # type: ignore[assignment]
+
+    def _environment_block(env: Mapping[str, str]) -> Any:
+        """The UTF-16 environment block of `CreateProcessW` (sorted by name, as the API documents; no NUL inside a string)."""
+        parts = []
+        for name, value in sorted(env.items(), key=lambda item: item[0].upper()):
+            if "\0" in name or "\0" in value or not name or "=" in name[1:]:
+                raise ValueError("an environment entry holds a NUL or an empty or malformed name")
+            parts.append(f"{name}={value}\0")
+        return ctypes.create_string_buffer(("".join(parts) + "\0").encode("utf-16-le") + b"\0\0")
 
     class Job:
         """A job object that ends every process in it when its last handle closes (the launcher's death included)."""
-
-        creationflags = CREATE_SUSPENDED  # the child cannot start a descendant before it is in the job
-        new_session = False
 
         def __init__(self) -> None:
             self._k = _kernel32()
@@ -138,53 +254,98 @@ if sys.platform == "win32":
                 self._k.CloseHandle(handle)
                 raise ContainmentError(f"SetInformationJobObject failed (error {error})")
             self._job: int | None = handle
+            self._children: list[_WinChild] = []
 
-        def adopt(self, proc: subprocess.Popen[bytes]) -> None:
-            """Put the suspended child into the job, then let it run. Any failure leaves the child suspended and unrun."""
+        def _inheritable(self, stream: IO[bytes]) -> int:
+            """A duplicate of the stream's OS handle that the child may inherit (the original stays non-inheritable)."""
+            source = msvcrt.get_osfhandle(stream.fileno())
+            duplicate = wintypes.HANDLE()
+            me = self._k.GetCurrentProcess()
+            if not self._k.DuplicateHandle(
+                me, source, me, ctypes.byref(duplicate), 0, True, DUPLICATE_SAME_ACCESS
+            ):
+                raise OSError(f"DuplicateHandle failed (error {ctypes.get_last_error()})")
+            return int(duplicate.value or 0)
+
+        def spawn(
+            self,
+            argv: Sequence[str],
+            *,
+            cwd: Path,
+            env: Mapping[str, str] | None,
+            stdin: IO[bytes],
+            stdout: IO[bytes],
+            stderr: IO[bytes],
+        ) -> _WinChild:
+            """Create the child inside the job in ONE call (the job is in the attribute list), with exactly the three given
+            streams inherited. A refusal of the attribute is a `ContainmentError`; any other failure is an `OSError`."""
             if self._job is None:
                 raise ContainmentError("the job is closed")
-            process = self._k.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, proc.pid)
-            if not process:
-                raise ContainmentError(f"OpenProcess failed (error {ctypes.get_last_error()})")
+            if any("\0" in element for element in argv):
+                raise ValueError("embedded null character in the command")
+            command = ctypes.create_unicode_buffer(subprocess.list2cmdline(list(argv)))
+            environment = None if env is None else _environment_block(env)
+            k = self._k
+            inherited: list[int] = []
+            attributes = None
             try:
-                if not self._k.AssignProcessToJobObject(self._job, process):
-                    raise ContainmentError(
-                        f"AssignProcessToJobObject failed (error {ctypes.get_last_error()})"
+                inherited = [self._inheritable(stream) for stream in (stdin, stdout, stderr)]
+                size = ctypes.c_size_t(0)
+                k.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))  # asks for the size
+                attributes = ctypes.create_string_buffer(size.value)
+                if not k.InitializeProcThreadAttributeList(attributes, 2, 0, ctypes.byref(size)):
+                    raise OSError(
+                        f"InitializeProcThreadAttributeList failed (error {ctypes.get_last_error()})"
                     )
+                try:
+                    jobs = (wintypes.HANDLE * 1)(self._job)
+                    if not k.UpdateProcThreadAttribute(
+                        attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, ctypes.sizeof(jobs), None, None
+                    ):
+                        raise ContainmentError(
+                            f"the job list attribute was refused (error {ctypes.get_last_error()}; it needs Windows 10 or newer)"
+                        )
+                    handles = (wintypes.HANDLE * len(inherited))(*inherited)
+                    if not k.UpdateProcThreadAttribute(
+                        attributes,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                        handles,
+                        ctypes.sizeof(handles),
+                        None,
+                        None,
+                    ):
+                        raise OSError(f"UpdateProcThreadAttribute failed (error {ctypes.get_last_error()})")
+                    info = _StartupInfoEx()
+                    info.StartupInfo.cb = ctypes.sizeof(info)
+                    info.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+                    info.StartupInfo.hStdInput, info.StartupInfo.hStdOutput, info.StartupInfo.hStdError = (
+                        inherited
+                    )
+                    info.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
+                    created = _ProcessInformation()
+                    if not k.CreateProcessW(
+                        None,
+                        command,
+                        None,
+                        None,
+                        True,
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                        environment,
+                        str(cwd),
+                        ctypes.byref(info),
+                        ctypes.byref(created),
+                    ):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                finally:
+                    k.DeleteProcThreadAttributeList(attributes)
             finally:
-                self._k.CloseHandle(process)
-            if self._resume(proc.pid) == 0:
-                raise ContainmentError("the suspended child has no thread to resume")
-
-        def _resume(self, pid: int) -> int:
-            """Resume every thread of the (fresh, one-thread) process with this PID; the number resumed."""
-            invalid = ctypes.c_void_p(-1).value
-            snapshot = self._k.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
-            if not snapshot or snapshot == invalid:
-                raise ContainmentError(f"CreateToolhelp32Snapshot failed (error {ctypes.get_last_error()})")
-            resumed = 0
-            try:
-                entry = _ThreadEntry()
-                entry.dwSize = ctypes.sizeof(entry)
-                more = self._k.Thread32First(snapshot, ctypes.byref(entry))
-                while more:
-                    if entry.th32OwnerProcessID == pid:
-                        thread = self._k.OpenThread(THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
-                        if not thread:
-                            raise ContainmentError(f"OpenThread failed (error {ctypes.get_last_error()})")
-                        try:
-                            if self._k.ResumeThread(thread) == RESUME_FAILED:
-                                raise ContainmentError(
-                                    f"ResumeThread failed (error {ctypes.get_last_error()})"
-                                )
-                        finally:
-                            self._k.CloseHandle(thread)
-                        resumed += 1
-                    entry.dwSize = ctypes.sizeof(entry)
-                    more = self._k.Thread32Next(snapshot, ctypes.byref(entry))
-            finally:
-                self._k.CloseHandle(snapshot)
-            return resumed
+                for duplicate in inherited:
+                    k.CloseHandle(duplicate)
+            k.CloseHandle(created.hThread)
+            child = _WinChild(k, created.hProcess, int(created.dwProcessId), argv)
+            self._children.append(child)
+            return child
 
         def active(self) -> int | None:
             """Processes of the job still running; None when the job cannot be asked."""
@@ -213,3 +374,6 @@ if sys.platform == "win32":
             if self._job is not None:  # closing the last handle ends whatever still runs in the job
                 self._k.CloseHandle(self._job)
                 self._job = None
+            for child in self._children:
+                child.close()
+            self._children.clear()

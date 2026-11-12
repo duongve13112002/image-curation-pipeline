@@ -3,9 +3,10 @@ can make teardown fail or the scope refuse a child without a real platform failu
 
 from __future__ import annotations
 
-import subprocess
+from collections.abc import Sequence
+from typing import Any
 
-from curation.review.process import Container, ContainmentError
+from curation.review.process import Child, Container, ContainmentError
 
 
 class Stubborn:
@@ -13,11 +14,9 @@ class Stubborn:
 
     def __init__(self, inner: Container) -> None:
         self.inner = inner
-        self.creationflags = inner.creationflags
-        self.new_session = inner.new_session
 
-    def adopt(self, proc: subprocess.Popen[bytes]) -> None:
-        self.inner.adopt(proc)
+    def spawn(self, argv: Sequence[str], **streams: Any) -> Child:
+        return self.inner.spawn(argv, **streams)
 
     def alive(self) -> bool:
         return self.inner.alive()
@@ -29,17 +28,16 @@ class Stubborn:
         return None
 
 
-class Refusing:
-    """A scope that cannot take the child (the job refuses the assignment)."""
+class Recording:
+    """A real scope that remembers the PID of every child it created (so a test can look at a child the call never returned)."""
 
-    def __init__(self, inner: Container, seen: list[int]) -> None:
-        self.inner, self.seen = inner, seen
-        self.creationflags = inner.creationflags
-        self.new_session = inner.new_session
+    def __init__(self, inner: Container, pids: list[int]) -> None:
+        self.inner, self.pids = inner, pids
 
-    def adopt(self, proc: subprocess.Popen[bytes]) -> None:
-        self.seen.append(proc.pid)
-        raise ContainmentError("refused on purpose")
+    def spawn(self, argv: Sequence[str], **streams: Any) -> Child:
+        child = self.inner.spawn(argv, **streams)
+        self.pids.append(child.pid)
+        return child
 
     def alive(self) -> bool:
         return self.inner.alive()
@@ -49,3 +47,23 @@ class Refusing:
 
     def close(self) -> None:
         self.inner.close()
+
+
+class Refusing:
+    """A scope that cannot take the child (the job refuses the creation): nothing is created."""
+
+    def __init__(self, seen: list[Sequence[str]]) -> None:
+        self.seen = seen
+
+    def spawn(self, argv: Sequence[str], **streams: Any) -> Child:
+        self.seen.append(list(argv))
+        raise ContainmentError("refused on purpose")
+
+    def alive(self) -> bool:
+        return False
+
+    def kill(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None

@@ -7,7 +7,9 @@ finds the batch JSON the runner appended, and answers in the mode it is given.
 Each call appends one line `<who> <batch_id>` to `--log` so a test can tell which provider got which batch.
 Modes: ok, prose (JSON inside text), envelope (`{"result": "<json text>"}`), no_json, exit1, bad_numbers (an item missing),
 bad_tag (a `keep` whose tag is not a keyword), bad_verdict, truncated (an envelope left open), two_answers (two conflicting
-answers), dup_key (a verdict names `verdict` twice), sleep (spawns a grandchild, records its PID, waits), leave (spawns a
+answers), open_tail (one answer, then an unfinished object), array_wrapped (prose, then the answer inside an array),
+padded_two_answers (two answers with 6000 spaces between them), env (logs TEMP, TMP and TMPDIR, then answers), flood
+(standard output without end), dup_key (a verdict names `verdict` twice), sleep (spawns a grandchild, records its PID, waits), leave (spawns a
 grandchild, records its PID, answers validly and exits at once). Every process the double starts ends by itself after
 `BOUND_S` seconds, whatever the runner does."""
 
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -82,6 +85,18 @@ def main() -> int:
             time.sleep(BOUND_S)
             return 0
         mode = "ok"  # `leave`: a valid answer, then exit at once and leave the background process running
+    if mode == "env":  # reports the temp folders the runner gave it, then answers validly
+        seen = "|".join(os.environ.get(name, "") for name in ("TEMP", "TMP", "TMPDIR"))
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(f"ENV {seen}\n")
+        mode = "ok"
+    if mode == "flood":  # writes standard output without end (bounded by BOUND_S)
+        chunk, end = "x" * 65536, time.monotonic() + BOUND_S
+        while time.monotonic() < end:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+            time.sleep(0.01)
+        return 0
     if mode == "exit1":
         sys.stderr.write("double: failing on purpose\n")
         return 1
@@ -96,6 +111,17 @@ def main() -> int:
         return 0
     if mode == "two_answers":  # two conflicting answers, one after the other
         print(text + "\n" + json.dumps(answer(batch, "all_unsure")))
+        return 0
+    if mode == "open_tail":  # one complete answer, then an object that is never finished
+        print(text + "\n{")
+        return 0
+    if mode == "array_wrapped":  # prose, then the answer inside an array
+        print("Here is my answer:\n[" + text + "]")
+        return 0
+    if (
+        mode == "padded_two_answers"
+    ):  # a complete answer, a long gap, then a conflicting answer past any small capture bound
+        print(text + " " * 6000 + json.dumps(answer(batch, "all_unsure")))
         return 0
     if mode == "dup_key":  # every verdict names `verdict` twice: `unsure`, then `keep`
         print(text.replace('"verdict": "keep"', '"verdict": "unsure", "verdict": "keep"'))

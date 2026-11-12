@@ -2,7 +2,7 @@
 against `agent_review.v0` and against the batch, and turn it into the `verdicts-<n>.parquet` rows `import_verdicts` reads.
 
 Structure only decides here (R-030: no keyword lists or per-language rules): an answer is exactly ONE complete JSON object
-(no key named twice) that the schema accepts, whatever words the CLI printed around it. A CLI that refuses, rambles, answers
+(no key named twice) that the schema accepts, with prose around it that holds no JSON structure at all. A CLI that refuses, rambles, answers
 twice, stops half-way or answers in another shape gives an answer that fails a structural check and is a failed attempt; it
 never becomes a verdict, and nothing is salvaged from a broken or ambiguous output (R-001). Every rule `import_verdicts` applies to a
 verdict file (tags are keywords of the run, an excluded agent, one row per occurrence...) is applied by the same code
@@ -53,32 +53,36 @@ def _refuse_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")  # NaN and the infinities are not JSON numbers
 
 
+STRUCTURE = "{}[]"  # protocol-bound: the JSON structural characters prose around an answer may not hold
 _DECODER = json.JSONDecoder(object_pairs_hook=_no_duplicates, parse_constant=_refuse_constant)
 
 
 def one_object(text: str, where: str) -> dict[str, Any]:
-    """The single JSON object `text` holds. The answer is the span from the first `{` to the last `}` and that span must be
-    ONE complete object with no key named twice: text around it is allowed, but a second object, a span that is not complete
-    (a truncated answer, an enclosing structure left open) or a text that is itself an array is refused, never salvaged
-    (R-001: in doubt the items stay in review, a retry costs one call)."""
-    if text.lstrip().startswith("["):
-        raise AnswerError("no_json", f"{where} is a JSON array, not an object")
-    first, last = text.find("{"), text.rfind("}")
-    if first == -1 or last < first:
+    """The single JSON object `text` holds, or an `AnswerError`. A JSON decoder reads the text from its first structural
+    character (`{` or `[`): that must open an object, and the decoder must find it complete (a truncated answer is
+    `malformed_json`, a key named twice `duplicate_key`). Whatever stands around the object is prose, and prose may hold no
+    structural character at all (`{ } [ ]`): a second or unfinished object, a stray closer, an array wrapper or a bracketed
+    aside leave it undecidable which text is the answer, so it is `ambiguous_answer`, never salvaged (R-001: in doubt the items
+    stay in review, a retry costs one call)."""
+    openers = [i for i in (text.find("{"), text.find("[")) if i != -1]
+    if not openers:
         raise AnswerError("no_json", f"no JSON object in {where}")
+    first = min(openers)
+    if text[first] == "[":
+        raise AnswerError("ambiguous_answer", f"{where} opens a JSON array or a bracket before any object")
     try:
-        obj = _DECODER.decode(text[first : last + 1])
+        obj, end = _DECODER.raw_decode(text, first)
     except _DuplicateKey as exc:
         raise AnswerError("duplicate_key", f"{where}: the key {exc.args[0]!r} is given twice") from exc
     except json.JSONDecodeError as exc:
-        if (
-            exc.msg == "Extra data"
-        ):  # the span holds a complete object and then more: two answers or one and a stray brace
-            raise AnswerError("ambiguous_answer", f"{where} holds more than one JSON object") from exc
         raise AnswerError("malformed_json", f"{where}: the JSON object is not complete ({exc.msg})") from exc
     except (ValueError, RecursionError) as exc:
         raise AnswerError("malformed_json", f"{where}: the JSON object cannot be read ({exc})") from exc
-    return obj  # type: ignore[no-any-return]  # the span starts with `{`, so a complete decode is an object
+    if any(ch in STRUCTURE for ch in text[:first]) or any(ch in STRUCTURE for ch in text[end:]):
+        raise AnswerError(
+            "ambiguous_answer", f"{where} holds more than one JSON object or an unfinished structure"
+        )
+    return obj  # type: ignore[no-any-return]  # the decode started at `{`, so a complete decode is an object
 
 
 def extract(stdout: bytes, answer_key: str | None) -> dict[str, Any]:

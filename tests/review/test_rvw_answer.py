@@ -51,8 +51,10 @@ verdict_entry = st.fixed_dictionaries(
 answers = st.fixed_dictionaries(
     {"batch_id": st.just("1"), "verdicts": st.lists(verdict_entry, min_size=1, max_size=6)}
 )
-before_text = st.text(alphabet=st.characters(blacklist_characters="{}[", codec="utf-8"), max_size=40)
-after_text = st.text(alphabet=st.characters(blacklist_characters="{}", codec="utf-8"), max_size=40)
+prose = st.text(
+    alphabet=st.characters(blacklist_characters="{}[]", codec="utf-8"), max_size=40
+)  # no JSON structure
+before_text = after_text = prose
 CODES = {
     "not_text",
     "no_json",
@@ -64,7 +66,7 @@ CODES = {
 
 
 @given(answer=answers, before=before_text, after=after_text)
-def test_property_a_valid_answer_is_found_inside_text_without_braces_around_it(
+def test_property_a_valid_answer_is_found_inside_prose_without_structure_around_it(
     answer: dict[str, Any], before: str, after: str
 ) -> None:
     out = f"{before}{json.dumps(answer)}{after}".encode()
@@ -141,7 +143,53 @@ def test_a_duplicate_key_inside_a_verdict_is_refused() -> None:
 def test_an_answer_inside_an_array_is_not_taken_from_it(text: str) -> None:
     with pytest.raises(AnswerError) as exc:
         pick(text.encode(), None, V)
-    assert exc.value.code == "no_json"
+    assert exc.value.code == "ambiguous_answer"
+
+
+ONE = '{"batch_id": "1", "verdicts": [{"sheet_index": 1, "verdict": "reject", "tags": []}]}'
+
+
+@given(
+    answer=answers,
+    lead=prose,
+    tail=st.sampled_from(["{", '{"batch_id": "1", "verdicts": [', "}", "]", "[", "[{"]),
+)
+def test_property_an_unfinished_structure_or_stray_closer_after_an_answer_is_never_an_answer(
+    answer: dict[str, Any], lead: str, tail: str
+) -> None:
+    """Review round 2, F2: the span used to end at the LAST `}`, so what stood after it (an opener, a half answer) was cut off
+    and the complete first object became a final verdict."""
+    out = f"{lead}{json.dumps(answer)}\n{tail}".encode()
+    with pytest.raises(AnswerError) as exc:
+        pick(out, None, V)
+    assert exc.value.code == "ambiguous_answer"
+
+
+@given(answer=answers, lead=prose)
+def test_property_prose_followed_by_an_array_wrapper_is_never_an_answer(
+    answer: dict[str, Any], lead: str
+) -> None:
+    """Review round 2, F2: the leading-`[` check looked only at the first character of the whole output."""
+    for out in (f"{lead}\n[{json.dumps(answer)}]", f"{lead}[note]\n{json.dumps(answer)}"):
+        with pytest.raises(AnswerError) as exc:
+            pick(out.encode(), None, V)
+        assert exc.value.code == "ambiguous_answer"
+
+
+@given(answer=answers, lead=prose, tail=prose)
+def test_property_an_accepted_output_holds_no_structure_outside_the_answer(
+    answer: dict[str, Any], lead: str, tail: str
+) -> None:
+    out = f"{lead}{json.dumps(answer)}{tail}"
+    assert pick(out.encode(), None, V) == answer
+    assert not any(ch in "{}[]" for ch in lead + tail)
+
+
+def test_an_envelope_whose_text_is_not_one_complete_answer_is_refused_as_its_text_is() -> None:
+    inner = ONE + "\n{"
+    with pytest.raises(AnswerError) as exc:
+        pick(json.dumps({"result": inner}).encode(), "result", V)
+    assert exc.value.code == "ambiguous_answer"
 
 
 def test_prose_around_one_complete_answer_is_still_accepted() -> None:
