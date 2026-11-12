@@ -1,6 +1,6 @@
 """Preprocessing, tables and the prefetch thread: shapes, dtypes, normalisation, fp16 vectors, unreadable thumbnails.
 
-Platform note (Linux and Python 3.11): Pillow and numpy only (pinned in `requirements-cpu.txt`, installed by CI); the
+Platform note (Linux and Python 3.11): Pillow and numpy only (pinned in `requirements-base.txt`, installed by CI through `requirements-cpu.txt`); the
 fp16 Parquet round trip uses the pinned pyarrow, which writes and reads `halffloat` on both systems (verified on Windows
 with pyarrow 26.0.1; the Linux wheel is the same version); no OS call."""
 

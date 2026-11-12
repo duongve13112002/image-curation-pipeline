@@ -1,6 +1,7 @@
 # Root project settings: package metadata, ruff, mypy and pytest for src/curation and tests/.
 # The ruff.toml files under tools/ are self-contained and do not extend this file.
-# Exact tested versions live in requirements-cpu.txt (not a lockfile); the ranges below are only compatibility bounds.
+# Exact tested versions live in requirements-base.txt (shared packages), requirements-cpu.txt (adds faiss-cpu) and requirements-gpu.txt
+# (adds the torch stack and one faiss build per platform), not a lockfile; the ranges below are only compatibility bounds.
 
 [build-system]
 requires = ["setuptools>=68"]

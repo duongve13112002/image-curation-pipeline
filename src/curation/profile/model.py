@@ -10,6 +10,7 @@ from __future__ import annotations
 from .enums import (
     ACTIONS,
     CONCEPT_QUERY_KINDS,
+    DEDUP_GPU_LAYOUTS,
     DEDUP_INDEX_METHODS,
     FLAGS,
     GPU_ADAPTERS,
@@ -507,9 +508,15 @@ def build_profile_spec() -> Obj:
                 block_rows=integer(FB, min=1),  # query rows per block: the shard of the pairs phase
                 hash_chunks=integer(FB, min=1),  # multi-index hashing: m substrings (exact for any m, N134)
                 index=obj(
+                    optional=(
+                        "gpu_layout",
+                    ),  # required when compute is gpu (rules.py `dedup_search_limits`), unused on cpu
                     factory=text(DES),  # FAISS index_factory string, for example an IVF form
                     nprobe=integer(FB, min=1),
                     train_rows=integer(FB, min=1),  # rows the index is trained on
+                    gpu_layout=enum(
+                        *DEDUP_GPU_LAYOUTS
+                    ),  # several GPUs: replicate = a full copy per GPU, shard = split the vectors
                 ),
                 recall_probe=obj(queries=integer(min=0), seed=integer()),  # queries 0: probe off
                 max_resident_gb=number(DEP, min=0, min_open=True),  # RAM for the fp16 descriptor matrix

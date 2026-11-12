@@ -55,6 +55,12 @@ concepts:
   stats: {host_memory_gb: 4.0}           # smoke-run resource bound
   run: {shard_timeout_s: 900, worker_stop_s: 30}   # smoke-run resource bounds
 
+dedup:
+  # T-011b (PM decision pending user review): the Windows dev machine has no faiss GPU wheel (N155), so its environment
+  # (requirements-gpu.txt on win32 installs faiss-cpu) runs the S4 index on the CPU. `compute` is one key for both engines,
+  # so the exact search below exact_below_occurrences is numpy here, not torch on the GPU (docs/implementation-notes.md).
+  candidate_search: {compute: cpu}
+
 storage:
   data_root: data
   backend: posix

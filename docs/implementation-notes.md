@@ -2,6 +2,18 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-12 T-011b faiss GPU build
+
+Full report: `tasks/active/T-011b-faiss-gpu-build.md`. Every point is a PM answer to Step 0 (decision 146 and its follow-up, each "PM decision pending user review"), applied unless marked.
+
+- **No Windows GPU wheel:** no faiss GPU distribution has a `win_amd64` wheel ([N155](note/N155-faiss-gpu-distributions-per-platform.md)). The dev machine keeps `faiss-cpu` and `compute: cpu`; the faiss GPU smoke is `not_run` there, and Linux evidence comes from the run guide in `docs/dependencies-and-environments.md`, run by a user.
+- **Tradeoff of the single `compute` key (no new key now):** `compute` drives both the exact engine and faiss, so on the dev machine, where it is `cpu`, the exact search below `exact_below_occurrences` is numpy on the CPU and **the torch exact engine on the GPU is not used there**. The cost is small (the exact path only runs for small corpora). A second key, so that torch-exact and faiss-cpu could mix, was the rejected alternative.
+- **`requirements-base.txt`:** the shared packages moved out of `requirements-cpu.txt`, which is now base plus `faiss-cpu`; `requirements-gpu.txt` is base plus the torch stack plus `faiss-gpu==1.16.0` on Linux x86_64 and `faiss-cpu` elsewhere (markers). CI is unchanged (it installs `requirements-cpu.txt`). The `faiss-gpu` CUDA 12 runtime beside torch's CUDA 13.0 is an **open risk, `not_run`** (N155 row 8); a pip resolver check found no version clash, and it could not resolve torch's Linux-only requirements on a Windows host.
+- **`index.gpu_layout`:** optional in the schema, required by the rule `dedup_search_limits` and by `DedupSettings` when `compute` is `gpu`; the examples say `replicate` (what the library does by default). It is not part of the stage hashes, like `compute` and the GPU ids (placement, not a result key); `shard` on an approximate IVF index may change recall slightly, which the recall probe measures.
+- **Refusals before any index work:** GPU support, device ids, `nprobe` support and the VRAM estimate are checked on the untrained CPU index. The estimate (`n x (code_size + 8)` bytes per device, `n / devices` for `shard`) is a lower bound: it leaves out the coarse quantizer and the library's scratch memory of 512 MiB to 1.5 GiB per device ([N156](note/N156-faiss-gpu-index-api-v1-16-0.md)). `nprobe` is set on the CPU index before the clone because the GPU index copies it from there.
+- **The dev example sets `dedup.candidate_search.compute: cpu`;** the base example stays the GPU-server template. A CPU-only environment (CI, Windows) that loads the base example gets the existing refusal, by design (the demo's S4 refusal was this).
+- **Test double:** `tests/dedup/test_t011b_faiss_gpu.py` uses a labelled fake `faiss`; it proves call order and arguments only, never GPU behaviour.
+
 ## 2026-11-12 T-011 S4 duplicate clusters
 
 Full report: `tasks/active/T-011-s4-dedup-clusters.md`. The first five points are PM answers to Step 0 (applied); the rest are implementer choices for the PM to confirm (decision 78).

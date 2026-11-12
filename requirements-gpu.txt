@@ -1,13 +1,25 @@
 # GPU profile: the S2 GPU pass (T-008) on the dev machine (NVIDIA RTX 5070 Laptop, compute capability 12.0, driver 616.92,
 # CUDA UMD 13.4). Install ONLY into the project .venv by the PM (AGENTS.md section 4). Not a lockfile: no hashes. CPU and GPU
 # profiles stay separate: CI installs requirements-cpu.txt only and never this file; every test of src/curation passes
-# without it.
+# without it. The two profiles share requirements-base.txt (everything but faiss).
 #
 # Source of every pin below: the PM's install report of 2026-11-11 ("T-008 build, install answer", item 3), Windows
 # win_amd64, Python 3.12.10, `--only-binary=:all:`. The PM's dry run found no `torch==2.14.0+cu128` (the cu128 index stops at
 # 2.11.0) and chose the cu130 index (PM decision pending user review). The transitive packages are listed because that is
 # what was installed; a Linux install pulls more (torch's NVIDIA runtime wheels) and needs its own dry run.
--r requirements-cpu.txt
+-r requirements-base.txt
+
+# S4 faiss (T-011b, PM decisions pending user review; N155): exactly ONE faiss build per platform, because `faiss-cpu` and
+# `faiss-gpu` both ship the module `faiss/` (the same file names: both wheels' file lists were read, N155) and would overwrite each
+# other. This file therefore includes requirements-base.txt, never requirements-cpu.txt. Linux x86_64 gets the GPU build (the
+# only platform with one: no win_amd64 wheel of any faiss GPU distribution exists, N155); every other platform, the Windows dev
+# machine included, gets the CPU build, which the profile selects with `dedup.candidate_search.compute: cpu`.
+# OPEN RISK (not_run, never claimed working): `faiss-gpu` is a CUDA 12 build (it requires nvidia-cuda-runtime-cu12, nvidia-cublas-cu12
+# and nvidia-curand-cu12) installed beside torch's CUDA 13.0 wheels (decision 123). Whether both runtimes load in one process, and
+# whether the wheel has kernels for the server's GPU, is unverified until the run guide in docs/dependencies-and-environments.md runs
+# on a Linux GPU. Its nvidia-*-cu12 dependencies are resolved by pip (not pinned here: nothing was installed to read their versions).
+faiss-gpu==1.16.0 ; sys_platform == "linux" and platform_machine == "x86_64"
+faiss-cpu==1.16.0 ; sys_platform != "linux" or platform_machine != "x86_64"
 
 --extra-index-url https://download.pytorch.org/whl/cu130
 torch==2.14.0+cu130          # also sourced from docs/note/N016-vllm-torch-pin.md (2.14.0 is the version vLLM 0.33.0 pins)

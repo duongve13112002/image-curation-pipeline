@@ -76,6 +76,8 @@ GPU_RESIZES: tuple[str, ...] = ("squash", "short_side", "pad", "none")
 GPU_COMPUTE: tuple[str, ...] = ("gpu", "cpu")
 # protocol-bound: the approximate nearest-neighbour engines S4 implements (src/curation/dedup/search.py); a new engine adds its name here
 DEDUP_INDEX_METHODS: tuple[str, ...] = ("faiss",)
+# protocol-bound: how faiss places one index on several GPUs (`GpuMultipleClonerOptions.shard` false/true, N156)
+DEDUP_GPU_LAYOUTS: tuple[str, ...] = ("replicate", "shard")
 
 # protocol-bound: storage backend -> object-store URI schemes it accepts. The one registry: a new backend adds
 # its scheme here and nowhere else. A backend without schemes stores data at a path.
