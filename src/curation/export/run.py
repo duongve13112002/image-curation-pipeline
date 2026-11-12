@@ -1,0 +1,262 @@
+"""Stage S9 `export` (docs/stages/S9-export.md): the manifests of a run, the report and `exports/latest.json`, built from the
+current committed `decisions` and the export profile only (R-002, R-029). The pipeline never moves, copies or deletes an
+image; this stage writes tables and two small JSON documents.
+
+Storage (T-013 Q1 and Q2, PM decisions pending user review):
+- One global shard (`export`, `all`) committed with `shard_writer`: `<source_id>/manifest.<parquet|arrow>` per configured
+  source and `report.json`. That commit is the resume truth: its stage hash is the `export` block (settings.py), its input
+  digest binds every `decisions` shard read (id, attempt, stage hash, input digest, file checksums).
+- Then the committed files are published by byte copy (`Storage.open_writer`, atomic per file) to
+  `exports/<run_id>/<source_id>/manifest.<ext>` and `exports/<run_id>/report.json`, each checked against the size and
+  sha256 of its state entry, and `exports/latest.json` is written last (one atomic replace or PUT).
+- A rerun whose inputs and export block are unchanged writes nothing, even under a new run id; `latest.json` keeps naming
+  the run that built the export. A committed shard whose publishing is missing or partial (killed after the commit,
+  files deleted) is published again from the committed bytes, under the run that built it, without rebuilding."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import pyarrow as pa
+
+from curation.decision.errors import DecisionNotRun
+from curation.decision.inputs import DecisionInputs, ShardRef, digest_parts
+from curation.decision.run import committed_shards
+from curation.decision.settings import DecisionSettings
+from curation.decision.tables import COUNTS_FILE, DECISIONS_FILE, QUEUE_FILE
+from curation.storage import ShardState, Storage
+from curation.storage.keys import validate_component
+
+from .errors import ExportPublishError
+from .manifest import build_manifest
+from .report import build_report, report_bytes, report_text, source_report, warnings_of
+from .settings import ExportSettings
+
+# protocol-bound: stage, shard, file and key names (contracts/README.md#manifest-s9) and the pointer's layout name
+STAGE, SHARD = "export", "all"
+REPORT_FILE = "report.json"
+EXPORTS = "exports"
+LATEST_KEY = f"{EXPORTS}/latest.json"
+LATEST_LAYOUT = "exports_latest.v1"
+
+
+@dataclass(frozen=True, slots=True)
+class ExportSummary:
+    status: str  # `done` (built now), `resumed` (nothing written), `republished` (copied again), `not_run`
+    detail: str = ""
+    latest: Mapping[str, Any] | None = None  # the `latest.json` document in force after the call
+    report: Mapping[str, Any] | None = None
+
+    def text(self) -> str:
+        head = f"S9 export: {self.status}" + (f" ({self.detail})" if self.detail else "")
+        lines = [head]
+        if self.latest is not None:
+            lines.append(f"  run {self.latest['run_id']}, attempt {self.latest['attempt_id']}")
+        if self.report is not None:
+            lines += report_text(self.report)
+        return "\n".join(lines)
+
+
+def input_digest(shards: Sequence[tuple[ShardRef, ShardState]]) -> str:
+    """Hash of every `decisions` shard S9 reads, in listing order. Their stage hashes and input digests carry everything S8
+    read (profile keys, `vlm_calls`, verdicts), so nothing else needs binding here."""
+    parts: list[str] = []
+    for ref, st in shards:
+        parts += [ref.source_id, st.shard, st.attempt_id, st.stage_hash, st.input_digest]
+        parts += [f"{f.key}\0{f.size}\0{f.sha256}" for f in st.files]
+    return digest_parts(STAGE, *parts)
+
+
+def _key(state: ShardState, name: str) -> str:
+    key = next((f.key for f in state.files if f.key.rpartition("/")[2] == name), None)
+    if key is None:
+        raise ExportPublishError(f"decisions shard {state.shard} lists no {name}")
+    return key
+
+
+def _build(
+    store: Storage,
+    settings: ExportSettings,
+    dsettings: DecisionSettings,
+    inputs: DecisionInputs,
+    shards: Sequence[tuple[ShardRef, ShardState]],
+    *,
+    run_id: str,
+    digest: str,
+) -> ShardState:
+    def load(item: tuple[ShardRef, ShardState]) -> tuple[pa.Table, dict[str, int], pa.Array]:
+        _ref, st = item
+        dec = store.read_table(st, _key(st, DECISIONS_FILE))
+        counts = json.loads(store.read_listed(st, _key(st, COUNTS_FILE)))
+        queue = store.read_table(st, _key(st, QUEUE_FILE))
+        return dec, counts, queue["warnings"].combine_chunks()
+
+    loaded = store.map_reads(load, list(shards))
+    by_source: dict[str, list[tuple[str, pa.Table]]] = {s.id: [] for s in dsettings.sources}
+    for (ref, st), (dec, _c, _q) in zip(shards, loaded, strict=True):
+        if ref.source_id not in by_source:
+            raise ExportPublishError(
+                f"decisions shard {st.shard} names source {ref.source_id!r}, not in input.sources"
+            )
+        by_source[ref.source_id].append((_key(st, DECISIONS_FILE), dec))
+    manifests: dict[str, pa.Table] = {}
+    sources: dict[str, dict[str, Any]] = {}
+    for s in dsettings.sources:
+        parts = by_source[s.id]
+        manifest = build_manifest(s.id, [t for _, t in parts], settings, where=[k for k, _ in parts])
+        cols = ("occurrence_id", "outcome", "reasons", "tags")
+        decisions = (
+            pa.concat_tables([t.select(cols) for _, t in parts])
+            if parts
+            else pa.table({c: pa.array([], t) for c, t in _empty_types().items()})
+        )
+        manifests[s.id] = manifest
+        sources[s.id] = source_report(s.mode, decisions, manifest["remove"].combine_chunks())
+    warnings = warnings_of(inputs.vlm_rows(), [c for _, c, _ in loaded], [q for _, _, q in loaded])
+    report = build_report(
+        run_id=run_id,
+        stage_hash=settings.stage_hash,
+        input_digest=digest,
+        fmt=settings.format,
+        sources=sources,
+        warnings=warnings,
+        review_budget_fraction=dsettings.review_budget_fraction,
+    )
+    with store.shard_writer(STAGE, SHARD, settings.stage_hash, digest) as w:
+        for sid, table in manifests.items():
+            name = f"{validate_component(sid, what='source id')}/{settings.manifest_file}"
+            if settings.format == "parquet":
+                w.write_parquet(name, table)
+            else:
+                w.write_arrow(name, table)
+        w.write_bytes(REPORT_FILE, report_bytes(report))
+    return w.result
+
+
+def _empty_types() -> dict[str, pa.DataType]:
+    from curation.decision.tables import DECISIONS_SCHEMA
+
+    return {c: DECISIONS_SCHEMA.field(c).type for c in ("occurrence_id", "outcome", "reasons", "tags")}
+
+
+def _relative(state: ShardState, key: str) -> str:
+    """The name of a committed file inside its attempt directory (`<source_id>/manifest.<ext>` or `report.json`)."""
+    marker = f"/{state.attempt_id}/"
+    if marker not in key:
+        raise ExportPublishError(f"{key!r} is not a file of attempt {state.attempt_id}")
+    return key.split(marker, 1)[1]
+
+
+def _report_of(store: Storage, state: ShardState) -> dict[str, Any]:
+    key = next(f.key for f in state.files if _relative(state, f.key) == REPORT_FILE)
+    loaded: dict[str, Any] = json.loads(store.read_listed(state, key))
+    return loaded
+
+
+def _latest_doc(state: ShardState, report: Mapping[str, Any]) -> dict[str, Any]:
+    run = str(report["built_by_run"])
+    files: dict[str, dict[str, Any]] = {}
+    manifests: dict[str, str] = {}
+    report_key = ""
+    for f in state.files:
+        rel = _relative(state, f.key)
+        target = f"{EXPORTS}/{run}/{rel}"
+        files[target] = {"size": f.size, "sha256": f.sha256}
+        if rel == REPORT_FILE:
+            report_key = target
+        else:
+            manifests[rel.split("/", 1)[0]] = target
+    return {
+        "layout": LATEST_LAYOUT,
+        "run_id": run,
+        "stage": STAGE,
+        "shard": SHARD,
+        "attempt_id": state.attempt_id,
+        "stage_hash": state.stage_hash,
+        "input_digest": state.input_digest,
+        "format": report["format"],
+        "manifests": dict(sorted(manifests.items())),
+        "report": report_key,
+        "files": dict(sorted(files.items())),
+    }
+
+
+def _current_latest(store: Storage, state: ShardState, want: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The `latest.json` in force when it names exactly this commit and every published file it lists exists with its
+    size; otherwise None (publishing is missing, partial or of another commit). This checks the published view only;
+    whether S9 must rebuild is decided by `resume_check` on the committed shard."""
+    if store.stat(LATEST_KEY) is None:
+        return None
+    try:
+        doc = json.loads(store.backend.read(LATEST_KEY))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if doc != want:
+        return None
+    for key, entry in want["files"].items():
+        info = store.stat(key)
+        if info is None or info.size != entry["size"]:
+            return None
+    return want
+
+
+def publish(store: Storage, state: ShardState) -> dict[str, Any]:
+    """Copy the committed files of `state` to their `exports/` keys (each checked against its state entry), then write
+    `latest.json` last. Returns the `latest.json` document."""
+    report = _report_of(store, state)
+    validate_component(str(report["built_by_run"]), what="run id")
+    doc = _latest_doc(state, report)
+
+    def copy(entry: Any) -> None:
+        target = f"{EXPORTS}/{doc['run_id']}/{_relative(state, entry.key)}"
+        data = store.read_listed(state, entry.key)  # checked against size and sha256 of the state file
+        writer = store.open_writer(target)
+        try:
+            writer.write(data)
+            result = writer.commit()
+        except BaseException:
+            writer.abort()
+            raise
+        if result.size != entry.size or result.sha256 != entry.sha256:
+            raise ExportPublishError(f"{target} was written with other bytes than {entry.key}")
+
+    store.map_writes(copy, list(state.files))
+    writer = store.open_writer(LATEST_KEY)
+    try:
+        writer.write((json.dumps(doc, sort_keys=True, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+        writer.commit()
+    except BaseException:
+        writer.abort()
+        raise
+    return doc
+
+
+def run_export(
+    store: Storage,
+    settings: ExportSettings,
+    dsettings: DecisionSettings,
+    inputs: DecisionInputs,
+    *,
+    run_id: str,
+) -> ExportSummary:
+    """S9 over the current committed `decisions`. `dsettings` and `inputs` are those of the S8 run (they decide which
+    decisions shards are current); a missing or stale shard makes S9 `not_run` with the reason, and nothing is written."""
+    validate_component(run_id, what="run id")
+    try:
+        shards = committed_shards(store, dsettings, inputs)
+    except DecisionNotRun as exc:
+        return ExportSummary("not_run", str(exc))
+    digest = input_digest(shards)
+    verdict = store.resume_check(STAGE, SHARD, settings.stage_hash, digest)
+    if verdict.done and verdict.state is not None:
+        state = verdict.state
+        report = _report_of(store, state)
+        current = _current_latest(store, state, _latest_doc(state, report))
+        if current is not None:
+            return ExportSummary("resumed", latest=current, report=report)
+        return ExportSummary("republished", latest=publish(store, state), report=report)
+    state = _build(store, settings, dsettings, inputs, shards, run_id=run_id, digest=digest)
+    return ExportSummary("done", latest=publish(store, state), report=_report_of(store, state))

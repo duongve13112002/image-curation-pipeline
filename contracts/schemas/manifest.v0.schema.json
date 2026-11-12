@@ -40,7 +40,7 @@
         ]
       }
     },
-    "content_id": {"type": "string", "minLength": 1, "pattern": "sha256:[0-9a-f]{64}"},
+    "content_id": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "sha256:[0-9a-f]{64}"}, {"type": "null"}]},
     "run_id": {"type": "string", "minLength": 1},
     "config_hash": {"type": "string", "minLength": 1, "pattern": "sha256:[0-9a-f]{64}"}
   }

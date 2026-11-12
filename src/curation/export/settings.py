@@ -1,0 +1,136 @@
+"""Validated settings of stage S9 (docs/stages/S9-export.md). Every value comes from the `export` block of the profile; a
+missing, mistyped, unknown or sentinel value is refused with its dotted key (AGENTS.md section 5).
+
+The S9 stage hash covers the whole `export` block and the code version, nothing else (T-013, PM decision Q1 pending user
+review): the decisions S9 reads are bound by the input digest, and through their own stage hash and input digest by
+every profile key and table S8 read. A storage, runtime or model key therefore never rebuilds the manifest."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from curation.profile.config import canonical_bytes
+from curation.profile.enums import FLAGS, MANIFEST_EXTRA_COLUMNS, OUTCOMES
+from curation.profile.sentinels import Sentinel
+
+from .errors import ExportConfigError
+
+# protocol-bound: the two encodings of R-030 (`export.format`) and the file name of each
+FORMATS: dict[str, str] = {"parquet": "manifest.parquet", "arrow": "manifest.arrow"}
+# protocol-bound: outcomes that have a dedicated key (decisions 65, 66) or are never removed as a whole (R-001);
+# `export.remove.outcomes` may not list them. The value is the key that governs the outcome instead.
+_NOT_IN_OUTCOMES: dict[str, str] = {
+    "no_match": "export.remove.no_match",
+    "review": "export.remove.unresolved_review",
+    "keep": "export.remove.flags (removing every kept row is never a recall-first choice, R-001)",
+}
+# artifact-bound: bumped when the manifest layout or the remove rule changes, so every committed S9 shard is rebuilt
+CODE_VERSION = b"export.v1"
+_KEYS = frozenset({"format", "untagged_folder", "extra_columns", "remove"})
+_REMOVE_KEYS = frozenset({"outcomes", "no_match", "unresolved_review", "flags"})
+
+
+@dataclass(frozen=True, slots=True)
+class ExportSettings:
+    format: str  # `parquet` or `arrow`
+    untagged_folder: str  # read by the apply script; in the stage hash only as part of the export block
+    extra_columns: tuple[str, ...]  # in contract order (MANIFEST_EXTRA_COLUMNS), whatever the profile's order
+    remove_outcomes: frozenset[str]
+    remove_no_match: bool
+    remove_unresolved_review: bool
+    remove_flags: frozenset[str]
+    stage_hash: str
+
+    @property
+    def manifest_file(self) -> str:
+        return FORMATS[self.format]
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, Any]) -> ExportSettings:
+        block = _block(values, "export", "export")
+        _no_unknown(block, "export", _KEYS)
+        fmt = _get(block, "export", "format")
+        if fmt not in FORMATS:
+            raise ExportConfigError(f"export.format must be one of {', '.join(FORMATS)}, got {fmt!r}")
+        untagged = _get(block, "export", "untagged_folder")
+        if not isinstance(untagged, str) or not untagged.strip():
+            raise ExportConfigError(f"export.untagged_folder must be a non-empty text, got {untagged!r}")
+        extra = _names(block, "export", "extra_columns", MANIFEST_EXTRA_COLUMNS)
+        remove = _block(block, "export.remove", "remove")
+        _no_unknown(remove, "export.remove", _REMOVE_KEYS)
+        outcomes = _names(remove, "export.remove", "outcomes", OUTCOMES)
+        for name in outcomes:
+            if name in _NOT_IN_OUTCOMES:
+                raise ExportConfigError(
+                    f"export.remove.outcomes must not list {name!r}: it is governed by {_NOT_IN_OUTCOMES[name]}"
+                )
+        flags = _names(remove, "export.remove", "flags", FLAGS)
+        no_match = _bool(remove, "export.remove", "no_match")
+        unresolved = _bool(remove, "export.remove", "unresolved_review")
+        stage_hash = "sha256:" + hashlib.sha256(CODE_VERSION + b"\0" + canonical_bytes(block)).hexdigest()
+        return cls(
+            format=fmt,
+            untagged_folder=untagged,
+            extra_columns=tuple(c for c in MANIFEST_EXTRA_COLUMNS if c in extra),
+            remove_outcomes=frozenset(outcomes),
+            remove_no_match=no_match,
+            remove_unresolved_review=unresolved,
+            remove_flags=frozenset(flags),
+            stage_hash=stage_hash,
+        )
+
+    @classmethod
+    def from_config(cls, config: Any) -> ExportSettings:
+        from curation.profile import thaw
+
+        return cls.from_values(thaw(config.values))
+
+
+def _block(values: Mapping[str, Any], where: str, key: str) -> Mapping[str, Any]:
+    if key not in values:
+        raise ExportConfigError(f"{where} is missing")
+    block = values[key]
+    if not isinstance(block, Mapping):
+        raise ExportConfigError(f"{where} must be a mapping")
+    return block
+
+
+def _no_unknown(block: Mapping[str, Any], where: str, known: frozenset[str]) -> None:
+    unknown = sorted(str(k) for k in block if k not in known)
+    if unknown:
+        raise ExportConfigError(f"{where} has unknown keys: {', '.join(unknown)}")
+
+
+def _get(block: Mapping[str, Any], where: str, key: str) -> Any:
+    if key not in block:
+        raise ExportConfigError(f"{where}.{key} is missing")
+    value = block[key]
+    if isinstance(value, Sentinel):
+        raise ExportConfigError(f"{where}.{key} holds the sentinel {value.name!r}; S9 needs a real value")
+    if value is None:
+        raise ExportConfigError(f"{where}.{key} must not be null")
+    return value
+
+
+def _bool(block: Mapping[str, Any], where: str, key: str) -> bool:
+    value = _get(block, where, key)
+    if not isinstance(value, bool):
+        raise ExportConfigError(f"{where}.{key} must be true or false, got {value!r}")
+    return value
+
+
+def _names(block: Mapping[str, Any], where: str, key: str, allowed: Sequence[str]) -> list[str]:
+    value = _get(block, where, key)
+    if not isinstance(value, list | tuple):
+        raise ExportConfigError(f"{where}.{key} must be a list, got {value!r}")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or item not in allowed:
+            raise ExportConfigError(f"{where}.{key}: {item!r} is not one of {', '.join(allowed)}")
+        if item in out:
+            raise ExportConfigError(f"{where}.{key} lists {item!r} twice")
+        out.append(item)
+    return out
