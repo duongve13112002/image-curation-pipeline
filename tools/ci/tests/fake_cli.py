@@ -158,6 +158,15 @@ def gh(args: list[str], scenario: dict, state: dict) -> int:
         print(json.dumps(runs))
         return 0
     if args[:2] == ["run", "view"]:
+        if fail_now(scenario, state, "run_view_404"):
+            print(
+                f"failed to get run: HTTP 404: Not Found (https://api.github.com/repos/{REPO}/actions/runs/{args[2]}?exclude_pull_requests=true)",
+                file=sys.stderr,
+            )
+            return 1
+        if fail_now(scenario, state, "run_view_500"):
+            print("failed to get run: HTTP 500: Internal Server Error", file=sys.stderr)
+            return 1
         run = state["runs"].get(args[2])
         if run is None:
             return 1

@@ -72,6 +72,8 @@ GH_ENV = {
 # Safety-bound: attempts to create the lock when other invocations race for a leftover (each attempt either
 # creates the lock, refuses, or removes one verified leftover), so the loop always ends.
 LOCK_ATTEMPTS = 3
+# Protocol-bound diagnostic size limit for subprocess output.
+DIAGNOSTIC_LIMIT = 4096
 TOOL = "python tools/ci/gh_ci.py"
 ENSURE_HINT = f"{TOOL} ensure-private"
 
@@ -156,7 +158,9 @@ class Tool:
     def log(self, message: str) -> None:
         print(f"[gh_ci] {message}", file=self.log_stream, flush=True)
 
-    def _exec(self, base: tuple[str, ...], args: list[str], timeout: float | None) -> str:
+    def _exec(
+        self, base: tuple[str, ...], args: list[str], timeout: float | None, *, json_output: bool = False
+    ) -> str:
         argv = [*base, *args]
         try:
             done = subprocess.run(
@@ -177,10 +181,18 @@ class Tool:
         except subprocess.TimeoutExpired as exc:
             raise CommandError(f"{' '.join(args[:2])}: timed out") from exc
         if done.returncode != 0:
-            detail = (done.stderr or done.stdout).strip().splitlines()
+            detail = (done.stderr or done.stdout).strip()[:DIAGNOSTIC_LIMIT]
             raise CommandError(
-                f"{' '.join(args[:2])}: exit {done.returncode}" + (f": {detail[-1]}" if detail else "")
+                f"{' '.join(args[:2])}: exit {done.returncode}" + (f": {detail}" if detail else "")
             )
+        if json_output:
+            try:
+                json.loads(done.stdout)
+            except ValueError as exc:
+                raise CommandError(
+                    f"{' '.join(args[:2])}: output is not JSON: {done.stderr.strip()[:DIAGNOSTIC_LIMIT]}"
+                ) from exc
+            return done.stdout
         return done.stdout + done.stderr
 
     def gh(self, *args: str, timeout: float | None = None) -> str:
@@ -190,7 +202,7 @@ class Tool:
         return self._exec(self.cfg.git_command, list(args), None)
 
     def gh_json(self, *args: str, timeout: float | None = None) -> Any:
-        out = self._exec(self.cfg.gh_command, list(args), timeout)
+        out = self._exec(self.cfg.gh_command, list(args), timeout, json_output=True)
         try:
             return json.loads(out)
         except ValueError as exc:
@@ -236,12 +248,32 @@ class Tool:
         return [r for r in runs if isinstance(r, dict) and r.get("status") != COMPLETED]
 
     def run_view(self, repo: str, run_id: int) -> dict[str, Any]:
-        data = self.gh_json(
-            "run", "view", str(run_id), "-R", repo,
-            "--json", "databaseId,status,conclusion,displayTitle,headSha,event",
-        )  # fmt: skip
+        for attempt in range(self.cfg.run_view_retry_limit):
+            try:
+                data = self.gh_json(
+                    "run", "view", str(run_id), "-R", repo,
+                    "--json", "databaseId,status,conclusion,displayTitle,headSha,event",
+                )  # fmt: skip
+                break
+            except CommandError as exc:
+                if (
+                    not re.search(r"\bHTTP (?:404|5\d\d)\b", str(exc))
+                    or attempt + 1 == self.cfg.run_view_retry_limit
+                ):
+                    raise
+                self.log(f"run {run_id} transient status error: {exc}")
+                time.sleep(self.cfg.poll_interval_seconds)
         if not isinstance(data, dict):
             raise CommandError("run view: expected a JSON object")
+        if data.get("status") not in {
+            "queued",
+            "in_progress",
+            "completed",
+            "waiting",
+            "pending",
+            "requested",
+        }:
+            raise CommandError("run view: status missing or unrecognized")
         return data
 
     def runs_with_correlation(self, repo: str, nonce: str, head: str) -> list[dict[str, Any]]:
@@ -524,6 +556,7 @@ class Tool:
                     return view
             except CommandError as exc:
                 self.log(f"run {run_id} status read failed: {exc}")
+                raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -558,7 +591,7 @@ class Tool:
             return None
 
     def restore(self, repo: str, own_run: int | None, state: dict[str, Any], finished: bool = False) -> bool:
-        """Always ends with private + read-back; the state file is cleared only after a verified private."""
+        """Restore only after the owned run is confirmed complete; retain state if unknown."""
         try:
             previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
         except ValueError:  # not the main thread
@@ -571,13 +604,24 @@ class Tool:
                 self.log(f"cannot update the state file: {exc}")
             if own_run is None and not finished:
                 own_run = self.own_run_from_state(repo, state)
+            if own_run is None and not finished and state.get("dispatched"):
+                self.log("run state unknown: cannot identify dispatched run; retaining visibility and state")
+                return False
             if own_run is not None and not finished:
                 try:
                     unfinished = self.run_view(repo, own_run).get("status") != COMPLETED
-                except CommandError:
-                    unfinished = True
+                except CommandError as exc:
+                    self.log(f"run state unknown: {exc}; retaining visibility and state")
+                    return False
                 if unfinished:
-                    self.cancel_run(repo, own_run)
+                    try:
+                        confirmed = self.cancel_run(repo, own_run)
+                    except CommandError as exc:
+                        self.log(f"run state unknown: {exc}")
+                        confirmed = False
+                    if not confirmed:
+                        self.log("run completion unconfirmed; retaining visibility and state")
+                        return False
             try:
                 others = [r for r in self.unfinished_runs(repo) if r.get("databaseId") != own_run]
             except CommandError as exc:
@@ -706,13 +750,22 @@ class Tool:
             return EXIT_OK
         if visibility == "private":
             if state is not None:
+                if state.get("corrupt"):
+                    self.log("state file unreadable; retaining it because run status is unknown")
+                    return EXIT_RESTORE_FAILED
+                if state.get("dispatched"):
+                    restored = self.restore(target, None, state)
+                    return EXIT_OK if restored else EXIT_RESTORE_FAILED
                 self.clear_state()
                 self.log("repository already private; leftover state file cleared")
             else:
                 self.log("repository already private")
             return EXIT_OK
         self.log(f"repository is {visibility}: restoring private")
-        restored = self.restore(target, None, state if state and not state.get("corrupt") else {})
+        if state and state.get("corrupt"):
+            self.log("state file unreadable; retaining visibility and state because run status is unknown")
+            return EXIT_RESTORE_FAILED
+        restored = self.restore(target, None, state or {})
         return EXIT_OK if restored else EXIT_RESTORE_FAILED
 
     def status(self) -> int:

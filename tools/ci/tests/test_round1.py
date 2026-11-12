@@ -72,6 +72,10 @@ def test_crash_leftovers_at_each_phase_end_private_with_ensure_private(
     env = make_env({"hang": hang, "run_completes_after_views": 1000})
     kill_tool_at_hang(env)
     assert env.lock_file().exists()  # the killed tool could not release it
+    if hang["key"] == "dispatch":
+        assert main(env, "ensure-private") == gh_ci.EXIT_RESTORE_FAILED
+        assert env.fake_state()["visibility"] == "public" and env.state_file().exists()
+        return
     assert main(env, "ensure-private") == gh_ci.EXIT_OK  # at once: no age gate, no flag
     assert env.fake_state()["visibility"] == "private"
     assert not env.state_file().exists() and not env.lock_file().exists()
@@ -88,14 +92,14 @@ def test_lock_of_a_dead_pid_with_a_damaged_time_is_cleared_at_once(make_env: Mak
     assert env.fake_state()["visibility"] == "private" and not env.lock_file().exists()
 
 
-def test_own_run_is_cancelled_when_run_view_fails_after_dispatch(
+def test_unknown_run_view_after_dispatch_keeps_state(
     make_env: Make, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # Reviewer probe test_probe_orphan_run_when_run_view_fails_right_after_dispatch, now a regression test.
     env = make_env({"delay_seconds": {"run view": 4}}, command_timeout_seconds=1)
-    assert main(env, "run") == gh_ci.EXIT_ERROR
-    assert runs(env)["1001"].get("cancel_requested") is True
-    assert env.fake_state()["visibility"] == "private" and not env.state_file().exists()
+    assert main(env, "run") == gh_ci.EXIT_RESTORE_FAILED
+    assert not runs(env)["1001"].get("cancel_requested")
+    assert env.fake_state()["visibility"] == "public" and env.state_file().exists()
     assert "not dispatched by this invocation" not in capsys.readouterr().err
 
 
