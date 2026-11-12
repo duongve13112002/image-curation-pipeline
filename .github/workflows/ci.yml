@@ -134,6 +134,16 @@ jobs:
         shell: bash
         run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/router tests/router
 
+      - name: Tests of tests/decision
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/decision tests/decision
+
+      - name: Tests of tests/review
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/review tests/review
+
       - name: Tests of tests/embedding_eval
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
