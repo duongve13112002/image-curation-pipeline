@@ -12,7 +12,9 @@ written. Each operation is idempotent and fails closed:
 - copies go to a temporary file of this attempt, are hashed while written, compared and published without clobbering;
 - a source is removed (move, quarantine, delete) only after every destination is re-hashed and the source itself,
   renamed to this attempt's tomb, still hashes to the reference (`fsops.remove_verified`); a row without
-  `content_id` is never deleted (Q5).
+  `content_id` is never deleted (Q5); a READONLY source is never removed (`source_read_only`);
+- a failed clean-up never aborts the chunk: it is named in the outcome's `leftovers`, retried and reported by every
+  later run (`recover.sweep`, before any operation).
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from .journal import (
     INTENTS,
     PLAN_FILE,
     SEGMENTS,
+    UNDO,
     make_dirs,
     plan_dir,
     read_records,
@@ -43,7 +46,7 @@ from .journal import (
 )
 from .lock import journal_lock
 from .plan import Op, Plan, build_plan
-from .recover import Attempt, clean_parts, intent_of, new_attempt, reconcile, restore_tomb
+from .recover import Attempt, Leftover, intent_of, new_attempt, reconcile, settle, sweep
 from .settings import ApplySettings
 
 REPORT_LAYOUT = "apply_report.v2"  # artifact-bound
@@ -86,9 +89,7 @@ def _conflict(detail: str) -> _Outcome:
     return _Outcome("conflict", detail)
 
 
-def _holds(path: Path, sha: str) -> bool:
-    """`path` is a regular file (not a link) whose bytes hash to `sha`."""
-    return not fsops.is_link(path) and fsops.is_regular(path) and fsops.hash_file(path)[0] == sha
+_holds = fsops.holds
 
 
 def _roots(settings: ApplySettings) -> list[Path]:
@@ -109,12 +110,18 @@ def _place(
     if present:
         if not fsops.is_regular(src):
             raise _conflict("source_is_not_a_file")
+        if remove_source and fsops.is_read_only(src):
+            # PM decision pending user review (round 2): a READONLY input is never removed; nothing is copied either
+            raise _conflict("source_read_only")
         ref, size = fsops.hash_file(src)
         if op.content_id is not None and ref != op.content_id:
             raise _conflict("source_changed")
         donor = src
     else:
-        # resume after the source was moved: the missing destinations are copied from a verified one
+        if attempt.tomb is not None and fsops.lexists(attempt.tomb):
+            # S2: the source is this attempt's own tomb, not a source an earlier attempt removed
+            raise _Outcome("failed", f"source_held_in_tomb: {attempt.tomb}")
+        # resume after an earlier, finished attempt removed the source: missing destinations come from a verified one
         found = None
         for d in op.destinations:
             if fsops.lexists(d) and not fsops.is_link(d) and fsops.is_regular(d):
@@ -176,57 +183,79 @@ def _delete(op: Op, settings: ApplySettings, attempt: Attempt) -> tuple[str | No
     assert op.source is not None and attempt.tomb is not None
     fsops.check_under(op.source, settings.source(op.source_id).root)
     if not fsops.lexists(op.source):
+        if fsops.lexists(attempt.tomb):  # S2 class: the source is this attempt's own tomb, not gone
+            raise _Outcome("failed", f"source_held_in_tomb: {attempt.tomb}")
         return None, None, "source_absent"
     if not fsops.is_regular(op.source):
         raise _conflict("source_is_not_a_file")
+    if fsops.is_read_only(op.source):
+        raise _conflict("source_read_only")
     sha, size = fsops.hash_file(op.source)
     if sha != op.content_id or not fsops.remove_verified(op.source, attempt.tomb, op.content_id):
         raise _conflict("source_changed")
     return sha, size, "deleted"
 
 
-def _do_op(op: Op, attempt: Attempt, settings: ApplySettings) -> dict[str, Any]:
-    """One operation with at most `runtime.retry_limit` retries of an operating-system error. Between tries and at the
-    end, only this attempt's own temporary files are removed and a tomb is put back."""
-
-    def rec(status: str, detail: str, sha: str | None = None, size: int | None = None) -> dict[str, Any]:
-        return record(
-            op.op_id,
-            attempt.token,
-            op.kind,
-            status,
-            detail,
-            source=op.source,
-            destinations=op.destinations,
-            sha256=sha,
-            size=size,
-        )
-
-    roots = _roots(settings)
-    last = ""
+def _attempt_once(
+    op: Op, attempt: Attempt, settings: ApplySettings
+) -> tuple[str, str, str | None, int | None]:
+    """(status, detail, sha256, size) of one try; an operating-system error propagates to the retry loop."""
     try:
-        for _ in range(settings.retry_limit + 1):
-            try:
-                if op.kind == "delete":
-                    sha, size, detail = _delete(op, settings, attempt)
-                else:
-                    root = settings.quarantine_root if op.kind == "quarantine" else settings.output_root
-                    sha, size, detail = _place(
-                        op, settings, attempt, dest_root=root, remove_source=op.kind != "copy"
-                    )
-                return rec("done", detail, sha, size)
-            except _Outcome as out:
-                return rec(out.status, out.detail)
-            except fsops.UnsafePath as exc:
-                return rec("conflict", f"unsafe_path: {exc}")
-            except OSError as exc:
-                last = f"{type(exc).__name__}: {exc}"
-                clean_parts(attempt, roots)
-        return rec("failed", last)
-    finally:
-        clean_parts(attempt, roots)
-        if attempt.tomb is not None and op.source is not None:
-            restore_tomb(attempt.tomb, op.source, roots)  # a tomb that stays is in the intent journal
+        if op.kind == "delete":
+            sha, size, detail = _delete(op, settings, attempt)
+        else:
+            root = settings.quarantine_root if op.kind == "quarantine" else settings.output_root
+            sha, size, detail = _place(op, settings, attempt, dest_root=root, remove_source=op.kind != "copy")
+        return "done", detail, sha, size
+    except _Outcome as out:
+        return out.status, out.detail, None, None
+    except fsops.UnsafePath as exc:
+        return "conflict", f"unsafe_path: {exc}", None, None
+
+
+def _do_op(op: Op, attempt: Attempt, settings: ApplySettings) -> dict[str, Any]:
+    """One operation with at most `runtime.retry_limit` retries of an operating-system error. Never raises: every
+    try ends with `settle` (this attempt's temporary files removed, its tomb put back), a retry starts only when
+    nothing of the try stays (S2: the source is back where it was), and whatever cannot be cleaned is named in the
+    outcome's `leftovers` (S1) for every later run to retry and report."""
+    roots = _roots(settings)
+    outcome: tuple[str, str, str | None, int | None] | None = None
+    left: list[Leftover] = []
+    for _ in range(settings.retry_limit + 1):
+        try:
+            outcome = _attempt_once(op, attempt, settings)
+        except OSError as exc:
+            outcome = ("failed", f"{type(exc).__name__}: {exc}", None, None)
+            left = settle(attempt, op.source, roots)
+            if left:
+                break  # never retry over this try's own leftovers
+            continue
+        except (
+            Exception
+        ) as exc:  # fail closed: an unexpected error still yields an outcome for this operation
+            outcome = ("failed", f"unexpected {type(exc).__name__}: {exc}", None, None)
+        break
+    assert outcome is not None
+    left = left or settle(attempt, op.source, roots)
+    status, detail, sha, size = outcome
+    if left:
+        if status == "done" and any(x.is_tomb for x in left):
+            status = (
+                "failed"  # cannot happen through `_place` (the tomb is gone once done); fail closed anyway
+            )
+        detail = "; ".join([detail, *(x.detail for x in left)])
+    return record(
+        op.op_id,
+        attempt.token,
+        op.kind,
+        status,
+        detail,
+        source=op.source,
+        destinations=op.destinations,
+        sha256=sha if status == "done" else None,
+        size=size if status == "done" else None,
+        leftovers=[x.path for x in left],
+    )
 
 
 def _run_chunk(ops: Sequence[Op], settings: ApplySettings, directory: Path) -> list[dict[str, Any]]:
@@ -278,6 +307,10 @@ def run_apply(
             return result
         make_dirs(settings.journal, directory / INTENTS, directory / SEGMENTS)
         result.problems.extend(reconcile(directory, INTENTS, SEGMENTS, _roots(settings)))
+        # before any operation: retry recorded leftovers, so a kept tomb goes back once its path is free (and an
+        # operation that reruns finds its source where it was); what stays is reported on every run
+        result.problems.extend(sweep(directory, SEGMENTS, _roots(settings)))
+        result.problems.extend(sweep(directory, f"{UNDO}/{SEGMENTS}", _roots(settings)))
         done = {r["op_id"] for r in read_records(directory / SEGMENTS) if r["status"] == "done"}
         pending = [op for op in plan.ops if op.kind != "skip" and op.op_id not in done]
         chunks = [pending[i : i + settings.chunk_ops] for i in range(0, len(pending), settings.chunk_ops)]
@@ -289,16 +322,19 @@ def run_apply(
         counts = {"done_earlier": len(done & set(by_id)), "done": 0, "conflict": 0, "failed": 0}
         for r in records:
             counts[r["status"]] += 1
-            if r["status"] != "done":
+            if r["status"] != "done" or r["leftovers"]:
                 result.problems.append(
                     {
                         "op_id": r["op_id"],
-                        "relative_path": by_id[r["op_id"]].relative_path,
-                        "source_id": by_id[r["op_id"]].source_id,
                         "status": r["status"],
                         "detail": r["detail"],
+                        "paths": r["leftovers"],
                     }
                 )
+        for p in result.problems:  # reconcile and sweep problems too
+            if p["op_id"] in by_id:
+                p.setdefault("relative_path", by_id[p["op_id"]].relative_path)
+                p.setdefault("source_id", by_id[p["op_id"]].source_id)
         result.counts = counts
         write_json(
             directory / "execute_report.json",

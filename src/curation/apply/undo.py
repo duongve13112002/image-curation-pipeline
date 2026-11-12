@@ -4,12 +4,15 @@ Refused while the apply has an interrupted attempt (an intent without an outcome
 so `run --execute` must first finish or reconcile them (F2). Every `quarantine` operation an outcome segment records
 as `done` is moved back to its original path: both endpoints are checked at use (inside their roots, no link or
 junction below the root, F3); no clobber (an existing original with the journalled bytes counts as restored and the
-quarantined copy is left in place; other bytes are a `conflict`); the restored bytes are compared with the journalled
-sha256; the quarantined file is removed only through `fsops.remove_verified`. Dry run by default (reads only, no
-lock); execute takes the journal lock and records intents and outcomes under `undo/`, so an interrupted undo resumes."""
+quarantined copy is left in place; other bytes are a `conflict`); after placing the file, the restored endpoint must be
+inside its root, be the very file placed (same file id as the quarantined file or the published temporary) and hold
+the journalled size and sha256 before the quarantined copy is removed, and only through `fsops.remove_verified` (F9);
+otherwise the quarantined copy stays and the restore is a `conflict`. A READONLY quarantined file is restored and kept. Dry run by default (reads only, no lock); execute takes the journal lock and records intents and outcomes
+under `undo/`, so an interrupted undo resumes; failed clean-ups are `leftovers`, retried and reported by every run."""
 
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,7 +35,7 @@ from .journal import (
     write_segment,
 )
 from .lock import journal_lock
-from .recover import Attempt, clean_parts, intent_of, new_attempt, reconcile, restore_tomb
+from .recover import Attempt, Leftover, intent_of, new_attempt, reconcile, settle, sweep
 from .settings import ApplySettings
 
 UNDO_LAYOUT = "apply_undo_report.v2"  # artifact-bound
@@ -48,6 +51,7 @@ class Restore:
     original: Path
     quarantined: Path
     sha256: str
+    size: int | None  # journalled size of the quarantined bytes
 
 
 @dataclass(slots=True)
@@ -102,73 +106,113 @@ def _restores(settings: ApplySettings, directory: Path) -> list[Restore]:
             Path(row["source"]),
             Path(row["destinations"][0]),
             str(rec["sha256"]),
+            rec["size"],
         )
     return list(out.values())
 
 
-def _restore(r: Restore, attempt: Attempt, settings: ApplySettings) -> dict[str, Any]:
-    def rec(status: str, detail: str, sha: str | None = None, size: int | None = None) -> dict[str, Any]:
-        return record(
-            r.op_id,
-            attempt.token,
-            "restore",
-            status,
-            detail,
-            source=r.quarantined,
-            destinations=[r.original],
-            sha256=sha,
-            size=size,
-        )
-
+def _restore_once(r: Restore, attempt: Attempt, settings: ApplySettings) -> tuple[str, str] | None:
+    """One try: (status, detail), or None when the original path appeared meanwhile (the next try compares it)."""
     src_root = settings.source(r.source_id).root
-    roots = [settings.quarantine_root, src_root]
-    last = ""
-    try:
-        for _ in range(settings.retry_limit + 1):
-            try:
-                fsops.check_under(r.original, src_root)
-                fsops.check_under(r.quarantined, settings.quarantine_root)
-                if fsops.lexists(r.original):
-                    if not fsops.is_regular(r.original):
-                        return rec("conflict", "original_path_is_not_a_file")
-                    sha, size = fsops.hash_file(r.original)
-                    if sha != r.sha256:
-                        return rec("conflict", "original_path_holds_other_bytes")
-                    return rec("done", "already_present", sha, size)
-                if not fsops.lexists(r.quarantined):
-                    return rec("failed", "quarantined_file_missing")
-                if not fsops.is_regular(r.quarantined):
-                    return rec("conflict", "quarantined_path_is_not_a_file")
-                sha, size = fsops.hash_file(r.quarantined)
-                if sha != r.sha256:
-                    return rec("conflict", "quarantined_file_changed")
-                fsops.ensure_dir(r.original.parent, src_root)
-                linked = fsops.hard_link(r.quarantined, r.original)
-                if linked == "exists":
-                    continue  # appeared meanwhile: the next try compares it
-                if linked != "linked":
-                    part = attempt.parts[0]
-                    got, _ = fsops.copy_to_part(r.quarantined, part)
-                    if got != r.sha256:
-                        fsops.remove(part)
-                        return rec("conflict", "quarantined_file_changed")
-                    if not fsops.publish(part, r.original):
-                        fsops.remove(part)
-                        continue
-                assert attempt.tomb is not None
-                if not fsops.remove_verified(r.quarantined, attempt.tomb, r.sha256):
-                    return rec("done", "restored,quarantined_copy_changed_and_kept", sha, size)
-                return rec("done", "restored", sha, size)
-            except fsops.UnsafePath as exc:
-                return rec("conflict", f"unsafe_path: {exc}")
-            except OSError as exc:
-                last = f"{type(exc).__name__}: {exc}"
-                clean_parts(attempt, roots)
-        return rec("failed", last or "original_path_appeared_during_restore")
-    finally:
-        clean_parts(attempt, roots)
-        if attempt.tomb is not None:
-            restore_tomb(attempt.tomb, r.quarantined, roots)
+    fsops.check_under(r.original, src_root)
+    fsops.check_under(r.quarantined, settings.quarantine_root)
+    if fsops.lexists(r.original):
+        if fsops.is_link(r.original) or not fsops.is_regular(r.original):
+            return "conflict", "original_path_is_not_a_file"
+        if not fsops.holds(r.original, r.sha256, r.size):
+            return "conflict", "original_path_holds_other_bytes"
+        return "done", "already_present,quarantined_copy_kept"
+    if not fsops.lexists(r.quarantined):
+        return "failed", "quarantined_file_missing"
+    if fsops.is_link(r.quarantined) or not fsops.is_regular(r.quarantined):
+        return "conflict", "quarantined_path_is_not_a_file"
+    if not fsops.holds(r.quarantined, r.sha256, r.size):
+        return "conflict", "quarantined_file_changed"
+    fsops.ensure_dir(r.original.parent, src_root)
+    linked = fsops.hard_link(r.quarantined, r.original)
+    if linked == "exists":
+        return None
+    if linked == "linked":
+        identity = r.quarantined  # the restored name must be the quarantined file itself
+    else:
+        part = attempt.parts[0]
+        got, n = fsops.copy_to_part(r.quarantined, part)
+        if got != r.sha256 or (r.size is not None and n != r.size):
+            return "conflict", "quarantined_file_changed"
+        stamp = os.lstat(fsops.native(part))
+        if not fsops.publish(part, r.original):
+            return None  # the part is removed by `settle`; the next try compares what is there
+        identity = None
+    # F9: before the quarantined copy goes, the restored endpoint must be inside its root, be the file we placed
+    # (same file as the quarantined one, or the published temporary), and hold the journalled size and sha256
+    fsops.check_under(r.original, src_root)
+    same = (
+        fsops.same_file(identity, r.original)
+        if identity is not None
+        else os.path.samestat(stamp, os.lstat(fsops.native(r.original)))
+    )
+    if not same or not fsops.holds(r.original, r.sha256, r.size):
+        return (
+            "conflict",
+            f"restored_path_changed: {r.original} is not the restored file; the quarantined copy is kept",
+        )
+    assert attempt.tomb is not None
+    fsops.check_under(r.quarantined, settings.quarantine_root)
+    if fsops.is_read_only(r.quarantined):
+        return "done", "restored,quarantined_copy_read_only_kept"  # a READONLY file is never removed
+    if not fsops.remove_verified(r.quarantined, attempt.tomb, r.sha256):
+        return "done", "restored,quarantined_copy_changed_and_kept"
+    return "done", "restored"
+
+
+def _restore(r: Restore, attempt: Attempt, settings: ApplySettings) -> dict[str, Any]:
+    """One restore with at most `runtime.retry_limit` retries; never raises (as `execute._do_op`): every try ends with
+    `settle`, a retry starts only when nothing of the try stays, and what cannot be cleaned is in `leftovers`."""
+    roots = _roots(settings)
+    outcome: tuple[str, str] | None = None
+    left: list[Leftover] = []
+    for _ in range(settings.retry_limit + 1):
+        try:
+            outcome = _restore_once(r, attempt, settings)
+        except fsops.UnsafePath as exc:
+            outcome = ("conflict", f"unsafe_path: {exc}")
+        except OSError as exc:
+            outcome = ("failed", f"{type(exc).__name__}: {exc}")
+            left = settle(attempt, r.quarantined, roots)
+            if left:
+                break
+            continue
+        except Exception as exc:  # fail closed: an unexpected error still yields an outcome
+            outcome = ("failed", f"unexpected {type(exc).__name__}: {exc}")
+        if outcome is not None:
+            break
+        left = settle(attempt, r.quarantined, roots)
+        if left:
+            break
+    if outcome is None:
+        outcome = ("failed", "original_path_appeared_during_restore")
+    left = left or settle(attempt, r.quarantined, roots)
+    status, detail = outcome
+    if left:
+        if status == "done" and any(x.is_tomb for x in left):
+            status = "failed"
+        detail = "; ".join([detail, *(x.detail for x in left)])
+    return record(
+        r.op_id,
+        attempt.token,
+        "restore",
+        status,
+        detail,
+        source=r.quarantined,
+        destinations=[r.original],
+        sha256=r.sha256 if status == "done" else None,
+        size=r.size if status == "done" else None,
+        leftovers=[x.path for x in left],
+    )
+
+
+def _roots(settings: ApplySettings) -> list[Path]:
+    return [settings.output_root, settings.quarantine_root, *(s.root for s in settings.sources)]
 
 
 def run_undo(settings: ApplySettings, plan_id: str, *, execute: bool = False) -> UndoResult:
@@ -176,12 +220,15 @@ def run_undo(settings: ApplySettings, plan_id: str, *, execute: bool = False) ->
     directory = _directory(settings, plan_id)
     if not execute:
         return UndoResult(restores=_restores(settings, directory), executed=False, directory=directory)
-    roots = [settings.quarantine_root, *(s.root for s in settings.sources)]
+    roots = _roots(settings)
     with journal_lock(settings.journal):
         restores = _restores(settings, directory)
         result = UndoResult(restores=restores, executed=True, directory=directory)
         make_dirs(settings.journal, directory / UNDO, directory / _UNDO_INTENTS, directory / _UNDO_SEGMENTS)
         result.problems.extend(reconcile(directory, _UNDO_INTENTS, _UNDO_SEGMENTS, roots))
+        # leftovers of undo and of the apply itself are retried (a tomb goes back once its path is free) and reported
+        result.problems.extend(sweep(directory, _UNDO_SEGMENTS, roots))
+        result.problems.extend(sweep(directory, SEGMENTS, roots))
         done = {r["op_id"] for r in read_records(directory / _UNDO_SEGMENTS) if r["status"] == "done"}
         pending = [r for r in restores if r.op_id not in done]
         chunks = [pending[i : i + settings.chunk_ops] for i in range(0, len(pending), settings.chunk_ops)]
@@ -208,14 +255,18 @@ def run_undo(settings: ApplySettings, plan_id: str, *, execute: bool = False) ->
         counts = {"done_earlier": len(done & set(by_id)), "done": 0, "conflict": 0, "failed": 0}
         for rec in records:
             counts[rec["status"]] += 1
-            if rec["status"] != "done":
+            if rec["status"] != "done" or rec["leftovers"]:
                 result.problems.append(
                     {
-                        "relative_path": by_id[rec["op_id"]].relative_path,
+                        "op_id": rec["op_id"],
                         "status": rec["status"],
                         "detail": rec["detail"],
+                        "paths": rec["leftovers"],
                     }
                 )
+        for p in result.problems:
+            if p["op_id"] in by_id:
+                p.setdefault("relative_path", by_id[p["op_id"]].relative_path)
         result.counts = counts
         write_json(
             directory / "undo_report.json",

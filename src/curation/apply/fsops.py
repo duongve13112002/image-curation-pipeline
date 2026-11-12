@@ -15,7 +15,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
-import shutil
 import stat
 from pathlib import Path
 
@@ -62,6 +61,22 @@ def is_regular(path: Path) -> bool:
         return False
 
 
+def same_file(a: Path, b: Path) -> bool:
+    """`a` and `b` name one file (device and file id of `lstat`; a link is never followed)."""
+    try:
+        return os.path.samestat(os.lstat(native(a)), os.lstat(native(b)))
+    except FileNotFoundError:
+        return False
+
+
+def is_read_only(path: Path) -> bool:
+    """Windows: the file carries the READONLY attribute, so it cannot be deleted (the apply script never removes or
+    changes such a file). POSIX: False; deleting depends on the directory's permissions and a refused rename or unlink
+    fails before or without any change."""
+    attrs = getattr(os.lstat(native(path)), "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_READONLY", 0))
+
+
 def size_of(path: Path) -> int:
     return os.stat(native(path)).st_size
 
@@ -75,6 +90,14 @@ def hash_file(path: Path) -> tuple[str, int]:
             h.update(chunk)
             n += len(chunk)
     return "sha256:" + h.hexdigest(), n
+
+
+def holds(path: Path, sha: str, size: int | None = None) -> bool:
+    """`path` is a regular file (not a link) whose bytes hash to `sha` (and have `size` bytes when given)."""
+    if is_link(path) or not is_regular(path):
+        return False
+    got, n = hash_file(path)
+    return got == sha and (size is None or n == size)
 
 
 class UnsafePath(ValueError):
@@ -139,18 +162,20 @@ def remove_verified(path: Path, tomb: Path, expect: str) -> bool:
 
 
 def copy_to_part(src: Path, part: Path) -> tuple[str, int]:
-    """Copy `src` into the new file `part` (refused when it exists), fsync it, copy the timestamps; returns the sha256
-    and size of the bytes written."""
+    """Copy `src` into the new file `part` (refused when it exists), fsync it, copy the access and modification times;
+    returns the sha256 and size of the bytes written. Mode and attributes are not copied, so a temporary file is always
+    ours to remove (a READONLY attribute copied onto it would block its clean-up on Windows, S1 of round 2)."""
     h = hashlib.sha256()
     n = 0
     with open(native(src), "rb") as fin, open(native(part), "xb") as fout:
+        st = os.fstat(fin.fileno())
         while chunk := fin.read(_BUFFER):
             h.update(chunk)
             fout.write(chunk)
             n += len(chunk)
         fout.flush()
         os.fsync(fout.fileno())
-    shutil.copystat(native(src), native(part))
+    os.utime(native(part), ns=(st.st_atime_ns, st.st_mtime_ns))
     return "sha256:" + h.hexdigest(), n
 
 
@@ -175,21 +200,28 @@ def hard_link(src: Path, dst: Path) -> str:
 
 
 def publish(part: Path, dst: Path) -> bool:
-    """Give `part` the name `dst` without replacing an existing `dst`. True when published (`part` is gone), False when
-    `dst` already exists (`part` is left for the caller). Known limit: on a POSIX file system without hard links a
-    crash between the placeholder and the replace leaves an empty `dst`, which a resume reports as a conflict."""
-    outcome = hard_link(part, dst)
-    if outcome == "linked":
-        remove(part)
-        return True
-    if outcome == "exists":
-        return False
+    """Give `part` (a temporary file or a tomb, in the same directory as `dst`) the name `dst` without replacing an
+    existing `dst`. True when published (`part` is gone), False when `dst` exists or is not the file `part` named
+    (`part` is left for the caller, so the only copy of a tomb is never unlinked). Windows: one `os.rename`, which
+    refuses an existing target (N168) and works on a READONLY file. POSIX: a hard link, then `part` is unlinked only
+    if `dst` is the same file (a writer that replaced the new link meanwhile keeps its file and we keep ours). Known
+    limit: on a POSIX file system without hard links a crash between the `O_EXCL` placeholder and the replace leaves an
+    empty `dst` (a resume reports a conflict), and a writer that replaces the placeholder in that window is overwritten
+    (no portable no-clobber rename exists there)."""
     if os.name == "nt":
         try:
             os.rename(native(part), native(dst))  # Windows never replaces an existing target here
         except FileExistsError:
             return False
         return True
+    outcome = hard_link(part, dst)
+    if outcome == "linked":
+        if not same_file(part, dst):
+            return False
+        remove(part)
+        return True
+    if outcome == "exists":
+        return False
     try:
         fd = os.open(native(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:

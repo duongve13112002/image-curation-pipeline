@@ -33,7 +33,9 @@ from .naming import collision_key, safe_name, too_long, with_suffix
 from .settings import ApplySettings
 
 # artifact-bound: bumped when the layout of the plan, the journal or the destination rule changes (in the plan id)
-CODE_VERSION = "apply.v2"  # v2: intent journal, attempt tokens (T-013b fix round 1)
+CODE_VERSION = (
+    "apply.v3"  # v2: intent journal, attempt tokens (fix round 1); v3: outcome `leftovers` (round 2)
+)
 KINDS = ("copy", "move", "quarantine", "delete", "skip")  # protocol-bound: the operations of one row
 _SUFFIX_HEX = 8  # protocol-bound: Q2, the collision suffix length
 

@@ -44,6 +44,9 @@ RECORD_SCHEMA = pa.schema(
         pa.field("destinations", pa.list_(pa.string()), nullable=False),
         pa.field("sha256", pa.string()),
         pa.field("size", pa.int64()),
+        # temporary files and tombs of this attempt that still existed when the outcome was written (a clean-up or a
+        # tomb restore failed); every later run retries them and reports what stays (`recover.sweep`)
+        pa.field("leftovers", pa.list_(pa.string()), nullable=False),
         pa.field("time_ns", pa.int64(), nullable=False),
     ]
 )
@@ -171,10 +174,12 @@ def record(
     destinations: Iterable[Path],
     sha256: str | None = None,
     size: int | None = None,
+    leftovers: Iterable[Path] = (),
 ) -> dict[str, Any]:
     if status not in STATUSES:
         raise ValueError(f"unknown status {status!r}")
     return {
+        "leftovers": [str(p) for p in leftovers],
         "op_id": op_id,
         "token": token,
         "kind": kind,

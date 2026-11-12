@@ -1,6 +1,7 @@
-"""Unit tests of the review round 1 helpers (T-013b): `fsops.check_under`, `fsops.remove_verified`,
-`recover.reconcile` and `readonly.ReadOnlyExport`. The F1 to F8 regressions themselves are in test_apply_fix_round1.py (importable on the round-0
-code so they can be shown to fail there); these helpers did not exist in round 0."""
+"""Unit tests of the review round 1 and 2 helpers (T-013b): `fsops.check_under`, `fsops.remove_verified`,
+`recover.reconcile`, `readonly.ReadOnlyExport` and the tomb guard of `execute._do_op`. The F1 to F8 and round 2
+regressions are in test_apply_fix_round1.py and test_apply_fix_round2.py (importable on the earlier code so they can
+be shown to fail there)."""
 
 from __future__ import annotations
 
@@ -13,9 +14,28 @@ from apply_helpers import apply_settings, make_world
 from test_apply_fix_round1 import _link, links  # noqa: F401  # `links` is the fixture that removes the junctions
 
 from curation.apply import ApplyRefused, fsops, run_apply
+from curation.apply.execute import _do_op
 from curation.apply.journal import INTENT_SCHEMA, INTENTS, SEGMENTS, read_records, unfinished, write_segment
 from curation.apply.readonly import ReadOnlyExport
 from curation.apply.recover import intent_of, new_attempt, reconcile
+
+
+# S2: a source held in this attempt's own tomb is never taken for a source an earlier attempt removed, even when its
+# destination already holds the bytes (the case that was journalled `done` with the original left in place)
+def test_a_source_in_its_own_tomb_is_not_taken_for_a_finished_move(root: Path) -> None:
+    w = make_world(root)
+    settings = apply_settings(root, **{"apply.mode": "move"})
+    op = next(o for o in run_apply(w.store, settings).plan.ops if o.relative_path == "dogs/1.jpg")
+    assert op.source is not None
+    (dest,) = op.destinations
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(op.source.read_bytes())  # a verified destination from an earlier run
+    attempt = new_attempt(op.op_id, op.destinations, op.source, removes_source=True)
+    assert attempt.tomb is not None
+    op.source.rename(attempt.tomb)  # the state right after the tomb rename of this attempt
+    rec = _do_op(op, attempt, settings)
+    assert rec["status"] == "failed" and rec["detail"].startswith("source_held_in_tomb"), rec
+    assert op.source.exists() and not attempt.tomb.exists()  # put back at its source path
 
 
 def test_a_link_below_a_root_is_refused_even_when_its_target_is_inside_the_root(

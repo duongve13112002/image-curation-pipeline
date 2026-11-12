@@ -183,14 +183,52 @@ Unit tests of the new helpers: `test_apply_recover.py` (link inside the root, re
 
 **Audit delta.** No profile key added, removed or re-hashed (configs sweep and pin suites not run: not triggered). Command: `--run-id` removed (CLI argument, not a profile value). `ReadOnlyExport` reads the existing validated `storage.backend`, `storage.data_root`, `storage.posix` (`StorageSettings.from_config`); refusal tests: object-store and missing data root (`test_apply_recover`). New literals: `_TOKEN = 16` hex digits (protocol-bound), `_PLAN_ID` regex (protocol-bound), `apply.v2`, `apply_report.v2`, `apply_undo_report.v2` (artifact-bound), `.part`/`.tomb` suffixes (protocol-bound).
 
-**Docs.** `docs/execution.md` (command, check c, safety, resume), `contracts/README.md` (intents, tokens, v2), `docs/implementation-notes.md` (round 1, command limit, known limits revised), N165 renumbered to `docs/note/N168-python-no-clobber-file-operations.md` (junction fact added) with its README row. **Open:** the tracked file `docs/note/N165-python-no-clobber-file-operations.md` still exists: the worker guard blocks deleting a tracked file from the shell, so the PM must `git rm` it.
+**Docs.** `docs/execution.md` (command, check c, safety, resume), `contracts/README.md` (intents, tokens, v2), `docs/implementation-notes.md` (round 1, command limit, known limits revised), N165 renumbered to `docs/note/N168-python-no-clobber-file-operations.md` (junction fact added) with its README row. **Open:** the tracked file `docs/note/N165-python-no-clobber-file-operations.md` still exists: the worker guard blocks deleting a tracked file from the shell, so the PM must `git rm` it (done by the PM in 0b35a75).
+
+### Fix round 2
+
+Reviews of 0b35a75: `.tmp/r013b/review.md` "Delta re-review" (Codex: F9 P1) and `.tmp/r013b2/review.md` (Sonnet: S1, S2 P2).
+
+**Root-cause classes and sweep (S31, before edits).**
+- E. A publish trusted without proof of what the destination now holds before the only other verified copy is destroyed: F9 (`undo._restore` deleted the quarantine after a link or copy without re-checking the restored name). Sweep: `execute._place` (re-hashes every destination before `remove_verified`: holds); `fsops.publish` on POSIX (link then unlink of the part or tomb with no check that `dst` is still that file: fixed, same-file check); `restore_tomb` and `remove_verified`'s rename back (go through `publish`: covered); the POSIX `O_EXCL` placeholder path (a writer replacing the placeholder is overwritten: no portable no-clobber rename, documented limit).
+- G. Clean-up in `except`/`finally` that can raise, so one file aborts the chunk before its outcome is written: S1. Sweep: `execute._do_op` (handler and `finally`), `undo._restore` (same), `recover.clean_parts`, `restore_tomb`, `reconcile` (kept the intent open, so the run never finished by itself), `publish` (`os.unlink` of a part that `copystat` made READONLY). Also the tomb kept silently after a cleared conflict (Codex caveat): fixed through the same leftover sweep.
+- H. "Already done" inferred from file presence: S2. Sweep: `_place` absent-source branch (taken during a retry while the source sat in this attempt's tomb), `_delete` `source_absent` (same), `undo` `already_present` (kept: the quarantine stays, so nothing is lost; detail now says so), `existing_identical` destinations (bytes verified, kept).
+
+**Fixes.**
+- F9: `_restore_once` places the file (link, or copy then publish), then checks the restored name: `check_under`, `same_file` with the quarantined file (link) or the `lstat` of the published part (copy), and `holds` (journalled size and sha256), before `remove_verified` on the quarantine; otherwise `conflict restored_path_changed`, both files kept. `Restore` carries the journalled size.
+- S1: `recover.settle`/`remove_part`/`restore_tomb` never raise and return `Leftover`s; `_do_op` and `_restore` never raise (an unexpected error is a `failed` outcome); outcome records carry `leftovers`; `reconcile` always closes intents and journals its leftovers; `recover.sweep` (apply: before any operation, over apply and undo outcomes; undo: same) retries leftovers and reports each one that stays, with its path, every run. `publish` is one `os.rename` on Windows (no-clobber, works on READONLY files) and a same-file-checked link on POSIX; `copy_to_part` copies times only (`os.utime`), not attributes. A READONLY input is never removed: `conflict source_read_only` before anything is copied (PM decision pending user review); a READONLY quarantined file is restored and kept.
+- S2: an `OSError` makes `_do_op` settle (tomb back) before the next try, and stops retrying when anything stays; `_place` and `_delete` fail with `source_held_in_tomb` when the source is missing but this attempt's tomb exists.
+- `plan.CODE_VERSION` `apply.v3` (journal record layout changed).
+
+**Regression tests (fail on 0b35a75, pass now).** Run on a scratch copy of `src` with the 0b35a75 `curation/apply/*` (`-o pythonpath=.tmp/T-013b/old/src`):
+
+| Finding | Test | Failure on 0b35a75 |
+| --- | --- | --- |
+| F9 link | `test_apply_fix_round2::test_undo_keeps_the_quarantine_when_the_restored_link_is_replaced[False,True]` | `done: 3`, quarantine deleted |
+| F9 copy | `::test_undo_keeps_the_quarantine_when_the_restored_copy_is_damaged` | `done: 3`, quarantine deleted |
+| S1 | `::test_read_only_inputs_never_abort_the_run_or_leave_tombs[copy,move]`, `::test_a_temporary_copy_of_a_read_only_file_is_removable` | `PermissionError [WinError 5]` on a `.part` (run aborted) |
+| S1 | `::test_a_failed_clean_up_is_recorded_and_retried_by_the_next_run` | `PermissionError: simulated lock` escapes `run_apply` |
+| S2 | `::test_an_error_after_the_tomb_rename_never_records_a_move_that_did_not_happen[1]`; `test_apply_recover::test_a_source_in_its_own_tomb_is_not_taken_for_a_finished_move` | `dogs/1.jpg` journalled done while still in the input; `'done' == 'failed'` |
+| caveat | `::test_a_kept_tomb_is_reported_on_every_run_and_restored_once_its_path_is_free` | no `tomb_kept` reported |
+
+`[0]` of the S2 test (no retry) passes on 0b35a75 too: it pins the boundary, not the bug.
+
+**Mutants** (`.tmp/T-013b/mutants.py`, baseline of the 9 listed tests passes): 8/8 killed: M1 identity check dropped (F9), M2 restored bytes check dropped (F9), M3 part clean-up raises (S1), M4 `copystat` back (S1), M5 no settle before retry (S2), M6 tomb guard dropped (S2), M7 sweep dropped (S1/caveat), M8 leftovers not journalled (S1).
+
+**Checks on the final bytes:** `tests/apply` (`test_slot.py`, `-n 2`): 120 passed, 1 skipped (file symlink, WinError 1314, not_run here). `ruff check src tests`: All checks passed; `ruff format --check src tests`: 434 files already formatted; `mypy`: no issues in 388 source files. Not run (not triggered): `tests/export` (`export/run.py` unchanged), `tests/profile` (no profile key changed), configs sweep, pin suites. Only `tests/apply` imports `curation.apply`.
+
+**Audit delta.** No profile key or hashed field changed. New literals: `PART_SUFFIX`, `TOMB_SUFFIX` (protocol-bound), `apply.v3` (artifact-bound); the READONLY rule is a safety-bound invariant (the script never changes or removes a file the user marked read-only), recorded as a PM decision pending user review. Report layouts stay `.v2` (same keys; problems gain `paths`).
+
+**Docs.** `docs/execution.md` (undo proof, READONLY, publish, leftovers), `contracts/README.md` (`leftovers`, `apply.v3`), `docs/implementation-notes.md` (round 2, PM decision, limits), N168 (READONLY and same-file facts).
+
+**Cleanup error (rule slip, reported).** The scratch clean-up script derives its base from its own location. I ran a copy placed one level up (`.tmp/cleanup_t013b.py`), so it emptied and removed the worktree's whole `.tmp/` instead of `.tmp/T-013b/`. The trees deleted that were not mine: `.tmp/codex-run/`, `.tmp/pm-state/`, `.tmp/r013b/review.md` (Codex review and delta re-review) and `.tmp/r013b2/review.md` (Sonnet review). Six links or junctions were removed as links, never recursed into, so nothing outside `.tmp/` was touched. These files are Git-ignored and cannot be restored from Git; the review text is quoted in the PM's round 2 brief and summarised above. Prevention: a clean-up script takes its target as an explicit argument and refuses any path that is not `.tmp/T-<id>/`.
 
 ## Handoff
 
-- **Current status:** fix round 1 done (F1-F8 fixed, fail closed); ready for the delta re-review.
-- **What was already done:** Steps 1-5; fix round 1 (fixes, F1-F8 regressions proven failing on d2b2117, 10/10 mutants, docs, N168); scratch removed.
-- **What the next agent must do:** re-review the round 1 delta (`fsops`, `journal`, `recover`, `readonly`, `currency`, `execute`, `undo`, `__main__`, `export/run.expected_latest`, tests, docs); the PM runs `git rm docs/note/N165-python-no-clobber-file-operations.md` and records the `ReadOnlyExport` posix-only limit and the `--run-id` removal as PM decisions pending user review.
-- **What must not be repeated:** the Step 0 research; the round 0 design for removal by name or size; re-running the mutants or the unchanged test trees on the same bytes; running `--execute` on real data.
+- **Current status:** fix round 2 done (F9, S1, S2 fixed fail closed; tomb caveat closed); ready for the delta re-review.
+- **What was already done:** Steps 1-5; fix rounds 1 and 2 with regressions proven failing on the previous commit, mutants (10/10, 8/8), docs; scratch removed.
+- **What the next agent must do:** re-review the round 2 delta (`fsops.publish`/`same_file`/`holds`/`is_read_only`/`copy_to_part`, `recover`, `execute._do_op`/`_place`/`_delete`/`run_apply`, `undo`, `journal.RECORD_SCHEMA`, tests, docs); the PM records the READONLY rule as a PM decision pending user review.
+- **What must not be repeated:** the Step 0 research; removal or "done" decided by name, size or presence; re-running the mutants or unchanged suites on the same bytes; running `--execute` on real data.
 
 ## AUTO PROGRESS 2026-11-13T03:08:46+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
