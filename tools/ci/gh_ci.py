@@ -782,8 +782,23 @@ class Tool:
                     self.clear_state()
                     return EXIT_OK
                 if state.get("dispatched") or state.get("run_id"):
-                    self.log("repository already private; retaining state without cancelling any run")
-                    return EXIT_RESTORE_FAILED
+                    try:
+                        own_run = self.own_run_from_state(target, state)
+                        if own_run is None:
+                            self.log("repository private; run identity unknown; retaining state")
+                            return EXIT_RESTORE_FAILED
+                        view = self.run_view(target, own_run)
+                    except (CommandError, ToolError) as exc:
+                        self.log(f"repository private; run state unknown: {exc}; retaining state")
+                        return EXIT_RESTORE_FAILED
+                    if view.get("status") != COMPLETED:
+                        self.log(
+                            f"repository private; run {own_run} is still running; rerun ensure-private after it ends"
+                        )
+                        return EXIT_RESTORE_FAILED
+                    self.clear_state()
+                    self.log(f"repository private; run {own_run} completed; state cleared")
+                    return EXIT_OK
                 self.clear_state()
                 self.log("repository already private; leftover state file cleared")
             else:
@@ -840,7 +855,7 @@ def session_warning(cfg: ci_config.CiConfig, root: Path) -> str | None:
     if state_present and live == "private":
         return (
             f"[ci-visibility] {cfg.state_file.name} is left over from a CI visibility window, but the repository "
-            f"is private (live read). Run `{ENSURE_HINT}` to clear it."
+            f"is private (live read). Run `{ENSURE_HINT}` to check the run and clear state after it ends."
         )
     if state_present:
         return (

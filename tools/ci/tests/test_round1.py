@@ -230,6 +230,7 @@ def test_session_line_is_accurate_when_the_repository_is_private(make_env: Make)
     env.state_file().write_text(json.dumps({"repository": "OWNER/REPO"}), encoding="utf-8")
     message = gh_ci.session_warning(ci_config.load(env.config, env.root), env.root) or ""
     assert "is private (live read)" in message and "PUBLIC" not in message and "ensure-private" in message
+    assert "after it ends" in message
 
 
 def test_second_ctrl_c_is_ignored_once_the_first_was_seen(make_env: Make) -> None:

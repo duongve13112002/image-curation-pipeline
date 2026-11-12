@@ -509,12 +509,49 @@ def test_corrupt_public_state_checks_unfinished_runs(make_env: Make, active: boo
     assert not cancelled_ids(env)
 
 
-def test_already_private_with_run_never_cancels(make_env: Make) -> None:
-    env = make_env({"visibility": "private"})
+@pytest.mark.parametrize("status", ["completed", "in_progress", "unknown"])
+def test_already_private_checks_owned_run_without_cancelling(
+    make_env: Make, capsys: pytest.CaptureFixture[str], status: str
+) -> None:
+    scenario = {
+        "visibility": "private",
+        "run_never_completes": True,
+        "foreign_runs": [{"databaseId": 1001, "status": status, "views": 0}],
+    }
+    if status == "unknown":
+        scenario["fail"] = {"run_view_404": "always"}
+    env = make_env(scenario)
     env.state_file().parent.mkdir(parents=True)
     env.state_file().write_text(json.dumps({"dispatched": True, "run_id": 1001}), encoding="utf-8")
-    assert run(env, command="ensure-private") == gh_ci.EXIT_RESTORE_FAILED
-    assert not cancelled_ids(env) and env.state_file().exists()
+    assert run(env, command="ensure-private") == (
+        gh_ci.EXIT_OK if status == "completed" else gh_ci.EXIT_RESTORE_FAILED
+    )
+    assert not cancelled_ids(env) and env.state_file().exists() is (status != "completed")
+    output = capsys.readouterr().err
+    if status == "in_progress":
+        assert "run 1001" in output and "after it ends" in output
+
+
+def test_already_private_finds_completed_run_by_correlation(make_env: Make) -> None:
+    env = make_env(
+        {
+            "foreign_runs": [
+                {
+                    "databaseId": 1001,
+                    "status": "completed",
+                    "views": 0,
+                    "displayTitle": "CI nonce",
+                    "headSha": HEAD,
+                }
+            ]
+        }
+    )
+    env.state_file().parent.mkdir(parents=True)
+    env.state_file().write_text(
+        json.dumps({"dispatched": True, "correlation": "nonce", "head_sha": HEAD}), encoding="utf-8"
+    )
+    assert run(env, command="ensure-private") == gh_ci.EXIT_OK
+    assert not env.state_file().exists() and not cancelled_ids(env)
 
 
 def test_ensure_private_failure_is_loud(make_env: Make) -> None:

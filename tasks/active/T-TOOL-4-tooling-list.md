@@ -343,9 +343,26 @@ Research evidence unchanged: gh 2.100.0 missing-run shape is the PM-provided exp
 - **What the next agent must do:** review the delta, especially no-run evidence, retry exhaustion and corrupt/private recovery; A3 real cause remains open.
 - **What must not be repeated:** treating a failed read as completion or cancelling on retry exhaustion; treating one empty lookup as a completed appearance window.
 
+### P1 QA round 2: root cause and class sweep
+
+F7: the private recovery branch returns before checking the recorded run, so completed runs leave state indefinitely. Use read-only correlation lookup when needed and retried `run_view`: clear only after `completed`, retain on running or unknown, never cancel. The hook must describe this conditional recovery. Sweep: `run` calls restore after its own public window, `status` is read-only, and the SessionStart hook only reports state; `ensure-private` is the only already-private recovery path. Corrupt state retains its separate unfinished-run check; a dispatched state with no resolvable identity remains unknown.
+
+### P1 QA round 2: fix and handoff
+
+F7 fixed: already-private recovery resolves the recorded id (or correlation), reads the run with configured retries and clears state only for `completed`; active or unknown runs retain state and exit nonzero, with the active run id and rerun instruction. No cancellation occurs. The SessionStart message now describes the conditional check; `status` is read-only and `run` handles its own public window. Tests cover completed, active, unknown and correlation-only states and the hook message.
+
+Final checks: worktree `test_slot.py -- <project-python> -m pytest tools/ci/tests -q -n 2 --basetemp <scratch>/pytest`: `240 passed in 113.91s (0:01:53)`; ruff `All checks passed!`; format `3 files already formatted`. Two scratch mutants killed by `test_already_private_checks_owned_run_without_cancelling`: inverted completion condition (2 failed), omitted state clear (1 failed). Scratch removed after reparse-point inspection; test-slot directory empty. No Git writes or real GitHub calls.
+
+Configuration audit delta: no new setting or changed profile. Private recovery reuses validated `CiConfig.run_view_retry_limit` and `poll_interval_seconds` (example `ci_config.json`, override tests `test_retry_limit_override_changes_effect` and `test_retry_uses_overridden_poll_interval`, refusal tests `test_invalid_run_view_retry_limit_is_refused` and `test_missing_key_is_refused`); completion status `completed` remains protocol-bound. Tests above exercise completed, active and retry-exhausted outcomes. `not_run`: live GitHub/CI (forbidden); A3 real warning cause remains open. Changed: `tools/ci/gh_ci.py`, `tools/ci/README.md`, `tools/ci/tests/test_gh_ci.py`, `tools/ci/tests/test_round1.py`, this task file.
+
+- **Current status:** F7 fixed and checked; awaiting delta review.
+- **What was already done:** private read-only recovery, hook wording, regression tests, suite, lint and two mutants.
+- **What the next agent must do:** review the delta, including correlation-only and unknown states.
+- **What must not be repeated:** clear state for an unfinished or unknown run, or cancel an already-private run.
+
 ## Worker completion
 
-- [x] Changes: round 1 fixes to CI tool, profile, fake CLI, tests and README; see audit delta above.
-- [x] Checks: 237 passed; ruff and format passed; 3/3 round 1 mutants killed.
+- [x] Changes: F7 private recovery, hook message, tests and README; see round 2 audit delta above.
+- [x] Checks: 240 passed; ruff and format passed; 2/2 round 2 mutants killed.
 - [x] Cleanup: scratch removed and test-slot directory empty.
-- [x] Remaining: delta review; A3 correlation warning cause remains open pending real evidence.
+- [x] Remaining: F7 delta review; A3 correlation warning cause remains open pending real evidence.
