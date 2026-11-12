@@ -22,7 +22,7 @@ import pytest
 
 from curation.gpu_pass import ArtifactError, GpuPassSettings
 from curation.gpu_pass import fetch as fetch_module
-from curation.gpu_pass.artifacts import model_folder
+from curation.gpu_pass.artifacts import FileProblem, inspect_file, model_folder
 from curation.gpu_pass.fetch import CLAIM_SUFFIX, PART_INFIX, fetch_file, read_token, source_url
 from curation.gpu_pass.modelstore import ensure_models
 from fake_hub import FakeHub, Plan
@@ -503,6 +503,58 @@ def test_a_live_claim_makes_a_waiter_look_again_until_the_file_appears(setup: An
     assert s.hub.count() == 0  # it never asked the hub
 
 
+def _unreadable_once(entry: Any, model_id: str, real: Any, *, times: int) -> Any:
+    """TEST DOUBLE of the moment a reader meets the owner's `os.replace` on Windows: the first `times` looks at the
+    destination report `PermissionError` (kind `unreadable`); later looks are the real check."""
+    looks = {"n": 0}
+
+    def look(mid: str, ent: Any, path: Path, *, deep: bool, cache: Any = None) -> Any:
+        looks["n"] += 1
+        if looks["n"] <= times:
+            return FileProblem(model_id, entry, "unreadable", "the file cannot be read (PermissionError)")
+        return real(mid, ent, path, deep=deep, cache=cache)
+
+    return look
+
+
+def test_a_file_that_is_unreadable_for_a_moment_while_another_owner_installs_it_is_waited_for(
+    setup: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The flaky same-file test (T-FUP-C): a waiter that looked at the destination during the owner's `os.replace` raised
+    # "never overwritten" and its thread died. It must treat the moment like a missing file: the claim is held, so it
+    # waits and looks again.
+    s = setup()
+    spec, entry, dest, cfg = _one(s)
+    dest.parent.mkdir(parents=True)
+    claim = dest.with_name(dest.name + CLAIM_SUFFIX)
+    claim.write_text("other-owner", encoding="ascii")
+    monkeypatch.setattr(
+        fetch_module, "inspect_file", _unreadable_once(entry, spec.model_id, inspect_file, times=1)
+    )
+
+    def sleeping(seconds: float) -> None:  # the other owner finishes
+        dest.write_bytes(s.data[spec.model_id])
+        claim.unlink(missing_ok=True)
+
+    result = fetch_file(spec, entry, dest, cfg, None, sleep=sleeping)
+    assert result.outcome == "present" and s.hub.count() == 0
+
+
+def test_a_file_that_stays_unreadable_with_no_other_owner_is_refused_and_leaves_no_claim(
+    setup: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = setup()
+    spec, entry, dest, cfg = _one(s)
+    monkeypatch.setattr(
+        fetch_module, "inspect_file", _unreadable_once(entry, spec.model_id, inspect_file, times=10)
+    )
+    with pytest.raises(
+        ArtifactError, match=r"cannot be read \(PermissionError\); the file is never overwritten"
+    ):
+        fetch_file(spec, entry, dest, cfg, None, sleep=lambda _: None)
+    assert s.hub.count() == 0 and not dest.with_name(dest.name + CLAIM_SUFFIX).exists()
+
+
 def test_a_waiter_gives_up_after_the_wait_timeout(setup: Any) -> None:
     s = setup()
     spec, entry, dest, cfg = _one(s)
@@ -878,15 +930,20 @@ def test_threads_that_want_the_same_file_ask_the_hub_once(setup: Any) -> None:
     s = setup(delay_s=0.3)
     spec, entry, dest, cfg = _one(s)
     outcomes: list[str] = []
+    errors: list[BaseException] = []  # a thread that dies must name its cause, not just leave a short list
 
     def work() -> None:
-        outcomes.append(fetch_file(spec, entry, dest, cfg, None).outcome)
+        try:
+            outcomes.append(fetch_file(spec, entry, dest, cfg, None).outcome)
+        except BaseException as exc:  # noqa: BLE001 - recorded and asserted below
+            errors.append(exc)
 
     threads = [threading.Thread(target=work, daemon=True) for _ in range(4)]
     for t in threads:
         t.start()
     for t in threads:
         t.join(timeout=30)
+    assert errors == []
     assert sorted(outcomes) == ["downloaded", "present", "present", "present"]
     assert s.hub.count() == 1 and dest.read_bytes() == s.data[spec.model_id]
 

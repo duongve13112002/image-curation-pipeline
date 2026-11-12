@@ -66,7 +66,7 @@ def clear_owned(
     return removed
 
 
-def _atomic(path: Path, data: bytes) -> None:
+def write_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".part")
     tmp.write_bytes(data)
@@ -178,7 +178,7 @@ def write_report(
     clear_owned(bulk_directory)
     bulk_directory.mkdir(parents=True, exist_ok=True)
     md = directory / REPORT_MD
-    _atomic(
+    write_atomic(
         md,
         render_markdown(
             results,
@@ -212,7 +212,7 @@ def write_report(
         "results": [r.to_json() for r in results],
     }
     js = directory / REPORT_JSON
-    _atomic(js, json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8"))
+    write_atomic(js, json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8"))
     written.append(js)
     for r in results:
         if r.curve:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from curation.gpu_pass.devices import VramProbe
 from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
 
@@ -67,6 +69,7 @@ from .tables import (
     REPORT_FILE,
 )
 from .unionfind import UnionFind
+from .vram import vram_guard
 
 SearcherFactory = Callable[[Corpus, Any, DedupSettings], Searcher]
 _GUARD_NAMES = {0: "none", G_KEPT: "kept_after_guard", G_SPLIT: "split_off", G_DISSOLVED: "dissolved"}
@@ -126,9 +129,14 @@ def run_dedup(
     *,
     provider: InputProvider | None = None,
     searcher_factory: SearcherFactory = make_searcher,
+    vram_probe: VramProbe | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> DedupSummary:
-    """Run the three phases (each skipped when its committed result is still valid) and return what happened."""
+    """Run the three phases (each skipped when its committed result is still valid) and return what happened.
+    `vram_probe`, `sleep` and `clock` serve the VRAM check of a GPU search (`vram.py`); tests pass doubles."""
     run = _Run(store, settings, provider or StorageInputs(store, settings), searcher_factory)
+    run.vram_probe, run.sleep, run.clock = vram_probe, sleep, clock
     return DedupSummary([run.center(), run.pairs(), run.clusters()])
 
 
@@ -147,6 +155,10 @@ class _Run:
         self.pair_states: list[ShardState] = []
         self.recall_state: ShardState | None = None
         self.center_shard = shard_id_for(CENTER_STAGE, "corpus")
+        self.vram_probe: VramProbe | None = None
+        self.sleep: Callable[[float], None] = time.sleep
+        self.clock: Callable[[], float] = time.monotonic
+        self.vram: dict[str, Any] = {}  # what the VRAM guard read in this run (empty: no GPU search ran)
 
     # ---- phase 1 -------------------------------------------------------------------------------------------
     def corpus(self) -> Corpus:
@@ -274,20 +286,12 @@ class _Run:
         )
         if todo or recall_todo:
             corpus = self.centered_corpus()
-            space = corpus.ok_nodes
-            searcher = self.factory(corpus, space, s) if len(space) else None
-            if todo:
-                mih = MultiIndexHash(corpus.phash, s.hash_chunks)
-                self._run_blocks(todo, corpus, mih, searcher, shard, digest, stage_hash)
-            if recall_todo and searcher is not None:
-                queries, truth, found = recall_probe(corpus, space, searcher, s)
-                with store.shard_writer(RECALL_STAGE, recall_shard, recall_hash(s), recall_digest) as w:
-                    w.write_parquet(
-                        RECALL_FILE,
-                        pa.table(
-                            {"query": queries, "true_neighbours": truth, "found": found}, schema=RECALL_SCHEMA
-                        ),
-                    )
+            with vram_guard(s, self.vram_probe, sleep=self.sleep, clock=self.clock) as vram:
+                # the searcher lives and dies inside `_search`: it is released before the guard compares the VRAM
+                self._search(
+                    corpus, todo, recall_todo, shard, digest, stage_hash, recall_shard, recall_digest
+                )
+            self.vram = vram.counts()
         self.pair_states = []
         for b in range(blocks):
             state = self._current(PAIRS_STAGE, shard(b), stage_hash, digest(b))
@@ -297,13 +301,42 @@ class _Run:
         self.recall_state = (
             self._current(RECALL_STAGE, recall_shard, recall_hash(s), recall_digest) if probe else None
         )
-        counts = {
+        counts: dict[str, Any] = {
             "blocks": blocks,
             "computed": len(todo),
             "resumed": blocks - len(todo),
             "approximate": approximate,
         }
+        if self.vram:
+            counts["vram"] = self.vram
         return PhaseResult("pairs", "done" if todo or recall_todo else "resumed", counts=counts)
+
+    def _search(
+        self,
+        corpus: Corpus,
+        todo: list[int],
+        recall_todo: bool,
+        shard: Callable[[int], str],
+        digest: Callable[[int], str],
+        stage_hash: str,
+        recall_shard: str,
+        recall_digest: str,
+    ) -> None:
+        s = self.s
+        space = corpus.ok_nodes
+        searcher = self.factory(corpus, space, s) if len(space) else None
+        if todo:
+            mih = MultiIndexHash(corpus.phash, s.hash_chunks)
+            self._run_blocks(todo, corpus, mih, searcher, shard, digest, stage_hash)
+        if recall_todo and searcher is not None:
+            queries, truth, found = recall_probe(corpus, space, searcher, s)
+            with self.store.shard_writer(RECALL_STAGE, recall_shard, recall_hash(s), recall_digest) as w:
+                w.write_parquet(
+                    RECALL_FILE,
+                    pa.table(
+                        {"query": queries, "true_neighbours": truth, "found": found}, schema=RECALL_SCHEMA
+                    ),
+                )
 
     def _run_blocks(
         self,

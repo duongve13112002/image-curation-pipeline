@@ -179,20 +179,19 @@ def content_splits(scenarios: Sequence[ScenarioRows]) -> dict[str, str]:
 
 
 def one_build(scenarios: Mapping[str, Mapping[str, Any]]) -> None:
-    """Refuse scenarios of different builds: one gold fingerprint and one ground-truth config hash.
+    """Refuse scenarios built from different gold contents: one gold fingerprint.
 
-    A rebuild with another `ground_truth.seed`, or after the gold changed, writes new scenario shards beside the old
-    ones; their split assignments differ, so a fit on both would count one image twice, once on each side."""
-    for key, what in (
-        ("gold_fingerprint", "gold fingerprints"),
-        ("config_hash", "ground-truth config hashes"),
-    ):
-        values = {sid: str(row[key]) for sid, row in scenarios.items()}
-        if len(set(values.values())) > 1:
-            raise FitInputError(
-                f"scenarios of different ground-truth builds ({what} differ: "
-                f"{dict(sorted(values.items()))}); list the scenario ids of one build"
-            )
+    The scenario's `config_hash` is not compared (T-FUP-C, review N1): it hashes the whole `ground_truth` block, and
+    scenarios resume by their own per-kind stage hash, so editing one scenario's block gives that scenario a new
+    `config_hash` while its siblings keep the old one although their splits agree. What the comparison stood for, no
+    image on both split sides, is `content_splits`'s job over every scenario read: a rebuild with another seed or split
+    setting that moves a content is refused there ("both split sides"), the leak itself rather than a proxy for it."""
+    values = {sid: str(row["gold_fingerprint"]) for sid, row in scenarios.items()}
+    if len(set(values.values())) > 1:
+        raise FitInputError(
+            f"scenarios of different ground-truth builds (gold fingerprints differ: "
+            f"{dict(sorted(values.items()))}); list the scenario ids of one build"
+        )
 
 
 def dup_data(scenarios: Sequence[ScenarioRows], audit: Iterable[Row]) -> DupData:

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, settings
+from tracked_copy import copy_tracked
 
 settings.register_profile(
     "ci",
@@ -31,12 +31,9 @@ REPO = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def configs(project: Path) -> Path:
     """A copy of the repository's profiles under the temporary project (the real files are never written)."""
-    shutil.copytree(REPO / "configs", project / "configs")
-    shutil.copytree(
-        REPO / "contracts" / "schemas", project / "contracts" / "schemas"
-    )  # the loader reads the role schema
-    if (REPO / "evidence").is_dir():  # the committed evidence an overlay cites must exist beside the profile
-        shutil.copytree(REPO / "evidence", project / "evidence")
+    # Git-listed files only (never an ignored local file); `contracts/schemas`: the loader reads the role schema;
+    # `evidence`: the committed evidence an overlay cites must exist beside the profile
+    copy_tracked(REPO, project, ("configs", "contracts/schemas", "evidence"))
     return project / "configs"
 
 

@@ -21,10 +21,10 @@ from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
 from .dedup import fit_dedup
-from .evidence import REPORT_MD, report_dir, write_report
+from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
 from .health import fit_health
 from .inputs import FitInputs, load_inputs
-from .overlay import write_overlay
+from .overlay import check_overlay, write_overlay
 from .result import FitResult, not_run
 from .settings import FitSettings
 from .technical import fit_technical
@@ -143,16 +143,37 @@ def run_fit(
     root = project_root.resolve()
     overlay_rel = overlay.resolve().relative_to(root).as_posix()
     md_rel = (evidence / REPORT_MD).relative_to(root).as_posix()
-    files = write_report(
-        evidence,
-        bulk,
-        results,
-        run_id=run_id,
-        config_hash=config.config_hash(),
-        settings=settings,
-        info=inputs.info,
-        overlay=overlay_rel,
-        bulk=bulk.relative_to(root).as_posix(),
-    )
-    values = write_overlay(overlay, root, results, [md_rel])
+    # a header clash is known before anything is written: refuse it while the old record is still in place
+    check_overlay(overlay, results, [md_rel])
+    # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
+    old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}
+    try:
+        files = write_report(
+            evidence,
+            bulk,
+            results,
+            run_id=run_id,
+            config_hash=config.config_hash(),
+            settings=settings,
+            info=inputs.info,
+            overlay=overlay_rel,
+            bulk=bulk.relative_to(root).as_posix(),
+        )
+        values = write_overlay(overlay, root, results, [md_rel])
+    except BaseException:
+        # the report deletes the old record before it writes the new one and the overlay restores itself on any
+        # failure, so here the old record goes back: an old overlay that cites this run id would disagree with a new
+        # or missing record and fail to load (review N2, fix 1). A record that did not exist before stays: it is the
+        # evidence of the fit that failed.
+        for name, old in old_record.items():
+            if old is not None:
+                write_atomic(evidence / name, old)
+        raise
     return RunReport(tuple(results), tuple(resumed), tuple(files), values)
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None

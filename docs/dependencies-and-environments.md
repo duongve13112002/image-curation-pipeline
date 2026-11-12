@@ -31,17 +31,23 @@ Measured per machine by T-002, never asked: Python version, whether `pip` works 
 Why the agents did not run it: no faiss GPU wheel exists for Windows, so the dev machine runs `faiss-cpu` with `dedup.candidate_search.compute: cpu`, and CI has no GPU ([N155](note/N155-faiss-gpu-distributions-per-platform.md)). The check needs a Linux x86_64 machine with an NVIDIA GPU, Python 3.12 and the project `.venv`. It answers the open risk of the CUDA 12 runtime of `faiss-gpu` beside torch's CUDA 13.0 and records a measured VRAM figure beside the estimate of [N156](note/N156-faiss-gpu-index-api-v1-16-0.md). Run it from the project root with `PYTHONNOUSERSITE=1`, only into the project `.venv`:
 
 ```text
-# 1. install the GPU profile (Linux x86_64 resolves faiss-gpu 1.16.0; no other faiss may be present)
-python -m pip install -r requirements-gpu.txt
-python -m pip list --format=freeze | grep -i -E "^(faiss|torch|numpy|nvidia-)"
-#    expected: faiss-gpu==1.16.0 and NO faiss-cpu line; torch==2.14.0+cu130; numpy==2.4.6; nvidia-*-cu12 and nvidia-*-cu13 packages side by side
+# 0. the interpreter is the project venv, by path (a bare `python` may be absent or the system one, which PEP 668 protects)
+export PYTHONNOUSERSITE=1
+PY=.venv/bin/python
+# 1. install the GPU profile (Linux x86_64 resolves faiss-gpu 1.16.0; no other faiss may be present). A venv that was set
+#    up from requirements-cpu.txt holds faiss-cpu: both distributions own the files of `faiss/`, so a later uninstall of one
+#    deletes the other's files. Remove both first, then install (or start from a fresh `python -m venv .venv`):
+$PY -m pip uninstall -y faiss-cpu faiss-gpu
+$PY -m pip install -r requirements-gpu.txt
+$PY -m pip list --format=freeze | grep -i -E "^(faiss|torch|numpy|nvidia-)"
+#    expected: faiss-gpu==1.16.0 and NO faiss-cpu line (if one shows, repeat the uninstall of both and the install); torch==2.14.0+cu130; numpy==2.4.6; nvidia-*-cu12 and nvidia-*-cu13 packages side by side
 
 # 2. VRAM and holders before (record both outputs; if another process holds the GPU, wait: standing rule S07)
 nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
 
 # 3. the check: save the script below as .tmp/faiss_gpu_check.py and run it (device 0; exit code 0 and the line "faiss gpu check ok" mean it passed)
-python -B .tmp/faiss_gpu_check.py
+$PY -B .tmp/faiss_gpu_check.py
 
 # 4. VRAM after: it must return to the baseline of step 2 (a difference is a defect to report)
 nvidia-smi --query-gpu=index,memory.used --format=csv
