@@ -1647,7 +1647,8 @@
         "quarantine_root",
         "workers",
         "journal",
-        "unsafe_char_replacement"
+        "unsafe_char_replacement",
+        "chunk_ops"
       ],
       "properties": {
         "mode": {"enum": ["copy", "move"]},
@@ -1660,7 +1661,8 @@
         },
         "workers": {"anyOf": [{"enum": ["auto"]}, {"type": "integer", "minimum": 1}]},
         "journal": {"type": "string", "minLength": 1, "x-curation-kind": "data_path"},
-        "unsafe_char_replacement": {"type": "string", "minLength": 1, "x-curation-kind": "filename"}
+        "unsafe_char_replacement": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+        "chunk_ops": {"type": "integer", "minimum": 1}
       }
     },
     "ground_truth": {
