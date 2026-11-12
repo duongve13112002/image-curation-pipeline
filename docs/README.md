@@ -4,6 +4,7 @@
 | --- | --- | --- |
 | [architecture.md](architecture.md) | Principles, flow, outcomes, cost model | proposal, not yet implemented |
 | [execution.md](execution.md) | Run modes, shards, stage hash, resume, agent-review hand-off, apply script | design |
+| [run-guide.md](run-guide.md) | `python -m curation <mode>` commands in order, the server profile overlay, VRAM check, resume, expected outputs, agent review hand-off | implemented (T-013a); apply script: T-013b |
 | [stages/README.md](stages/README.md) | One document per stage with inputs, outputs, methods, failure modes, experiments | proposal |
 | [storage-backends.md](storage-backends.md) | SSD, S3-compatible object storage and PVC: layer, commit, views, benchmark | design proposal, nothing measured |
 | [gpu-execution.md](gpu-execution.md) | Multi-GPU scheduling and cost estimates | estimates only |
