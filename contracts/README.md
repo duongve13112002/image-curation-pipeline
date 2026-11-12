@@ -164,11 +164,13 @@ Only the export profile computes `remove` (S9), from the outcome and optionally 
 
 A concept has an ordered list of one or more **keywords**; a tag is one keyword, verbatim (decisions 68, 79, 81). Sources, in order (R-013): line 1 of the concept text file, else the CSV name column (when `name_column_enabled`), else the folder name. Text-file line 1 and the CSV name column are split on `input.folder_mode.keyword_separator` (default `|`, one value for both); each piece is trimmed and otherwise kept verbatim; the folder name is one keyword and is never split. Keywords are compared after Unicode NFC followed by Unicode case folding (`input.folder_mode.keyword_compare`, decision 83): spellings that differ only in case are one keyword and one tag; accents still distinguish keywords; case folding is a script-independent Unicode operation, not a per-language rule. The tag text written to the manifest is the most frequent spelling among the concept files of the run, ties broken by the first in sorted order, and the concept report lists every folded group with its spellings (PM proposal, pending the user's review). The same keyword text in several folders is one tag; each folder keeps its own description and its own verification. No translation, no parent added (a present child does not add its parent). Tags of `same` concepts stay separate names. Free-style occurrences have no tags.
 
-Example: `info.txt` line 1 `Áo bà ba | Nón lá | Khăn rằn` gives keywords `["Áo bà ba", "Nón lá", "Khăn rằn"]`; a kept image of that folder that shows all three has `decisions.tags` = those three, and the manifest `tags` = `Áo bà ba,Nón lá,Khăn rằn` with the default `export.tag_separator`.
+Example: `info.txt` line 1 `Áo bà ba | Nón lá | Khăn rằn` gives keywords `["Áo bà ba", "Nón lá", "Khăn rằn"]`; a kept image of that folder that shows all three has `decisions.tags` = those three, and the manifest `tags` = `["Áo bà ba", "Nón lá", "Khăn rằn"]`.
+
+A keyword may hold any character, `;`, `,` and the keyword separator itself (a folder name is never split) included; it is one tag and the manifest neither joins nor splits it (decision 152).
 
 **Data problems** in one concept file never stop a run (approved, decision 84): an empty piece (two separators in a row, or a trailing one) is dropped; a duplicate (equal after trimming, NFC and case folding) keeps its first occurrence; both are listed in `concepts.keyword_problems` and the concept report. When no keyword remains, the next source applies (CSV row, then folder name) and the report says so.
 
-**Configuration problems** are refused: `input.folder_mode.keyword_separator` missing or empty, or equal to `export.tag_separator`, is refused when the profile is loaded. A keyword that contains `export.tag_separator` is refused when concepts are loaded (S3 concept loading, before any GPU work), with the list of every offending concept and keyword, so the manifest could not be corrupted later.
+**Configuration problems** are refused: `input.folder_mode.keyword_separator` missing or empty is refused when the profile is loaded. The key `export.tag_separator` no longer exists (decision 152); a profile that still has it is refused as an unknown key, and the message names the decision.
 
 ## Manifest (S9)
 
@@ -178,8 +180,10 @@ Example: `info.txt` line 1 `Áo bà ba | Nón lá | Khăn rằn` gives keywords 
 | --- | --- | --- |
 | `relative_path` | string | as in Identity |
 | `remove` | bool | from the export profile |
-| `tags` | string | the kept keywords of the occurrence, joined by `export.tag_separator` (default `,`) in the order of `decisions.tags`, empty when none |
+| `tags` | `list<string>` (Parquet and Arrow) | the kept keywords of the occurrence, one per element, verbatim, in the order of `decisions.tags`; distinct elements (`uniqueItems`), none empty; `[]` is the only untagged value and the column is never null (decision 152) |
 | `outcome`, `reasons`, `content_id`, `run_id`, `config_hash` | string, list | optional (`export.extra_columns`) |
+
+**Writing and reading `tags`.** A writer passes the explicit type `pa.list_(pa.string())` with `nullable=False`: a column of only empty lists otherwise infers `list<null>` ([N159](../docs/note/N159-pyarrow-list-string-columns-in-parquet-and-arrow.md), experiment on one pyarrow version). A reader (the apply script, review export, any validator) checks that the column type equals `list<string>` and that no row is null; a manifest whose `tags` is a string (written before decision 152) or any other type is **refused with a message naming the file, the column and the type found**, and the fix is to rebuild it with S9 from the stored decisions. A reader never splits the old string and never accepts both shapes.
 
 ## Schemas
 

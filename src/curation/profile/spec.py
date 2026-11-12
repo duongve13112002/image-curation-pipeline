@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -374,6 +374,8 @@ class ListOf(Spec):
 class Obj(Spec):
     fields: dict[str, Spec]
     optional: frozenset[str] = frozenset()
+    # Keys that existed once: still refused as unknown, but the message says why they went (a user decision).
+    retired: dict[str, str] = field(default_factory=dict)
 
     def describe(self) -> str:
         return "a mapping"
@@ -386,7 +388,13 @@ class Obj(Spec):
             sub = join(path, key)
             spec = self.fields.get(key)
             if spec is None:
-                ctx.error("unknown_key", sub, entry.key_mark, f"unknown key {key!r}")
+                why = self.retired.get(key)
+                ctx.error(
+                    "unknown_key",
+                    sub,
+                    entry.key_mark,
+                    f"unknown key {key!r}" + (f" (removed: {why})" if why else ""),
+                )
                 continue
             out[key] = spec.check(entry.value, sub, ctx)
         for key in self.fields:

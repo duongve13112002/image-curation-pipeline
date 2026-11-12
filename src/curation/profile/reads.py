@@ -225,7 +225,6 @@ READ_RULES: tuple[ReadRule, ...] = (
     # review, decision, export, apply, ground truth
     ReadRule("review.**", ("RX", "S8")),
     ReadRule("decision.**", ("S8", "S9", "FIT")),
-    ReadRule("export.tag_separator", ("S3", "S8", "S9", "APPLY")),
     ReadRule("export.untagged_folder", ("S9", "APPLY")),
     ReadRule("export.format", ("S9",)),
     ReadRule("export.extra_columns", ("S9",)),

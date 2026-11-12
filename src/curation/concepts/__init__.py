@@ -4,7 +4,7 @@ folder-mode concept rules; the stage itself is `run_concepts`. Importing this pa
 
 from __future__ import annotations
 
-from .discover import Concept, Discovery, FolderRules, SourceInput, discover, refuse_tag_separator
+from .discover import Concept, Discovery, FolderRules, SourceInput, discover
 from .errors import ConceptsConfigError, ConceptsError, ConceptsInputError, ConceptsMemoryError, ConceptsStale
 from .reader import (
     open_chain,
@@ -46,6 +46,5 @@ __all__ = [
     "read_keyword_stats",
     "read_prototypes",
     "read_report",
-    "refuse_tag_separator",
     "run_concepts",
 ]

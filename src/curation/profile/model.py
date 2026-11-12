@@ -36,8 +36,8 @@ PIN, DEP, DES, ASK = "pin_required", "deploy_required", "design_required", "ask_
 ROUTER_FEATURES = ("rank_fraction", "z", "margin", "proto_cos", "is_own")
 
 
-def obj(optional: tuple[str, ...] = (), **fields: Spec) -> Obj:
-    return Obj(fields=dict(fields), optional=frozenset(optional))
+def obj(optional: tuple[str, ...] = (), retired: dict[str, str] | None = None, **fields: Spec) -> Obj:
+    return Obj(fields=dict(fields), optional=frozenset(optional), retired=dict(retired or {}))
 
 
 def text(*sentinels: str, nullable: bool = False) -> Str:
@@ -730,8 +730,11 @@ def build_profile_spec() -> Obj:
             keys=ListOf(item=Str(), min_items=1, unique=True),
         ),
         export=obj(
+            retired={
+                "tag_separator": "decision 152: the manifest `tags` column is a list, one keyword per element; "
+                "delete this key (`input.folder_mode.keyword_separator` still splits the input text)"
+            },
             format=enum("parquet", "arrow"),
-            tag_separator=text(),
             untagged_folder=Str(kind="filename"),
             extra_columns=ListOf(item=enum(*MANIFEST_EXTRA_COLUMNS), unique=True),
             remove=obj(

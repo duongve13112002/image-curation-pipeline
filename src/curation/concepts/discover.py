@@ -14,7 +14,7 @@ import hashlib
 import io
 import unicodedata
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
@@ -51,15 +51,13 @@ class FolderRules:
     folder_mode: FolderModeSettings
     csv_match: CsvMatch
     root_level_images: str
-    tag_separator: str
     sources: tuple[SourceInput, ...]
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> FolderRules:
         inp = values.get("input")
-        export = values.get("export")
-        if not isinstance(inp, Mapping) or not isinstance(export, Mapping):
-            raise ConceptsConfigError("input and export must be mappings")
+        if not isinstance(inp, Mapping):
+            raise ConceptsConfigError("input must be a mapping")
         block = inp.get("folder_mode")
         if not isinstance(block, Mapping):
             raise ConceptsConfigError("input.folder_mode must be a mapping")
@@ -94,9 +92,6 @@ class FolderRules:
             raise ConceptsConfigError(
                 f"input.folder_mode.root_level_images must be {ROOT_CONCEPT!r} (contracts/README.md Identity), got {root_level!r}"
             )
-        tag_sep = export.get("tag_separator")
-        if not isinstance(tag_sep, str) or not tag_sep:
-            raise ConceptsConfigError("export.tag_separator must be a non-empty string")
         raw_sources = inp.get("sources")
         if not isinstance(raw_sources, list | tuple) or not raw_sources:
             raise ConceptsConfigError("input.sources must be a non-empty list")
@@ -130,7 +125,6 @@ class FolderRules:
             folder_mode,
             CsvMatch(tuple(by), norm, trim),
             root_level,
-            tag_sep,
             tuple(sources),
         )
 
@@ -154,7 +148,6 @@ class FolderRules:
             "precedence": list(fm.precedence),
             "csv_match": [list(self.csv_match.by), self.csv_match.normalization, self.csv_match.trim],
             "root_level_images": self.root_level_images,
-            "tag_separator": self.tag_separator,
         }
 
 
@@ -422,19 +415,3 @@ def _read_text_file(
             problems.append("text_file:no_keyword")
         return parsed.keywords, text.description
     return None
-
-
-def refuse_tag_separator(concepts: Sequence[Concept], tag_separator: str) -> None:
-    """Decision 84: a keyword that contains `export.tag_separator` would corrupt the manifest's `tags`; the run is
-    refused before any model work, naming every concept and keyword."""
-    bad = [
-        f"{c.source_id}:{c.folder or '<root>'}: {k!r}"
-        for c in concepts
-        for k in c.keywords
-        if tag_separator in k
-    ]
-    if bad:
-        raise ConceptsInputError(
-            f"{len(bad)} keyword(s) contain export.tag_separator {tag_separator!r}; change the concept files or "
-            "the separator: " + "; ".join(bad)
-        )

@@ -260,7 +260,7 @@ DECISION = {
     "reasons": ["LOW_QUALITY"],
     "config_hash": "sha256:" + "a" * 64,
 }
-MANIFEST = {"relative_path": "Áo bà ba/1.jpg", "remove": False, "tags": "Áo bà ba,Nón lá"}
+MANIFEST = {"relative_path": "Áo bà ba/1.jpg", "remove": False, "tags": ["Áo bà ba", "Nón lá"]}
 
 
 def test_decision_rows_validate() -> None:
@@ -286,7 +286,7 @@ def test_manifest_rows_validate_with_the_three_required_columns_and_the_optional
     assert check.is_valid(
         {
             **MANIFEST,
-            "tags": "",
+            "tags": [],
             "outcome": "no_match",
             "reasons": ["NO_MATCH"],
             "content_id": "sha256:" + "0" * 64,
@@ -294,10 +294,23 @@ def test_manifest_rows_validate_with_the_three_required_columns_and_the_optional
             "config_hash": "sha256:" + "f" * 64,
         }
     )
-    for key, bad in [("remove", "false"), ("tags", ["a"]), ("outcome", "gone"), ("content_id", "abc")]:
+    for key, bad in [("remove", "false"), ("outcome", "gone"), ("content_id", "abc")]:
         assert not check.is_valid({**MANIFEST, key: bad}), key
     assert not check.is_valid({"relative_path": "a.jpg", "remove": False})  # tags is required
     assert not check.is_valid({**MANIFEST, "stray_column": 1})
+
+
+def test_manifest_tags_is_a_list_of_verbatim_keywords_and_empty_means_untagged() -> None:
+    """Decision 152: one keyword per element; `;`, `,` and `|` inside an element do not split it; never null."""
+    check = validator("manifest.v0")
+    for tags in (["a;b", "c|d", "e,f"], [], ["Lục quân Việt Nam - Trang phục xuân, hè"], [" padded "]):
+        assert check.is_valid({**MANIFEST, "tags": tags}), tags
+    for bad in (None, "a,b", "", "a;b", [""], [1], [None], ["a", "a"], [["a"]], {"a": 1}):
+        assert not check.is_valid({**MANIFEST, "tags": bad}), bad
+    spec = json.loads(
+        (REPO / "contracts" / "schemas" / "manifest.v0.schema.json").read_text(encoding="utf-8")
+    )
+    assert spec["properties"]["tags"]["type"] == "array" and "tags" in spec["required"]
 
 
 def test_the_enums_are_the_ones_the_contract_lists() -> None:

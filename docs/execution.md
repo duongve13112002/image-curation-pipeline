@@ -60,7 +60,7 @@ S3 skips them (no concepts), S6 writes band `general_only`, S7 is not called, S8
 ## Apply script (separate, decision 66, 67)
 
 `apply_manifest --manifest <file> --mode copy|move --output <root>` (dry-run unless `--execute`):
-- **Kept rows** (`remove=false`): copied (default) or moved into `<output>/<tag>/` for each tag (an image with several tags goes to each), and into `<output>/<export.untagged_folder>/` (default `_untagged`) when it has no tag (free-style, `no_match`, unresolved). The folder name is the tag with characters invalid in file names replaced (`apply.unsafe_char_replacement`).
+- **Kept rows** (`remove=false`): copied (default) or moved into `<output>/<tag>/` for each element of the `tags` list (an image with several tags goes to each), and into `<output>/<export.untagged_folder>/` (default `_untagged`) when it has no tag (free-style, `no_match`, unresolved). The folder name is the tag with characters invalid in file names replaced (`apply.unsafe_char_replacement`).
 - **Removed rows** (`remove=true`): moved into a quarantine root (`apply.quarantine_root`) with an undo journal; deleting is possible only with `apply.remove_mode: delete`.
 - Runs in parallel (`apply.workers`), resumes from its journal (`apply.journal`), never overwrites (collision-safe names), verifies size after copy, checks the manifest's `config_hash` against its run, and never touches the configured concept files.
 

@@ -2,7 +2,8 @@
 exact statistics, score every S2 shard, and compute folder health. Free-style sources skip the stage.
 
 Order per source (each step commits its own shards, so a killed run resumes at the first unfinished one, R-031):
-1. discovery and the tag-separator refusal, before any model or GPU work (decision 84);
+1. discovery of the concepts and their keywords, before any model or GPU work (a keyword may hold any character:
+   decision 152);
 2. `concept_text`: the queries and keyword texts encoded by a worker (stage hash: the text tower only, so adding images
    never re-encodes text);
 3. `concepts`: the concepts table, the prototypes and the concept report (written by the parent: no GPU);
@@ -32,7 +33,7 @@ from curation.gpu_pass.run import PassReport, Worker, drive, teardown
 from curation.storage import ShardState, Storage
 
 from .compute import commit_shard
-from .discover import Discovery, SourceInput, discover, refuse_tag_separator
+from .discover import Discovery, SourceInput, discover
 from .errors import ConceptsError, ConceptsInputError, ConceptsMemoryError
 from .health import folder_counts_of, health_table
 from .inputs import ShardRef, committed, embedded_rows, folder_counts, plan_s2, read_listed_table, s2_digest
@@ -106,7 +107,6 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     if not counts:
         raise ConceptsInputError(f"source {source.id!r} has no folder that holds images")
     discovery = discover(store.input_view(source.root), source, settings.rules, counts)
-    refuse_tag_separator(discovery.concepts, settings.rules.tag_separator)
     queries = tuple(build_queries(discovery.concepts, settings.queries, settings.query_text))
     n_images = sum(store.map_reads(lambda r: embedded_rows(store, r), list(refs)))
     if n_images == 0:

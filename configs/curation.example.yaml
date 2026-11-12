@@ -20,7 +20,7 @@ input:                                   # R-011, R-013, docs/execution.md
   folder_mode:
     concept_text_file: {enabled: true, names: [info.txt], encoding: utf-8}   # names in order of precedence; BOM tolerated
     concept_csv: {auto_name: mapping.csv, encoding: utf-8, header: true, folder_column: 1, name_column: 2, description_column: 3, name_column_enabled: true}   # the name column holds one or more keywords (keyword_separator)
-    keyword_separator: "|"               # decision 79: splits text-file line 1 and the CSV name column; trimmed pieces; refused when empty or equal to export.tag_separator; the folder-name fallback is never split
+    keyword_separator: "|"               # decision 79: splits text-file line 1 and the CSV name column; trimmed pieces; refused when empty; a keyword may contain any other character (decision 152: manifest tags are a list); the folder-name fallback is never split
     keyword_compare: {unicode_normalization: NFC, case_fold: true}   # decision 83: keywords equal after NFC and case folding are one tag (accents still distinguish); normalization NFC | NFD | NFKC | NFKD
     csv_match: {by: [relative_folder_path, leaf_name], unicode_normalization: NFC, trim: true}   # leaf name only when unique
     precedence: [text_file, csv, folder_name]
@@ -517,7 +517,6 @@ fit:                                     # `fit` mode (docs/execution.md, T-022a
 
 export:                                  # contracts/README.md#manifest
   format: parquet                        # parquet | arrow
-  tag_separator: ","                    # must differ from input.folder_mode.keyword_separator; no keyword may contain it
   untagged_folder: _untagged             # decision 66
   extra_columns: [outcome, reasons, content_id, run_id, config_hash]
   remove:                                # only the export profile computes remove

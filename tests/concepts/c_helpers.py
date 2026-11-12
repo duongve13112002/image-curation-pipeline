@@ -265,7 +265,6 @@ def s3_values(root: Path, **overrides: Any) -> dict[str, Any]:
         "input": {"resize": "none", "size": None, "resample": "BILINEAR", "mean": None, "std": None},
     }
     values["input"]["folder_mode"] = copy.deepcopy(FOLDER_MODE)
-    values["export"] = {"tag_separator": ","}
     values["embedding"]["concept_queries"] = ["name", "name_and_description"]
     values["embedding"]["query_pooling"] = "mean"
     values["embedding"]["query_instruction"] = None  # T-020a: null = the model's default prompt
