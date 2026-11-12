@@ -20,6 +20,9 @@ Plan only. **Implementation (T-005 onward) starts only after an explicit user co
 | T-009 | S3 concept scores and folder health | feature | R-014 | T-008 | yes |
 | T-010 | Concept-tree prompt and review | feature | R-015 | T-009 | yes |
 | T-011 | S4 duplicate clusters with audit | feature | R-005 | T-008 | yes |
+| T-008b | Optional text-area signal in S2c, chosen in the profile: PaddleOCR detection by default, an embedding probe or the VLM as options (decision 142) | feature | R-003, R-035 | T-008 | yes, dev GPU |
+| T-008c | NudeNet as the second NSFW model in S2c, so an explicit reject needs both models to agree (decision 143) | feature | R-001, R-009, R-035 | T-008 | yes, dev GPU |
+| T-011b | faiss GPU build in the GPU dependency profile, chosen by `dedup.candidate_search.compute` (decision 146) | feature | R-005 | T-011 | yes, dev GPU |
 | T-012a | S7 OpenAI-compatible client with capability probe, provider adapters (`openai_compatible` for the user's backend and `llama-server`, `anthropic`, `gemini`), the structured-answer fallback, warn-and-continue for unsupported fields, and the sampling invariance test, tested against `llama-server` with Qwen3.5-4B GGUF on the dev machine (experiment A2 partial) | feature | R-006, R-038 | T-005, T-002 | yes, dev GPU |
 | T-012 | S5 flags, S6 router, S7 client, S8 decisions (all outcomes, tags, no_match) and review export/import | feature | R-001, R-006, R-020, R-034 | T-003, T-009, T-011 | yes, dev GPU |
 | T-013 | S9 manifest (Parquet or Arrow: `relative_path`, `remove`, `tags`) and export profiles | feature | R-002, R-029 | T-012 | yes |
