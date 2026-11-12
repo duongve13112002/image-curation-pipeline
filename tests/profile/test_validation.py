@@ -185,6 +185,7 @@ OVERRIDES = [
     case("fit.min_folders_per_class", 4, "4"),
     case("fit.confirm", "ci_lower", "ci_lower"),
     case("fit.report_root", "runs/other", "other root"),
+    case("fit.evidence_root", "ev/other", "other evidence root"),
 ]
 
 # (path, invalid value or DELETE, label). The loader must name `path` (or a key below it).
@@ -394,6 +395,7 @@ REFUSALS = [
     case("fit.min_folders_per_class", 0, "zero"),
     case("fit.confirm", "always", "unknown rule"),
     case("fit.report_root", "../outside", "dotdot"),
+    case("fit.evidence_root", "/abs/ev", "absolute"),
 ]
 
 

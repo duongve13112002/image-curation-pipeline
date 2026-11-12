@@ -12,7 +12,7 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +21,7 @@ from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
 from .dedup import fit_dedup
-from .evidence import report_dir, write_report
+from .evidence import REPORT_MD, report_dir, write_report
 from .health import fit_health
 from .inputs import FitInputs, load_inputs
 from .overlay import write_overlay
@@ -66,6 +66,7 @@ def _experiment(
     name: str,
     data_for_digest: Any,
     compute: Callable[[], list[FitResult]],
+    info: Mapping[str, Any],
 ) -> tuple[list[FitResult], bool]:
     shard = shard_id_for(name)
     stage_hash = _digest(FORMAT_VERSION, name, settings.view())
@@ -73,7 +74,8 @@ def _experiment(
     verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
     if verdict.done and verdict.state is not None:
         raw = store.read_listed(verdict.state, listed_key(verdict.state, RESULTS_FILE))
-        return [FitResult.from_json(r) for r in json.loads(raw)], True
+        # the stored `data` is the earlier run's `info`; the digest covers only the extracted rows, so refresh it
+        return [replace(FitResult.from_json(r), data=info) for r in json.loads(raw)], True
     results = compute()
     body = json.dumps([r.to_json(full=True) for r in results], ensure_ascii=False, sort_keys=True).encode(
         "utf-8"
@@ -111,7 +113,7 @@ def run_experiments(
     resumed: list[str] = []
     with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
         futures = {
-            name: pool.submit(_experiment, store, settings, name, digest, compute)
+            name: pool.submit(_experiment, store, settings, name, digest, compute, info)
             for name, digest, compute in jobs
         }
         for name, future in futures.items():
@@ -134,18 +136,21 @@ def run_fit(
 ) -> RunReport:
     inputs = load_inputs(store, config, scenario_ids)
     results, resumed = run_experiments(store, settings, inputs)
-    directory = report_dir(project_root, settings.report_root, run_id)
+    evidence = report_dir(project_root, settings.evidence_root, run_id)
+    bulk = report_dir(project_root, settings.report_root, run_id)
     root = project_root.resolve()
     overlay_rel = overlay.resolve().relative_to(root).as_posix()
-    md_rel = (directory / "fit_evidence.md").relative_to(root).as_posix()
+    md_rel = (evidence / REPORT_MD).relative_to(root).as_posix()
     files = write_report(
-        directory,
+        evidence,
+        bulk,
         results,
         run_id=run_id,
         config_hash=config.config_hash(),
         settings=settings,
         info=inputs.info,
         overlay=overlay_rel,
+        bulk=bulk.relative_to(root).as_posix(),
     )
     values = write_overlay(overlay, root, results, [md_rel])
     return RunReport(tuple(results), tuple(resumed), tuple(files), values)

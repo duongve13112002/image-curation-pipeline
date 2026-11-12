@@ -140,7 +140,7 @@ Literal classes: C configurable, P protocol-bound, A artifact-bound, S safety-bo
 | Candidate grids (observed distinct values) | derived from data, no key | n/a | n/a | `brute_*` independent searches in the tests | derived, not typed |
 | `EPS = 1e-9` | `fit/result.py` | float representation tolerance of a share against a target, not a threshold | n/a | `test_the_allowed_share_survives_float_rounding` | P |
 | Marker line, `ORIGIN = "dev"`, report file names, `FORMAT_VERSION = "fit-1"`, `STAGE = "fit"`, status names | `fit/overlay.py`, `evidence.py`, `run.py`, `result.py` | wire/schema constants | n/a | round-trip tests in `test_fit_run.py` | P |
-| Concurrency of the experiments | none: `run.py` starts one thread per experiment job (at most five technical/health/dedup jobs; the count is the experiment list, not a deployment choice); the experiments are CPU work on tables already read | n/a | n/a | `test_a_rerun_on_the_same_bytes_resumes_and_a_change_recomputes` | P (no worker key exists; a limit is not imposed) |
+| Concurrency of the experiments | none: `run.py` starts one thread per experiment job (at most three jobs: technical, health, dedup; the count is the experiment list, not a deployment choice); the experiments are CPU work on tables already read | n/a | n/a | `test_a_rerun_on_the_same_bytes_resumes_and_a_change_recomputes` | P (no worker key exists; a limit is not imposed) |
 
 ## Handoff
 
@@ -148,6 +148,66 @@ Literal classes: C configurable, P protocol-bound, A artifact-bound, S safety-bo
 - **What was already done:** profile blocks and rules; `src/curation/fit/`; `tests/fit/` (206 tests); the dev-fitted file with its header; notes N149 to N151; 10 mutants (all killed after two added tests); ruff and mypy clean; `tests/profile` run in full once (2 failures fixed, affected tests rerun).
 - **What the next agent must do:** merge with T-012 piece 1 (`model.py` `possible_dup_band`); run S0 to S4 on the gold scenarios, then `python -m curation.fit` on the dev machine and read the first evidence report; piece 2 (silver labels, blur, compression, watermark, nsfw) and S5 use of the band; at acceptance update `docs/execution.md` (fit mode entry point), `docs/implementation-notes.md` (hand-copy limit, decisions) and the decisions index.
 - **What must not be repeated:** typing a threshold; fitting and confirming on one split; rerunning the 27-minute `tests/profile` suite for a test-only fix (run the affected files); adding `fit`/`fitted` rows to the old profile tests by guessing (they need the variant `fitted` block and the override and refusal rows now present).
+
+## Fix round 1 (QA feedback on `c38565f`, review `.tmp/r3/review.md`)
+
+Status: F1 to F5 fixed in the worktree, nothing committed. Checks: `tests/fit` 228 passed (once, last bytes); narrowed `tests/profile` (`test_config_key_effect`, `test_schema_export`, `test_examples_and_modes`, `test_reserved_words`, `test_validation`, filtered by `schema|owner|read_rule|reserved|opaque|fit|override_and_a_refusal|example|mode|key_effect|changing|stage`) 740 passed in 104 s, run after the schema regeneration and the new rows; `ruff check`, `ruff format --check` and `mypy` (164 files) clean. There is no `test_evidence_hash_scopes` or `test_json_depth` module in this tree and no pinned digest changed, so none was run (`not_run`: they do not exist here).
+
+### Root cause of F1 (the missing shared invariant)
+
+Every fit relies on one invariant: *each decoded content has one split side, across every scenario the fit reads, and all those scenarios come from one ground-truth build.* Inside one build it holds by construction (a copy inherits its original's side, folder-level split groups). Across builds it does not: `scenario_id_for` hashes the seed, kind, instance and gold fingerprint, so a rebuild (other `ground_truth.seed`, or changed gold) writes new scenarios beside the old ones, `load_scenario` reads any finished one, and the split assignment differs between builds. The invariant was written only inside `dup_data` (a local `content_split` map over the scenarios of that one function), so the technical (`gold_images`) and health (`folder_items`) builders, which look at one scenario at a time, never saw a second build. The fix makes the invariant a property of `load_inputs`, checked before any fit: `one_build` (one `gold_fingerprint` and one `config_hash` over the live scenarios) and `content_splits` (one side per content over all live scenarios; `dup_data` now calls the same function). Tests, one per fit kind: baseline+baseline (technical and health), baseline+merged (health), near_duplicates+baseline (duplicate); a content on both sides with agreeing build fields; a fingerprint-only and a config-hash-only difference.
+
+### Class sweep (every fit input path and every content-to-split mapping)
+
+| Place | Verdict |
+|---|---|
+| `inputs.load_inputs` scenario loop (technical, health, dup branches) | was open for technical and health; now `one_build` and `content_splits` run before any branch |
+| `inputs.gold_images` (split per label row) | per-row `_split_of`; unknown value refused; cross-scenario side now guarded by `content_splits` |
+| `inputs.folder_items` (`split` per folder) | refuses a folder on both sides inside a scenario; across scenarios guarded by `content_splits`; the same folder appearing in a baseline and a merged scenario of one build is two items by design (different scenario worlds, same side) |
+| `inputs.dup_data` (`content_split`) | had the check; now uses `content_splits`; group members on different sides still refused |
+| `inputs._read_audit` rows mapped to a side | pairs across sides and with an unlabelled content are excluded and counted, never mixed into a side; OK |
+| `inputs._read_files`, `_read_health_tables` | read per scenario source, no side mapping; OK |
+| `technical.fit_technical`, `health.fit_health`, `dedup.fit_near/fit_band` | consume the `split` field only; choose from `dev`, confirm on `test` (reviewer verdict 3, unchanged) |
+| two instances of one kind inside one build (for example two `merged_folders`) | same fingerprint and config hash, consistent sides: accepted; a duplicate listing of the same id is refused by the existing check |
+| open residual | two scenarios of the same kind and instance from two builds with identical fingerprint, config hash and splits cannot exist (the config hash covers the seed), so no further guard is possible or needed |
+
+### F2 (scope: done in full, (a) and (b); (c) not taken)
+
+`origin: production` is refused until a production fit exists (rule `fitted_origin`, text "no production fit exists yet"). `fit_result.json` now carries `origin` and the adopted `values`; `fitted_origin` reads the record beside each cited evidence file and refuses a missing or unreadable record, a different origin, a value that differs from the profile, a fitted value not listed in `fitted.keys`, and a listed key the record never adopted. Option (c), requiring a production profile to list every `fit_from_*` key in a production block, is larger than this round (it needs the production fit writer and a rule over every sentinel key) and is left to the production-fit task; N151 states that the block is a guard against accidents and one-line edits, not proof.
+
+### F3 (PM decision pending user review, R-004)
+
+New key `fit.evidence_root` (example `evidence/fit`, tracked; `evidence/` is not in `.gitignore`) holds `fit_evidence.md` and `fit_result.json`; `fit.report_root` (`runs/fit`) holds the bulky Parquet. Validated (relative, below the root) in `model.py` and `settings.py`, in the main example (the dev example inherits), schema regenerated, owner `FIT` through `fit.**`, override and refusal tests in `test_fit_settings.py`, `test_fit_profile.py` and `test_validation.py`. `test_fit_profile.py` now checks that the header never claims provenance and that every evidence path an overlay cites exists in the repository (the `configs` fixture copies `evidence/` when present). Nothing was written under `evidence/` (no real fit ran).
+
+### F4
+
+`write_report` removes, before writing, the plain files it owns: `*.parquet` and `*.part` of the bulky directory (non-recursive, links and directories left alone) and the two evidence names. The report says "overlay target", not "overlay written". A resumed result gets the current `info` as `data`. Tests: `test_a_rerun_removes_the_stale_tables_it_owns_and_nothing_else`, `test_a_resumed_result_carries_the_current_data_not_the_earlier_runs`, the assertion on the report text.
+
+### F5
+
+N150 and `fit/dedup.py` now give one reason for the two unfitted guard values (construction makes small groups; gold has no labelled chained cluster). The audit row on concurrency says at most three jobs (technical, health, dedup). `docs/stages/S5-soft-flags.md` states that `flag_below` is `x < cut`, `flag_above` is `x > cut`, the aspect is folded to `max(w/h, h/w)`, and the band object's meaning.
+
+### Mutants (6, changed lines, scratch copy `.tmp/mut`, deleted)
+
+M1 `one_build` never refuses, M2 `content_splits` accepts a content on both sides, M3 record value comparison inverted, M4 `origin: production` not refused, M5 stale bulky files kept, M6 resumed result keeps the earlier `data`: all 6 killed (M1 needed the fingerprint-only test, added before the run, because the content-split message also names the builds).
+
+### Audit delta
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Evidence root (small, tracked) | `fit.evidence_root` | relative, below the root, resolved links | main example `evidence/fit`; dev inherits | override `ev/other` (`test_fit_settings`, `test_fit_profile`, `test_validation` row); refusal absolute, `..`, missing (`test_a_missing_fit_key_is_refused`) | configurable |
+| Fit record name and size cap | none (wire constants in `rules.py`) | `fit_result.json`, 4 MiB parser bound | n/a | `test_a_missing_or_foreign_origin_record_is_refused` | protocol-bound |
+| Files a rerun may remove | none (`OWNED_SUFFIXES`) | `.parquet`, `.part` of the run's own bulky directory | n/a | `test_a_rerun_removes_the_stale_tables_it_owns_and_nothing_else` | protocol-bound |
+| One build per fit | read from `labels` scenario rows (`gold_fingerprint`, `config_hash`) | `one_build`, `content_splits` | n/a | the six `test_fit_inputs.py` build tests | safety-bound (R-007) |
+| Origin allowed in `fitted` | `fitted.origin` (enum kept) | `dev` only until a production fit exists | n/a | `test_origin_production_is_refused_until_a_production_fit_exists` | safety-bound |
+| Concurrency of the experiments | none | one thread per job, at most three (corrected from "five") | n/a | `test_a_rerun_on_the_same_bytes_resumes_and_a_change_recomputes` | protocol-bound |
+
+### Handoff (round 1)
+
+- **Current status:** F1 to F5 fixed and verified as above; uncommitted; ready for re-review of the delta (`inputs.py`, `evidence.py`, `run.py`, `rules.py`, `fit.evidence_root`, the tests and docs named above).
+- **What was already done:** the root cause, class sweep, six mutants (all killed), the narrowed profile run and `tests/fit`.
+- **What the next agent must do:** commit the change; at the first real fit, `git add` the files under `evidence/fit/<run_id>/` with the overlay (the evidence is small; the bulky tables stay in `runs/fit/`); add the `tests/fit` step to CI; update `docs/execution.md` and `docs/implementation-notes.md` at acceptance; option F2 (c) with the production fit task.
+- **What must not be repeated:** fitting on scenarios of two builds; citing evidence that is Git-ignored; relabelling `fitted.origin` to pass the profile rule.
 
 ## AUTO PROGRESS 2026-11-12T07:29:56+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.

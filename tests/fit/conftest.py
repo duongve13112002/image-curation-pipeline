@@ -35,6 +35,8 @@ def configs(project: Path) -> Path:
     shutil.copytree(
         REPO / "contracts" / "schemas", project / "contracts" / "schemas"
     )  # the loader reads the role schema
+    if (REPO / "evidence").is_dir():  # the committed evidence an overlay cites must exist beside the profile
+        shutil.copytree(REPO / "evidence", project / "evidence")
     return project / "configs"
 
 

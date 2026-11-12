@@ -18,6 +18,8 @@
 
 **Also owned by S5 (moved from S4 in T-011):** `dedup.possible_dup_band` (the `possible_dup` flag over the `possible` pairs of S4's `dup_edges`) and `dedup.representative_order` (read by the representative stage that follows S5 and writes `is_rep` and `rep_occurrence_id` into `clusters`; [S4](S4-dedup.md)).
 
+**Meaning of the fitted cut points (fit mode, T-022a).** `filters.min_side.flag_below` and `filters.file_bytes.flag_below` flag a value strictly below the cut (`x < cut`); `filters.aspect.flag_above` flags strictly above it (`x > cut`); the aspect is folded to `max(width / height, height / width)` before the comparison (S1 stores width / height). `dedup.possible_dup_band` is the object `{phash_hamming_max, sscd_cosine_min}`: a pair is possible when its Hamming distance is at most the first and its cosine at least the second, and it is not near. A consumer that uses non-strict or unfolded comparisons reads a different value than the one fitted.
+
 **Compute.** CPU over Parquet.
 
 **Failure modes.** The AI-detection benchmark reports a best mean accuracy of 75% and no false-positive rate, so 1% false positives flags 10,000 real photos per million images. NSFW classifiers over-flag art and traditional dress ([N031](../note/N031-unsafebench.md), [N032](../note/N032-art-nsfw-study.md)); no measurement exists for kimono or ao dai. Embedding classifiers do not replace hash-based CSAM screening ([N030](../note/N030-laion-5b.md)); no known-content hash list is available (decision 50), so this pipeline has no hash screening and reports must say so.

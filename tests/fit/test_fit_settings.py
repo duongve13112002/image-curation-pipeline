@@ -20,6 +20,7 @@ OVERRIDES: list[tuple[str, Any, str, Any]] = [
     ("fit.dup_merge_precision_min", 0.97, "dup_merge_precision_min", 0.97),
     ("fit.confirm", "ci_lower", "confirm", "ci_lower"),
     ("fit.report_root", "runs/other/fit", "report_root", "runs/other/fit"),
+    ("fit.evidence_root", "ev/other", "evidence_root", "ev/other"),
     ("dedup.near_dup.start.phash_hamming_max", 10, "start_phash_hamming_max", 10),
     ("dedup.near_dup.start.sscd_cosine_min", 0.7, "start_sscd_cosine_min", 0.7),
 ]
@@ -51,6 +52,8 @@ BAD: list[tuple[str, Any]] = [
     ("fit.report_root", "/abs/runs"),
     ("fit.report_root", "../outside"),
     ("fit.report_root", "C:/x"),
+    ("fit.evidence_root", "/abs/ev"),
+    ("fit.evidence_root", "../outside"),
     ("filters.min_side.start", 0),
     ("filters.aspect.start", 0),
     ("filters.file_bytes.enabled", "yes"),
@@ -77,6 +80,7 @@ def test_an_out_of_range_value_is_refused_with_its_key(key: str, value: Any) -> 
         "fit.dup_merge_precision_min",
         "fit.confirm",
         "fit.report_root",
+        "fit.evidence_root",
         "filters.min_side.start",
         "filters.aspect.enabled",
         "dedup.near_dup.start",
@@ -99,7 +103,7 @@ def test_a_sentinel_is_refused_and_names_it(key: str) -> None:
 def test_the_view_changes_with_every_value_that_changes_a_result() -> None:
     base = fit_settings().view()
     for key, value, _, _ in OVERRIDES:
-        if key == "fit.report_root":
+        if key in ("fit.report_root", "fit.evidence_root"):
             assert fit_settings(**{key: value}).view() == base  # where the report goes is not a result
         else:
             assert fit_settings(**{key: value}).view() != base, key

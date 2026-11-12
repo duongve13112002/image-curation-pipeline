@@ -3,13 +3,16 @@ refusal of dev-fitted values in a production profile. Each key has a non-default
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
+from curation.fit.overlay import MARKER
 from curation.profile import ProfileError, load_profile, thaw
 
-EVIDENCE = "runs/fit/r1/fit_evidence.md"
+EVIDENCE = "evidence/fit/r1/fit_evidence.md"
+REPO = Path(__file__).resolve().parents[2]
 
 
 def put(configs: Path, name: str, text: str) -> str:
@@ -33,10 +36,19 @@ def refusal(project: Path, path: str) -> str:
     return str(info.value)
 
 
-def with_evidence(project: Path) -> None:
+def with_evidence(
+    project: Path, values: dict[str, object] | None = None, origin: str = "dev", record: bool = True
+) -> None:
+    """The evidence report and the fit record the fit mode writes beside it (origin and adopted values)."""
     f = project / EVIDENCE
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text("# evidence\n", encoding="utf-8")
+    if record:
+        body = {
+            "origin": origin,
+            "values": {"filters.min_side.flag_below": 200} if values is None else values,
+        }
+        (f.parent / "fit_result.json").write_text(json.dumps(body), encoding="utf-8")
 
 
 # ---- the two example profiles and the dev-fitted file --------------------------------------------------------------------
@@ -52,9 +64,17 @@ def test_the_main_example_keeps_the_design_sentinels_and_the_dev_fitted_file_set
     )
     fitted = load(project, "configs/curation.dev.fitted.yaml")
     assert fitted["ground_truth"]["min_items_per_class"] == 30 and fitted["fit"]["min_folders_per_class"] == 8
-    assert fitted["purpose"] == "smoke" and fitted["status"] == "ready" and "fitted" not in fitted
+    assert fitted["purpose"] == "smoke" and fitted["status"] == "ready"
+    text = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8")
+    assert "fitted:" not in text.split(MARKER, 1)[0]  # the hand-written header never claims provenance
+    for rel in fitted.get("fitted", {}).get(
+        "evidence", []
+    ):  # once a fit ran, its evidence is committed (R-004)
+        assert (REPO / rel).is_file(), f"{rel} is cited by the overlay but is not in the repository"
     dev = load(project, "configs/curation.dev.example.yaml")
-    assert dev["fit"]["report_root"] == "runs/fit"  # the dev example inherits the block
+    assert (
+        dev["fit"]["report_root"] == "runs/fit" and dev["fit"]["evidence_root"] == "evidence/fit"
+    )  # inherited
 
 
 # ---- fit.* keys: override and refusal ------------------------------------------------------------------------------------
@@ -65,6 +85,7 @@ def test_the_main_example_keeps_the_design_sentinels_and_the_dev_fitted_file_set
         ("min_folders_per_class: 4", ("fit", "min_folders_per_class"), 4),
         ("confirm: ci_lower", ("fit", "confirm"), "ci_lower"),
         ("report_root: runs/other", ("fit", "report_root"), "runs/other"),
+        ("evidence_root: ev/other", ("fit", "evidence_root"), "ev/other"),
     ],
 )
 def test_a_fit_key_override_reaches_the_config(
@@ -83,6 +104,8 @@ def test_a_fit_key_override_reaches_the_config(
         ("confirm: always", "confirm"),
         ("report_root: /abs/place", "report_root"),
         ("report_root: ../outside", "report_root"),
+        ("evidence_root: /abs/ev", "evidence_root"),
+        ("evidence_root: ../outside", "evidence_root"),
         ("unknown_key: 1", "unknown key"),
     ],
 )
@@ -91,7 +114,7 @@ def test_a_bad_fit_key_is_refused(project: Path, configs: Path, line: str, needl
 
 
 @pytest.mark.parametrize(
-    "key", ["dup_merge_precision_min", "min_folders_per_class", "confirm", "report_root"]
+    "key", ["dup_merge_precision_min", "min_folders_per_class", "confirm", "report_root", "evidence_root"]
 )
 def test_a_missing_fit_key_is_refused(project: Path, configs: Path, key: str) -> None:
     text = (configs / "curation.example.yaml").read_text(encoding="utf-8")
@@ -223,10 +246,72 @@ def test_a_production_profile_without_the_block_loads_which_is_the_documented_ha
     )  # a value copied by hand carries no block
 
 
-def test_origin_production_needs_a_production_purpose(project: Path, configs: Path) -> None:
-    with_evidence(project)
+def test_origin_production_is_refused_until_a_production_fit_exists(project: Path, configs: Path) -> None:
+    with_evidence(project, origin="production")
     assert "need purpose 'production'" in refusal(project, fitted_profile(configs, origin="production"))
-    assert load(project, fitted_profile(configs, origin="production", purpose="purpose: production\n"))
+    direct = fitted_profile(configs, origin="production", purpose="purpose: production\n")
+    assert "no production fit exists yet" in refusal(project, direct)
+
+
+def test_relabelling_the_origin_of_inherited_dev_values_is_refused(project: Path, configs: Path) -> None:
+    with_evidence(project)
+    fitted_profile(configs)
+    flip = local(
+        configs,
+        "purpose: production\nfitted: {origin: production}\n",
+        parent="fitted.yaml",
+        name="flip.yaml",
+    )
+    text = refusal(project, flip)
+    assert "no production fit exists yet" in text and "fit record says 'dev'" in text
+
+
+def test_a_hand_edited_fitted_value_is_refused_against_the_fit_record(project: Path, configs: Path) -> None:
+    with_evidence(project)
+    fitted_profile(configs)
+    edited = local(
+        configs, "filters:\n  min_side: {flag_below: 999}\n", parent="fitted.yaml", name="edited.yaml"
+    )
+    text = refusal(project, edited)
+    assert "'filters.min_side.flag_below' is 999 in this profile but the fit record adopted 200" in text
+
+
+def test_a_fitted_value_dropped_from_the_key_list_is_refused(project: Path, configs: Path) -> None:
+    with_evidence(project, values={"filters.min_side.flag_below": 200, "filters.aspect.flag_above": 2.0})
+    body = (
+        "filters:\n  min_side: {flag_below: 200}\n  aspect: {flag_above: 2.0}\n"
+        f"fitted: {{origin: dev, evidence: [{EVIDENCE}], keys: [filters.min_side.flag_below]}}\n"
+    )
+    text = refusal(project, local(configs, body, name="dropped.yaml"))
+    assert "'filters.aspect.flag_above' was fitted but is not listed in fitted.keys" in text
+    listed = body.replace(
+        "keys: [filters.min_side.flag_below]",
+        "keys: [filters.min_side.flag_below, filters.aspect.flag_above]",
+    )
+    assert load(project, local(configs, listed, name="listed.yaml"))["fitted"][
+        "keys"
+    ]  # control: all listed loads
+
+
+def test_a_listed_key_the_record_never_adopted_is_refused(project: Path, configs: Path) -> None:
+    with_evidence(project)  # the record adopted only filters.min_side.flag_below
+    text = refusal(
+        project, fitted_profile(configs, keys="[filters.min_side.flag_below, filters.min_side.start]")
+    )
+    assert "'filters.min_side.start' is not a value the fit record adopted" in text
+
+
+def test_a_missing_or_foreign_origin_record_is_refused(project: Path, configs: Path) -> None:
+    with_evidence(project, record=False)
+    assert "fit record 'fit_result.json' beside the evidence report does not exist" in refusal(
+        project, fitted_profile(configs)
+    )
+    with_evidence(project, origin="production")
+    assert "fitted.origin is 'dev' but the fit record says 'production'" in refusal(
+        project, fitted_profile(configs)
+    )
+    (project / EVIDENCE).with_name("fit_result.json").write_text("{not json", encoding="utf-8")
+    assert "cannot be read" in refusal(project, fitted_profile(configs))
 
 
 @pytest.mark.parametrize(

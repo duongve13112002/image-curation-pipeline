@@ -1262,12 +1262,13 @@
     "fit": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["dup_merge_precision_min", "min_folders_per_class", "confirm", "report_root"],
+      "required": ["dup_merge_precision_min", "min_folders_per_class", "confirm", "report_root", "evidence_root"],
       "properties": {
         "dup_merge_precision_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
         "confirm": {"enum": ["point_estimate", "ci_lower"]},
-        "report_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"}
+        "report_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+        "evidence_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"}
       }
     },
     "fitted": {
@@ -1827,7 +1828,7 @@
     },
     {
       "id": "fitted_origin",
-      "rule": "a `fitted` block (written by the fit mode) of origin dev needs purpose smoke and of origin production needs purpose production; each listed key is a fitted value and each evidence file exists"
+      "rule": "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile"
     },
     {
       "id": "dedup_search_limits",

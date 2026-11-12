@@ -24,6 +24,7 @@ def fit_values(**overrides: Any) -> dict[str, Any]:
             "min_folders_per_class": 2,
             "confirm": "point_estimate",
             "report_root": "runs/fit",
+            "evidence_root": "evidence/fit",
         },
         "filters": {
             "min_side": {"enabled": True, "start": 256},

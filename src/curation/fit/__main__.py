@@ -1,7 +1,7 @@
 """`python -m curation.fit --profile P --project-root R --run-id ID --overlay O --scenario ID [--scenario ID ...]`.
 
 Fits the gold-only values of docs/execution.md (mode `fit`) on finished ground-truth scenarios whose stages S0 to S4
-already ran, writes the evidence report below `fit.report_root` and the dev-fitted values into the overlay file `O`
+already ran, writes the evidence (`fit.evidence_root`, small, tracked) and the bulky tables (`fit.report_root`) and the dev-fitted values into the overlay file `O`
 (`configs/curation.dev.fitted.yaml`). Both the profile and the overlay must have `purpose: smoke`: values fitted here
 serve dev runs only (decisions 55 and 61). Exit code 0 when the run finished (a fit that is `not_run` is a result, not a
 failure), 2 for a refusal.

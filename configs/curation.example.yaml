@@ -368,7 +368,8 @@ fit:                                     # `fit` mode (docs/execution.md, T-022a
   dup_merge_precision_min: 0.99          # experiment A7: merge precision of near-duplicate pairs; 0.99 is the figure of docs/stages/S4-dedup.md ("target merge precision of at least 99% [A]"), a design value (PM decision pending user review)
   min_folders_per_class: design_required # smallest number of clean and of mixed folders per split for the folder-health fit; below it the fit reports not_run with the counts
   confirm: point_estimate                # point_estimate | ci_lower: the test split confirms a value when its point estimate (or the lower bound of its interval) meets the target
-  report_root: runs/fit                  # evidence reports go to <report_root>/<run_id>/ below the project root
+  report_root: runs/fit                  # bulky tables (curves, audit samples, Parquet) go to <report_root>/<run_id>/ below the project root (Git-ignored)
+  evidence_root: evidence/fit            # the small committed evidence (fit_evidence.md, fit_result.json) goes to <evidence_root>/<run_id>/; tracked, so an overlay that cites it loads on CI and a fresh clone (R-004)
 
 # `fitted:` (origin, evidence, keys) is written only by the fit mode into a dev-fitted profile (configs/curation.dev.fitted.yaml); a production profile never carries it
 

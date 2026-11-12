@@ -114,6 +114,22 @@ def test_a_rerun_on_the_same_bytes_resumes_and_a_change_recomputes(project: Path
         store.close("run-1")
 
 
+def test_a_resumed_result_carries_the_current_data_not_the_earlier_runs(project: Path) -> None:
+    store = fit_open_store(project)
+    try:
+        run_experiments(store, fit_settings(), world())
+        later = world()
+        later.info["ignored_scenarios"] = [
+            "sc-new"
+        ]  # not part of the extracted rows, so the shards still match
+        results, resumed = run_experiments(store, fit_settings(), later)
+        assert sorted(resumed) == ["dedup", "health", "technical"]
+        assert all(r.data["ignored_scenarios"] == ["sc-new"] for r in results if r.data)
+        assert any(r.data for r in results)
+    finally:
+        store.close("run-1")
+
+
 def test_a_missing_scenario_kind_is_not_run_not_a_refusal(project: Path) -> None:
     store = fit_open_store(project)
     try:
@@ -134,15 +150,18 @@ def test_the_report_states_data_metric_interval_and_chosen_value(project: Path) 
         results, _ = run_experiments(store, fit_settings(), world())
     finally:
         store.close("run-1")
-    directory = report_dir(project, "runs/fit", "r1")
+    directory = report_dir(project, "evidence/fit", "r1")
+    bulk = report_dir(project, "runs/fit", "r1")
     files = write_report(
         directory,
+        bulk,
         results,
         run_id="r1",
         config_hash="sha256:abc",
         settings=fit_settings(),
         info=INFO,
         overlay="configs/o.yaml",
+        bulk="runs/fit/r1",
     )
     md = (directory / REPORT_MD).read_text(encoding="utf-8")
     assert files[0] == directory / REPORT_MD and files[1] == directory / REPORT_JSON
@@ -161,11 +180,43 @@ def test_the_report_states_data_metric_interval_and_chosen_value(project: Path) 
         assert needle in md, needle
     summary = json.loads((directory / REPORT_JSON).read_text(encoding="utf-8"))
     assert summary["config_hash"] == "sha256:abc" and len(summary["results"]) == 8
+    assert summary["origin"] == "dev" and summary["values"]["filters.min_side.flag_below"] == 256
+    assert "overlay target: `configs/o.yaml`" in md and "overlay written" not in md
     near = next(r for r in summary["results"] if r["name"] == "dedup.near_dup")
     assert near["metrics"][0]["lower"] < near["metrics"][0]["rate"] < near["metrics"][0]["upper"]
-    assert pq.read_table(directory / "curve_technical.min_side.parquet").num_rows == 50
-    assert pq.read_table(directory / "dedup_unlabelled_pairs.parquet").num_rows > 0
-    assert not list(directory.glob("*.part"))
+    assert pq.read_table(bulk / "curve_technical.min_side.parquet").num_rows == 50
+    assert pq.read_table(bulk / "dedup_unlabelled_pairs.parquet").num_rows > 0
+    assert not list(directory.glob("*.part")) and not list(
+        directory.glob("*.parquet")
+    )  # evidence stays small
+    assert sorted(p.name for p in directory.iterdir()) == sorted([REPORT_JSON, REPORT_MD])
+
+
+def test_a_rerun_removes_the_stale_tables_it_owns_and_nothing_else(project: Path) -> None:
+    results = fitted_results(project)
+    directory = report_dir(project, "evidence/fit", "r1")
+    bulk = report_dir(project, "runs/fit", "r1")
+    kwargs: dict[str, Any] = {
+        "run_id": "r1",
+        "config_hash": "h",
+        "settings": fit_settings(),
+        "info": INFO,
+        "overlay": "o",
+        "bulk": "runs/fit/r1",
+    }
+    write_report(directory, bulk, results, **kwargs)
+    (bulk / "old_table.parquet").write_bytes(b"stale")
+    (bulk / "crashed.parquet.part").write_bytes(b"half")
+    (bulk / "keep.txt").write_text("not mine", encoding="utf-8")
+    (bulk / "sub").mkdir()
+    (bulk / "sub" / "inner.parquet").write_bytes(b"inside a directory")
+    only_tech = [r for r in results if r.name.startswith("technical")]
+    write_report(directory, bulk, only_tech, **kwargs)
+    names = sorted(p.name for p in bulk.iterdir())
+    assert "old_table.parquet" not in names and "crashed.parquet.part" not in names
+    assert "dedup_unlabelled_pairs.parquet" not in names  # the new run no longer exports it
+    assert "keep.txt" in names and (bulk / "sub" / "inner.parquet").is_file()  # not owned: left alone
+    assert "curve_technical.min_side.parquet" in names
 
 
 def test_the_report_directory_stays_below_the_project_root(project: Path) -> None:
@@ -187,17 +238,24 @@ def fitted_results(project: Path) -> list[Any]:
     return results
 
 
-def evidence_file(project: Path) -> str:
-    path = project / "runs" / "fit" / "r1" / REPORT_MD
+def evidence_file(project: Path, results: list[Any]) -> str:
+    """The evidence report and the fit record (origin and adopted values) the profile loader checks."""
+    path = project / "evidence" / "fit" / "r1" / REPORT_MD
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("# evidence\n", encoding="utf-8")
-    return "runs/fit/r1/" + REPORT_MD
+    adopted: dict[str, Any] = {}
+    for r in results:
+        if r.adopted:
+            adopted.update(r.values)
+    path.with_name(REPORT_JSON).write_text(json.dumps({"origin": "dev", "values": adopted}), encoding="utf-8")
+    return "evidence/fit/r1/" + REPORT_MD
 
 
 def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(project: Path, configs: Path) -> None:
     overlay = configs / "curation.dev.fitted.yaml"
     before = overlay.read_text(encoding="utf-8")
-    values = write_overlay(overlay, project, fitted_results(project), [evidence_file(project)])
+    results = fitted_results(project)
+    values = write_overlay(overlay, project, results, [evidence_file(project, results)])
     after = overlay.read_text(encoding="utf-8")
     assert after.startswith(before.split(MARKER)[0].rstrip("\n")) and MARKER in after
     assert values["filters.min_side.flag_below"] == 256 and values["dedup.near_dup.phash_hamming_max"] == 8
@@ -212,7 +270,7 @@ def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(project:
         "sscd_cosine_min": in_envelope(0.55),
     }
     assert loaded["fitted"]["origin"] == "dev" and loaded["fitted"]["evidence"] == [
-        "runs/fit/r1/fit_evidence.md"
+        "evidence/fit/r1/fit_evidence.md"
     ]
     assert loaded["fitted"]["keys"] == sorted(values)
     assert "dedup.max_cluster_size" not in values  # a sentinel that stays is never written
@@ -223,9 +281,9 @@ def test_a_second_write_replaces_the_generated_part_and_none_adopted_removes_it(
 ) -> None:
     overlay = configs / "curation.dev.fitted.yaml"
     results = fitted_results(project)
-    write_overlay(overlay, project, results, [evidence_file(project)])
+    write_overlay(overlay, project, results, [evidence_file(project, results)])
     only_tech = [r for r in results if r.name.startswith("technical")]
-    values = write_overlay(overlay, project, only_tech, [evidence_file(project)])
+    values = write_overlay(overlay, project, only_tech, [evidence_file(project, only_tech)])
     text = overlay.read_text(encoding="utf-8")
     assert "near_dup" not in text and set(values) == {
         "filters.min_side.flag_below",
@@ -248,7 +306,8 @@ def test_a_header_that_sets_a_generated_key_is_refused(project: Path, configs: P
         encoding="utf-8",
     )
     with pytest.raises(FitError, match="already sets"):
-        write_overlay(overlay, project, fitted_results(project), [evidence_file(project)])
+        results = fitted_results(project)
+        write_overlay(overlay, project, results, [evidence_file(project, results)])
 
 
 def test_values_that_do_not_load_back_restore_the_file(project: Path, configs: Path) -> None:
@@ -262,7 +321,7 @@ def test_values_that_do_not_load_back_restore_the_file(project: Path, configs: P
         for r in results
     ]
     with pytest.raises(FitError, match="file restored"):
-        write_overlay(overlay, project, bad, [evidence_file(project)])  # 0.1 is below the start envelope 0.86
+        write_overlay(overlay, project, bad, [evidence_file(project, bad)])  # 0.1 is below the envelope 0.86
     assert overlay.read_bytes() == before
 
 
@@ -281,12 +340,14 @@ def test_run_fit_writes_the_report_then_the_overlay(
         )
     finally:
         store.close("run-1")
-    assert (project / "runs" / "fit" / "r1" / REPORT_MD).is_file() and report.report_files[
+    assert (project / "evidence" / "fit" / "r1" / REPORT_MD).is_file() and report.report_files[
         0
     ].name == REPORT_MD
+    assert (project / "runs" / "fit" / "r1" / "curve_technical.min_side.parquet").is_file()
+    assert not (project / "evidence" / "fit" / "r1" / "curve_technical.min_side.parquet").exists()
     assert report.overlay_values["filters.aspect.flag_above"] == 3.0 and report.resumed == ()
     loaded = thaw(load_profile(overlay, project_root=project).values)
-    assert loaded["fitted"]["evidence"] == ["runs/fit/r1/fit_evidence.md"]
+    assert loaded["fitted"]["evidence"] == ["evidence/fit/r1/fit_evidence.md"]
     store = fit_open_store(project)
     try:
         again = run_fit(

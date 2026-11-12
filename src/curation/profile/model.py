@@ -603,6 +603,7 @@ def build_profile_spec() -> Obj:
             min_folders_per_class=integer(DES, min=1),
             confirm=enum("point_estimate", "ci_lower"),
             report_root=Str(kind="relative"),
+            evidence_root=Str(kind="relative"),
         ),
         # T-022a: written by the `fit` mode into a dev-fitted profile; a production profile may not carry it
         fitted=obj(

@@ -154,10 +154,13 @@ class ScenarioRows:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def dup_data(scenarios: Sequence[ScenarioRows], audit: Iterable[Row]) -> DupData:
-    """True pairs from `near_dup_group`s of `near_duplicates` scenarios; every audit pair judged against them."""
+def content_splits(scenarios: Sequence[ScenarioRows]) -> dict[str, str]:
+    """The one split side of every decoded content over ALL scenarios a fit reads (R-007).
+
+    The shared invariant of every fit: a content is on one side only, whatever the scenario. Scenarios of one build
+    keep it (a copy inherits its original's side); scenarios of two builds need not, so a content found on both sides
+    is refused here, for the technical, health and duplicate fits alike."""
     content_split: dict[str, str] = {}
-    groups: dict[tuple[str, str], set[str]] = defaultdict(set)
     for sc in scenarios:
         by_occ = files_by_occurrence(sc.files)
         for row in sc.labels:
@@ -167,8 +170,45 @@ def dup_data(scenarios: Sequence[ScenarioRows], audit: Iterable[Row]) -> DupData
                 continue
             side = _split_of(row)
             if content_split.setdefault(content, side) != side:
-                raise FitInputError(f"content {content} is on both split sides in the answer keys")
-            if sc.kind == KIND_NEAR_DUP and row["near_dup_group"] is not None:
+                raise FitInputError(
+                    f"content {content} is on both split sides in the answer keys (seen again in scenario "
+                    f"{sc.scenario_id}): the scenarios come from different ground-truth builds; list the scenario "
+                    "ids of one build"
+                )
+    return content_split
+
+
+def one_build(scenarios: Mapping[str, Mapping[str, Any]]) -> None:
+    """Refuse scenarios of different builds: one gold fingerprint and one ground-truth config hash.
+
+    A rebuild with another `ground_truth.seed`, or after the gold changed, writes new scenario shards beside the old
+    ones; their split assignments differ, so a fit on both would count one image twice, once on each side."""
+    for key, what in (
+        ("gold_fingerprint", "gold fingerprints"),
+        ("config_hash", "ground-truth config hashes"),
+    ):
+        values = {sid: str(row[key]) for sid, row in scenarios.items()}
+        if len(set(values.values())) > 1:
+            raise FitInputError(
+                f"scenarios of different ground-truth builds ({what} differ: "
+                f"{dict(sorted(values.items()))}); list the scenario ids of one build"
+            )
+
+
+def dup_data(scenarios: Sequence[ScenarioRows], audit: Iterable[Row]) -> DupData:
+    """True pairs from `near_dup_group`s of `near_duplicates` scenarios; every audit pair judged against them."""
+    content_split = content_splits(scenarios)
+    groups: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for sc in scenarios:
+        if sc.kind != KIND_NEAR_DUP:
+            continue
+        by_occ = files_by_occurrence(sc.files)
+        for row in sc.labels:
+            f = by_occ.get(occurrence(row))
+            content = None if f is None else f.get("content_id")
+            if f is None or content is None or f["status"] != STATUS_OK:
+                continue
+            if row["near_dup_group"] is not None:
                 groups[(sc.scenario_id, row["near_dup_group"])].add(content)
     positive: set[frozenset[str]] = set()
     for members in groups.values():
@@ -279,7 +319,10 @@ def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInpu
         sid for sid, sc in loaded.items() if sc.scenario["skipped_reason"] and kinds[sid] in USED_KINDS
     )
     live = [sid for sid in scenario_ids if kinds[sid] in USED_KINDS and sid not in skipped]
+    one_build({sid: loaded[sid].scenario for sid in live})
     files = {sid: _read_files(store, sid) for sid in live}
+    rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
+    content_splits(rows)  # before any fit: one split side per content across every scenario read
     info: dict[str, Any] = {
         "scenarios": {sid: kinds[sid] for sid in scenario_ids},
         "ignored_scenarios": ignored,
@@ -306,6 +349,5 @@ def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInpu
             info.setdefault("health", {})[sid] = counts
     dup: DupData | None = None
     if any(kinds[sid] == KIND_NEAR_DUP for sid in live):
-        rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
         dup = dup_data(rows, _read_audit(store, config))
     return FitInputs(images, items, dup, info)

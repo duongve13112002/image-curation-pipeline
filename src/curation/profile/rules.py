@@ -8,6 +8,7 @@ them and they must still be discoverable from the schema file.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -347,6 +348,51 @@ def _band(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         _err(ctx, "cross", f"{key}.sscd_cosine_min", f"{cos} is tighter than dedup.near_dup ({cos_n})")
 
 
+# protocol-bound: the machine-readable record the fit mode writes beside its evidence report (src/curation/fit/evidence.py)
+FIT_RECORD = "fit_result.json"
+# protocol-bound: a bounded parser limit for that record (it holds a few dozen values and counts)
+FIT_RECORD_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _value_at(v: dict[str, Any], dotted: str) -> tuple[bool, Any]:
+    cur: Any = v
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def _fitted_record_problems(v: dict[str, Any], origin: Any, keys: list[Any], record_file: Path) -> list[str]:
+    """The record of a fit run against this profile: same origin, and every value it adopted is in the profile
+    unchanged and listed in `fitted.keys` (so a hand-edited value, a relabelled origin or a key dropped from the list
+    is refused). Returns the problems, empty when they agree."""
+    try:
+        if record_file.stat().st_size > FIT_RECORD_MAX_BYTES:
+            return [f"the fit record {record_file.name!r} is larger than {FIT_RECORD_MAX_BYTES} bytes"]
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [f"the fit record {record_file.name!r} beside the evidence report does not exist (R-004)"]
+    except (OSError, ValueError, RecursionError) as exc:
+        return [f"the fit record {record_file.name!r} cannot be read: {exc}"]
+    values = record.get("values") if isinstance(record, dict) else None
+    if not isinstance(values, dict) or not isinstance(record.get("origin"), str):
+        return [f"the fit record {record_file.name!r} has no `origin` and `values`"]
+    problems: list[str] = []
+    if record["origin"] != origin:
+        problems.append(f"fitted.origin is {origin!r} but the fit record says {record['origin']!r}")
+    for key, expected in values.items():
+        found, got = _value_at(v, key)
+        if not found or got != expected:
+            problems.append(f"{key!r} is {got!r} in this profile but the fit record adopted {expected!r}")
+        elif key not in keys:
+            problems.append(f"{key!r} was fitted but is not listed in fitted.keys")
+    for i, key in enumerate(keys):
+        if isinstance(key, str) and key not in values:
+            problems.append(f"fitted.keys[{i}] {key!r} is not a value the fit record adopted")
+    return problems
+
+
 def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
     cur: Any = v
     for part in dotted.split("."):
@@ -362,7 +408,7 @@ def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
 
 @rule(
     "fitted_origin",
-    "a `fitted` block (written by the fit mode) of origin dev needs purpose smoke and of origin production needs purpose production; each listed key is a fitted value and each evidence file exists",
+    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile",
 )
 def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     block = v.get("fitted")
@@ -378,13 +424,28 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             f"values fitted with origin {origin!r} need purpose '{needed}', this profile has purpose '{purpose}': "
             "a production run never reads values fitted on the dev machine (decisions 55 and 61); refit on production data",
         )
-    for i, key in enumerate(block.get("keys") or []):
+    if origin == "production":
+        _err(
+            ctx,
+            "cross",
+            "fitted.origin",
+            "origin 'production' is refused: no production fit exists yet (R-004); a production profile carries no "
+            "`fitted` block, and a dev-fitted block is not relabelled to pass",
+        )
+    raw_keys = block.get("keys")
+    keys: list[Any] = raw_keys if isinstance(raw_keys, list) else []
+    for i, key in enumerate(keys):
         if isinstance(key, str) and (problem := _fitted_key_problem(v, key)) is not None:
             _err(ctx, "cross", f"fitted.keys[{i}]", f"{key!r} {problem}")
     for i, rel in enumerate(block.get("evidence") or []):
         safe = isinstance(rel, str) and not P.has_parent_segment(rel) and not P.looks_absolute(rel)
-        if safe and not (root / rel).is_file():
+        if not safe:
+            continue
+        if not (root / rel).is_file():
             _err(ctx, "cross", f"fitted.evidence[{i}]", f"the evidence report {rel!r} does not exist (R-004)")
+            continue
+        for problem in _fitted_record_problems(v, origin, keys, (root / rel).with_name(FIT_RECORD)):
+            _err(ctx, "cross", f"fitted.evidence[{i}]", problem)
 
 
 # protocol-bound: FAISS GPU indexes accept k and nprobe up to 2048 (N048)

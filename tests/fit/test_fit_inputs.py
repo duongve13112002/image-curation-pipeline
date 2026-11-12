@@ -226,10 +226,86 @@ class NoConfig:
 
 
 def loaded(
-    scenario_id: str, kind: str, labels: list[dict[str, Any]], *, skipped: str | None = None
+    scenario_id: str,
+    kind: str,
+    labels: list[dict[str, Any]],
+    *,
+    skipped: str | None = None,
+    fingerprint: str = "fp-1",
+    config_hash: str = "cfg-1",
 ) -> LoadedScenario:
-    row = {"kind": kind, "skipped_reason": skipped, "gold_fingerprint": "fp-1", "scenario_id": scenario_id}
+    row = {
+        "kind": kind,
+        "skipped_reason": skipped,
+        "gold_fingerprint": fingerprint,
+        "config_hash": config_hash,
+        "scenario_id": scenario_id,
+    }
     return LoadedScenario(scenario_id, row, labels, [], {})
+
+
+def _run_two_builds(
+    monkeypatch: pytest.MonkeyPatch, project: Path, kinds: tuple[str, str], split: str = "test", **second: str
+) -> None:
+    """Two scenarios sharing one content id, on `dev` in the first and on `split` in the second."""
+    scenarios = {
+        "sc-a": loaded("sc-a", kinds[0], [fit_label("sc-a", "x/1.jpg", split="dev")]),
+        "sc-b": loaded("sc-b", kinds[1], [fit_label("sc-b", "x/1.jpg", split=split)], **second),
+    }
+    monkeypatch.setattr(fit_inputs, "load_scenario", lambda store, sid: scenarios[sid])
+    monkeypatch.setattr(
+        fit_inputs, "_read_files", lambda store, sid: [fit_file(sid, "x/1.jpg", folder="x", content="c1")]
+    )
+    monkeypatch.setattr(
+        fit_inputs,
+        "_read_health_tables",
+        lambda store, config, sid: (
+            [{"concept_ordinal": 0, "folder": "x"}],
+            [{"content_id": "c1", "own_concept_ids": [0], "own_rank": [1]}],
+        ),
+    )
+    store = fit_open_store(project)
+    try:
+        load_inputs(store, NoConfig(), ["sc-a", "sc-b"])
+    finally:
+        store.close("run-1")
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    [
+        ("gold_baseline", "gold_baseline"),  # technical and health fits
+        ("gold_baseline", "merged_folders"),  # health fit
+        ("near_duplicates", "gold_baseline"),  # duplicate fit
+    ],
+)
+def test_scenarios_of_two_builds_are_refused_for_every_fit_kind(
+    monkeypatch: pytest.MonkeyPatch, project: Path, kinds: tuple[str, str]
+) -> None:
+    with pytest.raises(FitInputError, match="different ground-truth builds"):
+        _run_two_builds(monkeypatch, project, kinds, fingerprint="fp-2", config_hash="cfg-2")
+
+
+@pytest.mark.parametrize("kinds", [("gold_baseline", "gold_baseline"), ("gold_baseline", "merged_folders")])
+def test_one_content_on_both_split_sides_is_refused_even_when_the_build_fields_agree(
+    monkeypatch: pytest.MonkeyPatch, project: Path, kinds: tuple[str, str]
+) -> None:
+    with pytest.raises(FitInputError, match="both split sides"):
+        _run_two_builds(monkeypatch, project, kinds)
+
+
+def test_a_different_gold_fingerprint_alone_marks_another_build(
+    monkeypatch: pytest.MonkeyPatch, project: Path
+) -> None:
+    with pytest.raises(FitInputError, match="gold fingerprints differ"):
+        _run_two_builds(monkeypatch, project, ("gold_baseline", "merged_folders"), "dev", fingerprint="fp-2")
+
+
+def test_a_different_config_hash_alone_marks_another_build(
+    monkeypatch: pytest.MonkeyPatch, project: Path
+) -> None:
+    with pytest.raises(FitInputError, match="config hashes differ"):
+        _run_two_builds(monkeypatch, project, ("gold_baseline", "merged_folders"), "dev", config_hash="cfg-2")
 
 
 def test_no_scenario_and_a_repeated_scenario_are_refused(project: Path) -> None:

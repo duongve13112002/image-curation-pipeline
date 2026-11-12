@@ -112,6 +112,7 @@ class FitSettings:
     dup_merge_precision_min: float
     confirm: str
     report_root: str
+    evidence_root: str
     min_side: CutSettings
     aspect: CutSettings
     file_bytes: CutSettings
@@ -154,6 +155,7 @@ class FitSettings:
             ),
             confirm=_text_in(fit, "fit", "confirm", CONFIRM_RULES),
             report_root=_relative_dir(fit, "fit", "report_root"),
+            evidence_root=_relative_dir(fit, "fit", "evidence_root"),
             min_side=cut("min_side", 1),
             aspect=cut("aspect", 0),
             file_bytes=cut("file_bytes", 1),
