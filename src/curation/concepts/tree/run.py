@@ -166,17 +166,26 @@ def run_concept_tree(store: Storage, inputs: TreeInputs, client: VlmClient, *, r
     report = TreeReport()
     located = [(s, locate(store, inputs, s)) for s in inputs.settings.sources]
     check_paths(store, [s.id for s, _ in located], run_id)  # before any request is paid
+    # One proof for the run: the backend and the role are the same for every source, so an answer any source got is an
+    # answer of this backend. The pending pairs and the pairs asked for the proof are per source (concept ordinals).
+    proof = _Proof()
     for source, src in located:
         rep = report.sources[source.id] = TreeSourceReport(source.id, n_concepts=src.n_concepts)
         if report.stopped:
             rep.notes.append("not started: an earlier source stopped the stage")
             continue
-        _run_source(store, inputs, client, src, rep, run_id)
+        _run_source(store, inputs, client, src, rep, run_id, proof)
     return report
 
 
 def _run_source(
-    store: Storage, inputs: TreeInputs, client: VlmClient, src: TreeSource, rep: TreeSourceReport, run_id: str
+    store: Storage,
+    inputs: TreeInputs,
+    client: VlmClient,
+    src: TreeSource,
+    rep: TreeSourceReport,
+    run_id: str,
+    proof: _Proof,
 ) -> None:
     tree = inputs.tree
     pairs = _ensure_pairs(store, inputs, src, rep)
@@ -212,7 +221,7 @@ def _run_source(
     if todo:
         ab = read_listed_table(store, pairs, FILE_PAIRS, ["a", "b"])
         pair_list = list(zip(ab["a"].to_pylist(), ab["b"].to_pylist(), strict=True))
-        proof = _Proof()
+        proof.pending, proof.known = [], {}  # per source: they hold this source's concept ordinals
         plans: dict[str, _Reask] = {}
         for (
             lo,
@@ -378,10 +387,12 @@ def _ensure_pairs(store: Storage, inputs: TreeInputs, src: TreeSource, rep: Tree
 class _Proof:
     """Whether any request of this run has been answered (a result of any status, `refused` and `schema_invalid`
     included). A 4xx or malformed body is believed to be about one pair only after that: before it, a wrong route and a
-    poison pair look the same (`_prove`)."""
+    poison pair look the same (`_prove`). One `_Proof` serves the whole run (`run_concept_tree`): every source uses the
+    same client, role and backend, so an answer any source got proves the backend for the sources after it. `pending`
+    and `known` hold concept ordinals and are reset for every source (`_run_source`)."""
 
     answered: bool = False
-    # The pairs this run will ask, in block order: the proof chooses its pairs among them, from any block.
+    # The pairs this run will ask in the current source, in block order: the proof chooses its pairs among them.
     pending: list[tuple[int, int]] = field(default_factory=list)
     # Outcomes of pairs asked alone for the proof (held failures and the answer), kept for the block of each pair so a
     # paid call is not paid again.

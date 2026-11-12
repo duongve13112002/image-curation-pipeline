@@ -14,12 +14,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from c_helpers import Project, build_project, multi_files, s3_values
+from c_helpers import Project, build_project, multi_files, pair_files, s3_values
 from curation.concepts import ConceptsConfigError, ConceptsInputError, ConceptsSettings, ConceptsStale
 from curation.concepts.tree import (
     TreeInputs,
     TreeReport,
     effective_relations,
+    locate,
     open_tree,
     read_calls,
     read_pairs,
@@ -52,6 +53,20 @@ def tri(root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory) 
     p = build_project(root, files)
     run_s3(p)
     return make_rig(p, make_double(labeler()), tmp_path_factory.mktemp("v"))
+
+
+@pytest.fixture
+def duo(root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory) -> Rig:
+    """Two sources: `main` (four concepts, six pairs) and `second` (folders x and y: two concepts, ONE pair)."""
+    p = build_project(root, multi_files(), extra_sources={"second": pair_files()})
+    run_s3(p)
+    return make_rig(p, make_double(labeler()), tmp_path_factory.mktemp("v"))
+
+
+def second_first(rig: Rig) -> Rig:
+    """The same project and double with the sources in the other order: `second` runs before `main`."""
+    first, second = rig.p.sources
+    return replace(rig, s3_overrides={"input.sources": [dict(second), dict(first)]})
 
 
 def run(rig: Rig, *, run_id: str = "run-tree", budget: int | None = None, **tree: Any) -> TreeReport:
@@ -447,6 +462,68 @@ def test_a_source_of_three_concepts_where_every_pair_fails_stops_within_the_cap_
     tri.double.default = labeler()  # the provider is fixed: nothing was marked as failed
     again = run(tri, neighbors=2, pair_block=pair_block).sources["main"]
     assert again.stopped is None and again.n_labelled == 3 and tri.double.count == 6
+
+
+def rejecting_second_source(rig: Rig) -> str:
+    """Make the double reject every request that shows the text of the first concept of `second`; returns that text."""
+    inputs = rig.inputs()
+    poison = shown(locate(rig.p.store, inputs, inputs.settings.sources[1]).infos[0])
+    base = labeler()
+
+    def handle(rec: Any) -> Reply:
+        if poison in pair_of(rec):
+            return Reply(400, {"error": {"message": "text rejected"}})
+        return base(rec)
+
+    rig.double.default = handle
+    return poison
+
+
+def test_an_answer_of_an_earlier_source_proves_the_backend_for_a_later_source_with_one_rejected_pair(
+    duo: Rig,
+) -> None:
+    rejecting_second_source(duo)
+    report = run(duo)  # main answers all its pairs, then second's only pair is rejected
+    first, second = report.sources["main"], report.sources["second"]
+    assert not report.stopped and first.stopped is None and second.stopped is None
+    assert first.n_unlabelled == 0 and second.n_pairs == 1 and second.n_unlabelled == 1
+    assert second.calls_sent == 1  # the proof of the run was main's: second's pair is one concurrent call
+    inputs = duo.inputs()
+    calls = read_calls(duo.p.store, open_tree(duo.p.store, inputs, "second")).to_pylist()
+    assert [c["status"] for c in calls] == ["provider_rejected"] and calls[0]["reasks"] == 0
+    sent = duo.double.count
+    assert run(duo).sources["second"].calls_sent == 0  # rejected_reasks is 0: a rerun asks nothing
+    rep = run(duo, rejected_reasks=1).sources["second"]  # the profile allows one re-ask
+    assert rep.n_reasked == 1 and duo.double.count == sent + 1 and rep.stopped is None
+    calls = read_calls(
+        duo.p.store, open_tree(duo.p.store, duo.inputs(rejected_reasks=1), "second")
+    ).to_pylist()
+    assert [(c["status"], c["reasks"]) for c in calls] == [("provider_rejected", 1)]
+    assert (
+        run(duo, rejected_reasks=1).sources["second"].calls_sent == 0
+    )  # the limit is reached: nothing again
+
+
+def test_a_source_run_first_whose_only_pair_is_rejected_stops_with_the_texts_named_and_commits_nothing(
+    duo: Rig,
+) -> None:
+    rejecting_second_source(duo)
+    reversed_rig = second_first(duo)
+    report = run(reversed_rig)  # nothing in the run has answered yet when `second` is asked
+    second, main = report.sources["second"], report.sources["main"]
+    assert report.stopped and second.stopped is not None and "answered yet" in second.stopped
+    assert (
+        "400" in second.stopped and "x" in second.stopped and "y" in second.stopped
+    )  # the held texts are named
+    assert second.blocks_ran == 0 and duo.double.count == 1  # the one pair, once
+    assert main.stopped is None and "not started" in main.notes[0] and main.blocks_ran == 0
+    assert (
+        duo.p.store.read_state(STAGE_RELATIONS, block_shard_id("second", 0, 1)) is None
+    )  # nothing committed
+    assert (
+        run(reversed_rig).sources["second"].stopped is not None
+    )  # the cautious case stays stopped on a rerun
+    assert run(duo).sources["second"].stopped is None  # run after main, in the same run, it is the pair's own
 
 
 def test_a_poison_first_pair_with_blocks_of_one_pair_does_not_stall_the_stage(rig: Rig) -> None:

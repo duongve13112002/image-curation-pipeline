@@ -289,15 +289,47 @@ class Project:
     store: Storage
     gpu: GpuPassSettings
     log_dir: Path
+    sources: tuple[dict[str, Any], ...] = ()  # every source in order when the project has more than `main`
 
     def settings(self, **overrides: Any) -> ConceptsSettings:
+        if self.sources:
+            overrides.setdefault("input.sources", [dict(s) for s in self.sources])
         return s3_settings(self.root, **overrides)
 
 
-def build_project(root: Path, files: Mapping[str, bytes] | None = None) -> Project:
-    """Decode a tree (S0/S1, the real pass) and embed it (S2, with the labelled doubles); returns the project."""
+def pair_files() -> dict[str, bytes]:
+    """A tree of two folders, `x` and `y`, so a source of exactly two concepts and one concept pair (test-only)."""
+    return {
+        "x/p1.jpg": tinted_jpeg((90, 90, 200), 301),
+        "x/p2.jpg": tinted_jpeg((100, 100, 210), 302),
+        "y/p1.jpg": tinted_jpeg((200, 150, 60), 303),
+        "y/p2.jpg": tinted_jpeg((210, 160, 70), 304),
+    }
+
+
+def build_project(
+    root: Path,
+    files: Mapping[str, bytes] | None = None,
+    extra_sources: Mapping[str, Mapping[str, bytes]] | None = None,
+) -> Project:
+    """Decode a tree (S0/S1, the real pass) and embed it (S2, with the labelled doubles); returns the project.
+    `extra_sources` (id -> files) adds more folder-mode sources after `main`, each with its own input root."""
     write_tree(root / "in", dict(files if files is not None else tree_files()))
-    decode_settings = DecodeSettings.from_values(profile_values(root, root / "in"))
+    decode_values = profile_values(root, root / "in")
+    gpu_values = gp_values(root)
+    sources = list(gpu_values["input"]["sources"])
+    for source_id, tree in (extra_sources or {}).items():
+        write_tree(root / f"in-{source_id}", dict(tree))
+        spec = {
+            "id": source_id,
+            "root": str(root / f"in-{source_id}"),
+            "mode": "folder",
+            "concept_csv": "auto",
+        }
+        decode_values["input"]["sources"].append(dict(spec))
+        gpu_values["input"]["sources"].append(dict(spec))
+        sources.append(spec)
+    decode_settings = DecodeSettings.from_values(decode_values)
     store = open_store(root)
     report = run_inline(store, decode_settings)
     assert report.shards and all(
@@ -305,10 +337,10 @@ def build_project(root: Path, files: Mapping[str, bytes] | None = None) -> Proje
     )  # a fresh store: every shard really ran
     log_dir = root / "logs"
     log_dir.mkdir()
-    gpu = GpuPassSettings.from_values(gp_values(root))
+    gpu = GpuPassSettings.from_values(gpu_values)
     plan = FaultPlan(str(log_dir))
     run_pass(store, gpu, plan, factory=factory_for(plan))
-    return Project(root, store, gpu, log_dir)
+    return Project(root, store, gpu, log_dir, tuple(sources) if extra_sources else ())
 
 
 def idle_probe() -> FixedProbe:

@@ -368,6 +368,51 @@ Retained literals in the changed path: `MIN_DISJOINT_FAILURES = 2` (`safety-boun
 - **What the next agent must do:** review the delta; commit; the PM puts the recorded limits to the user.
 - **What must not be repeated:** removing pairs from the candidates; a cap of 2 failures; mutating a `PYTHONPATH` copy.
 
+## Fix round 6 (QA retest 5 of f250b37: one P2, my open point (a); PM decision pending user review, beyond the five rounds of decision 154)
+
+**Root cause.** `_run_source` created its own `_Proof()`, so the fact "this backend answered in this run" lived only as long as one source. Every source of a run uses the same client, role and backend (`inputs` is one object), so an answer an earlier source got is an answer of the backend for the later ones, and discarding it made a later source whose pairs are all rejected (a 2-concept source has one pair) stop after one call and halt every following source (`run_concept_tree`: "not started: an earlier source stopped the stage"), on every rerun.
+
+**Class sweep: state kept per source versus per run, with the right scope.**
+
+| State | Scope now | Why |
+|---|---|---|
+| `_Proof.answered` | per run (one `_Proof` made in `run_concept_tree`) | a fact about the backend and the role, the same for every source of the run; also true when it came from a trusted re-ask answer |
+| `_Proof.pending` | per source (reset in `_run_source`) | holds concept ordinals of one source; with a shared proof a leftover list could name another source's concepts. A leftover cannot change a result today (a source that ended with pairs pending has answered, so `_prove` is not called), so the reset is a defence, not a mutant-killable behaviour |
+| `_Proof.known` | per source (reset in `_run_source`) | keyed by (a, b) ordinals, which repeat across sources; every entry is popped by its block, the reset guards a source that stopped |
+| held failures and per-concept failure counts (`_prove`: `held`, `failed`) | per proof attempt, local | they describe pairs of one source and one attempt; an attempt ends in an answer or a stop |
+| re-ask counts (`reasks`) | per pair row, in the committed calls table of its block (per source) | stored, so a resume or another source never pays twice |
+| backend identity (`backend_id`) | per run, from `inputs`, stored per row | the same for every source |
+| call budget | the client's ledger, per run and beyond | not tree state; every call of every source is counted there, the per-source `calls_sent` is a report counter |
+| `TreeSourceReport.notes`, `stopped`, `client_warnings` | per source | reporting only |
+
+**Fix.** One `_Proof` in `run_concept_tree`, passed to `_run_source`; `pending` and `known` reset per source. Reviewer's minimal fix adopted unchanged (no smaller complete one: the proof is the only state that had the wrong scope). Cautious case kept and documented: when nothing in the run has answered yet (a single source, a rejected source run first, or earlier sources done in a past run) the stage stops with the texts named, nothing committed (R-001, R-031).
+
+**What changed (fix round 6).** `run.py`: `run_concept_tree` makes one `_Proof` and passes it to `_run_source` (new parameter); `_run_source` resets `proof.pending` and `proof.known`; the `_Proof` docstring states the scope. Tests: `c_helpers.build_project(..., extra_sources=...)` and `Project.sources` (default unchanged, so every other module builds one source as before), `pair_files()` (a tree of two folders: one pair), fixtures `duo` and `second_first` in `test_s3t_stage.py`. No profile key, hash input, schema or example profile changed; `CODE_VERSION` stays v3.
+
+**Result (fix round 6).**
+
+| Point | Fixed | Proof |
+|---|---|---|
+| P2 later source with one rejected pair, an earlier source answered in the run | yes | `test_an_answer_of_an_earlier_source_proves_the_backend_for_a_later_source_with_one_rejected_pair`: no stop, the pair is `provider_rejected` with `reasks` 0 after 1 call, a rerun at `rejected_reasks` 0 sends 0, at 1 asks exactly once (`reasks` 1), then 0 again |
+| the same source run first | cautious case kept | `test_a_source_run_first_whose_only_pair_is_rejected_stops_with_the_texts_named_and_commits_nothing`: stops after 1 call, texts `x` and `y` named, `main` "not started", nothing committed for it, still stopped on a rerun; run after `main` it is the pair's own |
+| single-source cases of rounds 4 and 5 | unchanged | the whole stage module passes |
+
+**Checks, each once after the last edit:** `ruff check`, `ruff format --check`, `mypy` (configured list, 249 files): clean. `tests/concepts -n 2 --basetemp .tmp/b/c6`: 299 passed (3m16s). `tests/vlm/test_vlm_client.py -n 2`: 114 passed. `tests/profile`, the config sweeps, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth` and the digest pins: not run, no profile key, profile text, schema or stage-hash input changed (the last `tests/profile` run was on the round-4 bytes).
+**Mutants (4, in place on `run.py`, restored byte for byte, sha256 `be2e51291596268d` before and after).** R1 a proof built per source again, R3 the proof starts answered, R4 the answer is forgotten at the start of each source: **killed**. R2 (the reset of `pending` and `known` dropped) **survived**: equivalent in every reachable state, because the pending list can only be stale after a source that finished with pairs pending, and such a source has answered, so `_prove` is not called for the next one; the reset stays as a defence (class sweep above). Report: `.tmp/f6/mutants-report.txt`.
+
+**Configuration audit delta:** none (no user value, no key, no hash scope, no new literal). The scope of the proof is not a setting.
+
+**not_run:** Windows CI, Linux, Hypothesis `explore`, a real backend, the dev-GPU smoke, `tests/profile` on the final bytes (nothing it covers changed since round 4), a source whose proof would have to come from an earlier source done in a past run (the cautious case, documented).
+
+**Open for the PM:** the cautious case (a tiny all-rejected source with nothing answered earlier in the run stops the stage, texts named, nothing committed); the trusted re-ask limit (b of round 5); two distinct rejected texts among the first pairs need `pair_block` above 3. This round is beyond the five of decision 154 and is a PM decision pending the user's review; it is small and reversible (one `_Proof` instead of one per source).
+
+### Handoff (fix round 6)
+
+- **Current status:** the P2 is fixed in the worktree, uncommitted; checks above green.
+- **What was already done:** one proof per run, per-source `pending` and `known`, the two-source fixture and tests, S3 doc, N140, implementation notes, test plan, RCA, class sweep, 4 mutants.
+- **What the next agent must do:** review the delta; commit; the PM records the sixth round as pending the user's review and puts the cautious case to the user.
+- **What must not be repeated:** building a proof per source; claiming the reset of `pending` and `known` is test-killed (it is a defence).
+
 ## AUTO PROGRESS 2026-11-12T09:47:58+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t010):
