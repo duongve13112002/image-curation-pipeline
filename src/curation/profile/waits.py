@@ -6,9 +6,16 @@ every key whose value reaches a platform wait is checked by `wait_problem` (or `
 (rule `wait_limits`, `rules.py`) and again by the VLM loader for its own keys. The primitives, read in the installed
 CPython 3.12.10 `Lib` (N137):
 
-- **`sleep` and `lock`.** `threading.TIMEOUT_MAX` is the platform's bound for `Lock.acquire`, `Event.wait`,
-  `Thread.join` and `threading.Timer` (an overflow raises `OverflowError`; inside a `Timer` the error stays in the timer
-  thread and the deadline never fires). `time.sleep` is held to the same bound: one limit no wait is known to pass.
+- **`lock`.** `threading.TIMEOUT_MAX` is the platform's bound for `Lock.acquire`, `Event.wait`, `Thread.join` and
+  `threading.Timer` (an overflow raises `OverflowError`; inside a `Timer` the error stays in the timer thread and the
+  deadline never fires).
+- **`sleep`.** `time.sleep` is **not** held by `TIMEOUT_MAX` on POSIX: `pysleep` computes `deadline = monotonic +
+  timeout` as a plain int64 of nanoseconds and sleeps to that absolute time with `clock_nanosleep` (`Modules/
+  timemodule.c`, CPython 3.11.18 and 3.12.16 at `v3.11.18:2136` and `v3.12.16:2216`), so a timeout near `INT64_MAX` ns
+  wraps and the call raises `OSError(EINVAL)` at once (found by CI, run 43133342297: `TIMEOUT_MAX` is 9.22e9 s there).
+  The limit is `INT64_MAX - monotonic_now`, which shrinks as the uptime grows; `sleep_limit_s` reads the same clock and
+  holds a value to half of the room left (a chain's earlier, shorter sleeps run first), so it is still startable when
+  its turn comes. On Windows the clock is small and `TIMEOUT_MAX` binds.
 - **`process`.** A process join and a captured `subprocess` wait are not thread waits. On POSIX both end in
   `selectors.PollSelector.select`, which gives `poll()` `math.ceil(timeout * 1e3)` as a C int (an overflow raises
   `OverflowError`: `Lib/test/test_poll.py`); on Windows a join reaches `WaitForSingleObject` with a DWORD of
@@ -30,24 +37,47 @@ import math
 import socket
 import threading
 from dataclasses import dataclass
+from time import monotonic_ns
 
 TIMEOUT_MAX: float = (
     threading.TIMEOUT_MAX
 )  # the platform's bound of a wait, in seconds (documented by `threading`)
 INT_MAX_MS = 2**31 - 1  # protocol-bound: `poll(2)` and the Windows socket timeout take an int of milliseconds
 POLL_MAX_S: float = INT_MAX_MS / 1000  # the same limit in seconds (2147483.647, exactly what Windows accepts)
+INT64_MAX_NS = (
+    2**63 - 1
+)  # protocol-bound: CPython's `_PyTime_t` (`pytime.h`), the clock and the sleep deadline
 
 
-def wait_problem(seconds: float, *, socket_factor: float = 0.0, process: bool = False) -> str | None:
+def sleep_limit_s() -> float:
+    """The longest `time.sleep` this platform can start now, in seconds (see the module docstring, `sleep`).
+
+    `pysleep` adds the monotonic clock to the timeout in an int64 of nanoseconds, so the room is `INT64_MAX_NS` minus the
+    clock, read with the function `time.sleep` itself reads. The clock keeps running: a sleep that starts later (after
+    the shorter sleeps of its chain, which total less than it) needs room for them too, hence half of what is left
+    (safety-bound, derived above). The limit only falls with time, so a value refused now is refused later. Windows
+    reads a small clock here and `TIMEOUT_MAX` binds; so it does on any platform with a smaller room than that."""
+    room_s = max(0.0, (INT64_MAX_NS - monotonic_ns()) / 1e9)
+    return min(TIMEOUT_MAX, room_s / 2)
+
+
+def wait_problem(
+    seconds: float, *, socket_factor: float = 0.0, process: bool = False, sleep: bool = False
+) -> str | None:
     """Why a wait of `seconds` cannot be made on this platform, or `None` when it can. Never raises for a number.
 
     `socket_factor` above 0 means that `seconds * socket_factor` also goes to a blocking socket call (a connect or
     read timeout, or a backstop that is a multiple of the key); `process` means that `seconds` also goes to a process
-    join or a subprocess wait. In both cases the platform decides, by running the real primitive on a ready object."""
+    join or a subprocess wait. In both cases the platform decides, by running the real primitive on a ready object.
+    `sleep` means that `seconds` goes to `time.sleep`: it is held to `sleep_limit_s()`, never above `TIMEOUT_MAX`."""
     if not seconds >= 0:  # negative or NaN: not a duration, and no primitive may be asked about it
         return f"{seconds:g} s is not a wait (a duration is zero or more seconds)"
     if not seconds <= TIMEOUT_MAX:
         return f"{seconds:g} s is more than a wait can take (limit {TIMEOUT_MAX:g} s on this platform)"
+    if sleep:
+        limit = sleep_limit_s()
+        if seconds > limit:
+            return f"{seconds:g} s is more than a sleep can start on this platform (limit {limit:g} s now)"
     if process:
         problem = _process_probe(seconds)
         if problem is not None:
@@ -111,7 +141,7 @@ def retry_wait_problem(backoff_s: float, retries: int) -> str | None:
         longest = math.ldexp(backoff_s, retries - 1)
     except OverflowError:  # a huge integer `retries`, or a result no float holds
         longest = math.inf
-    problem = wait_problem(longest)
+    problem = wait_problem(longest, sleep=True)  # every chain of the profile sleeps between its tries
     if problem is None:
         return None
     return f"backoff_s {backoff_s:g} with {retries} retries waits {longest:g} s at the last one: {problem}"
@@ -131,7 +161,7 @@ class WaitKey:
 
 
 WAIT_KEYS: tuple[WaitKey, ...] = (
-    # ---- a sleep or an event wait: `wait_problem` against `TIMEOUT_MAX` ---------------------------------------------
+    # ---- a sleep (`wait_problem(sleep=True)`, `sleep_limit_s`) or an event wait (`TIMEOUT_MAX`) --------------------
     WaitKey(
         "runtime.vram_check.poll_s",
         "wait",
