@@ -21,3 +21,7 @@
 ## Limits of the A4 metric
 
 **Limitations (review F7, F8; no rerun, the verdict does not change).** (F7) The per-arm Wilson intervals are unclustered and descriptive: they treat the 664 dev and 476 test keyword units as independent although they come from 19 and 15 `split_group` groups, so they are too narrow; only the A - B difference uses the group bootstrap. (F8) `keyword@1` ranks an image's own sibling keywords of the same concept among the competitors: 294 of 664 dev units belong to concepts with 2 to 4 keywords against 24 of 476 test units, so dev has a lower ceiling than test (SigLIP 54.7 against 70.4). With the siblings excluded the reviewer's probe gives a dev difference of -13.6 [-32.2, 1.4]: the same verdict (no winner). The next bake-off should define the metric over distinct concepts or exclude the siblings in advance.
+
+## Closing analysis (T-020c, experiment)
+
+[evidence/a4/closing-report.md](../../evidence/a4/closing-report.md) reproduces the run-1 numbers above from the stored arms (0 differences in all 438 leaves of `a4_result.json`; answer key rebuilt, its split equal to `evidence/a4/split_pin_run1.parquet`) and adds exploratory readings: siblings excluded, every arm, concept query forms, keywords per folder, a seed and resample grid, and power by group resampling. It supersedes the "Per language: not reportable" and "not run: a repeat with another bootstrap seed" lines of `report.md`: a seed repeat was run (60 cells, no winner), per language stays not reportable.
