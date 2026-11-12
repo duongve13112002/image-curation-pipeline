@@ -29,6 +29,8 @@ from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec,
 
 FG, FB, FP, FA = "fit_from_gt", "fit_from_bench", "fit_from_pilot", "fit_from_audit"
 PIN, DEP, DES, ASK = "pin_required", "deploy_required", "design_required", "ask_user"
+# protocol-bound: the evidence features of the S6 calibrator (docs/stages/S6-router.md)
+ROUTER_FEATURES = ("rank_fraction", "z", "margin", "proto_cos", "is_own")
 
 
 def obj(optional: tuple[str, ...] = (), **fields: Spec) -> Obj:
@@ -605,10 +607,15 @@ def build_profile_spec() -> Obj:
         router=obj(
             calibrator=obj(
                 kind=text(FG),
-                features=names(enum("rank_fraction", "z", "margin", "proto_cos", "is_own")),
+                features=names(enum(*ROUTER_FEATURES)),
+                # T-012 piece 2: the fitted file (`router_calibrator.v0`), a plain name directly under the data root;
+                # the keyword head of a partial-match image has its own feature list (S3 gives no margin per keyword)
+                artifact=Str(kind="filename"),
+                keyword_features=names(enum(*ROUTER_FEATURES)),
             ),
             present_p_min=fraction(FG),
             absent_p_max=fraction(FG),
+            absent_proto_cos_max=number(FG, min=-1, max=1),  # the second signal of `absent` (S6)
             candidate_p_min=fraction(FG),
             precision_target=fraction(FG, lo_open=True),
             keyword_present_p_min=fraction(FG),
@@ -625,7 +632,15 @@ def build_profile_spec() -> Obj:
             budget_calls=MapOf(value=integer(ASK, FP, min=0), min_items=1),  # decision 88
             # T-012a, decision 92: folder under the data root holding the shared call ledger (one object per request)
             budget_ledger=Str(kind="filename"),
-            roles=obj(scorer=RoleSpec(), teacher=RoleSpec(), relation_labeler=RoleSpec()),
+            # T-012 piece 2 (S7 stage): requests per resumable shard of the priority-ordered queue, and the fitted
+            # calibration file (`vlm_calibration.v0`), a plain name directly under the data root
+            stage=obj(chunk_requests=integer(min=1), calibration_artifact=Str(kind="filename")),
+            roles=obj(
+                scorer=RoleSpec(),
+                keyword_scorer=RoleSpec(),
+                teacher=RoleSpec(),
+                relation_labeler=RoleSpec(),
+            ),
         ),
         review=obj(
             batch_size=integer(FP, min=1),

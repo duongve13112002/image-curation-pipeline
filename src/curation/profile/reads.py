@@ -48,7 +48,12 @@ MODES: dict[str, tuple[str, ...]] = {
 }
 
 # The three documented VLM role identities and the stage that calls each (docs/stages/S3, S7, G).
-ROLE_STAGE: dict[str, str] = {"scorer": "S7", "teacher": "G", "relation_labeler": "S3"}
+ROLE_STAGE: dict[str, str] = {
+    "scorer": "S7",
+    "keyword_scorer": "S7",  # T-012 piece 2: per-keyword requests of the partial band carry their own prompt id
+    "teacher": "G",
+    "relation_labeler": "S3",
+}
 
 
 @dataclass(frozen=True)
@@ -91,7 +96,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("deployment.**", ("GUIDE",)),
     ReadRule("pvc.**", ("GUIDE",)),
     # input
-    ReadRule("input.sources[].root", ("S0", "S1")),
+    ReadRule(
+        "input.sources[].root", ("S0", "S1", "S7")
+    ),  # S7 reads the representative's original (decision 89)
     ReadRule("input.sources[].id", ("S0", "S2", "S3", "S5", "S6", "S8", "S9")),
     ReadRule("input.sources[].mode", ("S0", "S3", "S5", "S6", "S8", "S9")),
     ReadRule("input.sources[].concept_csv", ("S0", "S3")),
@@ -116,7 +123,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("runtime.gpus", ("S2", "S3", "S4")),
     ReadRule("runtime.vram_budget_gb", ("S2", "S3", "S4")),
     ReadRule("runtime.vram_check.**", ("S2", "S3", "S4")),
-    ReadRule("runtime.cpu_workers", ("S0", "S1", "S5")),
+    ReadRule("runtime.cpu_workers", ("S0", "S1", "S5", "S6")),
     ReadRule("runtime.parallel_stages", PIPELINE_STAGES),
     ReadRule("runtime.resume", PIPELINE_STAGES),
     ReadRule(
@@ -130,7 +137,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("storage.capabilities", PIPELINE_STAGES),
     ReadRule("storage.object.**", PIPELINE_STAGES, when=("storage.backend", "object")),
     ReadRule("storage.scratch.**", ("S0", "S1", "S2", "S3", "S4")),
-    ReadRule("storage.read.**", ("S0", "S1", "S2", "S3", "S4")),
+    ReadRule("storage.read.**", ("S0", "S1", "S2", "S3", "S4", "S6", "S7")),
     ReadRule("storage.posix.**", PIPELINE_STAGES, when=("storage.backend", "posix")),
     ReadRule("storage.write.commit", PIPELINE_STAGES),
     ReadRule("storage.write.parallel_writes", PIPELINE_STAGES),
@@ -194,6 +201,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("router.calibrator.**", ("S6", "FIT")),
     ReadRule("router.present_p_min", ("S6", "S8")),
     ReadRule("router.absent_p_max", ("S6", "S8")),
+    ReadRule("router.absent_proto_cos_max", ("S6", "S8")),
     ReadRule("router.candidate_p_min", ("S6", "S8")),
     ReadRule("router.keyword_present_p_min", ("S6", "S8")),
     ReadRule("router.precision_target", ("S6", "FIT")),
@@ -206,7 +214,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.image_resample", ("S7", "G")),
     ReadRule("vlm.max_calls_per_cluster", ("S7",)),
     ReadRule("vlm.keyword_verification.**", ("S7",)),
+    ReadRule("vlm.stage.**", ("S7",)),
     ReadRule("vlm.roles.scorer.**", (ROLE_STAGE["scorer"],)),
+    ReadRule("vlm.roles.keyword_scorer.**", (ROLE_STAGE["keyword_scorer"],)),
     ReadRule("vlm.roles.teacher.**", (ROLE_STAGE["teacher"],)),
     ReadRule("vlm.roles.relation_labeler.**", (ROLE_STAGE["relation_labeler"],)),
     # review, decision, export, apply, ground truth

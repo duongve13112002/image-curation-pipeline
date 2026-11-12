@@ -1,0 +1,269 @@
+"""What S6 reads of the earlier stages (decision 92: committed state on the shared storage is the only input).
+
+`RouterInputs` is the seam: the real reader (`StorageInputs`) follows the S3 chain of every folder-mode source, the
+decode-pass index and the representative table of the stage `dedup_rep` (piece 1 of T-012: `clusters_rep`, one row per
+occurrence, read only through its contract); a labelled in-memory provider may feed the stage from plain tables in a test.
+Anything stale or missing is refused (R-031), a null `healthy` too: the folder-health values are fitted, not guessed."""
+
+from __future__ import annotations
+
+import hashlib
+from collections import defaultdict
+from collections.abc import Sequence
+from typing import Any, Protocol
+
+import pyarrow as pa
+
+from curation.concepts import ConceptsSettings, ConceptsStale, open_chain
+from curation.concepts.errors import ConceptsError
+from curation.concepts.inputs import read_listed_table
+from curation.concepts.reader import (
+    read_concept_scores,
+    read_concepts,
+    read_folder_health,
+    read_keyword_stats,
+)
+from curation.decode import read_current_rows
+from curation.storage import Storage
+from curation.storage.keys import shard_id_for
+
+from .errors import RouterInputError
+
+# protocol-bound: the representative table of piece 1 (stage `dedup_rep`, one shard, `clusters_rep.parquet`)
+REP_STAGE, REP_SHARD, REP_FILE = "dedup_rep", "all", "clusters_rep.parquet"
+
+S = pa.string()
+MEMBER = pa.struct([pa.field("source_id", S, nullable=False), pa.field("folder", S, nullable=False)])
+REPS_SCHEMA = pa.schema(
+    [
+        pa.field("cluster_id", S, nullable=False),
+        pa.field("content_id", S, nullable=False),  # the representative's content
+        pa.field("source_id", S, nullable=False),  # the representative occurrence
+        pa.field("relative_path", S, nullable=False),
+        pa.field("folder", S, nullable=False),
+        pa.field(
+            "members", pa.list_(MEMBER), nullable=False
+        ),  # (source, folder) of every occurrence of the cluster
+    ]
+)
+FILES_SCHEMA = pa.schema(
+    [
+        pa.field("relative_path", S, nullable=False),
+        pa.field("content_id", S),
+        pa.field("folder", S, nullable=False),
+    ]
+)
+
+
+class RouterInputs(Protocol):
+    def digest(self) -> str:
+        """Hash of the committed attempts every table below is read from (cheap: no table is read)."""
+        ...
+
+    def model_id(self) -> str:
+        """The embedding model of the S3 scores (the calibrator must have been fitted on it)."""
+        ...
+
+    def representatives(self) -> pa.Table:
+        """`REPS_SCHEMA`, one row per cluster, sorted by `cluster_id`."""
+        ...
+
+    def concepts(self, source_id: str) -> pa.Table:
+        """S3 `concepts` of a folder-mode source (`concept_ordinal`, `folder`, `keywords`)."""
+        ...
+
+    def folder_health(self, source_id: str) -> pa.Table:
+        """S3 `folder_health` (`concept_ordinal`, `healthy`)."""
+        ...
+
+    def n_keyword_texts(self, source_id: str) -> int:
+        """The number of distinct keyword texts of the source (the range of `keyword_scores.rank`)."""
+        ...
+
+    def score_shards(self, source_id: str) -> list[str]:
+        """The S3 score shards of the source in listing order."""
+        ...
+
+    def shard_files(self, source_id: str, shard: str) -> pa.Table:
+        """`FILES_SCHEMA`: the occurrences of the shard (the representative is routed in the shard that holds it)."""
+        ...
+
+    def concept_scores(self, source_id: str, shard: str) -> pa.Table: ...
+
+    def keyword_scores(self, source_id: str, shard: str) -> pa.Table: ...
+
+
+def free_shard_id(source_id: str) -> str:
+    return shard_id_for("route-free", source_id)
+
+
+def route_shard_id(source_id: str, shard: str) -> str:
+    return shard_id_for("route", source_id, shard)
+
+
+def digest_parts(*parts: str) -> str:
+    h = hashlib.sha256()
+    for part in parts:
+        raw = part.encode("utf-8", errors="surrogatepass")
+        h.update(len(raw).to_bytes(8, "big"))
+        h.update(raw)
+    return "sha256:" + h.hexdigest()
+
+
+class StorageInputs:
+    """The real reader. `settings` is the S3 settings built from the same profile (the S3 chain is found again from them:
+    a shard written under another stage hash or for other inputs raises `ConceptsStale`, never a mixed read)."""
+
+    def __init__(self, store: Storage, settings: ConceptsSettings) -> None:
+        self.store, self.settings = store, settings
+        self._chains: dict[str, Any] = {}
+        self._reps: pa.Table | None = None
+
+    # ---- the S3 chain -----------------------------------------------------------------------------------
+    def _chain(self, source_id: str) -> Any:
+        if source_id not in self._chains:
+            try:
+                self._chains[source_id] = open_chain(self.store, self.settings, source_id)
+            except (ConceptsStale, ConceptsError) as exc:
+                raise RouterInputError(f"S3 is not current for source {source_id!r}: {exc}") from exc
+        return self._chains[source_id]
+
+    def _folder_sources(self) -> list[str]:
+        return [s.id for s in self.settings.sources]
+
+    def digest(self) -> str:
+        parts = ["router.inputs.v1"]
+        for sid in self._folder_sources():
+            chain = self._chain(sid)
+            parts += [sid, chain.concepts.attempt_id, chain.health.attempt_id]
+            parts += [s.attempt_id for s in chain.scores]
+        rep = self.store.read_state(REP_STAGE, REP_SHARD)
+        if rep is None:
+            raise RouterInputError(f"stage {REP_STAGE!r} (the representatives) has no committed shard")
+        parts.append(rep.attempt_id)
+        return digest_parts(*parts)
+
+    def model_id(self) -> str:
+        ids: set[str] = set()
+        for sid in self._folder_sources():
+            table = read_concepts(self.store, self._chain(sid))
+            ids.update(table["model_id"].to_pylist())
+        if len(ids) != 1:
+            raise RouterInputError(
+                f"S3 scored with {len(ids)} embedding models ({sorted(ids)}); S6 needs exactly one"
+            )
+        return ids.pop()
+
+    # ---- tables -----------------------------------------------------------------------------------------
+    def concepts(self, source_id: str) -> pa.Table:
+        return read_concepts(self.store, self._chain(source_id))
+
+    def folder_health(self, source_id: str) -> pa.Table:
+        return read_folder_health(self.store, self._chain(source_id))
+
+    def n_keyword_texts(self, source_id: str) -> int:
+        return int(read_keyword_stats(self.store, self._chain(source_id)).num_rows)
+
+    def score_shards(self, source_id: str) -> list[str]:
+        return [ref.job.shard_id for ref, _ in read_concept_scores(self.store, self._chain(source_id))]
+
+    def shard_files(self, source_id: str, shard: str) -> pa.Table:
+        chain = self._chain(source_id)
+        ref = next(r for r in chain.ctx.refs if r.job.shard_id == shard)
+        from curation.decode import STAGE as DECODE_STAGE
+
+        state = self.store.read_state(DECODE_STAGE, ref.job.shard_id)
+        if state is None or state.attempt_id != ref.job.decode_attempt_id:
+            raise RouterInputError(f"decode shard {shard} is not the attempt S3 read")
+        table = read_listed_table(
+            self.store, state, "files.parquet", ["relative_path", "content_id", "folder"]
+        )
+        return table.cast(FILES_SCHEMA)
+
+    def _score_state(self, source_id: str, shard: str) -> Any:
+        chain = self._chain(source_id)
+        for ref, state in zip(chain.ctx.refs, chain.scores, strict=True):
+            if ref.job.shard_id == shard:
+                return state
+        raise RouterInputError(f"source {source_id!r} has no S3 score shard {shard!r}")
+
+    def concept_scores(self, source_id: str, shard: str) -> pa.Table:
+        from curation.concepts.tables import FILE_SCORES
+
+        return read_listed_table(self.store, self._score_state(source_id, shard), FILE_SCORES)
+
+    def keyword_scores(self, source_id: str, shard: str) -> pa.Table:
+        from curation.concepts.tables import FILE_KEYWORD_SCORES
+
+        return read_listed_table(self.store, self._score_state(source_id, shard), FILE_KEYWORD_SCORES)
+
+    # ---- the representatives ---------------------------------------------------------------------------
+    def representatives(self) -> pa.Table:
+        if self._reps is not None:
+            return self._reps
+        state = self.store.read_state(REP_STAGE, REP_SHARD)
+        if state is None:
+            raise RouterInputError(f"stage {REP_STAGE!r} (the representatives) has no committed shard")
+        table = read_listed_table(self.store, state, REP_FILE)
+        for col in ("occurrence_id", "content_id", "cluster_id", "is_rep", "rep_occurrence_id"):
+            if col not in table.column_names:
+                raise RouterInputError(f"{REP_FILE} lacks the column {col!r} of its contract")
+        folders: dict[tuple[str, str], str] = {}
+        for sid in {o["source_id"] for o in table["occurrence_id"].to_pylist()}:
+            for row in read_current_rows(self.store, sid, "files"):
+                folders[(sid, row["relative_path"])] = row["folder"]
+        self._reps = reps_from_rows(table.to_pylist(), folders)
+        return self._reps
+
+
+def reps_from_rows(rows: Sequence[dict[str, Any]], folders: dict[tuple[str, str], str]) -> pa.Table:
+    """The `REPS_SCHEMA` table of the occurrence rows of `clusters_rep` and the folder of every occurrence."""
+    members: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    rep_row: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        occ = r["occurrence_id"]
+        key = (occ["source_id"], occ["relative_path"])
+        if key not in folders:
+            raise RouterInputError(f"occurrence {key!r} of clusters_rep has no `files` row (stale inputs)")
+        members[r["cluster_id"]].add((occ["source_id"], folders[key]))
+        if r["is_rep"]:
+            if r["cluster_id"] in rep_row:
+                raise RouterInputError(f"cluster {r['cluster_id']!r} has more than one representative")
+            rep_row[r["cluster_id"]] = r
+    missing = sorted(set(members) - set(rep_row))
+    if missing:
+        raise RouterInputError(f"cluster {missing[0]!r} has no representative row")
+    out = []
+    for cid in sorted(rep_row):
+        r = rep_row[cid]
+        occ = r["rep_occurrence_id"]
+        key = (occ["source_id"], occ["relative_path"])
+        if key not in folders:
+            raise RouterInputError(f"representative {key!r} has no `files` row (stale inputs)")
+        out.append(
+            {
+                "cluster_id": cid,
+                "content_id": r["content_id"],
+                "source_id": occ["source_id"],
+                "relative_path": occ["relative_path"],
+                "folder": folders[key],
+                "members": [{"source_id": s, "folder": f} for s, f in sorted(members[cid])],
+            }
+        )
+    return pa.Table.from_pylist(out, schema=REPS_SCHEMA)
+
+
+def check_health(table: pa.Table, source_id: str) -> dict[int, bool]:
+    """`concept_ordinal -> healthy`; a null `healthy` means the fitted health values are still sentinels or the folder
+    has no scored row: S6 does not guess either (R-004)."""
+    out: dict[int, bool] = {}
+    for ordinal, healthy in zip(
+        table["concept_ordinal"].to_pylist(), table["healthy"].to_pylist(), strict=True
+    ):
+        if healthy is None:
+            raise RouterInputError(
+                f"folder_health of source {source_id!r} concept {ordinal} has a null `healthy` "
+                "(concepts.health values unfitted or no scored image): S6 refuses to guess it"
+            )
+        out[int(ordinal)] = bool(healthy)
+    return out

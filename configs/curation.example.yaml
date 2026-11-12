@@ -250,9 +250,10 @@ filters:                                 # each filter maps levels to actions: f
   ai_detected: {enabled: true, threshold: fit_from_gt, actions: {ai_detected: flag}}   # action configurable (decision 42)
 
 router:                                  # S6: calibrated p_present per (image, concept) from rank, z, margin, prototype
-  calibrator: {kind: fit_from_gt, features: [rank_fraction, z, margin, proto_cos, is_own]}
+  calibrator: {kind: fit_from_gt, features: [rank_fraction, z, margin, proto_cos, is_own], artifact: router_calibrator.json, keyword_features: [rank_fraction, z, is_own]}   # artifact: `router_calibrator.v0` written by the fit mode, a plain name directly under the data root (contracts/schemas); keyword_features: the keyword head (S3 gives no margin or prototype per keyword)
   present_p_min: fit_from_gt
   absent_p_max: fit_from_gt
+  absent_proto_cos_max: fit_from_gt     # the second signal of `absent`: own prototype cosine at or below it (a null cosine never gives absent)
   candidate_p_min: fit_from_gt
   precision_target: fit_from_gt
   keyword_present_p_min: fit_from_gt    # decisions 79, 81: per-keyword p_present for a partial-match image (composite check not passed)
@@ -320,6 +321,7 @@ vlm:
   max_calls_per_cluster: fit_from_pilot
   keyword_verification: {form: fit_from_gt, p_min: fit_from_gt}   # partial band only, inside the call budget; form: subset_call | per_keyword_calls, chosen by experiment (S7)
   budget_calls: {main: fit_from_pilot, cloud_claude: ask_user, cloud_gemini: ask_user}
+  stage: {chunk_requests: 64, calibration_artifact: vlm_calibration.json}   # S7: requests per resumable shard of the priority-ordered queue (example value, not measured); `vlm_calibration.v0` written by the fit mode, a plain name directly under the data root
   budget_ledger: vlm-budget              # decision 92: a folder under the data root; one small object per request that left the client, shared by every machine and run (docs/stages/S7-vlm.md)
   roles:
     scorer:                              # S7; decision 69: bind to main (user backend) or a cloud backend for calibration
@@ -333,6 +335,16 @@ vlm:
       reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}
       output: {format: none, schema_id: structured_answer.v0, strict: true, transport: response_format, validate_response: true}   # schema used only in structured_answer
       # position-bias check on a sample (A3, docs/stages/S7-vlm.md failure modes): no key defined yet, S7's task decides
+    keyword_scorer:                      # S7 partial band, form per_keyword_calls: same shape as the scorer, its own prompt id (the prompt id is part of the request hash and the calibration key)
+      backend: main
+      mode: score_first_token
+      prompt_id: keyword_visibility_abcd_v0   # unvalidated, experiment A16
+      image: {format: jpeg, jpeg_quality: 90, transport: data_uri}   # format and quality apply only to a downscaled copy (vlm.image_max_side)
+      max_tokens: 1
+      sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: design_required, stop: []}
+      logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: true}   # dropped with a warning where unsupported
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}
+      output: {format: none, schema_id: structured_answer.v0, strict: true, transport: response_format, validate_response: true}
     teacher:                             # G silver labels; decision 55: test model first, cloud if it fails the gold check
       backend: main                      # switch to cloud_claude or cloud_gemini after the gold check fails
       mode: generate

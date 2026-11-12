@@ -32,7 +32,7 @@ def test_the_role_schema_is_a_valid_draft_2020_12_schema_with_one_definition_of_
 def test_the_example_roles_are_valid_in_their_final_form(root: Path, ready: dict[str, Any]) -> None:
     config = load_data(root, ready)
     roles = config["vlm"]["roles"]
-    assert set(roles) == {"scorer", "teacher", "relation_labeler"}
+    assert set(roles) == {"scorer", "keyword_scorer", "teacher", "relation_labeler"}
     assert roles["relation_labeler"]["image"] is None  # text only: absent image is null, not a missing key
     assert roles["scorer"]["image"]["format"] == "jpeg"
 

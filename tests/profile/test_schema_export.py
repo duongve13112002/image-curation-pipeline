@@ -97,7 +97,9 @@ def test_cross_field_rules_are_listed_in_the_profile_schema() -> None:
 def test_the_profile_schema_refers_to_the_one_derived_role_definition() -> None:
     profile = _load("profile.v0")
     text = (SCHEMAS / "profile.v0.schema.json").read_text(encoding="utf-8")
-    assert text.count('"$ref": "#/$defs/role_template"') == 3  # scorer, teacher, relation_labeler
+    assert (
+        text.count('"$ref": "#/$defs/role_template"') == 4
+    )  # scorer, keyword_scorer, teacher, relation_labeler
     assert list(profile["$defs"]) == ["role_template"]
     assert profile["$defs"]["role_template"] == export.template_role(export.load_role_schema(SCHEMAS))
 

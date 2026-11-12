@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "vlm_calibration.v0",
+  "title": "Fitted calibration of the S7 verifier probability, per mode, provider, model, prompt and image size",
+  "$comment": "Written by the fit mode (T-022b), read by S7 (src/curation/vlm/stage_calibration.py). `sha256` is `sha256:` plus the hex digest of the canonical body (every member except `sha256`, keys sorted, separators ',' and ':', UTF-8, no NaN). One entry maps the raw P_present of one answer to a calibrated probability, and applies only to the exact key: a calibration never transfers between scoring modes, providers, models, prompts or image sizes (docs/rules/VLM_VERIFIER_RULES.md rules 3, 6 and 7); the key holds the backend's model id and its revision (null when the profile names none). `image_max_side` is the vlm.image_max_side the entry was fitted with (null = the original image); `image_source` is `original` (decision 89: S7 reads the representative's original file). A probed mode with no entry gives a null p_present and the warning CALIBRATION_MISSING, never a neighbour's map and never a 0.5 threshold. Keys must be unique. A `platt` entry is sigmoid(a * raw + b); an `isotonic` entry interpolates linearly between the knots (x strictly increasing inside [0, 1], y non-decreasing inside [0, 1]) and is flat outside them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "identity", "entries", "sha256"],
+  "properties": {
+    "schema": {"const": "vlm_calibration.v0"},
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fit_id", "evidence_report"],
+      "properties": {
+        "fit_id": {"type": "string", "minLength": 1},
+        "evidence_report": {"type": "string", "minLength": 1}
+      }
+    },
+    "entries": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/entry"}},
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  },
+  "$defs": {
+    "key": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scoring_mode", "provider", "model_id", "model_revision", "prompt_id", "image_max_side", "image_source"],
+      "properties": {
+        "scoring_mode": {"type": "string", "minLength": 1},
+        "provider": {"type": "string", "minLength": 1},
+        "model_id": {"type": "string", "minLength": 1},
+        "model_revision": {"type": ["string", "null"], "minLength": 1},
+        "prompt_id": {"type": "string", "minLength": 1},
+        "image_max_side": {"type": ["integer", "null"], "minimum": 1},
+        "image_source": {"type": "string", "minLength": 1}
+      }
+    },
+    "entry": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "method", "a", "b"],
+          "properties": {
+            "key": {"$ref": "#/$defs/key"},
+            "method": {"const": "platt"},
+            "a": {"type": "number"},
+            "b": {"type": "number"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "method", "x", "y"],
+          "properties": {
+            "key": {"$ref": "#/$defs/key"},
+            "method": {"const": "isotonic"},
+            "x": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+            "y": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}}
+          }
+        }
+      ]
+    }
+  }
+}
