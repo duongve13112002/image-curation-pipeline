@@ -3,6 +3,7 @@ plan and refusals. No model is called."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ from curation.ground_truth.errors import SilverError
 from curation.ground_truth.silver import Teacher, planned_calls, read_silver, run_silver
 from curation.ground_truth.silver_cli import candidates_of, image_reader
 
-TEACHER = Teacher("teacher", "dev-backend", "local", "model-a", None, "generate")
+TEACHER = Teacher("teacher", "dev-backend", "local", "model-a", None, "generate", "fp-cli")
 
 
 def test_candidates_come_from_the_gold_rows_of_a_finished_scenario(world: World) -> None:
@@ -53,6 +54,7 @@ def test_a_teacher_run_over_a_real_crawl_labels_every_asked_image(world: World) 
         found,
         lambda c: read(c.source_id, c.relative_path),
         "silver-real",
+        images_id=json.dumps(roots, sort_keys=True),
     )
     assert report.accepted and len(client.requests) == planned_calls(len(found))
     assert all(r.image for r in client.requests)  # every request carried the crawl copy's bytes

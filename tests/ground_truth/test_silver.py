@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +14,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from silver_helpers import (
+    IMAGES_ID,
     TEACHER,
     DeadClient,
     ScriptedClient,
@@ -147,17 +149,38 @@ def test_a_missing_value_is_refused(dotted: str) -> None:
         SilverSettings.from_values(values)
 
 
-def teacher_spec(**over: Any) -> Any:
+def teacher_spec(
+    backend_over: Mapping[str, Any] | None = None, top: Mapping[str, Any] | None = None, **over: Any
+) -> Any:
+    """A labelled double of validated `VlmSettings` with every field `Teacher.from_vlm` reads; `over` changes the role,
+    `backend_over` the backend and `top` the settings themselves."""
     spec = {
         "prompt_id": TEACHER_PROMPT,
         "mode": "generate",
         "output": {"format": "json_schema", "schema_id": SCHEMA_ID},
         "reasoning": {"mode": "off"},
         "backend": "b",
+        "max_tokens": 512,
+        "image": SimpleNamespace(format="jpeg", jpeg_quality=90, transport="data_uri"),
+        "sampling": {"temperature": 0.0, "seed": 1},
+        "logprobs": {"enabled": False},
         **over,
     }
-    backend = SimpleNamespace(name="b", provider="local", model_id="model-a", model_revision=None)
-    return SimpleNamespace(roles={"teacher": SimpleNamespace(**spec)}, backends={"b": backend})
+    backend = {
+        "name": "b",
+        "provider": "local",
+        "model_id": "model-a",
+        "model_revision": None,
+        "dialect": None,
+        "thinking_off_wire": None,
+        "extra_body": {"a": {"x": 1}},
+        "extra_headers": {"X-Team": "t"},
+        **(backend_over or {}),
+    }
+    settings = {"image_max_side": 1024, "image_resample": "LANCZOS", "max_image_pixels": 10**8, **(top or {})}
+    return SimpleNamespace(
+        roles={"teacher": SimpleNamespace(**spec)}, backends={"b": SimpleNamespace(**backend)}, **settings
+    )
 
 
 def test_the_teacher_role_must_fit_the_step_and_its_identity_is_recorded() -> None:
@@ -172,6 +195,50 @@ def test_the_teacher_role_must_fit_the_step_and_its_identity_is_recorded() -> No
     ):
         with pytest.raises(SilverError, match=message):
             Teacher.from_vlm(teacher_spec(**over), "teacher")
+
+
+# every setting the model's answer depends on moves the fingerprint; one it does not depend on leaves it alone
+ANSWER_SETTINGS: dict[str, dict[str, Any]] = {
+    "max_tokens": {"max_tokens": 256},
+    "sampling": {"sampling": {"temperature": 0.7, "seed": 1}},
+    "sampling_seed": {"sampling": {"temperature": 0.0, "seed": 2}},
+    "logprobs": {"logprobs": {"enabled": True}},
+    "image_quality": {"image": SimpleNamespace(format="jpeg", jpeg_quality=70, transport="data_uri")},
+    "image_transport": {"image": SimpleNamespace(format="jpeg", jpeg_quality=90, transport="file_url")},
+    "image_format": {"image": SimpleNamespace(format="png", jpeg_quality=90, transport="data_uri")},
+    "image_none": {"image": None},
+    "backend_dialect": {"backend_over": {"dialect": "llama_server"}},
+    "backend_revision": {"backend_over": {"model_revision": "rev-2"}},
+    "thinking_off_wire": {"backend_over": {"thinking_off_wire": {"think": False}}},
+    "extra_body": {"backend_over": {"extra_body": {"a": {"x": 2}}}},
+    "extra_header_name": {"backend_over": {"extra_headers": {"X-Other": "t"}}},
+    "image_max_side": {"top": {"image_max_side": 512}},
+    "image_resample": {"top": {"image_resample": "BICUBIC"}},
+    "max_image_pixels": {"top": {"max_image_pixels": 10**6}},
+}
+
+
+@pytest.mark.parametrize("name", sorted(ANSWER_SETTINGS))
+def test_an_answer_affecting_setting_changes_the_request_fingerprint(name: str) -> None:
+    base = Teacher.from_vlm(teacher_spec(), "teacher")
+    changed = Teacher.from_vlm(teacher_spec(**ANSWER_SETTINGS[name]), "teacher")
+    assert changed.request_fingerprint != base.request_fingerprint
+    assert base.request_fingerprint.startswith("sha256:")
+
+
+def test_a_setting_the_answer_does_not_depend_on_keeps_the_request_fingerprint() -> None:
+    base = Teacher.from_vlm(teacher_spec(), "teacher")
+    # a header value (a secret never reaches the hash; only the names do) and the order of body keys
+    same = Teacher.from_vlm(
+        teacher_spec(backend_over={"extra_headers": {"X-Team": "other"}, "extra_body": {"a": {"x": 1}}}),
+        "teacher",
+    )
+    assert same.request_fingerprint == base.request_fingerprint
+    assert same.as_json()["request_fingerprint"] == base.request_fingerprint
+    nested = Teacher.from_vlm(
+        teacher_spec(sampling={"seed": 1, "temperature": 0.0}), "teacher"
+    )  # the order of keys is not content
+    assert nested.request_fingerprint == base.request_fingerprint
 
 
 # ---- candidates ----------------------------------------------------------------------------------------------------
@@ -199,10 +266,23 @@ def agree(path: str, order: str) -> dict[str, Any]:
 
 
 def run(
-    store: Storage, client: Any, n: int = 12, run_id: str = "s1", over: dict[str, Any] | None = None
+    store: Storage,
+    client: Any,
+    n: int = 12,
+    run_id: str = "s1",
+    over: dict[str, Any] | None = None,
+    teacher: Teacher = TEACHER,
+    images_id: str = IMAGES_ID,
 ) -> Any:
     return run_silver(
-        store, client, TEACHER, silver_settings(**(over or {})), candidates(n), read_image, run_id
+        store,
+        client,
+        teacher,
+        silver_settings(**(over or {})),
+        candidates(n),
+        read_image,
+        run_id,
+        images_id=images_id,
     )
 
 
@@ -222,7 +302,17 @@ def test_an_accepted_teacher_gives_labels_with_provenance_and_review_items(store
         exported.append((run_id, len(items)))
         return ["review/s1/silver-1.parquet"]
 
-    report = run_silver(store, client, TEACHER, silver_settings(), candidates(12), read_image, "s1", export)
+    report = run_silver(
+        store,
+        client,
+        TEACHER,
+        silver_settings(),
+        candidates(12),
+        read_image,
+        "s1",
+        export,
+        images_id=IMAGES_ID,
+    )
     assert report.accepted and len(client.requests) == planned_calls(12) == 24
     assert report.chunks == 3 and report.resumed_chunks == 0
     assert report.review_items == 2 and exported == [("s1", 2)] and report.review_files
@@ -269,6 +359,35 @@ def test_a_rerun_resumes_every_chunk_and_asks_nothing(store: Storage) -> None:
     again = run(store, DeadClient())
     assert (again.resumed_chunks, again.chunks, again.labels) == (3, 3, first.labels)
     assert read_silver(store, "s1").labels == read_silver(store, "s1").labels
+
+
+def test_a_changed_request_configuration_asks_again_instead_of_resuming_old_answers(store: Storage) -> None:
+    run(store, ScriptedClient(agree))
+    # the same backend, model and revision, but another token cap or seed: the old answers are not this teacher's
+    other = replace(TEACHER, request_fingerprint="fp-2")
+    again = ScriptedClient(agree)
+    report = run(store, again, teacher=other)
+    assert report.resumed_chunks == 0 and len(again.requests) == planned_calls(12)
+    assert {r["request_fingerprint"] for r in read_silver(store, "s1").labels} == {"fp-2"}
+    check = committed_check(store, "s1")
+    assert check["request_fingerprint"] == "fp-2"
+
+
+def test_the_fingerprint_a_run_resumes_under_is_the_one_the_label_records(store: Storage) -> None:
+    run(store, ScriptedClient(agree))
+    tables = read_silver(store, "s1")
+    assert {r["request_fingerprint"] for r in tables.labels} == {TEACHER.request_fingerprint}
+    assert tables.record["teacher"]["request_fingerprint"] == TEACHER.request_fingerprint
+
+
+def test_other_image_bytes_ask_again_even_for_the_same_paths(store: Storage) -> None:
+    run(store, ScriptedClient(agree))
+    rebuilt = ScriptedClient(agree)
+    report = run(
+        store, rebuilt, images_id="crawl-2"
+    )  # a rebuilt scenario: same relative paths, a new crawl copy
+    assert report.resumed_chunks == 0 and len(rebuilt.requests) == planned_calls(12)
+    assert run(store, DeadClient(), images_id="crawl-2").resumed_chunks == 3  # unchanged inputs still resume
 
 
 def test_a_failed_request_commits_nothing_of_its_chunk_and_a_rerun_asks_only_that_chunk(

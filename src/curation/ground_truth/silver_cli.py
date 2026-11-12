@@ -7,6 +7,7 @@ and the S7 ledger bound the calls). Exit code 0 on an accepted teacher, 2 on a r
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -96,6 +97,8 @@ def run_silver_command(
             lambda c: read(c.source_id, c.relative_path),
             run_id,
             export,
+            # the crawl copy of each scenario is a new directory per build attempt: a rebuilt scenario re-asks
+            images_id=json.dumps(roots, sort_keys=True),
         )
     except TeacherRejected as exc:
         print(f"rejected: {exc}", file=sys.stderr)

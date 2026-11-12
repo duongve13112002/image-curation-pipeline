@@ -180,6 +180,15 @@ class SilverSettings:
 
 
 # ---- who the teacher is ------------------------------------------------------------------------------------------
+def _plain(value: Any) -> Any:
+    """Mappings and sequences of validated settings as plain JSON values (key order does not matter)."""
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain(v) for v in value]
+    return value
+
+
 @dataclass(frozen=True)
 class Teacher:
     """The identity a silver label records (provenance, R-007): who wrote it, with which model, prompt and mode."""
@@ -190,6 +199,9 @@ class Teacher:
     model_id: str
     model_revision: str | None
     scoring_mode: str
+    # canonical hash of every non-secret setting that changes what the model answers (sampling, token cap, image
+    # preparation, reasoning, output schema, backend dialect, request body); a changed one never resumes old answers
+    request_fingerprint: str
 
     @property
     def annotator(self) -> str:
@@ -213,7 +225,48 @@ class Teacher:
         if spec.reasoning.get("mode") != "off":
             raise SilverError(f"{where}.reasoning.mode must be off for the teacher (R-006)")
         backend = settings.backends[spec.backend]
-        return cls(role, backend.name, backend.provider, backend.model_id, backend.model_revision, spec.mode)
+        # the fields the S7 client hashes into a request (`vlm/client.py` `_hash_doc`) plus the image limits and the
+        # thinking-off wire form it applies; endpoints, timeouts, retries and concurrency do not change an answer
+        fingerprint = _digest(
+            {
+                "role": role,
+                "prompt_id": spec.prompt_id,
+                "mode": spec.mode,
+                "max_tokens": spec.max_tokens,
+                "image": None
+                if spec.image is None
+                else {
+                    "max_side": settings.image_max_side,
+                    "resample": settings.image_resample,
+                    "max_image_pixels": settings.max_image_pixels,
+                    "format": spec.image.format,
+                    "jpeg_quality": spec.image.jpeg_quality,
+                    "transport": spec.image.transport,
+                },
+                "sampling": _plain(spec.sampling),
+                "logprobs": _plain(spec.logprobs),
+                "reasoning": _plain(spec.reasoning),
+                "output": _plain(spec.output),
+                "backend": {
+                    "provider": backend.provider,
+                    "dialect": backend.dialect,
+                    "model_id": backend.model_id,
+                    "revision": backend.model_revision,
+                    "thinking_off_wire": _plain(backend.thinking_off_wire),
+                },
+                "extra_body": _plain(backend.extra_body),
+                "extra_header_names": sorted(backend.extra_headers),
+            }
+        )
+        return cls(
+            role,
+            backend.name,
+            backend.provider,
+            backend.model_id,
+            backend.model_revision,
+            spec.mode,
+            fingerprint,
+        )
 
     def as_json(self) -> dict[str, Any]:
         return {
@@ -223,6 +276,7 @@ class Teacher:
             "model_id": self.model_id,
             "model_revision": self.model_revision,
             "scoring_mode": self.scoring_mode,
+            "request_fingerprint": self.request_fingerprint,
             "annotator": self.annotator,
         }
 
@@ -494,6 +548,7 @@ def build_labels(
                         "prompt_hash": hash_of_prompt,
                         "schema_id": SCHEMA_ID,
                         "scoring_mode": teacher.scoring_mode,
+                        "request_fingerprint": teacher.request_fingerprint,
                         "silver_run_id": run_id,
                         "request_hash_forward": p.forward["request_hash"],
                         "request_hash_reverse": p.reverse["request_hash"],
@@ -561,6 +616,7 @@ def _check_row(
         "annotator": teacher.annotator,
         "model_id": teacher.model_id,
         "model_revision": teacher.model_revision,
+        "request_fingerprint": teacher.request_fingerprint,
         "prompt_hash": hash_of_prompt,
         "images": check.images,
         "pairs_valid": check.pairs_valid,
@@ -590,16 +646,22 @@ def run_silver(
     read_image: Callable[[Candidate], bytes],
     run_id: str,
     export_review: Callable[[str, Sequence[Mapping[str, Any]]], list[str]] | None = None,
+    *,
+    images_id: str,
 ) -> SilverReport:
     """Ask, combine, check, write (module docstring). `export_review(run_id, items)` writes the review batches of the
     disagreements (`silver_review.export_silver_review`) and returns the keys written; it runs only for an accepted
     teacher, after the final shard is committed, and is idempotent. Raises `TeacherRejected` after the check is
-    committed when the teacher failed it."""
+    committed when the teacher failed it.
+
+    Resume identity (R-031): a chunk resumes only when the teacher (identity and `request_fingerprint`), the prompt, the
+    schema, the candidates and `images_id` (names the bytes `read_image` returns, for example the crawl copy of each
+    scenario) all match; any change asks that chunk again."""
     _check_run_id(run_id)
     if not candidates:
         raise SilverError("no candidate image: the scenarios named hold no gold image with a keyword")
     hash_of_prompt = prompt_hash()
-    base = _digest(FORMAT_VERSION, teacher.as_json(), hash_of_prompt, SCHEMA_ID)
+    base = _digest(FORMAT_VERSION, teacher.as_json(), hash_of_prompt, SCHEMA_ID, images_id)
     per_chunk = settings.chunk_images
     answers: list[dict[str, Any]] = []
     chunk_digests: list[str] = []

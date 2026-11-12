@@ -16,7 +16,10 @@ from curation.ground_truth.silver import Candidate, SilverSettings, Teacher
 from curation.ground_truth.silver_prompt import FIELD_SPECS, ORDER_FORWARD, ORDER_REVERSE
 from curation.vlm.types import OK, REFUSED, SCHEMA_INVALID, Outcome, VlmRequest, VlmResult
 
-TEACHER = Teacher("teacher", "dev-backend", "local", "model-a", "rev-1", "generate")
+TEACHER = Teacher("teacher", "dev-backend", "local", "model-a", "rev-1", "generate", "fp-1")
+IMAGES_ID = (
+    "crawl-1"  # names the image bytes `read_image` returns (the crawl copy of a scenario in the real command)
+)
 SOURCE = "src"
 
 

@@ -163,16 +163,29 @@ def too_small(
     return None
 
 
-def gold_guard(flagged: int, total: int, flag: str, settings: SoftSettings) -> str | None:
+def gold_guard(flagged: int, total: int, flag: str, settings: SoftSettings, split: str = "") -> str | None:
     """R-001 for a flag whose action is `reject`: refuse a cut that flags more than `1 - decision.recall_target` of the
-    gold images asked. Other actions only report the share."""
+    gold images asked. Other actions only report the share. `flagged` and `total` must count the same population (the
+    images of one split that the consumer would flag, over the images of that split it looks at)."""
     if not settings.rejects(flag) or total == 0:
         return None
     if flagged / total > 1 - settings.recall_target + EPS:
+        where = f"{split} " if split else ""
         return (
-            f"{flag} has the action reject and the cut flags {flagged} of {total} gold images "
+            f"{flag} has the action reject and the cut flags {flagged} of {total} {where}gold images "
             f"({flagged / total:.4f}), above 1 - decision.recall_target {1 - settings.recall_target:.4f} (R-001)"
         )
+    return None
+
+
+def split_guard(flag: str, shares: Mapping[str, tuple[int, int]], settings: SoftSettings) -> str | None:
+    """`gold_guard` on each split with that split's own (flagged, total): a flag emitted on the test images is judged by
+    the test images too, never by a dev-only numerator over both splits."""
+    for split in (DEV, TEST):
+        flagged, total = shares[split]
+        refused = gold_guard(flagged, total, flag, settings, split)
+        if refused:
+            return refused
     return None
 
 
@@ -358,7 +371,7 @@ def _fit_share(
         f"population: asked gold images that have every signal {list(signals)}; images without an accepted silver label "
         f"count as flagged or not but never as negatives ({counts['labelled']} labelled)",
     )
-    refused = gold_guard(chosen.flagged, n_dev, flag, settings) or gold_guard(t_flag, n_test, flag, settings)
+    refused = split_guard(flag, {DEV: (chosen.flagged, n_dev), TEST: (t_flag, n_test)}, settings)
     shared: dict[str, Any] = {**common, "counts": counts, "metrics": metrics, "curve": table, "notes": notes}
     if refused:
         return not_run(name, refused, **shared)
@@ -405,6 +418,11 @@ def fit_compression(settings: SoftSettings, data: SoftData, info: Mapping[str, A
 
 
 # ---- watermark ---------------------------------------------------------------------------------------------------
+def _level_curve(curves: Mapping[str, tuple[dict[str, Any], ...]]) -> tuple[dict[str, Any], ...]:
+    """The dev curves of the levels fitted so far, slight first (each is the curve of that level's own band)."""
+    return tuple({"level": f, **row} for f, _, _ in WATERMARK_LEVELS if f in curves for row in curves[f])
+
+
 def fit_watermark(settings: SoftSettings, data: SoftData, info: Mapping[str, Any]) -> FitResult:
     name = "soft.watermark"
     flags = [f for f, _, _ in WATERMARK_LEVELS]
@@ -420,16 +438,32 @@ def fit_watermark(settings: SoftSettings, data: SoftData, info: Mapping[str, Any
     counts: dict[str, Any] = {"scored": {s: len(on(scored, s)) for s in (DEV, TEST)}, "levels": {}}
     outcomes: dict[str, CutOutcome] = {}
     curves: dict[str, tuple[dict[str, Any], ...]] = {}
-    metrics: list[Metric] = []
-    for flag, _key, level in WATERMARK_LEVELS:
+    level_metrics: dict[str, tuple[Metric, ...]] = {}
+    # S5 emits the highest level an image reaches, so each flag's set is a band `cut <= score < next level's cut`. The cuts
+    # are chosen top-down: `obvious` on all scores, then `medium` on the scores below the obvious cut, then `slight` below
+    # the medium cut; the precision of each is measured, and confirmed on test, on exactly the band S5 emits. A positive
+    # is an image whose teacher level is at least the flag's. The cuts rise strictly by construction.
+    upper = math.inf
+    cuts_by_flag: dict[str, float] = {}
+    for flag, _key, level in reversed(WATERMARK_LEVELS):
         wanted = tuple(v for v in WATERMARK_ORDER if rank[v] >= level)
-        dev = _points(on(scored, DEV), "watermark_p", wanted, "watermark")
-        test = _points(on(scored, TEST), "watermark_p", wanted, "watermark")
+        dev = [p for p in _points(on(scored, DEV), "watermark_p", wanted, "watermark") if p[0] < upper]
+        test = [p for p in _points(on(scored, TEST), "watermark_p", wanted, "watermark") if p[0] < upper]
         # lists, not tuples: a result read back from its shard (JSON) must equal the fresh one
-        counts["levels"][flag] = {DEV: list(class_sizes(dev)), TEST: list(class_sizes(test))}
+        counts["levels"][flag] = {
+            DEV: list(class_sizes(dev)),
+            TEST: list(class_sizes(test)),
+            "upper_cut": None if math.isinf(upper) else upper,
+        }
         small = too_small(dev, test, settings)
         if small:
-            return not_run(name, f"{flag}: {small}", counts=counts, **common)
+            return not_run(
+                name,
+                f"{flag}: {small} (the images below the next level's cut)",
+                counts=counts,
+                curve=_level_curve(curves),
+                **common,
+            )
         out = search_cut(dev, test, settings.precision_min[flag], settings)
         outcomes[flag], curves[flag] = out, out.curve
         if out.dev is None:
@@ -437,29 +471,38 @@ def fit_watermark(settings: SoftSettings, data: SoftData, info: Mapping[str, Any
                 name,
                 f"{flag}: no cut reaches precision {settings.precision_min[flag]} (fit.precision_min.{flag}) on dev",
                 counts=counts,
-                curve=out.curve,
+                curve=_level_curve(curves),
                 **common,
             )
-        metrics += _metrics(
+        level_metrics[flag] = _metrics(
             flag, out.dev.flagged, out.dev.positives, out.test_flagged, out.test_positive, settings
         )
         counts["levels"][flag]["cut"] = out.dev.cut
-    cuts = [outcomes[f].dev.cut for f in flags if outcomes[f].dev is not None]  # type: ignore[union-attr]
-    curve = tuple({"level": f, **row} for f in flags for row in curves[f])
-    shared: dict[str, Any] = {**common, "counts": counts, "metrics": tuple(metrics), "curve": curve}
-    if any(b <= a for a, b in zip(cuts, cuts[1:], strict=False)):
-        return not_run(
-            name,
-            f"the three levels are not separable at these targets: loosest cuts {cuts} (slight, medium, obvious) do not rise "
-            "strictly, and S5 needs three ordered cut points",
-            **shared,
-        )
+        cuts_by_flag[flag] = out.dev.cut
+        upper = out.dev.cut
+    cuts = [cuts_by_flag[f] for f in flags]
+    metrics = [m for f in flags for m in level_metrics[f]]
+    shared: dict[str, Any] = {
+        **common,
+        "counts": counts,
+        "metrics": tuple(metrics),
+        "curve": _level_curve(curves),
+    }
     if cuts[0] <= 0:
         return not_run(name, "the loosest `slight` cut is 0, which would flag every scored image", **shared)
+    # R-001 on what S5 emits: the images of each split inside the flag's band, over the scored images of that split
+    uppers = {f: (cuts[i + 1] if i + 1 < len(cuts) else math.inf) for i, f in enumerate(flags)}
+    emitted: dict[str, dict[str, int]] = {}
+    for flag, cut in zip(flags, cuts, strict=True):
+        emitted[flag] = {
+            s: sum(1 for i in on(scored, s) if cut <= i.values["watermark_p"] < uppers[flag])
+            for s in (DEV, TEST)
+        }
+    counts["emitted"] = emitted
     for flag in flags:
-        o = outcomes[flag]
-        assert o.dev is not None
-        refused = gold_guard(o.dev.flagged, len(scored), flag, settings)
+        refused = split_guard(
+            flag, {s: (emitted[flag][s], len(on(scored, s))) for s in (DEV, TEST)}, settings
+        )
         if refused:
             return not_run(name, refused, **shared)
     values = {
@@ -477,9 +520,12 @@ def fit_watermark(settings: SoftSettings, data: SoftData, info: Mapping[str, Any
     return FitResult(
         name,
         FITTED,
-        f"loosest cut per level on dev that reaches its precision target, confirmed on test: {detail}",
+        f"loosest cut per level on dev that reaches its precision target on the band S5 emits, confirmed on test: {detail}",
         values=values,
-        notes=("S5 flags `watermark_p >= cut`; the cuts are observed dev scores",),
+        notes=(
+            "S5 emits the highest level an image reaches (`cut <= watermark_p < next cut`); each precision is measured on that "
+            "band, the cuts are chosen top-down (obvious, medium, slight) and are observed dev scores",
+        ),
         **shared,
     )
 
@@ -567,6 +613,31 @@ def _decide_label(
     )
 
 
+def _label_metrics(
+    label: str, dev: Sequence[str], test: Sequence[str], settings: SoftSettings
+) -> tuple[Metric, ...]:
+    """For one model label, on each split that has images: the share of its images in each target's teacher classes, with
+    the configured interval (R-004: no map is adopted without its uncertainty on the page). Recorded for every label,
+    mapped or sent to review, because a review verdict also rests on these counts."""
+    members = {EXPLICIT: {EXPLICIT}, SUGGESTIVE: {SUGGESTIVE, EXPLICIT}, "none": {NONE_CLASS}}
+    out: list[Metric] = []
+    for target, classes in members.items():
+        for split, classified in ((DEV, dev), (TEST, test)):
+            if classified:
+                k = sum(1 for c in classified if c in classes)
+                out.append(
+                    metric(
+                        f"label_{label}_share_{target}",
+                        split,
+                        k,
+                        len(classified),
+                        settings.interval_method,
+                        settings.confidence,
+                    )
+                )
+    return tuple(out)
+
+
 def fit_nsfw_level_map(settings: SoftSettings, data: SoftData, info: Mapping[str, Any]) -> FitResult:
     name = "soft.nsfw_level_map"
     common: dict[str, Any] = {"target": _target_dict(settings, (SUGGESTIVE, EXPLICIT)), "data": info}
@@ -595,10 +666,12 @@ def fit_nsfw_level_map(settings: SoftSettings, data: SoftData, info: Mapping[str
         }
     }
     notes = tuple(f"label {d.label!r} -> {d.target}: {d.reason}" for d in decisions)
-    explicit_labels = {d.label for d in decisions if d.target == EXPLICIT}
-    asked = sum(1 for i in data.images if i.nsfw_label is not None)
-    explicit_images = sum(1 for i in data.images if i.nsfw_label in explicit_labels)
-    shared: dict[str, Any] = {**common, "counts": counts, "notes": notes}
+    metrics = tuple(
+        m
+        for lab in data.nsfw_labels
+        for m in _label_metrics(lab, by_label[lab][DEV], by_label[lab][TEST], settings)
+    )
+    shared: dict[str, Any] = {**common, "counts": counts, "metrics": metrics, "notes": notes}
     if all(d.target == REVIEW for d in decisions):
         return not_run(
             name,
@@ -606,9 +679,19 @@ def fit_nsfw_level_map(settings: SoftSettings, data: SoftData, info: Mapping[str
             + "; ".join(f"{d.label}: {d.reason}" for d in decisions),
             **shared,
         )
-    refused = gold_guard(explicit_images, asked, EXPLICIT, settings)
-    if refused:
-        return not_run(name, refused, **shared)
+    # R-001 for every flag the map emits whose action is `reject`: per split, the asked images the map would flag over
+    # the asked images of that split that carry a model label
+    emitted: dict[str, dict[str, int]] = {}
+    for flag in (SUGGESTIVE, EXPLICIT):
+        labels = {d.label for d in decisions if d.target == flag}
+        emitted[flag] = {s: sum(1 for i in on(data.images, s) if i.nsfw_label in labels) for s in (DEV, TEST)}
+    asked = {s: sum(1 for i in on(data.images, s) if i.nsfw_label is not None) for s in (DEV, TEST)}
+    counts["emitted"] = emitted
+    counts["asked"] = asked
+    for flag in (SUGGESTIVE, EXPLICIT):
+        refused = split_guard(flag, {s: (emitted[flag][s], asked[s]) for s in (DEV, TEST)}, settings)
+        if refused:
+            return not_run(name, refused, **shared)
     values = {"filters.nsfw.level_map": {d.label: d.target for d in decisions}}
     return FitResult(
         name,
@@ -658,7 +741,18 @@ def fit_nsfw_nudenet(settings: SoftSettings, data: SoftData, info: Mapping[str, 
         metrics += _metrics(
             flag, out.dev.flagged, out.dev.positives, out.test_flagged, out.test_positive, settings
         )
-        refused = gold_guard(out.dev.flagged, len(scored), flag, settings)
+        # R-001: the cut's flagged share on each split, over every asked image of that split that has the score (an
+        # image with no teacher label is flagged all the same), never dev flags over both splits
+        rows = [i for i in data.images if signal[flag] in i.values]
+        cut = out.dev.cut
+        refused = split_guard(
+            flag,
+            {
+                s: (sum(1 for i in on(rows, s) if i.values[signal[flag]] >= cut), len(on(rows, s)))
+                for s in (DEV, TEST)
+            },
+            settings,
+        )
         if refused:
             reasons.append(refused)
             continue

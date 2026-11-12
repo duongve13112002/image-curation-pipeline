@@ -321,6 +321,13 @@ def test_run_fit_with_a_silver_run_writes_the_provenance_and_an_overlay_the_prof
         "R-007",
     ):
         assert needle in md, needle
+    # R-004: the NSFW label map reaches the page with the interval of every label share, before the map is adopted
+    row = next(
+        line for line in md.splitlines() if line.startswith("| label_suggestive_share_nsfw_suggestive | dev")
+    )
+    assert "| 10 / 10 |" in row and row.rstrip().endswith(
+        "[0.7225, 1.0000] |"
+    )  # Wilson 95% of ten out of ten
     assert {"filters.blur.threshold", "filters.compression.threshold", "filters.watermark.slight_min"} <= set(
         report.overlay_values
     )

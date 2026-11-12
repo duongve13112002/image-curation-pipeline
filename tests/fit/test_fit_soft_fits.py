@@ -6,6 +6,7 @@ minimum, the split used to confirm, the order check) changes the answer or the s
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -15,6 +16,7 @@ from soft_helpers import data, image, soft_settings, soft_values, values_minus, 
 from curation.fit.errors import FitConfigError
 from curation.fit.result import FITTED, NOT_RUN, UNCONFIRMED
 from curation.fit.soft import (
+    WATERMARK_ORDER,
     fit_blur,
     fit_compression,
     fit_nsfw_level_map,
@@ -219,9 +221,20 @@ def test_compression_reads_bytes_per_pixel_and_its_own_target() -> None:
 
 
 # ---- watermark -----------------------------------------------------------------------------------------------------
-def wm_world(extra_test: tuple[tuple[str, float], ...] = (), skip: str | None = None) -> Any:
+def wm_world(
+    extra_test: tuple[tuple[str, float], ...] = (),
+    skip: str | None = None,
+    low_none: Mapping[str, int] | None = None,
+) -> Any:
+    """Ten images per level and split; `low_none` adds that many more clean images per split, all scoring below 0.1
+    (they change no precise cut, only how large a flagged band is next to the scored population)."""
     ranges = {"none": 0.05, "slight": 0.2, "medium": 0.4, "obvious": 0.7}
     imgs = []
+    for split, n in (low_none or {}).items():
+        for i in range(n):
+            imgs.append(
+                image(split, f"low{i}", scores={"watermark_p": round(0.0009 * i, 4)}, watermark="none")
+            )
     for split in ("dev", "test"):
         for level, base in ranges.items():
             if level == skip:
@@ -276,7 +289,7 @@ def test_watermark_with_a_missing_level_is_not_run() -> None:
     assert "min_items_per_class" in result.reason
 
 
-def test_watermark_levels_that_do_not_rise_strictly_keep_the_sentinels() -> None:
+def test_watermark_levels_the_scores_cannot_separate_keep_the_sentinels() -> None:
     imgs = []
     for split in ("dev", "test"):
         for i in range(10):
@@ -294,7 +307,111 @@ def test_watermark_levels_that_do_not_rise_strictly_keep_the_sentinels() -> None
             )
     s = wm_settings(**{"fit.precision_min.watermark_obvious": 0.5})
     result = fit_watermark(s, data(imgs), INFO)
-    assert result.status == NOT_RUN and not result.values and "do not rise strictly" in result.reason
+    # the obvious cut (0.4) takes every medium and obvious score; no medium image is left below it for the next band
+    assert result.status == NOT_RUN and not result.values
+    assert "watermark_medium" in result.reason and "min_items_per_class" in result.reason
+
+
+def band_world() -> Any:
+    """Per split: 20 obvious (0.80-0.99), 10 medium (0.50-0.59), 10 slight (0.30-0.39), 5 clean at 0.20-0.24 and 10 clean at
+    0.05-0.14. The cumulative precision of a slight cut at 0.07 is 40/53 (0.755) while the band S5 emits for slight at
+    that cut is 10/23."""
+    layout = (
+        ("obvious", 0.8, 20),
+        ("medium", 0.5, 10),
+        ("slight", 0.3, 10),
+        ("none", 0.2, 5),
+        ("none", 0.05, 10),
+    )
+    imgs = [
+        image(split, f"{level}{base}-{i}", scores={"watermark_p": round(base + 0.01 * i, 2)}, watermark=level)
+        for split in ("dev", "test")
+        for level, base, n in layout
+        for i in range(n)
+    ]
+    return data(imgs)
+
+
+def emitted_precision(world: Any, split: str, cut: float, upper: float, level: str) -> tuple[int, int]:
+    """(images of the level or above, images) among the split's scores in the band S5 emits: `cut <= score < upper`."""
+    rank = {v: n for n, v in enumerate(WATERMARK_ORDER)}
+    band = [i for i in world.images if i.split == split and cut <= i.values["watermark_p"] < upper]
+    return sum(1 for i in band if rank[i.labels["watermark"]] >= rank[level]), len(band)
+
+
+def test_watermark_precision_is_confirmed_on_the_band_s5_emits() -> None:
+    world = band_world()
+    s = wm_settings(**{"fit.precision_min.watermark_slight": 0.75})
+    result = fit_watermark(s, world, INFO)
+    assert result.status == FITTED
+    slight = result.values["filters.watermark.slight_min"]
+    medium = result.values["filters.watermark.medium_min"]
+    obvious = result.values["filters.watermark.obvious_min"]
+    # the cumulative sets would have taken a cut near 0.07; the band is clean only from 0.22 upward
+    assert (slight, medium, obvious) == (0.22, 0.5, 0.8)
+    for split in ("dev", "test"):
+        for level, lo, hi in (
+            ("slight", slight, medium),
+            ("medium", medium, obvious),
+            ("obvious", obvious, 2.0),
+        ):
+            k, n = emitted_precision(world, split, lo, hi, level)
+            assert k / n >= s.precision_min[f"watermark_{level}"] - 1e-9, (split, level, k, n)
+    by = {(m.name, m.split): (m.k, m.n) for m in result.metrics}
+    assert by[("watermark_slight_precision", "dev")] == (10, 13)  # the band, not the cumulative set (40 / 53)
+    assert by[("watermark_slight_precision", "test")] == (10, 13)
+
+
+def test_watermark_slight_is_not_confirmed_when_the_test_band_is_dirty() -> None:
+    # test only: ten clean images inside the slight band (0.22 to 0.5), so the band is 10 / 23 there
+    imgs = [*band_world().images]
+    imgs += [image("test", f"z{n}", scores={"watermark_p": 0.45}, watermark="none") for n in range(10)]
+    s = wm_settings(**{"fit.precision_min.watermark_slight": 0.75})
+    result = fit_watermark(s, data(imgs), INFO)
+    assert result.status == UNCONFIRMED and "watermark_slight" in result.reason and not result.values
+
+
+def watermark_rejects(**over: Any) -> SoftSettings:
+    actions = {"watermark_slight": "flag", "watermark_medium": "flag", "watermark_obvious": "reject"}
+    return wm_settings(**{"filters.watermark.actions": actions, **over})
+
+
+def test_a_watermark_reject_is_judged_on_the_split_it_flags() -> None:
+    # 10 obvious of 60 scored on each split: 0.167 above the 0.1 budget. A dev count over both splits is 10 / 120.
+    result = fit_watermark(watermark_rejects(), wm_world(low_none={"dev": 20, "test": 20}), INFO)
+    assert result.status == NOT_RUN and not result.values
+    assert (
+        "watermark_obvious" in result.reason
+        and "R-001" in result.reason
+        and "dev gold images" in result.reason
+    )
+
+
+def test_a_watermark_reject_is_refused_when_only_the_test_split_is_over_the_budget() -> None:
+    # dev: 10 of 100 is exactly the budget and passes; test: 10 of 40 does not. Dev flags over both splits is 10 / 140.
+    result = fit_watermark(watermark_rejects(), wm_world(low_none={"dev": 60}), INFO)
+    assert result.status == NOT_RUN and not result.values
+    assert "test gold images" in result.reason and "R-001" in result.reason
+    ok = fit_watermark(watermark_rejects(), wm_world(low_none={"dev": 60, "test": 60}), INFO)
+    assert ok.status == FITTED  # 10 of 100 on both splits
+
+
+def test_a_watermark_reject_counts_the_band_not_the_cumulative_set() -> None:
+    # `slight` rejected: its band is 10 of 40 on each split (0.25). The cumulative set (30) would only be larger, so a mutation
+    # that counts `score >= cut` and one that counts the band give different shares: pin the band with a wide budget.
+    wide = {
+        "decision.recall_target": 0.7,
+        "filters.watermark.actions": {
+            "watermark_slight": "reject",
+            "watermark_medium": "flag",
+            "watermark_obvious": "flag",
+        },
+    }
+    result = fit_watermark(wm_settings(**wide), wm_world(), INFO)
+    assert (
+        result.status == FITTED
+    )  # 10 of 40 = 0.25 <= 0.3; counting `score >= 0.2` (30 of 40, 0.75) would refuse
+    assert result.counts["emitted"]["watermark_slight"] == {"dev": 10, "test": 10}
 
 
 def test_watermark_not_confirmed_on_test_writes_nothing() -> None:
@@ -321,13 +438,16 @@ LABELS = ("sfw", "suggestive", "explicit", "mixed")
 FLAG_ONLY = {"filters.nsfw.actions": {"nsfw_suggestive": "flag", "nsfw_explicit": "flag"}}
 
 
-def nsfw_world(plan: dict[str, list[tuple[str, int]]], per_split: bool = True) -> Any:
+def nsfw_world(plan: dict[str, list[tuple[str, int]]], extra_sfw: Mapping[str, int] | None = None) -> Any:
+    """Every split holds `plan`; `extra_sfw` adds neutral `sfw` images to the named splits only."""
     imgs = []
     for split in ("dev", "test"):
         for label, parts in plan.items():
             for level, n in parts:
                 for i in range(n):
                     imgs.append(image(split, f"{label}{level}{i}", nsfw_label=label, nsfw_level=level))
+        for i in range((extra_sfw or {}).get(split, 0)):
+            imgs.append(image(split, f"extra{i}", nsfw_label="sfw", nsfw_level="neutral"))
     return data(imgs, LABELS)
 
 
@@ -393,15 +513,79 @@ def test_an_explicit_reject_is_refused_when_it_flags_more_than_the_recall_budget
     )  # 10 of 230 is within 0.1
 
 
+def test_a_suggestive_reject_is_guarded_like_an_explicit_one() -> None:
+    actions = {"filters.nsfw.actions": {"nsfw_suggestive": "reject", "nsfw_explicit": "flag"}}
+    result = fit_nsfw_level_map(soft_settings(**actions), nsfw_world(PLAN), INFO)  # 10 of 50 per split
+    assert result.status == NOT_RUN and "nsfw_suggestive" in result.reason and "R-001" in result.reason
+    plan = {**PLAN, "sfw": [("neutral", 200)]}
+    assert fit_nsfw_level_map(soft_settings(**actions), nsfw_world(plan), INFO).status == FITTED  # 10 of 230
+
+
+def test_the_level_map_guard_judges_each_split_on_its_own_images() -> None:
+    # dev holds 100 more clean images: 10 of 150 on dev is within the budget, 10 of 50 on test is not. The two splits
+    # together flag 20 of 200, which is exactly the budget, so a pooled count would let it through.
+    result = fit_nsfw_level_map(soft_settings(), nsfw_world(PLAN, extra_sfw={"dev": 100}), INFO)
+    assert result.status == NOT_RUN and "test gold images" in result.reason and "R-001" in result.reason
+    both = fit_nsfw_level_map(soft_settings(), nsfw_world(PLAN, extra_sfw={"dev": 100, "test": 100}), INFO)
+    assert both.status == FITTED  # 10 of 150 on each split
+
+
+def test_the_level_map_records_every_labels_shares_with_intervals() -> None:
+    result = fit_nsfw_level_map(soft_settings(**FLAG_ONLY), nsfw_world(PLAN), INFO)
+    by = {(m.name, m.split): m for m in result.metrics}
+    for label in LABELS:  # every label, mapped or sent to review, has all three shares on both splits
+        for target in ("nsfw_explicit", "nsfw_suggestive", "none"):
+            for split in ("dev", "test"):
+                assert (f"label_{label}_share_{target}", split) in by
+    m = by[("label_explicit_share_nsfw_explicit", "dev")]
+    assert (m.k, m.n) == (10, 10) and m.upper is not None and m.lower is not None
+    assert 0.5 < m.lower < 1.0  # an interval, not a point: ten images do not prove a share of one
+    mixed = by[("label_mixed_share_nsfw_explicit", "test")]  # the review label rests on these counts
+    assert (mixed.k, mixed.n) == (5, 10) and mixed.lower is not None and mixed.lower < 0.5 < mixed.upper
+
+
+def test_the_level_map_intervals_follow_the_profile_interval_settings() -> None:
+    half = soft_settings(**FLAG_ONLY, **{"ground_truth.intervals.confidence": 0.5})
+    narrow = {m.name: m for m in fit_nsfw_level_map(half, nsfw_world(PLAN), INFO).metrics if m.split == "dev"}
+    default = {
+        m.name: m
+        for m in fit_nsfw_level_map(soft_settings(**FLAG_ONLY), nsfw_world(PLAN), INFO).metrics
+        if m.split == "dev"
+    }
+    name = "label_explicit_share_nsfw_explicit"
+    assert narrow[name].lower > default[name].lower
+
+
+def test_a_level_map_that_is_not_run_still_carries_its_metrics() -> None:
+    plan = {label: [("neutral", 2)] for label in LABELS}
+    result = fit_nsfw_level_map(soft_settings(**FLAG_ONLY), nsfw_world(plan), INFO)
+    assert result.status == NOT_RUN and {m.name for m in result.metrics} >= {"label_sfw_share_none"}
+
+
 def test_the_level_map_without_nsfw_scores_or_disabled_is_not_run() -> None:
     assert "nsfw_level" in fit_nsfw_level_map(soft_settings(), data([image("dev", "a")]), INFO).reason
     off = soft_settings(**{"filters.nsfw.enabled": False})
     assert "enabled is false" in fit_nsfw_level_map(off, nsfw_world(PLAN), INFO).reason
 
 
-def nudenet_world(sug_high: float = 0.7, sug_medium: float = 0.5, exp_high: float = 0.8) -> Any:
+def nudenet_world(
+    sug_high: float = 0.7,
+    sug_medium: float = 0.5,
+    exp_high: float = 0.8,
+    low_neutral: Mapping[str, int] | None = None,
+) -> Any:
+    """`low_neutral` adds that many neutral images per named split scoring below 0.01 on both signals."""
     imgs = []
     for split in ("dev", "test"):
+        for i in range((low_neutral or {}).get(split, 0)):
+            imgs.append(
+                image(
+                    split,
+                    f"low{i}",
+                    scores={"nudenet_suggestive": 0.0001 * i, "nudenet_explicit": 0.0001 * i},
+                    nsfw_level="neutral",
+                )
+            )
         for i in range(20):
             imgs.append(
                 image(
@@ -454,6 +638,29 @@ def test_the_nudenet_cuts_are_the_loosest_precise_scores_per_signal() -> None:
         "filters.nsfw.nudenet_cuts.suggestive": 0.5,
         "filters.nsfw.nudenet_cuts.explicit": 0.8,
     }
+
+
+def nude_rejects() -> SoftSettings:
+    """Explicit rejects (the default action of the test profile), suggestive only flags; both targets at 1.0."""
+    return soft_settings(**{"fit.precision_min.nsfw_suggestive": 1.0, "fit.precision_min.nsfw_explicit": 1.0})
+
+
+def test_a_nudenet_reject_is_judged_on_the_split_it_flags() -> None:
+    # explicit cut 0.8 flags 10 of 60 asked images on each split (0.167 > 0.1); dev flags over both splits is 10 / 120
+    world = nudenet_world(low_neutral={"dev": 20, "test": 20})
+    result = fit_nsfw_nudenet(nude_rejects(), world, INFO)
+    assert "filters.nsfw.nudenet_cuts.explicit" not in result.values
+    assert any("nsfw_explicit" in n and "R-001" in n and "dev gold images" in n for n in result.notes)
+    assert "filters.nsfw.nudenet_cuts.suggestive" in result.values  # a flag-only signal is not guarded
+
+
+def test_a_nudenet_reject_is_refused_when_only_the_test_split_is_over_the_budget() -> None:
+    # dev: 10 of 100 is exactly the budget; test: 10 of 40 is not (a dev-only numerator over both splits is 10 / 140)
+    result = fit_nsfw_nudenet(nude_rejects(), nudenet_world(low_neutral={"dev": 60}), INFO)
+    assert "filters.nsfw.nudenet_cuts.explicit" not in result.values
+    assert any("test gold images" in n for n in result.notes)
+    ok = fit_nsfw_nudenet(nude_rejects(), nudenet_world(low_neutral={"dev": 60, "test": 60}), INFO)
+    assert ok.values["filters.nsfw.nudenet_cuts.explicit"] == 0.8
 
 
 def test_a_suggestive_cut_above_the_explicit_cut_adopts_neither() -> None:
