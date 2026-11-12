@@ -433,11 +433,11 @@ Behaviour: a teacher (the profile's `vlm.roles.teacher`, thinking off, dev profi
 
 ## AUTO PROGRESS 2026-11-13T03:03:57+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t022b):
+- git status (worktree t022b):
   - `## t022b`
   - `M src/curation/ground_truth/silver.py`
   - `M src/curation/ground_truth/silver_cli.py`
   - `M src/curation/ground_truth/silver_tables.py`
   - `M tasks/active/T-022-fit-mode.md`
-- last changed files: `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/tasks/active/T-022-fit-mode.md`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/src/curation/ground_truth/silver_cli.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/src/curation/ground_truth/silver_tables.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/src/curation/ground_truth/silver.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/tests/fit/test_fit_profile.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/docs/implementation-notes.md`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/contracts/schemas/teacher_label.v0.schema.json`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/src/curation/ground_truth/silver_review.py`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/configs/curation.dev.example.yaml`; `D:/Project_github/image-curation-pipeline/.tmp/worktrees/t022b/configs/curation.dev.fitted.yaml`
+- last changed files: `tasks/active/T-022-fit-mode.md`; `src/curation/ground_truth/silver_cli.py`; `src/curation/ground_truth/silver_tables.py`; `src/curation/ground_truth/silver.py`; `tests/fit/test_fit_profile.py`; `docs/implementation-notes.md`; `contracts/schemas/teacher_label.v0.schema.json`; `src/curation/ground_truth/silver_review.py`; `configs/curation.dev.example.yaml`; `configs/curation.dev.fitted.yaml`
 - last assistant text: Context is getting long, so I'll save the root causes, class sweep and progress into the task file before continuing.
