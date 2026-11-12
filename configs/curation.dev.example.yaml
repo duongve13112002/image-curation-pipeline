@@ -32,6 +32,8 @@ models:
   # measured peak (gpu_meta.json) and the measured values replace these. Only the five downloaded models are listed.
   siglip2-so400m: {batch_size: 16, vram_gb: 2.0}
   siglip2-so400m-text: {batch_size: 64, vram_gb: 2.0}   # S3 text tower (T-009): same smoke-value status as the entries around it
+  qwen3-vl-embedding-2b: {batch_size: 4, vram_gb: 6.0}        # A4 candidate (T-020a): 4.26 GB of bf16 weights plus about 300 image tokens per thumbnail; a guess until the one-shard smoke measures it
+  qwen3-vl-embedding-2b-text: {batch_size: 16, vram_gb: 6.0}  # same checkpoint; short queries; loaded alone in S3
   sscd-disc-mixup: {batch_size: 16, vram_gb: 0.5}
   topiq-nr: {batch_size: 16, vram_gb: 1.0}          # ResNet-50 CFANet at the thumbnails' native size, fp32 (about 0.2 GB of weights); the value is a guess until the smoke measures it
   freepik-nsfw: {batch_size: 16, vram_gb: 1.0}

@@ -144,6 +144,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("embedding.main_model.**", ("S2", "S3")),
     ReadRule("embedding.concept_queries", ("S2", "S3")),
     ReadRule("embedding.query_pooling", ("S3",)),
+    ReadRule("embedding.query_instruction", ("S3",)),
+    ReadRule("embedding.bakeoff.**", ("FIT",)),
     ReadRule("embedding.copy_descriptor.**", ("S2", "S4")),
     ReadRule(
         "models.**", ("S2", "S3")

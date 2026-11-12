@@ -64,7 +64,24 @@ GPU_ADAPTERS: tuple[str, ...] = (
     "hf_image_classifier",
     "pyiqa_metric",
     "siglip2_text",  # S3 (T-009): the text tower of the main embedding artifact, one embedding space with `siglip2_vision`
+    "qwen3vl_embedding_vision",  # T-020a (A4): image side of Qwen3-VL-Embedding (one decoder serves both sides)
+    "qwen3vl_embedding_text",  # T-020a (A4): its S3 query side, same checkpoint
 )
+# protocol-bound: the adapters that write a vector (`output_dim` is required for them, refused for the others), and the
+# image/text pairs that share one embedding space: the S2 main-embedding adapter and the S3 adapter that must go with it.
+GPU_VECTOR_ADAPTERS: tuple[str, ...] = (
+    "siglip2_vision",
+    "torchscript_descriptor",
+    "siglip2_text",
+    "qwen3vl_embedding_vision",
+    "qwen3vl_embedding_text",
+)
+EMBEDDING_TEXT_PAIRS: dict[str, str] = {
+    "siglip2_vision": "siglip2_text",
+    "qwen3vl_embedding_vision": "qwen3vl_embedding_text",
+}
+# protocol-bound: adapters whose `input` block carries `max_pixels` and `system_prompt` (required there, refused elsewhere)
+GPU_PROMPTED_ADAPTERS: tuple[str, ...] = ("qwen3vl_embedding_vision", "qwen3vl_embedding_text")
 # protocol-bound: the query texts S3 can build for a concept (docs/stages/S3-concept-scores.md): its keywords joined, or
 # its keywords joined with its description.
 CONCEPT_QUERY_KINDS: tuple[str, ...] = ("name", "name_and_description")

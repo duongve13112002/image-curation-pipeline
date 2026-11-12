@@ -484,7 +484,9 @@
               "torchscript_descriptor",
               "hf_image_classifier",
               "pyiqa_metric",
-              "siglip2_text"
+              "siglip2_text",
+              "qwen3vl_embedding_vision",
+              "qwen3vl_embedding_text"
             ]
           },
           "source": {"enum": ["huggingface", "url"]},
@@ -536,7 +538,9 @@
                   {"type": "null"},
                   {"enum": ["pin_required"]}
                 ]
-              }
+              },
+              "max_pixels": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["pin_required"]}]},
+              "system_prompt": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]}
             }
           },
           "metric": {"type": "string", "minLength": 1},
@@ -614,7 +618,7 @@
     "embedding": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["main_model", "concept_queries", "query_pooling", "copy_descriptor"],
+      "required": ["main_model", "concept_queries", "query_pooling", "query_instruction", "bakeoff", "copy_descriptor"],
       "properties": {
         "main_model": {
           "type": "object",
@@ -632,6 +636,46 @@
           "uniqueItems": true
         },
         "query_pooling": {"anyOf": [{"enum": ["max", "mean"]}, {"enum": ["fit_from_gt"]}]},
+        "query_instruction": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+        "bakeoff": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scenario", "primary", "top_ks", "query_forms", "bootstrap"],
+          "properties": {
+            "scenario": {"type": "string", "minLength": 1},
+            "primary": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["level", "k"],
+              "properties": {"level": {"enum": ["keyword", "concept"]}, "k": {"type": "integer", "minimum": 1}}
+            },
+            "top_ks": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "uniqueItems": true},
+            "query_forms": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kinds", "pooling"],
+                "properties": {
+                  "kinds": {
+                    "type": "array",
+                    "items": {"enum": ["name", "name_and_description"]},
+                    "minItems": 1,
+                    "uniqueItems": true
+                  },
+                  "pooling": {"enum": ["max", "mean"]}
+                }
+              },
+              "minItems": 1
+            },
+            "bootstrap": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["resamples", "seed"],
+              "properties": {"resamples": {"type": "integer", "minimum": 1}, "seed": {"type": "integer", "minimum": 0}}
+            }
+          }
+        },
         "copy_descriptor": {
           "type": "object",
           "additionalProperties": false,
@@ -1770,7 +1814,11 @@
     },
     {
       "id": "output_dim_for_embeddings",
-      "rule": "models.<id>.output_dim is present exactly for the adapters that write a vector (siglip2_vision, torchscript_descriptor)"
+      "rule": "models.<id>.output_dim is present exactly for the adapters that write a vector (enums.GPU_VECTOR_ADAPTERS)"
+    },
+    {
+      "id": "prompted_input_keys",
+      "rule": "models.<id>.input.max_pixels and .system_prompt are present exactly for the adapters that run a Qwen-style processor (enums.GPU_PROMPTED_ADAPTERS)"
     },
     {
       "id": "router_bands",

@@ -268,6 +268,7 @@ def s3_values(root: Path, **overrides: Any) -> dict[str, Any]:
     values["export"] = {"tag_separator": ","}
     values["embedding"]["concept_queries"] = ["name", "name_and_description"]
     values["embedding"]["query_pooling"] = "mean"
+    values["embedding"]["query_instruction"] = None  # T-020a: null = the model's default prompt
     values["concepts"] = copy.deepcopy(CONCEPTS)
     values["runtime"]["resume"] = True
     for dotted, value in overrides.items():

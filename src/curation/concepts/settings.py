@@ -8,20 +8,24 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from curation.gpu_pass.settings import GpuPassSettings, ModelSpec, parse_model_entry
-from curation.profile.enums import CONCEPT_QUERY_KINDS, GPU_COMPUTE
+from curation.profile.enums import (
+    CONCEPT_QUERY_KINDS,
+    EMBEDDING_TEXT_PAIRS,
+    GPU_COMPUTE,
+    GPU_PROMPTED_ADAPTERS,
+)
 from curation.profile.sentinels import Sentinel
 
 from .discover import FolderRules, SourceInput
 from .errors import ConceptsConfigError
 
 POOLINGS = ("max", "mean")  # protocol-bound: how a concept's queries combine (`embedding.query_pooling`)
-TEXT_ADAPTER = (
-    "siglip2_text"  # artifact-bound: the only text adapter kind there is; the profile names the entry
-)
+# artifact-bound: the text adapter that shares the embedding space of each main-embedding adapter (enums.EMBEDDING_TEXT_PAIRS);
+# the profile names the entry, the pair is the check
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,9 +88,11 @@ class ConceptsSettings:
             text = parse_model_entry(text_key, raw)
         except ValueError as exc:
             raise ConceptsConfigError(str(exc)) from exc
-        if text.adapter != TEXT_ADAPTER:
+        wanted = EMBEDDING_TEXT_PAIRS.get(main.adapter)
+        if text.adapter != wanted:
             raise ConceptsConfigError(
-                f"concepts.text_model: models.{text_key}.adapter is {text.adapter!r}, S3 needs {TEXT_ADAPTER!r}"
+                f"concepts.text_model: models.{text_key}.adapter is {text.adapter!r}, S3 needs {wanted!r} "
+                f"(the text twin of the main model's adapter {main.adapter!r})"
             )
         if (text.repository, text.revision) != (main.repository, main.revision):
             raise ConceptsConfigError(
@@ -102,6 +108,19 @@ class ConceptsSettings:
             raise ConceptsConfigError(
                 f"models.{text_key}.vram_gb ({text.vram_gb}) exceeds runtime.vram_budget_gb ({gpu.vram_budget_gb})"
             )
+        instruction = _get(embedding, "embedding", "query_instruction")
+        if instruction is not None:
+            if not isinstance(instruction, str) or not instruction.strip():
+                raise ConceptsConfigError(
+                    f"embedding.query_instruction must be null or a non-empty text, got {instruction!r}"
+                )
+            if text.adapter not in GPU_PROMPTED_ADAPTERS:
+                raise ConceptsConfigError(
+                    f"embedding.query_instruction is set but the adapter {text.adapter!r} has no instruction channel; "
+                    "set it to null"
+                )
+            # the instruction replaces the text tower's default system prompt; it then enters the text model's identity
+            text = replace(text, input=replace(text.input, system_prompt=instruction))
         queries = _get(embedding, "embedding", "concept_queries")
         if (
             not isinstance(queries, list | tuple)
