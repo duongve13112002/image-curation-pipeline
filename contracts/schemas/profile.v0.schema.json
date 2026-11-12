@@ -801,7 +801,8 @@
               "properties": {
                 "factory": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
                 "nprobe": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
-                "train_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]}
+                "train_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
+                "gpu_layout": {"enum": ["replicate", "shard"]}
               }
             },
             "recall_probe": {
@@ -1837,7 +1838,7 @@
     },
     {
       "id": "dedup_search_limits",
-      "rule": "dedup.candidate_search: hash_chunks within features.phash_bits; k + 1 and nprobe within the FAISS GPU limit on compute gpu"
+      "rule": "dedup.candidate_search: hash_chunks within features.phash_bits; on compute gpu: index.gpu_layout present, k + 1 and nprobe within the FAISS GPU limit"
     },
     {
       "id": "watermark_cuts",

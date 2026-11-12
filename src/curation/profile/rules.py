@@ -380,7 +380,7 @@ HASH_KEY_BITS = 64
 
 @rule(
     "dedup_search_limits",
-    "dedup.candidate_search: hash_chunks within features.phash_bits; k + 1 and nprobe within the FAISS GPU limit on compute gpu",
+    "dedup.candidate_search: hash_chunks within features.phash_bits; on compute gpu: index.gpu_layout present, k + 1 and nprobe within the FAISS GPU limit",
 )
 def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     bits, chunks = g(v, "features.phash_bits"), g(v, "dedup.candidate_search.hash_chunks")
@@ -400,6 +400,17 @@ def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         )
     if g(v, "dedup.candidate_search.compute") != "gpu":
         return
+    index = g(v, "dedup.candidate_search.index")
+    if (
+        isinstance(index, dict) and "gpu_layout" not in index
+    ):  # an invalid value is already reported by the schema
+        _err(
+            ctx,
+            "missing_key",
+            "dedup.candidate_search.index.gpu_layout",
+            "missing key 'gpu_layout': required when dedup.candidate_search.compute is gpu (replicate or shard: how "
+            "several GPUs hold the index)",
+        )
     k = g(v, "dedup.candidate_search.k")
     if isinstance(k, int) and k + 1 > FAISS_GPU_LIMIT:  # the search asks k + 1: the query finds itself
         _err(

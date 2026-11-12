@@ -36,6 +36,10 @@ PVC = {
     "shared_with": ["pod-a"],
 }
 DELETE = object()  # marks a key to remove instead of set
+GPU_LIMITED = (
+    "dedup.candidate_search.k",
+    "dedup.candidate_search.index.nprobe",
+)  # refused above 2048 on compute gpu
 
 
 def case(path: str, value: Any, label: str) -> Any:
@@ -118,7 +122,11 @@ OVERRIDES = [
     case("dedup.near_dup.sscd_cosine_min", 0.95, "0.95"),
     case("dedup.max_cluster_size", 20, "20"),
     case("dedup.medoid_cosine_min", 0.5, "0.5"),
-    case("dedup.candidate_search.compute", "cpu", "cpu"),
+    case(
+        "dedup.candidate_search.compute",
+        "gpu",
+        "gpu (the dev example sets cpu: no faiss GPU wheel on Windows)",
+    ),
     case("dedup.candidate_search.k", 64, "64"),
     case("dedup.candidate_search.k", 2047, "the largest k the GPU index accepts with the query itself"),
     case("dedup.candidate_search.hash_k", 64, "64"),
@@ -456,6 +464,10 @@ def blocks_of(params: list[Any]) -> set[str]:
 
 
 def _apply(data: dict[str, Any], path: str, value: Any) -> None:
+    if (
+        path in GPU_LIMITED
+    ):  # the dev example runs the S4 index on the CPU; the FAISS GPU limits bind on gpu only
+        set_path(data, "dedup.candidate_search.compute", "gpu")
     if value is DELETE:
         del_path(data, path)
     else:

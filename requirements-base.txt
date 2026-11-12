@@ -1,0 +1,61 @@
+# Base profile (T-011b): every package the CPU and the GPU profiles share EXCEPT faiss. It is never installed on its own:
+# requirements-cpu.txt (base + faiss-cpu) and requirements-gpu.txt (base + torch stack + one faiss build per platform) include it.
+# faiss is the one package kept out because `faiss-cpu` and `faiss-gpu` both provide the top-level `faiss` module: installing both
+# lets the last wheel overwrite the other's files (inference from the package layout, N155), so exactly one is ever listed for a platform.
+# Exact versions installed in the dev machine's .venv on 2026-11-11 and checked to install from wheels on
+# Python 3.11 and 3.12 for Windows (win_amd64) and Linux (manylinux x86_64). Not a lockfile: no hashes.
+-r requirements-tooling.txt
+
+# Profile loader: schema validation (MIT; versions and licences: docs/note/N102-jsonschema-python.md)
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+referencing==0.37.0
+rpds-py==2026.9.1
+attrs==26.1.0
+typing_extensions==4.16.0
+
+# Storage layer, runtime (T-005a): object backend client and Parquet/Arrow; Apache-2.0 (docs/note/N107, N108)
+boto3==1.44.0
+botocore==1.44.0
+s3transfer==0.19.3
+jmespath==1.1.0
+python-dateutil==2.9.0.post0
+urllib3==2.8.0   # a DIRECT runtime dependency too: src/curation/vlm (T-012a, HTTP client, docs/note/N130) imports it; listed in pyproject.toml with the same pin
+six==1.17.0
+pyarrow==26.0.1
+
+# Ground-truth builder (T-003b): image decode and the near-duplicate transforms; MIT-CMU (HPND) licence;
+# the one owner of this pin (the decode pass uses the same installed package, docs/note/N111)
+Pillow==13.0.0
+
+# Storage layer, TEST ONLY (T-005a): moto is a labelled test double of an S3 store; never imported by src/curation
+moto==5.2.5
+Flask==3.1.3
+flask-cors==6.0.5
+Werkzeug==3.1.9
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+blinker==1.9.0
+click==8.5.1
+itsdangerous==2.2.0
+cryptography==50.0.2
+cffi==2.1.1
+pycparser==3.12
+requests==2.34.2
+responses==0.26.3
+certifi==2026.10.23
+charset-normalizer==3.5.2
+idna==3.20
+xmltodict==1.0.4
+py-partiql-parser==0.6.3
+
+# Decode pass S0/S1 (T-006 + T-007): wheels checked with `pip install --dry-run --report --only-binary :all:` for win_amd64 and
+# manylinux x86_64 on Python 3.11 and 3.12 (notes N120 to N124). Pillow has its own pinned line, owned by the ground-truth
+# builder task, and is not repeated here. numpy 2.4.6 is the newest release with a wheel on all four pairs (2.5.x is 3.12 only).
+# No libvips line: pyvips-binary needs pyvips 3.x, which has no wheel, and pyvips 2.1.0 (the only wheel) cannot import beside it (N122).
+numpy==2.4.6
+pillow-heif==1.8.1
+opencv-python-headless==5.0.0.93
+
+# S4 (T-011): the dependency both faiss builds share (pure Python, docs/note/N135)
+packaging==26.3

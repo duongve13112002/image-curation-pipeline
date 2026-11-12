@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings, ModelSpec
-from curation.profile.enums import DEDUP_INDEX_METHODS, GPU_COMPUTE
+from curation.profile.enums import DEDUP_GPU_LAYOUTS, DEDUP_INDEX_METHODS, GPU_COMPUTE
 from curation.profile.sentinels import Sentinel
 
 from .errors import DedupConfigError
@@ -42,6 +42,7 @@ class DedupSettings:
     index_factory: str
     nprobe: int
     train_rows: int
+    gpu_layout: str | None  # replicate | shard; required (not None) when compute is gpu, unused on cpu
     recall_queries: int
     recall_seed: int
     max_resident_gb: float
@@ -122,6 +123,7 @@ class DedupSettings:
             index_factory=factory,
             nprobe=_int(index, f"{where}.index", "nprobe", 1),
             train_rows=_int(index, f"{where}.index", "train_rows", 1),
+            gpu_layout=_gpu_layout(index, f"{where}.index", required=compute == "gpu"),
             recall_queries=_int(probe, f"{where}.recall_probe", "queries", 0),
             recall_seed=_int(probe, f"{where}.recall_probe", "seed", -(2**63)),
             max_resident_gb=_positive(search, where, "max_resident_gb"),
@@ -164,6 +166,11 @@ class DedupSettings:
                 f"dedup.near_dup.sscd_cosine_min ({self.sscd_cosine_min}) is below the search envelope "
                 f"dedup.near_dup.start.sscd_cosine_min ({self.start_sscd_cosine_min})"
             )
+
+    @property
+    def vram_budget_gb(self) -> float:
+        """`runtime.vram_budget_gb`, per device (GiB)."""
+        return self.gpu_pass.vram_budget_gb
 
     @property
     def source_ids(self) -> tuple[str, ...]:
@@ -219,6 +226,18 @@ def _int(block: Mapping[str, Any], where: str, key: str, low: int) -> int:
     if not _is_int(value) or value < low:
         raise DedupConfigError(f"{where}.{key} must be an integer >= {low}, got {value!r}")
     return int(value)
+
+
+def _gpu_layout(block: Mapping[str, Any], where: str, *, required: bool) -> str | None:
+    """`gpu_layout` is optional in the profile and required when the index runs on GPUs; a present value is always checked."""
+    if "gpu_layout" not in block and not required:
+        return None
+    value = _get(block, where, "gpu_layout")
+    if value not in DEDUP_GPU_LAYOUTS:
+        raise DedupConfigError(
+            f"{where}.gpu_layout must be one of {', '.join(DEDUP_GPU_LAYOUTS)}, got {value!r}"
+        )
+    return str(value)
 
 
 def _positive(block: Mapping[str, Any], where: str, key: str) -> float:

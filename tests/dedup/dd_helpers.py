@@ -35,7 +35,7 @@ def dd_values(root: Path, **overrides: Any) -> dict[str, Any]:
             "exact_below_occurrences": 1000,
             "block_rows": 4,
             "hash_chunks": 8,
-            "index": {"factory": "IVF4,Flat", "nprobe": 4, "train_rows": 50},
+            "index": {"factory": "IVF4,Flat", "nprobe": 4, "train_rows": 50, "gpu_layout": "replicate"},
             "recall_probe": {"queries": 5, "seed": 1},
             "max_resident_gb": 1.0,
         },

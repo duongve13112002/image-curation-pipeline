@@ -67,11 +67,29 @@ def test_the_torch_engine_agrees_with_the_numpy_engine() -> None:
     assert (n_np == n_t).all()
 
 
-def test_a_gpu_compute_without_a_usable_cuda_device_is_refused_not_run_on_the_cpu(root: Path) -> None:
+def test_a_gpu_compute_without_a_usable_cuda_device_is_refused_not_run_on_the_cpu(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch", reason="torch is installed only in the GPU profile")
+    # TEST DOUBLE of the device query `_cuda_device` makes: the condition is created here, so the result does not depend on
+    # the machine's hardware (a GPU developer machine, CI and a GPU server all see "no CUDA device")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     corpus = random_corpus(10)
     settings = settings_of(root, **{"dedup.candidate_search.compute": "gpu"})
-    with pytest.raises(DedupConfigError, match="gpu but"):
-        make_exact_searcher(corpus, corpus.ok_nodes, settings)  # the test environment hides every GPU
+    with pytest.raises(DedupConfigError, match="no CUDA device"):
+        make_exact_searcher(corpus, corpus.ok_nodes, settings)
+
+
+def test_a_gpu_compute_with_a_cuda_device_builds_the_torch_engine_on_the_configured_id(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch", reason="torch is installed only in the GPU profile")
+    # the device query is doubled the other way, so the id mapping is proven without a GPU: construction allocates nothing
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    corpus = random_corpus(10)
+    settings = settings_of(root, **{"dedup.candidate_search.compute": "gpu", "runtime.gpus": [1, 0]})
+    searcher = make_exact_searcher(corpus, corpus.ok_nodes, settings)
+    assert searcher.name == "exact_torch_cuda" and searcher.device == "cuda:1"  # type: ignore[attr-defined]
 
 
 def test_the_faiss_index_returns_the_exact_neighbours_when_every_list_is_probed(root: Path) -> None:
@@ -111,8 +129,10 @@ def test_a_factory_without_nprobe_is_refused_because_the_setting_would_be_ignore
         make_searcher(corpus, corpus.ok_nodes, settings)
 
 
-def test_a_gpu_index_on_a_cpu_only_faiss_is_refused(root: Path) -> None:
-    pytest.importorskip("faiss", reason="faiss-cpu is not installed")
+def test_a_gpu_index_on_a_cpu_only_faiss_is_refused(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    faiss = pytest.importorskip("faiss", reason="faiss-cpu is not installed")
+    # the real faiss module with its device count doubled to 0: the test also holds on a machine with the GPU build
+    monkeypatch.setattr(faiss, "get_num_gpus", lambda: 0)
     corpus = random_corpus(20)
     settings = settings_of(
         root, **{"dedup.candidate_search.exact_below_occurrences": 0, "dedup.candidate_search.compute": "gpu"}

@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts (recounted 2026-11-12 from the 131 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 17, experiment 22. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11.
+Counts (recounted 2026-11-12 from the 131 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 17, experiment 22. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11. N155 and N156 (T-011b) were added after this recount and are not in these numbers.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -138,7 +138,9 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N132 | [What `topiq_nr` needs in the installed pyiqa 0.1.16](N132-pyiqa-0-1-16-topiq-nr-path.md) | source-verified, experiment | tasks/active/T-008-s2-gpu-pass.md |
 | N133 | [How a model file is fetched from the Hugging Face hub: URL, redirect, token, resume](N133-hub-file-download-protocol.md) | source-verified, assumption | src/curation/gpu_pass/fetch.py, modelstore.py |
 | N134 | [Multi-index hashing: exact Hamming-radius search (Norouzi, Punjani, Fleet)](N134-multi-index-hashing.md) | source-verified | src/curation/dedup/mih.py |
-| N135 | [What the installed faiss-cpu 1.16.0, numpy 2.4.6 and torch 2.14.0 do, as S4 uses them](N135-faiss-and-numpy-facts-for-s4.md) | experiment | src/curation/dedup/search.py, mih.py, requirements-cpu.txt |
+| N135 | [What the installed faiss-cpu 1.16.0, numpy 2.4.6 and torch 2.14.0 do, as S4 uses them](N135-faiss-and-numpy-facts-for-s4.md) | experiment | src/curation/dedup/search.py, mih.py, requirements-cpu.txt, requirements-base.txt |
 | N136 | [The SigLIP text tower in the installed transformers and the numeric facts S3 relies on](N136-siglip-text-tower-and-s3-numerics.md) | source-verified, experiment | src/curation/gpu_pass/adapters/siglip2_text.py, src/curation/concepts/, tests/concepts |
 | N137 | [What a platform accepts as a wait: Timer, Event.wait, socket.settimeout, a process join, time.sleep](N137-platform-limits-of-timers-sockets-and-waits.md) | experiment | src/curation/profile/waits.py, tests/profile/test_wait_limits.py |
 | N138 | [urllib3 2.8.0 releases the connection inside resp.read(); a closed pooled connection fails the next request](N138-urllib3-releases-the-connection-inside-the-read.md) | source-verified, experiment | src/curation/vlm/transport.py |
+| N155 | [Which faiss GPU builds exist per platform, and what installs into the project `.venv`](N155-faiss-gpu-distributions-per-platform.md) | documented, source-verified, experiment, assumption | requirements-base.txt, requirements-cpu.txt, requirements-gpu.txt, docs/dependencies-and-environments.md |
+| N156 | [The faiss 1.16.0 GPU index API that S4 relies on (library sources)](N156-faiss-gpu-index-api-v1-16-0.md) | source-verified, experiment | src/curation/dedup/search.py, src/curation/profile/rules.py |
