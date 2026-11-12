@@ -206,6 +206,160 @@ def test_vlm_transport_a_reused_open_connection_counts_as_connected(double: Doub
     assert err.kind == "read_timeout"
 
 
+class FireInCancel(ManualDeadline):
+    """TEST DOUBLE of `threading.Timer` for the check-then-act gap (T-012c item 2): the deadline fires inside
+    `cancel()`, which `post` calls after it has read the whole answer and checked `expired`, and before it gives the
+    connection back to the pool. That is the real timer's worst case, made certain instead of a race."""
+
+    def cancel(self) -> None:
+        assert self.fire is not None
+        self.fire()
+
+
+def test_vlm_transport_a_deadline_after_the_answer_was_read_returns_it_and_leaves_the_pooled_connection_untouched(
+    double: Double,
+) -> None:
+    """The timer fires between the expiry check and its cancel, when urllib3 has already put the connection (which
+    delivered a whole answer) back into the pool. The answer is good, so it is returned (the call is counted and paid),
+    and the timer must not touch the pooled connection: closed under the pool, it would make the next request on it fail
+    as `connection` (`poll` on a closed descriptor)."""
+    double.script.extend([Reply(200, {"n": 1}), Reply(200, {"n": 2}), Reply(200, {"n": 3})])
+    t = Transport(max_connections=1, timer=FireInCancel())
+    try:
+        answers = [
+            post(t, double.url).body for _ in range(3)
+        ]  # each one is late-fired; none may poison the next
+    finally:
+        t.close()
+    assert answers == [b'{"n": 1}', b'{"n": 2}', b'{"n": 3}']
+    assert double.count == 3
+    # urllib3 had pooled the connection when the timer fired, so the timer must not have touched it: the double's
+    # one handler thread per connection saw all three requests (a closed-and-replaced connection would show two)
+    assert len({r.thread for r in double.received}) == 1
+
+
+@pytest.mark.parametrize("fires", ["after the hand-back", "before the hand-back"])
+def test_vlm_transport_the_deadline_firing_at_the_hand_back_decides_the_answer_without_a_clock(
+    double: Double, monkeypatch: pytest.MonkeyPatch, fires: str
+) -> None:
+    """The two orders of the race on the hand-back, each made certain by firing at that exact point (no sleep, no
+    timer thread). urllib3 hands the connection back inside `read()` once the body is complete.
+
+    After it: the deadline cut nothing, so the answer stands and the connection stays usable (Opus F2).
+    Before it: the read may have been cut, so the request ends as `read_timeout`, and the connection is closed cleanly
+    so the next request reconnects."""
+    manual = ManualDeadline()
+    real_hand_back = transport_module._hand_back  # noqa: SLF001
+
+    def hand_back_and_fire(conn: Any) -> None:
+        if fires == "before the hand-back":
+            assert manual.fire is not None
+            manual.fire()
+        real_hand_back(conn)
+        if fires == "after the hand-back":
+            assert manual.fire is not None
+            manual.fire()
+
+    monkeypatch.setattr(transport_module, "_hand_back", hand_back_and_fire)
+    double.script.extend([Reply(200, {"n": 1}), Reply(200, {"n": 2})])
+    t = Transport(max_connections=1, timer=manual)
+    try:
+        if fires == "after the hand-back":
+            first = post(t, double.url)
+            assert first.status == 200 and first.body == b'{"n": 1}'
+        else:
+            with pytest.raises(TransportError) as err:
+                post(t, double.url)
+            assert err.value.kind == "read_timeout"
+        monkeypatch.setattr(transport_module, "_hand_back", real_hand_back)
+        again = post(t, double.url)  # the pooled connection is usable (or was closed cleanly and reconnects)
+        assert again.status == 200
+    finally:
+        t.close()
+    assert double.count == 2
+    if fires == "after the hand-back":
+        assert (
+            len({r.thread for r in double.received}) == 1
+        )  # the same connection served both: it was never closed
+
+
+class FakeConnection:
+    """TEST DOUBLE of a pooled connection: what `_put_conn` and the watch touch, with no socket or handshake."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock: socket.socket | None = sock
+        self.deadline_watch: Any = None
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    "pool_class", [transport_module._WatchedPool, transport_module._WatchedTlsPool], ids=["http", "https"]
+)
+def test_vlm_transport_both_pool_classes_let_the_watch_go_when_they_take_a_connection_back(
+    pool_class: Any,
+) -> None:
+    """Opus F4: the plain and the TLS pool each override `_put_conn`; a mutant that drops one override left the TLS
+    connection to a late timer and no test noticed. Each class must let the watch go before pooling the connection."""
+    a, b = socket.socketpair()
+    pool = pool_class("localhost", port=1, maxsize=1)  # nothing connects: the pool is only a queue here
+    try:
+        pool._get_conn()  # noqa: SLF001 - takes the pool's one slot, so the put below is a real return
+        conn = FakeConnection(a)
+        watch = transport_module._Deadline()  # noqa: SLF001
+        conn.deadline_watch = watch
+        watch.hold(conn)
+        pool._put_conn(conn)  # noqa: SLF001
+        assert conn.deadline_watch is None and watch.conn is None and watch.released_clean
+        watch.fire()  # a late timer
+        assert a.fileno() != -1 and not conn.closed  # the pooled connection was not touched
+    finally:
+        pool.close()
+        a.close()
+        b.close()
+
+
+def test_vlm_transport_a_timer_touches_a_connection_only_while_the_request_holds_it() -> None:
+    """The ownership rule behind the test above, at the unit level: after `let_go` a fired deadline leaves the socket
+    alone (another request may be using the pooled connection); a deadline that fired first leaves a socket that
+    `let_go` turns into a properly closed connection, and says so (`released_clean`)."""
+
+    class Conn:
+        def __init__(self, sock: socket.socket) -> None:
+            self.sock: socket.socket | None = sock
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            self.sock = None
+
+    a, b = socket.socketpair()
+    c, d = socket.socketpair()
+    try:
+        released = Conn(a)
+        watch = transport_module._Deadline()  # noqa: SLF001
+        watch.hold(released)
+        watch.let_go(released)
+        assert watch.released_clean  # let go before any deadline: the whole answer was read
+        watch.fire()  # a late timer: the connection is not this request's any more
+        assert watch.expired.is_set() and a.fileno() != -1 and not released.closed
+        assert watch.released_clean  # a later fire does not rewrite what happened at the hand-back
+
+        held = Conn(c)
+        other = transport_module._Deadline()  # noqa: SLF001
+        other.hold(held)
+        other.fire()  # the deadline passed while the request still held the connection
+        assert c.fileno() == -1 and not held.closed
+        other.let_go(held)  # handing it back finishes the close, so the pool never keeps a dead descriptor
+        assert held.closed and held.sock is None
+        assert not other.released_clean  # the deadline came first: the read may have been cut
+    finally:
+        for s in (a, b, c, d):
+            s.close()
+
+
 def test_vlm_transport_firing_the_deadline_never_rewrites_the_phase_reached() -> None:
     """N-1: `fire` used to set `connected` from the socket it found. When urllib3 had already dropped the socket
     (its own read timeout first) that wrote `connected = False` and a read was labelled `connect`."""

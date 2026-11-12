@@ -4,6 +4,7 @@ out-of-range value is refused with its dotted key (Configuration audit rows: ove
 from __future__ import annotations
 
 import copy
+import math
 import threading
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ import pytest
 
 from curation.profile.sentinels import Sentinel
 from curation.vlm import VlmConfigError, VlmSettings
+from curation.vlm.transport import READ_BACKSTOP_FACTOR
+from profile_helpers import largest_socket_timeout_s
 from vlm_helpers import dict_config, make_settings
 
 
@@ -260,6 +263,10 @@ def test_vlm_settings_a_retry_after_floor_no_sleep_can_take_is_refused_at_load(
         (1e300, 4, False),
         (1e12, 4, False),  # refused on Windows and Linux alike
         (1.0, 10**400, False),  # an integer too large for a float: refused, not an OverflowError
+        # the `+ 1` of `pause_s * (max_tries + 1)` (T-012c item 5): five factors, not four, so 4.5 and 5.5 fall
+        # on either side of the bound only when the settle wait counts the extra pause
+        (threading.TIMEOUT_MAX / 5.5, 4, True),
+        (threading.TIMEOUT_MAX / 4.5, 4, False),
     ],
 )
 def test_vlm_settings_a_settle_wait_no_sleep_can_take_is_refused_at_load(
@@ -274,6 +281,37 @@ def test_vlm_settings_a_settle_wait_no_sleep_can_take_is_refused_at_load(
     else:
         with pytest.raises(VlmConfigError, match=r"admission: pause_s .*settle wait no sleep can take"):
             build(cfg, root)
+
+
+def test_vlm_settings_the_jitter_is_a_closed_fraction_both_ends_load_and_the_next_float_is_refused(
+    root: Path,
+) -> None:
+    """Class sweep of T-012c (every load-time check against a row that pins its boundary): `jitter` had refusals at 1.5
+    and -0.1 only, so `value > 1` could have become `>= 1` unnoticed."""
+    cfg = dict_config(root)
+    for ok in (0.0, 1.0):
+        assert (
+            build(copy.deepcopy(cfg).set("vlm.backends.main.retries.jitter", ok), root)
+            .backends["main"]
+            .jitter
+            == ok
+        )
+    for bad in (math.nextafter(1.0, 2.0), -math.ulp(0.0)):
+        with pytest.raises(VlmConfigError, match=r"retries\.jitter"):
+            build(copy.deepcopy(cfg).set("vlm.backends.main.retries.jitter", bad), root)
+
+
+def test_vlm_settings_a_request_timeout_the_platform_cannot_take_is_refused_at_load(root: Path) -> None:
+    """T-012c item 1: `timeout_s` reaches `threading.Timer(timeout_s)` and urllib3's connect and read timeouts
+    (`READ_BACKSTOP_FACTOR * timeout_s`), the last two through `socket.settimeout`. The boundary is what the platform
+    takes (the tighter of the timer bound and half the socket limit; on Windows the socket limit, N137), found with
+    the platform's own calls, so the rows hold on every platform. Both sides of it, and the extremes."""
+    limit = min(threading.TIMEOUT_MAX, largest_socket_timeout_s() / READ_BACKSTOP_FACTOR)
+    cfg = dict_config(root)
+    assert build(cfg.set("vlm.backends.main.timeout_s", limit), root).backends["main"].timeout_s == limit
+    for value in (math.nextafter(limit, math.inf), threading.TIMEOUT_MAX * 1.01, 1e12, 1e300):
+        with pytest.raises(VlmConfigError, match=r"vlm\.backends\.main\.timeout_s: .*can take"):
+            build(copy.deepcopy(cfg).set("vlm.backends.main.timeout_s", value), root)
 
 
 def test_vlm_settings_cloud_backend_rules(root: Path) -> None:

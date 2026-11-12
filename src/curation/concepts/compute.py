@@ -4,6 +4,7 @@ committed through the storage layer (state file last) and a finished one is skip
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from .tables import (
     FILE_KEYWORD_STATS,
     FILE_SCORES,
     FILE_TEXT,
+    FILE_TEXT_META,
     KEYWORD_SCORES_SCHEMA,
     KEYWORD_STATS_SCHEMA,
     SCORES_SCHEMA,
@@ -133,11 +135,14 @@ def run_text_task(
     stage_hash: str,
     rows: Sequence[QueryRow],
     adapter: TextEncoder,
+    compute: str,
     peak_mb: Callable[[], float | None] | None = None,
     budget_mb: float | None = None,
 ) -> TaskResult:
     """Encode and commit the concept texts. `budget_mb` (GPU runs only) is checked against the measured peak BEFORE the
-    commit, as S2 does: an over-budget encoding is never committed, so a rerun cannot accept it silently."""
+    commit, as S2 does: an over-budget encoding is never committed, so a rerun cannot accept it silently. The peak is
+    recorded with the shard in `concept_text_meta.json` (`peak_vram_mb`, as S2 does in `gpu_meta.json`; `compute` says
+    why it is null on a CPU run; `texts` is the rows encoded), committed in the same attempt as the vectors."""
     result = TaskResult(shard, "text")
     if store.resume_check(STAGE_TEXT, shard, stage_hash, digest).done:
         result.skipped = True
@@ -153,8 +158,11 @@ def run_text_task(
         )
     result.peak_vram_mb = peak
     table = text_shard_tables(rows, vectors, truncated, settings.text.model_ref, stage_hash)
+    meta = json.dumps(
+        {"compute": compute, "peak_vram_mb": peak, "texts": len(rows)}, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     result.attempt_id, result.sweep_note = commit_shard(
-        store, STAGE_TEXT, shard, stage_hash, digest, {FILE_TEXT: table}
+        store, STAGE_TEXT, shard, stage_hash, digest, {FILE_TEXT: table}, {FILE_TEXT_META: meta}
     )
     result.statuses["encoded"] = len(rows)
     return result

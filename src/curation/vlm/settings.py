@@ -18,8 +18,10 @@ from urllib.parse import urlsplit
 from PIL import Image
 
 from curation.profile.sentinels import SENTINEL_HINTS, Sentinel
+from curation.profile.waits import wait_problem
 
 from .errors import VlmConfigError
+from .transport import READ_BACKSTOP_FACTOR
 
 PROVIDERS = ("openai_compatible", "anthropic", "gemini")
 DIALECTS = ("llama_server", "vllm", "openai_generic")
@@ -396,7 +398,19 @@ def _backend(config: Any, name: str) -> BackendSettings:
     )
     _check_longest_wait(backend, f"{base}.retries")
     _check_settle_wait(backend, f"{base}.admission")
+    _check_request_timeout(backend, f"{base}.timeout_s")
     return backend
+
+
+def _check_request_timeout(backend: BackendSettings, path: str) -> None:
+    """`timeout_s` reaches three platform calls (`Transport.post`): `threading.Timer(timeout_s)`, urllib3's connect
+    timeout (`timeout_s`) and its read backstop (`READ_BACKSTOP_FACTOR * timeout_s`), the last two through
+    `socket.settimeout`. A value any of them refuses must not load: a `Timer` that overflows dies silently, so the
+    request would have no total deadline. The same validator checks every other key of the profile
+    (`profile/waits.py`, N137)."""
+    problem = wait_problem(backend.timeout_s, socket_factor=READ_BACKSTOP_FACTOR)
+    if problem is not None:
+        raise VlmConfigError(f"{path}: {problem}")
 
 
 def _check_settle_wait(backend: BackendSettings, path: str) -> None:
@@ -406,7 +420,7 @@ def _check_settle_wait(backend: BackendSettings, path: str) -> None:
         settle = backend.admission_pause_s * (backend.admission_max_tries + 1)
     except OverflowError:  # a huge integer `max_tries`
         settle = math.inf
-    if not settle <= threading.TIMEOUT_MAX:
+    if wait_problem(settle) is not None:
         raise VlmConfigError(
             f"{path}: pause_s {backend.admission_pause_s:g} with max_tries {backend.admission_max_tries} gives a "
             f"settle wait no sleep can take (limit {threading.TIMEOUT_MAX:g} s on this platform)"
@@ -426,7 +440,7 @@ def _check_longest_wait(backend: BackendSettings, path: str) -> None:
     except OverflowError:
         backoff = math.inf
     longest = max(backoff, backend.max_retry_after_s) * 2
-    if not longest <= threading.TIMEOUT_MAX:
+    if wait_problem(longest) is not None:
         raise VlmConfigError(
             f"{path}: backoff_s {backend.backoff_s:g} with backoff_shape {backend.backoff_shape!r}, max "
             f"{backend.retries_max} and max_retry_after_s {backend.max_retry_after_s:g} give a wait no sleep can "

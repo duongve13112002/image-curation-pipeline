@@ -1769,6 +1769,10 @@
       "rule": "model_store.download.claim.wait_timeout_s exceeds claim.stale_s + claim.poll_s (else a dead owner's claim could never be taken over)"
     },
     {
+      "id": "wait_limits",
+      "rule": "every time-valued key that reaches a platform wait (sleep, event wait, join, subprocess wait, timer, socket timeout) is a duration this platform can wait, and so is the longest wait of a retry chain (waits.WAIT_KEYS lists every key)"
+    },
+    {
       "id": "output_dim_for_embeddings",
       "rule": "models.<id>.output_dim is present exactly for the adapters that write a vector (siglip2_vision, torchscript_descriptor)"
     },
