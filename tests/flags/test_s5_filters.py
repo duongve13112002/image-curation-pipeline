@@ -13,10 +13,10 @@ import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from s5_helpers import NSFW_LABELS, S5Image, cid, s5_inputs, s5_settings, s5_unfitted_settings
 
 from curation.flags import FlagsInputError, FlagsSettings, ScoreColumn
 from curation.flags.filters import FlagsResult, compute_flags, lowest_fraction
+from s5_helpers import NSFW_LABELS, S5Image, cid, s5_inputs, s5_settings, s5_unfitted_settings
 
 
 def run(settings: FlagsSettings, images: list[S5Image], **kw: Any) -> FlagsResult:
@@ -161,9 +161,12 @@ def test_s5_compression_flags_the_lowest_bytes_per_pixel(root: Path) -> None:
     assert sorted(k[0] for k in got) == ["i0", "i1"]
     assert got[("i0", "over_compressed")] == ("compression", "bytes_per_pixel", "flag", 0.1)
     s = s5_settings(
-        root, **{"filters.compression.actions.over_compressed": "review", "filters.compression.threshold": 0}
+        root,
+        **{"filters.compression.actions.over_compressed": "review", "filters.compression.threshold": 0.05},
     )
-    assert run(only(s, "compression"), images).rows == []  # a share of 0 flags nothing
+    assert (
+        run(only(s, "compression"), images).rows == []
+    )  # 0.05 of 8 images is less than one: nothing flagged
 
 
 # ---- watermark ---------------------------------------------------------------------------------------------------------------
@@ -203,7 +206,8 @@ def test_s5_watermark_three_ordered_levels_each_image_gets_exactly_the_highest_i
 
 
 @given(
-    st.lists(st.floats(0, 1, allow_nan=False), min_size=3, max_size=3, unique=True).map(sorted),
+    # the lowest cut point is above 0 (a cut of 0 flags every scored image and the profile refuses it)
+    st.lists(st.floats(0, 1, exclude_min=True), min_size=3, max_size=3, unique=True).map(sorted),
     st.lists(st.one_of(st.none(), st.floats(0, 1, allow_nan=False)), min_size=1, max_size=8),
 )
 def test_s5_property_the_watermark_level_is_the_highest_cut_point_the_score_reaches(
@@ -265,6 +269,13 @@ def test_s5_nsfw_rejects_when_the_profile_does_not_require_a_second_model_or_a_s
     x.scores["nsfw_second"] = ScoreColumn(np.array([3]), np.array([1.0]), [None], "repo/other@rev:0")
     both = compute_flags(only(s5_settings(root), "nsfw"), x)
     assert next(r for r in both.rows if r.flag == "nsfw_explicit").action == "reject"
+    # the second model scored another image (node 2, `medium`), not the explicit one (node 3): that image has
+    # one model only, so it stays `review` even though two models exist in the run
+    x = s5_inputs(images)
+    x.scores["nsfw_second"] = ScoreColumn(np.array([2]), np.array([1.0]), [None], "repo/other@rev:0")
+    other = compute_flags(only(s5_settings(root), "nsfw"), x)
+    assert next(r for r in other.rows if r.flag == "nsfw_explicit").action == "review"
+    assert next(o for o in other.outcomes if o.name == "nsfw").notes["capped_to_review"] == 1
 
 
 def test_s5_nsfw_a_label_mapped_to_review_uses_the_uncertain_action(root: Path) -> None:
@@ -407,6 +418,26 @@ def test_s5_possible_dup_follows_the_band_and_the_action_of_the_profile(root: Pa
     )
     rows = [r for r in run(s, images, clusters=clusters, edges=edges).rows if r.flag == "possible_dup"]
     assert [(r.action, r.level) for r in rows] == [("review", "phash")] * 2
+
+
+def test_s5_possible_dup_a_value_on_either_bound_is_inside_the_band(root: Path) -> None:
+    """Both bounds are inclusive ("within" and "reaches"); 0.75 is exact in float32, so the stored cosine equals the
+    profile value."""
+    images = dup_images()
+    clusters = {n: n for n in "ABCDE"}
+    s = s5_settings(root, **{"dedup.possible_dup_band": {"phash_hamming_max": 3, "sscd_cosine_min": 0.75}})
+    on_cos = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 40, 0.75)])
+    assert [(r.level, r.signal_value) for r in on_cos.rows if r.flag == "possible_dup"] == [
+        ("sscd", 0.75)
+    ] * 2
+    below = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 40, 0.5)])
+    assert [r for r in below.rows if r.flag == "possible_dup"] == []
+    on_hash = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 3, 0.1)])
+    assert [(r.level, r.signal_value) for r in on_hash.rows if r.flag == "possible_dup"] == [
+        ("phash", 3.0)
+    ] * 2
+    past = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 4, 0.1)])
+    assert [r for r in past.rows if r.flag == "possible_dup"] == []
 
 
 def test_s5_possible_dup_is_not_run_while_s4_has_no_clusters(root: Path) -> None:

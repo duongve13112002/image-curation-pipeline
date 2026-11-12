@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings
-from curation.profile.enums import ACTIONS
+from curation.profile.enums import ACTIONS, NSFW_LEVEL_TARGETS
 from curation.profile.sentinels import Sentinel
 
 from .errors import FlagsConfigError
@@ -21,7 +21,7 @@ from .errors import FlagsConfigError
 # protocol-bound: the vocabularies of the profile schema (`profile/model.py`); the profile loader refuses anything else,
 # the checks below repeat that because a caller can build the values directly.
 REPRESENTATIVE_KEYS = ("folder_mode_first", "not_rejected", "resolution", "iqa", "file_bytes")
-LEVEL_TARGETS = ("none", "nsfw_suggestive", "nsfw_explicit", "review")  # values of `filters.nsfw.level_map`
+LEVEL_TARGETS = NSFW_LEVEL_TARGETS  # values of `filters.nsfw.level_map`
 BLUR_SIGNALS = ("lap_fixed", "iqa")
 SOURCE_MODES = ("folder", "free_style")
 POSSIBLE_ACTIONS = (
@@ -32,14 +32,18 @@ UNCERTAIN_ACTIONS = ("flag", "review")
 
 # kind of every fitted key of a filter; `actions` are the flag names the filter may write
 _KINDS: dict[str, tuple[dict[str, str], tuple[str, ...]]] = {
-    "min_side": ({"flag_below": "int1"}, ("low_quality",)),
-    "aspect": ({"flag_above": "positive"}, ("low_quality",)),
+    "min_side": ({"flag_below": "int2"}, ("low_quality",)),  # a side is >= 1 px: a cut of 1 flags nothing
+    "aspect": (
+        {"flag_above": "ratio"},
+        ("low_quality",),
+    ),  # long over short side is >= 1: a lower cut flags all
     "file_bytes": ({"flag_below": "int1"}, ("low_quality",)),
-    "blur": ({"threshold": "fraction"}, ("blur",)),
-    "compression": ({"threshold": "fraction"}, ("over_compressed",)),
+    "blur": ({"threshold": "share"}, ("blur",)),  # 0 flags nothing and 1 every image: use `enabled`
+    "compression": ({"threshold": "share"}, ("over_compressed",)),
     "aesthetic": ({}, ()),
     "watermark": (
-        {"slight_min": "unit", "medium_min": "unit", "obvious_min": "unit"},
+        # a cut of 0 on the lowest level would flag every scored image
+        {"slight_min": "unit_above_0", "medium_min": "unit", "obvious_min": "unit"},
         ("watermark_slight", "watermark_medium", "watermark_obvious"),
     ),
     "text_heavy": ({"threshold": "number"}, ("text_heavy", "screenshot_document")),
@@ -174,8 +178,8 @@ def _band(dedup: Mapping[str, Any]) -> PossibleBand | None:
     if not _is_int(ham) or ham < 0:
         raise FlagsConfigError(f"{where}.phash_hamming_max must be an integer >= 0, got {ham!r}")
     cos = _get(raw, where, "sscd_cosine_min")
-    if not _is_number(cos) or not -1 <= cos <= 1:
-        raise FlagsConfigError(f"{where}.sscd_cosine_min must be a number in [-1, 1], got {cos!r}")
+    if not _is_number(cos) or not -1 < cos <= 1:  # -1 would put every possible edge in the band
+        raise FlagsConfigError(f"{where}.sscd_cosine_min must be a number in (-1, 1], got {cos!r}")
     return PossibleBand(int(ham), float(cos))
 
 
@@ -257,17 +261,22 @@ def _threshold(block: Mapping[str, Any], where: str, key: str, kind: str) -> Any
         return None
     if value is None or isinstance(value, Sentinel):
         raise FlagsConfigError(f"{where} must not be {'null' if value is None else value.name!r}")
-    if kind == "int1":
-        if not _is_int(value) or value < 1:
-            raise FlagsConfigError(f"{where} must be an integer >= 1, got {value!r}")
+    if kind in ("int1", "int2"):
+        least = int(kind[3:])
+        if not _is_int(value) or value < least:
+            raise FlagsConfigError(f"{where} must be an integer >= {least}, got {value!r}")
         return int(value)
-    if kind == "positive":
-        if not _is_number(value) or value <= 0:
-            raise FlagsConfigError(f"{where} must be a number > 0, got {value!r}")
+    if kind == "ratio":  # long side over short side
+        if not _is_number(value) or value < 1:
+            raise FlagsConfigError(f"{where} must be a number >= 1, got {value!r}")
         return float(value)
-    if kind == "fraction":
-        if not _is_number(value) or not 0 <= value <= 1:
-            raise FlagsConfigError(f"{where} must be a number in [0, 1], got {value!r}")
+    if kind == "share":  # of the run's own scores: 0 and 1 are vacuous
+        if not _is_number(value) or not 0 < value < 1:
+            raise FlagsConfigError(f"{where} must be a number strictly between 0 and 1, got {value!r}")
+        return float(value)
+    if kind == "unit_above_0":
+        if not _is_number(value) or not 0 < value <= 1:
+            raise FlagsConfigError(f"{where} must be a number in (0, 1], got {value!r}")
         return float(value)
     if kind == "number":
         if not _is_number(value):

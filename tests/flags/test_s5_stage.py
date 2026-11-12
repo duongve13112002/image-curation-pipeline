@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from s5_helpers import UNFITTED, S5Image, S5Memory, s5_inputs, s5_settings, s5_store, s5_unfitted_settings
 
 from curation.flags import FlagsStale, S5Summary, flags_hash, rep_hash, run_dedup_rep, run_flags, run_s5
 from curation.flags.tables import (
@@ -22,6 +21,7 @@ from curation.flags.tables import (
     REP_STAGE,
 )
 from curation.storage import Storage, shard_id_for
+from s5_helpers import UNFITTED, S5Image, S5Memory, s5_inputs, s5_settings, s5_store, s5_unfitted_settings
 
 
 def state_of(store: Storage, stage: str) -> Any:

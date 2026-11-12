@@ -839,7 +839,7 @@
               "required": ["phash_hamming_max", "sscd_cosine_min"],
               "properties": {
                 "phash_hamming_max": {"type": "integer", "minimum": 0},
-                "sscd_cosine_min": {"type": "number", "minimum": -1, "maximum": 1}
+                "sscd_cosine_min": {"type": "number", "exclusiveMinimum": -1, "maximum": 1}
               }
             },
             {"enum": ["fit_from_audit"]}
@@ -879,7 +879,7 @@
           "required": ["enabled", "flag_below", "start", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
-            "flag_below": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_gt"]}]},
+            "flag_below": {"anyOf": [{"type": "integer", "minimum": 2}, {"enum": ["fit_from_gt"]}]},
             "start": {"type": "integer", "minimum": 1},
             "actions": {
               "type": "object",
@@ -895,7 +895,7 @@
           "required": ["enabled", "flag_above", "start", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
-            "flag_above": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["fit_from_gt"]}]},
+            "flag_above": {"anyOf": [{"type": "number", "minimum": 1}, {"enum": ["fit_from_gt"]}]},
             "start": {"type": "number", "exclusiveMinimum": 0},
             "actions": {
               "type": "object",
@@ -928,7 +928,9 @@
           "properties": {
             "enabled": {"type": "boolean"},
             "signals": {"type": "array", "items": {"enum": ["lap_fixed", "iqa"]}, "minItems": 1, "uniqueItems": true},
-            "threshold": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "threshold": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}, {"enum": ["fit_from_gt"]}]
+            },
             "actions": {
               "type": "object",
               "additionalProperties": false,
@@ -943,7 +945,9 @@
           "required": ["enabled", "threshold", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
-            "threshold": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "threshold": {
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}, {"enum": ["fit_from_gt"]}]
+            },
             "actions": {
               "type": "object",
               "additionalProperties": false,
@@ -964,7 +968,7 @@
           "required": ["enabled", "slight_min", "medium_min", "obvious_min", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
-            "slight_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "slight_min": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "medium_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "obvious_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "actions": {
@@ -1003,7 +1007,17 @@
           "required": ["enabled", "level_map", "uncertain", "reject_requires_two_models", "actions"],
           "properties": {
             "enabled": {"type": "boolean"},
-            "level_map": {"anyOf": [{}, {"enum": ["fit_from_gt"]}]},
+            "level_map": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
+                  "additionalProperties": {"enum": ["none", "nsfw_suggestive", "nsfw_explicit", "review"]},
+                  "minProperties": 1
+                },
+                {"enum": ["fit_from_gt"]}
+              ]
+            },
             "uncertain": {"enum": ["flag", "review"]},
             "reject_requires_two_models": {"type": "boolean"},
             "actions": {
@@ -1809,7 +1823,10 @@
       "id": "router_bands",
       "rule": "router.absent_p_max is below router.present_p_min (the bands must not overlap)"
     },
-    {"id": "hamming_within_bits", "rule": "dedup.near_dup hamming values do not exceed features.phash_bits"},
+    {
+      "id": "hamming_within_bits",
+      "rule": "dedup.near_dup hamming values do not exceed features.phash_bits; dedup.possible_dup_band stays below it"
+    },
     {
       "id": "dedup_envelope",
       "rule": "dedup.near_dup thresholds lie inside the search envelope dedup.near_dup.start (a pair outside it is never searched)"

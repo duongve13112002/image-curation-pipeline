@@ -178,7 +178,12 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
     labels: tuple[str, ...] | None = None
     rows: list[FlagRow] = []
     notes = {"capped_to_review": 0, "uncertain": 0}
-    two_models = len(models) >= 2
+    # models that scored each image: an image seen by one model only never reaches `reject` (R-001), even when
+    # another model scored other images. Whether a second model also agrees on the level is decided where its
+    # output is mapped (the later NudeNet head); here only the presence of an independent score counts.
+    scored_by = np.zeros(len(x.content_ids), dtype=np.int64)
+    for signal in models:
+        scored_by[x.scores[signal].node] += 1
     for node, value, extra in zip(col.node.tolist(), col.value.tolist(), col.extra, strict=True):
         got, probs = _labels_and_probs(extra, x.content_ids[node])
         if labels is None:
@@ -206,7 +211,7 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
             target == "nsfw_explicit"
             and action == "reject"
             and f.reject_requires_two_models
-            and not two_models
+            and scored_by[node] < 2
         ):
             action = "review"  # one model never rejects alone (R-001)
             notes["capped_to_review"] += 1

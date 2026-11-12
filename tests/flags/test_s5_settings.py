@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from s5_helpers import FIT, UNFITTED, s5_settings, s5_unfitted_settings, s5_values, s5_without
 
 from curation.flags import FlagsConfigError, FlagsSettings, PossibleBand
 from curation.profile.sentinels import Sentinel
+from s5_helpers import FIT, UNFITTED, s5_settings, s5_unfitted_settings, s5_values, s5_without
 
 
 def test_s5_the_fitted_profile_parses_into_typed_settings(root: Path) -> None:
@@ -41,7 +41,9 @@ OVERRIDES: list[tuple[str, Any, Any]] = [
     ("filters.file_bytes.flag_below", 7, lambda s: s.filters["file_bytes"].thresholds["flag_below"] == 7),
     ("filters.blur.threshold", 0.5, lambda s: s.filters["blur"].thresholds["threshold"] == 0.5),
     ("filters.blur.signals", ["iqa"], lambda s: s.filters["blur"].signals == ("iqa",)),
-    ("filters.compression.threshold", 1, lambda s: s.filters["compression"].thresholds["threshold"] == 1.0),
+    ("filters.compression.threshold", 0.9, lambda s: s.filters["compression"].thresholds["threshold"] == 0.9),
+    ("filters.aspect.flag_above", 1, lambda s: s.filters["aspect"].thresholds["flag_above"] == 1.0),
+    ("filters.min_side.flag_below", 2, lambda s: s.filters["min_side"].thresholds["flag_below"] == 2),
     (
         "filters.watermark.slight_min",
         0.1,
@@ -161,20 +163,45 @@ def test_s5_a_non_default_value_reaches_the_settings(root: Path, key: str, value
 
 
 REFUSALS: list[tuple[str, Any, str]] = [
-    ("filters.min_side.flag_below", 0, "filters.min_side.flag_below must be an integer >= 1"),
+    ("filters.min_side.flag_below", 0, "filters.min_side.flag_below must be an integer >= 2"),
+    (
+        "filters.min_side.flag_below",
+        1,
+        "filters.min_side.flag_below must be an integer >= 2",
+    ),  # flags nothing
     ("filters.min_side.flag_below", 2.5, "filters.min_side.flag_below must be an integer"),
     ("filters.min_side.flag_below", True, "filters.min_side.flag_below must be an integer"),
-    ("filters.aspect.flag_above", 0, "filters.aspect.flag_above must be a number > 0"),
+    ("filters.aspect.flag_above", 0, "filters.aspect.flag_above must be a number >= 1"),
+    (
+        "filters.aspect.flag_above",
+        0.5,
+        "filters.aspect.flag_above must be a number >= 1",
+    ),  # flags every image
+    ("filters.aspect.flag_above", 0.999, "filters.aspect.flag_above must be a number >= 1"),
+    ("filters.aspect.flag_above", float("nan"), "filters.aspect.flag_above must be a number >= 1"),
     ("filters.file_bytes.flag_below", -1, "filters.file_bytes.flag_below must be an integer >= 1"),
-    ("filters.blur.threshold", 1.5, "filters.blur.threshold must be a number in [0, 1]"),
-    ("filters.blur.threshold", "high", "filters.blur.threshold must be a number in [0, 1]"),
-    ("filters.blur.threshold", float("nan"), "filters.blur.threshold must be a number in [0, 1]"),
+    ("filters.blur.threshold", 1.5, "filters.blur.threshold must be a number strictly between 0 and 1"),
+    ("filters.blur.threshold", "high", "filters.blur.threshold must be a number strictly between 0 and 1"),
+    ("filters.blur.threshold", float("nan"), "filters.blur.threshold must be a number strictly between"),
+    ("filters.blur.threshold", 0, "filters.blur.threshold must be a number strictly between 0 and 1"),
+    ("filters.blur.threshold", 1, "filters.blur.threshold must be a number strictly between 0 and 1"),
+    ("filters.compression.threshold", 0, "filters.compression.threshold must be a number strictly between"),
+    ("filters.compression.threshold", 1.0, "filters.compression.threshold must be a number strictly between"),
     ("filters.blur.signals", [], "filters.blur.signals must be a non-empty list"),
     ("filters.blur.signals", ["iqa", "iqa"], "filters.blur.signals must be a non-empty list"),
     ("filters.blur.signals", ["sharpness"], "filters.blur.signals must be a non-empty list"),
-    ("filters.compression.threshold", -0.1, "filters.compression.threshold must be a number in [0, 1]"),
+    (
+        "filters.compression.threshold",
+        -0.1,
+        "filters.compression.threshold must be a number strictly between",
+    ),
     ("filters.watermark.obvious_min", 1.5, "filters.watermark.obvious_min must be a number in [0, 1]"),
-    ("filters.watermark.slight_min", -0.1, "filters.watermark.slight_min must be a number in [0, 1]"),
+    ("filters.watermark.slight_min", -0.1, "filters.watermark.slight_min must be a number in (0, 1]"),
+    (
+        "filters.watermark.slight_min",
+        0,
+        "filters.watermark.slight_min must be a number in (0, 1]",
+    ),  # flags all
     ("filters.watermark.medium_min", "high", "filters.watermark.medium_min must be a number in [0, 1]"),
     ("filters.watermark.medium_min", float("nan"), "filters.watermark.medium_min must be a number in [0, 1]"),
     # the levels are ordered strictly: slight < medium < obvious
@@ -212,7 +239,12 @@ REFUSALS: list[tuple[str, Any, str]] = [
     (
         "dedup.possible_dup_band",
         {"phash_hamming_max": 3, "sscd_cosine_min": 1.5},
-        "dedup.possible_dup_band.sscd_cosine_min must be a number in [-1, 1]",
+        "dedup.possible_dup_band.sscd_cosine_min must be a number in (-1, 1]",
+    ),
+    (
+        "dedup.possible_dup_band",
+        {"phash_hamming_max": 3, "sscd_cosine_min": -1},
+        "dedup.possible_dup_band.sscd_cosine_min must be a number in (-1, 1]",  # every possible edge
     ),
     (
         "dedup.possible_dup_band",

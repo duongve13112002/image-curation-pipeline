@@ -12,7 +12,6 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
-from s5_helpers import s5_settings, s5_store
 
 from curation.decode import DecodeSettings, read_current_rows
 from curation.dedup.tables import CLUSTERS_FILE, CLUSTERS_SCHEMA, CLUSTERS_STAGE, EDGES_FILE, EDGES_SCHEMA
@@ -22,6 +21,7 @@ from curation.gpu_pass import GpuPassSettings
 from curation.storage import Storage, shard_id_for
 from gp_doubles import FaultPlan
 from gp_helpers import gp_values, run_pass
+from s5_helpers import s5_settings, s5_store
 from stage_helpers import jpeg, profile_values, run_inline, write_tree
 
 CLUSTER_SHARD = shard_id_for(CLUSTERS_STAGE, "all")

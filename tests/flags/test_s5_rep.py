@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from s5_helpers import S5Image, cid, s5_inputs, s5_settings
 
 from curation.flags.rep import elect
 from curation.flags.tables import REP_SCHEMA
+from s5_helpers import S5Image, cid, s5_inputs, s5_settings
 
 
 def pick(

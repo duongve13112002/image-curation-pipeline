@@ -301,7 +301,10 @@ def _bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         _err(ctx, "cross", "router.absent_p_max", f"{lo} is not below router.present_p_min ({hi})")
 
 
-@rule("hamming_within_bits", "dedup.near_dup hamming values do not exceed features.phash_bits")
+@rule(
+    "hamming_within_bits",
+    "dedup.near_dup hamming values do not exceed features.phash_bits; dedup.possible_dup_band stays below it",
+)
 def _hamming(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     bits = g(v, "features.phash_bits")
     if not isinstance(bits, int):
@@ -314,6 +317,16 @@ def _hamming(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         val = g(v, key)
         if isinstance(val, int) and val > bits:
             _err(ctx, "cross", key, f"{val} exceeds features.phash_bits ({bits})")
+    band = g(v, "dedup.possible_dup_band.phash_hamming_max")
+    if (
+        isinstance(band, int) and band == bits
+    ):  # every possible edge is within the width: the hash bound is vacuous
+        _err(
+            ctx,
+            "cross",
+            "dedup.possible_dup_band.phash_hamming_max",
+            f"{band} equals features.phash_bits ({bits}): every possible edge would be inside the band",
+        )
 
 
 @rule(
