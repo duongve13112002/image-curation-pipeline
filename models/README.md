@@ -36,6 +36,17 @@ Public repositories, fetched without a token. SigLIP 2 So400m is a provisional s
 | `nudenet` (nudenet-320n) | `https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx` | `sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f` | `320n.onnx` | 12150158 | `c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f` | AGPL-3.0 (N157; accepted for research use, PM answer pending user review) |
 | `nudenet` (nudenet-640m) | `https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx` | `sha256:04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb` | `640m.onnx` | 103538690 | `04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb` | AGPL-3.0 (N157) |
 
+### Dev test VLM and server build (T-022a phase A, downloaded 2026-11-13 by the T-022a worker under decisions 82, 87, 13)
+
+Files live in the canonical project `models/` (shared by all worktrees). The server listens on loopback only; N171 holds the flags and the smoke.
+
+| Name (folder) | Source | Revision | File | Size (bytes) | SHA-256 | Licence |
+|---|---|---|---|---|---|---|
+| `qwen3.5-4b-gguf` | Hugging Face `unsloth/Qwen3.5-4B-GGUF` (anonymous) | `e87f176479d0855a907a41277aca2f8ee7a09523` | `Qwen3.5-4B-UD-Q2_K_XL.gguf` | 1940825248 | `79aa0b583c888976013002f66b9f617070d91cf8de6a09dc775983640ac59463` | apache-2.0 (hub metadata) |
+| | | | `mmproj-F16.gguf` | 672423616 | `cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864` | |
+| `llama.cpp-b12329-win-cuda` | GitHub release `ggml-org/llama.cpp` tag `b12329` (commit `0d69255c5205c3af9eb15d8a7fc027594848041f`), asset `llama-b12329-bin-win-cuda-13.5-x64.zip` | the published asset digest | zip (extracted; `llama-server.exe` SHA-256 `384981a0f0ecaa464520604bc52dc37c5b78e039982468063ef3045eb5d713c1`) | 178114552 | `acc68408a5e450fcd18fc3b62c64923f1fe70087e4ab0096a16411c5862080be` | MIT ([N171](../docs/note/N171-llama-cpp-dev-build.md)) |
+| | same release | | `cudart-llama-bin-win-cuda-13.5-x64.zip` (extracted into the same folder: CUDA 13 runtime DLLs) | 426314199 | `c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba` | NVIDIA runtime terms (not read) |
+
 The TOPIQ-NR file is a pickle; the `pyiqa_metric` adapter loads it with `torch.load(..., weights_only=True)` and only after its size and SHA-256 match. `facexlib 0.3.0` is installed with `--no-deps` because pyiqa's TOPIQ module imports it.
 
 Neither Hugging Face classifier needs remote code: `config.json` has no `auto_map`; the architectures are `TimmWrapperForImageClassification` (Freepik, timm `eva02_base_patch14_448`, no `preprocessor_config.json`: preprocessing comes from `pretrained_cfg` in `config.json`) and `SiglipForImageClassification` (watermark).
