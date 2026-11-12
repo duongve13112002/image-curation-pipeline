@@ -97,6 +97,7 @@ def test_tests_run_through_the_slot_limiter(workflow: dict[Any, Any]) -> None:
         "tests/decision",
         "tests/dedup",
         "tests/embedding_eval",
+        "tests/export",
         "tests/fit",
         "tests/flags",
         "tests/gpu_pass",
