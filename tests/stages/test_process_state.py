@@ -180,6 +180,7 @@ def test_a_configured_worker_keeps_the_process_settings(settings: DecodeSettings
     done = subprocess.run(
         [sys.executable, "-X", "faulthandler", "-c", code],
         cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},  # the child does not inherit conftest's sys.path
         capture_output=True,
         text=True,
         timeout=120,
