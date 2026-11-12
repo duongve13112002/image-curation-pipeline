@@ -25,6 +25,8 @@ ADAPTER_LIBRARIES: dict[str, tuple[str, ...]] = {
     "pyiqa_metric": ("torch", "pyiqa", "timm"),
     # the CPU and the GPU build are one import name: whichever is installed is hashed, the other reads `absent`
     "onnx_detector": ("onnxruntime", "onnxruntime-gpu"),
+    # T-008b: the post-processing runs on OpenCV (contours, rectangles, polygon fill), so its version changes a result
+    "onnx_text_detector": ("onnxruntime", "onnxruntime-gpu", "opencv-python-headless"),
 }
 COMMON_LIBRARIES = ("numpy", "pyarrow", "Pillow")
 

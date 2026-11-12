@@ -39,6 +39,9 @@ models:
   freepik-nsfw: {batch_size: 16, vram_gb: 1.0}
   nudenet-320n: {batch_size: 8, vram_gb: 0}        # T-008c: the CPU provider holds no VRAM; batch size is a smoke value (decision 78 pending review)
   nudenet-640m: {batch_size: 4, vram_gb: 0}        # the larger detector, an experiment; same status
+  ppocrv6-tiny-det: {batch_size: 8, vram_gb: 0}    # T-008b: the CPU provider holds no VRAM; batch size is a smoke value (decision 78 pending review)
+  ppocrv6-small-det: {batch_size: 8, vram_gb: 0}   # the example's default tier; same status
+  ppocrv6-medium-det: {batch_size: 4, vram_gb: 0}  # same status
   watermark-siglip2: {batch_size: 16, vram_gb: 0.5}
 
 model_store:

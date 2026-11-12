@@ -98,6 +98,8 @@ class DoubleAdapter:
         )
         if spec.adapter == "onnx_detector":
             self.labels = DETECTOR_LABELS
+        if spec.adapter == "onnx_text_detector":
+            self.labels = ("text_area_ratio",)
         self._loaded = False
 
     def load(self, files: Mapping[str, Path], device: str) -> None:
@@ -134,6 +136,10 @@ class DoubleAdapter:
             out = np.stack([probs_of(a, len(self.labels)) for a in batch])
         elif self._spec.adapter == "onnx_detector":
             out = np.stack([detector_scores_of(a, len(DETECTOR_LABELS)) for a in batch])
+        elif (
+            self._spec.adapter == "onnx_text_detector"
+        ):  # TEST DOUBLE: a fraction in [0, 1] from the pixel mean
+            out = np.asarray([[float(np.clip(np.mean(a), 0.0, 1.0))] for a in batch], dtype=np.float32)
         else:
             out = np.asarray([float(np.mean(a)) for a in batch], dtype=np.float32)
         if self._spec.model_id == plan.fail_model and plan.nan_on_run == number:

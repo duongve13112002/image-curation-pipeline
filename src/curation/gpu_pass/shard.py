@@ -461,6 +461,10 @@ def _score_row(
     if slot.slot == "iqa":
         return tables.ScoreRow(content_id, "iqa", ref, float(row), {"metric": slot.model.metric})
     assert labels is not None
+    if (
+        slot.slot == "text_area_ratio"
+    ):  # one fraction per image, the adapter's single column (already in [0, 1])
+        return tables.ScoreRow(content_id, "text_area_ratio", ref, float(row[0]), None)
     probs = [float(p) for p in row]
     if slot.slot == "watermark_p":
         return tables.ScoreRow(

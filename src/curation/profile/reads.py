@@ -193,6 +193,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("filters.*.enabled", ("S5", "S8")),
     ReadRule("filters.*.actions.**", ("S5", "S8")),
     ReadRule("filters.*.signals", ("S5",)),
+    ReadRule("filters.*.signal", ("S5",)),  # T-008b: the score `filters.text_heavy` reads
     ReadRule("filters.*.start", ("FIT",)),
     ReadRule("filters.nsfw.uncertain", ("S5", "S8")),
     ReadRule("filters.nsfw.reject_requires_two_models", ("S5", "S8")),

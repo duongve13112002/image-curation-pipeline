@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.profile.enums import (
+    CHANNEL_ORDERS,
     DETECTOR_LEVELS,
     GPU_ADAPTERS,
     GPU_COMPUTE,
@@ -19,7 +20,11 @@ from curation.profile.enums import (
     GPU_SOURCES,
     GPU_VECTOR_ADAPTERS,
     NUDENET_RUN_MODES,
+    ONNX_ADAPTERS,
     ONNX_PROVIDERS,
+    TEXT_AREA_MODES,
+    TEXT_DETECTOR_ADAPTERS,
+    TEXT_LIMIT_TYPES,
 )
 from curation.profile.paths import secret_may_travel
 from curation.profile.sentinels import Sentinel
@@ -33,12 +38,14 @@ SLOT_ADAPTERS: dict[str, tuple[str, ...]] = {
     "iqa": ("pyiqa_metric",),
     "nsfw_level": ("hf_image_classifier",),
     "watermark_p": ("hf_image_classifier",),
+    "text_area_ratio": TEXT_DETECTOR_ADAPTERS,  # T-008b: writes the signal `text_area_ratio`
     "nudenet": ("onnx_detector",),  # T-008c: writes the signals `nudenet_suggestive` and `nudenet_explicit`
 }
 HEAD_SLOTS = (
     "iqa",
     "nsfw_level",
     "watermark_p",
+    "text_area_ratio",
     "nudenet",
 )  # nudenet after nsfw_level: its gate reads that score
 # protocol-bound: the level names of the detector that S2c writes as signals, in the order of `DETECTOR_LEVELS`
@@ -69,6 +76,36 @@ class InputSpec:
     # processor and the system prompt that wraps every input
     max_pixels: int | None = None
     system_prompt: str | None = None
+    # the onnx_text_detector adapter only (None for every other kind): the no-padding resize of the DB detector
+    # (`resize: multiple_of`) and the channel order the model was trained with
+    multiple_of: int | None = None
+    limit_side_len: int | None = None
+    limit_type: str | None = None
+    max_side_limit: int | None = None
+    channel_order: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PostprocessSpec:
+    """`models.<id>.postprocess` (adapter `onnx_text_detector`): how a probability map becomes a text-area fraction.
+    The numbers are the artifact's own (its `inference.yml`, PaddleX `DBPostProcess`), never constants of the code."""
+
+    binarize_thresh: float
+    box_thresh: float
+    unclip_ratio: float
+    min_box_side: float
+    max_candidates: int
+    area_mode: str  # `map` or `boxes`
+
+    def identity(self) -> dict[str, Any]:
+        return {
+            "binarize_thresh": self.binarize_thresh,
+            "box_thresh": self.box_thresh,
+            "unclip_ratio": self.unclip_ratio,
+            "min_box_side": self.min_box_side,
+            "max_candidates": self.max_candidates,
+            "area_mode": self.area_mode,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +144,7 @@ class ModelSpec:
     metric: str | None
     output_dim: int | None
     onnx: OnnxOptions | None = None
+    postprocess: PostprocessSpec | None = None
 
     def identity(self) -> dict[str, Any]:
         """The values that change a result; hashed into the stage hash. Batch size and the declared VRAM do not."""
@@ -115,6 +153,8 @@ class ModelSpec:
             identity["onnx"] = {
                 "provider": self.onnx.provider
             }  # the thread count is a resource, not a result
+        if self.postprocess is not None:
+            identity["postprocess"] = self.postprocess.identity()
         return identity
 
     def _identity(self) -> dict[str, Any]:
@@ -136,6 +176,17 @@ class ModelSpec:
                 **(
                     {"system_prompt": self.input.system_prompt}
                     if self.input.system_prompt is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "multiple_of": self.input.multiple_of,
+                        "limit_side_len": self.input.limit_side_len,
+                        "limit_type": self.input.limit_type,
+                        "max_side_limit": self.input.max_side_limit,
+                        "channel_order": self.input.channel_order,
+                    }
+                    if self.input.multiple_of is not None
                     else {}
                 ),
             },
@@ -513,9 +564,9 @@ def _model(name: str, raw: Any) -> ModelSpec:
     iwhere = f"{where}.input"
     resize = _enum(inp, iwhere, "resize", GPU_RESIZES)
     size_raw = _get(inp, iwhere, "size", allow_none=True)
-    if resize == "none":
+    if resize in ("none", "multiple_of"):  # no square side: the thumbnail's own size, or each side rounded
         if size_raw is not None:
-            raise GpuPassConfigError(f"{iwhere}.size must be null when resize is none")
+            raise GpuPassConfigError(f"{iwhere}.size must be null when resize is {resize}")
         size = None
     else:
         size = _int(inp, iwhere, "size", 1)
@@ -536,6 +587,26 @@ def _model(name: str, raw: Any) -> ModelSpec:
         system_prompt = _get(inp, iwhere, "system_prompt")
         if not isinstance(system_prompt, str) or not system_prompt.strip():
             raise GpuPassConfigError(f"{iwhere}.system_prompt must be a non-empty text")
+    text_det = adapter in TEXT_DETECTOR_ADAPTERS
+    if text_det != (resize == "multiple_of"):
+        raise GpuPassConfigError(
+            f"{iwhere}.resize multiple_of is the resize of the adapter onnx_text_detector and of no other adapter "
+            f"(the adapter is {adapter}, the resize {resize})"
+        )
+    extras: dict[str, Any] = {}
+    for key in ("multiple_of", "limit_side_len", "limit_type", "max_side_limit", "channel_order"):
+        if not text_det and inp.get(key) is not None:
+            raise GpuPassConfigError(f"{iwhere}.{key} is refused by the adapter {adapter} (it takes none)")
+    if text_det:
+        extras = {
+            "multiple_of": _int(inp, iwhere, "multiple_of", 1),
+            "limit_side_len": _int(inp, iwhere, "limit_side_len", 1),
+            "limit_type": _enum(inp, iwhere, "limit_type", TEXT_LIMIT_TYPES),
+            "max_side_limit": _int(inp, iwhere, "max_side_limit", 1),
+            "channel_order": _enum(inp, iwhere, "channel_order", CHANNEL_ORDERS),
+        }
+        if extras["multiple_of"] > extras["max_side_limit"]:
+            raise GpuPassConfigError(f"{iwhere}.multiple_of must not exceed {iwhere}.max_side_limit")
     input_spec = InputSpec(
         resize=resize,
         size=size,
@@ -544,7 +615,10 @@ def _model(name: str, raw: Any) -> ModelSpec:
         std=_triple(inp, iwhere, "std"),
         max_pixels=max_pixels,
         system_prompt=system_prompt,
+        **extras,
     )
+    if text_det and (input_spec.mean is None or input_spec.std is None):
+        raise GpuPassConfigError(f"{iwhere}: the adapter {adapter} needs a mean and std")
     if input_spec.std is not None and any(s == 0 for s in input_spec.std):
         raise GpuPassConfigError(f"{iwhere}.std must not contain zero")
     if adapter == "pyiqa_metric" and (input_spec.mean is not None or input_spec.std is not None):
@@ -558,20 +632,19 @@ def _model(name: str, raw: Any) -> ModelSpec:
     if metric is not None and (not isinstance(metric, str) or not metric):
         raise GpuPassConfigError(f"{where}.metric must be a metric name")
     onnx_raw = raw.get("onnx")
-    if (adapter == "onnx_detector") != (onnx_raw is not None):
+    if (adapter in ONNX_ADAPTERS) != (onnx_raw is not None):
         raise GpuPassConfigError(
-            f"{where}.onnx is required by the adapter onnx_detector and refused by the others"
+            f"{where}.onnx is required by the adapters {', '.join(ONNX_ADAPTERS)} and refused by the others"
         )
     onnx = _onnx(onnx_raw, f"{where}.onnx") if onnx_raw is not None else None
     if onnx is not None:
-        # the detector's file is a float32 graph with a [0, 1] input: no half precision, no mean and std, one fixed square
+        # an ONNX file is a float32 graph: no half precision, one file
         if len(files) != 1:
-            raise GpuPassConfigError(
-                f"{where}.files must list exactly one file for the adapter onnx_detector"
-            )
+            raise GpuPassConfigError(f"{where}.files must list exactly one file for the adapter {adapter}")
         if raw.get("precision") != "fp32":
-            raise GpuPassConfigError(f"{where}.precision must be fp32 for the adapter onnx_detector")
-        if (
+            raise GpuPassConfigError(f"{where}.precision must be fp32 for the adapter {adapter}")
+        # the YOLO detector's input is a [0, 1] square: no mean and std
+        if adapter == "onnx_detector" and (
             input_spec.resize not in ("squash", "pad")
             or input_spec.mean is not None
             or input_spec.std is not None
@@ -579,6 +652,12 @@ def _model(name: str, raw: Any) -> ModelSpec:
             raise GpuPassConfigError(
                 f"{iwhere} for the adapter onnx_detector needs resize squash or pad and null mean and std"
             )
+    post_raw = raw.get("postprocess")
+    if text_det != (post_raw is not None):
+        raise GpuPassConfigError(
+            f"{where}.postprocess is required by the adapter onnx_text_detector and refused by the others"
+        )
+    postprocess = _postprocess(post_raw, f"{where}.postprocess") if post_raw is not None else None
     dim_raw = raw.get("output_dim")
     if (adapter in EMBEDDING_ADAPTERS) != (dim_raw is not None):
         raise GpuPassConfigError(
@@ -617,6 +696,32 @@ def _model(name: str, raw: Any) -> ModelSpec:
         metric=metric,
         output_dim=_int(raw, where, "output_dim", 1) if dim_raw is not None else None,
         onnx=onnx,
+        postprocess=postprocess,
+    )
+
+
+def _postprocess(raw: Any, where: str) -> PostprocessSpec:
+    if not isinstance(raw, Mapping):
+        raise GpuPassConfigError(f"{where} must be a mapping")
+    stray = sorted(
+        set(raw)
+        - {"binarize_thresh", "box_thresh", "unclip_ratio", "min_box_side", "max_candidates", "area_mode"}
+    )
+    if stray:
+        raise GpuPassConfigError(f"{where}.{stray[0]} is not a key of the post-processing")
+    binarize = _number(raw, where, "binarize_thresh")
+    if binarize >= 1:  # a probability map: a cut at 1 would binarise nothing
+        raise GpuPassConfigError(f"{where}.binarize_thresh must be below 1, got {binarize!r}")
+    box = _number(raw, where, "box_thresh", allow_zero=True)
+    if box > 1:
+        raise GpuPassConfigError(f"{where}.box_thresh must be in [0, 1], got {box!r}")
+    return PostprocessSpec(
+        binarize_thresh=binarize,
+        box_thresh=box,
+        unclip_ratio=_number(raw, where, "unclip_ratio"),
+        min_box_side=_number(raw, where, "min_box_side"),
+        max_candidates=_int(raw, where, "max_candidates", 1),
+        area_mode=_enum(raw, where, "area_mode", TEXT_AREA_MODES),
     )
 
 

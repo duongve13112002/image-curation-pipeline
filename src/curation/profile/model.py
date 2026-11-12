@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from .enums import (
     ACTIONS,
+    CHANNEL_ORDERS,
     CONCEPT_QUERY_KINDS,
     DEDUP_GPU_LAYOUTS,
     DEDUP_INDEX_METHODS,
@@ -26,6 +27,9 @@ from .enums import (
     OUTCOMES,
     RELATIONS,
     STORAGE_BACKENDS,
+    TEXT_AREA_MODES,
+    TEXT_HEAVY_SIGNALS,
+    TEXT_LIMIT_TYPES,
 )
 from .roles import RoleSpec
 from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec, Str, Tagged, Union
@@ -156,7 +160,7 @@ def _model_entry() -> Obj:
     load, and everything the loader needs. The values that come from the model's own files are artifact-bound and
     stay `pin_required` until the downloaded artifact is read."""
     return obj(
-        _optional=("metric", "output_dim", "onnx"),
+        _optional=("metric", "output_dim", "onnx", "postprocess"),
         adapter=enum(*GPU_ADAPTERS),
         # where a missing file is downloaded from (decision 122): `huggingface` = `repository` is a hub repository id,
         # `url` = `repository` is the one pinned file URL (a single-file model)
@@ -182,7 +186,15 @@ def _model_entry() -> Obj:
             FB, min=0
         ),  # declared working set at this batch size, measured by a smoke run; 0 only for `onnx.provider: cpu` (the stage checks)
         input=obj(
-            _optional=("max_pixels", "system_prompt"),
+            _optional=(
+                "max_pixels",
+                "system_prompt",
+                "multiple_of",
+                "limit_side_len",
+                "limit_type",
+                "max_side_limit",
+                "channel_order",
+            ),
             resize=enum(*GPU_RESIZES),
             size=integer(PIN, min=1, nullable=True),  # square side after resize; null for resize none
             resample=text(),  # a name of PIL.Image.Resampling, checked by the stage
@@ -192,6 +204,15 @@ def _model_entry() -> Obj:
             # model's dynamic-resolution processor, and the system prompt that wraps every input (the model card's own)
             max_pixels=integer(PIN, min=1),
             system_prompt=text(PIN),
+            # T-008b: only the adapter onnx_text_detector (rules.py `text_detector_entry`). Resize rule of the DB detector
+            # (PaddleX `DetResizeForTest`): `limit_type` bounds the image by `limit_side_len`, `max_side_limit` caps the
+            # long side, then each side is rounded to a multiple of `multiple_of` (no padding). `channel_order` is the
+            # order the model was trained with (the S2 thumbnail is RGB). Artifact-bound: from the model's own source.
+            multiple_of=integer(min=1),
+            limit_side_len=integer(min=1),
+            limit_type=enum(*TEXT_LIMIT_TYPES),
+            max_side_limit=integer(min=1),
+            channel_order=enum(*CHANNEL_ORDERS),
         ),
         metric=text(),  # the pyiqa metric name; only the pyiqa_metric adapter takes it
         output_dim=integer(
@@ -200,6 +221,18 @@ def _model_entry() -> Obj:
         # T-008c: how onnxruntime runs the model; required by the adapter onnx_detector and refused by the others
         # (the stage checks). `provider` cpu or cuda; `intra_op_threads` is a resource bound of the CPU provider
         onnx=obj(provider=enum(*ONNX_PROVIDERS), intra_op_threads=integer(min=1)),
+        # T-008b: DB post-processing of the text detector (artifact-bound values of its inference.yml, PaddleX
+        # `DBPostProcess`); required by the adapter onnx_text_detector and refused by the others (the stage checks).
+        # `area_mode` map: the share of the probability map above `binarize_thresh`; boxes: the union of the unclipped
+        # boxes of the contours that pass `box_thresh` and `min_box_side`
+        postprocess=obj(
+            binarize_thresh=number(min=0, max=1, min_open=True, max_open=True),
+            box_thresh=number(min=0, max=1),
+            unclip_ratio=number(min=0, min_open=True),
+            min_box_side=number(min=0, min_open=True),
+            max_candidates=integer(min=1),
+            area_mode=enum(*TEXT_AREA_MODES),
+        ),
     )
 
 
@@ -492,6 +525,9 @@ def build_profile_spec() -> Obj:
                 # T-008c (decision 143): the second NSFW model. `class_levels` maps every detector class to a level;
                 # the class names are checked against the artifact at load. `run_on.mode` all: every image
                 # (`min_nsfw_level` null); nsfw_level_at_least: only images whose `nsfw_level` reaches `min_nsfw_level`
+                # T-008b (decision 142): the text-area fraction of the PP-OCRv6 detector (adapter onnx_text_detector); the
+                # method is the model named here, S5 reads the signal through `filters.text_heavy.signal`
+                text_area_ratio=obj(enabled=Bool(), model=text()),
                 nudenet=obj(
                     enabled=Bool(),
                     model=text(),
@@ -659,7 +695,13 @@ def build_profile_spec() -> Obj:
                 },
                 actions=("watermark_slight", "watermark_medium", "watermark_obvious"),
             ),
-            text_heavy=_filter(threshold=number(FG), actions=("text_heavy", "screenshot_document")),
+            # T-008b: the cut point is a fraction of the image area in (0, 1] (0 would flag every scored image); `signal`
+            # names the score S5 reads (enums.TEXT_HEAVY_SIGNALS). `screenshot_document` has no signal yet (phase 2)
+            text_heavy=_filter(
+                threshold=number(FG, min=0, max=1, min_open=True),
+                signal=enum(*TEXT_HEAVY_SIGNALS),
+                actions=("text_heavy", "screenshot_document"),
+            ),
             nsfw=_filter(
                 # label of the NSFW model -> target; the labels are plain names (letters, digits, `_`, `-`), the
                 # rule of every caller-named map

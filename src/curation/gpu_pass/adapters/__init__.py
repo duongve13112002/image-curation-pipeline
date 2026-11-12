@@ -24,7 +24,8 @@ class ModelAdapter(Protocol):
     `run` takes float32 arrays (channels first, preprocessed by `preprocess.prepare`) and returns float32 rows: a
     vector per image for the vector adapters, class probabilities for `hf_image_classifier` (then `labels` names the
     columns, in the model's own order), one number per image (shape `(n,)`) for `pyiqa_metric`, the highest confidence
-    per class (shape `(n, len(labels))`, in [0, 1]) for `onnx_detector`."""
+    per class (shape `(n, len(labels))`, in [0, 1]) for `onnx_detector`, the text-area fraction (shape `(n, 1)`, in
+    [0, 1], NaN for a non-finite map) for `onnx_text_detector`, whose input arrays may differ in height and width."""
 
     labels: tuple[str, ...] | None
 
@@ -52,6 +53,7 @@ ADAPTER_CLASSES: dict[str, tuple[str, str]] = {
     "hf_image_classifier": ("hf_classifier", "HfImageClassifierAdapter"),
     "pyiqa_metric": ("pyiqa_metric", "PyiqaMetricAdapter"),
     "onnx_detector": ("onnx_detector", "OnnxDetectorAdapter"),
+    "onnx_text_detector": ("onnx_text_detector", "OnnxTextDetectorAdapter"),
 }
 
 
