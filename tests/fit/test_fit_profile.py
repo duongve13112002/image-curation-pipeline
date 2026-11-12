@@ -1,0 +1,253 @@
+"""Profile side of the fit mode: the `fit` block, the `possible_dup_band` object, the `fitted` provenance block, and the
+refusal of dev-fitted values in a production profile. Each key has a non-default override test and a refusal test."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from curation.profile import ProfileError, load_profile, thaw
+
+EVIDENCE = "runs/fit/r1/fit_evidence.md"
+
+
+def put(configs: Path, name: str, text: str) -> str:
+    (configs / name).write_text(text, encoding="utf-8")
+    return f"configs/{name}"
+
+
+def local(
+    configs: Path, body: str, *, parent: str = "curation.dev.fitted.yaml", name: str = "local.yaml"
+) -> str:
+    return put(configs, name, f"schema_version: 1\nextends: {parent}\n{body}")
+
+
+def load(project: Path, path: str) -> dict:  # type: ignore[type-arg]
+    return thaw(load_profile(path, project_root=project).values)  # type: ignore[no-any-return]
+
+
+def refusal(project: Path, path: str) -> str:
+    with pytest.raises(ProfileError) as info:
+        load_profile(path, project_root=project)
+    return str(info.value)
+
+
+def with_evidence(project: Path) -> None:
+    f = project / EVIDENCE
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("# evidence\n", encoding="utf-8")
+
+
+# ---- the two example profiles and the dev-fitted file --------------------------------------------------------------------
+def test_the_main_example_keeps_the_design_sentinels_and_the_dev_fitted_file_sets_numbers(
+    project: Path, configs: Path
+) -> None:
+    main_cfg = load_profile("configs/curation.example.yaml", project_root=project)
+    sentinels = {s.path for s in main_cfg.sentinels}
+    assert {"fit.min_folders_per_class", "ground_truth.min_items_per_class"} <= sentinels
+    assert (
+        main_cfg.get("fit.dup_merge_precision_min") == 0.99
+        and main_cfg.get("fit.confirm") == "point_estimate"
+    )
+    fitted = load(project, "configs/curation.dev.fitted.yaml")
+    assert fitted["ground_truth"]["min_items_per_class"] == 30 and fitted["fit"]["min_folders_per_class"] == 8
+    assert fitted["purpose"] == "smoke" and fitted["status"] == "ready" and "fitted" not in fitted
+    dev = load(project, "configs/curation.dev.example.yaml")
+    assert dev["fit"]["report_root"] == "runs/fit"  # the dev example inherits the block
+
+
+# ---- fit.* keys: override and refusal ------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("line", "path", "expected"),
+    [
+        ("dup_merge_precision_min: 0.95", ("fit", "dup_merge_precision_min"), 0.95),
+        ("min_folders_per_class: 4", ("fit", "min_folders_per_class"), 4),
+        ("confirm: ci_lower", ("fit", "confirm"), "ci_lower"),
+        ("report_root: runs/other", ("fit", "report_root"), "runs/other"),
+    ],
+)
+def test_a_fit_key_override_reaches_the_config(
+    project: Path, configs: Path, line: str, path: tuple[str, str], expected: object
+) -> None:
+    values = load(project, local(configs, f"fit:\n  {line}\n"))
+    assert values[path[0]][path[1]] == expected
+
+
+@pytest.mark.parametrize(
+    ("line", "needle"),
+    [
+        ("dup_merge_precision_min: 0", "dup_merge_precision_min"),
+        ("dup_merge_precision_min: 1.5", "dup_merge_precision_min"),
+        ("min_folders_per_class: 0", "min_folders_per_class"),
+        ("confirm: always", "confirm"),
+        ("report_root: /abs/place", "report_root"),
+        ("report_root: ../outside", "report_root"),
+        ("unknown_key: 1", "unknown key"),
+    ],
+)
+def test_a_bad_fit_key_is_refused(project: Path, configs: Path, line: str, needle: str) -> None:
+    assert needle in refusal(project, local(configs, f"fit:\n  {line}\n"))
+
+
+@pytest.mark.parametrize(
+    "key", ["dup_merge_precision_min", "min_folders_per_class", "confirm", "report_root"]
+)
+def test_a_missing_fit_key_is_refused(project: Path, configs: Path, key: str) -> None:
+    text = (configs / "curation.example.yaml").read_text(encoding="utf-8")
+    kept = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(f"{key}:"))
+    put(configs, "no_key.yaml", kept + "\n")
+    assert f"missing key '{key}'" in refusal(project, "configs/no_key.yaml")
+
+
+def test_the_fit_mode_refuses_the_design_sentinels_it_reads(project: Path, configs: Path) -> None:
+    path = local(
+        configs,
+        "status: ready\nfit:\n  min_folders_per_class: design_required\nground_truth:\n  min_items_per_class: design_required\n",
+    )
+    with pytest.raises(ProfileError) as info:
+        load_profile(path, project_root=project, mode="fit")
+    text = str(info.value)
+    assert "fit.min_folders_per_class" in text and "ground_truth.min_items_per_class" in text
+
+
+# ---- dedup.possible_dup_band: object, envelope, order ----------------------------------------------------------------------
+def band(configs: Path, h: object, c: object, near: str = "") -> str:
+    return local(
+        configs, f"dedup:\n{near}  possible_dup_band: {{phash_hamming_max: {h}, sscd_cosine_min: {c}}}\n"
+    )
+
+
+def test_the_band_is_an_object_with_two_bounds(project: Path, configs: Path) -> None:
+    values = load(project, band(configs, 12, 0.88))
+    assert values["dedup"]["possible_dup_band"] == {"phash_hamming_max": 12, "sscd_cosine_min": 0.88}
+    sentinel = load_profile("configs/curation.example.yaml", project_root=project)
+    assert any(s.path == "dedup.possible_dup_band" and s.name == "fit_from_audit" for s in sentinel.sentinels)
+
+
+@pytest.mark.parametrize(
+    ("h", "c", "needle"),
+    [
+        (17, 0.9, "above the search envelope (16)"),
+        (12, 0.8, "below the search envelope (0.86)"),
+        (-1, 0.9, "phash_hamming_max"),
+        (12, 1.5, "sscd_cosine_min"),
+    ],
+)
+def test_a_band_outside_the_envelope_or_range_is_refused(
+    project: Path, configs: Path, h: int, c: float, needle: str
+) -> None:
+    assert needle in refusal(project, band(configs, h, c))
+
+
+def test_a_band_tighter_than_near_dup_is_refused(project: Path, configs: Path) -> None:
+    near = "  near_dup: {phash_hamming_max: 8, sscd_cosine_min: 0.9}\n"
+    assert load(project, band(configs, 8, 0.9, near))  # equal bounds: an empty band is allowed
+    assert "tighter than dedup.near_dup (8)" in refusal(project, band(configs, 6, 0.9, near))
+    assert "tighter than dedup.near_dup (0.9)" in refusal(project, band(configs, 8, 0.95, near))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[0.8, 0.9]",
+        "{phash_hamming_max: 12}",
+        "{a: 1}",
+        "{phash_hamming_max: fit_from_audit, sscd_cosine_min: 0.9}",
+    ],
+)
+def test_the_old_list_shape_and_partial_bands_are_refused(project: Path, configs: Path, raw: str) -> None:
+    path = local(configs, f"dedup:\n  possible_dup_band: {raw}\n")
+    assert refusal(project, path)
+
+
+# ---- fitted block: provenance and the production refusal ----------------------------------------------------------------------
+def fitted_profile(
+    configs: Path,
+    *,
+    origin: str = "dev",
+    keys: str = "[filters.min_side.flag_below]",
+    evidence: str = f"[{EVIDENCE}]",
+    purpose: str = "",
+) -> str:
+    body = f"{purpose}filters:\n  min_side: {{flag_below: 200}}\nfitted: {{origin: {origin}, evidence: {evidence}, keys: {keys}}}\n"
+    return local(configs, body, name="fitted.yaml")
+
+
+def test_a_fitted_block_with_existing_evidence_and_real_keys_loads(project: Path, configs: Path) -> None:
+    with_evidence(project)
+    values = load(project, fitted_profile(configs))
+    assert values["fitted"] == {
+        "origin": "dev",
+        "evidence": [EVIDENCE],
+        "keys": ["filters.min_side.flag_below"],
+    }
+    assert values["filters"]["min_side"]["flag_below"] == 200
+
+
+def test_a_production_profile_that_inherits_dev_fitted_values_is_refused(
+    project: Path, configs: Path
+) -> None:
+    with_evidence(project)
+    fitted_profile(configs)
+    ok = local(configs, "status: ready\n", parent="fitted.yaml", name="inherits.yaml")
+    assert (
+        load(project, ok)["fitted"]["origin"] == "dev"
+    )  # control: inheriting is fine while purpose stays smoke
+    prod = local(configs, "purpose: production\n", parent="fitted.yaml", name="prod.yaml")
+    text = refusal(project, prod)
+    assert (
+        "fitted.origin" in text
+        and "need purpose 'smoke'" in text
+        and "production run never reads values fitted on the dev machine" in text
+    )
+    direct = fitted_profile(configs, purpose="purpose: production\n")
+    assert "fitted.origin" in refusal(project, direct)
+    for mode in ("score", "fit", "decide"):
+        with pytest.raises(ProfileError, match="fitted.origin"):
+            load_profile(prod, project_root=project, mode=mode)  # every mode, not only inspect
+
+
+def test_a_production_profile_without_the_block_loads_which_is_the_documented_hand_copy_limit(
+    project: Path, configs: Path
+) -> None:
+    with_evidence(project)
+    copied = local(
+        configs,
+        "purpose: production\nfilters:\n  min_side: {flag_below: 200}\n",
+        parent="curation.dev.example.yaml",
+        name="copied.yaml",
+    )
+    assert (
+        load(project, copied)["filters"]["min_side"]["flag_below"] == 200
+    )  # a value copied by hand carries no block
+
+
+def test_origin_production_needs_a_production_purpose(project: Path, configs: Path) -> None:
+    with_evidence(project)
+    assert "need purpose 'production'" in refusal(project, fitted_profile(configs, origin="production"))
+    assert load(project, fitted_profile(configs, origin="production", purpose="purpose: production\n"))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "needle"),
+    [
+        ({"keys": "[filters.watermark.thresholds]"}, "is still the sentinel 'fit_from_gt'"),
+        ({"keys": "[filters.no_such.key]"}, "names no key of this profile"),
+        ({"evidence": "[runs/fit/none/fit_evidence.md]"}, "does not exist"),
+        ({"evidence": "[/abs/evidence.md]"}, "relative"),
+        ({"origin": "lab"}, "origin"),
+        ({"keys": "[]"}, "keys"),
+        ({"evidence": "[]"}, "evidence"),
+    ],
+)
+def test_a_bad_fitted_block_is_refused(
+    project: Path, configs: Path, kwargs: dict[str, str], needle: str
+) -> None:
+    with_evidence(project)
+    assert needle in refusal(project, fitted_profile(configs, **kwargs))
+
+
+def test_a_fitted_block_needs_every_field(project: Path, configs: Path) -> None:
+    path = local(configs, "fitted: {origin: dev, keys: [filters.min_side.start]}\n", name="partial.yaml")
+    assert "missing key 'evidence'" in refusal(project, path)

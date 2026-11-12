@@ -1,0 +1,381 @@
+"""The fit run end to end on labelled doubles: experiments, resume, evidence report, dev overlay, CLI refusals.
+
+The stage readers are doubles (`load_inputs` is replaced by synthetic tables); the store, the shard state files, the
+report files, the overlay rewrite and the profile reload are real.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+import pytest
+
+from curation.fit import FitError
+from curation.fit import run as fit_run
+from curation.fit.__main__ import main
+from curation.fit.evidence import REPORT_JSON, REPORT_MD, report_dir, write_report
+from curation.fit.inputs import FitInputs
+from curation.fit.overlay import MARKER, write_overlay
+from curation.fit.result import FITTED, NOT_RUN
+from curation.fit.run import run_experiments, run_fit
+from curation.profile import load_profile, thaw
+from fit_helpers import fit_open_store
+from fit_helpers import fit_settings as base_settings
+from test_fit_dedup import data as dup_world
+from test_fit_health import folders as health_world
+from test_fit_technical import images as gold_world
+
+INFO = {
+    "scenarios": {"sc-b": "gold_baseline", "sc-n": "near_duplicates"},
+    "gold_fingerprints": ["fp-1"],
+    "split_strategies": ["keyword_components"],
+}
+
+
+ENVELOPE_COS = (
+    0.86  # the real profiles' dedup.near_dup.start.sscd_cosine_min: the overlay is reloaded against it
+)
+
+
+def in_envelope(cos: float) -> float:
+    """Map the dedup test world's cosines (0.5 to 1) into the real profiles' envelope (0.86 to 1), keeping the order."""
+    return ENVELOPE_COS + (cos - 0.5) * (1 - ENVELOPE_COS) / 0.5
+
+
+def fit_settings(**overrides: Any) -> Any:
+    return base_settings(**{"dedup.near_dup.start.sscd_cosine_min": ENVELOPE_COS, **overrides})
+
+
+def world() -> FitInputs:
+    images = gold_world("dev", [300 + i for i in range(50)]) + gold_world(
+        "test", [300 + i for i in range(50)]
+    )
+    items = health_world("dev", 10, 4) + health_world("test", 10, 4)
+    d = dup_world()
+    pairs = tuple(replace(p, cos=in_envelope(p.cos)) for p in d.pairs)
+    return FitInputs(images, items, replace(d, pairs=pairs), dict(INFO))
+
+
+class StubConfig:
+    def config_hash(self) -> str:
+        return "sha256:test"
+
+
+# ---- experiments and resume -------------------------------------------------------------------------------------------
+def test_experiments_return_the_documented_names_in_order(project: Path) -> None:
+    store = fit_open_store(project)
+    try:
+        results, resumed = run_experiments(store, fit_settings(), world())
+    finally:
+        store.close("run-1")
+    assert [r.name for r in results] == [
+        "technical.min_side",
+        "technical.aspect",
+        "technical.file_bytes",
+        "concepts.health",
+        "dedup.near_dup",
+        "dedup.possible_dup_band",
+        "dedup.max_cluster_size",
+        "dedup.medoid_cosine_min",
+    ]
+    assert resumed == []
+    status = {r.name: r.status for r in results}
+    assert status["concepts.health"] == FITTED and status["dedup.near_dup"] == FITTED
+    assert status["dedup.max_cluster_size"] == NOT_RUN
+
+
+def test_a_rerun_on_the_same_bytes_resumes_and_a_change_recomputes(project: Path) -> None:
+    store = fit_open_store(project)
+    try:
+        first, _ = run_experiments(store, fit_settings(), world())
+        again, resumed = run_experiments(store, fit_settings(), world())
+        assert sorted(resumed) == ["dedup", "health", "technical"]
+        assert [r.to_json(full=True) for r in again] == [
+            r.to_json(full=True) for r in first
+        ]  # exact round trip
+        _, after_settings = run_experiments(store, fit_settings(**{"decision.recall_target": 0.8}), world())
+        assert after_settings == []  # the profile's operating point is in the stage hash
+        assert (
+            run_experiments(store, fit_settings(), world())[1] == []
+        )  # and back: the newest shard state is the 0.8 one
+        changed = world()
+        assert changed.gold_images is not None
+        changed.gold_images.append(gold_world("dev", [999])[0])
+        _, after_data = run_experiments(store, fit_settings(), changed)
+        assert sorted(after_data) == [
+            "dedup",
+            "health",
+        ]  # only the experiment whose data changed is recomputed
+    finally:
+        store.close("run-1")
+
+
+def test_a_missing_scenario_kind_is_not_run_not_a_refusal(project: Path) -> None:
+    store = fit_open_store(project)
+    try:
+        results, _ = run_experiments(store, fit_settings(), FitInputs(None, None, None, dict(INFO)))
+    finally:
+        store.close("run-1")
+    assert len(results) == 8 and all(r.status == NOT_RUN and not r.values for r in results)
+    assert (
+        "no gold_baseline scenario" in results[0].reason
+        and "no near_duplicates scenario" in results[-1].reason
+    )
+
+
+# ---- evidence report --------------------------------------------------------------------------------------------------
+def test_the_report_states_data_metric_interval_and_chosen_value(project: Path) -> None:
+    store = fit_open_store(project)
+    try:
+        results, _ = run_experiments(store, fit_settings(), world())
+    finally:
+        store.close("run-1")
+    directory = report_dir(project, "runs/fit", "r1")
+    files = write_report(
+        directory,
+        results,
+        run_id="r1",
+        config_hash="sha256:abc",
+        settings=fit_settings(),
+        info=INFO,
+        overlay="configs/o.yaml",
+    )
+    md = (directory / REPORT_MD).read_text(encoding="utf-8")
+    assert files[0] == directory / REPORT_MD and files[1] == directory / REPORT_JSON
+    for needle in (
+        "# Fit evidence, run r1",
+        "sha256:abc",
+        "`fp-1`",
+        "keyword_components",
+        "wilson 95% interval",
+        "not contradicted by gold",
+        "`dedup.near_dup.phash_hamming_max` = 8",
+        "dedup.max_cluster_size",
+        "sentinel stays",
+        "## Limits",
+    ):
+        assert needle in md, needle
+    summary = json.loads((directory / REPORT_JSON).read_text(encoding="utf-8"))
+    assert summary["config_hash"] == "sha256:abc" and len(summary["results"]) == 8
+    near = next(r for r in summary["results"] if r["name"] == "dedup.near_dup")
+    assert near["metrics"][0]["lower"] < near["metrics"][0]["rate"] < near["metrics"][0]["upper"]
+    assert pq.read_table(directory / "curve_technical.min_side.parquet").num_rows == 50
+    assert pq.read_table(directory / "dedup_unlabelled_pairs.parquet").num_rows > 0
+    assert not list(directory.glob("*.part"))
+
+
+def test_the_report_directory_stays_below_the_project_root(project: Path) -> None:
+    assert report_dir(project, "runs/fit", "r1") == (project / "runs" / "fit" / "r1").resolve()
+    with pytest.raises(FitError, match="outside the project root"):
+        report_dir(project, "../outside", "r1")
+    for bad in ("", "a/b", "a\\b", "..", "."):
+        with pytest.raises(FitError, match="run id"):
+            report_dir(project, "runs/fit", bad)
+
+
+# ---- overlay ------------------------------------------------------------------------------------------------------------
+def fitted_results(project: Path) -> list[Any]:
+    store = fit_open_store(project)
+    try:
+        results, _ = run_experiments(store, fit_settings(), world())
+    finally:
+        store.close("run-1")
+    return results
+
+
+def evidence_file(project: Path) -> str:
+    path = project / "runs" / "fit" / "r1" / REPORT_MD
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# evidence\n", encoding="utf-8")
+    return "runs/fit/r1/" + REPORT_MD
+
+
+def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(project: Path, configs: Path) -> None:
+    overlay = configs / "curation.dev.fitted.yaml"
+    before = overlay.read_text(encoding="utf-8")
+    values = write_overlay(overlay, project, fitted_results(project), [evidence_file(project)])
+    after = overlay.read_text(encoding="utf-8")
+    assert after.startswith(before.split(MARKER)[0].rstrip("\n")) and MARKER in after
+    assert values["filters.min_side.flag_below"] == 256 and values["dedup.near_dup.phash_hamming_max"] == 8
+    loaded = thaw(load_profile(overlay, project_root=project).values)
+    assert (
+        loaded["purpose"] == "smoke" and loaded["ground_truth"]["min_items_per_class"] == 30
+    )  # header untouched
+    assert loaded["filters"]["min_side"]["flag_below"] == 256
+    assert loaded["dedup"]["near_dup"]["sscd_cosine_min"] == in_envelope(0.8)
+    assert loaded["dedup"]["possible_dup_band"] == {
+        "phash_hamming_max": 14,
+        "sscd_cosine_min": in_envelope(0.55),
+    }
+    assert loaded["fitted"]["origin"] == "dev" and loaded["fitted"]["evidence"] == [
+        "runs/fit/r1/fit_evidence.md"
+    ]
+    assert loaded["fitted"]["keys"] == sorted(values)
+    assert "dedup.max_cluster_size" not in values  # a sentinel that stays is never written
+
+
+def test_a_second_write_replaces_the_generated_part_and_none_adopted_removes_it(
+    project: Path, configs: Path
+) -> None:
+    overlay = configs / "curation.dev.fitted.yaml"
+    results = fitted_results(project)
+    write_overlay(overlay, project, results, [evidence_file(project)])
+    only_tech = [r for r in results if r.name.startswith("technical")]
+    values = write_overlay(overlay, project, only_tech, [evidence_file(project)])
+    text = overlay.read_text(encoding="utf-8")
+    assert "near_dup" not in text and set(values) == {
+        "filters.min_side.flag_below",
+        "filters.aspect.flag_above",
+        "filters.file_bytes.flag_below",
+    }
+    assert text.count(MARKER) == 1
+    assert write_overlay(overlay, project, [], []) == {}
+    cleared = overlay.read_text(encoding="utf-8")
+    assert cleared.rstrip().endswith(MARKER) and "fitted:" not in cleared
+    assert "fitted" not in thaw(load_profile(overlay, project_root=project).values)
+
+
+def test_a_header_that_sets_a_generated_key_is_refused(project: Path, configs: Path) -> None:
+    overlay = configs / "curation.dev.fitted.yaml"
+    overlay.write_text(
+        overlay.read_text(encoding="utf-8").replace(
+            "fit:\n", "filters:\n  aspect: {enabled: true}\nfit:\n", 1
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(FitError, match="already sets"):
+        write_overlay(overlay, project, fitted_results(project), [evidence_file(project)])
+
+
+def test_values_that_do_not_load_back_restore_the_file(project: Path, configs: Path) -> None:
+    overlay = configs / "curation.dev.fitted.yaml"
+    before = overlay.read_bytes()
+    results = fitted_results(project)
+    bad = [
+        r.__class__(**{**r.__dict__, "values": {"dedup.near_dup.sscd_cosine_min": 0.1}})
+        if r.name == "dedup.near_dup"
+        else r
+        for r in results
+    ]
+    with pytest.raises(FitError, match="file restored"):
+        write_overlay(overlay, project, bad, [evidence_file(project)])  # 0.1 is below the start envelope 0.86
+    assert overlay.read_bytes() == before
+
+
+# ---- run_fit and CLI ------------------------------------------------------------------------------------------------------
+def test_run_fit_writes_the_report_then_the_overlay(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        fit_run, "load_inputs", lambda store, config, ids: world()
+    )  # labelled double of S0-S4
+    overlay = configs / "curation.dev.fitted.yaml"
+    store = fit_open_store(project)
+    try:
+        report = run_fit(
+            store, StubConfig(), fit_settings(), ["sc-b"], project_root=project, run_id="r1", overlay=overlay
+        )
+    finally:
+        store.close("run-1")
+    assert (project / "runs" / "fit" / "r1" / REPORT_MD).is_file() and report.report_files[
+        0
+    ].name == REPORT_MD
+    assert report.overlay_values["filters.aspect.flag_above"] == 3.0 and report.resumed == ()
+    loaded = thaw(load_profile(overlay, project_root=project).values)
+    assert loaded["fitted"]["evidence"] == ["runs/fit/r1/fit_evidence.md"]
+    store = fit_open_store(project)
+    try:
+        again = run_fit(
+            store, StubConfig(), fit_settings(), ["sc-b"], project_root=project, run_id="r1", overlay=overlay
+        )
+    finally:
+        store.close("run-1")
+    assert (
+        sorted(again.resumed) == ["dedup", "health", "technical"]
+        and again.overlay_values == report.overlay_values
+    )
+
+
+LOCAL = """schema_version: 1
+extends: {parent}
+status: ready
+runtime: {{retry_limit: 1}}
+storage:
+  data_root: data
+  backend: posix
+  posix: {{replace_retries: {{max: 3, backoff_s: 0.0}}}}
+  scratch: {{tier: node_local, path: scratch, max_gb: 1, claim_stale_s: 5, claim_poll_s: 1}}
+  read: {{parallel_reads: 4, prefetch_shards: 2, range_read_mb: 1}}
+  write: {{shard_target_mb: 64, parallel_writes: 4, orphan_min_age_s: 60}}
+{purpose}"""
+
+
+def local_profile(configs: Path, name: str, *, purpose: str | None = None) -> str:
+    text = LOCAL.format(parent="curation.dev.fitted.yaml", purpose=f"purpose: {purpose}\n" if purpose else "")
+    (configs / name).write_text(text, encoding="utf-8")
+    return f"configs/{name}"
+
+
+def args(project: Path, profile: str, overlay: str = "configs/curation.dev.fitted.yaml") -> list[str]:
+    return [
+        "--profile",
+        profile,
+        "--project-root",
+        str(project),
+        "--run-id",
+        "r1",
+        "--overlay",
+        overlay,
+        "--scenario",
+        "sc-b",
+    ]
+
+
+def test_cli_refuses_a_production_profile(
+    project: Path, configs: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile = local_profile(configs, "prod.yaml", purpose="production")
+    assert main(args(project, profile)) == 2
+    assert "purpose 'production'" in capsys.readouterr().err
+
+
+def test_cli_refuses_a_production_overlay(
+    project: Path, configs: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = LOCAL.format(parent="curation.dev.example.yaml", purpose="").rstrip("\n")
+    (
+        configs / "dev.yaml"
+    ).write_text(  # a smoke profile that does not inherit the overlay, so only the overlay is production
+        text + "\nground_truth: {min_items_per_class: 30}\nfit: {min_folders_per_class: 8}\n",
+        encoding="utf-8",
+    )
+    profile = "configs/dev.yaml"
+    overlay = configs / "curation.dev.fitted.yaml"
+    overlay.write_text(
+        overlay.read_text(encoding="utf-8").replace("\npurpose: smoke\n", "\npurpose: production\n", 1),
+        encoding="utf-8",
+    )
+    assert main(args(project, profile)) == 2
+    assert "overlay" in capsys.readouterr().err
+
+
+def test_cli_refuses_a_profile_that_still_has_sentinels_the_mode_reads(
+    project: Path, configs: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(args(project, "configs/curation.dev.fitted.yaml")) == 2
+    assert "orphan_min_age_s" in capsys.readouterr().err
+
+
+def test_cli_prints_every_status_and_the_overlay_count(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile = local_profile(configs, "dev.yaml")
+    monkeypatch.setattr(fit_run, "load_inputs", lambda store, config, ids: world())
+    assert main(args(project, profile)) == 0
+    out = capsys.readouterr().out
+    assert "technical.min_side: start_retained" in out and "dedup.near_dup: fitted" in out
+    assert "overlay" in out and "value(s) written" in out

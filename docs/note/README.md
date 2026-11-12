@@ -140,3 +140,6 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N134 | [Multi-index hashing: exact Hamming-radius search (Norouzi, Punjani, Fleet)](N134-multi-index-hashing.md) | source-verified | src/curation/dedup/mih.py |
 | N135 | [What the installed faiss-cpu 1.16.0, numpy 2.4.6 and torch 2.14.0 do, as S4 uses them](N135-faiss-and-numpy-facts-for-s4.md) | experiment | src/curation/dedup/search.py, mih.py, requirements-cpu.txt |
 | N136 | [The SigLIP text tower in the installed transformers and the numeric facts S3 relies on](N136-siglip-text-tower-and-s3-numerics.md) | source-verified, experiment | src/curation/gpu_pass/adapters/siglip2_text.py, src/curation/concepts/, tests/concepts |
+| N149 | [Wilson score interval, its closed forms, and why the fit minimums are 30 images and 8 folders](N149-wilson-interval-and-fit-class-minimums.md) | assumption (citation), experiment | src/curation/fit/intervals.py, configs/curation.dev.fitted.yaml |
+| N150 | [How the fit mode chooses and confirms a value](N150-fit-rules-and-confirmation.md) | source-verified, assumption | src/curation/fit/, tests/fit |
+| N151 | [The dev-fitted overlay and the `fitted` provenance block](N151-fit-overlay-and-fitted-provenance.md) | source-verified, assumption | src/curation/fit/overlay.py, src/curation/profile/rules.py |

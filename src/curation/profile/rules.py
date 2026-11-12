@@ -325,6 +325,68 @@ def _envelope(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         _err(ctx, "cross", "dedup.near_dup.sscd_cosine_min", f"{cos} is below the search envelope ({cos0})")
 
 
+@rule(
+    "possible_dup_band_bounds",
+    "dedup.possible_dup_band lies inside the search envelope dedup.near_dup.start and is looser than dedup.near_dup on both signals",
+)
+def _band(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    ham, cos = (
+        g(v, "dedup.possible_dup_band.phash_hamming_max"),
+        g(v, "dedup.possible_dup_band.sscd_cosine_min"),
+    )
+    ham0, cos0 = g(v, "dedup.near_dup.start.phash_hamming_max"), g(v, "dedup.near_dup.start.sscd_cosine_min")
+    ham_n, cos_n = g(v, "dedup.near_dup.phash_hamming_max"), g(v, "dedup.near_dup.sscd_cosine_min")
+    key = "dedup.possible_dup_band"
+    if isinstance(ham, int) and isinstance(ham0, int) and ham > ham0:
+        _err(ctx, "cross", f"{key}.phash_hamming_max", f"{ham} is above the search envelope ({ham0})")
+    if isinstance(cos, (int, float)) and isinstance(cos0, (int, float)) and cos < cos0:
+        _err(ctx, "cross", f"{key}.sscd_cosine_min", f"{cos} is below the search envelope ({cos0})")
+    if isinstance(ham, int) and isinstance(ham_n, int) and ham < ham_n:
+        _err(ctx, "cross", f"{key}.phash_hamming_max", f"{ham} is tighter than dedup.near_dup ({ham_n})")
+    if isinstance(cos, (int, float)) and isinstance(cos_n, (int, float)) and cos > cos_n:
+        _err(ctx, "cross", f"{key}.sscd_cosine_min", f"{cos} is tighter than dedup.near_dup ({cos_n})")
+
+
+def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
+    cur: Any = v
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return "names no key of this profile"
+        cur = cur[part]
+    if cur is INVALID:
+        return None  # the schema check reports it
+    if isinstance(cur, Sentinel):
+        return f"is still the sentinel {cur.name!r}: a fitted key carries a value"
+    return None
+
+
+@rule(
+    "fitted_origin",
+    "a `fitted` block (written by the fit mode) of origin dev needs purpose smoke and of origin production needs purpose production; each listed key is a fitted value and each evidence file exists",
+)
+def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    block = v.get("fitted")
+    if not isinstance(block, dict):
+        return
+    origin, purpose = block.get("origin"), v.get("purpose")
+    needed = {"dev": "smoke", "production": "production"}.get(origin) if isinstance(origin, str) else None
+    if needed is not None and isinstance(purpose, str) and purpose != needed:
+        _err(
+            ctx,
+            "cross",
+            "fitted.origin",
+            f"values fitted with origin {origin!r} need purpose '{needed}', this profile has purpose '{purpose}': "
+            "a production run never reads values fitted on the dev machine (decisions 55 and 61); refit on production data",
+        )
+    for i, key in enumerate(block.get("keys") or []):
+        if isinstance(key, str) and (problem := _fitted_key_problem(v, key)) is not None:
+            _err(ctx, "cross", f"fitted.keys[{i}]", f"{key!r} {problem}")
+    for i, rel in enumerate(block.get("evidence") or []):
+        safe = isinstance(rel, str) and not P.has_parent_segment(rel) and not P.looks_absolute(rel)
+        if safe and not (root / rel).is_file():
+            _err(ctx, "cross", f"fitted.evidence[{i}]", f"the evidence report {rel!r} does not exist (R-004)")
+
+
 # protocol-bound: FAISS GPU indexes accept k and nprobe up to 2048 (N048)
 FAISS_GPU_LIMIT = 2048
 # protocol-bound: a multi-index-hashing bucket key is one unsigned 64-bit integer (src/curation/dedup/mih.py)

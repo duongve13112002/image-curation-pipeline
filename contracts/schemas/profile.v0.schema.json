@@ -27,6 +27,7 @@
     "vlm",
     "review",
     "decision",
+    "fit",
     "export",
     "apply",
     "ground_truth"
@@ -830,7 +831,20 @@
             }
           }
         },
-        "possible_dup_band": {"anyOf": [{}, {"enum": ["fit_from_audit"]}]},
+        "possible_dup_band": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["phash_hamming_max", "sscd_cosine_min"],
+              "properties": {
+                "phash_hamming_max": {"type": "integer", "minimum": 0},
+                "sscd_cosine_min": {"type": "number", "minimum": -1, "maximum": 1}
+              }
+            },
+            {"enum": ["fit_from_audit"]}
+          ]
+        },
         "max_cluster_size": {"anyOf": [{"type": "integer", "minimum": 2}, {"enum": ["fit_from_audit"]}]},
         "medoid_cosine_min": {"anyOf": [{"type": "number", "minimum": -1, "maximum": 1}, {"enum": ["fit_from_audit"]}]},
         "representative_order": {
@@ -1243,6 +1257,32 @@
       "properties": {
         "recall_target": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "review_budget_fraction": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "fit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dup_merge_precision_min", "min_folders_per_class", "confirm", "report_root"],
+      "properties": {
+        "dup_merge_precision_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+        "confirm": {"enum": ["point_estimate", "ci_lower"]},
+        "report_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"}
+      }
+    },
+    "fitted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin", "evidence", "keys"],
+      "properties": {
+        "origin": {"enum": ["dev", "production"]},
+        "evidence": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "keys": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true}
       }
     },
     "export": {
@@ -1780,6 +1820,14 @@
     {
       "id": "dedup_envelope",
       "rule": "dedup.near_dup thresholds lie inside the search envelope dedup.near_dup.start (a pair outside it is never searched)"
+    },
+    {
+      "id": "possible_dup_band_bounds",
+      "rule": "dedup.possible_dup_band lies inside the search envelope dedup.near_dup.start and is looser than dedup.near_dup on both signals"
+    },
+    {
+      "id": "fitted_origin",
+      "rule": "a `fitted` block (written by the fit mode) of origin dev needs purpose smoke and of origin production needs purpose production; each listed key is a fitted value and each evidence file exists"
     },
     {
       "id": "dedup_search_limits",

@@ -95,7 +95,7 @@ READY_VALUES: dict[str, Any] = {
     "dedup.medoid_cosine_min": 0.8,
     "dedup.near_dup.phash_hamming_max": 6,
     "dedup.near_dup.sscd_cosine_min": 0.9,
-    "dedup.possible_dup_band": [0.8, 0.9],
+    "dedup.possible_dup_band": {"phash_hamming_max": 12, "sscd_cosine_min": 0.88},
     "dedup.max_cluster_size": 50,
     "filters.min_side.flag_below": 256,
     "filters.aspect.flag_above": 4.0,
@@ -134,6 +134,7 @@ READY_VALUES: dict[str, Any] = {
     "review.contact_sheet.thumb_long_side": 256,
     "review.cross_family_check_fraction": 0.1,
     "ground_truth.min_items_per_class": 5,
+    "fit.min_folders_per_class": 3,  # T-022a
 }
 # test-only: the S2 registry of the dev example, every pinned or benchmarked value replaced by an arbitrary valid one
 for _model in ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr", "freepik-nsfw", "watermark-siglip2"):

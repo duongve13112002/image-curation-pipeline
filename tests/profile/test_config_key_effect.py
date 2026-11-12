@@ -37,6 +37,16 @@ def variant(root: Path, ready: dict[str, Any]) -> Config:
     )
     set_path(ready, "vlm.roles.teacher.backend", "cloud_claude")
     set_path(ready, "vlm.roles.relation_labeler.backend", "cloud_gemini")
+    evidence = (
+        root / "runs" / "fit" / "r1" / "fit_evidence.md"
+    )  # the `fitted` block names a report that exists
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text("# evidence", encoding="utf-8")
+    set_path(
+        ready,
+        "fitted",
+        {"origin": "dev", "evidence": ["runs/fit/r1/fit_evidence.md"], "keys": ["filters.min_side.start"]},
+    )
     return load_data(root, ready)
 
 

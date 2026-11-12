@@ -181,6 +181,10 @@ OVERRIDES = [
     case("ground_truth.seed", 7, "7"),
     case("ground_truth.scenarios.wrong_folder.instances", 5, "5"),
     case("ground_truth.split.strategy", "per_folder", "per_folder"),
+    case("fit.dup_merge_precision_min", 0.95, "0.95"),
+    case("fit.min_folders_per_class", 4, "4"),
+    case("fit.confirm", "ci_lower", "ci_lower"),
+    case("fit.report_root", "runs/other", "other root"),
 ]
 
 # (path, invalid value or DELETE, label). The loader must name `path` (or a key below it).
@@ -386,6 +390,10 @@ REFUSALS = [
     case("ground_truth.scenarios.wrong_folder.images_moved_fraction", 0, "zero"),
     case("ground_truth.scenarios.invented", {"enabled": True}, "unknown scenario"),
     case("ground_truth.split.dev_fraction", 1, "one"),
+    case("fit.dup_merge_precision_min", 0, "zero"),
+    case("fit.min_folders_per_class", 0, "zero"),
+    case("fit.confirm", "always", "unknown rule"),
+    case("fit.report_root", "../outside", "dotdot"),
 ]
 
 
@@ -496,7 +504,8 @@ def test_a_token_file_needs_an_https_or_loopback_hub(
 
 
 def test_every_block_has_an_override_and_a_refusal_row() -> None:
-    blocks = {name for name in PROFILE_SPEC.fields} - {"schema_version", "status", "pvc"}
+    # `pvc` and `fitted` are optional blocks with their own tests (test_the_pvc_block_..., tests/fit/test_fit_profile.py)
+    blocks = {name for name in PROFILE_SPEC.fields} - {"schema_version", "status", "pvc", "fitted"}
     assert blocks <= blocks_of(REFUSALS), blocks - blocks_of(REFUSALS)
     assert blocks <= blocks_of(OVERRIDES), blocks - blocks_of(OVERRIDES)
 
