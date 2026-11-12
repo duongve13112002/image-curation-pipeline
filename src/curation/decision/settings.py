@@ -1,0 +1,205 @@
+"""Validated settings of stage S8 (docs/stages/S8-policy.md). Every value comes from the profile; a missing, mistyped,
+out-of-range or sentinel value is refused with its dotted key (AGENTS.md section 5). S8 runs in the `decide` mode, which
+needs fitted values, so a `fit_from_*` sentinel is refused here too (R-004): the VLM cut points come from the `fit` mode,
+never from this code. Nothing here imports torch."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from curation.ground_truth.keywords import Compare
+from curation.profile.sentinels import Sentinel
+
+from .errors import DecisionConfigError
+
+FOLDER, FREE_STYLE = "folder", "free_style"  # protocol-bound: `input.sources[].mode`
+NORMALIZATIONS = ("NFC", "NFD", "NFKC", "NFKD")  # protocol-bound: `unicodedata.normalize` forms
+
+
+@dataclass(frozen=True, slots=True)
+class SourceMode:
+    id: str
+    mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionSettings:
+    vlm_present_p_min: float
+    vlm_absent_p_max: float
+    router_absent_p_max: float  # the first signal of an `absent` own concept found by the VLM (second signal)
+    review_budget_fraction: float
+    workers: int
+    max_tags: int | None
+    add_parent_tag: bool
+    compare: Compare
+    sources: tuple[SourceMode, ...]
+    max_calls_per_cluster: int  # of the S7 queue S8 rebuilds, to tell "not asked" from "unadjudicated"
+    scorer_prompt_id: str
+    keyword_prompt_id: str
+    verdict_schema: str
+    config_hash: str  # of the whole profile (written to every decision)
+    stage_hash: str  # of the keys S8 reads and of the policy version
+
+    @classmethod
+    def from_values(
+        cls, values: Mapping[str, Any], *, config_hash: str, stage_input: bytes
+    ) -> DecisionSettings:
+        decision = _block(values, "decision")
+        present = _fraction(decision, "decision", "vlm_present_p_min")
+        absent = _fraction(decision, "decision", "vlm_absent_p_max")
+        if not absent < present:
+            raise DecisionConfigError(
+                f"decision.vlm_absent_p_max ({absent}) must be below decision.vlm_present_p_min ({present}): "
+                "the VLM bands must not overlap"
+            )
+        run = _block(decision, "decision.run", name="run")
+        router = _block(values, "router")
+        concepts = _block(values, "concepts")
+        max_tags = concepts.get("max_tags", _MISSING)
+        if max_tags is _MISSING:
+            raise DecisionConfigError("concepts.max_tags is missing")
+        if max_tags is not None and (not _is_int(max_tags) or max_tags < 1):
+            raise DecisionConfigError(f"concepts.max_tags must be null or an integer >= 1, got {max_tags!r}")
+        parent = _get(concepts, "concepts", "add_parent_tag")
+        if not isinstance(parent, bool):
+            raise DecisionConfigError(f"concepts.add_parent_tag must be true or false, got {parent!r}")
+        vlm = _block(values, "vlm")
+        roles = _block(vlm, "vlm.roles", name="roles")
+        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v1\0" + stage_input).hexdigest()
+        return cls(
+            vlm_present_p_min=present,
+            vlm_absent_p_max=absent,
+            router_absent_p_max=_fraction(router, "router", "absent_p_max"),
+            review_budget_fraction=_fraction(decision, "decision", "review_budget_fraction"),
+            workers=_int(run, "decision.run", "workers", 1),
+            max_tags=None if max_tags is None else int(max_tags),
+            add_parent_tag=parent,
+            compare=_compare(values),
+            sources=_sources(values),
+            max_calls_per_cluster=_int(vlm, "vlm", "max_calls_per_cluster", 0),
+            scorer_prompt_id=_prompt(roles, "scorer"),
+            keyword_prompt_id=_prompt(roles, "keyword_scorer"),
+            verdict_schema=_text(_block(values, "review"), "review", "verdict_schema"),
+            config_hash=config_hash,
+            stage_hash=stage_hash,
+        )
+
+    @classmethod
+    def from_config(cls, config: Any) -> DecisionSettings:
+        from curation.profile import thaw
+
+        return cls.from_values(
+            thaw(config.values), config_hash=config.config_hash(), stage_input=config.stage_hash_input("S8")
+        )
+
+    def source_mode(self, source_id: str) -> str:
+        for s in self.sources:
+            if s.id == source_id:
+                return s.mode
+        raise DecisionConfigError(f"source {source_id!r} is not in input.sources")
+
+
+_MISSING = object()
+
+
+def _compare(values: Mapping[str, Any]) -> Compare:
+    fm = _block(_block(values, "input"), "input.folder_mode", name="folder_mode")
+    block = _block(fm, "input.folder_mode.keyword_compare", name="keyword_compare")
+    norm = _get(block, "input.folder_mode.keyword_compare", "unicode_normalization")
+    if norm not in NORMALIZATIONS:
+        raise DecisionConfigError(
+            f"input.folder_mode.keyword_compare.unicode_normalization must be one of {', '.join(NORMALIZATIONS)}, got {norm!r}"
+        )
+    fold = _get(block, "input.folder_mode.keyword_compare", "case_fold")
+    if not isinstance(fold, bool):
+        raise DecisionConfigError(
+            f"input.folder_mode.keyword_compare.case_fold must be true or false, got {fold!r}"
+        )
+    return Compare(normalization=norm, case_fold=fold)
+
+
+def _prompt(roles: Mapping[str, Any], name: str) -> str:
+    role = _block(roles, f"vlm.roles.{name}", name=name)
+    return _text(role, f"vlm.roles.{name}", "prompt_id")
+
+
+def _sources(values: Mapping[str, Any]) -> tuple[SourceMode, ...]:
+    raw = _get(_block(values, "input"), "input", "sources")
+    if not isinstance(raw, list | tuple) or not raw:
+        raise DecisionConfigError("input.sources must be a non-empty list")
+    out: list[SourceMode] = []
+    for i, item in enumerate(raw):
+        where = f"input.sources[{i}]"
+        if not isinstance(item, Mapping):
+            raise DecisionConfigError(f"{where} must be a mapping")
+        mode = _text(item, where, "mode")
+        if mode not in (FOLDER, FREE_STYLE):
+            raise DecisionConfigError(f"{where}.mode must be {FOLDER} or {FREE_STYLE}, got {mode!r}")
+        out.append(SourceMode(_text(item, where, "id"), mode))
+    if len({s.id for s in out}) != len(out):
+        raise DecisionConfigError("input.sources ids must be unique")
+    return tuple(out)
+
+
+def _get(block: Mapping[str, Any], where: str, key: str) -> Any:
+    if key not in block:
+        raise DecisionConfigError(f"{where}.{key} is missing")
+    value = block[key]
+    if isinstance(value, Sentinel):
+        raise DecisionConfigError(
+            f"{where}.{key} still holds the sentinel {value.name!r}; S8 needs the fitted value (R-004), run the fit mode"
+        )
+    if value is None:
+        raise DecisionConfigError(f"{where}.{key} must not be null")
+    return value
+
+
+def _block(values: Mapping[str, Any], where: str, *, name: str | None = None) -> Mapping[str, Any]:
+    key = name or where
+    if key not in values:
+        raise DecisionConfigError(f"{where} is missing")
+    block = values[key]
+    if not isinstance(block, Mapping):
+        raise DecisionConfigError(f"{where} must be a mapping")
+    return block
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _int(block: Mapping[str, Any], where: str, key: str, low: int) -> int:
+    value = _get(block, where, key)
+    if not _is_int(value) or value < low:
+        raise DecisionConfigError(f"{where}.{key} must be an integer >= {low}, got {value!r}")
+    return int(value)
+
+
+def _fraction(block: Mapping[str, Any], where: str, key: str) -> float:
+    value = _get(block, where, key)
+    ok = (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and value == value
+        and 0.0 <= value <= 1.0
+    )
+    if not ok:
+        raise DecisionConfigError(f"{where}.{key} must be a number in [0, 1], got {value!r}")
+    return float(value)
+
+
+# the validators are shared with the review hand-off settings, so both refuse with the same wording
+block_at, value_at, int_at, fraction_at, is_int = _block, _get, _int, _fraction, _is_int
+
+
+def _text(block: Mapping[str, Any], where: str, key: str) -> str:
+    value = _get(block, where, key)
+    if not isinstance(value, str) or not value.strip():
+        raise DecisionConfigError(f"{where}.{key} must be a non-empty text, got {value!r}")
+    return value
+
+
+text_at = _text

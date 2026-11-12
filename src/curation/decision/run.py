@@ -1,0 +1,398 @@
+"""Stage S8 `decisions` (docs/stages/S8-policy.md): one outcome per occurrence, a pure function of the stored tables and the
+profile (R-002). One shard per decode shard (decision 92: one writer per shard, no process-local lock; two nodes that race
+commit two attempts and the state file decides which one is current). Shards run in parallel on a thread pool.
+
+A shard's input digest binds the decode shard, the `flags` and `dedup_rep` commits (so a moved representative makes every
+shard stale, hazard 3), the routing index, every committed `vlm_calls` chunk, the S3 concepts, the tree's relations and the
+imported verdicts: a new verdict file reruns S8 in minutes and writes the same bytes for the same inputs (R-031).
+
+S8 never writes `remove` (S9 does) and never moves a file. A missing earlier stage is `not_run` with its reason."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from curation.storage import ShardState, Storage, shard_id_for
+
+from .bind import TreeRelations, bind_flags, bind_routes
+from .errors import DecisionInputError, DecisionNotRun
+from .inputs import DecisionInputs, ShardData, ShardRef, digest_parts
+from .policy import (
+    KEEP,
+    NO_MATCH,
+    REVIEW,
+    Decision,
+    Facts,
+    NoRelations,
+    Policy,
+    RouteFact,
+    Verdict,
+    apply_verdict,
+    decide,
+)
+from .settings import FOLDER, DecisionSettings
+from .tables import (
+    COUNTS_FILE,
+    DECISIONS_FILE,
+    DECISIONS_SCHEMA,
+    QUEUE_FILE,
+    QUEUE_SCHEMA,
+    STAGE,
+    occurrence,
+    table_of,
+)
+from .tags import TagBook
+from .verdicts import REFUSED, bound_key, effective, key_of
+
+# protocol-bound: warning codes of the S8 report and of a queue row (contracts/README.md, Warnings)
+RELATIONS_ABSENT = "RELATIONS_ABSENT"
+ORPHAN_VERDICT = "ORPHAN_VERDICT"  # a verdict on an occurrence that is no longer the representative or whose content changed
+STALE_VERDICT = "STALE_VERDICT"  # a `keep` verdict whose tags are not keywords of this run
+PROVIDER_REFUSED = "PROVIDER_REFUSED"
+REVIEW_BUDGET_EXCEEDED = "REVIEW_BUDGET_EXCEEDED"
+PENDING, UNRESOLVED = "pending", "unresolved"  # protocol-bound: `review_queue.status`
+
+
+@dataclass(frozen=True, slots=True)
+class ShardResult:
+    shard_id: str
+    status: str  # `done` (written now) or `resumed` (committed earlier, still valid)
+    counts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class DecideSummary:
+    status: str  # `done` or `not_run`
+    detail: str = ""  # why the stage was not run
+    shards: tuple[ShardResult, ...] = ()
+    counts: dict[str, int] = field(
+        default_factory=dict
+    )  # `outcome:<name>`, `queue:<status>`, binding and verdict counts
+    warnings: dict[str, int] = field(default_factory=dict)
+    review_fraction: float | None = None
+
+    def text(self) -> str:
+        head = f"S8 decisions: {self.status}" + (f" ({self.detail})" if self.detail else "")
+        lines = [head]
+        lines += [f"  {k}: {v}" for k, v in sorted(self.counts.items())]
+        lines += [f"  warning {k}: {v}" for k, v in sorted(self.warnings.items())]
+        return "\n".join(lines)
+
+
+def shard_id(ref: ShardRef) -> str:
+    return shard_id_for(STAGE, ref.shard_id)
+
+
+def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Policy, list[str]]:
+    """The pure policy of this run and the report warnings of its construction."""
+    warnings: list[str] = []
+    rel = inputs.relations()
+    if rel is None:
+        if any(s.mode == FOLDER for s in settings.sources):
+            warnings.append(RELATIONS_ABSENT)  # no tag constraint (decision 136); never a lost tag
+        relations: Any = NoRelations()
+    else:
+        relations = TreeRelations(rel)
+    policy = Policy(
+        vlm_present_p_min=settings.vlm_present_p_min,
+        vlm_absent_p_max=settings.vlm_absent_p_max,
+        router_absent_p_max=settings.router_absent_p_max,
+        max_tags=settings.max_tags,
+        add_parent_tag=settings.add_parent_tag,
+        book=TagBook(inputs.concept_keywords(), settings.compare),
+        relations=relations,
+    )
+    return policy, warnings
+
+
+@dataclass(slots=True)
+class _Ctx:
+    settings: DecisionSettings
+    policy: Policy
+    flags: Mapping[str, Any]
+    routes: Mapping[str, RouteFact]
+    clusters: pa.Table
+    verdicts: Mapping[
+        tuple[str, str, str | None], Mapping[str, Any]
+    ]  # by (source, path, content id the judge saw)
+    verdict_paths: frozenset[tuple[str, str]]  # every path a verdict names, whatever content it judged
+    run_id: str
+    binding: dict[str, int]
+
+
+def _cluster_rows(
+    clusters: pa.Table, source_id: str, paths: list[str]
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """The `clusters_rep` rows of this shard's occurrences (path -> row) and the content id of the representative of each
+    cluster they name. Vectorised, so a shard never loads the whole table into Python objects."""
+    occ = clusters["occurrence_id"]
+    mine = pc.and_(
+        pc.equal(pc.struct_field(occ, "source_id"), source_id),
+        pc.is_in(pc.struct_field(occ, "relative_path"), value_set=pa.array(paths, pa.string())),
+    )
+    rows = clusters.filter(mine).to_pylist()
+    by_path = {r["occurrence_id"]["relative_path"]: r for r in rows}
+    ids = pa.array(sorted({r["cluster_id"] for r in rows}), pa.string())
+    reps = clusters.filter(pc.and_(pc.is_in(clusters["cluster_id"], value_set=ids), clusters["is_rep"]))
+    rep_content = dict(zip(reps["cluster_id"].to_pylist(), reps["content_id"].to_pylist(), strict=True))
+    return by_path, rep_content
+
+
+def _facts(
+    row: Mapping[str, Any],
+    data: ShardData,
+    cluster: Mapping[str, Any] | None,
+    rep_content: Mapping[str, str],
+    ctx: _Ctx,
+) -> tuple[Facts, RouteFact | None]:
+    status, content_id = row["status"], row["content_id"]
+    feat = data.features.get(content_id) if content_id is not None else None
+    zero = below = None
+    if status == "ok":
+        if feat is None:
+            raise DecisionInputError(
+                f"occurrence {row['relative_path']!r} is `ok` but has no `features` row (stale decode tables)"
+            )
+        if feat["below_min_side"] is None:
+            raise DecisionInputError(
+                f"features.below_min_side of {content_id} is null: integrity.min_side_px was not fitted when S1 ran; run S1 again"
+            )
+        zero, below = bool(feat["zero_variance"]), bool(feat["below_min_side"])
+        if cluster is None:
+            raise DecisionInputError(
+                f"occurrence {row['relative_path']!r} has no `clusters_rep` row (stale inputs): run S4 and S5 again"
+            )
+        # the bytes changed after S5 ran: its cluster describes other pixels
+        if cluster["content_id"] != content_id:
+            raise DecisionInputError(
+                f"occurrence {row['relative_path']!r} is {content_id} in the decode tables but "
+                f"{cluster['content_id']} in `clusters_rep` (stale inputs): run S4 and S5 again"
+            )
+    is_rep = True if cluster is None else bool(cluster["is_rep"])
+    route = None
+    if cluster is not None and is_rep:
+        route = ctx.routes.get(cluster["cluster_id"])
+    facts = Facts(
+        status=status,
+        source_mode=ctx.settings.source_mode(row["source_id"]),
+        zero_variance=zero,
+        below_min_side=below,
+        file_flags=tuple(row.get("flags") or ()),
+        is_rep=is_rep,
+        exact_duplicate_of_rep=cluster is not None and rep_content.get(cluster["cluster_id"]) == content_id,
+        flags=tuple(ctx.flags.get(content_id, ())) if content_id is not None else (),
+        route=route,
+    )
+    return facts, route
+
+
+def _queue_row(
+    occ: dict[str, str],
+    cluster: Mapping[str, Any] | None,
+    content_id: str | None,
+    d: Decision,
+    status: str,
+    verdict: str | None,
+    warnings: list[str],
+    ctx: _Ctx,
+) -> dict[str, Any]:
+    return {
+        "occurrence_id": occ,
+        "run_id": ctx.run_id,
+        "content_id": content_id,
+        "cluster_id": None if cluster is None else cluster["cluster_id"],
+        "queue_reason": d.queue_reason or "",
+        "reasons": list(d.reasons),
+        "status": status,
+        "verdict": verdict,
+        "warnings": warnings,
+        "stage_hash": ctx.settings.stage_hash,
+    }
+
+
+def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, pa.Table, dict[str, int]]:
+    """The `decisions` and `review_queue` tables of one decode shard and its counts. Pure in the shard's inputs."""
+    paths = [r["relative_path"] for r in data.files]
+    by_path, rep_content = _cluster_rows(ctx.clusters, source_id, paths)
+    decisions: list[dict[str, Any]] = []
+    queue: list[dict[str, Any]] = []
+    counts: Counter[str] = Counter()
+    for row in data.files:
+        occ = occurrence(row["source_id"], row["relative_path"])
+        cluster = by_path.get(row["relative_path"])
+        facts, route = _facts(row, data, cluster, rep_content, ctx)
+        d = decide(facts, ctx.policy)
+        path_key = (row["source_id"], row["relative_path"])
+        v_row = ctx.verdicts.get((*path_key, row["content_id"]))
+        # a verdict names this path but judged other bytes: it says nothing about these pixels, so it is reported and the
+        # item stays queued (a re-crawl must never turn an old `reject` into a removal of a new image)
+        other_content = v_row is None and path_key in ctx.verdict_paths
+        warnings: list[str] = [ORPHAN_VERDICT] if other_content and d.outcome == REVIEW else []
+        if other_content:
+            counts[f"warning:{ORPHAN_VERDICT}"] += 1
+        if d.outcome == REVIEW:
+            verdict = None if v_row is None else Verdict(v_row["verdict"], tuple(v_row["tags"]))
+            final, state = apply_verdict(d, verdict, ctx.policy)
+            if v_row is not None:
+                counts[f"verdict:{state}"] += 1
+            if state == "stale":
+                warnings.append(STALE_VERDICT)
+            if verdict is not None and verdict.verdict == REFUSED:
+                warnings.append(PROVIDER_REFUSED)
+            if state in ("none", "unresolved", "stale"):
+                queue.append(
+                    _queue_row(
+                        occ,
+                        cluster,
+                        row["content_id"],
+                        d,
+                        UNRESOLVED if state == "unresolved" else PENDING,
+                        None if verdict is None else verdict.verdict,
+                        warnings,
+                        ctx,
+                    )
+                )
+            d = final
+        elif v_row is not None and cluster is not None and not facts.is_rep:
+            counts[f"warning:{ORPHAN_VERDICT}"] += (
+                1  # the verdict names an occurrence that is no longer the representative
+            )
+        counts[f"outcome:{d.outcome}"] += 1
+        decisions.append(
+            {
+                "occurrence_id": occ,
+                "run_id": ctx.run_id,
+                "content_id": row["content_id"],
+                "cluster_id": None if cluster is None else cluster["cluster_id"],
+                "outcome": d.outcome,
+                "tags": list(d.tags),
+                "flags": list(d.flags),
+                "reasons": list(d.reasons),
+                "model_ids": [] if route is None else list(route.model_ids),
+                "config_hash": ctx.settings.config_hash,
+                "stage_hash": ctx.settings.stage_hash,
+            }
+        )
+    return table_of(DECISIONS_SCHEMA, decisions), table_of(QUEUE_SCHEMA, queue), dict(counts)
+
+
+def _read_counts(store: Storage, state: ShardState) -> dict[str, int]:
+    key = next(f.key for f in state.files if f.key.rpartition("/")[2] == COUNTS_FILE)
+    loaded = json.loads(store.read_listed(state, key))
+    return {str(k): int(v) for k, v in loaded.items()}
+
+
+def committed_shards(
+    store: Storage, settings: DecisionSettings, inputs: DecisionInputs
+) -> list[tuple[ShardRef, ShardState]]:
+    """The current committed attempt of every decode shard. A shard that is missing or was made from other inputs or
+    another profile raises `DecisionNotRun` (the review export never reads a stale decision)."""
+    global_digest = inputs.global_digest()
+    out: list[tuple[ShardRef, ShardState]] = []
+    for ref in inputs.shards():
+        digest = digest_parts(global_digest, ref.shard_id, ref.attempt_id)
+        v = store.resume_check(STAGE, shard_id(ref), settings.stage_hash, digest)
+        if not v.done or v.state is None:
+            raise DecisionNotRun(
+                f"decode shard {ref.shard_id} has no current `decisions` shard: run `decide` first"
+            )
+        out.append((ref, v.state))
+    return out
+
+
+def run_decisions(
+    store: Storage, settings: DecisionSettings, inputs: DecisionInputs, *, run_id: str
+) -> DecideSummary:
+    """S8: decide every decode shard, or report it `resumed` when its committed attempt is still valid. `run_id` is
+    written into the rows of the shards computed now; it is not part of any digest (a resumed shard keeps the run id that
+    computed it)."""
+    try:
+        global_digest = inputs.global_digest()
+        refs = inputs.shards()
+    except DecisionNotRun as exc:
+        return DecideSummary("not_run", str(exc))
+    plan: list[tuple[ShardRef, str, str, ShardResult | None]] = []
+    for ref in refs:
+        digest = digest_parts(global_digest, ref.shard_id, ref.attempt_id)
+        v = store.resume_check(STAGE, shard_id(ref), settings.stage_hash, digest)
+        done = (
+            ShardResult(ref.shard_id, "resumed", _read_counts(store, v.state))
+            if v.done and v.state is not None
+            else None
+        )
+        plan.append((ref, shard_id(ref), digest, done))
+    todo = [p for p in plan if p[3] is None]
+    warnings: Counter[str] = Counter()
+    binding: dict[str, int] = {}
+    results: dict[str, ShardResult] = {p[0].shard_id: p[3] for p in plan if p[3] is not None}
+    if todo:
+        policy, built = build_policy(settings, inputs)
+        warnings.update(dict.fromkeys(built, 1))
+        routes, binding = bind_routes(
+            inputs.routing(),
+            inputs.vlm_rows(),
+            max_calls=settings.max_calls_per_cluster,
+            scorer_prompt=settings.scorer_prompt_id,
+            keyword_prompt=settings.keyword_prompt_id,
+        )
+        verdict_rows = inputs.verdicts()
+        ctx = _Ctx(
+            settings,
+            policy,
+            bind_flags(inputs.flags()),
+            routes,
+            inputs.clusters(),
+            effective(verdict_rows, key=bound_key),
+            frozenset(key_of(r) for r in verdict_rows),
+            run_id,
+            binding,
+        )
+
+        def one(item: tuple[ShardRef, str, str, ShardResult | None]) -> ShardResult:
+            ref, shard, digest, _ = item
+            decisions, queue, counts = decide_shard(inputs.shard(ref), ref.source_id, ctx)
+            payload = json.dumps(counts, sort_keys=True, indent=1).encode("ascii")
+            with store.shard_writer(STAGE, shard, settings.stage_hash, digest) as w:
+                w.write_parquet(DECISIONS_FILE, decisions)
+                w.write_parquet(QUEUE_FILE, queue)
+                w.write_bytes(COUNTS_FILE, payload)
+            return ShardResult(ref.shard_id, "done", counts)
+
+        with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(todo)))) as pool:
+            for item, res in zip(todo, pool.map(one, todo), strict=True):
+                results[item[0].shard_id] = res
+    ordered = tuple(results[r.shard_id] for r in refs)
+    counts: Counter[str] = Counter()
+    for r in ordered:
+        counts.update(r.counts)
+    counts.update({f"binding:{k}": v for k, v in binding.items()})
+    for k in [k for k in counts if k.startswith("warning:")]:
+        warnings[k.removeprefix("warning:")] += counts.pop(k)
+    total = sum(v for k, v in counts.items() if k.startswith("outcome:"))
+    queued = sum(v for k, v in counts.items() if k == f"outcome:{REVIEW}")
+    fraction = None if total == 0 else queued / total
+    if fraction is not None and fraction > settings.review_budget_fraction:
+        warnings[REVIEW_BUDGET_EXCEEDED] += 1
+    return DecideSummary(
+        "done", shards=ordered, counts=dict(counts), warnings=dict(warnings), review_fraction=fraction
+    )
+
+
+__all__ = [
+    "KEEP",
+    "NO_MATCH",
+    "DecideSummary",
+    "ShardResult",
+    "build_policy",
+    "decide_shard",
+    "run_decisions",
+    "shard_id",
+]

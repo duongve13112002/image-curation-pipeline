@@ -11,7 +11,7 @@ import pytest
 from hypothesis import HealthCheck, settings
 
 _TESTS = Path(__file__).resolve().parents[1]
-for sub in ("stages", "gpu_pass", "concepts", "router"):
+for sub in ("stages", "gpu_pass", "concepts", "router", "flags"):
     sys.path.insert(0, str(_TESTS / sub))
 
 settings.register_profile(

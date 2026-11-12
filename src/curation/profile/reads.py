@@ -215,16 +215,34 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.budget_ledger", ("S3", "S7", "G")),
     ReadRule("vlm.image_max_side", ("S7", "G")),
     ReadRule("vlm.image_resample", ("S7", "G")),
-    ReadRule("vlm.max_calls_per_cluster", ("S7",)),
+    ReadRule(
+        "vlm.max_calls_per_cluster", ("S7", "S8")
+    ),  # S8 rebuilds the S7 queue: "not asked" vs "unadjudicated"
     ReadRule("vlm.keyword_verification.**", ("S7",)),
     ReadRule("vlm.stage.**", ("S7",)),
     ReadRule("vlm.roles.scorer.**", (ROLE_STAGE["scorer"],)),
+    ReadRule("vlm.roles.scorer.prompt_id", ("S8",)),  # the call ids of the S7 queue name the prompt
     ReadRule("vlm.roles.keyword_scorer.**", (ROLE_STAGE["keyword_scorer"],)),
+    ReadRule("vlm.roles.keyword_scorer.prompt_id", ("S8",)),
     ReadRule("vlm.roles.teacher.**", (ROLE_STAGE["teacher"],)),
     ReadRule("vlm.roles.relation_labeler.**", (ROLE_STAGE["relation_labeler"],)),
     # review, decision, export, apply, ground truth
-    ReadRule("review.**", ("RX", "S8")),
-    ReadRule("decision.**", ("S8", "S9", "FIT")),
+    ReadRule("review.verdict_schema", ("RX", "S8")),  # `decide` reads only the verdict format (T-012 piece 3)
+    ReadRule("review.batch_size", ("RX",)),
+    ReadRule("review.contact_sheet.format", ("RX",)),
+    ReadRule("review.contact_sheet.jpeg_quality", ("RX",), when=("review.contact_sheet.format", "jpeg")),
+    ReadRule("review.contact_sheet.grid", ("RX",)),
+    ReadRule("review.contact_sheet.thumb_long_side", ("RX",)),
+    ReadRule("review.contact_sheet.background_rgb", ("RX",)),
+    ReadRule("review.contact_sheet.label_px", ("RX",)),
+    ReadRule("review.cross_family_check_fraction", ("RX",)),
+    ReadRule("review.cross_family_seed", ("RX",)),
+    ReadRule("review.run.workers", ("RX",)),
+    ReadRule("decision.recall_target", ("S8", "S9", "FIT")),
+    ReadRule("decision.review_budget_fraction", ("S8", "S9", "FIT")),
+    ReadRule("decision.vlm_present_p_min", ("S8",)),  # fitted by `fit`, refused while a sentinel in `decide`
+    ReadRule("decision.vlm_absent_p_max", ("S8",)),
+    ReadRule("decision.run.workers", ("S8",)),
     ReadRule("export.untagged_folder", ("S9", "APPLY")),
     ReadRule("export.format", ("S9",)),
     ReadRule("export.extra_columns", ("S9",)),

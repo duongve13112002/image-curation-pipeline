@@ -1,0 +1,347 @@
+"""The S8 decision policy: a pure function of the facts stored by the earlier stages and the profile (R-002). No I/O, no
+clock, no random numbers, no process state: the same facts and the same `Policy` give the same `Decision` (hazard 11).
+
+Order of the rules (docs/stages/S8-policy.md): hard technical facts (R-003), duplicates, filters, then concepts in folder
+mode. `reject` is reached only through a hard technical reason, a filter level whose profile action is `reject` (the
+levels come from fitted cut points, R-003 and R-004) or a reviewed `reject`; S8 never creates a single-signal reject of
+its own (R-001). Doubt goes to `review` with a reason code. Nothing here writes `remove` (S9 does)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Protocol
+
+from .errors import DecisionInputError
+from .tags import Concept, TagBook
+
+# protocol-bound: outcomes (contracts/README.md Enums)
+KEEP, NO_MATCH, REVIEW, REJECT = "keep", "no_match", "review", "reject"
+DUPLICATE, NON_IMAGE, INVALID = "duplicate", "non_image", "invalid"
+# protocol-bound: `files.status` values that are not an image (outcome, reason code)
+_BY_STATUS: dict[str, tuple[str, str]] = {
+    "non_image": (NON_IMAGE, "NON_IMAGE"),
+    "corrupt": (INVALID, "CORRUPT"),
+    "truncated": (INVALID, "TRUNCATED"),
+    "animated": (INVALID, "ANIMATED"),
+}
+# `unprocessed` (the pass could not decide) and `too_large` (header above the pixel bound) are facts about the pass, not
+# about the file: never a removal reason, they go to review (R-001, contracts `files.status`)
+_UNDECIDED = ("unprocessed", "too_large")
+# protocol-bound: the flag a filter raised -> the reason code of the decision (contracts Enums)
+FLAG_REASON: dict[str, str] = {
+    "watermark_slight": "WATERMARK",
+    "watermark_medium": "WATERMARK",
+    "watermark_obvious": "WATERMARK",
+    "text_heavy": "TEXT_HEAVY",
+    "screenshot_document": "TEXT_HEAVY",
+    "nsfw_suggestive": "NSFW",
+    "nsfw_explicit": "NSFW",
+    "ai_metadata": "AI_METADATA",
+    "ai_detected": "AI_DETECTED",
+    "low_quality": "LOW_QUALITY",
+    "blur": "LOW_QUALITY",
+    "over_compressed": "LOW_QUALITY",
+    "possible_dup": "NEAR_DUP",
+    "too_large": "LOW_QUALITY",
+    "multi_frame": "LOW_QUALITY",
+}
+ACTIONS = ("flag", "review", "reject")  # protocol-bound: `flags.action`
+UNCERTAIN_CONCEPT, FOLDER_UNHEALTHY, UNRESOLVED_REVIEW = (
+    "UNCERTAIN_CONCEPT",
+    "FOLDER_UNHEALTHY",
+    "UNRESOLVED_REVIEW",
+)
+# protocol-bound: bands of `routing.band` and request kinds of `vlm_calls.request_kind`
+PRESENT, ABSENT, UNCERTAIN, PARTIAL, GENERAL_ONLY = (
+    "present",
+    "absent",
+    "uncertain",
+    "partial",
+    "general_only",
+)
+OWN, CANDIDATE, KEYWORD = "own", "candidate", "keyword"
+
+RequestKey = tuple[str, str, int, int | None]  # kind, concept source, concept ordinal, keyword index
+
+
+@dataclass(frozen=True, slots=True)
+class FlagFact:
+    flag: str
+    action: str
+
+
+@dataclass(frozen=True, slots=True)
+class VlmFact:
+    status: str
+    p_present: float | None  # calibrated; null unless adjudicated
+    verified: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateFact:
+    source_id: str
+    ordinal: int
+    p_present: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class KeywordFact:
+    keyword_index: int
+    present_by_score: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RouteFact:
+    """The routing row of the cluster (decided on its representative) with the VLM answers to the requests S7 queued."""
+
+    band: str
+    folder_review: bool
+    source_id: str
+    ordinal: int | None
+    p_present: float | None
+    keywords: tuple[KeywordFact, ...] = ()
+    candidates: tuple[CandidateFact, ...] = ()
+    asked: frozenset[RequestKey] = frozenset()  # the requests of the rebuilt S7 queue of this cluster
+    answers: Mapping[RequestKey, VlmFact] = field(default_factory=dict)  # the rows S7 stored for them
+    model_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Facts:
+    status: str
+    source_mode: str
+    zero_variance: bool | None = None
+    below_min_side: bool | None = None
+    file_flags: tuple[str, ...] = ()
+    is_rep: bool = True  # a file with no cluster (never decoded) counts as its own representative
+    exact_duplicate_of_rep: bool = False  # same `content_id` as the representative
+    flags: tuple[FlagFact, ...] = ()
+    route: RouteFact | None = None
+
+
+class Relations(Protocol):
+    def allowed_together(self, a: Concept, b: Concept) -> bool: ...
+
+    def parents(self, c: Concept) -> Sequence[Concept]: ...
+
+
+class NoRelations:
+    """No labelled pair constrains a tag (decision 136: an unlabelled or contradictory pair constrains nothing)."""
+
+    def allowed_together(self, a: Concept, b: Concept) -> bool:
+        return True
+
+    def parents(self, c: Concept) -> Sequence[Concept]:
+        return ()
+
+
+@dataclass(frozen=True, slots=True)
+class Policy:
+    vlm_present_p_min: float
+    vlm_absent_p_max: float
+    router_absent_p_max: float
+    max_tags: int | None
+    add_parent_tag: bool
+    book: TagBook
+    relations: Relations = field(default_factory=NoRelations)
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    outcome: str
+    tags: tuple[str, ...] = ()
+    flags: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+    queue_reason: str | None = None  # set exactly when the outcome is `review`
+
+
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    verdict: str  # keep | reject | unsure | refused
+    tags: tuple[str, ...] = ()
+
+
+def decide(f: Facts, p: Policy) -> Decision:
+    flags = tuple(sorted({x.flag for x in f.flags} | set(f.file_flags)))
+    return replace(_decide(f, p), flags=flags)
+
+
+def _decide(f: Facts, p: Policy) -> Decision:
+    # 1. hard technical reasons outrank everything (R-003)
+    if f.status in _BY_STATUS:
+        outcome, reason = _BY_STATUS[f.status]
+        return Decision(outcome, reasons=(reason,))
+    if f.status in _UNDECIDED:
+        return Decision(REVIEW, reasons=(UNRESOLVED_REVIEW,), queue_reason=f.status)
+    if f.status != "ok":
+        raise DecisionInputError(f"files.status {f.status!r} is not one of the documented values")
+    if f.zero_variance:
+        return Decision(INVALID, reasons=("ZERO_VARIANCE",))
+    if f.below_min_side:
+        return Decision(INVALID, reasons=("TOO_SMALL",))
+    # 2. a non-representative member of a duplicate cluster
+    if not f.is_rep:
+        return Decision(DUPLICATE, reasons=("EXACT_DUP" if f.exact_duplicate_of_rep else "NEAR_DUP",))
+    # 3. filters: the profile's action for the level S5 recorded (honoured as written)
+    for x in f.flags:
+        if x.action not in ACTIONS:
+            raise DecisionInputError(f"flags.action {x.action!r} is not one of {', '.join(ACTIONS)}")
+        if x.flag not in FLAG_REASON:
+            raise DecisionInputError(f"flags.flag {x.flag!r} is not a documented flag")
+    rejects = sorted({FLAG_REASON[x.flag] for x in f.flags if x.action == "reject"})
+    if rejects:
+        return Decision(REJECT, reasons=tuple(rejects))
+    reviews = sorted({FLAG_REASON[x.flag] for x in f.flags if x.action == "review"})
+    if reviews:
+        return Decision(REVIEW, reasons=tuple(reviews), queue_reason="filter")
+    # 5. free-style: no concepts, no tags
+    if f.source_mode != "folder":
+        return Decision(KEEP)
+    return _concept(f, p)
+
+
+def _review(reason: str, queue_reason: str) -> Decision:
+    return Decision(REVIEW, reasons=(reason,), queue_reason=queue_reason)
+
+
+def _usable(a: VlmFact | None) -> float | None:
+    return a.p_present if a is not None and a.status == "ok" and a.p_present is not None else None
+
+
+def _candidate_state(r: RouteFact, p: Policy, c: CandidateFact) -> str:
+    key: RequestKey = (CANDIDATE, c.source_id, c.ordinal, None)
+    if key not in r.asked:
+        return "not_asked"  # cut by `vlm.max_calls_per_cluster`: S7 never meant to ask it
+    q = _usable(
+        r.answers.get(key)
+    )  # a request with no usable answer is unadjudicated, never absent (decision 138)
+    if q is None:
+        return UNCERTAIN
+    if q >= p.vlm_present_p_min:
+        return PRESENT
+    if q <= p.vlm_absent_p_max:
+        return ABSENT
+    return UNCERTAIN
+
+
+def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, ...]]:
+    """(state, indices of the keywords present) of the own concept."""
+    if r.band == PRESENT:
+        return PRESENT, ()
+    if r.band == ABSENT:
+        return ABSENT, ()
+    if r.band == UNCERTAIN:
+        q = _usable(r.answers.get((OWN, own[0], own[1], None)))
+        if q is not None:
+            if q >= p.vlm_present_p_min:
+                return PRESENT, ()
+            # absent needs two independent signals: the VLM's confident no and the embedding score at or below the
+            # router's absent cut (the second signal of the band `absent` was missing, so the band stayed uncertain)
+            if q <= p.vlm_absent_p_max and r.p_present is not None and r.p_present <= p.router_absent_p_max:
+                return ABSENT, ()
+        return UNCERTAIN, ()
+    if r.band == PARTIAL:
+        present = {k.keyword_index for k in r.keywords if k.present_by_score}
+        for k in r.keywords:
+            a = r.answers.get((KEYWORD, own[0], own[1], k.keyword_index))
+            if a is not None and a.status == "ok" and a.verified:
+                present.add(k.keyword_index)
+        return PARTIAL, tuple(sorted(present))
+    raise DecisionInputError(f"routing.band {r.band!r} is not a documented band")
+
+
+def _compose(
+    p: Policy, own: Concept | None, own_indices: Sequence[int] | None, extras: Sequence[CandidateFact]
+) -> tuple[tuple[str, ...], int]:
+    """(tags, number of other concepts added). Tags of the own concept (all keywords, or the given ones), then those of the
+    other present concepts, highest probability first, each only while it may stand with every tag already kept: a pair
+    labelled parent-child or related constrains tags, an unlabelled one does not (decision 136, direct pairs only)."""
+    kept: list[Concept] = []
+    tags: list[str] = []
+    if own is not None:
+        kept.append(own)
+        tags += p.book.tags_of(own, own_indices)
+    added = 0
+    for c in extras:
+        cc = (c.source_id, c.ordinal)
+        if cc in kept or not p.book.has(cc):
+            continue
+        if all(p.relations.allowed_together(cc, k) for k in kept):
+            kept.append(cc)
+            tags += p.book.tags_of(cc)
+            added += 1
+    if p.add_parent_tag:
+        for k in list(kept):
+            for parent in p.relations.parents(k):
+                if p.book.has(parent):
+                    tags += p.book.tags_of(parent)
+    out = p.book.distinct(tags)
+    if p.max_tags is not None:
+        out = out[: p.max_tags]
+    return tuple(out), added
+
+
+def _concept(f: Facts, p: Policy) -> Decision:
+    r = f.route
+    if r is None or r.band == GENERAL_ONLY:
+        return _review(
+            UNCERTAIN_CONCEPT, "unrouted"
+        )  # a folder-mode representative always has concept evidence
+    if r.folder_review:
+        return _review(FOLDER_UNHEALTHY, "folder_unhealthy")
+    own: Concept | None = None if r.ordinal is None else (r.source_id, r.ordinal)
+    if own is not None and not p.book.has(own):
+        raise DecisionInputError(f"routing names concept {own}, which the S3 concepts of the run do not have")
+    cands = sorted(
+        r.candidates, key=lambda c: (c.p_present is None, -(c.p_present or 0.0), c.source_id, c.ordinal)
+    )
+    states = [_candidate_state(r, p, c) for c in cands]
+    present = [c for c, s in zip(cands, states, strict=True) if s == PRESENT]
+    doubtful = UNCERTAIN in states
+    idx: tuple[int, ...]
+    if own is None:
+        state, idx = ABSENT, ()  # no concept of the folder: no evidence for it, never a "no" (checked below)
+    else:
+        state, idx = _own_state(r, p, own)
+    if state == PRESENT:
+        tags, added = _compose(p, own, None, present)
+        return Decision(KEEP, tags, reasons=("MULTI_CONCEPT",) if added else ())
+    if state == PARTIAL and idx:
+        assert own is not None
+        tags, added = _compose(p, own, idx, present)
+        reasons: list[str] = []
+        if len(idx) < p.book.n_keywords(own):
+            reasons.append("KEYWORD_SUBSET")
+            if added:
+                reasons.append("RETAGGED")
+        elif added:
+            reasons.append("MULTI_CONCEPT")
+        return Decision(KEEP, tags, reasons=tuple(reasons))
+    if state in (ABSENT, PARTIAL):
+        if present:
+            tags, _ = _compose(p, None, None, present)
+            return Decision(KEEP, tags, reasons=("RETAGGED",))
+        if state == ABSENT and own is not None and not doubtful:
+            return Decision(NO_MATCH, reasons=("NO_MATCH",))
+    # uncertain own concept, an unverified partial match, an unadjudicated candidate or no own concept: review
+    return _review(UNCERTAIN_CONCEPT, "uncertain_concept")
+
+
+def apply_verdict(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, str]:
+    """Apply the effective review verdict to a decision the policy sent to review. Status: `none` (no verdict or not a
+    review decision), `applied` (final evidence: the strong-evidence rule does not apply), `unresolved` (`unsure` or
+    `refused`: stays review), `stale` (a `keep` whose tags are not keywords of this run: ignored, the item stays queued)."""
+    if d.outcome != REVIEW or v is None:
+        return d, "none"
+    if v.verdict == "keep":
+        mapped = [p.book.spelling(t) for t in v.tags]
+        if any(m is None for m in mapped):
+            return d, "stale"
+        tags = p.book.distinct([m for m in mapped if m is not None])
+        return Decision(KEEP, tuple(tags), d.flags, ()), "applied"
+    if v.verdict == "reject":
+        return Decision(REJECT, (), d.flags, ("REVIEW_REJECT",)), "applied"
+    if v.verdict in ("unsure", "refused"):
+        return Decision(REVIEW, (), d.flags, (UNRESOLVED_REVIEW,), d.queue_reason), "unresolved"
+    raise DecisionInputError(f"verdict {v.verdict!r} is not one of keep, reject, unsure, refused")

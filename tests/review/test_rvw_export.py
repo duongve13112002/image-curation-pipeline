@@ -1,0 +1,295 @@
+"""The review batch export: chunking, numbering, the contact sheet, `exclude_agents`, the cross-family sample and the rules
+that decide what is sent (never twice, never a stale decision, never an item a verdict has settled)."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pytest
+from PIL import Image
+from s8_helpers import MemInputs, jpeg, set_in, settings, values, world
+
+import curation.decode
+from curation.decision import DecisionInputError, DecisionNotRun, run_decisions
+from curation.review import ReviewSettings, contact_sheet, cross_family_sampled, exclude_agents, export_review
+from curation.review.export import BATCH_SCHEMA, read_parquet
+from curation.storage import Storage
+from stage_helpers import open_store
+
+D = settings()
+
+
+@pytest.fixture(autouse=True)
+def thumbnails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TEST DOUBLE of `curation.decode.read_thumbnail`: one coloured JPEG per (shard, offset)."""
+    monkeypatch.setattr(
+        curation.decode,
+        "read_thumbnail",
+        lambda store, shard, offset: ("m.jpg", jpeg((offset % 250, 40, 90))),
+    )
+
+
+def rs(**over: Any) -> ReviewSettings:
+    v = values()
+    for path, value in over.items():
+        v = set_in(v, path.replace("__", "."), value)
+    return ReviewSettings.from_values(v)
+
+
+def ready(root: Path) -> tuple[Storage, MemInputs]:
+    store, w = open_store(root), world()
+    run_decisions(store, D, w, run_id="r1")
+    return store, w
+
+
+def batch_rows(store: Storage, n: int, run: str = "run-a") -> list[dict[str, Any]]:
+    return list(read_parquet(store, f"review/{run}/batch-{n}.parquet").to_pylist())
+
+
+def test_the_queue_becomes_one_numbered_batch_with_its_sheet(root: Path) -> None:
+    store, w = ready(root)
+    report = export_review(store, D, rs(), w, "run-a")
+    assert report.written == ["review/run-a/batch-1.parquet"] and report.items == 2
+    rows = batch_rows(store, 1)
+    assert [(r["sheet_index"], r["occurrence_id"]["relative_path"]) for r in rows] == [
+        (1, "dogs/2.jpg"),
+        (2, "free/2.jpg"),
+    ]
+    dog, free = rows
+    assert dog["queue_reason"] == "uncertain_concept" and dog["reasons"] == ["UNCERTAIN_CONCEPT"]
+    assert [(c["folder"], c["keywords"], c["role"]) for c in dog["concepts"]] == [("dogs", ["Dog"], "own")]
+    assert free["flags"] == ["text_heavy"] and free["concepts"] == [] and free["queue_reason"] == "filter"
+    assert {r["batch_id"] for r in rows} == {"1"} and {r["sheet_file"] for r in rows} == {
+        "review/run-a/batch-1.png"
+    }
+    assert pa.Table.from_pylist(rows, schema=BATCH_SCHEMA).schema == BATCH_SCHEMA
+    sheet = Image.open(io.BytesIO(store.backend.read("review/run-a/batch-1.png")))
+    assert sheet.size == (64, 32) and sheet.format == "PNG"
+
+
+def test_a_batch_size_below_the_queue_makes_several_batches_numbered_on(root: Path) -> None:
+    store, w = ready(root)
+    report = export_review(store, D, rs(review__batch_size=1), w, "run-a")
+    assert report.written == ["review/run-a/batch-1.parquet", "review/run-a/batch-2.parquet"]
+    assert [batch_rows(store, n)[0]["occurrence_id"]["relative_path"] for n in (1, 2)] == [
+        "dogs/2.jpg",
+        "free/2.jpg",
+    ]
+
+
+def test_an_unanswered_batch_is_not_sent_twice(root: Path) -> None:
+    store, w = ready(root)
+    export_review(store, D, rs(), w, "run-a")
+    again = export_review(store, D, rs(), w, "run-a")
+    assert (again.written, again.skipped_in_batch) == ([], 2)
+    assert export_review(store, D, rs(), w, "run-b").items == 2  # another run is another folder
+
+
+def test_an_item_a_verdict_settled_is_not_resent_but_an_unusable_one_is(root: Path) -> None:
+    store, w = ready(root)
+    export_review(store, D, rs(), w, "run-a")
+    writer = store.open_writer(
+        "review/run-a/verdicts-1.parquet"
+    )  # the batch is now answered (content is not read here)
+    writer.write(b"x")
+    writer.commit()
+    assert export_review(store, D, rs(), w, "run-a").skipped_in_batch == 2
+    w.verdict_rows = [
+        _verdict("dogs/2.jpg", "keep", ["Unicorn"])
+    ]  # a keep verdict whose tag is not a keyword: stale
+    w.digest = "g1+v"
+    run_decisions(store, D, w, run_id="r2")
+    resent = export_review(store, D, rs(), w, "run-a")
+    assert [r["occurrence_id"]["relative_path"] for r in batch_rows(store, 2)] == [
+        "dogs/2.jpg"
+    ] and resent.items == 1
+
+
+def _verdict(path: str, v: str, tags: list[str]) -> dict[str, Any]:
+    return {
+        "occurrence_id": {"source_id": "a", "relative_path": path},
+        "content_id": "c4",  # the content of `dogs/2.jpg` in `world()`
+        "batch_id": "1",
+        "verdict": v,
+        "tags": tags,
+        "source": "agent",
+        "agent": "judge",
+        "model": None,
+        "effort": None,
+        "prompt_id": None,
+        "reason": None,
+        "reviewed_at": "2026-11-12T10:00:00+00:00",
+        "run_id": "run-a",
+        "inputs_digest": "d",
+        "stage_hash": "h",
+    }
+
+
+def test_unresolved_items_are_never_resent(root: Path) -> None:
+    store, w = open_store(root), world()
+    w.verdict_rows = [_verdict("dogs/2.jpg", "unsure", [])]
+    summary = run_decisions(store, D, w, run_id="r1")
+    assert summary.counts["verdict:unresolved"] == 1
+    report = export_review(store, D, rs(), w, "run-a")
+    assert (report.items, report.skipped_unresolved) == (1, 1)
+    assert [r["occurrence_id"]["relative_path"] for r in batch_rows(store, 1)] == ["free/2.jpg"]
+
+
+def test_a_stale_decision_is_refused(root: Path) -> None:
+    store, w = ready(root)
+    w.digest = "g2"
+    with pytest.raises(DecisionNotRun):
+        export_review(store, D, rs(), w, "run-a")
+
+
+def test_an_empty_queue_writes_nothing(root: Path) -> None:
+    store, w = open_store(root), world()
+    w.flag_rows = [r for r in w.flag_rows if r["content_id"] != "c7"]
+    w.vlm = [*w.vlm]
+    from s8_helpers import vlm_row
+
+    w.vlm.append(vlm_row("C4", "c4", "own", "a", 1, p=0.95))
+    run_decisions(store, D, w, run_id="r1")
+    assert export_review(store, D, rs(), w, "run-a").written == []
+
+
+@pytest.mark.parametrize("bad", ["", "a/b", "..", ".hidden", "a b"])
+def test_a_run_id_that_cannot_name_a_folder_is_refused(root: Path, bad: str) -> None:
+    store, w = ready(root)
+    with pytest.raises(DecisionInputError, match="run_id"):
+        export_review(store, D, rs(), w, bad)
+
+
+def test_exclude_agents_lists_the_annotators_of_silver_labels_of_the_batch_only(root: Path) -> None:
+    store, w = ready(root)
+    labels = pa.Table.from_pylist(
+        [
+            {
+                "occurrence_id": {"source_id": "a", "relative_path": "dogs/2.jpg"},
+                "tier": "silver",
+                "annotator": "judge-x",
+            },
+            {
+                "occurrence_id": {"source_id": "a", "relative_path": "dogs/2.jpg"},
+                "tier": "silver",
+                "annotator": "judge-y",
+            },
+            {
+                "occurrence_id": {"source_id": "a", "relative_path": "dogs/2.jpg"},
+                "tier": "gold",
+                "annotator": "user",
+            },
+            {
+                "occurrence_id": {"source_id": "a", "relative_path": "other.jpg"},
+                "tier": "silver",
+                "annotator": "judge-z",
+            },
+            {
+                "occurrence_id": {"source_id": "a", "relative_path": "free/2.jpg"},
+                "tier": "silver",
+                "annotator": None,
+            },
+        ]
+    )
+    export_review(store, D, rs(), w, "run-a", labels_gt=labels)
+    assert {tuple(r["exclude_agents"]) for r in batch_rows(store, 1)} == {("judge-x", "judge-y")}
+    assert exclude_agents(None, [("a", "x")]) == []
+
+
+def test_the_cross_family_sample_is_a_pure_function_of_seed_run_and_number() -> None:
+    assert not any(cross_family_sampled(1, "r", n, 0.0) for n in range(50))
+    assert all(cross_family_sampled(1, "r", n, 1.0) for n in range(50))
+    picks = [cross_family_sampled(1, "r", n, 0.5) for n in range(200)]
+    assert picks == [cross_family_sampled(1, "r", n, 0.5) for n in range(200)] and 60 < sum(picks) < 140
+    assert picks != [
+        cross_family_sampled(2, "r", n, 0.5) for n in range(200)
+    ]  # another seed samples other batches
+
+
+def test_the_sample_reaches_the_batch_rows(root: Path) -> None:
+    store, w = ready(root)
+    export_review(store, D, rs(review__cross_family_check_fraction=1.0), w, "run-a")
+    assert {r["cross_family_check"] for r in batch_rows(store, 1)} == {True}
+    export_review(store, D, rs(review__cross_family_check_fraction=0.0), w, "run-b")
+    assert {r["cross_family_check"] for r in batch_rows(store, 1, "run-b")} == {False}
+
+
+# ---- the contact sheet ------------------------------------------------------------------------------------------------------
+def test_the_sheet_is_a_pure_function_of_thumbnails_and_settings() -> None:
+    thumbs = [jpeg((10, 200, 10)), jpeg((200, 10, 10), (20, 60))]
+    assert contact_sheet(thumbs, rs()) == contact_sheet(thumbs, rs())
+    assert contact_sheet(thumbs, rs()) != contact_sheet(thumbs[::-1], rs())
+
+
+def test_the_sheet_layout_follows_the_profile() -> None:
+    thumbs = [jpeg((10, 200, 10))] * 3
+    settings3 = rs(
+        review__contact_sheet__grid=[2, 2],
+        review__batch_size=3,
+        review__contact_sheet__thumb_long_side=50,
+        review__contact_sheet__background_rgb=[1, 2, 3],
+        review__contact_sheet__format="jpeg",
+        review__contact_sheet__jpeg_quality=95,
+    )
+    img = Image.open(io.BytesIO(contact_sheet(thumbs, settings3)))
+    assert img.format == "JPEG" and img.size == (100, 100)
+    px = img.convert("RGB").getpixel((99, 99))  # the fourth cell is empty: the background shows
+    assert isinstance(px, tuple) and all(abs(a - b) <= 6 for a, b in zip(px, (1, 2, 3), strict=True))
+
+
+def test_each_cell_carries_a_number_drawn_on_the_thumbnail() -> None:
+    plain = Image.open(
+        io.BytesIO(contact_sheet([jpeg((10, 200, 10), (32, 32))], rs(review__contact_sheet__label_px=1)))
+    ).convert("RGB")
+    big = Image.open(
+        io.BytesIO(contact_sheet([jpeg((10, 200, 10), (32, 32))], rs(review__contact_sheet__label_px=16)))
+    ).convert("RGB")
+    assert plain != big  # the label size is a profile value and changes the drawing
+    assert big.getpixel((0, 0)) == (255, 255, 255)  # the white label box in the top-left corner of cell 1
+
+
+def test_an_unreadable_thumbnail_is_an_error_not_a_blank_cell() -> None:
+    with pytest.raises(Exception, match="cannot identify"):
+        contact_sheet([b"not an image"], rs())
+
+
+# ---- an item with no thumbnail (T-012 piece 3 fix round 1, F1) ------------------------------------------------------------------
+def test_an_item_without_a_thumbnail_gets_a_labelled_outlined_cell_and_never_blocks_the_sheet() -> None:
+    thumbs: list[bytes | None] = [None, jpeg((10, 200, 10), (32, 32))]
+    img = Image.open(io.BytesIO(contact_sheet(thumbs, rs()))).convert("RGB")
+    assert img.getpixel((0, 0)) == (255, 255, 255)  # the number box of cell 1 is still drawn
+    assert img.getpixel((31, 31)) == (0, 0, 0)  # the outline that tells an empty cell from a blank one
+    assert img.getpixel((63, 31)) != (0, 0, 0)  # the second cell holds its thumbnail
+    assert contact_sheet(thumbs, rs()) == contact_sheet(thumbs, rs())
+
+
+@pytest.mark.parametrize("status", ["unprocessed", "too_large"])
+@pytest.mark.parametrize("content", ["c8", None])
+def test_a_queued_file_with_no_thumbnail_is_exported_and_the_others_still_go(
+    root: Path, status: str, content: str | None
+) -> None:
+    """`unprocessed` and `too_large` files go to review (policy) and have no `features` row; the content id may be null."""
+    from s8_helpers import file_row
+
+    store, w = open_store(root), world()
+    w.data["s1"].files.append(file_row("a", "dogs/9.jpg", content, status=status))
+    run_decisions(store, D, w, run_id="r1")
+    report = export_review(store, D, rs(review__contact_sheet__grid=[1, 3], review__batch_size=3), w, "run-a")
+    assert report.items == 3
+    rows = {r["occurrence_id"]["relative_path"]: r for r in batch_rows(store, 1)}
+    blind = rows["dogs/9.jpg"]
+    assert (blind["thumb_shard"], blind["thumb_offset"], blind["queue_reason"]) == (None, None, status)
+    assert blind["content_id"] == content and blind["concepts"] == []
+    assert rows["dogs/2.jpg"]["thumb_shard"] is not None and rows["free/2.jpg"]["thumb_offset"] is not None
+    sheet = Image.open(io.BytesIO(store.backend.read("review/run-a/batch-1.png")))
+    assert sheet.size == (96, 32)
+
+
+def test_an_ok_file_whose_thumbnail_is_missing_is_still_a_stale_decode_table(root: Path) -> None:
+    store, w = ready(root)
+    del w.data["s1"].features["c4"]  # `dogs/2.jpg` is `ok`: its features row must exist
+    with pytest.raises(DecisionInputError, match="no `features` row with a thumbnail"):
+        export_review(store, D, rs(), w, "run-a")

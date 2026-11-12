@@ -1410,29 +1410,55 @@
     "review": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["batch_size", "contact_sheet", "verdict_schema", "cross_family_check_fraction"],
+      "required": [
+        "batch_size",
+        "contact_sheet",
+        "verdict_schema",
+        "cross_family_check_fraction",
+        "cross_family_seed",
+        "run"
+      ],
       "properties": {
         "batch_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_pilot"]}]},
         "contact_sheet": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["grid", "thumb_long_side"],
+          "required": ["grid", "thumb_long_side", "format", "jpeg_quality", "background_rgb", "label_px"],
           "properties": {
             "grid": {"anyOf": [{}, {"enum": ["fit_from_pilot"]}]},
-            "thumb_long_side": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_pilot"]}]}
+            "thumb_long_side": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_pilot"]}]},
+            "format": {"enum": ["png", "jpeg"]},
+            "jpeg_quality": {"type": "integer", "minimum": 1, "maximum": 100},
+            "background_rgb": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255}, "minItems": 3},
+            "label_px": {"type": "integer", "minimum": 1}
           }
         },
         "verdict_schema": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
-        "cross_family_check_fraction": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_pilot"]}]}
+        "cross_family_check_fraction": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_pilot"]}]},
+        "cross_family_seed": {"type": "integer", "minimum": 0},
+        "run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workers"],
+          "properties": {"workers": {"type": "integer", "minimum": 1}}
+        }
       }
     },
     "decision": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["recall_target", "review_budget_fraction"],
+      "required": ["recall_target", "review_budget_fraction", "vlm_present_p_min", "vlm_absent_p_max", "run"],
       "properties": {
         "recall_target": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-        "review_budget_fraction": {"type": "number", "minimum": 0, "maximum": 1}
+        "review_budget_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+        "vlm_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+        "vlm_absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+        "run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workers"],
+          "properties": {"workers": {"type": "integer", "minimum": 1}}
+        }
       }
     },
     "fit": {
@@ -2004,6 +2030,10 @@
     {
       "id": "router_bands",
       "rule": "router.absent_p_max is below router.present_p_min (the bands must not overlap)"
+    },
+    {
+      "id": "vlm_decision_bands",
+      "rule": "decision.vlm_absent_p_max is below decision.vlm_present_p_min (the VLM's absent and present bands must not overlap)"
     },
     {
       "id": "hamming_within_bits",

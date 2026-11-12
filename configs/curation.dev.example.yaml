@@ -75,6 +75,13 @@ dedup:
   # so the exact search below exact_below_occurrences is numpy here, not torch on the GPU (docs/implementation-notes.md).
   candidate_search: {compute: cpu}
 
+review:
+  contact_sheet: {format: png, background_rgb: [255, 255, 255], label_px: 16}   # dev-machine example: lossless sheets for the agent CLIs (T-012 piece 3, PM decision pending user review)
+  run: {workers: 2}                      # dev machine: two reader threads
+
+decision:
+  run: {workers: 2}                      # dev machine: two shard workers
+
 storage:
   data_root: data
   backend: posix

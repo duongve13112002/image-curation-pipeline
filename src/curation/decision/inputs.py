@@ -1,0 +1,324 @@
+"""What S8 reads of the earlier stages (decision 92: committed state on the shared storage is the only input).
+
+`DecisionInputs` is the seam: `StorageDecisionInputs` follows the decode-pass index, the `flags` and `dedup_rep` stages,
+the S6 routing index, the S7 chunks of `vlm_calls`, the S3 concepts and the concept tree, and the imported agent
+verdicts. Anything stale or missing is refused (R-031) or reported `not_run` with its reason; a labelled in-memory
+provider feeds the stage from plain tables in a test. S8 reads tables only: it never decodes an image or calls a model."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol, cast
+
+import pyarrow as pa
+
+from curation.concepts import ConceptsSettings, ConceptsStale, open_chain
+from curation.concepts.errors import ConceptsError
+from curation.concepts.inputs import read_listed_table
+from curation.concepts.reader import read_concepts
+from curation.concepts.tree.relations import Decision
+from curation.decode import IndexStale
+from curation.decode.index import index_digest, read_index
+from curation.decode.shard import STAGE as DECODE_STAGE
+from curation.flags.tables import ALL_SHARD as S5_ALL_SHARD
+from curation.flags.tables import FLAGS_FILE as S5_FLAGS_FILE
+from curation.flags.tables import FLAGS_STAGE as S5_FLAGS_STAGE
+from curation.flags.tables import REP_FILE as S5_REP_FILE
+from curation.flags.tables import REP_STAGE as S5_REP_STAGE
+from curation.router import RouterInputError, read_routing
+from curation.storage import ShardState, Storage, shard_id_for
+from curation.vlm.stage import build_queue
+from curation.vlm.stage_tables import CALLS_FILE
+from curation.vlm.stage_tables import STAGE as VLM_STAGE
+
+from .errors import DecisionInputError, DecisionNotRun
+from .tables import occurrence
+
+# protocol-bound: stages and files of the earlier stages (contracts/README.md)
+FLAGS_STAGE, FLAGS_FILE, REP_STAGE, REP_FILE, ALL = (
+    S5_FLAGS_STAGE,
+    S5_FLAGS_FILE,
+    S5_REP_STAGE,
+    S5_REP_FILE,
+    S5_ALL_SHARD,
+)  # the writer's own names (`flags/tables.py`)
+REVIEWS_STAGE, REVIEWS_FILE = "agent_reviews", "agent_reviews.parquet"
+
+Pair = tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class ShardRef:
+    """One decode shard: S8 decides it as one shard of its own."""
+
+    source_id: str
+    shard_id: str
+    attempt_id: str  # of the decode shard the index lists
+
+
+@dataclass(slots=True)
+class ShardData:
+    files: list[dict[str, Any]]  # `files` rows
+    features: dict[str, dict[str, Any]]  # content_id -> `features` row
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRelations:
+    """The effective concept relations of one folder-mode source (the tree's merged view) and a digest of what they came from."""
+
+    decisions: Mapping[Pair, Decision]
+    n_concepts: int
+    digest: str
+
+
+class DecisionInputs(Protocol):
+    def global_digest(self) -> str:
+        """Hash of the committed attempts every table below is read from, except the decode shards (cheap)."""
+        ...
+
+    def shards(self) -> list[ShardRef]: ...
+
+    def shard(self, ref: ShardRef) -> ShardData: ...
+
+    def flags(self) -> pa.Table:
+        """`flags` (content_id, flag, filter, level, action, signal_value)."""
+        ...
+
+    def clusters(self) -> pa.Table:
+        """`clusters_rep` (occurrence_id, content_id, cluster_id, is_rep, rep_occurrence_id)."""
+        ...
+
+    def routing(self) -> list[pa.Table]: ...
+
+    def vlm_rows(self) -> list[dict[str, Any]]:
+        """Every `vlm_calls` row of the committed chunks, in chunk order (the binding to the queue is done by the caller)."""
+        ...
+
+    def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]: ...
+
+    def concept_folders(self) -> dict[tuple[str, int], tuple[str, str | None]]:
+        """(source_id, ordinal) -> (folder, description), for the review batches."""
+        ...
+
+    def relations(self) -> Mapping[str, SourceRelations] | None:
+        """None when no concept tree provider exists: no tag constraint (decision 136), reported as a warning."""
+        ...
+
+    def verdicts(self) -> list[dict[str, Any]]:
+        """The imported `agent_reviews` rows (empty before the first import)."""
+        ...
+
+
+def digest_parts(*parts: str) -> str:
+    h = hashlib.sha256()
+    for part in parts:
+        raw = part.encode("utf-8", errors="surrogatepass")
+        h.update(len(raw).to_bytes(8, "big"))
+        h.update(raw)
+    return "sha256:" + h.hexdigest()
+
+
+def _file(state: ShardState, name: str) -> str | None:
+    return next((f.key for f in state.files if f.key.rpartition("/")[2] == name), None)
+
+
+def _need_file(state: ShardState, name: str, what: str) -> str:
+    key = _file(state, name)
+    if key is None:
+        raise DecisionInputError(f"{what} lists no {name}")
+    return key
+
+
+class _QueueSettings:
+    """The three values `build_queue` reads of the S7 settings, taken from the S8 settings (S7's pure function is imported,
+    never copied: the queue S8 rebuilds is the one S7 asked)."""
+
+    def __init__(self, max_calls: int, scorer: str, keyword: str) -> None:
+        self.max_calls_per_cluster = max_calls
+        self.vlm = type("_Vlm", (), {"roles": {"scorer": _Role(scorer), "keyword_scorer": _Role(keyword)}})()
+
+
+class _Role:
+    def __init__(self, prompt_id: str) -> None:
+        self.prompt_id = prompt_id
+
+
+def rebuild_queue(
+    max_calls: int, scorer_prompt: str, keyword_prompt: str, tables: list[pa.Table]
+) -> list[Any]:
+    """The S7 request queue of the current routing (a pure function of it and three profile values)."""
+    return build_queue(cast(Any, _QueueSettings(max_calls, scorer_prompt, keyword_prompt)), tables)
+
+
+class StorageDecisionInputs:
+    """The real reader. `relations(source_id)` is the composition root's provider of the tree's effective relations (None
+    when it has none); `concepts` is the S3 settings built from the same profile."""
+
+    def __init__(
+        self,
+        store: Storage,
+        source_ids: Sequence[str],
+        concepts: ConceptsSettings,
+        relations: Callable[[str], SourceRelations] | None = None,
+    ) -> None:
+        self.store, self.source_ids, self.concepts = store, tuple(source_ids), concepts
+        self._relations = relations
+        self._chains: dict[str, Any] = {}
+        self._index: dict[str, list[Any]] = {}
+        self._rel_cache: dict[str, SourceRelations] | None = None
+
+    # ---- freshness -------------------------------------------------------------------------------------------
+    def _entries(self, source_id: str) -> list[Any]:
+        if source_id not in self._index:
+            try:
+                self._index[source_id] = read_index(self.store, source_id)
+            except (LookupError, IndexStale) as exc:
+                raise DecisionNotRun(f"source {source_id!r}: {exc}; run the decode pass first") from exc
+        return self._index[source_id]
+
+    def _state(self, stage: str, shard: str, what: str) -> ShardState:
+        state = self.store.read_state(stage, shard_id_for(stage, shard))  # the id the writing stage used
+        if state is None:
+            raise DecisionNotRun(f"the {what} stage has not committed")
+        return state
+
+    def _chain(self, source_id: str) -> Any:
+        if source_id not in self._chains:
+            try:
+                self._chains[source_id] = open_chain(self.store, self.concepts, source_id)
+            except (ConceptsStale, ConceptsError) as exc:
+                raise DecisionNotRun(f"S3 is not current for source {source_id!r}: {exc}") from exc
+        return self._chains[source_id]
+
+    def _folder_sources(self) -> list[str]:
+        return [s.id for s in self.concepts.sources]
+
+    def _chunk_states(self) -> list[ShardState]:
+        """`vlm/0`, `vlm/1`, ... until a state is missing: a budget stop leaves the later chunks absent."""
+        out: list[ShardState] = []
+        while True:
+            state = self.store.read_state(VLM_STAGE, shard_id_for("vlm", str(len(out))))
+            if state is None:
+                return out
+            out.append(state)
+
+    def global_digest(self) -> str:
+        parts = ["decisions.inputs.v1"]
+        for sid in self.source_ids:
+            parts += [sid, index_digest(self._entries(sid))]
+        parts.append(self._state(FLAGS_STAGE, ALL, "`flags`").attempt_id)
+        parts.append(self._state(REP_STAGE, ALL, "`dedup_rep` (the representatives)").attempt_id)
+        try:
+            _, routing_digest = read_routing(self.store)
+        except RouterInputError as exc:
+            raise DecisionNotRun(str(exc)) from exc
+        parts.append(routing_digest)
+        parts += [s.attempt_id for s in self._chunk_states()]
+        for sid in self._folder_sources():
+            chain = self._chain(sid)
+            parts += [sid, chain.concepts.attempt_id]
+        rel = self.relations()
+        parts.append("no relations" if rel is None else "relations")
+        for sid in sorted(rel or {}):
+            parts += [sid, (rel or {})[sid].digest]
+        reviews = self.store.read_state(REVIEWS_STAGE, shard_id_for(REVIEWS_STAGE, ALL))
+        parts.append("no verdicts" if reviews is None else reviews.attempt_id)
+        return digest_parts(*parts)
+
+    # ---- decode shards ---------------------------------------------------------------------------------------
+    def shards(self) -> list[ShardRef]:
+        return [
+            ShardRef(e.source_id, e.shard_id, e.attempt_id)
+            for sid in self.source_ids
+            for e in self._entries(sid)
+        ]
+
+    def shard(self, ref: ShardRef) -> ShardData:
+        state = self.store.read_state(DECODE_STAGE, ref.shard_id)
+        if state is None or state.attempt_id != ref.attempt_id:
+            raise DecisionInputError(
+                f"source {ref.source_id!r}: shard {ref.shard_id} is not the attempt the index lists; run the decode pass first"
+            )
+        files = self.store.read_table(state, _need_file(state, "files.parquet", f"shard {ref.shard_id}"))
+        feats = self.store.read_table(state, _need_file(state, "features.parquet", f"shard {ref.shard_id}"))
+        by_content = {r["content_id"]: r for r in feats.to_pylist()}
+        return ShardData(files.to_pylist(), by_content)
+
+    # ---- tables ----------------------------------------------------------------------------------------------
+    def flags(self) -> pa.Table:
+        state = self._state(FLAGS_STAGE, ALL, "`flags`")
+        return read_listed_table(self.store, state, FLAGS_FILE)
+
+    def clusters(self) -> pa.Table:
+        state = self._state(REP_STAGE, ALL, "`dedup_rep` (the representatives)")
+        table = read_listed_table(self.store, state, REP_FILE)
+        for col in ("occurrence_id", "content_id", "cluster_id", "is_rep", "rep_occurrence_id"):
+            if col not in table.column_names:
+                raise DecisionInputError(f"{REP_FILE} lacks the column {col!r} of its contract")
+        return table
+
+    def routing(self) -> list[pa.Table]:
+        try:
+            return read_routing(self.store)[0]
+        except RouterInputError as exc:
+            raise DecisionNotRun(str(exc)) from exc
+
+    def vlm_rows(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for state in self._chunk_states():
+            rows.extend(
+                self.store.read_table(state, _need_file(state, CALLS_FILE, "a vlm_calls chunk")).to_pylist()
+            )
+        return rows
+
+    def _concept_rows(self) -> dict[tuple[str, int], dict[str, Any]]:
+        out: dict[tuple[str, int], dict[str, Any]] = {}
+        for sid in self._folder_sources():
+            t = read_concepts(self.store, self._chain(sid)).to_pylist()
+            for r in t:
+                out[(sid, int(r["concept_ordinal"]))] = r
+        return out
+
+    def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]:
+        return {k: tuple(r["keywords"]) for k, r in self._concept_rows().items()}
+
+    def concept_folders(self) -> dict[tuple[str, int], tuple[str, str | None]]:
+        return {k: (r["folder"], r.get("description")) for k, r in self._concept_rows().items()}
+
+    def relations(self) -> Mapping[str, SourceRelations] | None:
+        if self._relations is None:
+            return None
+        if self._rel_cache is None:
+            self._rel_cache = {sid: self._relations(sid) for sid in self._folder_sources()}
+        return self._rel_cache
+
+    def verdicts(self) -> list[dict[str, Any]]:
+        state = self.store.read_state(REVIEWS_STAGE, shard_id_for(REVIEWS_STAGE, ALL))
+        if state is None:
+            return []
+        table = self.store.read_table(state, _need_file(state, REVIEWS_FILE, "agent_reviews"))
+        if "content_id" not in table.column_names:
+            raise DecisionInputError(
+                f"{REVIEWS_FILE} has no `content_id` column (written before verdicts were bound to content): "
+                "delete the `agent_reviews` shard and import the verdict files again"
+            )
+        return list(table.to_pylist())
+
+
+def occurrence_key(occ: Mapping[str, str]) -> tuple[str, str]:
+    return (occ["source_id"], occ["relative_path"])
+
+
+__all__ = [
+    "DecisionInputs",
+    "ShardData",
+    "ShardRef",
+    "SourceRelations",
+    "StorageDecisionInputs",
+    "digest_parts",
+    "occurrence",
+    "occurrence_key",
+    "rebuild_queue",
+]

@@ -4,7 +4,7 @@ Purpose: one note per external reference or research finding, so an agent can ci
 
 Classes: **source-verified** = a PM or agent read the primary source itself and recorded the exact figure; **documented** = a research agent read the primary page and the PM did not re-read it; **experiment** = measured in this repository; **assumption** = secondary source, search snippet or proposal. A `documented` number is a lead, not evidence, until a task re-reads the source.
 
-Counts (recounted 2026-11-12 from the 131 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 17, experiment 22. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11. Notes added after this recount (N155 to N158 among them) are not in these numbers.
+Counts (recounted 2026-11-12 from the 131 rows below; a note with several classes counts under each): assumption 14, documented 92, source-verified 17, experiment 22. Rows with exactly one class: assumption 9, documented 87, source-verified 11, experiment 11. Notes added after this recount (N155 to N162 among them) are not in these numbers.
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
@@ -157,3 +157,6 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N157 | [NudeNet v3: the official artifact, its metadata, the reference implementation and the licence](N157-nudenet-v3-artifact-and-reference.md) | source-verified, experiment | S2c, S5, src/curation/gpu_pass/adapters/onnx_detector.py |
 | N158 | [onnxruntime 1.31.1: wheels, CPU and CUDA builds, and how the adapter checks the provider](N158-onnxruntime-1-31-1-wheels-and-cuda-provider.md) | source-verified, documented, experiment | src/curation/gpu_pass/adapters/onnx_detector.py, requirements-cpu.txt |
 | N159 | [pyarrow 26.0.1: a `list<string>` column in Parquet and Arrow (all-empty inference, null versus empty, field names)](N159-pyarrow-list-string-columns-in-parquet-and-arrow.md) | experiment | contracts/README.md Manifest, docs/stages/S9-export.md |
+| N160 | [Pillow 13.0.0: the drawing calls of the review contact sheet (`ImageFont.load_default(size=)`, `ImageDraw.textbbox`, `Image.thumbnail`)](N160-pillow-13-contact-sheet-drawing-api.md) | source-verified, experiment | src/curation/review/export.py, docs/execution.md |
+| N161 | [pyarrow 26.0.1: writing one table to Parquet twice gives identical bytes, also from concurrent threads](N161-parquet-byte-determinism-of-repeated-writes.md) | experiment | docs/stages/S8-policy.md, src/curation/decision/run.py, src/curation/review/import_.py |
+| N162 | [Agent review verdicts: the merge, orphan, exclusion and idempotence rules of S8 (PM proposal)](N162-agent-verdict-merge-and-import-rules.md) | assumption | docs/stages/S8-policy.md, docs/execution.md, contracts/README.md |

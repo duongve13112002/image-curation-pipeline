@@ -126,6 +126,8 @@ READY_VALUES: dict[str, Any] = {
     "router.candidate_p_min": 0.3,
     "router.precision_target": 0.95,
     "router.keyword_present_p_min": 0.8,
+    "decision.vlm_present_p_min": 0.8,  # T-012 piece 3
+    "decision.vlm_absent_p_max": 0.2,
     "vlm.backends.main.base_urls": ["http://127.0.0.1:8080/v1"],
     "vlm.backends.main.model.revision": "rev-test",
     "vlm.backends.main.timeout_s": 60,
@@ -144,7 +146,7 @@ READY_VALUES: dict[str, Any] = {
     "vlm.roles.relation_labeler.reasoning.mode": "off",
     "vlm.roles.relation_labeler.reasoning.effort": "backend_default",
     "vlm.roles.relation_labeler.reasoning.budget_tokens": None,
-    "review.batch_size": 20,
+    "review.batch_size": 12,  # not above the 4 x 4 cells below: one batch is one sheet (checked by the review export)
     "review.contact_sheet.grid": [4, 4],
     "review.contact_sheet.thumb_long_side": 256,
     "review.cross_family_check_fraction": 0.1,
