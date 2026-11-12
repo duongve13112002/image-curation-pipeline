@@ -154,7 +154,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("integrity.worker_start_timeout_s", ("S0",)),
     ReadRule("integrity.max_file_bytes", ("S0",)),
     ReadRule("integrity.min_side_px", ("S1", "S8"), tolerant_in=("score",), pending=_PEND_S1),
-    ReadRule("features.phash_bits", ("S1", "S4")),
+    ReadRule("features.phash_bits", ("S1", "S4", "S5")),  # S5 bounds the possible-duplicate band by it
     ReadRule("features.working_size_long_side", ("S1",)),
     # embedding, concepts
     ReadRule("embedding.main_model.**", ("S2", "S3")),

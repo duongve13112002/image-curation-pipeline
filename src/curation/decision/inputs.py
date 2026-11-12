@@ -27,6 +27,7 @@ from curation.flags.tables import FLAGS_FILE as S5_FLAGS_FILE
 from curation.flags.tables import FLAGS_STAGE as S5_FLAGS_STAGE
 from curation.flags.tables import REP_FILE as S5_REP_FILE
 from curation.flags.tables import REP_STAGE as S5_REP_STAGE
+from curation.flags.tables import rep_shard_id
 from curation.router import RouterInputError, read_routing
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.stage import build_queue
@@ -184,6 +185,12 @@ class StorageDecisionInputs:
             raise DecisionNotRun(f"the {what} stage has not committed")
         return state
 
+    def _rep_state(self) -> ShardState:
+        state = self.store.read_state(REP_STAGE, rep_shard_id())
+        if state is None:
+            raise DecisionNotRun("the `dedup_rep` (the representatives) stage has not committed")
+        return state
+
     def _chain(self, source_id: str) -> Any:
         if source_id not in self._chains:
             try:
@@ -209,7 +216,7 @@ class StorageDecisionInputs:
         for sid in self.source_ids:
             parts += [sid, index_digest(self._entries(sid))]
         parts.append(self._state(FLAGS_STAGE, ALL, "`flags`").attempt_id)
-        parts.append(self._state(REP_STAGE, ALL, "`dedup_rep` (the representatives)").attempt_id)
+        parts.append(self._rep_state().attempt_id)
         try:
             _, routing_digest = read_routing(self.store)
         except RouterInputError as exc:
@@ -252,7 +259,7 @@ class StorageDecisionInputs:
         return read_listed_table(self.store, state, FLAGS_FILE)
 
     def clusters(self) -> pa.Table:
-        state = self._state(REP_STAGE, ALL, "`dedup_rep` (the representatives)")
+        state = self._rep_state()
         table = read_listed_table(self.store, state, REP_FILE)
         for col in ("occurrence_id", "content_id", "cluster_id", "is_rep", "rep_occurrence_id"):
             if col not in table.column_names:

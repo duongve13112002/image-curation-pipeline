@@ -16,7 +16,7 @@ from c_helpers import s3_settings
 from curation.concepts import ConceptsSettings
 from curation.decode import DecodeSettings
 from curation.flags import run_s5
-from curation.flags.tables import ALL_SHARD, REP_FILE, REP_STAGE
+from curation.flags.tables import ALL_SHARD, REP_FILE, REP_STAGE, rep_shard_id
 from curation.router.errors import RouterInputError
 from curation.router.inputs import REP_SHARD, StorageInputs, digest_parts
 from curation.storage import Storage, shard_id_for
@@ -55,7 +55,7 @@ def reader(store: Storage, root: Path) -> StorageInputs:
 
 def test_s6_the_representative_state_is_found_under_the_id_the_writer_commits(root: Path) -> None:
     store = committed_store(root)
-    assert REP_SHARD == shard_id_for(REP_STAGE, ALL_SHARD) != ALL_SHARD
+    assert REP_SHARD == rep_shard_id() == shard_id_for(REP_STAGE, ALL_SHARD) != ALL_SHARD
     assert store.read_state(REP_STAGE, ALL_SHARD) is None  # nothing is committed under the bare name
     assert store.read_state(REP_STAGE, shard_id_for(REP_STAGE, ALL_SHARD)) is not None
 

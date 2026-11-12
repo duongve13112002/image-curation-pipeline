@@ -38,6 +38,7 @@ from .tables import (
     REP_FILE,
     REP_REPORT_FILE,
     REP_STAGE,
+    rep_shard_id,
 )
 
 CODE_VERSION = "flags.v1"  # bump when a table layout or a rule changes: it enters both stage hashes
@@ -103,6 +104,7 @@ def flags_hash(s: FlagsSettings) -> str:
         "filters": {name: _filter_keys(f) for name, f in s.filters.items()},
         "possible_dup_band": band,
         "possible_dup_action": s.possible_action,
+        "phash_bits": s.phash_bits,  # bounds the band's hash distance (`flags/settings.py` `_band`)
     }
     return _hash(FLAGS_STAGE, keys)
 
@@ -215,7 +217,7 @@ def run_dedup_rep(
         )
     digest = digest_of("dedup_rep.input.v1", clusters_attempt, flags_state.attempt_id)
     stage_hash = rep_hash(settings)
-    shard = shard_id_for(REP_STAGE, ALL_SHARD)
+    shard = rep_shard_id()
     verdict = store.resume_check(REP_STAGE, shard, stage_hash, digest)
     if verdict.done and verdict.state is not None:
         report = json.loads(store.read_listed(verdict.state, _key(verdict.state, REP_REPORT_FILE)))

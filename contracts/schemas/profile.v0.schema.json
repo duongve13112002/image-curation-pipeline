@@ -2068,6 +2068,14 @@
       "rule": "filters.nsfw.nudenet_cuts.suggestive does not exceed .explicit (a suggestive cut above the explicit one never fires)"
     },
     {
+      "id": "onnx_block_matches_adapter",
+      "rule": "models.<id>.onnx is required by the adapter onnx_detector and refused by the others; an onnx_detector entry lists one file, precision fp32, resize squash or pad and null mean and std (what the S2 stage enforces at load)"
+    },
+    {
+      "id": "nudenet_head_consistent",
+      "rule": "an enabled gpu_pass.heads.nudenet maps a class to explicit, holds min_nsfw_level null exactly when run_on.mode is all, and needs the nsfw_level head for the gate (what the S2 stage enforces at load)"
+    },
+    {
       "id": "vram_zero_only_for_cpu_onnx",
       "rule": "models.<id>.vram_gb is 0 only for an onnx_detector entry whose onnx.provider is cpu (it holds no VRAM)"
     },

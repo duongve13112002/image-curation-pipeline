@@ -119,10 +119,14 @@ def test_a_hung_worker_is_killed_after_the_shard_timeout_and_the_pass_fails_clea
     )
     launcher = RecordingLauncher()
     started = time.monotonic()
-    with pytest.raises(GpuPassError, match="not taken|failed"):
+    with pytest.raises(GpuPassError, match="not taken|failed") as caught:
         _run(store, settings, FaultPlan(str(_log(root)), hang_on_run=1), launcher)
     # the injected hang lasts HANG_S: ending in under half of it shows that the kill ended it, on any machine speed
     assert time.monotonic() - started < HANG_S / 2
+    # T-FUP-B: the shard's failure names the timeout, not a generic "worker died" (the kill is ours)
+    failed = list(caught.value.report.failed.values())  # type: ignore[attr-defined]
+    assert failed and all("gpu_pass.shard_timeout_s" in text and "killed" in text for text in failed)
+    assert not any("died with the shard" in text for text in failed)
     assert all(not h.is_alive() and h.exitcode != 0 for h in launcher.handles)
     assert store.read_state("gpu_pass", next(iter(_shards(store)))) is None
 

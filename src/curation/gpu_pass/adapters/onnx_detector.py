@@ -9,7 +9,10 @@ except by hiding a lower box behind a higher one of another class). `labels` nam
 
 The execution provider is a profile value (`models.<id>.onnx.provider`). A requested provider that did not load is a
 load error, never a silent run on another one. onnxruntime keeps its own device memory, which torch's counters do not
-see: `peak_vram_mb` is None and the pass-level `nvidia-smi` baseline check is the evidence."""
+see: `peak_vram_mb` is None and the pass-level `nvidia-smi` baseline check is the evidence. For the same reason the
+CUDA provider's memory arena is outside the VRAM budget check: `models.<id>.vram_gb` of this adapter is a declaration that
+`pack_groups` packs by, never a measured or enforced cap, and no `gpu_mem_limit` is passed (T-FUP-B, decision of the PM:
+an enforced cap cannot be tested without a GPU; recorded as a GPU follow-up)."""
 
 from __future__ import annotations
 
@@ -67,7 +70,10 @@ class OnnxDetectorAdapter:
             provider = (wanted, {"device_id": _cuda_index(device, where)})
             # Windows: the provider DLL needs the CUDA 13 and cuDNN 9 DLLs, which a CUDA torch ships in its `lib`
             # folder; preload_dlls (documented, N158) searches there. Without it the provider failed to load in the
-            # T-008c smoke and the session fell back to the CPU, which the check below refuses.
+            # T-008c smoke and the session fell back to the CPU, which the check below refuses. Its search order
+            # (installed 1.31.1 source, read in T-FUP-B): torch `lib` (Windows), the nvidia site-packages, then the
+            # default DLL path (`PATH`, a system CUDA), i.e. the loader ORT itself would use without the call; it also
+            # prints to stdout. A wrong or missing DLL still ends in the provider check below, never in a silent CPU run.
             getattr(ort, "preload_dlls", lambda: None)()
         session = ort.InferenceSession(str(path), sess_options=options, providers=[provider])
         running = list(session.get_providers())

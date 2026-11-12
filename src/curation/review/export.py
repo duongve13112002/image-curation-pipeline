@@ -167,6 +167,10 @@ class ExportReport:
     items: int = 0
     skipped_in_batch: int = 0  # pending items already in a batch (unanswered, or answered and usable)
     skipped_unresolved: int = 0  # not pending: `unsure` or `refused` is final for the export
+    no_folder_concept: int = (
+        0  # folder-mode items with no route and no concept row for their folder (sent with none)
+    )
+    warnings: list[str] = field(default_factory=list)
 
 
 def _put(store: Storage, key: str, data: bytes) -> None:
@@ -233,6 +237,36 @@ def _thumb_refs(inputs: DecisionInputs, todo: Sequence[dict[str, Any]]) -> list[
     return out
 
 
+def _own_folder_concept(
+    occurrence: dict[str, str],
+    dsettings: DecisionSettings,
+    by_folder: dict[tuple[str, str], int],
+    folders: dict[tuple[str, int], tuple[str, str | None]],
+    keywords: dict[tuple[str, int], tuple[str, ...]],
+) -> dict[str, Any] | None:
+    """The concept of the folder that holds a folder-mode item the router never routed (`unprocessed`, `too_large`, an
+    unrouted representative): the item has no route to name candidates, but its own folder is its concept (R-011), found
+    by folder equality (`files.folder` is the path up to the last `/`, as S2 stores it and S3 names its concepts). Free-style
+    items have none. With no concept row for the folder the item goes out with none (counted by the caller). No concept is
+    chosen or ranked here: `p_present` is null, the judge decides (R-001, R-002)."""
+    source = occurrence["source_id"]
+    if dsettings.source_mode(source) != "folder":
+        return None
+    ordinal = by_folder.get((source, occurrence["relative_path"].rpartition("/")[0]))
+    if ordinal is None:
+        return None
+    folder, description = folders[(source, ordinal)]
+    return {
+        "source_id": source,
+        "concept_ordinal": ordinal,
+        "folder": folder,
+        "keywords": list(keywords[(source, ordinal)]),
+        "description": description,
+        "p_present": None,
+        "role": "own",
+    }
+
+
 def export_review(
     store: Storage,
     dsettings: DecisionSettings,
@@ -272,6 +306,7 @@ def export_review(
     digest = digest_parts("review.export.v1", inputs.global_digest(), dsettings.stage_hash)
     thumbs = _thumb_refs(inputs, todo)
     folders, keywords = inputs.concept_folders(), inputs.concept_keywords()
+    by_folder = {(src, folder): ordinal for (src, ordinal), (folder, _) in folders.items()}
     routes: dict[str, dict[str, Any]] = {}
     for table in inputs.routing():
         for row in table.to_pylist():
@@ -299,7 +334,13 @@ def export_review(
         for i, r in enumerate(chunk):
             route = routes.get(r["cluster_id"]) if r["cluster_id"] is not None else None
             concepts = []
-            if route is not None:
+            if route is None:
+                own = _own_folder_concept(r["occurrence_id"], dsettings, by_folder, folders, keywords)
+                if own is not None:
+                    concepts.append(own)
+                elif dsettings.source_mode(r["occurrence_id"]["source_id"]) == "folder":
+                    report.no_folder_concept += 1
+            else:
                 found = []
                 if route["concept_ordinal"] is not None:
                     found.append((route["source_id"], route["concept_ordinal"], route["p_present"], "own"))
@@ -346,6 +387,11 @@ def export_review(
         _put_table(store, key, pa.Table.from_pylist(rows, schema=BATCH_SCHEMA))
         report.written.append(key)
         report.items += len(chunk)
+    if report.no_folder_concept:
+        report.warnings.append(
+            f"{report.no_folder_concept} folder-mode item(s) without a route have no concept row for their folder: "
+            "sent with no concept"
+        )
     return report
 
 

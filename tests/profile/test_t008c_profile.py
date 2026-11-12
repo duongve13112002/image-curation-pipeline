@@ -112,6 +112,80 @@ def test_t008c_a_zero_working_set_needs_the_cpu_provider(root: Path, ready: dict
     assert has_problem(problems_of(root, ready), "models.freepik-nsfw.vram_gb", "cross")
 
 
+def test_t008c_a_zero_working_set_is_refused_for_another_adapter_even_with_an_onnx_cpu_block(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """T-FUP-B (T-008c review F5, mutant m3): the adapter test of the zero-working-set rule must hold on its own; the
+    entry carries `onnx: {provider: cpu}` so only the adapter tells it from a detector."""
+    set_path(ready, "models.freepik-nsfw.vram_gb", 0)
+    set_path(ready, "models.freepik-nsfw.onnx", {"provider": "cpu", "intra_op_threads": 1})
+    problems = problems_of(root, ready)
+    assert has_problem(problems, "models.freepik-nsfw.vram_gb", "cross")
+    assert has_problem(problems, "models.freepik-nsfw.onnx", "cross")  # the presence rule fires as well
+
+
+def test_t008c_the_onnx_block_belongs_to_the_detector_adapter_alone(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """The stage refuses both directions at load; `curation validate` now agrees (T-008c review F5)."""
+    set_path(ready, "models.freepik-nsfw.onnx", {"provider": "cpu", "intra_op_threads": 1})
+    assert has_problem(problems_of(root, ready), "models.freepik-nsfw.onnx", "cross")
+    del_path(ready, "models.freepik-nsfw.onnx")
+    assert problems_of(root, ready) == []
+    del_path(ready, f"{_MODEL}.onnx")
+    assert has_problem(problems_of(root, ready), f"{_MODEL}.onnx", "cross")
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "path"),
+    [
+        pytest.param("precision", "fp16", "precision", id="half precision"),
+        pytest.param("input.resize", "none", "input", id="no resize"),
+        pytest.param("input.resize", "short_side", "input", id="short side resize"),
+        pytest.param("input.mean", [0.5, 0.5, 0.5], "input", id="a mean"),
+        pytest.param("input.std", [0.2, 0.2, 0.2], "input", id="a std"),
+        pytest.param("files", [], "files", id="no file"),
+    ],
+)
+def test_t008c_the_detector_entry_keeps_the_contract_the_stage_enforces(
+    root: Path, ready: dict[str, Any], key: str, value: Any, path: str
+) -> None:
+    set_path(ready, f"{_MODEL}.{key}", value)
+    assert has_problem(problems_of(root, ready), f"{_MODEL}.{path}", "cross")
+
+
+def test_t008c_a_detector_entry_with_two_files_is_refused(root: Path, ready: dict[str, Any]) -> None:
+    files = get_path(ready, f"{_MODEL}.files")
+    set_path(ready, f"{_MODEL}.files", [files[0], {**files[0], "path": "other.onnx"}])
+    assert has_problem(problems_of(root, ready), f"{_MODEL}.files", "cross")
+
+
+def test_t008c_the_enabled_head_is_checked_like_the_stage_checks_it(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    set_path(ready, f"{_HEAD}.class_levels", {"FACE": "ignore", "BODY": "suggestive"})
+    assert has_problem(problems_of(root, ready), f"{_HEAD}.class_levels", "cross")  # no explicit class
+    set_path(ready, f"{_HEAD}.enabled", False)
+    assert problems_of(root, ready) == []  # a disabled head is not read, by the stage either
+
+
+def test_t008c_the_gate_cut_and_the_run_mode_must_agree(root: Path, ready: dict[str, Any]) -> None:
+    set_path(ready, f"{_HEAD}.run_on", {"mode": "all", "min_nsfw_level": 1.0})
+    assert has_problem(problems_of(root, ready), f"{_HEAD}.run_on.min_nsfw_level", "cross")
+    set_path(ready, f"{_HEAD}.run_on", {"mode": "nsfw_level_at_least", "min_nsfw_level": None})
+    assert has_problem(problems_of(root, ready), f"{_HEAD}.run_on.min_nsfw_level", "cross")
+    set_path(ready, f"{_HEAD}.run_on", _GATED)
+    assert problems_of(root, ready) == []
+
+
+def test_t008c_the_gate_needs_the_classifier_head_at_profile_load(root: Path, ready: dict[str, Any]) -> None:
+    set_path(ready, f"{_HEAD}.run_on", _GATED)
+    set_path(ready, "gpu_pass.heads.nsfw_level.enabled", False)
+    assert has_problem(problems_of(root, ready), f"{_HEAD}.run_on.mode", "cross")
+    set_path(ready, f"{_HEAD}.run_on", {"mode": "all", "min_nsfw_level": None})
+    assert problems_of(root, ready) == []  # the classifier head is not needed when every image goes through
+
+
 def test_t008c_the_examples_name_the_detector_and_every_class(ready: dict[str, Any]) -> None:
     head = get_path(ready, _HEAD)
     assert head["enabled"] is True and head["model"] == "nudenet-320n"

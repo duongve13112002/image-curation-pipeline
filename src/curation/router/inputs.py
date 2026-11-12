@@ -24,9 +24,9 @@ from curation.concepts.reader import (
     read_keyword_stats,
 )
 from curation.decode import read_current_rows
-from curation.flags.tables import ALL_SHARD
 from curation.flags.tables import REP_FILE as REP_FILE  # re-exported by `curation.router`
 from curation.flags.tables import REP_STAGE as REP_STAGE
+from curation.flags.tables import rep_shard_id
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
@@ -35,7 +35,7 @@ from .errors import RouterInputError
 # protocol-bound: the representative table of piece 1. The stage, the file and the shard name are the writer's own
 # constants (`flags/tables.py`); the shard id is the one the writer commits under (`shard_id_for(stage, "all")`,
 # `flags/run.py`), never the bare name: a state is found by its id.
-REP_SHARD = shard_id_for(REP_STAGE, ALL_SHARD)
+REP_SHARD = rep_shard_id()
 
 S = pa.string()
 MEMBER = pa.struct([pa.field("source_id", S, nullable=False), pa.field("folder", S, nullable=False)])

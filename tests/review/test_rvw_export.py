@@ -282,10 +282,39 @@ def test_a_queued_file_with_no_thumbnail_is_exported_and_the_others_still_go(
     rows = {r["occurrence_id"]["relative_path"]: r for r in batch_rows(store, 1)}
     blind = rows["dogs/9.jpg"]
     assert (blind["thumb_shard"], blind["thumb_offset"], blind["queue_reason"]) == (None, None, status)
-    assert blind["content_id"] == content and blind["concepts"] == []
+    assert blind["content_id"] == content
+    # no route, but the file sits in the folder `dogs`: that folder's concept is its own (T-FUP-B, R-011)
+    assert [(c["source_id"], c["concept_ordinal"], c["role"], c["p_present"]) for c in blind["concepts"]] == [
+        ("a", 1, "own", None)
+    ]
+    assert blind["concepts"][0]["folder"] == "dogs" and blind["concepts"][0]["keywords"] == ["Dog"]
     assert rows["dogs/2.jpg"]["thumb_shard"] is not None and rows["free/2.jpg"]["thumb_offset"] is not None
     sheet = Image.open(io.BytesIO(store.backend.read("review/run-a/batch-1.png")))
     assert sheet.size == (96, 32)
+
+
+def test_a_folder_item_without_a_route_lists_its_own_folder_concept_free_style_and_unknown_folders_list_none(
+    root: Path,
+) -> None:
+    """Every no-route kind (`unprocessed`, `too_large`): a folder-mode file gets the concept of its folder, a free-style file
+    none, and a folder with no concept row goes out with none and is counted (never a guessed concept)."""
+    from s8_helpers import file_row
+
+    store, w = open_store(root), world()
+    w.data["s1"].files += [
+        file_row("a", "cats/9.jpg", None, status="unprocessed"),
+        file_row("a", "birds/9.jpg", "c8", status="too_large"),
+        file_row("a", "misc/9.jpg", None, status="unprocessed"),
+    ]
+    w.data["s2"].files.append(file_row("f", "free/9.jpg", None, status="unprocessed"))
+    run_decisions(store, D, w, run_id="r1")
+    report = export_review(store, D, rs(review__contact_sheet__grid=[1, 6], review__batch_size=6), w, "run-a")
+    rows = {r["occurrence_id"]["relative_path"]: r for r in batch_rows(store, 1)}
+    assert [c["concept_ordinal"] for c in rows["cats/9.jpg"]["concepts"]] == [0]
+    assert rows["cats/9.jpg"]["concepts"][0]["keywords"] == ["Cat", "Feline"]
+    assert [c["concept_ordinal"] for c in rows["birds/9.jpg"]["concepts"]] == [2]
+    assert rows["misc/9.jpg"]["concepts"] == [] and rows["free/9.jpg"]["concepts"] == []
+    assert report.no_folder_concept == 1 and len(report.warnings) == 1  # the free-style item is not counted
 
 
 def test_an_ok_file_whose_thumbnail_is_missing_is_still_a_stale_decode_table(root: Path) -> None:

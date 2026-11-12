@@ -145,6 +145,12 @@ OVERRIDES: list[tuple[str, Any, Any]] = [
         {"phash_hamming_max": 3, "sscd_cosine_min": -0.5},
         lambda s: s.possible_band == PossibleBand(3, -0.5),
     ),
+    ("features.phash_bits", 64, lambda s: s.phash_bits == 64),
+    (  # the widest band under the hash width is accepted: the bound is exclusive
+        "dedup.possible_dup_band",
+        {"phash_hamming_max": 143, "sscd_cosine_min": 0.5},
+        lambda s: s.possible_band == PossibleBand(143, 0.5),
+    ),
     ("dedup.possible_dup_action", "review", lambda s: s.possible_action == "review"),
     (
         "dedup.representative_order",
@@ -257,6 +263,13 @@ REFUSALS: list[tuple[str, Any, str]] = [
         "dedup.possible_dup_band.x is not a key",
     ),
     ("dedup.possible_dup_band", [0.8, 0.9], "dedup.possible_dup_band must be a mapping"),
+    (  # T-FUP-B: a distance never exceeds the hash width, so a band as wide as it makes every edge `possible`
+        "dedup.possible_dup_band",
+        {"phash_hamming_max": 144, "sscd_cosine_min": 0.5},
+        "dedup.possible_dup_band.phash_hamming_max 144 must be below features.phash_bits (144)",
+    ),
+    ("features.phash_bits", 0, "features.phash_bits must be an integer >= 1"),
+    ("features.phash_bits", "many", "features.phash_bits must be an integer >= 1"),
     ("dedup.possible_dup_action", "reject", "dedup.possible_dup_action must be one of flag, review"),
     ("dedup.representative_order", [], "dedup.representative_order must be a non-empty list"),
     (
@@ -310,6 +323,8 @@ ABSENT = [
     "runtime.cpu_workers",
     "filters",
     "dedup",
+    "features.phash_bits",
+    "features",
 ]
 
 

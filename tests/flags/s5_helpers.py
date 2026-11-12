@@ -90,6 +90,7 @@ def s5_values(root: Path, **overrides: Any) -> dict[str, Any]:
         "representative_order": ["folder_mode_first", "not_rejected", "resolution", "iqa", "file_bytes"],
     }
     values["filters"] = s5_filters()
+    values["features"] = {"phash_bits": 144}  # the width S1 stores; the band's hash distance stays below it
     for dotted, value in overrides.items():
         set_in(values, dotted, value)
     return values
