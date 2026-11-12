@@ -14,8 +14,8 @@ The fraction comes from the registry's `postprocess` block (`area_mode`):
 - `boxes`: the union of the detector's boxes. Contours of the binarised map, each taken as its minimum-area rectangle
   (PaddleX `DBPostProcess` `boxes_from_bitmap`), dropped when the short side is below `min_box_side` or the mean map
   value inside the rectangle is below `box_thresh`, grown on every side by `area * unclip_ratio / perimeter` (the DB
-  unclip distance; pyclipper's round-join offset of a rectangle is replaced by the grown rectangle, a documented
-  deviation), and rasterised into one mask so that overlaps count once.
+  unclip distance; PaddleX unclips the same rectangle with pyclipper and keeps the minimum-area rectangle of the
+  result, which is the grown rectangle, see N166), and rasterised into one mask so that overlaps count once.
 
 OpenCV is used on in-memory arrays only (no image decoding), so the decode pass's pixel guard is not involved. The
 execution provider and the "requested provider must be the one running" rule are shared with `onnx_detector`
