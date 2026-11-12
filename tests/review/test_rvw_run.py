@@ -1,0 +1,583 @@
+"""The agent review runner (T-013c): export -> runner -> import -> S8 rerun on a tiny synthetic run, resume, budgets,
+`exclude_agents`, a timed-out child stopped by PID, failed answers. Every CLI is `cli_double.py`, a labelled TEST DOUBLE: no
+real agent CLI, network or GPU is touched."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pytest
+from s8_helpers import MemInputs, jpeg, set_in, settings, values, world
+
+import curation.decode
+from curation.decision import run_decisions
+from curation.review import (
+    AgentSettings,
+    ReviewRunError,
+    ReviewSettings,
+    RunReport,
+    export_review,
+    import_verdicts,
+    run_review,
+)
+from curation.review.export import VERDICT_FILE, numbered, read_parquet
+from curation.review.process import is_same_process, own_start, process_start
+from curation.review.run import (
+    BUDGET_SPENT,
+    CROSS_FAMILY_CHECK_PENDING,
+    NO_ELIGIBLE_PROVIDER,
+    load_attempts,
+)
+from curation.storage import Storage
+from stage_helpers import open_store
+
+REPO = Path(__file__).resolve().parents[2]
+DOUBLE = Path(__file__).with_name("cli_double.py")
+D = settings()
+FIXED = datetime(2026, 11, 12, 10, 0, tzinfo=UTC)
+PREFIX = "review/run-a"
+
+
+@pytest.fixture(autouse=True)
+def thumbnails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TEST DOUBLE of `curation.decode.read_thumbnail`."""
+    monkeypatch.setattr(curation.decode, "read_thumbnail", lambda store, shard, offset: ("m.jpg", jpeg()))
+
+
+def project(root: Path) -> Path:
+    """A project root holding the repository's real schema and prompt (the runner reads both from the root)."""
+    (root / "contracts" / "schemas").mkdir(parents=True, exist_ok=True)
+    (root / "prompts").mkdir(exist_ok=True)
+    shutil.copy(
+        REPO / "contracts" / "schemas" / "agent_review.v0.schema.json", root / "contracts" / "schemas"
+    )
+    shutil.copy(REPO / "prompts" / "review_batch_v0.md", root / "prompts")
+    return root
+
+
+def provider(who: str, mode: str, log: Path, **over: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "agent": who,
+        "annotator_aliases": [],
+        "command": [
+            sys.executable,
+            str(DOUBLE),
+            "--mode",
+            mode,
+            "--log",
+            str(log),
+            "--who",
+            who,
+            "--prompt-file",
+            "{prompt_file}",
+        ],
+        "stdin": "none",
+        "answer_key": None,
+        "model": f"model-{who}",
+        "effort": "low",
+        "timeout_s": 60,
+        "concurrency": 1,
+        "call_budget": 10,
+        "retries": 0,
+    }
+    base.update(over)
+    return base
+
+
+def agents(root: Path, providers: dict[str, dict[str, Any]], **over: Any) -> AgentSettings:
+    vals = values()
+    block = {
+        "prompt_id": "review_batch_v0",
+        "work_dir": "work",
+        "max_capture_bytes": 100000,
+        "kill_wait_s": 10,
+        "providers": providers,
+    }
+    block.update(over)
+    return AgentSettings.from_values(set_in(vals, "review.agents", block), root)
+
+
+def rs(batch_size: int = 1, **over: Any) -> ReviewSettings:
+    vals = set_in(values(), "review.batch_size", batch_size)
+    for path, value in over.items():
+        vals = set_in(vals, path.replace("__", "."), value)
+    return ReviewSettings.from_values(vals)
+
+
+def prepared(
+    root: Path, batch_size: int = 1, labels: pa.Table | None = None, **over: Any
+) -> tuple[Storage, MemInputs]:
+    """The synthetic run exported: two items (a/dogs/2.jpg with the concept `Dog`, f/free/2.jpg free-style), one or two batches."""
+    store, w = open_store(root), world()
+    run_decisions(store, D, w, run_id="r1")
+    over = {"review__cross_family_check_fraction": 0.0, **over}  # no second judge unless a test asks for one
+    export_review(store, D, rs(batch_size, **over), w, "run-a", labels_gt=labels)
+    return store, w
+
+
+def go(
+    store: Storage, w: MemInputs, root: Path, providers: dict[str, dict[str, Any]], **over: Any
+) -> RunReport:
+    return run_review(
+        store, D, agents(root, providers, **over), w, "run-a", project_root=project(root), now=lambda: FIXED
+    )
+
+
+def called(log: Path) -> list[str]:
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def silver(path: str, who: str) -> dict[str, Any]:
+    source = "a" if path.startswith("dogs") else "f"
+    return {"occurrence_id": {"source_id": source, "relative_path": path}, "tier": "silver", "annotator": who}
+
+
+def verdict_rows(store: Storage, n: int) -> list[dict[str, Any]]:
+    return list(read_parquet(store, f"{PREFIX}/verdicts-{n}.parquet").to_pylist())
+
+
+# ---- the loop ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_loop_export_run_import_decide_resolves_the_queue(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "calls.log"
+    report = go(store, w, root, {"A": provider("A", "ok", log)})
+    assert (report.answered, report.already_answered, report.failed, report.not_run) == ([1, 2], [], {}, {})
+    assert report.calls == {"A": 2} and report.spent == {"A": 2}
+    assert sorted(called(log)) == ["A 1", "A 2"]
+    rows = verdict_rows(store, 1) + verdict_rows(store, 2)
+    assert [
+        (
+            r["occurrence_id"]["relative_path"],
+            r["verdict"],
+            r["tags"],
+            r["source"],
+            r["agent"],
+            r["model"],
+            r["effort"],
+        )
+        for r in rows
+    ] == [
+        ("dogs/2.jpg", "keep", ["Dog"], "agent", "A", "model-A", "low"),
+        ("free/2.jpg", "keep", [], "agent", "A", "model-A", "low"),
+    ]
+    assert {r["prompt_id"] for r in rows} == {"review_batch_v0"}  # from the profile, never from the answer
+    assert {r["reviewed_at"] for r in rows} == {FIXED.isoformat()}  # from the clock
+    imported = import_verdicts(store, D, rs(), w, "run-a")
+    assert imported.committed and imported.n_rows == 2
+    assert export_review(store, D, rs(), w, "run-a").items == 0  # answered batches are never re-sent
+    # the records of the call
+    attempts = load_attempts(store, PREFIX)
+    assert sorted(attempts) == [(1, 1), (2, 1)]
+    first = attempts[(1, 1)]
+    assert first.started and first.started["provider"] == "A" and first.child and first.done
+    assert first.done["outcome"] == "answered" and first.done["tree_stopped"] is False
+    assert (
+        not (root / "work" / "run-a").exists() or list((root / "work" / "run-a").iterdir()) == []
+    )  # job folders removed
+
+
+def test_the_s8_rerun_uses_the_verdicts_of_the_runner(root: Path) -> None:
+    store, w = prepared(root)
+    go(store, w, root, {"A": provider("A", "ok", root / "c.log")})
+    import_verdicts(store, D, rs(), w, "run-a")
+    from curation.decision.run import shard_id
+    from curation.storage import shard_id_for
+
+    state = store.read_state("agent_reviews", shard_id_for("agent_reviews", "all"))
+    assert state is not None
+    key = next(f.key for f in state.files if f.key.endswith("agent_reviews.parquet"))
+    w.verdict_rows, w.digest = list(store.read_table(state, key).to_pylist()), "g1+v"
+    run_decisions(store, D, w, run_id="r2")
+    out = {}
+    for ref in w.shards():
+        shard = store.read_state("decisions", shard_id(ref))
+        assert shard is not None
+        table = store.read_table(
+            shard, next(f.key for f in shard.files if f.key.endswith("decisions.parquet"))
+        )
+        for r in table.to_pylist():
+            out[r["occurrence_id"]["relative_path"]] = (r["outcome"], r["tags"])
+    assert out["dogs/2.jpg"] == ("keep", ["Dog"]) and out["free/2.jpg"][0] == "keep"
+
+
+@pytest.mark.parametrize(
+    ("mode", "extra"),
+    [("prose", {}), ("envelope", {"answer_key": "result"})],
+)
+def test_the_answer_is_found_in_text_or_in_an_envelope(root: Path, mode: str, extra: dict[str, Any]) -> None:
+    store, w = prepared(root)
+    report = go(store, w, root, {"A": provider("A", mode, root / "c.log", **extra)})
+    assert report.answered == [1, 2] and report.failed == {}
+
+
+def test_the_prompt_can_come_by_standard_input(root: Path) -> None:
+    store, w = prepared(root)
+    command = [
+        sys.executable,
+        str(DOUBLE),
+        "--mode",
+        "ok",
+        "--log",
+        str(root / "c.log"),
+        "--who",
+        "A",
+        "--stdin",
+    ]
+    report = go(store, w, root, {"A": provider("A", "ok", root / "c.log", command=command, stdin="prompt")})
+    assert report.answered == [1, 2]
+
+
+# ---- failed answers ---------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "code"),
+    [
+        ("no_json", "no_json"),
+        ("exit1", "nonzero_exit"),
+        ("bad_numbers", "answer_mismatch"),
+        ("bad_tag", "import_refused"),
+        ("bad_verdict", "schema_invalid"),
+    ],
+)
+def test_a_failed_answer_is_retried_then_reported_and_no_verdict_is_written(
+    root: Path, mode: str, code: str
+) -> None:
+    store, w = prepared(root, batch_size=2)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": provider("A", mode, log, retries=1)})
+    assert report.failed == {1: code} and report.answered == [] and report.not_run == {}
+    assert len(called(log)) == 2  # one call and one retry, both counted
+    assert numbered(store, PREFIX, VERDICT_FILE) == {}  # a failure never becomes a (final) verdict
+    done = [a.done for a in load_attempts(store, PREFIX).values()]
+    assert [d["outcome"] for d in done if d] == [code, code]
+    if mode == "exit1":
+        first = done[0]
+        assert first is not None and "failing on purpose" in first["stderr"]
+
+
+def test_a_provider_that_fails_hands_the_batch_to_the_next_one(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": provider("A", "exit1", log), "B": provider("B", "ok", log)})
+    assert sorted(report.answered) == [1, 2] and report.failed == {}
+    assert {r["agent"] for n in (1, 2) for r in verdict_rows(store, n)} == {"B"}
+    assert [line for line in called(log) if line.startswith("A")] == [
+        "A 1"
+    ]  # A tried batch 1 once and is not retried
+
+
+def test_the_profile_order_is_the_priority(root: Path) -> None:
+    store, w = prepared(root, batch_size=2)  # one batch: the first provider takes it, the second never starts
+    log = root / "c.log"
+    go(store, w, root, {"A": provider("A", "ok", log), "B": provider("B", "ok", log)})
+    assert called(log) == ["A 1"]
+
+
+def test_two_providers_run_at_the_same_time(root: Path) -> None:
+    store, w = prepared(root)  # two batches: each provider starts with one of them
+    log = root / "c.log"
+    report = go(store, w, root, {"A": provider("A", "ok", log), "B": provider("B", "ok", log)})
+    assert sorted(called(log)) == ["A 1", "B 2"] and sorted(report.answered) == [1, 2]
+
+
+# ---- budget, resume --------------------------------------------------------------------------------------------------
+
+
+def test_a_spent_budget_leaves_the_batches_not_run_and_a_resume_sends_only_those(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    first = go(store, w, root, {"A": provider("A", "ok", log, call_budget=1)})
+    assert first.answered == [1] and first.not_run == {BUDGET_SPENT: [2]} and first.calls == {"A": 1}
+    second = go(store, w, root, {"A": provider("A", "ok", log, call_budget=5)})
+    assert (second.already_answered, second.answered, second.not_run) == ([1], [2], {})
+    assert called(log) == ["A 1", "A 2"]  # the batch with verdicts was never sent again
+    assert second.spent == {"A": 2}  # the budget counts the calls of every session
+
+
+def test_a_failed_call_spends_budget_and_a_zero_budget_sends_nothing(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": provider("A", "exit1", log, call_budget=1, retries=5)})
+    assert called(log) == ["A 1"] and report.failed == {} and report.not_run == {BUDGET_SPENT: [1, 2]}
+    none = go(store, w, root, {"A": provider("A", "ok", log, call_budget=0)})
+    assert none.calls == {} and none.not_run == {BUDGET_SPENT: [1, 2]} and called(log) == ["A 1"]
+
+
+def test_an_interrupted_call_keeps_counting_and_its_recorded_child_is_stopped_by_pid(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    go(store, w, root, {"A": provider("A", "ok", log, call_budget=1)})  # batch 1 answered, batch 2 waiting
+    stub = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        created = own_start(stub.pid)
+        assert created is not None
+        a = agents(root, {"A": provider("A", "ok", log, call_budget=5)})
+        records = {
+            "started": {"provider": "A", "agent": "A", "config_hash": a.config_hash, "started_at": "x"},
+            "child": {"pid": stub.pid, "created": created},
+        }
+        for kind, body in records.items():  # a run that died after it started the child of batch 2
+            writer = store.open_writer(f"{PREFIX}/dispatch/attempt-2-1-{kind}.json")
+            writer.write(json.dumps(body).encode())
+            writer.commit()
+        report = go(store, w, root, {"A": provider("A", "ok", log, call_budget=5)})
+        assert stub.wait(timeout=10) is not None  # stopped
+        assert report.recovered == ["attempt 2-1: stopped"]
+        assert report.answered == [2] and called(log) == ["A 1", "A 2"]
+        attempts = load_attempts(store, PREFIX)
+        closed = attempts[(2, 1)].done
+        assert closed is not None and closed["outcome"] == "interrupted"
+        assert report.spent == {"A": 3}  # the interrupted call counts against the budget
+    finally:
+        if stub.poll() is None:
+            stub.kill()
+            stub.wait(timeout=10)
+
+
+def test_a_closed_interrupted_attempt_spends_budget_but_is_not_a_failed_try(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    providers = {
+        "A": provider("A", "ok", log, call_budget=5, retries=0)
+    }  # the same config in the record and the run
+    a = agents(root, providers)
+    for kind, body in {  # the record a previous session closed after its run died during batch 2
+        "started": {"provider": "A", "agent": "A", "config_hash": a.config_hash, "started_at": "x"},
+        "done": {"outcome": "interrupted", "child": "unrecorded", "at": "x"},
+    }.items():
+        writer = store.open_writer(f"{PREFIX}/dispatch/attempt-2-1-{kind}.json")
+        writer.write(json.dumps(body).encode())
+        writer.commit()
+    report = go(store, w, root, providers)
+    # no retries are configured (0), yet batch 2 is still tried: the run dying is not an answer that failed
+    assert report.answered == [1, 2] and report.failed == {} and report.not_run == {}
+    assert called(log) == ["A 1", "A 2"] and report.spent == {
+        "A": 3
+    }  # but the interrupted call counts in the budget
+
+
+def test_a_recorded_pid_with_another_creation_time_is_never_touched(root: Path) -> None:
+    store, w = prepared(root, batch_size=2)
+    stub = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        created = own_start(stub.pid)
+        assert created is not None
+        a = agents(root, {"A": provider("A", "ok", root / "c.log")})
+        for kind, body in {
+            "started": {"provider": "A", "agent": "A", "config_hash": a.config_hash, "started_at": "x"},
+            "child": {
+                "pid": stub.pid,
+                "created": created + 1000,
+            },  # a reused PID: not the process the run started
+        }.items():
+            writer = store.open_writer(f"{PREFIX}/dispatch/attempt-1-1-{kind}.json")
+            writer.write(json.dumps(body).encode())
+            writer.commit()
+        report = go(store, w, root, {"A": provider("A", "ok", root / "c.log")})
+        assert report.recovered == ["attempt 1-1: gone"] and stub.poll() is None
+        assert is_same_process(stub.pid, created)
+    finally:
+        stub.kill()
+        stub.wait(timeout=10)
+
+
+def test_a_damaged_record_is_refused_not_guessed(root: Path) -> None:
+    store, w = prepared(root)
+    writer = store.open_writer(f"{PREFIX}/dispatch/attempt-1-1-started.json")
+    writer.write(b"{not json")
+    writer.commit()
+    with pytest.raises(ReviewRunError, match="not readable JSON"):
+        go(store, w, root, {"A": provider("A", "ok", root / "c.log")})
+
+
+# ---- R-007 -------------------------------------------------------------------------------------------------------------
+
+
+def test_a_provider_never_gets_a_batch_whose_answer_key_it_wrote(root: Path) -> None:
+    labels = pa.Table.from_pylist([silver("dogs/2.jpg", "A")])
+    store, w = prepared(root, labels=labels)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": provider("A", "ok", log), "B": provider("B", "ok", log)})
+    assert sorted(report.answered) == [1, 2]
+    assert "A 1" not in called(log)  # batch 1 holds the item A annotated
+    assert {r["agent"] for r in verdict_rows(store, 1)} == {"B"}
+
+
+def test_an_alias_bars_the_provider_too_and_a_batch_nobody_may_judge_is_not_run(root: Path) -> None:
+    labels = pa.Table.from_pylist([silver("dogs/2.jpg", "claude-opus-annotator")])
+    store, w = prepared(root, labels=labels)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": provider("A", "ok", log, annotator_aliases=["claude-opus-annotator"])})
+    assert report.answered == [2] and report.not_run == {NO_ELIGIBLE_PROVIDER: [1]}
+    assert called(log) == ["A 2"]
+    assert numbered(store, PREFIX, VERDICT_FILE).keys() == {
+        2
+    }  # the batch stays open, nothing is invented for it
+
+
+# ---- timeout and cancel ------------------------------------------------------------------------------------------------
+
+
+def test_a_timed_out_child_and_its_child_are_stopped_by_pid_and_recorded(root: Path) -> None:
+    store, w = prepared(root, batch_size=2)
+    pids = root / "grandchild.pid"
+    cmd = [sys.executable, str(DOUBLE), "--mode", "sleep", "--log", str(root / "c.log"), "--pids", str(pids)]
+    cmd += ["--prompt-file", "{prompt_file}"]
+    started = time.monotonic()
+    try:
+        report = go(store, w, root, {"A": provider("A", "sleep", root / "c.log", command=cmd, timeout_s=1.5)})
+        assert time.monotonic() - started < 30
+        assert report.failed == {1: "timeout"} and report.answered == []
+        done = load_attempts(store, PREFIX)[(1, 1)]
+        assert done.done is not None and done.child is not None
+        assert (
+            done.done["outcome"] == "timeout"
+            and done.done["tree_stopped"] is True
+            and done.done["gone"] is True
+        )
+        assert process_start(int(done.child["pid"])) is None  # the child is gone
+        grandchild = int(pids.read_text(encoding="utf-8").split()[0])
+        deadline = time.monotonic() + 10
+        while process_start(grandchild) is not None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert process_start(grandchild) is None  # and so is its own child: no orphan
+    finally:
+        if pids.exists():
+            leftover = int(pids.read_text(encoding="utf-8").split()[0])
+            if (
+                process_start(leftover) is not None
+            ):  # a failed test must not leave a sleeper behind (PID the double recorded)
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(leftover)], capture_output=True, check=False
+                    )
+                else:
+                    os.kill(leftover, signal.SIGKILL)
+
+
+def test_cancel_stops_the_running_child_and_leaves_the_batch_not_run(root: Path) -> None:
+    store, w = prepared(root, batch_size=2)
+    log = root / "c.log"
+    cmd = [
+        sys.executable,
+        str(DOUBLE),
+        "--mode",
+        "sleep",
+        "--log",
+        str(log),
+        "--prompt-file",
+        "{prompt_file}",
+    ]
+    cancel = threading.Event()
+
+    def stop_when_started() -> None:
+        deadline = time.monotonic() + 30
+        while not log.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        cancel.set()
+
+    thread = threading.Thread(target=stop_when_started)
+    thread.start()
+    report = run_review(
+        store,
+        D,
+        agents(root, {"A": provider("A", "sleep", log, command=cmd, timeout_s=120, retries=3)}),
+        w,
+        "run-a",
+        project_root=project(root),
+        now=lambda: FIXED,
+        cancel=cancel,
+    )
+    thread.join(timeout=30)
+    assert report.answered == [] and report.not_run == {"cancelled": [1]} and report.failed == {}
+    attempt = load_attempts(store, PREFIX)[(1, 1)]
+    assert attempt.done is not None and attempt.done["outcome"] == "cancelled" and attempt.child is not None
+    assert process_start(int(attempt.child["pid"])) is None
+
+
+# ---- start-up refusals and the cross-family report ------------------------------------------------------------------
+
+
+def test_a_missing_executable_is_refused_before_anything_runs(root: Path) -> None:
+    store, w = prepared(root)
+    with pytest.raises(ReviewRunError, match=r"providers\.A\.command"):
+        go(
+            store,
+            w,
+            root,
+            {"A": provider("A", "ok", root / "c.log", command=["no-such-agent-cli-xyz", "{prompt_file}"])},
+        )
+    assert not (root / "work").exists() or not any((root / "work").rglob("*.txt"))
+
+
+def test_a_missing_prompt_or_schema_is_refused(root: Path) -> None:
+    store, w = prepared(root)
+    a = agents(root, {"A": provider("A", "ok", root / "c.log")}, prompt_id="no_such_prompt")
+    with pytest.raises(ReviewRunError, match="prompt_id"):
+        run_review(store, D, a, w, "run-a", project_root=project(root))
+    bare = root / "bare"
+    bare.mkdir()
+    with pytest.raises(ReviewRunError, match="verdict_schema"):
+        run_review(
+            store, D, agents(root, {"A": provider("A", "ok", root / "c.log")}), w, "run-a", project_root=bare
+        )
+
+
+def test_the_verdict_schema_key_names_the_schema_the_runner_validates_with(root: Path) -> None:
+    store, w = prepared(root)
+    p = project(root)
+    schemas = p / "contracts" / "schemas"
+    (schemas / "other_review.v0.schema.json").write_bytes(
+        (schemas / "agent_review.v0.schema.json").read_bytes()
+    )
+    (schemas / "agent_review.v0.schema.json").unlink()  # only the configured name exists
+    vals = set_in(values(), "review.verdict_schema", "other_review.v0")
+    a = AgentSettings.from_values(
+        set_in(
+            vals,
+            "review.agents",
+            {
+                "prompt_id": "review_batch_v0",
+                "work_dir": "work",
+                "max_capture_bytes": 100000,
+                "kill_wait_s": 10,
+                "providers": {"A": provider("A", "ok", root / "c.log")},
+            },
+        ),
+        root,
+    )
+    report = run_review(store, D, a, w, "run-a", project_root=p, now=lambda: FIXED)
+    assert report.answered == [1, 2]
+    (schemas / "other_review.v0.schema.json").unlink()
+    with pytest.raises(ReviewRunError, match="verdict_schema"):
+        run_review(store, D, a, w, "run-a", project_root=p, now=lambda: FIXED)
+
+
+def test_the_cross_family_second_judge_is_reported_never_stored(root: Path) -> None:
+    store, w = prepared(root, review__cross_family_check_fraction=1.0)
+    report = go(store, w, root, {"A": provider("A", "ok", root / "c.log")})
+    assert report.answered == [1, 2] and report.not_run == {CROSS_FAMILY_CHECK_PENDING: [1, 2]}
+    keys = [i.key for page in store.list_pages(PREFIX) for i in page.items]
+    assert not [k for k in keys if "cross" in k]  # no crosscheck file exists
+
+
+def test_a_run_with_nothing_to_do_calls_nobody(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    go(store, w, root, {"A": provider("A", "ok", log)})
+    again = go(store, w, root, {"A": provider("A", "ok", log)})
+    assert again.calls == {} and again.already_answered == [1, 2] and len(called(log)) == 2

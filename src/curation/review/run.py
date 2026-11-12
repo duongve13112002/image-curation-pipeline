@@ -1,0 +1,475 @@
+"""The agent review runner (T-013c, R-034, decision 72): give every exported batch that has no verdicts to a configured agent CLI,
+validate its answer, write `verdicts-<n>.parquet` where `import_verdicts` reads it, and report what could not run.
+
+Truth of "answered" is the existence of `verdicts-<n>.parquet` (the export's own rule), so a batch with verdicts is never sent
+again (R-031) and the export and the runner can never disagree. Besides it the runner keeps small immutable records of every
+CLI call under `review/<run_id>/dispatch/`: `attempt-<n>-<k>-started.json` (written before the child starts, counts against the
+provider's `call_budget` whatever happens next), `attempt-<n>-<k>-child.json` (PID and creation time) and
+`attempt-<n>-<k>-done.json` (outcome). A `started` record without a `done` is an interrupted call: it keeps counting, and on the
+next run its recorded child is stopped, but only while the process with that PID still has the recorded creation time.
+
+Dispatch is one queue in profile order: a provider takes the lowest unclaimed batch it may judge, up to its `concurrency` calls
+at once, while its budget lasts. It never gets a batch whose `exclude_agents` names its `agent` or one of its aliases (R-007).
+A call that fails (non-zero exit, timeout, no JSON, a schema or batch mismatch, a refusal of the import's own checks) is retried
+up to the provider's `retries`, then by another eligible provider; the runner never writes a verdict for a batch it could not
+get an answer for (a `refused` or `unsure` verdict is final for the export). What stays unanswered is reported, never dropped:
+`not_run` (no eligible provider, budget spent) and `failed` (every eligible provider tried and failed). The second judge of the
+cross-family check has no storage in the contract yet: such batches are listed under `cross_family_check_pending`.
+
+One runner per run at a time (the shard has one writer, decision 92); two at once would double-send."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import threading
+import time
+from collections import defaultdict
+from collections.abc import Callable, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+
+from curation.decision.inputs import DecisionInputs
+from curation.decision.settings import DecisionSettings
+from curation.decision.tags import TagBook
+from curation.storage import Storage
+
+from .agent_settings import PLACEHOLDERS, AgentSettings, ProviderSettings
+from .answer import AnswerError, checked_table, judge_rows, pick, validator_for
+from .export import BATCH_FILE, VERDICT_FILE, _put, _put_table, numbered, read_parquet, review_prefix
+from .process import CANCELLED, EXIT, ChildResult, run_child, stop_recorded
+
+RECORD = re.compile(
+    r"attempt-([0-9]+)-([0-9]+)-(started|child|done)\.json"
+)  # protocol-bound: the record file names
+DISPATCH = "dispatch"  # protocol-bound: the folder of the records under `review/<run_id>/`
+SCHEMAS = ("contracts", "schemas")  # artifact-bound: where the repository keeps its JSON Schemas
+PROMPTS = "prompts"  # artifact-bound: where the repository keeps its runtime prompts
+# protocol-bound: `done.outcome` besides a child outcome or an answer code
+ANSWERED, INTERRUPTED = "answered", "interrupted"
+NOT_A_FAILURE = (ANSWERED, INTERRUPTED, CANCELLED)  # outcomes that never count as a failed try of a batch
+NO_ELIGIBLE_PROVIDER = "no_eligible_provider"
+BUDGET_SPENT = "budget_spent"
+FAILED_AFTER_RETRIES = "failed_after_retries"
+CANCELLED_RUN = "cancelled"
+CROSS_FAMILY_CHECK_PENDING = "cross_family_check_pending"
+
+
+class ReviewRunError(Exception):
+    """The runner cannot go on and says why (a damaged record, a missing executable, a child that will not stop)."""
+
+
+@dataclass(slots=True)
+class RunReport:
+    answered: list[int] = field(default_factory=list)  # batches answered by this run
+    already_answered: list[int] = field(default_factory=list)  # had `verdicts-<n>.parquet` before it started
+    not_run: dict[str, list[int]] = field(default_factory=dict)  # reason -> batch numbers, never dropped
+    failed: dict[int, str] = field(default_factory=dict)  # batch -> code of its last failed attempt
+    calls: dict[str, int] = field(default_factory=dict)  # provider -> CLI calls this run started
+    spent: dict[str, int] = field(
+        default_factory=dict
+    )  # provider -> calls on record for the run (all sessions)
+    recovered: list[str] = field(
+        default_factory=list
+    )  # interrupted calls found at the start and what was done to them
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _Batch:
+    number: int
+    table: pa.Table
+    barred: frozenset[str]  # `exclude_agents` of the batch rows
+
+
+@dataclass(slots=True)
+class _Attempt:
+    number: int
+    k: int
+    started: dict[str, Any] | None = None
+    child: dict[str, Any] | None = None
+    done: dict[str, Any] | None = None
+
+
+def _load_json(raw: bytes, key: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ReviewRunError(f"{key}: not readable JSON ({exc})") from exc
+    if not isinstance(value, dict):
+        raise ReviewRunError(f"{key}: a record is a JSON object")
+    return value
+
+
+def load_attempts(store: Storage, prefix: str) -> dict[tuple[int, int], _Attempt]:
+    """Every attempt record of the run. A record that cannot be read is an error: it may carry budget that was spent."""
+    folder = f"{prefix}/{DISPATCH}"
+    found: dict[tuple[int, int], _Attempt] = {}
+    for page in store.list_pages(folder):
+        for item in page.items:
+            where, _, name = item.key.rpartition("/")
+            m = RECORD.fullmatch(name)
+            if m is None or where != folder:
+                continue
+            n, k, kind = int(m.group(1)), int(m.group(2)), m.group(3)
+            attempt = found.setdefault((n, k), _Attempt(n, k))
+            setattr(attempt, kind, _load_json(store.backend.read(item.key), item.key))
+    for (n, k), a in found.items():
+        if a.started is None:
+            raise ReviewRunError(f"{folder}: attempt {n}-{k} has records but no `started` record")
+    return found
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class _Runner:
+    def __init__(
+        self,
+        store: Storage,
+        dsettings: DecisionSettings,
+        ags: AgentSettings,
+        inputs: DecisionInputs,
+        run_id: str,
+        project_root: Path,
+        now: Callable[[], datetime],
+        cancel: threading.Event,
+    ) -> None:
+        self.store, self.ags, self.run_id, self.now, self.cancel = store, ags, run_id, now, cancel
+        self.prefix = review_prefix(run_id)
+        self.book = TagBook(inputs.concept_keywords(), dsettings.compare)
+        self.project_root = project_root
+        self.lock = threading.Lock()
+        self.report = RunReport()
+        self.exe: dict[str, str] = {}
+        schema_name = f"{ags.verdict_schema}.schema.json"
+        schema_path = project_root.joinpath(*SCHEMAS, schema_name)
+        try:
+            self.validator = validator_for(json.loads(schema_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            raise ReviewRunError(
+                f"review.verdict_schema: cannot read {schema_path.as_posix()} ({exc})"
+            ) from exc
+        prompt_path = project_root / PROMPTS / f"{ags.prompt_id}.md"
+        try:
+            self.template = prompt_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ReviewRunError(
+                f"review.agents.prompt_id: cannot read {prompt_path.as_posix()} ({exc})"
+            ) from exc
+        self.prompt_sha = sha256(self.template.encode("utf-8")).hexdigest()
+        # state of the dispatch; touched by the scheduling thread only, except the counters the attempts bump under the lock
+        self.batches: dict[int, _Batch] = {}
+        self.pending: list[int] = []
+        self.cross_family: list[
+            int
+        ] = []  # every batch of the run whose second judge (another family) is not run
+        self.spent: dict[str, int] = defaultdict(int)
+        self.failures: dict[tuple[int, str], int] = defaultdict(int)
+        self.last_failure: dict[int, str] = {}
+        self.next_k: dict[int, int] = defaultdict(int)
+        self.inflight: set[int] = set()
+        self.running: dict[str, int] = defaultdict(int)
+
+    # ---- start ---------------------------------------------------------------------------------------------------
+    def resolve_executables(self) -> None:
+        for p in self.ags.providers:
+            found = shutil.which(p.command[0])
+            if found is None:
+                raise ReviewRunError(
+                    f"review.agents.providers.{p.name}.command: executable {p.command[0]!r} is not on PATH"
+                )
+            self.exe[p.name] = found
+
+    def load(self) -> None:
+        batches = numbered(self.store, self.prefix, BATCH_FILE)
+        answered = set(numbered(self.store, self.prefix, VERDICT_FILE))
+        for n in sorted(batches):
+            table = read_parquet(self.store, batches[n])
+            cross = any(table["cross_family_check"].to_pylist())
+            if cross:
+                self.cross_family.append(n)
+            if n in answered:
+                self.report.already_answered.append(n)
+                continue
+            barred = frozenset(a for row in table["exclude_agents"].to_pylist() for a in row)
+            self.batches[n] = _Batch(n, table, barred)
+            self.pending.append(n)
+        attempts = load_attempts(self.store, self.prefix)
+        for (n, k), a in sorted(attempts.items()):
+            assert a.started is not None
+            self.next_k[n] = max(self.next_k[n], k)
+            self.spent[str(a.started["provider"])] += 1
+            if a.done is None:
+                self._recover(a)
+            elif (
+                a.done["outcome"] not in NOT_A_FAILURE
+                and a.started.get("config_hash") == self.ags.config_hash
+            ):
+                self.failures[(n, str(a.started["provider"]))] += 1
+                self.last_failure[n] = str(a.done["outcome"])
+        self.report.spent = dict(self.spent)
+
+    def _recover(self, a: _Attempt) -> None:
+        """An interrupted call: stop its recorded child if it still runs, then close the record. The call keeps counting
+        against the budget (the provider may have spent quota before the run died) but is not a failed try of the batch: the
+        provider did not answer wrongly, the run died."""
+        assert a.started is not None
+        status = "unrecorded"
+        if a.child is not None:
+            status = stop_recorded(int(a.child["pid"]), a.child.get("created"), self.ags.kill_wait_s)
+            if status == "still_running":
+                raise ReviewRunError(
+                    f"attempt {a.number}-{a.k}: the recorded child (pid {a.child['pid']}) still runs and could not be stopped"
+                )
+        self._write_done(
+            a.number, a.k, {"outcome": INTERRUPTED, "child": status, "at": self.now().isoformat()}
+        )
+        self.report.recovered.append(f"attempt {a.number}-{a.k}: {status}")
+
+    # ---- records -------------------------------------------------------------------------------------------------
+    def _record_key(self, n: int, k: int, kind: str) -> str:
+        return f"{self.prefix}/{DISPATCH}/attempt-{n}-{k}-{kind}.json"
+
+    def _put_record(self, n: int, k: int, kind: str, body: Mapping[str, Any]) -> None:
+        _put(
+            self.store,
+            self._record_key(n, k, kind),
+            json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+        )
+
+    def _write_done(self, n: int, k: int, body: Mapping[str, Any]) -> None:
+        self._put_record(n, k, "done", body)
+
+    # ---- scheduling ----------------------------------------------------------------------------------------------
+    def _may_take(self, p: ProviderSettings, b: _Batch) -> bool:
+        return (
+            b.number not in self.inflight
+            and not (b.barred & p.barred_names())
+            and self.failures[(b.number, p.name)] < p.retries + 1
+            and self.spent[p.name] < p.call_budget
+        )
+
+    def dispatch(self) -> None:
+        total = sum(p.concurrency for p in self.ags.providers)
+        futures: dict[Future[tuple[str, str]], tuple[int, ProviderSettings]] = {}
+        pool = ThreadPoolExecutor(max_workers=total, thread_name_prefix="review-agent")
+        try:
+            while True:
+                if not self.cancel.is_set():
+                    self._assign(pool, futures)
+                if not futures:
+                    break
+                done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
+                for future in done:
+                    n, p = futures.pop(future)
+                    outcome, code = future.result()
+                    self.inflight.discard(n)
+                    self.running[p.name] -= 1
+                    if outcome == ANSWERED:
+                        self.pending.remove(n)
+                        self.report.answered.append(n)
+                        self.last_failure.pop(n, None)
+                    elif (
+                        code != CANCELLED
+                    ):  # a call the runner itself stopped is not a failed try of the provider
+                        self.failures[(n, p.name)] += 1
+                        self.last_failure[n] = code
+        except BaseException:
+            self.cancel.set()  # stop every child of the pool before the error leaves
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _assign(
+        self, pool: ThreadPoolExecutor, futures: dict[Future[tuple[str, str]], tuple[int, ProviderSettings]]
+    ) -> None:
+        for p in self.ags.providers:  # profile order is the priority
+            while self.running[p.name] < p.concurrency:
+                batch = next(
+                    (self.batches[n] for n in self.pending if self._may_take(p, self.batches[n])), None
+                )
+                if batch is None:
+                    break
+                self.spent[p.name] += 1
+                self.next_k[batch.number] += 1
+                k = self.next_k[batch.number]
+                self.inflight.add(batch.number)
+                self.running[p.name] += 1
+                self.report.calls[p.name] = self.report.calls.get(p.name, 0) + 1
+                futures[pool.submit(self._attempt, p, batch, k)] = (batch.number, p)
+
+    # ---- one call --------------------------------------------------------------------------------------------------
+    def _argv(self, p: ProviderSettings, values: Mapping[str, str]) -> list[str]:
+        argv = []
+        for element in p.command:
+            for name in PLACEHOLDERS:
+                element = element.replace("{" + name + "}", values[name])
+            argv.append(element)
+        argv[0] = self.exe[p.name]
+        return argv
+
+    def _attempt(self, p: ProviderSettings, batch: _Batch, k: int) -> tuple[str, str]:
+        """One CLI call for one batch: (`answered`, "") or (`failed`, code). Writes its records and leaves no child running."""
+        n = batch.number
+        started = {
+            "provider": p.name,
+            "agent": p.agent,
+            "config_hash": self.ags.config_hash,
+            "prompt_sha256": self.prompt_sha,
+            "started_at": self.now().isoformat(),
+        }
+        self._put_record(n, k, "started", started)
+        job = self.ags.work_dir / self.run_id / f"{n}-{k}"
+        shutil.rmtree(job, ignore_errors=True)
+        (job / "tmp").mkdir(parents=True)
+        try:
+            sheet_key = str(batch.table["sheet_file"][0].as_py())
+            sheet = job / f"sheet{Path(sheet_key).suffix}"
+            sheet.write_bytes(self.store.backend.read(sheet_key))
+            prompt_file = job / "prompt.txt"
+            prompt_file.write_text(self._prompt(batch, sheet), encoding="utf-8")
+            argv = self._argv(
+                p,
+                {
+                    "prompt": prompt_file.read_text(encoding="utf-8"),
+                    "prompt_file": str(prompt_file),
+                    "sheet": str(sheet),
+                    "model": p.model,
+                    "effort": p.effort or "",
+                    "work_dir": str(job),
+                },
+            )
+            tmp = str(job / "tmp")  # a child cannot fill the global temp folder
+            env = {**os.environ, "TMPDIR": tmp, "TEMP": tmp, "TMP": tmp}
+            t0 = time.monotonic()
+            result = run_child(
+                argv,
+                cwd=job,
+                env=env,
+                stdin_file=prompt_file if p.stdin == "prompt" else None,
+                stdout_file=job / "stdout.txt",
+                stderr_file=job / "stderr.txt",
+                timeout_s=p.timeout_s,
+                kill_wait_s=self.ags.kill_wait_s,
+                max_capture_bytes=self.ags.max_capture_bytes,
+                on_start=lambda pid, created: self._put_record(
+                    n, k, "child", {"pid": pid, "created": created}
+                ),
+                cancel=self.cancel,
+            )
+            outcome, detail = self._judge(p, batch, result)
+            done: dict[str, Any] = {
+                "outcome": outcome,
+                "returncode": result.returncode,
+                "seconds": round(time.monotonic() - t0, 3),
+                "tree_stopped": result.tree_stopped,
+                "gone": result.gone,
+                "detail": detail,
+                "stderr": result.stderr.decode(
+                    "utf-8", errors="replace"
+                ),  # already bounded by `max_capture_bytes`
+                "at": self.now().isoformat(),
+            }
+            if result.error is not None:
+                done["error"] = result.error
+            self._write_done(n, k, done)
+            return (ANSWERED, "") if outcome == ANSWERED else ("failed", outcome)
+        finally:
+            shutil.rmtree(job, ignore_errors=True)
+
+    def _prompt(self, batch: _Batch, sheet: Path) -> str:
+        items = []
+        for row in batch.table.to_pylist():
+            items.append(
+                {
+                    "sheet_index": row["sheet_index"],
+                    "queue_reason": row["queue_reason"],
+                    "reasons": row["reasons"],
+                    "flags": row["flags"],
+                    "concepts": [
+                        {k: c[k] for k in ("role", "keywords", "description", "p_present")}
+                        for c in row["concepts"]
+                    ],
+                }
+            )
+        body = {
+            "batch_id": str(batch.table["batch_id"][0].as_py()),
+            "sheet_image": sheet.as_posix(),
+            "items": items,
+        }
+        return (
+            self.template.rstrip("\n")
+            + "\n\nBatch:\n"
+            + json.dumps(body, ensure_ascii=False, indent=1)
+            + "\n"
+        )
+
+    def _judge(self, p: ProviderSettings, batch: _Batch, result: ChildResult) -> tuple[str, str]:
+        """(outcome, detail): `answered` once the verdict file is written, else the code of what failed."""
+        if result.outcome != EXIT:
+            return result.outcome, "" if result.error is None else result.error
+        if result.returncode != 0:
+            return "nonzero_exit", f"exit code {result.returncode}"
+        n = batch.number
+        try:
+            answer = pick(result.stdout, p.answer_key, self.validator)
+            rows = judge_rows(answer, batch.table, p, prompt_id=self.ags.prompt_id, reviewed_at=self.now())
+            key = f"{self.prefix}/verdicts-{n}.parquet"
+            table = checked_table(rows, batch.table, name=key, book=self.book, run_id=self.run_id)
+        except AnswerError as exc:
+            return exc.code, str(exc)[:300]
+        _put_table(self.store, key, table)  # written last: its existence answers the batch
+        return ANSWERED, ""
+
+    # ---- report ----------------------------------------------------------------------------------------------------
+    def finish(self) -> RunReport:
+        report = self.report
+        for n in self.pending:
+            b = self.batches[n]
+            allowed = [p for p in self.ags.providers if not (b.barred & p.barred_names())]
+            if not allowed:
+                report.not_run.setdefault(NO_ELIGIBLE_PROVIDER, []).append(n)
+                continue
+            tried_out = [p for p in allowed if self.failures[(n, p.name)] >= p.retries + 1]
+            if len(tried_out) == len(allowed):
+                report.failed[n] = self.last_failure.get(n, FAILED_AFTER_RETRIES)
+            elif self.cancel.is_set():
+                report.not_run.setdefault(CANCELLED_RUN, []).append(n)
+            else:
+                report.not_run.setdefault(BUDGET_SPENT, []).append(n)
+        if self.cross_family:
+            report.not_run[CROSS_FAMILY_CHECK_PENDING] = sorted(self.cross_family)
+        report.spent = dict(self.spent)
+        return report
+
+
+def run_review(
+    store: Storage,
+    dsettings: DecisionSettings,
+    ags: AgentSettings,
+    inputs: DecisionInputs,
+    run_id: str,
+    *,
+    project_root: Path,
+    now: Callable[[], datetime] | None = None,
+    cancel: threading.Event | None = None,
+) -> RunReport:
+    """Send every batch of the run that has no verdicts to the configured agent CLIs and write their verdict files.
+    `cancel` (set by the caller, for example on Ctrl-C) stops every running child and leaves the rest as not run."""
+    runner = _Runner(
+        store, dsettings, ags, inputs, run_id, project_root, now or _now, cancel or threading.Event()
+    )
+    runner.resolve_executables()
+    runner.load()
+    runner.dispatch()
+    return runner.finish()

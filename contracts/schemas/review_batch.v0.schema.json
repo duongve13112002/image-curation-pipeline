@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review_batch.v0",
+  "title": "One item of an agent review batch (one row of review/<run_id>/batch-<n>.parquet)",
+  "$comment": "Derived from curation.review.export.BATCH_SCHEMA (tests/review/test_rvw_schemas.py fails on drift): a field the Arrow schema allows to be null is typed with null, so an element of `concepts` is typed with null although the export never writes one. An item is an occurrence AND its content.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "batch_id",
+    "sheet_index",
+    "occurrence_id",
+    "content_id",
+    "cluster_id",
+    "thumb_shard",
+    "thumb_offset",
+    "queue_reason",
+    "reasons",
+    "flags",
+    "concepts",
+    "exclude_agents",
+    "cross_family_check",
+    "sheet_file",
+    "inputs_digest"
+  ],
+  "properties": {
+    "batch_id": {
+      "type": "string"
+    },
+    "sheet_index": {
+      "type": "integer"
+    },
+    "occurrence_id": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_id",
+        "relative_path"
+      ],
+      "properties": {
+        "source_id": {
+          "type": "string"
+        },
+        "relative_path": {
+          "type": "string"
+        }
+      }
+    },
+    "content_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "cluster_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "thumb_shard": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "thumb_offset": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "queue_reason": {
+      "type": "string"
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "flags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "concepts": {
+      "type": "array",
+      "items": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "concept_ordinal",
+          "folder",
+          "keywords",
+          "description",
+          "p_present",
+          "role"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "concept_ordinal": {
+            "type": "integer"
+          },
+          "folder": {
+            "type": "string"
+          },
+          "keywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p_present": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "exclude_agents": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cross_family_check": {
+      "type": "boolean"
+    },
+    "sheet_file": {
+      "type": "string"
+    },
+    "inputs_digest": {
+      "type": "string"
+    }
+  }
+}

@@ -334,7 +334,7 @@ def _wait_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     for key in WAIT_KEYS:
         if key.check not in ("wait", "process", "socket", "chain"):
             continue
-        names = list(g(v, "vlm.backends") or {}) if "<n>" in key.path else [""]
+        names = list(g(v, key.path.partition(".<n>")[0]) or {}) if "<n>" in key.path else [""]
         for name in names:
             path = key.path.replace("<n>", name)
             value = g(v, path)

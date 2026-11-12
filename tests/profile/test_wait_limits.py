@@ -59,8 +59,17 @@ CHECKED = [k for k in WAIT_KEYS if k.check in ("wait", "process", "socket", "cha
 RETRIES_USED = 3  # a chain row sets the retry count to this; the longest wait is then `backoff_s * 4`
 
 
+MAP_ENTRY = {
+    "vlm.backends": "main",
+    "review.agents.providers": "claude_example",
+}  # a name the example profile has
+
+
 def concrete(key: WaitKey) -> str:
-    return key.path.replace("<n>", "main")
+    """The row's path with `<n>` replaced by an entry that exists in the example profile, so the rest of that entry's
+    required keys are present and only the wait under test is changed."""
+    prefix = key.path.partition(".<n>")[0]
+    return key.path.replace("<n>", MAP_ENTRY.get(prefix, "main"))
 
 
 def largest_accepted(key: WaitKey) -> float:
@@ -239,10 +248,10 @@ def test_a_process_key_above_what_poll_takes_is_refused_at_load_naming_the_key(
     """The load rule hands the process kind to the process probe: on a platform whose `poll()` stops at `INT_MAX` ms
     a value that `TIMEOUT_MAX` alone would accept is refused (Opus F1), and one it takes still loads."""
     above = [
-        p for p in problems_of(root, ready_with(root, key, 3e6)) if p.path == key.path
+        p for p in problems_of(root, ready_with(root, key, 3e6)) if p.path == concrete(key)
     ]  # > 2147483.647 s
     assert above and above[0].code == "cross", text_of(above)
-    assert not [p for p in problems_of(root, ready_with(root, key, 2e6)) if p.path == key.path]
+    assert not [p for p in problems_of(root, ready_with(root, key, 2e6)) if p.path == concrete(key)]
 
 
 def ready_with(root: Path, key: WaitKey, value: float) -> dict[str, Any]:
@@ -560,7 +569,7 @@ def test_every_time_valued_key_of_the_profile_is_in_the_table_and_every_table_ro
             return
         for name, child in node.items():
             path = f"{prefix}.{name}" if prefix else str(name)
-            if prefix == "vlm.backends":
+            if prefix in ("vlm.backends", "review.agents.providers"):
                 path = f"{prefix}.<n>"
             if name.endswith("_s") and not isinstance(child, dict):
                 found.add(path)

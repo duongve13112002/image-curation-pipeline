@@ -1416,7 +1416,8 @@
         "verdict_schema",
         "cross_family_check_fraction",
         "cross_family_seed",
-        "run"
+        "run",
+        "agents"
       ],
       "properties": {
         "batch_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_pilot"]}]},
@@ -1441,6 +1442,52 @@
           "additionalProperties": false,
           "required": ["workers"],
           "properties": {"workers": {"type": "integer", "minimum": 1}}
+        },
+        "agents": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["prompt_id", "work_dir", "max_capture_bytes", "kill_wait_s", "providers"],
+          "properties": {
+            "prompt_id": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+            "work_dir": {"type": "string", "minLength": 1, "x-curation-kind": "project_dir"},
+            "max_capture_bytes": {"type": "integer", "minimum": 1},
+            "kill_wait_s": {"type": "number", "exclusiveMinimum": 0},
+            "providers": {
+              "type": "object",
+              "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "agent",
+                  "annotator_aliases",
+                  "command",
+                  "stdin",
+                  "answer_key",
+                  "model",
+                  "effort",
+                  "timeout_s",
+                  "concurrency",
+                  "call_budget",
+                  "retries"
+                ],
+                "properties": {
+                  "agent": {"type": "string", "minLength": 1},
+                  "annotator_aliases": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+                  "command": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+                  "stdin": {"enum": ["prompt", "none"]},
+                  "answer_key": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+                  "model": {"type": "string", "minLength": 1},
+                  "effort": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+                  "timeout_s": {"type": "number", "exclusiveMinimum": 0},
+                  "concurrency": {"type": "integer", "minimum": 1},
+                  "call_budget": {"type": "integer", "minimum": 0},
+                  "retries": {"type": "integer", "minimum": 0}
+                }
+              },
+              "minProperties": 1
+            }
+          }
         }
       }
     },

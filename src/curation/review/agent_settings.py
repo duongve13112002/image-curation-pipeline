@@ -1,0 +1,230 @@
+"""Validated settings of the agent review runner (`review.agents.*`, T-013c, R-034). Every value comes from the profile; a
+missing, mistyped, out-of-range or sentinel value is refused with its dotted key (AGENTS.md section 5). The runner is the
+`RV` stage of the `review-run` mode: it needs the providers, the budgets and the scratch folder, `review-export` and
+`decide` do not read any of it. No model, endpoint, flag or account of any CLI is named in source: the `command` of a
+provider is the user's argv template."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from curation.decision.errors import DecisionConfigError
+from curation.decision.settings import block_at, int_at, is_int, text_at, value_at
+from curation.profile.sentinels import Sentinel
+
+# protocol-bound: the placeholders of a `command` element; each is replaced by the runner for one attempt
+PLACEHOLDERS = ("prompt", "prompt_file", "sheet", "model", "effort", "work_dir")
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+STDIN_MODES = ("prompt", "none")  # protocol-bound: how the prompt reaches the child's standard input
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderSettings:
+    name: str  # the key under `review.agents.providers`
+    agent: str  # verbatim, written into `verdicts.agent` and compared with the batches' `exclude_agents`
+    annotator_aliases: tuple[str, ...]  # other `annotator` strings of this agent (R-007)
+    command: tuple[str, ...]
+    stdin: str
+    answer_key: str | None
+    model: str
+    effort: str | None
+    timeout_s: float
+    concurrency: int
+    call_budget: int
+    retries: int
+
+    def barred_names(self) -> frozenset[str]:
+        """Every string whose presence in a batch's `exclude_agents` bars this provider from the batch."""
+        return frozenset((self.agent, *self.annotator_aliases))
+
+
+@dataclass(frozen=True, slots=True)
+class AgentSettings:
+    prompt_id: str
+    work_dir: Path  # absolute, inside the project root, links resolved
+    max_capture_bytes: int
+    kill_wait_s: float
+    providers: tuple[ProviderSettings, ...]  # profile order = dispatch priority
+    verdict_schema: str
+    config_hash: (
+        str  # of every value above: an attempt records it, so a changed profile is visible in the records
+    )
+
+    @classmethod
+    def from_values(cls, values: Mapping[str, Any], project_root: Path) -> AgentSettings:
+        review = block_at(values, "review")
+        block = block_at(review, "review.agents", name="agents")
+        where = "review.agents"
+        prompt_id = text_at(block, where, "prompt_id")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", prompt_id):
+            raise DecisionConfigError(f"{where}.prompt_id must be a plain file name stem, got {prompt_id!r}")
+        providers_block = block_at(block, f"{where}.providers", name="providers")
+        if not providers_block:
+            raise DecisionConfigError(f"{where}.providers needs at least one provider")
+        providers = tuple(_provider(name, entry) for name, entry in providers_block.items())
+        seen: dict[str, str] = {}
+        for p in providers:
+            if p.agent in seen:
+                raise DecisionConfigError(
+                    f"{where}.providers.{p.name}.agent {p.agent!r} is also the agent of {seen[p.agent]!r}: "
+                    "verdicts could not tell them apart"
+                )
+            seen[p.agent] = p.name
+        settings = cls(
+            prompt_id=prompt_id,
+            work_dir=_work_dir(text_at(block, where, "work_dir"), project_root),
+            max_capture_bytes=int_at(block, where, "max_capture_bytes", 1),
+            kill_wait_s=_seconds(block, where, "kill_wait_s"),
+            providers=providers,
+            verdict_schema=text_at(review, "review", "verdict_schema"),
+            config_hash="",
+        )
+        body = json.dumps(
+            {k: v for k, v in _plain(settings).items() if k != "config_hash"},
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        digest = "sha256:" + hashlib.sha256(b"review.agents.v1\0" + body.encode("utf-8")).hexdigest()
+        return replace(settings, config_hash=digest)
+
+    @classmethod
+    def from_config(cls, config: Any, project_root: Path) -> AgentSettings:
+        from curation.profile import thaw
+
+        return cls.from_values(thaw(config.values), project_root)
+
+    def provider(self, name: str) -> ProviderSettings:
+        for p in self.providers:
+            if p.name == name:
+                return p
+        raise DecisionConfigError(f"review.agents.providers has no provider {name!r}")
+
+
+def _plain(settings: AgentSettings) -> dict[str, Any]:
+    """The values that decide what an attempt does, as JSON-able data (the work directory is a path, so it is text)."""
+    return {
+        "prompt_id": settings.prompt_id,
+        "work_dir": settings.work_dir.as_posix(),
+        "max_capture_bytes": settings.max_capture_bytes,
+        "kill_wait_s": settings.kill_wait_s,
+        "providers": [
+            {
+                "name": p.name,
+                "agent": p.agent,
+                "annotator_aliases": list(p.annotator_aliases),
+                "command": list(p.command),
+                "stdin": p.stdin,
+                "answer_key": p.answer_key,
+                "model": p.model,
+                "effort": p.effort,
+                "timeout_s": p.timeout_s,
+                "concurrency": p.concurrency,
+                "call_budget": p.call_budget,
+                "retries": p.retries,
+            }
+            for p in settings.providers
+        ],
+        "verdict_schema": settings.verdict_schema,
+    }
+
+
+def _seconds(block: Mapping[str, Any], where: str, key: str) -> float:
+    value = value_at(block, where, key)
+    ok = (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and value == value
+        and 0 < value < float("inf")
+    )
+    if not ok:
+        raise DecisionConfigError(f"{where}.{key} must be a number of seconds > 0, got {value!r}")
+    return float(value)
+
+
+def _nullable_text(block: Mapping[str, Any], where: str, key: str) -> str | None:
+    if key not in block:
+        raise DecisionConfigError(f"{where}.{key} is missing")
+    value = block[key]
+    if isinstance(value, Sentinel):
+        raise DecisionConfigError(f"{where}.{key} still holds the sentinel {value.name!r}")
+    if value is None:
+        return None
+    return text_at(block, where, key)
+
+
+def _provider(name: str, entry: Any) -> ProviderSettings:
+    where = f"review.agents.providers.{name}"
+    if not isinstance(entry, Mapping):
+        raise DecisionConfigError(f"{where} must be a mapping")
+    stdin = value_at(entry, where, "stdin")
+    if stdin not in STDIN_MODES:
+        raise DecisionConfigError(f"{where}.stdin must be one of {', '.join(STDIN_MODES)}, got {stdin!r}")
+    command = value_at(entry, where, "command")
+    if (
+        not isinstance(command, list | tuple)
+        or not command
+        or not all(isinstance(c, str) and c for c in command)
+    ):
+        raise DecisionConfigError(
+            f"{where}.command must be a non-empty list of non-empty texts, got {command!r}"
+        )
+    aliases = value_at(entry, where, "annotator_aliases")
+    if not isinstance(aliases, list | tuple) or not all(isinstance(a, str) and a.strip() for a in aliases):
+        raise DecisionConfigError(
+            f"{where}.annotator_aliases must be a list of non-empty texts, got {aliases!r}"
+        )
+    budget = value_at(
+        entry, where, "call_budget"
+    )  # a sentinel (`ask_user`) is refused with its name by `value_at`
+    if not is_int(budget) or budget < 0:
+        raise DecisionConfigError(f"{where}.call_budget must be an integer >= 0, got {budget!r}")
+    effort = _nullable_text(entry, where, "effort")
+    used = {m for element in command for m in _PLACEHOLDER.findall(element)}
+    unknown = sorted(used - set(PLACEHOLDERS))
+    if unknown:
+        raise DecisionConfigError(
+            f"{where}.command uses the unknown placeholder {{{unknown[0]}}}; known: "
+            + ", ".join("{" + p + "}" for p in PLACEHOLDERS)
+        )
+    if "effort" in used and effort is None:
+        raise DecisionConfigError(f"{where}.command uses {{effort}} but {where}.effort is null")
+    delivers = stdin == "prompt" or bool(used & {"prompt", "prompt_file"})
+    if not delivers:
+        raise DecisionConfigError(
+            f"{where}: the prompt never reaches the agent (stdin is 'none' and the command has no {{prompt}} "
+            "or {prompt_file})"
+        )
+    if stdin == "prompt" and "prompt" in used:
+        raise DecisionConfigError(
+            f"{where}: the prompt is given twice (stdin 'prompt' and {{prompt}} in the command)"
+        )
+    return ProviderSettings(
+        name=name,
+        agent=text_at(entry, where, "agent"),
+        annotator_aliases=tuple(aliases),
+        command=tuple(command),
+        stdin=stdin,
+        answer_key=_nullable_text(entry, where, "answer_key"),
+        model=text_at(entry, where, "model"),
+        effort=effort,
+        timeout_s=_seconds(entry, where, "timeout_s"),
+        concurrency=int_at(entry, where, "concurrency", 1),
+        call_budget=int(budget),
+        retries=int_at(entry, where, "retries", 0),
+    )
+
+
+def _work_dir(text: str, project_root: Path) -> Path:
+    """The scratch folder, absolute, with links resolved: a path outside the project root is refused (AGENTS.md section 6)."""
+    root = project_root.resolve()
+    path = Path(text)
+    resolved = (path if path.is_absolute() else root / path).resolve()
+    if not resolved.is_relative_to(root):
+        raise DecisionConfigError(f"review.agents.work_dir {text!r} resolves outside the project root")
+    return resolved

@@ -214,6 +214,26 @@ def _near_dup_transform_variants() -> dict[str, Obj]:
     }
 
 
+def _review_provider() -> Obj:
+    """One agent CLI of `review.agents.providers` (T-013c). `command` is an argv template (no shell): an element may
+    hold the placeholders `{prompt}`, `{prompt_file}`, `{sheet}`, `{model}`, `{effort}` and `{work_dir}` (review/agent_settings.py)."""
+    return obj(
+        agent=text(),  # written verbatim into `verdicts.agent`; matched against `exclude_agents` (R-007)
+        annotator_aliases=ListOf(
+            item=text(), min_items=0, unique=True
+        ),  # other `annotator` strings it writes under
+        command=ListOf(item=text(), min_items=1),
+        stdin=enum("prompt", "none"),
+        answer_key=text(nullable=True),  # null: stdout is the answer; else a key of a JSON object on stdout
+        model=text(),
+        effort=text(nullable=True),
+        timeout_s=number(min=0, min_open=True),
+        concurrency=integer(min=1),
+        call_budget=integer(min=0),  # CLI calls the provider may start for the run, retries included
+        retries=integer(min=0),  # extra attempts of a batch whose answer failed (each one spends budget)
+    )
+
+
 def _scenarios() -> Obj:
     inst = integer(min=1)
     frac = fraction(lo_open=True)
@@ -733,6 +753,17 @@ def build_profile_spec() -> Obj:
                 min=0
             ),  # which batches the cross-family check samples (never a hidden seed)
             run=obj(workers=integer(min=1)),  # threads that read thumbnails for one batch
+            # T-013c (agent review runner): the CLI jobs that judge the exported batches. The profile order of
+            # `providers` is the dispatch priority. Every value is a deployment choice (AGENTS.md section 5).
+            agents=obj(
+                prompt_id=Str(kind="filename"),  # `prompts/<prompt_id>.md`; recorded in every verdict
+                work_dir=Str(
+                    kind="project_dir"
+                ),  # local scratch of one job (sheet copy, prompt); inside the project
+                max_capture_bytes=integer(min=1),  # bound of the stdout and stderr kept per attempt
+                kill_wait_s=number(min=0, min_open=True),  # how long a stopped child may take to be gone
+                providers=MapOf(value=_review_provider(), min_items=1),
+            ),
         ),
         decision=obj(
             recall_target=fraction(lo_open=True),

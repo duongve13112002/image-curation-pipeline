@@ -31,6 +31,7 @@ PIPELINE_STAGES: tuple[str, ...] = (
     "G",  # ground-truth builder (docs/stages/G-ground-truth.md)
     "FIT",  # `fit` mode experiments
     "RX",  # `review-export` mode
+    "RV",  # `review-run` mode (T-013c: agent CLI jobs on the exported batches)
     "APPLY",  # separate apply script
 )
 ALL_STAGES: tuple[str, ...] = (*PIPELINE_STAGES, "CORE", "GUIDE")
@@ -43,6 +44,7 @@ MODES: dict[str, tuple[str, ...]] = {
     "fit": ("CORE", "FIT"),
     "route": ("CORE", "S6", "S7"),
     "review-export": ("CORE", "RX"),
+    "review-run": ("CORE", "RV"),
     "decide": ("CORE", "S8", "S9"),
     "apply": ("CORE", "APPLY"),
 }
@@ -227,7 +229,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.roles.teacher.**", (ROLE_STAGE["teacher"],)),
     ReadRule("vlm.roles.relation_labeler.**", (ROLE_STAGE["relation_labeler"],)),
     # review, decision, export, apply, ground truth
-    ReadRule("review.verdict_schema", ("RX", "S8")),  # `decide` reads only the verdict format (T-012 piece 3)
+    ReadRule(
+        "review.verdict_schema", ("RX", "RV", "S8")
+    ),  # `decide` reads only the verdict format (T-012 piece 3)
     ReadRule("review.batch_size", ("RX",)),
     ReadRule("review.contact_sheet.format", ("RX",)),
     ReadRule("review.contact_sheet.jpeg_quality", ("RX",), when=("review.contact_sheet.format", "jpeg")),
@@ -238,6 +242,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("review.cross_family_check_fraction", ("RX",)),
     ReadRule("review.cross_family_seed", ("RX",)),
     ReadRule("review.run.workers", ("RX",)),
+    ReadRule("review.agents.**", ("RV",)),
     ReadRule("decision.recall_target", ("S8", "S9", "FIT")),
     ReadRule("decision.review_budget_fraction", ("S8", "S9", "FIT")),
     ReadRule("decision.vlm_present_p_min", ("S8",)),  # fitted by `fit`, refused while a sentinel in `decide`
