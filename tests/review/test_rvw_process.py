@@ -238,6 +238,99 @@ def test_a_descendant_the_child_leaves_behind_after_a_normal_exit_is_ended_and_r
             end_by_pid(grandchild)
 
 
+def lagging_count(monkeypatch: pytest.MonkeyPatch, calls: int) -> None:
+    """A labelled double of the kernel's lag: the job's active count reads 1 (the exited root, as measured on CI under load)
+    for its first `calls` readings, then the real count."""
+    winjob = winjob_module()
+    real = winjob.Job.active
+    left = [calls]
+
+    def active(self: Any) -> int | None:
+        if left[0] > 0:
+            left[0] -= 1
+            return 1
+        return real(self)
+
+    monkeypatch.setattr(winjob.Job, "active", active)
+
+
+@pytest.mark.skipif(not WINDOWS, reason="the job accounting lag is a Windows behaviour")
+def test_a_root_that_exited_but_is_still_counted_by_the_job_is_not_a_process_left_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CI run 43347539370: `ActiveProcesses` still counted the root right after its handle was signalled, so a clean exit
+    was reported as a tree stop (`tree_stopped` True) and a kill was issued to nothing."""
+    lagging_count(monkeypatch, calls=3)
+    result = call(tmp_path, [sys.executable, "-c", "pass"], kill_wait_s=5)
+    assert (result.outcome, result.returncode, result.gone, result.tree_stopped) == (EXIT, 0, True, False)
+
+
+@pytest.mark.skipif(not WINDOWS, reason="the job accounting lag is a Windows behaviour")
+def test_a_live_descendant_is_still_alive_when_the_job_count_also_lags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lag exemption covers the exited root only: the PID list of the job names a live descendant, so a count of 1 that
+    is really a grandchild is never taken for the root."""
+    winjob = winjob_module()
+    pidfile = tmp_path / "grandchild"
+    grandchild = 0
+    job = winjob.Job()
+    try:
+        with (
+            Path(os.devnull).open("rb") as stdin,
+            (tmp_path / "o").open("wb") as out,
+            (tmp_path / "e").open("wb") as err,
+        ):
+            root = job.spawn(
+                [sys.executable, "-c", LEAVER, str(pidfile)],
+                cwd=tmp_path,
+                env=None,
+                stdin=stdin,
+                stdout=out,
+                stderr=err,
+            )
+        root.wait(timeout=60)
+        grandchild = int(wait_for(pidfile))
+        assert job.alive() is True  # the real count
+        lagging_count(monkeypatch, calls=1_000_000)  # the count now reads 1 whatever runs
+        assert job.alive() is True  # still True: the list holds the grandchild, which is not the root
+        monkeypatch.undo()
+        job.kill()
+        assert gone_within(grandchild)
+        deadline = time.monotonic() + 10
+        while job.alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert job.alive() is False
+    finally:
+        job.close()
+        if grandchild:
+            end_by_pid(grandchild)
+
+
+@pytest.mark.skipif(not WINDOWS, reason="the job accounting lag is a Windows behaviour")
+def test_a_root_that_still_runs_is_alive_whatever_the_job_count_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exemption needs the root to have exited: a count of 1 with a running root (a plain interpreter has no launcher
+    process, so it is the real shape on CI) is the root itself, and it is alive."""
+    winjob = winjob_module()
+    job = winjob.Job()
+    try:
+        with (
+            Path(os.devnull).open("rb") as stdin,
+            (tmp_path / "o").open("wb") as out,
+            (tmp_path / "e").open("wb") as err,
+        ):
+            root = job.spawn(SLEEP, cwd=tmp_path, env=None, stdin=stdin, stdout=out, stderr=err)
+        lagging_count(monkeypatch, calls=1_000_000)
+        assert root.poll() is None and job.alive() is True
+        monkeypatch.undo()
+        job.kill()
+        root.wait(timeout=30)
+    finally:
+        job.close()
+
+
 @pytest.mark.skipif(
     not WINDOWS, reason="a Windows job ends with its last handle; POSIX has the residual test below"
 )

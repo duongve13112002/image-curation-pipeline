@@ -190,7 +190,8 @@ class Child(Protocol):
 class Container(Protocol):
     """The scope that holds every process of one call, from the instant the root exists (`spawn` creates the root inside
     the scope: no instant exists in which it runs unowned). `alive()` is True while any process of the scope runs (the root
-    included); it answers True when it cannot tell (fail closed)."""
+    included); a root that has exited is never counted, even where the platform's own count lags its exit for a moment
+    (Windows job, see `winjob.Job.alive`); it answers True when it cannot tell (fail closed)."""
 
     def spawn(
         self,
