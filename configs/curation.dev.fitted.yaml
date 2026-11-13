@@ -55,6 +55,14 @@ router:
   precision_target: 0.99
 
 # --- below this line: written by `python -m curation.fit` ---
+concepts:
+  health:
+    coherence_rank_fraction: 0.4878048780487805
+    min_coherence: 1.0
+dedup:
+  near_dup:
+    phash_hamming_max: 4
+    sscd_cosine_min: 0.9980688095092773
 filters:
   aspect:
     flag_above: 3.0
@@ -70,8 +78,12 @@ filters:
       neutral: none
 fitted:
   evidence:
-  - evidence/fit/t022b-p1-fit-2/fit_evidence.md
+  - evidence/fit/t022b-A-fit-1/fit_evidence.md
   keys:
+  - concepts.health.coherence_rank_fraction
+  - concepts.health.min_coherence
+  - dedup.near_dup.phash_hamming_max
+  - dedup.near_dup.sscd_cosine_min
   - filters.aspect.flag_above
   - filters.file_bytes.flag_below
   - filters.min_side.flag_below
