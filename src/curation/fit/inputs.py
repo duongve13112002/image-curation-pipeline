@@ -13,7 +13,7 @@ Scenario kinds the fits use (docs/stages/G-ground-truth.md, "Feeds"): technical 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any
@@ -21,7 +21,7 @@ from typing import Any
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.hooks import concept_reference_rows
 
-from .dedup import DupData, DupPair
+from .dedup import DupData, DupGroup, DupPair
 from .errors import FitInputError
 from .health import FolderItem
 from .result import DEV, TEST
@@ -198,8 +198,54 @@ def one_build(scenarios: Mapping[str, Mapping[str, Any]]) -> None:
         )
 
 
-def dup_data(scenarios: Sequence[ScenarioRows], audit: Iterable[Row]) -> DupData:
-    """True pairs from `near_dup_group`s of `near_duplicates` scenarios; every audit pair judged against them."""
+GroupCosines = Callable[[Sequence[str]], Mapping[str, float]]
+
+
+def legitimate_groups(
+    groups: Iterable[Iterable[str]], content_split: Mapping[str, str], cosines: GroupCosines | None
+) -> tuple[DupGroup, ...]:
+    """The legitimate near-duplicate groups of the chaining-guard fits: construction groups that share a content are
+    one group (S4 merges contents, so the same original in two scenarios is one node); a group needs two contents.
+    `cosines` maps a group's contents to their cosine to the group's approximate medoid (members it leaves out have no
+    usable descriptor); None means no descriptor source was given and every member is without one."""
+    parent: dict[str, str] = {}
+
+    def find(v: str) -> str:
+        parent.setdefault(v, v)
+        while parent[v] != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+
+    for members in groups:
+        first, *rest = sorted(members)
+        find(first)
+        for other in rest:
+            parent[find(other)] = find(first)
+    merged: dict[str, list[str]] = defaultdict(list)
+    for v in list(parent):
+        merged[find(v)].append(v)
+    out: list[DupGroup] = []
+    for members_unsorted in merged.values():
+        members = tuple(sorted(members_unsorted))
+        if len(members) < 2:
+            continue
+        sides = {content_split[m] for m in members}
+        if len(sides) != 1:
+            raise FitInputError(
+                f"near-duplicate group members {members[0]} and others are on different split sides"
+            )
+        got = cosines(members) if cosines is not None else {}
+        out.append(DupGroup(sides.pop(), members, tuple(got.get(m) for m in members)))
+    return tuple(sorted(out, key=lambda g: g.members))
+
+
+def dup_data(
+    scenarios: Sequence[ScenarioRows], audit: Iterable[Row], cosines: GroupCosines | None = None
+) -> DupData:
+    """True pairs from `near_dup_group`s of `near_duplicates` scenarios; every audit pair judged against them. The
+    legitimate groups and their member-to-medoid cosines (`cosines`, see `legitimate_groups`) feed the two chaining-guard
+    fits."""
     content_split = content_splits(scenarios)
     groups: dict[tuple[str, str], set[str]] = defaultdict(set)
     for sc in scenarios:
@@ -243,7 +289,12 @@ def dup_data(scenarios: Sequence[ScenarioRows], audit: Iterable[Row]) -> DupData
             )
     contents = {s: sum(1 for v in content_split.values() if v == s) for s in SPLITS}
     return DupData(
-        tuple(pairs), positives, contents, excluded, max((len(m) for m in groups.values()), default=0)
+        tuple(pairs),
+        positives,
+        contents,
+        excluded,
+        max((len(m) for m in groups.values()), default=0),
+        legitimate_groups(groups.values(), content_split, cosines),
     )
 
 
@@ -322,6 +373,19 @@ def _read_audit(store: Any, config: Any) -> list[Row]:
     return rows
 
 
+def _group_cosines(store: Any, config: Any) -> GroupCosines:
+    """The member-to-medoid cosines of the S4 guard's own computation (centred SSCD descriptors of the committed
+    corpus); a corpus that changed since the centering is refused."""
+    from curation.dedup.errors import DedupError
+    from curation.dedup.groups import group_cosine_reader
+    from curation.dedup.settings import DedupSettings
+
+    try:
+        return group_cosine_reader(store, DedupSettings.from_config(config))
+    except (DedupError, ValueError) as exc:
+        raise FitInputError(f"stage S4 (dedup center): the group descriptors are unusable: {exc}") from exc
+
+
 def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInputs:
     """Read every scenario the fits use; a missing stage output is a `FitInputError` naming the stage."""
     if not scenario_ids:
@@ -373,5 +437,5 @@ def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInpu
             info.setdefault("health", {})[sid] = counts
     dup: DupData | None = None
     if any(kinds[sid] == KIND_NEAR_DUP for sid in live):
-        dup = dup_data(rows, _read_audit(store, config))
+        dup = dup_data(rows, _read_audit(store, config), _group_cosines(store, config))
     return FitInputs(images, items, dup, info)

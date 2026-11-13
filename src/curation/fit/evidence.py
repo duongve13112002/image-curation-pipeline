@@ -182,6 +182,9 @@ def render_markdown(
         "- Unlabelled audit pairs count as false merges (conservative); pairs across split sides or with a content "
         "the key does not name are excluded and counted.",
         "- Class sizes are small: read each interval before trusting a value outside the dev machine.",
+        "- `dedup.max_cluster_size` and `dedup.medoid_cosine_min` come from legitimate construction groups only: each is "
+        "a lower bound (the largest group and the smallest member-to-medoid cosine seen on dev), the most conservative "
+        "the data allows; a real crawl with larger groups has them dissolved into singletons, never deleted (R-001).",
     ]
     if isinstance(silver, Mapping):
         out += [

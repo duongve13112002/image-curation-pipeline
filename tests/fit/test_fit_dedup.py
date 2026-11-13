@@ -11,9 +11,12 @@ from curation.fit.dedup import (
     MEDOID,
     NEAR,
     DupData,
+    DupGroup,
     DupPair,
     fit_band,
+    fit_cluster_cap,
     fit_dedup,
+    fit_medoid_cut,
     fit_near,
 )
 from curation.fit.result import FITTED, NOT_RUN, UNCONFIRMED
@@ -215,22 +218,175 @@ def test_a_test_split_over_the_review_budget_leaves_the_band_unconfirmed() -> No
     assert band.status == UNCONFIRMED and not band.values and "review share" in band.reason
 
 
-def test_the_chaining_guard_values_stay_sentinels_with_the_sizes_seen() -> None:
-    results = fit_dedup(data(), fit_settings(), INFO)
+# ---- the chaining-guard values, from the legitimate groups (T-022b) ---------------------------------------------------
+def grp(split: str, i: int, cosines: tuple[float | None, ...]) -> DupGroup:
+    return DupGroup(split, tuple(f"{split}-g{i}-m{j}" for j in range(len(cosines))), cosines)
+
+
+def sized(split: str, sizes: list[int]) -> list[DupGroup]:
+    return [grp(split, i, (1.0, *([0.95] * (n - 1)))) for i, n in enumerate(sizes)]
+
+
+def gdata(dev: list[DupGroup], test: list[DupGroup]) -> DupData:
+    return DupData((), {"dev": 0, "test": 0}, {"dev": 0, "test": 0}, {}, 0, tuple(dev + test))
+
+
+def test_the_chaining_guard_values_are_sentinels_without_groups_and_say_so() -> None:
+    results = fit_dedup(data(), fit_settings(), INFO)  # audit pairs but no labelled group
     assert [r.name for r in results] == [NEAR, BAND, CLUSTER, MEDOID]
     for r in results[2:]:
         assert r.status == NOT_RUN and not r.values and not r.adopted
         assert (
-            "largest near-edge component" in r.reason
-            and "2 contents" in r.reason
-            and "3 contents" in r.reason
+            "too few" in r.reason
+            and "dev 0, test 0" in r.reason
+            and "largest near-edge component" in r.reason
         )
 
 
+def test_the_cap_is_the_largest_legitimate_dev_group_and_the_test_split_confirms_it() -> None:
+    d = gdata(sized("dev", [2] * 20 + [4] * 6 + [7]), sized("test", [2] * 20 + [3] * 8))
+    r = fit_cluster_cap(d, fit_settings(), fit_near(d, fit_settings(), INFO), INFO)
+    assert r.status == FITTED and r.values == {CLUSTER: 7}
+    assert r.counts["dev_group_sizes"] == {"2": 20, "4": 6, "7": 1}
+    assert [(m.split, m.k, m.n) for m in r.metrics] == [("dev", 27, 27), ("test", 28, 28)]
+    assert any("lower bound" in n for n in r.notes)  # the one-sentence limit of the evidence
+
+
+def test_a_larger_dev_group_raises_the_cap_never_lowers_it() -> None:
+    small = gdata(sized("dev", [2] * 6), sized("test", [2] * 6))
+    large = gdata(
+        sized("dev", [2] * 5 + [50]), sized("test", [2] * 6)
+    )  # a group wider than any search envelope
+    s = fit_settings()
+    assert fit_cluster_cap(small, s, fit_near(small, s, INFO), INFO).values == {CLUSTER: 2}
+    assert fit_cluster_cap(large, s, fit_near(large, s, INFO), INFO).values == {CLUSTER: 50}
+
+
+def test_test_groups_the_cap_would_dissolve_leave_it_unconfirmed() -> None:
+    d = gdata(sized("dev", [2] * 12), sized("test", [2] * 6 + [9] * 4))  # 6 of 10 test groups kept whole
+    r = fit_cluster_cap(d, fit_settings(), fit_near(d, fit_settings(), INFO), INFO)
+    assert r.status == UNCONFIRMED and not r.values and "does not confirm" in r.reason
+    assert [(m.split, m.k, m.n) for m in r.metrics][1] == ("test", 6, 10)
+
+
+def test_the_cap_target_and_rule_come_from_the_profile() -> None:
+    d = gdata(sized("dev", [2] * 6), sized("test", [2] * 6 + [9] * 4))
+    loose = fit_settings(**{"decision.recall_target": 0.5})
+    assert fit_cluster_cap(d, loose, fit_near(d, loose, INFO), INFO).status == FITTED  # 0.6 >= 0.5
+    whole = gdata(sized("dev", [2] * 6), sized("test", [2] * 6))
+    strict = fit_settings(**{"fit.confirm": "ci_lower"})  # wilson lower bound of 6/6 is below 0.9
+    assert fit_cluster_cap(whole, strict, fit_near(whole, strict, INFO), INFO).status == UNCONFIRMED
+
+
+def test_exactly_the_minimum_number_of_groups_per_split_is_enough() -> None:
+    s = fit_settings()  # min_items_per_class 5
+    d = gdata(cos_groups("dev", 5, 0.93), cos_groups("test", 5, 0.94))
+    near = fit_near(d, s, INFO)
+    assert fit_cluster_cap(d, s, near, INFO).status == FITTED
+    assert fit_medoid_cut(d, s, near, INFO).status == FITTED
+
+
+def test_too_few_groups_a_single_group_or_none_leave_both_sentinels_with_the_counts() -> None:
+    s = fit_settings()  # min_items_per_class 5
+    for d in (
+        gdata([], []),
+        gdata(sized("dev", [3]), sized("test", [3])),  # a single group
+        gdata(sized("dev", [2] * 4), sized("test", [2] * 9)),  # dev one short
+        gdata(sized("dev", [2] * 9), sized("test", [2] * 4)),  # test one short
+    ):
+        near = fit_near(d, s, INFO)
+        for r in (fit_cluster_cap(d, s, near, INFO), fit_medoid_cut(d, s, near, INFO)):
+            assert (
+                r.status == NOT_RUN
+                and not r.values
+                and "minimum ground_truth.min_items_per_class 5" in r.reason
+            )
+    assert fit_cluster_cap(gdata([], []), s, fit_near(gdata([], []), s, INFO), INFO).counts["dev_groups"] == 0
+
+
+def cos_groups(split: str, n: int, tail: float) -> list[DupGroup]:
+    """n groups of three: the medoid (cosine 1), a close member and a member at `tail`."""
+    return [grp(split, i, (1.0, 0.97, tail)) for i in range(n)]
+
+
+def test_the_medoid_cut_is_the_smallest_dev_member_cosine_and_keeps_every_dev_member() -> None:
+    dev = [*cos_groups("dev", 5, 0.93), grp("dev", 9, (1.0, 0.9125, 0.95))]
+    test = cos_groups("test", 6, 0.94)
+    d = gdata(dev, test)
+    s = fit_settings()
+    r = fit_medoid_cut(d, s, fit_near(d, s, INFO), INFO)
+    assert r.status == FITTED and r.values == {MEDOID: 0.9125}
+    assert [(m.split, m.k, m.n) for m in r.metrics] == [("dev", 18, 18), ("test", 18, 18)]
+    assert any("lower bound" in n for n in r.notes)
+
+
+def test_test_members_below_the_dev_cut_leave_it_unconfirmed_and_the_profile_sets_the_target() -> None:
+    d = gdata(
+        cos_groups("dev", 6, 0.93), cos_groups("test", 6, 0.80)
+    )  # a third of the test members fall below
+    s = fit_settings()
+    r = fit_medoid_cut(d, s, fit_near(d, s, INFO), INFO)
+    assert r.status == UNCONFIRMED and not r.values and "does not confirm" in r.reason
+    assert [(m.split, m.k, m.n) for m in r.metrics][1] == ("test", 12, 18)
+    loose = fit_settings(**{"decision.recall_target": 0.6})
+    assert fit_medoid_cut(d, loose, fit_near(d, loose, INFO), INFO).status == FITTED  # 12/18 = 0.667
+
+
+def test_a_non_finite_cosine_refuses_the_cut_and_a_member_without_descriptor_is_counted() -> None:
+    s = fit_settings()
+    bad = gdata(
+        [*cos_groups("dev", 5, 0.93), grp("dev", 8, (1.0, float("nan"), 0.9))], cos_groups("test", 6, 0.94)
+    )
+    r = fit_medoid_cut(bad, s, fit_near(bad, s, INFO), INFO)
+    assert r.status == NOT_RUN and "not finite" in r.reason and not r.values
+    none = gdata(
+        [grp("dev", i, (None, None, None)) for i in range(6)],
+        [grp("test", i, (None, None)) for i in range(6)],
+    )
+    r = fit_medoid_cut(none, s, fit_near(none, s, INFO), INFO)
+    assert r.status == NOT_RUN and r.counts["members_without_descriptor"] == 18 + 12
+    assert "dev 0, test 0" in r.reason
+
+
+def test_a_group_with_one_usable_descriptor_does_not_count_toward_the_minimum() -> None:
+    s = fit_settings()
+    thin = [grp("dev", i, (1.0, None, None)) for i in range(4)]  # one usable member: no medoid pair
+    d = gdata([*cos_groups("dev", 4, 0.93), *thin], cos_groups("test", 6, 0.94))
+    r = fit_medoid_cut(d, s, fit_near(d, s, INFO), INFO)
+    assert r.status == NOT_RUN and r.counts["dev_groups_with_descriptors"] == 4
+
+
+def test_a_cut_cannot_exceed_one() -> None:
+    s = fit_settings()
+    d = gdata(
+        [grp("dev", i, (1.0000001, 1.0000001)) for i in range(6)],
+        [grp("test", i, (1.0, 1.0)) for i in range(6)],
+    )
+    r = fit_medoid_cut(d, s, fit_near(d, s, INFO), INFO)
+    assert r.status == FITTED and r.values == {MEDOID: 1.0}  # the profile key is a cosine
+
+
 def test_the_guard_reason_says_when_near_dup_is_not_adopted() -> None:
-    results = fit_dedup(data(positives=3), fit_settings(), INFO)
+    d = gdata(sized("dev", [2] * 6), sized("test", [2] * 6))
+    results = fit_dedup(d, fit_settings(), INFO)
     assert results[0].status == NOT_RUN
-    assert all("not adopted" in r.reason for r in results[2:])
+    assert all("not adopted" in r.reason for r in results[2:] if r.status != FITTED)
+    assert results[2].status == FITTED and "not adopted" in results[2].reason
+
+
+def test_the_guard_fits_report_the_largest_near_edge_component_when_near_dup_is_adopted() -> None:
+    d = data()
+    d = DupData(
+        d.pairs,
+        d.positives,
+        d.contents,
+        d.excluded,
+        d.largest_group,
+        tuple(sized("dev", [2] * 6) + sized("test", [2] * 6)),
+    )
+    results = fit_dedup(d, fit_settings(), INFO)
+    assert results[0].status == FITTED
+    assert "largest near-edge component at the fitted near_dup bounds: 2 contents" in results[2].reason
 
 
 def test_the_review_budget_boundary_is_inclusive() -> None:

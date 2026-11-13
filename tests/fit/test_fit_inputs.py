@@ -202,6 +202,42 @@ def test_true_pairs_come_from_near_dup_groups_and_every_audit_pair_is_judged() -
     assert {p.split for p in d.pairs} == {"dev", "test"}
 
 
+def test_groups_carry_their_split_and_the_cosines_of_the_descriptor_reader() -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def cosines(members: Any) -> dict[str, float]:
+        seen.append(tuple(members))
+        return {m: 0.9 for m in members if m != "k1b"}  # k1b has no usable descriptor
+
+    d = dup_data(near_dup_world(), [], cosines)
+    assert [(g.split, g.members, g.cosines) for g in d.groups] == [
+        ("dev", ("k1", "k1a", "k1b"), (0.9, 0.9, None)),
+        ("test", ("k2", "k2a"), (0.9, 0.9)),
+    ]
+    assert seen == [("k1", "k1a", "k1b"), ("k2", "k2a")]  # one call per legitimate group, k3 is in none
+    assert all(c is None for g in dup_data(near_dup_world(), []).groups for c in g.cosines)  # no reader given
+
+
+def test_groups_that_share_a_content_across_scenarios_are_one_group() -> None:
+    world = near_dup_world()
+    more = [
+        fit_label("sc-nd2", "o1.png", near_group="g9"),
+        fit_label("sc-nd2", "o1_z.png", near_group="g9", certainty="construction_only"),
+        fit_label("sc-nd2", "lonely.png", near_group="g8"),  # a group of one content is no group
+    ]
+    more_files = [
+        fit_file("sc-nd2", r, content=c)
+        for r, c in [("o1.png", "k1"), ("o1_z.png", "k1z"), ("lonely.png", "k9")]
+    ]
+    world.append(ScenarioRows("sc-nd2", "near_duplicates", more, more_files))
+    d = dup_data(world, [])
+    assert [(g.split, g.members) for g in d.groups] == [
+        ("dev", ("k1", "k1a", "k1b", "k1z")),  # k1 is the original in both scenarios: S4 sees one node
+        ("test", ("k2", "k2a")),
+    ]
+    assert d.largest_group == 3  # the construction group, not the merged one
+
+
 def test_a_group_across_split_sides_is_refused() -> None:
     world = near_dup_world()
     moved = [*world[0].labels]
