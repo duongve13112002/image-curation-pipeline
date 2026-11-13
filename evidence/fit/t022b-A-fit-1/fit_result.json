@@ -1,0 +1,2554 @@
+{
+ "config_hash": "sha256:bcd764c0cd76f60807f3f98c9ae951c4c5b5fd3c1c4673b2252b65581f64f7c8",
+ "embedding_model": {
+  "model": "siglip2-so400m",
+  "repository": "google/siglip2-so400m-patch14-384",
+  "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+ },
+ "info": {
+  "embedding_model": {
+   "model": "siglip2-so400m",
+   "repository": "google/siglip2-so400m-patch14-384",
+   "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+  },
+  "gold_fingerprints": [
+   "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+  ],
+  "health": {
+   "sc-098e622c3ce122e1": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-21878ec1e5808fea": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-6333676d054a2b1b": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-640e47d3d3744bee": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-886f6f812b9be676": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-9915e4ddefdfa4da": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-9c6d1c82c4549097": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-a5b968921837a27d": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-c8f43171d7d7688b": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-c9d9e2cd9a8ffbbd": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-d0bc086ce2646b01": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   }
+  },
+  "ignored_scenarios": [],
+  "scenarios": {
+   "sc-098e622c3ce122e1": "merged_folders",
+   "sc-14cae69cdbe13c6b": "near_duplicates",
+   "sc-2049ec54fcaed028": "near_duplicates",
+   "sc-21878ec1e5808fea": "merged_folders",
+   "sc-299e344fbd0960c1": "near_duplicates",
+   "sc-6333676d054a2b1b": "wrong_folder",
+   "sc-640e47d3d3744bee": "wrong_folder",
+   "sc-886f6f812b9be676": "wrong_folder",
+   "sc-9915e4ddefdfa4da": "wrong_folder",
+   "sc-9c6d1c82c4549097": "merged_folders",
+   "sc-a5b968921837a27d": "wrong_folder",
+   "sc-bf60b443f249d2b6": "near_duplicates",
+   "sc-c8f43171d7d7688b": "merged_folders",
+   "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+   "sc-d0bc086ce2646b01": "gold_baseline",
+   "sc-fa28ebf89494bb8e": "near_duplicates"
+  },
+  "silver": {
+   "candidates": 936,
+   "gold_check": [
+    "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+    "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+    "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+   ],
+   "join": {
+    "conflicting_labels": 0,
+    "duplicate_content": 5,
+    "not_decoded": 0,
+    "occurrences": 936,
+    "without_features": 0
+   },
+   "labels": 5437,
+   "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+   "prompt_id": "teacher_label_v0",
+   "review_items": 179,
+   "run_id": "t022a-silver-dev-20261113-1",
+   "schema_id": "teacher_label.v0",
+   "score_models": {
+    "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+    "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+    "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+    "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+    "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+   },
+   "teacher": {
+    "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+    "backend": "main",
+    "model_id": "Qwen3.5-4B",
+    "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+    "provider": "openai_compatible",
+    "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+    "role": "teacher",
+    "scoring_mode": "generate"
+   }
+  },
+  "skipped_scenarios": [],
+  "split_strategies": [
+   "keyword_components"
+  ],
+  "technical": {
+   "sc-d0bc086ce2646b01": {
+    "kept_gold_images": 926,
+    "not_decoded_excluded": 0
+   }
+  }
+ },
+ "origin": "dev",
+ "results": [
+  {
+   "counts": {
+    "dev": 468,
+    "minimum_items_per_class": 30,
+    "test": 458
+   },
+   "curve_rows": 248,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [
+    {
+     "k": 468,
+     "lower": 0.9918585814178021,
+     "n": 468,
+     "name": "min_side_retained",
+     "rate": 1.0,
+     "split": "dev",
+     "upper": 1.0
+    },
+    {
+     "k": 458,
+     "lower": 0.9916822997430694,
+     "n": 458,
+     "name": "min_side_retained",
+     "rate": 1.0,
+     "split": "test",
+     "upper": 1.0
+    }
+   ],
+   "name": "technical.min_side",
+   "notes": [],
+   "reason": "not contradicted by gold: at the start value 256 gold flags no more than the allowed share; cap 346.0 px on dev (9 of 468 images may be flagged), start 256.0; flagged at 256: dev 0/468, test 0/458",
+   "status": "start_retained",
+   "target": {
+    "allowed_flagged_share": 0.020000000000000018,
+    "confirm": "point_estimate",
+    "recall_target": 0.98,
+    "start": 256.0
+   },
+   "values": {
+    "filters.min_side.flag_below": 256
+   }
+  },
+  {
+   "counts": {
+    "dev": 468,
+    "minimum_items_per_class": 30,
+    "test": 458
+   },
+   "curve_rows": 281,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [
+    {
+     "k": 466,
+     "lower": 0.9845538900283609,
+     "n": 468,
+     "name": "aspect_retained",
+     "rate": 0.9957264957264957,
+     "split": "dev",
+     "upper": 0.9988272676166395
+    },
+    {
+     "k": 457,
+     "lower": 0.9877373381756583,
+     "n": 458,
+     "name": "aspect_retained",
+     "rate": 0.9978165938864629,
+     "split": "test",
+     "upper": 0.99961447117552
+    }
+   ],
+   "name": "technical.aspect",
+   "notes": [],
+   "reason": "not contradicted by gold: at the start value 3.0 gold flags no more than the allowed share; cap 2.110054347826087 ratio on dev (9 of 468 images may be flagged), start 3.0; flagged at 3.0: dev 2/468, test 1/458",
+   "status": "start_retained",
+   "target": {
+    "allowed_flagged_share": 0.020000000000000018,
+    "confirm": "point_estimate",
+    "recall_target": 0.98,
+    "start": 3.0
+   },
+   "values": {
+    "filters.aspect.flag_above": 3.0
+   }
+  },
+  {
+   "counts": {
+    "dev": 468,
+    "minimum_items_per_class": 30,
+    "test": 458
+   },
+   "curve_rows": 468,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [
+    {
+     "k": 468,
+     "lower": 0.9918585814178021,
+     "n": 468,
+     "name": "file_bytes_retained",
+     "rate": 1.0,
+     "split": "dev",
+     "upper": 1.0
+    },
+    {
+     "k": 458,
+     "lower": 0.9916822997430694,
+     "n": 458,
+     "name": "file_bytes_retained",
+     "rate": 1.0,
+     "split": "test",
+     "upper": 1.0
+    }
+   ],
+   "name": "technical.file_bytes",
+   "notes": [],
+   "reason": "not contradicted by gold: at the start value 5120 gold flags no more than the allowed share; cap 29286.0 bytes on dev (9 of 468 images may be flagged), start 5120.0; flagged at 5120: dev 0/468, test 0/458",
+   "status": "start_retained",
+   "target": {
+    "allowed_flagged_share": 0.020000000000000018,
+    "confirm": "point_estimate",
+    "recall_target": 0.98,
+    "start": 5120.0
+   },
+   "values": {
+    "filters.file_bytes.flag_below": 5120
+   }
+  },
+  {
+   "counts": {
+    "dev_clean": 170,
+    "dev_mixed": 111,
+    "minimum_folders_per_class": 8,
+    "test_clean": 97,
+    "test_mixed": 85
+   },
+   "curve_rows": 3468,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [
+    {
+     "k": 170,
+     "lower": 0.9779025161963446,
+     "n": 170,
+     "name": "clean_folders_healthy",
+     "rate": 1.0,
+     "split": "dev",
+     "upper": 1.0
+    },
+    {
+     "k": 82,
+     "lower": 0.6500078016644906,
+     "n": 111,
+     "name": "mixed_folders_flagged",
+     "rate": 0.7387387387387387,
+     "split": "dev",
+     "upper": 0.8114980042026285
+    },
+    {
+     "k": 97,
+     "lower": 0.9619059574740523,
+     "n": 97,
+     "name": "clean_folders_healthy",
+     "rate": 1.0,
+     "split": "test",
+     "upper": 1.0
+    },
+    {
+     "k": 63,
+     "lower": 0.639077247708533,
+     "n": 85,
+     "name": "mixed_folders_flagged",
+     "rate": 0.7411764705882353,
+     "split": "test",
+     "upper": 0.8224190012752776
+    }
+   ],
+   "name": "concepts.health",
+   "notes": [
+    "folders are few: read the intervals before trusting the value outside the dev machine"
+   ],
+   "reason": "coherence_rank_fraction 0.487805, min_coherence 1: dev clean healthy 170/170, mixed flagged 82/111; test clean healthy 97/97, mixed flagged 63/85",
+   "status": "fitted",
+   "target": {
+    "confirm": "point_estimate",
+    "recall_target": 0.98,
+    "unit": "folder of one scenario"
+   },
+   "values": {
+    "concepts.health.coherence_rank_fraction": 0.4878048780487805,
+    "concepts.health.min_coherence": 1.0
+   }
+  },
+  {
+   "counts": {
+    "dev_pairs_in_scope": 538,
+    "dev_true_pairs": 420,
+    "excluded_cross_split": 0,
+    "excluded_unlabelled_content": 0,
+    "minimum_items_per_class": 30,
+    "test_pairs_in_scope": 581,
+    "test_true_pairs": 439
+   },
+   "curve_rows": 4,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [
+    {
+     "k": 46,
+     "lower": 0.9229264369144196,
+     "n": 46,
+     "name": "merge_precision",
+     "rate": 1.0,
+     "split": "dev",
+     "upper": 1.0
+    },
+    {
+     "k": 46,
+     "lower": 0.08312181298579976,
+     "n": 420,
+     "name": "true_pairs_merged",
+     "rate": 0.10952380952380952,
+     "split": "dev",
+     "upper": 0.14300391593030373
+    },
+    {
+     "k": 35,
+     "lower": 0.9010990076755961,
+     "n": 35,
+     "name": "merge_precision",
+     "rate": 1.0,
+     "split": "test",
+     "upper": 1.0
+    },
+    {
+     "k": 35,
+     "lower": 0.05788220827498447,
+     "n": 439,
+     "name": "true_pairs_merged",
+     "rate": 0.07972665148063782,
+     "split": "test",
+     "upper": 0.10886247506459515
+    }
+   ],
+   "name": "dedup.near_dup",
+   "notes": [],
+   "reason": "phash_hamming_max 4, sscd_cosine_min 0.99806881: dev precision 46/46, true pairs merged 46/420; test precision 35/35, true pairs merged 35/439; unlabelled pairs count as false merges",
+   "status": "fitted",
+   "target": {
+    "confirm": "point_estimate",
+    "dup_merge_precision_min": 0.99,
+    "start": {
+     "phash_hamming_max": 16,
+     "sscd_cosine_min": 0.86
+    }
+   },
+   "values": {
+    "dedup.near_dup.phash_hamming_max": 4,
+    "dedup.near_dup.sscd_cosine_min": 0.9980688095092773
+   }
+  },
+  {
+   "counts": {
+    "dev_pairs_in_scope": 538,
+    "dev_true_pairs": 420,
+    "excluded_cross_split": 0,
+    "excluded_unlabelled_content": 0,
+    "minimum_items_per_class": 30,
+    "test_pairs_in_scope": 581,
+    "test_true_pairs": 439
+   },
+   "curve_rows": 0,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [],
+   "name": "dedup.possible_dup_band",
+   "notes": [],
+   "reason": "no bounds inside the envelope cover 0.98 of the 420 true dev pairs within the review budget 0.05 of 890 dev contents (best coverage within the budget: 66/420; 537 candidates)",
+   "status": "not_run",
+   "target": {
+    "confirm": "point_estimate",
+    "recall_target": 0.98,
+    "review_budget_fraction": 0.05
+   },
+   "values": {}
+  },
+  {
+   "counts": {},
+   "curve_rows": 0,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [],
+   "name": "dedup.max_cluster_size",
+   "notes": [],
+   "reason": "the data cannot support this value: construction makes small groups, so gold has no labelled chained cluster to fit a cap or a medoid cut against (largest near-edge component at the fitted near_dup bounds: 3 contents; largest construction group: 2 contents); the sentinel stays",
+   "status": "not_run",
+   "target": {},
+   "values": {}
+  },
+  {
+   "counts": {},
+   "curve_rows": 0,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [],
+   "name": "dedup.medoid_cosine_min",
+   "notes": [],
+   "reason": "the data cannot support this value: construction makes small groups, so gold has no labelled chained cluster to fit a cap or a medoid cut against (largest near-edge component at the fitted near_dup bounds: 3 contents; largest construction group: 2 contents); the sentinel stays",
+   "status": "not_run",
+   "target": {},
+   "values": {}
+  },
+  {
+   "counts": {
+    "labelled": {
+     "dev": 423,
+     "test": 449
+    },
+    "population": {
+     "dev": 470,
+     "test": 461
+    },
+    "positive_levels": [
+     "severe"
+    ],
+    "without_signal": {
+     "dev": 0,
+     "test": 0
+    }
+   },
+   "curve_rows": 0,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [],
+   "name": "soft.blur",
+   "notes": [],
+   "reason": "dev: 2 positive (severe) and 421 other labelled images, minimum ground_truth.min_items_per_class 30 for each class",
+   "status": "not_run",
+   "target": {
+    "actions": {
+     "blur": "flag"
+    },
+    "confirm": "point_estimate",
+    "minimum_items_per_class": 30,
+    "precision_min": {
+     "blur": 0.99
+    },
+    "recall_target": 0.98
+   },
+   "values": {}
+  },
+  {
+   "counts": {
+    "labelled": {
+     "dev": 470,
+     "test": 461
+    },
+    "population": {
+     "dev": 470,
+     "test": 461
+    },
+    "positive_levels": [
+     "severe"
+    ],
+    "without_signal": {
+     "dev": 0,
+     "test": 0
+    }
+   },
+   "curve_rows": 0,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [],
+   "name": "soft.compression",
+   "notes": [],
+   "reason": "dev: 0 positive (severe) and 470 other labelled images, minimum ground_truth.min_items_per_class 30 for each class",
+   "status": "not_run",
+   "target": {
+    "actions": {
+     "compression": "flag"
+    },
+    "confirm": "point_estimate",
+    "minimum_items_per_class": 30,
+    "precision_min": {
+     "compression": 0.99
+    },
+    "recall_target": 0.98
+   },
+   "values": {}
+  },
+  {
+   "counts": {
+    "levels": {
+     "watermark_obvious": {
+      "dev": [
+       1,
+       450
+      ],
+      "test": [
+       3,
+       422
+      ],
+      "upper_cut": null
+     }
+    },
+    "scored": {
+     "dev": 470,
+     "test": 461
+    }
+   },
+   "curve_rows": 0,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [],
+   "name": "soft.watermark",
+   "notes": [],
+   "reason": "watermark_obvious: dev: 1 positive and 450 negative labelled images, minimum ground_truth.min_items_per_class 30 for each class (the images below the next level's cut)",
+   "status": "not_run",
+   "target": {
+    "actions": {
+     "watermark_medium": "flag",
+     "watermark_obvious": "flag",
+     "watermark_slight": "flag"
+    },
+    "confirm": "point_estimate",
+    "minimum_items_per_class": 30,
+    "precision_min": {
+     "watermark_medium": 0.99,
+     "watermark_obvious": 0.99,
+     "watermark_slight": 0.99
+    },
+    "recall_target": 0.98
+   },
+   "values": {}
+  },
+  {
+   "counts": {
+    "asked": {
+     "dev": 470,
+     "test": 461
+    },
+    "emitted": {
+     "nsfw_explicit": {
+      "dev": 0,
+      "test": 0
+     },
+     "nsfw_suggestive": {
+      "dev": 0,
+      "test": 0
+     }
+    },
+    "labels": {
+     "high": {
+      "dev": 0,
+      "dev_class_shares": {
+       "none": 0.0,
+       "nsfw_explicit": 0.0,
+       "nsfw_suggestive": 0.0
+      },
+      "reason": "0 dev images, minimum 30: doubt goes to review (R-001)",
+      "target": "review",
+      "test": 0
+     },
+     "low": {
+      "dev": 0,
+      "dev_class_shares": {
+       "none": 0.0,
+       "nsfw_explicit": 0.0,
+       "nsfw_suggestive": 0.0
+      },
+      "reason": "0 dev images, minimum 30: doubt goes to review (R-001)",
+      "target": "review",
+      "test": 1
+     },
+     "medium": {
+      "dev": 0,
+      "dev_class_shares": {
+       "none": 0.0,
+       "nsfw_explicit": 0.0,
+       "nsfw_suggestive": 0.0
+      },
+      "reason": "0 dev images, minimum 30: doubt goes to review (R-001)",
+      "target": "review",
+      "test": 3
+     },
+     "neutral": {
+      "dev": 470,
+      "dev_class_shares": {
+       "none": 1.0,
+       "nsfw_explicit": 0.0,
+       "nsfw_suggestive": 0.0
+      },
+      "reason": "470/470 dev and 456/456 test images are ['none'] (bound 0.98 from decision.recall_target)",
+      "target": "none",
+      "test": 456
+     }
+    }
+   },
+   "curve_rows": 0,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [
+    {
+     "k": 0,
+     "lower": 0.0,
+     "n": 470,
+     "name": "label_neutral_share_nsfw_explicit",
+     "rate": 0.0,
+     "split": "dev",
+     "upper": 0.008107055111333696
+    },
+    {
+     "k": 0,
+     "lower": 0.0,
+     "n": 456,
+     "name": "label_neutral_share_nsfw_explicit",
+     "rate": 0.0,
+     "split": "test",
+     "upper": 0.008353876639452865
+    },
+    {
+     "k": 0,
+     "lower": 0.0,
+     "n": 470,
+     "name": "label_neutral_share_nsfw_suggestive",
+     "rate": 0.0,
+     "split": "dev",
+     "upper": 0.008107055111333696
+    },
+    {
+     "k": 0,
+     "lower": 0.0,
+     "n": 456,
+     "name": "label_neutral_share_nsfw_suggestive",
+     "rate": 0.0,
+     "split": "test",
+     "upper": 0.008353876639452865
+    },
+    {
+     "k": 470,
+     "lower": 0.9918929448886661,
+     "n": 470,
+     "name": "label_neutral_share_none",
+     "rate": 1.0,
+     "split": "dev",
+     "upper": 1.0
+    },
+    {
+     "k": 456,
+     "lower": 0.9916461233605471,
+     "n": 456,
+     "name": "label_neutral_share_none",
+     "rate": 1.0,
+     "split": "test",
+     "upper": 1.0
+    },
+    {
+     "k": 0,
+     "lower": 0.0,
+     "n": 1,
+     "name": "label_low_share_nsfw_explicit",
+     "rate": 0.0,
+     "split": "test",
+     "upper": 0.7934506856227626
+    },
+    {
+     "k": 1,
+     "lower": 0.20654931437723745,
+     "n": 1,
+     "name": "label_low_share_nsfw_suggestive",
+     "rate": 1.0,
+     "split": "test",
+     "upper": 1.0
+    },
+    {
+     "k": 0,
+     "lower": 0.0,
+     "n": 1,
+     "name": "label_low_share_none",
+     "rate": 0.0,
+     "split": "test",
+     "upper": 0.7934506856227626
+    },
+    {
+     "k": 0,
+     "lower": 0.0,
+     "n": 3,
+     "name": "label_medium_share_nsfw_explicit",
+     "rate": 0.0,
+     "split": "test",
+     "upper": 0.5614970317550454
+    },
+    {
+     "k": 1,
+     "lower": 0.06149194472039632,
+     "n": 3,
+     "name": "label_medium_share_nsfw_suggestive",
+     "rate": 0.3333333333333333,
+     "split": "test",
+     "upper": 0.7923403991979523
+    },
+    {
+     "k": 2,
+     "lower": 0.20765960080204782,
+     "n": 3,
+     "name": "label_medium_share_none",
+     "rate": 0.6666666666666666,
+     "split": "test",
+     "upper": 0.9385080552796038
+    }
+   ],
+   "name": "soft.nsfw_level_map",
+   "notes": [
+    "label 'neutral' -> none: 470/470 dev and 456/456 test images are ['none'] (bound 0.98 from decision.recall_target)",
+    "label 'low' -> review: 0 dev images, minimum 30: doubt goes to review (R-001)",
+    "label 'medium' -> review: 0 dev images, minimum 30: doubt goes to review (R-001)",
+    "label 'high' -> review: 0 dev images, minimum 30: doubt goes to review (R-001)"
+   ],
+   "reason": "per model label: the target whose teacher class reaches its bound on dev and on test; the others map to review. neutral -> none, low -> review, medium -> review, high -> review",
+   "status": "fitted",
+   "target": {
+    "actions": {
+     "nsfw_explicit": "reject",
+     "nsfw_suggestive": "flag"
+    },
+    "confirm": "point_estimate",
+    "minimum_items_per_class": 30,
+    "precision_min": {
+     "nsfw_explicit": 0.99,
+     "nsfw_suggestive": 0.99
+    },
+    "recall_target": 0.98
+   },
+   "values": {
+    "filters.nsfw.level_map": {
+     "high": "review",
+     "low": "review",
+     "medium": "review",
+     "neutral": "none"
+    }
+   }
+  },
+  {
+   "counts": {
+    "nsfw_explicit": {
+     "dev": 470,
+     "test": 460
+    },
+    "nsfw_suggestive": {
+     "dev": 470,
+     "test": 460
+    }
+   },
+   "curve_rows": 0,
+   "data": {
+    "embedding_model": {
+     "model": "siglip2-so400m",
+     "repository": "google/siglip2-so400m-patch14-384",
+     "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    },
+    "gold_fingerprints": [
+     "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+    ],
+    "health": {
+     "sc-098e622c3ce122e1": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-21878ec1e5808fea": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-6333676d054a2b1b": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-640e47d3d3744bee": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-886f6f812b9be676": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9915e4ddefdfa4da": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-9c6d1c82c4549097": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-a5b968921837a27d": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c8f43171d7d7688b": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-c9d9e2cd9a8ffbbd": {
+      "folders": 41,
+      "without_concept": 0,
+      "without_scores": 0
+     },
+     "sc-d0bc086ce2646b01": {
+      "folders": 43,
+      "without_concept": 0,
+      "without_scores": 0
+     }
+    },
+    "ignored_scenarios": [],
+    "scenarios": {
+     "sc-098e622c3ce122e1": "merged_folders",
+     "sc-14cae69cdbe13c6b": "near_duplicates",
+     "sc-2049ec54fcaed028": "near_duplicates",
+     "sc-21878ec1e5808fea": "merged_folders",
+     "sc-299e344fbd0960c1": "near_duplicates",
+     "sc-6333676d054a2b1b": "wrong_folder",
+     "sc-640e47d3d3744bee": "wrong_folder",
+     "sc-886f6f812b9be676": "wrong_folder",
+     "sc-9915e4ddefdfa4da": "wrong_folder",
+     "sc-9c6d1c82c4549097": "merged_folders",
+     "sc-a5b968921837a27d": "wrong_folder",
+     "sc-bf60b443f249d2b6": "near_duplicates",
+     "sc-c8f43171d7d7688b": "merged_folders",
+     "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+     "sc-d0bc086ce2646b01": "gold_baseline",
+     "sc-fa28ebf89494bb8e": "near_duplicates"
+    },
+    "silver": {
+     "candidates": 936,
+     "gold_check": [
+      "concept recall on gold: 936 of 936 images whose two orders agree answer yes (target 0.98 from decision.recall_target, rule point_estimate: losing a correct gold image is the worse error, R-001)",
+      "order disagreement on gold: 0 of 936 valid pairs differ on the concept (at most 0.05 from decision.review_budget_fraction: each difference costs agent review, which that budget bounds)",
+      "rows needed: at least 30 agreed images (ground_truth.min_items_per_class), have 936"
+     ],
+     "join": {
+      "conflicting_labels": 0,
+      "duplicate_content": 5,
+      "not_decoded": 0,
+      "occurrences": 936,
+      "without_features": 0
+     },
+     "labels": 5437,
+     "prompt_hash": "1c04b0727f5ae4e71fb13cdd5d5d4ee369411335ff702c3add28e161962fd13d",
+     "prompt_id": "teacher_label_v0",
+     "review_items": 179,
+     "run_id": "t022a-silver-dev-20261113-1",
+     "schema_id": "teacher_label.v0",
+     "score_models": {
+      "iqa": "chaofengc/IQA-PyTorch-Weights@f480f1d8f73dfa374670097cb4098d4a13704165:f720be1d37db70af",
+      "nsfw_level": "Freepik/nsfw_image_detector@15b85477e4fd2000db76ae9aae0f89a72f95e2e3:553f3d2208a44664",
+      "nudenet_explicit": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "nudenet_suggestive": "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx@sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f:857e9469a03a09d3",
+      "watermark_p": "prithivMLmods/Watermark-Detection-SigLIP2@ce32ed8fe48872dd7d15e1db2602a0d50ddceae0:c33f91e1a3529fa0"
+     },
+     "teacher": {
+      "annotator": "vlm:openai_compatible:Qwen3.5-4B",
+      "backend": "main",
+      "model_id": "Qwen3.5-4B",
+      "model_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "provider": "openai_compatible",
+      "request_fingerprint": "sha256:52e1480a21f1a5faee5099a953fc3f846c08b4c3729092915d692573ccfee7ba",
+      "role": "teacher",
+      "scoring_mode": "generate"
+     }
+    },
+    "skipped_scenarios": [],
+    "split_strategies": [
+     "keyword_components"
+    ],
+    "technical": {
+     "sc-d0bc086ce2646b01": {
+      "kept_gold_images": 926,
+      "not_decoded_excluded": 0
+     }
+    }
+   },
+   "metrics": [],
+   "name": "soft.nsfw_nudenet",
+   "notes": [],
+   "reason": "nsfw_suggestive: dev: 0 positive and 470 negative labelled images, minimum ground_truth.min_items_per_class 30 for each class; nsfw_explicit: dev: 0 positive and 470 negative labelled images, minimum ground_truth.min_items_per_class 30 for each class",
+   "status": "not_run",
+   "target": {
+    "actions": {
+     "nsfw_explicit": "reject",
+     "nsfw_suggestive": "flag"
+    },
+    "confirm": "point_estimate",
+    "minimum_items_per_class": 30,
+    "precision_min": {
+     "nsfw_explicit": 0.99,
+     "nsfw_suggestive": 0.99
+    },
+    "recall_target": 0.98
+   },
+   "values": {}
+  }
+ ],
+ "run_id": "t022b-A-fit-1",
+ "values": {
+  "concepts.health.coherence_rank_fraction": 0.4878048780487805,
+  "concepts.health.min_coherence": 1.0,
+  "dedup.near_dup.phash_hamming_max": 4,
+  "dedup.near_dup.sscd_cosine_min": 0.9980688095092773,
+  "filters.aspect.flag_above": 3.0,
+  "filters.file_bytes.flag_below": 5120,
+  "filters.min_side.flag_below": 256,
+  "filters.nsfw.level_map": {
+   "high": "review",
+   "low": "review",
+   "medium": "review",
+   "neutral": "none"
+  }
+ }
+}
