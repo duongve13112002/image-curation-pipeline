@@ -55,3 +55,25 @@ router:
   precision_target: 0.99
 
 # --- below this line: written by `python -m curation.fit` ---
+filters:
+  aspect:
+    flag_above: 3.0
+  file_bytes:
+    flag_below: 5120
+  min_side:
+    flag_below: 256
+  nsfw:
+    level_map:
+      high: review
+      low: review
+      medium: review
+      neutral: none
+fitted:
+  evidence:
+  - evidence/fit/t022a-fit-dev-20261113-1/fit_evidence.md
+  keys:
+  - filters.aspect.flag_above
+  - filters.file_bytes.flag_below
+  - filters.min_side.flag_below
+  - filters.nsfw.level_map
+  origin: dev
