@@ -605,17 +605,42 @@ def args(project: Path, profile: str, overlay: str = "configs/curation.dev.fitte
     ]
 
 
+def populate(project: Path, configs: Path) -> None:
+    """A dev-fitted file after a real fit: a generated region with one fitted value and a valid `fitted` block whose
+    evidence report and fit record exist (test values). The live file's own content is never relied on, so these tests hold
+    with or without fitted values in the repository, and the only problem a production purpose meets is the purpose rule."""
+    evidence = project / "evidence" / "fit" / "r1"
+    evidence.mkdir(parents=True, exist_ok=True)
+    (evidence / "fit_evidence.md").write_text("# evidence\n", encoding="utf-8")
+    record = {"origin": "dev", "values": {"filters.min_side.flag_below": 200}}
+    (evidence / "fit_result.json").write_text(json.dumps(record), encoding="utf-8")
+    with open(configs / "curation.dev.fitted.yaml", "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(
+            "filters:\n  min_side:\n    flag_below: 200\n"
+            "fitted: {origin: dev, evidence: [evidence/fit/r1/fit_evidence.md], keys: [filters.min_side.flag_below]}\n"
+        )
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["no_fit_yet", "after_a_fit"])
 def test_cli_refuses_a_production_profile(
-    project: Path, configs: Path, capsys: pytest.CaptureFixture[str]
+    project: Path, unfitted: Path, capsys: pytest.CaptureFixture[str], populated: bool
 ) -> None:
-    profile = local_profile(configs, "prod.yaml", purpose="production")
+    if populated:
+        populate(project, unfitted)
+    profile = local_profile(unfitted, "prod.yaml", purpose="production")
     assert main(args(project, profile)) == 2
-    assert "purpose 'production'" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    if populated:  # the inherited dev block is refused by the loader before the fit command's own check (decisions 55, 61)
+        assert "1 problem(s)" in err and "fitted.origin" in err and "decisions 55 and 61" in err
+    else:  # no block: the refusal is the fit command's own purpose check
+        assert "purpose 'production'" in err and "refuses a production profile" in err
 
 
+@pytest.mark.parametrize("populated", [False, True], ids=["no_fit_yet", "after_a_fit"])
 def test_cli_refuses_a_production_overlay(
-    project: Path, configs: Path, capsys: pytest.CaptureFixture[str]
+    project: Path, unfitted: Path, capsys: pytest.CaptureFixture[str], populated: bool
 ) -> None:
+    configs = unfitted
     text = LOCAL.format(parent="curation.dev.example.yaml", purpose="").rstrip("\n")
     # test values: the profile does not inherit the overlay, so it sets the keys the fit mode reads itself
     precision = ", ".join(
@@ -645,8 +670,15 @@ def test_cli_refuses_a_production_overlay(
         overlay.read_text(encoding="utf-8").replace("\npurpose: smoke\n", "\npurpose: production\n", 1),
         encoding="utf-8",
     )
+    if populated:
+        populate(project, configs)
     assert main(args(project, profile)) == 2
-    assert "overlay" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    if populated:
+        # a production overlay holding dev-fitted values is refused by the loader (decisions 55, 61)
+        assert "1 problem(s)" in err and "fitted.origin" in err and "decisions 55 and 61" in err
+    else:  # no block: the fit command's own check names the overlay
+        assert "overlay" in err and "refuses a production profile" in err
 
 
 def test_cli_refuses_a_profile_that_still_has_sentinels_the_mode_reads(
