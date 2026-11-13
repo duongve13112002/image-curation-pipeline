@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -242,7 +243,7 @@ def lagging_count(monkeypatch: pytest.MonkeyPatch, calls: int) -> None:
     """A labelled double of the kernel's lag: the job's active count reads 1 (the exited root, as measured on CI under load)
     for its first `calls` readings, then the real count."""
     winjob = winjob_module()
-    real = winjob.Job.active
+    real: Callable[[Any], int | None] = winjob.Job.active
     left = [calls]
 
     def active(self: Any) -> int | None:
