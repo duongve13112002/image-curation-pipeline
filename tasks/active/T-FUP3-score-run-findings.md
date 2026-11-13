@@ -115,7 +115,7 @@ Step 0 approved by the PM with answers 1-5 as proposed (QA FEEDBACK).
 
 ## AUTO PROGRESS [tfup3-review] 2026-11-13T08:21:48+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\tfup3):
+- git status (<project root>\.tmp\worktrees\tfup3):
   - `## tfup3`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tfup3\.tmp\rfup3\probe2.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tfup3\.tmp\rfup3\review.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tfup3\.tmp\rfup3\probe1.py`
+- last changed files: `<project root>\.tmp\worktrees\tfup3\.tmp\rfup3\probe2.py`; `<project root>\.tmp\worktrees\tfup3\.tmp\rfup3\review.md`; `<project root>\.tmp\worktrees\tfup3\.tmp\rfup3\probe1.py`
 - last assistant text: Set (c) finished: 1220 passed, 3 skipped, 0 failures. The two tests I was told to watch in 'tests/fit' pass. I'm now running the (a) directories one by one to find the slow ones.
