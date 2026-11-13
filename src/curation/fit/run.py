@@ -13,7 +13,7 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +85,9 @@ class RunReport:
     resumed: tuple[str, ...]  # experiments read back from a committed shard
     report_files: tuple[Path, ...]
     overlay_values: Mapping[str, Any]
+    overlay_released: Mapping[str, str] = field(
+        default_factory=dict
+    )  # old overlay key -> why this run removed it
 
 
 def _missing(names: tuple[str, ...], why: str) -> list[FitResult]:
@@ -267,7 +270,10 @@ def run_fit(
     overlay_rel = overlay.resolve().relative_to(root).as_posix()
     md_rel = (evidence / REPORT_MD).relative_to(root).as_posix()
     # a header clash is known before anything is written: refuse it while the old record is still in place
-    check_overlay(overlay, results, [md_rel])
+    # (the merge reads the old overlay's records now: the report below rewrites the one of a rerun of the same run id)
+    # the scope is what the record will say (`info.scenarios`), so a later run compares like with like
+    scope = sorted(inputs.info.get("scenarios") or scenario_ids)
+    previous, merged = check_overlay(overlay, root, results, [md_rel], scope)
     # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
     old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}
     # the artifacts go first and are put back with the record: a calibrator must not outlive the report and overlay that cite
@@ -287,7 +293,7 @@ def run_fit(
             overlay=overlay_rel,
             bulk=bulk.relative_to(root).as_posix(),
         )
-        values = write_overlay(overlay, root, results, [md_rel])
+        values = write_overlay(overlay, root, results, [md_rel], scenarios=scope, previous=previous)
     except BaseException:
         if written is not None:
             written.undo()
@@ -299,7 +305,7 @@ def run_fit(
             if old is not None:
                 write_atomic(evidence / name, old)
         raise
-    return RunReport(tuple(results), tuple(resumed), tuple(files), values)
+    return RunReport(tuple(results), tuple(resumed), tuple(files), values, dict(merged.released))
 
 
 def _read_bytes(path: Path) -> bytes | None:

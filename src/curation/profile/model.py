@@ -890,10 +890,20 @@ def build_profile_spec() -> Obj:
             ),
         ),
         # T-022a: written by the `fit` mode into a dev-fitted profile; a production profile may not carry it
+        # T-FITMERGE: `records` binds each key to the evidence report of the run that fitted it (a file without it names one
+        # report for all its keys); `evidence` and `keys` stay as the unions
         fitted=obj(
+            _optional=("records",),
             origin=enum("dev", "production"),
             evidence=ListOf(item=Str(kind="relative"), min_items=1, unique=True),
             keys=ListOf(item=Str(), min_items=1, unique=True),
+            records=ListOf(
+                item=obj(
+                    evidence=Str(kind="relative"),
+                    keys=ListOf(item=Str(), min_items=1, unique=True),
+                ),
+                min_items=1,
+            ),
         ),
         export=obj(
             _retired={

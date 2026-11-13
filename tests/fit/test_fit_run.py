@@ -266,8 +266,10 @@ def evidence_file(project: Path, results: list[Any]) -> str:
     return "evidence/fit/r1/" + REPORT_MD
 
 
-def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(project: Path, configs: Path) -> None:
-    overlay = configs / "curation.dev.fitted.yaml"
+def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(
+    project: Path, unfitted: Path
+) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
     before = overlay.read_text(encoding="utf-8")
     results = fitted_results(project)
     values = write_overlay(overlay, project, results, [evidence_file(project, results)])
@@ -289,27 +291,6 @@ def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(project:
     ]
     assert loaded["fitted"]["keys"] == sorted(values)
     assert "dedup.max_cluster_size" not in values  # a sentinel that stays is never written
-
-
-def test_a_second_write_replaces_the_generated_part_and_none_adopted_removes_it(
-    project: Path, configs: Path
-) -> None:
-    overlay = configs / "curation.dev.fitted.yaml"
-    results = fitted_results(project)
-    write_overlay(overlay, project, results, [evidence_file(project, results)])
-    only_tech = [r for r in results if r.name.startswith("technical")]
-    values = write_overlay(overlay, project, only_tech, [evidence_file(project, only_tech)])
-    text = overlay.read_text(encoding="utf-8")
-    assert "near_dup" not in text and set(values) == {
-        "filters.min_side.flag_below",
-        "filters.aspect.flag_above",
-        "filters.file_bytes.flag_below",
-    }
-    assert text.count(MARKER) == 1
-    assert write_overlay(overlay, project, [], []) == {}
-    cleared = overlay.read_text(encoding="utf-8")
-    assert cleared.rstrip().endswith(MARKER) and "fitted:" not in cleared
-    assert "fitted" not in thaw(load_profile(overlay, project_root=project).values)
 
 
 def test_a_header_that_sets_a_generated_key_is_refused(project: Path, configs: Path) -> None:
@@ -342,12 +323,12 @@ def test_values_that_do_not_load_back_restore_the_file(project: Path, configs: P
 
 # ---- run_fit and CLI ------------------------------------------------------------------------------------------------------
 def test_run_fit_writes_the_report_then_the_overlay(
-    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         fit_run, "load_inputs", lambda store, config, ids: world()
     )  # labelled double of S0-S4
-    overlay = configs / "curation.dev.fitted.yaml"
+    overlay = unfitted / "curation.dev.fitted.yaml"
     store = fit_open_store(project)
     try:
         report = run_fit(
@@ -428,10 +409,10 @@ def test_a_refused_rerun_of_the_same_run_id_leaves_the_record_and_the_overlay_lo
 
 
 def test_an_overlay_that_does_not_load_back_restores_the_old_record_too(
-    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # review N2, reload failure: the overlay is restored by `write_overlay`, the record by `run_fit`
-    overlay, directory, record = _first_run(project, configs, monkeypatch)
+    overlay, directory, record = _first_run(project, unfitted, monkeypatch)
     overlay_before = overlay.read_bytes()
     results = fitted_results(project)
     bad = [
@@ -481,10 +462,10 @@ def _second_run_with_another_value(project: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_an_interrupt_during_the_overlay_reload_restores_the_overlay_and_the_record(
-    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # fix 1, R1: a failure outside ProfileError/FitError/KeyError (labelled double: an interrupt) in the reload
-    overlay, directory, record = _first_run(project, configs, monkeypatch)
+    overlay, directory, record = _first_run(project, unfitted, monkeypatch)
     overlay_before = overlay.read_bytes()
     _second_run_with_another_value(project, monkeypatch)
     monkeypatch.setattr(
@@ -510,10 +491,10 @@ def test_an_interrupt_during_the_overlay_reload_restores_the_overlay_and_the_rec
 
 
 def test_a_report_that_fails_after_deleting_the_old_record_gets_the_old_record_back(
-    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # fix 1, R2: `write_report` removes the old record first; a later failure (labelled double: a locked file)
-    overlay, directory, record = _first_run(project, configs, monkeypatch)
+    overlay, directory, record = _first_run(project, unfitted, monkeypatch)
     overlay_before = overlay.read_bytes()
     _second_run_with_another_value(project, monkeypatch)
 

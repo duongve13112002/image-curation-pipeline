@@ -1690,7 +1690,25 @@
           "minItems": 1,
           "uniqueItems": true
         },
-        "keys": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true}
+        "keys": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["evidence", "keys"],
+            "properties": {
+              "evidence": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+              "keys": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+                "uniqueItems": true
+              }
+            }
+          },
+          "minItems": 1
+        }
       }
     },
     "export": {
@@ -2270,7 +2288,7 @@
     },
     {
       "id": "fitted_origin",
-      "rule": "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b)"
+      "rule": "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b)"
     },
     {
       "id": "dedup_search_limits",
