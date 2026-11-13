@@ -86,28 +86,6 @@ Authorization: decision 168 (silver teacher run on local `llama-server`, about 1
 - Noticed, not done: `silver_cli` discards a whole chunk when any request fails, so one bad image blocks 15 good ones (a design choice of T-022a piece 2, not touched); the phase A smoke did not hit it because its three images were JPEG.
 - Progress: stopped at the same-step-would-fail-twice rule; phase B blocked, waiting for the PM. Nothing runs.
 
-## AUTO PROGRESS [tteach-dev] 2026-11-13T06:55:27+07:00 (PreCompact, trigger=auto)
-Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (worktree tteach):
-  - `## tteach`
-  - `M configs/curation.dev.example.yaml`
-  - `M configs/curation.example.yaml`
-  - `M contracts/schemas/profile.v0.schema.json`
-  - `M contracts/vlm-request.md`
-  - `M docs/implementation-notes.md`
-  - `M docs/note/README.md`
-  - `M docs/rules/VLM_VERIFIER_RULES.md`
-  - `M docs/stages/S7-vlm.md`
-  - `M src/curation/ground_truth/silver.py`
-  - `M src/curation/profile/enums.py`
-  - `M src/curation/profile/model.py`
-  - `M src/curation/vlm/client.py`
-  - `M src/curation/vlm/images.py`
-  - `M src/curation/vlm/settings.py`
-  - `... 13 more lines`
-- last changed files: `worktree tteach\tasks\active\T-012a-backend-image-formats.md`; `worktree tteach\.tmp\T-012a-formats\final_sections.txt`; `worktree tteach\.tmp\T-012a-formats\mutants.py`; `worktree tteach\.tmp\T-012a-formats\impl_notes.txt`; `worktree tteach\.tmp\T-012a-formats\notes_index.txt`; `worktree tteach\docs\note\N174-llama-server-b12329-image-decoding.md`; `worktree tteach\docs\note\N173-gemini-image-formats.md`; `worktree tteach\docs\note\N172-anthropic-image-formats.md`; `worktree tteach\.tmp\T-012a-formats\new_client_tests.txt`; `worktree tteach\tests\vlm\test_vlm_images.py`
-- last assistant text: Recording the mutant results so far in the task file, since the context limit is close.
-
 ## Phase B rerun (2026-11-13, run id `t022a-silver-dev-20261113-1`)
 
 Authorization: decision 168. Run kind; no `src/`, `configs/` or `tests/` change (worktree commit `9c91739`, the T-012a formats change). Approach note: the phase B record above and `tasks/active/T-012a-backend-image-formats.md`.
@@ -171,3 +149,11 @@ Kind: code (tests only). R-IDs R-004, R-031. No `src/`, `configs/` or fitted-val
 - **Mutants (in place, restored in `finally`; `git status`: only the three test files changed):** M1 loader purpose rule off: killed (4 failed); M2 overlay purpose check of the fit command off: killed (1 failed); M3 profile purpose check off: killed (1 failed, the case that passed for the wrong reason before); M4 fixture `unfitted` keeps the generated region: killed (5 errors). 4 of 4 killed.
 - **not_run:** GPU, network, the whole suite (not asked), tests outside the listed sets. Files: `tests/fit/conftest.py`, `tests/fit/test_fit_profile.py`, `tests/fit/test_fit_run.py`, this file.
 - **Handoff labels:** **Current status:** the three tests hold with and without fitted values; `tests/fit` 439 green; nothing runs. **What was already done:** root cause, class audit, fix, probe, mutants. **What the next agent must do:** the PM commits; any new test that extends `curation.dev.fitted.yaml` and asserts about the `fitted` block or a refusal must use `unfitted` or set a full block. **What must not be repeated:** relying on the live dev-fitted file having no (or a given) fitted block; probing with `Path.write_text` on Windows (CRLF).
+
+## AUTO PROGRESS [tteach-dev] 2026-11-13T08:36:39+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\.tmp\T-022b-p1):
+  - `## tteach`
+  - `M ../../tasks/active/T-022-fit-mode.md`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\.tmp\T-022b-p1\rb.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\tasks\active\T-022-fit-mode.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\.tmp\T-022b-p1\mk_sources.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\.tmp\T-022b-p1\run_step.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\.tmp\T-022b-p1\p1.yaml`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\tasks\active\T-022a-teacher-run.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\.tmp\ft\probe.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\.tmp\ft\mut.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\tests\fit\conftest.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tteach\tests\fit\test_fit_run.py`
+- last assistant text: Waiting for the score job to end.
