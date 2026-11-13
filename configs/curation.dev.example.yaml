@@ -102,6 +102,7 @@ vlm:
         file: Qwen3.5-4B-UD-Q2_K_XL.gguf # chosen by the user (decision 13), 1.94 GB
         mmproj_file: mmproj-F16.gguf
         revision: pin_required
+      accepted_image_formats: [jpeg, png]   # the local llama-server build b12329: WebP fails to decode (experiment, N174), JPEG and PNG are decoded (documented, N055); every other format is re-encoded as the role's format
       max_concurrency: 1
       structured_max_tokens: 128         # test value for the dev machine: the structured-answer fallback (T-012a)
   image_max_side: 1024                   # decision 89: the dev machine currently sends images no larger than 1024 on the longest side

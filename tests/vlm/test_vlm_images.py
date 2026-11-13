@@ -12,8 +12,9 @@ from hypothesis import given
 from hypothesis import strategies as st
 from PIL import Image
 
+from curation.profile.enums import IMAGE_FORMAT_NAMES
 from curation.vlm import ImageError
-from curation.vlm.images import PreparedImage, prepare_image
+from curation.vlm.images import FORMAT_NAME_BY_PIL, MIME_BY_NAME, PreparedImage, prepare_image
 from vlm_helpers import image_bytes, make_profile
 
 # test-only: the example profile's `integrity.max_image_pixels` (it equals Pillow's own default)
@@ -28,9 +29,16 @@ def prep(
     quality: int = 90,
     resample: str = "LANCZOS",
     pixels: int = PIXELS,
+    accepted: frozenset[str] = frozenset(IMAGE_FORMAT_NAMES),
 ) -> PreparedImage:
     return prepare_image(
-        data, max_side=side, resample=resample, max_image_pixels=pixels, fmt=fmt, jpeg_quality=quality
+        data,
+        max_side=side,
+        resample=resample,
+        max_image_pixels=pixels,
+        fmt=fmt,
+        jpeg_quality=quality,
+        accepted=accepted,
     )
 
 
@@ -81,6 +89,21 @@ def test_vlm_image_max_side_in_config_hash(root: Path) -> None:
     c = make_profile(root, tweak=lambda d: d["vlm"].update(image_max_side=None))
     hashes = {x.stage_hash_input("S7") for x in (a, b, c)}
     assert len(hashes) == 3
+
+
+def test_vlm_accepted_image_formats_are_in_the_s7_config_hash(root: Path) -> None:
+    """Pre-mortem 5: the list decides which bytes are sent, so a resume is bound to it."""
+
+    def formats(*names: str) -> Any:
+        return make_profile(
+            root, tweak=lambda d: d["vlm"]["backends"]["main"].update(accepted_image_formats=list(names))
+        )
+
+    hashes = {
+        formats("jpeg", "png").stage_hash_input("S7"),
+        formats("jpeg", "png", "webp").stage_hash_input("S7"),
+    }
+    assert len(hashes) == 2
 
 
 @pytest.mark.parametrize("fmt", ["jpeg", "png", "webp"])
@@ -263,3 +286,108 @@ def test_vlm_image_pixel_limit_of_concurrent_calls_does_not_cross() -> None:
 def test_vlm_image_pixel_limit_must_be_a_positive_integer(bad: Any) -> None:
     with pytest.raises(ImageError, match="max_image_pixels"):
         prep(image_bytes(), None, pixels=bad)
+
+
+# ---- `vlm.backends.<name>.accepted_image_formats` (T-012a follow-up): which formats are sent as the original bytes ----
+ALL_FORMATS = frozenset(IMAGE_FORMAT_NAMES)
+ROLE_MIME = {"jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
+
+
+def _format_bytes(name: str, mode: str = "RGB") -> bytes:
+    return image_bytes((64, 32), name.upper(), "L" if name == "gif" else mode)
+
+
+@pytest.mark.parametrize("name", IMAGE_FORMAT_NAMES)
+def test_vlm_image_a_listed_format_is_never_reencoded(name: str) -> None:
+    """Pre-mortem 1: a source in a listed format is sent as the original bytes, with or without a cap, no note."""
+    data = _format_bytes(name)
+    for side in (None, 1024, 64):
+        p = prep(data, side, accepted=frozenset({name}))
+        assert p.data == data and not p.resized and p.warnings == ()
+    alpha = image_bytes((64, 32), "PNG", "RGBA")
+    assert (
+        prep(alpha, 1024, accepted=frozenset({"png"})).data == alpha
+    )  # alpha is kept too: nothing is re-encoded
+
+
+@pytest.mark.parametrize("name", IMAGE_FORMAT_NAMES)
+def test_vlm_image_a_format_the_backend_does_not_list_is_sent_as_the_role_copy(name: str) -> None:
+    """Pre-mortem 2 (the phase B defect: WebP within the cap reached a decoder that cannot read it): a source whose
+    format is not listed takes the re-encode path at its own size, in the role's format, with no new note."""
+    data = _format_bytes(name)
+    for role_format in ("jpeg", "png", "webp"):
+        p = prep(data, 1024, fmt=role_format, accepted=ALL_FORMATS - {name})
+        assert p.resized and p.mime == ROLE_MIME[role_format] and size_of(p) == (64, 32)
+        assert (
+            p.warnings == ()
+        )  # re-encoded bytes may equal the source (PNG to PNG); `resized` marks the copy
+
+
+def test_vlm_image_webp_within_the_cap_is_reencoded_when_the_backend_lists_no_webp() -> None:
+    data = image_bytes((64, 32), "WEBP")
+    p = prep(data, 1024, accepted=frozenset({"jpeg", "png"}))
+    assert p.mime == "image/jpeg" and p.resized and p.data[:2] == b"\xff\xd8" and size_of(p) == (64, 32)
+    assert prep(data, 1024, accepted=frozenset({"jpeg", "png", "webp"})).data == data
+
+
+def test_vlm_image_the_format_name_tables_agree_with_the_profile_enum() -> None:
+    assert set(FORMAT_NAME_BY_PIL.values()) == set(MIME_BY_NAME) == set(IMAGE_FORMAT_NAMES)
+
+
+def test_vlm_image_mpo_counts_as_jpeg_for_the_list() -> None:
+    data = _mpo_bytes()
+    assert prep(data, 1024, accepted=frozenset({"jpeg"})).data == data
+    p = prep(data, 1024, accepted=frozenset({"png", "webp"}), fmt="png")
+    assert p.resized and p.mime == "image/png"
+
+
+def test_vlm_image_png_under_a_jpeg_only_backend_takes_the_old_larger_image_path() -> None:
+    """Pre-mortem: nothing new is refused. An opaque PNG becomes the role's JPEG exactly as an independent encode of
+    its pixels; a PNG with alpha becomes a PNG with the existing note (the old path), still sent, never refused."""
+    opaque = image_bytes((100, 60), "PNG", "RGB", (10, 200, 30))
+    p = prep(opaque, 1024, accepted=frozenset({"jpeg"}), quality=77)
+    expected = io.BytesIO()
+    with Image.open(io.BytesIO(opaque)) as src:
+        src.convert("RGB").save(expected, format="JPEG", quality=77)
+    assert p.resized and p.mime == "image/jpeg" and p.data == expected.getvalue() and p.warnings == ()
+    rgba = image_bytes((100, 60), "PNG", "RGBA")
+    q = prep(rgba, 1024, accepted=frozenset({"jpeg"}))
+    assert q.mime == "image/png" and [w.code for w in q.warnings] == ["IMAGE_FORMAT_CHANGED"]
+    with Image.open(io.BytesIO(q.data)) as im:
+        pixel = im.getpixel((0, 0))
+        assert im.mode == "RGBA" and isinstance(pixel, tuple) and pixel[3] == 128
+    above_the_cap = prep(image_bytes((200, 120), "PNG", "RGBA"), 100, accepted=frozenset({"jpeg"}))
+    assert above_the_cap.mime == "image/png"  # the same alpha rule on the path an oversize image takes
+
+
+def _oriented(fmt: str) -> bytes:
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored sideways: rotate 90 degrees to display
+    buf = io.BytesIO()
+    Image.new("RGB", (60, 30), (200, 30, 30)).save(buf, format=fmt, exif=exif)
+    return buf.getvalue()
+
+
+def test_vlm_image_orientation_unchanged_path_keeps_the_exif_and_the_reencoded_path_bakes_it_in() -> None:
+    """Pre-mortem 4: the unchanged path is the original bytes (EXIF kept, the provider's reader applies it, as before
+    this change); the re-encoded path applies the orientation and carries no EXIF."""
+    jpeg = _oriented("JPEG")
+    kept = prep(jpeg, 1024, accepted=frozenset({"jpeg"}))
+    with Image.open(io.BytesIO(kept.data)) as im:
+        assert kept.data == jpeg and im.getexif().get(0x0112) == 6
+    webp = _oriented("WEBP")
+    baked = prep(webp, 1024, accepted=frozenset({"jpeg", "png"}))
+    with Image.open(io.BytesIO(baked.data)) as im:
+        assert baked.resized and im.size == (30, 60) and 0x0112 not in im.getexif()
+
+
+def test_vlm_image_the_accepted_list_has_no_default() -> None:
+    with pytest.raises(TypeError, match="accepted"):
+        prepare_image(  # type: ignore[call-arg]
+            image_bytes(),
+            max_side=1024,
+            resample="LANCZOS",
+            max_image_pixels=PIXELS,
+            fmt="jpeg",
+            jpeg_quality=90,
+        )

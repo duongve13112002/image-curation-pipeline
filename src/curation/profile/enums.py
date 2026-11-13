@@ -53,6 +53,8 @@ REASON_CODES: tuple[str, ...] = (
 )
 
 ACTIONS: tuple[str, ...] = ("flag", "review", "reject")
+# protocol-bound: the image format names a VLM backend may list as taken unchanged (vlm.backends.<name>.accepted_image_formats)
+IMAGE_FORMAT_NAMES: tuple[str, ...] = ("jpeg", "png", "webp", "gif")
 # targets of `filters.nsfw.level_map`: what the model's own label stands for (docs/stages/S5-soft-flags.md)
 NSFW_LEVEL_TARGETS: tuple[str, ...] = ("none", "nsfw_suggestive", "nsfw_explicit", "review")
 # protocol-bound: what a level of the teacher's `nsfw_level` answer can mean as a flag (`review` is a fit outcome for a

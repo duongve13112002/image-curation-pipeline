@@ -254,6 +254,7 @@ class Teacher:
                     "dialect": backend.dialect,
                     "model_id": backend.model_id,
                     "revision": backend.model_revision,
+                    "accepted_image_formats": sorted(backend.accepted_image_formats),
                     "thinking_off_wire": _plain(backend.thinking_off_wire),
                 },
                 "extra_body": _plain(backend.extra_body),

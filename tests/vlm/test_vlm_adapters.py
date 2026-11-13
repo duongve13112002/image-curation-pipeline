@@ -69,6 +69,7 @@ def make_input(
             max_image_pixels=s.max_image_pixels,
             fmt=r.image.format,
             jpeg_quality=r.image.jpeg_quality,
+            accepted=frozenset(b.accepted_image_formats),
         )
     return BuildInput(
         backend=b,

@@ -177,7 +177,15 @@ def test_s7s_two_clusters_that_ask_the_same_thing_pay_once(
 
 @pytest.mark.parametrize(
     "change",
-    ["image_max_side", "description", "model_revision", "sampling", "capability_probe", "image_resample"],
+    [
+        "image_max_side",
+        "description",
+        "model_revision",
+        "sampling",
+        "capability_probe",
+        "image_resample",
+        "accepted_image_formats",
+    ],
 )
 def test_s7s_what_a_request_asks_is_part_of_the_answer_key(
     root: Path,
@@ -202,6 +210,8 @@ def test_s7s_what_a_request_asks_is_part_of_the_answer_key(
         over = {"vlm.backends.main.capability_probe": False}
     elif change == "image_resample":
         over = {"vlm.image_resample": "BILINEAR"}
+    elif change == "accepted_image_formats":
+        over = {"vlm.backends.main.accepted_image_formats": ["jpeg", "png", "webp"]}
     else:
         folder, keywords, _ = CONCEPTS[0]
         monkeypatch.setitem(CONCEPTS, 0, (folder, keywords, "A tabby cat."))

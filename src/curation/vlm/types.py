@@ -80,6 +80,18 @@ class StructuredAnswer:
 
 
 @dataclass(frozen=True, slots=True)
+class SentImage:
+    """What the client actually put on the wire for the request's image (decision 89, `accepted_image_formats`): the
+    media type, the pixel size, the byte count and whether it is a re-encoded copy (False: the original bytes)."""
+
+    mime: str
+    width: int
+    height: int
+    size_bytes: int
+    resized: bool
+
+
+@dataclass(frozen=True, slots=True)
 class VlmResult:
     request_id: str
     role: str
@@ -101,6 +113,7 @@ class VlmResult:
     budget_used: int
     probe: bool
     raw: dict[str, Any] = field(default_factory=dict)  # the scrubbed response body, for audit and replay
+    image_sent: SentImage | None = None  # None: the request carried no image
 
 
 @dataclass(frozen=True, slots=True)

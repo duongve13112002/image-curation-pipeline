@@ -20,6 +20,7 @@ from .enums import (
     GPU_PRECISIONS,
     GPU_RESIZES,
     GPU_SOURCES,
+    IMAGE_FORMAT_NAMES,
     MANIFEST_EXTRA_COLUMNS,
     NSFW_LEVEL_TARGETS,
     NUDENET_RUN_MODES,
@@ -116,6 +117,11 @@ def _backend() -> Obj:
         ),
         extra_headers=MapOf(value=text()),
         extra_body=MapOf(value=Opaque()),
+        # T-012a follow-up: the image formats this backend takes as the original bytes (a deployment fact: one engine's
+        # decoder takes no WebP, another's does); an image in any other format is sent as the role's re-encoded copy
+        accepted_image_formats=Union(
+            options=(ListOf(item=enum(*IMAGE_FORMAT_NAMES), min_items=1, unique=True),), sentinels=(DEP,)
+        ),
         max_concurrency=integer(FB, DES, min=1),
         timeout_s=number(DES, min=0, min_open=True),
         # T-012a fix round 1: `retry_429_without_retry_after` says whether a rate-limit answer without `Retry-After`

@@ -36,7 +36,7 @@ from .errors import (
     VlmConfigError,
     VlmError,
 )
-from .images import PreparedImage, prepare_image
+from .images import MIME_BY_NAME, PreparedImage, prepare_image
 from .ledger import CallLedger, LedgerStore, ProbeRecord, StorageLedgerStore
 from .secret import Secret, read_key_file, redact_cut, scrub
 from .settings import BackendSettings, RoleSettings, VlmSettings
@@ -55,6 +55,7 @@ from .types import (
     SCORING_FALLBACK,
     ClientWarning,
     Outcome,
+    SentImage,
     VlmRequest,
     VlmResult,
 )
@@ -168,6 +169,14 @@ class VlmClient:
                 f"vlm.roles.{role.name}.image.transport: file_url names a path on the server's own disk, which "
                 f"the {backend.provider} cloud API cannot read; use data_uri"
             )
+        adapter_types = self._adapters[backend.name].media_types
+        if adapter_types is not None:
+            for name in backend.accepted_image_formats:
+                if MIME_BY_NAME[name] not in adapter_types:
+                    raise VlmConfigError(
+                        f"vlm.backends.{backend.name}.accepted_image_formats: the {backend.provider} API does not "
+                        f"take {MIME_BY_NAME[name]} (it takes {', '.join(sorted(adapter_types))})"
+                    )
         needs_schema = (
             role.mode in ("score_first_token", "structured_answer") or role.output.get("format") != "none"
         )
@@ -484,6 +493,7 @@ class VlmClient:
                 "dialect": backend.dialect,
                 "model_id": backend.model_id,
                 "revision": backend.model_revision,
+                "accepted_image_formats": sorted(backend.accepted_image_formats),
             },
             "extra_body": dict(backend.extra_body),
             "extra_header_names": sorted(backend.extra_headers),
@@ -505,6 +515,7 @@ class VlmClient:
             max_image_pixels=self.settings.max_image_pixels,
             fmt=role.image.format,
             jpeg_quality=role.image.jpeg_quality,
+            accepted=frozenset(self.settings.backends[role.backend].accepted_image_formats),
         )
         if adapter.media_types is not None and prepared.mime not in adapter.media_types:
             raise ImageError(f"{prepared.mime} is not an image type the {adapter.provider} API accepts")
@@ -772,6 +783,9 @@ class VlmClient:
             budget_used=budget_used,
             probe=probe,
             raw={"body": raw, "schema_hash": schema_hash} if schema_hash else {"body": raw},
+            image_sent=None
+            if image is None
+            else SentImage(image.mime, image.width, image.height, len(image.data), image.resized),
         )
 
     def _no_logprobs(self, probe: bool, why: str) -> None:
