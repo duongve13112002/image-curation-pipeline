@@ -70,7 +70,7 @@ filters:
       neutral: none
 fitted:
   evidence:
-  - evidence/fit/t022a-fit-dev-20261113-1/fit_evidence.md
+  - evidence/fit/t022b-p1-fit-2/fit_evidence.md
   keys:
   - filters.aspect.flag_above
   - filters.file_bytes.flag_below
