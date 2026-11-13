@@ -60,9 +60,11 @@ concepts:
     coherence_rank_fraction: 0.4878048780487805
     min_coherence: 1.0
 dedup:
+  max_cluster_size: 11
+  medoid_cosine_min: 0.783653199672699
   near_dup:
-    phash_hamming_max: 4
-    sscd_cosine_min: 0.9980688095092773
+    phash_hamming_max: 6
+    sscd_cosine_min: 0.9932936429977417
 filters:
   aspect:
     flag_above: 3.0
@@ -79,9 +81,12 @@ filters:
 fitted:
   evidence:
   - evidence/fit/t022b-A-fit-1/fit_evidence.md
+  - evidence/fit/t022b-clrun-fit-1/fit_evidence.md
   keys:
   - concepts.health.coherence_rank_fraction
   - concepts.health.min_coherence
+  - dedup.max_cluster_size
+  - dedup.medoid_cosine_min
   - dedup.near_dup.phash_hamming_max
   - dedup.near_dup.sscd_cosine_min
   - filters.aspect.flag_above
@@ -89,3 +94,18 @@ fitted:
   - filters.min_side.flag_below
   - filters.nsfw.level_map
   origin: dev
+  records:
+  - evidence: evidence/fit/t022b-A-fit-1/fit_evidence.md
+    keys:
+    - concepts.health.coherence_rank_fraction
+    - concepts.health.min_coherence
+    - filters.aspect.flag_above
+    - filters.file_bytes.flag_below
+    - filters.min_side.flag_below
+    - filters.nsfw.level_map
+  - evidence: evidence/fit/t022b-clrun-fit-1/fit_evidence.md
+    keys:
+    - dedup.max_cluster_size
+    - dedup.medoid_cosine_min
+    - dedup.near_dup.phash_hamming_max
+    - dedup.near_dup.sscd_cosine_min
