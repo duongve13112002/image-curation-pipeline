@@ -502,6 +502,97 @@ def test_a_teacher_of_a_scorers_family_stops_the_fit_before_any_value_is_written
     assert overlay.read_bytes() == before and not (project / "evidence" / "fit" / "r3").exists()
 
 
+def agent_run(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch, flag: bool, run_id: str
+) -> tuple[dict[str, Any], str]:
+    """`run_fit` with the doubles of the silver test and a labelled double of the agent-label table (T-022c)."""
+    from curation.ground_truth.silver_agent_labels import AgentLabels
+
+    seen: dict[str, Any] = {}
+    labels = AgentLabels(
+        "s1",
+        [],
+        [],
+        {
+            "judges": [{"agent": "J", "model": "m"}],
+            "excluded": {"unsure": 1},
+            "not_exported": 0,
+            "input_digest": "d",
+        },
+    )
+    monkeypatch.setattr(
+        fit_run, "load_inputs", lambda store, config, ids: FitInputs(None, None, None, dict(INFO))
+    )
+    monkeypatch.setattr(
+        fit_run, "read_silver", lambda store, run_id: SilverTables("s1", [srow("a", "blur", "none")], [], {})
+    )
+    monkeypatch.setattr(SoftSettings, "from_config", classmethod(lambda cls, config: ss()))
+    monkeypatch.setattr(fit_run, "read_agent_labels", lambda store, rid: seen.setdefault("read", labels))
+    inputs = soft_world()
+
+    def load(store: Any, config: Any, ids: Any, tables: Any, settings: Any, agent: Any = None) -> Any:
+        seen["agent"] = agent
+        info = dict(SILVER)
+        if agent is not None:
+            info["agent_labels"] = {
+                "labels": 3,
+                "excluded": dict(agent.record["excluded"]),
+                "judges": agent.record["judges"],
+            }
+        return inputs.soft, info
+
+    monkeypatch.setattr(fit_run, "load_soft_inputs", load)
+    store = fit_open_store(project)
+    try:
+        run_fit(
+            store,
+            StubConfig(),
+            fit_settings(),
+            ["sc-b"],
+            project_root=project,
+            run_id=run_id,
+            overlay=configs / "curation.dev.fitted.yaml",
+            silver_run="s1",
+            silver_agent_labels=flag,
+        )
+    finally:
+        store.close("run-1")
+    return seen, (project / "evidence" / "fit" / run_id / REPORT_MD).read_text(encoding="utf-8")
+
+
+def test_the_agent_labels_are_joined_only_when_asked_and_the_report_says_so(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen, md = agent_run(project, configs, monkeypatch, False, "r4")
+    assert "read" not in seen and seen["agent"] is None and "Agent labels joined" not in md
+    seen, md = agent_run(project, configs, monkeypatch, True, "r5")
+    assert seen["agent"] is seen["read"]
+    assert "Agent labels joined (R-007): 3 judged fields became labels" in md and '"unsure": 1' in md
+
+
+def test_asking_for_agent_labels_without_a_silver_run_is_refused(
+    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        fit_run, "load_inputs", lambda store, config, ids: FitInputs(None, None, None, dict(INFO))
+    )
+    store = fit_open_store(project)
+    try:
+        with pytest.raises(FitError, match="name it with --silver-run"):
+            run_fit(
+                store,
+                StubConfig(),
+                fit_settings(),
+                ["sc-b"],
+                project_root=project,
+                run_id="r6",
+                overlay=configs / "curation.dev.fitted.yaml",
+                silver_agent_labels=True,
+            )
+    finally:
+        store.close("run-1")
+
+
 def test_the_soft_values_load_back_through_the_real_profile(project: Path, configs: Path) -> None:
     """The overlay writer feeds the values of every soft fit to the real validator: a share, three rising watermark cuts, a
     label map and the two NudeNet cuts all pass it."""

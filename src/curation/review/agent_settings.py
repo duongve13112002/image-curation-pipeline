@@ -22,6 +22,9 @@ from curation.profile.sentinels import Sentinel
 PLACEHOLDERS = ("prompt", "prompt_file", "sheet", "model", "effort", "work_dir")
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 STDIN_MODES = ("prompt", "none")  # protocol-bound: how the prompt reaches the child's standard input
+SILVER_ANSWER_SCHEMA = (
+    "silver_review_answer.v0"  # artifact-bound: contracts/schemas file of a silver judge's answer (T-022c)
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,13 +60,25 @@ class AgentSettings:
     )
 
     @classmethod
-    def from_values(cls, values: Mapping[str, Any], project_root: Path) -> AgentSettings:
+    def from_values(
+        cls, values: Mapping[str, Any], project_root: Path, *, silver: bool = False
+    ) -> AgentSettings:
+        """`silver=True` (T-022c, the silver disagreement judge) takes the prompt id from `review.silver_judge.prompt_id`
+        and the answer schema `SILVER_ANSWER_SCHEMA`; the providers, budgets and scratch folder are the same block."""
         review = block_at(values, "review")
         block = block_at(review, "review.agents", name="agents")
         where = "review.agents"
-        prompt_id = text_at(block, where, "prompt_id")
+        if silver:
+            judge = block_at(review, "review.silver_judge", name="silver_judge")
+            prompt_id = text_at(judge, "review.silver_judge", "prompt_id")
+            prompt_key = "review.silver_judge.prompt_id"
+            verdict_schema = SILVER_ANSWER_SCHEMA
+        else:
+            prompt_id = text_at(block, where, "prompt_id")
+            prompt_key = f"{where}.prompt_id"
+            verdict_schema = text_at(review, "review", "verdict_schema")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", prompt_id):
-            raise DecisionConfigError(f"{where}.prompt_id must be a plain file name stem, got {prompt_id!r}")
+            raise DecisionConfigError(f"{prompt_key} must be a plain file name stem, got {prompt_id!r}")
         providers_block = block_at(block, f"{where}.providers", name="providers")
         if not providers_block:
             raise DecisionConfigError(f"{where}.providers needs at least one provider")
@@ -82,7 +97,7 @@ class AgentSettings:
             max_capture_bytes=int_at(block, where, "max_capture_bytes", 1),
             kill_wait_s=_seconds(block, where, "kill_wait_s"),
             providers=providers,
-            verdict_schema=text_at(review, "review", "verdict_schema"),
+            verdict_schema=verdict_schema,
             config_hash="",
         )
         body = json.dumps(
@@ -94,10 +109,10 @@ class AgentSettings:
         return replace(settings, config_hash=digest)
 
     @classmethod
-    def from_config(cls, config: Any, project_root: Path) -> AgentSettings:
+    def from_config(cls, config: Any, project_root: Path, *, silver: bool = False) -> AgentSettings:
         from curation.profile import thaw
 
-        return cls.from_values(thaw(config.values), project_root)
+        return cls.from_values(thaw(config.values), project_root, silver=silver)
 
     def provider(self, name: str) -> ProviderSettings:
         for p in self.providers:

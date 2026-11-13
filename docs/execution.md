@@ -19,6 +19,7 @@ One command, `python -m curation <mode> --profile <file> --project-root <dir> --
 | `route` | S6, S7 | fitted router values, VLM backend, call budget |
 | `review-export` | writes `review_queue` batches for agent review | routed and scored items |
 | `review-run` | agent CLI jobs on the exported batches (T-013c) | `review.agents.*` set, call budgets above 0, the CLIs installed |
+| `silver-judge` | agent CLI jobs on the silver disagreement sheets (T-022c, decision 177): `python -m curation.ground_truth silver-judge --run-id <silver run> [--plan-only]`, then `silver-import` | `review.silver_judge.prompt_id`, the same providers as `review-run` (`review.agents.providers.*`, `work_dir`, `max_capture_bytes`, `kill_wait_s`; their `call_budget` above 0, the CLIs installed); no GPU. Each judge answers one value per disagreeing field or `unsure`; a provider whose `agent` or alias is in the sheet's `exclude_agents` (the teacher) gets none (R-007). Every configured provider that may judge a sheet answers it, in its own `silver-verdicts-<n>-<agent key>.parquet`, so a second judge later is a profile change. `silver-import` writes `silver_agent_labels` (a value every judge named alike), `silver_agent_excluded` (`unsure`, `judges_disagree`, `not_judged`) and never touches `silver_labels`; `fit --silver-run <id> --silver-agent-labels` joins them explicitly |
 | `decide` | S8 (rerun after every review import), S9 manifest | all values fitted |
 | `apply` | separate script over a manifest | the user's go; dry-run by default |
 

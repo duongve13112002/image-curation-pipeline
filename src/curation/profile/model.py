@@ -813,6 +813,12 @@ def build_profile_spec() -> Obj:
                 kill_wait_s=number(min=0, min_open=True),  # how long a stopped child may take to be gone
                 providers=MapOf(value=_review_provider(), min_items=1),
             ),
+            # T-022c (silver disagreement judge): the prompt that asks the agents for one value per disagreeing field
+            silver_judge=obj(
+                prompt_id=Str(
+                    kind="filename"
+                ),  # `prompts/<prompt_id>.md`; recorded in every judgment with its hash
+            ),
         ),
         decision=obj(
             recall_target=fraction(lo_open=True),

@@ -16,6 +16,7 @@ from dataclasses import replace
 from typing import Any
 
 from curation.ground_truth.silver import SilverTables, silver_for_scorer
+from curation.ground_truth.silver_agent_labels import AgentLabels, agent_for_scorer
 
 from .errors import FitInputError
 from .soft import SoftData, SoftImage
@@ -57,9 +58,12 @@ def join_soft_data(
     files: Sequence[Row],
     features: Mapping[str, Row],
     scores: Mapping[str, Mapping[str, tuple[float, str | None]]],
+    agent_labels: Sequence[Row] = (),
 ) -> SoftData:
     """The asked gold images with their scores and silver values. An image is asked when it has a silver label or a review
-    item; one with neither (invalid or refused answers) is not here and the caller counts it from the run record."""
+    item; one with neither (invalid or refused answers) is not here and the caller counts it from the run record.
+    `agent_labels` (T-022c, only when the caller asks for them) give a value to a field the teacher's two orders
+    disagreed on: each must be a review item of the run and never replace a teacher label."""
     by_occ = {(f["source_id"], f["relative_path"]): f for f in files}
     labels: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
     split_of: dict[tuple[str, str], str] = {}
@@ -71,11 +75,26 @@ def join_soft_data(
         key = (r["source_id"], r["relative_path"])
         labels.setdefault(key, {})
         split_of[key] = r["split"]
+    # read only when agent labels are joined, so a run without them touches nothing new (the default, decision 177)
+    disputed = (
+        {(r["source_id"], r["relative_path"], r["field"]) for r in review_items} if agent_labels else set()
+    )
+    for r in agent_labels:
+        key = (r["source_id"], r["relative_path"])
+        if (*key, r["field"]) not in disputed:
+            raise FitInputError(
+                f"agent label for {key} field {r['field']!r} is not a disagreement of the silver run: the judgments "
+                "belong to another run; import them again"
+            )
+        if r["field"] in labels[key]:
+            raise FitInputError(f"{key} field {r['field']!r} has a teacher label and an agent label")
+        labels[key][r["field"]] = r["value"]
     counts: dict[str, int] = {
         "occurrences": len(split_of),
         "not_decoded": 0,
         "duplicate_content": 0,
         "conflicting_labels": 0,
+        "agent_labels": len(agent_labels),
     }
     seen: dict[str, tuple[str, str]] = {}
     merged: dict[str, dict[str, str | None]] = {}
@@ -158,9 +177,9 @@ def scorer_models(settings: SoftSettings, models: Mapping[str, str]) -> list[str
     return sorted(set(used))
 
 
-def silver_info(tables: SilverTables, data: SoftData) -> dict[str, Any]:
+def silver_info(tables: SilverTables, data: SoftData, agent: AgentLabels | None = None) -> dict[str, Any]:
     rec = tables.record
-    return {
+    info: dict[str, Any] = {
         "run_id": tables.run_id,
         "teacher": rec["teacher"],
         "prompt_id": rec["prompt_id"],
@@ -172,10 +191,24 @@ def silver_info(tables: SilverTables, data: SoftData) -> dict[str, Any]:
         "review_items": len(tables.review_items),
         "join": dict(data.counts),
     }
+    if agent is not None:
+        info["agent_labels"] = {
+            "judges": agent.record["judges"],
+            "labels": len(agent.labels),
+            "excluded": dict(agent.record["excluded"]),
+            "not_exported": agent.record["not_exported"],
+            "input_digest": agent.record["input_digest"],
+        }
+    return info
 
 
 def load_soft_inputs(
-    store: Any, config: Any, scenario_ids: Sequence[str], tables: SilverTables, settings: SoftSettings
+    store: Any,
+    config: Any,
+    scenario_ids: Sequence[str],
+    tables: SilverTables,
+    settings: SoftSettings,
+    agent: AgentLabels | None = None,
 ) -> tuple[SoftData, dict[str, Any]]:
     """Read the stage tables of the scenarios, check the families, join. Returns the data and the evidence `info`."""
     from curation.flags.errors import FlagsError
@@ -218,7 +251,9 @@ def load_soft_inputs(
         raise FitInputError(f"stage S0/S1/S2 (decode and GPU pass tables): {exc}") from exc
     # raises SameFamilyError (R-007) when the teacher is of a scorer's family; the run is refused, nothing is filtered
     silver_for_scorer(tables, scorer_models(settings, models), settings.families)
-    data = join_soft_data(tables.labels, tables.review_items, files, features, scores)
-    info = silver_info(tables, data)
+    scorer_ids = scorer_models(settings, models)
+    agent_rows = agent_for_scorer(agent, scorer_ids, settings.families) if agent is not None else ()
+    data = join_soft_data(tables.labels, tables.review_items, files, features, scores, agent_rows)
+    info = silver_info(tables, data, agent)
     info["score_models"] = dict(sorted(models.items()))
     return data, info

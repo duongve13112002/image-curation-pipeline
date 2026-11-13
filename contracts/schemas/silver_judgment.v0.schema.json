@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "silver_judgment.v0",
+  "title": "One row of silver-verdicts-<n>-<agent key>.parquet",
+  "$comment": "One row of silver-verdicts-<n>-<agent key>.parquet: one judge's value for one disagreeing (image, field) of a silver sheet (T-022c). Derived from the Arrow schema in src/curation/ground_truth/; a test compares the two.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "batch_id",
+    "sheet_index",
+    "source_id",
+    "relative_path",
+    "split",
+    "field",
+    "value",
+    "agent",
+    "model",
+    "effort",
+    "prompt_id",
+    "prompt_hash",
+    "schema_id",
+    "sheet_file",
+    "silver_run_id",
+    "judged_at",
+    "evidence"
+  ],
+  "properties": {
+    "batch_id": {
+      "type": "string"
+    },
+    "sheet_index": {
+      "type": "integer"
+    },
+    "source_id": {
+      "type": "string"
+    },
+    "relative_path": {
+      "type": "string"
+    },
+    "split": {
+      "type": "string"
+    },
+    "field": {
+      "type": "string"
+    },
+    "value": {
+      "type": "string"
+    },
+    "agent": {
+      "type": "string"
+    },
+    "model": {
+      "type": "string"
+    },
+    "effort": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "prompt_id": {
+      "type": "string"
+    },
+    "prompt_hash": {
+      "type": "string"
+    },
+    "schema_id": {
+      "type": "string"
+    },
+    "sheet_file": {
+      "type": "string"
+    },
+    "silver_run_id": {
+      "type": "string"
+    },
+    "judged_at": {
+      "type": "string"
+    },
+    "evidence": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

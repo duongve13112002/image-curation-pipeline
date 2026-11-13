@@ -32,6 +32,7 @@ PIPELINE_STAGES: tuple[str, ...] = (
     "FIT",  # `fit` mode experiments
     "RX",  # `review-export` mode
     "RV",  # `review-run` mode (T-013c: agent CLI jobs on the exported batches)
+    "SJ",  # `silver-judge` mode (T-022c: agent CLI jobs on the silver disagreement sheets)
     "APPLY",  # separate apply script
 )
 ALL_STAGES: tuple[str, ...] = (*PIPELINE_STAGES, "CORE", "GUIDE")
@@ -45,6 +46,7 @@ MODES: dict[str, tuple[str, ...]] = {
     "route": ("CORE", "S6", "S7"),
     "review-export": ("CORE", "RX"),
     "review-run": ("CORE", "RV"),
+    "silver-judge": ("CORE", "SJ"),
     "decide": ("CORE", "S8", "S9"),
     "apply": ("CORE", "APPLY"),
 }
@@ -245,7 +247,12 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("review.cross_family_check_fraction", ("RX",)),
     ReadRule("review.cross_family_seed", ("RX",)),
     ReadRule("review.run.workers", ("RX",)),
-    ReadRule("review.agents.**", ("RV",)),
+    ReadRule("review.agents.prompt_id", ("RV",)),  # the S8 prompt; the silver judge has its own
+    ReadRule("review.agents.work_dir", ("RV", "SJ")),
+    ReadRule("review.agents.max_capture_bytes", ("RV", "SJ")),
+    ReadRule("review.agents.kill_wait_s", ("RV", "SJ")),
+    ReadRule("review.agents.providers.**", ("RV", "SJ")),  # the same agent CLIs judge both kinds of batch
+    ReadRule("review.silver_judge.**", ("SJ",)),
     ReadRule("decision.recall_target", ("S8", "S9", "FIT")),
     ReadRule("decision.review_budget_fraction", ("S8", "S9", "FIT")),
     ReadRule("decision.vlm_present_p_min", ("S8",)),  # fitted by `fit`, refused while a sentinel in `decide`

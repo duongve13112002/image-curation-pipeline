@@ -53,6 +53,12 @@ def main(argv: list[str] | None = None) -> int:
         "drops them",
     )
     parser.add_argument(
+        "--silver-agent-labels",
+        action="store_true",
+        help="with --silver-run: also join the agent labels of its disagreeing fields (python -m curation.ground_truth "
+        "silver-import); never joined unless asked, and a field a judge was unsure of stays excluded",
+    )
+    parser.add_argument(
         "--router",
         action="store_true",
         help="fit the S6 calibrator and band limits (T-022b) from the S3 tables of the scenarios (gold and construction "
@@ -86,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id,
             overlay=overlay,
             silver_run=args.silver_run,
+            silver_agent_labels=args.silver_agent_labels,
             router=args.router,
             vlm_calls=args.vlm_calls,
         )

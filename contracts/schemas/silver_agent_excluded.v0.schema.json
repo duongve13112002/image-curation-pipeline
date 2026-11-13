@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "silver_agent_excluded.v0",
+  "title": "One row of silver_agent_excluded.parquet",
+  "$comment": "One row of silver_agent_excluded.parquet: a disagreeing field that gets no agent label, with the reason (unsure, judges_disagree, not_judged) and the answers given (T-022c). Derived from the Arrow schema in src/curation/ground_truth/; a test compares the two.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "source_id",
+    "relative_path",
+    "split",
+    "field",
+    "reason",
+    "silver_run_id",
+    "answers"
+  ],
+  "properties": {
+    "source_id": {
+      "type": "string"
+    },
+    "relative_path": {
+      "type": "string"
+    },
+    "split": {
+      "type": "string"
+    },
+    "field": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "silver_run_id": {
+      "type": "string"
+    },
+    "answers": {
+      "type": "array",
+      "items": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "additionalProperties": false,
+        "required": [
+          "agent",
+          "value"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

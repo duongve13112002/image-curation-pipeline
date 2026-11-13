@@ -27,6 +27,7 @@ import secrets
 import shutil
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -148,9 +149,9 @@ def _load_json(raw: bytes, key: str) -> dict[str, Any]:
     return value
 
 
-def load_attempts(store: Storage, prefix: str) -> dict[tuple[int, int], _Attempt]:
+def load_attempts(store: Storage, prefix: str, dispatch: str = DISPATCH) -> dict[tuple[int, int], _Attempt]:
     """Every attempt record of the run. A record that cannot be read is an error: it may carry budget that was spent."""
-    folder = f"{prefix}/{DISPATCH}"
+    folder = f"{prefix}/{dispatch}"
     found: dict[tuple[int, int], _Attempt] = {}
     for page in store.list_pages(folder):
         for item in page.items:
@@ -202,13 +203,18 @@ def placeholders_of(command: Sequence[str]) -> set[str]:
     return {m.group(1) for element in command for m in _TOKEN.finditer(element)}
 
 
-class _Runner:
+class _Runner(ABC):
+    """The batch runner every kind of review batch shares (S8 `batch-<n>`, the silver judge `silver-<n>`): the process,
+    ownership, budget, record and recovery machinery. A kind says which files are its batches, where its records go, how a
+    batch becomes a prompt, how an answer becomes a verdict file and which judges (`_tag`) have answered a batch."""
+
+    dispatch_dir: str = DISPATCH  # the folder of the call records under `review/<run_id>/`
+    batch_file: re.Pattern[str] = BATCH_FILE
+
     def __init__(
         self,
         store: Storage,
-        dsettings: DecisionSettings,
         ags: AgentSettings,
-        inputs: DecisionInputs,
         run_id: str,
         project_root: Path,
         now: Callable[[], datetime],
@@ -216,7 +222,6 @@ class _Runner:
     ) -> None:
         self.store, self.ags, self.run_id, self.now, self.cancel = store, ags, run_id, now, cancel
         self.prefix = review_prefix(run_id)
-        self.book = TagBook(inputs.concept_keywords(), dsettings.compare)
         self.project_root = project_root
         self.report = RunReport()
         self.exe: dict[str, str] = {}
@@ -239,9 +244,9 @@ class _Runner:
         # state of the dispatch; touched by the scheduling thread only (the attempts in the pool never write it)
         self.batches: dict[int, _Batch] = {}
         self.pending: list[int] = []
-        self.cross_family: list[
-            int
-        ] = []  # every batch of the run whose second judge (another family) is not run
+        self.answered_by: dict[int, set[str]] = defaultdict(
+            set
+        )  # batch -> `_tag` of every judge that answered it
         self.spent: dict[str, int] = defaultdict(int)
         self.failures: dict[tuple[int, str], int] = defaultdict(int)
         self.last_failure: dict[int, str] = {}
@@ -272,20 +277,18 @@ class _Runner:
             self.exe[p.name] = found
 
     def load(self) -> None:
-        batches = numbered(self.store, self.prefix, BATCH_FILE)
-        answered = set(numbered(self.store, self.prefix, VERDICT_FILE))
+        batches = numbered(self.store, self.prefix, self.batch_file)
+        self.answered_by.update(self._answered_tags())
         for n in sorted(batches):
             table = read_parquet(self.store, batches[n])
-            cross = any(table["cross_family_check"].to_pylist())
-            if cross:
-                self.cross_family.append(n)
-            if n in answered:
-                self.report.already_answered.append(n)
-                continue
+            self._seen(n, table)
             barred = frozenset(a for row in table["exclude_agents"].to_pylist() for a in row)
             self.batches[n] = _Batch(n, table, barred)
+            if self._complete(n):
+                self.report.already_answered.append(n)
+                continue
             self.pending.append(n)
-        attempts = load_attempts(self.store, self.prefix)
+        attempts = load_attempts(self.store, self.prefix, self.dispatch_dir)
         for (n, k), a in sorted(attempts.items()):
             assert a.started is not None
             self.next_k[n] = max(self.next_k[n], k)
@@ -299,6 +302,27 @@ class _Runner:
                 self.failures[(n, str(a.started["provider"]))] += 1
                 self.last_failure[n] = str(a.done["outcome"])
         self.report.spent = dict(self.spent)
+
+    @abstractmethod
+    def _tag(self, p: ProviderSettings) -> str:
+        """What names the verdict file of provider `p` for a batch."""
+
+    @abstractmethod
+    def _answered_tags(self) -> dict[int, set[str]]:
+        """Batch number -> the tags of the verdict files that exist now (the truth of "answered")."""
+
+    def _seen(self, n: int, table: pa.Table) -> None:
+        """A hook for a kind that records something of every batch of the run (answered or not)."""
+        return None
+
+    def _eligible(self, n: int) -> list[ProviderSettings]:
+        """The providers that may judge batch `n` (R-007: none whose agent or alias is in its `exclude_agents`)."""
+        barred = self.batches[n].barred
+        return [p for p in self.ags.providers if not (barred & p.barred_names())]
+
+    @abstractmethod
+    def _complete(self, n: int) -> bool:
+        """Whether batch `n` needs no further call."""
 
     def _recover(self, a: _Attempt) -> None:
         """An interrupted call: stop its recorded child if it still runs, then close the record. The call keeps counting
@@ -369,7 +393,7 @@ class _Runner:
 
     # ---- records -------------------------------------------------------------------------------------------------
     def _record_key(self, n: int, k: int, kind: str) -> str:
-        return f"{self.prefix}/{DISPATCH}/attempt-{n}-{k}-{kind}.json"
+        return f"{self.prefix}/{self.dispatch_dir}/attempt-{n}-{k}-{kind}.json"
 
     def _put_record(self, n: int, k: int, kind: str, body: Mapping[str, Any]) -> None:
         _put(
@@ -387,6 +411,7 @@ class _Runner:
             b.number not in self.inflight
             and b.number not in self.stuck
             and not (b.barred & p.barred_names())
+            and self._tag(p) not in self.answered_by[b.number]
             and self.failures[(b.number, p.name)] < p.retries + 1
             and self.spent[p.name] < p.call_budget
         )
@@ -417,9 +442,11 @@ class _Runner:
                         continue
                     self.running[p.name] -= 1
                     if outcome == ANSWERED:
-                        self.pending.remove(n)
-                        self.report.answered.append(n)
+                        self.answered_by[n].add(self._tag(p))
                         self.last_failure.pop(n, None)
+                        if self._complete(n):
+                            self.pending.remove(n)
+                            self.report.answered.append(n)
                     elif (
                         code != CANCELLED
                     ):  # a call the runner itself stopped is not a failed try of the provider
@@ -563,6 +590,83 @@ class _Runner:
             if created and not keep_job:  # a child that may still run keeps its working folder
                 shutil.rmtree(job, ignore_errors=True)
 
+    @abstractmethod
+    def _prompt(self, batch: _Batch, sheet: Path) -> str:
+        """The text the agent reads for one batch."""
+
+    @abstractmethod
+    def _judge(self, p: ProviderSettings, batch: _Batch, result: ChildResult) -> tuple[str, str]:
+        """(outcome, detail): `answered` once the provider's verdict file is written, else the code of what failed."""
+
+    # ---- report ----------------------------------------------------------------------------------------------------
+    def finish(self) -> RunReport:
+        report = self.report
+        for n in self.pending:
+            if not self._eligible(n):
+                report.not_run.setdefault(NO_ELIGIBLE_PROVIDER, []).append(n)
+                continue
+            allowed = [p for p in self._eligible(n) if self._tag(p) not in self.answered_by[n]]
+            if not allowed:
+                report.not_run.setdefault(NO_ELIGIBLE_PROVIDER, []).append(n)
+                continue
+            tried_out = [p for p in allowed if self.failures[(n, p.name)] >= p.retries + 1]
+            if n in self.stuck:
+                report.failed[n] = TEARDOWN_FAILED
+            elif len(tried_out) == len(allowed):
+                report.failed[n] = self.last_failure.get(n, FAILED_AFTER_RETRIES)
+            elif self.cancel.is_set():
+                report.not_run.setdefault(CANCELLED_RUN, []).append(n)
+            elif any(p.name in self.blocked for p in allowed):
+                report.not_run.setdefault(PROVIDER_STOPPED, []).append(n)
+            else:
+                report.not_run.setdefault(BUDGET_SPENT, []).append(n)
+        self._finish_note(report)
+        report.spent = dict(self.spent)
+        return report
+
+    def _finish_note(self, report: RunReport) -> None:
+        """A hook for a kind that adds a line to the report."""
+        return None
+
+
+class _S8Runner(_Runner):
+    """The S8 batches: `batch-<n>.parquet` answered by `verdicts-<n>.parquet`, one agent per batch (a provider that fails
+    hands the batch to the next eligible one)."""
+
+    def __init__(
+        self,
+        store: Storage,
+        dsettings: DecisionSettings,
+        ags: AgentSettings,
+        inputs: DecisionInputs,
+        run_id: str,
+        project_root: Path,
+        now: Callable[[], datetime],
+        cancel: threading.Event,
+    ) -> None:
+        super().__init__(store, ags, run_id, project_root, now, cancel)
+        self.book = TagBook(inputs.concept_keywords(), dsettings.compare)
+        self.cross_family: list[
+            int
+        ] = []  # every batch of the run whose second judge (another family) is not run
+
+    def _tag(self, p: ProviderSettings) -> str:
+        return ""  # one verdict file per batch, whoever wrote it
+
+    def _answered_tags(self) -> dict[int, set[str]]:
+        return {n: {""} for n in numbered(self.store, self.prefix, VERDICT_FILE)}
+
+    def _seen(self, n: int, table: pa.Table) -> None:
+        if any(table["cross_family_check"].to_pylist()):
+            self.cross_family.append(n)
+
+    def _complete(self, n: int) -> bool:
+        return bool(self.answered_by[n])
+
+    def _finish_note(self, report: RunReport) -> None:
+        if self.cross_family:
+            report.not_run[CROSS_FAMILY_CHECK_PENDING] = sorted(self.cross_family)
+
     def _prompt(self, batch: _Batch, sheet: Path) -> str:
         items = []
         for row in batch.table.to_pylist():
@@ -611,31 +715,6 @@ class _Runner:
         _put_table(self.store, key, table)  # written last: its existence answers the batch
         return ANSWERED, ""
 
-    # ---- report ----------------------------------------------------------------------------------------------------
-    def finish(self) -> RunReport:
-        report = self.report
-        for n in self.pending:
-            b = self.batches[n]
-            allowed = [p for p in self.ags.providers if not (b.barred & p.barred_names())]
-            if not allowed:
-                report.not_run.setdefault(NO_ELIGIBLE_PROVIDER, []).append(n)
-                continue
-            tried_out = [p for p in allowed if self.failures[(n, p.name)] >= p.retries + 1]
-            if n in self.stuck:
-                report.failed[n] = TEARDOWN_FAILED
-            elif len(tried_out) == len(allowed):
-                report.failed[n] = self.last_failure.get(n, FAILED_AFTER_RETRIES)
-            elif self.cancel.is_set():
-                report.not_run.setdefault(CANCELLED_RUN, []).append(n)
-            elif any(p.name in self.blocked for p in allowed):
-                report.not_run.setdefault(PROVIDER_STOPPED, []).append(n)
-            else:
-                report.not_run.setdefault(BUDGET_SPENT, []).append(n)
-        if self.cross_family:
-            report.not_run[CROSS_FAMILY_CHECK_PENDING] = sorted(self.cross_family)
-        report.spent = dict(self.spent)
-        return report
-
 
 def run_review(
     store: Storage,
@@ -650,7 +729,7 @@ def run_review(
 ) -> RunReport:
     """Send every batch of the run that has no verdicts to the configured agent CLIs and write their verdict files.
     `cancel` (set by the caller, for example on Ctrl-C) stops every running child and leaves the rest as not run."""
-    runner = _Runner(
+    runner = _S8Runner(
         store, dsettings, ags, inputs, run_id, project_root, now or _now, cancel or threading.Event()
     )
     runner.resolve_executables()

@@ -6,7 +6,11 @@ resumed or skipped for lack of structure; a refusal prints its message and exits
 every gold folder to a new Parquet pin file, for `ground_truth.split.pinned` once gold grows.
 
 `python -m curation.ground_truth silver --profile P --project-root R --run-id ID --scenario SID [--plan-only]`
-(T-022a piece 2): the teacher's silver labels and gold check; see `silver_cli.py`."""
+(T-022a piece 2): the teacher's silver labels and gold check; see `silver_cli.py`.
+
+`python -m curation.ground_truth silver-judge --profile P --project-root R --run-id SILVER_RUN [--plan-only]` and
+`silver-import` (T-022c): agent CLIs judge the silver disagreement sheets and their judgments become agent labels; see
+`silver_judge_cli.py`."""
 
 from __future__ import annotations
 
@@ -53,6 +57,21 @@ def main(argv: list[str] | None = None) -> int:
     silver.add_argument(
         "--plan-only", action="store_true", help="print the images and calls the run would use; call nothing"
     )
+    for name, text in (
+        (
+            "silver-judge",
+            "give each silver disagreement sheet to the agent CLIs of review.agents.providers (T-022c)",
+        ),
+        ("silver-import", "turn the judgments of a silver run into agent labels (T-022c)"),
+    ):
+        judge = sub.add_parser(name, help=text)
+        judge.add_argument("--profile", required=True, type=Path, help="profile file (extends allowed)")
+        judge.add_argument("--project-root", required=True, type=Path)
+        judge.add_argument("--run-id", required=True, help="the id of the finished silver run")
+        if name == "silver-judge":
+            judge.add_argument(
+                "--plan-only", action="store_true", help="print the sheets and calls; start nothing"
+            )
     args = parser.parse_args(argv)
     if args.command == "pin-split":
         return _pin_split(args.profile, args.project_root.resolve(), args.out)
@@ -60,6 +79,14 @@ def main(argv: list[str] | None = None) -> int:
         from .silver_cli import run_silver_command
 
         return run_silver_command(args.profile, args.project_root, args.run_id, args.scenario, args.plan_only)
+    if args.command == "silver-judge":
+        from .silver_judge_cli import run_judge_command
+
+        return run_judge_command(args.profile, args.project_root, args.run_id, args.plan_only)
+    if args.command == "silver-import":
+        from .silver_judge_cli import run_import_command
+
+        return run_import_command(args.profile, args.project_root, args.run_id)
     try:
         config = load_profile(args.profile, project_root=args.project_root)
         settings = GroundTruthSettings.from_config(config)
