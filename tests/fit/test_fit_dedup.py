@@ -249,7 +249,9 @@ def test_the_cap_is_the_largest_legitimate_dev_group_and_the_test_split_confirms
     assert r.status == FITTED and r.values == {CLUSTER: 7}
     assert r.counts["dev_group_sizes"] == {"2": 20, "4": 6, "7": 1}
     assert [(m.split, m.k, m.n) for m in r.metrics] == [("dev", 27, 27), ("test", 28, 28)]
-    assert any("lower bound" in n for n in r.notes)  # the one-sentence limit of the evidence
+    assert any(
+        "lower bound" in n and "tightest guard" in n and "keeps all its images" in n for n in r.notes
+    )  # P3-a: what a lower cap is, and why it is safe under R-001
 
 
 def test_a_larger_dev_group_raises_the_cap_never_lowers_it() -> None:
@@ -317,7 +319,7 @@ def test_the_medoid_cut_is_the_smallest_dev_member_cosine_and_keeps_every_dev_me
     r = fit_medoid_cut(d, s, fit_near(d, s, INFO), INFO)
     assert r.status == FITTED and r.values == {MEDOID: 0.9125}
     assert [(m.split, m.k, m.n) for m in r.metrics] == [("dev", 18, 18), ("test", 18, 18)]
-    assert any("lower bound" in n for n in r.notes)
+    assert any("outside the group" in n and "no label bounds" in n for n in r.notes)  # the stated limit
 
 
 def test_test_members_below_the_dev_cut_leave_it_unconfirmed_and_the_profile_sets_the_target() -> None:

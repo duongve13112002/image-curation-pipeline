@@ -206,8 +206,10 @@ def legitimate_groups(
 ) -> tuple[DupGroup, ...]:
     """The legitimate near-duplicate groups of the chaining-guard fits: construction groups that share a content are
     one group (S4 merges contents, so the same original in two scenarios is one node); a group needs two contents.
-    `cosines` maps a group's contents to their cosine to the group's approximate medoid (members it leaves out have no
-    usable descriptor); None means no descriptor source was given and every member is without one."""
+    `cosines` maps a group's contents to each member's smallest cosine to another member (members it leaves out have no
+    usable descriptor); None means no descriptor source was given and every member is without one. The groups must
+    already be checked to sit on one split side (`dup_data`'s pair loop raises on a group across sides, and merging by a
+    shared content keeps a merged group on that side), so the side is read from the first member."""
     parent: dict[str, str] = {}
 
     def find(v: str) -> str:
@@ -230,13 +232,8 @@ def legitimate_groups(
         members = tuple(sorted(members_unsorted))
         if len(members) < 2:
             continue
-        sides = {content_split[m] for m in members}
-        if len(sides) != 1:
-            raise FitInputError(
-                f"near-duplicate group members {members[0]} and others are on different split sides"
-            )
         got = cosines(members) if cosines is not None else {}
-        out.append(DupGroup(sides.pop(), members, tuple(got.get(m) for m in members)))
+        out.append(DupGroup(content_split[members[0]], members, tuple(got.get(m) for m in members)))
     return tuple(sorted(out, key=lambda g: g.members))
 
 
@@ -244,8 +241,8 @@ def dup_data(
     scenarios: Sequence[ScenarioRows], audit: Iterable[Row], cosines: GroupCosines | None = None
 ) -> DupData:
     """True pairs from `near_dup_group`s of `near_duplicates` scenarios; every audit pair judged against them. The
-    legitimate groups and their member-to-medoid cosines (`cosines`, see `legitimate_groups`) feed the two chaining-guard
-    fits."""
+    legitimate groups and each member's smallest cosine to another member (`cosines`, see `legitimate_groups`) feed the
+    two chaining-guard fits."""
     content_split = content_splits(scenarios)
     groups: dict[tuple[str, str], set[str]] = defaultdict(set)
     for sc in scenarios:

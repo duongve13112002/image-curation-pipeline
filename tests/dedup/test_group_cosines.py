@@ -15,8 +15,12 @@ import pytest
 
 from curation.dedup import DedupStale, run_dedup
 from curation.dedup import groups as groups_module
+from curation.dedup.centering import center_normalise
 from curation.dedup.groups import group_cosine_reader
+from curation.dedup.run import key_of
+from curation.dedup.tables import CENTER_STAGE, CENTERING_FILE
 from curation.storage import Storage
+from curation.storage.keys import shard_id_for
 from dd_helpers import MemoryInputs, corpus_with_groups, fresh_store, make_raw, settings_of
 
 Items = list[tuple[str, np.ndarray, np.ndarray | None, int]]
@@ -33,15 +37,35 @@ def committed_world(
     return store, settings
 
 
-def test_a_near_pair_answers_one_cosine_per_member_and_one_is_the_medoid(
+def test_a_near_pair_answers_the_cosine_between_its_two_members_for_both(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store, settings = committed_world(root, monkeypatch)
     read = group_cosine_reader(store, settings)
     got = read(["sha256:g0a", "sha256:g0b"])
     assert set(got) == {"sha256:g0a", "sha256:g0b"}
-    assert max(got.values()) == pytest.approx(1.0, abs=1e-5)  # a member is its own medoid
-    assert all(-1.0 - 1e-5 <= c <= 1.0 + 1e-5 for c in got.values())
+    assert got["sha256:g0a"] == pytest.approx(got["sha256:g0b"], abs=1e-6)  # one pair: one cosine, both ways
+    assert -1.0 <= got["sha256:g0a"] < 1.0 - 1e-6  # not the member's cosine to itself
+
+
+def test_each_member_gets_its_smallest_cosine_to_another_member_on_the_committed_centering(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    items = corpus_with_groups()[0]
+    store, settings = committed_world(root, monkeypatch, items)
+    state = store.read_state(CENTER_STAGE, shard_id_for(CENTER_STAGE, "corpus"))
+    assert state is not None
+    mean = np.array(
+        store.read_table(state, key_of(state, CENTERING_FILE)).to_pylist()[0]["mean"], dtype=np.float32
+    )
+    ids = ["sha256:g0a", "sha256:g0b", "sha256:g1a", "sha256:g1b"]
+    raw = {i[0]: i[2] for i in items if i[2] is not None}
+    centred = {
+        c: center_normalise(np.asarray([raw[c]], dtype=np.float16), mean)[0] for c in ids
+    }  # independent of the reader: the committed mean, float16 storage, float32 centring
+    expected = {c: min(float(centred[c] @ centred[o]) for o in ids if o != c) for c in ids}
+    got = group_cosine_reader(store, settings)(ids)
+    assert got == pytest.approx(expected, abs=1e-5)
 
 
 def test_a_member_without_a_descriptor_or_outside_the_corpus_is_left_out(

@@ -18,6 +18,7 @@ from curation.fit import FitError
 from curation.fit import overlay as fit_overlay
 from curation.fit import run as fit_run
 from curation.fit.__main__ import main
+from curation.fit.dedup import DupGroup
 from curation.fit.evidence import REPORT_JSON, REPORT_MD, clear_owned, report_dir, write_report
 from curation.fit.inputs import FitInputs
 from curation.fit.overlay import MARKER, write_overlay
@@ -124,6 +125,35 @@ def test_a_rerun_on_the_same_bytes_resumes_and_a_change_recomputes(project: Path
             "dedup",
             "health",
         ]  # only the experiment whose data changed is recomputed
+    finally:
+        store.close("run-1")
+
+
+def test_the_dedup_rule_revision_never_goes_back_below_the_guard_fits() -> None:
+    # revision 2 = the two chaining-guard values are fitted from the legitimate groups (T-022b): a shard committed by
+    # the sentinel-only rule (1) must never resume as if it held them
+    assert fit_run.RULE_REVISIONS["dedup"] >= 2
+
+
+def test_a_changed_group_member_or_cosine_recomputes_the_dedup_shard_and_nothing_else(project: Path) -> None:
+    def with_groups(cosine: float, member: str = "m1") -> FitInputs:
+        base = world()
+        assert base.dup is not None
+        groups = (
+            DupGroup("dev", ("a", member), (cosine, 0.9)),
+            DupGroup("test", ("c", "d"), (0.9, 0.9)),
+        )
+        return replace(base, dup=replace(base.dup, groups=groups))
+
+    store = fit_open_store(project)
+    try:
+        run_experiments(store, fit_settings(), with_groups(0.95))
+        _, same = run_experiments(store, fit_settings(), with_groups(0.95))
+        assert sorted(same) == ["dedup", "health", "technical"]
+        _, other_cosine = run_experiments(store, fit_settings(), with_groups(0.96))
+        assert sorted(other_cosine) == ["health", "technical"]  # only the dedup experiment read the cosines
+        _, other_member = run_experiments(store, fit_settings(), with_groups(0.96, member="m2"))
+        assert sorted(other_member) == ["health", "technical"]
     finally:
         store.close("run-1")
 

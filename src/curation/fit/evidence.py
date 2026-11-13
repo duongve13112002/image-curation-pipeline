@@ -182,9 +182,11 @@ def render_markdown(
         "- Unlabelled audit pairs count as false merges (conservative); pairs across split sides or with a content "
         "the key does not name are excluded and counted.",
         "- Class sizes are small: read each interval before trusting a value outside the dev machine.",
-        "- `dedup.max_cluster_size` and `dedup.medoid_cosine_min` come from legitimate construction groups only: each is "
-        "a lower bound (the largest group and the smallest member-to-medoid cosine seen on dev), the most conservative "
-        "the data allows; a real crawl with larger groups has them dissolved into singletons, never deleted (R-001).",
+        "- `dedup.max_cluster_size` and `dedup.medoid_cosine_min` come from legitimate construction groups only. The cap "
+        "is a lower bound (the largest group on dev): the tightest guard the data allows, safe under R-001 only because "
+        "a dissolved component keeps all its images as singletons. The cut is the smallest cosine between two members of "
+        "one legitimate group: it keeps every member while the medoid of a suspect component is a member of its group; "
+        "a component chained to strangers can have its medoid outside the group, and gold cannot bound that case.",
     ]
     if isinstance(silver, Mapping):
         out += [

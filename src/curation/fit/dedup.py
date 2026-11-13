@@ -15,12 +15,17 @@ content no key row names, is excluded and counted.
   loosest (most true pairs covered, then fewest contents to review).
 - `dedup.max_cluster_size` and `dedup.medoid_cosine_min` (T-022b): fitted from the legitimate groups, the contents that
   share a `near_dup_group` (groups of different `near_duplicates` scenarios that share a content are one group, as S4
-  merges contents). The cap is the largest legitimate group on dev, so no legitimate dev group is dissolved; the
-  medoid cut is the smallest member-to-medoid cosine of the dev groups (the medoid is the S4 approximate medoid of the
-  group, from the same centred SSCD descriptors), so no legitimate dev member is split off. Gold labels legitimate
-  groups only, no chained component: both values are lower bounds of the cap and the cut (the most conservative the
-  data allows, R-001), and the evidence says so. A key the data cannot fit (no group, too few groups, no descriptor)
-  stays a sentinel with the counts.
+  merges contents). The guard (`dedup/clusters.py:72-99`) runs only on a near-edge component larger than the cap, i.e.
+  one chained to something beyond a legitimate group, and keeps a member whose cosine to the component's approximate
+  medoid (always a member of the component, whichever the component's centroid favours) is at least the cut. The cap is
+  the largest legitimate group on dev: a legitimate group alone is never suspect. The cut is the smallest cosine
+  between two members of one legitimate dev group (the worst case of the medoid being any member of the group), so no
+  legitimate dev member is split off while the component's medoid is a member of its group. Remaining limit, stated in
+  the evidence: a component chained to strangers can have its medoid outside the group, and gold labels legitimate
+  groups only, so no label bounds that case; both values are measured on legitimate groups, the cap is a lower bound
+  (the tightest guard the data allows: more components become suspect, safe under R-001 only because a dissolved
+  component keeps all its images as singletons) and the cut keeps at least every legitimate member of a group-medoid
+  component. A key the data cannot fit (no group, too few groups, no descriptor) stays a sentinel with the counts.
 
 All four fits are confirmed on the `test` split by `fit.confirm`: the two guard values against `decision.recall_target`
 (the share of test groups kept whole, the share of test members kept).
@@ -71,12 +76,13 @@ class DupPair:
 @dataclass(frozen=True)
 class DupGroup:
     """One legitimate near-duplicate group: the contents of a `near_dup_group` (merged across scenarios that share a
-    content), its split, and each member's cosine to the group's approximate medoid (centred SSCD descriptors, the
-    S4 guard's own computation); None for a member without a usable descriptor."""
+    content), its split, and each member's smallest cosine to any other member of the group (centred SSCD descriptors,
+    the S4 guard's own `_cosine_to`: the worst case when the component's medoid is a member of the group); None for a
+    member without a usable descriptor."""
 
     split: str
     members: tuple[str, ...]  # sorted content ids, at least two
-    cosines: tuple[float | None, ...]  # aligned with `members`
+    cosines: tuple[float | None, ...]  # aligned with `members`: the smallest cosine to another member
 
 
 @dataclass(frozen=True)
@@ -383,9 +389,15 @@ def _components(pairs: Sequence[DupPair], h: int, c: float) -> int:
 
 
 # ---- chaining guard values: from the legitimate groups -----------------------------------------------------------
-LOWER_BOUND_NOTE = (
-    "Gold labels legitimate groups only, so this value is a lower bound taken from them (the most conservative the "
-    "data allows, R-001: never split a legitimate group); no labelled chained component bounds it from above."
+CAP_NOTE = (
+    "Gold labels legitimate groups only, so this cap is a lower bound taken from them: the tightest guard the data "
+    "allows (more components become suspect), safe under R-001 only because a dissolved component keeps all its images "
+    "as singletons; no labelled chained component bounds it from above."
+)
+CUT_NOTE = (
+    "The cut is the smallest cosine between two members of one legitimate dev group: it keeps every member while the "
+    "component's medoid is a member of its group. A component chained to strangers can have its medoid outside the "
+    "group, and gold labels legitimate groups only, so no label bounds that case."
 )
 
 
@@ -411,7 +423,7 @@ def _histogram(sizes: Sequence[int]) -> dict[str, int]:
 def fit_cluster_cap(
     data: DupData, settings: FitSettings, near: FitResult, info: Mapping[str, Any]
 ) -> FitResult:
-    """`dedup.max_cluster_size`: the largest legitimate group on dev (no legitimate dev group is dissolved)."""
+    """`dedup.max_cluster_size`: the largest legitimate group on dev (a legitimate group alone is never suspect)."""
     by = _by_split(data)
     sizes = {s: [len(g.members) for g in by[s]] for s in by}
     base: dict[str, Any] = {
@@ -447,7 +459,7 @@ def fit_cluster_cap(
         f"max_cluster_size {cap}: legitimate groups kept whole dev {kept[DEV]}/{len(sizes[DEV])}, test "
         f"{kept[TEST]}/{len(sizes[TEST])}; {_seen(data, near)}"
     )
-    shared = {**base, "metrics": metrics, "notes": (LOWER_BOUND_NOTE,)}
+    shared = {**base, "metrics": metrics, "notes": (CAP_NOTE,)}
     if not confirmed:
         return FitResult(
             CLUSTER,
@@ -462,8 +474,10 @@ def fit_cluster_cap(
 def fit_medoid_cut(
     data: DupData, settings: FitSettings, near: FitResult, info: Mapping[str, Any]
 ) -> FitResult:
-    """`dedup.medoid_cosine_min`: the smallest member-to-medoid cosine of the dev groups (no legitimate dev member is
-    split off; S4 keeps a member whose cosine is at least the value)."""
+    """`dedup.medoid_cosine_min`: the smallest cosine between two members of one legitimate dev group, so S4 (which keeps
+    a member whose cosine to the component's medoid is at least the value) splits off no legitimate dev member while
+    the medoid is a member of its group. The medoid of a component chained to strangers can lie outside the group:
+    not bounded by gold (`CUT_NOTE`)."""
     by = _by_split(data)
     cos = {s: [c for g in by[s] for c in g.cosines if c is not None] for s in by}
     with_cos = {s: sum(1 for g in by[s] if sum(c is not None for c in g.cosines) >= 2) for s in by}
@@ -471,7 +485,7 @@ def fit_medoid_cut(
         "target": {
             "recall_target": settings.recall_target,
             "confirm": settings.confirm,
-            "unit": "member of a legitimate near-duplicate group (cosine to the group's approximate medoid)",
+            "unit": "member of a legitimate near-duplicate group (its smallest cosine to another member)",
         },
         "counts": {
             "dev_groups_with_descriptors": with_cos[DEV],
@@ -508,7 +522,7 @@ def fit_medoid_cut(
         f"medoid_cosine_min {cut:.9g}: legitimate members kept dev {kept[DEV]}/{len(cos[DEV])}, test "
         f"{kept[TEST]}/{len(cos[TEST])}; {_seen(data, near)}"
     )
-    shared = {**base, "metrics": metrics, "notes": (LOWER_BOUND_NOTE,)}
+    shared = {**base, "metrics": metrics, "notes": (CUT_NOTE,)}
     if not confirmed:
         return FitResult(
             MEDOID,
