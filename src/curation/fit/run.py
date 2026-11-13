@@ -50,10 +50,11 @@ FORMAT_VERSION = (
 # another rule). An experiment with no entry is refused, so a new one declares its first revision.
 # History: soft.* 2 = exclusive watermark bands, per-split recall guards for every reject flag, NSFW label-share intervals
 # (T-022a piece 2 fix 1; the blur and compression fits share the per-split guard helper and its message).
+# dedup 2 = the two chaining-guard values are fitted from the legitimate groups (T-022b), no longer sentinels.
 RULE_REVISIONS: dict[str, int] = {
     "technical": 1,
     "health": 1,
-    "dedup": 1,
+    "dedup": 2,
     "soft.blur": 2,
     "soft.compression": 2,
     "soft.watermark": 2,

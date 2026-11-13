@@ -13,14 +13,27 @@ content no key row names, is excluded and counted.
   the near region covers at least `decision.recall_target` of the true pairs on dev while the number of contents in a
   possible pair that is not near stays within `decision.review_budget_fraction` of the dev contents; among those, the
   loosest (most true pairs covered, then fewest contents to review).
-- `dedup.max_cluster_size` and `dedup.medoid_cosine_min` stay sentinels: construction makes small groups, so no chained
-  component exists to fit a cap against; the evidence reports the sizes seen.
+- `dedup.max_cluster_size` and `dedup.medoid_cosine_min` (T-022b): fitted from the legitimate groups, the contents that
+  share a `near_dup_group` (groups of different `near_duplicates` scenarios that share a content are one group, as S4
+  merges contents). The guard (`dedup/clusters.py:72-99`) runs only on a near-edge component larger than the cap, i.e.
+  one chained to something beyond a legitimate group, and keeps a member whose cosine to the component's approximate
+  medoid (always a member of the component, whichever the component's centroid favours) is at least the cut. The cap is
+  the largest legitimate group on dev: a legitimate group alone is never suspect. The cut is the smallest cosine
+  between two members of one legitimate dev group (the worst case of the medoid being any member of the group), so no
+  legitimate dev member is split off while the component's medoid is a member of its group. Remaining limit, stated in
+  the evidence: a component chained to strangers can have its medoid outside the group, and gold labels legitimate
+  groups only, so no label bounds that case; both values are measured on legitimate groups, the cap is a lower bound
+  (the tightest guard the data allows: more components become suspect, safe under R-001 only because a dissolved
+  component keeps all its images as singletons) and the cut keeps at least every legitimate member of a group-medoid
+  component. A key the data cannot fit (no group, too few groups, no descriptor) stays a sentinel with the counts.
 
-Both fits are confirmed on the `test` split by `fit.confirm`.
+All four fits are confirmed on the `test` split by `fit.confirm`: the two guard values against `decision.recall_target`
+(the share of test groups kept whole, the share of test members kept).
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -61,6 +74,18 @@ class DupPair:
 
 
 @dataclass(frozen=True)
+class DupGroup:
+    """One legitimate near-duplicate group: the contents of a `near_dup_group` (merged across scenarios that share a
+    content), its split, and each member's smallest cosine to any other member of the group (centred SSCD descriptors,
+    the S4 guard's own `_cosine_to`: the worst case when the component's medoid is a member of the group); None for a
+    member without a usable descriptor."""
+
+    split: str
+    members: tuple[str, ...]  # sorted content ids, at least two
+    cosines: tuple[float | None, ...]  # aligned with `members`: the smallest cosine to another member
+
+
+@dataclass(frozen=True)
 class DupData:
     """The audit pairs in scope, and the denominators the fit needs that the audit cannot give."""
 
@@ -69,6 +94,7 @@ class DupData:
     contents: Mapping[str, int]  # split -> distinct contents named by the key
     excluded: Mapping[str, int]  # {"cross_split": n, "unlabelled_content": n}
     largest_group: int  # contents of the largest construction group
+    groups: tuple[DupGroup, ...] = ()  # the legitimate groups, for the two chaining-guard values
 
 
 @dataclass(frozen=True)
@@ -362,33 +388,171 @@ def _components(pairs: Sequence[DupPair], h: int, c: float) -> int:
     return max(sizes.values(), default=0)
 
 
-def not_fitted_guard(data: DupData, near: FitResult, info: Mapping[str, Any]) -> list[FitResult]:
-    """`max_cluster_size` and `medoid_cosine_min` stay sentinels; the reason carries the sizes the data shows."""
-    if near.adopted:
-        largest = _components(data.pairs, int(near.values[KEY_NEAR_H]), float(near.values[KEY_NEAR_C]))
-        seen = (
-            f"largest near-edge component at the fitted near_dup bounds: {largest} contents; largest construction "
-            f"group: {data.largest_group} contents"
-        )
-    else:
-        seen = f"dedup.near_dup is not adopted (status {near.status}), so no component size is measured"
-    out: list[FitResult] = []
-    for name in (CLUSTER, MEDOID):
-        out.append(
-            not_run(
-                name,
-                "the data cannot support this value: construction makes small groups, so gold has no labelled chained "
-                f"cluster to fit a cap or a medoid cut against ({seen}); the sentinel stays",
-                data=info,
-            )
-        )
+# ---- chaining guard values: from the legitimate groups -----------------------------------------------------------
+CAP_NOTE = (
+    "Gold labels legitimate groups only, so this cap is a lower bound taken from them: the tightest guard the data "
+    "allows (more components become suspect), safe under R-001 only because a dissolved component keeps all its images "
+    "as singletons; no labelled chained component bounds it from above."
+)
+CUT_NOTE = (
+    "The cut is the smallest cosine between two members of one legitimate dev group: it keeps every member while the "
+    "component's medoid is a member of its group. A component chained to strangers can have its medoid outside the "
+    "group, and gold labels legitimate groups only, so no label bounds that case."
+)
+
+
+def _seen(data: DupData, near: FitResult) -> str:
+    """What the audit pairs show next to the groups: the largest near-edge component at the fitted near bounds."""
+    if not near.adopted:
+        return f"dedup.near_dup is not adopted (status {near.status}), so no component size is measured"
+    largest = _components(data.pairs, int(near.values[KEY_NEAR_H]), float(near.values[KEY_NEAR_C]))
+    return f"largest near-edge component at the fitted near_dup bounds: {largest} contents"
+
+
+def _by_split(data: DupData) -> dict[str, list[DupGroup]]:
+    return {s: [g for g in data.groups if g.split == s] for s in (DEV, TEST)}
+
+
+def _histogram(sizes: Sequence[int]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for size in sorted(sizes):
+        out[str(size)] = out.get(str(size), 0) + 1
     return out
+
+
+def fit_cluster_cap(
+    data: DupData, settings: FitSettings, near: FitResult, info: Mapping[str, Any]
+) -> FitResult:
+    """`dedup.max_cluster_size`: the largest legitimate group on dev (a legitimate group alone is never suspect)."""
+    by = _by_split(data)
+    sizes = {s: [len(g.members) for g in by[s]] for s in by}
+    base: dict[str, Any] = {
+        "target": {
+            "recall_target": settings.recall_target,
+            "confirm": settings.confirm,
+            "unit": "legitimate near-duplicate group (contents sharing a near_dup_group)",
+        },
+        "counts": {
+            "dev_groups": len(by[DEV]),
+            "test_groups": len(by[TEST]),
+            "dev_group_sizes": _histogram(sizes[DEV]),
+            "test_group_sizes": _histogram(sizes[TEST]),
+            "minimum_groups_per_split": settings.min_items_per_class,
+            "largest_construction_group": data.largest_group,
+        },
+        "data": info,
+    }
+    if min(len(by[DEV]), len(by[TEST])) < settings.min_items_per_class:
+        return not_run(
+            CLUSTER,
+            f"too few labelled near-duplicate groups: dev {len(by[DEV])}, test {len(by[TEST])}, minimum "
+            f"ground_truth.min_items_per_class {settings.min_items_per_class}; the sentinel stays "
+            f"({_seen(data, near)})",
+            **base,
+        )
+    cap = max(sizes[DEV])
+    method, conf = settings.interval_method, settings.confidence
+    kept = {s: sum(1 for z in sizes[s] if z <= cap) for s in sizes}
+    metrics = tuple(metric("groups_kept_whole", s, kept[s], len(sizes[s]), method, conf) for s in (DEV, TEST))
+    confirmed = meets(kept[TEST], len(sizes[TEST]), settings.recall_target, settings.confirm, method, conf)
+    detail = (
+        f"max_cluster_size {cap}: legitimate groups kept whole dev {kept[DEV]}/{len(sizes[DEV])}, test "
+        f"{kept[TEST]}/{len(sizes[TEST])}; {_seen(data, near)}"
+    )
+    shared = {**base, "metrics": metrics, "notes": (CAP_NOTE,)}
+    if not confirmed:
+        return FitResult(
+            CLUSTER,
+            UNCONFIRMED,
+            f"the test split does not confirm the dev cap (rule {settings.confirm}, target "
+            f"{settings.recall_target}); {detail}",
+            **shared,
+        )
+    return FitResult(CLUSTER, FITTED, detail, values={CLUSTER: cap}, **shared)
+
+
+def fit_medoid_cut(
+    data: DupData, settings: FitSettings, near: FitResult, info: Mapping[str, Any]
+) -> FitResult:
+    """`dedup.medoid_cosine_min`: the smallest cosine between two members of one legitimate dev group, so S4 (which keeps
+    a member whose cosine to the component's medoid is at least the value) splits off no legitimate dev member while
+    the medoid is a member of its group. The medoid of a component chained to strangers can lie outside the group:
+    not bounded by gold (`CUT_NOTE`)."""
+    by = _by_split(data)
+    cos = {s: [c for g in by[s] for c in g.cosines if c is not None] for s in by}
+    with_cos = {s: sum(1 for g in by[s] if sum(c is not None for c in g.cosines) >= 2) for s in by}
+    base: dict[str, Any] = {
+        "target": {
+            "recall_target": settings.recall_target,
+            "confirm": settings.confirm,
+            "unit": "member of a legitimate near-duplicate group (its smallest cosine to another member)",
+        },
+        "counts": {
+            "dev_groups_with_descriptors": with_cos[DEV],
+            "test_groups_with_descriptors": with_cos[TEST],
+            "dev_members": len(cos[DEV]),
+            "test_members": len(cos[TEST]),
+            "members_without_descriptor": sum(1 for g in data.groups for c in g.cosines if c is None),
+            "minimum_groups_per_split": settings.min_items_per_class,
+        },
+        "data": info,
+    }
+    if any(not math.isfinite(c) for s in cos for c in cos[s]):
+        return not_run(
+            MEDOID,
+            "a member cosine is not finite (a corrupt descriptor reached the fit); the sentinel stays",
+            **base,
+        )
+    if min(with_cos.values()) < settings.min_items_per_class:
+        return not_run(
+            MEDOID,
+            f"too few legitimate groups with at least two usable descriptors: dev {with_cos[DEV]}, test "
+            f"{with_cos[TEST]}, minimum ground_truth.min_items_per_class {settings.min_items_per_class}; the "
+            f"sentinel stays ({_seen(data, near)})",
+            **base,
+        )
+    cut = min(
+        1.0, max(-1.0, min(cos[DEV]))
+    )  # a cosine rounds to at most 1; the profile key is a cosine in [-1, 1]
+    method, conf = settings.interval_method, settings.confidence
+    kept = {s: sum(1 for c in cos[s] if c >= cut) for s in cos}
+    metrics = tuple(metric("members_kept", s, kept[s], len(cos[s]), method, conf) for s in (DEV, TEST))
+    confirmed = meets(kept[TEST], len(cos[TEST]), settings.recall_target, settings.confirm, method, conf)
+    detail = (
+        f"medoid_cosine_min {cut:.9g}: legitimate members kept dev {kept[DEV]}/{len(cos[DEV])}, test "
+        f"{kept[TEST]}/{len(cos[TEST])}; {_seen(data, near)}"
+    )
+    shared = {**base, "metrics": metrics, "notes": (CUT_NOTE,)}
+    if not confirmed:
+        return FitResult(
+            MEDOID,
+            UNCONFIRMED,
+            f"the test split does not confirm the dev cut (rule {settings.confirm}, target "
+            f"{settings.recall_target}); {detail}",
+            **shared,
+        )
+    return FitResult(MEDOID, FITTED, detail, values={MEDOID: cut}, **shared)
 
 
 def fit_dedup(data: DupData, settings: FitSettings, info: Mapping[str, Any]) -> list[FitResult]:
     near = fit_near(data, settings, info)
     band = fit_band(data, settings, near, info)
-    return [near, band, *not_fitted_guard(data, near, info)]
+    return [
+        near,
+        band,
+        fit_cluster_cap(data, settings, near, info),
+        fit_medoid_cut(data, settings, near, info),
+    ]
 
 
-__all__ = ["DupData", "DupPair", "Metric", "fit_band", "fit_dedup", "fit_near", "not_fitted_guard"]
+__all__ = [
+    "DupData",
+    "DupGroup",
+    "DupPair",
+    "Metric",
+    "fit_band",
+    "fit_cluster_cap",
+    "fit_dedup",
+    "fit_medoid_cut",
+    "fit_near",
+]
