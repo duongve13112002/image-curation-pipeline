@@ -8,6 +8,8 @@ import pytest
 from hypothesis import HealthCheck, settings
 from tracked_copy import copy_tracked
 
+from curation.fit.overlay import MARKER
+
 settings.register_profile(
     "ci",
     derandomize=True,
@@ -35,6 +37,19 @@ def configs(project: Path) -> Path:
     # `evidence`: the committed evidence an overlay cites must exist beside the profile
     copy_tracked(REPO, project, ("configs", "contracts/schemas", "evidence"))
     return project / "configs"
+
+
+@pytest.fixture
+def unfitted(configs: Path) -> Path:
+    """`configs` with the copied dev-fitted file reduced to its hand-written header (the region below MARKER, which the fit
+    mode writes, is removed). A test about the `fitted` block or about the case where no fit has run builds its own block
+    from this, so it holds with or without real fitted values in the repository (the live file is never written)."""
+    overlay = configs / "curation.dev.fitted.yaml"
+    header = overlay.read_text(encoding="utf-8").split(MARKER, 1)[0]
+    assert "\nfitted:" not in header, "the hand-written header must not carry a fitted block"
+    with open(overlay, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(header.rstrip("\n") + "\n\n" + MARKER + "\n")  # the file as it was before any fit ran
+    return configs
 
 
 @pytest.fixture

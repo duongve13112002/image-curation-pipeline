@@ -348,6 +348,8 @@ def test_a_bad_fitted_block_is_refused(
     assert needle in refusal(project, fitted_profile(configs, **kwargs))
 
 
-def test_a_fitted_block_needs_every_field(project: Path, configs: Path) -> None:
-    path = local(configs, "fitted: {origin: dev, keys: [filters.min_side.start]}\n", name="partial.yaml")
+def test_a_fitted_block_needs_every_field(project: Path, unfitted: Path) -> None:
+    # `unfitted`: the parent carries no block, so the child's `fitted` is the whole block; on the live file (after a real fit)
+    # the child would inherit `evidence` and the record cross-check would answer instead of the schema
+    path = local(unfitted, "fitted: {origin: dev, keys: [filters.min_side.start]}\n", name="partial.yaml")
     assert "missing key 'evidence'" in refusal(project, path)
