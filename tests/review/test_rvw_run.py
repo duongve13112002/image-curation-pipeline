@@ -19,6 +19,7 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
+from cli_double import recorded
 from hypothesis import given
 from hypothesis import strategies as st
 from process_doubles import Stubborn
@@ -144,7 +145,7 @@ def go(
 
 
 def called(log: Path) -> list[str]:
-    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return recorded(log)
 
 
 def silver(path: str, who: str) -> dict[str, Any]:
@@ -306,8 +307,12 @@ def test_the_profile_order_is_the_priority(root: Path) -> None:
 def test_two_providers_run_at_the_same_time(root: Path) -> None:
     store, w = prepared(root)  # two batches: each provider starts with one of them
     log = root / "c.log"
-    report = go(store, w, root, {"A": provider("A", "ok", log), "B": provider("B", "ok", log)})
-    assert sorted(called(log)) == ["A 1", "B 2"] and sorted(report.answered) == [1, 2]
+    meet = ["--meet", "2"]  # each call answers only once both are running: a success proves the overlap
+    both = {
+        who: provider(who, "ok", log, command=[*provider(who, "ok", log)["command"], *meet]) for who in "AB"
+    }
+    report = go(store, w, root, both)
+    assert sorted(called(log)) == ["A 1", "B 2"] and sorted(report.answered) == [1, 2] and report.failed == {}
 
 
 # ---- budget, resume --------------------------------------------------------------------------------------------------

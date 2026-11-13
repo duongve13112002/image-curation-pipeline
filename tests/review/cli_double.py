@@ -2,9 +2,12 @@
 runner starts a child process, so the runner's own behaviour can be tested: it reads the prompt (standard input or a file),
 finds the batch JSON the runner appended, and answers in the mode it is given.
 
-    cli_double.py --mode MODE --log FILE [--who NAME] [--prompt-file | --stdin] [--pids FILE] [--fail-first N]
+    cli_double.py --mode MODE --log FILE [--who NAME] [--prompt-file | --stdin] [--pids FILE] [--fail-first N] [--meet N]
 
-Each call appends one line `<who> <batch_id>` to `--log` so a test can tell which provider got which batch.
+Each call records one line `<who> <batch_id>` under `--log` (`record` / `recorded`: one file per line, so calls that start at the
+same moment never overwrite each other; plain appends do on Windows) so a test can tell which provider got which batch.
+`--meet N` makes the call wait, after it has recorded itself, until N calls have recorded: it answers only if N calls were
+running at once (it fails after `MEET_S` seconds otherwise), which is how a test proves overlap by an observable event.
 Modes: ok, prose (JSON inside text), envelope (`{"result": "<json text>"}`), no_json, exit1, bad_numbers (an item missing),
 bad_tag (a `keep` whose tag is not a keyword), bad_verdict, truncated (an envelope left open), two_answers (two conflicting
 answers), open_tail (one answer, then an unfinished object), array_wrapped (prose, then the answer inside an array),
@@ -25,7 +28,38 @@ from pathlib import Path
 from typing import Any
 
 BOUND_S = 120  # every sleeping process of the double ends by itself within this
+MEET_S = 30  # how long a `--meet` call waits for the others
 SLEEPER = f"import time; time.sleep({BOUND_S})"
+
+
+def parts_of(log: Path) -> Path:
+    return log.with_name(log.name + ".d")
+
+
+def record(log: Path, line: str) -> None:
+    """Add one line to the log without ever touching another line: the next free numbered file is taken with an exclusive
+    create (atomic on Windows and POSIX), so concurrent calls cannot overwrite each other."""
+    parts = parts_of(log)
+    parts.mkdir(exist_ok=True)
+    number = 0
+    while True:
+        try:
+            fd = os.open(parts / f"{number:08d}", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        except FileExistsError:
+            number += 1
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        return
+
+
+def recorded(log: Path) -> list[str]:
+    """The lines recorded so far, in the order their files were taken (a file just created and not yet written is skipped)."""
+    parts = parts_of(log)
+    if not parts.is_dir():
+        return []
+    lines = (f.read_text(encoding="utf-8").strip() for f in sorted(parts.iterdir()))
+    return [line for line in lines if line]
 
 
 def batch_of(prompt: str) -> dict[str, Any]:
@@ -64,13 +98,20 @@ def main() -> int:
     ap.add_argument("--stdin", action="store_true")
     ap.add_argument("--pids")
     ap.add_argument("--fail-first", type=int, default=0)
+    ap.add_argument("--meet", type=int, default=0)
     args = ap.parse_args()
     prompt = sys.stdin.read() if args.stdin else Path(args.prompt_file).read_text(encoding="utf-8")
     batch = batch_of(prompt)
     log = Path(args.log)
-    previous = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
-    with log.open("a", encoding="utf-8") as handle:
-        handle.write(f"{args.who} {batch['batch_id']}\n")
+    previous = recorded(log)
+    record(log, f"{args.who} {batch['batch_id']}")
+    if args.meet:
+        end = time.monotonic() + MEET_S
+        while len(recorded(log)) < args.meet:
+            if time.monotonic() >= end:
+                sys.stderr.write(f"double: fewer than {args.meet} calls were running at once\n")
+                return 1
+            time.sleep(0.01)
     mode = "exit1" if len(previous) < args.fail_first else args.mode
     if mode in ("sleep", "leave"):
         child = subprocess.Popen(
@@ -87,8 +128,7 @@ def main() -> int:
         mode = "ok"  # `leave`: a valid answer, then exit at once and leave the background process running
     if mode == "env":  # reports the temp folders the runner gave it, then answers validly
         seen = "|".join(os.environ.get(name, "") for name in ("TEMP", "TMP", "TMPDIR"))
-        with log.open("a", encoding="utf-8") as handle:
-            handle.write(f"ENV {seen}\n")
+        record(log, f"ENV {seen}")
         mode = "ok"
     if mode == "flood":  # writes standard output without end (bounded by BOUND_S)
         chunk, end = "x" * 65536, time.monotonic() + BOUND_S
