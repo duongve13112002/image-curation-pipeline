@@ -509,10 +509,19 @@ def _value_at(v: dict[str, Any], dotted: str) -> tuple[bool, Any]:
     return True, cur
 
 
-def _fitted_record_problems(v: dict[str, Any], origin: Any, keys: list[Any], record_file: Path) -> list[str]:
+def _fitted_record_problems(
+    v: dict[str, Any],
+    origin: Any,
+    keys: list[Any],
+    record_file: Path,
+    all_keys: list[Any] | None = None,
+) -> list[str]:
     """The record of a fit run against this profile: same origin, and every value it adopted is in the profile
     unchanged and listed in `fitted.keys` (so a hand-edited value, a relabelled origin or a key dropped from the list
-    is refused). Returns the problems, empty when they agree."""
+    is refused). With `all_keys` (the block has `records`, T-FITMERGE) `keys` are the keys bound to this record: each
+    must be one it adopted, equal in the profile; a value it adopted that the profile has since replaced or removed
+    (another record is bound to it, or a later run released it) is not a problem, but one that still stands unchanged
+    and is listed nowhere is. Returns the problems, empty when they agree."""
     try:
         if record_file.stat().st_size > FIT_RECORD_MAX_BYTES:
             return [f"the fit record {record_file.name!r} is larger than {FIT_RECORD_MAX_BYTES} bytes"]
@@ -529,15 +538,20 @@ def _fitted_record_problems(v: dict[str, Any], origin: Any, keys: list[Any], rec
         problems.append(f"fitted.origin is {origin!r} but the fit record says {record['origin']!r}")
     for key, expected in values.items():
         found, got = _value_at(v, key)
-        if not found or got != expected:
-            problems.append(f"{key!r} is {got!r} in this profile but the fit record adopted {expected!r}")
-        elif key not in keys:
+        equal = found and got == expected
+        if all_keys is None or key in keys:
+            if not equal:
+                problems.append(f"{key!r} is {got!r} in this profile but the fit record adopted {expected!r}")
+            elif key not in keys:
+                problems.append(f"{key!r} was fitted but is not listed in fitted.keys")
+        elif equal and key not in all_keys:
             problems.append(f"{key!r} was fitted but is not listed in fitted.keys")
     for i, key in enumerate(keys):
         if isinstance(key, str) and key not in values:
             problems.append(f"fitted.keys[{i}] {key!r} is not a value the fit record adopted")
+    bound = values if all_keys is None else [k for k in keys if isinstance(k, str)]
     problem = _embedding_binding_problem(
-        v, record, sorted(k for k in values if k.startswith(EMBEDDING_FITTED_PREFIXES))
+        v, record, sorted(k for k in bound if k.startswith(EMBEDDING_FITTED_PREFIXES))
     )
     if problem is not None:
         problems.append(problem)
@@ -596,7 +610,7 @@ def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
 
 @rule(
     "fitted_origin",
-    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b)",
+    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b)",
 )
 def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     block = v.get("fitted")
@@ -625,15 +639,49 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     for i, key in enumerate(keys):
         if isinstance(key, str) and (problem := _fitted_key_problem(v, key)) is not None:
             _err(ctx, "cross", f"fitted.keys[{i}]", f"{key!r} {problem}")
+    records = block.get("records")
+    if isinstance(records, list):
+        _fitted_records(v, ctx, root, origin, keys, block.get("evidence"), records)
+        return
     for i, rel in enumerate(block.get("evidence") or []):
-        safe = isinstance(rel, str) and not P.has_parent_segment(rel) and not P.looks_absolute(rel)
-        if not safe:
-            continue
-        if not (root / rel).is_file():
-            _err(ctx, "cross", f"fitted.evidence[{i}]", f"the evidence report {rel!r} does not exist (R-004)")
-            continue
-        for problem in _fitted_record_problems(v, origin, keys, (root / rel).with_name(FIT_RECORD)):
+        for problem in _evidence_problems(v, origin, keys, root, rel):
             _err(ctx, "cross", f"fitted.evidence[{i}]", problem)
+
+
+def _evidence_problems(
+    v: dict[str, Any], origin: Any, keys: list[Any], root: Path, rel: Any, all_keys: list[Any] | None = None
+) -> list[str]:
+    """Problems of one cited evidence report: it exists, and its fit record agrees with the profile for `keys`."""
+    if not (isinstance(rel, str) and not P.has_parent_segment(rel) and not P.looks_absolute(rel)):
+        return []  # the schema check reports it
+    if not (root / rel).is_file():
+        return [f"the evidence report {rel!r} does not exist (R-004)"]
+    return _fitted_record_problems(v, origin, keys, (root / rel).with_name(FIT_RECORD), all_keys)
+
+
+def _fitted_records(
+    v: dict[str, Any], ctx: Ctx, root: Path, origin: Any, keys: list[Any], evidence: Any, records: list[Any]
+) -> None:
+    """T-FITMERGE: each key is bound to the evidence report of the run that fitted it, and is checked against that
+    report's record alone. The bindings must cover `fitted.keys` exactly, once each, and `fitted.evidence` must name
+    the same reports in the same order (the two lists stay readable without `records`)."""
+    entries = [r for r in records if isinstance(r, dict)]
+    bound: list[Any] = [k for r in entries if isinstance(r.get("keys"), list) for k in r["keys"]]
+    if len(bound) != len(set(map(repr, bound))) or set(map(repr, bound)) != set(map(repr, keys)):
+        _err(
+            ctx,
+            "cross",
+            "fitted.records",
+            "the records must bind every key of fitted.keys to exactly one evidence report, and no other key",
+        )
+    if [r.get("evidence") for r in entries] != (evidence if isinstance(evidence, list) else None):
+        _err(ctx, "cross", "fitted.evidence", "must list the evidence of fitted.records, in the same order")
+    for i, entry in enumerate(entries):
+        own = entry.get("keys")
+        for problem in _evidence_problems(
+            v, origin, own if isinstance(own, list) else [], root, entry.get("evidence"), keys
+        ):
+            _err(ctx, "cross", f"fitted.records[{i}].evidence", problem)
 
 
 # protocol-bound: FAISS GPU indexes accept k and nprobe up to 2048 (N048)

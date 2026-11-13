@@ -15,7 +15,7 @@ The mode is always the first argument (a mode after the options is refused with 
 | Step | Command | Stages | Needs |
 | --- | --- | --- | --- |
 | 1 | `score` | S0/S1 decode, S2 GPU pass, S3 concepts and S4 dedup (together when `runtime.parallel_stages: true`), S5 flags | paths, resources and model pins set; thresholds may still be `fit_from_*` |
-| 2 | `fit` | experiments on ground truth, writes fitted values and an evidence report | finished `score` tables of the ground-truth scenarios; arguments of `python -m curation.fit` (`--overlay`, `--scenario`, `--silver-run`) |
+| 2 | `fit` | experiments on ground truth, writes fitted values and an evidence report; the overlay keeps the values of earlier runs and replaces only the keys this run fitted (N151) | finished `score` tables of the ground-truth scenarios; arguments of `python -m curation.fit` (`--overlay`, `--scenario`, `--silver-run`) |
 | 3 | `route` | S6 router, S7 VLM verifier | every router and VLM value fitted, a backend, a call budget |
 | 4 | `decide` | S8 decisions, S9 manifest | every value fitted |
 | 5 | `review-export`, agent jobs, `review-import`, `decide` again | review hand-off | a current `decisions` table |
