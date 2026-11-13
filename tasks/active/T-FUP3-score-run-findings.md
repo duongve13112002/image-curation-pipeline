@@ -112,3 +112,10 @@ Step 0 approved by the PM with answers 1-5 as proposed (QA FEEDBACK).
 **Results at the budget stop (honest):** new tests passed before the final `ruff format` (storage 10 with 1 skipped for no symlink right, concepts 4, cli 17, S5 1). One run of tests/cli, storage, flags, concepts, profile, vlm, review, stages, decision reached about 71% (3161 passed, 0 F/E) before the harness cut it at 10 min; two re-runs crawled on a saturated machine and were stopped by task ID, so the rest of those sets on the formatted tree is `not_run`. ruff check clean, mypy clean on changed src and new tests, `ruff format` applied to changed files only. Mutants: script `.tmp/T-FUP3/mutate.py` (11 mutants) written, 0 run (first one waited ~30 min for a test slot): `not_run`. Also `not_run`: symlinked project root (skipped here), a real-signal Ctrl-C in a live decode pool. Noticed, not done: `profile/reads.py:103` lists `input.sources[].root` for S0, S1, S7, APPLY but not S3, which also reads it (hash scope question for the PM); `concepts/tree/review.py:review_prefix` has its own run-id rule.
 
 6. Tests: `tests/storage/test_storage_input_root.py` (10), `tests/concepts/test_s3_keyword_sources.py` (4), `tests/cli/test_curate_fup3.py` (17 incl. Hypothesis run-id property), one S5 test; `test_command_line_refusals` updated (bad run id is now exit 2, SystemExit, by design of item 4).
+
+## AUTO PROGRESS [tfup3-review] 2026-11-13T08:21:48+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\tfup3):
+  - `## tfup3`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tfup3\.tmp\rfup3\probe2.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tfup3\.tmp\rfup3\review.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tfup3\.tmp\rfup3\probe1.py`
+- last assistant text: Set (c) finished: 1220 passed, 3 skipped, 0 failures. The two tests I was told to watch in 'tests/fit' pass. I'm now running the (a) directories one by one to find the slow ones.
