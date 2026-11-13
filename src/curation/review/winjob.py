@@ -34,7 +34,11 @@ if sys.platform == "win32":
     STARTF_USESTDHANDLES = 0x00000100  # protocol-bound: `STARTUPINFO.dwFlags`
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000  # protocol-bound: `LimitFlags` value (N170)
     JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1  # protocol-bound: `JOBOBJECTINFOCLASS` value
+    JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3  # protocol-bound: `JOBOBJECTINFOCLASS` value
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9  # protocol-bound: `JOBOBJECTINFOCLASS` value
+    # protocol-bound: capacity of the PID list buffer; only asked while the active count is 1, so a list that does not fit
+    # (the query then fails) already shows more than one process and counts as alive
+    PID_SLOTS = 2
     JOB_KILL_EXIT_CODE = 1  # protocol-bound: the exit code `TerminateJobObject` gives the processes it ends
     DUPLICATE_SAME_ACCESS = 0x00000002  # protocol-bound: `DuplicateHandle` option
     WAIT_OBJECT_0 = 0x00000000  # protocol-bound: `WaitForSingleObject` result
@@ -79,6 +83,15 @@ if sys.platform == "win32":
             ("TotalProcesses", wintypes.DWORD),
             ("ActiveProcesses", wintypes.DWORD),
             ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
+    class _ProcessIdList(ctypes.Structure):
+        """`JOBOBJECT_BASIC_PROCESS_ID_LIST` with room for `PID_SLOTS` ids (a longer list fails the query: fail closed)."""
+
+        _fields_ = [
+            ("NumberOfAssignedProcesses", wintypes.DWORD),
+            ("NumberOfProcessIdsInList", wintypes.DWORD),
+            ("ProcessIdList", ctypes.c_size_t * PID_SLOTS),
         ]
 
     class _StartupInfo(ctypes.Structure):
@@ -401,9 +414,39 @@ if sys.platform == "win32":
                 return None
             return int(info.ActiveProcesses)
 
+        def _only_exited_children_listed(self) -> bool:
+            """True when every child of this scope has exited and the job's PID list names no other process. False when it
+            cannot be told (a failed query, a list longer than the buffer): the caller then treats the scope as alive."""
+            try:
+                if any(child.poll() is None for child in self._children):
+                    return False
+            except OSError:
+                return False
+            listing = _ProcessIdList()
+            if self._job is None or not self._k.QueryInformationJobObject(
+                self._job,
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                ctypes.byref(listing),
+                ctypes.sizeof(listing),
+                None,
+            ):
+                return False
+            ours = {child.pid for child in self._children}
+            return all(
+                listing.ProcessIdList[i] in ours
+                for i in range(min(listing.NumberOfProcessIdsInList, PID_SLOTS))
+            )
+
         def alive(self) -> bool:
+            """True while a process of the job that has not exited runs; True when it cannot be told (fail closed). The job's
+            active count lags the root's exit signal: on CI under load it still counted a root whose handle was signalled
+            (`ActiveProcesses` 1 for up to about 13 ms, the PID list naming only that root), so a root that has exited is
+            never counted as a process left behind: the one counted process is it when every child has exited and the PID
+            list holds no other process (a live descendant is always in that list)."""
             count = self.active()
-            return count is None or count > 0  # cannot be asked: not shown to be gone
+            if count is None:
+                return True
+            return count > 1 or (count == 1 and not self._only_exited_children_listed())
 
         def kill(self) -> None:
             if self._job is not None:
