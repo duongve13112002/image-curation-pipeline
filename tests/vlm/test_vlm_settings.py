@@ -103,6 +103,18 @@ REFUSALS: list[tuple[str, Any]] = [
     ("vlm.backends.main.scoring_fallback", "plain_text"),
     ("vlm.backends.main.unsupported_param_policy", "drop_silently"),
     ("vlm.backends.main.capability_probe", "yes"),
+    ("vlm.backends.main.accepted_image_formats", Sentinel("deploy_required")),
+    ("vlm.backends.main.accepted_image_formats", []),
+    ("vlm.backends.main.accepted_image_formats", None),
+    ("vlm.backends.main.accepted_image_formats", "jpeg"),
+    ("vlm.backends.main.accepted_image_formats", ["jpeg", "jpeg"]),
+    ("vlm.backends.main.accepted_image_formats", ["jpeg", "bmp"]),
+    ("vlm.backends.main.accepted_image_formats", ["JPEG"]),
+    ("vlm.backends.main.accepted_image_formats", ["jpeg", Sentinel("deploy_required")]),
+    (
+        "vlm.backends.main.accepted_image_formats",
+        ["png", "webp"],
+    ),  # the scorer role encodes its copies as jpeg
     ("vlm.backends.main.provider", "other"),
     ("vlm.image_max_side", 0),
     ("vlm.image_max_side", "big"),
@@ -144,6 +156,7 @@ def test_vlm_settings_missing_keys_are_refused_not_defaulted(root: Path) -> None
         "vlm.backends.main.admission.pause_s",
         "vlm.backends.main.thinking_off_wire",
         "vlm.backends.main.structured_max_tokens",
+        "vlm.backends.main.accepted_image_formats",
         "vlm.backends.main.dialect",
         "vlm.budget_ledger",
         "vlm.budget_calls",
@@ -182,6 +195,7 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     cfg.set("vlm.backends.main.structured_max_tokens", 77)
     cfg.set("vlm.backends.main.dialect", "vllm")
     cfg.set("vlm.backends.main.capability_probe", False)
+    cfg.set("vlm.backends.main.accepted_image_formats", ["webp", "png", "jpeg"])
     cfg.set("vlm.backends.main.base_urls", ["http://127.0.0.1:9/v1", "https://models.example.invalid/v1"])
     cfg.set("vlm.backends.main.extra_headers", {"x-team": "a"})
     cfg.set("vlm.backends.main.extra_body", {"k": [1, 2]})
@@ -197,6 +211,7 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     assert (b.backoff_shape, b.admission_max_tries, b.admission_pause_s) == ("exponential", 7, 0.125)
     assert (b.structured_max_tokens, b.dialect, b.capability_probe, b.budget) == (77, "vllm", False, 3)
     assert b.base_urls == ("http://127.0.0.1:9/v1", "https://models.example.invalid/v1")
+    assert b.accepted_image_formats == ("jpeg", "png", "webp")  # a sorted set: the order is not content
     assert dict(b.extra_headers) == {"x-team": "a"} and dict(b.extra_body) == {"k": [1, 2]}
     assert (s.ledger_folder, s.image_max_side, s.image_resample) == ("ledger-x", 333, "BICUBIC")
     assert s.max_image_pixels == 333000  # `integrity.max_image_pixels`, the one pixel rule of decode and VLM

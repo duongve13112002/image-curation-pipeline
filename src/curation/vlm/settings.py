@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
+from curation.profile.enums import IMAGE_FORMAT_NAMES
 from curation.profile.sentinels import SENTINEL_HINTS, Sentinel
 from curation.profile.waits import sleep_limit_s, wait_problem
 
@@ -88,6 +89,9 @@ class BackendSettings:
     )  # the body fragment that turns thinking off (anthropic, gemini, openai_generic); None for the template dialects
     structured_max_tokens: int
     capability_probe: bool
+    accepted_image_formats: tuple[
+        str, ...
+    ]  # sorted names the backend takes unchanged; any other format is re-encoded
     budget: int | None  # None: the profile holds a sentinel, every request is refused
     budget_sentinel: str | None
 
@@ -127,6 +131,7 @@ class VlmSettings:
             if role.backend not in backends:
                 backends[role.backend] = _backend(config, role.backend)
         _same_model_same_budget(backends)
+        _role_formats_accepted(role_settings, backends)
         side = _get(config, "vlm.image_max_side")
         if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
             raise VlmConfigError(f"vlm.image_max_side: expected null or a positive integer, got {side!r}")
@@ -395,6 +400,7 @@ def _backend(config: Any, name: str) -> BackendSettings:
         thinking_off_wire=_thinking_off_wire(config, base, provider, dialect),
         structured_max_tokens=_int(config, f"{base}.structured_max_tokens", 1),
         capability_probe=_bool(config, f"{base}.capability_probe"),
+        accepted_image_formats=_image_formats(config, f"{base}.accepted_image_formats"),
         budget=budget,
         budget_sentinel=sentinel,
     )
@@ -402,6 +408,37 @@ def _backend(config: Any, name: str) -> BackendSettings:
     _check_settle_wait(backend, f"{base}.admission")
     _check_request_timeout(backend, f"{base}.timeout_s")
     return backend
+
+
+def _image_formats(config: Any, path: str) -> tuple[str, ...]:
+    """The format names a backend takes unchanged: a non-empty list, no repeat, each one of `IMAGE_FORMAT_NAMES`.
+    A missing key, a sentinel or an empty list is refused (no silent default: a deployment fact)."""
+    value = _get(config, path)
+    if not isinstance(value, list | tuple) or not value:
+        raise VlmConfigError(
+            f"{path}: expected a non-empty list of image formats ({', '.join(IMAGE_FORMAT_NAMES)}), got {value!r}"
+        )
+    for i, item in enumerate(value):
+        if isinstance(item, Sentinel):
+            raise VlmConfigError(f"{path}[{i}]: holds the sentinel {item.name!r}")
+        if item not in IMAGE_FORMAT_NAMES:
+            raise VlmConfigError(f"{path}[{i}]: {item!r} is not one of {', '.join(IMAGE_FORMAT_NAMES)}")
+    if len(set(value)) != len(value):
+        raise VlmConfigError(f"{path}: repeats a format: {list(value)!r}")
+    return tuple(sorted(value))
+
+
+def _role_formats_accepted(
+    roles: Mapping[str, RoleSettings], backends: Mapping[str, BackendSettings]
+) -> None:
+    """A role encodes its copies in `image.format`; that format must be one its backend takes (else every re-encoded
+    copy would be refused by the server). A configuration check, not a per-image failure."""
+    for role in roles.values():
+        if role.image is not None and role.image.format not in backends[role.backend].accepted_image_formats:
+            raise VlmConfigError(
+                f"vlm.roles.{role.name}.image.format: {role.image.format!r} is not in "
+                f"vlm.backends.{role.backend}.accepted_image_formats {list(backends[role.backend].accepted_image_formats)!r}"
+            )
 
 
 def _check_request_timeout(backend: BackendSettings, path: str) -> None:

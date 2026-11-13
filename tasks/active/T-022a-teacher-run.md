@@ -85,3 +85,25 @@ Authorization: decision 168 (silver teacher run on local `llama-server`, about 1
 - Options for the PM (a source change is the PM's call, so none is taken): (A) a role or backend value such as `image.reencode_formats: [webp]` (or a "decode check" in `prepare_image`) so a format the backend cannot decode becomes the role's JPEG copy, with a test and the Configuration audit rows; (B) a llama.cpp build with WebP support (not published among the `b12329` assets as far as read: unchecked, the asset list has no WebP variant); (C) exclude the 79 WebP images from the dev gold (changes the gold set: a user decision, not taken). Recommendation: A. With A the rerun is the same command and profile; nothing else blocks.
 - Noticed, not done: `silver_cli` discards a whole chunk when any request fails, so one bad image blocks 15 good ones (a design choice of T-022a piece 2, not touched); the phase A smoke did not hit it because its three images were JPEG.
 - Progress: stopped at the same-step-would-fail-twice rule; phase B blocked, waiting for the PM. Nothing runs.
+
+## AUTO PROGRESS [tteach-dev] 2026-11-13T06:55:27+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (worktree tteach):
+  - `## tteach`
+  - `M configs/curation.dev.example.yaml`
+  - `M configs/curation.example.yaml`
+  - `M contracts/schemas/profile.v0.schema.json`
+  - `M contracts/vlm-request.md`
+  - `M docs/implementation-notes.md`
+  - `M docs/note/README.md`
+  - `M docs/rules/VLM_VERIFIER_RULES.md`
+  - `M docs/stages/S7-vlm.md`
+  - `M src/curation/ground_truth/silver.py`
+  - `M src/curation/profile/enums.py`
+  - `M src/curation/profile/model.py`
+  - `M src/curation/vlm/client.py`
+  - `M src/curation/vlm/images.py`
+  - `M src/curation/vlm/settings.py`
+  - `... 13 more lines`
+- last changed files: `worktree tteach\tasks\active\T-012a-backend-image-formats.md`; `worktree tteach\.tmp\T-012a-formats\final_sections.txt`; `worktree tteach\.tmp\T-012a-formats\mutants.py`; `worktree tteach\.tmp\T-012a-formats\impl_notes.txt`; `worktree tteach\.tmp\T-012a-formats\notes_index.txt`; `worktree tteach\docs\note\N174-llama-server-b12329-image-decoding.md`; `worktree tteach\docs\note\N173-gemini-image-formats.md`; `worktree tteach\docs\note\N172-anthropic-image-formats.md`; `worktree tteach\.tmp\T-012a-formats\new_client_tests.txt`; `worktree tteach\tests\vlm\test_vlm_images.py`
+- last assistant text: Recording the mutant results so far in the task file, since the context limit is close.

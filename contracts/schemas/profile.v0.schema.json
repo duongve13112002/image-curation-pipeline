@@ -1281,6 +1281,7 @@
               "model",
               "extra_headers",
               "extra_body",
+              "accepted_image_formats",
               "max_concurrency",
               "timeout_s",
               "retries",
@@ -1340,6 +1341,21 @@
                 "type": "object",
                 "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
                 "additionalProperties": {}
+              },
+              "accepted_image_formats": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {"enum": ["jpeg", "png", "webp", "gif"]},
+                        "minItems": 1,
+                        "uniqueItems": true
+                      }
+                    ]
+                  },
+                  {"enum": ["deploy_required"]}
+                ]
               },
               "max_concurrency": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench", "design_required"]}]},
               "timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},

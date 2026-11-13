@@ -6,6 +6,10 @@ original file is never modified (the copy lives in memory). The copy is encoded 
 `image.jpeg_quality`); a JPEG cannot hold transparency, so an image with an alpha channel is encoded as PNG instead
 and the call carries `IMAGE_FORMAT_CHANGED`, never a background colour chosen in code.
 
+The original bytes are sent only in a format the backend lists in `vlm.backends.<name>.accepted_image_formats` (a
+deployment fact: one engine's decoder takes no WebP, another's does); an image in any other decodable format takes the
+same re-encode path as an image above the cap, at its own size, and is never refused for it.
+
 A decodable image whose own format has no media type the providers accept (HEIF, TIFF, BMP, AVIF ...) is never refused:
 it is re-encoded in the role's format at its own size (or downscaled, when it is above the cap) and the call carries
 `IMAGE_FORMAT_CHANGED`. An MPO file (the multi-picture JPEG that many cameras and phones write) starts as a JPEG and
@@ -34,6 +38,10 @@ MIME_BY_FORMAT = {
     "MPO": "image/jpeg",  # Pillow's name for a multi-picture JPEG: the file is a JPEG with an extra index segment
 }
 ROLE_FORMAT_TO_PIL = {"jpeg": "JPEG", "png": "PNG", "webp": "WEBP"}
+# protocol-bound: the closed set of names a backend lists in `vlm.backends.<name>.accepted_image_formats`, and the
+# name each Pillow format reports under (an MPO file is a JPEG with an index segment and counts as `jpeg`)
+FORMAT_NAME_BY_PIL = {"JPEG": "jpeg", "MPO": "jpeg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}
+MIME_BY_NAME = {"jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,10 +76,20 @@ def _pixel_limit(limit: int) -> Iterator[None]:
 
 
 def prepare_image(
-    data: bytes, *, max_side: int | None, resample: str, max_image_pixels: int, fmt: str, jpeg_quality: int
+    data: bytes,
+    *,
+    max_side: int | None,
+    resample: str,
+    max_image_pixels: int,
+    fmt: str,
+    jpeg_quality: int,
+    accepted: frozenset[str],
 ) -> PreparedImage:
     """See the module text. `resample` is the name of a `PIL.Image.Resampling` member, `fmt` a role image format,
-    `max_image_pixels` the profile's `integrity.max_image_pixels` (Pillow's decompression-bomb rule for this call)."""
+    `max_image_pixels` the profile's `integrity.max_image_pixels` (Pillow's decompression-bomb rule for this call),
+    `accepted` the format names the backend takes unchanged (`vlm.backends.<name>.accepted_image_formats`): the
+    original bytes are sent only for one of them, within the cap; any other decodable format takes the re-encode path
+    that an image above the cap takes (never a refusal: recall first, R-001)."""
     if max_side is not None and (isinstance(max_side, bool) or max_side < 1):
         raise ImageError(f"image_max_side must be null or a positive integer, got {max_side!r}")
     if isinstance(max_image_pixels, bool) or not isinstance(max_image_pixels, int) or max_image_pixels < 1:
@@ -87,7 +105,7 @@ def prepare_image(
         raise ImageError("the image has no pixels")
     mime = MIME_BY_FORMAT.get(source_format or "", "")
     within = max_side is None or max(width, height) <= max_side
-    if within and mime:
+    if within and mime and FORMAT_NAME_BY_PIL[source_format or ""] in accepted:
         return PreparedImage(data, mime, width, height, width, height, False, _sha(data))
     notes: tuple[ClientWarning, ...] = ()
     if not mime:  # decodable, but no provider takes its format: a copy in the role's format, with a warning

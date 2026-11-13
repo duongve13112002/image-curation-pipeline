@@ -173,6 +173,7 @@ def teacher_spec(
         "model_revision": None,
         "dialect": None,
         "thinking_off_wire": None,
+        "accepted_image_formats": ("jpeg", "png"),
         "extra_body": {"a": {"x": 1}},
         "extra_headers": {"X-Team": "t"},
         **(backend_over or {}),
@@ -213,6 +214,8 @@ ANSWER_SETTINGS: dict[str, dict[str, Any]] = {
     "backend_dialect": {"backend_over": {"dialect": "llama_server"}},
     "backend_revision": {"backend_over": {"model_revision": "rev-2"}},
     "thinking_off_wire": {"backend_over": {"thinking_off_wire": {"think": False}}},
+    # which bytes the image is sent as: a backend that takes WebP unchanged sends other bytes than one that does not
+    "accepted_image_formats": {"backend_over": {"accepted_image_formats": ("jpeg", "png", "webp")}},
     "extra_body": {"backend_over": {"extra_body": {"a": {"x": 2}}}},
     "extra_header_name": {"backend_over": {"extra_headers": {"X-Other": "t"}}},
     "image_max_side": {"top": {"image_max_side": 512}},
@@ -233,7 +236,13 @@ def test_a_setting_the_answer_does_not_depend_on_keeps_the_request_fingerprint()
     base = Teacher.from_vlm(teacher_spec(), "teacher")
     # a header value (a secret never reaches the hash; only the names do) and the order of body keys
     same = Teacher.from_vlm(
-        teacher_spec(backend_over={"extra_headers": {"X-Team": "other"}, "extra_body": {"a": {"x": 1}}}),
+        teacher_spec(
+            backend_over={
+                "extra_headers": {"X-Team": "other"},
+                "extra_body": {"a": {"x": 1}},
+                "accepted_image_formats": ("png", "jpeg"),  # the same set in another order
+            }
+        ),
         "teacher",
     )
     assert same.request_fingerprint == base.request_fingerprint

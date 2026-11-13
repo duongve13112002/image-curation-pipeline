@@ -42,6 +42,7 @@ from curation.vlm import (
     VlmResult,
     VlmSettings,
 )
+from curation.vlm.adapters.anthropic import AnthropicAdapter
 from curation.vlm.ledger import CallLedger, ProbeRecord, StorageLedgerStore
 from curation.vlm.types import (
     MODE_FIRST_TOKEN,
@@ -1516,3 +1517,75 @@ def test_vlm_client_a_profile_override_of_a_required_field_is_refused_at_constru
     overridden = [w for w in result.warnings if w.code == PARAM_OVERRIDDEN]
     assert len(overridden) == 1 and overridden[0].field == "vlm.backends.main.extra_body.temperature"
     assert d.received[0].json["temperature"] == 0.9
+
+
+# ---- `vlm.backends.<name>.accepted_image_formats` (T-012a follow-up) ----------------------------------------------
+def test_vlm_client_a_format_the_backend_does_not_list_is_sent_as_the_role_copy_and_recorded(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """The phase B defect: a WebP within `image_max_side` reached a decoder that cannot read it. Listed: the original
+    bytes; not listed: the role's JPEG copy at the same size. `image_sent` records what was put on the wire."""
+    d = make_double(OK_LLAMA)
+    webp = image_bytes((64, 32), "WEBP")
+    unlisted = main_rig(
+        rigs, root, posix_store, d, tweak=tweak_backend("main", accepted_image_formats=["jpeg", "png"])
+    )
+    first = result_of(unlisted.one(req(0, image=webp)))
+    img, head = decoded_image(d, 0)
+    assert head == "data:image/jpeg;base64" and img.size == (64, 32)
+    sent = first.image_sent
+    assert sent is not None and (sent.mime, sent.width, sent.height, sent.resized) == (
+        "image/jpeg",
+        64,
+        32,
+        True,
+    )
+    wire = d.received[0].json["messages"][0]["content"][0]["image_url"]["url"].split(",", 1)[1]
+    assert sent.size_bytes == len(base64.b64decode(wire))
+    listed = main_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        tweak=tweak_backend("main", accepted_image_formats=["jpeg", "png", "webp"]),
+    )
+    second = result_of(listed.one(req(1, image=webp)))
+    url = d.received[1].json["messages"][0]["content"][0]["image_url"]["url"]
+    assert url.startswith("data:image/webp;base64,") and base64.b64decode(url.split(",", 1)[1]) == webp
+    assert second.image_sent is not None and second.image_sent.resized is False
+    assert second.image_sent.mime == "image/webp" and second.image_sent.size_bytes == len(webp)
+
+
+def test_vlm_client_the_request_hash_holds_the_accepted_formats_as_a_set(
+    rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """Pre-mortem 5: the list decides which bytes are sent, so it is part of the request hash; its order is not."""
+    d = make_double(OK_LLAMA)
+    hashes = []
+    for i, formats in enumerate((["jpeg", "png"], ["png", "jpeg"], ["jpeg", "png", "webp"])):
+        rig = main_rig(
+            rigs, root, posix_store, d, tweak=tweak_backend("main", accepted_image_formats=formats)
+        )
+        hashes.append(result_of(rig.one(req(i))).request_hash)
+    assert hashes[0] == hashes[1] and hashes[0] != hashes[2]
+
+
+def test_vlm_client_a_listed_format_the_provider_api_does_not_take_is_refused_at_construction(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-mortem 6: the static media types of an adapter are a second guard (a configuration check, no send)."""
+    d = make_double(lambda r: Reply(200, anthropic_reply("D")))
+    monkeypatch.setattr(AnthropicAdapter, "media_types", frozenset({"image/jpeg"}))
+    # the first listed format the adapter does not take is named (sorted list: gif), never one it takes (jpeg)
+    with pytest.raises(VlmConfigError, match=r"accepted_image_formats.*does not take image/gif"):
+        claude_rig(rigs, root, posix_store, d)
+    assert d.count == 0
+    # a list inside the adapter's media types constructs
+    monkeypatch.setattr(
+        AnthropicAdapter, "media_types", frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
+    )
+    claude_rig(rigs, root, posix_store, d)

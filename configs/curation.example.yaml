@@ -446,6 +446,7 @@ vlm:
       model: {id: deploy_required, revision: deploy_required}   # decision 52: no production VLM named here; optional source, file, mmproj_file name a GGUF artifact (dev profile)
       extra_headers: {}
       extra_body: {}
+      accepted_image_formats: deploy_required   # the formats the engine behind this backend decodes (llama-server, vLLM and others differ: dev profile N174); every other format is sent as the role's re-encoded copy
       max_concurrency: fit_from_bench
       timeout_s: design_required
       # retry_429_without_retry_after: retry a rate-limit answer that has no Retry-After; max_retry_after_s: the longest Retry-After waited for, a longer one gives up without a send; jitter: fraction 0..1 added to each wait (T-012a)
@@ -464,6 +465,7 @@ vlm:
       model: {id: claude-haiku-5-5, revision: null}   # a cloud API has no revision to pin
       extra_headers: {anthropic-version: "2026-10-21"}   # the value of the documented request example (N127); the client sends no version of its own
       extra_body: {}
+      accepted_image_formats: [jpeg, png, gif, webp]   # documented: N172 (Anthropic vision guide); an animated GIF is a hard reason earlier, only the first frame is read
       max_concurrency: design_required
       timeout_s: design_required
       # false: an Anthropic spend-cap 429 has no Retry-After and keeps failing (N127), so it is not retried
@@ -483,6 +485,7 @@ vlm:
       model: {id: gemini-3.1-flash-lite, revision: null}
       extra_headers: {}
       extra_body: {}
+      accepted_image_formats: [jpeg, png, webp]   # documented: N173 (Gemini image understanding guide lists PNG, JPEG, WEBP, HEIC, HEIF; GIF is not listed, so a GIF is re-encoded)
       max_concurrency: design_required
       timeout_s: design_required
       retries: {max: design_required, backoff_s: design_required, retry_429_without_retry_after: true, max_retry_after_s: design_required, jitter: design_required, backoff_shape: linear}
