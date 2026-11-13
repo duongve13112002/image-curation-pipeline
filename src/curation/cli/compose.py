@@ -10,13 +10,16 @@ launching module, and a model library imported at the top of the entry would be 
 
 from __future__ import annotations
 
+import sys
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from . import outcome as oc
+from . import rows as rows_mod
 from .outcome import Outcome
 
 # protocol-bound: each command mode names the `curation.profile.MODES` keys whose sentinels it refuses. `review-import` has no
@@ -85,6 +88,9 @@ class Step:
     name: str
     run: Callable[[], list[Outcome]]
     needs: tuple[str, ...] = ()
+    stages: tuple[
+        str, ...
+    ] = ()  # stage names whose committed Parquet rows the summary counts (none: no rows line)
 
 
 @dataclass(frozen=True)
@@ -94,49 +100,123 @@ class Plan:
     parallel: bool  # `runtime.parallel_stages`
 
 
-def execute(steps: Sequence[Step], *, parallel: bool) -> list[Outcome]:
+INTERRUPTED = "interrupted"  # protocol-bound: the word of the outcome detail the run guide documents
+RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to the whole run
+
+
+def execute(
+    steps: Sequence[Step], *, parallel: bool, timings: dict[str, float] | None = None
+) -> list[Outcome]:
+    """Run the steps and return every outcome in step order (see `run_steps`)."""
+    return flatten(steps, run_steps(steps, parallel=parallel, timings=timings))
+
+
+def flatten(steps: Sequence[Step], by_name: dict[str, list[Outcome]]) -> list[Outcome]:
+    """Outcomes in step order, then the run-level one (an interrupt that no step carries)."""
+    return [o for s in steps for o in by_name[s.name]] + by_name.get(RUN_KEY, [])
+
+
+def run_steps(
+    steps: Sequence[Step], *, parallel: bool, timings: dict[str, float] | None = None
+) -> dict[str, list[Outcome]]:
     """Run the steps in waves: every step whose needs finished runs in the wave, concurrently when `parallel`. A step whose
-    need failed or was skipped is `skipped`; an exception of a stage is a `failed` outcome, never propagated."""
+    need failed or was skipped is `skipped`; an exception of a stage is a `failed` outcome, never propagated.
+
+    A `KeyboardInterrupt` stops the run, never the report: no further wave starts, a step that was running in this thread is
+    `failed: interrupted`, a step not started is `skipped: interrupted`, and the result always holds a `failed` outcome so the
+    exit code is non-zero. Stage threads of a parallel wave cannot be aborted (a stage has no cancel hook): the first Ctrl-C
+    waits for them (each shard commit is atomic, R-031), a second one leaves at once and reports them `failed: interrupted`.
+    `timings` receives the seconds each step ran in this invocation (`time.monotonic()`)."""
     by_name: dict[str, list[Outcome]] = {}
+    clock = timings if timings is not None else {}
     pending = list(steps)
-    while pending:
-        while True:  # skipping a step can block the steps that need it: repeat until nothing new is blocked
-            blocked = [s for s in pending if any(n in by_name and _bad(by_name[n]) for n in s.needs)]
-            if not blocked:
+    running: list[Step] = []
+    try:
+        while pending:
+            while (
+                True
+            ):  # skipping a step can block the steps that need it: repeat until nothing new is blocked
+                blocked = [s for s in pending if any(n in by_name and _bad(by_name[n]) for n in s.needs)]
+                if not blocked:
+                    break
+                for s in blocked:
+                    culprit = next(n for n in s.needs if n in by_name and _bad(by_name[n]))
+                    by_name[s.name] = [Outcome(s.name, oc.SKIPPED, f"{culprit} did not finish")]
+                pending = [s for s in pending if s not in blocked]
+            ready = [s for s in pending if all(n in by_name for n in s.needs)]
+            if (
+                not ready and pending
+            ):  # a need that names no step of the chain: a defect of the plan, reported, not looped on
+                for s in pending:
+                    by_name[s.name] = [
+                        Outcome(s.name, oc.FAILED, f"needs {s.needs}, which this chain does not have")
+                    ]
                 break
-            for s in blocked:
-                culprit = next(n for n in s.needs if n in by_name and _bad(by_name[n]))
-                by_name[s.name] = [Outcome(s.name, oc.SKIPPED, f"{culprit} did not finish")]
-            pending = [s for s in pending if s not in blocked]
-        ready = [s for s in pending if all(n in by_name for n in s.needs)]
-        if (
-            not ready and pending
-        ):  # a need that names no step of the chain: a defect of the plan, reported, not looped on
-            for s in pending:
-                by_name[s.name] = [
-                    Outcome(s.name, oc.FAILED, f"needs {s.needs}, which this chain does not have")
-                ]
-            break
-        if parallel and len(ready) > 1:
-            with ThreadPoolExecutor(max_workers=len(ready), thread_name_prefix="curate-stage") as pool:
-                for s, outs in zip(ready, pool.map(_guarded, ready), strict=True):
-                    by_name[s.name] = outs
-        else:
-            for s in ready:
-                by_name[s.name] = _guarded(s)
-        pending = [s for s in pending if s not in ready]
-    return [o for s in steps for o in by_name[s.name]]
+            running = list(ready)
+            if parallel and len(ready) > 1:
+                _wave(ready, by_name, clock)
+            else:
+                for s in ready:
+                    running = [
+                        s
+                    ]  # only the step in progress is interrupted; the rest of the wave never started
+                    by_name[s.name] = _guarded(s, clock)
+            running = []
+            pending = [s for s in pending if s not in ready]
+    except KeyboardInterrupt:
+        for s in running:
+            if s.name not in by_name:
+                by_name[s.name] = [Outcome(s.name, oc.FAILED, f"{INTERRUPTED}: KeyboardInterrupt")]
+        for s in steps:
+            if s.name not in by_name:
+                by_name[s.name] = [Outcome(s.name, oc.SKIPPED, f"{INTERRUPTED}: the run was stopped")]
+        if not any(o.status == oc.FAILED for outs in by_name.values() for o in outs):
+            by_name[RUN_KEY] = [
+                Outcome(RUN_KEY, oc.FAILED, f"{INTERRUPTED}: Ctrl-C received before the run finished")
+            ]
+    return by_name
+
+
+def _wave(ready: list[Step], by_name: dict[str, list[Outcome]], clock: dict[str, float]) -> None:
+    """One parallel wave. The first Ctrl-C waits for the running stage threads, the second leaves at once."""
+    pool = ThreadPoolExecutor(max_workers=len(ready), thread_name_prefix="curate-stage")
+    futures = {s.name: pool.submit(_guarded, s, clock) for s in ready}
+    interrupted = False
+    try:
+        for s in ready:
+            try:
+                by_name[s.name] = futures[s.name].result()
+            except KeyboardInterrupt:
+                if interrupted:
+                    raise
+                interrupted = True
+                print(
+                    "curate: interrupt received; waiting for the running stages to commit their shard "
+                    "(Ctrl-C again leaves at once)",
+                    file=sys.stderr,
+                )
+                by_name[s.name] = futures[s.name].result()
+        if interrupted:
+            raise KeyboardInterrupt  # the wave finished; the run stops before the next one
+    finally:
+        pool.shutdown(
+            wait=False, cancel_futures=True
+        )  # a second Ctrl-C leaves; the threads end with the process
 
 
 def _bad(outcomes: list[Outcome]) -> bool:
     return any(o.status in (oc.FAILED, oc.SKIPPED) for o in outcomes)
 
 
-def _guarded(step: Step) -> list[Outcome]:
+def _guarded(step: Step, clock: dict[str, float]) -> list[Outcome]:
+    """A stage's failure is an outcome. Only `Exception` is caught: a `KeyboardInterrupt` belongs to `run_steps`."""
+    started = time.monotonic()
     try:
         return step.run()
     except Exception as exc:  # noqa: BLE001  a stage's failure is an outcome; the rest of the chain decides what to skip
         return [oc.failed(step.name, exc)]
+    finally:
+        clock[step.name] = time.monotonic() - started
 
 
 # ---- the chains -------------------------------------------------------------------------------------------------------
@@ -168,7 +248,9 @@ def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> lis
             steps = plan.steps(store)
         except Exception as exc:  # noqa: BLE001  building inputs reads nothing; a failure here is a refusal
             raise Refused(f"{type(exc).__name__}: {exc}") from exc
-        outcomes = execute(steps, parallel=plan.parallel)
+        timings: dict[str, float] = {}
+        by_name = run_steps(steps, parallel=plan.parallel, timings=timings)
+        outcomes = flatten(steps, _with_facts(store, steps, by_name, timings))
     finally:
         try:
             store.close(run_id)
@@ -177,6 +259,26 @@ def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> lis
     if close_error is not None:
         outcomes.append(oc.failed("storage close", close_error))
     return outcomes
+
+
+def _with_facts(
+    store: Any, steps: Sequence[Step], by_name: dict[str, list[Outcome]], timings: dict[str, float]
+) -> dict[str, list[Outcome]]:
+    """Add one line to the first outcome of every step that ran: the rows its stages have committed (read from the Parquet
+    footers) and the seconds this invocation spent in the step. The seconds are a measurement of this invocation (a resumed
+    stage shows only its check), not a stage duration and not a benchmark."""
+    out = dict(by_name)
+    for s in steps:
+        outs = out.get(s.name)
+        if not outs or s.name not in timings:
+            continue  # a step that never started has neither
+        parts = []
+        if s.stages:
+            parts.append(rows_mod.describe(store, s.stages))
+        parts.append(f"elapsed this invocation {timings[s.name]:.1f} s")
+        scope = f"({s.name}, all phases) " if len(outs) > 1 else ""
+        out[s.name] = [replace(outs[0], lines=(*outs[0].lines, scope + "; ".join(parts))), *outs[1:]]
+    return out
 
 
 def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
@@ -191,21 +293,39 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     flags = FlagsSettings.from_config(config)
 
     def steps(store: Any) -> list[Step]:
+        from curation.concepts import tables as ct
+        from curation.decode.shard import STAGE as DECODE
+        from curation.dedup import tables as dt
+        from curation.flags import tables as ft
+        from curation.gpu_pass.plan import STAGE as GPU_PASS
+
         return [
-            Step("S0/S1 decode", lambda: [oc.from_decode(r.decode(store, decode))]),
+            Step("S0/S1 decode", lambda: [oc.from_decode(r.decode(store, decode))], stages=(DECODE,)),
             Step(
                 "S2 gpu_pass",
                 lambda: [oc.from_gpu_pass(r.gpu_pass(store, gpu, run_id=run_id))],
                 ("S0/S1 decode",),
+                (GPU_PASS,),
             ),
             # S3 and S4 read only S2 outputs and write different stages: they run together when the profile allows it
             Step(
                 "S3 concepts",
                 lambda: [oc.from_concepts(r.concepts(store, concepts, run_id=run_id))],
                 ("S2 gpu_pass",),
+                (ct.STAGE_TEXT, ct.STAGE_CONCEPTS, ct.STAGE_STATS, ct.STAGE_SCORES, ct.STAGE_HEALTH),
             ),
-            Step("S4 dedup", lambda: oc.from_phases("S4", r.dedup(store, dedup)), ("S2 gpu_pass",)),
-            Step("S5 flags", lambda: oc.from_phases("S5", r.flags(store, flags)), ("S4 dedup",)),
+            Step(
+                "S4 dedup",
+                lambda: oc.from_phases("S4", r.dedup(store, dedup)),
+                ("S2 gpu_pass",),
+                (dt.CENTER_STAGE, dt.PAIRS_STAGE, dt.RECALL_STAGE, dt.CLUSTERS_STAGE),
+            ),
+            Step(
+                "S5 flags",
+                lambda: oc.from_phases("S5", r.flags(store, flags)),
+                ("S4 dedup",),
+                (ft.FLAGS_STAGE, ft.REP_STAGE),
+            ),
         ]
 
     return steps
@@ -223,12 +343,17 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     def steps(store: Any) -> list[Step]:
         inputs = StorageInputs(store, concepts)  # `relations` stays None: the concept tree has no mode yet
         s7_inputs = StorageStageInputs(store, stage, lambda: read_routing(store), inputs.concepts)
+        from curation.router.tables import STAGE as ROUTER
+        from curation.vlm.stage_answers import STAGE as VLM_ANSWERS
+        from curation.vlm.stage_tables import STAGE as VLM_CALLS
+
         return [
-            Step("S6 router", lambda: [oc.from_router(r.router(store, router, inputs))]),
+            Step("S6 router", lambda: [oc.from_router(r.router(store, router, inputs))], stages=(ROUTER,)),
             Step(
                 "S7 vlm",
                 lambda: [oc.from_adjudication(r.adjudication(store, stage, s7_inputs))],
                 ("S6 router",),
+                (VLM_CALLS, VLM_ANSWERS),
             ),
         ]
 
@@ -250,10 +375,15 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
 
     def steps(store: Any) -> list[Step]:
         from curation.decision import StorageDecisionInputs
+        from curation.decision.tables import STAGE as DECISIONS
 
         inputs = StorageDecisionInputs(store, [s.id for s in ds.sources], concepts)
         return [
-            Step("S8 decisions", lambda: [oc.from_decisions(r.decisions(store, ds, inputs, run_id=run_id))]),
+            Step(
+                "S8 decisions",
+                lambda: [oc.from_decisions(r.decisions(store, ds, inputs, run_id=run_id))],
+                stages=(DECISIONS,),
+            ),
             Step(
                 "S9 export",
                 lambda: [oc.from_export(r.export(store, export, ds, inputs, run_id=run_id))],

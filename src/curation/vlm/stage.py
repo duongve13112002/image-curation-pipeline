@@ -165,11 +165,9 @@ class StorageStageInputs:
         return ConceptInfo(folder, ConceptText(keywords, description, sib))
 
     def read_image(self, source_id: str, relative_path: str) -> bytes:
-        from curation.decode.run import resolve_root
-
         if source_id not in self._views:
             self._views[source_id] = self.store.input_view(
-                resolve_root(self.store, self.settings.root_of(source_id))
+                self.settings.root_of(source_id), what=f"input.sources[{source_id}].root"
             )
         data: bytes = self._views[source_id].read(relative_path)
         return data

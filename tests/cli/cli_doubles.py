@@ -37,7 +37,9 @@ class Calls:
 
     log: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = field(default_factory=list)
     resumed: bool = False
-    raises: dict[str, Exception] = field(default_factory=dict)
+    raises: dict[str, BaseException] = field(
+        default_factory=dict
+    )  # a `KeyboardInterrupt` models Ctrl-C (T-FUP3)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def hit(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:

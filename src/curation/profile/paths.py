@@ -33,6 +33,14 @@ def schema_dir(root: Path) -> Path:
     return root / "contracts" / "schemas"
 
 
+def run_id_problem(run_id: str) -> str | None:
+    """Why `run_id` cannot name a run folder (`review/<run_id>`), else None. One rule for the command line and for the
+    review stages, so an id the command accepts is never refused later."""
+    if not run_id or not all(c.isalnum() or c in "-_." for c in run_id) or run_id.startswith("."):
+        return "must be letters, digits, '-', '_' or '.' (it names a folder)"
+    return None
+
+
 def segments(text: str) -> list[str]:
     return [s for s in _SEPARATORS.split(text) if s not in ("", ".")]
 

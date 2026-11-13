@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -30,6 +31,7 @@ from curation.gpu_pass.errors import GpuPassError
 from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
 from curation.gpu_pass.modelstore import ensure_models
 from curation.gpu_pass.run import PassReport, Worker, drive, teardown
+from curation.ground_truth.config import FolderModeSettings
 from curation.storage import ShardState, Storage
 
 from .compute import commit_shard
@@ -79,6 +81,7 @@ class SourceReport:
     done_before: list[str] = field(default_factory=list)  # stage names that were already committed (resume)
     ran: list[str] = field(default_factory=list)  # stage names this run executed
     notes: list[str] = field(default_factory=list)
+    keyword_sources: dict[str, int] = field(default_factory=dict)  # `keywords_source` -> concepts
 
 
 @dataclass
@@ -106,7 +109,8 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     counts = folder_counts(store, refs)
     if not counts:
         raise ConceptsInputError(f"source {source.id!r} has no folder that holds images")
-    discovery = discover(store.input_view(source.root), source, settings.rules, counts)
+    view = store.input_view(source.root, what=f"input.sources[{source.id}].root")
+    discovery = discover(view, source, settings.rules, counts)
     queries = tuple(build_queries(discovery.concepts, settings.queries, settings.query_text))
     n_images = sum(store.map_reads(lambda r: embedded_rows(store, r), list(refs)))
     if n_images == 0:
@@ -381,6 +385,23 @@ def run_concepts(
     return report
 
 
+def keyword_source_warning(fm: FolderModeSettings, keyword_sources: dict[str, int]) -> str | None:
+    """Never silent (R-011, R-013): a profile that reads concept text files, and no text file was read while some
+    concepts fell back to the folder name. Legitimate for a source without text files (so a warning, with the counts);
+    a wrong input root never gets here, `Storage.input_view` refuses it. None when any text file was read."""
+    if (
+        fm.text_enabled
+        and "text_file" in fm.precedence
+        and keyword_sources.get("text_file", 0) == 0
+        and keyword_sources.get("folder_name", 0) > 0
+    ):
+        return (
+            f"warning: no concept text file was read ({', '.join(fm.text_names)}); "
+            f"{keyword_sources['folder_name']} concept(s) use the folder name"
+        )
+    return None
+
+
 def _run_source(ex: Execution, prep: Prepared) -> None:
     store, settings = ex.store, ex.settings
     sid = prep.source.id
@@ -388,6 +409,10 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
     rep.n_concepts = len(prep.discovery.concepts)
     rep.n_keywords = n_keywords_of(prep.queries)
     rep.n_images = prep.n_images
+    rep.keyword_sources = dict(sorted(Counter(c.keywords_source for c in prep.discovery.concepts).items()))
+    note = keyword_source_warning(settings.rules.folder_mode, rep.keyword_sources)
+    if note is not None:
+        rep.notes.append(note)
     h = prep.hashes
     # 2. text
     t_shard, t_digest = text_plan(prep)

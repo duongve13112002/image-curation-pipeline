@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from curation.profile import ProfileError, load_profile
+from curation.profile.paths import run_id_problem
 from curation.profile.problems import Problem
 
 from . import outcome as oc
@@ -34,8 +35,21 @@ def _parser() -> argparse.ArgumentParser:
         help="profile file (a relative path is read against the current directory)",
     )
     parser.add_argument("--project-root", required=True, type=Path, help="project root (never searched for)")
-    parser.add_argument("--run-id", required=True, help="one path component naming this run in the registry")
+    parser.add_argument(
+        "--run-id",
+        required=True,
+        type=_run_id,
+        help="one path component naming this run in the registry (letters, digits, '-', '_' or '.', not starting with '.')",
+    )
     return parser
+
+
+def _run_id(text: str) -> str:
+    """Refused at argument time (exit 2) with the rule the review stages use, not late inside a stage."""
+    problem = run_id_problem(text)
+    if problem is not None:
+        raise argparse.ArgumentTypeError(f"{text!r} {problem}")
+    return text
 
 
 def _refuse(message: str) -> int:

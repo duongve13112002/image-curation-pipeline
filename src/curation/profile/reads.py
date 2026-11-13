@@ -99,7 +99,10 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("deployment.**", ("GUIDE",)),
     ReadRule("pvc.**", ("GUIDE",)),
     # input
-    # S7 reads the representative's original (decision 89); APPLY acts on the originals and never on concept files
+    # S7 reads the representative's original (decision 89); APPLY acts on the originals and never on concept files.
+    # S3 opens the root too (concept files) but is not listed: its input digests cover what the root yields (concept
+    # file bytes, folder counts, keywords incl. the root folder's name), so a changed root recomputes S3 exactly when
+    # its outputs can change (T-FUP3, tests/concepts/test_s3_keyword_sources.py)
     ReadRule("input.sources[].root", ("S0", "S1", "S7", "APPLY")),
     ReadRule("input.sources[].id", ("S0", "S2", "S3", "S5", "S6", "S8", "S9", "APPLY")),
     ReadRule("input.sources[].mode", ("S0", "S3", "S5", "S6", "S8", "S9", "APPLY")),

@@ -52,14 +52,18 @@ class FlagRow:
 @dataclass(frozen=True, slots=True)
 class FilterOutcome:
     name: str
-    status: str  # ran | not_run | disabled
+    status: (
+        str  # ran | not_run | disabled (`resumed` only in the lines of a resumed run: `flags/run.py:_lines`)
+    )
     reason: str = ""
     rows: int = 0
     notes: dict[str, int] = field(default_factory=dict)
 
     def text(self) -> str:
         tail = f": {self.reason}" if self.reason else ""
-        return f"{self.name} {self.status}{tail}" + (f" ({self.rows} flags)" if self.status == "ran" else "")
+        return f"{self.name} {self.status}{tail}" + (
+            f" ({self.rows} flags)" if self.status in ("ran", "resumed") else ""
+        )
 
 
 @dataclass(frozen=True, slots=True)
