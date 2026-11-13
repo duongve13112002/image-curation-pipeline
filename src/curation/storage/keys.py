@@ -15,7 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import fspath
-from ..components import MAX_COMPONENT_BYTES, component_problem  # noqa: F401  (the limit is re-exported: tests import it here)
+from ..components import (
+    MAX_COMPONENT_BYTES as MAX_COMPONENT_BYTES,  # explicit re-export: tests import it here
+)
+from ..components import component_problem
 from .errors import StorageKeyError
 
 # Limits, each from the platform that sets it (class protocol-bound / artifact-bound in the Configuration audit):

@@ -12,7 +12,7 @@ All three agent CLIs run on the user's **subscriptions**, not API keys: Claude C
 - **Spread the load:** when two families fit a task equally, pick the one with the most weekly headroom. Never move a task up a tier only because a provider ran out.
 - **No keep-alive pings while idle** (only the supervisor heartbeat of section 3, and only while work runs). Report the usage line (provider, 5h %, weekly %) in the round summary to the user.
 - **Reviewer out of quota:** one fresh reviewer of another available family suffices; never hold a task for a reset. When the preferred reviewer's quota returns, its review may run as a supplementary check; a proven finding becomes a follow-up fix.
-- **PM out of quota:** write a full resume point in `tasks/STATUS.md`, arm the reset wake of standing rule S38 and stop until it fires; never hand the PM role to another model or session.
+- **PM out of quota:** write a full resume point in `tasks/STATUS.md`, arm the reset wake of standing rule S38 (from the usage tool's `resetsAt`: `pm-supervisor.ps1 -MaxMinutes <minutes to reset + 5>` without `-ExitOnEvent`, the one exception to S26's cap) and stop until it fires; never hand the PM role to another model or session.
 
 ## 2. Models per role
 
