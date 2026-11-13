@@ -175,7 +175,10 @@ def test_a_band_outside_the_envelope_or_range_is_refused(
     assert needle in refusal(project, band(configs, h, c))
 
 
-def test_a_band_tighter_than_near_dup_is_refused(project: Path, configs: Path) -> None:
+def test_a_band_tighter_than_near_dup_is_refused(project: Path, unfitted: Path) -> None:
+    # `unfitted`: the test sets its own near_dup; on the live file a real fit binds near_dup to its evidence, and overriding
+    # a fitted value is refused by the evidence cross-check (a different rule from the one tested here)
+    configs = unfitted
     near = "  near_dup: {phash_hamming_max: 8, sscd_cosine_min: 0.9}\n"
     assert load(project, band(configs, 8, 0.9, near))  # equal bounds: an empty band is allowed
     assert "tighter than dedup.near_dup (8)" in refusal(project, band(configs, 6, 0.9, near))
