@@ -82,7 +82,7 @@ _EXT = {"png": "png", "jpeg": "jpg"}  # protocol-bound: file extension of a cont
 def review_prefix(run_id: str) -> str:
     problem = run_id_problem(run_id)
     if problem is not None:
-        raise DecisionInputError(f"run_id {run_id!r} {problem}")
+        raise DecisionInputError(problem)
     return f"review/{run_id}"
 
 

@@ -23,6 +23,7 @@ from curation.decision.errors import DecisionInputError
 from curation.profile import load_profile
 from curation.review.export import review_prefix
 from curation.storage import Storage, StorageSettings
+from curation.storage.keys import validate_component
 
 
 def argv(root: Path, profile: Path, mode: str = "score") -> list[str]:
@@ -198,7 +199,11 @@ def test_run_steps_without_a_signal_is_unchanged() -> None:
 
 
 # ---- the run id ----------------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("bad", ["../escape", "", ".hidden", "a/b", "a b", "a\\b"])
+@pytest.mark.parametrize(
+    "bad",
+    # the last four pass the character set but fail the storage layer's portable-name rule (review P3-3)
+    ["../escape", "", ".hidden", "a/b", "a b", "a\\b", "a.", "CON", "nul.txt", "x" * 300],
+)
 def test_a_run_id_the_review_stages_refuse_is_refused_at_argument_time(
     bad: str, root: Path, smoke: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -225,3 +230,5 @@ def test_the_command_line_accepts_a_run_id_exactly_when_review_prefix_does(text:
     except SystemExit:
         accepted_by_cli = False
     assert accepted_by_cli == accepted_by_review
+    if accepted_by_cli:  # an id the command accepts is never refused later by `Storage.open`
+        validate_component(text, what="run id")

@@ -48,7 +48,7 @@ def _run_id(text: str) -> str:
     """Refused at argument time (exit 2) with the rule the review stages use, not late inside a stage."""
     problem = run_id_problem(text)
     if problem is not None:
-        raise argparse.ArgumentTypeError(f"{text!r} {problem}")
+        raise argparse.ArgumentTypeError(problem)
     return text
 
 

@@ -110,6 +110,41 @@ def test_a_drive_relative_or_foreign_rooted_root_is_never_read_against_a_working
         posix_store.input_view(text)
 
 
+def test_a_relative_project_root_is_resolved_once_when_the_storage_is_opened(
+    root: Path, posix_values: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review P3-2: `Storage.project_root` is absolute, so a later change of the working directory cannot move
+    where `input_view` joins a relative input root."""
+    (root / "in").mkdir()
+    (root / "in" / "a.jpg").write_bytes(b"x")
+    monkeypatch.chdir(root.parent)
+    store = Storage.open(settings_of(posix_values), Path(root.name), "run-rel", sleep=lambda s: None)
+    try:
+        assert store.project_root.is_absolute() and store.project_root == fspath.resolve(root)
+        _other_cwd(tmp_path, monkeypatch)  # the library caller moves on
+        assert store.input_view("in").read("a.jpg") == b"x"
+        with pytest.raises(StorageConfigError, match="not an existing directory"):
+            store.input_view("nope")
+    finally:
+        store.close()
+
+
+def test_a_directly_built_storage_also_holds_an_absolute_project_root(posix_store: Storage) -> None:
+    rel = Storage(
+        posix_store.settings,
+        posix_store.backend,
+        posix_store.scratch,
+        posix_store.counters,
+        posix_store.capabilities,
+        Path("some") / "relative",
+    )
+    try:
+        assert rel.project_root.is_absolute()
+    finally:
+        rel.read_pool.close()  # this object owns only its two pools; the backend belongs to the fixture
+        rel.write_pool.close()
+
+
 def test_a_symlinked_project_root_reads_the_same_folder(
     root: Path, posix_values: dict[str, Any], tmp_path: Path
 ) -> None:

@@ -129,7 +129,8 @@ class Storage:
         self.scratch = scratch
         self.counters = counters
         self.capabilities = record
-        self.project_root = project_root
+        # absolute from here on, also for a direct construction
+        self.project_root = fspath.resolve(Path(project_root))
         self.record_error: str | None = None  # set when the run record could not be stored at open
         self.process_id = ""  # random per Storage object; names this process's probe prefix and record
         self.read_pool = BoundedPool(settings.read.parallel_reads, "storage-read")
@@ -147,6 +148,9 @@ class Storage:
     ) -> Storage:
         """Build the backend the profile selects, probe it, store the probe record and return the layer."""
         validate_component(run_id, what="run id")
+        project_root = fspath.resolve(
+            Path(project_root)
+        )  # once: a relative root never meets a later cwd change
         counters = Counters()
         scratch_root = _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
         scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)

@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
 from .. import fspath
+from ..components import component_problem
 
 _SEPARATORS = re.compile(r"[\\/]+")
 _URI = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(.*)", re.DOTALL)
@@ -34,11 +35,13 @@ def schema_dir(root: Path) -> Path:
 
 
 def run_id_problem(run_id: str) -> str | None:
-    """Why `run_id` cannot name a run folder (`review/<run_id>`), else None. One rule for the command line and for the
-    review stages, so an id the command accepts is never refused later."""
+    """Why `run_id` cannot name a run (a folder under `registry/` and `review/`): the message, or None when it can. One rule for the
+    command line, the review stages and the storage layer: the character set of a run id, then the portable-name rule of
+    `curation.components` that `Storage.open` applies (`a.`, `CON`, `nul.txt` and a 300-byte id fail it too), so an id
+    the command accepts is not refused later by a name rule."""
     if not run_id or not all(c.isalnum() or c in "-_." for c in run_id) or run_id.startswith("."):
-        return "must be letters, digits, '-', '_' or '.' (it names a folder)"
-    return None
+        return f"run_id {run_id!r} must be letters, digits, '-', '_' or '.' (it names a folder)"
+    return component_problem(run_id, what="run_id")
 
 
 def segments(text: str) -> list[str]:

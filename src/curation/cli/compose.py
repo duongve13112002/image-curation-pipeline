@@ -125,7 +125,8 @@ def run_steps(
     A `KeyboardInterrupt` stops the run, never the report: no further wave starts, a step that was running in this thread is
     `failed: interrupted`, a step not started is `skipped: interrupted`, and the result always holds a `failed` outcome so the
     exit code is non-zero. Stage threads of a parallel wave cannot be aborted (a stage has no cancel hook): the first Ctrl-C
-    waits for them (each shard commit is atomic, R-031), a second one leaves at once and reports them `failed: interrupted`.
+    waits for them (each shard commit is atomic, R-031), a second one stops waiting, prints the summary and reports them `failed: interrupted` (the process
+    still ends only when those threads have stopped).
     `timings` receives the seconds each step ran in this invocation (`time.monotonic()`)."""
     by_name: dict[str, list[Outcome]] = {}
     clock = timings if timings is not None else {}
@@ -157,9 +158,8 @@ def run_steps(
                 _wave(ready, by_name, clock)
             else:
                 for s in ready:
-                    running = [
-                        s
-                    ]  # only the step in progress is interrupted; the rest of the wave never started
+                    # only the step in progress is interrupted; the rest of the wave never started
+                    running = [s]
                     by_name[s.name] = _guarded(s, clock)
             running = []
             pending = [s for s in pending if s not in ready]
@@ -178,7 +178,8 @@ def run_steps(
 
 
 def _wave(ready: list[Step], by_name: dict[str, list[Outcome]], clock: dict[str, float]) -> None:
-    """One parallel wave. The first Ctrl-C waits for the running stage threads, the second leaves at once."""
+    """One parallel wave. The first Ctrl-C waits for the running stage threads; the second stops waiting
+    and lets the summary print (the process still ends only when those threads have stopped)."""
     pool = ThreadPoolExecutor(max_workers=len(ready), thread_name_prefix="curate-stage")
     futures = {s.name: pool.submit(_guarded, s, clock) for s in ready}
     interrupted = False
@@ -192,16 +193,17 @@ def _wave(ready: list[Step], by_name: dict[str, list[Outcome]], clock: dict[str,
                 interrupted = True
                 print(
                     "curate: interrupt received; waiting for the running stages to commit their shard "
-                    "(Ctrl-C again leaves at once)",
+                    "(Ctrl-C again prints the summary now; the process ends when the running stages have stopped)",
                     file=sys.stderr,
                 )
                 by_name[s.name] = futures[s.name].result()
         if interrupted:
             raise KeyboardInterrupt  # the wave finished; the run stops before the next one
     finally:
-        pool.shutdown(
-            wait=False, cancel_futures=True
-        )  # a second Ctrl-C leaves; the threads end with the process
+        # Starts nothing more. The stage threads are non-daemon and `concurrent.futures` joins them at interpreter exit, so
+        # after a second Ctrl-C the summary is printed at once but the process ends only when the running stages have
+        # stopped (their own teardown runs; a daemon thread could skip it).
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _bad(outcomes: list[Outcome]) -> bool:
