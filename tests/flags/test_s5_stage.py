@@ -79,6 +79,50 @@ def test_s5_stage_writes_the_tables_then_resumes_without_reading_the_inputs_agai
     )
 
 
+def test_s5_a_resumed_run_reports_no_filter_as_ran(root: Path) -> None:
+    """T-FUP3 (demo finding 5, R-031): nothing ran on a resume, so a filter that ran when the table was computed is
+    `resumed` now; a filter that was `not_run` or `disabled` stays as stored; the flag count stays visible."""
+    settings = s5_settings(root)
+    first = run_s5(s5_store(root), settings, provider=provider())
+    ran_then = [line for line in first.phases[0].lines if " ran" in line]
+    assert ran_then, "the fixture must have at least one filter that ran"
+    again = run_s5(s5_store(root), settings, provider=provider())
+    assert [p.status for p in again.phases] == ["resumed", "resumed"]
+    lines = again.phases[0].lines
+    assert lines and not [x for x in lines if " ran" in x], lines
+    stored = json.loads(
+        s5_store(root).read_listed(
+            state_of(s5_store(root), FLAGS_STAGE),
+            next(
+                f.key
+                for f in state_of(s5_store(root), FLAGS_STAGE).files
+                if f.key.endswith(FLAGS_REPORT_FILE)
+            ),
+        )
+    )
+    for name, o in stored["filters"].items():
+        line = next(x for x in lines if x.startswith(f"{name} "))
+        if o["status"] == "ran":
+            assert line.startswith(f"{name} resumed") and f"({o['flags']} flags)" in line
+        else:
+            assert line.startswith(
+                f"{name} {o['status']}"
+            )  # not_run and disabled are not turned into `resumed`
+    # a changed cut point recomputes: the lines say `ran` again, never `resumed`
+    later = s5_settings(
+        root,
+        **{
+            "filters.watermark.slight_min": 0.96,
+            "filters.watermark.medium_min": 0.97,
+            "filters.watermark.obvious_min": 0.99,
+        },
+    )
+    redone = run_s5(s5_store(root), later, provider=provider())
+    assert redone.phases[0].status == "done"
+    assert any(" ran" in x for x in redone.phases[0].lines)
+    assert not any(" resumed" in x for x in redone.phases[0].lines)
+
+
 def test_s5_the_representative_prefers_a_member_that_is_not_rejected(root: Path) -> None:
     run_s5(s5_store(root), s5_settings(root), provider=provider())
     paths = rep_paths(s5_store(root))

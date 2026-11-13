@@ -32,6 +32,7 @@ from curation.decision.inputs import DecisionInputs, digest_parts
 from curation.decision.run import STALE_VERDICT, committed_shards
 from curation.decision.settings import DecisionSettings
 from curation.decision.tables import OCCURRENCE, QUEUE_FILE, STR_LIST
+from curation.profile.paths import run_id_problem
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
 
@@ -79,10 +80,9 @@ _EXT = {"png": "png", "jpeg": "jpg"}  # protocol-bound: file extension of a cont
 
 
 def review_prefix(run_id: str) -> str:
-    if not run_id or not all(c.isalnum() or c in "-_." for c in run_id) or run_id.startswith("."):
-        raise DecisionInputError(
-            f"run_id {run_id!r} must be letters, digits, '-', '_' or '.' (it names a folder)"
-        )
+    problem = run_id_problem(run_id)
+    if problem is not None:
+        raise DecisionInputError(problem)
     return f"review/{run_id}"
 
 

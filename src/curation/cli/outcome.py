@@ -88,7 +88,15 @@ def from_concepts(report: Any) -> Outcome:
         f"{sid}: ran {', '.join(r.ran) or 'nothing'}, committed before {', '.join(r.done_before) or 'nothing'}"
         for sid, r in sorted(report.sources.items())
     )
-    return Outcome("S3 concepts", status, detail)
+    lines: list[str] = []
+    for sid, r in sorted(report.sources.items()):
+        sources = getattr(r, "keyword_sources", None) or {}
+        if (
+            sources
+        ):  # where each concept's keywords came from: a silent fallback would show here (R-011, R-013)
+            lines.append(f"{sid}: keywords from " + ", ".join(f"{k} {v}" for k, v in sorted(sources.items())))
+        lines.extend(f"{sid}: {n}" for n in getattr(r, "notes", ()))
+    return Outcome("S3 concepts", status, detail, tuple(lines))
 
 
 def from_phases(prefix: str, summary: Any) -> list[Outcome]:

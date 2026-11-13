@@ -148,7 +148,7 @@ def test_each_file_is_read_once_and_decoded_at_most_once(
     reads: Counter[str] = Counter()
     real_view = store.input_view
     monkeypatch.setattr(
-        store, "input_view", lambda loc: CountingView(real_view(loc), reads)
+        store, "input_view", lambda loc, **kw: CountingView(real_view(loc, **kw), reads)
     )  # TEST DOUBLE around the read
     decodes: Counter[int] = Counter()
     lock = threading.Lock()
@@ -652,7 +652,7 @@ def test_unreadable_files_become_unprocessed_rows(
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
-    monkeypatch.setattr(store, "input_view", lambda loc: Flaky(real(loc)))  # TEST DOUBLE
+    monkeypatch.setattr(store, "input_view", lambda loc, **kw: Flaky(real(loc, **kw)))  # TEST DOUBLE
     frows, grows = h.read_all(store, h.run_inline(store, h.settings_of(h.profile_values(root, inp))))
     rows = h.by_path(frows)
     assert (rows["b.png"]["status"], rows["b.png"]["problem"], rows["b.png"]["content_id"]) == (
@@ -711,7 +711,7 @@ def test_a_key_the_windows_input_view_refuses_becomes_a_key_refused_row(
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
-    monkeypatch.setattr(store, "input_view", lambda loc: WindowsRules(real(loc)))  # TEST DOUBLE
+    monkeypatch.setattr(store, "input_view", lambda loc, **kw: WindowsRules(real(loc, **kw)))  # TEST DOUBLE
     frows, _ = h.read_all(store, h.run_inline(store, h.settings_of(h.profile_values(root, inp))))
     rows = h.by_path(frows)
     assert (rows["what?.png"]["status"], rows["what?.png"]["problem"], rows["what?.png"]["content_id"]) == (

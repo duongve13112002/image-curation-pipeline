@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import IO, Any, TypeVar
 
 from .. import fspath
+from ..profile.paths import looks_absolute, resolve_location
 from . import probe as probe_mod
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
 from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
@@ -128,7 +129,8 @@ class Storage:
         self.scratch = scratch
         self.counters = counters
         self.capabilities = record
-        self.project_root = project_root
+        # absolute from here on, also for a direct construction
+        self.project_root = fspath.resolve(Path(project_root))
         self.record_error: str | None = None  # set when the run record could not be stored at open
         self.process_id = ""  # random per Storage object; names this process's probe prefix and record
         self.read_pool = BoundedPool(settings.read.parallel_reads, "storage-read")
@@ -146,6 +148,9 @@ class Storage:
     ) -> Storage:
         """Build the backend the profile selects, probe it, store the probe record and return the layer."""
         validate_component(run_id, what="run id")
+        project_root = fspath.resolve(
+            Path(project_root)
+        )  # once: a relative root never meets a later cwd change
         counters = Counters()
         scratch_root = _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
         scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)
@@ -375,18 +380,34 @@ class Storage:
                     close()
 
     # ---- input roots -----------------------------------------------------------------------------------
-    def input_view(self, location: str) -> ReadOnlyView:
-        """A read-only view of an input root on the configured backend kind. It offers no write call."""
+    def input_view(self, location: str, *, what: str = "input root") -> ReadOnlyView:
+        """A read-only view of an input root on the configured backend kind. It offers no write call.
+
+        The one place an input root becomes a path: a relative root is joined to the project root (never to the
+        working directory, so every stage reads the same folder), an absolute root is used as written, and a posix
+        root must be an existing directory (a wrong root is refused here, not read as an empty folder). `what` names
+        the profile key in the messages."""
         loc = parse_location(location, prefix_check=validate_input_key_object)
         block = self.settings.read.range_read_mb * 1024 * 1024
         backend: StorageBackend
         if self.settings.backend == "posix":
             if loc.kind != "path" or self.settings.posix is None:
                 raise StorageConfigError(
-                    f"input root {location!r} must be a filesystem path for the posix backend"
+                    f"{what} {location!r} must be a filesystem path for the posix backend"
+                )
+            if looks_absolute(location) and not Path(location).is_absolute():
+                raise StorageConfigError(
+                    f"{what} {location!r} is an absolute path of another operating system "
+                    "(or a drive-less rooted path)"
+                )
+            root = resolve_location(self.project_root, location)
+            if not root.is_dir():
+                raise StorageConfigError(
+                    f"{what} {location!r} is not an existing directory (a relative root is read against the "
+                    f"project root {fspath.resolve(self.project_root)})"
                 )
             backend = PosixBackend(
-                fspath.resolve(Path(location)),
+                root,
                 self.settings.posix,
                 self.counters,
                 retry_permission=False,  # the layer never replaces an input file: a permission error is real

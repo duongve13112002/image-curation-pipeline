@@ -380,14 +380,16 @@ def test_command_line_refusals(smoke: Path, root: Path, capsys: pytest.CaptureFi
         main(["score", "--profile", str(smoke), "--project-root", str(root / "no-such-dir"), "--run-id", "r"])
         == 1
     )
-    assert (
+    capsys.readouterr()
+    with pytest.raises(
+        SystemExit
+    ) as bad_id:  # T-FUP3: a run id a stage would refuse is refused at argument time (exit 2)
         main(
             ["score", "--profile", str(smoke), "--project-root", str(root), "--run-id", "../escape"],
             runners=make_runners(Calls()),
         )
-        == 1
-    )
-    assert "run id" in capsys.readouterr().err
+    assert bad_id.value.code == 2
+    assert "--run-id" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("fit_code", "expected"), [(0, 0), (2, 1)])

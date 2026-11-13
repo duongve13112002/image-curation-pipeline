@@ -15,17 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import fspath
+from ..components import MAX_COMPONENT_BYTES, component_problem  # noqa: F401  (the limit is re-exported: tests import it here)
 from .errors import StorageKeyError
 
 # Limits, each from the platform that sets it (class protocol-bound / artifact-bound in the Configuration audit):
 MAX_KEY_BYTES = 1024  # S3 key limit (N059 family; AWS object key naming rules)
-MAX_COMPONENT_BYTES = 255  # common file-name limit of NTFS, ext4 and the like
 WINDOWS_MAX_PATH_CHARS = 259  # MAX_PATH (260) minus the terminating NUL; long-path support is not assumed
-# Names that Windows treats as devices, with or without an extension (CON.txt is still CON).
-_RESERVED = frozenset(
-    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
-)
-_FORBIDDEN_CHARS = re.compile(r'[\x00-\x1f\x7f\\:<>"|?*]')
 _URI = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(.*)", re.DOTALL)
 ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
 # Reserved head of the key space: state files, probes and run records live under it.
@@ -47,22 +42,9 @@ def is_owned_key(key: str) -> bool:
 
 def validate_component(part: str, *, what: str = "key component") -> str:
     """One path segment; returns it unchanged or raises `StorageKeyError`."""
-    if not isinstance(part, str) or not part:
-        raise StorageKeyError(f"{what} is empty")
-    if part in (".", ".."):
-        raise StorageKeyError(f"{what} {part!r} is a relative-path segment")
-    if "/" in part:
-        raise StorageKeyError(f"{what} {part!r} contains '/'")
-    if _FORBIDDEN_CHARS.search(part):
-        raise StorageKeyError(
-            f'{what} {part!r} contains a control character or one of \\ : < > " | ? * (not portable to Windows)'
-        )
-    if part.endswith((".", " ")):
-        raise StorageKeyError(f"{what} {part!r} ends with a dot or a space (Windows drops it)")
-    if part.split(".", 1)[0].upper() in _RESERVED:
-        raise StorageKeyError(f"{what} {part!r} is a reserved Windows device name")
-    if len(part.encode("utf-8", errors="strict")) > MAX_COMPONENT_BYTES:
-        raise StorageKeyError(f"{what} {part[:40]!r}... is longer than {MAX_COMPONENT_BYTES} bytes")
+    problem = component_problem(part, what=what)  # the one copy of the rule: curation/components.py
+    if problem is not None:
+        raise StorageKeyError(problem)
     return part
 
 

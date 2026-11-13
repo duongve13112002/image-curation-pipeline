@@ -8,7 +8,7 @@ Run every command from the project root with the project environment's Python: `
 python -m curation <mode> --profile <file> --project-root <dir> --run-id <id>
 ```
 
-The mode is always the first argument (a mode after the options is refused with exit 2). `--project-root` is the project root (use `.` from the root), `--run-id` is one path component that names this run in the registry (`registry/storage/<run id>/`) and in the review folder. Use one id per working session and reuse it across modes. A relative `--profile` is read against the current directory.
+The mode is always the first argument (a mode after the options is refused with exit 2). `--project-root` is the project root (use `.` from the root), `--run-id` is one path component that names this run in the registry (`registry/storage/<run id>/`) and in the review folder. Use one id per working session and reuse it across modes; an id with another character (letters, digits, `-`, `_`, `.`, not starting with `.`) or a name the storage layer refuses (ending in `.` or a space, a Windows device name such as `CON` or `nul.txt`, over 255 bytes) is refused at once with exit 2. A relative `--profile` is read against the current directory; every other relative path of the profile (input roots, `data_root`, scratch, model and key paths) is read against `--project-root`, never the current directory, and an input root that is not an existing directory is refused with its key path. The summary adds one line per stage: `committed rows N in F Parquet file(s) of S shard(s)` (read from the footers of the committed files) and `elapsed this invocation X s` (measured by this command run, so a resumed stage shows only its check: not a stage duration and not a benchmark). S3 also prints where its keywords came from (`keywords from text_file N, csv N, folder_name N`) and a `warning:` when the profile reads concept text files and none was read.
 
 ## Modes in order
 
@@ -35,12 +35,12 @@ Start from the shipped dev smoke profile, [configs/curation.dev.smoke.yaml](../c
 | --- | --- | --- |
 | Input | `input.sources[].root`, `id`, `mode` | never `dataset/`; a folder under the project root or `data_root` (input roots are read only) |
 | Storage | `storage.data_root`, `storage.scratch.path` (not inside `data_root`, and not the reverse), `storage.read.*`, `storage.write.*` | an object store needs the `storage.object.*` block |
-| Compute | `runtime.gpus`, `runtime.vram_budget_gb`, `runtime.cpu_workers`, `runtime.shard_size`, `runtime.parallel_stages`, `dedup.candidate_search.compute` | `compute: gpu` needs the GPU faiss build; the CPU build refuses a GPU search, it never falls back |
+| Compute | `runtime.gpus`, `runtime.vram_budget_gb`, `runtime.cpu_workers`, `runtime.shard_size`, `runtime.parallel_stages`, `dedup.candidate_search.compute` | `compute: gpu` needs the GPU faiss build; the CPU build refuses a GPU search, it never falls back; `runtime.parallel_stages` has no code default and is required (the example profile sets `true`) |
 | Sizes | `paths.thumb_long_side`, `paths.thumb_jpeg_quality`, `features.working_size_long_side`, `dedup.candidate_search.*` | the smoke values are not measured; replace them from your benchmark |
 | VLM backend | `vlm.backends.main.base_urls`, `model.revision`, `timeout_s`, `retries`, `vlm.budget_calls` | the smoke profile's values are load-only placeholders (`rev-test`, loopback URL); `route` needs yours and a call budget you decided |
 | Models | `models.*`, `model_store.*`, `paths.models_dir` | pinned in the example; a missing file is acquired only as `model_store` permits |
 
-Not typed by hand, never: the values `fit` produces (`router.*`, `filters.*` thresholds, `dedup.near_dup.*` and `dedup.possible_dup_band`, `concepts.health.*`, `integrity.min_side_px`, `decision.vlm_*`, `vlm.keyword_verification.*`, `fit_from_gt` and `fit_from_audit` keys) and the review values from a pilot (`review.batch_size`, `review.contact_sheet.*`, `review.cross_family_check_fraction`, `fit_from_pilot` keys). `fit` writes the dev-fitted values into `configs/curation.dev.fitted.yaml` and refuses a `purpose: production` profile today: values fitted on the dev machine serve dev runs only.
+Not typed by hand, never: the values `fit` produces (`router.*`, `filters.*` thresholds, `dedup.near_dup.*` and `dedup.possible_dup_band`, `concepts.health.*`, `integrity.min_side_px`, `decision.vlm_*`, `vlm.keyword_verification.*`; `fit_from_*` keys are written by `fit`, and the smoke profile types `features.working_size_long_side: 512` as a load-only value, not measured) and the review values from a pilot (`review.batch_size`, `review.contact_sheet.*`, `review.cross_family_check_fraction`, `fit_from_pilot` keys). `fit` writes the dev-fitted values into `configs/curation.dev.fitted.yaml` and refuses a `purpose: production` profile today: values fitted on the dev machine serve dev runs only.
 
 Load a profile alone with `python -m curation.profile <file> --project-root . --mode score`; it lists every remaining sentinel with its hint.
 
@@ -70,6 +70,8 @@ python -m curation decide --profile configs/curation.server.local.yaml --project
 
 Run the same command again with the same profile and `--run-id`. Every stage keeps a state file per shard under `data_root/registry/state/<stage>/`, written after its outputs; a rerun skips each shard whose stage hash, input digest and listed files still match and prints `resumed`, and redoes any shard without a state file (a half-written one). A changed profile value that a stage reads changes that stage's hash, so it and its dependants recompute; `runtime.resume: false` redoes everything. If a stage failed, fix the cause and rerun: the stages after it show `skipped` until it has finished. Two passes over one source at the same time are unsupported.
 
+Ctrl-C stops the run and still prints every stage's outcome so far: the stage that was running in the main thread is `failed: interrupted`, stages not started are `skipped: interrupted`, and the exit is 3. With `runtime.parallel_stages: true` the first Ctrl-C waits for the stages of the running wave (a stage has no cancel hook, so it cannot be stopped mid-shard; each shard commit is atomic) and starts no further wave; a second Ctrl-C stops waiting and prints the summary at once, but the process still ends only when the running stages have stopped (their threads are joined at exit; no stage is skipped past its own teardown). A rerun resumes.
+
 ## Expected outputs under `data_root`
 
 | Mode | Outputs | Check |
@@ -89,8 +91,8 @@ The command never moves, copies or deletes an image; only the apply script does,
 | --- | --- |
 | 0 | every stage `done` or `resumed` |
 | 1 | refused before any work: profile, a sentinel the mode reads (key paths listed), a stage's settings, storage, a missing stage library; no stage ran and no image or table was touched (opening the storage may have written its run record under `registry/storage/`) |
-| 2 | bad command line (unknown mode, missing argument, `apply`) |
-| 3 | a stage failed; the stages that needed it are `skipped`; committed shards stay and a rerun resumes |
+| 2 | bad command line (unknown mode, missing argument, a `--run-id` that names no valid folder, `apply`) |
+| 3 | a stage failed, or the run was interrupted (Ctrl-C); the stages that needed a failed one are `skipped`; committed shards stay and a rerun resumes |
 | 4 | no failure, but a `not_run` is present: a stage or a filter without its fitted value, or a stop for budget; the output says why |
 
 A failure outranks `not_run`. `fit` is passed through unchanged: its exit 0 stays 0 (a `not_run` experiment is one of its own result lines) and its refusal (2) is reported as 1.

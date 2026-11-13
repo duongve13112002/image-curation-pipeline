@@ -142,7 +142,7 @@ def run_flags(
     verdict = store.resume_check(FLAGS_STAGE, shard, stage_hash, digest)
     if verdict.done and verdict.state is not None:
         report = json.loads(store.read_listed(verdict.state, _key(verdict.state, FLAGS_REPORT_FILE)))
-        return PhaseResult("flags", "resumed", lines=_lines(report), counts=report["counts"])
+        return PhaseResult("flags", "resumed", lines=_lines(report, resumed=True), counts=report["counts"])
     x = src.load()
     result = compute_flags(settings, x)
     report = _flags_report(result, len(x.content_ids), x.content_ids)
@@ -183,9 +183,13 @@ def _flags_report(result: FlagsResult, images: int, content_ids: list[str]) -> d
     }
 
 
-def _lines(report: dict[str, Any]) -> tuple[str, ...]:
+def _lines(report: dict[str, Any], *, resumed: bool = False) -> tuple[str, ...]:
+    """One line per filter. The stored report says `ran` (what happened when the table was computed); on a resume
+    nothing ran now, so a filter that ran then is shown `resumed` (R-031). `not_run` and `disabled` stay as stored."""
     return tuple(
-        FilterOutcome(name, o["status"], o["reason"], o["flags"]).text()
+        FilterOutcome(
+            name, "resumed" if resumed and o["status"] == "ran" else o["status"], o["reason"], o["flags"]
+        ).text()
         for name, o in report["filters"].items()
     )
 

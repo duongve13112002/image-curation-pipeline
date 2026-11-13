@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import queue
 import threading
 from collections import Counter
@@ -103,13 +102,6 @@ def stage_hash_of(settings: DecodeSettings) -> str:
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
-def resolve_root(store: Storage, root: str) -> str:
-    """A relative input root is relative to the project root, never to the working directory (contracts)."""
-    if "://" in root or os.path.isabs(root):
-        return root
-    return str(store.project_root / root)
-
-
 def run_decode_pass(
     store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None = None
 ) -> PassReport:
@@ -118,7 +110,11 @@ def run_decode_pass(
     ensure_decoders_available(settings)
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
-    views = {spec.id: store.input_view(resolve_root(store, spec.root)) for spec in settings.sources}
+    # `input_view` resolves a relative root against the project root and refuses a root that is not a directory
+    views = {
+        spec.id: store.input_view(spec.root, what=f"input.sources[{spec.id}].root")
+        for spec in settings.sources
+    }
     own_pool = pool is None
     active: DecodeBackend | None = pool
     try:  # a failure while the pool or the runner is built must still stop the workers already started
