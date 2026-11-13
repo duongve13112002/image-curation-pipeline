@@ -451,6 +451,36 @@ def test_output_over_the_bound_is_flagged_and_exactly_the_bound_is_not(tmp_path:
     assert exact.stdout == b"x" * 100 and exact.stdout_truncated is False and exact.stderr_truncated is False
 
 
+class _SlowToExit:
+    """TEST DOUBLE of a `Child` whose wait always times out (the Windows branch of `_wait`); only `_wait` touches it."""
+
+    pid = 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        raise subprocess.TimeoutExpired("double", timeout or 0.0)
+
+
+def test_a_child_that_exits_between_the_exit_check_and_the_size_check_is_an_exit_not_a_flood(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CI run 43332658057: a short burst over the bound and an exit inside one wait slice were read as `output_limit`.
+    Deterministic on both platforms: the child is seen running at the exit check and gone once the size has been read."""
+    written = {"seen": False}
+
+    def size_over_the_bound(_: Path) -> int:
+        written["seen"] = True  # the child wrote its excess and exited just now
+        return 101
+
+    monkeypatch.setattr(process, "_size", size_over_the_bound)
+    monkeypatch.setattr(process, "_exited", lambda _proc: written["seen"])
+    outcome = process._wait(_SlowToExit(), 60, None, (tmp_path / "out", 100))  # type: ignore[arg-type]
+    assert outcome == EXIT
+    monkeypatch.setattr(
+        process, "_exited", lambda _proc: False
+    )  # still running over the bound: that is the flood
+    assert process._wait(_SlowToExit(), 60, None, (tmp_path / "out", 100)) == process.OUTPUT_LIMIT  # type: ignore[arg-type]
+
+
 def test_a_child_that_floods_standard_output_is_ended_when_the_file_passes_the_bound(tmp_path: Path) -> None:
     flood = (
         "import sys, time\n"

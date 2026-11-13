@@ -513,7 +513,9 @@ def _wait(
                 return EXIT
             time.sleep(min(POLL_S, left))
         if watch is not None and _size(watch[0]) > watch[1]:
-            return OUTPUT_LIMIT
+            # The child may have written the excess and exited since the exit check of this slice (it did on CI: a short
+            # burst, then exit, inside one sleep): asked after the size is read, an exit is `exit` whatever it wrote.
+            return EXIT if _exited(proc) else OUTPUT_LIMIT
 
 
 def _reap(proc: Child, wait_s: float) -> bool:
