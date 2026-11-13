@@ -1,0 +1,325 @@
+"""The agent judge of the silver disagreements (T-022c, R-034, R-007, decision 177).
+
+`silver_review.export_silver_review` writes `review/<silver_run>/silver-<n>.parquet` (one row per image, the fields on which the
+teacher's two answer orders differed) and its numbered contact sheet. This module gives each such sheet to the agent CLIs of
+`review.agents.providers` (the T-013c runner: process, ownership, budget, records and recovery are its code, not a copy) and
+writes one judgment file per (sheet, judge): `silver-verdicts-<n>-<agent key>.parquet`, one row per (image, field) with the
+judge's value, its agent, model, effort, the prompt id and hash and the sheet.
+
+A judge answers with one option of each listed field or `unsure` (`silver_review_answer.v0`). The question never carries the
+teacher's two answers, so the judge is not anchored by either. A judge is never the teacher's family: a provider whose agent or
+alias is in a row's `exclude_agents` gets no such sheet (R-007).
+
+Several judges are a profile change, not a schema change: every configured provider that may judge a sheet must answer it (a
+sheet is complete when all of them have), each in its own file, and `silver_agent_labels.import_silver_judgments` accepts a value
+only when every judge named the same one."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+from collections import defaultdict
+from collections.abc import Mapping
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+
+from curation.review.agent_settings import AgentSettings, ProviderSettings
+from curation.review.answer import AnswerError, pick
+from curation.review.export import _put_table, numbered, read_parquet, review_prefix
+from curation.review.process import EXIT, ChildResult
+from curation.review.run import (
+    ANSWERED,
+    OUTPUT_TRUNCATED,
+    ReviewRunError,
+    RunReport,
+    _Batch,
+    _now,
+    _Runner,
+    load_attempts,
+)
+from curation.storage import Storage
+
+from .silver_prompt import FIELD_SPECS, OPTIONS, SILVER_FIELDS
+from .silver_review import SILVER_BATCH_FILE
+
+SILVER_VERDICT_FILE = re.compile(
+    r"silver-verdicts-([0-9]+)-([0-9a-f]{16})\.parquet"
+)  # protocol-bound: never matches `verdicts-<n>.parquet`
+DISPATCH_SILVER = (
+    "dispatch-silver"  # protocol-bound: the call records of the silver judge, apart from S8's `dispatch`
+)
+UNSURE = "unsure"  # protocol-bound: the value of a judge that cannot tell (a judgment, never a label)
+AGENT_KEY_CHARS = (
+    16  # protocol-bound: hex characters of the agent key in a verdict file name (a name, not a secret)
+)
+SCHEMA_ID = "silver_review_answer.v0"  # protocol-bound: contracts/schemas
+QUESTIONS: dict[str, str] = {name: line for name, _, line in FIELD_SPECS}
+
+_S = pa.string()
+JUDGMENT_SCHEMA = pa.schema(
+    [
+        pa.field("batch_id", _S, nullable=False),
+        pa.field("sheet_index", pa.int32(), nullable=False),
+        pa.field("source_id", _S, nullable=False),
+        pa.field("relative_path", _S, nullable=False),
+        pa.field("split", _S, nullable=False),
+        pa.field("field", _S, nullable=False),
+        pa.field("value", _S, nullable=False),  # an option of the field or `unsure`
+        pa.field(
+            "agent", _S, nullable=False
+        ),  # the judge, verbatim from `review.agents.providers.<name>.agent`
+        pa.field("model", _S, nullable=False),
+        pa.field("effort", _S),
+        pa.field("prompt_id", _S, nullable=False),
+        pa.field("prompt_hash", _S, nullable=False),  # SHA-256 of the prompt file
+        pa.field("schema_id", _S, nullable=False),
+        pa.field("sheet_file", _S, nullable=False),
+        pa.field("silver_run_id", _S, nullable=False),
+        pa.field("judged_at", _S, nullable=False),
+        pa.field("evidence", _S),
+    ]
+)
+
+
+def agent_key(agent: str) -> str:
+    """The name part of the verdict file of a judge: a hash of its `agent` string, so any agent text is a safe file name."""
+    return hashlib.sha256(agent.encode("utf-8")).hexdigest()[:AGENT_KEY_CHARS]
+
+
+def judgment_files(store: Storage, prefix: str) -> dict[int, dict[str, str]]:
+    """The judgment files under `prefix`: batch number -> agent key -> storage key."""
+    found: dict[int, dict[str, str]] = defaultdict(dict)
+    for page in store.list_pages(prefix):
+        for item in page.items:
+            folder, _, name = item.key.rpartition("/")
+            m = SILVER_VERDICT_FILE.fullmatch(name)
+            if m is not None and folder == prefix:
+                found[int(m.group(1))][m.group(2)] = item.key
+    return dict(found)
+
+
+def check_fields(table: pa.Table, name: str) -> None:
+    """A batch row may list only fields the teacher schema has (and never `concept`, which gold checks): anything else cannot
+    be asked or judged, and the run says so instead of guessing."""
+    for row in table.to_pylist():
+        for d in row["disagreements"]:
+            if d["field"] not in SILVER_FIELDS:
+                raise ReviewRunError(
+                    f"{name}: field {d['field']!r} is not a silver field of the teacher schema"
+                )
+
+
+def judgment_rows(
+    answer: Mapping[str, Any],
+    batch: pa.Table,
+    provider: ProviderSettings,
+    *,
+    prompt_id: str,
+    prompt_hash: str,
+    judged_at: datetime,
+) -> list[dict[str, Any]]:
+    """The `JUDGMENT_SCHEMA` rows of a schema-valid answer: one per (image, listed field). The answer names numbers and
+    fields; the image comes from the batch row, the identity columns from the profile and the clock. The answer must cover
+    exactly the batch's numbers and, for each, exactly its listed fields, each once, with an option of that field or `unsure`."""
+    rows = batch.to_pylist()
+    batch_id = str(rows[0]["batch_id"])
+    if answer["batch_id"] != batch_id:
+        raise AnswerError(
+            "answer_mismatch", f"batch_id {answer['batch_id']!r} is not the batch's {batch_id!r}"
+        )
+    given: dict[int, list[Mapping[str, Any]]] = {}
+    for j in answer["judgments"]:
+        n = j["sheet_index"]
+        if n in given:
+            raise AnswerError("answer_mismatch", f"sheet_index {n} is answered twice")
+        given[n] = j["answers"]
+    numbers = {r["sheet_index"] for r in rows}
+    if set(given) != numbers:
+        raise AnswerError(
+            "answer_mismatch",
+            "the answer must cover exactly the batch's numbers "
+            f"(missing {sorted(numbers - set(given))[:8]}, not in the batch {sorted(set(given) - numbers)[:8]})",
+        )
+    stamp = judged_at.isoformat()
+    out: list[dict[str, Any]] = []
+    for row in sorted(rows, key=lambda r: r["sheet_index"]):
+        n = row["sheet_index"]
+        listed = sorted(d["field"] for d in row["disagreements"])
+        answers: dict[str, Mapping[str, Any]] = {}
+        for a in given[n]:
+            if a["field"] in answers:
+                raise AnswerError(
+                    "answer_mismatch", f"sheet_index {n}: field {a['field']!r} is answered twice"
+                )
+            answers[a["field"]] = a
+        if sorted(answers) != listed:
+            raise AnswerError(
+                "answer_mismatch",
+                f"sheet_index {n}: the fields answered {sorted(answers)} are not the listed {listed}",
+            )
+        for name in listed:
+            value = answers[name]["value"]
+            if value != UNSURE and value not in OPTIONS[name]:
+                raise AnswerError("answer_mismatch", f"sheet_index {n}: {value!r} is not an option of {name}")
+            out.append(
+                {
+                    "batch_id": batch_id,
+                    "sheet_index": n,
+                    "source_id": row["source_id"],
+                    "relative_path": row["relative_path"],
+                    "split": row["split"],
+                    "field": name,
+                    "value": value,
+                    "agent": provider.agent,
+                    "model": provider.model,
+                    "effort": provider.effort,
+                    "prompt_id": prompt_id,
+                    "prompt_hash": prompt_hash,
+                    "schema_id": SCHEMA_ID,
+                    "sheet_file": row["sheet_file"],
+                    "silver_run_id": row["silver_run_id"],
+                    "judged_at": stamp,
+                    "evidence": answers[name].get("evidence"),
+                }
+            )
+    return out
+
+
+class _SilverRunner(_Runner):
+    """The silver sheets: `silver-<n>.parquet`, answered per judge by `silver-verdicts-<n>-<agent key>.parquet`."""
+
+    dispatch_dir = DISPATCH_SILVER
+    batch_file = SILVER_BATCH_FILE
+
+    def _tag(self, p: ProviderSettings) -> str:
+        return agent_key(p.agent)
+
+    def _answered_tags(self) -> dict[int, set[str]]:
+        return {n: set(tags) for n, tags in judgment_files(self.store, self.prefix).items()}
+
+    def _seen(self, n: int, table: pa.Table) -> None:
+        check_fields(table, f"{self.prefix}/silver-{n}.parquet")
+
+    def _complete(self, n: int) -> bool:
+        eligible = self._eligible(n)
+        return bool(eligible) and all(self._tag(p) in self.answered_by[n] for p in eligible)
+
+    def _prompt(self, batch: _Batch, sheet: Path) -> str:
+        items = [
+            {
+                "sheet_index": row["sheet_index"],
+                "fields": [
+                    {
+                        "field": d["field"],
+                        "question": QUESTIONS[d["field"]],
+                        "options": list(OPTIONS[d["field"]]),
+                    }
+                    for d in row["disagreements"]
+                ],
+            }
+            for row in batch.table.to_pylist()
+        ]
+        body = {
+            "batch_id": str(batch.table["batch_id"][0].as_py()),
+            "sheet_image": sheet.as_posix(),
+            "items": items,
+        }
+        return (
+            self.template.rstrip("\n")
+            + "\n\nBatch:\n"
+            + json.dumps(body, ensure_ascii=False, indent=1)
+            + "\n"
+        )
+
+    def _judge(self, p: ProviderSettings, batch: _Batch, result: ChildResult) -> tuple[str, str]:
+        if result.outcome != EXIT:
+            return result.outcome, "" if result.error is None else result.error
+        if result.returncode != 0:
+            return "nonzero_exit", f"exit code {result.returncode}"
+        if result.stdout_truncated:
+            return OUTPUT_TRUNCATED, f"standard output is longer than {self.ags.max_capture_bytes} bytes"
+        try:
+            answer = pick(result.stdout, p.answer_key, self.validator)
+            rows = judgment_rows(
+                answer,
+                batch.table,
+                p,
+                prompt_id=self.ags.prompt_id,
+                prompt_hash=self.prompt_sha,
+                judged_at=self.now(),
+            )
+        except AnswerError as exc:
+            return exc.code, str(exc)[:300]
+        key = f"{self.prefix}/silver-verdicts-{batch.number}-{agent_key(p.agent)}.parquet"
+        _put_table(
+            self.store, key, pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
+        )  # written last: it answers
+        return ANSWERED, ""
+
+
+def run_silver_judge(
+    store: Storage,
+    ags: AgentSettings,
+    run_id: str,
+    *,
+    project_root: Path,
+    now: Any = None,
+    cancel: threading.Event | None = None,
+) -> RunReport:
+    """Give every silver sheet of the run to each judge that may judge it and has not (T-013c runner). `ags` must be the
+    silver settings (`AgentSettings.from_config(config, root, silver=True)`). `cancel` stops every running child."""
+    runner = _SilverRunner(store, ags, run_id, project_root, now or _now, cancel or threading.Event())
+    runner.resolve_executables()
+    runner.load()
+    runner.dispatch()
+    return runner.finish()
+
+
+def plan_silver_judge(store: Storage, ags: AgentSettings, run_id: str) -> list[str]:
+    """What a run would do now, read only (no executable is resolved, no recorded call is touched): the sheets, the calls each
+    provider still has to make, and what its budget allows."""
+    prefix = review_prefix(run_id)
+    batches = numbered(store, prefix, SILVER_BATCH_FILE)
+    answered = {n: set(t) for n, t in judgment_files(store, prefix).items()}
+    spent: dict[str, int] = defaultdict(int)
+    for a in load_attempts(store, prefix, DISPATCH_SILVER).values():
+        assert a.started is not None
+        spent[str(a.started["provider"])] += 1
+    lines = [f"silver judge plan for run {run_id}: {len(batches)} sheet(s)"]
+    todo: dict[str, int] = defaultdict(int)
+    for n in sorted(batches):
+        table = read_parquet(store, batches[n])
+        check_fields(table, batches[n])
+        barred = {a for row in table["exclude_agents"].to_pylist() for a in row}
+        fields = sum(len(r) for r in table["disagreements"].to_pylist())
+        eligible = [p for p in ags.providers if not (barred & p.barred_names())]
+        need = [p for p in eligible if agent_key(p.agent) not in answered.get(n, set())]
+        for p in need:
+            todo[p.name] += 1
+        lines.append(
+            f"  sheet {n}: {table.num_rows} image(s), {fields} field(s); eligible {[p.name for p in eligible]}; "
+            f"still to judge {[p.name for p in need]}"
+        )
+    for p in ags.providers:
+        allowed = max(0, p.call_budget - spent[p.name])
+        lines.append(
+            f"  provider {p.name} (agent {p.agent}, model {p.model}, effort {p.effort}): {todo[p.name]} call(s) needed, "
+            f"{spent[p.name]} on record of {p.call_budget} budgeted, would send {min(todo[p.name], allowed)} now"
+        )
+    return lines
+
+
+__all__ = [
+    "JUDGMENT_SCHEMA",
+    "UNSURE",
+    "agent_key",
+    "judgment_files",
+    "judgment_rows",
+    "plan_silver_judge",
+    "run_silver_judge",
+]

@@ -1459,7 +1459,8 @@
         "cross_family_check_fraction",
         "cross_family_seed",
         "run",
-        "agents"
+        "agents",
+        "silver_judge"
       ],
       "properties": {
         "batch_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_pilot"]}]},
@@ -1530,6 +1531,12 @@
               "minProperties": 1
             }
           }
+        },
+        "silver_judge": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["prompt_id"],
+          "properties": {"prompt_id": {"type": "string", "minLength": 1, "x-curation-kind": "filename"}}
         }
       }
     },

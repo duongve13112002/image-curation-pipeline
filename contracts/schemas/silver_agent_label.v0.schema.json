@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "silver_agent_label.v0",
+  "title": "One row of silver_agent_labels.parquet",
+  "$comment": "One row of silver_agent_labels.parquet: a field the teacher's two orders disagreed on that every judge named the same option for (T-022c). Separate from silver_labels; the soft fits join it only when asked. Derived from the Arrow schema in src/curation/ground_truth/; a test compares the two.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "source_id",
+    "relative_path",
+    "split",
+    "field",
+    "value",
+    "silver_run_id",
+    "batch_id",
+    "sheet_index",
+    "sheet_file",
+    "judges",
+    "schema_id"
+  ],
+  "properties": {
+    "source_id": {
+      "type": "string"
+    },
+    "relative_path": {
+      "type": "string"
+    },
+    "split": {
+      "type": "string"
+    },
+    "field": {
+      "type": "string"
+    },
+    "value": {
+      "type": "string"
+    },
+    "silver_run_id": {
+      "type": "string"
+    },
+    "batch_id": {
+      "type": "string"
+    },
+    "sheet_index": {
+      "type": "integer"
+    },
+    "sheet_file": {
+      "type": "string"
+    },
+    "judges": {
+      "type": "array",
+      "items": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "additionalProperties": false,
+        "required": [
+          "agent",
+          "model",
+          "effort",
+          "prompt_id",
+          "prompt_hash"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt_id": {
+            "type": "string"
+          },
+          "prompt_hash": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "schema_id": {
+      "type": "string"
+    }
+  }
+}

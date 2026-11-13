@@ -8,8 +8,9 @@ review helpers that are not specific to S8 (`review_prefix`, `contact_sheet`, `n
 
 Files under `review/<run_id>/` of the data root: `silver-<n>.parquet` (one row per image, listing its disagreeing fields)
 and `silver-<n>.<png|jpg>` (the numbered contact sheet). The names do not match `review.export.BATCH_FILE`, so the S8
-export and the verdict import never see them. Reading verdicts back as silver labels is a later piece; until then a
-disagreeing field is excluded from every fit and counted. Each row lists `exclude_agents`: the annotator of the teacher
+export and the verdict import never see them. The agent judge and import of T-022c (`silver_judge`,
+`silver_agent_labels`) read them; a disagreeing field is excluded from every fit and counted unless a fit asks for the
+agent labels. Each row lists `exclude_agents`: the annotator of the teacher
 whose answers differed, so the dispatcher never gives an item to the agent that wrote it (R-007).
 """
 

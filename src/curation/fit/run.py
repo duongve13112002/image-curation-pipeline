@@ -19,6 +19,7 @@ from typing import Any
 
 from curation.ground_truth.build import listed_key
 from curation.ground_truth.silver import read_silver
+from curation.ground_truth.silver_agent_labels import read_agent_labels
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
@@ -159,6 +160,8 @@ def run_experiments(
     if inputs.soft is not None and soft_settings is not None:
         soft, ss = inputs.soft, soft_settings
         silver_id = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
+        if "agent_labels" in info["silver"]:  # the explicit join of T-022c: which judges and which import
+            silver_id["agent_labels"] = info["silver"]["agent_labels"]
         digest = {
             "images": [asdict(i) for i in soft.images],
             "nsfw_labels": soft.nsfw_labels,
@@ -229,6 +232,7 @@ def run_fit(
     run_id: str,
     overlay: Path,
     silver_run: str | None = None,
+    silver_agent_labels: bool = False,
     router: bool = False,
     vlm_calls: bool = False,
 ) -> RunReport:
@@ -245,11 +249,16 @@ def run_fit(
             else:
                 inputs.info[key] = value
     soft_settings: SoftSettings | None = None
+    if silver_agent_labels and silver_run is None:
+        raise FitError(
+            "--silver-agent-labels joins the agent labels of a silver run: name it with --silver-run"
+        )
     if silver_run is not None:
         tables = read_silver(store, silver_run)
+        agent = read_agent_labels(store, silver_run) if silver_agent_labels else None
         soft_settings = SoftSettings.from_config(config)
         sources = sorted({r["source_id"] for r in (*tables.labels, *tables.review_items)})
-        inputs.soft, soft_info = load_soft_inputs(store, config, sources, tables, soft_settings)
+        inputs.soft, soft_info = load_soft_inputs(store, config, sources, tables, soft_settings, agent)
         inputs.info["silver"] = soft_info
     results, resumed = run_experiments(store, settings, inputs, soft_settings, cal_settings=cal_settings)
     evidence = report_dir(project_root, settings.evidence_root, run_id)

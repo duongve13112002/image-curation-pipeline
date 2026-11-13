@@ -127,6 +127,13 @@ def render_markdown(
             f"- Scored S2 models: {json.dumps(silver.get('score_models', {}), sort_keys=True)}; a scorer is never measured "
             "on silver labels of its own family (`ground_truth.silver.families`, R-007)",
         ]
+        agent = silver.get("agent_labels")
+        if isinstance(agent, Mapping):  # T-022c: the explicit join of the judges' labels (decision 177)
+            out.append(
+                f"- Agent labels joined (R-007): {agent.get('labels')} judged fields became labels, excluded "
+                f"{json.dumps(agent.get('excluded', {}), sort_keys=True)}; judges "
+                f"{json.dumps(agent.get('judges', []), sort_keys=True, ensure_ascii=False)}"
+            )
     emb = info.get("embedding_model")
     if isinstance(emb, Mapping):  # T-020b: the model the S3 scores (and the values fitted on them) belong to
         out.append(

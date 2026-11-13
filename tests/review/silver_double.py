@@ -1,0 +1,71 @@
+"""TEST DOUBLE of an agent CLI that judges a silver disagreement sheet (T-022c). It is NOT a real agent and proves nothing about
+any real CLI: it stands where the runner starts a child process. It reads the prompt file, finds the batch JSON the runner
+appended and answers in the mode it is given.
+
+    silver_double.py --mode MODE --log FILE [--who NAME] --prompt-file FILE [--pick first|last]
+
+Each call records one line `<who> <batch_id>` under `--log` (`cli_double.record`). Modes: ok (the first or last option of every
+listed field, by `--pick`), unsure (`unsure` for every field), other_field (an option that belongs to another field),
+missing_field (one listed field left out), twice_field (a field answered twice), wrong_batch (another batch id), no_json,
+exit1."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from cli_double import batch_of, record
+
+
+def answer(batch: dict[str, Any], mode: str, pick: str) -> dict[str, Any]:
+    judgments = []
+    for item in batch["items"]:
+        answers = []
+        for f in item["fields"]:
+            options = f["options"]
+            value = options[0] if pick == "first" else options[-1]
+            if mode == "unsure":
+                value = "unsure"
+            elif mode == "other_field":
+                value = "photo" if "photo" not in options else "severe"
+            answers.append({"field": f["field"], "value": value, "evidence": "double"})
+        if mode == "missing_field":
+            answers = answers[:-1] or answers
+        if mode == "twice_field":
+            answers = [*answers, answers[0]]
+        judgments.append({"sheet_index": item["sheet_index"], "answers": answers})
+    batch_id = "999" if mode == "wrong_batch" else batch["batch_id"]
+    return {"batch_id": batch_id, "judgments": judgments}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", required=True)
+    parser.add_argument("--log", required=True, type=Path)
+    parser.add_argument("--who", default="double")
+    parser.add_argument("--prompt-file", required=True, type=Path)
+    parser.add_argument("--pick", default="first", choices=["first", "last"])
+    parser.add_argument(
+        "--dump", type=Path, default=None, help="write the batch JSON of each call to FILE-<batch id>"
+    )
+    args = parser.parse_args()
+    batch = batch_of(args.prompt_file.read_text(encoding="utf-8"))
+    record(args.log, f"{args.who} {batch['batch_id']}")
+    if args.dump is not None:
+        args.dump.with_name(f"{args.dump.name}-{batch['batch_id']}").write_text(
+            json.dumps(batch), encoding="utf-8"
+        )
+    if args.mode == "exit1":
+        return 1
+    if args.mode == "no_json":
+        print("I cannot decide")
+        return 0
+    print(json.dumps(answer(batch, args.mode, args.pick)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
