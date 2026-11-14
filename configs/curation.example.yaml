@@ -607,7 +607,7 @@ review:                                  # R-034, decision 72: batches reviewed 
   silver_judge:                          # T-022c, `silver-judge` mode (PM decision pending user review): the agent CLIs of `review.agents.providers` judge the silver disagreement sheets
     prompt_id: silver_review_v0          # prompts/silver_review_v0.md; recorded in every judgment with its hash
   keyword_judge:                         # T-022d, `keyword-judge` mode (decision 182; PM decision pending user review): the same agent CLIs judge whether each keyword of a multi-keyword gold folder is visible in an image
-    prompt_id: keyword_visibility_v0     # prompts/keyword_visibility_v0.md; recorded in every judgment with its hash
+    prompt_id: keyword_visibility_v1     # prompts/keyword_visibility_v1.md (v0 kept for the record; decision 196, PM decision pending user review); recorded in every judgment with its hash
     min_judges: 2                        # a keyword becomes a label only when at least this many judges answered and all agree (1 up to the number of providers; unsure or differing answers stay excluded)
 
 decision:

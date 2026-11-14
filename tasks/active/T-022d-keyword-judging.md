@@ -213,6 +213,185 @@ Live Claude or Codex judge call and the Codex one-sheet smoke; any real fit, GPU
 - **What the next agent must do:** review the delta once (seal, `sheet_identity`, `_sheet_bytes`, `keyword_for_scorer`); at the live run use a NEW keyword run id (batches exported before this round have no `sheet_sha256` and are refused), then the Codex one-sheet smoke; decide silver sealing with the PM.
 - **What must not be repeated:** binding evidence by key or by the current profile; mutants on a src-only copy; long basetemp names under `.tmp`; treating the seal as a keyed signature.
 
+## Live run: smoke (2026-11-14; decision 186; run id `t022d-kw-smoke-20261114-1`; CPU, agent CLIs only, no GPU, no paid API)
+
+Step 0: the brief's step list was the approved plan (decision 186); no code or `configs/` change, so no test run was needed.
+
+- **Profile (scratch, PM decision pending user review):** `.tmp/worktrees/t022d/.tmp/t022d-live/keyword.yaml` extends `configs/curation.dev.smoke.yaml` (no tracked config edited, so no `tests/profile` run); `storage.data_root` = `.tmp/worktrees/t022d/data`; only `gold_baseline` built; `review.batch_size: 20`, grid 4x5, thumbnails 256 px (as the silver sheets); providers: `claude_example` model `claude-sonnet-5-5` effort `medium` budget 1, `codex_example` model `gpt-6.1-sol` effort `medium` budget 1, `agy_example` budget 0; `min_judges: 2` (example value). Project root = the canonical root (the gold set exists only there), `PYTHONPATH` = this worktree's `src` (asserted: import origin is the worktree).
+- **Gate (quoted):** `run_approval_gate.py check --run t022d-kw-smoke-20261114-1 --profile ...keyword.yaml` printed `REFUSED: no approval manifest t022d-kw-smoke-20261114-1.json: record it after the user approved the profile`. No manifest was forged; same as T-022a/T-022c (decision 172: no runtime loader is bound to the gate); decision 186 is the user's approval of this judging.
+- **Export:** `ground_truth build` rebuilt `sc-d0bc086ce2646b01` (1374 rows, CPU); `keyword-export`: 114 images (dev 102, test 12) of 936 gold images, **318 image-keyword pairs**, **6 sheets** (20, 20, 20, 20, 20, 14 images; 72, 56, 52, 56, 46, 36 questions), no cap. **Expected full run: 6 sheets x 2 judges = 12 CLI calls** (2 already spent in the smoke, 10 left; each budget must be raised from 1 to at least 6; `agy_example` stays eligible with budget 0, so the runner will keep reporting `budget_spent` and exit 3 even when both judges finished: set it aside in the full-run profile).
+- **Smoke result: the two calls ran in parallel and landed on DIFFERENT sheets** (the runner gives each provider the first sheet it can take and the budget stops at one call): Claude judged sheet 1, Codex judged sheet 2. Both calls `answered`, exit code 0, parsed, sealed. The "exactly one sheet by both judges" condition is therefore NOT met: no sheet has two judges, so no agreement can be read. Closing it needs one more call (Codex on sheet 1 or Claude on sheet 2): not made (budget of the brief: one call each).
+
+| | Claude (sheet 1) | Codex (sheet 2) |
+|---|---|---|
+| Command (resolved from the provider entry, `{...}` filled by the runner; prompt on stdin) | `claude -p --model claude-sonnet-5-5 --effort medium --tools Read --permission-mode dontAsk --add-dir <job folder> --output-format json`; answer key `result` | `codex exec --image <job>/sheet.png --model gpt-6.1-sol -c model_reasoning_effort="medium" --sandbox read-only --skip-git-repo-check --ephemeral`; stdout is the answer |
+| Exit code, wall time | 0, 25.9 s | 0, 46.1 s |
+| Raw answer + seal | `data/review/t022d-kw-smoke-20261114-1/keyword-verdicts-1-c6cd3e2a26617f8f.seal.json` (field `answer`; rows in the `.parquet` beside it) | `.../keyword-verdicts-2-92ff6452f92b27ab.seal.json` / `.parquet` |
+| Parsed | yes, schema-valid, binding echoed, covers all 20 images and 72 keywords; evidence text on all 72 rows | yes, schema-valid, binding echoed, 20 images, 56 keywords; evidence on 25 of 56 rows |
+| Values | visible 61, unsure 10, not_visible 1 | visible 42, unsure 14, not_visible 0 |
+| Recorded PID | 24160 (gone, `tree_stopped` false, `gone` true; not running now) | 30868 (same) |
+
+The runner's sheet-hash check (round 2) passed on both real calls (a mismatch would have written `sheet_changed`). Codex read the image through `--image` and answered in the schema; no workaround was needed.
+
+**My read of 3 pairs per judge (sheet images opened):**
+- Claude: sheet 1 #1 "Nón quai thao" visible: **meets target** (a woman holds a large flat woven hat, cross-collar teal robe). Sheet 1 #5 "Khăn vành dây" visible: **meets target** (blue round cap with a chin strap on the woman). Sheet 1 #17: three garment keywords `unsure`, "Khăn xếp" `not_visible`: **partial** (the couple wears ornate yellow robes and yellow round caps; `unsure` for the garments is honest at thumbnail size and "Khăn xếp" not visible fits the yellow caps, but I cannot verify the garment names at 256 px). Also sheet 1 #18 (all four `unsure`, tiny figures in a boat) is the right answer.
+- Codex: sheet 2 #11 "Tình quân dân" visible: **meets target** (soldiers and civilians clearing a wooden house). Sheet 2 #1 "Khăn vành dây" visible: **meets target** (round red hat on the woman, plausible; low resolution). Sheet 2 #9 border-guard uniform keyword `unsure` (and "Tình quân dân" `unsure`): **misses** (green camouflage uniforms and a local woman are clearly visible; `unsure` is the safe direction, it loses a label and does not make a wrong one). Pattern: Codex answered `unsure` for the long uniform keyword on all 12 images of that folder.
+- Both judges give almost no `not_visible`: the sheets are gold folders where every keyword is expected to appear, so the negatives the router head needs will be rare; the smoke says nothing about how many the full run will find.
+
+- **Step 4 (partial import): skipped.** `import_keyword_judgments` commits one final shard for the whole run and has no smoke or partial mode; with one judge per sheet and `min_judges` 2 every keyword would be `not_judged` anyway. Seals were therefore not verified by the import (not run).
+- **Lifecycle:** both recorded PIDs are gone; the job folder `.tmp/t022d-live/jobs/` holds no job; nothing runs. No `.secrets/` access, no Git write, no GPU.
+- **Kept:** `data/` of the worktree (scenario, run `t022d-kw-smoke-20261114-1` with 6 sheets and 2 verdict files) so the full run continues the same run id; `.tmp/t022d-live/{keyword.yaml,readback.py,judge.out}`.
+- **not_run:** the other 5 sheets for either judge, the second judge on a shared sheet, the import, any fit.
+
+**Current status:** smoke done and stopped; both judges answered a real sheet in the schema, on different sheets.
+**What was already done:** profile, gate quote, build, export (6 sheets, 318 pairs), one call per judge, read-back, my 3-pair read per judge.
+**What the next agent must do:** PM decides (a) one extra call (Codex on sheet 1) to give a shared sheet, or accept the per-judge evidence; (b) the full run: budgets at least 6 each, `agy_example` out of the profile, then `keyword-judge`, `keyword-import`, `fit --router --keyword-labels`; (c) whether Codex's `unsure` on the long uniform keyword needs a prompt change before 5 more sheets.
+**What must not be repeated:** do not re-export (a new export under this run id adds nothing; a new run id loses the two answered sheets); do not treat `answered []` in the judge summary as failure (the runner counts a sheet answered only when every eligible provider, `agy_example` included, answered it).
+
+## Live run: full (2026-11-14; decision 194; same run id `t022d-kw-smoke-20261114-1`; CPU, agent CLIs only, no GPU, no paid API)
+
+PM decisions applied (pending user review): no extra call, no prompt change mid-run, Codex's `unsure` pattern reported only.
+
+- **Profile:** the same scratch file, only the budgets changed (both judges 6). sha256 of `.tmp/t022d-live/keyword.yaml` = `98b9cab808c83e2d9901e0939ae9dbb6f201040c51c61df770d044f2d740009e`. **Deviation:** `agy_example` could not be removed: the profile merge rule (`load.py`: maps merge by key, a child cannot delete a parent key) keeps it; it stays with `call_budget: 0` (no call, same effect; the runner still prints `not run {budget_spent}` and exits 3 because that provider never answers).
+- **Gate (quoted again):** `REFUSED: no approval manifest t022d-kw-smoke-20261114-1.json: record it after the user approved the profile` (decision 172 precedent, decision 186 approval; no manifest forged).
+- **Plan before the run:** 5 calls each, 1 on record of 6 budgeted.
+- **Run:** 23:40:34 to 23:42:53 (139 s wall, two parallel streams), exit 3 (agy only), `calls {claude: 5, codex: 5}`, `failed {}`. All 12 calls (smoke 2 + 10 now) `answered`, returncode 0, `gone` true, no retry used:
+
+| Sheet | Claude s, PID | Codex s, PID |
+|---|---|---|
+| 1 | 25.9, 24160 (smoke) | 32.9, 22548 |
+| 2 | 25.5, 6276 | 46.1, 30868 (smoke) |
+| 3 | 24.7, 36408 | 27.6, 33728 |
+| 4 | 22.4, 33752 | 31.5, 29620 |
+| 5 | 19.0, 32404 | 22.8, 34880 |
+| 6 | 17.8, 21024 | 22.7, 25092 |
+
+  Every call parsed (a verdict file and its seal exist). Read by `.tmp/t022d-live/report.py` from the record files.
+- **Step 3:** every one of the 6 sheets holds 2 verdict files and 2 seals (one per judge).
+- **Import (`keyword-import`, exit 0):** `636 judgment(s) in 12 file(s) of 6 batch(es), judges [claude_example, codex_example], min_judges 2; 260 agent label(s) {'visible': 260}, excluded {'unsure': 52, 'judges_disagree': 6}`. `not_judged` 0. The seals and sheet hashes passed the import's checks. Path: `.tmp/worktrees/t022d/data/shards/f6c8d8dc9b69e2dce2ae1e21ce930806/keyword_judge/01f92e8e18324962a7c56b47fc5fd615/` (`keyword_agent_labels.parquet`, `keyword_agent_excluded.parquet`, `keyword_agent_run.json`).
+- **Per judge (318 questions each):** Claude visible 276, unsure 38, not_visible 4; Codex visible 295, unsure 19, not_visible 4. **Per pair:** both agree 265 (visible 260, unsure 5), differ 53 (unsure vs visible 45, not_visible vs visible 6, not_visible vs unsure 2), not_judged 0. Check: unsure-containing pairs 5 + 45 + 2 = 52 = the import's `unsure`; the 6 `judges_disagree` are exactly not_visible vs visible. Unsure by sheet (Claude / Codex): 1: 10/2, 2: 6/14, 3: 9/2, 4: 7/1, 5: 2/0, 6: 4/0. The Codex `unsure` pattern is therefore mostly sheet 2 (border-guard uniform keyword), as in the smoke; Claude's is spread over the garment keywords on small figures.
+- **Key finding: the run produced 0 `not_visible` labels.** Neither judge's `not_visible` was ever shared (the 4 + 4 `not_visible` answers all met a `visible` or `unsure` from the other judge), so the router head gets no own-folder negatives from this run: 260 positives only. Excluded pairs go to review (R-001) as the PM decided.
+
+**My read of 3 pairs on each of 2 sheets I had not opened (sheets 5 and 6), against both judges:**
+- Sheet 5 #1 "Nón lá" (both visible): **meets target** both (a woman in a conical hat). Sheet 5 #16 "Khăn rằn" (both visible): **meets target** both (checkered scarf on her shoulders, hat in her hands). Sheet 5 #3 "Nón lá" (Claude visible, Codex not_visible): Claude **meets target** (the woman holds a conical hat at her side), Codex **misses** (a wrong `not_visible`; the disagreement correctly excluded it).
+- Sheet 6 #1 "Khăn rằn" (both visible): **meets target** both (scarves worn by the group). Sheet 6 #10 "Mấn xoắn thắt bím" (Codex visible, Claude not_visible, "No twisted braided sash seen"): Codex **meets target** (a white braided band is worn on the head), Claude **misses** (probable: I read the keyword as that braided head band, the only candidate in the image; I cannot be sure of the term). Sheet 6 #13 same keyword (same split of values): **partial** for both: the head wrap is small and dark at 256 px.
+- Also from the disagreement list (sheet 1 #4, opened in the smoke): Codex `not_visible` for "Nón quai thao" where a woman holds a large flat hat before her face: Codex misses. So in this sample every lone `not_visible` was wrong or doubtful, which supports excluding disagreements.
+
+- **Lifecycle:** all 12 recorded child PIDs are gone (checked), no job folder content left, nothing running. No `.secrets/`, no Git write, no GPU, no fit.
+- **Kept:** worktree `data/` (scenario, sheets, 12 verdict and 12 seal files, committed shard), `.tmp/t022d-live/{keyword.yaml,report.py,diffs.py,pairs.py,readback.py,full.out,judge.out}`.
+- **not_run:** the router fit with `--keyword-labels`; the review of the 58 excluded pairs; any run with a prompt change; the `tests/profile` suites (no tracked file changed).
+
+**Noticed, not done:** `agy_example` cannot be dropped by a child profile (an `agy`-free full run needs a profile that does not extend the example, or a delete mechanism in the merge rule; this makes every keyword run exit 3); the full-run judge summary prints `answered []` even though all sheets were answered by both judges.
+
+**Current status:** 6 of 6 sheets judged by both judges, imported: 260 `visible` labels, 58 excluded, 0 `not_visible`; no fit run.
+**What was already done:** budget edit, gate quote, 10 remaining calls, seal and sheet check, import, read-back, my 6-pair read on sheets 5 and 6.
+**What the next agent must do:** `fit --router --keyword-labels t022d-kw-smoke-20261114-1` with this worktree's data root (the PM's other agent); report that the keyword head gets only positive own-folder labels, so the own-negative ECE target depends on the cross-concept rows only; send the 52 `unsure` and 6 `judges_disagree` pairs to review if own negatives are still wanted.
+**What must not be repeated:** do not re-run `keyword-judge` or re-export (all sheets are answered; a rerun sends nothing); do not read `answered []` as failure; do not edit the prompt now (the six sheets share one sealed protocol).
+
+## Prompt experiment v0 vs v1 (2026-11-14; decisions 196, 197; CPU, agent CLIs only, no GPU, no paid API)
+
+Step 0: the brief's step list is the approved plan (user away, decision 78: no wait). Question: does one shared v1 prompt (narrow `unsure`, appearance match counts) and/or 512 px cells lower the `unsure` rate and raise judge agreement on the sheet holding the border-guard uniform folder (v0 sheet 2)? Finish line: the 4 judge calls (or 2 if 512 px is not possible), the comparison table, a winner by the decision-196 rule, then STOP.
+
+**Pre-mortem (before step 1): three likeliest wrong answers and the check for each**
+1. *v1 turns doubtful pairs into false `visible`* (the lower `unsure` rate is bought with wrong labels; R-001 says a wrong label is worse than a lost one). Check: I open the sheet and judge 6 pairs per arm myself, picking the pairs where v1 `visible` replaced a v0 `unsure` and the garment is small; any `misses` there makes the rule's "lower unsure" not a win, and I report it.
+2. *The cell-size effect and the prompt effect are mixed* (v1 at 512 px compared only with v0 at 256 px). Check: three cells, v0/256 (existing), v1/256, v1/512, same 20 images and same 318-pair subset; the v1/256 arm isolates the prompt, v1/512 minus v1/256 isolates the size. The new sheets must list the same (source, path) rows in the same order as v0 sheet 2 (compared by `content_id`), and each seal must carry the v1 `prompt_id` and file hash.
+3. *One call per judge per arm is noise* (an LLM answer varies run to run; a 20-image sheet gives one sample per cell, so a few pairs can swing the rates). Check: report counts with the pair numbers, name which differences are on the uniform folder and which on the other 8 images, and call the result "split" or "weak" instead of a win when the margin is under about 3 pairs (a judgment I state, not a tested threshold).
+
+Plan: (1) `prompts/keyword_visibility_v1.md` + README entry [done]; (2) profile keys; (3) two new run ids, a scratch export of v0 sheet 2's rows only, 2 judge calls per arm; (4) compare; (5) rule, stop.
+
+**Result (2026-11-14, steps 1-5 done; stopped as the brief says)**
+
+- **Step 1:** `prompts/keyword_visibility_v1.md` (sha256 prefix `ee48f8e5cdf4`; v0 is `0901c24742fe`) and its README entry (status: experiment, not validated). No keyword list, no example from the dataset. No `src/` or tracked `configs/` change, so no `tests/profile` or `tests/ground_truth` run (`not_run`, nothing tracked that they pin changed; the pin `test_a_non_default_prompt_id...` already loads `keyword_visibility_v1` as an id only).
+- **Step 2 (keys):** prompt: `review.keyword_judge.prompt_id`; cell size: `review.contact_sheet.thumb_long_side`. The sheet is drawn by `review/export.py:contact_sheet` from the full crawl-copy image (`image_reader`), not from a stored thumbnail, so 512 px needs only a profile value: both arms ran. Scratch profiles (PM decision pending user review): `.tmp/t022d-live/kw_v1_256.yaml` (extends `keyword.yaml`; prompt v1; project root = this worktree because the v1 file lives here only, so `data_root: data`, budgets 1/1/0) and `kw_v1_512.yaml` (extends it; 512).
+- **Step 3 (runs):** `keyword-export` has no sheet filter and `keyword-judge` has no sheet pick (with budget 1 per judge and 6 sheets, the smoke put the two judges on different sheets). So `.tmp/t022d-live/export_one.py` calls the same `export_keyword_review` with the 20 rows of v0 sheet 2 and writes ONE sheet per new run id. Checked by `cmp_rows.py`: rows (content_id, sheet_index, keywords) identical to v0 sheet 2 in both runs; the v1/256 sheet hash equals the v0 sheet hash (byte-identical sheet, so the prompt is the only change); the v1/512 sheet differs (cell size). Seals carry the v1 prompt hash on all 4 files (`prompt_id` is in the verdict rows).
+- **Gate (quoted):** `REFUSED: no approval manifest t022d-kw-v1a-20261114-1.json: record it after the user approved the profile` and the same text for `t022d-kw-v1b-20261114-1.json` (exit 1; decision 172 precedent, decisions 196/197 are the approval; no manifest forged). `gpu_preflight` not applicable: no GPU.
+- **Calls** (command lines as resolved from the provider entries, prompt on stdin, no secrets; runner command `python -B -m curation.ground_truth keyword-judge --profile <arm profile> --project-root <worktree> --run-id <run>`, both exit 3 only because `agy_example` has budget 0, as in the full run):
+
+| Run id (arm) | Judge | Provider command | rc | s | PID (gone) | Parsed |
+|---|---|---|---|---|---|---|
+| `t022d-kw-v1a-20261114-1` (v1, 256) | Claude | `claude -p --model claude-sonnet-5-5 --effort medium --tools Read --permission-mode dontAsk --add-dir <job> --output-format json` | 0 | 22.3 | 17776 yes | yes, 56 answers |
+| same | Codex | `codex exec --image <job>/sheet.png --model gpt-6.1-sol -c model_reasoning_effort="medium" --sandbox read-only --skip-git-repo-check --ephemeral` | 0 | 27.4 | 8860 yes | yes, 56 |
+| `t022d-kw-v1b-20261114-1` (v1, 512) | Claude | same | 0 | 22.0 | 16600 yes | yes, 56 |
+| same | Codex | same | 0 | 25.0 | 26132 yes | yes, 56 |
+
+  Wall time of each arm: 51 s (23:48:05-23:48:56) and 48 s (23:49:00-23:49:48); judge summary `calls {claude_example: 1, codex_example: 1}, failed {}, not run {budget_spent: [1]}` (that is `agy_example`).
+- **Step 4: comparison** (same 20 images, 56 pairs; script `.tmp/t022d-live/cmp_arms.py`; `not_visible` is 0 in every cell):
+
+| Arm / scope | Claude visible / unsure | Codex visible / unsure | Judges agree (of pairs) |
+|---|---|---|---|
+| v0, 256, all 56 | 50 / 6 | 42 / 14 | 38 |
+| v1, 256, all 56 | 55 / 1 | 56 / 0 | 55 |
+| v1, 512, all 56 | 56 / 0 | 56 / 0 | 56 |
+| v0, 256, uniform folder (24 pairs, 12 images) | 24 / 0 | 11 / 13 | 11 |
+| v1, 256, uniform folder | 24 / 0 | 24 / 0 | 24 |
+| v1, 512, uniform folder | 24 / 0 | 24 / 0 | 24 |
+| v0, 256, other 8 images (32 pairs) | 26 / 6 | 31 / 1 | 27 |
+| v1, 256, other 8 images | 31 / 1 | 32 / 0 | 31 |
+| v1, 512, other 8 images | 32 / 0 | 32 / 0 | 32 |
+
+  The unsure rate over the 112 judge answers: v0 20 (17.9 %), v1/256 1 (0.9 %), v1/512 0. The one v1/256 `unsure` is Claude on sheet #4 "Khăn xếp" (v0: both judges `unsure`).
+- **My read of 6 pairs per arm (sheet opened; the 256 sheet is the same image for v0 and v1/256, the 512 sheet is the larger one):**
+  - v0/256: #9 uniform keyword, Codex `unsure`: **misses** (green camouflage uniforms are clear). #9 "Tình quân dân", Codex `unsure`: **misses** (soldiers dig beside a local woman). #6 "Áo Nhật Bình", Claude `unsure`: **partial** (couple is tiny, `unsure` is honest). #6 "Khăn xếp", Claude `unsure`: **partial** (same). #1 "Khăn vành dây", Claude `unsure`: **partial** (the hat is a large red round one; plausible, not certain). #4 "Khăn xếp", both `unsure`: **partial** (small dark cap on the man, honest).
+  - v1/256: #9 uniform, both `visible`: **meets target**. #9 "Tình quân dân": **meets target**. #6 "Áo Nhật Bình", both `visible`: **partial** (red robe with striped hem readable, tiny figures). #6 "Khăn xếp": **partial** (the man's dark cap is a few pixels). #1 "Khăn vành dây", both `visible`: **partial** (round red hat with a band; plausible, I cannot confirm the exact item). #4 "Khăn xếp", Codex `visible`: **partial** (small dark cap, plausible).
+  - v1/512: #9 uniform: **meets target**. #20 "Tình quân dân": **meets target** (soldiers and a local man in a flooded paddy). #6 "Áo Nhật Bình": **meets target** (red robe with wave hem, navy robe, readable). #6 "Khăn xếp": **partial** (dark cap visible but small). #4 "Khăn xếp": **partial**. #1 "Khăn vành dây": **partial** (as above).
+  - None of my 18 reads is a clear `misses` for a v1 `visible`; the six v1 `visible` that replaced a v0 `unsure` on the small-figure items (#1, #4, #6) are all `partial`, not wrong, but I cannot confirm the garment names there (unverified keyword meaning). v1 turned both Codex `unsure` on the uniform folder, which I rate `misses` in v0, into `meets target`.
+- **Step 5: rule (decision 196).** The version with the lower `unsure` rate AND the higher agreement is kept: **v1 wins**, on both counts and on the uniform folder alone (unsure 13 -> 0, agreement 11 -> 24 of 24). Not split. The cell-size effect, v1/512 against v1/256, is 1 pair (unsure 1 -> 0, agreement 55 -> 56), below my "about 3 pairs" noise margin: 512 px is **not separated from noise** here; the prompt effect (20 -> 1 unsure, 38 -> 55 agree) is the result. 512 px cells quadruple the sheet pixels (the 20-cell sheet is 2560x2048) for no measured gain.
+- **Limits (pre-mortem checks reported):** (1) false `visible`: this sheet has no negative at all (gold folders, 0 `not_visible` in any cell, also in v0 on this sheet), so it cannot show whether v1 turns a true mismatch into `visible`; the only evidence is my 18 reads, which found none wrong but could not verify the small-figure garment names. The full v0 run had 6 `judges_disagree` (all `not_visible` vs `visible` on other sheets): rerunning v1 on those is the test that matters and was not run. (2) The effects are separated (v1/256 vs v1/512 vs v0/256 on a byte-identical 256 sheet). (3) One call per judge per arm: a single sample, so the 20 -> 1 drop is large but the exact counts can move on a rerun; the 1-pair 512 px difference cannot be read at all.
+- **Lifecycle:** the 4 recorded child PIDs are gone (runner `gone` true; `tasklist` shows none of them); the job folders hold no job file; no `.secrets/`, no Git write, no GPU, no paid API, no import, no fit, no other sheet judged.
+- **Kept:** `data/review/t022d-kw-v1a-20261114-1/` and `t022d-kw-v1b-20261114-1/` (sheet, batch, 2 verdicts, 2 seals each), `.tmp/t022d-live/{kw_v1_256.yaml,kw_v1_512.yaml,export_one.py,cmp_rows.py,cmp_arms.py,v1a.out,v1b.out}`.
+- **not_run:** the other 5 sheets with v1, the import, any fit, v1 on the disagreement pairs, `tests/ground_truth` and `tests/profile` (no tracked code or config changed; the new tracked files are the v1 prompt and its README entry), any mutation test (no code changed).
+- **Noticed, not done:** the keyword runner has no sheet filter (a one-sheet experiment needs a scratch export script); `keyword_visibility_v0` is still the example profile's `review.keyword_judge.prompt_id`; the G-ground-truth stage doc is unchanged (the experiment is not accepted; docs once, at acceptance).
+
+**Current status:** the experiment is done and stopped; v1 wins the decision-196 rule on the uniform sheet at 256 px; 512 px adds nothing measurable.
+**What was already done:** v1 prompt and README entry, two one-sheet runs (4 judge calls), comparison, my 18-pair read, the rule.
+**What the next agent must do (PM/user):** decide whether v1 becomes the default (`review.keyword_judge.prompt_id` in `configs/curation.example.yaml` and the `tests/profile` pins, then the G-ground-truth doc) and whether to rerun the 5 other sheets with v1 (new run id; 10 calls) or only the 6 disagreement and 52 `unsure` pairs of the v0 run, which tests v1 on the doubtful pairs where false `visible` would show up; keep the cell at 256 px unless a larger one is measured on more than one sheet.
+**What must not be repeated:** do not re-run these two arms (a rerun only samples noise); do not import them (each holds one sheet, no second prompt version is allowed in one fit); do not read "56 of 56 visible" as proof that v1 detects negatives (there are none on this sheet).
+
+## Live run: v1 (2026-11-14; PM decisions pending user review: v1 is the keyword-judge prompt, cells stay 256 px, decoy check before trust; run id `t022d-kw-v1-20261114-1`; CPU, agent CLIs only, no GPU, no paid API)
+
+Step 0: the brief's step list is the approved plan. Configuration impact (step 1 changes a tracked profile value, no runtime code): `review.keyword_judge.prompt_id` in `configs/curation.example.yaml` v0 -> v1 (classification: `configurable`, already validated, example-profile value; the override test now uses v0 as the non-default, the refusal test is unchanged, `tests/profile/test_t022d_profile.py` pins the new default and the `KJ`-only stage effect).
+
+- **Step 1 (default to v1):** `configs/curation.example.yaml` (the dev profiles inherit it; no other tracked profile names the id), `tests/profile/test_t022d_profile.py` (default pin v1; override and `KJ`-effect tests use v0), `prompts/README.md` (v1 current, v0 "superseded, kept for the record"). **Tests (through `test_slot.py`, `-n 2`):** `tests/profile`: `1872 passed, 2 skipped, 2 errors in 395.21s`; both errors were `checkout_guard.CheckoutWriteError` ("added: data/review/t022d-kw-v1-...") on `test_yaml_strict.py::test_a_child_list_replaces_the_parent_list_whole` and `test_wait_limits.py::test_a_wait_the_platform_cannot_take_is_refused_at_load_naming_the_key[...connect_s]`: my live run was writing `data/` in this worktree while the suite ran (a test-environment collision, not a test failure); the two re-run alone with nothing writing: `19 passed in 7.60s` (the second test id is parametrized, all its cases). `tests/ground_truth`: `324 passed, 1 skipped in 45.28s`. The digest-pin suites and `test_config_key_effect.py` are inside `tests/profile` and ran. Lint and `ruff format --check`: `not_run` (a test file and a YAML value changed; no runtime code).
+- **Gate (quoted):** `REFUSED: no approval manifest t022d-kw-v1-20261114-1.json: record it after the user approved the profile` (exit 1; decision 172 precedent; no manifest forged). Same text for the decoy run `t022d-kw-v1decoy-20261114-1.json`.
+- **Step 2 (run):** scratch profile `.tmp/t022d-live/kw_v1_full.yaml` (extends `kw_v1_256.yaml`: v1, 256 px, budgets 6/6/0; project root = this worktree, data root `data`). `keyword-export` (114 images, 318 pairs, 6 sheets): rows and sheet hash of every sheet are identical to the v0 run (`cmp_sheets.py`: ALL True), so only the prompt differs. `keyword-judge` 23:52:40-23:55:37 (177 s, two parallel streams), exit 3 (only `agy_example`, budget 0), `calls {claude: 6, codex: 6}`, `failed {}`. Per call (all `answered`, returncode 0, parsed, sealed, PID gone):
+
+| Sheet | Claude s, PID | Codex s, PID |
+|---|---|---|
+| 1 | 23.7, 7104 | 39.1, 31000 |
+| 2 | 20.5, 5016 | 30.0, 21912 |
+| 3 | 26.5, 24236 | 25.8, 33844 |
+| 4 | 21.0, 25888 | 31.1, 14080 |
+| 5 | 14.0, 36408 | 29.1, 32152 |
+| 6 | 20.3, 8384 | 20.7, 15024 |
+
+- **Step 3 (import, exit 0):** `636 judgment(s) in 12 file(s) of 6 batch(es), judges [claude_example, codex_example], min_judges 2; 297 agent label(s) {'visible': 294, 'not_visible': 3}, excluded {'judges_disagree': 14, 'unsure': 7}`. Path: `.tmp/worktrees/t022d/data/shards/c7be5381bf557f0dab2a5195f5937f67/keyword_judge/c667478efcd4423a95b13290078ba6f5/` (`keyword_agent_labels.parquet` 297 rows, `keyword_agent_excluded.parquet` 21 rows, `keyword_agent_run.json`). The v0 import stays at `.../f6c8d8dc.../keyword_judge/01f92e8e.../`.
+
+| | Claude | Codex | Both judges |
+|---|---|---|---|
+| v0 (318 questions each) | visible 276, unsure 38, not_visible 4 | visible 295, unsure 19, not_visible 4 | agree 265, differ 53 |
+| v1 | visible 295, unsure 7, not_visible 16 | visible 314, unsure 0, not_visible 4 | agree 297 (visible 294, not_visible 3), differ 21 (not_visible vs visible 14, unsure vs visible 7) |
+
+  Labels: v0 260 (0 not_visible), excluded 58 (52 unsure, 6 disagree); v1 297 (3 not_visible), excluded 21 (7 unsure, 14 disagree).
+  **The 58 pairs excluded in v0 now** (`v0_vs_v1.py`): 34 `visible` label, 3 `not_visible` label, 6 still `unsure`, 14 still excluded as `judges_disagree` (5 were disagreements before, 9 were `unsure` before and are now a `not_visible` vs `visible` split), 1 v0 disagreement became a `visible` label. One pair that v0 labelled `visible` is now excluded (disagreement); no v0 `visible` label became `not_visible`.
+- **My read of pairs (sheets opened: 3 and 6):** sheet 3 #10 and #11 "Mấn xoắn thắt bím" (the 2 new `not_visible` labels, both judges): **partial** (pink áo dài on a studio or garden background, only a thin pale hair band or flower headband, I cannot say whether it is that sash). Sheet 6 #10 and #11 same keyword, Claude `not_visible`, Codex `visible`, excluded: Claude **misses**, Codex **meets target** (a white braided band is worn on the head; same finding as the v0 run). Sheet 6 #12 and #14 (floral braided head wreath), Claude `not_visible`, Codex `visible`: Codex **partial**. Sheet 3 #6 "Mấn tròn" split: **partial** (large hat with red ribbon, I cannot identify the item). Sheet 1 #10 "Khăn xếp" (the 3rd `not_visible` label): not opened (`not_run`). The headline: in this sample the Claude `not_visible` answers on the head sash keyword are mostly its misses; the disagreement exclusion removes them, the two shared `not_visible` labels are plausible but unverified.
+- **Step 4 (decoy check; run id `t022d-kw-v1decoy-20261114-1`; 2 calls, v1, 256 px; gate quoted above):** `export_decoy.py` (scratch, not tracked): 20 images drawn with `random.Random(seed 0)` (the profile's `ground_truth.seed`, the same seed the export uses) from the 114 asked images of the v1 run; per image one decoy keyword drawn by the same generator from the keywords of the other concept folders of the run (never a keyword the image itself lists); picks in `.tmp/t022d-live/decoy_picks.json`. 20 images, 76 questions (56 own + 20 decoys). Judge 23:56:32-23:57:35 (63 s), exit 3 (agy only); Claude 32.3 s PID 34056, Codex 29.1 s PID 21388, both `answered`, rc 0, parsed, PIDs gone.
+
+| | Own keywords (56) | Decoys (20) |
+|---|---|---|
+| Claude | visible 47, unsure 3, not_visible 6 | not_visible 20, **visible 0**, unsure 0 |
+| Codex | visible 56 | not_visible 20, **visible 0**, unsure 0 |
+
+  **Decoy `visible` answers: 0 of 20 for each judge**, so there is no decoy `visible` to explain; I opened the sheet and none of the 20 decoys is clearly shown (one doubt: #7, a red wide-sleeved robe with a flat hat for the decoy "Áo Nhật Bình", where the decoy robe may look similar; both judges said `not_visible`, I cannot verify the garment name). Reading: specificity against construction negatives is 20/20 for both judges on this sample (one sample of 20; a decoy from a visually near concept would be a harder test, not run). Note Codex answers `visible` to all 56 own keywords including the ones Claude calls `not_visible` (6) or `unsure` (3): it separates decoys from own keywords by the concept, not by fine garment detail; the disagreement exclusion (`min_judges` 2) therefore does the work on hard own keywords.
+- **Lifecycle:** all recorded child PIDs (14 calls: 12 + 2) are gone (runner `gone` true); the job folders hold no job file; no `.secrets/`, no Git write, no GPU, no fit, no other import.
+- **Kept:** `data/review/t022d-kw-v1-20261114-1/`, `.../t022d-kw-v1decoy-20261114-1/`, the committed v1 shard, `.tmp/t022d-live/{kw_v1_full.yaml,kw_v1_decoy.yaml,export_decoy.py,decoy_picks.json,decoy_read.py,cmp_sheets.py,v0_vs_v1.py,locate.py,v1full.out,v1decoy.out}`.
+- **not_run:** the router fit, the review of the 21 excluded pairs, a decoy from a near concept, sheet 1 #10 read, the decoy run's import (never imported: it holds decoy keywords, not dataset labels).
+- **Noticed, not done:** the profile example now defaults to v1 while `docs/stages/G-ground-truth.md` and `docs/execution.md` still describe the keyword prompt generically (no v0 id named there; docs once, at acceptance); the keyword runner has no sheet filter.
+
+**Current status:** v1 run imported (297 labels: 294 visible + 3 not_visible, 21 excluded); decoy check 0 of 20 decoys `visible` for both judges; stopped, no fit.
+**What was already done:** default switched to v1 with tests and README, gate quote, 12 judge calls and import, v0-to-v1 comparison of the 58 excluded pairs, decoy sheet and its 2 calls, my pair reads.
+**What the next agent must do:** `fit --router --keyword-labels t022d-kw-v1-20261114-1` with this worktree's data root (v1 shard above, not the v0 one); report that own-folder negatives are now 3 (still almost none); send the 21 excluded pairs to review if more are wanted; decide whether a near-concept decoy test is worth 2 calls.
+**What must not be repeated:** do not import the decoy run; do not re-run the v1 judging; do not read 0 of 20 decoys as validation against hard negatives (the decoys came from other folders of an easy kind).
+
 ## AUTO PROGRESS [t022d-dev] 2026-11-14T15:34:25+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (<project root>\.tmp\worktrees\t022d\.tmp\t022d\mutroot):

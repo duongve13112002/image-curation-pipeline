@@ -31,7 +31,7 @@ def test_the_example_loads_in_keyword_judge_mode_and_the_settings_accept_it(
     assert problems_of(root, ready, MODE) == []
     config = load_data(root, ready, MODE)
     settings = AgentSettings.from_config(config, root, keyword=True)
-    assert settings.prompt_id == "keyword_visibility_v0"
+    assert settings.prompt_id == "keyword_visibility_v1"
     assert settings.verdict_schema == "keyword_visibility_answer.v0"
     assert [p.name for p in settings.providers] == ["claude_example", "codex_example", "agy_example"]
     assert all(p.call_budget == 0 for p in settings.providers)  # sends nothing until the user sets a budget
@@ -50,11 +50,12 @@ def test_the_codex_example_provider_is_a_plain_profile_entry(root: Path, ready: 
 def test_a_non_default_prompt_id_and_min_judges_load_and_reach_the_settings(
     root: Path, ready: dict[str, Any]
 ) -> None:
-    set_path(ready, PROMPT, "keyword_visibility_v1")
+    # the example is v1 now (decision 196); v0 is the non-default
+    set_path(ready, PROMPT, "keyword_visibility_v0")
     set_path(ready, MIN, 3)
     config = load_data(root, ready, MODE)
     settings = AgentSettings.from_config(config, root, keyword=True)
-    assert settings.prompt_id == "keyword_visibility_v1"
+    assert settings.prompt_id == "keyword_visibility_v0"
     assert min_judges_of(thaw(config.values), settings) == 3
 
 
@@ -171,7 +172,7 @@ def test_each_key_is_read_by_its_owner_stages_only(root: Path, ready: dict[str, 
     stages = ("KJ", "SJ", "RV", "G", "FIT", "S8")
     base = {s: load_data(root, ready).stage_hash_input(s) for s in stages}
     for path, value, owners in (
-        (PROMPT, "keyword_visibility_v1", {"KJ"}),
+        (PROMPT, "keyword_visibility_v0", {"KJ"}),
         (MIN, 1, {"KJ"}),
         (CAP_SPLIT, 5, {"G", "FIT"}),
         (CAP_FOLDER, 5, {"G", "FIT"}),
