@@ -76,9 +76,9 @@ filters:
       neutral: none
 fitted:
   evidence:
+  - evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
   - evidence/fit/t022b-A-fit-1/fit_evidence.md
   - evidence/fit/t022b-clrun-fit-1/fit_evidence.md
-  - evidence/fit/t022b-p2-router-2/fit_evidence.md
   keys:
   - concepts.health.coherence_rank_fraction
   - concepts.health.min_coherence
@@ -90,8 +90,21 @@ fitted:
   - filters.file_bytes.flag_below
   - filters.min_side.flag_below
   - filters.nsfw.level_map
+  - router.calibrator.artifact
+  - router.calibrator.kind
+  - router.keyword_present_p_min
   origin: dev
   records:
+  - evidence: evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
+    keys:
+    - concepts.health.coherence_rank_fraction
+    - concepts.health.min_coherence
+    - filters.aspect.flag_above
+    - filters.file_bytes.flag_below
+    - filters.min_side.flag_below
+    - router.calibrator.artifact
+    - router.calibrator.kind
+    - router.keyword_present_p_min
   - evidence: evidence/fit/t022b-A-fit-1/fit_evidence.md
     keys:
     - filters.nsfw.level_map
@@ -101,10 +114,8 @@ fitted:
     - dedup.medoid_cosine_min
     - dedup.near_dup.phash_hamming_max
     - dedup.near_dup.sscd_cosine_min
-  - evidence: evidence/fit/t022b-p2-router-2/fit_evidence.md
-    keys:
-    - concepts.health.coherence_rank_fraction
-    - concepts.health.min_coherence
-    - filters.aspect.flag_above
-    - filters.file_bytes.flag_below
-    - filters.min_side.flag_below
+router:
+  calibrator:
+    artifact: router_calibrator.json
+    kind: logistic
+  keyword_present_p_min: 0.6349206950070423
