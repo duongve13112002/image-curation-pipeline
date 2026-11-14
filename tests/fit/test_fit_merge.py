@@ -7,6 +7,7 @@ The experiments are labelled doubles (`fitted_results`), the evidence records ar
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from curation.fit import FitError
 from curation.fit import overlay as fit_overlay
 from curation.fit.evidence import REPORT_JSON, REPORT_MD
 from curation.fit.overlay import MARKER, check_overlay, read_previous, write_overlay
-from curation.fit.result import NOT_RUN, FitResult
+from curation.fit.result import FITTED, NOT_RUN, FitResult
 from curation.fit.run import run_fit
 from curation.profile import ProfileError, load_profile, thaw
 from fit_helpers import fit_open_store
@@ -188,12 +189,25 @@ def test_a_missing_or_edited_record_is_refused_for_its_own_key_only(project: Pat
     _loaded(overlay, project)
 
 
-def test_the_present_single_evidence_file_loads_and_migrates_on_the_next_merge(
-    project: Path, configs: Path
-) -> None:
-    overlay = configs / "curation.dev.fitted.yaml"
+def _legacy_overlay(project: Path, home: Path) -> Path:
+    """A dev fitted file in the shape written before T-FITMERGE: one evidence report for all keys, no `records`. The test
+    owns it (never the live file, whose shape a real fit changes)."""
+    overlay = home / "curation.dev.fitted.yaml"
+    results = _subset(fitted_results(project), "technical") + _subset(fitted_results(project), "concepts")
+    rel = _write_record(project, "r-old", results, ["sc-old"])
+    values = {k: v for r in results if r.adopted for k, v in r.values.items()}
+    text = fit_overlay.generated_block(fit_overlay.Merged(values, dict.fromkeys(values, rel), {}, values))
+    tree = yaml.safe_load(text)
+    tree["fitted"].pop("records")
+    head = overlay.read_text(encoding="utf-8").split(MARKER, 1)[0]
+    overlay.write_text(head + MARKER + "\n" + yaml.dump(tree, sort_keys=True), encoding="utf-8")
+    return overlay
+
+
+def test_a_single_evidence_file_loads_and_migrates_on_the_next_merge(project: Path, unfitted: Path) -> None:
+    overlay = _legacy_overlay(project, unfitted)
     legacy = _block(overlay)
-    assert "records" not in legacy and len(legacy["evidence"]) == 1  # the file as committed
+    assert "records" not in legacy and len(legacy["evidence"]) == 1
     loaded = _loaded(overlay, project)
     assert loaded["fitted"]["keys"] == legacy["keys"]
     previous = read_previous(overlay, project)
@@ -201,18 +215,88 @@ def test_the_present_single_evidence_file_loads_and_migrates_on_the_next_merge(
         legacy["evidence"]
     )
     tech = _subset(fitted_results(project), "technical")
-    _fit(
-        overlay,
-        project,
-        "r-new",
-        [_with(r, **{MIN_SIDE: 320}) if r.name == "technical.min_side" else r for r in tech],
-        ["sc-new"],
-    )
+    only_min_side = [
+        _with(r, **{MIN_SIDE: 320}) if r.name == "technical.min_side" else _refused(r) for r in tech
+    ]
+    _fit(overlay, project, "r-new", only_min_side, ["sc-new"])
     bound = _bound(overlay)
-    old_run = legacy["evidence"][0].split("/")[2]
-    assert MIN_SIDE in bound["r-new"] and MIN_SIDE not in bound.get(old_run, [])
-    assert set(legacy["keys"]) - {MIN_SIDE, ASPECT, "filters.file_bytes.flag_below"} <= set(bound[old_run])
+    assert bound["r-new"] == [MIN_SIDE] and MIN_SIDE not in bound["r-old"]
+    assert set(legacy["keys"]) - {MIN_SIDE} == set(bound["r-old"])  # nothing else moved or went
     _loaded(overlay, project)
+
+
+ROUTER = FitResult(
+    name="router.present",
+    status=FITTED,
+    reason="labelled double",
+    values={"router.present_p_min": 0.8, "router.absent_p_max": 0.1, "router.candidate_p_min": 0.4},
+)
+
+
+def _without_header_router(overlay: Path) -> None:
+    """Drop the hand-written `router:` block (the dev `router.precision_target` input) from this test's copy of the file."""
+    text = overlay.read_text(encoding="utf-8")
+    stripped = re.sub(r"\nrouter:\n(?:[ \t]+.*\n)+", "\n", text, count=1)
+    assert stripped != text and "\nrouter:" not in stripped.split(MARKER, 1)[0]
+    overlay.write_text(stripped, encoding="utf-8")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=FitError,
+    reason="OPEN (T-FITREC-TESTS finding, PM decision): the live header sets `router.precision_target` and the router fit "
+    "writes `router.*` below the marker; the writer refuses a shared top-level key ('already sets [router]'). Remove this "
+    "mark when the header's router block moves or the writer can share a key.",
+)
+def test_the_router_fit_can_write_below_the_real_header(project: Path, unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    assert (
+        "\nrouter:" in overlay.read_text(encoding="utf-8").split(MARKER, 1)[0]
+    )  # the live header owns `router`
+    _fit(overlay, project, "r-3", [ROUTER], ["sc-c"])
+
+
+def test_a_third_record_with_router_values_merges_and_all_three_load(project: Path, unfitted: Path) -> None:
+    """The next real fit (the router fit) adds a third record whose values are bound to the embedding model: the merge keeps
+    the two before it and the loader checks each against its own record. (The live header's `router:` block is dropped here:
+    see the strict xfail above.)"""
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    _without_header_router(overlay)
+    results = fitted_results(project)
+    _fit(overlay, project, "r-1", _subset(results, "technical"), ["sc-a"])
+    _fit(overlay, project, "r-2", _subset(results, "dedup") + _subset(results, "concepts"), ["sc-b"])
+    _fit(overlay, project, "r-3", [ROUTER], ["sc-c"])
+    bound = _bound(overlay)
+    assert set(bound) == {"r-1", "r-2", "r-3"} and "router.present_p_min" in bound["r-3"]
+    loaded = _loaded(overlay, project)
+    assert loaded["router"]["present_p_min"] == 0.8 and loaded["filters"]["min_side"]["flag_below"] == 256
+    assert loaded["dedup"]["near_dup"]["phash_hamming_max"] == 8
+
+
+def test_a_child_that_restates_the_fitted_block_next_to_inherited_records_is_refused(
+    project: Path, unfitted: Path
+) -> None:
+    """Maps merge by key and lists are replaced, so a child's own `evidence` and `keys` meet the parent's `records`: the two
+    disagree and the loader refuses (fail closed). Only the overlay writer produces `records`; no child restates a block."""
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    results = fitted_results(project)
+    first = _fit(overlay, project, "r-a", _subset(results, "technical"), ["sc-a"])
+    _fit(overlay, project, "r-b", _subset(results, "dedup"), ["sc-b"])
+    assert first.released == {}
+    child = unfitted / "child.yaml"
+    child.write_text(
+        "schema_version: 1\nextends: curation.dev.fitted.yaml\nstatus: ready\n", encoding="utf-8"
+    )
+    assert (
+        _loaded(child, project)["fitted"]["keys"] == _block(overlay)["keys"]
+    )  # control: inheriting alone loads
+    child.write_text(
+        "schema_version: 1\nextends: curation.dev.fitted.yaml\n"
+        f"fitted: {{origin: dev, evidence: [evidence/fit/r-a/{REPORT_MD}], keys: [{MIN_SIDE}]}}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ProfileError, match="must bind every key of fitted.keys"):
+        _loaded(child, project)
 
 
 def test_a_block_naming_several_reports_without_records_is_not_merged(project: Path, unfitted: Path) -> None:

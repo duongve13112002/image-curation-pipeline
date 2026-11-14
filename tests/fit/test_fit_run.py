@@ -323,8 +323,8 @@ def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(
     assert "dedup.max_cluster_size" not in values  # a sentinel that stays is never written
 
 
-def test_a_header_that_sets_a_generated_key_is_refused(project: Path, configs: Path) -> None:
-    overlay = configs / "curation.dev.fitted.yaml"
+def test_a_header_that_sets_a_generated_key_is_refused(project: Path, unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
     overlay.write_text(
         overlay.read_text(encoding="utf-8").replace(
             "fit:\n", "filters:\n  aspect: {enabled: true}\nfit:\n", 1
@@ -336,8 +336,8 @@ def test_a_header_that_sets_a_generated_key_is_refused(project: Path, configs: P
         write_overlay(overlay, project, results, [evidence_file(project, results)])
 
 
-def test_values_that_do_not_load_back_restore_the_file(project: Path, configs: Path) -> None:
-    overlay = configs / "curation.dev.fitted.yaml"
+def test_values_that_do_not_load_back_restore_the_file(project: Path, unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
     before = overlay.read_bytes()
     results = fitted_results(project)
     bad = [
@@ -393,12 +393,12 @@ class OtherConfig:
 
 
 def _first_run(
-    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path, dict[str, bytes]]:
     """A successful run r1 (labelled double of S0-S4 readers); returns the overlay, the evidence directory and the
-    bytes of the record and the report it wrote."""
+    bytes of the record and the report it wrote. The overlay is the `unfitted` copy: a test owns its fitted region."""
     monkeypatch.setattr(fit_run, "load_inputs", lambda store, config, ids: world())
-    overlay = configs / "curation.dev.fitted.yaml"
+    overlay = unfitted / "curation.dev.fitted.yaml"
     store = fit_open_store(project)
     try:
         run_fit(
@@ -411,10 +411,10 @@ def _first_run(
 
 
 def test_a_refused_rerun_of_the_same_run_id_leaves_the_record_and_the_overlay_loadable(
-    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # review N2, header clash: refused before the record is touched
-    overlay, directory, record = _first_run(project, configs, monkeypatch)
+    overlay, directory, record = _first_run(project, unfitted, monkeypatch)
     overlay_before = overlay.read_bytes()
     clashing = overlay_before.decode("utf-8").replace(
         "fit:\n", "filters:\n  aspect: {enabled: true}\nfit:\n", 1
@@ -553,10 +553,10 @@ def test_a_report_that_fails_after_deleting_the_old_record_gets_the_old_record_b
 
 
 def test_a_failed_first_run_keeps_its_report_as_evidence_of_the_failure(
-    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(fit_run, "load_inputs", lambda store, config, ids: world())
-    overlay = configs / "curation.dev.fitted.yaml"
+    overlay = unfitted / "curation.dev.fitted.yaml"
     before = overlay.read_bytes()
     monkeypatch.setattr(
         fit_run, "write_overlay", lambda *a, **k: (_ for _ in ()).throw(FitError("labelled double: refused"))
@@ -693,16 +693,16 @@ def test_cli_refuses_a_production_overlay(
 
 
 def test_cli_refuses_a_profile_that_still_has_sentinels_the_mode_reads(
-    project: Path, configs: Path, capsys: pytest.CaptureFixture[str]
+    project: Path, unfitted: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(args(project, "configs/curation.dev.fitted.yaml")) == 2
     assert "orphan_min_age_s" in capsys.readouterr().err
 
 
 def test_cli_prints_every_status_and_the_overlay_count(
-    project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    profile = local_profile(configs, "dev.yaml")
+    profile = local_profile(unfitted, "dev.yaml")  # the run writes the overlay: it must own its fitted region
     monkeypatch.setattr(fit_run, "load_inputs", lambda store, config, ids: world())
     assert main(args(project, profile)) == 0
     out = capsys.readouterr().out
