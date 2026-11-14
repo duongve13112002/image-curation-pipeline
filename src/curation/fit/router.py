@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -35,7 +35,9 @@ from .calibration import (
     predict_logistic,
     reliability,
 )
+from .cv_settings import REPLICATED_ONCE, CvSettings
 from .pairs import CONCEPT_HEAD, KEYWORD_HEAD, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN, PairRow
+from .replicas import collapse
 from .result import DEV, EPS, TEST, FitResult, not_run
 
 LOGISTIC = "logistic"  # protocol-bound: the only calibrator family this fit builds (`router.calibrator.kind`)
@@ -80,6 +82,29 @@ class HeadFit:
         return out
 
 
+def _fill_and_fit(name: str, names: tuple[str, ...], dev: Sequence[PairRow], s: CalSettings) -> HeadFit | str:
+    """The ridge head fitted on `dev` rows (the fill values of the nullable features are their dev medians), or why not."""
+    fill: dict[str, float] = {}
+    for j, feature in enumerate(names):
+        if feature in NULLABLE:
+            seen = [r.features[j] for r in dev if not math.isnan(r.features[j])]
+            if not seen:
+                return f"{name} head: feature {feature!r} is null on every dev pair, so it has no fill value"
+            fill[feature] = float(np.median(seen))
+    shell = HeadFit(names, fill, (), 0.0, Reliability(0.0, 0.0, 0.0, ()), False)
+    try:
+        model = fit_logistic(
+            shell.matrix(dev),
+            [r.label for r in dev],
+            l2=s.l2,
+            max_iter=s.max_iter,
+            tolerance=s.tolerance,
+        )
+    except CalibrationRefused as exc:
+        return f"{name} head: {exc}"
+    return HeadFit(names, fill, model.coef, model.intercept, shell.rel, False)
+
+
 def _fit_head(
     name: str, names: tuple[str, ...], rows: Sequence[PairRow], s: CalSettings
 ) -> tuple[HeadFit | None, str, dict[str, Any]]:
@@ -93,27 +118,11 @@ def _fit_head(
     small = small_reason([(0.0, r.label) for r in dev], [(0.0, r.label) for r in test], s, f"{name} head")
     if small is not None:
         return None, small, counts
-    fill: dict[str, float] = {}
-    for j, feature in enumerate(names):
-        if feature in NULLABLE:
-            seen = [r.features[j] for r in dev if not math.isnan(r.features[j])]
-            if not seen:
-                return (
-                    None,
-                    f"{name} head: feature {feature!r} is null on every dev pair, so it has no fill value",
-                    counts,
-                )
-            fill[feature] = float(np.median(seen))
-    shell = HeadFit(names, fill, (), 0.0, Reliability(0.0, 0.0, 0.0, ()), False)
+    fitted = _fill_and_fit(name, names, dev, s)
+    if isinstance(fitted, str):
+        return None, fitted, counts
+    fill, model = fitted.fill, fitted
     try:
-        model = fit_logistic(
-            shell.matrix(dev),
-            [r.label for r in dev],
-            l2=s.l2,
-            max_iter=s.max_iter,
-            tolerance=s.tolerance,
-        )
-        fitted = HeadFit(names, fill, model.coef, model.intercept, shell.rel, False)
         p_test = fitted.predict(test)
         rel = reliability(
             p_test,
@@ -140,20 +149,21 @@ def _head_doc(h: HeadFit) -> dict[str, Any]:
     }
 
 
-def _by_role(rows: Sequence[PairRow], head: HeadFit, s: CalSettings) -> dict[str, Any]:
+def _by_role(
+    rows: Sequence[PairRow], p: np.ndarray, s: CalSettings, splits: tuple[str, ...] = (DEV, TEST)
+) -> dict[str, Any]:
     """The keyword head's class counts and test-split calibration per row role (T-022d), so an ECE carried by the cross rows is
     visible next to the own-folder rows the agents labelled. Only built when the rows have more than the plain `keyword` role.
     A role whose test rows cannot give an ECE says why instead of a number."""
     roles = sorted({r.role for r in rows})
     if roles == [KIND_KEYWORD]:
         return {}
-    p = head.predict(rows)
     out: dict[str, Any] = {}
     for role in roles:
         part = [(r, float(v)) for r, v in zip(rows, p, strict=True) if r.role == role]
         entry: dict[str, Any] = {
             f"{split}_{kind}": sum(1 for r, _ in part if r.split == split and r.label is flag)
-            for split in (DEV, TEST)
+            for split in splits
             for kind, flag in (("present", True), ("absent", False))
         }
         test = [(v, r.label) for r, v in part if r.split == TEST]
@@ -185,15 +195,46 @@ def _points(rows: Sequence[PairRow], p: np.ndarray, split: str, role: str | None
     ]
 
 
-def fit_router(s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any]) -> list[FitResult]:
-    """The five results of the router shard. `info["embedding_model_id"]` names the model S3 scored with."""
+def fit_router(
+    s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any], cv: CvSettings | None = None
+) -> list[FitResult]:
+    """The five results of the router shard. `info["embedding_model_id"]` names the model S3 scored with. `cv` (T-FITCV)
+    names the confirmation scope and the replicated-row rule; `None` is the defaults: every row, confirmed on `test`."""
+    assert s.precision_target is not None, "the router fit reads router.precision_target"
+    replicated: dict[str, Any] | None = None
+    if cv is not None and cv.replicated_rows == REPLICATED_ONCE:
+        pairs, replicated = collapse(pairs)
+    if cv is not None and cv.by_folds:
+        from .cv import fit_router_folds  # imported here: cv.py builds on this module's helpers
+
+        results = fit_router_folds(s, pairs, info, cv)
+    else:
+        results = _fit_router_split(s, pairs, info)
+    if replicated is None:
+        return results
+    note = (
+        f"fit.replicated_rows is `once`: {replicated['rows_before']} rows became {replicated['rows_after']} "
+        f"(one per head, role, image and concept); {replicated['pairs_with_differing_features']} of "
+        f"{replicated['pairs']} kept pairs had copies whose features or label differ (the first copy in scenario order "
+        "is kept)"
+    )
+    first = results[0]
+    counts = {**first.counts, "replicated_rows": replicated}
+    return [replace(first, counts=counts, notes=(*first.notes, note)), *results[1:]]
+
+
+def _fit_router_split(
+    s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any], *, gate_calibration: bool = True
+) -> list[FitResult]:
+    """The fit of today: head and cuts on `dev`, confirmed on `test`. `gate_calibration=False` (the folds scope) leaves the
+    ECE check to the caller: the head is still fitted and its ECE reported, but a failing ECE does not stop the cuts."""
     assert s.precision_target is not None, "the router fit reads router.precision_target"
     concept = [r for r in pairs if r.head == CONCEPT_HEAD]
     keyword = [r for r in pairs if r.head == KEYWORD_HEAD]
     c_fit, c_why, c_counts = _fit_head("concept", s.features, concept, s)
     k_fit, k_why, k_counts = _fit_head("keyword", s.keyword_features, keyword, s)
     counts = {"concept": c_counts, "keyword": k_counts}
-    roles = _by_role(keyword, k_fit, s) if k_fit is not None else {}
+    roles = _by_role(keyword, k_fit.predict(keyword), s) if k_fit is not None else {}
     if roles:
         k_counts["by_role"] = roles
     tables = {
@@ -213,7 +254,7 @@ def fit_router(s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any]
     }
     failures = [why for why in (c_why, k_why) if why]
     for name, h in (("concept", c_fit), ("keyword", k_fit)):
-        if h is not None and not h.ok:
+        if gate_calibration and h is not None and not h.ok:
             failures.append(
                 f"{name} head: test-split ECE {h.rel.ece:.4f} (interval [{h.rel.lower:.4f}, {h.rel.upper:.4f}]) "
                 f"fails fit.calibration.ece_max {s.ece_max} by the `{s.confirm}` rule"

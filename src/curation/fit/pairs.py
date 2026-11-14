@@ -19,6 +19,7 @@ nothing of this applies and every keyword row is built as before.
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -57,6 +58,9 @@ class ImageTruth:
     folder: str
     present: frozenset[str]
     unknown: frozenset[str]
+    group: str = (
+        ""  # the answer key's `split_group` (a keyword component): the unit the folds of T-FITCV never split
+    )
 
 
 def label_concept(keywords: Sequence[str], truth: ImageTruth) -> bool | None:
@@ -105,6 +109,7 @@ def truth_of(
             str(f["folder"]),
             frozenset(row["known_present_tags"]) | frozenset(row["expected_tags"]),
             frozenset(row["unknown_tags"]),
+            str(row.get("split_group") or ""),
         )
         if content in dropped:
             continue
@@ -201,6 +206,20 @@ class PairRow:
     features: tuple[float, ...]  # in the head's feature order, NaN for a null
     proto: float | None  # the own prototype cosine (own pairs only): the second signal of `absent`
     label: bool
+    group: str = ""  # `ImageTruth.group` of the image (T-FITCV: the folds and the group weights read it)
+    concept_key: str = (
+        ""  # what the pair asks about, free of the scenario's ordinal (T-FITCV: `fit.replicated_rows`)
+    )
+
+
+def concept_key_of(keywords: Sequence[str], keyword_index: int | None, occurrence: int) -> str:
+    """What a pair asks about, free of the scenario's concept ordinal (`fit.replicated_rows: once` keys on it): the concept's
+    keywords, the keyword's position (keyword pairs), and `occurrence`, the rank of this concept among the concepts of its
+    scenario with the same keywords, so two such concepts of one scenario stay two pairs."""
+    return json.dumps(
+        {"keywords": list(keywords), "keyword_index": keyword_index, "occurrence": occurrence},
+        ensure_ascii=False,
+    )
 
 
 def router_pairs(
@@ -222,6 +241,12 @@ def router_pairs(
     by_ordinal = {int(c["concept_ordinal"]): c for c in concepts}
     ordinal_of = {c["folder"]: int(c["concept_ordinal"]) for c in concepts}
     n_concepts = len(by_ordinal)
+    occurrence: dict[int, int] = {}  # ordinal -> how many lower ordinals hold the same keywords
+    seen_words: Counter[tuple[str, ...]] = Counter()
+    for o in sorted(by_ordinal):
+        words_of = tuple(by_ordinal[o]["keywords"])
+        occurrence[o] = seen_words[words_of]
+        seen_words[words_of] += 1
     out: list[PairRow] = []
     counts: Counter[str] = Counter()
     seen: set[str] = set()
@@ -250,6 +275,8 @@ def router_pairs(
                 tuple(feats),
                 proto,
                 label,
+                item.group,
+                concept_key_of(by_ordinal[ordinal]["keywords"], None, occurrence[ordinal]),
             )
         )
 
@@ -361,6 +388,8 @@ def router_pairs(
                 tuple(feats),
                 None,
                 label,
+                item.group,
+                concept_key_of(words, k, occurrence[ordinal]),
             )
         )
     counts["pairs"] = len(out)

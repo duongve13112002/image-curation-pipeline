@@ -835,6 +835,33 @@ def _precision_order(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "fit_confirm_scope",
+    "fit.folds is present exactly when fit.confirm_scope is folds, and its min_confirming_folds does not exceed its k (T-FITCV)",
+)
+def _confirm_scope(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    scope = g(v, "fit.confirm_scope")
+    block = g(v, "fit.folds")
+    if scope == "folds" and block is None:
+        _err(
+            ctx,
+            "cross",
+            "fit.folds",
+            "is required when fit.confirm_scope is folds (k and min_confirming_folds)",
+        )
+    elif scope != "folds" and block is not None:
+        _err(
+            ctx,
+            "cross",
+            "fit.folds",
+            "is refused unless fit.confirm_scope is folds: it would be ignored (the default scope is test_split)",
+        )
+    if isinstance(block, dict):
+        k, need = g(v, "fit.folds.k"), g(v, "fit.folds.min_confirming_folds")
+        if isinstance(k, int) and isinstance(need, int) and need > k:
+            _err(ctx, "cross", "fit.folds.min_confirming_folds", f"{need} is more than fit.folds.k ({k})")
+
+
+@rule(
     "nudenet_cuts",
     "filters.nsfw.nudenet_cuts.suggestive does not exceed .explicit (a suggestive cut above the explicit one never fires)",
 )

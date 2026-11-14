@@ -1587,6 +1587,14 @@
         "dup_merge_precision_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
         "confirm": {"enum": ["point_estimate", "ci_lower"]},
+        "confirm_scope": {"enum": ["test_split", "folds"]},
+        "replicated_rows": {"enum": ["every", "once"]},
+        "folds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["k", "min_confirming_folds"],
+          "properties": {"k": {"type": "integer", "minimum": 2}, "min_confirming_folds": {"type": "integer", "minimum": 1}}
+        },
         "report_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
         "evidence_root": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
         "precision_min": {
@@ -2345,6 +2353,10 @@
     {
       "id": "fit_precision_order",
       "rule": "fit.precision_min.watermark_slight <= watermark_medium <= watermark_obvious (the fit cuts rise only if the targets do not fall)"
+    },
+    {
+      "id": "fit_confirm_scope",
+      "rule": "fit.folds is present exactly when fit.confirm_scope is folds, and its min_confirming_folds does not exceed its k (T-FITCV)"
     },
     {
       "id": "nudenet_cuts",

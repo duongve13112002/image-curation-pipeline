@@ -27,8 +27,9 @@ from curation.storage.keys import shard_id_for
 from .artifacts import write_artifacts
 from .cal_inputs import load_cal_inputs
 from .cal_settings import CalSettings
+from .cv_settings import CvSettings
 from .dedup import fit_dedup
-from .errors import FitError
+from .errors import FitConfigError, FitError
 from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
 from .health import fit_health
 from .inputs import FitInputs, load_inputs
@@ -131,11 +132,30 @@ def run_experiments(
     soft_settings: SoftSettings | None = None,
     *,
     cal_settings: CalSettings | None = None,
+    cv_settings: CvSettings | None = None,
+    router_only: bool = False,
 ) -> tuple[list[FitResult], list[str]]:
     """Run (or resume) the experiments; results come back in the order technical, health, dedup and, when the inputs
     carry silver data, blur, compression, watermark, the NSFW label map and the NudeNet cuts (T-022a piece 2), then the
-    router and VLM calibration fits (T-022b)."""
+    router and VLM calibration fits (T-022b). `cv_settings` (T-FITCV) is the router fit's confirmation scope and
+    replicated-row rule (`None`: the defaults); `router_only` runs the router shard alone, which `fit.confirm_scope: folds`
+    needs whenever the other fits would run, because only the router fit has a fold builder."""
     info = inputs.info
+    cv = cv_settings if cv_settings is not None else CvSettings("test_split", None, None, "every", 0)
+    if cv.by_folds:
+        if inputs.soft is not None:
+            raise FitConfigError(
+                "fit.confirm_scope: 'folds' is supported by the router fit only, not the silver fits"
+            )
+        if inputs.cal is not None and inputs.cal.vlm is not None:
+            raise FitConfigError(
+                "fit.confirm_scope: 'folds' is supported by the router fit only, not the VLM fit"
+            )
+        if not router_only and (inputs.folder_items is not None or inputs.dup is not None):
+            raise FitConfigError(
+                "fit.confirm_scope: 'folds' is supported by the router fit only, but this run would also fit "
+                f"{'health' if inputs.folder_items is not None else 'dedup'}: add --router-only"
+            )
     jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
     soft_jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
     cal_jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
@@ -145,13 +165,17 @@ def run_experiments(
         cal, cs = inputs.cal, cal_settings
         if cal.pairs is not None:
             pairs = cal.pairs
+            # the two T-FITCV fields enter the digest only when a setting reads them: a default run keeps its digest
+            skip = (() if cv.by_folds else ("group",)) + (
+                () if cv.replicated_rows == "once" else ("concept_key",)
+            )
             router_digest: dict[str, Any] = {
-                "pairs": [asdict(p) for p in pairs],
+                "pairs": [{k: v for k, v in asdict(p).items() if k not in skip} for p in pairs],
                 "model": info.get("embedding_model_id"),
             }
             if "keyword_labels" in info:  # T-022d: which judges and which import the keyword rows rest on
                 router_digest["keyword_labels"] = info["keyword_labels"]
-            cal_jobs.append(("router", router_digest, lambda: fit_router(cs, pairs, info)))
+            cal_jobs.append(("router", router_digest, lambda: fit_router(cs, pairs, info, cv)))
         if cal.vlm is not None:
             vrows, roles = cal.vlm, cal.roles
             cal_jobs.append(
@@ -180,12 +204,16 @@ def run_experiments(
             ("nsfw", digest, lambda: [fit_nsfw_level_map(ss, soft, info), fit_nsfw_nudenet(ss, soft, info)]),
         ]
     fixed: dict[str, list[FitResult]] = {}
-    if inputs.gold_images is None:
+    if router_only:
+        pass  # the technical, health and dedup shards are not part of this run (no result, no overlay change)
+    elif inputs.gold_images is None:
         fixed["technical"] = _missing(TECHNICAL_NAMES, "no gold_baseline scenario was given")
     else:
         images = inputs.gold_images
         jobs.append(("technical", [asdict(i) for i in images], lambda: fit_technical(images, settings, info)))
-    if inputs.folder_items is None:
+    if router_only:
+        pass
+    elif inputs.folder_items is None:
         fixed["health"] = _missing(
             HEALTH_NAMES, "no gold_baseline, merged_folders or wrong_folder scenario was given"
         )
@@ -194,7 +222,9 @@ def run_experiments(
         # the embedding model is part of what the health fit read (T-020b): another model's ranks never resume here
         health_data = {"items": [asdict(i) for i in items], "embedding_model": info.get("embedding_model")}
         jobs.append(("health", health_data, lambda: [fit_health(items, settings, info)]))
-    if inputs.dup is None:
+    if router_only:
+        pass
+    elif inputs.dup is None:
         fixed["dedup"] = _missing(DEDUP_NAMES, "no near_duplicates scenario was given")
     else:
         dup = inputs.dup
@@ -205,7 +235,7 @@ def run_experiments(
     if soft_settings is not None:
         views.update({f"soft.{name}": soft_settings.view() for name, _, _ in soft_jobs})
     if cal_settings is not None:
-        views.update({name: cal_settings.view() for name, _, _ in cal_jobs})
+        views.update({name: {**cal_settings.view(), **cv.view()} for name, _, _ in cal_jobs})
     all_jobs = [*jobs, *((f"soft.{n}", d, c) for n, d, c in soft_jobs), *cal_jobs]
     with ThreadPoolExecutor(max_workers=max(1, len(all_jobs))) as pool:
         futures = {
@@ -242,12 +272,29 @@ def run_fit(
     router: bool = False,
     vlm_calls: bool = False,
     keyword_labels: str | None = None,
+    router_only: bool = False,
 ) -> RunReport:
     if keyword_labels is not None and not router:
         raise FitError(
             "--keyword-labels joins agent keyword labels into the router keyword head: it needs --router"
         )
+    if router_only and (not router or silver_run is not None or vlm_calls):
+        raise FitError(
+            "--router-only runs the router fit alone: it needs --router and no --silver-run or --vlm-calls"
+        )
+    if settings.confirm_scope == "folds" and not router:
+        raise FitConfigError("fit.confirm_scope: 'folds' is supported by the router fit only: add --router")
+    cv = CvSettings.from_config(config) if router else CvSettings("test_split", None, None, "every", 0)
     inputs = load_inputs(store, config, scenario_ids)
+    if (
+        cv.by_folds
+    ):  # what the evidence report says about the scope (absent at the default, so its text is unchanged)
+        inputs.info["confirm_scope"] = {
+            "scope": cv.scope,
+            "folds": cv.folds,
+            "min_confirming_folds": cv.min_confirming_folds,
+            "seed": cv.seed,
+        }
     cal_settings: CalSettings | None = None
     if router or vlm_calls:
         cal_settings = CalSettings.from_config(config, router=router, vlm=vlm_calls)
@@ -278,7 +325,15 @@ def run_fit(
         sources = sorted({r["source_id"] for r in (*tables.labels, *tables.review_items)})
         inputs.soft, soft_info = load_soft_inputs(store, config, sources, tables, soft_settings, agent)
         inputs.info["silver"] = soft_info
-    results, resumed = run_experiments(store, settings, inputs, soft_settings, cal_settings=cal_settings)
+    # the T-FITCV arguments are passed only when they differ from the defaults, so a default run calls it as before
+    extra: dict[str, Any] = {}
+    if cv.by_folds or cv.replicated_rows != "every":
+        extra["cv_settings"] = cv
+    if router_only:
+        extra["router_only"] = True
+    results, resumed = run_experiments(
+        store, settings, inputs, soft_settings, cal_settings=cal_settings, **extra
+    )
     evidence = report_dir(project_root, settings.evidence_root, run_id)
     bulk = report_dir(project_root, settings.report_root, run_id)
     root = project_root.resolve()

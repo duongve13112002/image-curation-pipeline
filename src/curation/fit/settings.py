@@ -17,6 +17,8 @@ from .errors import FitConfigError
 from .intervals import METHODS
 
 CONFIRM_RULES = ("point_estimate", "ci_lower")  # protocol-bound: the two rules the `fit.confirm` key names
+SCOPE_TEST, SCOPE_FOLDS = "test_split", "folds"
+CONFIRM_SCOPES = (SCOPE_TEST, SCOPE_FOLDS)  # protocol-bound: the values of `fit.confirm_scope` (T-FITCV)
 
 
 def _bad(path: str, message: str) -> FitConfigError:
@@ -111,6 +113,7 @@ class FitSettings:
     min_folders_per_class: int
     dup_merge_precision_min: float
     confirm: str
+    confirm_scope: str  # read so a run without the router fit can refuse `folds`; not part of `view()` (no result changes)
     report_root: str
     evidence_root: str
     min_side: CutSettings
@@ -154,6 +157,9 @@ class FitSettings:
                 fit, "fit", "dup_merge_precision_min", lambda v: 0 < v <= 1, "a number in (0, 1]"
             ),
             confirm=_text_in(fit, "fit", "confirm", CONFIRM_RULES),
+            confirm_scope=_text_in(fit, "fit", "confirm_scope", CONFIRM_SCOPES)
+            if "confirm_scope" in fit
+            else SCOPE_TEST,
             report_root=_relative_dir(fit, "fit", "report_root"),
             evidence_root=_relative_dir(fit, "fit", "evidence_root"),
             min_side=cut("min_side", 1),

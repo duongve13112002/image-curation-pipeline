@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .cv_settings import refuse_folds
 from .errors import FitConfigError
 from .intervals import METHODS
 from .settings import (
@@ -79,6 +80,7 @@ class SoftSettings:
         intervals = _block(truth, "ground_truth", "intervals")
         silver = _block(truth, "ground_truth", "silver")
         fit = _block(values, "", "fit")
+        refuse_folds(fit, "blur, compression, watermark and NSFW")
         filters = _block(values, "", "filters")
         precision = _block(fit, "fit", "precision_min")
         positive = _block(fit, "fit", "positive_levels")
