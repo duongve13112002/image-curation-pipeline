@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 import pytest
-from test_fit_profile import local
+from test_fit_profile import local, put
 
 from curation.fit.overlay import MARKER
 
@@ -34,7 +34,17 @@ def offenders(directory: Path) -> list[str]:
             if "configs" not in [a.arg for a in node.args.args]:
                 continue
             segment = ast.get_source_segment(source, node) or ""
-            if WRITES.search(segment):
+            direct_write = any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr in {"write_text", "write_bytes"}
+                and any(
+                    isinstance(part, ast.Constant) and part.value == "curation.dev.fitted.yaml"
+                    for part in ast.walk(call.func.value)
+                )
+                for call in ast.walk(node)
+            )
+            if WRITES.search(segment) or direct_write:
                 found.append(f"{path.name}::{node.name}")
     return found
 
@@ -54,6 +64,21 @@ def test_a_child_block_is_refused_on_a_parent_that_holds_a_fitted_region(unfitte
     with pytest.raises(AssertionError, match="must use the `unfitted` fixture"):
         local(unfitted, body)
     local(unfitted, "status: ready\n")  # a child with no block of its own may extend any state of the file
+
+
+def test_put_refuses_block_style_fitted_on_a_populated_overlay(unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    overlay.write_text(overlay.read_text(encoding="utf-8") + "filters: {}\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="must use the `unfitted` fixture"):
+        put(unfitted, "child.yaml", "fitted:\n  origin: dev\n")
+
+
+def test_the_check_finds_a_direct_overlay_write(tmp_path: Path) -> None:
+    (tmp_path / "test_x.py").write_text(
+        "def test_a(configs):\n    (configs / 'curation.dev.fitted.yaml').write_text('changed')\n",
+        encoding="utf-8",
+    )
+    assert offenders(tmp_path) == ["test_x.py::test_a"]
 
 
 @pytest.mark.parametrize(
