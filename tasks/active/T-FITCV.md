@@ -172,3 +172,24 @@ Not run: the PM's `tests/fit tests/profile`, `explore` Hypothesis, any mutants b
 ## P3 tests (2026-11-15; tests only, no source change)
 - `test_the_keyword_role_counts_leave_out_the_rows_of_an_unfitted_fold` (k=6, need 5, two keyword roles so `by_role` is built; counted rows equal the rows with an out-of-fold probability): reviewer mutant M1 (missing keyword probabilities filled with 0.5) is KILLED (`120 == 100` fails); the current source passes.
 - `test_a_concept_with_a_repeated_keyword_keeps_both_keyword_pairs_under_once` (`["dog", "dog"]`, replayed in a second scenario, both keyword pairs survive `collapse`): reviewer mutant M2 (`keyword_index` dropped from the key) is KILLED (`1 == 2` fails). Both mutants ran via `.tmp/T-FITCV/rereview/mut.py` on a scratch copy (removed); `tests/fit/test_fit_cv.py`: 29 passed on the source; ruff check and format clean. `not_run`: the rest of `tests/fit` and `tests/profile` (the PM runs them on main).
+
+## Experiment (2026-11-15, CPU, canonical checkout on main 222a6c2, store `data/t022b-cal`; recorded by the PM)
+
+The worker ran the cells in `.tmp/T-FITCV-EXP/` (profiles `cell-c*.yaml`, driver `run_cell.py`, outputs `fitcv-exp-c*.out`, evidence `.tmp/T-FITCV-EXP/evidence/`, overlays `overlay-c*.yaml`; the committed fitted file was not touched) and hit its 80-minute turn limit; the PM read the outputs and stopped the two remaining cells by recorded PID.
+
+| Cell | Scope, rows | `router.calibrator` | `router.present` (precision 0.99) | `router.candidate` (recall 0.98) | `router.keyword_present` |
+|---|---|---|---|---|---|
+| c0 | test_split, every | fitted | unconfirmed: dev 6365/6429, test 6173/6495 | unconfirmed: test 319/327 | fitted: test 6062/6063 |
+| c1 | test_split, once | not_run: keyword ECE 0.0515 [0.0471, 0.0558] > 0.05 | not_run | not_run | not_run |
+| c6 | folds k 4, need 3, once | fitted (4 of 4 folds) | unconfirmed: 3 of 4 folds; pooled out-of-fold 1077/1093 = 0.985 | **fitted**: 3 of 4 folds; pooled 528/537 = 0.983 | unconfirmed: 2 of 4; pooled 1145/1162 |
+| c7 | folds k 4, need 4, once | fitted (4 of 4) | unconfirmed: 3 of 4 | unconfirmed: 3 of 4 | unconfirmed: 2 of 4 |
+| c8 | folds k 5, need 4, once | fitted (4 of 5) | unconfirmed: 4 of 5 folds; pooled 1087/1104 = 0.985 | unconfirmed: 3 of 5; pooled 520/537 | unconfirmed: 2 of 5; pooled 1141/1153 |
+| c9 | folds k 5, need 5, once | not_run: 4 of 5 folds confirm the calibration | not_run | not_run | not_run |
+| c2, c3 | folds k 4, every | `not_run`: stopped by the PM by recorded PID after about 110 CPU minutes each with no output (the `once` cells hold the decision-relevant measure) | | | |
+| c4, c5 | folds k 5, every | `not_run`: stopped by the worker after about 50 minutes with no output | | | |
+
+c0 reproduces `rebuild-cal-router-v1-1` exactly (the same counts and the same unconfirmed results).
+
+**Reading:** counted once per unique pair and judged out of fold, `router.present` precision is stable at about 0.985 at both k, just below the 0.99 target, so the single split draw explains only part of the test gap (0.950 with replicated rows). `router.candidate` reaches 0.98 only at k 4 with 3 confirming folds. With `once`, the test-split calibration fails its ECE bound (c1), while the fold calibration passes in every cell but c9. The diagnosis found 4 of 30 sampled test false positives to be label noise (the concept visible), so the true precision may lie above 0.985. Nothing here unblocks `route` at the current targets.
+
+**For the user (PM recommendation, pending user review):** keep the 0.99 target; first agent-judge a seeded sample of construction negatives as a label-noise check (about 8 CLI calls), refit, then decide between the fold rule and the target. The dev profile stays on `point_estimate` and `test_split`.
