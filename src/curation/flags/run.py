@@ -41,7 +41,7 @@ from .tables import (
     rep_shard_id,
 )
 
-CODE_VERSION = "flags.v2"  # bump when a table layout or a rule changes: it enters both stage hashes (v2: possible_dup band is AND, decision 191)
+CODE_VERSION = "flags.v3"  # Per-mark metadata flags change the S5 output.
 
 
 @dataclass(frozen=True, slots=True)

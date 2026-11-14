@@ -332,9 +332,12 @@ def test_s5_nsfw_refuses_a_level_map_that_does_not_match_the_models_labels_or_a_
 
 
 def test_s5_ai_metadata_needs_no_fitted_value_and_runs_while_the_others_are_not_run(root: Path) -> None:
-    images = [S5Image("plain"), S5Image("made", ai_meta=("png_chunk", "c2pa"))]
+    images = [S5Image("plain"), S5Image("made", ai_meta=("png_parameters", "c2pa"))]
     r = run(s5_unfitted_settings(root), images)
-    assert table(r, images) == {("made", "ai_metadata"): ("ai_metadata", "png_chunk,c2pa", "reject", 2.0)}
+    assert table(r, images) == {
+        ("made", "ai_metadata_png_parameters"): ("ai_metadata", "png_parameters", "review", 1.0),
+        ("made", "ai_metadata_c2pa"): ("ai_metadata", "c2pa", "review", 1.0),
+    }
     assert outcome(r, "ai_metadata")[0] == "ran"
     assert outcome(r, "min_side") == ("not_run", "not fitted: filters.min_side.flag_below")
     assert outcome(r, "watermark") == (
@@ -345,6 +348,92 @@ def test_s5_ai_metadata_needs_no_fitted_value_and_runs_while_the_others_are_not_
     assert outcome(r, "blur") == ("not_run", "not fitted: filters.blur.threshold")
     assert outcome(r, "possible_dup") == ("not_run", "not fitted: dedup.possible_dup_band")
     assert outcome(r, "aesthetic")[0] == "disabled"
+
+
+def test_metadata_actions_are_independent_per_mark(root: Path) -> None:
+    settings = only(s5_settings(root, **{"filters.ai_metadata.actions.c2pa": "reject"}), "ai_metadata")
+    images = [
+        S5Image("software", ai_meta=("exif_software",)),
+        S5Image("both", ai_meta=("exif_software", "c2pa")),
+    ]
+    rows = table(run(settings, images), images)
+    assert rows[("software", "ai_metadata_exif_software")][2] == "flag"
+    assert rows[("both", "ai_metadata_exif_software")][2] == "flag"
+    assert rows[("both", "ai_metadata_c2pa")][2] == "reject"
+
+
+@pytest.mark.parametrize(
+    "mark",
+    ("png_parameters", "png_prompt", "png_workflow", "exif_software", "xmp_digital_source_type", "c2pa"),
+)
+def test_each_metadata_action_override_controls_its_mark(root: Path, mark: str) -> None:
+    settings = only(s5_settings(root, **{f"filters.ai_metadata.actions.{mark}": "reject"}), "ai_metadata")
+    images = [S5Image("image", ai_meta=(mark,))]
+    assert table(run(settings, images), images)[("image", f"ai_metadata_{mark}")][2] == "reject"
+
+
+def test_metadata_marks_from_images_follow_actions(root: Path) -> None:
+    import io
+    from dataclasses import replace
+
+    import yaml
+    from PIL import Image
+
+    from curation.decision import Facts, Policy, TagBook, decide
+    from curation.decision.policy import FlagFact
+    from curation.decode.features import ai_marks
+    from curation.ground_truth.keywords import Compare
+
+    image = Image.new("RGB", (4, 4))
+    exif = Image.Exif()
+    exif[0x0131] = "An editor"
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG", exif=exif)
+    raw = buf.getvalue()
+    with Image.open(io.BytesIO(raw)) as decoded:
+        software = ai_marks(decoded, raw)
+    assert software == ("exif_software",)
+
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    raw = buf.getvalue()
+    # PNG caBX chunk with valid CRC; S1 detects presence, not its contents.
+    import struct
+    import zlib
+
+    chunk = b"caBX" + b"test"
+    raw = raw[:-12] + struct.pack(">I", 4) + chunk + struct.pack(">I", zlib.crc32(chunk)) + raw[-12:]
+    with Image.open(io.BytesIO(raw)) as decoded:
+        c2pa = ai_marks(decoded, raw)
+    assert c2pa == ("c2pa",)
+    images = [S5Image("software", ai_meta=software), S5Image("c2pa", ai_meta=c2pa)]
+    example = Path(__file__).resolve().parents[2] / "configs" / "curation.example.yaml"
+    actions = yaml.safe_load(example.read_text(encoding="utf-8"))["filters"]["ai_metadata"]["actions"]
+    settings = only(s5_settings(root), "ai_metadata")
+    settings.filters["ai_metadata"] = replace(settings.filters["ai_metadata"], actions=actions)
+    rows = table(run(settings, images), images)
+    assert rows[("software", "ai_metadata_exif_software")][2] == "flag"
+    assert rows[("c2pa", "ai_metadata_c2pa")][2] == "review"
+    policy = Policy(0.8, 0.2, 0.1, None, False, TagBook({}, Compare("NFC", True)))
+
+    def decision_for(name: str, current: FlagsSettings) -> Any:
+        flags = tuple(
+            FlagFact(row.flag, row.action)
+            for row in run(current, images).rows
+            if images[row.node].name == name
+        )
+        return decide(
+            Facts(
+                status="ok", source_mode="free_style", zero_variance=False, below_min_side=False, flags=flags
+            ),
+            policy,
+        )
+
+    assert decision_for("software", settings).outcome == "keep"
+    assert decision_for("c2pa", settings).outcome == "review"
+    actions = {**actions, "c2pa": "reject"}
+    settings.filters["ai_metadata"] = replace(settings.filters["ai_metadata"], actions=actions)
+    assert decision_for("c2pa", settings).outcome == "reject"
 
 
 def test_s5_every_fitted_key_decides_its_own_filter_and_no_other(root: Path) -> None:
@@ -453,8 +542,8 @@ def test_s5_possible_dup_is_not_run_while_s4_has_no_clusters(root: Path) -> None
 
 
 def test_s5_the_rows_are_sorted_by_content_id_then_flag_and_unique(root: Path) -> None:
-    images = [S5Image(n, width=10, height=10, ai_meta=("x",)) for n in ("c", "a", "b")]
+    images = [S5Image(n, width=10, height=10, ai_meta=("c2pa",)) for n in ("c", "a", "b")]
     r = run(s5_settings(root), images)
     keys = [(cid(images[x.node].name), x.flag) for x in r.rows]
     assert keys == sorted(keys) and len(set(keys)) == len(keys)
-    assert [k[1] for k in keys[:2]] == ["ai_metadata", "low_quality"]
+    assert [k[1] for k in keys[:2]] == ["ai_metadata_c2pa", "low_quality"]

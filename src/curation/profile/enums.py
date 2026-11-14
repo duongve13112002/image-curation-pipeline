@@ -9,6 +9,16 @@ from collections.abc import Mapping
 
 OUTCOMES: tuple[str, ...] = ("keep", "no_match", "review", "reject", "duplicate", "non_image", "invalid")
 
+# Protocol-bound S1 metadata mark names.
+AI_MARKS: tuple[str, ...] = (
+    "png_parameters",
+    "png_prompt",
+    "png_workflow",
+    "exif_software",
+    "xmp_digital_source_type",
+    "c2pa",
+)
+
 FLAGS: tuple[str, ...] = (
     "watermark_slight",
     "watermark_medium",
@@ -17,7 +27,7 @@ FLAGS: tuple[str, ...] = (
     "screenshot_document",
     "nsfw_suggestive",
     "nsfw_explicit",
-    "ai_metadata",
+    *(f"ai_metadata_{mark}" for mark in AI_MARKS),
     "ai_detected",
     "low_quality",
     "blur",
@@ -45,7 +55,7 @@ REASON_CODES: tuple[str, ...] = (
     "WATERMARK",
     "TEXT_HEAVY",
     "NSFW",
-    "AI_METADATA",
+    *(f"AI_METADATA_{mark.upper()}" for mark in AI_MARKS),
     "AI_DETECTED",
     "LOW_QUALITY",
     "REVIEW_REJECT",

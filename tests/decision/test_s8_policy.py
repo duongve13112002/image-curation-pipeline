@@ -66,6 +66,17 @@ def facts(r: RouteFact | None = None, /, **kw: object) -> Facts:
     return Facts(route=r, **base)  # type: ignore[arg-type]
 
 
+def test_metadata_mark_reasons_preserve_identity_and_action() -> None:
+    software = FlagFact("ai_metadata_exif_software", "flag")
+    c2pa = FlagFact("ai_metadata_c2pa", "review")
+    d = decide(facts(source_mode="free_style", flags=(software,)), policy())
+    assert d.outcome == "keep" and d.flags == ("ai_metadata_exif_software",)
+    d = decide(facts(source_mode="free_style", flags=(software, c2pa)), policy())
+    assert d.outcome == "review" and d.reasons == ("AI_METADATA_C2PA",)
+    d = decide(facts(source_mode="free_style", flags=(software, FlagFact(c2pa.flag, "reject"))), policy())
+    assert d.outcome == "reject" and d.reasons == ("AI_METADATA_C2PA",)
+
+
 def ask(kind: str, c: tuple[str, int], kw: int | None = None) -> tuple[str, str, int, int | None]:
     return (kind, c[0], c[1], kw)
 

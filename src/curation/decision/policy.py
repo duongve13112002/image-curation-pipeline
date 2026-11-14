@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
+from curation.profile.enums import AI_MARKS
+
 from .errors import DecisionInputError
 from .tags import Concept, TagBook
 
@@ -37,7 +39,7 @@ FLAG_REASON: dict[str, str] = {
     "screenshot_document": "TEXT_HEAVY",
     "nsfw_suggestive": "NSFW",
     "nsfw_explicit": "NSFW",
-    "ai_metadata": "AI_METADATA",
+    **{f"ai_metadata_{mark}": f"AI_METADATA_{mark.upper()}" for mark in AI_MARKS},
     "ai_detected": "AI_DETECTED",
     "low_quality": "LOW_QUALITY",
     "blur": "LOW_QUALITY",

@@ -254,9 +254,9 @@ def _labels_and_probs(extra: str | None, content_id: str) -> tuple[tuple[str, ..
 
 def _ai_metadata(f: FilterSettings, x: Inputs) -> list[FlagRow]:
     return [
-        FlagRow(node, "ai_metadata", f.name, ",".join(src), f.actions["ai_metadata"], float(len(src)))
+        FlagRow(node, f"ai_metadata_{mark}", f.name, mark, f.actions[mark], 1.0)
         for node, src in enumerate(x.ai_meta)
-        if src
+        for mark in src
     ]
 
 

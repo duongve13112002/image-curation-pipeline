@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 
 from curation.profile import SENTINEL_NAMES, ProfileError, export
-from curation.profile.enums import FLAGS, OUTCOMES, REASON_CODES
+from curation.profile.enums import ACTIONS, AI_MARKS, FLAGS, OUTCOMES, REASON_CODES
 from curation.profile.rules import RULE_INDEX
 from profile_helpers import READY_VALUES, REPO, deep_merge, load_data, problems_of, read_yaml, set_path
 from test_validation import OVERRIDES, REFUSALS, _apply, _prepare_override
@@ -34,6 +34,23 @@ def validator(name: str) -> Draft202012Validator:
         [(sid, Resource.from_contents(_load(sid))) for sid in ("vlm_role.v0", *GENERATED)]
     )
     return Draft202012Validator(_load(name), registry=registry)
+
+
+@given(st.dictionaries(st.sampled_from(AI_MARKS), st.sampled_from(ACTIONS), min_size=6, max_size=6))
+def test_metadata_action_map_accepts_exact_marks_and_refuses_missing_unknown_and_invalid(
+    root: Path, ready: dict[str, Any], actions: dict[str, str]
+) -> None:
+    ready["filters"]["ai_metadata"]["actions"] = actions.copy()
+    check = validator("profile.v0")
+    assert not problems_of(root, ready) and check.is_valid(ready)
+    for mark in AI_MARKS:
+        bad = actions.copy()
+        del bad[mark]
+        ready["filters"]["ai_metadata"]["actions"] = bad
+        assert problems_of(root, ready) and not check.is_valid(ready)
+    for bad in ({**actions, "unknown_mark": "flag"}, {**actions, AI_MARKS[0]: "delete"}):
+        ready["filters"]["ai_metadata"]["actions"] = bad
+        assert problems_of(root, ready) and not check.is_valid(ready)
 
 
 @pytest.mark.parametrize("name", GENERATED)

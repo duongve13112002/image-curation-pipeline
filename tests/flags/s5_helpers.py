@@ -76,7 +76,17 @@ def s5_filters() -> dict[str, Any]:
             "uncertain": "review",
             "reject_requires_two_models": True,
         },
-        "ai_metadata": {"enabled": True, "actions": {"ai_metadata": "reject"}},
+        "ai_metadata": {
+            "enabled": True,
+            "actions": {
+                "png_parameters": "review",
+                "png_prompt": "review",
+                "png_workflow": "review",
+                "exif_software": "flag",
+                "xmp_digital_source_type": "review",
+                "c2pa": "review",
+            },
+        },
         "ai_detected": {"enabled": True, "threshold": 0.9, "actions": {"ai_detected": "flag"}},
     }
 

@@ -14,18 +14,11 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from curation.profile.enums import AI_MARKS
+
 from . import formats
 from .settings import ThumbColor
 
-# Fixed order of the metadata marks recorded in `features.ai_meta_source` (contracts/README.md): protocol-bound names.
-AI_MARKS = (
-    "png_parameters",
-    "png_prompt",
-    "png_workflow",
-    "exif_software",
-    "xmp_digital_source_type",
-    "c2pa",
-)
 _PNG_TEXT_MARKS = {"parameters": "png_parameters", "prompt": "png_prompt", "workflow": "png_workflow"}  # N053
 EXIF_SOFTWARE = 0x0131
 EXIF_ORIENTATION = 0x0112
