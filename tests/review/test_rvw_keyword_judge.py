@@ -533,6 +533,103 @@ def _write(store: Storage, key: str, data: bytes) -> None:
     _put(store, key, data)
 
 
+# ---- review round 2, finding 1: the sheet is evidence by its bytes, not by its key ---------------------------------------
+SHEET1 = f"{PREFIX}/keyword-1.png"
+
+
+def _another_sheet(store: Storage) -> bytes:
+    """A different, valid PNG (the exported one with one more byte of trailing data) to put under the same key."""
+    return store.backend.read(SHEET1) + b"\0"
+
+
+def test_the_export_records_the_hash_of_the_sheet_bytes_and_the_seal_carries_it(root: Path) -> None:
+    from curation.ground_truth.judgment_seal import sheet_digest
+
+    store, log = exported(root), root / "calls.log"
+    want = sheet_digest(store.backend.read(SHEET1))
+    batch = read_parquet(store, f"{PREFIX}/keyword-1.parquet").to_pylist()
+    assert {r["sheet_sha256"] for r in batch} == {want}
+    judge(store, root, {"A": provider("A", "ok", log)})
+    seal = json.loads(store.backend.read(f"{PREFIX}/keyword-verdicts-1-{agent_key('A')}.seal.json"))
+    assert seal["sheet_sha256"] == want
+
+
+def test_a_sheet_replaced_before_judging_is_never_shown_to_a_judge(root: Path) -> None:
+    """Reproduction (runner copy, on 1cad8e7 the replaced PNG was copied and judged without a check)."""
+    store, log = exported(root), root / "calls.log"
+    _write(store, SHEET1, _another_sheet(store))
+    report = judge(store, root, {"A": provider("A", "ok", log)})
+    assert report.failed == {1: "sheet_changed"} and report.answered == [2]
+    assert len(recorded(log)) == 1  # only sheet 2 reached the agent
+    assert set(judgment_files(store, PREFIX)) == {2}
+
+
+def test_a_sheet_replaced_after_judging_is_refused_at_import_and_on_the_resumed_import(root: Path) -> None:
+    """Reproduction: import valid sealed judgments, replace the sheet under the same key, import again (1cad8e7: two labels
+    accepted, `resumed=True`)."""
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    first = import_keyword_judgments(store, RUN, 1)
+    assert first.labels == 7 and not first.resumed
+    _write(store, SHEET1, _another_sheet(store))
+    with pytest.raises(SilverError, match="is not the one exported"):
+        import_keyword_judgments(store, RUN, 1)  # would have been the resumed import
+
+
+def test_a_sheet_replaced_before_the_first_import_is_refused(root: Path) -> None:
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    _write(store, SHEET1, _another_sheet(store))
+    with pytest.raises(SilverError, match="is not the one exported"):
+        import_keyword_judgments(store, RUN, 1)
+
+
+def test_a_missing_sheet_is_refused_at_import(root: Path) -> None:
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    store.backend.delete(SHEET1)
+    with pytest.raises(SilverError, match="sheet .* is missing"):
+        import_keyword_judgments(store, RUN, 1)
+
+
+def test_a_replaced_sheet_with_the_batch_hash_rewritten_still_fails_the_seal_binding(root: Path) -> None:
+    """The batch parquet carries no secret either: whoever rewrites it to match the new sheet is stopped by the seal and the
+    binding, which hold the hash the judge saw."""
+    from curation.ground_truth.judgment_seal import sheet_digest
+
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    new = _another_sheet(store)
+    _write(store, SHEET1, new)
+    batch = read_parquet(store, f"{PREFIX}/keyword-1.parquet").to_pylist()
+    batch = [{**r, "sheet_sha256": sheet_digest(new)} for r in batch]
+    from curation.ground_truth.keyword_review import KEYWORD_BATCH_SCHEMA
+
+    _put_table(store, f"{PREFIX}/keyword-1.parquet", pa.Table.from_pylist(batch, schema=KEYWORD_BATCH_SCHEMA))
+    with pytest.raises(SilverError, match="another run, sheet"):
+        import_keyword_judgments(store, RUN, 1)
+
+
+def test_a_batch_without_a_sheet_hash_or_with_rows_naming_different_sheets_is_refused(root: Path) -> None:
+    from curation.ground_truth.keyword_review import KEYWORD_BATCH_SCHEMA, KeywordJudgingError, sheet_identity
+
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    key = f"{PREFIX}/keyword-1.parquet"
+    rows = read_parquet(store, key).to_pylist()
+    with pytest.raises(KeywordJudgingError, match="records no sheet hash"):
+        sheet_identity([{k: v for k, v in r.items() if k != "sheet_sha256"} for r in rows])
+    with pytest.raises(KeywordJudgingError, match="do not name one sheet"):
+        sheet_identity([rows[0], {**rows[1], "sheet_sha256": "sha256:other"}])
+    mixed = [rows[0], {**rows[1], "sheet_sha256": "sha256:other"}]
+    _put_table(store, key, pa.Table.from_pylist(mixed, schema=KEYWORD_BATCH_SCHEMA))
+    with pytest.raises(SilverError, match="do not name one sheet"):
+        import_keyword_judgments(store, RUN, 1)
+    # the runner too: a batch whose rows disagree is a failed sheet, not a crash
+    report = judge(store, root, {"B": provider("B", "ok", log)})
+    assert report.failed == {1: "sheet_changed"}
+
+
 # ---- review round 1, finding 3: the judge's family is recorded and selectable ---------------------------------------------
 def test_every_judgment_and_label_records_the_family_the_profile_gives_the_model(root: Path) -> None:
     store, log = exported(root), root / "calls.log"
@@ -657,11 +754,11 @@ def test_the_silver_and_the_keyword_prompts_are_read_from_their_own_keys(root: P
         AgentSettings.from_values(vals, root, silver=True, keyword=True)
 
 
-def labels_by(model: str) -> KeywordLabels:
+def labels_by(model: str, family: str | None = None) -> KeywordLabels:
     judge_row = {
         "agent": "a",
         "model": model,
-        "family": model,
+        "family": family or model,
         "effort": None,
         "prompt_id": "p",
         "prompt_hash": "h",
@@ -673,9 +770,41 @@ def labels_by(model: str) -> KeywordLabels:
 def test_a_judge_of_the_scorers_family_is_refused_and_another_family_passes() -> None:
     assert keyword_for_scorer(labels_by("sonnet"), ["siglip"], {}) == labels_by("sonnet").labels
     with pytest.raises(SameFamilyError, match="R-007"):
-        keyword_for_scorer(labels_by("sonnet"), ["siglip"], {"sonnet": "fam", "siglip": "fam"})
+        keyword_for_scorer(labels_by("sonnet", "fam"), ["siglip"], {"sonnet": "fam", "siglip": "fam"})
     with pytest.raises(SameFamilyError):
         keyword_for_scorer(labels_by("same"), ["same"], {})
+
+
+# ---- review round 2, finding 2: the guard reads the family stored on the label, not the current mapping --------------------
+def test_the_guard_uses_the_family_stored_at_judging_time_even_when_the_mapping_is_omitted() -> None:
+    """Reproduction on 1cad8e7: labels judged by family `Claude`, the judge-model mapping left out of the profile: the guard
+    recomputed the judge's family as its model id and accepted a scorer of family `Claude`."""
+    labels = labels_by("claude-x", "Claude")
+    with pytest.raises(SameFamilyError, match="family Claude"):
+        keyword_for_scorer(labels, ["new-scorer"], {"new-scorer": "Claude"})
+    with pytest.raises(SameFamilyError):  # also with the mapping present and consistent
+        keyword_for_scorer(labels, ["new-scorer"], {"new-scorer": "Claude", "claude-x": "Claude"})
+    assert keyword_for_scorer(labels, ["new-scorer"], {"new-scorer": "Other", "claude-x": "Claude"})
+
+
+@pytest.mark.parametrize("stored", [None, "", 7])
+def test_labels_without_a_stored_family_are_refused_never_guessed(stored: Any) -> None:
+    labels = labels_by("m")
+    for r in labels.labels:
+        for j in r["judges"]:
+            if stored is None:
+                del j["family"]
+            else:
+                j["family"] = stored
+    with pytest.raises(SilverError, match="record no family"):
+        keyword_for_scorer(labels, ["siglip"], {})
+
+
+def test_a_stored_family_that_differs_from_the_profiles_is_refused() -> None:
+    with pytest.raises(SilverError, match="import the judgments again"):
+        keyword_for_scorer(labels_by("m", "old"), ["siglip"], {"m": "new"})
+    with pytest.raises(SilverError, match="import the judgments again"):
+        keyword_for_scorer(labels_by("m", "old"), ["siglip"], {})
 
 
 def test_the_answer_schema_values_are_the_code_values() -> None:
@@ -723,6 +852,7 @@ def _batch_table() -> pa.Table:
             "exclude_agents": [],
             "keyword_run_id": "r",
             "sheet_file": "review/r/keyword-1.png",
+            "sheet_sha256": "sha256:sheet",
             "content_id": f"sha256:{i}",
         }
         for i, words in enumerate([["a", "b"], ["c"], ["d", "e", "f"]])

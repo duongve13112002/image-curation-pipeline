@@ -393,7 +393,15 @@ def _loaded(monkeypatch: pytest.MonkeyPatch) -> None:
 def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:
     from curation.ground_truth.keyword_agent_labels import KeywordLabels
 
-    judge = {"agent": "A", "model": model, "effort": "low", "prompt_id": "p", "prompt_hash": "h"}
+    # the family a real label stores (import writes it, equal to the model id when the profile maps none)
+    judge = {
+        "agent": "A",
+        "model": model,
+        "family": model,
+        "effort": "low",
+        "prompt_id": "p",
+        "prompt_hash": "h",
+    }
     rows = [
         {**lrow("dogs/1.jpg", "dog", source=source), "keyword_index": 0, "judges": [judge]},
         {**lrow("dogs/1.jpg", "puppy", "not_visible", source=source), "keyword_index": 1, "judges": [judge]},
@@ -444,13 +452,23 @@ def test_the_load_path_joins_the_labels_and_records_who_judged_and_what_was_coun
 def test_the_load_path_refuses_labels_of_an_unfitted_source_and_a_judge_of_the_scorers_family(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from curation.ground_truth.errors import SameFamilyError
+    from curation.ground_truth.errors import SameFamilyError, SilverError
 
     _loaded(monkeypatch)
     with pytest.raises(FitInputError, match="not among the scenarios being fitted"):
         _load(_kw_labels(source="other"))
     with pytest.raises(SameFamilyError, match="R-007"):
         _load(_kw_labels(model="emb"))  # the S3 embedding model id is the scorer under test
+    # review round 2: the stored family decides, whatever the profile maps today
+    stored = _kw_labels(model="sonnet")
+    for r in stored.labels:
+        r["judges"] = [{**j, "family": "emb"} for j in r["judges"]]
+    with pytest.raises(SameFamilyError, match="family emb"):
+        _load(stored)  # the stored family `emb` is the scorer's although the profile maps `sonnet` to itself
+    for r in stored.labels:
+        r["judges"] = [{**j, "family": "other"} for j in r["judges"]]
+    with pytest.raises(SilverError, match="import the judgments again"):
+        _load(stored)  # a stored family the profile does not give the model today is refused as stale
 
 
 def test_the_router_job_digest_binds_the_keyword_labels_so_another_run_recomputes(project: Path) -> None:

@@ -2,7 +2,7 @@
 
 A judgment parquet is evidence, so the judge writes a sidecar `<judgment file>.seal.json` BEFORE the parquet (the parquet's
 existence is what marks a sheet answered). The sidecar keeps the raw answer the agent gave and one hash over: the run, the
-batch, the sheet file, the questions the sheet asked (a digest of what each numbered item asked about), the judge's identity, the
+batch, the sheet file and the hash of its bytes, the questions the sheet asked (a digest of what each numbered item asked about), the judge's identity, the
 prompt hash, the raw answer and the rows written from it. The import recomputes every part from the current batch files and
 refuses a judgment file that is missing its seal, whose rows were edited after the call, or that answers another run, sheet or
 question list. A seal holds no secret: it makes an accidental, stale or hand-made edit visible; it cannot stop someone who rewrites
@@ -28,10 +28,16 @@ def digest(obj: Any) -> str:
     return "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-def binding_of(run_id: str, batch_id: str, sheet_file: str, questions: Any) -> str:
+def sheet_digest(data: bytes) -> str:
+    """`sha256:` + the hash of a contact sheet's bytes, recorded at export (review round 2: the sheet is evidence by its content,
+    not by the key it is stored under)."""
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def binding_of(run_id: str, batch_id: str, sheet_file: str, sheet_sha256: str, questions: Any) -> str:
     """The short token the prompt gives the agent and the answer must echo (16 hex characters): it names this run, batch, sheet
-    and question list, so an answer produced for another one does not pass."""
-    return digest([run_id, batch_id, sheet_file, questions]).removeprefix("sha256:")[:16]
+    (key and bytes) and question list, so an answer produced for another one does not pass."""
+    return digest([run_id, batch_id, sheet_file, sheet_sha256, questions]).removeprefix("sha256:")[:16]
 
 
 def seal_key(judgment_key: str) -> str:
@@ -43,6 +49,7 @@ def make_seal(
     run_id: str,
     batch_id: str,
     sheet_file: str,
+    sheet_sha256: str,
     questions: Any,
     judge: Mapping[str, Any],
     prompt_hash: str,
@@ -54,8 +61,9 @@ def make_seal(
         "run_id": run_id,
         "batch_id": batch_id,
         "sheet_file": sheet_file,
+        "sheet_sha256": sheet_sha256,
         "questions_digest": digest(questions),
-        "binding": binding_of(run_id, batch_id, sheet_file, questions),
+        "binding": binding_of(run_id, batch_id, sheet_file, sheet_sha256, questions),
         "judge": dict(judge),
         "prompt_hash": prompt_hash,
         "answer": answer,
@@ -72,6 +80,7 @@ def check_seal(
     run_id: str,
     batch_id: str,
     sheet_file: str,
+    sheet_sha256: str,
     questions: Any,
     judge: Mapping[str, Any],
     prompt_hash: str,
@@ -95,8 +104,9 @@ def check_seal(
         "run_id": run_id,
         "batch_id": batch_id,
         "sheet_file": sheet_file,
+        "sheet_sha256": sheet_sha256,
         "questions_digest": digest(questions),
-        "binding": binding_of(run_id, batch_id, sheet_file, questions),
+        "binding": binding_of(run_id, batch_id, sheet_file, sheet_sha256, questions),
         "judge": dict(judge),
         "prompt_hash": prompt_hash,
     }

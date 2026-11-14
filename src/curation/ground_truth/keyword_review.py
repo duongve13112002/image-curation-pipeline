@@ -33,6 +33,7 @@ from curation.storage import Storage
 
 from .errors import SilverError
 from .hooks import concept_reference_rows
+from .judgment_seal import sheet_digest
 from .silver_review import _put, _put_table
 
 KEYWORD_BATCH_FILE = re.compile(
@@ -55,6 +56,9 @@ KEYWORD_BATCH_SCHEMA = pa.schema(
         ),  # always empty: no teacher wrote these labels
         pa.field("keyword_run_id", _S, nullable=False),
         pa.field("sheet_file", _S, nullable=False),  # the key of the contact sheet, relative to the data root
+        # `sha256:` + the hash of the contact sheet's bytes at export: the runner checks the copy it shows a judge and the import
+        # checks the stored sheet against it, so a sheet replaced under the same key is refused (review round 2)
+        pa.field("sheet_sha256", _S, nullable=False),
         # `sha256:` + the hash of the image bytes the sheet shows: the S0 `content_id` of the same file. The fit join compares it, so
         # labels of an image that was replaced under the same path are refused, never attached to the new content
         pa.field("content_id", _S, nullable=False),
@@ -134,6 +138,22 @@ class KeywordCandidate:
     split: str
     folder: str
     keywords: tuple[str, ...]  # distinct, in the answer key's order
+
+
+def sheet_identity(rows: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    """(key, `sha256:` hash) of the one contact sheet a keyword batch's rows name. Every row of a batch must name the same sheet,
+    and a batch exported before the hash existed is refused, never judged on a sheet nothing pins (review round 2)."""
+    identities = {(r.get("sheet_file"), r.get("sheet_sha256")) for r in rows}
+    if len(identities) != 1:
+        raise KeywordJudgingError(
+            f"the rows of batch {rows[0].get('batch_id')!r} do not name one sheet and hash: {sorted(map(str, identities))}"
+        )
+    key, digest_ = next(iter(identities))
+    if not isinstance(key, str) or not isinstance(digest_, str) or not digest_:
+        raise KeywordJudgingError(
+            f"batch {rows[0].get('batch_id')!r} records no sheet hash (exported before it existed): export again under a new run id"
+        )
+    return key, digest_
 
 
 def folder_of(relative_path: str) -> str:
@@ -235,6 +255,8 @@ def export_keyword_review(
         chunk = todo[start : start + rs.batch_size]
         sheet_key = f"{prefix}/keyword-{number}.{_EXT[rs.format]}"
         images = [read_image(c.source_id, c.relative_path) for c in chunk]
+        sheet = contact_sheet(images, rs)
+        sheet_sha256 = sheet_digest(sheet)
         rows = [
             {
                 "batch_id": str(number),
@@ -247,11 +269,12 @@ def export_keyword_review(
                 "exclude_agents": [],
                 "keyword_run_id": run_id,
                 "sheet_file": sheet_key,
+                "sheet_sha256": sheet_sha256,
                 "content_id": "sha256:" + hashlib.sha256(data).hexdigest(),
             }
             for i, (c, data) in enumerate(zip(chunk, images, strict=True))
         ]
-        _put(store, sheet_key, contact_sheet(images, rs))
+        _put(store, sheet_key, sheet)
         parquet_key = f"{prefix}/keyword-{number}.parquet"
         _put_table(store, parquet_key, pa.Table.from_pylist(rows, schema=KEYWORD_BATCH_SCHEMA))
         report.written.append(parquet_key)

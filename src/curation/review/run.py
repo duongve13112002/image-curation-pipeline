@@ -83,6 +83,9 @@ OUTPUT_TRUNCATED = (
     "output_truncated"  # `done.outcome`: the CLI wrote more than `max_capture_bytes` to standard output
 )
 UNSAFE_ARGUMENT = "unsafe_argument"  # `done.outcome`: a value for a `.cmd`/`.bat` command line holds a cmd.exe metacharacter
+SHEET_CHANGED = (
+    "sheet_changed"  # `done.outcome`: the stored contact sheet differs from the hash recorded at export
+)
 SHELL_SCRIPTS = (
     ".cmd",
     ".bat",
@@ -102,6 +105,10 @@ class ReviewRunError(Exception):
 
 class UnsafeArgument(ValueError):
     """A value that goes onto the command line of a `.cmd`/`.bat` script holds a character `cmd.exe` would interpret."""
+
+
+class SheetChanged(ValueError):
+    """The stored contact sheet is not the one the batch recorded at export: nothing is shown to a judge."""
 
 
 @dataclass(slots=True)
@@ -524,7 +531,13 @@ class _Runner(ABC):
             (job / "tmp").mkdir()
             sheet_key = str(batch.table["sheet_file"][0].as_py())
             sheet = job / f"sheet{Path(sheet_key).suffix}"
-            sheet.write_bytes(self.store.backend.read(sheet_key))
+            try:
+                sheet.write_bytes(self._sheet_bytes(batch, sheet_key))
+            except SheetChanged as exc:  # nothing was started: a failed try, deterministic, never a crash
+                self._write_done(
+                    n, k, {"outcome": SHEET_CHANGED, "detail": str(exc)[:300], "at": self.now().isoformat()}
+                )
+                return "failed", SHEET_CHANGED
             prompt_file = job / "prompt.txt"
             prompt_file.write_text(self._prompt(batch, sheet), encoding="utf-8")
             try:
@@ -589,6 +602,11 @@ class _Runner(ABC):
         finally:
             if created and not keep_job:  # a child that may still run keeps its working folder
                 shutil.rmtree(job, ignore_errors=True)
+
+    def _sheet_bytes(self, batch: _Batch, sheet_key: str) -> bytes:
+        """The contact sheet shown to the agent. A runner whose batches pin the sheet's hash verifies it here and raises
+        `SheetChanged` (the S8 and silver batches carry no hash and keep this read)."""
+        return self.store.backend.read(sheet_key)
 
     @abstractmethod
     def _prompt(self, batch: _Batch, sheet: Path) -> str:

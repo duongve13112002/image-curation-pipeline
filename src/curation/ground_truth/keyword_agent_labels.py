@@ -25,7 +25,7 @@ from curation.storage.errors import ObjectNotFound
 
 from .build import listed_key, read_rows
 from .errors import SameFamilyError, SilverError
-from .judgment_seal import check_seal, seal_key
+from .judgment_seal import check_seal, seal_key, sheet_digest
 from .keyword_judge import (
     JUDGMENT_SCHEMA,
     NOT_VISIBLE,
@@ -38,7 +38,7 @@ from .keyword_judge import (
     judgment_files,
     questions_of,
 )
-from .keyword_review import KEYWORD_BATCH_FILE
+from .keyword_review import KEYWORD_BATCH_FILE, sheet_identity
 from .silver import _check_run_id, family_of
 
 STAGE = "keyword_judge"  # protocol-bound: the stage name in storage keys and state files
@@ -182,6 +182,16 @@ def _batches(
     batch_rows: dict[int, list[dict[str, Any]]] = {}
     for n, key in sorted(held.items()):
         batch_rows[n] = read_parquet(store, key).to_pylist()
+        sheet_file, want = sheet_identity(batch_rows[n])
+        try:
+            current = sheet_digest(store.backend.read(sheet_file))
+        except ObjectNotFound as exc:
+            raise SilverError(f"{key}: its sheet {sheet_file} is missing") from exc
+        if current != want:
+            raise SilverError(
+                f"{key}: its sheet {sheet_file} is not the one exported (hash {current} but the batch recorded {want}): "
+                "the evidence the judges saw was replaced"
+            )
         for row in batch_rows[n]:
             for k, word in enumerate(row["keywords"]):
                 expected[(row["source_id"], row["relative_path"], k)] = {
@@ -269,12 +279,14 @@ def _check_sealed(
 ) -> None:
     """The seal of one judgment file (`judgment_seal`): the answer the judge stored must be the one the rows came from."""
     first = batch_rows[0]
+    sheet_file, sheet_sha256 = sheet_identity(batch_rows)
     answer = check_seal(
         key,
         raw_seal,
         run_id=run_id,
         batch_id=str(first["batch_id"]),
-        sheet_file=str(first["sheet_file"]),
+        sheet_file=sheet_file,
+        sheet_sha256=sheet_sha256,
         questions=questions_of(batch_rows),
         judge=judge_identity(rows[0]),
         prompt_hash=rows[0]["prompt_hash"],
@@ -375,7 +387,8 @@ def import_keyword_judgments(
     report.labels = len(labels)
     report.judges = sorted(judges)
     stage_hash = _digest(FORMAT_VERSION, SCHEMA_ID, min_judges, sorted(families.items()))
-    input_digest = _digest(file_digests, sorted(str(k) for k in expected))
+    sheets = sorted(sheet_identity(rows) for rows in batch_rows.values())
+    input_digest = _digest(file_digests, sorted(str(k) for k in expected), sheets)
     shard = _final_shard(run_id)
     verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
     if verdict.done and verdict.state is not None:
@@ -420,21 +433,31 @@ def read_keyword_labels(store: Storage, run_id: str) -> KeywordLabels:
 def keyword_for_scorer(
     labels: KeywordLabels, scorer_model_ids: Sequence[str], families: Mapping[str, str]
 ) -> list[dict[str, Any]]:
-    """The agent labels a scorer may be measured on. Refuses, never filters, when a judge is of the scorer's own family (R-007)."""
+    """The agent labels a scorer may be measured on. Refuses, never filters, when a judge is of the scorer's own family (R-007).
+    The judge's family is the one PERSISTED on the label at judging time (review round 2), never recomputed from the current
+    profile: a label whose stored family is missing, or differs from the profile's name for that model today, is refused (the
+    mapping changed since the import: import again). Only the scorer's family comes from the profile (it has no stored record)."""
     scorers = {family_of(m, families) for m in scorer_model_ids}
-    clash = sorted(
-        {
-            f"{j['model']} (family {family_of(j['model'], families)})"
-            for r in labels.labels
-            for j in r["judges"]
-            if family_of(j["model"], families) in scorers
-        }
-    )
+    judges = [j for r in labels.labels for j in r["judges"]]
+    for j in judges:
+        stored = j.get("family")
+        if not isinstance(stored, str) or not stored:
+            raise SilverError(
+                f"the keyword labels of run {labels.run_id!r} record no family for judge {j.get('model')!r} "
+                "(R-007 cannot be checked): import the judgments again"
+            )
+    clash = sorted({f"{j['model']} (family {j['family']})" for j in judges if j["family"] in scorers})
     if clash:
         raise SameFamilyError(
             f"the keyword judges {clash} are of the family of the scorer the fit measures on their labels (R-007); "
             "use a judge of another family, or fit without `--keyword-labels`"
         )
+    for j in judges:
+        if j["family"] != family_of(j["model"], families):
+            raise SilverError(
+                f"the keyword labels of run {labels.run_id!r} record family {j['family']!r} for judge {j['model']!r}, but the "
+                f"profile's is {family_of(j['model'], families)!r} (ground_truth.silver.families): import the judgments again"
+            )
     return labels.labels
 
 

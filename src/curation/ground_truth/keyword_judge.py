@@ -36,6 +36,7 @@ from curation.review.run import (
     ANSWERED,
     OUTPUT_TRUNCATED,
     RunReport,
+    SheetChanged,
     _Batch,
     _now,
     _Runner,
@@ -43,8 +44,8 @@ from curation.review.run import (
 )
 from curation.storage import Storage
 
-from .judgment_seal import binding_of, make_seal, seal_key
-from .keyword_review import KEYWORD_BATCH_FILE
+from .judgment_seal import binding_of, make_seal, seal_key, sheet_digest
+from .keyword_review import KEYWORD_BATCH_FILE, KeywordJudgingError, sheet_identity
 from .silver import family_of
 from .silver_judge import UNSURE, agent_key
 from .silver_review import _put
@@ -260,9 +261,23 @@ class _KeywordRunner(_Runner):
         """The binding token and the question list of a sheet (the seal and the prompt both carry them)."""
         rows = batch.table.to_pylist()
         questions = questions_of(rows)
+        sheet_file, sheet_sha256 = sheet_identity(rows)
         return binding_of(
-            self.run_id, str(rows[0]["batch_id"]), str(rows[0]["sheet_file"]), questions
+            self.run_id, str(rows[0]["batch_id"]), sheet_file, sheet_sha256, questions
         ), questions
+
+    def _sheet_bytes(self, batch: _Batch, sheet_key: str) -> bytes:
+        """The sheet the judge is shown must be the bytes exported (review round 2): a replaced sheet is never judged."""
+        try:
+            _, want = sheet_identity(batch.table.to_pylist())
+        except KeywordJudgingError as exc:
+            raise SheetChanged(str(exc)) from exc
+        data = super()._sheet_bytes(batch, sheet_key)
+        if sheet_digest(data) != want:
+            raise SheetChanged(
+                f"{sheet_key} is not the sheet exported for batch {batch.number} (hash differs)"
+            )
+        return data
 
     def _tag(self, p: ProviderSettings) -> str:
         return agent_key(p.agent)
@@ -321,10 +336,12 @@ class _KeywordRunner(_Runner):
         key = f"{self.prefix}/keyword-verdicts-{batch.number}-{agent_key(p.agent)}.parquet"
         table = pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
         first = batch.table.slice(0, 1).to_pylist()[0]
+        sheet_file, sheet_sha256 = sheet_identity([first])
         seal = make_seal(
             run_id=self.run_id,
             batch_id=str(first["batch_id"]),
-            sheet_file=str(first["sheet_file"]),
+            sheet_file=sheet_file,
+            sheet_sha256=sheet_sha256,
             questions=questions,
             judge=judge_identity(rows[0]),
             prompt_hash=self.prompt_sha,
