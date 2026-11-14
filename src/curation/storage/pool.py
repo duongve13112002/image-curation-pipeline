@@ -68,6 +68,15 @@ def call_with_retries(
             attempt += 1
 
 
+def _worker_marker(local: threading.local) -> Callable[[], None]:
+    """A thread initializer that marks the thread in `local` (thread identity only: no stage state, decision 92)."""
+
+    def mark() -> None:
+        local.worker = True
+
+    return mark
+
+
 class BoundedPool:
     """A thread pool of a fixed size.
 
@@ -83,12 +92,13 @@ class BoundedPool:
     def __init__(self, size: int, name: str) -> None:
         self.size = size
         self._local = threading.local()
+        # The initializer must not reference `self`: the executor and its worker threads hold it, so a bound method would
+        # keep the pool (and the executor) reachable from its own threads and an unclosed pool would never be collected.
+        # With only the thread-local object captured, a dropped pool is collected and the stdlib wakes its idle workers
+        # (they hold the executor by weak reference), so they exit (`close` stays the prompt, deterministic path).
         self._executor = ThreadPoolExecutor(
-            max_workers=size, thread_name_prefix=name, initializer=self._mark_worker
+            max_workers=size, thread_name_prefix=name, initializer=_worker_marker(self._local)
         )
-
-    def _mark_worker(self) -> None:
-        self._local.worker = True  # thread identity only: no stage state is kept here (decision 92)
 
     def submit(self, fn: Callable[..., R], *args: object) -> Future[R]:
         return self._executor.submit(fn, *args)

@@ -734,6 +734,25 @@ def test_a_failure_at_any_native_acquisition_step_releases_everything_acquired_b
 
 
 @pytest.mark.skipif(not WINDOWS, reason="native Windows handles")
+@pytest.mark.parametrize("nth", [1, 2, 3])
+def test_a_duplicate_that_reports_success_but_returns_no_handle_is_a_failed_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nth: int
+) -> None:
+    """Backlog row 8: `int(duplicate.value or 0)` turned an unwritten handle into 0, which went on to the cleanup and the
+    child's handle list as if it were a handle. TEST DOUBLE: the `nth` DuplicateHandle returns TRUE and writes nothing."""
+    winjob = winjob_module()
+    real = winjob._kernel32
+    monkeypatch.setattr(winjob, "_kernel32", lambda: Faulty(real(), "DuplicateHandle", nth, failure=1))
+    call(tmp_path, SLEEP, timeout_s=5)
+    before = handles_at_window_start()
+    for _ in range(3):
+        result = call(tmp_path, SLEEP, timeout_s=5)
+        assert result.outcome == SPAWN_FAILED and result.pid is None
+        assert "returned no handle" in (result.error or "")
+    assert native_handles() == before
+
+
+@pytest.mark.skipif(not WINDOWS, reason="native Windows handles")
 def test_a_failure_after_the_process_was_created_closes_its_handles_and_the_job_ends_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -41,6 +41,7 @@ from curation.review import AgentSettings, ReviewRunError, ReviewSettings
 from curation.review.export import _put_table, read_parquet
 from curation.review.run import BUDGET_SPENT, NO_ELIGIBLE_PROVIDER, load_attempts
 from curation.storage import Storage
+from curation.storage.keys import WINDOWS_MAX_PATH_CHARS
 from stage_helpers import open_store
 
 REPO = Path(__file__).resolve().parents[2]
@@ -49,6 +50,29 @@ FIXED = datetime(2026, 11, 13, 9, 0, tzinfo=UTC)
 RUN = "silver-run-a"
 PREFIX = f"review/{RUN}"
 TEACHER = "vlm:teacher"
+
+
+# Longest path below `root` these tests write (a shard attempt key plus its temporary suffix, also under `root/second`),
+# measured on Windows with `--basetemp` of growing length: the run with a 95 character root hit 261, so 166 is the tail.
+LONGEST_TAIL_CHARS = 166  # test-only
+
+
+@pytest.fixture
+def root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A project root that is the shortest path pytest can give (the `mktemp` counter of its own prefix counts this file's
+    tests only, where the shared review root grew to `r300` and `p` on top), refused early and plainly where Windows would refuse a shard key halfway through a
+    test: the storage layer rejects any path over MAX_PATH (no long-path support), and a deep `--basetemp` or checkout
+    pushes the longest silver shard key past it (the `StorageKeyError` of T-CIFIX-44's probe runs, not a hidden folder)."""
+    root = tmp_path_factory.mktemp("j")
+    room = WINDOWS_MAX_PATH_CHARS - LONGEST_TAIL_CHARS
+    if sys.platform == "win32" and len(str(root)) > room:
+        pytest.fail(
+            f"the project root {str(root)!r} is {len(str(root))} characters; on Windows these tests need at most {room} "
+            f"(MAX_PATH {WINDOWS_MAX_PATH_CHARS} minus a {LONGEST_TAIL_CHARS} character shard key): "
+            "pass a shorter --basetemp or run from a shorter checkout path",
+            pytrace=False,
+        )
+    return root
 
 
 def project(root: Path, prompt: str = "silver_review_v0") -> Path:
