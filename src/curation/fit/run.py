@@ -298,9 +298,9 @@ def run_fit(
     except BaseException:
         if written is not None:
             written.undo()
-        # the report deletes the old record before it writes the new one and the overlay restores itself on any
-        # failure, so here the old record goes back: an old overlay that cites this run id would disagree with a new
-        # or missing record and fail to load (review N2, fix 1). A record that did not exist before stays: it is the
+        # the report replaced the old record before the overlay write failed (the overlay restores itself), so here the old
+        # record goes back: an old overlay that cites this run id would disagree with a new record and fail to load
+        # (review N2, fix 1). A record that did not exist before stays: it is the
         # evidence of the fit that failed.
         for name, old in old_record.items():
             if old is not None:

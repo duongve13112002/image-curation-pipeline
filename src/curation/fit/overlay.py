@@ -358,8 +358,10 @@ def write_overlay(
                 raise FitError(f"{key} reloads as {_get(loaded, key)!r}, not {value!r}")
     except BaseException as exc:
         # whatever interrupts the reload (an interrupt, memory exhaustion included) leaves the old overlay in place,
-        # so it keeps matching the record `run_fit` restores (T-FUP-C fix 1, R1)
-        path.write_bytes(old)
+        # so it keeps matching the record `run_fit` restores (T-FUP-C fix 1, R1). The restore replaces the file in one step
+        # like the write: a truncate-then-write would show a reader an empty overlay (T-FLAKE-FIT)
+        tmp.write_bytes(old)
+        os.replace(tmp, path)
         if isinstance(exc, (ProfileError, FitError, KeyError)):
             raise FitError(
                 f"the fitted values do not load back from {path.name} (file restored): {exc}"
