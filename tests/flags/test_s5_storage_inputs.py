@@ -71,7 +71,7 @@ def write_s4(store: Storage, ids: list[str], *, drop: int = 0) -> None:
             "b": [b],
             "kind": ["possible"],
             "phash_dist": pa.array([9], type=pa.int16()),
-            "sscd_cos": pa.array([0.7], type=pa.float32()),
+            "sscd_cos": pa.array([0.85], type=pa.float32()),  # inside the band (12, 0.8): both signals close
             "via": pa.array([1], type=pa.int8()),
             "in_cluster": [False],
         },

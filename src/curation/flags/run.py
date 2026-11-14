@@ -41,7 +41,7 @@ from .tables import (
     rep_shard_id,
 )
 
-CODE_VERSION = "flags.v1"  # bump when a table layout or a rule changes: it enters both stage hashes
+CODE_VERSION = "flags.v2"  # bump when a table layout or a rule changes: it enters both stage hashes (v2: possible_dup band is AND, decision 191)
 
 
 @dataclass(frozen=True, slots=True)
