@@ -5,7 +5,7 @@ medoid is at least `medoid_cosine_min`. That medoid is always a member of the co
 the centred descriptor of the member nearest the centroid) and the guard runs only on a component larger than the cap,
 so the medoid is NOT the group's own medoid: it is whichever member the chained component's centroid favours. When it is
 a member of the legitimate group, a member's cosine to it is at least its smallest cosine to any other member of the
-group. This reader returns exactly that, per member, with the guard's own `_cosine_to` on the same centred descriptors
+group. This reader returns exactly that, per member, with the guard's own `cosine_to` on the same centred descriptors
 (each member taken in turn as the candidate medoid, so no last-bit difference at the boundary). A medoid outside the
 group (a stranger, or a member of another bridged group) is not bounded: gold labels legitimate groups only.
 
@@ -23,7 +23,7 @@ from numpy.typing import NDArray
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
-from .clusters import _cosine_to
+from .clusters import cosine_to
 from .corpus import OK, Corpus, StorageInputs
 from .errors import DedupStale
 from .run import ids_digest, key_of
@@ -74,7 +74,7 @@ def worst_member_cosines(corpus: Corpus, nodes: NDArray[np.int64], block_rows: i
         medoid = corpus.centered(nodes[j : j + 1])[
             0
         ]  # what `_approximate_medoid` returns once it picked member j
-        cos = _cosine_to(corpus, nodes, medoid, block_rows)
+        cos = cosine_to(corpus, nodes, medoid, block_rows)
         cos[j] = np.inf  # a member is its own medoid with cosine 1: it constrains no other member
         worst = np.minimum(worst, cos)
     return worst
