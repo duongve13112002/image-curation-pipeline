@@ -109,3 +109,32 @@ The named tests passed in the 20-case focused run; row coverage is complete for 
 - [x] **Checks:** Full profile 1886 passed, 2 skipped; scoped suites and three killed mutants as above; ruff and format clean. Initial combined run interrupted.
 - [x] **Cleanup:** No started process remains. Removal of scratch mutant directory was denied by policy; scratch and base temp remain.
 - [x] **Remaining:** Independent review, PM cleanup of scratch, and the separately scoped S8 single-soft-reject issue.
+
+## Review (Claude)
+
+Verdict: **PASS** (no P0-P2). Delta `4007a26..9b715eb`, read in full (src, configs, docs, contracts, tests). 3 probes (one scratch test file, 4 cases) under `.tmp/T-AIMETA-rv/probe/`, run through the limiter: 4 passed. No reviewer mutants run (probes used the budget); the implementer's 3 mutants are not re-verified.
+
+**Probes**
+1. Old `actions: {ai_metadata: reject}`: the S5 loader raises `FlagsConfigError: filters.ai_metadata.actions.png_parameters is missing`; the profile loader reports `unknown_key ai_metadata` plus six `missing_key` problems with file and line. Refused, clear.
+2. One image with `exif_software` and `c2pa`, example action map: two rows (`ai_metadata_exif_software` flag, `ai_metadata_c2pa` review); S8 gives `review`, reasons `("AI_METADATA_C2PA",)`; Software alone gives `keep`. Never reject.
+3. `flags_hash` differs when exactly one per-mark action changes, for all six marks (the committed hash test covers only `c2pa`). `CODE_VERSION` is also bumped to `flags.v3`.
+4. Schema drift: `export.drift(SCHEMAS) == []` is asserted by `test_generated_schema_files_have_no_drift_and_are_valid` (generator vs committed; in the PM's run). Not re-run.
+
+**Named coverage:** stage hash scope = `test_s5_every_key_flags_reads_changes_its_stage_hash` and `test_s5_a_profile_change_reruns_only_the_stage_that_reads_it`; JSON depth = `tests/fit/test_fit_cv_evidence.py` (record size and depth). The changed fields enter no evidence JSON or fitted file, so no gap.
+
+**Configuration audit:** six rows verified (required, exact keys, example values, override test per mark, Hypothesis refusal test); vocabulary rows protocol-bound; no leftover single-action reader (grep of src, tools, configs, contracts). Docs, contracts README, schemas and enums agree.
+
+**Findings**
+- F1 P3 `configs/curation.example.yaml:427`: unlike its neighbours the line has no comment (presence only; why only `exif_software` is `flag`; a configured `reject` acts alone in S8). Fix: add it.
+- F2 P3 `docs/implementation-notes.md:491`: heading is H1; every other entry is H2 with date and R-IDs, and the entry omits rejected alternatives (all-`reject` for one mark; one merged flag). Fix: `## T-AIMETA: ...` with date, R-IDs, alternatives.
+- F3 P3 `tests/flags/test_s5_stage.py:197`: the hash-scope parametrization covers `c2pa` only; the other five marks are covered only by this review's probe. Fix: parametrize all six marks.
+
+**PM decisions judged:** per-mark defaults (Software `flag`, five `review`) fit R-001/R-003 and the scout (74 of 936): acceptable. Leaving the S8 single-soft-reject rule out is right: a configured `reject` is the user's explicit choice, the example ships none for these marks, and the general rule needs a product decision. Cost to note: five `review` marks can add queue load; measure on the next run.
+
+## Review (Gemini)
+
+Gemini 3.8 Flash (high), read only, delta `4007a26..9b715eb`: PASS, no P0-P2 findings. It traced mark identity through S1, the S5 merge, S8 bind and policy, the enums and the three generated schemas; the refusal of missing, unknown and legacy keys; the S5 stage hash (`flags.v3`, action map hashed); and the docs.
+
+## PM acceptance
+
+The PM reran `tests/flags tests/decision tests/profile tests/fit tests/export tests/vlm tests/cli tests/stages tests/review` on `9b715eb` outside the sandbox: 4403 passed, 7 skipped. Merged into main as `8027edb`. The three Claude P3 findings stay open in `tasks/STATUS.md`.
