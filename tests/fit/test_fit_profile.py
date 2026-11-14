@@ -4,6 +4,7 @@ refusal of dev-fitted values in a production profile. Each key has a non-default
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,11 @@ EVIDENCE = "evidence/fit/r1/fit_evidence.md"
 
 
 def put(configs: Path, name: str, text: str) -> str:
+    if re.search(r"(?m)^fitted\s*:", text):
+        region = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8").split(MARKER, 1)[1]
+        assert not region.strip(), (
+            "a test that declares a `fitted` block must use the `unfitted` fixture, not `configs`"
+        )
     (configs / name).write_text(text, encoding="utf-8")
     return f"configs/{name}"
 
@@ -25,11 +31,6 @@ def local(
     # A child that writes its own `fitted` block merges with the block it inherits (maps merge by key, lists are replaced):
     # on a live file after real fits it would inherit `records` that its own `evidence` and `keys` no longer match. A test
     # that declares a block therefore owns the whole region: it takes the `unfitted` fixture (T-FITREC-TESTS).
-    if "fitted:" in body:
-        region = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8").split(MARKER, 1)[1]
-        assert not region.strip(), (
-            "a test that declares a `fitted` block must use the `unfitted` fixture, not `configs`"
-        )
     return put(configs, name, f"schema_version: 1\nextends: {parent}\n{body}")
 
 

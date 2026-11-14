@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 
 import pytest
-from test_fit_profile import local
+from test_fit_profile import local, put
 
 from curation.fit.overlay import MARKER
 
@@ -29,15 +29,30 @@ LIVE_READERS = {
 }
 
 
-def takers(directory: Path, fixture: str) -> list[tuple[str, str]]:
-    """(`file::test`, source) of every test function that takes `fixture`."""
-    found: list[tuple[str, str]] = []
+def writes_overlay_directly(node: ast.FunctionDef) -> bool:
+    """A `.write_text`/`.write_bytes` call on a path built from the dev fitted file name (T-P3-BATCH)."""
+    return any(
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr in {"write_text", "write_bytes"}
+        and any(
+            isinstance(part, ast.Constant) and part.value == "curation.dev.fitted.yaml"
+            for part in ast.walk(call.func.value)
+        )
+        for call in ast.walk(node)
+    )
+
+
+def takers(directory: Path, fixture: str) -> list[tuple[str, str, bool]]:
+    """(`file::test`, source, writes the overlay directly) of every test function that takes `fixture`."""
+    found: list[tuple[str, str, bool]] = []
     for path in sorted(directory.glob("test_*.py")):
         source = path.read_text(encoding="utf-8")
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
                 if fixture in [a.arg for a in node.args.args]:
-                    found.append((f"{path.name}::{node.name}", ast.get_source_segment(source, node) or ""))
+                    segment = ast.get_source_segment(source, node) or ""
+                    found.append((f"{path.name}::{node.name}", segment, writes_overlay_directly(node)))
     return found
 
 
@@ -45,15 +60,15 @@ def offenders(directory: Path) -> list[str]:
     """Tests that take `live_configs` without being the committed-file test, or that write through it."""
     return [
         name
-        for name, source in takers(directory, "live_configs")
-        if name not in LIVE_READERS or WRITES.search(source)
+        for name, source, direct in takers(directory, "live_configs")
+        if name not in LIVE_READERS or WRITES.search(source) or direct
     ]
 
 
 def test_only_the_committed_file_test_reads_the_live_generated_region() -> None:
     here = Path(__file__).parent
     assert offenders(here) == []
-    assert {name for name, _ in takers(here, "live_configs")} == LIVE_READERS  # and it still exists
+    assert {name for name, _, _ in takers(here, "live_configs")} == LIVE_READERS  # and it still exists
 
 
 def test_the_configs_fixture_carries_no_generated_region(configs: Path) -> None:
@@ -72,6 +87,23 @@ def test_a_child_block_is_refused_on_a_parent_that_holds_a_fitted_region(unfitte
     with pytest.raises(AssertionError, match="must use the `unfitted` fixture"):
         local(unfitted, body)
     local(unfitted, "status: ready\n")  # a child with no block of its own may extend any state of the file
+
+
+def test_put_refuses_block_style_fitted_on_a_populated_overlay(unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    overlay.write_text(overlay.read_text(encoding="utf-8") + "filters: {}\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="must use the `unfitted` fixture"):
+        put(unfitted, "child.yaml", "fitted:\n  origin: dev\n")
+
+
+@pytest.mark.parametrize("write", [True, False])
+def test_the_check_finds_a_direct_overlay_write_even_in_the_allowed_reader(tmp_path: Path, write: bool) -> None:
+    (name,) = LIVE_READERS
+    file, test = name.split("::")
+    body = "(live_configs / 'curation.dev.fitted.yaml').write_text('changed')" if write else "pass"
+    (tmp_path / file).write_text(f"def {test}(live_configs):\n    {body}\n", encoding="utf-8")
+    # the allowed reader is reported only when it writes the live overlay directly (control: it does not)
+    assert offenders(tmp_path) == ([name] if write else [])
 
 
 @pytest.mark.parametrize(

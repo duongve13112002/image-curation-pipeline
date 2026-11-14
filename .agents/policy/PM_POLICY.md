@@ -23,14 +23,14 @@ The orchestrator is whatever session the user opens; this policy does not choose
 | Read, search, digest logs and diffs, research reading, checker | Haiku 5.5 `low` | `gpt-6-luna` `low` | Gemini 3.8 Flash `low` (1M context for long digests) |
 | Pre-mortem, edge-case scout, approach note | Haiku 5.5 `medium` | `gpt-6.1-terra` `medium` | **Gemini 3.8 Flash `medium`** (first choice) |
 | Implement: easy or medium, clear spec | Sonnet 5.5 `medium` | **`gpt-6.1-terra` `medium`** | Gemini 3.8 Flash `medium` |
-| Implement: moderately hard, multi-file | **Sonnet 5.5 `high`** | `gpt-6.1-sol` `high` | - |
-| Implement: hard, high-risk, migration | **Opus 5.5 `high`** | `gpt-6.1-sol` `xhigh` | - |
+| Implement: moderately hard, multi-file | **Sonnet 5.5 `high`** | **`gpt-6.1-sol` `high`** | - |
+| Implement: hard, high-risk, migration | **Opus 5.5 `high`** | **`gpt-6.1-sol` `xhigh`** | - |
 | Implement: Opus `high` failed or hardest architecture | Fable 5.2 `high` (before raising Opus past `high`) | `gpt-6-astra` `high` | - |
 | Review, ordinary work | Sonnet 5.5 `medium` | `gpt-6.1-sol` `medium` | **Gemini 3.8 Flash `medium`** (first choice) |
 | Review, high-risk (two reviewers, different families) | Sonnet 5.5 `high`, Opus 5.5 only on disagreement or P0/P1 | **`gpt-6.1-sol` `high`** | Gemini 3.8 Flash `high` |
 | Docs, wording, config-value edit (`trivial`) | Haiku 5.5 `low` | `gpt-6-luna` `low` | Gemini 3.8 Flash `low` |
 
-- **Bold** is the default pick when quota allows; otherwise use the same row in another column.
+- **Bold** is the default pick when quota allows; otherwise use the same row in another column. **Implementation is shared (decision 185):** never one CLI for all dev work. Pick by fit: Codex for well-specified, contained code and test or tooling fixes, mechanical refactors; Claude for ambiguous or design-heavy specs, cross-cutting root-cause work, doc-heavy changes, and areas a warm Claude worker already holds. When both fit, alternate or pick at random, so both CLIs implement in every round; the other family reviews. Log the CLI per task in `.agents/log.md`.
 - **Ladder:** a task starts at the row its difficulty names; it moves one row down only after a failed attempt or a recorded blocker (at most 3 attempts per row, then the next row; after the last row the task is `BLOCKED` and goes to the user). Effort `max` or Codex `ultra` is never used (Codex `ultra` is refused by `codex_backend.py`).
 - **Never** let a model review its own change or a change from its own session; prefer a reviewer from another family. Haiku never reviews code.
 - **Model identifiers:** Claude `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2` (aliases `haiku`, `sonnet`, `opus`, `fable` in `cli_worker.py --model`). Codex roles in `tools/agent-workflow/codex_profiles.json`. agy: the runner passes `--model gemini-3.8-flash-high` (used in practice, not listed in Google's docs, which name the label "Gemini 3.8 Flash" and a separate `/effort low|medium|high`; N095); confirm with `agy models` after each update.
