@@ -331,7 +331,7 @@ def test_a_header_that_sets_a_generated_key_is_refused(project: Path, unfitted: 
         ),
         encoding="utf-8",
     )
-    with pytest.raises(FitError, match="already sets"):
+    with pytest.raises(FitError, match="hand-written part of curation.dev.fitted.yaml sets"):
         results = fitted_results(project)
         write_overlay(overlay, project, results, [evidence_file(project, results)])
 
@@ -422,7 +422,7 @@ def test_a_refused_rerun_of_the_same_run_id_leaves_the_record_and_the_overlay_lo
     overlay.write_bytes(clashing.encode("utf-8"))
     store = fit_open_store(project)
     try:
-        with pytest.raises(FitError, match="already sets"):
+        with pytest.raises(FitError, match="hand-written part of curation.dev.fitted.yaml sets"):
             run_fit(
                 store,
                 OtherConfig(),

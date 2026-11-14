@@ -7,7 +7,9 @@
 # refuse the sentinels they read, so a score run needs a local profile that extends this file and sets those.
 #
 # Everything above the marker is written by hand (design choices, PM decisions pending user review); everything below
-# it is rewritten by `python -m curation.fit` and must not be edited.
+# it is rewritten by `python -m curation.fit` and must not be edited. The header holds no key under a section a fit writes
+# (concepts, decision, dedup, filters, router, vlm, ...): one file cannot hold a top-level key twice, so such an input goes
+# to curation.dev.example.yaml, and the fit mode refuses a header that has one (overlay.py).
 schema_version: 1
 extends: curation.dev.example.yaml
 status: ready
@@ -47,12 +49,6 @@ fit:
   # example holds design_required.
   calibration:
     ece_max: 0.05
-
-router:
-  # Dev smoke value (T-022b, PM decision pending user review): 0.99, as decision 166 did for the seven `fit.precision_min`
-  # values; the precision "present" must reach on gold and construction labels. Not a measurement; never leaves the dev
-  # machine (purpose: smoke).
-  precision_target: 0.99
 
 # --- below this line: written by `python -m curation.fit` ---
 concepts:

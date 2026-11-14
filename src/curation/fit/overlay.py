@@ -32,6 +32,11 @@ from .result import FitResult
 
 MARKER = "# --- below this line: written by `python -m curation.fit` ---"  # protocol-bound: splits the file
 ORIGIN = "dev"  # protocol-bound: value of `fitted.origin` this mode writes (it refuses any non-smoke profile)
+FIT_WRITTEN_SENTINELS = (
+    "fit_from_gt",
+    "fit_from_audit",
+)  # protocol-bound: what the fit mode produces (sentinels.py); bench and pilot have other producers
+EXTENDS_DEPTH = 8  # bounded parser limit for the `extends` chain walk (the loader refuses cycles on its own)
 
 
 class _NoAliasDumper(yaml.SafeDumper):  # type: ignore[misc]  # PyYAML ships no stubs here
@@ -245,6 +250,54 @@ def generated_block(merged: Merged) -> str:
     return text
 
 
+def _extends_root(path: Path) -> Path:
+    """The profile file at the end of the `extends` chain of `path` (the main example)."""
+    current = path
+    for _ in range(EXTENDS_DEPTH):
+        try:
+            data = yaml.safe_load(current.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            raise FitError(
+                f"cannot read {current} while looking for the sections a fit writes: {exc}"
+            ) from exc
+        parent = data.get("extends") if isinstance(data, dict) else None
+        if not isinstance(parent, str):
+            return current
+        current = (current.parent / parent).resolve()
+    raise FitError(f"the `extends` chain of {path.name} is deeper than {EXTENDS_DEPTH}")
+
+
+def fit_written_sections(path: Path, project_root: Path) -> frozenset[str]:
+    """Top-level sections that hold a key the fit mode produces: a key that is a `fit_from_gt` or `fit_from_audit` sentinel
+    in the profile at the root of the `extends` chain. Derived from that profile, never listed here, so a new fitted key
+    adds its section without an edit."""
+    root = load_profile(_extends_root(path), project_root=project_root)
+    return frozenset(s.path.split(".")[0] for s in root.sentinels if s.name in FIT_WRITTEN_SENTINELS)
+
+
+def _dotted(node: Any, prefix: str) -> list[str]:
+    if isinstance(node, dict) and node:
+        return [k for key, value in node.items() for k in _dotted(value, f"{prefix}.{key}")]
+    return [prefix]
+
+
+def _refuse_header_in_written_section(
+    path: Path, project_root: Path, header: Mapping[str, Any], merged: Merged
+) -> None:
+    """The header may hold no key under a section a fit writes: the generated region sits in the same file, and a YAML
+    mapping cannot hold one top-level key twice, so the writer cannot add `router:` below a header that has `router:`. The
+    refusal comes before anything is written, whatever this run adopts, and names the keys and the file to move them to
+    (T-FITHDR). Sections already holding a fitted value count too."""
+    sections = fit_written_sections(path, project_root) | {k.split(".")[0] for k in merged.values}
+    keys = [k for s in sorted(sections & set(header)) for k in _dotted(header[s], s)]
+    if keys:
+        parent = header.get("extends")
+        raise FitError(
+            f"the hand-written part of {path.name} sets {keys}, under sections the fit mode writes below the marker "
+            f"(one file cannot hold a top-level key twice): move them to its parent {parent if parent else 'profile'}"
+        )
+
+
 def _plan(
     path: Path,
     project_root: Path,
@@ -262,12 +315,8 @@ def _plan(
         read_previous(path, project_root) if previous is None else previous, results, evidence, scenarios
     )
     body = generated_block(merged)
-    header_keys = set((yaml.safe_load(head) or {}).keys())
-    clash = sorted(header_keys & set(yaml.safe_load(body) or {})) if body else []
-    if clash:
-        raise FitError(
-            f"the hand-written part of {path.name} already sets {clash}; the fit mode owns those keys"
-        )
+    header = yaml.safe_load(head) or {}
+    _refuse_header_in_written_section(path, project_root, header, merged)
     return old, f"{head}\n\n{MARKER}\n{body}", merged
 
 

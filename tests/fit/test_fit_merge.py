@@ -7,7 +7,6 @@ The experiments are labelled doubles (`fitted_results`), the evidence records ar
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -233,35 +232,20 @@ ROUTER = FitResult(
 )
 
 
-def _without_header_router(overlay: Path) -> None:
-    """Drop the hand-written `router:` block (the dev `router.precision_target` input) from this test's copy of the file."""
-    text = overlay.read_text(encoding="utf-8")
-    stripped = re.sub(r"\nrouter:\n(?:[ \t]+.*\n)+", "\n", text, count=1)
-    assert stripped != text and "\nrouter:" not in stripped.split(MARKER, 1)[0]
-    overlay.write_text(stripped, encoding="utf-8")
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=FitError,
-    reason="OPEN (T-FITREC-TESTS finding, PM decision): the live header sets `router.precision_target` and the router fit "
-    "writes `router.*` below the marker; the writer refuses a shared top-level key ('already sets [router]'). Remove this "
-    "mark when the header's router block moves or the writer can share a key.",
-)
 def test_the_router_fit_can_write_below_the_real_header(project: Path, unfitted: Path) -> None:
+    """T-FITHDR (was a strict xfail): the real header holds no key under a section the router fit writes, and the router
+    input `router.precision_target` still reaches the profile, from the parent."""
     overlay = unfitted / "curation.dev.fitted.yaml"
-    assert (
-        "\nrouter:" in overlay.read_text(encoding="utf-8").split(MARKER, 1)[0]
-    )  # the live header owns `router`
+    assert "\nrouter:" not in overlay.read_text(encoding="utf-8").split(MARKER, 1)[0]
     _fit(overlay, project, "r-3", [ROUTER], ["sc-c"])
+    loaded = _loaded(overlay, project)
+    assert loaded["router"]["present_p_min"] == 0.8 and loaded["router"]["precision_target"] == 0.99
 
 
 def test_a_third_record_with_router_values_merges_and_all_three_load(project: Path, unfitted: Path) -> None:
     """The next real fit (the router fit) adds a third record whose values are bound to the embedding model: the merge keeps
-    the two before it and the loader checks each against its own record. (The live header's `router:` block is dropped here:
-    see the strict xfail above.)"""
+    the two before it and the loader checks each against its own record."""
     overlay = unfitted / "curation.dev.fitted.yaml"
-    _without_header_router(overlay)
     results = fitted_results(project)
     _fit(overlay, project, "r-1", _subset(results, "technical"), ["sc-a"])
     _fit(overlay, project, "r-2", _subset(results, "dedup") + _subset(results, "concepts"), ["sc-b"])
