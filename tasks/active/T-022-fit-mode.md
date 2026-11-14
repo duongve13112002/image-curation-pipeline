@@ -769,6 +769,30 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
 **What the next agent must do:** the PM merges `tteach` before the `trun` T-022b cluster-limit fit; `trun` should rebase and use `check_overlay`'s new signature only through `run_fit` (it takes the project root and returns `(previous, merged)`); the live overlay rewrite is checked by the first real fit.
 **What must not be repeated:** do not re-fit the dropped T-022b values by hand; do not restore the old "rewrite whole region" behaviour; do not put a same run id on two scenario sets.
 
+## T-FITREC-TESTS: fit tests broke once the live dev fitted file held `fitted.records` (R-004, R-031)
+
+**Step 0 (written, PM-approved to continue).** Unknown: whether the 12 failures are test dependence on the live file (a) or a loader defect (b). Plan: rerun the four sets, classify each failure, read the profile merge semantics, fix once at the cause, add a guard, mutants. Done = the four sets green except the checkout-guard noise.
+
+**The 12 failures (rerun at main `1c226ea`, `-n 2`: 12 failed, 1305 passed, 2 errors; the 2 errors are checkout-guard teardowns from another worker writing `data/` in this checkout, not ours).** All pass at `9c90344` because the committed file then had no `records`; since `1c226ea` it has two.
+- 7 in `tests/fit/test_fit_profile.py` (the PM's list): the child `configs/fitted.yaml` extends the live file and writes `fitted: {origin, evidence, keys}`. Maps merge by key and lists are replaced, so the child's `evidence` and `keys` meet the inherited `records` and the loader reports the three problems. The `filters.min_side.flag_below` 200 is the test's own value; the 256 is the live file's `records[0]` (t022b-A record).
+- 4 in `tests/fit/test_t020b_fitted_binding.py`: same mechanism (own `fitted` block over the live file).
+- 1 in `tests/fit/test_fit_merge.py` (mine, T-FITMERGE): `test_the_present_single_evidence_file_loads_and_migrates_on_the_next_merge` asserted that the live file has no `records`.
+
+**Decision: (a) only, no loader defect.** The merge is fail-closed: an inherited `records` that disagrees with a restated block is refused, never accepted. Only the overlay writer produces `records`; a hand-written child block is a test device. New test `test_a_child_that_restates_the_fitted_block_next_to_inherited_records_is_refused` pins it. The real file loads at inspect level (exit 0); in the run modes (apply, decide, fit, review-export, review-run, route, score, silver-judge) it is refused only for example-profile sentinels, with zero `fitted` problems in every mode (`.tmp/T-FITREC/modes.py`).
+
+**Fix.** Every test that runs the fit, writes the overlay or declares a `fitted` block now takes `unfitted` (test_fit_profile, test_t020b_fitted_binding, test_fit_run, test_fit_soft_run); `local()` asserts that a child declaring `fitted:` sits on an empty region; the legacy-shape test builds its own file (`_legacy_overlay`). New `tests/fit/test_fit_region_ownership.py` scans `tests/fit` and fails any test that takes `configs` and uses a writer or block helper (9 token cases, plus a test of the guard). The two tests that read the committed file on purpose (test_fit_profile 55, round1 102) keep `configs`. No source change, `configs/` untouched.
+
+**Pre-mortem (router fit, third record).** `test_a_third_record_with_router_values_merges_and_all_three_load` shows three records (technical, dedup+concepts, router with embedding binding) merge and load. It also found a real open defect: the live header holds `router: precision_target`, and the writer refuses a shared top-level key ("already sets ['router']"), so the real router fit would be refused. Pinned by a strict xfail `test_the_router_fit_can_write_below_the_real_header`; that test fails (XPASS) once fixed. PM decision needed: move the header's `router` block to `curation.dev.example.yaml`, or let the writer share a key. Not fixed here (touches `configs/` or the writer design).
+
+**Mutants (5, in place with byte-compared restore; scratch copies do not run because the tests copy tracked files through git, as in T-FITMERGE):** guard never asserts; scan forgets `agent_run`; scan on the wrong fixture; legacy file keeps records; loader stops comparing records with the lists. All 5 killed (`.tmp/T-FITREC/mutants.json` holds M4, M5; M1 to M3 in the console log).
+
+**Checks.** ruff format/check clean on `tests/fit`. Targeted: merge, ownership, profile, t020b, round1, run: 76 passed, 1 xfailed. **Final run** (`tests/fit tests/concepts tests/profile/test_validation.py tests/profile/test_config_key_effect.py`, `-n 2`, `.tmp/T-FITREC/run2.log`): 1330 passed, 1 xfailed (the pinned router-header defect), 0 failed, 0 errors. **not_run:** the configs sweep and digest-pin suites (no `configs/` or pinned file changed). Task budget (35 calls) was exceeded.
+
+**Current status:** tests fixed and guarded, uncommitted in `tteach`; the four sets are green (1330 passed, 1 xfailed).
+**What was already done:** classification, fix, guard, third-record and child-block tests, 5 mutants, mode check.
+**What the next agent must do:** the PM decides the router header clash (the strict xfail flips when it is fixed); `.tmp/T-FITREC/` holds only small cited reports.
+**What must not be repeated:** do not weaken the loader's records check; do not run tests that declare a `fitted` block on `configs`.
+
 ## AUTO PROGRESS [trun-dev] 2026-11-13T10:45:12+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (<project root>\.tmp\worktrees\trun):

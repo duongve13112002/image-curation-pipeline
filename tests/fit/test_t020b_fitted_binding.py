@@ -27,42 +27,43 @@ def record(project: Path, embedding: object, values: dict[str, object] | None = 
     (f.parent / "fit_result.json").write_text(json.dumps(body), encoding="utf-8")
 
 
-def test_health_values_fitted_on_the_chosen_model_load(project: Path, configs: Path) -> None:
+# every test here declares its own `fitted` block, so it takes `unfitted` (a live file after real fits would add `records`)
+def test_health_values_fitted_on_the_chosen_model_load(project: Path, unfitted: Path) -> None:
     record(project, DEV_EMBEDDING)
-    values = load(project, local(configs, BODY, name="fitted.yaml"))
+    values = load(project, local(unfitted, BODY, name="fitted.yaml"))
     assert values["concepts"]["health"] == {"coherence_rank_fraction": 0.2, "min_coherence": 0.3}
 
 
-def test_a_profile_that_switches_the_main_model_is_refused_naming_both(project: Path, configs: Path) -> None:
+def test_a_profile_that_switches_the_main_model_is_refused_naming_both(project: Path, unfitted: Path) -> None:
     record(project, DEV_EMBEDDING)
-    local(configs, BODY, name="fitted.yaml")
-    text = refusal(project, local(configs, QWEN, parent="fitted.yaml", name="qwen.yaml"))
+    local(unfitted, BODY, name="fitted.yaml")
+    text = refusal(project, local(unfitted, QWEN, parent="fitted.yaml", name="qwen.yaml"))
     assert f"were fitted on embedding model '{DEV_EMBEDDING['model']}'" in text
     assert "embedding.main_model.chosen is 'qwen3-vl-embedding-2b'" in text and "refit them" in text
 
 
-def test_another_revision_of_the_same_model_is_refused(project: Path, configs: Path) -> None:
+def test_another_revision_of_the_same_model_is_refused(project: Path, unfitted: Path) -> None:
     record(project, {**DEV_EMBEDDING, "revision": "0" * 40})
-    text = refusal(project, local(configs, BODY, name="fitted.yaml"))
+    text = refusal(project, local(unfitted, BODY, name="fitted.yaml"))
     assert "were fitted on embedding model" in text and "0" * 40 in text
 
 
-def test_a_record_that_names_no_embedding_model_is_refused(project: Path, configs: Path) -> None:
+def test_a_record_that_names_no_embedding_model_is_refused(project: Path, unfitted: Path) -> None:
     for bad in (None, {"model": "siglip2-so400m"}, "siglip2-so400m"):
         record(project, bad)
         assert "names no embedding model they were fitted on" in refusal(
-            project, local(configs, BODY, name="fitted.yaml")
+            project, local(unfitted, BODY, name="fitted.yaml")
         )
 
 
-def test_values_independent_of_the_embedding_need_no_binding(project: Path, configs: Path) -> None:
+def test_values_independent_of_the_embedding_need_no_binding(project: Path, unfitted: Path) -> None:
     record(project, None, values={"filters.min_side.flag_below": 200})
     body = (
         "filters:\n  min_side: {flag_below: 200}\n"
         f"fitted: {{origin: dev, evidence: [{EVIDENCE}], keys: [filters.min_side.flag_below]}}\n"
     )
-    local(configs, body, name="fitted.yaml")
-    switched = load(project, local(configs, QWEN, parent="fitted.yaml", name="qwen.yaml"))
+    local(unfitted, body, name="fitted.yaml")
+    switched = load(project, local(unfitted, QWEN, parent="fitted.yaml", name="qwen.yaml"))
     # the switch loads: no embedding-bound value is inherited
     assert switched["filters"]["min_side"]["flag_below"] == 200
     assert switched["embedding"]["main_model"]["chosen"] == "qwen3-vl-embedding-2b"
