@@ -34,9 +34,16 @@ INFO = {"embedding_model_id": "emb-1"}
 
 
 def lrow(
-    path: str, word: str, value: str = "visible", split: str = "dev", source: str = "s"
+    path: str, word: str, value: str = "visible", split: str = "dev", source: str = "s", content: str = "c1"
 ) -> dict[str, Any]:
-    return {"source_id": source, "relative_path": path, "split": split, "keyword": word, "value": value}
+    return {
+        "source_id": source,
+        "relative_path": path,
+        "content_id": content,
+        "split": split,
+        "keyword": word,
+        "value": value,
+    }
 
 
 def frow(path: str, content: str | None, status: str = "ok") -> dict[str, Any]:
@@ -89,8 +96,22 @@ def test_a_label_of_another_build_split_or_keyword_is_refused(
 
 def test_an_undecoded_or_gold_less_image_is_counted_not_joined() -> None:
     files = [*FILES, frow("dogs/3.jpg", "c9")]
-    out, counts = keyword_verdicts("s", [lrow("x.jpg", "dog"), lrow("dogs/3.jpg", "dog")], [], files, TRUTH)
+    out, counts = keyword_verdicts(
+        "s", [lrow("x.jpg", "dog"), lrow("dogs/3.jpg", "dog", content="c9")], [], files, TRUTH
+    )
     assert out == {} and counts["keyword_not_decoded"] == 1 and counts["keyword_without_gold_truth"] == 1
+
+
+# ---- review round 1, finding 2: a label belongs to the image content it was judged on --------------------------------------
+def test_a_label_of_a_replaced_image_is_refused_not_joined_to_the_new_content() -> None:
+    """`dogs/1.jpg` was judged as content `c0`; S0 now says `c1` for that path with the same split and keywords."""
+    stale = lrow("dogs/1.jpg", "dog", content="c0")
+    with pytest.raises(FitInputError, match="image was replaced after the judging"):
+        keyword_verdicts("s", [stale], [], FILES, TRUTH)
+    with pytest.raises(
+        FitInputError, match="image was replaced after the judging"
+    ):  # an exclusion is a judgment too
+        keyword_verdicts("s", [], [{**stale, "value": "unsure"}], FILES, TRUTH)
 
 
 # ---- the keyword rows -----------------------------------------------------------------------------------------------------
@@ -388,7 +409,7 @@ def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:
 
 
 class _Config:
-    values = {"ground_truth": {"silver": {"families": {}}}}
+    values: dict[str, Any] = {"ground_truth": {"silver": {"families": {}}}}
 
 
 def _load(keyword_labels: Any) -> Any:

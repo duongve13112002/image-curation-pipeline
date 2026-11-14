@@ -73,13 +73,44 @@ def test_a_bad_min_judges_is_refused_by_the_profile(root: Path, ready: dict[str,
     assert has_problem(problems_of(root, ready, MODE), MIN)
 
 
-def test_min_judges_above_the_provider_count_is_refused_by_the_reader(
+def test_min_judges_above_the_provider_count_is_refused_by_the_profile_and_the_reader(
     root: Path, ready: dict[str, Any]
 ) -> None:
     set_path(ready, MIN, 4)  # the example has three providers
-    config = load_data(root, ready, MODE)
+    assert has_problem(problems_of(root, ready, MODE), MIN)
+    data = copy.deepcopy(ready)
+    set_path(data, MIN, 1)  # the reader still refuses a settings object that disagrees with its values
+    config = load_data(root, data, MODE)
+    settings = AgentSettings.from_config(config, root, keyword=True)
     with pytest.raises(DecisionConfigError, match="min_judges"):
-        min_judges_of(thaw(config.values), AgentSettings.from_config(config, root, keyword=True))
+        min_judges_of({**thaw(config.values), "review": {"keyword_judge": {"min_judges": 4}}}, settings)
+
+
+FAMILIES = "ground_truth.silver.families"
+MODELS = [f"review.agents.providers.{n}.model" for n in ("claude_example", "codex_example", "agy_example")]
+
+
+def test_two_judges_of_one_family_do_not_satisfy_min_judges_two_in_the_profile(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    assert not has_problem(problems_of(root, ready, MODE), MIN)  # control: three models, three families
+    same_model = copy.deepcopy(ready)
+    for path in MODELS:
+        set_path(same_model, path, "one-model")  # three agent names on one model are one judge
+    assert has_problem(problems_of(root, same_model, MODE), MIN)
+    mapped = copy.deepcopy(ready)
+    models = [
+        "model-a",
+        "model-b",
+        "model-c",
+    ]  # family keys are profile names (no '.'), so the example's dotted ids stay unmapped
+    for path, model in zip(MODELS, models, strict=True):
+        set_path(mapped, path, model)
+    assert not has_problem(problems_of(root, mapped, MODE), MIN)  # three models, three families
+    set_path(mapped, FAMILIES, dict.fromkeys(models, "one-family"))  # the profile's family mapping decides
+    assert has_problem(problems_of(root, mapped, MODE), MIN)
+    set_path(mapped, MIN, 1)
+    assert not has_problem(problems_of(root, mapped, MODE), MIN)  # one judge needs one family
 
 
 @pytest.mark.parametrize(

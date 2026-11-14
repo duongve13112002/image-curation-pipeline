@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,9 +21,11 @@ import pyarrow.parquet as pq
 
 from curation.review.export import numbered, read_parquet, review_prefix
 from curation.storage import Storage, shard_id_for
+from curation.storage.errors import ObjectNotFound
 
 from .build import listed_key, read_rows
 from .errors import SameFamilyError, SilverError
+from .judgment_seal import check_seal, seal_key
 from .keyword_judge import (
     JUDGMENT_SCHEMA,
     NOT_VISIBLE,
@@ -32,7 +34,9 @@ from .keyword_judge import (
     VALUES,
     VISIBLE,
     agent_key,
+    judge_identity,
     judgment_files,
+    questions_of,
 )
 from .keyword_review import KEYWORD_BATCH_FILE
 from .silver import _check_run_id, family_of
@@ -42,7 +46,7 @@ LABELS_FILE = "keyword_agent_labels.parquet"  # protocol-bound: file names insid
 EXCLUDED_FILE = "keyword_agent_excluded.parquet"
 RUN_FILE = "keyword_agent_run.json"
 FORMAT_VERSION = (
-    "keyword_agent_labels.v1"  # protocol-bound: a changed layout is a new version and recomputes the shard
+    "keyword_agent_labels.v2"  # protocol-bound: a changed layout is a new version and recomputes the shard
 )
 REASON_UNSURE = "unsure"  # protocol-bound: `keyword_agent_excluded.reason`
 REASON_DISAGREE = "judges_disagree"
@@ -53,16 +57,32 @@ JUDGE = pa.struct(
     [
         pa.field("agent", _S, nullable=False),
         pa.field("model", _S, nullable=False),
+        pa.field(
+            "family", _S, nullable=False
+        ),  # the profile's family of the model (decision 184, 190): selectable at fit time
         pa.field("effort", _S),
         pa.field("prompt_id", _S, nullable=False),
         pa.field("prompt_hash", _S, nullable=False),
+        pa.field(
+            "value", _S, nullable=False
+        ),  # what this judge said (equal to the label's value: judges agreed)
     ]
 )
-ANSWER = pa.struct([pa.field("agent", _S, nullable=False), pa.field("value", _S, nullable=False)])
+ANSWER = pa.struct(
+    [
+        pa.field("agent", _S, nullable=False),
+        pa.field("model", _S, nullable=False),
+        pa.field("family", _S, nullable=False),
+        pa.field("value", _S, nullable=False),
+    ]
+)
 KEYWORD_LABELS_SCHEMA = pa.schema(
     [
         pa.field("source_id", _S, nullable=False),
         pa.field("relative_path", _S, nullable=False),
+        pa.field(
+            "content_id", _S, nullable=False
+        ),  # of the judged image: the fit join refuses a label whose S0 content differs
         pa.field("split", _S, nullable=False),
         pa.field("keyword_index", pa.int32(), nullable=False),
         pa.field("keyword", _S, nullable=False),
@@ -79,6 +99,7 @@ KEYWORD_EXCLUDED_SCHEMA = pa.schema(
     [
         pa.field("source_id", _S, nullable=False),
         pa.field("relative_path", _S, nullable=False),
+        pa.field("content_id", _S, nullable=False),
         pa.field("split", _S, nullable=False),
         pa.field("keyword_index", pa.int32(), nullable=False),
         pa.field("keyword", _S, nullable=False),
@@ -128,9 +149,18 @@ def _table(rows: Sequence[Mapping[str, Any]], schema: pa.Schema) -> pa.Table:
     return pa.Table.from_pylist([dict(r) for r in rows], schema=schema)
 
 
+def family_values(judgments: Sequence[Mapping[str, Any]]) -> list[str]:
+    """One value per judge FAMILY (decision 184: judges of one family are one judge). A family whose judges contradict one
+    another contributes every value it gave, so the keyword is excluded as `judges_disagree`, never labelled."""
+    by_family: dict[str, set[str]] = defaultdict(set)
+    for j in judgments:
+        by_family[j["family"]].add(j["value"])
+    return [v for family in sorted(by_family) for v in sorted(by_family[family])]
+
+
 def resolve(values: Sequence[str], min_judges: int) -> str | None:
-    """Why a keyword gets no label from the values the judges gave it, or None when it gets one: fewer judges than
-    `min_judges` -> `not_judged`; any `unsure` -> `unsure`; two different values -> `judges_disagree`."""
+    """Why a keyword gets no label from the values the judges gave it (one per family, `family_values`), or None when it gets
+    one: fewer judges than `min_judges` -> `not_judged`; any `unsure` -> `unsure`; two different values -> `judges_disagree`."""
     if len(values) < min_judges:
         return REASON_NOT_JUDGED
     if UNSURE in values:
@@ -140,15 +170,19 @@ def resolve(values: Sequence[str], min_judges: int) -> str | None:
     return None
 
 
-def _batches(store: Storage, prefix: str) -> tuple[dict[tuple[str, str, int], dict[str, Any]], int]:
-    """(expected, batch count): every (source, path, keyword index) the keyword batches ask about, with its batch, sheet, split,
-    keyword text and the agents barred from judging it."""
+def _batches(
+    store: Storage, prefix: str
+) -> tuple[dict[tuple[str, str, int], dict[str, Any]], dict[int, list[dict[str, Any]]]]:
+    """(expected, batch rows by number): every (source, path, keyword index) the keyword batches ask about, with its batch, sheet,
+    split, content id, keyword text and the agents barred from judging it; and each batch's rows (the questions a sheet asked)."""
     held = numbered(store, prefix, KEYWORD_BATCH_FILE)
     if not held:
         raise SilverError(f"{prefix}: no keyword batch: export the keyword review first (`keyword-export`)")
     expected: dict[tuple[str, str, int], dict[str, Any]] = {}
+    batch_rows: dict[int, list[dict[str, Any]]] = {}
     for n, key in sorted(held.items()):
-        for row in read_parquet(store, key).to_pylist():
+        batch_rows[n] = read_parquet(store, key).to_pylist()
+        for row in batch_rows[n]:
             for k, word in enumerate(row["keywords"]):
                 expected[(row["source_id"], row["relative_path"], k)] = {
                     "number": n,
@@ -157,14 +191,20 @@ def _batches(store: Storage, prefix: str) -> tuple[dict[tuple[str, str, int], di
                     "split": row["split"],
                     "sheet_file": row["sheet_file"],
                     "keyword_run_id": row["keyword_run_id"],
+                    "content_id": row["content_id"],
                     "keyword": word,
                     "barred": frozenset(row["exclude_agents"]),
                 }
-    return expected, len(held)
+    return expected, batch_rows
 
 
 def _check_judgments(
-    name: str, n: int, tag: str, table: pa.Table, expected: Mapping[tuple[str, str, int], Mapping[str, Any]]
+    name: str,
+    n: int,
+    tag: str,
+    table: pa.Table,
+    expected: Mapping[tuple[str, str, int], Mapping[str, Any]],
+    families: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     """The rows of one judgment file after every check; a refusal names the file."""
     if not table.schema.equals(JUDGMENT_SCHEMA, check_metadata=False):
@@ -190,6 +230,7 @@ def _check_judgments(
             r["sheet_file"],
             r["keyword_run_id"],
             r["keyword"],
+            r["content_id"],
         ) != (
             e["batch_id"],
             e["sheet_index"],
@@ -197,8 +238,16 @@ def _check_judgments(
             e["sheet_file"],
             e["keyword_run_id"],
             e["keyword"],
+            e["content_id"],
         ):
-            raise SilverError(f"{name}: {k} does not carry its batch row's sheet, split, run or keyword text")
+            raise SilverError(
+                f"{name}: {k} does not carry its batch row's sheet, split, run, keyword text or image content"
+            )
+        if r["family"] != family_of(r["model"], families):
+            raise SilverError(
+                f"{name}: {k} names family {r['family']!r} for model {r['model']!r}, but the profile's is "
+                f"{family_of(r['model'], families)!r} (ground_truth.silver.families)"
+            )
         if r["agent"] in e["barred"]:
             raise SilverError(f"{name}: agent {r['agent']!r} is in the exclude_agents of {k} (R-007)")
         if r["schema_id"] != SCHEMA_ID:
@@ -210,28 +259,69 @@ def _check_judgments(
     return rows
 
 
-def import_keyword_judgments(store: Storage, run_id: str, min_judges: int) -> KeywordImportReport:
-    """Read the judgments of a keyword run and commit the agent-label shard (module docstring). Idempotent: the same files and
-    the same `min_judges` commit nothing new (R-031)."""
+def _check_sealed(
+    key: str,
+    n: int,
+    rows: list[dict[str, Any]],
+    batch_rows: Sequence[Mapping[str, Any]],
+    run_id: str,
+    raw_seal: bytes | None,
+) -> None:
+    """The seal of one judgment file (`judgment_seal`): the answer the judge stored must be the one the rows came from."""
+    first = batch_rows[0]
+    answer = check_seal(
+        key,
+        raw_seal,
+        run_id=run_id,
+        batch_id=str(first["batch_id"]),
+        sheet_file=str(first["sheet_file"]),
+        questions=questions_of(batch_rows),
+        judge=judge_identity(rows[0]),
+        prompt_hash=rows[0]["prompt_hash"],
+        rows=rows,
+    )
+    given = {
+        (j["sheet_index"], a["keyword_index"]): a["value"] for j in answer["judgments"] for a in j["answers"]
+    }
+    for r in rows:
+        if given.get((r["sheet_index"], r["keyword_index"])) != r["value"]:
+            raise SilverError(
+                f"{key}: a judgment differs from the answer the judge stored for it (batch {n})"
+            )
+
+
+def import_keyword_judgments(
+    store: Storage, run_id: str, min_judges: int, families: Mapping[str, str]
+) -> KeywordImportReport:
+    """Read the judgments of a keyword run and commit the agent-label shard (module docstring). `families` is
+    `ground_truth.silver.families` (`keyword_judge.keyword_families`): the family recorded in every judgment must be the
+    profile's, and a keyword needs `min_judges` judges of different families. Idempotent: the same files, `min_judges` and
+    families commit nothing new (R-031)."""
     _check_run_id(run_id)
     if isinstance(min_judges, bool) or not isinstance(min_judges, int) or min_judges < 1:
         raise SilverError(f"review.keyword_judge.min_judges must be an integer >= 1, got {min_judges!r}")
     prefix = review_prefix(run_id)
-    expected, batch_count = _batches(store, prefix)
-    report = KeywordImportReport(run_id, batches=batch_count, min_judges=min_judges)
-    held = numbered(store, prefix, KEYWORD_BATCH_FILE)
+    expected, batch_rows = _batches(store, prefix)
+    report = KeywordImportReport(run_id, batches=len(batch_rows), min_judges=min_judges)
     files = judgment_files(store, prefix)
     judgments: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
     file_digests: list[tuple[str, str]] = []
     for n in sorted(files):
-        if n not in held:
+        if n not in batch_rows:
             raise SilverError(f"{prefix}: judgments of batch {n}, which does not exist")
         for tag, key in sorted(files[n].items()):
             raw = store.backend.read(key)
-            rows = _check_judgments(key, n, tag, pq.read_table(pa.BufferReader(raw)), expected)
+            rows = _check_judgments(key, n, tag, pq.read_table(pa.BufferReader(raw)), expected, families)
+            try:
+                raw_seal: bytes | None = store.backend.read(seal_key(key))
+            except ObjectNotFound:
+                raw_seal = None
+            _check_sealed(key, n, rows, batch_rows[n], run_id, raw_seal)
             for r in rows:
                 judgments[(r["source_id"], r["relative_path"], r["keyword_index"])].append(r)
             file_digests.append((key, hashlib.sha256(raw).hexdigest()))
+            if raw_seal is not None:
+                file_digests.append((seal_key(key), hashlib.sha256(raw_seal).hexdigest()))
             report.judgment_files += 1
             report.judgments += len(rows)
     labels: list[dict[str, Any]] = []
@@ -240,10 +330,11 @@ def import_keyword_judgments(store: Storage, run_id: str, min_judges: int) -> Ke
     for k in sorted(expected):
         e, js = expected[k], sorted(judgments.get(k, []), key=lambda r: r["agent"])
         values = {j["value"] for j in js}
-        reason = resolve([j["value"] for j in js], min_judges)
+        reason = resolve(family_values(js), min_judges)
         base = {
             "source_id": k[0],
             "relative_path": k[1],
+            "content_id": e["content_id"],
             "split": e["split"],
             "keyword_index": k[2],
             "keyword": e["keyword"],
@@ -254,14 +345,20 @@ def import_keyword_judgments(store: Storage, run_id: str, min_judges: int) -> Ke
                 {
                     **base,
                     "reason": reason,
-                    "answers": [{"agent": j["agent"], "value": j["value"]} for j in js],
+                    "answers": [{key: j[key] for key in ("agent", "model", "family", "value")} for j in js],
                 }
             )
             report.excluded[reason] = report.excluded.get(reason, 0) + 1
             continue
-        who = [{key: j[key] for key in ("agent", "model", "effort", "prompt_id", "prompt_hash")} for j in js]
+        who = [
+            {
+                key: j[key]
+                for key in ("agent", "model", "family", "effort", "prompt_id", "prompt_hash", "value")
+            }
+            for j in js
+        ]
         for w in who:
-            judges[w["agent"]] = w
+            judges[w["agent"]] = {key: v for key, v in w.items() if key != "value"}
         value = next(iter(values))
         labels.append(
             {
@@ -277,7 +374,7 @@ def import_keyword_judgments(store: Storage, run_id: str, min_judges: int) -> Ke
         report.labels_by_value[value] = report.labels_by_value.get(value, 0) + 1
     report.labels = len(labels)
     report.judges = sorted(judges)
-    stage_hash = _digest(FORMAT_VERSION, SCHEMA_ID, min_judges)
+    stage_hash = _digest(FORMAT_VERSION, SCHEMA_ID, min_judges, sorted(families.items()))
     input_digest = _digest(file_digests, sorted(str(k) for k in expected))
     shard = _final_shard(run_id)
     verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
@@ -341,6 +438,26 @@ def keyword_for_scorer(
     return labels.labels
 
 
+def keyword_labels_of_families(labels: KeywordLabels, families: Collection[str]) -> list[dict[str, Any]]:
+    """The label rows the judges of `families` alone would give (decision 190: a verifier of one family is measured only on the
+    labels of another, so the selection is by the judge's recorded family, never by a model name). A keyword counts when at least
+    one judge of those families answered, they did not contradict one another and none said `unsure`, whatever the other families
+    said: the stored per-judge values make the re-resolution possible. Rows carry only the judges of the selected families."""
+    wanted = set(families)
+    out: list[dict[str, Any]] = []
+    for r in labels.labels:
+        mine = [j for j in r["judges"] if j["family"] in wanted]
+        if mine:
+            out.append({**r, "judges": mine})
+    for r in labels.excluded:
+        mine = [a for a in r["answers"] if a["family"] in wanted]
+        values = family_values(mine)
+        if mine and resolve(values, 1) is None:
+            base = {k: v for k, v in r.items() if k not in ("reason", "answers")}
+            out.append({**base, "value": values[0], "judges": mine})
+    return out
+
+
 __all__ = [
     "KEYWORD_EXCLUDED_SCHEMA",
     "KEYWORD_LABELS_SCHEMA",
@@ -351,8 +468,10 @@ __all__ = [
     "VISIBLE",
     "KeywordImportReport",
     "KeywordLabels",
+    "family_values",
     "import_keyword_judgments",
     "keyword_for_scorer",
+    "keyword_labels_of_families",
     "read_keyword_labels",
     "resolve",
 ]

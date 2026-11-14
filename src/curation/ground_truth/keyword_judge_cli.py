@@ -81,12 +81,14 @@ def run_export_command(
 def run_judge_command(profile: Path, project_root: Path, run_id: str, plan_only: bool) -> int:
     from curation.review.agent_settings import AgentSettings
 
-    from .keyword_judge import plan_keyword_judge, run_keyword_judge
+    from .keyword_judge import keyword_families, min_judges_of, plan_keyword_judge, run_keyword_judge
 
     root = project_root.resolve()
     try:
         config = load_profile(profile, project_root=root, mode=MODE)
         ags = AgentSettings.from_config(config, root, keyword=True)
+        min_judges_of(thaw(config.values), ags)  # refuses judges of too few families before any call
+        families = keyword_families(thaw(config.values))
         store = Storage.open(StorageSettings.from_config(config), root, run_id)
     except (ProfileError, DecisionConfigError, GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
@@ -96,7 +98,7 @@ def run_judge_command(profile: Path, project_root: Path, run_id: str, plan_only:
         if plan_only:
             print("\n".join(plan_keyword_judge(store, ags, run_id)))
             return 0
-        report = run_keyword_judge(store, ags, run_id, project_root=root, cancel=cancel)
+        report = run_keyword_judge(store, ags, run_id, project_root=root, families=families, cancel=cancel)
     except KeyboardInterrupt:
         cancel.set()  # the runner stops every child it started before the interrupt leaves it
         print("interrupted: every child call was stopped; the next run resumes", file=sys.stderr)
@@ -119,19 +121,20 @@ def run_import_command(profile: Path, project_root: Path, run_id: str) -> int:
     from curation.review.agent_settings import AgentSettings
 
     from .keyword_agent_labels import import_keyword_judgments
-    from .keyword_judge import min_judges_of
+    from .keyword_judge import keyword_families, min_judges_of
 
     root = project_root.resolve()
     try:
         config = load_profile(profile, project_root=root, mode=MODE)
         ags = AgentSettings.from_config(config, root, keyword=True)
         minimum = min_judges_of(thaw(config.values), ags)
+        families = keyword_families(thaw(config.values))
         store = Storage.open(StorageSettings.from_config(config), root, run_id)
     except (ProfileError, DecisionConfigError, GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     try:
-        report = import_keyword_judgments(store, run_id, minimum)
+        report = import_keyword_judgments(store, run_id, minimum, families)
     except (GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

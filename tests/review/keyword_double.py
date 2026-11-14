@@ -6,7 +6,8 @@ answers in the mode it is given.
 
 Each call records one line `<who> <batch_id>` under `--log` (`cli_double.record`). Modes: ok (`--pick` for every keyword),
 alternate (visible for even keyword indexes, not_visible for odd), unsure, bad_value (a value outside the contract),
-missing_keyword (one keyword left out), twice_keyword (a keyword answered twice), wrong_batch, no_json, exit1."""
+missing_keyword (one keyword left out), twice_keyword (a keyword answered twice), wrong_batch, foreign_binding (a well-formed
+answer whose binding is another sheet's), no_json, exit1."""
 
 from __future__ import annotations
 
@@ -37,7 +38,8 @@ def answer(batch: dict[str, Any], mode: str, pick: str) -> dict[str, Any]:
             answers = [*answers, answers[0]]
         judgments.append({"sheet_index": item["sheet_index"], "answers": answers})
     batch_id = "999" if mode == "wrong_batch" else batch["batch_id"]
-    return {"batch_id": batch_id, "judgments": judgments}
+    binding = "0" * 16 if mode == "foreign_binding" else batch["binding"]
+    return {"batch_id": batch_id, "binding": binding, "judgments": judgments}
 
 
 def main() -> int:

@@ -156,6 +156,11 @@ def keyword_verdicts(
             if f["status"] != STATUS_OK or content is None:
                 counts["keyword_not_decoded"] += 1
                 continue
+            if r["content_id"] != content:
+                raise FitInputError(
+                    f"keyword label for {key} was judged on image content {r['content_id']!r} but S0 now has "
+                    f"{content!r} at that path: the image was replaced after the judging; export and judge again"
+                )
             item = truth.get(content)
             if item is None:
                 counts["keyword_without_gold_truth"] += 1

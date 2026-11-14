@@ -8,6 +8,7 @@
   "required": [
     "source_id",
     "relative_path",
+    "content_id",
     "split",
     "keyword_index",
     "keyword",
@@ -22,6 +23,7 @@
   "properties": {
     "source_id": {"type": "string"},
     "relative_path": {"type": "string"},
+    "content_id": {"type": "string"},
     "split": {"type": "string"},
     "keyword_index": {"type": "integer"},
     "keyword": {"type": "string"},
@@ -35,13 +37,15 @@
       "items": {
         "type": ["object", "null"],
         "additionalProperties": false,
-        "required": ["agent", "model", "effort", "prompt_id", "prompt_hash"],
+        "required": ["agent", "model", "family", "effort", "prompt_id", "prompt_hash", "value"],
         "properties": {
           "agent": {"type": "string"},
           "model": {"type": "string"},
+          "family": {"type": "string"},
           "effort": {"type": ["string", "null"]},
           "prompt_id": {"type": "string"},
-          "prompt_hash": {"type": "string"}
+          "prompt_hash": {"type": "string"},
+          "value": {"type": "string"}
         }
       }
     },

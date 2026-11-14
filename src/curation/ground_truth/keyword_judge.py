@@ -19,7 +19,7 @@ import json
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -43,8 +43,11 @@ from curation.review.run import (
 )
 from curation.storage import Storage
 
+from .judgment_seal import binding_of, make_seal, seal_key
 from .keyword_review import KEYWORD_BATCH_FILE
+from .silver import family_of
 from .silver_judge import UNSURE, agent_key
+from .silver_review import _put
 
 KEYWORD_VERDICT_FILE = re.compile(
     r"keyword-verdicts-([0-9]+)-([0-9a-f]{16})\.parquet"
@@ -71,21 +74,39 @@ JUDGMENT_SCHEMA = pa.schema(
             "agent", _S, nullable=False
         ),  # the judge, verbatim from `review.agents.providers.<name>.agent`
         pa.field("model", _S, nullable=False),
+        # the judge's family: the profile's name for its model (`ground_truth.silver.families`, else the model id itself), so a
+        # selection of labels by judge family never has to guess it from a model name
+        pa.field("family", _S, nullable=False),
         pa.field("effort", _S),
         pa.field("prompt_id", _S, nullable=False),
         pa.field("prompt_hash", _S, nullable=False),  # SHA-256 of the prompt file
         pa.field("schema_id", _S, nullable=False),
         pa.field("sheet_file", _S, nullable=False),
         pa.field("keyword_run_id", _S, nullable=False),
+        pa.field("content_id", _S, nullable=False),  # of the judged image, copied from the batch row
         pa.field("judged_at", _S, nullable=False),
         pa.field("evidence", _S),
     ]
 )
 
 
+def keyword_families(values: Mapping[str, Any]) -> dict[str, str]:
+    """`ground_truth.silver.families`: model id -> family name (the one mapping of the project, R-007); `{}` makes every model
+    id its own family."""
+    truth = block_at(values, "ground_truth")
+    silver = block_at(truth, "ground_truth.silver", name="silver")
+    families = silver.get("families")
+    if not isinstance(families, Mapping) or not all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in families.items()
+    ):
+        raise DecisionConfigError("ground_truth.silver.families must map model ids to non-empty family names")
+    return dict(families)
+
+
 def min_judges_of(values: Mapping[str, Any], ags: AgentSettings) -> int:
-    """`review.keyword_judge.min_judges`: how many judges must have answered a keyword before it can become a label. An
-    integer from 1 up to the number of configured providers (a larger number could never be met), else refused."""
+    """`review.keyword_judge.min_judges`: how many judges of DIFFERENT families must have answered a keyword before it can become
+    a label (decision 184). An integer from 1 up to the number of distinct families among the configured providers (a larger
+    number could never be met, and two agent names on one model are one judge), else refused."""
     review = block_at(values, "review")
     block = block_at(review, "review.keyword_judge", name="keyword_judge")
     n = int_at(block, "review.keyword_judge", "min_judges", 1)
@@ -94,7 +115,27 @@ def min_judges_of(values: Mapping[str, Any], ags: AgentSettings) -> int:
             f"review.keyword_judge.min_judges is {n} but review.agents.providers has {len(ags.providers)}: "
             "no label could ever be accepted"
         )
+    families = keyword_families(values)
+    independent = {family_of(p.model, families) for p in ags.providers}
+    if n > len(independent):
+        raise DecisionConfigError(
+            f"review.keyword_judge.min_judges is {n} but the providers' models are of {len(independent)} family(ies) "
+            f"{sorted(independent)}: judges of one family are one judge (decision 184)"
+        )
     return n
+
+
+def judge_identity(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The judge as the judgment rows and the seal both name it."""
+    return {k: row[k] for k in ("agent", "model", "family", "effort", "prompt_id")}
+
+
+def questions_of(rows: Sequence[Mapping[str, Any]]) -> list[list[Any]]:
+    """What a sheet asks, in the sheet's order: per numbered item its image and keywords. Hashed into the seal and the binding."""
+    return [
+        [r["sheet_index"], r["source_id"], r["relative_path"], r["content_id"], list(r["keywords"])]
+        for r in sorted(rows, key=lambda r: r["sheet_index"])
+    ]
 
 
 def judgment_files(store: Storage, prefix: str) -> dict[int, dict[str, str]]:
@@ -117,15 +158,22 @@ def judgment_rows(
     prompt_id: str,
     prompt_hash: str,
     judged_at: datetime,
+    family: str,
+    binding: str,
 ) -> list[dict[str, Any]]:
     """The `JUDGMENT_SCHEMA` rows of a schema-valid answer: one per (image, keyword). The answer names numbers and keyword
     indexes; the image and the keyword text come from the batch row, the identity columns from the profile and the clock. The
-    answer must cover exactly the batch's numbers and, for each, exactly its keyword indexes, each once."""
+    answer must echo the batch's `binding` (so it was made for this run, sheet and question list) and cover exactly the batch's
+    numbers and, for each, exactly its keyword indexes, each once."""
     rows = batch.to_pylist()
     batch_id = str(rows[0]["batch_id"])
     if answer["batch_id"] != batch_id:
         raise AnswerError(
             "answer_mismatch", f"batch_id {answer['batch_id']!r} is not the batch's {batch_id!r}"
+        )
+    if answer["binding"] != binding:
+        raise AnswerError(
+            "answer_mismatch", "the answer's binding is not the one the batch gave: another sheet's answer"
         )
     given: dict[int, list[Mapping[str, Any]]] = {}
     for j in answer["judgments"]:
@@ -174,12 +222,14 @@ def judgment_rows(
                     "value": value,
                     "agent": provider.agent,
                     "model": provider.model,
+                    "family": family,
                     "effort": provider.effort,
                     "prompt_id": prompt_id,
                     "prompt_hash": prompt_hash,
                     "schema_id": SCHEMA_ID,
                     "sheet_file": row["sheet_file"],
                     "keyword_run_id": row["keyword_run_id"],
+                    "content_id": row["content_id"],
                     "judged_at": stamp,
                     "evidence": answers[k].get("evidence"),
                 }
@@ -192,6 +242,27 @@ class _KeywordRunner(_Runner):
 
     dispatch_dir = DISPATCH_KEYWORD
     batch_file = KEYWORD_BATCH_FILE
+
+    def __init__(
+        self,
+        store: Storage,
+        ags: AgentSettings,
+        run_id: str,
+        project_root: Path,
+        now: Any,
+        cancel: threading.Event,
+        families: Mapping[str, str],
+    ) -> None:
+        super().__init__(store, ags, run_id, project_root, now, cancel)
+        self.families = dict(families)
+
+    def _binding(self, batch: _Batch) -> tuple[str, Any]:
+        """The binding token and the question list of a sheet (the seal and the prompt both carry them)."""
+        rows = batch.table.to_pylist()
+        questions = questions_of(rows)
+        return binding_of(
+            self.run_id, str(rows[0]["batch_id"]), str(rows[0]["sheet_file"]), questions
+        ), questions
 
     def _tag(self, p: ProviderSettings) -> str:
         return agent_key(p.agent)
@@ -213,6 +284,7 @@ class _KeywordRunner(_Runner):
         ]
         body = {
             "batch_id": str(batch.table["batch_id"][0].as_py()),
+            "binding": self._binding(batch)[0],
             "sheet_image": sheet.as_posix(),
             "items": items,
         }
@@ -230,6 +302,8 @@ class _KeywordRunner(_Runner):
             return "nonzero_exit", f"exit code {result.returncode}"
         if result.stdout_truncated:
             return OUTPUT_TRUNCATED, f"standard output is longer than {self.ags.max_capture_bytes} bytes"
+        binding, questions = self._binding(batch)
+        family = family_of(p.model, self.families)
         try:
             answer = pick(result.stdout, p.answer_key, self.validator)
             rows = judgment_rows(
@@ -239,13 +313,28 @@ class _KeywordRunner(_Runner):
                 prompt_id=self.ags.prompt_id,
                 prompt_hash=self.prompt_sha,
                 judged_at=self.now(),
+                family=family,
+                binding=binding,
             )
         except AnswerError as exc:
             return exc.code, str(exc)[:300]
         key = f"{self.prefix}/keyword-verdicts-{batch.number}-{agent_key(p.agent)}.parquet"
-        _put_table(
-            self.store, key, pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
-        )  # written last: it answers
+        table = pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
+        first = batch.table.slice(0, 1).to_pylist()[0]
+        seal = make_seal(
+            run_id=self.run_id,
+            batch_id=str(first["batch_id"]),
+            sheet_file=str(first["sheet_file"]),
+            questions=questions,
+            judge=judge_identity(rows[0]),
+            prompt_hash=self.prompt_sha,
+            answer=answer,
+            rows=table.to_pylist(),
+        )
+        _put(
+            self.store, seal_key(key), seal
+        )  # the seal first: the parquet below is what marks the sheet answered
+        _put_table(self.store, key, table)
         return ANSWERED, ""
 
 
@@ -255,12 +344,16 @@ def run_keyword_judge(
     run_id: str,
     *,
     project_root: Path,
+    families: Mapping[str, str],
     now: Any = None,
     cancel: threading.Event | None = None,
 ) -> RunReport:
     """Give every keyword sheet of the run to each judge that may judge it and has not (T-013c runner). `ags` must be the
-    keyword settings (`AgentSettings.from_config(config, root, keyword=True)`). `cancel` stops every running child."""
-    runner = _KeywordRunner(store, ags, run_id, project_root, now or _now, cancel or threading.Event())
+    keyword settings (`AgentSettings.from_config(config, root, keyword=True)`); `families` is `keyword_families(values)` (each
+    judgment records its judge's family). `cancel` stops every running child."""
+    runner = _KeywordRunner(
+        store, ags, run_id, project_root, now or _now, cancel or threading.Event(), families
+    )
     runner.resolve_executables()
     runner.load()
     runner.dispatch()
@@ -308,9 +401,12 @@ __all__ = [
     "VALUES",
     "VISIBLE",
     "agent_key",
+    "judge_identity",
     "judgment_files",
     "judgment_rows",
+    "keyword_families",
     "min_judges_of",
+    "questions_of",
     "plan_keyword_judge",
     "run_keyword_judge",
 ]

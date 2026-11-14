@@ -190,6 +190,9 @@ def test_the_export_writes_sheets_then_batches_and_a_rerun_writes_nothing(root: 
         "kr",
     )
     assert store.backend.read(r["sheet_file"])
+    assert (
+        r["content_id"] == "sha256:" + hashlib.sha256(jpeg()).hexdigest()
+    )  # the S0 `content_id` of the same bytes
     again = export_keyword_review(store, review(2), "kr", CANDS, lambda s, p: jpeg())
     assert again.written == [] and again.images == 0 and again.skipped_in_batch == 5
 

@@ -8,6 +8,7 @@
   "required": [
     "source_id",
     "relative_path",
+    "content_id",
     "split",
     "keyword_index",
     "keyword",
@@ -18,6 +19,7 @@
   "properties": {
     "source_id": {"type": "string"},
     "relative_path": {"type": "string"},
+    "content_id": {"type": "string"},
     "split": {"type": "string"},
     "keyword_index": {"type": "integer"},
     "keyword": {"type": "string"},
@@ -28,9 +30,11 @@
       "items": {
         "type": ["object", "null"],
         "additionalProperties": false,
-        "required": ["agent", "value"],
+        "required": ["agent", "model", "family", "value"],
         "properties": {
           "agent": {"type": "string"},
+          "model": {"type": "string"},
+          "family": {"type": "string"},
           "value": {"type": "string"}
         }
       }

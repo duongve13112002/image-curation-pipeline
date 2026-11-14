@@ -2259,6 +2259,10 @@
       "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a)"
     },
     {
+      "id": "keyword_judges_independent",
+      "rule": "review.keyword_judge.min_judges does not exceed the number of distinct families among the models of review.agents.providers (family = ground_truth.silver.families.<model>, else the model itself): two agent names on one model are one judge (decision 184)"
+    },
+    {
       "id": "chosen_in_candidates",
       "rule": "embedding.main_model.chosen is one of embedding.main_model.candidates"
     },

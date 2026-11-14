@@ -55,6 +55,9 @@ KEYWORD_BATCH_SCHEMA = pa.schema(
         ),  # always empty: no teacher wrote these labels
         pa.field("keyword_run_id", _S, nullable=False),
         pa.field("sheet_file", _S, nullable=False),  # the key of the contact sheet, relative to the data root
+        # `sha256:` + the hash of the image bytes the sheet shows: the S0 `content_id` of the same file. The fit join compares it, so
+        # labels of an image that was replaced under the same path are refused, never attached to the new content
+        pa.field("content_id", _S, nullable=False),
     ]
 )
 
@@ -244,8 +247,9 @@ def export_keyword_review(
                 "exclude_agents": [],
                 "keyword_run_id": run_id,
                 "sheet_file": sheet_key,
+                "content_id": "sha256:" + hashlib.sha256(data).hexdigest(),
             }
-            for i, c in enumerate(chunk)
+            for i, (c, data) in enumerate(zip(chunk, images, strict=True))
         ]
         _put(store, sheet_key, contact_sheet(images, rs))
         parquet_key = f"{prefix}/keyword-{number}.parquet"

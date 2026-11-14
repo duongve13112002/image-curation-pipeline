@@ -27,11 +27,12 @@ from curation.ground_truth.keyword_agent_labels import (
     REASON_NOT_JUDGED,
     REASON_UNSURE,
     KeywordLabels,
-    import_keyword_judgments,
     keyword_for_scorer,
+    keyword_labels_of_families,
     read_keyword_labels,
     resolve,
 )
+from curation.ground_truth.keyword_agent_labels import import_keyword_judgments as _import
 from curation.ground_truth.keyword_judge import (
     JUDGMENT_SCHEMA,
     UNSURE,
@@ -99,7 +100,10 @@ def provider(
 
 
 def review_values(
-    providers: dict[str, dict[str, Any]], prompt: str = "keyword_visibility_v0", min_judges: int = 1
+    providers: dict[str, dict[str, Any]],
+    prompt: str = "keyword_visibility_v0",
+    min_judges: int = 1,
+    families: dict[str, str] | None = None,
 ) -> Any:
     block = {
         "prompt_id": "unused_s8_prompt",
@@ -109,7 +113,11 @@ def review_values(
         "providers": providers,
     }
     vals = set_in(values(), "review.agents", block)
-    return set_in(vals, "review.keyword_judge", {"prompt_id": prompt, "min_judges": min_judges})
+    vals = set_in(vals, "review.keyword_judge", {"prompt_id": prompt, "min_judges": min_judges})
+    return {
+        **vals,
+        "ground_truth": {"silver": {"families": families or {}}},
+    }  # {} = every model its own family
 
 
 def keyword_agents(
@@ -126,10 +134,29 @@ def exported(root: Path, candidates: list[KeywordCandidate] | None = None, batch
     return store
 
 
-def judge(store: Storage, root: Path, providers: dict[str, dict[str, Any]], **kw: Any) -> Any:
+def judge(
+    store: Storage,
+    root: Path,
+    providers: dict[str, dict[str, Any]],
+    families: dict[str, str] | None = None,
+    **kw: Any,
+) -> Any:
     return run_keyword_judge(
-        store, keyword_agents(root, providers), RUN, project_root=project(root), now=lambda: FIXED, **kw
+        store,
+        keyword_agents(root, providers),
+        RUN,
+        project_root=project(root),
+        families=families or {},
+        now=lambda: FIXED,
+        **kw,
     )
+
+
+def import_keyword_judgments(
+    store: Storage, run_id: str, min_judges: Any, families: dict[str, str] | None = None
+) -> Any:
+    """The import with the profile's families (`{}` = each model its own family, as in `review_values`)."""
+    return _import(store, run_id, min_judges, families or {})
 
 
 def rows_of(store: Storage, n: int, who: str) -> list[dict[str, Any]]:
@@ -173,7 +200,7 @@ def test_the_question_lists_the_keywords_verbatim_with_their_index_and_nothing_e
     store, log, dump = exported(root), root / "calls.log", root / "dump"
     judge(store, root, {"A": provider("A", "ok", log, dump=dump)})
     batch = json.loads((root / "dump-1").read_text(encoding="utf-8"))
-    assert set(batch) == {"batch_id", "sheet_image", "items"}
+    assert set(batch) == {"batch_id", "binding", "sheet_image", "items"}
     first = batch["items"][0]
     assert set(first) == {"sheet_index", "keywords"}
     assert first["keywords"] == [
@@ -220,6 +247,10 @@ def test_the_keyword_records_and_files_do_not_mix_with_the_s8_or_silver_ones(roo
         ("missing_keyword", "answer_mismatch"),
         ("twice_keyword", "answer_mismatch"),
         ("wrong_batch", "answer_mismatch"),
+        (
+            "foreign_binding",
+            "answer_mismatch",
+        ),  # review round 1: well-formed, right batch id, another sheet's binding
         ("no_json", "no_json"),
         ("exit1", "nonzero_exit"),
     ],
@@ -298,12 +329,15 @@ def test_one_judge_makes_labels_with_provenance_and_the_import_is_idempotent(roo
     assert row["judges"][0] == {
         "agent": "A",
         "model": "model-A",
+        "family": "model-A",  # no mapping in the profile: the model is its own family
         "effort": "low",
         "prompt_id": "keyword_visibility_v0",
         "prompt_hash": hashlib.sha256(
             (REPO / "prompts" / "keyword_visibility_v0.md").read_bytes()
         ).hexdigest(),
+        "value": "not_visible",
     }
+    assert row["content_id"] == "sha256:" + hashlib.sha256(jpeg()).hexdigest()
     assert import_keyword_judgments(store, RUN, 1).resumed is True
 
 
@@ -426,6 +460,180 @@ def test_a_file_with_other_columns_is_refused(root: Path) -> None:
         import_keyword_judgments(store, RUN, 1)
 
 
+# ---- review round 1, finding 1: the answer evidence is bound to its run, sheet, questions and judge -------------------------
+def _flip(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{**r, "value": "not_visible"} for r in rows]
+
+
+def test_edited_verdict_files_that_still_look_valid_are_refused_at_the_second_import(root: Path) -> None:
+    """Two agreeing judges are imported; both files are then edited `visible` -> `not_visible` (a valid, matching structure)."""
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log), "B": provider("B", "ok", log)})
+    first = import_keyword_judgments(store, RUN, 2)
+    assert first.labels_by_value == {"visible": 7}
+    for who in ("A", "B"):
+        for n in (1, 2):
+            tamper(store, n, who, _flip)
+    with pytest.raises(SilverError, match="edited after the call"):
+        import_keyword_judgments(store, RUN, 2)
+
+
+def test_a_judgment_file_without_its_seal_is_refused(root: Path) -> None:
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    store.backend.delete(f"{PREFIX}/keyword-verdicts-1-{agent_key('A')}.seal.json")
+    with pytest.raises(SilverError, match="no seal file"):
+        import_keyword_judgments(store, RUN, 1)
+
+
+def test_a_seal_that_was_edited_or_belongs_to_another_sheet_is_refused(root: Path) -> None:
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    seal1 = f"{PREFIX}/keyword-verdicts-1-{agent_key('A')}.seal.json"
+    seal2 = f"{PREFIX}/keyword-verdicts-2-{agent_key('A')}.seal.json"
+    good1, good2 = store.backend.read(seal1), store.backend.read(seal2)
+    edited = json.loads(good1)
+    edited["answer"]["judgments"][0]["answers"][0]["value"] = (
+        "not_visible"  # the hash no longer matches the answer
+    )
+    _write(store, seal1, json.dumps(edited).encode())
+    with pytest.raises(SilverError, match="seal does not match its content"):
+        import_keyword_judgments(store, RUN, 1)
+    _write(store, seal1, good2)  # another sheet's seal (valid in itself) on sheet 1
+    with pytest.raises(SilverError, match="another run, sheet, question list or judge"):
+        import_keyword_judgments(store, RUN, 1)
+
+
+def test_the_stored_answer_must_be_the_one_the_rows_came_from(root: Path) -> None:
+    """Rows and seal are both consistent with each other, but the stored raw answer says otherwise: refused."""
+    from curation.ground_truth.judgment_seal import digest
+
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    seal_path = f"{PREFIX}/keyword-verdicts-1-{agent_key('A')}.seal.json"
+    seal = json.loads(store.backend.read(seal_path))
+    rows = _flip(rows_of(store, 1, "A"))
+    tamper(store, 1, "A", _flip)
+    seal["rows_digest"] = digest(
+        [
+            dict(r)
+            for r in read_parquet(store, f"{PREFIX}/keyword-verdicts-1-{agent_key('A')}.parquet").to_pylist()
+        ]
+    )
+    seal["seal"] = digest({k: v for k, v in seal.items() if k != "seal"})
+    _write(store, seal_path, json.dumps(seal).encode())
+    assert rows
+    with pytest.raises(SilverError, match="differs from the answer the judge stored"):
+        import_keyword_judgments(store, RUN, 1)
+
+
+def _write(store: Storage, key: str, data: bytes) -> None:
+    from curation.ground_truth.silver_review import _put
+
+    _put(store, key, data)
+
+
+# ---- review round 1, finding 3: the judge's family is recorded and selectable ---------------------------------------------
+def test_every_judgment_and_label_records_the_family_the_profile_gives_the_model(root: Path) -> None:
+    store, log = exported(root), root / "calls.log"
+    fam = {"model-A": "claude-family", "model-B": "codex-family"}
+    judge(store, root, {"A": provider("A", "ok", log), "B": provider("B", "ok", log)}, families=fam)
+    assert {r["family"] for r in rows_of(store, 1, "A")} == {"claude-family"}
+    assert {r["family"] for r in rows_of(store, 1, "B")} == {"codex-family"}
+    import_keyword_judgments(store, RUN, 2, fam)
+    got = read_keyword_labels(store, RUN)
+    assert {(j["agent"], j["family"]) for r in got.labels for j in r["judges"]} == {
+        ("A", "claude-family"),
+        ("B", "codex-family"),
+    }
+    assert {j["family"] for j in got.record["judges"]} == {"claude-family", "codex-family"}
+
+
+def test_a_family_that_differs_from_the_profiles_is_refused_at_import(root: Path) -> None:
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)}, families={"model-A": "one"})
+    with pytest.raises(SilverError, match="names family 'one' for model 'model-A'"):
+        import_keyword_judgments(store, RUN, 1, {"model-A": "two"})
+
+
+def test_labels_can_be_selected_by_the_family_of_their_judges(root: Path) -> None:
+    """Decision 190: a verifier of one family is measured on the other family's labels only."""
+    store, log = exported(root), root / "calls.log"
+    fam = {"model-A": "claude-family", "model-B": "codex-family"}
+    judge(
+        store,
+        root,
+        {"A": provider("A", "ok", log), "B": provider("B", "ok", log, pick="not_visible")},
+        families=fam,
+    )
+    import_keyword_judgments(store, RUN, 2, fam)
+    got = read_keyword_labels(store, RUN)
+    assert got.labels == [] and len(got.excluded) == 7  # the two families disagree on every keyword
+    only_codex = keyword_labels_of_families(got, ["codex-family"])
+    assert len(only_codex) == 7 and {r["value"] for r in only_codex} == {"not_visible"}
+    assert {j["family"] for r in only_codex for j in r["judges"]} == {"codex-family"}
+    assert {r["value"] for r in keyword_labels_of_families(got, ["claude-family"])} == {"visible"}
+    assert keyword_labels_of_families(got, ["nobody"]) == []
+
+
+# ---- review round 1, finding 4: two judges of one family are one judge --------------------------------------------------------
+def test_two_agent_names_on_one_model_do_not_satisfy_min_judges_two(root: Path) -> None:
+    providers = {
+        "A": provider("A", "ok", root / "l", model="same"),
+        "B": provider("B", "ok", root / "l", model="same"),
+    }
+    vals = review_values(providers, min_judges=2)
+    ags = AgentSettings.from_values(vals, root, keyword=True)
+    with pytest.raises(DecisionConfigError, match="1 family"):
+        min_judges_of(vals, ags)
+    # two models the profile maps to one family are one judge as well; mapped to two families they are two
+    same = review_values(
+        {"A": provider("A", "ok", root / "l"), "B": provider("B", "ok", root / "l")},
+        min_judges=2,
+        families={"model-A": "f", "model-B": "f"},
+    )
+    with pytest.raises(DecisionConfigError, match="1 family"):
+        min_judges_of(same, AgentSettings.from_values(same, root, keyword=True))
+    apart = review_values(
+        {"A": provider("A", "ok", root / "l"), "B": provider("B", "ok", root / "l")},
+        min_judges=2,
+        families={"model-A": "f", "model-B": "g"},
+    )
+    assert min_judges_of(apart, AgentSettings.from_values(apart, root, keyword=True)) == 2
+
+
+def test_the_import_counts_judges_by_family_so_one_family_never_makes_a_label_of_min_judges_two(
+    root: Path,
+) -> None:
+    store, log = exported(root), root / "calls.log"
+    fam = {"model-A": "f", "model-B": "f"}
+    judge(store, root, {"A": provider("A", "ok", log), "B": provider("B", "ok", log)}, families=fam)
+    report = import_keyword_judgments(store, RUN, 2, fam)
+    assert report.labels == 0 and report.excluded == {REASON_NOT_JUDGED: 7}
+    # a family that contradicts itself is a disagreement, never a label
+    second = root.parent / "r"
+    second.mkdir()
+    store2 = exported(second)
+    judge(
+        store2,
+        second,
+        {"A": provider("A", "ok", log), "B": provider("B", "ok", log, pick="not_visible")},
+        families=fam,
+    )
+    assert import_keyword_judgments(store2, RUN, 1, fam).excluded == {REASON_DISAGREE: 7}
+
+
+def test_the_resolution_counts_one_value_per_family() -> None:
+    from curation.ground_truth.keyword_agent_labels import family_values
+
+    row = {"value": "visible"}
+    assert family_values([{**row, "family": "a"}, {**row, "family": "a"}]) == ["visible"]
+    assert family_values([{**row, "family": "a"}, {"value": "not_visible", "family": "a"}]) == [
+        "not_visible",
+        "visible",
+    ]
+
+
 # ---- min_judges, the family guard and the contracts -----------------------------------------------------------------------
 @pytest.mark.parametrize(("n", "ok"), [(1, True), (2, True), (3, False), (0, False)])
 def test_min_judges_may_not_exceed_the_providers(root: Path, n: int, ok: bool) -> None:
@@ -450,7 +658,15 @@ def test_the_silver_and_the_keyword_prompts_are_read_from_their_own_keys(root: P
 
 
 def labels_by(model: str) -> KeywordLabels:
-    judge_row = {"agent": "a", "model": model, "effort": None, "prompt_id": "p", "prompt_hash": "h"}
+    judge_row = {
+        "agent": "a",
+        "model": model,
+        "family": model,
+        "effort": None,
+        "prompt_id": "p",
+        "prompt_hash": "h",
+        "value": "visible",
+    }
     return KeywordLabels(RUN, [{"judges": [judge_row]}], [], {})
 
 
@@ -507,6 +723,7 @@ def _batch_table() -> pa.Table:
             "exclude_agents": [],
             "keyword_run_id": "r",
             "sheet_file": "review/r/keyword-1.png",
+            "content_id": f"sha256:{i}",
         }
         for i, words in enumerate([["a", "b"], ["c"], ["d", "e", "f"]])
     ]
@@ -523,6 +740,7 @@ def test_a_complete_answer_gives_one_row_per_keyword_with_the_given_value(vals: 
     flat = iter(vals)
     answer = {
         "batch_id": "1",
+        "binding": "b" * 16,
         "judgments": [
             {
                 "sheet_index": i + 1,
@@ -531,8 +749,18 @@ def test_a_complete_answer_gives_one_row_per_keyword_with_the_given_value(vals: 
             for i, n in enumerate(SIZES)
         ],
     }
-    rows = judgment_rows(answer, _batch_table(), _P(), prompt_id="p", prompt_hash="h", judged_at=FIXED)  # type: ignore[arg-type]
+    rows = judgment_rows(
+        answer,
+        _batch_table(),
+        _P(),  # type: ignore[arg-type]
+        prompt_id="p",
+        prompt_hash="h",
+        judged_at=FIXED,
+        family="fam",
+        binding="b" * 16,
+    )
     assert [r["value"] for r in rows] == vals
+    assert {r["family"] for r in rows} == {"fam"} and [r["content_id"] for r in rows][:2] == ["sha256:0"] * 2
     assert [(r["sheet_index"], r["keyword_index"]) for r in rows] == [
         (i + 1, k) for i, n in enumerate(SIZES) for k in range(n)
     ]
@@ -561,12 +789,14 @@ def test_an_answer_that_does_not_cover_exactly_the_batch_is_refused(item: int, h
         judgments[item]["answers"].append(dict(judgments[item]["answers"][0]))
     with pytest.raises(AnswerError):
         judgment_rows(
-            {"batch_id": "1", "judgments": judgments},
+            {"batch_id": "1", "binding": "b" * 16, "judgments": judgments},
             _batch_table(),
             _P(),  # type: ignore[arg-type]
             prompt_id="p",
             prompt_hash="h",
             judged_at=FIXED,
+            family="fam",
+            binding="b" * 16,
         )
 
 
