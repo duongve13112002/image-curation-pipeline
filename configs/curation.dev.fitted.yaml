@@ -82,6 +82,7 @@ fitted:
   evidence:
   - evidence/fit/t022b-A-fit-1/fit_evidence.md
   - evidence/fit/t022b-clrun-fit-1/fit_evidence.md
+  - evidence/fit/t022b-p2-router-2/fit_evidence.md
   keys:
   - concepts.health.coherence_rank_fraction
   - concepts.health.min_coherence
@@ -97,11 +98,6 @@ fitted:
   records:
   - evidence: evidence/fit/t022b-A-fit-1/fit_evidence.md
     keys:
-    - concepts.health.coherence_rank_fraction
-    - concepts.health.min_coherence
-    - filters.aspect.flag_above
-    - filters.file_bytes.flag_below
-    - filters.min_side.flag_below
     - filters.nsfw.level_map
   - evidence: evidence/fit/t022b-clrun-fit-1/fit_evidence.md
     keys:
@@ -109,3 +105,10 @@ fitted:
     - dedup.medoid_cosine_min
     - dedup.near_dup.phash_hamming_max
     - dedup.near_dup.sscd_cosine_min
+  - evidence: evidence/fit/t022b-p2-router-2/fit_evidence.md
+    keys:
+    - concepts.health.coherence_rank_fraction
+    - concepts.health.min_coherence
+    - filters.aspect.flag_above
+    - filters.file_bytes.flag_below
+    - filters.min_side.flag_below
