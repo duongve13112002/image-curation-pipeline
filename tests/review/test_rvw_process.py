@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 import types
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -619,6 +620,59 @@ def native_handles() -> int:
     return len(os.listdir("/proc/self/fd"))
 
 
+@pytest.fixture(autouse=True)
+def _collector_restored() -> Iterator[None]:
+    """`handles_at_window_start` switches the automatic collector off for the rest of its test: switch it back on."""
+    was_enabled = gc.isenabled()
+    yield
+    if was_enabled:
+        gc.enable()
+
+
+def handles_at_window_start() -> int:
+    """The count a leak test compares against (CI run 43360893570: 530 before, 521 after four failing calls).
+
+    The count is process-wide, and a worker that ran other tests first holds handles that are not leaks of the test: cyclic
+    garbage of earlier tests (an error kept in a traceback cycle, a file held by a frame) whose handles are released when the
+    automatic collector next runs, which can be inside the window. So the garbage is collected here once, and the automatic
+    collector stays off until the test ends (`_collector_restored`): inside the window only what the code under test does
+    changes the count, and a handle kept alive by a reference cycle of the call itself still counts as a leak."""
+    gc.collect()
+    gc.disable()
+    return native_handles()
+
+
+class _Holder:
+    """A reference cycle that holds one open file: what an earlier test leaves for the collector."""
+
+    def __init__(self, path: Path) -> None:
+        self.me = self
+        self.file = path.open("wb")
+
+
+def test_the_window_starts_after_the_garbage_of_earlier_tests_and_runs_without_the_collector(
+    tmp_path: Path,
+) -> None:
+    """CI run 43360893570: the handles of a cyclic garbage released inside the window made the count fall (530 -> 521)."""
+    gc.collect()  # the process may hold garbage of other tests: start from a collected heap
+    base = native_handles()
+    holder = _Holder(tmp_path / "held")
+    watcher = weakref.ref(holder)
+    held = native_handles()
+    assert held > base  # an open file is at least one handle (Windows counts more than one)
+    del holder  # unreachable now, but only the collector can free it
+    assert watcher() is not None and native_handles() == held
+    before = handles_at_window_start()
+    assert watcher() is None and before == base  # collected before the window opened: its handle is gone
+    assert not gc.isenabled()
+    # a handle kept alive by a cycle made inside the window is a leak, not hidden
+    cycle = _Holder(tmp_path / "second")
+    cycle_watch = weakref.ref(cycle)
+    del cycle
+    assert cycle_watch() is not None and native_handles() > before  # no automatic collection took it away
+    gc.collect()  # the test's own cleanup: the cycle (and its file) must not outlive it
+
+
 class Faulty:
     """TEST DOUBLE of kernel32: every call passes through to the real library, except the `nth` call of one function, which
     fails (returns `failure`, a Win32 FALSE by default)."""
@@ -672,7 +726,7 @@ def test_a_failure_at_any_native_acquisition_step_releases_everything_acquired_b
     real = winjob._kernel32
     monkeypatch.setattr(winjob, "_kernel32", lambda: Faulty(real(), function, nth))
     call(tmp_path, SLEEP, timeout_s=5)  # warms up whatever the first call initialises
-    before = native_handles()
+    before = handles_at_window_start()
     for _ in range(4):
         result = call(tmp_path, SLEEP, timeout_s=5)
         assert result.outcome == SPAWN_FAILED and result.pid is None
@@ -690,7 +744,7 @@ def test_a_failure_after_the_process_was_created_closes_its_handles_and_the_job_
     winjob = winjob_module()
     monkeypatch.setattr(winjob, "_WinChild", Broken)
     call(tmp_path, SLEEP, timeout_s=5)
-    before = native_handles()
+    before = handles_at_window_start()
     for _ in range(4):
         result = call(tmp_path, SLEEP, timeout_s=5)
         assert result.outcome == SPAWN_FAILED and "injected after the creation" in (result.error or "")
@@ -718,7 +772,7 @@ def test_a_failure_to_register_the_created_child_keeps_the_guard_responsible_for
         self._children = RefusingList()
 
     call(tmp_path, SLEEP, timeout_s=5)
-    before = native_handles()
+    before = handles_at_window_start()
     monkeypatch.setattr(winjob.Job, "__init__", refusing)
     for _ in range(4):
         with pytest.raises(MemoryError):
@@ -753,7 +807,7 @@ def test_a_failure_of_the_registration_itself_releases_the_resource_just_acquire
             return super().callback(callback, *args, **kwds)
 
     call(tmp_path, SLEEP, timeout_s=5)
-    before = native_handles()
+    before = handles_at_window_start()
     monkeypatch.setattr(
         winjob, "contextlib", types.SimpleNamespace(ExitStack=FailingStack, suppress=contextlib.suppress)
     )
@@ -774,7 +828,7 @@ def test_a_failure_while_the_job_is_being_set_up_closes_the_job_handle(
         raise MemoryError("labelled allocation failure after the job object exists")
 
     call(tmp_path, SLEEP, timeout_s=5)
-    before = native_handles()
+    before = handles_at_window_start()
     monkeypatch.setattr(winjob, "_ExtendedLimits", refusing)
     for _ in range(4):
         with pytest.raises(MemoryError):
@@ -815,7 +869,7 @@ def test_closing_the_job_closes_every_child_even_when_one_close_fails(tmp_path: 
 
     cycle()
     gc.collect()
-    before = native_handles()
+    before = handles_at_window_start()
     for _ in range(3):
         cycle()
     # the error that leaves `Job.close` must not sit in a reference cycle that keeps the frames (and what they hold) alive
@@ -839,7 +893,7 @@ def test_a_failed_look_at_the_child_while_closing_the_scope_does_not_keep_its_ha
             job.close()  # ends the sleeper: closing the last job handle kills it
 
     cycle(False)
-    before = native_handles()
+    before = handles_at_window_start()
     for _ in range(3):
         cycle(True)
     assert native_handles() == before
@@ -847,7 +901,7 @@ def test_a_failed_look_at_the_child_while_closing_the_scope_does_not_keep_its_ha
 
 def test_a_program_that_cannot_start_leaves_no_handle_or_descriptor_behind(tmp_path: Path) -> None:
     call(tmp_path, [str(tmp_path / "no-such-program")], timeout_s=5, kill_wait_s=5)
-    before = native_handles()
+    before = handles_at_window_start()
     for _ in range(4):
         assert (
             call(tmp_path, [str(tmp_path / "no-such-program")], timeout_s=5, kill_wait_s=5).outcome
@@ -862,7 +916,7 @@ def test_an_output_file_that_cannot_be_opened_leaves_no_handle_or_descriptor_beh
     for _ in range(2):
         with pytest.raises(OSError):
             call(tmp_path, SLEEP, stdout_file=missing)
-    before = native_handles()
+    before = handles_at_window_start()
     for _ in range(4):
         with pytest.raises(OSError):
             call(tmp_path, SLEEP, stdout_file=missing)

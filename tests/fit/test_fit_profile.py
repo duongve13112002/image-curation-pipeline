@@ -23,6 +23,14 @@ def put(configs: Path, name: str, text: str) -> str:
 def local(
     configs: Path, body: str, *, parent: str = "curation.dev.fitted.yaml", name: str = "local.yaml"
 ) -> str:
+    # A child that writes its own `fitted` block merges with the block it inherits (maps merge by key, lists are replaced):
+    # on a live file after real fits it would inherit `records` that its own `evidence` and `keys` no longer match. A test
+    # that declares a block therefore owns the whole region: it takes the `unfitted` fixture (T-FITREC-TESTS).
+    if "fitted:" in body:
+        region = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8").split(MARKER, 1)[1]
+        assert not region.strip(), (
+            "a test that declares a `fitted` block must use the `unfitted` fixture, not `configs`"
+        )
     return put(configs, name, f"schema_version: 1\nextends: {parent}\n{body}")
 
 
@@ -212,9 +220,9 @@ def fitted_profile(
     return local(configs, body, name="fitted.yaml")
 
 
-def test_a_fitted_block_with_existing_evidence_and_real_keys_loads(project: Path, configs: Path) -> None:
+def test_a_fitted_block_with_existing_evidence_and_real_keys_loads(project: Path, unfitted: Path) -> None:
     with_evidence(project)
-    values = load(project, fitted_profile(configs))
+    values = load(project, fitted_profile(unfitted))
     assert values["fitted"] == {
         "origin": "dev",
         "evidence": [EVIDENCE],
@@ -224,22 +232,22 @@ def test_a_fitted_block_with_existing_evidence_and_real_keys_loads(project: Path
 
 
 def test_a_production_profile_that_inherits_dev_fitted_values_is_refused(
-    project: Path, configs: Path
+    project: Path, unfitted: Path
 ) -> None:
     with_evidence(project)
-    fitted_profile(configs)
-    ok = local(configs, "status: ready\n", parent="fitted.yaml", name="inherits.yaml")
+    fitted_profile(unfitted)
+    ok = local(unfitted, "status: ready\n", parent="fitted.yaml", name="inherits.yaml")
     assert (
         load(project, ok)["fitted"]["origin"] == "dev"
     )  # control: inheriting is fine while purpose stays smoke
-    prod = local(configs, "purpose: production\n", parent="fitted.yaml", name="prod.yaml")
+    prod = local(unfitted, "purpose: production\n", parent="fitted.yaml", name="prod.yaml")
     text = refusal(project, prod)
     assert (
         "fitted.origin" in text
         and "need purpose 'smoke'" in text
         and "production run never reads values fitted on the dev machine" in text
     )
-    direct = fitted_profile(configs, purpose="purpose: production\n")
+    direct = fitted_profile(unfitted, purpose="purpose: production\n")
     assert "fitted.origin" in refusal(project, direct)
     for mode in ("score", "fit", "decide"):
         with pytest.raises(ProfileError, match="fitted.origin"):
@@ -261,18 +269,18 @@ def test_a_production_profile_without_the_block_loads_which_is_the_documented_ha
     )  # a value copied by hand carries no block
 
 
-def test_origin_production_is_refused_until_a_production_fit_exists(project: Path, configs: Path) -> None:
+def test_origin_production_is_refused_until_a_production_fit_exists(project: Path, unfitted: Path) -> None:
     with_evidence(project, origin="production")
-    assert "need purpose 'production'" in refusal(project, fitted_profile(configs, origin="production"))
-    direct = fitted_profile(configs, origin="production", purpose="purpose: production\n")
+    assert "need purpose 'production'" in refusal(project, fitted_profile(unfitted, origin="production"))
+    direct = fitted_profile(unfitted, origin="production", purpose="purpose: production\n")
     assert "no production fit exists yet" in refusal(project, direct)
 
 
-def test_relabelling_the_origin_of_inherited_dev_values_is_refused(project: Path, configs: Path) -> None:
+def test_relabelling_the_origin_of_inherited_dev_values_is_refused(project: Path, unfitted: Path) -> None:
     with_evidence(project)
-    fitted_profile(configs)
+    fitted_profile(unfitted)
     flip = local(
-        configs,
+        unfitted,
         "purpose: production\nfitted: {origin: production}\n",
         parent="fitted.yaml",
         name="flip.yaml",
@@ -281,52 +289,52 @@ def test_relabelling_the_origin_of_inherited_dev_values_is_refused(project: Path
     assert "no production fit exists yet" in text and "fit record says 'dev'" in text
 
 
-def test_a_hand_edited_fitted_value_is_refused_against_the_fit_record(project: Path, configs: Path) -> None:
+def test_a_hand_edited_fitted_value_is_refused_against_the_fit_record(project: Path, unfitted: Path) -> None:
     with_evidence(project)
-    fitted_profile(configs)
+    fitted_profile(unfitted)
     edited = local(
-        configs, "filters:\n  min_side: {flag_below: 999}\n", parent="fitted.yaml", name="edited.yaml"
+        unfitted, "filters:\n  min_side: {flag_below: 999}\n", parent="fitted.yaml", name="edited.yaml"
     )
     text = refusal(project, edited)
     assert "'filters.min_side.flag_below' is 999 in this profile but the fit record adopted 200" in text
 
 
-def test_a_fitted_value_dropped_from_the_key_list_is_refused(project: Path, configs: Path) -> None:
+def test_a_fitted_value_dropped_from_the_key_list_is_refused(project: Path, unfitted: Path) -> None:
     with_evidence(project, values={"filters.min_side.flag_below": 200, "filters.aspect.flag_above": 2.0})
     body = (
         "filters:\n  min_side: {flag_below: 200}\n  aspect: {flag_above: 2.0}\n"
         f"fitted: {{origin: dev, evidence: [{EVIDENCE}], keys: [filters.min_side.flag_below]}}\n"
     )
-    text = refusal(project, local(configs, body, name="dropped.yaml"))
+    text = refusal(project, local(unfitted, body, name="dropped.yaml"))
     assert "'filters.aspect.flag_above' was fitted but is not listed in fitted.keys" in text
     listed = body.replace(
         "keys: [filters.min_side.flag_below]",
         "keys: [filters.min_side.flag_below, filters.aspect.flag_above]",
     )
-    assert load(project, local(configs, listed, name="listed.yaml"))["fitted"][
+    assert load(project, local(unfitted, listed, name="listed.yaml"))["fitted"][
         "keys"
     ]  # control: all listed loads
 
 
-def test_a_listed_key_the_record_never_adopted_is_refused(project: Path, configs: Path) -> None:
+def test_a_listed_key_the_record_never_adopted_is_refused(project: Path, unfitted: Path) -> None:
     with_evidence(project)  # the record adopted only filters.min_side.flag_below
     text = refusal(
-        project, fitted_profile(configs, keys="[filters.min_side.flag_below, filters.min_side.start]")
+        project, fitted_profile(unfitted, keys="[filters.min_side.flag_below, filters.min_side.start]")
     )
     assert "'filters.min_side.start' is not a value the fit record adopted" in text
 
 
-def test_a_missing_or_foreign_origin_record_is_refused(project: Path, configs: Path) -> None:
+def test_a_missing_or_foreign_origin_record_is_refused(project: Path, unfitted: Path) -> None:
     with_evidence(project, record=False)
     assert "fit record 'fit_result.json' beside the evidence report does not exist" in refusal(
-        project, fitted_profile(configs)
+        project, fitted_profile(unfitted)
     )
     with_evidence(project, origin="production")
     assert "fitted.origin is 'dev' but the fit record says 'production'" in refusal(
-        project, fitted_profile(configs)
+        project, fitted_profile(unfitted)
     )
     (project / EVIDENCE).with_name("fit_result.json").write_text("{not json", encoding="utf-8")
-    assert "cannot be read" in refusal(project, fitted_profile(configs))
+    assert "cannot be read" in refusal(project, fitted_profile(unfitted))
 
 
 @pytest.mark.parametrize(
@@ -345,10 +353,10 @@ def test_a_missing_or_foreign_origin_record_is_refused(project: Path, configs: P
     ],
 )
 def test_a_bad_fitted_block_is_refused(
-    project: Path, configs: Path, kwargs: dict[str, str], needle: str
+    project: Path, unfitted: Path, kwargs: dict[str, str], needle: str
 ) -> None:
     with_evidence(project)
-    assert needle in refusal(project, fitted_profile(configs, **kwargs))
+    assert needle in refusal(project, fitted_profile(unfitted, **kwargs))
 
 
 def test_a_fitted_block_needs_every_field(project: Path, unfitted: Path) -> None:
