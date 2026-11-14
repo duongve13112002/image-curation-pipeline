@@ -194,6 +194,7 @@ def test_s5_a_profile_change_reruns_only_the_stage_that_reads_it(root: Path) -> 
         {"filters.aspect.flag_above": 2.0},
         {"filters.nsfw.reject_requires_two_models": False},
         {"filters.watermark.actions.watermark_obvious": "review"},
+        {"filters.ai_metadata.actions.c2pa": "reject"},
         {"dedup.possible_dup_action": "review"},
         {"dedup.possible_dup_band": {"phash_hamming_max": 1, "sscd_cosine_min": 0.99}},
         {"filters.blur.signals": ["iqa"]},
@@ -210,7 +211,7 @@ def test_s5_while_cut_points_are_sentinels_the_stage_commits_what_can_run_and_li
     root: Path,
 ) -> None:
     settings = s5_unfitted_settings(root)
-    images = [S5Image("hi", ai_meta=("png_chunk",)), S5Image("lo")]
+    images = [S5Image("hi", ai_meta=("png_parameters",)), S5Image("lo")]
     src = S5Memory(s5_inputs(images, clusters={"hi": "X", "lo": "X"}))
     summary = run_s5(s5_store(root), settings, provider=src)
     assert [p.status for p in summary.phases] == ["done", "done"]
@@ -221,7 +222,7 @@ def test_s5_while_cut_points_are_sentinels_the_stage_commits_what_can_run_and_li
     assert "ai_metadata ran" in text and "aesthetic disabled" in text
     store = s5_store(root)
     assert [(r["content_id"], r["flag"]) for r in rows_of(store, FLAGS_STAGE, FLAGS_FILE)] == [
-        ("sha256:hi", "ai_metadata")
+        ("sha256:hi", "ai_metadata_png_parameters")
     ]
     report = json.loads(
         store.read_listed(

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings
-from curation.profile.enums import ACTIONS, NSFW_LEVEL_TARGETS, TEXT_HEAVY_SIGNALS
+from curation.profile.enums import ACTIONS, AI_MARKS, NSFW_LEVEL_TARGETS, TEXT_HEAVY_SIGNALS
 from curation.profile.sentinels import Sentinel
 
 from .errors import FlagsConfigError
@@ -49,7 +49,7 @@ _KINDS: dict[str, tuple[dict[str, str], tuple[str, ...]]] = {
     # T-008b: a fraction of the image area; 0 would flag every scored image
     "text_heavy": ({"threshold": "unit_above_0"}, ("text_heavy", "screenshot_document")),
     "nsfw": ({"level_map": "level_map"}, ("nsfw_suggestive", "nsfw_explicit")),
-    "ai_metadata": ({}, ("ai_metadata",)),
+    "ai_metadata": ({}, AI_MARKS),
     "ai_detected": ({"threshold": "number"}, ("ai_detected",)),
 }
 FILTER_NAMES = tuple(_KINDS)

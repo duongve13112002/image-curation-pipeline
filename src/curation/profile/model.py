@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from .enums import (
     ACTIONS,
+    AI_MARKS,
     CHANNEL_ORDERS,
     CONCEPT_QUERY_KINDS,
     DEDUP_GPU_LAYOUTS,
@@ -743,7 +744,7 @@ def build_profile_spec() -> Obj:
                 uncertain=enum("flag", "review"),  # a doubtful level is never an automatic reject (R-001)
                 reject_requires_two_models=Bool(),
             ),
-            ai_metadata=_filter(actions=("ai_metadata",)),
+            ai_metadata=_filter(actions=AI_MARKS),
             ai_detected=_filter(threshold=number(FG), actions=("ai_detected",)),
         ),
         router=obj(

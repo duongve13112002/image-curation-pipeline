@@ -130,9 +130,9 @@ OVERRIDES: list[tuple[str, Any, Any]] = [
         lambda s: s.filters["text_heavy"].actions["text_heavy"] == "review",
     ),
     (
-        "filters.ai_metadata.actions.ai_metadata",
+        "filters.ai_metadata.actions.c2pa",
         "flag",
-        lambda s: s.filters["ai_metadata"].actions["ai_metadata"] == "flag",
+        lambda s: s.filters["ai_metadata"].actions["c2pa"] == "flag",
     ),
     (
         "filters.ai_detected.actions.ai_detected",

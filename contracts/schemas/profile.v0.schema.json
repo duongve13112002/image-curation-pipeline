@@ -1189,8 +1189,22 @@
             "actions": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["ai_metadata"],
-              "properties": {"ai_metadata": {"enum": ["flag", "review", "reject"]}}
+              "required": [
+                "png_parameters",
+                "png_prompt",
+                "png_workflow",
+                "exif_software",
+                "xmp_digital_source_type",
+                "c2pa"
+              ],
+              "properties": {
+                "png_parameters": {"enum": ["flag", "review", "reject"]},
+                "png_prompt": {"enum": ["flag", "review", "reject"]},
+                "png_workflow": {"enum": ["flag", "review", "reject"]},
+                "exif_software": {"enum": ["flag", "review", "reject"]},
+                "xmp_digital_source_type": {"enum": ["flag", "review", "reject"]},
+                "c2pa": {"enum": ["flag", "review", "reject"]}
+              }
             }
           }
         },
@@ -1771,7 +1785,12 @@
                   "screenshot_document",
                   "nsfw_suggestive",
                   "nsfw_explicit",
-                  "ai_metadata",
+                  "ai_metadata_png_parameters",
+                  "ai_metadata_png_prompt",
+                  "ai_metadata_png_workflow",
+                  "ai_metadata_exif_software",
+                  "ai_metadata_xmp_digital_source_type",
+                  "ai_metadata_c2pa",
                   "ai_detected",
                   "low_quality",
                   "blur",
