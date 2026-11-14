@@ -88,6 +88,35 @@ def _fmt(x: float | None) -> str:
     return "n/a" if x is None else f"{x:.4f}"
 
 
+def _fold_table(folds: Mapping[str, Any], settings: FitSettings) -> list[str]:
+    """The per-fold outcomes of a router result (T-FITCV): held-out counts at the fold's own cut, and the pooled counts."""
+    pooled = folds.get("pooled") or {}
+    out = [
+        f"- Folds: {folds.get('folds')} (assignment `{folds.get('assignment_digest')}`, groups per fold "
+        f"{folds.get('groups_per_fold')}); {folds.get('confirming_folds')} confirm, {folds.get('min_confirming_folds')} needed; "
+        f"pooled out-of-fold: {json.dumps(pooled, sort_keys=True)}",
+        "",
+        f"| Fold | Outcome | Held-out k / n | Rate | {settings.interval_method} interval | ECE concept / keyword | Why |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for row in folds.get("table", []):
+        k, n = row.get("k"), row.get("n")
+        count = "" if k is None or n is None else f"{k} / {n}"
+        interval_text = (
+            "" if row.get("lower") is None else f"[{_fmt(row.get('lower'))}, {_fmt(row.get('upper'))}]"
+        )
+        ece = (
+            ""
+            if row.get("ece_concept") is None
+            else f"{_fmt(row.get('ece_concept'))} / {_fmt(row.get('ece_keyword'))}"
+        )
+        why = str(row.get("reason", "")).replace("|", "/")
+        out.append(
+            f"| {row.get('fold')} | {row.get('status')} | {count} | {_fmt(row.get('rate'))} | {interval_text} | {ece} | {why} |"
+        )
+    return out
+
+
 def render_markdown(
     results: Sequence[FitResult],
     *,
@@ -151,6 +180,18 @@ def render_markdown(
             f"`{kw.get('input_digest')}`; keyword rows of other concepts: `{kw.get('cross_concept_rows')}`. On the "
             "own-folder rows the agents labelled, the test ECE measures agreement with the agents, not with ground truth"
         )
+    scope = info.get("confirm_scope")
+    if isinstance(
+        scope, Mapping
+    ):  # T-FITCV: the router results are confirmed by folds, not by the test split
+        out.append(
+            f"- Router confirmation scope `{scope.get('scope')}` (T-FITCV): the `router.*` results are NOT fitted on `dev` and "
+            f"confirmed on `test`. The pooled `dev` and `test` rows are cut into {scope.get('folds')} folds of whole split "
+            f"groups (seed `ground_truth.seed` {scope.get('seed')}); each fold is refit on the others and scored at its own "
+            f"cut, and a value needs {scope.get('min_confirming_folds')} confirming folds and the pooled out-of-fold counts. "
+            "The shipped head and cuts are refit on all pooled rows, so **no untouched split remains**: the confirmation "
+            "covers the procedure that made the values, not a split the values never saw"
+        )
     emb = info.get("embedding_model")
     if isinstance(emb, Mapping):  # T-020b: the model the S3 scores (and the values fitted on them) belong to
         out.append(
@@ -172,8 +213,16 @@ def render_markdown(
             out.append("- Chosen: " + ", ".join(f"`{k}` = {json.dumps(v)}" for k, v in r.values.items()))
         if r.target:
             out.append("- Targets (from the profile): " + json.dumps(dict(r.target), sort_keys=True))
+        folds = r.counts.get("folds")
         if r.counts:
-            out.append("- Counts: " + json.dumps(dict(r.counts), sort_keys=True))
+            shown = (
+                {k: v for k, v in r.counts.items() if k != "folds"}
+                if isinstance(folds, Mapping)
+                else r.counts
+            )
+            out.append("- Counts: " + json.dumps(dict(shown), sort_keys=True))
+        if isinstance(folds, Mapping):
+            out += _fold_table(folds, settings)
         if r.metrics:
             out += [
                 "",

@@ -19,6 +19,7 @@ nothing of this applies and every keyword row is built as before.
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -57,6 +58,9 @@ class ImageTruth:
     folder: str
     present: frozenset[str]
     unknown: frozenset[str]
+    group: str = (
+        ""  # the answer key's `split_group` (a keyword component): the unit the folds of T-FITCV never split
+    )
 
 
 def label_concept(keywords: Sequence[str], truth: ImageTruth) -> bool | None:
@@ -105,6 +109,7 @@ def truth_of(
             str(f["folder"]),
             frozenset(row["known_present_tags"]) | frozenset(row["expected_tags"]),
             frozenset(row["unknown_tags"]),
+            str(row.get("split_group") or ""),
         )
         if content in dropped:
             continue
@@ -201,6 +206,10 @@ class PairRow:
     features: tuple[float, ...]  # in the head's feature order, NaN for a null
     proto: float | None  # the own prototype cosine (own pairs only): the second signal of `absent`
     label: bool
+    group: str = ""  # `ImageTruth.group` of the image (T-FITCV: the folds and the group weights read it)
+    concept_key: str = (
+        ""  # what the pair asks about, free of the scenario's ordinal (T-FITCV: `fit.replicated_rows`)
+    )
 
 
 def router_pairs(
@@ -250,6 +259,8 @@ def router_pairs(
                 tuple(feats),
                 proto,
                 label,
+                item.group,
+                json.dumps(list(by_ordinal[ordinal]["keywords"]), ensure_ascii=False),
             )
         )
 
@@ -361,6 +372,8 @@ def router_pairs(
                 tuple(feats),
                 None,
                 label,
+                item.group,
+                json.dumps([word], ensure_ascii=False),
             )
         )
     counts["pairs"] = len(out)

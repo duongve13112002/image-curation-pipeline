@@ -66,6 +66,12 @@ def main(argv: list[str] | None = None) -> int:
         "labels); needs router.precision_target in the profile",
     )
     parser.add_argument(
+        "--router-only",
+        action="store_true",
+        help="with --router: run the router fit alone (no technical, health or dedup shard); needed when "
+        "fit.confirm_scope is folds and the scenarios would also feed the health or dedup fits (T-FITCV)",
+    )
+    parser.add_argument(
         "--keyword-labels",
         default=None,
         metavar="KEYWORD_RUN",
@@ -104,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
             router=args.router,
             vlm_calls=args.vlm_calls,
             keyword_labels=args.keyword_labels,
+            router_only=args.router_only,
         )
     except (FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)

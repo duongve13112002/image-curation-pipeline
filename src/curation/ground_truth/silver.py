@@ -117,6 +117,14 @@ class SilverSettings:
         decision = _get(values, "", "decision")
         truth = _get(values, "", "ground_truth")
         fit = _get(values, "", "fit")
+        if (
+            fit.get("confirm_scope", "test_split") != "test_split"
+        ):  # T-FITCV: only the router fit has a fold builder
+            raise _bad(
+                "fit.confirm_scope",
+                f"{fit.get('confirm_scope')!r} is supported by the router fit only; the teacher's gold check confirms "
+                "by `fit.confirm` on one set, so set it to 'test_split'",
+            )
         silver = _get(truth, "ground_truth", "silver")
         intervals = _get(truth, "ground_truth", "intervals")
         recall = _get(decision, "decision", "recall_target")

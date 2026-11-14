@@ -841,9 +841,17 @@ def build_profile_spec() -> Obj:
         # T-022a: the `fit` mode (docs/execution.md); operating points other than the decision block's, the
         # smallest class size for a folder-level fit, the confirmation rule and the evidence directory
         fit=obj(
+            # T-FITCV: the three keys below may be left out (a profile that names none of them fits as before)
+            _optional=("confirm_scope", "replicated_rows", "folds"),
             dup_merge_precision_min=fraction(lo_open=True),
             min_folders_per_class=integer(DES, min=1),
             confirm=enum("point_estimate", "ci_lower"),
+            # where `confirm` is applied: `test_split` = fit on dev, confirm on test (the default); `folds` = the router
+            # fit confirms over k folds of whole split groups (fit/cv.py); the block `folds` is refused otherwise
+            confirm_scope=enum("test_split", "folds"),
+            # `once` counts one row per (head, role, image, concept) across scenarios replaying the same gold images
+            replicated_rows=enum("every", "once"),
+            folds=obj(k=integer(min=2), min_confirming_folds=integer(min=1)),
             report_root=Str(kind="relative"),
             evidence_root=Str(kind="relative"),
             # T-022a piece 2: the precision a cut must reach against the silver labels of the teacher, one target per
