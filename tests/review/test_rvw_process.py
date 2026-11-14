@@ -620,13 +620,18 @@ def native_handles() -> int:
     return len(os.listdir("/proc/self/fd"))
 
 
-@pytest.fixture(autouse=True)
-def _collector_restored() -> Iterator[None]:
+def _restore_collector() -> Iterator[None]:
     """`handles_at_window_start` switches the automatic collector off for the rest of its test: switch it back on."""
     was_enabled = gc.isenabled()
     yield
     if was_enabled:
         gc.enable()
+
+
+@pytest.fixture(autouse=True)
+def _collector_restored() -> Iterator[None]:
+    # a plain generator underneath, so its test calls it directly (a fixture object has no typed `__wrapped__`)
+    yield from _restore_collector()
 
 
 def handles_at_window_start() -> int:
@@ -644,7 +649,7 @@ def handles_at_window_start() -> int:
 
 def test_collector_restored_after_window() -> None:
     gc.enable()
-    fixture = _collector_restored.__wrapped__()
+    fixture = _restore_collector()
     next(fixture)
     try:
         handles_at_window_start()
