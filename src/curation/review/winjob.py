@@ -300,7 +300,11 @@ if sys.platform == "win32":
                 me, source, me, ctypes.byref(duplicate), 0, True, DUPLICATE_SAME_ACCESS
             ):
                 raise OSError(f"DuplicateHandle failed (error {ctypes.get_last_error()})")
-            handle = int(duplicate.value or 0)
+            handle = duplicate.value
+            if (
+                not handle
+            ):  # a success that wrote no handle: NULL is never valid, and the child would inherit nothing
+                raise OSError("DuplicateHandle reported success but returned no handle")
             _owned(release, self._k.CloseHandle, handle)
             return handle
 
