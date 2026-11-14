@@ -29,16 +29,21 @@ import pyarrow.parquet as pq
 
 from curation.review.export import numbered, read_parquet, review_prefix
 from curation.storage import Storage, shard_id_for
+from curation.storage.errors import ObjectNotFound
 
 from .build import listed_key, read_rows
 from .errors import SameFamilyError, SilverError
+from .judgment_seal import binding_of, check_seal, seal_key, sheet_digest
 from .silver import _check_run_id, family_of
 from .silver_judge import (
     JUDGMENT_SCHEMA,
     SCHEMA_ID,
     UNSURE,
     agent_key,
+    judge_identity,
     judgment_files,
+    questions_of,
+    sheet_identity,
 )
 from .silver_prompt import OPTIONS
 from .silver_review import SILVER_BATCH_FILE
@@ -48,7 +53,7 @@ AGENT_LABELS_FILE = "silver_agent_labels.parquet"  # protocol-bound: file names 
 AGENT_EXCLUDED_FILE = "silver_agent_excluded.parquet"
 AGENT_RUN_FILE = "silver_agent_run.json"
 FORMAT_VERSION = (
-    "silver_agent_labels.v1"  # protocol-bound: a changed layout is a new version and recomputes the shard
+    "silver_agent_labels.v2"  # protocol-bound: a changed layout is a new version and recomputes the shard
 )
 REASON_UNSURE = "unsure"  # protocol-bound: `silver_agent_excluded.reason`
 REASON_DISAGREE = "judges_disagree"
@@ -59,6 +64,7 @@ JUDGE = pa.struct(
     [
         pa.field("agent", _S, nullable=False),
         pa.field("model", _S, nullable=False),
+        pa.field("family", _S, nullable=False),
         pa.field("effort", _S),
         pa.field("prompt_id", _S, nullable=False),
         pa.field("prompt_hash", _S, nullable=False),
@@ -131,15 +137,26 @@ def _table(rows: Sequence[Mapping[str, Any]], schema: pa.Schema) -> pa.Table:
     return pa.Table.from_pylist([dict(r) for r in rows], schema=schema)
 
 
-def _batches(store: Storage, prefix: str) -> tuple[dict[tuple[str, str, str], dict[str, Any]], int]:
+def _batches(
+    store: Storage, prefix: str
+) -> tuple[dict[tuple[str, str, str], dict[str, Any]], dict[int, list[dict[str, Any]]]]:
     """(expected, batch count): every (source, path, field) the silver batches ask about, with its batch, sheet, split and the
     agents barred from judging it."""
     held = numbered(store, prefix, SILVER_BATCH_FILE)
     if not held:
         raise SilverError(f"{prefix}: no silver batch: export the silver review first (the silver step)")
     expected: dict[tuple[str, str, str], dict[str, Any]] = {}
+    batches: dict[int, list[dict[str, Any]]] = {}
     for n, key in sorted(held.items()):
-        for row in read_parquet(store, key).to_pylist():
+        batches[n] = read_parquet(store, key).to_pylist()
+        sheet, want = sheet_identity(batches[n])
+        try:
+            actual = sheet_digest(store.backend.read(sheet))
+        except ObjectNotFound as exc:
+            raise SilverError(f"{key}: missing sheet {sheet}") from exc
+        if actual != want:
+            raise SilverError(f"{key}: sheet bytes differ from export")
+        for row in batches[n]:
             for d in row["disagreements"]:
                 expected[(row["source_id"], row["relative_path"], d["field"])] = {
                     "number": n,
@@ -152,7 +169,7 @@ def _batches(store: Storage, prefix: str) -> tuple[dict[tuple[str, str, str], di
                     "forward": d["answer_forward"],
                     "reverse": d["answer_reverse"],
                 }
-    return expected, len(held)
+    return expected, batches
 
 
 def _check_judgments(
@@ -195,20 +212,20 @@ def _check_judgments(
 
 
 def import_silver_judgments(
-    store: Storage, run_id: str, review_items: Sequence[Mapping[str, Any]]
+    store: Storage, run_id: str, review_items: Sequence[Mapping[str, Any]], families: Mapping[str, str]
 ) -> AgentImportReport:
     """Read the judgments of a silver run and commit the agent-label shard (module docstring). `review_items` are the run's
     `silver_review_items` (what the teacher's orders disagreed on); a batch that does not match them is refused. Idempotent: the
     same files commit nothing new (R-031)."""
     _check_run_id(run_id)
     prefix = review_prefix(run_id)
-    expected, batch_count = _batches(store, prefix)
+    expected, batches = _batches(store, prefix)
     items = {(r["source_id"], r["relative_path"], r["field"]): r for r in review_items}
     for k, e in expected.items():
         item = items.get(k)
         if item is None or (item["answer_forward"], item["answer_reverse"]) != (e["forward"], e["reverse"]):
             raise SilverError(f"{prefix}: batch row {k} is not a disagreement of silver run {run_id!r}")
-    report = AgentImportReport(run_id, batches=batch_count, not_exported=len(set(items) - set(expected)))
+    report = AgentImportReport(run_id, batches=len(batches), not_exported=len(set(items) - set(expected)))
     held = numbered(store, prefix, SILVER_BATCH_FILE)
     files = judgment_files(store, prefix)
     judgments: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -219,9 +236,51 @@ def import_silver_judgments(
         for tag, key in sorted(files[n].items()):
             raw = store.backend.read(key)
             rows = _check_judgments(key, n, tag, pq.read_table(pa.BufferReader(raw)), expected)
+            for row in rows:
+                if not row["family"] or row["family"] != family_of(row["model"], families):
+                    raise SilverError(f"{key}: judge family differs from profile")
+                if (
+                    judge_identity(row) != judge_identity(rows[0])
+                    or row["prompt_hash"] != rows[0]["prompt_hash"]
+                ):
+                    raise SilverError(f"{key}: inconsistent judge identity or prompt")
+            try:
+                raw_seal = store.backend.read(seal_key(key))
+            except ObjectNotFound:
+                raw_seal = None
+            batch_rows = batches[n]
+            sheet, digest = sheet_identity(batch_rows)
+            answer = check_seal(
+                key,
+                raw_seal,
+                run_id=run_id,
+                batch_id=str(batch_rows[0]["batch_id"]),
+                sheet_file=sheet,
+                sheet_sha256=digest,
+                questions=questions_of(batch_rows),
+                judge=judge_identity(rows[0]),
+                prompt_hash=rows[0]["prompt_hash"],
+                rows=rows,
+            )
+            try:
+                given = {
+                    (j["sheet_index"], a["field"]): a["value"]
+                    for j in answer["judgments"]
+                    for a in j["answers"]
+                }
+                if answer["binding"] != binding_of(
+                    run_id, str(batch_rows[0]["batch_id"]), sheet, digest, questions_of(batch_rows)
+                ):
+                    raise ValueError("binding differs")
+                if any(given.get((r["sheet_index"], r["field"])) != r["value"] for r in rows):
+                    raise ValueError("answer differs")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SilverError(f"{key}: sealed answer does not match judgments") from exc
             for r in rows:
                 judgments[(r["source_id"], r["relative_path"], r["field"])].append(r)
             file_digests.append((key, hashlib.sha256(raw).hexdigest()))
+            if raw_seal is not None:
+                file_digests.append((seal_key(key), hashlib.sha256(raw_seal).hexdigest()))
             report.judgment_files += 1
             report.judgments += len(rows)
     labels: list[dict[str, Any]] = []
@@ -256,7 +315,10 @@ def import_silver_judgments(
             )
             report.excluded[reason] = report.excluded.get(reason, 0) + 1
             continue
-        who = [{key: j[key] for key in ("agent", "model", "effort", "prompt_id", "prompt_hash")} for j in js]
+        who = [
+            {key: j[key] for key in ("agent", "model", "family", "effort", "prompt_id", "prompt_hash")}
+            for j in js
+        ]
         for w in who:
             judges[w["agent"]] = w
         labels.append(
@@ -285,8 +347,13 @@ def import_silver_judgments(
         report.excluded[REASON_NOT_JUDGED] = report.excluded.get(REASON_NOT_JUDGED, 0) + 1
     report.labels = len(labels)
     report.judges = sorted(judges)
-    stage_hash = _digest(FORMAT_VERSION, SCHEMA_ID)
-    input_digest = _digest(file_digests, sorted(str(k) for k in expected), sorted(str(k) for k in items))
+    stage_hash = _digest(FORMAT_VERSION, SCHEMA_ID, sorted(families.items()))
+    input_digest = _digest(
+        file_digests,
+        sorted(str(k) for k in expected),
+        sorted(str(k) for k in items),
+        sorted(sheet_identity(v) for v in batches.values()),
+    )
     shard = _final_shard(run_id)
     verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
     if verdict.done and verdict.state is not None:
@@ -334,17 +401,17 @@ def agent_for_scorer(
 ) -> list[dict[str, Any]]:
     """The agent labels a scorer may be measured on. Refuses, never filters, when a judge is of the scorer's own family (R-007)."""
     scorers = {family_of(m, families) for m in scorer_model_ids}
-    clash = sorted(
-        {
-            f"{j['model']} (family {family_of(j['model'], families)})"
-            for r in agent.labels
-            for j in r["judges"]
-            if family_of(j["model"], families) in scorers
-        }
-    )
+    judges = [j for r in agent.labels for j in r["judges"]]
+    for j in judges:
+        if not isinstance(j.get("family"), str) or not j["family"]:
+            raise SilverError("silver judge has no stored family")
+    clash = sorted({f"{j['model']} (family {j['family']})" for j in judges if j["family"] in scorers})
     if clash:
         raise SameFamilyError(
             f"the agent judges {clash} are of the family of a scorer the fit measures on their labels (R-007); "
             "use a judge of another family, or fit without `--silver-agent-labels`"
         )
+    for j in judges:
+        if j["family"] != family_of(j["model"], families):
+            raise SilverError("silver judge stored family differs from profile")
     return agent.labels

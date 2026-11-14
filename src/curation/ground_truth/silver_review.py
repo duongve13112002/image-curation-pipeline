@@ -29,6 +29,8 @@ from curation.review.settings import ReviewSettings
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
 
+from .judgment_seal import sheet_digest
+
 SILVER_BATCH_FILE = re.compile(
     r"silver-([0-9]+)\.parquet"
 )  # protocol-bound: never matches `batch-<n>.parquet`
@@ -53,6 +55,7 @@ SILVER_BATCH_SCHEMA = pa.schema(
         pa.field("exclude_agents", pa.list_(_S), nullable=False),
         pa.field("silver_run_id", _S, nullable=False),
         pa.field("sheet_file", _S, nullable=False),  # the key of the contact sheet, relative to the data root
+        pa.field("sheet_sha256", _S, nullable=False),
     ]
 )
 
@@ -111,6 +114,8 @@ def export_silver_review(
         chunk = todo[start : start + rs.batch_size]
         sheet_key = f"{prefix}/silver-{number}.{_EXT[rs.format]}"
         images = [read_image(source, path) for source, path in chunk]
+        sheet = contact_sheet(images, rs)
+        sheet_sha256 = sheet_digest(sheet)
         rows = []
         for i, key in enumerate(chunk):
             group = by_image[key]
@@ -134,9 +139,10 @@ def export_silver_review(
                     "exclude_agents": sorted({g["annotator"] for g in group}),
                     "silver_run_id": run_id,
                     "sheet_file": sheet_key,
+                    "sheet_sha256": sheet_sha256,
                 }
             )
-        _put(store, sheet_key, contact_sheet(images, rs))
+        _put(store, sheet_key, sheet)
         parquet_key = f"{prefix}/silver-{number}.parquet"
         _put_table(store, parquet_key, pa.Table.from_pylist(rows, schema=SILVER_BATCH_SCHEMA))
         report.written.append(parquet_key)

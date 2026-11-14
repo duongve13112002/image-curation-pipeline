@@ -56,6 +56,8 @@ The whole file `prompts/keyword_visibility_v0.md` is the instruction an agent CL
 
 ## `silver_review_v0` (silver disagreement judge), status: unvalidated
 
+The batch also carries a binding to the run, sheet bytes and questions; the answer must echo it. The runner stores the answer and judge identity in a seal beside the judgment for import verification.
+
 The whole file `prompts/silver_review_v0.md` is the instruction an agent CLI gets for one silver sheet (T-022c, decision 177); the runner appends `Batch:` and the batch as JSON: `batch_id`, the local path of the contact sheet and, per numbered item, the listed `fields`, each with its `question` (the teacher prompt's line for that field) and its `options` in the schema's order. It never carries the teacher's two answers, so the judge is not anchored by either. The agent answers one JSON object (`silver_review_answer.v0`): one option of each listed field, or `unsure` when the thumbnail cannot decide; the answer is refused, never repaired, when it misses a number or a field, answers one twice, or names a word that is no option of the field. `prompt_id` is `review.silver_judge.prompt_id` and is written, with the file's SHA-256, into every judgment. Not measured against ground truth: an agent's answers are silver evidence (R-007), usable by a fit only through the explicit join.
 
 ## `review_batch_v0` (agent review runner), status: unvalidated

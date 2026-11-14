@@ -15,7 +15,7 @@ import threading
 from pathlib import Path
 
 from curation.decision.errors import DecisionConfigError
-from curation.profile import ProfileError, load_profile
+from curation.profile import ProfileError, load_profile, thaw
 from curation.review.run import ReviewRunError
 from curation.storage import Storage, StorageError, StorageSettings
 
@@ -28,12 +28,14 @@ MODE = "silver-judge"  # protocol-bound: the run mode of docs/execution.md
 def run_judge_command(profile: Path, project_root: Path, run_id: str, plan_only: bool) -> int:
     from curation.review.agent_settings import AgentSettings
 
+    from .keyword_judge import keyword_families
     from .silver_judge import plan_silver_judge, run_silver_judge
 
     root = project_root.resolve()
     try:
         config = load_profile(profile, project_root=root, mode=MODE)
         ags = AgentSettings.from_config(config, root, silver=True)
+        families = keyword_families(thaw(config.values))
         store = Storage.open(StorageSettings.from_config(config), root, run_id)
     except (ProfileError, DecisionConfigError, GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
@@ -43,7 +45,7 @@ def run_judge_command(profile: Path, project_root: Path, run_id: str, plan_only:
         if plan_only:
             print("\n".join(plan_silver_judge(store, ags, run_id)))
             return 0
-        report = run_silver_judge(store, ags, run_id, project_root=root, cancel=cancel)
+        report = run_silver_judge(store, ags, run_id, project_root=root, cancel=cancel, families=families)
     except KeyboardInterrupt:
         cancel.set()  # the runner stops every child it started before the interrupt leaves it
         print("interrupted: every child call was stopped; the next run resumes", file=sys.stderr)
@@ -63,18 +65,20 @@ def run_judge_command(profile: Path, project_root: Path, run_id: str, plan_only:
 
 
 def run_import_command(profile: Path, project_root: Path, run_id: str) -> int:
+    from .keyword_judge import keyword_families
     from .silver_agent_labels import import_silver_judgments
 
     root = project_root.resolve()
     try:
         config = load_profile(profile, project_root=root, mode=MODE)
+        families = keyword_families(thaw(config.values))
         store = Storage.open(StorageSettings.from_config(config), root, run_id)
-    except (ProfileError, GroundTruthError, StorageError) as exc:
+    except (ProfileError, DecisionConfigError, GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     try:
         tables = read_silver(store, run_id)
-        report = import_silver_judgments(store, run_id, tables.review_items)
+        report = import_silver_judgments(store, run_id, tables.review_items, families)
     except (GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

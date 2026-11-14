@@ -38,7 +38,7 @@ def answer(batch: dict[str, Any], mode: str, pick: str) -> dict[str, Any]:
             answers = [*answers, answers[0]]
         judgments.append({"sheet_index": item["sheet_index"], "answers": answers})
     batch_id = "999" if mode == "wrong_batch" else batch["batch_id"]
-    return {"batch_id": batch_id, "judgments": judgments}
+    return {"batch_id": batch_id, "binding": batch["binding"], "judgments": judgments}
 
 
 def main() -> int:
