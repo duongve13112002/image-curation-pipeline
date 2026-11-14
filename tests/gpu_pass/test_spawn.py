@@ -105,6 +105,7 @@ def test_a_hard_crash_loses_only_the_shard_in_progress_and_a_rerun_resumes(root:
     with pytest.raises(GpuPassError, match="died|not taken") as caught:
         _run(store, settings, FaultPlan(str(log), crash_on_run=2), launcher)
     report = caught.value.report  # type: ignore[attr-defined]
+    assert any("died with the shard" in text for text in report.failed.values())
     assert len(report.shards) == 1 and report.unfinished  # one shard was committed before the crash
     assert all(not h.is_alive() and h.exitcode == 3 for h in launcher.handles)
     resumed = _run(store, settings, FaultPlan(str(log)), RecordingLauncher())
