@@ -477,6 +477,22 @@ def test_one_under_sized_fold_counts_as_one_failing_fold_when_fewer_than_all_are
     )  # listed on every result
 
 
+def test_the_keyword_role_counts_leave_out_the_rows_of_an_unfitted_fold() -> None:
+    """With more than the plain role, `counts.keyword.by_role` is built: it must hold only rows with a probability."""
+    rows = [
+        replace(r, role="keyword_own_gold" if i % 2 else "keyword_cross") if r.head == "keyword" else r
+        for i, r in enumerate(one_unfittable_keyword_fold())
+    ]
+    s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})
+    cal = fit_router_folds(s, rows, INFO, cv_settings(6, 5))[0]
+    by_role = cal.counts["keyword"]["by_role"]
+    counted = sum(e[f"test_{kind}"] for e in by_role.values() for kind in ("present", "absent"))
+    have = cal.counts["folds"]["rows_with_out_of_fold_probability"]["keyword"]
+    assert (
+        have < cal.counts["keyword"]["rows"] and counted == have
+    )  # the unfitted fold's rows are not counted
+
+
 def test_one_under_sized_fold_fails_the_run_when_every_fold_is_needed_and_says_which() -> None:
     s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})
     got = by_name(fit_router_folds(s, one_unfittable_keyword_fold(), INFO, cv_settings(6, 6)))
@@ -540,3 +556,37 @@ def test_distinct_concepts_with_equal_keywords_are_distinct_pairs_and_stay_so_ac
         len(a),
     )  # the replay still counts once
     assert len(kept) == len(a)
+
+
+def test_a_concept_with_a_repeated_keyword_keeps_both_keyword_pairs_under_once() -> None:
+    """Two keyword positions of one concept say the same word: they are two pairs (the position is in the key)."""
+    concepts = [{"concept_ordinal": 0, "folder": "dogs", "keywords": ["dog", "dog"]}]
+    row = {
+        "content_id": "c1",
+        "own_concept_ids": [0],
+        "own_rank": [1],
+        "own_z": [3.0],
+        "own_margin": [0.2],
+        "proto_cos_own": [None],
+        "topk_concept_ids": [0],
+        "topk_scores": [0.9],
+        "topk_z": [3.0],
+    }
+    kw = [
+        {"content_id": "c1", "concept_ordinal": 0, "keyword_index": i, "rank": 1, "z": None} for i in (0, 1)
+    ]
+    truth = {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}
+    pairs, _ = router_pairs(
+        "s0",
+        truth,
+        concepts,
+        [row],
+        kw,
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=1,
+        n_keyword_texts=8,
+    )
+    assert len([p for p in pairs if p.head == "keyword"]) == 2
+    kept, _ = collapse(pairs + [replace(p, scenario="s1") for p in pairs])
+    assert len([p for p in kept if p.head == "keyword"]) == 2 and len(kept) == len(pairs)

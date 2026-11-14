@@ -151,3 +151,24 @@ Decisions taken alone: `--router-only` accepted (small, opt-in, refusals tested,
 - **What must not be repeated:** do not re-run the 11 build mutants or the full suite; do not move the in-sample read of `point_estimate` back to `s.confirm`; do not use a long `--basetemp`.
 
 **Noticed, not done:** the evidence-hash-scope and JSON-depth tests named in the briefs never existed; if the PM means a specific suite, name it. Scratch `.tmp/T-FITCV/` keeps `env.sh`, `mutate.py`, `mutate1.py`, `final_run.txt`.
+
+## Re-review (Claude) of fix round 1, delta `dff2a55..e8f01fa` (read only)
+
+**Verdict: PASS.** No P0-P2. Two P3 test-coverage gaps (non-blocking).
+
+- **R1 fixed at the root** (`cv.py` `in_sample = replace(s, confirm=POINT_ESTIMATE)`; `ok` also needs `base.status == FITTED`; `target.confirm` and the evidence keep the profile rule). Against `dff2a55` src: `test_folds_that_confirm_ship_their_cuts_under_either_confirm_rule[ci_lower]` FAILS (`unconfirmed` vs `fitted`), and `test_a_pooled_fit_that_found_no_confirmed_cut_ships_nothing...` FAILS on the reason text; the `point_estimate` variant passes on both (as it should).
+- **R2 fixed at the root** (`_pooled_reliability` pools rows with a probability; `unfitted_folds`, `rows_with_out_of_fold_probability`, note and failure reason). Both new `test_one_under_sized_fold_*` tests FAIL on `dff2a55` (old: "a fold could not fit its head..." veto, `not_run`).
+- **R4 fixed** (`pairs.concept_key_of` with keywords, `keyword_index`, occurrence rank; `seen_kw`/ordinal logic unchanged; `occurrence[ordinal]` cannot KeyError: concept rows already index `by_ordinal`, keyword rows `continue` before it when the ordinal is unknown). The new R4 test FAILS on `dff2a55` (4 == 5) and also asserts a replay with permuted ordinals still collapses to one copy (`rows_after == len(a)`). The key is now finer for keyword rows (position and concept list, not the bare word); that only splits what `once` merges, so it is the conservative direction.
+- **R3**: `test_fit_cv_evidence.py` (3 tests: `write_report` with the `cv_folds_router` Parquet and markdown; record size under `FIT_RECORD_MAX_BYTES`, depth <= 10, `to_json(full=True)`/`from_json` round trip; `check_overlay`/`write_overlay`/`load_profile`) are the stand-ins for the non-existent `test_evidence_hash_scopes` and `test_json_depth`. On the old src the file errors only in my scratch because `configs/curation.dev.fitted*` was not copied (scratch artifact, not a defect).
+- **Run:** new bytes, `tests/fit/test_fit_cv.py` + `test_fit_cv_evidence.py`: `30 passed in 3.91s`; old src + new tests: `5 failed, 24 passed, 1 error` (the error is the scratch artifact above).
+- **Probes (scratch `.tmp/T-FITCV/rereview/`, both on the new tree):** M1 `roles` rows with a missing probability filled in (`oof_k.get(i, 0.5)` over all keyword rows) SURVIVED (27 passed); M2 `keyword_index` dropped from the keyword key SURVIVED (27 passed).
+
+**Findings**
+- **P3 (test gap)** `tests/fit/test_fit_cv.py`, R2 tests: no assertion on the `test_*` role counts or ECE of a keyword head when a fold is unfitted, so M1 survives; the code at `cv.py` `have_k` is right by inspection. Minimal fix: in the `k=6, need 5` test assert `counts` of the keyword roles equal the rows of the five fitted folds.
+- **P3 (test gap)** `tests/fit/test_fit_cv.py` R4 test: no concept with a duplicated keyword, so dropping `keyword_index` (M2) is undetected. Minimal fix: one scenario concept `["a","a"]` asserting two keyword pairs survive `collapse`.
+
+Not run: the PM's `tests/fit tests/profile`, `explore` Hypothesis, any mutants beyond M1/M2. Scratch `.tmp/T-FITCV/rereview/` is removed except `mut.py`.
+
+## P3 tests (2026-11-15; tests only, no source change)
+- `test_the_keyword_role_counts_leave_out_the_rows_of_an_unfitted_fold` (k=6, need 5, two keyword roles so `by_role` is built; counted rows equal the rows with an out-of-fold probability): reviewer mutant M1 (missing keyword probabilities filled with 0.5) is KILLED (`120 == 100` fails); the current source passes.
+- `test_a_concept_with_a_repeated_keyword_keeps_both_keyword_pairs_under_once` (`["dog", "dog"]`, replayed in a second scenario, both keyword pairs survive `collapse`): reviewer mutant M2 (`keyword_index` dropped from the key) is KILLED (`1 == 2` fails). Both mutants ran via `.tmp/T-FITCV/rereview/mut.py` on a scratch copy (removed); `tests/fit/test_fit_cv.py`: 29 passed on the source; ruff check and format clean. `not_run`: the rest of `tests/fit` and `tests/profile` (the PM runs them on main).
