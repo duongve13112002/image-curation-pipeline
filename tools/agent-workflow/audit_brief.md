@@ -1,9 +1,11 @@
 [NEW TASK: AUDIT-<DATE>]
 Kind: scout
-Task file: .agents/policy/USER_STANDING_RULES.md
+Task file: .tmp/pm-state/audit/audit-<DATE>.md
 
 <!-- PM: copy to .tmp/pm-state/briefs/audit-<DATE>.msg.md, replace <DATE> (YYYY-MM-DD, from Get-Date) and <SINCE>,
-     run audit_extract.py first, append .agents/policy/AGENT_BRIEF_FOOTER.md (build_briefs.ps1), then start with
+     run audit_extract.py first, append .agents/policy/AGENT_BRIEF_FOOTER.md (build_briefs.ps1), create the empty
+     output file `.tmp/pm-state/audit/audit-<DATE>.md` and pass it as `--task-file` (never a live policy file: the
+     worker's PreCompact hook appends a progress block to its task file), then start with
      --profile scout --model claude-haiku-5-5 --effort high --cache-ttl 5m. Delete this comment block. -->
 
 # Periodic audit, report only (standing rule S22)
