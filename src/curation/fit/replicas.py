@@ -21,6 +21,8 @@ EXAMPLES = (
 
 
 def _key(r: PairRow) -> tuple[str, str, str, str]:
+    # `concept_key` carries the keywords, the keyword position and the rank among same-keyword concepts of the scenario
+    # (`pairs.concept_key_of`), so two distinct concepts of one scenario are never one pair
     return (r.head, r.role, r.content_id, r.concept_key)
 
 

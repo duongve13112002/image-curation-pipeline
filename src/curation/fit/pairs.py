@@ -212,6 +212,16 @@ class PairRow:
     )
 
 
+def concept_key_of(keywords: Sequence[str], keyword_index: int | None, occurrence: int) -> str:
+    """What a pair asks about, free of the scenario's concept ordinal (`fit.replicated_rows: once` keys on it): the concept's
+    keywords, the keyword's position (keyword pairs), and `occurrence`, the rank of this concept among the concepts of its
+    scenario with the same keywords, so two such concepts of one scenario stay two pairs."""
+    return json.dumps(
+        {"keywords": list(keywords), "keyword_index": keyword_index, "occurrence": occurrence},
+        ensure_ascii=False,
+    )
+
+
 def router_pairs(
     scenario_id: str,
     truth: Mapping[str, ImageTruth],
@@ -231,6 +241,12 @@ def router_pairs(
     by_ordinal = {int(c["concept_ordinal"]): c for c in concepts}
     ordinal_of = {c["folder"]: int(c["concept_ordinal"]) for c in concepts}
     n_concepts = len(by_ordinal)
+    occurrence: dict[int, int] = {}  # ordinal -> how many lower ordinals hold the same keywords
+    seen_words: Counter[tuple[str, ...]] = Counter()
+    for o in sorted(by_ordinal):
+        words_of = tuple(by_ordinal[o]["keywords"])
+        occurrence[o] = seen_words[words_of]
+        seen_words[words_of] += 1
     out: list[PairRow] = []
     counts: Counter[str] = Counter()
     seen: set[str] = set()
@@ -260,7 +276,7 @@ def router_pairs(
                 proto,
                 label,
                 item.group,
-                json.dumps(list(by_ordinal[ordinal]["keywords"]), ensure_ascii=False),
+                concept_key_of(by_ordinal[ordinal]["keywords"], None, occurrence[ordinal]),
             )
         )
 
@@ -373,7 +389,7 @@ def router_pairs(
                 None,
                 label,
                 item.group,
-                json.dumps([word], ensure_ascii=False),
+                concept_key_of(words, k, occurrence[ordinal]),
             )
         )
     counts["pairs"] = len(out)

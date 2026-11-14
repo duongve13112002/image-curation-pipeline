@@ -5,13 +5,14 @@ today's fit untouched. A crafted fold run is a labelled double of `_fold_run`; t
 from __future__ import annotations
 
 import threading
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-from cal_helpers import cal_settings
+from cal_helpers import cal_settings, router_world
 from cv_helpers import INFO, cv_settings, fit_settings_for_cv, grouped_world
 
 from curation.fit import cv as cv_module
@@ -23,7 +24,8 @@ from curation.fit.cv_settings import CvSettings
 from curation.fit.errors import FitConfigError, FitError
 from curation.fit.evidence import render_markdown
 from curation.fit.inputs import FitInputs
-from curation.fit.pairs import PairRow
+from curation.fit.pairs import ImageTruth, PairRow, router_pairs
+from curation.fit.replicas import collapse
 from curation.fit.result import DEV, FITTED, NOT_RUN, TEST, UNCONFIRMED, FitResult
 from curation.fit.router import NAMES, _fit_router_split, fit_router
 from curation.fit.run import run_experiments, run_fit
@@ -386,3 +388,155 @@ def test_the_store_is_untouched_by_the_refusals(project: Path) -> None:
             )
     finally:
         store.close("run-1")
+
+
+# ---- fix round 1, R1: the shipped cut is not judged a second time on the rows that chose it ---------------------------
+@pytest.mark.parametrize("rule", ["point_estimate", "ci_lower"])
+def test_folds_that_confirm_ship_their_cuts_under_either_confirm_rule(
+    monkeypatch: pytest.MonkeyPatch, rule: str
+) -> None:
+    rows = [
+        replace(r, group=f"g{i % 6}", concept_key=f"c{r.ordinal}")
+        for i, r in enumerate(router_world(5, per_split=5, same_test=False))
+    ]
+    monkeypatch.setattr(cv_module, "_fold_run", crafted({n: [(C, 990, 1000)] * 3 for n in NAMES}))
+    s = cal_settings(vlm=False, **{"fit.confirm": rule, "fit.calibration.ece_max": 1.0})
+    got = by_name(fit_router_folds(s, rows, INFO, cv_settings(3, 1)))
+    for name in NAMES[1:]:
+        assert got[name].status == FITTED and got[name].values, (rule, name, got[name].reason)
+        assert (
+            got[name].target["confirm"] == rule
+        )  # the evidence names the profile's rule, not the in-sample one
+    # the values are those of the same fit under the point estimate: the rule changes who confirms, never the cut
+    plain = by_name(fit_router_folds(replace(s, confirm="point_estimate"), rows, INFO, cv_settings(3, 1)))
+    assert {n: dict(got[n].values) for n in NAMES[1:]} == {n: dict(plain[n].values) for n in NAMES[1:]}
+
+
+def test_folds_that_do_not_confirm_still_ship_nothing_under_ci_lower(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        replace(r, group=f"g{i % 6}", concept_key=f"c{r.ordinal}")
+        for i, r in enumerate(router_world(5, per_split=5, same_test=False))
+    ]
+    plan: Plan = {
+        n: [(C, 990, 1000), (F, 600, 1000), (F, 600, 1000)] for n in NAMES[1:]
+    }  # the calibrator confirms
+    monkeypatch.setattr(cv_module, "_fold_run", crafted(plan))
+    s = cal_settings(vlm=False, **{"fit.confirm": "ci_lower", "fit.calibration.ece_max": 1.0})
+    got = by_name(fit_router_folds(s, rows, INFO, cv_settings(3, 2)))
+    assert got[NAMES[1]].status == UNCONFIRMED and not got[NAMES[1]].values
+
+
+def test_a_pooled_fit_that_found_no_confirmed_cut_ships_nothing_even_when_the_folds_confirm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Labelled double of `_fit_router_split`: the pooled fit says UNCONFIRMED for the present cut (a safeguard, since the
+    in-sample point estimate passes by construction); the folds' agreement must not turn that into a value."""
+    real = _fit_router_split
+
+    def pooled(*args: Any, **kwargs: Any) -> list[FitResult]:
+        return [
+            FitResult(r.name, UNCONFIRMED, "double: no confirmed cut") if r.name == NAMES[1] else r
+            for r in real(*args, **kwargs)
+        ]
+
+    monkeypatch.setattr(cv_module, "_fit_router_split", pooled)
+    got = run_plan(monkeypatch, {n: [(C, 50, 50)] * 3 for n in NAMES}, 2)
+    assert got[NAMES[1]].status == UNCONFIRMED and not got[NAMES[1]].values
+    assert "the pooled fit itself: double: no confirmed cut" in got[NAMES[1]].reason
+
+
+# ---- fix round 1, R2: a fold that cannot fit its head is one failing fold, never a veto -------------------------------
+def one_unfittable_keyword_fold() -> list[PairRow]:
+    """Group g0's keyword rows are all present: the fold holding it has no absent held-out keyword row, so its keyword
+    head cannot be fitted (class minimum) while it still holds keyword rows."""
+    seen: Counter[tuple[str, bool]] = Counter()
+    out: list[PairRow] = []
+    for r in router_world(
+        5, same_test=False
+    ):  # every group gets both classes of both heads, so only g0 is odd
+        j = seen[(r.head, r.label)]
+        seen[(r.head, r.label)] += 1
+        row = replace(r, group=f"g{j % 6}", concept_key=f"c{r.ordinal}")
+        out.append(replace(row, label=True) if row.head == "keyword" and row.group == "g0" else row)
+    return out
+
+
+def test_one_under_sized_fold_counts_as_one_failing_fold_when_fewer_than_all_are_needed() -> None:
+    s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})
+    got = by_name(fit_router_folds(s, one_unfittable_keyword_fold(), INFO, cv_settings(6, 5)))
+    cal = got[NAMES[0]]
+    block = cal.counts["folds"]
+    assert cal.status == FITTED, cal.reason  # the old code vetoed all five results here
+    assert len(block["unfitted_folds"]) == 1 and block["confirming_folds"] == 5
+    assert [r["fold"] for r in block["table"] if r["status"] == N] == block["unfitted_folds"]
+    assert block["rows_with_out_of_fold_probability"]["keyword"] < cal.counts["keyword"]["rows"]
+    assert block["rows_with_out_of_fold_probability"]["concept"] == cal.counts["concept"]["rows"]
+    assert any("could not fit a head and count as failing" in n for n in cal.notes)
+    assert all(
+        got[n].counts["folds"]["unfitted_folds"] == block["unfitted_folds"] for n in NAMES[1:]
+    )  # listed on every result
+
+
+def test_one_under_sized_fold_fails_the_run_when_every_fold_is_needed_and_says_which() -> None:
+    s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})
+    got = by_name(fit_router_folds(s, one_unfittable_keyword_fold(), INFO, cv_settings(6, 6)))
+    cal = got[NAMES[0]]
+    assert cal.status == NOT_RUN and "only 5 of 6 folds confirm the calibration" in cal.reason
+    assert "could not fit a head and count as failing" in cal.reason
+    assert all(got[n].status == NOT_RUN for n in NAMES[1:])
+
+
+# ---- fix round 1, R4: two concepts of one scenario with equal keywords stay two pairs under `once` --------------------
+def _scenario(own: int, ordinals: tuple[int, int, int]) -> list[PairRow]:
+    """One image of the folder `dogs`; the concepts `dogs` and `hounds` both say `dog`, `cars` says `car`."""
+    dogs, hounds, cars = ordinals
+    concepts = [
+        {"concept_ordinal": dogs, "folder": "dogs", "keywords": ["dog"]},
+        {"concept_ordinal": hounds, "folder": "hounds", "keywords": ["dog"]},
+        {"concept_ordinal": cars, "folder": "cars", "keywords": ["car"]},
+    ]
+    row = {
+        "content_id": "c1",
+        "own_concept_ids": [own],
+        "own_rank": [1],
+        "own_z": [3.0],
+        "own_margin": [0.2],
+        "proto_cos_own": [None],
+        "topk_concept_ids": [dogs, hounds, cars],
+        "topk_scores": [0.9, 0.5, 0.1],
+        "topk_z": [3.0, 1.0, None],
+    }
+    kw = [
+        {"content_id": "c1", "concept_ordinal": o, "keyword_index": 0, "rank": 1, "z": None}
+        for o in (dogs, hounds)
+    ]
+    truth = {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}
+    pairs, _ = router_pairs(
+        f"s{dogs}",
+        truth,
+        sorted(concepts, key=lambda c: c["concept_ordinal"]),
+        [row],
+        kw,
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=3,
+        n_keyword_texts=8,
+    )
+    return pairs
+
+
+def test_distinct_concepts_with_equal_keywords_are_distinct_pairs_and_stay_so_across_scenarios() -> None:
+    a = _scenario(0, (0, 1, 2))
+    b = _scenario(
+        1, (1, 2, 0)
+    )  # another ordinal order: the keywords and their rank among equals are what match
+    assert len(a) == 5  # own + two candidates, two keyword rows
+    assert len({(p.head, p.role, p.content_id, p.concept_key) for p in a}) == len(
+        a
+    )  # nothing collapses within one
+    kept, report = collapse(a + b)
+    assert (report["rows_before"], report["rows_after"]) == (
+        2 * len(a),
+        len(a),
+    )  # the replay still counts once
+    assert len(kept) == len(a)

@@ -45,6 +45,7 @@ from .router import (
     _keyword,
     _points,
 )
+from .settings import CONFIRM_RULES
 from .soft import cut_curve, loosest_cut
 
 OUT_OF_FOLD = "out_of_fold"  # protocol-bound: the `Metric.split` word of a pooled out-of-fold count
@@ -53,6 +54,7 @@ CONFIRMED, FAILED, NOT_FITTED = (
     "unconfirmed",
     "not_run",
 )  # protocol-bound: the words of a fold's outcome
+POINT_ESTIMATE = CONFIRM_RULES[0]  # protocol-bound: the `fit.confirm` value of the rule that picks a cut
 FOLDS_TABLE = "cv_folds_router"  # protocol-bound: the Parquet export of every fold outcome
 
 
@@ -177,14 +179,17 @@ def _fold_run(
 def _pooled_reliability(
     rows: Sequence[PairRow], oof: Mapping[int, float], s: CalSettings
 ) -> Reliability | str:
-    """The ECE of the out-of-fold probabilities of every row, or why it cannot be computed."""
-    if len(oof) != len(rows):
-        return "a fold could not fit its head, so some rows have no out-of-fold probability"
-    p = np.array([oof[i] for i in range(len(rows))])
+    """The ECE of the out-of-fold probabilities of the rows that have one, or why it cannot be computed. A fold whose head
+    could not be fitted leaves its rows without a probability: they are left out here and the caller lists that fold, and
+    that fold counts as one failing fold in `min_confirming_folds`; it is no veto on the other folds."""
+    have = sorted(oof)
+    if not have:
+        return "no fold could fit this head, so no row has an out-of-fold probability"
+    p = np.array([oof[i] for i in have])
     try:
         return reliability(
             p,
-            [r.label for r in rows],
+            [rows[i].label for i in have],
             bins=s.reliability_bins,
             resamples=s.bootstrap_resamples,
             seed=s.seed,
@@ -235,9 +240,14 @@ def fit_router_folds(
         "groups_per_fold": [len(g) for g in groups_of_fold(fold_of, k)],
         "no_untouched_split": "every row is held out once and the shipped head and cuts are refit on all pooled rows",
     }
-    # the shipped head and cuts: all pooled rows play dev and test, so only the values are taken from this fit
+    # The shipped head and cuts: all pooled rows play dev and test, so only the values are taken from this fit. The
+    # confirmation is the folds' (held-out rows, each fold's own cut); the in-sample copy of `test` must not judge the cut a
+    # second time, and under `ci_lower` it would empty every value the folds confirmed, so this fit reads the point estimate
+    # (the rule that picks a cut), which the cut passes by construction on the very rows that chose it.
     both = [replace(r, split=DEV) for r in pairs] + [replace(r, split=TEST) for r in pairs]
-    shipped = {r.name: r for r in _fit_router_split(s, both, info, gate_calibration=False)}
+    in_sample = replace(s, confirm=POINT_ESTIMATE)
+    shipped = {r.name: r for r in _fit_router_split(in_sample, both, info, gate_calibration=False)}
+    unfitted = [run.fold for run in runs if run.outcomes[NAMES[0]].status == NOT_FITTED]
     # calibrator: held-out ECE of both heads per fold, then pooled over every row
     oof_c = {i: p for run in runs for i, p in run.oof_concept.items()}
     oof_k = {i: p for run in runs for i, p in run.oof_keyword.items()}
@@ -249,7 +259,14 @@ def fit_router_folds(
         return sum(1 for run in runs if run.outcomes[name].status == CONFIRMED)
 
     def block(name: str, pooled: dict[str, Any]) -> dict[str, Any]:
-        return {**scope, "confirming_folds": confirming(name), "pooled": pooled, "table": table[name]}
+        return {
+            **scope,
+            "confirming_folds": confirming(name),
+            "unfitted_folds": unfitted,  # folds whose head could not be fitted: no probabilities, one failing fold each
+            "rows_with_out_of_fold_probability": {"concept": len(oof_c), "keyword": len(oof_k)},
+            "pooled": pooled,
+            "table": table[name],
+        }
 
     failures: list[str] = []
     for what, rel in (("concept", rel_c), ("keyword", rel_k)):
@@ -263,16 +280,18 @@ def fit_router_folds(
     if confirming(NAMES[0]) < need:
         failures.append(
             f"only {confirming(NAMES[0])} of {k} folds confirm the calibration, {need} are needed"
+            + (f" (folds {unfitted} could not fit a head and count as failing)" if unfitted else "")
         )
     plain_cal = shipped[NAMES[0]]
     if plain_cal.status == NOT_RUN:
         failures.append(plain_cal.reason)
     oof = [r for r in (rel_c, rel_k) if isinstance(r, Reliability)]
     # every row is held out once, so each role's counts and ECE are out-of-fold (all of them under the `test_` names)
+    have_k = sorted(oof_k)  # the keyword rows of a fold with a fitted head
     roles = (
         _by_role(
-            [replace(r, split=TEST) for r in keyword],
-            np.array([oof_k[i] for i in range(len(keyword))]),
+            [replace(keyword[i], split=TEST) for i in have_k],
+            np.array([oof_k[i] for i in have_k]),
             s,
             (TEST,),
         )
@@ -328,9 +347,11 @@ def fit_router_folds(
         counts=counts,
         notes=(
             *notes,
-            f"pooled out-of-fold ECE concept {oof[0].ece:.4f} [{oof[0].lower:.4f}, {oof[0].upper:.4f}], keyword "
-            f"{oof[1].ece:.4f} [{oof[1].lower:.4f}, {oof[1].upper:.4f}]; bound {s.ece_max} is a design value "
-            "(`fit.calibration.ece_max`, not a measurement)",
+            f"pooled out-of-fold ECE concept {oof[0].ece:.4f} [{oof[0].lower:.4f}, {oof[0].upper:.4f}] over "
+            f"{len(oof_c)} of {len(concept)} rows, keyword {oof[1].ece:.4f} [{oof[1].lower:.4f}, {oof[1].upper:.4f}] over "
+            f"{len(oof_k)} of {len(keyword)} rows; bound {s.ece_max} is a design value "
+            "(`fit.calibration.ece_max`, not a measurement)"
+            + (f"; folds {unfitted} could not fit a head and count as failing folds" if unfitted else ""),
         ),
         tables=tables,
     )
@@ -361,7 +382,8 @@ def fit_router_folds(
         if base.status == NOT_RUN:
             cuts.append(replace(base, **extra))
             continue
-        ok = confirming(name) >= need and pooled_ok
+        # the shipped fit read the point estimate on the rows that chose the cut, so it is FITTED unless it found no cut
+        ok = confirming(name) >= need and pooled_ok and base.status == FITTED
         pm: Metric = metric(what, OUT_OF_FOLD, total_k, total_n, s.interval_method, s.confidence)
         curve = tuple(
             {key.replace("dev_", "pooled_"): v for key, v in row.items() if not key.startswith("test_")}
@@ -372,7 +394,13 @@ def fit_router_folds(
             f"{total_k}/{total_n} against {goal} by the `{s.confirm}` rule"
         )
         common: dict[str, Any] = {
-            "target": {**base.target, "confirm_scope": "folds", "folds": k, "min_confirming_folds": need},
+            "target": {
+                **base.target,
+                "confirm": s.confirm,
+                "confirm_scope": "folds",
+                "folds": k,
+                "min_confirming_folds": need,
+            },
             "metrics": (pm,),
             "curve": curve,
             "notes": (CONSTRUCTION_NOTE,),
@@ -388,7 +416,8 @@ def fit_router_folds(
                 replace(
                     base,
                     status=UNCONFIRMED,
-                    reason=f"the cut fitted on all pooled rows is not confirmed: {say}",
+                    reason=f"the cut fitted on all pooled rows is not confirmed: {say}"
+                    + ("" if base.status == FITTED else f"; the pooled fit itself: {base.reason}"),
                     values={},
                     **common,
                 )
