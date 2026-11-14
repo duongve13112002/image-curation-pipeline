@@ -579,6 +579,18 @@ review:                                  # R-034, decision 72: batches reviewed 
         concurrency: 1
         call_budget: 0                   # CLI calls this provider may start for the run (retries included); 0 sends nothing: the user sets the quota to spend
         retries: 1
+      codex_example:                     # T-022d (decision 182, PM decision pending user review): a Codex CLI judge. `codex exec` reads the prompt from stdin and the sheet through --image; its last message is stdout (flags checked against `codex exec --help` of codex-cli 0.169.0; no live call has been made with this entry). An example, not an account or a quota
+        agent: codex_example
+        annotator_aliases: []
+        command: [codex, exec, --image, "{sheet}", --model, "{model}", -c, "model_reasoning_effort=\"{effort}\"", --sandbox, read-only, --skip-git-repo-check, --ephemeral]
+        stdin: prompt
+        answer_key: null
+        model: gpt-6.1-sol               # the Codex review row of .agents/policy/PM_POLICY.md section 2 (an example; confirm it with `codex` /model before a run)
+        effort: medium
+        timeout_s: 600
+        concurrency: 1
+        call_budget: 0
+        retries: 1
       agy_example:
         agent: agy_example
         annotator_aliases: []
@@ -594,6 +606,9 @@ review:                                  # R-034, decision 72: batches reviewed 
 
   silver_judge:                          # T-022c, `silver-judge` mode (PM decision pending user review): the agent CLIs of `review.agents.providers` judge the silver disagreement sheets
     prompt_id: silver_review_v0          # prompts/silver_review_v0.md; recorded in every judgment with its hash
+  keyword_judge:                         # T-022d, `keyword-judge` mode (decision 182; PM decision pending user review): the same agent CLIs judge whether each keyword of a multi-keyword gold folder is visible in an image
+    prompt_id: keyword_visibility_v0     # prompts/keyword_visibility_v0.md; recorded in every judgment with its hash
+    min_judges: 2                        # a keyword becomes a label only when at least this many judges answered and all agree (1 up to the number of providers; unsure or differing answers stay excluded)
 
 decision:
   recall_target: 0.98                    # R-036 (user decision)
@@ -615,6 +630,8 @@ fit:                                     # `fit` mode (docs/execution.md, T-022a
   # T-022b: the precision a VLM cut must reach against gold and construction labels: `present` bounds decision.vlm_present_p_min, `keyword` bounds vlm.keyword_verification.p_min; the user's numbers (the dev-fitted file sets 0.99 for dev smoke)
   vlm_precision_min: {present: ask_user, keyword: ask_user}
   # which teacher levels of `blur` and `compression` count as the defect when a share is fitted (example values, user review pending: only the strongest level counts, which flags fewer images, the recall-first direction)
+  # T-022d (decision 182, PM decision pending user review): when the router fit joins agent keyword labels, `keep` the keyword rows of other concepts as construction negatives (the only negatives of single-keyword folders; they model an image in the wrong folder) or `drop` them; the evidence reports own-agent and cross rows apart either way
+  keyword_labels: {cross_concept_rows: keep}
   positive_levels: {blur: [severe], compression: [severe]}
   # what each level of the teacher's `nsfw_level` answer means as a flag, used to turn the model's labels into `filters.nsfw.level_map` (example values, user review pending)
   nsfw: {teacher_levels: {neutral: none, low: none, medium: nsfw_suggestive, high: nsfw_explicit}}
@@ -681,4 +698,5 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
   split: {strategy: keyword_components, dev_fraction: 0.5, pinned: null}   # keyword_components | per_folder (PM proposal, decision pending); pinned: null or a project-relative Parquet (folder, split) from `python -m curation.ground_truth pin-split` that keeps the listed folders on their side when gold grows (T-020b)
   intervals: {method: wilson, confidence: 0.95}              # wilson | normal
   min_items_per_class: design_required   # from the confidence-interval width the experiment needs
+  keyword_judging: {max_images_per_split: null, max_images_per_folder: null}   # T-022d (decision 182, PM decision pending user review): the gold images of multi-keyword folders the agents are asked about, in the seeded order of `ground_truth.seed`; the per-folder cap applies first, then the per-split cap to dev and test apart; null = no cap (all of them: the dev gold has 114 such images)
   silver: {max_images: null, chunk_images: 16, families: {}}   # G step 3 (T-022a piece 2): max_images = how many images the teacher labels (null: every image of the scenarios named; a cloud teacher needs a cap inside its call budget, 2 calls per image); chunk_images = images per resumable shard (example value, not measured: a finished chunk is kept when a run is interrupted); families = {<model id>: <family name>}, models of one family never score each other's silver labels, {} = every model id is its own family (R-007)

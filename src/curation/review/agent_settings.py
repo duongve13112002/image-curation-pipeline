@@ -25,6 +25,7 @@ STDIN_MODES = ("prompt", "none")  # protocol-bound: how the prompt reaches the c
 SILVER_ANSWER_SCHEMA = (
     "silver_review_answer.v0"  # artifact-bound: contracts/schemas file of a silver judge's answer (T-022c)
 )
+KEYWORD_ANSWER_SCHEMA = "keyword_visibility_answer.v0"  # artifact-bound: the keyword judge's answer (T-022d)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,14 +62,28 @@ class AgentSettings:
 
     @classmethod
     def from_values(
-        cls, values: Mapping[str, Any], project_root: Path, *, silver: bool = False
+        cls,
+        values: Mapping[str, Any],
+        project_root: Path,
+        *,
+        silver: bool = False,
+        keyword: bool = False,
     ) -> AgentSettings:
         """`silver=True` (T-022c, the silver disagreement judge) takes the prompt id from `review.silver_judge.prompt_id`
-        and the answer schema `SILVER_ANSWER_SCHEMA`; the providers, budgets and scratch folder are the same block."""
+        and the answer schema `SILVER_ANSWER_SCHEMA`; `keyword=True` (T-022d, the keyword-visibility judge) takes
+        `review.keyword_judge.prompt_id` and `KEYWORD_ANSWER_SCHEMA`. The providers, budgets and scratch folder are the
+        same block for every kind."""
+        if silver and keyword:
+            raise DecisionConfigError("an agent run is the silver judge or the keyword judge, not both")
         review = block_at(values, "review")
         block = block_at(review, "review.agents", name="agents")
         where = "review.agents"
-        if silver:
+        if keyword:
+            judge = block_at(review, "review.keyword_judge", name="keyword_judge")
+            prompt_id = text_at(judge, "review.keyword_judge", "prompt_id")
+            prompt_key = "review.keyword_judge.prompt_id"
+            verdict_schema = KEYWORD_ANSWER_SCHEMA
+        elif silver:
             judge = block_at(review, "review.silver_judge", name="silver_judge")
             prompt_id = text_at(judge, "review.silver_judge", "prompt_id")
             prompt_key = "review.silver_judge.prompt_id"
@@ -109,10 +124,12 @@ class AgentSettings:
         return replace(settings, config_hash=digest)
 
     @classmethod
-    def from_config(cls, config: Any, project_root: Path, *, silver: bool = False) -> AgentSettings:
+    def from_config(
+        cls, config: Any, project_root: Path, *, silver: bool = False, keyword: bool = False
+    ) -> AgentSettings:
         from curation.profile import thaw
 
-        return cls.from_values(thaw(config.values), project_root, silver=silver)
+        return cls.from_values(thaw(config.values), project_root, silver=silver, keyword=keyword)
 
     def provider(self, name: str) -> ProviderSettings:
         for p in self.providers:

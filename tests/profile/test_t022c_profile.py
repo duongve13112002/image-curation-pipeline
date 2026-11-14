@@ -25,7 +25,7 @@ def test_the_example_loads_in_silver_judge_mode_and_the_judge_settings_accept_it
     assert problems_of(root, ready, MODE) == []
     settings = AgentSettings.from_config(load_data(root, ready, MODE), root, silver=True)
     assert settings.prompt_id == "silver_review_v0" and settings.verdict_schema == "silver_review_answer.v0"
-    assert [p.name for p in settings.providers] == ["claude_example", "agy_example"]
+    assert [p.name for p in settings.providers] == ["claude_example", "codex_example", "agy_example"]
     assert all(
         p.call_budget == 0 for p in settings.providers
     )  # the example sends nothing until the user sets a budget

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
+from curation.ground_truth.keyword_agent_labels import KeywordLabels, keyword_for_scorer
 from curation.storage.keys import shard_id_for
 
 from .cal_settings import CalSettings
@@ -27,9 +28,11 @@ from .pairs import (
     KEYWORD_SCORER,
     SCORER,
     ImageTruth,
+    KeywordVerdicts,
     PairRow,
     RoleIdentity,
     VlmRow,
+    keyword_verdicts,
     router_pairs,
     truth_of,
     vlm_rows,
@@ -100,6 +103,18 @@ def _s3_tables(
     return concepts, scores, keywords, n_texts, models.pop()
 
 
+def _families(config: Any) -> dict[str, str]:
+    """`ground_truth.silver.families` (model id -> family name, R-007), the map the family guards share."""
+    from curation.profile import thaw
+
+    families = thaw(config.values).get("ground_truth", {}).get("silver", {}).get("families")
+    if not isinstance(families, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in families.items()
+    ):
+        raise FitInputError("ground_truth.silver.families must map model ids to non-empty family names")
+    return dict(families)
+
+
 def _vlm_calls(store: Any) -> list[dict[str, Any]]:
     """Every row of the committed `vlm_calls` chunks (`vlm/0`, `vlm/1`, ... until a state is missing)."""
     from curation.concepts.inputs import read_listed_table
@@ -126,6 +141,7 @@ def load_cal_inputs(
     *,
     router: bool,
     vlm: bool,
+    keyword_labels: KeywordLabels | None = None,
 ) -> CalData:
     loaded = _scenarios(store, scenario_ids)
     kinds = {sid: str(sc.scenario["kind"]) for sid, sc in loaded.items()}
@@ -161,8 +177,40 @@ def load_cal_inputs(
         info["embedding_model_id"] = models.pop()
         info["embedding_model"] = embedding_identity(config)
         counts_by: dict[str, Any] = {}
+        agent_rows: list[dict[str, Any]] = []
+        if keyword_labels is not None:
+            if s.keyword_cross_rows is None:
+                raise FitInputError(
+                    "the router fit needs fit.keyword_labels.cross_concept_rows to join keyword labels"
+                )
+            # R-007: the scorer under test is the S3 embedding model; a judge of its own family is refused, never filtered
+            agent_rows = keyword_for_scorer(keyword_labels, [info["embedding_model_id"]], _families(config))
+            stray = sorted({r["source_id"] for r in (*agent_rows, *keyword_labels.excluded)} - set(live))
+            if stray:
+                raise FitInputError(
+                    f"keyword run {keyword_labels.run_id!r} has labels for sources {stray} that are not among the "
+                    f"scenarios being fitted {sorted(live)}: the judgments belong to another build; export and judge again"
+                )
+            info["keyword_labels"] = {
+                "run_id": keyword_labels.run_id,
+                "min_judges": keyword_labels.record["min_judges"],
+                "judges": keyword_labels.record["judges"],
+                "labels": len(agent_rows),
+                "labels_by_value": dict(keyword_labels.record["labels_by_value"]),
+                "excluded": dict(keyword_labels.record["excluded"]),
+                "input_digest": keyword_labels.record["input_digest"],
+                "cross_concept_rows": s.keyword_cross_rows,
+            }
         for sid in live:
             concepts, scores, keywords, n_texts, _ = tables[sid]
+            verdicts: KeywordVerdicts | None = None
+            vcounts: dict[str, int] = {}
+            if keyword_labels is not None:
+                assert s.keyword_cross_rows is not None
+                by_content, vcounts = keyword_verdicts(
+                    sid, agent_rows, keyword_labels.excluded, files[sid], truth[sid]
+                )
+                verdicts = KeywordVerdicts(by_content, s.keyword_cross_rows)
             got, counts = router_pairs(
                 sid,
                 truth[sid],
@@ -173,9 +221,10 @@ def load_cal_inputs(
                 keyword_features=s.keyword_features,
                 top_k=s.top_k,
                 n_keyword_texts=n_texts,
+                verdicts=verdicts,
             )
             data.pairs += got
-            counts_by[sid] = counts
+            counts_by[sid] = {**counts, **vcounts}
         info["calibration"]["router_pairs"] = counts_by
     if vlm:
         from curation.vlm.settings import VlmSettings

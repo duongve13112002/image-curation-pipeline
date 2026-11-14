@@ -325,7 +325,8 @@ class GroundTruthSettings:
         )
         # `silver` (T-022a piece 2) belongs to the silver-label step, which validates it itself (`silver.py`); the
         # builder neither reads nor hashes it, so editing it never rebuilds a scenario or changes a `config_hash`
-        block = {k: v for k, v in block.items() if k != "silver"}
+        # `keyword_judging` (T-022d) likewise belongs to the keyword-judging step (`keyword_review.py`)
+        block = {k: v for k, v in block.items() if k not in ("silver", "keyword_judging")}
         only_keys(block, p, top)
         gold = only_keys(block["gold_source"], f"{p}.gold_source", ("root", "layout", "exclude"))
         exclude = gold["exclude"]

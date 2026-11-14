@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "keyword_visibility_answer.v0",
+  "title": "Answer of an agent CLI to one keyword-visibility sheet (T-022d)",
+  "$comment": "One object per sheet batch: one judgment per sheet_index, one answer per keyword_index listed for that item. A value is visible, not_visible or unsure. The code checks that the answer covers exactly the batch's numbers and each item's keyword indexes; a test compares the value enum with src/curation/ground_truth/keyword_judge.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["batch_id", "binding", "judgments"],
+  "properties": {
+    "batch_id": {"type": "string", "minLength": 1},
+    "binding": {"type": "string", "pattern": "^[0-9a-f]{16}$", "$comment": "copied from the batch: names the run, sheet and question list, so an answer made for another sheet does not pass"},
+    "judgments": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sheet_index", "answers"],
+        "properties": {
+          "sheet_index": {"type": "integer", "minimum": 1},
+          "answers": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["keyword_index", "value"],
+              "properties": {
+                "keyword_index": {"type": "integer", "minimum": 0},
+                "value": {"enum": ["visible", "not_visible", "unsure"]},
+                "evidence": {"type": "string", "maxLength": 500}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

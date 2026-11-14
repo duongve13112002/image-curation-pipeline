@@ -174,6 +174,32 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             )
 
 
+@rule(
+    "keyword_judges_independent",
+    "review.keyword_judge.min_judges does not exceed the number of distinct families among the models of review.agents.providers "
+    "(family = ground_truth.silver.families.<model>, else the model itself): two agent names on one model are one judge (decision 184)",
+)
+def _keyword_judges(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    need = g(v, "review.keyword_judge.min_judges")
+    providers = g(v, "review.agents.providers")
+    families = g(v, "ground_truth.silver.families")
+    if isinstance(need, bool) or not isinstance(need, int) or not isinstance(providers, dict):
+        return
+    mapping = families if isinstance(families, dict) else {}
+    models = {
+        p.get("model") for p in providers.values() if isinstance(p, dict) and isinstance(p.get("model"), str)
+    }
+    distinct = {mapping[m] if isinstance(mapping.get(m), str) else m for m in models}
+    if need > len(distinct):
+        _err(
+            ctx,
+            "cross",
+            "review.keyword_judge.min_judges",
+            f"{need} judges of different families are required but review.agents.providers has models of {len(distinct)} "
+            f"family(ies): judges of one family are one judge (ground_truth.silver.families maps model ids to families)",
+        )
+
+
 @rule("chosen_in_candidates", "embedding.main_model.chosen is one of embedding.main_model.candidates")
 def _chosen(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     chosen, cands = g(v, "embedding.main_model.chosen"), g(v, "embedding.main_model.candidates")

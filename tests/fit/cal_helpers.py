@@ -48,6 +48,7 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
                 "ece_max": 0.2,
             },
             "vlm_precision_min": {"present": 0.9, "keyword": 0.9},
+            "keyword_labels": {"cross_concept_rows": "keep"},
         },
         "router": {
             "calibrator": {

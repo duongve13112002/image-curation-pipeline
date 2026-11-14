@@ -38,6 +38,8 @@ def _other(dotted: str, value: Any) -> Any:
         return "ci_lower"
     if dotted == "ground_truth.intervals.method":
         return next(m for m in METHODS if m != value)
+    if dotted == "fit.keyword_labels.cross_concept_rows":  # an enum: any other text is refused
+        return "drop" if value == "keep" else "keep"
     if isinstance(value, list):
         return value[:-1]
     if isinstance(value, str):

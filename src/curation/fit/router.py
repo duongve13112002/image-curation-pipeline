@@ -35,7 +35,7 @@ from .calibration import (
     predict_logistic,
     reliability,
 )
-from .pairs import CONCEPT_HEAD, KEYWORD_HEAD, KIND_CANDIDATE, KIND_OWN, PairRow
+from .pairs import CONCEPT_HEAD, KEYWORD_HEAD, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN, PairRow
 from .result import DEV, EPS, TEST, FitResult, not_run
 
 LOGISTIC = "logistic"  # protocol-bound: the only calibrator family this fit builds (`router.calibrator.kind`)
@@ -49,6 +49,12 @@ CONSTRUCTION_NOTE = (
     "labels: gold present pairs and construction negatives (a concept of another gold folder, sharing no keyword with what "
     "the answer key supports or cannot judge for the image); gold never says 'absent', so a sibling topic that is in fact "
     "visible counts as a negative and the share is unmeasured (an audit sample for agent review is exported)"
+)
+KEYWORD_AGENT_NOTE = (
+    "keyword head with agent labels (T-022d, decision 182): rows of `keyword_own_agent` are own-folder keywords of "
+    "multi-keyword folders labelled visible or not visible by the agent judges, so on those rows the test ECE measures "
+    "agreement with the agents, not with ground truth; `keyword_own_gold` rows keep gold's label; `keyword_cross` rows are "
+    "construction negatives. `counts.keyword.by_role` gives the class counts and the test ECE of each role apart"
 )
 
 
@@ -134,6 +140,43 @@ def _head_doc(h: HeadFit) -> dict[str, Any]:
     }
 
 
+def _by_role(rows: Sequence[PairRow], head: HeadFit, s: CalSettings) -> dict[str, Any]:
+    """The keyword head's class counts and test-split calibration per row role (T-022d), so an ECE carried by the cross rows is
+    visible next to the own-folder rows the agents labelled. Only built when the rows have more than the plain `keyword` role.
+    A role whose test rows cannot give an ECE says why instead of a number."""
+    roles = sorted({r.role for r in rows})
+    if roles == [KIND_KEYWORD]:
+        return {}
+    p = head.predict(rows)
+    out: dict[str, Any] = {}
+    for role in roles:
+        part = [(r, float(v)) for r, v in zip(rows, p, strict=True) if r.role == role]
+        entry: dict[str, Any] = {
+            f"{split}_{kind}": sum(1 for r, _ in part if r.split == split and r.label is flag)
+            for split in (DEV, TEST)
+            for kind, flag in (("present", True), ("absent", False))
+        }
+        test = [(v, r.label) for r, v in part if r.split == TEST]
+        if test:
+            try:
+                rel = reliability(
+                    [v for v, _ in test],
+                    [y for _, y in test],
+                    bins=s.reliability_bins,
+                    resamples=s.bootstrap_resamples,
+                    seed=s.seed,
+                    method=s.interval_method,
+                    confidence=s.confidence,
+                )
+                entry.update({"test_ece": rel.ece, "test_ece_lower": rel.lower, "test_ece_upper": rel.upper})
+            except CalibrationRefused as exc:
+                entry["test_ece"] = f"not computed: {exc}"
+        else:
+            entry["test_ece"] = "not computed: no test rows of this role"
+        out[role] = entry
+    return out
+
+
 def _points(rows: Sequence[PairRow], p: np.ndarray, split: str, role: str | None = None) -> list[Point]:
     return [
         (float(v), r.label)
@@ -150,12 +193,17 @@ def fit_router(s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any]
     c_fit, c_why, c_counts = _fit_head("concept", s.features, concept, s)
     k_fit, k_why, k_counts = _fit_head("keyword", s.keyword_features, keyword, s)
     counts = {"concept": c_counts, "keyword": k_counts}
+    roles = _by_role(keyword, k_fit, s) if k_fit is not None else {}
+    if roles:
+        k_counts["by_role"] = roles
     tables = {
         f"reliability_router_{name}_test": tuple(h.rel.rows)
         for name, h in (("concept", c_fit), ("keyword", k_fit))
         if h is not None
     }
-    notes = (NO_FAMILY_COMPARISON, CONSTRUCTION_NOTE)
+    notes: tuple[str, ...] = (NO_FAMILY_COMPARISON, CONSTRUCTION_NOTE)
+    if roles:
+        notes = (*notes, KEYWORD_AGENT_NOTE)
     target = {
         "ece_max": s.ece_max,
         "confirm": s.confirm,

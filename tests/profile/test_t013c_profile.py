@@ -57,6 +57,7 @@ def test_the_example_providers_load_in_review_run_mode_and_the_runner_accepts_th
     settings = AgentSettings.from_config(load_data(root, ready, "review-run"), root)
     assert [p.name for p in settings.providers] == [
         "claude_example",
+        "codex_example",
         "agy_example",
     ]  # the profile order survives the load
     assert all(

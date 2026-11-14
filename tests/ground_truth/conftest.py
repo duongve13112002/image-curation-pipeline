@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -11,6 +12,13 @@ from gt_world import World, build_world
 from hypothesis import HealthCheck, settings
 
 from curation.storage import Storage
+
+_TESTS = Path(__file__).resolve().parents[1]
+for _sub in (
+    "stages",
+    "decision",
+):  # `stage_helpers`, `s8_helpers`: the keyword-review tests (T-022d) share the review tests' helpers
+    sys.path.insert(0, str(_TESTS / _sub))
 
 settings.register_profile(
     "ci",
