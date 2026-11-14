@@ -85,7 +85,7 @@ def cluster_from_labels(
     for lo, hi in zip(starts, [*starts[1:], len(grouped)], strict=True):
         members = grouped[lo:hi]
         medoid_vec = _approximate_medoid(corpus, members, block_rows)
-        cos_to_medoid = _cosine_to(corpus, members, medoid_vec, block_rows)
+        cos_to_medoid = cosine_to(corpus, members, medoid_vec, block_rows)
         kept[members[cos_to_medoid >= t.medoid_cosine_min]] = True
     guard[over_nodes] = G_SPLIT
     inside = kept[na] & kept[nb]
@@ -127,7 +127,7 @@ def _approximate_medoid(corpus: Corpus, members: I64, block_rows: int) -> F32:
     return medoid
 
 
-def _cosine_to(corpus: Corpus, members: I64, vector: F32, block_rows: int) -> F32:
+def cosine_to(corpus: Corpus, members: I64, vector: F32, block_rows: int) -> F32:
     out = np.empty(len(members), dtype=np.float32)
     for lo in range(0, len(members), block_rows):
         out[lo : lo + block_rows] = corpus.centered(members[lo : lo + block_rows]) @ vector

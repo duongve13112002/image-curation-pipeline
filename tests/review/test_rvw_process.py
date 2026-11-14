@@ -642,6 +642,20 @@ def handles_at_window_start() -> int:
     return native_handles()
 
 
+def test_collector_restored_after_window() -> None:
+    gc.enable()
+    fixture = _collector_restored.__wrapped__()
+    next(fixture)
+    try:
+        handles_at_window_start()
+        assert not gc.isenabled()
+        with pytest.raises(StopIteration):
+            next(fixture)
+        assert gc.isenabled()
+    finally:
+        gc.enable()
+
+
 class _Holder:
     """A reference cycle that holds one open file: what an earlier test leaves for the collector."""
 
