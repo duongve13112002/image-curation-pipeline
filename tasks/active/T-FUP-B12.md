@@ -54,11 +54,11 @@ No runtime code or operational settings change is planned. Fixture values are te
 | Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
 |---|---|---|---|---|---|
 | Fixture calibrator and verification form | router.calibrator.kind; vlm.keyword_verification.form | S6 and S7 settings | test fixture only | Existing settings tests; test results pending | test-only |
-| Supervisor deadline | unchanged | unchanged | unchanged | requested stream timeout test blocked | existing operational behavior, unchanged |
+| Supervisor status bound `-StatusTimeoutSeconds` (PM, after the hook block) | parameter, default 45, `ValidateRange(1, 3600)` | the PM supervisor command line (default unchanged) | `-StatusTimeoutSeconds 2` against a held-pipe double: `cli_status_timeout` | `0` refused by `ValidateRange` | tooling bound, configurable |
 
 ## Handoff
 
-- **Current status:** BLOCKED; supervisor test and scratch operations rejected; budget reached.
+- **Current status:** DONE after PM completion (2026-11-15): the PM added `-StatusTimeoutSeconds` and its two tests in `tools/agent-workflow/` (closed to workers by the hook), reran `tests/cli tests/gpu_pass tests/profile tests/vlm` outside the Codex sandbox (3176 passed, 17 skipped) and the supervisor tests (pass); Gemini review PASS. Worker mutants stay `not_run` (scratch write denied). Original worker status: BLOCKED; supervisor test and scratch operations rejected; budget reached.
 - **What was already done:** fixture and crash assertion edits, N164 provenance correction, suite launched.
 - **What the next agent must do:** add the supervisor timeout test through an authorized channel; complete verification, class sweep and scratch mutants; inspect and safely clean retained scratch without touching `.secrets` or traversing links; verify descendant teardown.
 - **What must not be repeated:** the rejected protected-file edit; do not bypass the protection hook.
