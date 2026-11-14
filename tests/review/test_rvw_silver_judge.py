@@ -24,8 +24,10 @@ from curation.ground_truth.silver_agent_labels import (
     REASON_NOT_JUDGED,
     REASON_UNSURE,
     agent_for_scorer,
-    import_silver_judgments,
     read_agent_labels,
+)
+from curation.ground_truth.silver_agent_labels import (
+    import_silver_judgments as _import_silver_judgments,
 )
 from curation.ground_truth.silver_judge import (
     JUDGMENT_SCHEMA,
@@ -156,8 +158,18 @@ def exported(root: Path, items: list[dict[str, Any]] | None = None, batch_size: 
 
 def judge(store: Storage, root: Path, providers: dict[str, dict[str, Any]], **kw: Any) -> Any:
     return run_silver_judge(
-        store, silver_agents(root, providers), RUN, project_root=project(root), now=lambda: FIXED, **kw
+        store,
+        silver_agents(root, providers),
+        RUN,
+        project_root=project(root),
+        families={},
+        now=lambda: FIXED,
+        **kw,
     )
+
+
+def import_silver_judgments(store: Storage, run_id: str, items: Any) -> Any:
+    return _import_silver_judgments(store, run_id, items, {})
 
 
 def rows_of(store: Storage, n: int, who: str) -> list[dict[str, Any]]:
@@ -208,7 +220,7 @@ def test_the_question_names_the_fields_and_options_but_never_the_teachers_answer
     store, log, dump = exported(root), root / "calls.log", root / "dump"
     judge(store, root, {"A": provider("A", "ok", log, dump=dump)})
     batch = json.loads((root / "dump-1").read_text(encoding="utf-8"))
-    assert set(batch) == {"batch_id", "sheet_image", "items"}
+    assert set(batch) == {"batch_id", "binding", "sheet_image", "items"}
     first = batch["items"][0]
     assert set(first) == {"sheet_index", "fields"}
     assert [f["field"] for f in first["fields"]] == ["blur", "watermark"]
@@ -343,6 +355,7 @@ def test_one_judge_makes_labels_with_provenance_and_the_import_is_idempotent(roo
     assert row["judges"][0] == {
         "agent": "A",
         "model": "model-A",
+        "family": "model-A",
         "effort": "low",
         "prompt_id": "silver_review_v0",
         "prompt_hash": hashlib.sha256((REPO / "prompts" / "silver_review_v0.md").read_bytes()).hexdigest(),
@@ -459,7 +472,14 @@ def test_a_file_with_other_columns_is_refused(root: Path) -> None:
 def labels_by(model: str) -> Any:
     from curation.ground_truth.silver_agent_labels import AgentLabels
 
-    judge_row = {"agent": "a", "model": model, "effort": None, "prompt_id": "p", "prompt_hash": "h"}
+    judge_row = {
+        "agent": "a",
+        "model": model,
+        "family": model,
+        "effort": None,
+        "prompt_id": "p",
+        "prompt_hash": "h",
+    }
     return AgentLabels(RUN, [{"judges": [judge_row]}], [], {})
 
 
@@ -468,7 +488,7 @@ def test_a_judge_of_a_scorers_family_is_refused_and_another_family_passes() -> N
         {"judges": labels_by("sonnet").labels[0]["judges"]}
     ]
     with pytest.raises(SameFamilyError, match="R-007"):
-        agent_for_scorer(labels_by("sonnet"), ["scorer-model"], {"sonnet": "fam", "scorer-model": "fam"})
+        agent_for_scorer(labels_by("sonnet"), ["scorer-model"], {"scorer-model": "sonnet"})
     with pytest.raises(SameFamilyError):
         agent_for_scorer(labels_by("same"), ["same"], {})
 
@@ -482,6 +502,92 @@ def test_the_answer_schema_options_are_the_teacher_schemas() -> None:
     assert set(answer["field"]["enum"]) == {name for name, _, _ in FIELD_SPECS if name != "concept"}
     union = {v for name, options, _ in FIELD_SPECS if name != "concept" for v in options}
     assert set(answer["value"]["enum"]) == union | {UNSURE}
+
+
+def test_fresh_export_judge_seal_import_and_fit_join(root: Path) -> None:
+    from curation.fit.soft_inputs import join_soft_data
+    from curation.ground_truth.judgment_seal import seal_key
+
+    store = exported(root)
+    judge(store, root, {"A": provider("A", "ok", root / "calls.log")})
+    key = f"{PREFIX}/silver-verdicts-1-{agent_key('A')}.parquet"
+    assert store.backend.read(seal_key(key))
+    import_silver_judgments(store, RUN, ITEMS)
+    labels = agent_for_scorer(read_agent_labels(store, RUN), ["other-scorer"], {})
+    files = [
+        {"source_id": "s1", "relative_path": f"f/{i}.jpg", "content_id": str(i), "status": "ok"}
+        for i in range(3)
+    ]
+    joined = join_soft_data([], ITEMS, files, {}, {}, labels)
+    assert joined.counts["agent_labels"] == 4
+    assert next(dict(i.labels) for i in joined.images if i.content_id == "0")["blur"] == "none"
+
+
+def test_changed_sheet_and_verdict_are_refused_even_on_resume(root: Path) -> None:
+    from curation.ground_truth.silver_review import _put
+
+    store = exported(root)
+    judge(store, root, {"A": provider("A", "ok", root / "calls.log")})
+    import_silver_judgments(store, RUN, ITEMS)
+    tamper(store, 1, "A", lambda rows: [{**rows[0], "value": "mild"}, *rows[1:]])
+    with pytest.raises(SilverError, match="judgment rows differ"):
+        import_silver_judgments(store, RUN, ITEMS)
+    sheet = read_parquet(store, f"{PREFIX}/silver-1.parquet").to_pylist()[0]["sheet_file"]
+    _put(store, sheet, b"changed")
+    with pytest.raises(SilverError, match="sheet bytes differ"):
+        import_silver_judgments(store, RUN, ITEMS)
+
+
+def test_missing_seal_and_missing_stored_family_are_refused(root: Path) -> None:
+    from curation.ground_truth.judgment_seal import seal_key
+    from curation.ground_truth.silver_review import _put
+
+    store = exported(root)
+    judge(store, root, {"A": provider("A", "ok", root / "calls.log")})
+    key = f"{PREFIX}/silver-verdicts-1-{agent_key('A')}.parquet"
+    _put(store, seal_key(key), b"{}")
+    with pytest.raises(SilverError, match="seal file is not"):
+        import_silver_judgments(store, RUN, ITEMS)
+    labels = labels_by("model")
+    del labels.labels[0]["judges"][0]["family"]
+    with pytest.raises(SilverError, match="no stored family"):
+        agent_for_scorer(labels, ["other"], {})
+
+
+def test_silver_judge_stores_profile_family_and_refuses_changed_mapping(root: Path) -> None:
+    store = exported(root)
+    family = {"model-A": "family-A"}
+    run_silver_judge(
+        store,
+        silver_agents(root, {"A": provider("A", "ok", root / "calls.log")}),
+        RUN,
+        project_root=project(root),
+        families=family,
+        now=lambda: FIXED,
+    )
+    assert {row["family"] for row in rows_of(store, 1, "A")} == {"family-A"}
+    _import_silver_judgments(store, RUN, ITEMS, family)
+    assert read_agent_labels(store, RUN).labels[0]["judges"][0]["family"] == "family-A"
+    with pytest.raises(SilverError, match="family differs from profile"):
+        _import_silver_judgments(store, RUN, ITEMS, {"model-A": "different"})
+
+
+def test_sheet_identity_refuses_mixed_and_missing_evidence() -> None:
+    from hypothesis import given
+    from hypothesis import strategies as st
+
+    from curation.ground_truth.silver_judge import sheet_identity
+
+    @given(st.text(min_size=1), st.text(min_size=1), st.text(min_size=1))
+    def check(key: str, digest: str, other: str) -> None:
+        row = {"sheet_file": key, "sheet_sha256": digest}
+        assert sheet_identity([row, row]) == (key, digest)
+        with pytest.raises(SilverError):
+            sheet_identity([row, {"sheet_file": key, "sheet_sha256": digest + other}])
+        with pytest.raises(SilverError):
+            sheet_identity([{"sheet_file": key}])
+
+    check()
 
 
 def test_the_table_schemas_are_the_contracts() -> None:

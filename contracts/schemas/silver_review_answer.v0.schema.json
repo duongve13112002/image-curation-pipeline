@@ -5,9 +5,10 @@
   "$comment": "One object per sheet batch: one judgment per sheet_index, one answer per field listed for that item. A value is one option of the field in teacher_label.v0 or 'unsure'. The per-field options are checked by the code against src/curation/ground_truth/silver_prompt.py; a test compares this file with it.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["batch_id", "judgments"],
+  "required": ["batch_id", "binding", "judgments"],
   "properties": {
     "batch_id": {"type": "string", "minLength": 1},
+    "binding": {"type": "string", "minLength": 16, "maxLength": 16},
     "judgments": {
       "type": "array",
       "minItems": 1,

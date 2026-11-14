@@ -21,7 +21,7 @@ import json
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -37,6 +37,7 @@ from curation.review.run import (
     OUTPUT_TRUNCATED,
     ReviewRunError,
     RunReport,
+    SheetChanged,
     _Batch,
     _now,
     _Runner,
@@ -44,8 +45,11 @@ from curation.review.run import (
 )
 from curation.storage import Storage
 
+from .errors import SilverError
+from .judgment_seal import binding_of, make_seal, seal_key, sheet_digest
+from .silver import family_of
 from .silver_prompt import FIELD_SPECS, OPTIONS, SILVER_FIELDS
-from .silver_review import SILVER_BATCH_FILE
+from .silver_review import SILVER_BATCH_FILE, _put
 
 SILVER_VERDICT_FILE = re.compile(
     r"silver-verdicts-([0-9]+)-([0-9a-f]{16})\.parquet"
@@ -74,6 +78,7 @@ JUDGMENT_SCHEMA = pa.schema(
             "agent", _S, nullable=False
         ),  # the judge, verbatim from `review.agents.providers.<name>.agent`
         pa.field("model", _S, nullable=False),
+        pa.field("family", _S, nullable=False),
         pa.field("effort", _S),
         pa.field("prompt_id", _S, nullable=False),
         pa.field("prompt_hash", _S, nullable=False),  # SHA-256 of the prompt file
@@ -89,6 +94,32 @@ JUDGMENT_SCHEMA = pa.schema(
 def agent_key(agent: str) -> str:
     """The name part of the verdict file of a judge: a hash of its `agent` string, so any agent text is a safe file name."""
     return hashlib.sha256(agent.encode("utf-8")).hexdigest()[:AGENT_KEY_CHARS]
+
+
+def sheet_identity(rows: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    identities = {(r.get("sheet_file"), r.get("sheet_sha256")) for r in rows}
+    if len(identities) != 1:
+        raise SilverError("silver batch must name exactly one sheet and hash")
+    key, digest = next(iter(identities))
+    if not isinstance(key, str) or not key or not isinstance(digest, str) or not digest:
+        raise SilverError("silver batch has no sheet hash: export a new run")
+    return key, digest
+
+
+def questions_of(rows: Sequence[Mapping[str, Any]]) -> list[list[Any]]:
+    return [
+        [
+            r["sheet_index"],
+            r["source_id"],
+            r["relative_path"],
+            [[d["field"], QUESTIONS[d["field"]], list(OPTIONS[d["field"]])] for d in r["disagreements"]],
+        ]
+        for r in sorted(rows, key=lambda r: r["sheet_index"])
+    ]
+
+
+def judge_identity(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: row[k] for k in ("agent", "model", "family", "effort", "prompt_id")}
 
 
 def judgment_files(store: Storage, prefix: str) -> dict[int, dict[str, str]]:
@@ -122,6 +153,8 @@ def judgment_rows(
     prompt_id: str,
     prompt_hash: str,
     judged_at: datetime,
+    family: str,
+    binding: str,
 ) -> list[dict[str, Any]]:
     """The `JUDGMENT_SCHEMA` rows of a schema-valid answer: one per (image, listed field). The answer names numbers and
     fields; the image comes from the batch row, the identity columns from the profile and the clock. The answer must cover
@@ -132,6 +165,8 @@ def judgment_rows(
         raise AnswerError(
             "answer_mismatch", f"batch_id {answer['batch_id']!r} is not the batch's {batch_id!r}"
         )
+    if answer["binding"] != binding:
+        raise AnswerError("answer_mismatch", "the answer binding does not match this batch")
     given: dict[int, list[Mapping[str, Any]]] = {}
     for j in answer["judgments"]:
         n = j["sheet_index"]
@@ -177,6 +212,7 @@ def judgment_rows(
                     "value": value,
                     "agent": provider.agent,
                     "model": provider.model,
+                    "family": family,
                     "effort": provider.effort,
                     "prompt_id": prompt_id,
                     "prompt_hash": prompt_hash,
@@ -195,6 +231,26 @@ class _SilverRunner(_Runner):
 
     dispatch_dir = DISPATCH_SILVER
     batch_file = SILVER_BATCH_FILE
+
+    def __init__(self, *args: Any, families: Mapping[str, str], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.families = dict(families)
+
+    def _binding(self, batch: _Batch) -> tuple[str, list[list[Any]]]:
+        rows = batch.table.to_pylist()
+        sheet, digest = sheet_identity(rows)
+        questions = questions_of(rows)
+        return binding_of(self.run_id, str(rows[0]["batch_id"]), sheet, digest, questions), questions
+
+    def _sheet_bytes(self, batch: _Batch, sheet_key: str) -> bytes:
+        try:
+            _, want = sheet_identity(batch.table.to_pylist())
+        except SilverError as exc:
+            raise SheetChanged(str(exc)) from exc
+        data = super()._sheet_bytes(batch, sheet_key)
+        if sheet_digest(data) != want:
+            raise SheetChanged(f"{sheet_key}: sheet bytes differ from export")
+        return data
 
     def _tag(self, p: ProviderSettings) -> str:
         return agent_key(p.agent)
@@ -226,6 +282,7 @@ class _SilverRunner(_Runner):
         ]
         body = {
             "batch_id": str(batch.table["batch_id"][0].as_py()),
+            "binding": self._binding(batch)[0],
             "sheet_image": sheet.as_posix(),
             "items": items,
         }
@@ -243,6 +300,7 @@ class _SilverRunner(_Runner):
             return "nonzero_exit", f"exit code {result.returncode}"
         if result.stdout_truncated:
             return OUTPUT_TRUNCATED, f"standard output is longer than {self.ags.max_capture_bytes} bytes"
+        binding, questions = self._binding(batch)
         try:
             answer = pick(result.stdout, p.answer_key, self.validator)
             rows = judgment_rows(
@@ -252,13 +310,31 @@ class _SilverRunner(_Runner):
                 prompt_id=self.ags.prompt_id,
                 prompt_hash=self.prompt_sha,
                 judged_at=self.now(),
+                family=family_of(p.model, self.families),
+                binding=binding,
             )
         except AnswerError as exc:
             return exc.code, str(exc)[:300]
         key = f"{self.prefix}/silver-verdicts-{batch.number}-{agent_key(p.agent)}.parquet"
-        _put_table(
-            self.store, key, pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
-        )  # written last: it answers
+        table = pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
+        batch_rows = batch.table.to_pylist()
+        sheet_file, sheet_sha256 = sheet_identity(batch_rows)
+        _put(
+            self.store,
+            seal_key(key),
+            make_seal(
+                run_id=self.run_id,
+                batch_id=str(batch_rows[0]["batch_id"]),
+                sheet_file=sheet_file,
+                sheet_sha256=sheet_sha256,
+                questions=questions,
+                judge=judge_identity(rows[0]),
+                prompt_hash=self.prompt_sha,
+                answer=answer,
+                rows=table.to_pylist(),
+            ),
+        )
+        _put_table(self.store, key, table)
         return ANSWERED, ""
 
 
@@ -268,12 +344,15 @@ def run_silver_judge(
     run_id: str,
     *,
     project_root: Path,
+    families: Mapping[str, str],
     now: Any = None,
     cancel: threading.Event | None = None,
 ) -> RunReport:
     """Give every silver sheet of the run to each judge that may judge it and has not (T-013c runner). `ags` must be the
     silver settings (`AgentSettings.from_config(config, root, silver=True)`). `cancel` stops every running child."""
-    runner = _SilverRunner(store, ags, run_id, project_root, now or _now, cancel or threading.Event())
+    runner = _SilverRunner(
+        store, ags, run_id, project_root, now or _now, cancel or threading.Event(), families=families
+    )
     runner.resolve_executables()
     runner.load()
     runner.dispatch()
