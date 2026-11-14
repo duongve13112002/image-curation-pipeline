@@ -1,3 +1,9 @@
 # Archive
 
-Closed history is archived here verbatim (CLAUDE.md section 9). Empty at seeding: the sibling project's archives were not copied, so links in the copied policy files that point into `tasks/archive/` are dead (listed in the rebinding inventory).
+Closed history is archived here verbatim (AGENTS.md section 9). The sibling project's archives were not copied, so links in the copied policy files that point into `tasks/archive/` and name a missing file are dead (listed in the rebinding inventory).
+
+- `status-2026-11-11-first-wave.md`, `status-2026-11-11-second-wave.md`, `status-2026-11-12-third-wave.md`: closed STATUS blocks.
+- `status-2026-11-15-fourth-wave.md`: closed STATUS blocks and state lines (T-DOCBUD), with their original line numbers.
+- `DECISIONS_INDEX-2026-11-15.md`: full rows 1-190 of the decisions index (the live rows are condensed).
+- `LESSONS_LEARNED-2026-11-15.md`: Symptom and Root cause narrative of the older lessons (the live file keeps title and Prevention).
+- `seed-2026-11-09/`, `T-001-rebinding.md`: seed text and the rebinding record.
