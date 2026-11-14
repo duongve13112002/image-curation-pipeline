@@ -4,6 +4,7 @@ refusal of dev-fitted values in a production profile. Each key has a non-default
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -12,10 +13,14 @@ from curation.fit.overlay import MARKER
 from curation.profile import ProfileError, load_profile, thaw
 
 EVIDENCE = "evidence/fit/r1/fit_evidence.md"
-REPO = Path(__file__).resolve().parents[2]
 
 
 def put(configs: Path, name: str, text: str) -> str:
+    if re.search(r"(?m)^fitted\s*:", text):
+        region = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8").split(MARKER, 1)[1]
+        assert not region.strip(), (
+            "a test that declares a `fitted` block must use the `unfitted` fixture, not `configs`"
+        )
     (configs / name).write_text(text, encoding="utf-8")
     return f"configs/{name}"
 
@@ -26,11 +31,6 @@ def local(
     # A child that writes its own `fitted` block merges with the block it inherits (maps merge by key, lists are replaced):
     # on a live file after real fits it would inherit `records` that its own `evidence` and `keys` no longer match. A test
     # that declares a block therefore owns the whole region: it takes the `unfitted` fixture (T-FITREC-TESTS).
-    if "fitted:" in body:
-        region = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8").split(MARKER, 1)[1]
-        assert not region.strip(), (
-            "a test that declares a `fitted` block must use the `unfitted` fixture, not `configs`"
-        )
     return put(configs, name, f"schema_version: 1\nextends: {parent}\n{body}")
 
 
@@ -70,7 +70,7 @@ def test_the_main_example_keeps_the_design_sentinels_and_the_dev_fitted_file_set
         main_cfg.get("fit.dup_merge_precision_min") == 0.99
         and main_cfg.get("fit.confirm") == "point_estimate"
     )
-    fitted = load(project, "configs/curation.dev.fitted.yaml")
+    fitted = load(project, "configs/curation.dev.fitted.yaml")  # `configs`: header only, no generated region
     assert fitted["ground_truth"]["min_items_per_class"] == 30 and fitted["fit"]["min_folders_per_class"] == 8
     assert fitted["purpose"] == "smoke" and fitted["status"] == "ready"
     text = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8")
@@ -87,14 +87,20 @@ def test_the_main_example_keeps_the_design_sentinels_and_the_dev_fitted_file_set
     assert {k: main_cfg.get(f"fit.precision_min.{k}") for k in production} == production
     assert fitted["fit"]["precision_min"] == dict.fromkeys(production, 0.99)
     assert "fitted:" not in text.split(MARKER, 1)[0]  # the hand-written header never claims provenance
-    for rel in fitted.get("fitted", {}).get(
-        "evidence", []
-    ):  # once a fit ran, its evidence is committed (R-004)
-        assert (REPO / rel).is_file(), f"{rel} is cited by the overlay but is not in the repository"
     dev = load(project, "configs/curation.dev.example.yaml")
     assert (
         dev["fit"]["report_root"] == "runs/fit" and dev["fit"]["evidence_root"] == "evidence/fit"
     )  # inherited
+
+
+def test_the_committed_dev_fitted_file_loads_and_cites_evidence_that_exists(
+    project: Path, live_configs: Path
+) -> None:
+    """The one test that reads the live generated region (T-FLAKE-FIT): the file as it stands in the working tree loads, and
+    once a fit ran its evidence is committed (R-004). It fails, rightly, while a fit is rewriting this tree."""
+    fitted = load(project, "configs/curation.dev.fitted.yaml")
+    for rel in fitted.get("fitted", {}).get("evidence", []):
+        assert (project / rel).is_file(), f"{rel} is cited by the overlay but is not in the repository"
 
 
 # ---- fit.* keys: override and refusal ------------------------------------------------------------------------------------

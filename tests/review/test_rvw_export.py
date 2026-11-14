@@ -317,6 +317,33 @@ def test_a_folder_item_without_a_route_lists_its_own_folder_concept_free_style_a
     assert report.no_folder_concept == 1 and len(report.warnings) == 1  # the free-style item is not counted
 
 
+def test_the_own_folder_concept_of_a_nested_folder_is_the_whole_folder_path_not_a_segment(root: Path) -> None:
+    """`files.folder` is the path up to the last `/`: `pets/dogs/9.jpg` belongs to the concept `pets/dogs`, not to `pets`
+    (the first segment, which is a concept of its own here) and not to a deeper folder that has no concept row."""
+    from s8_helpers import file_row
+
+    store, w = open_store(root), world()
+    w.keywords |= {("a", 3): ("Hound",), ("a", 4): ("Pet",)}
+    w.folders |= {("a", 3): ("pets/dogs", None), ("a", 4): ("pets", None)}
+    w.data["s1"].files += [
+        file_row("a", "pets/dogs/9.jpg", None, status="unprocessed"),
+        file_row("a", "pets/9.jpg", None, status="unprocessed"),
+        file_row("a", "pets/dogs/deep/9.jpg", None, status="unprocessed"),
+    ]
+    run_decisions(store, D, w, run_id="r1")
+    report = export_review(store, D, rs(review__contact_sheet__grid=[1, 6], review__batch_size=6), w, "run-a")
+    rows = {r["occurrence_id"]["relative_path"]: r for r in batch_rows(store, 1)}
+    nested = rows["pets/dogs/9.jpg"]["concepts"]
+    assert [(c["concept_ordinal"], c["folder"], c["keywords"], c["role"]) for c in nested] == [
+        (3, "pets/dogs", ["Hound"], "own")
+    ]
+    assert [c["concept_ordinal"] for c in rows["pets/9.jpg"]["concepts"]] == [4]
+    assert (
+        rows["pets/dogs/deep/9.jpg"]["concepts"] == []
+    )  # no ancestor folder stands in for a missing concept row
+    assert report.no_folder_concept == 1
+
+
 def test_an_ok_file_whose_thumbnail_is_missing_is_still_a_stale_decode_table(root: Path) -> None:
     store, w = ready(root)
     del w.data["s1"].features["c4"]  # `dogs/2.jpg` is `ok`: its features row must exist

@@ -17,7 +17,6 @@ from test_fit_run import fitted_results
 from curation.fit import FitError
 from curation.fit.overlay import MARKER, check_overlay, fit_written_sections
 
-REPO = Path(__file__).resolve().parents[2]
 PARENT = "curation.dev.example.yaml"
 
 
@@ -32,12 +31,17 @@ def test_the_sections_come_from_the_sentinels_and_cover_every_family_a_fit_write
     assert {k.split(".")[0] for k in written} <= sections
 
 
-def test_every_committed_fitted_file_has_a_header_outside_those_sections(project: Path) -> None:
-    files = [p for p in sorted((REPO / "configs").glob("*.yaml")) if MARKER in p.read_text(encoding="utf-8")]
+def test_every_committed_fitted_file_has_a_header_outside_those_sections(
+    project: Path, configs: Path
+) -> None:
+    # the copy under `project` (header only): the check never reads a tree a fit may be rewriting
+    files = [p for p in sorted(configs.glob("*.yaml")) if MARKER in p.read_text(encoding="utf-8")]
     assert files, "the dev fitted file carries the marker"
     for path in files:
         header = yaml.safe_load(path.read_text(encoding="utf-8").split(MARKER, 1)[0]) or {}
-        assert not set(header) & fit_written_sections(path, REPO), f"{path.name}: move the key to its parent"
+        assert not set(header) & fit_written_sections(path, project), (
+            f"{path.name}: move the key to its parent"
+        )
 
 
 def test_a_header_key_under_any_written_section_is_refused_naming_the_key_and_the_parent(

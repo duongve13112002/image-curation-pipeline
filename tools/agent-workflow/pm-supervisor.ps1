@@ -10,7 +10,8 @@
 # CLI workers (tools/agent-workflow/cli_worker.py) are watched too, through `cli_worker.py status --json`, with the
 # project .venv interpreter (-Python overrides it). Events: dead_launcher (busy, launcher process gone), stalled (busy,
 # log idle for -CliStallMinutes; 0 disables), finished (was busy, now idle or error). Their registry needs no agents.json entry.
-param([int]$MaxMinutes = 45, [int]$PollSeconds = 60, [int]$StallMinutes = 30, [int]$CliStallMinutes = 60, [switch]$ExitOnEvent, [string]$Companion = $env:CODEX_COMPANION, [string]$Python = '', [string]$HeartbeatFile = 'pm-supervisor.json')
+# -StatusTimeoutSeconds bounds each status call (child exit AND end of both streams); past it: a *_timeout event.
+param([int]$MaxMinutes = 45, [int]$PollSeconds = 60, [int]$StallMinutes = 30, [int]$CliStallMinutes = 60, [switch]$ExitOnEvent, [string]$Companion = $env:CODEX_COMPANION, [string]$Python = '', [string]$HeartbeatFile = 'pm-supervisor.json', [ValidateRange(1, 3600)][int]$StatusTimeoutSeconds = 45)
 $script:events = 0
 $ErrorActionPreference = 'Continue'
 # Project root = two levels above this script (tools/agent-workflow/).
@@ -98,7 +99,7 @@ function Get-CodexStatus($job) {
     # Bounded call: a hung `node status` must surface as an event, never block the loop.
     if (-not $companion) { return @{ state = 'status_unavailable' } }
     $out = Join-Path $state "status-$($job.id).out"
-    $r = Invoke-Bounded 'node' @($companion, 'status', $job.id, '--cwd', $job.cwd) $out 45000
+    $r = Invoke-Bounded 'node' @($companion, 'status', $job.id, '--cwd', $job.cwd) $out ($StatusTimeoutSeconds * 1000)
     if ($r.error) { return @{ state = 'status_unavailable' } }
     if ($r.timed_out) { return @{ state = 'status_timeout' } }
     $text = $r.text
@@ -114,7 +115,7 @@ function Get-CliRows {
     # Bounded call: a hung status command must surface as an event, never block the loop. Returns $null on failure.
     if (-not (Test-Path -LiteralPath $Python)) { EmitOnce "EVENT cli_watch_unavailable python not found: $Python"; return $null }
     $out = Join-Path $state 'cli-status.out'
-    $r = Invoke-Bounded $Python @('-B', "`"$cliWorker`"", 'status', '--all', '--json') $out 45000
+    $r = Invoke-Bounded $Python @('-B', "`"$cliWorker`"", 'status', '--all', '--json') $out ($StatusTimeoutSeconds * 1000)
     if ($r.error) { EmitOnce "EVENT cli_status_failed cannot start: $($r.error)"; return $null }
     if ($r.timed_out) { EmitOnce 'EVENT cli_status_timeout'; return $null }
     if ($r.exit -ne 0) { EmitOnce "EVENT cli_status_failed exit=$($r.exit)"; return $null }

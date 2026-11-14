@@ -9,10 +9,12 @@ content no key row names, is excluded and counted.
 
 - `dedup.near_dup`: among bounds inside the `start` envelope whose dev merge precision (both signals pass) reaches
   `fit.dup_merge_precision_min`, the one that merges the most true pairs; ties go to the tighter bounds.
-- `dedup.possible_dup_band`: bounds at least as loose as the fitted `near_dup` and inside the envelope, whose union with
-  the near region covers at least `decision.recall_target` of the true pairs on dev while the number of contents in a
-  possible pair that is not near stays within `decision.review_budget_fraction` of the dev contents; among those, the
-  loosest (most true pairs covered, then fewest contents to review).
+- `dedup.possible_dup_band`: bounds at least as loose as the fitted `near_dup` and inside the envelope, fitted under the
+  rule S5 applies (decision 191): a `possible` edge (one near signal passes) is flagged when the failing signal is also
+  close, its hash distance within the band's hamming bound AND its cosine at least the band's cosine bound, over every
+  stored pair of the split. The near edges plus the flagged `possible` edges cover at least `decision.recall_target` of
+  the true pairs on dev while the contents of the flagged edges stay within `decision.review_budget_fraction` of the
+  dev contents; among those, the most true pairs covered, then fewest contents to review, then the tightest.
 - `dedup.max_cluster_size` and `dedup.medoid_cosine_min` (T-022b): fitted from the legitimate groups, the contents that
   share a `near_dup_group` (groups of different `near_duplicates` scenarios that share a content are one group, as S4
   merges contents). The guard (`dedup/clusters.py:72-99`) runs only on a near-edge component larger than the cap, i.e.
@@ -39,6 +41,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+from curation.dedup.clusters import signal_masks
+from curation.flags.filters import in_band
 
 from .result import (
     DEV,
@@ -106,10 +111,7 @@ class _Arrays:
     b: list[str]
 
 
-def _arrays(pairs: Sequence[DupPair], split: str, h0: int, c0: float) -> _Arrays:
-    sel = [
-        p for p in pairs if p.split == split and p.dist <= h0 and p.cos >= c0
-    ]  # inside the search envelope
+def _pack(sel: Sequence[DupPair]) -> _Arrays:
     return _Arrays(
         np.asarray([p.dist for p in sel], dtype=np.int64),
         np.asarray([p.cos for p in sel], dtype=np.float64),
@@ -117,6 +119,16 @@ def _arrays(pairs: Sequence[DupPair], split: str, h0: int, c0: float) -> _Arrays
         [p.a for p in sel],
         [p.b for p in sel],
     )
+
+
+def _arrays(pairs: Sequence[DupPair], split: str, h0: int, c0: float) -> _Arrays:
+    """The pairs of a split inside the search envelope (both signals): the universe of the near-duplicate fit."""
+    return _pack([p for p in pairs if p.split == split and p.dist <= h0 and p.cos >= c0])
+
+
+def _all_arrays(pairs: Sequence[DupPair], split: str) -> _Arrays:
+    """Every stored pair of a split, one-channel pairs included: the universe S5 sees (the band fit)."""
+    return _pack([p for p in pairs if p.split == split])
 
 
 def _region(x: _Arrays, h: int, c: float) -> np.ndarray:
@@ -254,6 +266,32 @@ def _unlabelled(x: _Arrays, mask: np.ndarray, split: str, why: str) -> list[dict
 
 
 # ---- dedup.possible_dup_band --------------------------------------------------------------------------------------
+# What S5 applies (`flags/filters.py` `possible_dup_rows`, decision 191): a `possible` edge (exactly one near signal
+# passes) is flagged when the failing signal is also close: its hash distance is within `phash_hamming_max` AND its
+# cosine reaches `sscd_cosine_min`. The fit scores the universe S5 sees (every stored pair of the split, not only the
+# pairs inside the AND envelope) and counts an edge as flagged through the same `in_band`.
+BAND_NOTE = (
+    "The band is applied to `possible` edges by an AND of its two limits (S5, decision 191): the signal that failed "
+    "the near bounds must also be close. A true pair that passes neither near signal is no edge and no band reaches "
+    "it. The same-cluster skip of S5 is not modelled, so the review count is an upper bound (conservative, R-001)."
+)
+
+
+def _edges(x: _Arrays, near: tuple[int, float]) -> tuple[np.ndarray, np.ndarray]:
+    """(near, possible) edge masks of the stored pairs: the S4 edge rule (`dedup/clusters.py` `signal_masks`)."""
+    hash_ok, emb_ok = signal_masks(x.dist, x.cos, near[0], near[1])
+    return hash_ok & emb_ok, hash_ok ^ emb_ok
+
+
+def _flagged(x: _Arrays, possible: np.ndarray, band: tuple[int, float]) -> np.ndarray:
+    """The `possible` edges S5 flags at this band: the same `in_band` call as the stage."""
+    return in_band(possible, x.dist, x.cos, band[0], band[1])
+
+
+def _contents(x: _Arrays, mask: np.ndarray) -> set[str]:
+    return {v for i in np.flatnonzero(mask) for v in (x.a[i], x.b[i])}
+
+
 def _scan_band(
     x: _Arrays,
     near: tuple[int, float],
@@ -263,26 +301,34 @@ def _scan_band(
     settings: FitSettings,
 ) -> tuple[tuple[int, int, int, float] | None, int, int]:
     """(best feasible (true pairs covered, contents to review, hamming bound, cosine bound) or None, best coverage under
-    the review budget whatever the target, candidates scanned)."""
+    the review budget whatever the target, candidates scanned). Covered = the near edges plus the `possible` edges the
+    AND band flags (`in_band`); review = the contents of the flagged `possible` edges. Candidates are the load rule's
+    region: hamming bounds from the near bound to the envelope, cosine bounds from the near bound down to the
+    envelope. For each hamming bound the `possible` edges within it are swept in descending cosine, so every cosine
+    bound costs one pass."""
     h_n, c_n = near
     h0, c0 = start
     budget = settings.review_budget_fraction
+    near_mask, possible = _edges(x, near)
+    base_tp = int(np.count_nonzero(near_mask & x.pos))
     best: tuple[int, int, int, float] | None = None
     best_under_budget, scanned = 0, 0
-    bounds = sorted({int(v) for v in x.dist if h_n <= v <= h0} | {h_n})
+    bounds = sorted({int(v) for v in x.dist[possible] if h_n <= v <= h0} | {h_n})
     for h_b in bounds:
-        idx = np.flatnonzero(x.dist <= h_b)
-        order = idx[np.argsort(-x.cos[idx], kind="stable")]
-        tp = 0
-        review: set[str] = set()
-        for pos_in_order, i in enumerate(order):
-            tp += int(x.pos[i])
-            if not (x.dist[i] <= h_n and x.cos[i] >= c_n):  # a pair that is not near is a possible duplicate
+        within = in_band(
+            possible, x.dist, x.cos, h_b, c0
+        )  # the edges any band with this hamming bound can reach
+        reach = np.flatnonzero(within)
+        reach = reach[np.argsort(-x.cos[reach], kind="stable")]
+        tp, review = base_tp, set[str]()
+        cuts = sorted({float(x.cos[i]) for i in reach if x.cos[i] < c_n}, reverse=True)
+        k = 0
+        for c_b in [c_n, *cuts]:  # the cosine limit loosens from the near bound down to the envelope
+            while k < len(reach) and x.cos[reach[k]] >= c_b:
+                i = reach[k]
+                tp += int(x.pos[i])
                 review.update((x.a[i], x.b[i]))
-            last = pos_in_order + 1 == len(order) or x.cos[order[pos_in_order + 1]] != x.cos[i]
-            c_b = float(x.cos[i])
-            if not last or c_b > c_n or c_b < c0:
-                continue
+                k += 1
             scanned += 1
             share = len(review) / n_contents if n_contents else 0.0
             if share > budget + EPS:
@@ -310,28 +356,30 @@ def fit_band(data: DupData, settings: FitSettings, near: FitResult, info: Mappin
         return not_run(BAND, reason, **base)
     h_n, c_n = int(near.values[KEY_NEAR_H]), float(near.values[KEY_NEAR_C])
     h0, c0 = settings.start_phash_hamming_max, settings.start_sscd_cosine_min
-    dev, test = _arrays(data.pairs, DEV, h0, c0), _arrays(data.pairs, TEST, h0, c0)
+    dev, test = _all_arrays(data.pairs, DEV), _all_arrays(data.pairs, TEST)
     p_dev, p_test = data.positives.get(DEV, 0), data.positives.get(TEST, 0)
     best, under_budget, scanned = _scan_band(
         dev, (h_n, c_n), (h0, c0), data.contents.get(DEV, 0), p_dev, settings
     )
     if best is None:
+        d_near, d_possible = _edges(dev, (h_n, c_n))
+        no_edge = int(np.count_nonzero(~(d_near | d_possible) & dev.pos))
         return not_run(
             BAND,
             f"no bounds inside the envelope cover {settings.recall_target} of the {p_dev} true dev pairs within the "
             f"review budget {settings.review_budget_fraction} of {data.contents.get(DEV, 0)} dev contents "
-            f"(best coverage within the budget: {under_budget}/{p_dev}; {scanned} candidates)",
+            f"(best coverage within the budget: {under_budget}/{p_dev}; {scanned} candidates; {no_edge} true dev pairs "
+            "pass neither near signal, so they are no edge and no band can flag them)",
+            notes=(BAND_NOTE,),
             **base,
         )
     tp, review_n, h_b, c_b = best
     method, conf = settings.interval_method, settings.confidence
-    t_region = _region(test, h_b, c_b)
-    t_tp = int(np.count_nonzero(t_region & test.pos))
-    t_review = {
-        v
-        for i in np.flatnonzero(t_region & ~((test.dist <= h_n) & (test.cos >= c_n)))
-        for v in (test.a[i], test.b[i])
-    }
+    t_near, t_possible = _edges(test, (h_n, c_n))
+    t_flag = _flagged(test, t_possible, (h_b, c_b))
+    t_covered = t_near | t_flag
+    t_tp = int(np.count_nonzero(t_covered & test.pos))
+    t_review = _contents(test, t_flag)
     n_test_contents = data.contents.get(TEST, 0)
     t_share = len(t_review) / n_test_contents if n_test_contents else 0.0
     metrics = (
@@ -345,14 +393,21 @@ def fit_band(data: DupData, settings: FitSettings, near: FitResult, info: Mappin
         and t_share <= settings.review_budget_fraction + EPS
     )
     detail = (
-        f"phash_hamming_max {h_b}, sscd_cosine_min {c_b:.9g} (near: {h_n}, {c_n:.9g}): dev covers {tp}/{p_dev} "
-        f"true pairs and {review_n} contents to review; test covers {t_tp}/{p_test} and {len(t_review)} contents to review"
+        f"phash_hamming_max {h_b}, sscd_cosine_min {c_b:.9g} (near: {h_n}, {c_n:.9g}; S5 flags a possible edge inside "
+        f"both limits): dev covers {tp}/{p_dev} true pairs and {review_n} contents to review; test covers "
+        f"{t_tp}/{p_test} and {len(t_review)} contents to review"
     )
-    d_region = _region(dev, h_b, c_b)
-    sample = _unlabelled(dev, d_region, DEV, "band_unlabelled") + _unlabelled(
-        test, t_region, TEST, "band_unlabelled"
+    d_near, d_possible = _edges(dev, (h_n, c_n))
+    d_covered = d_near | _flagged(dev, d_possible, (h_b, c_b))
+    sample = _unlabelled(dev, d_covered, DEV, "band_unlabelled") + _unlabelled(
+        test, t_covered, TEST, "band_unlabelled"
     )
-    shared = {**base, "metrics": metrics, "tables": {"dedup_unlabelled_pairs": tuple(sample)}}
+    shared = {
+        **base,
+        "metrics": metrics,
+        "notes": (BAND_NOTE,),
+        "tables": {"dedup_unlabelled_pairs": tuple(sample)},
+    }
     if not confirmed:
         return FitResult(
             BAND,

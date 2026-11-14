@@ -664,7 +664,7 @@ def build_profile_spec() -> Obj:
                 start=obj(phash_hamming_max=integer(min=0), sscd_cosine_min=number(min=-1, max=1)),
             ),
             # S5 (T-012, PM decision pending user review): a `possible` edge of S4 raises `possible_dup` when its hash
-            # distance is within `phash_hamming_max` or its descriptor cosine is at least `sscd_cosine_min`; one
+            # distance is within `phash_hamming_max` AND its cosine is at least `sscd_cosine_min` (decision 191); one
             # experiment (A7) fits both, so the sentinel stands for the whole mapping. T-022a: the band is looser
             # than `near_dup` on both signals and inside its `start` envelope (rules.py `possible_dup_band_bounds`)
             possible_dup_band=Obj(

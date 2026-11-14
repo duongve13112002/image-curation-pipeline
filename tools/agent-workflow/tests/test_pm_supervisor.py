@@ -151,6 +151,39 @@ def test_one_poll_reads_the_status_output_only_after_the_stream_ended(tree: Path
     assert "cli_status" not in out, out
 
 
+# Labelled test double: the child exits at once, but a grandchild holds its stdout open for HOLD seconds and then ends
+# by itself, so the stream ends long after the exit (the PS 5.1 case of FU:21 row 3).
+HOLD = 12
+HELD_PIPE_DOUBLE = f"""
+import subprocess, sys
+code = "import time; time.sleep({HOLD})"
+subprocess.Popen([sys.executable, "-c", code], stdout=sys.stdout)
+"""
+
+
+def test_a_status_call_whose_stream_stays_open_past_the_bound_is_a_timeout_event(
+    tree: Path,
+) -> None:
+    """The bound covers the end of the streams, not only the child's exit; -StatusTimeoutSeconds sets it."""
+    (tree / "tools" / "agent-workflow" / "cli_worker.py").write_text(
+        HELD_PIPE_DOUBLE, encoding="utf-8"
+    )
+    began = time.monotonic()
+    # max 0: exactly one poll. A status fault goes through EmitOnce, which reports but does not end an -ExitOnEvent run.
+    out = finish(start(tree, "-StatusTimeoutSeconds", "2", max_minutes="0"))
+    assert "EVENT cli_status_timeout" in out and "HEARTBEAT" in out, out
+    # Ended by the 2 s bound, well before the grandchild released the pipe (startup cost included).
+    assert time.monotonic() - began < HOLD, out
+
+
+def test_the_status_bound_defaults_to_45_seconds_and_refuses_zero(tree: Path) -> None:
+    text = (TOOLS / "pm-supervisor.ps1").read_text(encoding="utf-8")
+    assert "[ValidateRange(1, 3600)][int]$StatusTimeoutSeconds = 45" in text
+    assert "45000" not in text  # both status calls use the parameter
+    out = finish(start(tree, "-StatusTimeoutSeconds", "0", max_minutes="0"))
+    assert "StatusTimeoutSeconds" in out and "HEARTBEAT" not in out, out
+
+
 def test_a_worker_that_was_busy_and_is_now_idle_is_reported_finished(tree: Path) -> None:
     write_registry(
         tree, {"w1": worker(status="busy", launcher_pid=os.getpid(), current_log="001.jsonl")}

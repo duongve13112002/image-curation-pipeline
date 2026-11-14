@@ -7,9 +7,11 @@ Two directories, both below the project root (R-004: the evidence is committed w
 - `<fit.report_root>/<run_id>/` (Git-ignored, bulky): one Parquet per experiment with its candidate curve
   (`curve_<name>.parquet`) and per exported table (`<table>.parquet`, for example the unlabelled pairs of the
   near-duplicate fits).
-All writes go to a temporary name and are renamed, so a killed run leaves no half-written report. Before writing, the
-files a run owns (`*.parquet`, `*.part` of the bulky directory, the two evidence names) are removed from a rerun's
-directory, so no stale table stays beside a report that no longer lists it.
+All writes go to a temporary name and are renamed, so a killed run leaves no half-written report. The record of a rerun is
+never deleted before the new one exists: the two evidence files are completed beside the old ones and then replaced, so a
+failure or a reader at any moment sees a whole record (T-FLAKE-FIT round 2). Leftover `*.part` files go before a write; a
+`*.parquet` of an earlier run of the id that this run no longer lists goes after the new tables are in place, so no stale
+table stays beside a report that does not list it.
 """
 
 from __future__ import annotations
@@ -50,15 +52,18 @@ OWNED_SUFFIXES = (".parquet", ".part")  # protocol-bound: what a run writes into
 
 
 def clear_owned(
-    directory: Path, names: Sequence[str] = (), suffixes: Sequence[str] = OWNED_SUFFIXES
+    directory: Path,
+    names: Sequence[str] = (),
+    suffixes: Sequence[str] = OWNED_SUFFIXES,
+    keep: Sequence[str] = (),
 ) -> list[str]:
     """Remove from `directory` (not recursively) the plain files a fit run owns: the given names and the given
-    suffixes. A link, a directory or any other file stays; nothing is followed."""
+    suffixes, except the names in `keep`. A link, a directory or any other file stays; nothing is followed."""
     removed: list[str] = []
     if not directory.is_dir():
         return removed
     for entry in sorted(directory.iterdir()):
-        if entry.is_symlink() or not entry.is_file():
+        if entry.is_symlink() or not entry.is_file() or entry.name in keep:
             continue
         if entry.name in names or entry.name.endswith(tuple(suffixes)):
             entry.unlink()
@@ -238,23 +243,22 @@ def write_report(
     """Write the evidence files into `directory` and the bulky tables into `bulk_directory`; returns the paths
     written (the markdown report first). `overlay` and `bulk` are the project-relative texts the report prints."""
     written: list[Path] = []
-    clear_owned(directory, names=(REPORT_MD, REPORT_JSON), suffixes=(".part",))
-    clear_owned(bulk_directory)
+    # only the leftovers of a crashed write go before the new files exist; the record of a rerun is never deleted, it is
+    # replaced (T-FLAKE-FIT round 2: a reader, a copy or a crash between a delete and the write saw no record)
+    clear_owned(directory, suffixes=(".part",))
+    clear_owned(bulk_directory, suffixes=(".part",))
+    directory.mkdir(parents=True, exist_ok=True)
     bulk_directory.mkdir(parents=True, exist_ok=True)
     md = directory / REPORT_MD
-    write_atomic(
-        md,
-        render_markdown(
-            results,
-            run_id=run_id,
-            config_hash=config_hash,
-            settings=settings,
-            info=info,
-            overlay=overlay,
-            bulk=bulk,
-        ).encode("utf-8"),
-    )
-    written.append(md)
+    md_bytes = render_markdown(
+        results,
+        run_id=run_id,
+        config_hash=config_hash,
+        settings=settings,
+        info=info,
+        overlay=overlay,
+        bulk=bulk,
+    ).encode("utf-8")
     adopted: dict[str, Any] = {}
     for r in results:
         if r.adopted:
@@ -276,8 +280,15 @@ def write_report(
         "results": [r.to_json() for r in results],
     }
     js = directory / REPORT_JSON
-    write_atomic(js, json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8"))
-    written.append(js)
+    js_bytes = json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
+    # both files are complete beside the old ones before either is replaced: a failure while rendering or writing leaves the
+    # old record whole; the record the loader reads (the JSON) is replaced last
+    parts = [(md, md_bytes), (js, js_bytes)]
+    for target, data in parts:
+        target.with_name(target.name + ".part").write_bytes(data)
+    for target, _ in parts:
+        os.replace(target.with_name(target.name + ".part"), target)
+    written.extend([md, js])
     for r in results:
         if r.curve:
             p = bulk_directory / f"curve_{r.name}.parquet"
@@ -291,4 +302,6 @@ def write_report(
         p = bulk_directory / f"{table}.parquet"
         _parquet(p, table_rows)
         written.append(p)
+    # a table of an earlier run of this id that this one no longer lists is stale: removed after the new ones are in place
+    clear_owned(bulk_directory, keep=[p.name for p in written])
     return written

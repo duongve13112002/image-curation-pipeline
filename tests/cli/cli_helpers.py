@@ -14,8 +14,6 @@ from curation.profile import load_profile  # noqa: E402
 from profile_helpers import READY_VALUES, set_path  # noqa: E402
 
 SOURCES = {"sources": [{"id": "crawl", "root": "in", "mode": "folder", "concept_csv": "auto"}]}
-# READY_VALUES are arbitrary values only the profile loader checks; these two are refused by S6 and S7's own settings
-STAGE_ACCEPTED = {"router.calibrator.kind": "logistic", "vlm.keyword_verification.form": "per_keyword_calls"}
 
 
 def write_child(root: Path, over: dict[str, Any], name: str = "run.yaml") -> Path:
@@ -38,4 +36,4 @@ def write_ready(root: Path, over: dict[str, Any] | None = None, name: str = "rea
     it), plus `over`. The real pins of the smoke profile and its examples stay as they are."""
     config = load_profile(write_child(root, {}, "_probe.yaml"), project_root=root)
     filled = {s.path: READY_VALUES[s.path] for s in config.sentinels if s.path in READY_VALUES}
-    return write_child(root, {**filled, **STAGE_ACCEPTED, **(over or {})}, name)
+    return write_child(root, {**filled, **(over or {})}, name)

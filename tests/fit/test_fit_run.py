@@ -7,6 +7,7 @@ report files, the overlay rewrite and the profile reload are real.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -312,10 +313,10 @@ def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(
     )  # header untouched
     assert loaded["filters"]["min_side"]["flag_below"] == 256
     assert loaded["dedup"]["near_dup"]["sscd_cosine_min"] == in_envelope(0.8)
-    assert loaded["dedup"]["possible_dup_band"] == {
-        "phash_hamming_max": 14,
-        "sscd_cosine_min": in_envelope(0.55),
-    }
+    # T-DUPBAND: this world's true pairs outside the near region pass neither near signal, so S5 can flag none of
+    # them and the band (fitted under S5's AND rule) cannot reach the recall target: not_run, the sentinel stays
+    assert "dedup.possible_dup_band" not in values
+    assert loaded["dedup"]["possible_dup_band"].name == "fit_from_audit"
     assert loaded["fitted"]["origin"] == "dev" and loaded["fitted"]["evidence"] == [
         "evidence/fit/r1/fit_evidence.md"
     ]
@@ -523,7 +524,8 @@ def test_an_interrupt_during_the_overlay_reload_restores_the_overlay_and_the_rec
 def test_a_report_that_fails_after_deleting_the_old_record_gets_the_old_record_back(
     project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # fix 1, R2: `write_report` removes the old record first; a later failure (labelled double: a locked file)
+    # fix 1, R2, kept as a safety net: `write_report` no longer deletes the record (T-FLAKE-FIT round 2), but a report that
+    # fails after it removed or replaced the old one (labelled double: a locked file) must still get the old record back
     overlay, directory, record = _first_run(project, unfitted, monkeypatch)
     overlay_before = overlay.read_bytes()
     _second_run_with_another_value(project, monkeypatch)
@@ -550,6 +552,111 @@ def test_a_report_that_fails_after_deleting_the_old_record_gets_the_old_record_b
     assert {n: (directory / n).read_bytes() for n in record} == record
     assert overlay.read_bytes() == overlay_before
     thaw(load_profile(overlay, project_root=project).values)
+
+
+def _watch_replaces(monkeypatch: pytest.MonkeyPatch, directory: Path, fail_on: str | None) -> list[str]:
+    """Spy on `os.replace` in the evidence module: at every replace of a record file the whole record must exist beside the
+    old one (a moment without it is what a reader or a copy of the tree must never see), and the replace of `fail_on`
+    raises (labelled double: the process dies between the write and the replace)."""
+    real = os.replace
+    seen: list[str] = []
+
+    def spy(src: Any, dst: Any) -> None:
+        name = Path(dst).name
+        if name in (REPORT_MD, REPORT_JSON):
+            assert all((directory / n).is_file() for n in (REPORT_MD, REPORT_JSON)), (
+                "a moment without the record"
+            )
+            if name == fail_on and "died" not in seen:
+                seen.append("died")  # once: the restore `run_fit` makes afterwards replaces the same file
+                raise OSError(f"labelled double: the process died before it replaced {name}")
+            seen.append(name)
+        real(src, dst)
+
+    monkeypatch.setattr(
+        os, "replace", spy
+    )  # the evidence module calls `os.replace`; the spy passes every other file on
+    return seen
+
+
+def _report_kwargs() -> dict[str, Any]:
+    return {
+        "run_id": "r1",
+        "config_hash": "h",
+        "settings": fit_settings(),
+        "info": INFO,
+        "overlay": "o",
+        "bulk": "runs/fit/r1",
+    }
+
+
+@pytest.mark.parametrize("fail_on", [REPORT_MD, REPORT_JSON])
+def test_a_crash_between_the_write_and_the_replace_leaves_the_old_record_loadable(
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch, fail_on: str
+) -> None:
+    overlay, directory, record = _first_run(project, unfitted, monkeypatch)
+    overlay_before = overlay.read_bytes()
+    _second_run_with_another_value(project, monkeypatch)
+    _watch_replaces(monkeypatch, directory, fail_on)
+    store = fit_open_store(project)
+    try:
+        with pytest.raises(OSError, match="died before"):
+            run_fit(
+                store,
+                OtherConfig(),
+                fit_settings(),
+                ["sc-b"],
+                project_root=project,
+                run_id="r1",
+                overlay=overlay,
+            )
+    finally:
+        store.close("run-6")
+    # run_fit puts the old record back whatever stage failed; the report alone never took it away
+    assert {n: (directory / n).read_bytes() for n in record} == record
+    assert overlay.read_bytes() == overlay_before
+    thaw(
+        load_profile(overlay, project_root=project).values
+    )  # the old overlay still loads against the old record
+
+
+@pytest.mark.parametrize("fail_on", [REPORT_MD, REPORT_JSON])
+def test_a_crashed_report_alone_leaves_the_json_the_loader_reads_whole(
+    project: Path, monkeypatch: pytest.MonkeyPatch, fail_on: str
+) -> None:
+    """`write_report` on its own (no run_fit to put anything back): the JSON stays the old one until its own replace, which
+    comes last; the markdown report is a whole file at every moment."""
+    results = fitted_results(project)
+    directory = report_dir(project, "evidence/fit", "r1")
+    bulk = report_dir(project, "runs/fit", "r1")
+    write_report(directory, bulk, results, **_report_kwargs())
+    old = {n: (directory / n).read_bytes() for n in (REPORT_MD, REPORT_JSON)}
+    _watch_replaces(monkeypatch, directory, fail_on)
+    only_tech = [r for r in results if r.name.startswith("technical")]
+    with pytest.raises(OSError, match="died before"):
+        write_report(directory, bulk, only_tech, **_report_kwargs())
+    assert (directory / REPORT_JSON).read_bytes() == old[REPORT_JSON]
+    if fail_on == REPORT_MD:
+        assert (directory / REPORT_MD).read_bytes() == old[REPORT_MD]  # nothing was replaced yet
+
+
+def test_a_completed_rerun_replaces_the_record_and_is_never_without_one(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = fitted_results(project)
+    directory = report_dir(project, "evidence/fit", "r1")
+    bulk = report_dir(project, "runs/fit", "r1")
+    write_report(directory, bulk, results, **_report_kwargs())
+    old = {n: (directory / n).read_bytes() for n in (REPORT_MD, REPORT_JSON)}
+    seen = _watch_replaces(monkeypatch, directory, None)
+    only_tech = [r for r in results if r.name.startswith("technical")]
+    write_report(directory, bulk, only_tech, **_report_kwargs())
+    assert seen == [REPORT_MD, REPORT_JSON]  # the JSON the loader reads is replaced last
+    assert {n: (directory / n).read_bytes() for n in old} != old
+    assert json.loads((directory / REPORT_JSON).read_text("utf-8"))["results"] == [
+        r.to_json() for r in only_tech
+    ]
+    assert not list(directory.glob("*.part"))
 
 
 def test_a_failed_first_run_keeps_its_report_as_evidence_of_the_failure(

@@ -147,6 +147,22 @@ def test_an_experiment_that_did_not_run_never_releases_a_key(project: Path, unfi
     assert merged.released == {} and MIN_SIDE in _bound(overlay)["r-1"]
 
 
+def _fail_the_reload_of(monkeypatch: pytest.MonkeyPatch, overlay: Path, error: BaseException) -> list[Path]:
+    """Make the reload `write_overlay` runs after its write fail; the planning loads (the parent) stay real. The returned
+    list records each reload, so a test sees that the failure came after the write and the restore ran."""
+    real = load_profile
+    reloads: list[Path] = []
+
+    def load(path: Path, **kwargs: Any) -> Any:
+        if Path(path) == overlay:
+            reloads.append(overlay)
+            raise error
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(fit_overlay, "load_profile", load)
+    return reloads
+
+
 def test_an_interrupted_write_restores_the_old_bytes(
     project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -154,12 +170,38 @@ def test_an_interrupted_write_restores_the_old_bytes(
     results = fitted_results(project)
     _fit(overlay, project, "r-1", _subset(results, "technical"), ["sc-a"])
     before = overlay.read_bytes()
-    monkeypatch.setattr(
-        fit_overlay, "load_profile", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
-    )
+    reloads = _fail_the_reload_of(monkeypatch, overlay, KeyboardInterrupt())
     with pytest.raises(KeyboardInterrupt):
         _fit(overlay, project, "r-2", _subset(results, "dedup"), ["sc-b"])
+    assert reloads == [overlay]  # the failure came after the write, so the restore ran
     assert overlay.read_bytes() == before
+
+
+def test_the_restore_never_shows_a_reader_an_empty_or_partial_overlay(
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-FLAKE-FIT: the overlay is only ever replaced whole (temp file plus `os.replace`), on the write and on the restore;
+    `path.write_bytes` truncates first, and a test copying the tree at that moment read an empty file."""
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    results = fitted_results(project)
+    _fit(overlay, project, "r-1", _subset(results, "technical"), ["sc-a"])
+    before = overlay.read_bytes()
+    opened: list[Path] = []
+    real = Path.write_bytes
+
+    def spy(self: Path, data: bytes) -> int:
+        opened.append(self)
+        return real(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", spy)
+    _fail_the_reload_of(monkeypatch, overlay, FitError("does not load"))
+    with pytest.raises(FitError, match="file restored"):
+        _fit(overlay, project, "r-2", _subset(results, "dedup"), ["sc-b"])
+    assert overlay.read_bytes() == before
+    assert (
+        overlay not in opened and len(opened) == 2
+    )  # the new bytes and the restore, both through the temp file
+    assert not overlay.with_name(overlay.name + ".part").exists()
 
 
 def test_a_missing_or_edited_record_is_refused_for_its_own_key_only(project: Path, unfitted: Path) -> None:

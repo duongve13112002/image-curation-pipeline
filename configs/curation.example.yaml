@@ -408,7 +408,7 @@ dedup:
     recall_probe: {queries: 256, seed: 0}   # sampled queries re-run exactly to measure the approximate recall; 0 queries = off (example values, not measured)
     max_resident_gb: deploy_required     # RAM for the fp16 descriptor matrix (1 GB per million); a larger corpus is refused
   near_dup: {phash_hamming_max: fit_from_audit, sscd_cosine_min: fit_from_audit, start: {phash_hamming_max: 16, sscd_cosine_min: 0.86}}   # `start` = N001 evidence AND the search envelope of S4; the fitted values (A7) must lie inside it
-  possible_dup_band: fit_from_audit      # read by S5 (the possible_dup flag), not by S4; fitted form {phash_hamming_max: <int>, sscd_cosine_min: <cosine in (-1, 1]>} with the distance below features.phash_bits: a `possible` edge is flagged when its hash distance is within the first or its cosine reaches the second
+  possible_dup_band: fit_from_audit      # read by S5 (the possible_dup flag), not by S4; fitted form {phash_hamming_max: <int>, sscd_cosine_min: <cosine in (-1, 1]>} with the distance below features.phash_bits: a `possible` edge is flagged when the signal that failed the near bounds is also close: its hash distance is within the first AND its cosine reaches the second
   possible_dup_action: flag              # flag | review, never reject (one signal only, R-001)
   max_cluster_size: fit_from_audit       # chaining guard: cap on distinct content ids of one near-edge component
   medoid_cosine_min: fit_from_audit      # chaining guard: members below this cosine to the approximate medoid are split off

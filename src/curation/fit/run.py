@@ -52,10 +52,11 @@ FORMAT_VERSION = (
 # History: soft.* 2 = exclusive watermark bands, per-split recall guards for every reject flag, NSFW label-share intervals
 # (T-022a piece 2 fix 1; the blur and compression fits share the per-split guard helper and its message).
 # dedup 2 = the two chaining-guard values are fitted from the legitimate groups (T-022b), no longer sentinels.
+# dedup 3 = the possible-duplicate band is fitted under S5's AND rule over every stored pair (T-DUPBAND, decision 191; rounds 1 and 2 are one uncommitted revision).
 RULE_REVISIONS: dict[str, int] = {
     "technical": 1,
     "health": 1,
-    "dedup": 2,
+    "dedup": 3,
     "soft.blur": 2,
     "soft.compression": 2,
     "soft.watermark": 2,
@@ -311,9 +312,9 @@ def run_fit(
     except BaseException:
         if written is not None:
             written.undo()
-        # the report deletes the old record before it writes the new one and the overlay restores itself on any
-        # failure, so here the old record goes back: an old overlay that cites this run id would disagree with a new
-        # or missing record and fail to load (review N2, fix 1). A record that did not exist before stays: it is the
+        # the report replaced the old record before the overlay write failed (the overlay restores itself), so here the old
+        # record goes back: an old overlay that cites this run id would disagree with a new record and fail to load
+        # (review N2, fix 1). A record that did not exist before stays: it is the
         # evidence of the fit that failed.
         for name, old in old_record.items():
             if old is not None:
