@@ -313,7 +313,7 @@ def test_the_overlay_keeps_its_header_and_carries_values_and_provenance(
     assert loaded["filters"]["min_side"]["flag_below"] == 256
     assert loaded["dedup"]["near_dup"]["sscd_cosine_min"] == in_envelope(0.8)
     # T-DUPBAND: this world's true pairs outside the near region pass neither near signal, so S5 can flag none of
-    # them and the band (fitted under S5's OR rule) cannot reach the recall target: not_run, the sentinel stays
+    # them and the band (fitted under S5's AND rule) cannot reach the recall target: not_run, the sentinel stays
     assert "dedup.possible_dup_band" not in values
     assert loaded["dedup"]["possible_dup_band"].name == "fit_from_audit"
     assert loaded["fitted"]["origin"] == "dev" and loaded["fitted"]["evidence"] == [
