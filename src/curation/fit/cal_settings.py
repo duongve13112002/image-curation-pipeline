@@ -13,6 +13,7 @@ from dataclasses import dataclass, fields
 from typing import Any
 
 from .intervals import METHODS
+from .pairs import CROSS_RULES
 from .settings import CONFIRM_RULES, _block, _get, _int, _number, _text_in
 
 NULLABLE = (
@@ -41,6 +42,7 @@ class CalSettings:
     features: tuple[str, ...]  # router.calibrator.features
     keyword_features: tuple[str, ...]  # router.calibrator.keyword_features
     top_k: int
+    keyword_cross_rows: str | None  # fit.keyword_labels.cross_concept_rows; read only for the router fit
     router_artifact: str
     vlm_artifact: str
     precision_target: float | None  # router.precision_target; read only for the router fit
@@ -99,6 +101,11 @@ class CalSettings:
             features=names("features", ("rank_fraction", "z", "margin", "proto_cos", "is_own")),
             keyword_features=names("keyword_features", ("rank_fraction", "z", "is_own")),
             top_k=_int(concepts, "concepts", "top_k", 1),
+            keyword_cross_rows=_text_in(
+                _block(fit, "fit", "keyword_labels"), "fit.keyword_labels", "cross_concept_rows", CROSS_RULES
+            )
+            if router
+            else None,
             router_artifact=_plain_name(calibrator, "router.calibrator", "artifact"),
             vlm_artifact=_plain_name(stage, "vlm.stage", "calibration_artifact"),
             precision_target=fraction(rtr, "router", "precision_target") if router else None,

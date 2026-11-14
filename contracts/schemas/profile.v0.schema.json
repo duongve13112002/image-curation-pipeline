@@ -1460,7 +1460,8 @@
         "cross_family_seed",
         "run",
         "agents",
-        "silver_judge"
+        "silver_judge",
+        "keyword_judge"
       ],
       "properties": {
         "batch_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_pilot"]}]},
@@ -1537,6 +1538,15 @@
           "additionalProperties": false,
           "required": ["prompt_id"],
           "properties": {"prompt_id": {"type": "string", "minLength": 1, "x-curation-kind": "filename"}}
+        },
+        "keyword_judge": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["prompt_id", "min_judges"],
+          "properties": {
+            "prompt_id": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+            "min_judges": {"type": "integer", "minimum": 1}
+          }
         }
       }
     },
@@ -1569,6 +1579,7 @@
         "precision_min",
         "calibration",
         "vlm_precision_min",
+        "keyword_labels",
         "positive_levels",
         "nsfw"
       ],
@@ -1648,6 +1659,12 @@
             "present": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["ask_user"]}]},
             "keyword": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["ask_user"]}]}
           }
+        },
+        "keyword_labels": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cross_concept_rows"],
+          "properties": {"cross_concept_rows": {"enum": ["keep", "drop"]}}
         },
         "positive_levels": {
           "type": "object",
@@ -1793,7 +1810,17 @@
     "ground_truth": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["gold_source", "output", "seed", "scenarios", "split", "intervals", "min_items_per_class", "silver"],
+      "required": [
+        "gold_source",
+        "output",
+        "seed",
+        "scenarios",
+        "split",
+        "intervals",
+        "min_items_per_class",
+        "silver",
+        "keyword_judging"
+      ],
       "properties": {
         "gold_source": {
           "type": "object",
@@ -2068,6 +2095,15 @@
               "propertyNames": {"pattern": "[A-Za-z0-9_][A-Za-z0-9_-]*"},
               "additionalProperties": {"type": "string", "minLength": 1}
             }
+          }
+        },
+        "keyword_judging": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_images_per_split", "max_images_per_folder"],
+          "properties": {
+            "max_images_per_split": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+            "max_images_per_folder": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
           }
         }
       }

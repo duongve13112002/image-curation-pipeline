@@ -134,6 +134,18 @@ def render_markdown(
                 f"{json.dumps(agent.get('excluded', {}), sort_keys=True)}; judges "
                 f"{json.dumps(agent.get('judges', []), sort_keys=True, ensure_ascii=False)}"
             )
+    kw = info.get("keyword_labels")
+    if isinstance(
+        kw, Mapping
+    ):  # T-022d: the explicit join of the agent keyword-visibility labels (decision 182)
+        out.append(
+            f"- Agent keyword labels joined (R-007) from keyword run `{kw.get('run_id')}`: {kw.get('labels')} labels "
+            f"{json.dumps(kw.get('labels_by_value', {}), sort_keys=True)}, excluded "
+            f"{json.dumps(kw.get('excluded', {}), sort_keys=True)}; at least {kw.get('min_judges')} judge(s) agreed on each; "
+            f"judges {json.dumps(kw.get('judges', []), sort_keys=True, ensure_ascii=False)}; import digest "
+            f"`{kw.get('input_digest')}`; keyword rows of other concepts: `{kw.get('cross_concept_rows')}`. On the "
+            "own-folder rows the agents labelled, the test ECE measures agreement with the agents, not with ground truth"
+        )
     emb = info.get("embedding_model")
     if isinstance(emb, Mapping):  # T-020b: the model the S3 scores (and the values fitted on them) belong to
         out.append(

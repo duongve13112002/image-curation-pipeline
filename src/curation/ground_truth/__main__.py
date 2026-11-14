@@ -10,7 +10,10 @@ every gold folder to a new Parquet pin file, for `ground_truth.split.pinned` onc
 
 `python -m curation.ground_truth silver-judge --profile P --project-root R --run-id SILVER_RUN [--plan-only]` and
 `silver-import` (T-022c): agent CLIs judge the silver disagreement sheets and their judgments become agent labels; see
-`silver_judge_cli.py`."""
+`silver_judge_cli.py`.
+
+`keyword-export|keyword-judge|keyword-import` (T-022d): the same for the keyword-visibility question of multi-keyword gold
+folders; see `keyword_judge_cli.py`."""
 
 from __future__ import annotations
 
@@ -72,7 +75,47 @@ def main(argv: list[str] | None = None) -> int:
             judge.add_argument(
                 "--plan-only", action="store_true", help="print the sheets and calls; start nothing"
             )
+    keyword_export = sub.add_parser(
+        "keyword-export",
+        help="pick the gold images of multi-keyword folders and write their keyword-visibility sheets (T-022d)",
+    )
+    keyword_export.add_argument("--profile", required=True, type=Path, help="profile file (extends allowed)")
+    keyword_export.add_argument("--project-root", required=True, type=Path)
+    keyword_export.add_argument("--run-id", required=True, help="one path component naming this keyword run")
+    keyword_export.add_argument(
+        "--scenario", action="append", required=True, help="a finished scenario id to ask about; repeatable"
+    )
+    keyword_export.add_argument(
+        "--plan-only", action="store_true", help="print the selection; write no sheet"
+    )
+    for name, text in (
+        (
+            "keyword-judge",
+            "give each keyword sheet to the agent CLIs of review.agents.providers (T-022d)",
+        ),
+        ("keyword-import", "turn the judgments of a keyword run into agent labels (T-022d)"),
+    ):
+        kj = sub.add_parser(name, help=text)
+        kj.add_argument("--profile", required=True, type=Path, help="profile file (extends allowed)")
+        kj.add_argument("--project-root", required=True, type=Path)
+        kj.add_argument("--run-id", required=True, help="the id of the exported keyword run")
+        if name == "keyword-judge":
+            kj.add_argument(
+                "--plan-only", action="store_true", help="print the sheets and calls; start nothing"
+            )
     args = parser.parse_args(argv)
+    if args.command == "keyword-export":
+        from .keyword_judge_cli import run_export_command
+
+        return run_export_command(args.profile, args.project_root, args.run_id, args.scenario, args.plan_only)
+    if args.command == "keyword-judge":
+        from .keyword_judge_cli import run_judge_command
+
+        return run_judge_command(args.profile, args.project_root, args.run_id, args.plan_only)
+    if args.command == "keyword-import":
+        from .keyword_judge_cli import run_import_command
+
+        return run_import_command(args.profile, args.project_root, args.run_id)
     if args.command == "pin-split":
         return _pin_split(args.profile, args.project_root.resolve(), args.out)
     if args.command == "silver":

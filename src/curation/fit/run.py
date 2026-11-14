@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from curation.ground_truth.build import listed_key
+from curation.ground_truth.keyword_agent_labels import read_keyword_labels
 from curation.ground_truth.silver import read_silver
 from curation.ground_truth.silver_agent_labels import read_agent_labels
 from curation.storage import Storage
@@ -143,13 +144,13 @@ def run_experiments(
         cal, cs = inputs.cal, cal_settings
         if cal.pairs is not None:
             pairs = cal.pairs
-            cal_jobs.append(
-                (
-                    "router",
-                    {"pairs": [asdict(p) for p in pairs], "model": info.get("embedding_model_id")},
-                    lambda: fit_router(cs, pairs, info),
-                )
-            )
+            router_digest: dict[str, Any] = {
+                "pairs": [asdict(p) for p in pairs],
+                "model": info.get("embedding_model_id"),
+            }
+            if "keyword_labels" in info:  # T-022d: which judges and which import the keyword rows rest on
+                router_digest["keyword_labels"] = info["keyword_labels"]
+            cal_jobs.append(("router", router_digest, lambda: fit_router(cs, pairs, info)))
         if cal.vlm is not None:
             vrows, roles = cal.vlm, cal.roles
             cal_jobs.append(
@@ -239,13 +240,25 @@ def run_fit(
     silver_agent_labels: bool = False,
     router: bool = False,
     vlm_calls: bool = False,
+    keyword_labels: str | None = None,
 ) -> RunReport:
+    if keyword_labels is not None and not router:
+        raise FitError(
+            "--keyword-labels joins agent keyword labels into the router keyword head: it needs --router"
+        )
     inputs = load_inputs(store, config, scenario_ids)
     cal_settings: CalSettings | None = None
     if router or vlm_calls:
         cal_settings = CalSettings.from_config(config, router=router, vlm=vlm_calls)
         inputs.cal = load_cal_inputs(
-            store, config, project_root, scenario_ids, cal_settings, router=router, vlm=vlm_calls
+            store,
+            config,
+            project_root,
+            scenario_ids,
+            cal_settings,
+            router=router,
+            vlm=vlm_calls,
+            keyword_labels=read_keyword_labels(store, keyword_labels) if keyword_labels is not None else None,
         )
         for key, value in inputs.cal.info.items():
             if key == "embedding_model":

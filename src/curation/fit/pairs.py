@@ -6,6 +6,15 @@ Labels (R-007: gold and construction only, no teacher or silver label is read):
 - unknown (excluded, counted): a keyword is in `unknown_tags` (gold cannot judge it), or only some keywords are supported;
 - absent: **a construction negative**: the concept shares no keyword with what the key supports or cannot judge for the
   image, that is, a concept of another gold folder. Gold never says "absent"; the evidence report states this assumption.
+
+Keyword rows with agent labels (T-022d, decision 182, only when the caller passes `KeywordVerdicts`): gold says every image of a
+multi-keyword folder shows all of the folder's keywords (decision 81), so it has no negative of the form "this own-folder keyword
+is not visible here". The agent labels give those. Then, per keyword row: an own-folder keyword of a multi-keyword folder takes
+the agent's label (an image or keyword the agents did not label is dropped and counted, never given gold's "visible"); an
+own-folder keyword of a single-keyword folder keeps gold's label; a keyword of another concept is a construction negative (kept or
+dropped by `cross_concept_rows`) unless its text is one the agents judged for that image. `is_own` is then set honestly: true for
+the own-folder rows, false for the cross rows (S6 scores only the own concept's keywords, so it passes true). Without verdicts
+nothing of this applies and every keyword row is built as before.
 """
 
 from __future__ import annotations
@@ -33,6 +42,13 @@ KIND_OWN, KIND_CANDIDATE, KIND_KEYWORD = (
     "keyword",
 )  # protocol-bound: `vlm_calls.request_kind`
 CONCEPT_HEAD, KEYWORD_HEAD = "concept", "keyword"  # protocol-bound: the heads of router_calibrator.v0
+KIND_KEYWORD_OWN_AGENT, KIND_KEYWORD_OWN_GOLD, KIND_KEYWORD_CROSS = (
+    "keyword_own_agent",
+    "keyword_own_gold",
+    "keyword_cross",
+)  # protocol-bound: the roles of keyword rows when agent keyword labels are joined (T-022d)
+CROSS_KEEP, CROSS_DROP = "keep", "drop"  # protocol-bound: values of `fit.keyword_labels.cross_concept_rows`
+CROSS_RULES = (CROSS_KEEP, CROSS_DROP)
 
 
 @dataclass(frozen=True)
@@ -103,12 +119,78 @@ def truth_of(
 
 
 @dataclass(frozen=True)
+class KeywordVerdicts:
+    """The agent keyword labels of the scenarios being fitted, by decoded content: keyword text -> True (visible), False (not
+    visible) or None (judged but excluded: unsure, judges differ, too few judges). `cross_concept_rows` is the profile's rule."""
+
+    by_content: Mapping[str, Mapping[str, bool | None]]
+    cross_concept_rows: str
+
+
+def keyword_verdicts(
+    scenario_id: str,
+    labels: Iterable[Row],
+    excluded: Iterable[Row],
+    files: Iterable[Row],
+    truth: Mapping[str, ImageTruth],
+) -> tuple[dict[str, dict[str, bool | None]], dict[str, int]]:
+    """The agent labels of one scenario joined to its decoded gold contents. Every label must name a gold image of the scenario
+    in its own split and one of the keywords gold lists for it (a label of another build or split is refused: the judgments
+    belong to another run). A content named by several occurrences with different values, or by a label and an exclusion, gets
+    None (counted), never a guess."""
+    by_occ = files_by_occurrence(files)
+    seen: dict[str, dict[str, set[bool | None]]] = {}
+    counts: Counter[str] = Counter()
+    for rows, positive in ((labels, True), (excluded, False)):
+        for r in rows:
+            if r["source_id"] != scenario_id:
+                continue
+            key = (r["source_id"], r["relative_path"])
+            f = by_occ.get(key)
+            if f is None:
+                raise FitInputError(
+                    f"keyword label for {key} is not in the S0 files of scenario {scenario_id!r}: the judgments belong "
+                    "to another build; export and judge again"
+                )
+            content = f.get("content_id")
+            if f["status"] != STATUS_OK or content is None:
+                counts["keyword_not_decoded"] += 1
+                continue
+            item = truth.get(content)
+            if item is None:
+                counts["keyword_without_gold_truth"] += 1
+                continue
+            if item.split != r["split"]:
+                raise FitInputError(
+                    f"keyword label for {key} says split {r['split']!r} but gold has {item.split!r}: the judgments "
+                    "belong to another build; export and judge again"
+                )
+            if r["keyword"] not in item.present:
+                raise FitInputError(
+                    f"keyword label for {key} names {r['keyword']!r}, which gold does not list for the image"
+                )
+            value: bool | None = (r["value"] == "visible") if positive else None
+            seen.setdefault(content, {}).setdefault(r["keyword"], set()).add(value)
+    out: dict[str, dict[str, bool | None]] = {}
+    for content, words in seen.items():
+        out[content] = {}
+        for word, values in words.items():
+            if len(values) > 1:
+                counts["keyword_conflicting_occurrences"] += 1
+                out[content][word] = None
+            else:
+                out[content][word] = next(iter(values))
+    counts["keyword_labelled_images"] = len(out)
+    return out, dict(counts)
+
+
+@dataclass(frozen=True)
 class PairRow:
     scenario: str
     content_id: str
     split: str
     head: str  # concept | keyword
-    role: str  # own | candidate | keyword
+    role: str  # own | candidate | keyword (or keyword_own_agent | keyword_own_gold | keyword_cross with agent labels)
     ordinal: int
     keyword_index: int | None
     features: tuple[float, ...]  # in the head's feature order, NaN for a null
@@ -127,9 +209,11 @@ def router_pairs(
     keyword_features: Sequence[str],
     top_k: int,
     n_keyword_texts: int,
+    verdicts: KeywordVerdicts | None = None,
 ) -> tuple[list[PairRow], dict[str, int]]:
     """The own pair and the top-K candidate pairs of every labelled image, and its keyword pairs, with the features S6 would
-    hand its calibrator (the same `feature_row`, the same index rules as `router/run.py` `_own_features`)."""
+    hand its calibrator (the same `feature_row`, the same index rules as `router/run.py` `_own_features`). `verdicts` are the
+    agent keyword labels of T-022d (module docstring); `None` builds the keyword rows from gold and construction alone."""
     by_ordinal = {int(c["concept_ordinal"]): c for c in concepts}
     ordinal_of = {c["folder"]: int(c["concept_ordinal"]) for c in concepts}
     n_concepts = len(by_ordinal)
@@ -222,7 +306,32 @@ def router_pairs(
         if not 0 <= k < len(words):
             counts["keyword_index_out_of_range"] += 1
             continue
-        label = label_keyword(words[k], item)
+        word = words[k]
+        role, own_row, label = KIND_KEYWORD, True, None
+        if verdicts is not None:
+            own_row = ordinal == ordinal_of.get(item.folder)
+            judged = verdicts.by_content.get(content, {})
+            if own_row and len(words) > 1:
+                role = KIND_KEYWORD_OWN_AGENT
+                if word not in judged:
+                    counts["keyword_own_not_judged"] += 1
+                    continue
+                if judged[word] is None:
+                    counts["keyword_agent_excluded"] += 1
+                    continue
+                label = judged[word]
+            elif own_row:
+                role = KIND_KEYWORD_OWN_GOLD
+            else:
+                role = KIND_KEYWORD_CROSS
+                if verdicts.cross_concept_rows == CROSS_DROP:
+                    counts["keyword_cross_dropped"] += 1
+                    continue
+                if word in judged:  # the agents judged this very text for the image: one label, theirs
+                    counts["keyword_cross_text_judged"] += 1
+                    continue
+        if label is None:
+            label = label_keyword(word, item)
         if label is None:
             counts["keyword_unknown"] += 1
             continue
@@ -233,7 +342,7 @@ def router_pairs(
             z=r["z"],
             margin=None,
             proto=None,
-            own=True,
+            own=own_row,
         )
         out.append(
             PairRow(
@@ -241,7 +350,7 @@ def router_pairs(
                 content,
                 item.split,
                 KEYWORD_HEAD,
-                KIND_KEYWORD,
+                role,
                 ordinal,
                 k,
                 tuple(feats),

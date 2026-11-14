@@ -66,6 +66,13 @@ def main(argv: list[str] | None = None) -> int:
         "labels); needs router.precision_target in the profile",
     )
     parser.add_argument(
+        "--keyword-labels",
+        default=None,
+        metavar="KEYWORD_RUN",
+        help="with --router: join the agent keyword-visibility labels of a keyword run (python -m curation.ground_truth "
+        "keyword-import) into the keyword head's rows (T-022d); never joined unless asked",
+    )
+    parser.add_argument(
         "--vlm-calls",
         action="store_true",
         help="fit the S7 calibration, vlm.keyword_verification and decision.vlm_* limits (T-022b) from the committed raw "
@@ -96,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
             silver_agent_labels=args.silver_agent_labels,
             router=args.router,
             vlm_calls=args.vlm_calls,
+            keyword_labels=args.keyword_labels,
         )
     except (FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)

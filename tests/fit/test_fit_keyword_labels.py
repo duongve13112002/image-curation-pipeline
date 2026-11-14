@@ -1,0 +1,457 @@
+"""T-022d: the router fit joins agent keyword-visibility labels only when asked, only for the scenarios they were exported from, and
+builds the keyword rows as the decision says (own-folder keywords of multi-keyword folders from the agents, single-keyword folders
+from gold, other concepts' keywords as kept or dropped construction negatives, `is_own` honest). Pure tests on plain rows."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from pathlib import Path
+from typing import Any
+
+import pytest
+from cal_helpers import cal_settings, cal_values, router_world
+
+from curation.fit.cal_inputs import _families
+from curation.fit.cal_settings import CalSettings
+from curation.fit.errors import FitError, FitInputError
+from curation.fit.evidence import render_markdown
+from curation.fit.pairs import (
+    KIND_KEYWORD,
+    KIND_KEYWORD_CROSS,
+    KIND_KEYWORD_OWN_AGENT,
+    KIND_KEYWORD_OWN_GOLD,
+    ImageTruth,
+    KeywordVerdicts,
+    keyword_verdicts,
+    router_pairs,
+)
+from curation.fit.result import FitResult
+from curation.fit.router import KEYWORD_AGENT_NOTE, fit_router
+from curation.fit.run import run_fit
+
+INFO = {"embedding_model_id": "emb-1"}
+
+
+def lrow(
+    path: str, word: str, value: str = "visible", split: str = "dev", source: str = "s"
+) -> dict[str, Any]:
+    return {"source_id": source, "relative_path": path, "split": split, "keyword": word, "value": value}
+
+
+def frow(path: str, content: str | None, status: str = "ok") -> dict[str, Any]:
+    return {"source_id": "s", "relative_path": path, "content_id": content, "status": status}
+
+
+TRUTH = {"c1": ImageTruth("dev", "dogs", frozenset({"dog", "puppy"}), frozenset())}
+FILES = [frow("dogs/1.jpg", "c1"), frow("dogs/2.jpg", "c1"), frow("x.jpg", None, "undecodable")]
+
+
+# ---- the join of labels to contents ---------------------------------------------------------------------------------------
+def test_labels_and_exclusions_become_a_value_or_none_per_content_and_keyword() -> None:
+    out, counts = keyword_verdicts(
+        "s",
+        [lrow("dogs/1.jpg", "dog"), lrow("dogs/1.jpg", "puppy", "not_visible")],
+        [lrow("dogs/2.jpg", "dog", "unsure")],
+        FILES,
+        TRUTH,
+    )
+    # "dog": a label on one occurrence of the content and an exclusion on the other -> None, never a guess
+    assert out == {"c1": {"dog": None, "puppy": False}}
+    assert counts == {"keyword_conflicting_occurrences": 1, "keyword_labelled_images": 1}
+
+
+def test_two_occurrences_that_agree_keep_their_value_and_other_sources_are_ignored() -> None:
+    out, _ = keyword_verdicts(
+        "s",
+        [lrow("dogs/1.jpg", "dog"), lrow("dogs/2.jpg", "dog"), lrow("other.jpg", "dog", source="t")],
+        [],
+        FILES,
+        TRUTH,
+    )
+    assert out == {"c1": {"dog": True}}
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        ([lrow("dogs/9.jpg", "dog")], "is not in the S0 files of scenario"),
+        ([lrow("dogs/1.jpg", "dog", split="test")], "says split 'test' but gold has 'dev'"),
+        ([lrow("dogs/1.jpg", "cat")], "which gold does not list for the image"),
+    ],
+)
+def test_a_label_of_another_build_split_or_keyword_is_refused(
+    rows: list[dict[str, Any]], message: str
+) -> None:
+    with pytest.raises(FitInputError, match=message):
+        keyword_verdicts("s", rows, [], FILES, TRUTH)
+
+
+def test_an_undecoded_or_gold_less_image_is_counted_not_joined() -> None:
+    files = [*FILES, frow("dogs/3.jpg", "c9")]
+    out, counts = keyword_verdicts("s", [lrow("x.jpg", "dog"), lrow("dogs/3.jpg", "dog")], [], files, TRUTH)
+    assert out == {} and counts["keyword_not_decoded"] == 1 and counts["keyword_without_gold_truth"] == 1
+
+
+# ---- the keyword rows -----------------------------------------------------------------------------------------------------
+def concepts() -> list[dict[str, Any]]:
+    return [
+        {"concept_ordinal": 0, "folder": "dogs", "keywords": ["dog", "puppy"]},
+        {"concept_ordinal": 1, "folder": "cats", "keywords": ["cat"]},
+        {"concept_ordinal": 2, "folder": "cars", "keywords": ["car", "dog"]},
+    ]
+
+
+def kw(ordinal: int, index: int, rank: int = 2) -> dict[str, Any]:
+    return {"content_id": "c1", "concept_ordinal": ordinal, "keyword_index": index, "rank": rank, "z": 1.0}
+
+
+KEYWORD_ROWS = [kw(0, 0), kw(0, 1), kw(1, 0), kw(2, 0), kw(2, 1)]
+
+
+def build(verdicts: KeywordVerdicts | None, truth: dict[str, ImageTruth] | None = None) -> Any:
+    return router_pairs(
+        "s",
+        truth or TRUTH,
+        concepts(),
+        [],
+        KEYWORD_ROWS,
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=2,
+        n_keyword_texts=8,
+        verdicts=verdicts,
+    )
+
+
+def summary(pairs: list[Any]) -> list[tuple[str, int, int | None, bool, float]]:
+    return [(p.role, p.ordinal, p.keyword_index, p.label, p.features[2]) for p in pairs]
+
+
+def test_without_verdicts_the_keyword_rows_are_built_as_before() -> None:
+    pairs, counts = build(None)
+    assert {p.role for p in pairs} == {KIND_KEYWORD} and {p.features[2] for p in pairs} == {1.0}
+    # dogs' own keywords are "present" by gold, cats' is a construction negative, cars' "dog" is present by text
+    assert [(p.ordinal, p.keyword_index, p.label) for p in pairs] == [
+        (0, 0, True),
+        (0, 1, True),
+        (1, 0, False),
+        (2, 0, False),
+        (2, 1, True),
+    ]
+    assert not any(k.startswith("keyword_own") or k.startswith("keyword_cross") for k in counts)
+
+
+def test_agent_labels_give_own_folder_keywords_their_label_and_an_honest_is_own() -> None:
+    pairs, counts = build(KeywordVerdicts({"c1": {"dog": True, "puppy": False}}, "keep"))
+    got = summary(pairs)
+    assert got[0] == (KIND_KEYWORD_OWN_AGENT, 0, 0, True, 1.0) and got[1] == (
+        KIND_KEYWORD_OWN_AGENT,
+        0,
+        1,
+        False,
+        1.0,
+    )
+    # the other concepts' keywords are construction negatives with is_own 0; cars' "dog" is a text the agents judged: dropped
+    assert (KIND_KEYWORD_CROSS, 1, 0, False, 0.0) in got and (KIND_KEYWORD_CROSS, 2, 0, False, 0.0) in got
+    assert (
+        not any(p.ordinal == 2 and p.keyword_index == 1 for p in pairs)
+        and counts["keyword_cross_text_judged"] == 1
+    )
+
+
+def test_an_own_keyword_the_agents_did_not_judge_or_excluded_is_dropped_never_given_golds_visible() -> None:
+    pairs, counts = build(KeywordVerdicts({"c1": {"dog": None}}, "keep"))
+    assert [p for p in pairs if p.role == KIND_KEYWORD_OWN_AGENT] == []
+    assert counts["keyword_agent_excluded"] == 1 and counts["keyword_own_not_judged"] == 1
+    pairs, counts = build(KeywordVerdicts({}, "keep"))
+    assert [p for p in pairs if p.role == KIND_KEYWORD_OWN_AGENT] == [] and counts[
+        "keyword_own_not_judged"
+    ] == 2
+
+
+def test_the_cross_rule_drop_removes_the_other_concepts_rows_and_counts_them() -> None:
+    pairs, counts = build(KeywordVerdicts({"c1": {"dog": True, "puppy": False}}, "drop"))
+    assert {p.role for p in pairs} == {KIND_KEYWORD_OWN_AGENT} and counts["keyword_cross_dropped"] == 3
+
+
+def test_a_single_keyword_folder_keeps_golds_label_and_a_true_own_flag() -> None:
+    truth = {"c1": ImageTruth("dev", "cats", frozenset({"cat"}), frozenset())}
+    pairs, _ = build(KeywordVerdicts({}, "keep"), truth)
+    own = [p for p in pairs if p.role == KIND_KEYWORD_OWN_GOLD]
+    assert [(p.ordinal, p.label, p.features[2]) for p in own] == [(1, True, 1.0)]
+    assert all(p.features[2] == 0.0 for p in pairs if p.role == KIND_KEYWORD_CROSS)
+
+
+def test_features_other_than_is_own_do_not_change_with_the_join() -> None:
+    plain, _ = build(None)
+    joined, _ = build(KeywordVerdicts({"c1": {"dog": True, "puppy": True}}, "keep"))
+    by_key = {(p.ordinal, p.keyword_index): p for p in joined}
+    for p in plain:
+        j = by_key.get((p.ordinal, p.keyword_index))
+        if j is not None:
+            assert j.features[:2] == p.features[:2] and math.isclose(j.features[0], 2 / 8)
+
+
+# ---- settings, the fit's breakdown, the evidence --------------------------------------------------------------------------
+def test_the_cross_rule_is_read_for_the_router_fit_only_and_a_non_default_value_reaches_the_settings() -> (
+    None
+):
+    assert cal_settings(vlm=False).keyword_cross_rows == "keep"
+    assert (
+        cal_settings(vlm=False, **{"fit.keyword_labels": {"cross_concept_rows": "drop"}}).keyword_cross_rows
+        == "drop"
+    )
+    assert CalSettings.from_values(cal_values(), router=False, vlm=True).keyword_cross_rows is None
+
+
+@pytest.mark.parametrize("bad", ["maybe", "", None, True, 1])
+def test_a_bad_cross_rule_is_refused_naming_its_key(bad: Any) -> None:
+    with pytest.raises(Exception, match=r"fit\.keyword_labels\.cross_concept_rows"):
+        cal_settings(vlm=False, **{"fit.keyword_labels": {"cross_concept_rows": bad}})
+
+
+def test_a_missing_cross_rule_is_refused() -> None:
+    values = cal_values()
+    del values["fit"]["keyword_labels"]
+    with pytest.raises(Exception, match=r"keyword_labels"):
+        CalSettings.from_values(values, router=True, vlm=False)
+
+
+def test_the_cross_rule_is_part_of_the_fit_identity() -> None:
+    assert (
+        cal_settings(vlm=False).view()
+        != cal_settings(vlm=False, **{"fit.keyword_labels": {"cross_concept_rows": "drop"}}).view()
+    )
+
+
+def _with_roles(world: list[Any]) -> list[Any]:
+    out, flip = [], 0
+    for r in world:
+        if r.head == "keyword":
+            flip += 1
+            r = dataclasses.replace(r, role=KIND_KEYWORD_OWN_AGENT if flip % 2 else KIND_KEYWORD_CROSS)
+        out.append(r)
+    return out
+
+
+def test_the_router_fit_reports_class_counts_and_test_ece_per_keyword_role_when_roles_exist() -> None:
+    s = cal_settings(vlm=False)
+    plain = fit_router(s, router_world(), INFO)[0]
+    assert "by_role" not in plain.counts["keyword"] and KEYWORD_AGENT_NOTE not in plain.notes
+    result = fit_router(s, _with_roles(router_world()), INFO)[0]
+    by_role = result.counts["keyword"]["by_role"]
+    assert set(by_role) == {KIND_KEYWORD_OWN_AGENT, KIND_KEYWORD_CROSS}
+    total = sum(e["dev_present"] + e["dev_absent"] for e in by_role.values())
+    assert total == result.counts["keyword"]["dev_present"] + result.counts["keyword"]["dev_absent"]
+    assert all("test_ece" in e for e in by_role.values()) and KEYWORD_AGENT_NOTE in result.notes
+
+
+def test_the_by_role_breakdown_says_why_a_role_has_no_ece() -> None:
+    rows = [
+        dataclasses.replace(r, role=KIND_KEYWORD_OWN_AGENT if r.split == "dev" else KIND_KEYWORD_CROSS)
+        if r.head == "keyword"
+        else r
+        for r in router_world()
+    ]
+    by_role = fit_router(cal_settings(vlm=False), rows, INFO)[0].counts["keyword"]["by_role"]
+    assert by_role[KIND_KEYWORD_OWN_AGENT]["test_ece"] == "not computed: no test rows of this role"
+    assert isinstance(by_role[KIND_KEYWORD_CROSS]["test_ece"], float)
+
+
+def test_the_evidence_page_names_the_keyword_run_the_judges_and_what_the_ece_measures() -> None:
+    info = {
+        "keyword_labels": {
+            "run_id": "kr-1",
+            "min_judges": 2,
+            "judges": [{"agent": "A", "model": "m", "effort": "low", "prompt_id": "p", "prompt_hash": "h"}],
+            "labels": 9,
+            "labels_by_value": {"visible": 6, "not_visible": 3},
+            "excluded": {"unsure": 2},
+            "input_digest": "sha256:abc",
+            "cross_concept_rows": "keep",
+        }
+    }
+    from fit_helpers import fit_settings
+
+    text = render_markdown(
+        [FitResult("x", "not_run", "r")],
+        run_id="r",
+        config_hash="c",
+        settings=fit_settings(),
+        info=info,
+        overlay="o",
+        bulk="b",
+    )
+    assert "keyword run `kr-1`" in text and "at least 2 judge(s)" in text and "sha256:abc" in text
+    assert "agreement with the agents, not with ground truth" in text
+
+
+def test_the_families_map_is_read_from_the_profile_or_refused() -> None:
+    class C:
+        values = {"ground_truth": {"silver": {"families": {"m": "fam"}}}}
+
+    assert _families(C()) == {"m": "fam"}
+    C.values = {"ground_truth": {"silver": {"families": {"m": ""}}}}
+    with pytest.raises(FitInputError, match="families"):
+        _families(C())
+
+
+def test_keyword_labels_without_the_router_fit_are_refused_before_anything_is_read() -> None:
+    with pytest.raises(FitError, match="needs --router"):
+        run_fit(
+            None,  # type: ignore[arg-type]
+            None,
+            None,  # type: ignore[arg-type]
+            ["s"],
+            project_root=Path("."),
+            run_id="r",
+            overlay=Path("o"),
+            keyword_labels="kr",
+        )
+
+
+# ---- the load path, with doubles for the stage tables -----------------------------------------------------------------------
+def _gold(path: str, split: str = "dev") -> dict[str, Any]:
+    return {
+        "occurrence_id": {"source_id": "s", "relative_path": path},
+        "tier": "gold",
+        "annotator": "user",
+        "label_certainty": "gold_exact",
+        "split": split,
+        "split_strategy": "keyword_components",
+        "known_present_tags": ["dog", "puppy"],
+        "expected_tags": ["dog", "puppy"],
+        "unknown_tags": [],
+    }
+
+
+def _loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    from curation.fit import cal_inputs
+
+    scenario = types.SimpleNamespace(
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+        labels=[_gold("dogs/1.jpg")],
+    )
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda store, ids: {"s": scenario})
+    monkeypatch.setattr(cal_inputs, "one_build", lambda scenarios: None)
+    monkeypatch.setattr(cal_inputs, "content_splits", lambda rows: None)
+    monkeypatch.setattr(
+        cal_inputs,
+        "_read_files",
+        lambda store, sid: [
+            {
+                "source_id": "s",
+                "relative_path": "dogs/1.jpg",
+                "folder": "dogs",
+                "content_id": "c1",
+                "status": "ok",
+            }
+        ],
+    )
+    s3_keywords = [
+        {"content_id": "c1", "concept_ordinal": 0, "keyword_index": k, "rank": 1 + k, "z": 1.0}
+        for k in (0, 1)
+    ]
+    monkeypatch.setattr(
+        cal_inputs,
+        "_s3_tables",
+        lambda store, config, sid: (
+            [{"concept_ordinal": 0, "folder": "dogs", "keywords": ["dog", "puppy"], "model_id": "emb"}],
+            [],
+            s3_keywords,
+            5,
+            "emb",
+        ),
+    )
+    monkeypatch.setattr(cal_inputs, "embedding_identity", lambda config: {"model": "m"})
+
+
+def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:
+    from curation.ground_truth.keyword_agent_labels import KeywordLabels
+
+    judge = {"agent": "A", "model": model, "effort": "low", "prompt_id": "p", "prompt_hash": "h"}
+    rows = [
+        {**lrow("dogs/1.jpg", "dog", source=source), "keyword_index": 0, "judges": [judge]},
+        {**lrow("dogs/1.jpg", "puppy", "not_visible", source=source), "keyword_index": 1, "judges": [judge]},
+    ]
+    record = {
+        "min_judges": 1,
+        "judges": [judge],
+        "labels_by_value": {"visible": 1, "not_visible": 1},
+        "excluded": {},
+        "input_digest": "sha256:x",
+    }
+    return KeywordLabels("kr", rows, [], record)
+
+
+class _Config:
+    values = {"ground_truth": {"silver": {"families": {}}}}
+
+
+def _load(keyword_labels: Any) -> Any:
+    from curation.fit.cal_inputs import load_cal_inputs
+
+    return load_cal_inputs(
+        None,
+        _Config(),
+        Path("."),
+        ["s"],
+        cal_settings(vlm=False),
+        router=True,
+        vlm=False,
+        keyword_labels=keyword_labels,
+    )
+
+
+def test_the_load_path_joins_the_labels_and_records_who_judged_and_what_was_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _loaded(monkeypatch)
+    data = _load(_kw_labels())
+    roles = {(p.keyword_index, p.role, p.label, p.features[2]) for p in data.pairs or []}
+    assert roles == {(0, KIND_KEYWORD_OWN_AGENT, True, 1.0), (1, KIND_KEYWORD_OWN_AGENT, False, 1.0)}
+    kw = data.info["keyword_labels"]
+    assert (kw["run_id"], kw["labels"], kw["min_judges"], kw["cross_concept_rows"]) == ("kr", 2, 1, "keep")
+    assert data.info["calibration"]["router_pairs"]["s"]["keyword_labelled_images"] == 1
+    plain = _load(None)
+    assert {p.role for p in plain.pairs or []} == {KIND_KEYWORD} and "keyword_labels" not in plain.info
+
+
+def test_the_load_path_refuses_labels_of_an_unfitted_source_and_a_judge_of_the_scorers_family(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curation.ground_truth.errors import SameFamilyError
+
+    _loaded(monkeypatch)
+    with pytest.raises(FitInputError, match="not among the scenarios being fitted"):
+        _load(_kw_labels(source="other"))
+    with pytest.raises(SameFamilyError, match="R-007"):
+        _load(_kw_labels(model="emb"))  # the S3 embedding model id is the scorer under test
+
+
+def test_the_router_job_digest_binds_the_keyword_labels_so_another_run_recomputes(project: Path) -> None:
+    from cal_helpers import router_world
+
+    from curation.fit.cal_inputs import CalData
+    from curation.fit.inputs import FitInputs
+    from curation.fit.run import run_experiments
+    from fit_helpers import fit_open_store, fit_settings
+
+    store = fit_open_store(project)
+    s = cal_settings(vlm=False)
+
+    def inputs(run: str | None) -> FitInputs:
+        info: dict[str, Any] = dict(INFO)
+        if run is not None:
+            info["keyword_labels"] = {"run_id": run, "input_digest": run}
+        return FitInputs(None, None, None, info, cal=CalData(pairs=router_world(), info={}))
+
+    try:
+        assert run_experiments(store, fit_settings(), inputs("a"), cal_settings=s)[1] == []
+        assert run_experiments(store, fit_settings(), inputs("a"), cal_settings=s)[1] == ["router"]
+        assert run_experiments(store, fit_settings(), inputs("b"), cal_settings=s)[1] == []
+    finally:
+        store.close("run-1")

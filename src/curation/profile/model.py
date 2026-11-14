@@ -819,6 +819,15 @@ def build_profile_spec() -> Obj:
                     kind="filename"
                 ),  # `prompts/<prompt_id>.md`; recorded in every judgment with its hash
             ),
+            # T-022d (keyword-visibility judge, decision 182): the prompt that asks the agents whether each keyword of a
+            # multi-keyword gold folder is visible in an image, and how many judges must have answered before a keyword
+            # becomes a label (never above the number of configured providers)
+            keyword_judge=obj(
+                prompt_id=Str(
+                    kind="filename"
+                ),  # `prompts/<prompt_id>.md`; recorded in every judgment with its hash
+                min_judges=integer(min=1),
+            ),
         ),
         decision=obj(
             recall_target=fraction(lo_open=True),
@@ -873,6 +882,9 @@ def build_profile_spec() -> Obj:
                 present=fraction(ASK, lo_open=True),
                 keyword=fraction(ASK, lo_open=True),
             ),
+            # T-022d: how the router fit treats the keyword rows of other concepts when agent keyword labels are joined
+            # (`keep` them as construction negatives, or `drop` them)
+            keyword_labels=obj(cross_concept_rows=enum("keep", "drop")),
             # which teacher levels of `blur` and `compression` count as "the image has the defect" when a share is fitted
             positive_levels=obj(
                 blur=names(enum("mild", "severe")),
@@ -958,6 +970,11 @@ def build_profile_spec() -> Obj:
                 max_images=integer(min=1, nullable=True),
                 chunk_images=integer(min=1),  # images per resumable shard (two requests each)
                 families=MapOf(value=text()),
+            ),
+            # T-022d: which gold images of multi-keyword folders the agents are asked about (null = no cap)
+            keyword_judging=obj(
+                max_images_per_split=integer(min=1, nullable=True),
+                max_images_per_folder=integer(min=1, nullable=True),
             ),
         ),
     )

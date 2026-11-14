@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "keyword_agent_label.v0",
+  "title": "One row of keyword_agent_labels.parquet",
+  "$comment": "One row of keyword_agent_labels.parquet: a keyword of a multi-keyword gold folder that at least review.keyword_judge.min_judges judges answered with the same value, visible or not_visible (T-022d). Separate from gold labels_gt; the router fit joins it only with --keyword-labels. Derived from the Arrow schema in src/curation/ground_truth/; a test compares the two.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "source_id",
+    "relative_path",
+    "split",
+    "keyword_index",
+    "keyword",
+    "value",
+    "keyword_run_id",
+    "batch_id",
+    "sheet_index",
+    "sheet_file",
+    "judges",
+    "schema_id"
+  ],
+  "properties": {
+    "source_id": {"type": "string"},
+    "relative_path": {"type": "string"},
+    "split": {"type": "string"},
+    "keyword_index": {"type": "integer"},
+    "keyword": {"type": "string"},
+    "value": {"type": "string"},
+    "keyword_run_id": {"type": "string"},
+    "batch_id": {"type": "string"},
+    "sheet_index": {"type": "integer"},
+    "sheet_file": {"type": "string"},
+    "judges": {
+      "type": "array",
+      "items": {
+        "type": ["object", "null"],
+        "additionalProperties": false,
+        "required": ["agent", "model", "effort", "prompt_id", "prompt_hash"],
+        "properties": {
+          "agent": {"type": "string"},
+          "model": {"type": "string"},
+          "effort": {"type": ["string", "null"]},
+          "prompt_id": {"type": "string"},
+          "prompt_hash": {"type": "string"}
+        }
+      }
+    },
+    "schema_id": {"type": "string"}
+  }
+}
