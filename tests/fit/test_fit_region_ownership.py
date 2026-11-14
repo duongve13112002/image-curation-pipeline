@@ -97,7 +97,9 @@ def test_put_refuses_block_style_fitted_on_a_populated_overlay(unfitted: Path) -
 
 
 @pytest.mark.parametrize("write", [True, False])
-def test_the_check_finds_a_direct_overlay_write_even_in_the_allowed_reader(tmp_path: Path, write: bool) -> None:
+def test_the_check_finds_a_direct_overlay_write_even_in_the_allowed_reader(
+    tmp_path: Path, write: bool
+) -> None:
     (name,) = LIVE_READERS
     file, test = name.split("::")
     body = "(live_configs / 'curation.dev.fitted.yaml').write_text('changed')" if write else "pass"

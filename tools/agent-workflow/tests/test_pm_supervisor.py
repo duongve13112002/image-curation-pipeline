@@ -161,9 +161,13 @@ subprocess.Popen([sys.executable, "-c", code], stdout=sys.stdout)
 """
 
 
-def test_a_status_call_whose_stream_stays_open_past_the_bound_is_a_timeout_event(tree: Path) -> None:
+def test_a_status_call_whose_stream_stays_open_past_the_bound_is_a_timeout_event(
+    tree: Path,
+) -> None:
     """The bound covers the end of the streams, not only the child's exit; -StatusTimeoutSeconds sets it."""
-    (tree / "tools" / "agent-workflow" / "cli_worker.py").write_text(HELD_PIPE_DOUBLE, encoding="utf-8")
+    (tree / "tools" / "agent-workflow" / "cli_worker.py").write_text(
+        HELD_PIPE_DOUBLE, encoding="utf-8"
+    )
     began = time.monotonic()
     # max 0: exactly one poll. A status fault goes through EmitOnce, which reports but does not end an -ExitOnEvent run.
     out = finish(start(tree, "-StatusTimeoutSeconds", "2", max_minutes="0"))
