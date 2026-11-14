@@ -266,37 +266,38 @@ def _rows(hit: B8, flag: str, f: FilterSettings, level: str, action: str, value:
 
 # ---- possible_dup (the S4 `possible` pairs, dedup.possible_dup_band) ------------------------------------------
 
+POSSIBLE_DUP_LEVEL = "phash+sscd"  # protocol-bound: an edge in the band met both bounds (decision 191)
+
+
+def in_band(edge_possible: B8, dist: NDArray[Any], cos: NDArray[Any], ham: int, cos_min: float) -> B8:
+    """The `possible` edges inside the band: the signal that failed the near bounds is also close, i.e. the hash distance
+    is within `ham` AND the cosine reaches `cos_min` (decision 191, which supersedes the OR of decision 183). The one
+    definition of the rule, shared with the fit that sets the two values (`fit/dedup.py`), so the fit counts an edge as
+    flagged exactly when this stage does."""
+    with np.errstate(invalid="ignore"):
+        return (
+            edge_possible & (dist <= ham) & (cos >= cos_min)
+        )  # NaN (no usable descriptor) is never in the band
+
 
 def possible_dup_rows(c: ClusterData, ham: int, cos: float, action: str) -> tuple[list[FlagRow], int]:
     """`possible` edges inside the band, as one row per image. An edge between two images of one cluster is no news
-    (S4 already merged them) and is skipped. Level: which bound the edge met (`phash`, `sscd` or `phash+sscd`; the
-    union over the image's edges); signal value: the best cosine when the cosine bound was met, else the smallest hash
-    distance."""
-    with np.errstate(invalid="ignore"):
-        by_hash = c.edge_possible & (c.phash_dist <= ham)
-        by_cos = c.edge_possible & (c.sscd_cos >= cos)
-    seen: dict[int, list[float]] = {}  # node -> [met hash, met cosine, best cosine, smallest distance]
+    (S4 already merged them) and is skipped. Level `phash+sscd`: an edge in the band met both bounds; signal value: the
+    best cosine over the image's edges."""
+    hit = in_band(c.edge_possible, c.phash_dist, c.sscd_cos, ham, cos)
+    best: dict[int, float] = {}  # node -> best cosine over its edges in the band
     used = 0
-    for e in np.flatnonzero(by_hash | by_cos).tolist():
+    for e in np.flatnonzero(hit).tolist():
         a, b = int(c.edge_a[e]), int(c.edge_b[e])
         if c.cluster_id[a] == c.cluster_id[b]:
             continue
         used += 1
         for node in (a, b):
-            st = seen.setdefault(node, [0.0, 0.0, -math.inf, math.inf])
-            if by_hash[e]:
-                st[0] = 1.0
-                st[3] = min(st[3], float(c.phash_dist[e]))
-            if by_cos[e]:
-                st[1] = 1.0
-                st[2] = max(st[2], float(c.sscd_cos[e]))
-    rows = []
-    for node in sorted(seen):
-        met_hash, met_cos, best_cos, best_dist = seen[node]
-        level = "+".join(n for n, m in (("phash", met_hash), ("sscd", met_cos)) if m)
-        rows.append(
-            FlagRow(node, "possible_dup", "possible_dup", level, action, best_cos if met_cos else best_dist)
-        )
+            best[node] = max(best.get(node, -math.inf), float(c.sscd_cos[e]))
+    rows = [
+        FlagRow(node, "possible_dup", "possible_dup", POSSIBLE_DUP_LEVEL, action, best[node])
+        for node in sorted(best)
+    ]
     return rows, used
 
 

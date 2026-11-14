@@ -14,6 +14,7 @@ Nothing is deleted: every node keeps a cluster (R-001), and the table says which
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -42,13 +43,22 @@ class ClusterResult:
     stats: dict[str, int] = field(default_factory=dict)
 
 
+def signal_masks(
+    dist: NDArray[Any], cos: NDArray[Any], phash_hamming_max: int, sscd_cosine_min: float
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    """(hash passes, cosine passes) of every stored pair against one pair of bounds. The one definition of "a signal
+    passes", shared by S4 (the near bounds), S5 (the possible-duplicate band) and the fit of both (`fit/dedup.py`)."""
+    hash_ok = dist <= phash_hamming_max
+    with np.errstate(invalid="ignore"):
+        emb_ok = cos >= sscd_cosine_min  # NaN (no usable descriptor) compares False
+    return hash_ok, emb_ok
+
+
 def edge_masks(
     dist: NDArray[np.int16], cos: F32, t: Thresholds
 ) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
     """(near, possible) masks over the stored pairs."""
-    hash_ok = dist <= t.phash_hamming_max
-    with np.errstate(invalid="ignore"):
-        emb_ok = cos >= t.sscd_cosine_min  # NaN (no usable descriptor) compares False
+    hash_ok, emb_ok = signal_masks(dist, cos, t.phash_hamming_max, t.sscd_cosine_min)
     return hash_ok & emb_ok, hash_ok ^ emb_ok
 
 

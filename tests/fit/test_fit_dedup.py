@@ -5,7 +5,6 @@ from __future__ import annotations
 from curation.fit.dedup import (
     BAND,
     CLUSTER,
-    KEY_BAND,
     KEY_NEAR_C,
     KEY_NEAR_H,
     MEDOID,
@@ -156,66 +155,13 @@ def test_the_start_envelope_from_the_profile_bounds_the_search() -> None:
     assert r.values[KEY_NEAR_H] <= 4 and r.status == FITTED
 
 
-def test_band_reaches_the_pairs_near_cannot_within_the_review_budget() -> None:
-    d = data()
-    s = fit_settings()
-    near = fit_near(d, s, INFO)
-    band = fit_band(d, s, near, INFO)
-    assert band.status == FITTED
-    assert band.values == {KEY_BAND: {"phash_hamming_max": 14, "sscd_cosine_min": 0.55}}
-    covered = next(m for m in band.metrics if m.name == "true_pairs_covered" and m.split == "dev")
-    review = next(m for m in band.metrics if m.name == "contents_to_review" and m.split == "dev")
-    assert (covered.k, covered.n) == (30, 30) and review.k == 48 and review.n == 300  # 24 non-near pairs
-    h_n, c_n = near.values[KEY_NEAR_H], near.values[KEY_NEAR_C]
-    assert KEY_BAND in band.values and band.values[KEY_BAND]["phash_hamming_max"] >= h_n
-    assert band.values[KEY_BAND]["sscd_cosine_min"] <= c_n
-
-
-def test_band_is_not_run_when_the_review_budget_cannot_hold_it() -> None:
-    d = data(contents=100)  # 20% of 100 contents is 20; the wide band needs 48
-    s = fit_settings()
-    band = fit_band(d, s, fit_near(d, s, INFO), INFO)
-    assert (
-        band.status == NOT_RUN
-        and "review budget" in band.reason
-        and "best coverage within the budget" in band.reason
-    )
-
-
-def test_the_review_budget_and_recall_target_come_from_the_profile() -> None:
-    d = data(contents=100)
-    roomy = fit_settings(**{"decision.review_budget_fraction": 0.5})
-    assert fit_band(d, roomy, fit_near(d, roomy, INFO), INFO).status == FITTED
-    lax = fit_settings(**{"decision.recall_target": 0.8})  # near alone covers 26 of 30 = 0.867
-    band = fit_band(d, lax, fit_near(d, lax, INFO), INFO)
-    assert (
-        band.status == FITTED and band.values[KEY_BAND]["phash_hamming_max"] == 8
-    )  # nothing to add, no review needed
-
-
-def test_true_pairs_the_search_never_found_still_count_in_the_recall() -> None:
-    d = data(positives=45)  # 15 true pairs per split are not in the audit at all
-    s = fit_settings()
-    band = fit_band(d, s, fit_near(d, s, INFO), INFO)
-    assert band.status == NOT_RUN and "30/45" in band.reason
-
-
+# The possible-duplicate band is fitted under S5's OR rule: tests/fit/test_fit_dup_band.py.
 def test_band_needs_an_adopted_near_dup() -> None:
     d = data(test_f1=15)
     s = fit_settings()
     near = fit_near(d, s, INFO)
     band = fit_band(d, s, near, INFO)
     assert near.status == UNCONFIRMED and band.status == NOT_RUN and "needs a fitted" in band.reason
-
-
-def test_a_test_split_over_the_review_budget_leaves_the_band_unconfirmed() -> None:
-    d = data()
-    d = DupData(
-        d.pairs, d.positives, {"dev": 300, "test": 100}, d.excluded, d.largest_group
-    )  # test: 48 of 100 contents
-    s = fit_settings()
-    band = fit_band(d, s, fit_near(d, s, INFO), INFO)
-    assert band.status == UNCONFIRMED and not band.values and "review share" in band.reason
 
 
 # ---- the chaining-guard values, from the legitimate groups (T-022b) ---------------------------------------------------
@@ -389,11 +335,3 @@ def test_the_guard_fits_report_the_largest_near_edge_component_when_near_dup_is_
     results = fit_dedup(d, fit_settings(), INFO)
     assert results[0].status == FITTED
     assert "largest near-edge component at the fitted near_dup bounds: 2 contents" in results[2].reason
-
-
-def test_the_review_budget_boundary_is_inclusive() -> None:
-    s = fit_settings()  # budget 0.2; the cheapest band that reaches the recall target reviews 42 contents
-    exact = data(contents=210)  # 42 / 210 = 0.2: exactly the budget
-    assert fit_band(exact, s, fit_near(exact, s, INFO), INFO).status == FITTED
-    over = data(contents=209)  # 42 / 209 is just over it
-    assert fit_band(over, s, fit_near(over, s, INFO), INFO).status == NOT_RUN

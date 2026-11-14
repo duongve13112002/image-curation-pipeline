@@ -385,39 +385,47 @@ def test_s5_possible_dup_flags_the_images_of_a_possible_edge_inside_the_band(roo
     images = dup_images()
     clusters = {"A": "A", "B": "A", "C": "C", "D": "D", "E": "E"}
     edges = [
-        ("A", "C", "possible", 10, 0.5),  # hash within 12, cosine below 0.8: hash bound only
-        ("B", "D", "possible", 40, 0.9),  # cosine bound only
+        ("A", "C", "possible", 10, 0.5),  # hash within 12, cosine far below 0.8: the failing signal is far
+        (
+            "B",
+            "D",
+            "possible",
+            40,
+            0.9,
+        ),  # cosine within the band, hash far past 12: the failing signal is far
         ("A", "B", "possible", 5, 0.99),  # one cluster already: no news
         ("C", "D", "possible", 3, 0.95),  # both bounds
         ("D", "E", "near", 1, 0.99),  # a near edge is S4's business
         ("C", "E", "possible", 20, None),  # no descriptor and too far: outside the band
+        ("B", "E", "possible", 10, 0.85),  # hash-only near edge whose cosine is also close: inside
     ]
     r = run(s5_settings(root), images, clusters=clusters, edges=edges)
     got = {k: v for k, v in table(r, images).items() if k[1] == "possible_dup"}
     assert got == {
-        ("A", "possible_dup"): ("possible_dup", "phash", "flag", 10.0),
-        ("B", "possible_dup"): ("possible_dup", "sscd", "flag", 0.9),
+        ("B", "possible_dup"): ("possible_dup", "phash+sscd", "flag", 0.85),
         ("C", "possible_dup"): ("possible_dup", "phash+sscd", "flag", 0.95),
         ("D", "possible_dup"): ("possible_dup", "phash+sscd", "flag", 0.95),
+        ("E", "possible_dup"): ("possible_dup", "phash+sscd", "flag", 0.85),
     }
-    assert next(o for o in r.outcomes if o.name == "possible_dup").notes == {"edges_in_band": 3}
+    assert next(o for o in r.outcomes if o.name == "possible_dup").notes == {"edges_in_band": 2}
 
 
 def test_s5_possible_dup_follows_the_band_and_the_action_of_the_profile(root: Path) -> None:
     images = dup_images()
     clusters = {n: n for n in "ABCDE"}
-    edges = [("A", "B", "possible", 10, 0.5)]
-    s = s5_settings(root, **{"dedup.possible_dup_band": {"phash_hamming_max": 9, "sscd_cosine_min": 0.6}})
-    assert [r for r in run(s, images, clusters=clusters, edges=edges).rows if r.flag == "possible_dup"] == []
-    s = s5_settings(
-        root,
-        **{
-            "dedup.possible_dup_action": "review",
-            "dedup.possible_dup_band": {"phash_hamming_max": 10, "sscd_cosine_min": 0.6},
-        },
-    )
-    rows = [r for r in run(s, images, clusters=clusters, edges=edges).rows if r.flag == "possible_dup"]
-    assert [(r.action, r.level) for r in rows] == [("review", "phash")] * 2
+    edges = [("A", "B", "possible", 10, 0.7)]
+
+    def flagged(**band: float) -> list[str]:
+        s = s5_settings(root, **{"dedup.possible_dup_action": "review", "dedup.possible_dup_band": band})
+        return [
+            r.action for r in run(s, images, clusters=clusters, edges=edges).rows if r.flag == "possible_dup"
+        ]
+
+    assert flagged(phash_hamming_max=9, sscd_cosine_min=0.6) == []  # the hash limit excludes it
+    assert flagged(phash_hamming_max=10, sscd_cosine_min=0.8) == []  # the cosine limit excludes it
+    assert (
+        flagged(phash_hamming_max=10, sscd_cosine_min=0.6) == ["review"] * 2
+    )  # both limits hold: action from profile
 
 
 def test_s5_possible_dup_a_value_on_either_bound_is_inside_the_band(root: Path) -> None:
@@ -426,18 +434,16 @@ def test_s5_possible_dup_a_value_on_either_bound_is_inside_the_band(root: Path) 
     images = dup_images()
     clusters = {n: n for n in "ABCDE"}
     s = s5_settings(root, **{"dedup.possible_dup_band": {"phash_hamming_max": 3, "sscd_cosine_min": 0.75}})
-    on_cos = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 40, 0.75)])
-    assert [(r.level, r.signal_value) for r in on_cos.rows if r.flag == "possible_dup"] == [
-        ("sscd", 0.75)
+    on_both = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 3, 0.75)])
+    assert [(r.level, r.signal_value) for r in on_both.rows if r.flag == "possible_dup"] == [
+        ("phash+sscd", 0.75)
     ] * 2
-    below = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 40, 0.5)])
-    assert [r for r in below.rows if r.flag == "possible_dup"] == []
-    on_hash = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 3, 0.1)])
-    assert [(r.level, r.signal_value) for r in on_hash.rows if r.flag == "possible_dup"] == [
-        ("phash", 3.0)
-    ] * 2
-    past = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 4, 0.1)])
-    assert [r for r in past.rows if r.flag == "possible_dup"] == []
+    past_cos = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 3, 0.5)])
+    assert [r for r in past_cos.rows if r.flag == "possible_dup"] == []
+    past_hash = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 4, 0.75)])
+    assert [r for r in past_hash.rows if r.flag == "possible_dup"] == []
+    no_descriptor = run(s, images, clusters=clusters, edges=[("A", "B", "possible", 3, None)])
+    assert [r for r in no_descriptor.rows if r.flag == "possible_dup"] == []
 
 
 def test_s5_possible_dup_is_not_run_while_s4_has_no_clusters(root: Path) -> None:
