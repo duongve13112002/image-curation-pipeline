@@ -60,9 +60,7 @@ Expected: no new deployment choice or profile key. Reuse `ground_truth.silver.fa
 
 ### Configuration audit
 
-| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
-|---|---|---|---|---|---|
-| Pending implementation | Pending source inventory | not_run | not_run | not_run | Pending |
+Step 0 placeholder removed after review (Claude P3): the filled audit rows are in the build handoff below.
 
 ## Handoff
 
@@ -169,3 +167,29 @@ Retained literal scan, exhaustive settings rows and any required example/overrid
 - **What was already done:** Step 0 and source/configuration investigation; PM corrected legacy-run scope; no runtime changes.
 - **What the next agent must do:** obtain a PM-created `.tmp/pm-state/test-slots` or an explicit exception, then implement new-run sealing, validate resume and stored family, test, audit, and document.
 - **What must not be repeated:** do not migrate or re-judge the missing old run; do not create another `.tmp` directory without the PM's correction; do not bypass the test limiter.
+
+## Review (Claude)
+
+Reviewer: Claude (Sonnet 5.5), read only on tracked files; delta `ed1aeb5..c8b91d8`. Gemini reviews in parallel.
+
+**Verdict: PASS** (no proven P0-P2).
+
+**Checked against the T-022d defect class:**
+1. Seal bound to bytes, not a path: `_batches` hashes the stored sheet against the exported `sheet_sha256` on every import and resume. The runner re-checks it before each call (`silver_judge.py` `_sheet_bytes`). The seal and the binding both include `sheet_sha256`.
+2. Fit family stored, not recomputed: `agent_for_scorer` clashes on the stored `family`, then refuses a stored family that differs from the profile.
+3. Resume digest: `input_digest` holds verdict and seal byte hashes plus the per-batch sheet identities; `stage_hash` holds the family map and `silver_agent_labels.v2`. The seal check runs before `resume_check`, so a committed shard cannot hide a later edit.
+
+**Probes** (`.tmp/T-SILSEAL/review/test_probe_silseal.py`; 3 passed through the limiter, basetemp under `.tmp/T-SILSEAL/review/`):
+- P1: after import, replace the sheet bytes and rewrite the batch parquet with the new hash. Refused by the seal binding.
+- P2: swap the batch-1 seal for the batch-2 seal. Refused; restore it and the resume is accepted.
+- P3: change `ground_truth.silver.families` between judging and fit. A scorer remapped into the judge's stored family gives `SameFamilyError`. A judge remapped to the scorer's family, or unmapped, gives "stored family differs from profile". A re-import under another map is refused.
+
+**Findings index**
+- P3 `tasks/active/T-SILSEAL.md:60-64`: the first Configuration audit table still says "Pending implementation"; the filled rows are in the later handoff. Fix: delete or replace the stale table before acceptance.
+- P3 `src/curation/ground_truth/silver_agent_labels.py:240-262`: only the family is checked against the profile; `model`, `agent` and `effort` rest on the seal's own copy (same as the keyword side). Accepted: the unkeyed seal cannot do more, and `docs/stages/G-ground-truth.md` discloses it.
+- P3 `contracts/schemas/silver_review_answer.v0.schema.json`: `binding` is now required, so a pre-change answer file is invalid. Intended; docs say older batches need a new run (decision 200).
+- Scope note: the one-time legacy migration of the original Step 0 is dropped by the PM correction (old store deleted); no code for it, as expected.
+
+**Configuration audit rows (later table):** the five rows match the code (families via `ground_truth.silver.families` plus the new SJ read rule, storage root, providers, wire constants, v2 shard). Docs and contracts (`contracts/README.md`, `docs/stages/G-ground-truth.md`, `prompts/README.md`, the three schemas, `prompts/silver_review_v0.md`) match the code.
+
+**not_run:** full suites (PM ran them), lint, my own mutants (the 3 probes were the budget), live calls. Scratch: only the probe file remains under `.tmp/T-SILSEAL/review/`; the implementer's leftover `.tmp/T-SILSEAL/*` is for the PM.
