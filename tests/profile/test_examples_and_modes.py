@@ -161,6 +161,45 @@ def test_route_allows_unfitted_absent_cuts_only_with_unfitted_present(
     assert any(p.path == "router.absent_p_max" for p in problems_of(root, ready, "route"))
 
 
+def test_decide_router_absent_sentinel_scope_and_stage_hash(root: Path, ready: dict[str, Any]) -> None:
+    from curation.decision import DecisionSettings
+    from curation.profile.reads import refusals
+    from curation.profile.sentinels import Sentinel
+    from profile_helpers import set_path
+
+    numeric = load_data(root, ready, "decide")
+    set_path(ready, "router.absent_p_max", "fit_from_gt")
+    unfitted = load_data(root, ready, "decide")
+    assert DecisionSettings.from_config(unfitted).router_absent_p_max is None
+    assert (
+        DecisionSettings.from_config(unfitted).stage_hash != DecisionSettings.from_config(numeric).stage_hash
+    )
+    assert any(p.path == "router.absent_p_max" for p in problems_of(root, ready, "route"))
+    set_path(ready, "router.absent_proto_cos_max", "fit_from_gt")
+    assert not [p for p in problems_of(root, ready, "decide") if p.path.startswith("router.absent_")]
+    for key in ("vlm_present_p_min", "vlm_absent_p_max"):
+        bad = {"decision": {key: Sentinel("fit_from_gt")}}
+        assert any(r.path == f"decision.{key}" for r in refusals(bad, "decide"))
+    for key in ("absent_p_max", "absent_proto_cos_max"):
+        assert any(
+            r.path == f"router.{key}"
+            for r in refusals({"router": {key: Sentinel("fit_from_bench")}}, "decide")
+        )
+
+
+def test_dev_example_with_both_absent_cuts_unfitted_loads_for_decide(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from profile_helpers import set_path
+
+    for key in ("absent_p_max", "absent_proto_cos_max"):
+        set_path(ready, f"router.{key}", "fit_from_gt")
+    config = load_data(root, ready, "decide")
+    assert all(
+        config.get(f"router.{key}").name == "fit_from_gt" for key in ("absent_p_max", "absent_proto_cos_max")
+    )
+
+
 @pytest.mark.parametrize(
     ("mode", "path", "sentinel"),
     [

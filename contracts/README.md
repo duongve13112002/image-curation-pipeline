@@ -140,6 +140,8 @@ Written by `src/curation/flags/` (T-012 piece 1; [S5](../docs/stages/S5-soft-fla
 
 ## S8 and review tables
 
+An unfitted `router.absent_p_max` supplies no router absent signal in S8; a VLM no alone leaves the own concept uncertain and uses the existing `UNCERTAIN_CONCEPT` review reason. The S8 stage hash includes the sentinel state.
+
 When `router.present_auto_accept` is false, S6 routes a pair at or above the present cut as `uncertain`; S7 queues its own-concept request in the normal priority order. An unusable or budget-exhausted answer leaves it for S8 review with `uncertain_concept`. Candidate routing is unchanged.
 
 Written by `src/curation/decision/` and `src/curation/review/` (T-012 piece 3; [S8](../docs/stages/S8-policy.md)). Profile keys: `decision.*`, `review.*`, and the S8 reads listed in `src/curation/profile/reads.py` (`decide` reads only `review.verdict_schema`; the other `review.*` keys belong to `review-export`).

@@ -6,6 +6,8 @@ Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, 
 
 **PM decision pending user review:** when an unfitted probability cut makes the S6 midpoint undefined, order by calibrated `p_own` descending with the existing tie-break; missing evidence keeps its existing priority. Pairs beyond the VLM budget go to review. Numeric cuts retain the existing order.
 
+**T-ABSENTSENT, PM decision pending user review:** S8 accepts `router.absent_p_max: fit_from_gt` and does not treat it as an absent signal. The `decide` gate also accepts `router.absent_proto_cos_max: fit_from_gt`, which S8 does not read. This closes the unfitted absent-cut limitations reported in T-PRESENTSENT.
+
 ## 2026-11-13 T-022a piece 2 silver labels and the soft fits
 
 - **Confirmed by the user (decisions 166, 167):** silver disagreements go to `ground_truth/silver_review.py` with their own `silver-<n>.parquet` files (`review/` unchanged; a disagreeing field is excluded from every fit and counted until a later piece reads verdicts back); `teacher_label.v0` extended in place (`watermark` gained `medium`, `compression` added); the gold-check rule (concept recall on gold meets `decision.recall_target` by `fit.confirm` with at least `ground_truth.min_items_per_class` agreed images, order disagreement within `decision.review_budget_fraction`); `fit.precision_min.<flag>` with an ordered rule for the watermark levels, production values 0.99 for `watermark_obvious` and `nsfw_explicit` and 0.95 for the other five (main example), 0.99 for all seven in the dev fitted file (dev smoke); the per-label NSFW map rule; the dev teacher role with thinking off. Decision 168 allows the real teacher run later (not run in this piece).

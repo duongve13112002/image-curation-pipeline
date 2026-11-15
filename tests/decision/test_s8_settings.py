@@ -51,6 +51,8 @@ def test_a_non_default_value_is_taken(path: str, value: Any, check: Any) -> None
     [
         ("decision.vlm_present_p_min", Sentinel("fit_from_gt"), "sentinel"),
         ("decision.vlm_absent_p_max", Sentinel("fit_from_gt"), "sentinel"),
+        ("router.absent_p_max", Sentinel("fit_from_bench"), "sentinel"),
+        ("router.absent_p_max", -0.1, "in \\[0, 1\\]"),
         ("decision.vlm_present_p_min", None, "must not be null"),
         ("decision.vlm_present_p_min", 1.5, "in \\[0, 1\\]"),
         ("decision.vlm_absent_p_max", -0.1, "in \\[0, 1\\]"),
@@ -151,6 +153,7 @@ def test_a_missing_block_is_refused(missing: str) -> None:
     "path",
     [
         "decision.vlm_present_p_min",
+        "router.absent_p_max",
         "decision.run",
         "concepts.max_tags",
         "concepts.add_parent_tag",
@@ -174,3 +177,13 @@ def test_the_stage_hash_follows_the_stage_view_only() -> None:
     b = DecisionSettings.from_values(values(), config_hash="h2", stage_input=STAGE_INPUT)
     c = DecisionSettings.from_values(values(), config_hash="h1", stage_input=b"other")
     assert a.stage_hash == b.stage_hash != c.stage_hash
+
+
+def test_numeric_stage_hash_matches_94a11e0() -> None:
+    assert settings().stage_hash == "sha256:37f68ac885c8996186a09b00303273e33550f842e5445623f1c69abd51c74456"
+
+
+def test_unfitted_router_absent_cut_loads() -> None:
+    assert (
+        settings(set_in(values(), "router.absent_p_max", Sentinel("fit_from_gt"))).router_absent_p_max is None
+    )

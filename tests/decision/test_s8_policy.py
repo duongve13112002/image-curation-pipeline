@@ -360,6 +360,13 @@ def test_a_candidate_with_a_confident_no_does_not_block_no_match() -> None:
 OWN_Q = ask("own", CAT)
 
 
+def test_unfitted_router_absent_cut_sends_vlm_no_to_review() -> None:
+    r = route("uncertain", p_present=0.0, asked=frozenset({OWN_Q}), answers={OWN_Q: ok(0.0)})
+    d = decide(facts(r), policy(router_absent_p_max=None))
+    assert (d.outcome, d.reasons, d.queue_reason) == ("review", ("UNCERTAIN_CONCEPT",), "uncertain_concept")
+    assert decide(facts(r), policy()).outcome == "no_match"
+
+
 def test_high_router_score_with_exhausted_verifier_stays_in_review() -> None:
     r = route(
         "uncertain",
