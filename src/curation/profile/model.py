@@ -843,6 +843,7 @@ def build_profile_spec() -> Obj:
                 artifact=Str(kind="filename"),
                 keyword_features=names(enum(*ROUTER_FEATURES)),
             ),
+            present_auto_accept=Bool(),
             present_p_min=fraction(FG),
             absent_p_max=fraction(FG),
             absent_proto_cos_max=number(FG, min=-1, max=1),  # the second signal of `absent` (S6)

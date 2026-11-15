@@ -38,7 +38,7 @@ def assign_band(s: RouterSettings, e: Evidence) -> str:
     some keywords, decisions 79 and 81): that one is `partial`. A missing signal is never `absent`."""
     p = e.p_own
     if p is not None and p >= s.present_p_min:
-        return PRESENT
+        return PRESENT if s.present_auto_accept else UNCERTAIN
     if e.n_keywords > 1:
         return PARTIAL
     if (

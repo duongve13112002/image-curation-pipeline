@@ -64,6 +64,12 @@ def test_s6_other_edges_change_the_band() -> None:
     assert assign_band(loose, Evidence(1, 0.05, 0.5)) == ABSENT
 
 
+@pytest.mark.parametrize("n_keywords", [1, 2])
+def test_present_auto_accept_off_routes_to_verifier(n_keywords: int) -> None:
+    disabled = s6_settings(**{"router.present_auto_accept": False})
+    assert assign_band(disabled, Evidence(n_keywords, HI, None)) == UNCERTAIN
+
+
 def test_s6_priority_peaks_in_the_middle_and_missing_evidence_is_first() -> None:
     assert priority(S, S.mid) == pytest.approx(1.0)
     assert priority(S, None) == 1.0

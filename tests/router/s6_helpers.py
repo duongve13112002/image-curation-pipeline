@@ -43,6 +43,7 @@ def s6_values(**overrides: Any) -> dict[str, Any]:
                 "keyword_features": ["z", "is_own"],
                 "artifact": "router_calibrator.json",
             },
+            "present_auto_accept": True,
             "present_p_min": 0.9,
             "absent_p_max": 0.1,
             "absent_proto_cos_max": 0.2,

@@ -36,6 +36,7 @@ class RouterSettings:
     features: tuple[str, ...]
     keyword_features: tuple[str, ...]
     artifact: str
+    present_auto_accept: bool
     present_p_min: float
     absent_p_max: float
     absent_proto_cos_max: float
@@ -76,11 +77,15 @@ class RouterSettings:
                 f"runtime.cpu_workers must be 'auto' or an integer >= 1, got {workers_raw!r}"
             )
         concepts = _block(values, "concepts")
+        present_auto_accept = _get(router, "router", "present_auto_accept")
+        if not isinstance(present_auto_accept, bool):
+            raise RouterConfigError("router.present_auto_accept must be a boolean")
         return cls(
             kind=kind,
             features=features,
             keyword_features=keyword_features,
             artifact=_filename(cal, "router.calibrator", "artifact"),
+            present_auto_accept=present_auto_accept,
             present_p_min=present,
             absent_p_max=absent,
             absent_proto_cos_max=_number(router, "router", "absent_proto_cos_max", -1.0, 1.0),
