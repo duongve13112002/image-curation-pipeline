@@ -8,7 +8,6 @@ resume round trip loses nothing.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +15,7 @@ from typing import Any
 
 import pyarrow.parquet as pq
 from cv_helpers import cv_settings, fit_settings_for_cv, grouped_world
+from report_pin import report_hash
 from test_fit_run import DEV_EMBEDDING, fit_settings
 
 from curation.fit.evidence import REPORT_JSON, REPORT_MD, report_dir, write_report
@@ -114,15 +114,15 @@ def test_default_router_report_bytes_match_prechange_evidence(project: Path) -> 
         overlay="overlay",
         bulk="bulk",
     )
-    got = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    got = {p.name: report_hash(p) for p in paths}
     assert got == {
-        "curve_router.candidate.parquet": "b2f5326a03b1ceb162cc51bf4d43ea2645d13f641fa9a347d0957fa0ceaa4dca",
-        "curve_router.keyword_present.parquet": "8b2e6abdc4562f58d502bf277cc298371c180f3b5c005296dd014d590215db78",
-        "curve_router.present.parquet": "254d7bf8dbe158ef3df547aa19d6ae9f094c03eb7ddbc115cd3b01ff3044cb6c",
-        "fit_evidence.md": "d5e0d0b7421f2c65821fc3a9bde50dd3e1ccdd99b7637aaf5db413737882c7d9",
-        "fit_result.json": "91048ddab6e43df364ff495c6ac83492ef78f861c4be9b0b3e4f5361017f611d",
-        "reliability_router_concept_test.parquet": "5e83e8148f077754d28c01fd57fee7533103e7570bc9e18a4ec021202404c7c0",
-        "reliability_router_keyword_test.parquet": "23c8ed2d141ffe97ca6a4e20e553f164ee388ca0f72ee9a6e522d152db7329de",
+        "curve_router.candidate.parquet": "9fa52ed5cece9b55a240ee5c9b45869338ec37110d899fb0bed09b280f6ee527",
+        "curve_router.keyword_present.parquet": "daa244c5e146962b0e854414fb1083ae714e2fc4b63143411ff9a004d01af254",
+        "curve_router.present.parquet": "26f565058481afe18ed6d130d44b0e41a55c63e0c7bfc6e6a05a572bed64693e",
+        "fit_evidence.md": "fefbd9d98de56fdb538b9be73ef48d37b4005409453fb0f95d93e1564fe6012b",
+        "fit_result.json": "d191f630bb46d448c86336785df7fd59fd03255eb8538b1e103c937f05fe6b01",
+        "reliability_router_concept_test.parquet": "d9a1593630fec4b4c492117137c11992622257f4660654a86d0f232e6968e347",
+        "reliability_router_keyword_test.parquet": "d2e04a81e92330588f53b68e479d975c2b1b0b6b059492e061afeb44b67d3e96",
     }
 
 
