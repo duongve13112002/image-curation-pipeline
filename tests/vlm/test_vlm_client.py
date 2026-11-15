@@ -268,7 +268,14 @@ def test_vlm_client_gemini_scores_first_token_with_a_header_key_and_a_small_budg
     d = make_double(lambda r: Reply(200, gemini_reply("C", probs=probs)))
     write_key(root, DUMMY_KEYS["cloud_gemini"], KEY)
     rig = rigs(
-        root, posix_store, urls={"cloud_gemini": d.url}, scorer="cloud_gemini", budgets={"cloud_gemini": 2}
+        root,
+        posix_store,
+        urls={"cloud_gemini": d.url},
+        scorer="cloud_gemini",
+        budgets={"cloud_gemini": 2},
+        tweak=tweak_backend(
+            "cloud_gemini", logprobs="probe"
+        ),  # the dev example says unsupported for this model
     )
     out = rig.client.run([req(0), req(1), req(2)])
     done = [o for o in out if o.sent]
@@ -291,7 +298,9 @@ def test_vlm_client_probe_off_and_logprobs_missing_is_a_capability_mismatch_neve
     rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
     d = make_double(lambda r: Reply(200, openai_reply(None, content="C")))
-    rig = main_rig(rigs, root, posix_store, d, tweak=tweak_backend("main", capability_probe=False))
+    rig = main_rig(
+        rigs, root, posix_store, d, tweak=tweak_backend("main", capability_probe=False, logprobs="supported")
+    )
     out = rig.one()
     assert isinstance(out.error, CapabilityMismatch) and out.sent is True and d.count == 1
 
@@ -316,7 +325,13 @@ def test_vlm_client_a_400_that_rejects_the_logprobs_field_is_a_fallback_at_the_p
     )
     other = make_double(OK_LLAMA)
     other.script.append(rejected)
-    rig = main_rig(rigs, root, posix_store, other, tweak=tweak_backend("main", capability_probe=False))
+    rig = main_rig(
+        rigs,
+        root,
+        posix_store,
+        other,
+        tweak=tweak_backend("main", capability_probe=False, logprobs="supported"),
+    )
     out = rig.one()  # no probe was allowed: the mode was decided, so the drop is a named mismatch
     assert isinstance(out.error, CapabilityMismatch) and other.count == 1
 
@@ -325,7 +340,9 @@ def test_vlm_client_probe_off_with_logprobs_just_scores(
     rigs: Callable[..., Rig], root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
     d = make_double(OK_LLAMA)
-    rig = main_rig(rigs, root, posix_store, d, tweak=tweak_backend("main", capability_probe=False))
+    rig = main_rig(
+        rigs, root, posix_store, d, tweak=tweak_backend("main", capability_probe=False, logprobs="supported")
+    )
     r = result_of(rig.one())
     assert r.probe is False and r.first_token is not None and d.count == 1
 
@@ -651,7 +668,9 @@ def test_vlm_client_two_clients_on_one_storage_share_one_budget_while_running_to
         posix_store,
         d,
         budget=9,
-        tweak=tweak_backend("main", capability_probe=False, admission={"max_tries": 6, "pause_s": 0.02}),
+        tweak=tweak_backend(
+            "main", capability_probe=False, logprobs="supported", admission={"max_tries": 6, "pause_s": 0.02}
+        ),
     )
     clients = [VlmClient(rig.settings, posix_store, sleep=time.sleep) for _ in range(2)]  # real pauses (R-A)
     results: list[list[Outcome]] = []
@@ -997,7 +1016,7 @@ def test_vlm_client_the_key_is_scrubbed_from_a_refusal_reason_usage_and_first_to
         urls={"cloud_gemini": g.url},
         scorer="cloud_gemini",
         budgets={"cloud_gemini": 5},
-        tweak=tweak_backend("cloud_gemini", capability_probe=False),
+        tweak=tweak_backend("cloud_gemini", capability_probe=False, logprobs="supported"),
     )
     gout = grig.one()
     for text in (repr(gout), all_text(gout.error)):
@@ -1010,11 +1029,17 @@ def test_vlm_client_a_deeply_nested_body_is_a_named_error_not_a_crash(
     """P2-2: `json.loads` raises RecursionError on a body nested deeper than the interpreter allows."""
     nested = b"[" * 100_000 + b"]" * 100_000
     d = make_double(lambda r: Reply(200, nested))
-    out = main_rig(rigs, root, posix_store, d, tweak=tweak_backend("main", capability_probe=False)).one()
+    out = main_rig(
+        rigs, root, posix_store, d, tweak=tweak_backend("main", capability_probe=False, logprobs="supported")
+    ).one()
     assert isinstance(out.error, MalformedResponse) and d.count == 1
     bad = make_double(lambda r: Reply(500, nested))
     out = main_rig(
-        rigs, root, posix_store, bad, tweak=tweak_backend("main", capability_probe=False, retries={"max": 0})
+        rigs,
+        root,
+        posix_store,
+        bad,
+        tweak=tweak_backend("main", capability_probe=False, logprobs="supported", retries={"max": 0}),
     ).one()
     assert isinstance(out.error, ProviderUnavailable)
 
@@ -1039,7 +1064,7 @@ def test_vlm_client_a_gemini_finish_reason_of_any_json_type_is_an_outcome_never_
         urls={"cloud_gemini": d.url},
         scorer="cloud_gemini",
         budgets={"cloud_gemini": 20},
-        tweak=tweak_backend("cloud_gemini", capability_probe=False),
+        tweak=tweak_backend("cloud_gemini", capability_probe=False, logprobs="supported"),
     )
     out = rig.client.run([req(0), req(1), req(2)])
     assert [o.request_id for o in out] == ["r0", "r1", "r2"] and out[0].error is None and out[2].error is None
@@ -1308,7 +1333,7 @@ def test_vlm_client_an_admitted_request_is_sent_when_the_budget_itself_tripped_t
         posix_store,
         d,
         budget=1,
-        tweak=tweak_backend("main", max_concurrency=2, capability_probe=False),
+        tweak=tweak_backend("main", max_concurrency=2, capability_probe=False, logprobs="supported"),
     )
     real_admit = rig.client._ledger.admit  # noqa: SLF001
     first_done = threading.Event()
@@ -1351,7 +1376,7 @@ def test_vlm_client_a_provider_stop_after_a_budget_trip_still_withholds_an_admit
         posix_store,
         d,
         budget=2,
-        tweak=tweak_backend("main", max_concurrency=3, capability_probe=False),
+        tweak=tweak_backend("main", max_concurrency=3, capability_probe=False, logprobs="supported"),
     )
     real_admit, real_stop = rig.client._ledger.admit, rig.client._maybe_stop  # noqa: SLF001
     turns: list[str] = []

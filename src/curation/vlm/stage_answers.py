@@ -9,7 +9,8 @@ a new S6 attempt rebuilds the view without a call.
 
 The key (`ask_key`) holds the prompt text, the image identity (`content_id`) and its preparation (`vlm.image_max_side`,
 `vlm.image_resample`, the original as source, decision 89), and the role and backend identity (model id and revision,
-dialect, `extra_body`, thinking-off wire, `capability_probe`, mode, sampling, `max_tokens`, logprobs, reasoning, output).
+dialect, `extra_body`, thinking-off wire, `capability_probe`, `logprobs` support, `structured_max_tokens`, mode, sampling,
+`max_tokens`, logprobs, reasoning, output).
 It does not hold endpoints, concurrency, timeouts, retries or the budget (how fast or how much, never what an answer
 means) or anything that only interprets an answer.
 
@@ -35,7 +36,7 @@ from .stage_tables import F, S
 STAGE = "vlm_answers"  # protocol-bound: stage name
 ANSWERS_FILE = "answers.parquet"
 LAYOUT = (
-    "vlm_answers.v2"  # protocol-bound: bump when a column or the key's meaning changes; enters the shard hash
+    "vlm_answers.v3"  # protocol-bound: bump when a column or the key's meaning changes; enters the shard hash
 )
 
 ANSWER_SCHEMA = pa.schema(
@@ -60,6 +61,12 @@ ANSWER_SCHEMA = pa.schema(
         pa.field("request_hash", S),
         pa.field("latency_ms", F),
         pa.field("attempts_sent", pa.int32(), nullable=False),
+        # the provider's documented usage counts of the final attempt (N127, N128, N185), verbatim; null when the
+        # provider sent none, or for an outcome with no response (a rejection, an undecodable image). Whether the
+        # output count already holds the thinking tokens depends on the provider (see `TokenUsage`).
+        pa.field("usage_input_tokens", pa.int64()),
+        pa.field("usage_output_tokens", pa.int64()),
+        pa.field("usage_thinking_tokens", pa.int64()),
     ]
 )
 
@@ -82,6 +89,9 @@ class Answer:
     warnings: tuple[str, ...] = ()
     request_hash: str | None = None
     latency_ms: float | None = None
+    usage_input_tokens: int | None = None
+    usage_output_tokens: int | None = None
+    usage_thinking_tokens: int | None = None
 
 
 def answers_table(answers: Sequence[Answer]) -> pa.Table:

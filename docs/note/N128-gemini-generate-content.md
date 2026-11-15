@@ -20,4 +20,11 @@
 
 ## Not verified (assumptions; each has a test that says so)
 
-The authentication header (`x-goog-api-key`; the adapter never puts a key in a URL); `responseSchema` (the page lists only `responseJsonSchema`); the error codes and body shape (`429 RESOURCE_EXHAUSTED` and the `error` object); whether the named model returns logprobs; the exact `topCandidates` nesting (`topCandidates[].candidates[]` is assumed from recollection).
+The authentication header (`x-goog-api-key`; the adapter never puts a key in a URL); `responseSchema` (the page lists only `responseJsonSchema`); the error codes and body shape (`429 RESOURCE_EXHAUSTED` and the `error` object); whether a named model returns logprobs (the page is silent; one `experiment`, see the last section); the exact `topCandidates` nesting (`topCandidates[].candidates[]` is assumed from recollection).
+
+## `usageMetadata` and logprobs support per model (read 2026-11-15, T-LOGPROBFB)
+
+- **Source:** <https://aistudio.google.com/api-reference/generate-content>, `GenerateContentResponse` > `usageMetadata`, through a summarising web tool. **Class:** documented (fields); the model support below is `experiment`.
+- **Fields:** `promptTokenCount` ("Number of tokens in the prompt"; includes cached content), `cachedContentTokenCount`, `candidatesTokenCount` ("Total number of tokens across all the generated response candidates."), `toolUsePromptTokenCount`, `thoughtsTokenCount` ("Output only. Number of tokens of thoughts for thinking models."), `totalTokenCount` ("prompt + tool-use prompt + thoughts + response candidates"), per-modality `*TokensDetails` lists and `serviceTier`. The total adds the thoughts separately from the candidates.
+- **Used by:** the usage columns: input from `promptTokenCount`, output from `candidatesTokenCount`, thinking from `thoughtsTokenCount`.
+- **Logprobs per model:** `responseLogprobs` ("If true, export the logprobs results in response") and `logprobs` ("Only valid if response_logprobs=True", the top count in [0, 20]) are on the page; **it states no model support and no error for an unsupported model**. Experiment: `gemini-3.1-flash-lite` answered HTTP 400 "Logprobs is not enabled for this model" to a request carrying both fields (T-ROW8B `row8g-route-1`, one request, `tasks/active/T-ROW8B.md`). So per-model support is a profile value (`vlm.backends.<n>.logprobs`), never read from the provider's error text.

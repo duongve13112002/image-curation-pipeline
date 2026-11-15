@@ -117,7 +117,7 @@ def _budget(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "provider_fields",
-    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a)",
+    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a); an anthropic backend has logprobs unsupported and logprobs probe needs capability_probe true (T-LOGPROBFB)",
 )
 def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     backends = g(v, "vlm.backends")
@@ -173,6 +173,23 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 f"vlm.backends.{name}.thinking_off_wire",
                 f"the {dialect} dialect switches thinking through reasoning.template_kwargs_key: use null",
             )
+        # T-LOGPROBFB: whether the model returns token logprobs is a profile fact; the Messages API has no logprobs
+        # field (N127) and `probe` is the one value that needs the stored capability record
+        logprobs = b.get("logprobs")
+        if provider == "anthropic" and logprobs in ("supported", "probe"):
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.logprobs",
+                "the anthropic provider has no token logprobs (N127): use unsupported",
+            )
+        if logprobs == "probe" and b.get("capability_probe") is False:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.logprobs",
+                "probe needs capability_probe true: the probe is where the finding is made and stored",
+            )
 
 
 @rule(
@@ -201,6 +218,35 @@ def _role_sampling(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 f"vlm.roles.{role_name}.sampling.{key}",
                 f"backend {role['backend']!r} does not take {key} (vlm.backends.{role['backend']}.sampling_fields "
                 f"lists {allowed}): set it to null",
+            )
+
+
+@rule(
+    "generate_role_logprobs",
+    "a generate role sets logprobs.enabled only when its backend's logprobs is not unsupported: the model would reject the field (T-LOGPROBFB)",
+)
+def _generate_role_logprobs(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    roles, backends = g(v, "vlm.roles"), g(v, "vlm.backends")
+    if not isinstance(roles, dict) or not isinstance(backends, dict):
+        return
+    for role_name, role in roles.items():
+        if not isinstance(role, dict) or role.get("mode") != "generate":
+            continue
+        logprobs = role.get("logprobs")
+        name = role.get("backend")
+        backend = backends.get(name) if isinstance(name, str) else None
+        if (
+            isinstance(logprobs, dict)
+            and logprobs.get("enabled") is True
+            and isinstance(backend, dict)
+            and backend.get("logprobs") == "unsupported"
+        ):
+            _err(
+                ctx,
+                "cross",
+                f"vlm.roles.{role_name}.logprobs.enabled",
+                f"backend {name!r} says vlm.backends.{name}.logprobs is unsupported, so a generate role cannot ask "
+                "for logprobs: set it to false",
             )
 
 

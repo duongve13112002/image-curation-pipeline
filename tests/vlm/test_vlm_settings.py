@@ -207,6 +207,9 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     cfg.set("vlm.backends.main.structured_max_tokens", 77)
     cfg.set("vlm.backends.main.dialect", "vllm")
     cfg.set("vlm.backends.main.capability_probe", False)
+    cfg.set(
+        "vlm.backends.main.logprobs", "supported"
+    )  # probe is refused without capability_probe (T-LOGPROBFB)
     cfg.set("vlm.backends.main.accepted_image_formats", ["webp", "png", "jpeg"])
     cfg.set("vlm.backends.main.sampling_fields", ["temperature", "stop"])
     for key in (
@@ -233,6 +236,7 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     assert (b.retry_429_without_retry_after, b.max_retry_after_s, b.jitter) == (False, 12.5, 0.4)
     assert (b.backoff_shape, b.admission_max_tries, b.admission_pause_s) == ("exponential", 7, 0.125)
     assert (b.structured_max_tokens, b.dialect, b.capability_probe, b.budget) == (77, "vllm", False, 3)
+    assert b.logprobs == "supported"
     assert b.base_urls == ("http://127.0.0.1:9/v1", "https://models.example.invalid/v1")
     assert b.accepted_image_formats == ("jpeg", "png", "webp")  # a sorted set: the order is not content
     assert b.sampling_fields == ("temperature", "stop")

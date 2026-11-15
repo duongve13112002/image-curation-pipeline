@@ -8,6 +8,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N185 | [OpenAI-style chat completion `usage` (OpenAI, llama-server, vLLM)](N185-openai-style-usage.md) | documented (OpenAI, llama-server), assumption (vLLM) | `src/curation/vlm/adapters/openai_compatible.py`, answer store usage columns |
 | N184 | [Gitleaks 8.30.1 release](N184-gitleaks-8-30-1.md) | source-verified (PM) | CI visibility window |
 | N000 | [Origin of this repository's pipeline design](N000-proposal-provenance.md) | assumption | all stages |
 | N001 | [Institutional Books: Visual Elements (arXiv 2608.18957)](N001-institutional-books-ve.md) | source-verified | S1, S2b, S4 |
@@ -131,8 +132,8 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N124 | [Decode determinism and worker-pool lifecycle](N124-decode-determinism-and-pool-lifecycle.md) | experiment | src/curation/decode/features.py, pool.py, run.py |
 | N125 | [OpenCV pixel guard: `OPENCV_IO_MAX_IMAGE_PIXELS` is read at import](N125-opencv-pixel-guard-env.md) | experiment | src/curation/decode/analyse.py |
 | N126 | [A state file read or stat-ed while another writer replaces it (Windows)](N126-state-file-read-during-replace.md) | experiment | src/curation/decode/shard.py, index.py |
-| N127 | [Anthropic Messages API request fields and error responses (response section not reached)](N127-anthropic-messages-and-errors.md) | documented | src/curation/vlm/adapters/anthropic.py, docs/stages/S7-vlm.md, contracts/vlm-request.md |
-| N128 | [Gemini `generateContent`: request fields, logprobs, thinking (auth header and error body not confirmed)](N128-gemini-generate-content.md) | documented | src/curation/vlm/adapters/gemini.py, docs/stages/S7-vlm.md |
+| N127 | [Anthropic Messages API request fields, error responses and response `usage`](N127-anthropic-messages-and-errors.md) | documented | src/curation/vlm/adapters/anthropic.py, docs/stages/S7-vlm.md, contracts/vlm-request.md |
+| N128 | [Gemini `generateContent`: request fields, logprobs, thinking, `usageMetadata`, per-model logprobs experiment (auth header and error body not confirmed)](N128-gemini-generate-content.md) | documented | src/curation/vlm/adapters/gemini.py, docs/stages/S7-vlm.md |
 | N129 | [llama-server chat route and the OpenAI reference (reference page not readable: assumption)](N129-llama-server-chat-route-and-openai-reference.md) | documented, assumption | src/curation/vlm/adapters/openai_compatible.py, tests/vlm |
 | N130 | [urllib3 2.8.0: what the VLM transport relies on](N130-urllib3-request-behaviour.md) | source-verified (one assumption row: R2-3) | src/curation/vlm/transport.py, tests/vlm/test_vlm_transport.py |
 | N131 | [How the installed libraries load and run the S2 models](N131-s2-model-loaders-installed-source.md) | source-verified, experiment | src/curation/gpu_pass/adapters/, configs/curation.example.yaml |

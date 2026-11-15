@@ -116,7 +116,7 @@ def test_a_required_role_key_that_is_missing_is_refused(root: Path, ready: dict[
 def test_a_valid_structured_answer_scorer_is_accepted(root: Path, ready: dict[str, Any]) -> None:
     scorer = role(ready, "scorer")
     scorer["mode"] = "structured_answer"
-    scorer["max_tokens"] = 64
+    scorer["max_tokens"] = 1  # a structured role holds 1: the limit is the backend's structured_max_tokens
     scorer["output"] = {
         "format": "json_schema",
         "schema_id": "structured_answer.v0",
@@ -126,6 +126,16 @@ def test_a_valid_structured_answer_scorer_is_accepted(root: Path, ready: dict[st
     }
     config = load_data(root, ready)
     assert config["vlm"]["roles"]["scorer"]["mode"] == "structured_answer"
+
+
+def test_a_structured_answer_scorer_with_a_limit_the_backend_would_ignore_is_refused(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    scorer = role(ready, "scorer")
+    scorer["mode"] = "structured_answer"
+    scorer["max_tokens"] = 64
+    scorer["output"]["format"] = "json_schema"
+    assert has_problem(problems_of(root, ready), "vlm.roles.scorer.max_tokens")
 
 
 def test_a_generate_role_may_be_text_only_but_structured_answer_needs_an_image(

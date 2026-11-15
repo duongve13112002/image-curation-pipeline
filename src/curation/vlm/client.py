@@ -197,12 +197,15 @@ class VlmClient:
         """Build the role's request once with no image and no text. Nothing is sent: the adapter raises
         `VlmConfigError` here when the profile's `extra_body` would replace a field the request cannot do without
         (the thinking-off switch, `max_tokens`, the model, the messages), so the profile is refused at construction
-        and not after a counted call."""
+        and not after a counted call. It builds the form the role will send first: a first-token role on a backend
+        that is `unsupported` (or whose API has no logprobs) starts on the structured answer, so that is the request
+        checked (T-LOGPROBFB)."""
         schema_id = role.output["schema_id"]
         schema = self._schemas[schema_id][0] if needs_schema else None
-        if role.mode == MODE_FIRST_TOKEN:
+        plan = self._initial_plan(role, backend, "")
+        if plan.mode == MODE_FIRST_TOKEN:
             output_format, schema_use = "none", None
-        elif role.mode == MODE_STRUCTURED:
+        elif plan.mode == MODE_STRUCTURED:
             output_format, schema_use = "json_schema", schema
         else:
             output_format = str(role.output["format"])
@@ -214,9 +217,9 @@ class VlmClient:
                 image=None,
                 image_path=None,
                 prompt_text="",
-                effective_mode=role.mode,
-                max_tokens=role.max_tokens,
-                logprobs_requested=role.mode == MODE_FIRST_TOKEN or bool(role.logprobs["enabled"]),
+                effective_mode=plan.mode,
+                max_tokens=backend.structured_max_tokens if plan.mode == MODE_STRUCTURED else role.max_tokens,
+                logprobs_requested=plan.logprobs,
                 output_format=output_format,
                 schema=schema_use,
                 schema_name=schema_id,
@@ -387,7 +390,10 @@ class VlmClient:
             return Plan(MODE_GENERATE, False, bool(role.logprobs["enabled"]), {}, shape)
         if role.mode == MODE_STRUCTURED:
             return Plan(MODE_STRUCTURED, False, False, {}, shape)
-        if not adapter.supports_logprobs:  # static: the provider's API has no token logprobs (N127)
+        # the provider's API has no token logprobs (static, N127), or the profile says this model returns none
+        # (`vlm.backends.<n>.logprobs: unsupported`, T-LOGPROBFB): the structured answer from the first request, with
+        # no call spent to find out
+        if not adapter.supports_logprobs or backend.logprobs == "unsupported":
             return Plan(MODE_STRUCTURED, True, False, {}, shape)
         return Plan(MODE_FIRST_TOKEN, False, True, {}, shape)
 
@@ -499,6 +505,10 @@ class VlmClient:
                 "model_id": backend.model_id,
                 "revision": backend.model_revision,
                 "accepted_image_formats": sorted(backend.accepted_image_formats),
+                # T-LOGPROBFB: what the backend says about logprobs decides the mode, so a stored probe record of one
+                # value is never read under another; the structured limit changes what a structured request asks for
+                "logprobs": backend.logprobs,
+                "structured_max_tokens": backend.structured_max_tokens,
             },
             "extra_body": dict(backend.extra_body),
             "extra_header_names": sorted(backend.extra_headers),
@@ -542,7 +552,7 @@ class VlmClient:
         elif plan.mode == MODE_STRUCTURED:
             fallback = plan.fallback
             output_format = "json_schema"
-            max_tokens = backend.structured_max_tokens if fallback else role.max_tokens
+            max_tokens = backend.structured_max_tokens  # one limit for every structured request (T-LOGPROBFB)
             want_logprobs, schema_use = False, schema
             prompt = (
                 (request.fallback_prompt_text or request.prompt_text) if fallback else request.prompt_text
@@ -580,7 +590,7 @@ class VlmClient:
             if first_fields is None:
                 first_fields = len(built.wire_to_field)
             if want_logprobs and "logprobs.enabled" in built.dropped:
-                self._no_logprobs(probe, "the provider rejected the logprobs field")
+                self._no_logprobs(probe, backend, "the provider rejected the logprobs field")
             index, base = self._next_base(backend)
             url = adapter.endpoint(backend, base)
             kind = "probe" if probe else ("retry" if attempts else "request")
@@ -741,7 +751,7 @@ class VlmClient:
             )
         elif plan.mode == MODE_FIRST_TOKEN:
             if parsed.entries is None:
-                self._no_logprobs(probe, "the response carries no token logprobs")
+                self._no_logprobs(probe, backend, "the response carries no token logprobs")
             assert parsed.entries is not None and parsed.first_token is not None
             first = scoring.score_letters(
                 scrub(parsed.first_token, secret),
@@ -767,7 +777,7 @@ class VlmClient:
                     status, parsed_json = SCHEMA_INVALID, None
         for w in warnings:
             self._warn_once(backend.name, w)
-        effective_max = backend.structured_max_tokens if plan.fallback else role.max_tokens
+        effective_max = backend.structured_max_tokens if plan.mode == MODE_STRUCTURED else role.max_tokens
         request_hash = hashlib.sha256(
             _canonical(self._hash_doc(role, backend, plan.mode, effective_max, built.dropped))
         ).hexdigest()
@@ -794,6 +804,7 @@ class VlmClient:
             attempts=attempts,
             endpoint_index=index,
             usage=scrub(parsed.usage, secret),
+            tokens=parsed.tokens,  # integers only: nothing to scrub
             budget_used=budget_used,
             probe=probe,
             raw={"body": raw, "schema_hash": schema_hash} if schema_hash else {"body": raw},
@@ -802,12 +813,15 @@ class VlmClient:
             else SentImage(image.mime, image.width, image.height, len(image.data), image.resized),
         )
 
-    def _no_logprobs(self, probe: bool, why: str) -> None:
-        if probe:
+    def _no_logprobs(self, probe: bool, backend: BackendSettings, why: str) -> None:
+        # Only a backend the profile marks `probe` may switch to the structured answer, and only at its probe request:
+        # `supported` is a statement of the user that this model returns logprobs, so a response without them is refused
+        if probe and backend.logprobs == "probe":
             raise _NoLogprobs(why)
         raise CapabilityMismatch(
             f"{why}, but this run decided on first-token scoring: the mode is never switched silently "
-            "(two modes must not mix in one calibration). Probe again, or set the role to structured_answer."
+            "(two modes must not mix in one calibration). Set vlm.backends.<n>.logprobs to probe or unsupported, "
+            "or set the role to structured_answer."
         )
 
     # ---- helpers --------------------------------------------------------------------------------------------------

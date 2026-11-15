@@ -1331,6 +1331,7 @@
               "thinking_off_wire",
               "structured_max_tokens",
               "capability_probe",
+              "logprobs",
               "scoring_fallback",
               "unsupported_param_policy"
             ],
@@ -1461,6 +1462,7 @@
               },
               "structured_max_tokens": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
               "capability_probe": {"type": "boolean"},
+              "logprobs": {"enum": ["supported", "unsupported", "probe"]},
               "scoring_fallback": {"type": "string", "minLength": 1},
               "unsupported_param_policy": {"type": "string", "minLength": 1}
             }
@@ -2532,7 +2534,11 @@
         {
           "if": {"required": ["mode"], "properties": {"mode": {"const": "structured_answer"}}},
           "then": {
-            "properties": {"image": {"type": "object"}, "output": {"properties": {"format": {"const": "json_schema"}}}}
+            "properties": {
+              "image": {"type": "object"},
+              "max_tokens": {"anyOf": [{"const": 1}, {"enum": ["design_required"]}]},
+              "output": {"properties": {"format": {"const": "json_schema"}}}
+            }
           }
         },
         {
@@ -2570,11 +2576,15 @@
     },
     {
       "id": "provider_fields",
-      "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a)"
+      "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a); an anthropic backend has logprobs unsupported and logprobs probe needs capability_probe true (T-LOGPROBFB)"
     },
     {
       "id": "role_sampling_allowed",
       "rule": "a role sets only the sampling.* keys that its backend lists in vlm.backends.<name>.sampling_fields; null (and an empty stop) leaves a key out (T-ANTHFIX)"
+    },
+    {
+      "id": "generate_role_logprobs",
+      "rule": "a generate role sets logprobs.enabled only when its backend's logprobs is not unsupported: the model would reject the field (T-LOGPROBFB)"
     },
     {
       "id": "keyword_judges_independent",

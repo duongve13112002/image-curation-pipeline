@@ -457,8 +457,9 @@ vlm:
       # admission: the ledger's own retry when contenders refuse each other (contention, not a provider error); pause_s is the upper bound of a random pause (full jitter) times the try number. EXAMPLE values, not measured: 4 tries and 0.05 s, about the time of one ledger write, list and delete (T-012b)
       admission: {max_tries: 4, pause_s: 0.05}
       thinking_off_wire: null            # null for the llama_server and vllm dialects (the switch is reasoning.template_kwargs_key); the openai_generic dialect needs the request-body fragment that turns thinking off for the model, e.g. {reasoning_effort: none}
-      structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
+      structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
+      logprobs: probe                    # supported | unsupported | probe: does the model behind this backend return token logprobs (T-LOGPROBFB). The user's own model is not known here, so the first request finds out and the finding is stored; set unsupported to skip that request, supported to refuse a response without logprobs
       scoring_fallback: structured_answer   # decision 53
       unsupported_param_policy: warn     # decision 54
     cloud_claude:
@@ -478,8 +479,9 @@ vlm:
       admission: {max_tries: 4, pause_s: 0.05}
       # the request-body fragment merged when reasoning.mode is off; it depends on the model (N127: Haiku 5.5 takes {thinking: {type: disabled}}, Sonnet 5.5 {thinking: {type: between_tools}}, others cannot turn thinking off); the repository never names the value for a model
       thinking_off_wire: deploy_required
-      structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
+      structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
+      logprobs: unsupported              # documented (N127): the Messages API has no token logprobs field, so a first-token role goes straight to the structured answer; the loader refuses any other value for an anthropic backend
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
     cloud_gemini:
@@ -498,8 +500,9 @@ vlm:
       admission: {max_tries: 4, pause_s: 0.05}
       # the request-body fragment merged when reasoning.mode is off; the field that turns thinking off depends on the model (N128 does not document it per model), e.g. {generationConfig: {thinkingConfig: {thinkingBudget: 0}}}
       thinking_off_wire: deploy_required
-      structured_max_tokens: design_required   # token limit of the structured-answer fallback (the first-token scorer has max_tokens 1)
+      structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
+      logprobs: probe                    # N128: the API has the fields but names no model that returns logprobs, and one model answered 400 "Logprobs is not enabled for this model" (experiment, T-ROW8B row8g-route-1); the dev example sets unsupported for this model. Here the first request finds out
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
   image_max_side: null                   # decision 89: null sends the original image untouched; N sends it unchanged when its longest side is at most N, else a copy downscaled to longest side N, aspect kept, never upscaled; every provider and request form; null or a positive integer; part of the S7 config hash

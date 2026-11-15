@@ -94,7 +94,7 @@ from .types import (
     VlmRequest,
 )
 
-CODE_VERSION = "vlm_stage.v3"  # bump when a table layout or a rule changes: it enters every stage hash
+CODE_VERSION = "vlm_stage.v4"  # bump when a table layout or a rule changes: it enters every stage hash
 BACKEND_DOWN = (
     "BACKEND_DOWN"  # protocol-bound: stop reason of a chunk in which no request reached the backend
 )
@@ -275,6 +275,8 @@ def backend_identity(b: Any) -> dict[str, Any]:
         "extra_body": b.extra_body,
         "thinking_off_wire": b.thinking_off_wire,
         "capability_probe": b.capability_probe,
+        "logprobs": b.logprobs,  # T-LOGPROBFB: decides the scoring mode, so an answer of one value is not another's
+        "structured_max_tokens": b.structured_max_tokens,  # the limit of every structured request
     }
 
 
@@ -439,6 +441,9 @@ def result_of(ask_key: str, outcome: Outcome) -> Result:
         "request_hash": res.request_hash,
         "latency_ms": res.latency_ms,
         "warnings": tuple(_codes(res.warnings)),
+        "usage_input_tokens": res.tokens.input,
+        "usage_output_tokens": res.tokens.output,
+        "usage_thinking_tokens": res.tokens.thinking,
     }
     if res.status == REFUSED:
         return Result(Answer(ask_key, ST_REFUSED, **common), None, outcome.attempts_sent)
