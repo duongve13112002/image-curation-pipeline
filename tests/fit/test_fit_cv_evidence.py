@@ -120,8 +120,10 @@ def test_default_router_report_bytes_match_prechange_evidence(project: Path) -> 
         "curve_router.candidate.parquet": "9d02a988f28826d1282f4b0f6138c489bae738bdeb2baf95e12133a05c251c4c",
         "curve_router.keyword_present.parquet": "daa244c5e146962b0e854414fb1083ae714e2fc4b63143411ff9a004d01af254",
         "curve_router.present.parquet": "b1e9dcd96371d4d10145e4af36f8adae2b730803a28e57caf3a2c06974a02716",
-        "fit_evidence.md": "5e7930c3661f7cc6103f4532e01d8ba97685f515aef1a82601204dfe9cc899f7",
-        "fit_result.json": "88ffaf81b683eeb75d5c1bd2dd1c1c4b4ceefc27f8aca0e02880b022bcc9ed1a",
+        # re-pinned by T-REFITFIX: the report gains `counts.keyword.cross_rows_not_fitted` and the own-population note;
+        # every table file is byte-equal to before (this world holds no cross row)
+        "fit_evidence.md": "c33021dc244de4398ed92bb017bd7e6483a1adbd2e3c632a1599aeb8baa42aaf",
+        "fit_result.json": "683de90fcc48aeec176d3d9c0c60a374a50f1da9d43282e9b6d258fc96eda367",
         "reliability_router_concept_test.parquet": "5642eff09ebea2082a6363a1281e766ed5e9afb32fe6d5a030f6231de17e820c",
         "reliability_router_keyword_test.parquet": "d2e04a81e92330588f53b68e479d975c2b1b0b6b059492e061afeb44b67d3e96",
     }

@@ -52,6 +52,9 @@ class Ctx:
     sentinels: list[tuple[str, str, Mark]] = field(default_factory=list)
     marks: dict[str, Mark] = field(default_factory=dict)
     path_uses: list[PathUse] = field(default_factory=list)
+    # dotted paths that are sentinels at the root of the `extends` chain (filled by the loader; None = unknown, so the fit
+    # record rule stays strict). A fit-written key is one of these; a key with a concrete root default is not (T-REFITFIX)
+    root_sentinels: frozenset[str] | None = None
 
     def error(self, code: str, path: str, mark: Mark | None, message: str) -> None:
         self.problems.append(Problem(code, path, message, mark))

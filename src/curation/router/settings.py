@@ -39,7 +39,8 @@ class RouterSettings:
     absent_p_max: float | None
     absent_proto_cos_max: float | None
     candidate_p_min: float
-    keyword_present_p_min: float
+    # None: an unfitted cut while `keyword_auto_accept` is false (no keyword is kept by score)
+    keyword_present_p_min: float | None
     precision_target: float
     top_k: int
     sources: tuple[SourceMode, ...]
@@ -93,6 +94,17 @@ class RouterSettings:
             raise RouterConfigError(
                 f"router.absent_p_max ({absent}) must be below router.present_p_min ({present}): the bands must not overlap"
             )
+        # T-REFITFIX (decision 223 analogue): the keyword cut drives no decision while `keyword_auto_accept` is false (S7 asks
+        # every keyword), so it may stay a `fit_from_gt` sentinel then; with auto-accept on it is a real cut and a sentinel
+        # (or any non-number) is refused by `_fraction`
+        raw_keyword = router.get("keyword_present_p_min")
+        keyword_cut = (
+            None
+            if not keyword_auto_accept
+            and isinstance(raw_keyword, Sentinel)
+            and raw_keyword.name == "fit_from_gt"
+            else _fraction(router, "router", "keyword_present_p_min")
+        )
         sources = _sources(values)
         runtime = _block(values, "runtime")
         workers_raw = _get(runtime, "runtime", "cpu_workers")
@@ -116,7 +128,7 @@ class RouterSettings:
             absent_p_max=absent,
             absent_proto_cos_max=proto,
             candidate_p_min=_fraction(router, "router", "candidate_p_min"),
-            keyword_present_p_min=_fraction(router, "router", "keyword_present_p_min"),
+            keyword_present_p_min=keyword_cut,
             precision_target=_fraction(router, "router", "precision_target", open_low=True),
             top_k=_int(concepts, "concepts", "top_k", 1),
             sources=sources,

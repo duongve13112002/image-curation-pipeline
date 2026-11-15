@@ -66,5 +66,7 @@ def priority(s: RouterSettings, p_own: float | None) -> float:
 
 
 def present_by_score(s: RouterSettings, keyword_p: Sequence[float | None]) -> list[bool]:
-    """Per keyword: present by score alone (`router.keyword_present_p_min`); a null probability is not present."""
-    return [p is not None and p >= s.keyword_present_p_min for p in keyword_p]
+    """Per keyword: present by score alone (`router.keyword_present_p_min`); a null probability is not present, and no
+    keyword is present while the cut is unfitted (`None`, allowed only with `keyword_auto_accept` false: every keyword goes to S7)."""
+    cut = s.keyword_present_p_min
+    return [cut is not None and p is not None and p >= cut for p in keyword_p]

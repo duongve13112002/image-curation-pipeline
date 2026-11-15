@@ -12,6 +12,11 @@ tree trainer, no scikit-learn in the project environment), so no family comparis
 Own population (T-KWLEAK): S6 scores the own concept of an image and its keywords, so a head is fitted only when that
 population has at least `ground_truth.min_items_per_class` negatives on `dev` and on `test` (`no_own_population_negatives`),
 and `keyword_present_p_min` is cut on that population, not on the construction rows of other concepts.
+T-REFITFIX: the keyword head itself is trained, calibrated and ECE-gated on the own-concept keywords only (`keyword_rows`);
+the `keyword_cross` rows (S6 never scores them) leave the fit and are only counted (`cross_rows_not_fitted`). With
+`is_own` gone from the head, a fit on the pooled rows calibrated the mixture and missed the population S6 asks.
+The own population is about 93% present, so its ECE is carried by the present rows: `counts.keyword.by_role` gives the ECE of
+each role (the absent own-folder rows are the weak spot) and the report says so (`OWN_IMBALANCE_NOTE`).
 
 Limits (R-001, R-004): `present_p_min` and `keyword_present_p_min` by the precision rule against
 `router.precision_target`; `absent_p_max` and `absent_proto_cos_max` by the recall rule (each signal alone loses at most
@@ -76,11 +81,17 @@ WRONG_FOLDER_NOTE = (
 NO_OWN_NEGATIVES = (
     "no_own_population_negatives"  # protocol-bound: the refusal code of a head with no S6-time negatives
 )
+OWN_IMBALANCE_NOTE = (
+    "keyword head (T-REFITFIX): trained, calibrated and gated on the own-concept keywords S6 scores; the `keyword_cross` rows "
+    "are not fitted (counted in `cross_rows_not_fitted`). That population is mostly present, so the pooled ECE is carried by "
+    "the present rows: read the per-role ECE in `counts.keyword.by_role` (the absent own-folder rows are the weak spot) before "
+    "trusting the probability of a low-ranked keyword"
+)
 KEYWORD_AGENT_NOTE = (
     "keyword head with agent labels (T-022d, decision 182): rows of `keyword_own_agent` are own-folder keywords of "
     "multi-keyword folders labelled visible or not visible by the agent judges, so on those rows the test ECE measures "
-    "agreement with the agents, not with ground truth; `keyword_own_gold` rows keep gold's label; `keyword_cross` rows are "
-    "construction negatives. `counts.keyword.by_role` gives the class counts and the test ECE of each role apart"
+    "agreement with the agents, not with ground truth; `keyword_own_gold` rows keep gold's label; `keyword_cross` rows (construction "
+    "negatives) are not fitted since T-REFITFIX. `counts.keyword.by_role` gives the class counts and the test ECE of each role apart"
 )
 
 
@@ -136,6 +147,19 @@ def own_population(head: str, rows: Sequence[PairRow]) -> list[PairRow]:
     return [r for r in rows if r.role in roles]
 
 
+def keyword_rows(pairs: Sequence[PairRow]) -> tuple[list[PairRow], dict[str, int]]:
+    """The keyword head's rows (T-REFITFIX): the own concept's keywords S6 scores, and how many cross rows left the fit.
+    The head is trained, calibrated and gated on this population only; one function for the split and the folds scope, so
+    neither can fit or gate on rows S6 never scores (a pooled mix with 84% cross rows calibrated the wrong population)."""
+    every = [r for r in pairs if r.head == KEYWORD_HEAD]
+    own = own_population(KEYWORD_HEAD, every)
+    left_out = {
+        split: sum(1 for r in every if r.split == split) - sum(1 for r in own if r.split == split)
+        for split in (DEV, TEST)
+    }
+    return own, left_out
+
+
 def own_negatives_reason(head: str, rows: Sequence[PairRow], s: CalSettings) -> str | None:
     """Why a head is refused: its S6-time population has fewer than `ground_truth.min_items_per_class` negatives on `dev` or
     on `test`. A head fitted without them has never seen what it must reject there (the fit would learn the label from a
@@ -161,12 +185,14 @@ def _fit_head(
         for split, part in ((DEV, dev), (TEST, test))
         for kind, flag in (("present", True), ("absent", False))
     }
-    small = small_reason([(0.0, r.label) for r in dev], [(0.0, r.label) for r in test], s, f"{name} head")
-    if small is not None:
-        return None, small, counts
+    # the own-population refusal first: the keyword head's rows are the own rows now, so the class-count check below would
+    # shadow its code with the same floor on the same rows (T-REFITFIX)
     no_negatives = own_negatives_reason(name, rows, s)
     if no_negatives is not None:
         return None, no_negatives, counts
+    small = small_reason([(0.0, r.label) for r in dev], [(0.0, r.label) for r in test], s, f"{name} head")
+    if small is not None:
+        return None, small, counts
     fitted = _fill_and_fit(name, names, dev, s)
     if isinstance(fitted, str):
         return None, fitted, counts
@@ -279,9 +305,10 @@ def _fit_router_split(
     ECE check to the caller: the head is still fitted and its ECE reported, but a failing ECE does not stop the cuts."""
     assert s.precision_target is not None, "the router fit reads router.precision_target"
     concept = [r for r in pairs if r.head == CONCEPT_HEAD]
-    keyword = [r for r in pairs if r.head == KEYWORD_HEAD]
+    keyword, not_fitted = keyword_rows(pairs)
     c_fit, c_why, c_counts = _fit_head("concept", s.features, concept, s)
     k_fit, k_why, k_counts = _fit_head("keyword", s.keyword_features, keyword, s)
+    k_counts["cross_rows_not_fitted"] = {DEV: not_fitted[DEV], TEST: not_fitted[TEST]}
     counts = {"concept": c_counts, "keyword": k_counts}
     roles = _by_role(keyword, k_fit.predict(keyword), s) if k_fit is not None else {}
     if roles:
@@ -475,6 +502,8 @@ def role_notes(
 ) -> tuple[str, ...]:
     """The labelling notes of the roles the rows actually hold (one place for the split fit and the folds scope)."""
     out: list[str] = []
+    if keyword:
+        out.append(OWN_IMBALANCE_NOTE)
     if any(r in roles for r in KEYWORD_AGENT_ROLES):
         out.append(KEYWORD_AGENT_NOTE)
     held = {r.role for r in (*concept, *keyword)}

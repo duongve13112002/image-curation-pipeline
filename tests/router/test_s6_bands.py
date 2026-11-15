@@ -109,6 +109,8 @@ def test_s6_property_priority_stays_in_the_unit_interval(p: float) -> None:
 
 def test_s6_present_by_score_uses_the_keyword_limit_and_treats_null_as_not_present() -> None:
     k = S.keyword_present_p_min
+    # the test settings hold a numeric cut; the unfitted case is in test_refitfix_sentinel.py
+    assert k is not None
     assert present_by_score(S, [k, k - 0.01, None, 1.0]) == [True, False, False, True]
     assert present_by_score(s6_settings(**{"router.keyword_present_p_min": 0.9}), [0.8, 0.95]) == [
         False,
