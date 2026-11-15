@@ -173,20 +173,23 @@ Provenance of rules in `AGENTS.md`, [PM_POLICY.md](../.agents/policy/PM_POLICY.m
 | 196 | 2026-11-15 | Keyword-judge prompt: no per-provider prompt; a shared v1 prompt is tried ... | user answer "Thử nghiệm ... | applied: tasks/STATUS.md |
 | 197 | 2026-11-15 | Keyword visibility meaning: `visible` when the image matches its appearance ... | user answer "visible nếu ... | applied: tasks/STATUS.md |
 | 198 | 2026-11-15 | The 14 lost calibration scenarios are rebuilt into `data/t022b-cal` and re-scored ... | user answer "Ok nha" | applied: tasks/STATUS.md |
-| 199 | 2026-11-15 | The PM pushes main as usual after a clean pre-push lint, then CI with the private read-back; the one permission denial was not a user block | user answer "Push bình thường (Recommended)" | applied: tasks/STATUS.md |
+| 199 | 2026-11-15 | PM pushes main as usual after the pre-push lint ... | user answer "Push bình thường ..." | applied: tasks/STATUS.md |
 | 200 | 2026-11-15 | The lost silver run is run again now, sealed by T-SILSEAL from the start ... | user answer "Chạy lại ngay" | applied: tasks/STATUS.md |
-| 201 | 2026-11-15 | Push main now (13 commits) after the pre-push lint, then CI 52 with the private read-back | user answer "Push và chạy CI (Recommended)" | applied: tasks/STATUS.md |
+| 201 | 2026-11-15 | Push main now, then CI 52 ... | user answer "Push và chạy CI ..." | applied: tasks/STATUS.md |
 | 202 | 2026-11-15 | `router.present` keeps 0.99; label-noise check first; else 0.985 ... | user answer "Tui thấy option A ok ..." | applied: tasks/STATUS.md |
 | 203 | 2026-11-15 | T-AIMETA approved as merged ... | user answer "Duyệt như hiện tại ..." | applied: tasks/STATUS.md |
 | 204 | 2026-11-15 | Implementation command for T-NOISE (code, then run) ... | user answer "BẮT ĐẦU IMPLEMENTATION T-NOISE ..." | applied: tasks/STATUS.md |
 | 205 | 2026-11-15 | A construction negative flips only if both judges say `visible` for every keyword ... | user answer "Mọi keyword, cả 2 judge ..." | applied: tasks/STATUS.md |
 | 206 | 2026-11-15 | `test_split` decides the 0.99 check; folds reported only ... | user answer "Split hiện tại quyết ..." | applied: tasks/STATUS.md |
-| 207 | 2026-11-15 | Work shared evenly Codex/Claude; user deletes locked Codex folders ... | user answer "OK, giao đều ..." | applied: .agents/policy/PM_POLICY.md |
-| 208 | 2026-11-15 | While the user is away, the PM does every task that is not blocked and stops only when no task is left (restates S02, S29, S35) | user message "nếu task nào có thể làm dc ko block thì bạn cứ làm ... thực sự hết task mới dừng" | applied: tasks/STATUS.md |
-| 209 | 2026-11-15 | If `router.candidate` stays below 0.98 recall on `test_split` after relabelling, it counts as confirmed when the pooled k 4 or k 5 folds reach 0.98, stated in the evidence | user answer "Nhận nếu fold đạt (Recommended)" | applied: tasks/STATUS.md |
-| 210 | 2026-11-15 | `present` NEITHER: route runs, present auto-accept off ... | user answer "Tắt auto-accept ..." | applied: tasks/STATUS.md |
+| 207 | 2026-11-15 | Work shared evenly Codex/Claude ... | user answer "OK, giao đều ..." | applied: .agents/policy/PM_POLICY.md |
+| 208 | 2026-11-15 | User away: do every unblocked task; stop only when none is left ... | user message "... thực sự hết task mới dừng" | applied: tasks/STATUS.md |
+| 209 | 2026-11-15 | `router.candidate` < 0.98 on test_split: confirmed if pooled folds reach 0.98 ... | user answer "Nhận nếu fold đạt ..." | applied: tasks/STATUS.md |
+| 210 | 2026-11-15 | `present` NEITHER: route runs, auto-accept off ... | user answer "Tắt auto-accept" | applied: tasks/STATUS.md |
 | 211 | 2026-11-15 | Implementation command for T-020 to T-024 ... | user answer "BẮT ĐẦU T-020 đến T-024 ..." | applied: tasks/IMPLEMENTATION_PLAN.md |
-| 212 | 2026-11-15 | Test early instead of assuming: run end-to-end pipeline smokes and tests as soon as they can run, find problems, root-cause them | user message "nếu cần chạy full pipeline hay test thử thì bạn cứ test nha" | applied: tasks/STATUS.md |
+| 212 | 2026-11-15 | Test early instead of assuming (end-to-end smokes, root causes) ... | user message "... cứ test nha" | applied: tasks/STATUS.md |
+| 213 | 2026-11-15 | Crop copies as near-duplicates: a profile option, default off ... | user answer "Có config nha default là ko" | applied: tasks/STATUS.md |
+| 214 | 2026-11-15 | S8 auto-rejects only when two independent signals agree; one filter `reject` goes to review (R-001) | user answer "1 tín hiệu → review (Recommended)" | applied: tasks/STATUS.md |
+| 215 | 2026-11-15 | T-NOISE sheets carry hidden controls: 30 true positives, 30 score-matched negatives | user answer "Duyệt 30 + 30 (Recommended)" | applied: tasks/STATUS.md |
 | 188 | 2026-11-14 | VLM collection split and paid budget: the local `llama-server` VLM ... | user message "Tui nghĩ nên ... | applied: tasks/STATUS.md |
 | 189 | 2026-11-14 | The dev-machine S7 verifier for `route` is the Anthropic "haiku 5.5" ... | user answer "Haiku làm ... | applied: tasks/STATUS.md |
 | 190 | 2026-11-14 | R-007 for the Claude-family verifier: the "haiku 5.5" calibration and ... | user answer "Gold + nhãn ... | applied: tasks/STATUS.md |
