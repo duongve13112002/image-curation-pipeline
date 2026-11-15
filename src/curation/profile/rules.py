@@ -523,6 +523,21 @@ def _bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "keyword_accept_needs_present_accept",
+    "router.keyword_auto_accept is true only with router.present_auto_accept true (a keyword is not kept by score alone while the composite is verified, decision 210)",
+)
+def _keyword_accept(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    keyword, present = g(v, "router.keyword_auto_accept"), g(v, "router.present_auto_accept")
+    if keyword is True and present is False:
+        _err(
+            ctx,
+            "cross",
+            "router.keyword_auto_accept",
+            "true while router.present_auto_accept is false: a keyword would be kept by score alone while the composite is verified",
+        )
+
+
+@rule(
     "vlm_decision_bands",
     "decision.vlm_absent_p_max is below decision.vlm_present_p_min (the VLM's absent and present bands must not overlap)",
 )

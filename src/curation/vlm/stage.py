@@ -205,7 +205,7 @@ def call_id_of(
 
 def build_queue(settings: StageSettings, tables: list[pa.Table]) -> list[QueueItem]:
     """The requests in the order they are asked: clusters by priority (highest first, ties by cluster id), inside a cluster
-    the own concept or the keywords not present by score, then the candidates by probability; cut at
+    the own concept or the keywords (all of them unless `router.keyword_auto_accept` keeps the ones present by score), then the candidates by probability; cut at
     `vlm.max_calls_per_cluster`. Pure: the same routing and settings give the same queue."""
     scorer_prompt = settings.vlm.roles[SCORER].prompt_id
     keyword_prompt_id = settings.vlm.roles[KEYWORD_SCORER].prompt_id
@@ -223,7 +223,8 @@ def build_queue(settings: StageSettings, tables: list[pa.Table]) -> list[QueueIt
         if own is not None and r["band"] == BAND_UNCERTAIN:
             items.append((KIND_OWN, r["source_id"], own, None, scorer_prompt, SCORER))
         if own is not None and r["band"] == BAND_PARTIAL:
-            todo = [k for k in r["keyword_p"] if not k["present_by_score"]]
+            # switch off (decision 210): score alone never keeps a keyword, so every keyword is asked
+            todo = [k for k in r["keyword_p"] if not (settings.keyword_auto_accept and k["present_by_score"])]
             todo.sort(key=lambda k: (k["p_present"] is None, -(k["p_present"] or 0.0), k["keyword_index"]))
             for k in todo:
                 items.append(
@@ -292,6 +293,7 @@ def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
         "max_calls_per_cluster": settings.max_calls_per_cluster,
         "keyword_form": settings.keyword_form,
         "keyword_p_min": settings.keyword_p_min,
+        "keyword_auto_accept": settings.keyword_auto_accept,
         "image_max_side": v.image_max_side,
         "image_resample": v.image_resample,
         "max_image_pixels": v.max_image_pixels,  # decides which images are refused, so which rows exist

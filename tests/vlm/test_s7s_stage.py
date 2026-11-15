@@ -144,6 +144,7 @@ def test_s7s_the_calibration_and_the_image_size_enter_the_stage_hash(
         ("vlm.stage.chunk_requests", 9),
         ("vlm.max_calls_per_cluster", 1),
         ("vlm.keyword_verification.p_min", 0.9),
+        ("router.keyword_auto_accept", True),  # decides which keyword requests the queue holds
         ("vlm.roles.scorer.max_tokens", 1),  # same value: the hash is a function of values, not of the key
     ]:
         other = StageSettings.from_config(

@@ -34,7 +34,6 @@ from .pairs import CONCEPT_HEAD, KEYWORD_HEAD, PairRow
 from .result import DEV, FITTED, NOT_RUN, TEST, UNCONFIRMED, FitResult, Metric, meets, metric, not_run
 from .router import (
     CONSTRUCTION_NOTE,
-    KEYWORD_AGENT_NOTE,
     NAMES,
     NO_FAMILY_COMPARISON,
     _absent,
@@ -44,6 +43,7 @@ from .router import (
     _fit_router_split,
     _keyword,
     _points,
+    role_notes,
 )
 from .settings import CONFIRM_RULES
 from .soft import cut_curve, loosest_cut
@@ -299,8 +299,7 @@ def fit_router_folds(
         else {}
     )
     notes: tuple[str, ...] = (NO_FAMILY_COMPARISON, CONSTRUCTION_NOTE)
-    if roles:
-        notes = (*notes, KEYWORD_AGENT_NOTE)
+    notes = (*notes, *role_notes(concept, keyword, roles))
     target = {
         "ece_max": s.ece_max,
         "confirm": s.confirm,

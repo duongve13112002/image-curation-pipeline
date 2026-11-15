@@ -78,7 +78,8 @@ RULE_REVISIONS: dict[str, int] = {
     "soft.watermark": 2,
     "soft.nsfw": 2,
     # T-022b: one shard per stage family, because the limits are probabilities of the calibrator fitted in the same shard
-    "router": 1,
+    # router 2 = T-KWLEAK: own-folder wrong-folder rows, the keyword cut on the S6 population, the no_own_population_negatives refusal
+    "router": 2,
     "vlm": 1,
 }
 RESULTS_FILE = "results.json"

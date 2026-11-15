@@ -21,6 +21,7 @@ from curation.fit.pairs import (
     KIND_KEYWORD_CROSS,
     KIND_KEYWORD_OWN_AGENT,
     KIND_KEYWORD_OWN_GOLD,
+    KIND_KEYWORD_OWN_WRONG_FOLDER,
     ImageTruth,
     KeywordVerdicts,
     keyword_verdicts,
@@ -151,7 +152,16 @@ def summary(pairs: list[Any]) -> list[tuple[str, int, int | None, bool, float]]:
 
 def test_without_verdicts_the_keyword_rows_are_built_as_before() -> None:
     pairs, counts = build(None)
-    assert {p.role for p in pairs} == {KIND_KEYWORD} and {p.features[2] for p in pairs} == {1.0}
+    # labels and `is_own` as before; since T-KWLEAK a keyword of another concept is told apart by its role (the own-folder
+    # population of the fit must stay separable), not by its label or its features
+    assert [p.role for p in pairs] == [
+        KIND_KEYWORD,
+        KIND_KEYWORD,
+        KIND_KEYWORD_CROSS,
+        KIND_KEYWORD_CROSS,
+        KIND_KEYWORD_CROSS,
+    ]
+    assert {p.features[2] for p in pairs} == {1.0}
     # dogs' own keywords are "present" by gold, cats' is a construction negative, cars' "dog" is present by text
     assert [(p.ordinal, p.keyword_index, p.label) for p in pairs] == [
         (0, 0, True),
@@ -251,7 +261,8 @@ def _with_roles(world: list[Any]) -> list[Any]:
     for r in world:
         if r.head == "keyword":
             flip += 1
-            r = dataclasses.replace(r, role=KIND_KEYWORD_OWN_AGENT if flip % 2 else KIND_KEYWORD_CROSS)
+            # positives and negatives alternate in the world: both roles get both classes (the own population needs negatives)
+            r = dataclasses.replace(r, role=KIND_KEYWORD_OWN_AGENT if flip // 2 % 2 else KIND_KEYWORD_CROSS)
         out.append(r)
     return out
 
@@ -270,7 +281,14 @@ def test_the_router_fit_reports_class_counts_and_test_ece_per_keyword_role_when_
 
 def test_the_by_role_breakdown_says_why_a_role_has_no_ece() -> None:
     rows = [
-        dataclasses.replace(r, role=KIND_KEYWORD_OWN_AGENT if r.split == "dev" else KIND_KEYWORD_CROSS)
+        dataclasses.replace(
+            r,
+            role=KIND_KEYWORD_OWN_AGENT
+            if r.split == "dev"
+            else (
+                KIND_KEYWORD_CROSS if r.label else KIND_KEYWORD_OWN_WRONG_FOLDER
+            ),  # the own population keeps test negatives
+        )
         if r.head == "keyword"
         else r
         for r in router_world()

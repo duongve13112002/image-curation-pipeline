@@ -34,6 +34,7 @@ class RouterSettings:
     keyword_features: tuple[str, ...]
     artifact: str
     present_auto_accept: bool
+    keyword_auto_accept: bool
     present_p_min: float | None
     absent_p_max: float | None
     absent_proto_cos_max: float | None
@@ -59,6 +60,16 @@ class RouterSettings:
         present_auto_accept = _get(router, "router", "present_auto_accept")
         if not isinstance(present_auto_accept, bool):
             raise RouterConfigError("router.present_auto_accept must be a boolean")
+        keyword_auto_accept = _get(router, "router", "keyword_auto_accept")
+        if not isinstance(keyword_auto_accept, bool):
+            raise RouterConfigError("router.keyword_auto_accept must be a boolean")
+        if keyword_auto_accept and not present_auto_accept:
+            # D3 (T-KWLEAK): keeping a keyword by score while the composite is verified is the asymmetry that kept
+            # a multi-keyword image on weaker evidence than a single-concept one (R-001, decision 210)
+            raise RouterConfigError(
+                "router.keyword_auto_accept is true while router.present_auto_accept is false: "
+                "a keyword must not be kept by score alone when the present head is verified (decision 210)"
+            )
         raw_present = router.get("present_p_min")
         unfitted = (
             not present_auto_accept
@@ -100,6 +111,7 @@ class RouterSettings:
             keyword_features=keyword_features,
             artifact=_filename(cal, "router.calibrator", "artifact"),
             present_auto_accept=present_auto_accept,
+            keyword_auto_accept=keyword_auto_accept,
             present_p_min=present,
             absent_p_max=absent,
             absent_proto_cos_max=proto,

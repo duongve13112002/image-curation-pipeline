@@ -12,6 +12,25 @@ from curation.decision import DecisionConfigError, DecisionSettings
 from curation.profile.sentinels import Sentinel
 
 
+class _InputsDouble:
+    """TEST DOUBLE: the two readers `build_policy` uses."""
+
+    def relations(self) -> None:
+        return None
+
+    def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]:
+        return {("a", 0): ("cat",)}
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_the_policy_carries_the_keyword_switch_and_the_router_present_cut(switch: bool) -> None:
+    from curation.decision.run import build_policy
+
+    v = set_in(set_in(values(), "router.keyword_auto_accept", switch), "router.present_p_min", 0.7)
+    policy, _ = build_policy(settings(v), _InputsDouble())  # type: ignore[arg-type]
+    assert policy.keyword_auto_accept is switch and policy.router_present_p_min == 0.7
+
+
 def test_values_are_read_from_the_profile() -> None:
     s = settings()
     assert (s.vlm_present_p_min, s.vlm_absent_p_max, s.router_absent_p_max) == (0.8, 0.2, 0.1)
@@ -29,6 +48,8 @@ def test_values_are_read_from_the_profile() -> None:
         ("decision.run.workers", 7, lambda s: s.workers == 7),
         ("decision.review_budget_fraction", 0.01, lambda s: s.review_budget_fraction == 0.01),
         ("router.absent_p_max", 0.3, lambda s: s.router_absent_p_max == 0.3),
+        ("router.present_p_min", 0.7, lambda s: s.router_present_p_min == 0.7),
+        ("router.keyword_auto_accept", False, lambda s: s.keyword_auto_accept is False),
         ("concepts.max_tags", 3, lambda s: s.max_tags == 3),
         ("concepts.add_parent_tag", True, lambda s: s.add_parent_tag is True),
         ("vlm.max_calls_per_cluster", 9, lambda s: s.max_calls_per_cluster == 9),
@@ -53,6 +74,11 @@ def test_a_non_default_value_is_taken(path: str, value: Any, check: Any) -> None
         ("decision.vlm_absent_p_max", Sentinel("fit_from_gt"), "sentinel"),
         ("router.absent_p_max", Sentinel("fit_from_bench"), "sentinel"),
         ("router.absent_p_max", -0.1, "in \\[0, 1\\]"),
+        ("router.present_p_min", 1.5, "in \\[0, 1\\]"),
+        ("router.present_p_min", Sentinel("fit_from_bench"), "sentinel"),
+        ("router.keyword_auto_accept", "yes", "true or false"),
+        ("router.keyword_auto_accept", 1, "true or false"),
+        ("router.keyword_auto_accept", Sentinel("fit_from_gt"), "sentinel"),
         ("decision.vlm_present_p_min", None, "must not be null"),
         ("decision.vlm_present_p_min", 1.5, "in \\[0, 1\\]"),
         ("decision.vlm_absent_p_max", -0.1, "in \\[0, 1\\]"),
@@ -154,6 +180,8 @@ def test_a_missing_block_is_refused(missing: str) -> None:
     [
         "decision.vlm_present_p_min",
         "router.absent_p_max",
+        "router.present_p_min",
+        "router.keyword_auto_accept",
         "decision.run",
         "concepts.max_tags",
         "concepts.add_parent_tag",
@@ -180,7 +208,8 @@ def test_the_stage_hash_follows_the_stage_view_only() -> None:
 
 
 def test_numeric_stage_hash_matches_94a11e0() -> None:
-    assert settings().stage_hash == "sha256:37f68ac885c8996186a09b00303273e33550f842e5445623f1c69abd51c74456"
+    # re-pinned by T-KWLEAK: the policy salt is v3 (keyword and retag evidence rules changed in code)
+    assert settings().stage_hash == "sha256:99cde3646b6c1d7998f43b26774305920e806f7ce30d77407f32bbffe032ea53"
 
 
 def test_unfitted_router_absent_cut_loads() -> None:

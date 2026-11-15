@@ -4,6 +4,12 @@ S7, joined to the gold answer key. Pure functions of plain rows (what `to_pylist
 Labels (R-007: gold and construction only, no teacher or silver label is read):
 - present: every keyword of the concept is a tag the key supports for the image (`known_present_tags`, `expected_tags`);
 - unknown (excluded, counted): a keyword is in `unknown_tags` (gold cannot judge it), or only some keywords are supported;
+- own-folder negative (T-KWLEAK): the image sits in folder A but the key supports another folder's tags (`wrong_folder`,
+  `merged_folders`) and lists A's other keywords only as `unknown_tags`. S6 still scores the image against A as its own
+  concept, so those rows are the negatives of the S6-time population. Gold never says "absent" for them: the row is labelled
+  absent under the **pessimistic assumption** that an unknown tag is not visible (a sibling topic that is in fact visible is
+  counted wrong, so a false-accept rate measured on these rows is an upper bound). They get their own roles
+  (`own_wrong_folder`, `keyword_own_wrong_folder`) and counts, and the fit reports the assumption;
 - absent: **a construction negative**: the concept shares no keyword with what the key supports or cannot judge for the
   image, that is, a concept of another gold folder. Gold never says "absent"; the evidence report states this assumption.
 
@@ -13,8 +19,10 @@ is not visible here". The agent labels give those. Then, per keyword row: an own
 the agent's label (an image or keyword the agents did not label is dropped and counted, never given gold's "visible"); an
 own-folder keyword of a single-keyword folder keeps gold's label; a keyword of another concept is a construction negative (kept or
 dropped by `cross_concept_rows`) unless its text is one the agents judged for that image. `is_own` is then set honestly: true for
-the own-folder rows, false for the cross rows (S6 scores only the own concept's keywords, so it passes true). Without verdicts
-nothing of this applies and every keyword row is built as before.
+the own-folder rows, false for the cross rows (S6 scores only the own concept's keywords, so it passes true); the keyword head
+does not read `is_own` any more (a flag that is 1 for every row S6 scores carries the label at fit time). Without verdicts the
+labels are built from gold and construction alone, and a keyword of another concept still gets the role `keyword_cross` so the
+own-folder population stays separable.
 """
 
 from __future__ import annotations
@@ -48,6 +56,19 @@ KIND_KEYWORD_OWN_AGENT, KIND_KEYWORD_OWN_GOLD, KIND_KEYWORD_CROSS = (
     "keyword_own_gold",
     "keyword_cross",
 )  # protocol-bound: the roles of keyword rows when agent keyword labels are joined (T-022d)
+KIND_OWN_WRONG_FOLDER, KIND_KEYWORD_OWN_WRONG_FOLDER = (
+    "own_wrong_folder",
+    "keyword_own_wrong_folder",
+)  # protocol-bound: own-folder rows of an image the key places elsewhere, labelled absent (pessimistic, T-KWLEAK)
+# the rows S6 scores: the own concept of an image and its keywords; the rest are construction rows of other concepts
+CONCEPT_OWN_ROLES = (KIND_OWN, KIND_OWN_WRONG_FOLDER)
+KEYWORD_AGENT_ROLES = (KIND_KEYWORD_OWN_AGENT, KIND_KEYWORD_OWN_GOLD)  # present only with agent labels
+KEYWORD_OWN_ROLES = (
+    KIND_KEYWORD,
+    KIND_KEYWORD_OWN_AGENT,
+    KIND_KEYWORD_OWN_GOLD,
+    KIND_KEYWORD_OWN_WRONG_FOLDER,
+)
 CROSS_KEEP, CROSS_DROP = "keep", "drop"  # protocol-bound: values of `fit.keyword_labels.cross_concept_rows`
 CROSS_RULES = (CROSS_KEEP, CROSS_DROP)
 
@@ -71,6 +92,12 @@ def label_concept(keywords: Sequence[str], truth: ImageTruth) -> bool | None:
     if kw <= truth.present:
         return True
     return None if kw & truth.present else False
+
+
+def own_wrong_folder(keywords: Sequence[str], truth: ImageTruth) -> bool:
+    """The image's own folder holds keywords the key cannot judge and none it supports: the key places the image elsewhere."""
+    kw = set(keywords)
+    return bool(kw & truth.unknown) and not kw & truth.present
 
 
 def label_keyword(keyword: str, truth: ImageTruth) -> bool | None:
@@ -261,6 +288,12 @@ def router_pairs(
         proto: float | None,
     ) -> None:
         label = label_concept(by_ordinal[ordinal]["keywords"], item)
+        if label is None and role == KIND_OWN and own_wrong_folder(by_ordinal[ordinal]["keywords"], item):
+            role, label = (
+                KIND_OWN_WRONG_FOLDER,
+                False,
+            )  # pessimistic: unknown counts as absent (module docstring)
+            counts[KIND_OWN_WRONG_FOLDER] += 1
         if label is None:
             counts[f"{role}_unknown_or_partial"] += 1
             return
@@ -353,8 +386,15 @@ def router_pairs(
             continue
         word = words[k]
         role, own_row, label = KIND_KEYWORD, True, None
-        if verdicts is not None:
-            own_row = ordinal == ordinal_of.get(item.folder)
+        in_own_folder = ordinal == ordinal_of.get(item.folder)
+        if in_own_folder and word in item.unknown:
+            role, label = KIND_KEYWORD_OWN_WRONG_FOLDER, False  # pessimistic: unknown counts as absent
+            counts[KIND_KEYWORD_OWN_WRONG_FOLDER] += 1
+        elif verdicts is None:
+            if not in_own_folder:
+                role = KIND_KEYWORD_CROSS
+        else:
+            own_row = in_own_folder
             judged = verdicts.by_content.get(content, {})
             if own_row and len(words) > 1:
                 role = KIND_KEYWORD_OWN_AGENT

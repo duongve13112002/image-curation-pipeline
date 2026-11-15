@@ -105,6 +105,8 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         vlm_present_p_min=settings.vlm_present_p_min,
         vlm_absent_p_max=settings.vlm_absent_p_max,
         router_absent_p_max=settings.router_absent_p_max,
+        router_present_p_min=settings.router_present_p_min,
+        keyword_auto_accept=settings.keyword_auto_accept,
         max_tags=settings.max_tags,
         add_parent_tag=settings.add_parent_tag,
         book=TagBook(inputs.concept_keywords(), settings.compare),
@@ -343,6 +345,7 @@ def run_decisions(
             max_calls=settings.max_calls_per_cluster,
             scorer_prompt=settings.scorer_prompt_id,
             keyword_prompt=settings.keyword_prompt_id,
+            keyword_auto_accept=settings.keyword_auto_accept,
         )
         verdict_rows = inputs.verdicts()
         ctx = _Ctx(

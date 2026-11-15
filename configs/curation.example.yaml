@@ -429,8 +429,9 @@ filters:                                 # each filter maps levels to actions: f
   ai_detected: {enabled: true, threshold: fit_from_gt, actions: {ai_detected: flag}}   # action configurable (decision 42)
 
 router:                                  # S6: calibrated p_present per (image, concept) from rank, z, margin, prototype
-  calibrator: {kind: fit_from_gt, features: [rank_fraction, z, margin, proto_cos, is_own], artifact: router_calibrator.json, keyword_features: [rank_fraction, z, is_own]}   # artifact: `router_calibrator.v0` written by the fit mode, a plain name directly under the data root (contracts/schemas); keyword_features: the keyword head (S3 gives no margin or prototype per keyword)
+  calibrator: {kind: fit_from_gt, features: [rank_fraction, z, margin, proto_cos, is_own], artifact: router_calibrator.json, keyword_features: [rank_fraction, z]}   # artifact: `router_calibrator.v0` written by the fit mode, a plain name directly under the data root (contracts/schemas); keyword_features: the keyword head (S3 gives no margin or prototype per keyword; no `is_own`: it is 1 for every row S6 scores, so a fit with it learns a flag that carries the label, T-KWLEAK)
   present_auto_accept: false             # decision 210: verify present-head pairs
+  keyword_auto_accept: false             # decision 210 for keywords: every keyword goes to S7 and a tag is kept on a calibrated VLM yes; true = keep by score alone
   present_p_min: fit_from_gt
   absent_p_max: fit_from_gt
   absent_proto_cos_max: fit_from_gt     # the second signal of `absent`: own prototype cosine at or below it (a null cosine never gives absent)

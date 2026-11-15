@@ -116,12 +116,13 @@ def test_default_router_report_bytes_match_prechange_evidence(project: Path) -> 
     )
     got = {p.name: report_hash(p) for p in paths}
     assert got == {
-        "curve_router.candidate.parquet": "9fa52ed5cece9b55a240ee5c9b45869338ec37110d899fb0bed09b280f6ee527",
+        # re-pinned by T-KWLEAK: the test world holds own wrong-folder rows now (the keyword files are byte-equal to before)
+        "curve_router.candidate.parquet": "9d02a988f28826d1282f4b0f6138c489bae738bdeb2baf95e12133a05c251c4c",
         "curve_router.keyword_present.parquet": "daa244c5e146962b0e854414fb1083ae714e2fc4b63143411ff9a004d01af254",
-        "curve_router.present.parquet": "26f565058481afe18ed6d130d44b0e41a55c63e0c7bfc6e6a05a572bed64693e",
-        "fit_evidence.md": "fefbd9d98de56fdb538b9be73ef48d37b4005409453fb0f95d93e1564fe6012b",
-        "fit_result.json": "d191f630bb46d448c86336785df7fd59fd03255eb8538b1e103c937f05fe6b01",
-        "reliability_router_concept_test.parquet": "d9a1593630fec4b4c492117137c11992622257f4660654a86d0f232e6968e347",
+        "curve_router.present.parquet": "b1e9dcd96371d4d10145e4af36f8adae2b730803a28e57caf3a2c06974a02716",
+        "fit_evidence.md": "5e7930c3661f7cc6103f4532e01d8ba97685f515aef1a82601204dfe9cc899f7",
+        "fit_result.json": "88ffaf81b683eeb75d5c1bd2dd1c1c4b4ceefc27f8aca0e02880b022bcc9ed1a",
+        "reliability_router_concept_test.parquet": "5642eff09ebea2082a6363a1281e766ed5e9afb32fe6d5a030f6231de17e820c",
         "reliability_router_keyword_test.parquet": "d2e04a81e92330588f53b68e479d975c2b1b0b6b059492e061afeb44b67d3e96",
     }
 

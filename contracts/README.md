@@ -144,6 +144,8 @@ An unfitted `router.absent_p_max` supplies no router absent signal in S8; a VLM 
 
 When `router.present_auto_accept` is false, S6 routes a pair at or above the present cut as `uncertain`; S7 queues its own-concept request in the normal priority order. An unusable or budget-exhausted answer leaves it for S8 review with `uncertain_concept`. Candidate routing is unchanged.
 
+`router.keyword_auto_accept` (required bool, T-KWLEAK) does the same for the keywords of a `partial` cluster: false queues every keyword for S7 and a tag is kept only on a calibrated VLM yes (a `keyword_p[].present_by_score` flag stays a stored score fact, never a keep); true keeps a keyword at or above `router.keyword_present_p_min` by score and asks only the others. true with `router.present_auto_accept: false` is refused by the profile. S8 keeps a candidate's `via` and retags only with a near-duplicate member folder or an S6 `p_present` at or above the fitted `router.present_p_min` besides the VLM yes. The keyword head reads `router.calibrator.keyword_features` (no `is_own` in the examples); the router fit labels own-folder rows of an image the key places elsewhere absent (pessimistic) under the roles `own_wrong_folder` and `keyword_own_wrong_folder` and refuses a head with too few own-population negatives (`no_own_population_negatives`).
+
 Written by `src/curation/decision/` and `src/curation/review/` (T-012 piece 3; [S8](../docs/stages/S8-policy.md)). Profile keys: `decision.*`, `review.*`, and the S8 reads listed in `src/curation/profile/reads.py` (`decide` reads only `review.verdict_schema`; the other `review.*` keys belong to `review-export`).
 
 | Stage, shard and file | Columns | Notes |

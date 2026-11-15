@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from curation.profile.enums import AI_MARKS
+from curation.router.tables import VIA_BOTH, VIA_MEMBER
 
 from .errors import DecisionInputError
 from .tags import Concept, TagBook
@@ -88,6 +89,9 @@ PRESENT, ABSENT, UNCERTAIN, PARTIAL, GENERAL_ONLY = (
     "general_only",
 )
 OWN, CANDIDATE, KEYWORD = "own", "candidate", "keyword"
+# protocol-bound: a candidate reached through a near-duplicate cluster member (pHash and SSCD agree, R-005) is the
+# structural evidence a retag may rest on, besides a fitted S6 probability (`Policy.router_present_p_min`)
+RETAG_VIA = (VIA_MEMBER, VIA_BOTH)
 
 RequestKey = tuple[str, str, int, int | None]  # kind, concept source, concept ordinal, keyword index
 
@@ -110,6 +114,7 @@ class CandidateFact:
     source_id: str
     ordinal: int
     p_present: float | None
+    via: str  # `routing.candidates.via`: how S6 found the candidate
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +173,8 @@ class Policy:
     vlm_present_p_min: float
     vlm_absent_p_max: float
     router_absent_p_max: float | None
+    router_present_p_min: float | None  # None: unfitted, so a candidate has no S6 score evidence for a retag
+    keyword_auto_accept: bool  # router.keyword_auto_accept: false = a keyword needs a calibrated VLM yes
     max_tags: int | None
     add_parent_tag: bool
     book: TagBook
@@ -271,6 +278,18 @@ def _candidate_state(r: RouteFact, p: Policy, c: CandidateFact) -> str:
     return UNCERTAIN
 
 
+def _strong(p: Policy, c: CandidateFact) -> bool:
+    """Evidence beyond the VLM's yes for a retag: a near-duplicate member's folder, or an S6 probability at the fitted
+    present cut (unfitted: no score evidence, so only the member route)."""
+    if c.via in RETAG_VIA:
+        return True
+    return (
+        c.p_present is not None
+        and p.router_present_p_min is not None
+        and c.p_present >= p.router_present_p_min
+    )
+
+
 def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, ...]]:
     """(state, indices of the keywords present) of the own concept."""
     if r.band == PRESENT:
@@ -293,7 +312,8 @@ def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, .
                 return ABSENT, ()
         return UNCERTAIN, ()
     if r.band == PARTIAL:
-        present = {k.keyword_index for k in r.keywords if k.present_by_score}
+        # score alone keeps a keyword only when the profile says so (decision 210 for keywords); else a VLM yes is needed
+        present = {k.keyword_index for k in r.keywords if p.keyword_auto_accept and k.present_by_score}
         for k in r.keywords:
             a = r.answers.get((KEYWORD, own[0], own[1], k.keyword_index))
             if a is not None and a.status == "ok" and a.verified:
@@ -349,6 +369,9 @@ def _concept(f: Facts, p: Policy) -> Decision:
     )
     states = [_candidate_state(r, p, c) for c in cands]
     present = [c for c, s in zip(cands, states, strict=True) if s == PRESENT]
+    retag = [
+        c for c in present if _strong(p, c)
+    ]  # the only candidates that may replace or follow a partial own set
     doubtful = UNCERTAIN in states
     idx: tuple[int, ...]
     if own is None:
@@ -360,20 +383,23 @@ def _concept(f: Facts, p: Policy) -> Decision:
         return Decision(KEEP, tags, reasons=("MULTI_CONCEPT",) if added else ())
     if state == PARTIAL and idx:
         assert own is not None
-        tags, added = _compose(p, own, idx, present)
         reasons: list[str] = []
         if len(idx) < p.book.n_keywords(own):
+            tags, added = _compose(p, own, idx, retag)  # a retag needs strong evidence besides the VLM yes
             reasons.append("KEYWORD_SUBSET")
             if added:
                 reasons.append("RETAGGED")
-        elif added:
-            reasons.append("MULTI_CONCEPT")
+        else:
+            tags, added = _compose(p, own, idx, present)
+            if added:
+                reasons.append("MULTI_CONCEPT")
         return Decision(KEEP, tags, reasons=tuple(reasons))
     if state in (ABSENT, PARTIAL):
-        if present:
-            tags, _ = _compose(p, None, None, present)
+        if retag:
+            tags, _ = _compose(p, None, None, retag)
             return Decision(KEEP, tags, reasons=("RETAGGED",))
-        if state == ABSENT and own is not None and not doubtful:
+        # a candidate with a VLM yes but no strong evidence is doubt, never a no match (R-001)
+        if state == ABSENT and own is not None and not doubtful and not present:
             return Decision(NO_MATCH, reasons=("NO_MATCH",))
     # uncertain own concept, an unverified partial match, an unadjudicated candidate or no own concept: review
     return _review(UNCERTAIN_CONCEPT, "uncertain_concept")

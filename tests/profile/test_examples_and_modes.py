@@ -161,6 +161,32 @@ def test_route_allows_unfitted_absent_cuts_only_with_unfitted_present(
     assert any(p.path == "router.absent_p_max" for p in problems_of(root, ready, "route"))
 
 
+def test_keyword_auto_accept_true_with_present_auto_accept_false_is_refused_by_the_profile(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, "router.present_auto_accept", False)
+    set_path(ready, "router.keyword_auto_accept", False)
+    assert not [p for p in problems_of(root, ready) if p.path == "router.keyword_auto_accept"]
+    set_path(ready, "router.keyword_auto_accept", True)
+    found = [p for p in problems_of(root, ready) if p.path == "router.keyword_auto_accept"]
+    assert found and "present_auto_accept" in found[0].message, text_of(problems_of(root, ready))
+    set_path(ready, "router.present_auto_accept", True)  # both on: today's behaviour, allowed
+    assert not [p for p in problems_of(root, ready) if p.path == "router.keyword_auto_accept"]
+
+
+def test_the_examples_ship_the_keyword_switch_off_and_no_is_own_in_the_keyword_head(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from curation.profile import load_profile
+
+    for name in ("curation.example.yaml", "curation.dev.example.yaml"):
+        values = load_profile(root / "configs" / name, project_root=root).values
+        assert values["router"]["keyword_auto_accept"] is False, name  # decision 210 for keywords
+        assert "is_own" not in values["router"]["calibrator"]["keyword_features"], name
+
+
 def test_decide_router_absent_sentinel_scope_and_stage_hash(root: Path, ready: dict[str, Any]) -> None:
     from curation.decision import DecisionSettings
     from curation.profile.reads import refusals

@@ -30,6 +30,10 @@ class DecisionSettings:
     vlm_present_p_min: float
     vlm_absent_p_max: float
     router_absent_p_max: float | None  # None means no fitted router signal for an own-concept rejection
+    router_present_p_min: float | None  # None: unfitted, so no candidate has S6 score evidence for a retag
+    keyword_auto_accept: (
+        bool  # router.keyword_auto_accept: false = a keyword is kept on a calibrated VLM yes only
+    )
     review_budget_fraction: float
     workers: int
     max_tags: int | None
@@ -64,6 +68,17 @@ class DecisionSettings:
             if isinstance(raw_router_absent, Sentinel) and raw_router_absent.name == "fit_from_gt"
             else _fraction(router, "router", "absent_p_max")
         )
+        raw_router_present = router.get("present_p_min")
+        router_present = (
+            None
+            if isinstance(raw_router_present, Sentinel) and raw_router_present.name == "fit_from_gt"
+            else _fraction(router, "router", "present_p_min")
+        )
+        keyword_auto_accept = _get(router, "router", "keyword_auto_accept")
+        if not isinstance(keyword_auto_accept, bool):
+            raise DecisionConfigError(
+                f"router.keyword_auto_accept must be true or false, got {keyword_auto_accept!r}"
+            )
         concepts = _block(values, "concepts")
         max_tags = concepts.get("max_tags", _MISSING)
         if max_tags is _MISSING:
@@ -75,13 +90,16 @@ class DecisionSettings:
             raise DecisionConfigError(f"concepts.add_parent_tag must be true or false, got {parent!r}")
         vlm = _block(values, "vlm")
         roles = _block(vlm, "vlm.roles", name="roles")
-        # the salt names the policy version: v2 = a lone `reject` signal goes to review (decision 214). A rule change in
+        # the salt names the policy version: v2 = a lone `reject` signal goes to review (decision 214); v3 = a keyword
+        # is kept on a VLM yes unless `router.keyword_auto_accept`, and a retag needs strong evidence (T-KWLEAK). A rule change in
         # code leaves the profile keys alone, so only a new salt makes a resumed run recompute the cached decisions.
-        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v2\0" + stage_input).hexdigest()
+        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v3\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
             router_absent_p_max=router_absent,
+            router_present_p_min=router_present,
+            keyword_auto_accept=keyword_auto_accept,
             review_budget_fraction=_fraction(decision, "decision", "review_budget_fraction"),
             workers=_int(run, "decision.run", "workers", 1),
             max_tags=None if max_tags is None else int(max_tags),
