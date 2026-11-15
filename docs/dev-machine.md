@@ -28,6 +28,12 @@ Model files go under `models/` (Git-ignored) with a manifest entry (repository, 
 
 A small GPU cannot hold the VLM server and the embedding models together. Before a job, record the VRAM in use and the processes holding it; load one heavy model at a time; stop the server when its queue drains; after the job, confirm VRAM is back at the recorded baseline with no process of yours left on the GPU (AGENTS.md section 8, [gpu-execution](gpu-execution.md#vram-discipline), standing rule S07). CPU work (decode, features, policy) still runs in parallel meanwhile.
 
+## RAM and page file (measured 2026-11-16, decision 248)
+
+Measured, not assumed: 31.6 GB of RAM; the page file `C:\pagefile.sys` is set to a fixed 8 GB (automatic management off), yet Windows had grown it to 31.4 GB (peak use 12.8 GB). The System log holds one "Virtual Memory Minimum Too Low" popup at 2026-11-15 21:48, when Windows enlarged the page file. At that hour, from the two worker registries: this repository had about 4 Claude or Codex workers in turns, and the peer `prompt-enhancer-pipeline` about 8, each a `claude -p` process with Node children and `pytest -n 2` workers. Which process held the most memory is not recorded (no low-memory detector event names one); the concurrent worker count is the likely cause (assumption). On 2026-11-16 after the stop, the 17 `claude` processes held 4.4 GB and 30 `node` processes 1.9 GB of committed memory.
+
+Rules on this machine: stop and retire a worker as soon as its task is done (standing rule S40); count both repositories' busy workers against the RAM, not each one alone; prefer fewer concurrent workers to a page file that grows. Changing the page-file setting is a system setting: only the user does that.
+
 ## Capability probe
 
 At start, S7 sends one request with a test image. With token logprobs over the answer letters it scores from them; without them it switches to the structured answer with a `SCORING_FALLBACK` warning (decision 53); unsupported parameters are dropped with a warning (decision 54).
