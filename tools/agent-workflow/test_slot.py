@@ -9,6 +9,10 @@ A bare command name (`python`, `pytest`, `ruff`) is looked up first in the direc
 this script (a virtual environment's `Scripts`/`bin`, never resolved through its link), then on PATH, and that
 directory leads PATH for the child too: `<venv python> test_slot.py -- python -m pytest` runs the venv, not the
 first `python` on PATH (T-TOOL-4 C3). A command that names a path is used as given.
+
+On Windows the child inherits an error mode that turns off the crash (Windows Error Reporting), critical-error and
+open-file dialogs, so a crashed test process ends with its exit code instead of waiting for a click (T-SEMODE,
+docs/note/N186). Linux is unchanged.
 """
 
 from __future__ import annotations
@@ -24,6 +28,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SLOTS = ROOT / ".tmp" / "pm-state" / "test-slots"
 POLL_SECONDS = 15.0
 NATIVE_WINDOWS = hasattr(sys, "getwindowsversion")
+# safety-bound: SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX. An unattended runner must never
+# block on a dialog, so this is a fixed invariant, not a profile setting.
+ERROR_MODE_FLAGS = 0x0001 | 0x0002 | 0x8000
 
 
 def _limit() -> int:
@@ -50,6 +57,28 @@ def _alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _suppress_error_dialogs() -> int | None:
+    """OR the dialog-suppressing flags into this process's error mode; return the previous mode (None off Windows).
+
+    The child inherits the mode because no CREATE_DEFAULT_ERROR_MODE is passed; the caller restores the returned value.
+    """
+    if not NATIVE_WINDOWS:
+        return None
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    previous = int(kernel32.GetErrorMode())
+    kernel32.SetErrorMode(previous | ERROR_MODE_FLAGS)
+    return previous
+
+
+def _restore_error_mode(previous: int | None) -> None:
+    if previous is not None:
+        import ctypes
+
+        ctypes.windll.kernel32.SetErrorMode(previous)
 
 
 def _acquire() -> Path:
@@ -95,12 +124,14 @@ def main(argv: list[str]) -> int:
         return 2
     command, env = _prepare(argv[argv.index("--") + 1 :])
     slot = _acquire()
+    previous_mode = _suppress_error_dialogs()
     try:
         return subprocess.call(command, env=env)
     except OSError as exc:  # no such program: say so and give the slot back (shell convention 127)
         print(f"test_slot: cannot run {command[0]!r}: {exc}", file=sys.stderr)
         return 127
     finally:
+        _restore_error_mode(previous_mode)
         slot.unlink(missing_ok=True)
 
 
