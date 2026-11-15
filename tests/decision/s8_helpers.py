@@ -41,6 +41,10 @@ def values() -> dict[str, Any]:
             "run": {"workers": 2},
         },
         "router": {"absent_p_max": 0.1},
+        "filters": {
+            "blur": {"signals": ["lap_fixed", "iqa"]},
+            "nsfw": {"reject_requires_two_models": True},
+        },
         "concepts": {"max_tags": None, "add_parent_tag": False},
         "vlm": {
             "max_calls_per_cluster": 4,
@@ -263,7 +267,7 @@ def world() -> MemInputs:
     """A small run: folder-mode source `a` (concepts 0 `Cat|Feline`, 1 `Dog`, 2 `Bird`), free-style source `f`.
 
     Shard `s1` (source a): cats/1 rep present; cats/2 rep absent; cats/3 a copy of cats/1 (exact duplicate); dogs/1 uncertain
-    with a VLM yes; dogs/2 uncertain with no VLM row (review); notes.txt not an image; dogs/3 with a `reject` flag.
+    with a VLM yes; dogs/2 uncertain with no VLM row (review); notes.txt not an image; dogs/3 with two `reject` flags of two sources.
     Shard `s2` (source f): free/1 with a `flag` flag; free/2 with a `review` flag."""
     w = MemInputs()
     w.keywords = {("a", 0): ("Cat", "Feline"), ("a", 1): ("Dog",), ("a", 2): ("Bird",)}
@@ -315,6 +319,7 @@ def world() -> MemInputs:
     w.vlm = [vlm_row("C3", "c3", "own", "a", 1, p=0.93)]
     w.flag_rows = [
         flag_row("c5", "watermark_obvious", "reject"),
+        flag_row("c5", "text_heavy", "reject"),  # a second, independent reject signal (decision 214)
         flag_row("c6", "blur", "flag"),
         flag_row("c7", "text_heavy", "review"),
     ]

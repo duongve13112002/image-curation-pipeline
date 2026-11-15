@@ -433,7 +433,9 @@ def test_metadata_marks_from_images_follow_actions(root: Path) -> None:
     assert decision_for("c2pa", settings).outcome == "review"
     actions = {**actions, "c2pa": "reject"}
     settings.filters["ai_metadata"] = replace(settings.filters["ai_metadata"], actions=actions)
-    assert decision_for("c2pa", settings).outcome == "reject"
+    # one metadata signal is one signal: even a `reject` action goes to review (decision 214, R-001)
+    lone = decision_for("c2pa", settings)
+    assert (lone.outcome, lone.queue_reason) == ("review", "single_signal_reject")
 
 
 def test_s5_every_fitted_key_decides_its_own_filter_and_no_other(root: Path) -> None:

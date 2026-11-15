@@ -114,13 +114,48 @@ def _decide(f: Facts, p: object):  # type: ignore[no-untyped-def]
     return decide(f, p)  # type: ignore[arg-type]
 
 
-@given(all_facts())
-def test_reject_needs_an_honoured_filter_action_on_a_representative_that_is_not_a_hard_case(f: Facts) -> None:
-    d = _decide(f, policy())
+def _family(flag: str) -> str:
+    """The evidence source of a flag, written here independently of `SIGNAL_SOURCE` (the oracle of the property)."""
+    for prefix in ("watermark_", "nsfw_", "ai_metadata_"):
+        if flag.startswith(prefix):
+            return prefix
+    if flag in ("low_quality", "over_compressed", "too_large", "multi_frame"):
+        return "file_facts"
+    if flag in ("text_heavy", "screenshot_document"):
+        return "text"
+    return flag
+
+
+def _signals(f: Facts, weights: dict[str, int]) -> int:
+    best: dict[str, int] = {}
+    for x in f.flags:
+        if x.action == "reject":
+            fam = _family(x.flag)
+            best[fam] = max(best.get(fam, 0), weights.get(x.flag, 1))
+    return sum(best.values())
+
+
+weights_st = st.fixed_dictionaries({"nsfw_explicit": st.integers(1, 2), "blur": st.integers(1, 4)})
+
+
+@given(all_facts(), weights_st)
+def test_reject_needs_at_least_two_independent_reject_signals_on_a_representative_that_is_not_a_hard_case(
+    f: Facts, weights: dict[str, int]
+) -> None:
+    """Decision 214, R-001: `reject` only with two independent reject signals; fewer (but one) go to review with the
+    reject reason codes kept and the queue reason `single_signal_reject`; two or more always reject."""
+    d = _decide(f, policy(signal_weights=weights))
+    reached = f.status == "ok" and f.is_rep and not f.zero_variance and not f.below_min_side
+    rejects = {FLAG_REASON[x.flag] for x in f.flags if x.action == "reject"}
+    n = _signals(f, weights)
     if d.outcome == "reject":
-        assert f.status == "ok" and f.is_rep and not f.zero_variance and not f.below_min_side
-        assert any(x.action == "reject" for x in f.flags)
-        assert set(d.reasons) == {FLAG_REASON[x.flag] for x in f.flags if x.action == "reject"}
+        assert reached and n >= 2
+        assert set(d.reasons) == rejects and d.queue_reason is None
+    if reached and n >= 2:
+        assert d.outcome == "reject"
+    if reached and rejects and n < 2:
+        assert d.outcome == "review" and d.queue_reason == "single_signal_reject"
+        assert rejects <= set(d.reasons)
 
 
 @given(all_facts())

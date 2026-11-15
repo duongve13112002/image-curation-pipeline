@@ -16,6 +16,8 @@
 | AI metadata marks | PNG text keys, EXIF Software, XMP, C2PA | `exif_software`: `flag`; other marks: `review` in example | Presence alone does not prove generation; actions are configurable per mark. |
 | AI-generated (pixels) | detector model or linear probe on frozen features | `flag` by default, action configurable | false-positive rate target on ground truth ([N040](../note/N040-aigc-benchmark-2602-07814.md), [N042](../note/N042-simplicity-prevails.md)) |
 
+**What S8 does with an action `reject` (decision 214):** it rejects only when two independent signals carry `reject`; one alone goes to review ([S8](S8-policy.md#implementation-t-012-piece-3)). S5 still writes the profile action unchanged.
+
 **Also owned by S5 (moved from S4 in T-011):** `dedup.possible_dup_band` (the `possible_dup` flag over the `possible` pairs of S4's `dup_edges`) and `dedup.representative_order` (read by the representative stage that follows S5 and writes `is_rep` and `rep_occurrence_id` into its own table `clusters_rep`; [S4](S4-dedup.md)).
 
 **As built (T-012 piece 1; PM decisions pending user review, [implementation notes](../implementation-notes.md)).** Code: `src/curation/flags/`; tables: [contracts](../../contracts/README.md#s5-tables).

@@ -2,9 +2,10 @@
 clock, no random numbers, no process state: the same facts and the same `Policy` give the same `Decision` (hazard 11).
 
 Order of the rules (docs/stages/S8-policy.md): hard technical facts (R-003), duplicates, filters, then concepts in folder
-mode. `reject` is reached only through a hard technical reason, a filter level whose profile action is `reject` (the
-levels come from fitted cut points, R-003 and R-004) or a reviewed `reject`; S8 never creates a single-signal reject of
-its own (R-001). Doubt goes to `review` with a reason code. Nothing here writes `remove` (S9 does)."""
+mode. `reject` is reached only through a hard technical reason, at least two independent filter signals whose profile
+action is `reject` (the levels come from fitted cut points, R-003 and R-004; decision 214) or a reviewed `reject`. One
+signal alone goes to `review` with its reason code and the queue reason `single_signal_reject` (R-001). Doubt goes to
+`review` with a reason code. Nothing here writes `remove` (S9 does)."""
 
 from __future__ import annotations
 
@@ -48,6 +49,30 @@ FLAG_REASON: dict[str, str] = {
     "too_large": "LOW_QUALITY",
     "multi_frame": "LOW_QUALITY",
 }
+# protocol-bound: the evidence a flag rests on. Two flags of one source are one signal: the levels of one detector, the
+# S1 header and byte facts (one file), the marks of one metadata block, one text detector, the NSFW model(s). Keys equal
+# `FLAG_REASON` (a test checks it), so a new flag must say what it rests on.
+SIGNAL_SOURCE: dict[str, str] = {
+    "watermark_slight": "watermark",
+    "watermark_medium": "watermark",
+    "watermark_obvious": "watermark",
+    "text_heavy": "text",
+    "screenshot_document": "text",
+    "nsfw_suggestive": "nsfw",
+    "nsfw_explicit": "nsfw",
+    **{f"ai_metadata_{mark}": "metadata" for mark in AI_MARKS},
+    "ai_detected": "ai_pixels",
+    "low_quality": "file_facts",
+    "blur": "blur",
+    "over_compressed": "file_facts",
+    "possible_dup": "near_dup",
+    "too_large": "file_facts",
+    "multi_frame": "file_facts",
+}
+# safety-bound: R-001 ("auto-reject only when two independent signals agree"), user decision 214 (2026-11-15). The
+# number is the requirement itself, not a deployment choice: no profile value may lower it.
+REJECT_MIN_SIGNALS = 2
+SINGLE_SIGNAL_REJECT = "single_signal_reject"  # protocol-bound: `review_queue.queue_reason`
 ACTIONS = ("flag", "review", "reject")  # protocol-bound: `flags.action`
 UNCERTAIN_CONCEPT, FOLDER_UNHEALTHY, UNRESOLVED_REVIEW = (
     "UNCERTAIN_CONCEPT",
@@ -147,6 +172,9 @@ class Policy:
     add_parent_tag: bool
     book: TagBook
     relations: Relations = field(default_factory=NoRelations)
+    # flag -> how many models or signals S5 required to agree before it wrote the flag with action `reject` (a flag
+    # not listed stands for one signal): `nsfw_explicit` with `reject_requires_two_models`, `blur` with its signals
+    signal_weights: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,15 +220,31 @@ def _decide(f: Facts, p: Policy) -> Decision:
         if x.flag not in FLAG_REASON:
             raise DecisionInputError(f"flags.flag {x.flag!r} is not a documented flag")
     rejects = sorted({FLAG_REASON[x.flag] for x in f.flags if x.action == "reject"})
-    if rejects:
-        return Decision(REJECT, reasons=tuple(rejects))
     reviews = sorted({FLAG_REASON[x.flag] for x in f.flags if x.action == "review"})
+    if rejects:
+        if _reject_signals(f.flags, p.signal_weights) >= REJECT_MIN_SIGNALS:
+            return Decision(REJECT, reasons=tuple(rejects))
+        # one signal alone never rejects (R-001, decision 214): review, keeping its reason code
+        return Decision(
+            REVIEW, reasons=tuple(sorted({*rejects, *reviews})), queue_reason=SINGLE_SIGNAL_REJECT
+        )
     if reviews:
         return Decision(REVIEW, reasons=tuple(reviews), queue_reason="filter")
     # 5. free-style: no concepts, no tags
     if f.source_mode != "folder":
         return Decision(KEEP)
     return _concept(f, p)
+
+
+def _reject_signals(flags: Sequence[FlagFact], weights: Mapping[str, int]) -> int:
+    """Independent signals behind the `reject`-action flags: the largest weight inside each evidence source (a source
+    counts once, whatever the number of its flags), summed over the sources. A `review` or `flag` action adds nothing."""
+    best: dict[str, int] = {}
+    for x in flags:
+        if x.action == "reject":
+            source = SIGNAL_SOURCE[x.flag]
+            best[source] = max(best.get(source, 0), weights.get(x.flag, 1))
+    return sum(best.values())
 
 
 def _review(reason: str, queue_reason: str) -> Decision:

@@ -9,7 +9,15 @@ import pytest
 
 from curation.decision import Decision, Facts, Policy, RouteFact, TagBook, Verdict, apply_verdict, decide
 from curation.decision.errors import DecisionInputError
-from curation.decision.policy import CandidateFact, FlagFact, KeywordFact, VlmFact
+from curation.decision.policy import (
+    FLAG_REASON,
+    REJECT_MIN_SIGNALS,
+    SIGNAL_SOURCE,
+    CandidateFact,
+    FlagFact,
+    KeywordFact,
+    VlmFact,
+)
 from curation.ground_truth.keywords import Compare
 from curation.profile.enums import AI_MARKS
 
@@ -33,6 +41,7 @@ class Related:
 
 def policy(**over: object) -> Policy:
     base: dict[str, object] = {
+        "signal_weights": {},
         "vlm_present_p_min": PRESENT_MIN,
         "vlm_absent_p_max": ABSENT_MAX,
         "router_absent_p_max": ROUTER_ABSENT,
@@ -75,8 +84,13 @@ def test_metadata_mark_reasons_preserve_identity_and_action(mark: str) -> None:
     assert d.outcome == "keep" and d.flags == ("ai_metadata_exif_software",)
     d = decide(facts(source_mode="free_style", flags=(software, c2pa)), policy())
     assert d.outcome == "review" and d.reasons == (f"AI_METADATA_{mark.upper()}",)
+    # one metadata reject is one signal (decision 214): it goes to review and keeps the mark's reason code
     d = decide(facts(source_mode="free_style", flags=(software, FlagFact(c2pa.flag, "reject"))), policy())
-    assert d.outcome == "reject" and d.reasons == (f"AI_METADATA_{mark.upper()}",)
+    assert (d.outcome, d.reasons, d.queue_reason) == (
+        "review",
+        (f"AI_METADATA_{mark.upper()}",),
+        "single_signal_reject",
+    )
 
 
 def ask(kind: str, c: tuple[str, int], kw: int | None = None) -> tuple[str, str, int, int | None]:
@@ -131,15 +145,94 @@ def test_non_representative_is_duplicate(exact: bool, reason: str) -> None:
 
 
 # ---- filters -----------------------------------------------------------------------------------------------------
-def test_reject_action_gives_reject_with_reason_codes() -> None:
+def test_two_independent_reject_signals_give_reject_with_every_reason_code() -> None:
+    fl = (
+        FlagFact("nsfw_explicit", "reject"),
+        FlagFact("watermark_obvious", "reject"),
+        FlagFact("blur", "review"),
+        FlagFact("text_heavy", "flag"),
+    )
+    d = decide(facts(flags=fl), policy())
+    assert (d.outcome, d.reasons, d.queue_reason) == ("reject", ("NSFW", "WATERMARK"), None)
+    assert d.flags == ("blur", "nsfw_explicit", "text_heavy", "watermark_obvious")
+
+
+def test_one_reject_signal_goes_to_review_with_its_reason_and_the_review_reasons() -> None:
     fl = (
         FlagFact("nsfw_explicit", "reject"),
         FlagFact("blur", "review"),
         FlagFact("watermark_slight", "flag"),
     )
     d = decide(facts(flags=fl), policy())
-    assert d.outcome == "reject" and d.reasons == ("NSFW",)
+    # the reject code is kept next to the review code; `single_signal_reject` wins over `filter` (decision 214)
+    assert (d.outcome, d.reasons, d.queue_reason) == (
+        "review",
+        ("LOW_QUALITY", "NSFW"),
+        "single_signal_reject",
+    )
     assert d.flags == ("blur", "nsfw_explicit", "watermark_slight")
+
+
+@pytest.mark.parametrize(
+    "fl",
+    [
+        # one source, several flags: three levels of one detector; file facts under two reason-code-sharing flags
+        (FlagFact("watermark_obvious", "reject"), FlagFact("watermark_slight", "reject")),
+        (FlagFact("low_quality", "reject"), FlagFact("over_compressed", "reject")),
+        (FlagFact("ai_metadata_png_prompt", "reject"), FlagFact("ai_metadata_c2pa", "reject")),
+        (FlagFact("text_heavy", "reject"), FlagFact("screenshot_document", "reject")),
+        (FlagFact("nsfw_suggestive", "reject"), FlagFact("nsfw_explicit", "reject")),
+    ],
+)
+def test_several_flags_of_one_evidence_source_are_one_signal(fl: tuple[FlagFact, ...]) -> None:
+    d = decide(facts(flags=fl), policy())
+    assert (d.outcome, d.queue_reason) == ("review", "single_signal_reject")
+
+
+def test_a_review_or_flag_action_is_not_a_reject_signal() -> None:
+    fl = (FlagFact("watermark_obvious", "reject"), FlagFact("text_heavy", "review"), FlagFact("blur", "flag"))
+    assert decide(facts(flags=fl), policy()).outcome == "review"
+    fl = (FlagFact("watermark_obvious", "reject"), FlagFact("blur", "flag"))
+    assert decide(facts(flags=fl), policy()).queue_reason == "single_signal_reject"
+
+
+def test_a_fused_flag_counts_as_the_models_s5_required_to_agree() -> None:
+    lone_nsfw = (FlagFact("nsfw_explicit", "reject"),)
+    assert decide(facts(flags=lone_nsfw), policy(signal_weights={"nsfw_explicit": 2})).outcome == "reject"
+    assert decide(facts(flags=lone_nsfw), policy(signal_weights={"nsfw_explicit": 1})).outcome == "review"
+    lone_blur = (FlagFact("blur", "reject"),)
+    assert decide(facts(flags=lone_blur), policy(signal_weights={"blur": 2})).outcome == "reject"
+    assert decide(facts(flags=lone_blur), policy(signal_weights={"blur": 1})).outcome == "review"
+    # a weight of another flag does not leak: the suggestive level of NSFW needed no second model in S5
+    suggestive = (FlagFact("nsfw_suggestive", "reject"),)
+    assert decide(facts(flags=suggestive), policy(signal_weights={"nsfw_explicit": 2})).outcome == "review"
+
+
+def test_the_weight_is_the_maximum_inside_a_source_never_the_sum() -> None:
+    fl = (FlagFact("nsfw_explicit", "reject"), FlagFact("nsfw_suggestive", "reject"))
+    assert decide(facts(flags=fl), policy(signal_weights={"nsfw_explicit": 1})).outcome == "review"
+    # a fused flag next to a weaker flag of its own source stays at its own weight, and adds with another source
+    assert decide(facts(flags=fl), policy(signal_weights={"nsfw_explicit": 2})).outcome == "reject"
+    fl = (FlagFact("blur", "reject"), FlagFact("low_quality", "reject"))
+    assert decide(facts(flags=fl), policy(signal_weights={"blur": 1})).outcome == "reject"
+
+
+def test_the_flag_tables_agree_and_the_minimum_is_two() -> None:
+    assert set(SIGNAL_SOURCE) == set(FLAG_REASON)  # a new flag must say which evidence it rests on
+    assert REJECT_MIN_SIGNALS == 2  # R-001 and decision 214
+
+
+def test_a_single_reject_never_outranks_a_hard_reason_or_a_duplicate() -> None:
+    one = (FlagFact("watermark_obvious", "reject"),)
+    assert decide(facts(flags=one, is_rep=False), policy()).outcome == "duplicate"
+    assert decide(facts(flags=one, zero_variance=True), policy()).outcome == "invalid"
+    assert decide(facts(flags=one, status="corrupt"), policy()).outcome == "invalid"
+
+
+def test_a_single_reject_in_folder_mode_is_reviewed_before_any_concept_rule() -> None:
+    one = (FlagFact("watermark_obvious", "reject"),)
+    d = decide(facts(route("present"), flags=one), policy())
+    assert (d.outcome, d.tags, d.queue_reason) == ("review", (), "single_signal_reject")
 
 
 def test_review_action_queues_the_item_with_its_reason() -> None:

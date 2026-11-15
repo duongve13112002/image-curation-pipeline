@@ -8,7 +8,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from s8_helpers import MemInputs, route_row, routing_table, settings, values, vlm_row, world
+from s8_helpers import (
+    STAGE_INPUT,
+    MemInputs,
+    flag_row,
+    route_row,
+    routing_table,
+    set_in,
+    settings,
+    values,
+    vlm_row,
+    world,
+)
 
 from curation.decision import DecisionInputError, DecisionNotRun, run_decisions
 from curation.decision.run import committed_shards, shard_id
@@ -69,7 +80,7 @@ def test_every_outcome_of_a_small_run(root: Path) -> None:
         "dogs/1.jpg": ("keep", ["Dog"], []),
         "dogs/2.jpg": ("review", [], ["UNCERTAIN_CONCEPT"]),
         "notes.txt": ("non_image", [], ["NON_IMAGE"]),
-        "dogs/3.jpg": ("reject", [], ["WATERMARK"]),
+        "dogs/3.jpg": ("reject", [], ["TEXT_HEAVY", "WATERMARK"]),
         "free/1.jpg": ("keep", [], []),
         "free/2.jpg": ("review", [], ["TEXT_HEAVY"]),
     }
@@ -85,6 +96,52 @@ def test_every_outcome_of_a_small_run(root: Path) -> None:
     }
     assert summary.counts["outcome:keep"] == 3 and summary.counts["outcome:review"] == 2
     assert summary.counts["binding:queued"] == 2 and summary.counts["binding:answered"] == 1
+
+
+def _sub(root: Path, name: str) -> Path:
+    (root / name).mkdir()
+    return root / name
+
+
+def _c5(
+    store: Any, w: MemInputs, s: Any, rows: list[dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run the stage with these flag rows on content `c5` (`dogs/3.jpg`); its decision and queue row (or None)."""
+    w.flag_rows = rows
+    run_decisions(store, s, w, run_id="r1")
+    key = ("a", "dogs/3.jpg")
+    return rows_of(store, w, DECISIONS_FILE)[key], rows_of(store, w, QUEUE_FILE).get(key, {})
+
+
+def test_a_lone_reject_signal_is_queued_with_its_reason_and_not_rejected(root: Path) -> None:
+    d, q = _c5(open_store(root), world(), S, [flag_row("c5", "watermark_obvious", "reject")])
+    assert (d["outcome"], d["reasons"]) == ("review", ["WATERMARK"])
+    assert (q["queue_reason"], q["status"]) == ("single_signal_reject", "pending")
+
+
+def test_the_fused_weights_come_from_the_profile_and_reach_the_decision(root: Path) -> None:
+    lone_blur = [flag_row("c5", "blur", "reject")]
+    d, _ = _c5(open_store(root), world(), S, lone_blur)  # signals [lap_fixed, iqa]: both agreed
+    assert (d["outcome"], d["reasons"]) == ("reject", ["LOW_QUALITY"])
+    one_signal = set_in(values(), "filters.blur.signals", ["lap_fixed"])
+    d, q = _c5(open_store(_sub(root, "b")), world(), settings(one_signal), lone_blur)
+    assert (d["outcome"], q["queue_reason"]) == ("review", "single_signal_reject")
+    lone_nsfw = [flag_row("c5", "nsfw_explicit", "reject")]
+    d, _ = _c5(
+        open_store(_sub(root, "n")), world(), S, lone_nsfw
+    )  # two models required: a survivor is two signals
+    assert d["outcome"] == "reject"
+    one_model = set_in(values(), "filters.nsfw.reject_requires_two_models", False)
+    d, _ = _c5(open_store(_sub(root, "m")), world(), settings(one_model), lone_nsfw)
+    assert d["outcome"] == "review"
+
+
+def test_a_cached_decision_of_the_single_reject_rule_is_recomputed(root: Path) -> None:
+    """The rule changed in code, not in the profile: only the salted stage hash tells a resumed run (hazard H10)."""
+    store, w = open_store(root), world()
+    run_decisions(store, S, w, run_id="r1")
+    old_salt = "sha256:" + hashlib.sha256(b"decisions.policy.v1\0" + STAGE_INPUT).hexdigest()
+    assert S.stage_hash != old_salt
 
 
 def test_rerun_resumes_and_a_changed_input_digest_recomputes(root: Path) -> None:
