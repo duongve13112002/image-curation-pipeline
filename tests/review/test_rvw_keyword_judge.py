@@ -52,6 +52,10 @@ from curation.review.run import BUDGET_SPENT, load_attempts
 from curation.storage import Storage
 from stage_helpers import open_store
 
+OWN_FAMILIES = {
+    name: name for name in ("model-A", "model-B", "model-C", "model-D", "model-E", "model-F", "same")
+}
+
 REPO = Path(__file__).resolve().parents[2]
 DOUBLE = Path(__file__).with_name("keyword_double.py")
 FIXED = datetime(2026, 11, 14, 9, 0, tzinfo=UTC)
@@ -116,8 +120,8 @@ def review_values(
     vals = set_in(vals, "review.keyword_judge", {"prompt_id": prompt, "min_judges": min_judges})
     return {
         **vals,
-        "ground_truth": {"silver": {"families": families or {}}},
-    }  # {} = every model its own family
+        "ground_truth": {"silver": {"families": {**OWN_FAMILIES, **(families or {})}}},
+    }  # decision 190: a family is only what the map says; the default maps each test model to itself
 
 
 def keyword_agents(
@@ -146,7 +150,7 @@ def judge(
         keyword_agents(root, providers),
         RUN,
         project_root=project(root),
-        families=families or {},
+        families={**OWN_FAMILIES, **(families or {})},
         now=lambda: FIXED,
         **kw,
     )
@@ -155,8 +159,8 @@ def judge(
 def import_keyword_judgments(
     store: Storage, run_id: str, min_judges: Any, families: dict[str, str] | None = None
 ) -> Any:
-    """The import with the profile's families (`{}` = each model its own family, as in `review_values`)."""
-    return _import(store, run_id, min_judges, families or {})
+    """The import with the profile's families (default: each test model mapped to itself, as in `review_values`)."""
+    return _import(store, run_id, min_judges, {**OWN_FAMILIES, **(families or {})})
 
 
 def rows_of(store: Storage, n: int, who: str) -> list[dict[str, Any]]:
@@ -666,11 +670,11 @@ def test_labels_can_be_selected_by_the_family_of_their_judges(root: Path) -> Non
     import_keyword_judgments(store, RUN, 2, fam)
     got = read_keyword_labels(store, RUN)
     assert got.labels == [] and len(got.excluded) == 7  # the two families disagree on every keyword
-    only_codex = keyword_labels_of_families(got, ["codex-family"])
+    only_codex = keyword_labels_of_families(got, ["codex-family"], fam)
     assert len(only_codex) == 7 and {r["value"] for r in only_codex} == {"not_visible"}
     assert {j["family"] for r in only_codex for j in r["judges"]} == {"codex-family"}
-    assert {r["value"] for r in keyword_labels_of_families(got, ["claude-family"])} == {"visible"}
-    assert keyword_labels_of_families(got, ["nobody"]) == []
+    assert {r["value"] for r in keyword_labels_of_families(got, ["claude-family"], fam)} == {"visible"}
+    assert keyword_labels_of_families(got, ["nobody"], fam) == []
 
 
 # ---- review round 1, finding 4: two judges of one family are one judge --------------------------------------------------------
@@ -768,19 +772,22 @@ def labels_by(model: str, family: str | None = None) -> KeywordLabels:
 
 
 def test_a_judge_of_the_scorers_family_is_refused_and_another_family_passes() -> None:
-    assert keyword_for_scorer(labels_by("sonnet"), ["siglip"], {}) == labels_by("sonnet").labels
+    own = {"sonnet": "sonnet", "siglip": "siglip", "same": "same"}
+    assert keyword_for_scorer(labels_by("sonnet"), ["siglip"], own) == labels_by("sonnet").labels
     with pytest.raises(SameFamilyError, match="R-007"):
         keyword_for_scorer(labels_by("sonnet", "fam"), ["siglip"], {"sonnet": "fam", "siglip": "fam"})
     with pytest.raises(SameFamilyError):
-        keyword_for_scorer(labels_by("same"), ["same"], {})
+        keyword_for_scorer(labels_by("same"), ["same"], own)
 
 
 # ---- review round 2, finding 2: the guard reads the family stored on the label, not the current mapping --------------------
-def test_the_guard_uses_the_family_stored_at_judging_time_even_when_the_mapping_is_omitted() -> None:
+def test_the_guard_never_trusts_the_stored_family_when_the_mapping_is_omitted() -> None:
     """Reproduction on 1cad8e7: labels judged by family `Claude`, the judge-model mapping left out of the profile: the guard
-    recomputed the judge's family as its model id and accepted a scorer of family `Claude`."""
+    recomputed the judge's family as its model id and accepted a scorer of family `Claude`. Decisions 190 and 235 supersede the
+    first fix (trust the stored family): the family is always recomputed from the model id (an omitted entry is the id itself)
+    and a stored family that is neither that nor the id is a conflict, refused."""
     labels = labels_by("claude-x", "Claude")
-    with pytest.raises(SameFamilyError, match="family Claude"):
+    with pytest.raises(SilverError, match="recorded with family 'Claude'"):
         keyword_for_scorer(labels, ["new-scorer"], {"new-scorer": "Claude"})
     with pytest.raises(SameFamilyError):  # also with the mapping present and consistent
         keyword_for_scorer(labels, ["new-scorer"], {"new-scorer": "Claude", "claude-x": "Claude"})
@@ -796,14 +803,16 @@ def test_labels_without_a_stored_family_are_refused_never_guessed(stored: Any) -
                 del j["family"]
             else:
                 j["family"] = stored
-    with pytest.raises(SilverError, match="record no family"):
-        keyword_for_scorer(labels, ["siglip"], {})
+    with pytest.raises(SilverError, match="recorded with family"):
+        keyword_for_scorer(labels, ["siglip"], {"m": "m", "siglip": "siglip"})
 
 
 def test_a_stored_family_that_differs_from_the_profiles_is_refused() -> None:
     with pytest.raises(SilverError, match="import the judgments again"):
-        keyword_for_scorer(labels_by("m", "old"), ["siglip"], {"m": "new"})
-    with pytest.raises(SilverError, match="import the judgments again"):
+        keyword_for_scorer(labels_by("m", "old"), ["siglip"], {"m": "new", "siglip": "siglip"})
+    with pytest.raises(
+        SilverError, match="recorded with family 'old'"
+    ):  # an unmapped id is its own family `m`
         keyword_for_scorer(labels_by("m", "old"), ["siglip"], {})
 
 

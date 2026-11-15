@@ -1118,7 +1118,9 @@ def build_profile_spec() -> Obj:
             silver=obj(
                 max_images=integer(min=1, nullable=True),
                 chunk_images=integer(min=1),  # images per resumable shard (two requests each)
-                families=MapOf(value=text()),
+                families=MapOf(
+                    value=text(), model_ids=True
+                ),  # model id -> family; ids carry dots (`Qwen3.5-4B`)
             ),
             # T-022d: which gold images of multi-keyword folders the agents are asked about (null = no cap)
             keyword_judging=obj(

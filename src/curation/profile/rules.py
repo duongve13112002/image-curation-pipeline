@@ -177,7 +177,8 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 @rule(
     "keyword_judges_independent",
     "review.keyword_judge.min_judges does not exceed the number of distinct families among the models of review.agents.providers "
-    "(family = ground_truth.silver.families.<model>, else the model itself): two agent names on one model are one judge (decision 184)",
+    "(family = ground_truth.silver.families.<model>, else the model itself with a warning in the modes that compare judges: decision 235): "
+    "two agent names on one model are one judge (decision 184)",
 )
 def _keyword_judges(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     need = g(v, "review.keyword_judge.min_judges")

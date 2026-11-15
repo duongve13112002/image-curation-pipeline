@@ -34,6 +34,9 @@ INVALID: Any = object()  # marks a value that failed validation (its problem is 
 _BAD_NAME_CHARS = set('<>:"/\\|?*')
 # protocol-bound: names of map entries appear in dotted key paths, so they cannot contain `.` or brackets.
 _KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+_MODEL_ID_KEY = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+)  # protocol-bound: a model id as the backends record it
 URL_SCHEMES = ("http", "https")  # protocol-bound: HTTP endpoints of VLM backends and object stores
 
 PATH_KINDS = frozenset(
@@ -424,10 +427,16 @@ class Obj(Spec):
 
 @dataclass(frozen=True, kw_only=True)
 class MapOf(Spec):
-    """A map with caller-chosen names (for example backends); names are restricted to plain identifiers."""
+    """A map with caller-chosen names (for example backends); names are restricted to plain identifiers. `model_ids` widens the
+    names to model ids as the backends record them: a '.' is allowed inside the name (`Qwen3.5-4B`, `gpt-6.1-sol`)."""
 
     value: Spec
     min_items: int = 0
+    model_ids: bool = False
+
+    @property
+    def _pattern(self) -> re.Pattern[str]:
+        return _MODEL_ID_KEY if self.model_ids else _KEY
 
     def describe(self) -> str:
         return "a mapping"
@@ -437,12 +446,13 @@ class MapOf(Spec):
             return self.type_error(node, path, ctx)
         out: dict[str, Any] = {}
         for key, entry in node.entries.items():
-            if _KEY.fullmatch(key) is None or key in SENTINEL_NAMES:
+            if self._pattern.fullmatch(key) is None or key in SENTINEL_NAMES:
+                dot = " and '.'" if self.model_ids else ", no '.'"
                 ctx.error(
                     "name",
                     join(path, key),
                     entry.key_mark,
-                    f"{key!r} is not a valid name (letters, digits, '_' and '-', no '.')",
+                    f"{key!r} is not a valid name (letters, digits, '_' and '-'{dot})",
                 )
                 continue
             out[key] = self.value.check(entry.value, join(path, key), ctx)
@@ -453,7 +463,7 @@ class MapOf(Spec):
     def _json(self) -> dict[str, Any]:
         body: dict[str, Any] = {
             "type": "object",
-            "propertyNames": {"pattern": _KEY.pattern},
+            "propertyNames": {"pattern": self._pattern.pattern},
             "additionalProperties": self.value.json(),
         }
         if self.min_items:

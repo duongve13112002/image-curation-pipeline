@@ -17,7 +17,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
-from . import reads
+from . import families, reads
 from .paths import schema_dir
 from .problems import Problem
 from .sentinels import SENTINEL_HINTS, Sentinel
@@ -170,6 +170,7 @@ class Config:
                 )
             )
         problems.extend(self._schema_ref_problems(mode, project_root))
+        families.warn_unmapped_model_ids(self.values, mode)  # decision 235: a warning, never a problem
         return problems
 
     def _schema_ref_problems(self, mode: str, project_root: Path) -> list[Problem]:

@@ -39,7 +39,7 @@ from .keyword_judge import (
     questions_of,
 )
 from .keyword_review import KEYWORD_BATCH_FILE, sheet_identity
-from .silver import _check_run_id, family_of
+from .silver import _check_run_id, family_of, recorded_family
 
 STAGE = "keyword_judge"  # protocol-bound: the stage name in storage keys and state files
 LABELS_FILE = "keyword_agent_labels.parquet"  # protocol-bound: file names inside the shard
@@ -434,46 +434,66 @@ def keyword_for_scorer(
     labels: KeywordLabels, scorer_model_ids: Sequence[str], families: Mapping[str, str]
 ) -> list[dict[str, Any]]:
     """The agent labels a scorer may be measured on. Refuses, never filters, when a judge is of the scorer's own family (R-007).
-    The judge's family is the one PERSISTED on the label at judging time (review round 2), never recomputed from the current
-    profile: a label whose stored family is missing, or differs from the profile's name for that model today, is refused (the
-    mapping changed since the import: import again). Only the scorer's family comes from the profile (it has no stored record)."""
+    The family of every judge and of every scorer is recomputed from its model id through the profile's map at comparison time
+    (an id with no entry is its own family and is warned about once, decision 235); the stored family is never what is compared:
+    one that is neither the recomputed family nor the model id itself (what a judge with no entry stored) is a provenance
+    conflict and is refused naming both (`recorded_family`), so labels written under an empty map stay usable."""
     scorers = {family_of(m, families) for m in scorer_model_ids}
     judges = [j for r in labels.labels for j in r["judges"]]
-    for j in judges:
-        stored = j.get("family")
-        if not isinstance(stored, str) or not stored:
-            raise SilverError(
-                f"the keyword labels of run {labels.run_id!r} record no family for judge {j.get('model')!r} "
-                "(R-007 cannot be checked): import the judgments again"
-            )
-    clash = sorted({f"{j['model']} (family {j['family']})" for j in judges if j["family"] in scorers})
+    recomputed = {id(j): _judge_family(j, families, labels.run_id) for j in judges}
+    clash = sorted(
+        {f"{j['model']} (family {recomputed[id(j)]})" for j in judges if recomputed[id(j)] in scorers}
+    )
     if clash:
         raise SameFamilyError(
             f"the keyword judges {clash} are of the family of the scorer the fit measures on their labels (R-007); "
             "use a judge of another family, or fit without `--keyword-labels`"
         )
-    for j in judges:
-        if j["family"] != family_of(j["model"], families):
-            raise SilverError(
-                f"the keyword labels of run {labels.run_id!r} record family {j['family']!r} for judge {j['model']!r}, but the "
-                f"profile's is {family_of(j['model'], families)!r} (ground_truth.silver.families): import the judgments again"
-            )
     return labels.labels
 
 
-def keyword_labels_of_families(labels: KeywordLabels, families: Collection[str]) -> list[dict[str, Any]]:
+def _judge_family(judge: Mapping[str, Any], families: Mapping[str, str], run_id: str) -> str:
+    return recorded_family(
+        judge.get("family"), judge["model"], families, f"the keyword labels of run {run_id!r}"
+    )
+
+
+def keyword_labels_for_scorer(
+    labels: KeywordLabels, scorer_model_id: str, families: Mapping[str, str]
+) -> list[dict[str, Any]]:
+    """The label rows a scorer may be measured on when judges of its own family took part: only the judges of OTHER families
+    count (decision 190: the Claude-family verifier uses gold and Codex-judged labels, never labels a Claude model judged).
+    Families are recomputed from the model ids through the profile's map, a stored family that conflicts is refused (as
+    `keyword_for_scorer`), and an id with no entry is its own family (warned once). Refuses when no label is left."""
+    scorer = family_of(scorer_model_id, families)
+    seen = {_judge_family(j, families, labels.run_id) for r in labels.labels for j in r["judges"]}
+    seen |= {_judge_family(a, families, labels.run_id) for r in labels.excluded for a in r["answers"]}
+    rows = keyword_labels_of_families(labels, seen - {scorer}, families)
+    if not rows:
+        raise SameFamilyError(
+            f"no keyword label of run {labels.run_id!r} is left once the judges of the scorer's family {scorer!r} are "
+            "removed (R-007): judge with another family, or fit without `--keyword-labels`"
+        )
+    return rows
+
+
+def keyword_labels_of_families(
+    labels: KeywordLabels, families: Collection[str], model_families: Mapping[str, str]
+) -> list[dict[str, Any]]:
     """The label rows the judges of `families` alone would give (decision 190: a verifier of one family is measured only on the
-    labels of another, so the selection is by the judge's recorded family, never by a model name). A keyword counts when at least
-    one judge of those families answered, they did not contradict one another and none said `unsure`, whatever the other families
-    said: the stored per-judge values make the re-resolution possible. Rows carry only the judges of the selected families."""
+    labels of another, so the selection is by the judge's family, never by a model name). `model_families` is
+    `ground_truth.silver.families`: the family of every judge is recomputed from its model id and a stored family that differs
+    is refused (see `keyword_for_scorer`). A keyword counts when at least one judge of those families answered, they did not
+    contradict one another and none said `unsure`, whatever the other families said: the stored per-judge values make the
+    re-resolution possible. Rows carry only the judges of the selected families."""
     wanted = set(families)
     out: list[dict[str, Any]] = []
     for r in labels.labels:
-        mine = [j for j in r["judges"] if j["family"] in wanted]
+        mine = [j for j in r["judges"] if _judge_family(j, model_families, labels.run_id) in wanted]
         if mine:
             out.append({**r, "judges": mine})
     for r in labels.excluded:
-        mine = [a for a in r["answers"] if a["family"] in wanted]
+        mine = [a for a in r["answers"] if _judge_family(a, model_families, labels.run_id) in wanted]
         values = family_values(mine)
         if mine and resolve(values, 1) is None:
             base = {k: v for k, v in r.items() if k not in ("reason", "answers")}
@@ -494,6 +514,7 @@ __all__ = [
     "family_values",
     "import_keyword_judgments",
     "keyword_for_scorer",
+    "keyword_labels_for_scorer",
     "keyword_labels_of_families",
     "read_keyword_labels",
     "resolve",

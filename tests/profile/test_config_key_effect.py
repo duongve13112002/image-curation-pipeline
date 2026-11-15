@@ -79,6 +79,11 @@ def _with_leaf(config: Config, path: str, new: Any) -> Config:
     data = thaw(config.values)
     cur: Any = data
     parts = _split(path)
+    families = "ground_truth.silver.families."
+    if path.startswith(
+        families
+    ):  # a model id is a key and may carry dots (`gpt-6.1-sol`): it is one path part
+        parts = [*_split(families.rstrip(".")), path[len(families) :]]
     for part in parts[:-1]:
         cur = cur[part]
     cur[parts[-1]] = new

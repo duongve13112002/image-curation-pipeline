@@ -92,8 +92,8 @@ JUDGMENT_SCHEMA = pa.schema(
 
 
 def keyword_families(values: Mapping[str, Any]) -> dict[str, str]:
-    """`ground_truth.silver.families`: model id -> family name (the one mapping of the project, R-007); `{}` makes every model
-    id its own family."""
+    """`ground_truth.silver.families`: model id -> family name (the one mapping of the project, R-007). A model id with no entry is its
+    own family and the run goes on with one warning for that id (decisions 190 and 235)."""
     truth = block_at(values, "ground_truth")
     silver = block_at(truth, "ground_truth.silver", name="silver")
     families = silver.get("families")

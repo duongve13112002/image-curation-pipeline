@@ -537,15 +537,16 @@ def tables(model_id: str = "model-a") -> SilverTables:
 
 
 def test_a_scorer_of_the_teachers_family_never_reads_its_labels() -> None:
+    own = {"model-a": "model-a", "other-model": "other-model"}
     with pytest.raises(SameFamilyError, match="R-007"):
-        silver_for_scorer(
-            tables(), ["model-a"], {}
-        )  # an unmapped id is its own family: the same model clashes
+        silver_for_scorer(tables(), ["model-a"], own)  # the same model clashes
+    assert silver_for_scorer(tables(), ["other-model"], own) == tables().labels
+    # decision 235: an id with no entry is its own family (one warning), so another unmapped scorer passes
     assert silver_for_scorer(tables(), ["other-model"], {}) == tables().labels
     families = {"model-a": "fam", "model-b": "fam"}
     with pytest.raises(SameFamilyError, match="family fam"):
         silver_for_scorer(tables(), ["model-b"], families)  # two ids, one family
-    assert silver_for_scorer(tables(), ["model-c"], families) == tables().labels
+    assert silver_for_scorer(tables(), ["model-c"], {**families, "model-c": "other-fam"}) == tables().labels
 
 
 # ---- review export -------------------------------------------------------------------------------------------------------

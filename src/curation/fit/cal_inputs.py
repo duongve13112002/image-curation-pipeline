@@ -182,7 +182,7 @@ def load_cal_inputs(
             import json
 
             from curation.ground_truth.concept_pairs import PAIR_VERSION, pair_table, validate_against_build
-            from curation.ground_truth.silver import family_of
+            from curation.ground_truth.silver import family_of, recorded_family
 
             rows, record = concept_labels
             pair_rows = []
@@ -212,8 +212,13 @@ def load_cal_inputs(
             families = _families(config)
             scorer_family = family_of(info["embedding_model_id"], families)
             for judge in record["judges"]:
-                if judge["family"] != family_of(judge["model"], families) or judge["family"] == scorer_family:
-                    raise FitInputError("concept labels: judge family is stale or matches the scorer (R-007)")
+                # decision 190: the judge's family is recomputed from its model id (an id with no entry is its own family,
+                # warned once; a stored family that conflicts is refused, naming both); the stored value is never compared
+                if (
+                    recorded_family(judge.get("family"), judge["model"], families, "concept labels")
+                    == scorer_family
+                ):
+                    raise FitInputError("concept labels: a judge's family matches the scorer's (R-007)")
             concept_map = {
                 (r["content_id"], r["concept_key"]): r["value"] for r in rows if r["role"] == "candidate"
             }

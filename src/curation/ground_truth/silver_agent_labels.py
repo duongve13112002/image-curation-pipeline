@@ -34,7 +34,7 @@ from curation.storage.errors import ObjectNotFound
 from .build import listed_key, read_rows
 from .errors import SameFamilyError, SilverError
 from .judgment_seal import binding_of, check_seal, seal_key, sheet_digest
-from .silver import _check_run_id, family_of
+from .silver import _check_run_id, family_of, recorded_family
 from .silver_judge import (
     JUDGMENT_SCHEMA,
     SCHEMA_ID,
@@ -399,19 +399,23 @@ def read_agent_labels(store: Storage, run_id: str) -> AgentLabels:
 def agent_for_scorer(
     agent: AgentLabels, scorer_model_ids: Sequence[str], families: Mapping[str, str]
 ) -> list[dict[str, Any]]:
-    """The agent labels a scorer may be measured on. Refuses, never filters, when a judge is of the scorer's own family (R-007)."""
+    """The agent labels a scorer may be measured on. Refuses, never filters, when a judge is of the scorer's own family (R-007).
+    The family of every judge and scorer is recomputed from its model id through the profile's map (an id with no entry is its
+    own family, warned once: decision 235); a stored family that is neither that nor the model id itself is refused naming both."""
     scorers = {family_of(m, families) for m in scorer_model_ids}
     judges = [j for r in agent.labels for j in r["judges"]]
-    for j in judges:
-        if not isinstance(j.get("family"), str) or not j["family"]:
-            raise SilverError("silver judge has no stored family")
-    clash = sorted({f"{j['model']} (family {j['family']})" for j in judges if j["family"] in scorers})
+    recomputed = {
+        id(j): recorded_family(
+            j.get("family"), j["model"], families, f"silver agent labels of run {agent.run_id!r}"
+        )
+        for j in judges
+    }
+    clash = sorted(
+        {f"{j['model']} (family {recomputed[id(j)]})" for j in judges if recomputed[id(j)] in scorers}
+    )
     if clash:
         raise SameFamilyError(
             f"the agent judges {clash} are of the family of a scorer the fit measures on their labels (R-007); "
             "use a judge of another family, or fit without `--silver-agent-labels`"
         )
-    for j in judges:
-        if j["family"] != family_of(j["model"], families):
-            raise SilverError("silver judge stored family differs from profile")
     return agent.labels
