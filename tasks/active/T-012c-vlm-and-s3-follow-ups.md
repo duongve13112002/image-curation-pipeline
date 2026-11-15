@@ -358,7 +358,7 @@ Code paths before, per site (10 modules): `waits._socket_probe` 5281 pairs (the 
 
 ## AUTO PROGRESS 2026-11-12T12:26:18+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c):
+- git status (.tmp\worktrees\t012c):
   - `## t012c`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\pe\summarize.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\pe\count_pairs.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\tasks\active\T-012c-vlm-and-s3-follow-ups.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\T-012c-clean\clean.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\src\curation\profile\rules.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\.tmp\ci20\mut.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\docs\stages\S7-vlm.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\contracts\vlm-request.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012c\contracts\README.md`
+- last changed files: `.tmp\worktrees\t012c\.tmp\pe\summarize.py`; `.tmp\worktrees\t012c\.tmp\pe\count_pairs.py`; `.tmp\worktrees\t012c\tasks\active\T-012c-vlm-and-s3-follow-ups.md`; `.tmp\worktrees\t012c\.tmp\T-012c-clean\clean.py`; `.tmp\worktrees\t012c\src\curation\profile\rules.py`; `.tmp\worktrees\t012c\.tmp\ci20\mut.py`; `.tmp\worktrees\t012c\docs\stages\S7-vlm.md`; `.tmp\worktrees\t012c\docs\implementation-notes.md`; `.tmp\worktrees\t012c\contracts\vlm-request.md`; `.tmp\worktrees\t012c\contracts\README.md`
 - last assistant text: Writing the plan and root-cause hypothesis into the task file first, before any measurement or edit.

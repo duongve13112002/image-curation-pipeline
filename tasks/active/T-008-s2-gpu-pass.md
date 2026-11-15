@@ -171,7 +171,7 @@ Progress (state at the first context nudge of this phase):
 
 **Options (ONE to be chosen; my recommendation first):**
 - **(a) newer pyiqa, `--no-deps`, an explicit pinned list.** Recommended **if** the newest release's source shows a small import closure. I cannot give the exact package list today because I cannot read a TOPIQ-bearing release. **One command that gives me what I need, download only, nothing installed** (the sdist or wheel is data, extracted into its own directory, I read it with `-I` scripts):
-  `D:\Project_github\image-curation-pipeline\.venv\Scripts\python.exe -m pip download pyiqa --no-deps --no-build-isolation --cache-dir .cache\pip -d .tmp\T-008\pyiqa-dl` (if pip refuses an sdist without a build step, add `--only-binary=:all:` and tell me which versions exist: `pip index versions pyiqa`), then unpack the archive into `.tmp\T-008\pyiqa-src\` and tell me the version. With that I deliver: the exact import closure of `pyiqa` at that version (each package pinned from your `pip` report, never `opencv-python`), the TOPIQ-NR weight file name and URL read from its registry, and the `pyiqa_metric` adapter.
+  `<project>\.venv\Scripts\python.exe -m pip download pyiqa --no-deps --no-build-isolation --cache-dir .cache\pip -d .tmp\T-008\pyiqa-dl` (if pip refuses an sdist without a build step, add `--only-binary=:all:` and tell me which versions exist: `pip index versions pyiqa`), then unpack the archive into `.tmp\T-008\pyiqa-src\` and tell me the version. With that I deliver: the exact import closure of `pyiqa` at that version (each package pinned from your `pip` report, never `opencv-python`), the TOPIQ-NR weight file name and URL read from its registry, and the `pyiqa_metric` adapter.
 - **(b) load TOPIQ-NR without pyiqa** (arch file plus `timm` ResNet-50, no toolbox imports): smaller dependency set (nothing beyond torch and timm, already installed) and no `cv2` import path, but it copies S-Lab-licensed architecture code into the repository and must reproduce pyiqa's preprocessing and score mapping exactly; smaller only if the licence allows it and the arch file is self-contained (unverified). Needs the same download to read the source.
 - **(c) MUSIQ now (narrow option, dropped unless you want it):** `musiq` exists in the installed 0.1.6.2 and N023 lists it as the lower-scoring alternative (0.87 versus 0.93 SRCC on KonIQ). It would need `pyiqa==0.1.6.2 --no-deps` plus `lmdb`, `scipy`, `einops`, `pyyaml`, `requests` (the closure above; `numpy`, `Pillow`, `tqdm`? not re-checked) and the weight `musiq_koniq_ckpt-e95806b9.pth`. It changes the recorded S2 choice from TOPIQ-NR to MUSIQ, so it is your call.
 
@@ -208,11 +208,11 @@ New profile keys (each with example values, an override test and a refusal test;
 
 **How the smoke finds the models.** The pass looks for `<project>/models/<id>/<file>` (default folders, decision 122; containment checked after links, AGENTS.md section 6), so a worktree cannot use the main checkout's `models/`. **Run it from the main checkout after the merge**, where `models/` already holds the four models (the CPU rehearsal below read exactly those files with the folder-relative registry). The smoke sets `model_store.download.enabled` to false itself: it never downloads and a missing file is a skip. Nothing is copied or linked.
 
-**Steps (PM, from `D:\Project_github\image-curation-pipeline` after the merge, dev GPU idle, no other session on it; gpu-live-run skill):**
+**Steps (PM, from `<project>` after the merge, dev GPU idle, no other session on it; gpu-live-run skill):**
 1. Before: `nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv` and `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`; write both down (the dev machine reported `0, 0 MiB, 8151 MiB` when idle).
 2. Run (the test is skipped unless selected with `-m gpu_smoke`; the base temp is outside `.tmp/gpu-smoke`, which the test recreates):
 ```
-D:\Project_github\image-curation-pipeline\.venv\Scripts\python.exe -B tools/agent-workflow/test_slot.py -- D:\Project_github\image-curation-pipeline\.venv\Scripts\python.exe -B -m pytest tests/gpu_pass/test_gpu_smoke.py -m gpu_smoke -q -s -rs --basetemp=.tmp/gpu-smoke-bt -p no:cacheprovider
+<project>\.venv\Scripts\python.exe -B tools/agent-workflow/test_slot.py -- <project>\.venv\Scripts\python.exe -B -m pytest tests/gpu_pass/test_gpu_smoke.py -m gpu_smoke -q -s -rs --basetemp=.tmp/gpu-smoke-bt -p no:cacheprovider
 ```
 3. After: the same two `nvidia-smi` commands; then delete `.tmp/gpu-smoke` and `.tmp/gpu-smoke-bt` (keep `report.json` if it is to be cited).
 
@@ -227,8 +227,8 @@ D:\Project_github\image-curation-pipeline\.venv\Scripts\python.exe -B tools/agen
 **READY FOR INSTALL: requirements-gpu.txt is a draft; run the dry-run first and send me its output.** Run it from the worktree root with the project `.venv` (pip's cache stays under the project; nothing is installed by `--dry-run`, but pip may download the wheels it needs to read their metadata, torch alone is a few GB, into `.cache/pip`):
 
 ```
-cd D:\Project_github\image-curation-pipeline\.tmp\worktrees\gpu-dev
-D:\Project_github\image-curation-pipeline\.venv\Scripts\python.exe -m pip install --dry-run --only-binary=:all: --cache-dir .cache\pip --report .tmp\T-008\dry-run-report.json -r requirements-gpu.txt
+cd .tmp\worktrees\gpu-dev
+<project>\.venv\Scripts\python.exe -m pip install --dry-run --only-binary=:all: --cache-dir .cache\pip --report .tmp\T-008\dry-run-report.json -r requirements-gpu.txt
 ```
 
 What I need back: pip's console output (it lists "Would install ..." with the resolved versions) and `.tmp\T-008\dry-run-report.json` (or just its list of `name==version`). Why a draft: I had no network (your rule), so only `torch==2.14.0+cu128` and `torchvision==0.29.0+cu128` carry a source (N016); `transformers`, `safetensors`, `timm` and `pyiqa` are unpinned on purpose (a guessed pin would be invented), and the `+cu128` tag is my assumption (any CUDA 12.8 or newer build runs on the RTX 5070; if the index has no `2.14.0+cu128`, pip says so and lists what exists, then tell me which tag to use). **Read the report for `opencv-python`** (the GUI build): pyiqa declares it, it provides the same `cv2` module as the project's `opencv-python-headless`, and the two must not be installed together; if it appears, do not install, tell me, and I propose `--no-deps` for pyiqa with an explicit list read from its metadata. After your answer I replace the bare lines with `==<version>`, remove the DRAFT block and send the real install command (same file, no `--dry-run`).

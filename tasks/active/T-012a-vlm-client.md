@@ -483,7 +483,7 @@ Remaining window: an attempt that passed its last check at the same instant anot
 
 ## AUTO PROGRESS 2026-11-11T16:58:02+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev):
+- git status (.tmp\worktrees\vlm-dev):
   - `## vlm-dev`
   - `M configs/curation.example.yaml`
   - `M docs/note/N130-urllib3-request-behaviour.md`
@@ -500,5 +500,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M tests/profile/profile_helpers.py`
   - `M tests/profile/test_validation.py`
   - `... 4 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\run_mutants.sh`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\mutate.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_transport.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_client.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\docs\note\N130-urllib3-request-behaviour.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\src\curation\vlm\transport.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\wake.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\dbg.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_adapters.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_settings.py`
+- last changed files: `.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\run_mutants.sh`; `.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\mutate.py`; `.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_transport.py`; `.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_client.py`; `.tmp\worktrees\vlm-dev\docs\note\N130-urllib3-request-behaviour.md`; `.tmp\worktrees\vlm-dev\src\curation\vlm\transport.py`; `.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\wake.py`; `.tmp\worktrees\vlm-dev\.tmp\T-012a-fix2\dbg.py`; `.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_adapters.py`; `.tmp\worktrees\vlm-dev\tests\vlm\test_vlm_settings.py`
 - last assistant text: Replacing the sleep-based slot test with the deterministic gated-slot test (N-6) and adding the N-4 test.

@@ -131,7 +131,7 @@ Done check rerun: `setup_project.py check` -> `19 ok, 1 warn, 0 fail`.
 
 ## AUTO PROGRESS 2026-11-11T00:49:55+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline):
+- git status (<project>):
   - `## main...origin/main [ahead 8]`
   - `M configs/curation.example.yaml`
   - `M contracts/README.md`
@@ -148,5 +148,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M tasks/active/T-CI-github-actions.md`
   - `M tools/agent-workflow/settings.example.json`
   - `... 4 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\configs\curation.example.yaml`; `D:\Project_github\image-curation-pipeline\docs\stages\G-ground-truth.md`; `D:\Project_github\image-curation-pipeline\dataset\README.md`; `D:\Project_github\image-curation-pipeline\tasks\REQUIREMENTS.md`; `D:\Project_github\image-curation-pipeline\docs\stages\S7-vlm.md`; `D:\Project_github\image-curation-pipeline\docs\stages\S3-concept-scores.md`; `D:\Project_github\image-curation-pipeline\contracts\README.md`; `D:\Project_github\image-curation-pipeline\tasks\active\T-003-ground-truth-scenarios.md`; `D:\Project_github\image-curation-pipeline\prompts\README.md`
+- last changed files: `docs\implementation-notes.md`; `configs\curation.example.yaml`; `docs\stages\G-ground-truth.md`; `dataset\README.md`; `tasks\REQUIREMENTS.md`; `docs\stages\S7-vlm.md`; `docs\stages\S3-concept-scores.md`; `contracts\README.md`; `tasks\active\T-003-ground-truth-scenarios.md`; `prompts\README.md`
 - last assistant text: Rewriting this section's proposals to reflect decisions 83 and 84, and adding the T-003 section above it.

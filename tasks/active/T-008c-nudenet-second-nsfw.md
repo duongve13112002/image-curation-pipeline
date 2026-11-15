@@ -166,7 +166,7 @@ Tests: `tests/gpu_pass/test_t008c_nudenet.py` (G), `tests/gpu_pass/test_t008c_on
 
 ## AUTO PROGRESS 2026-11-12T09:45:20+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t008c):
+- git status (.tmp\worktrees\t008c):
   - `## t008c`
   - `M configs/curation.dev.example.yaml`
   - `M configs/curation.example.yaml`

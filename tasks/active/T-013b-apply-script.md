@@ -232,7 +232,7 @@ Reviews of 0b35a75: `.tmp/r013b/review.md` "Delta re-review" (Codex: F9 P1) and 
 
 ## AUTO PROGRESS 2026-11-13T03:08:46+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b):
+- git status (.tmp\worktrees\t013b):
   - `## t013b`
   - `M src/curation/apply/__main__.py`
   - `M src/curation/apply/currency.py`
@@ -246,5 +246,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M tasks/active/T-013b-apply-script.md`
   - `?? src/curation/apply/readonly.py`
   - `?? src/curation/apply/recover.py`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\__main__.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\tasks\active\T-013b-apply-script.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\plan.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\lock.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\undo.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\execute.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\recover.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\currency.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\apply\readonly.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t013b\src\curation\export\run.py`
+- last changed files: `.tmp\worktrees\t013b\src\curation\apply\__main__.py`; `.tmp\worktrees\t013b\tasks\active\T-013b-apply-script.md`; `.tmp\worktrees\t013b\src\curation\apply\plan.py`; `.tmp\worktrees\t013b\src\curation\apply\lock.py`; `.tmp\worktrees\t013b\src\curation\apply\undo.py`; `.tmp\worktrees\t013b\src\curation\apply\execute.py`; `.tmp\worktrees\t013b\src\curation\apply\recover.py`; `.tmp\worktrees\t013b\src\curation\apply\currency.py`; `.tmp\worktrees\t013b\src\curation\apply\readonly.py`; `.tmp\worktrees\t013b\src\curation\export\run.py`
 - last assistant text: Lock hardening (refuse a lock file that is a link), plan code version bump, then the CLI.

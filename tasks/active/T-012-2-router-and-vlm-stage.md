@@ -230,7 +230,7 @@ No row is a `defect`: no model, endpoint, device, threshold, budget, timeout, re
 
 ## AUTO PROGRESS 2026-11-12T12:25:48+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s67):
+- git status (.tmp\worktrees\t012-s67):
   - `## t012-s67`
 - last changed files: `.tmp/r2/review.md`; `.tmp/r2/m3/src/curation/vlm/stage.py`; `.tmp/r2/m2/src/curation/vlm/stage.py`; `.tmp/r2/m1/src/curation/router/bands.py`; `.tmp/r2/pt/tests/router/test_r2_router_probe.py`; `.tmp/r2/pt/tests/vlm/test_r2_probe.py`
 - last assistant text: **Review of T-012 piece 2 ('015619d..1cc0d5c'): FAIL. I found four P2 defects and proved each one with a scratch probe.** The full review is in '.tmp/r2/review.md'. **Top risks from the pre-mortem, and what the code showed:** - **A request paid twice: confirmed (F1, F2).** - **A correct tag lost: confirmed (F3, F4).** - **'absent' from one signal, a 0.5 or typed edge: not found.** 'absent' needs both the calibrated limit and a non-null prototype cosine at or below its limit ('router/bands.py:44-50'). Mutant M1 on that edge was killed. - **A contended admission dropped: not found.** It is recor ...

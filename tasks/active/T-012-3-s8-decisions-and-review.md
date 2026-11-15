@@ -140,7 +140,7 @@ Tests: `T-set` = `tests/decision/test_s8_settings.py`, `T-rvw` = `tests/review/t
 
 ## AUTO PROGRESS 2026-11-12T17:44:41+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t0123):
+- git status (.tmp\worktrees\t0123):
   - `## t0123`
   - `M src/curation/decision/inputs.py`
   - `M src/curation/router/inputs.py`

@@ -239,7 +239,7 @@ Ordinary risk (a test-data builder: no process lifecycle, no authorization, the 
 
 ## AUTO PROGRESS 2026-11-11T10:07:47+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev):
+- git status (.tmp\worktrees\gt-dev):
   - `## gt-dev`
   - `M configs/curation.example.yaml`
   - `M contracts/schemas/profile.v0.schema.json`
@@ -248,5 +248,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M tasks/active/T-003b-ground-truth-builder.md`
   - `?? src/curation/ground_truth/`
   - `?? tests/ground_truth/`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\.tmp\T-003b\mutate.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_scenarios.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\tasks\active\T-003b-ground-truth-builder.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_units.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_safety.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_composed.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_config.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\src\curation\ground_truth\composed.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\requirements-cpu.txt`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\gt-dev\tests\ground_truth\gt_helpers.py`
+- last changed files: `.tmp\worktrees\gt-dev\.tmp\T-003b\mutate.py`; `.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_scenarios.py`; `.tmp\worktrees\gt-dev\tasks\active\T-003b-ground-truth-builder.md`; `.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_units.py`; `.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_safety.py`; `.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_composed.py`; `.tmp\worktrees\gt-dev\tests\ground_truth\test_gt_config.py`; `.tmp\worktrees\gt-dev\src\curation\ground_truth\composed.py`; `.tmp\worktrees\gt-dev\requirements-cpu.txt`; `.tmp\worktrees\gt-dev\tests\ground_truth\gt_helpers.py`
 - last assistant text: Saving state to the task file first (context nudge), then the two lint fixes.

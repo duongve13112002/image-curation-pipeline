@@ -138,7 +138,7 @@ Retained literals in the changed path: PNG output for the new ops (`protocol-bou
 
 ## AUTO PROGRESS [synth-dev] 2026-11-15T12:40:06+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth):
+- git status (.tmp\worktrees\tsynth):
   - `## tsynth`
   - `M configs/curation.example.yaml`
   - `M contracts/README.md`
@@ -155,7 +155,7 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M src/curation/fit/soft_inputs.py`
   - `M src/curation/ground_truth/__main__.py`
   - `... 17 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\.tmp\e24.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\docs\note\N183-pillow-blur-and-text-overlay-api.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\.tmp\e22.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\.tmp\dbg.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\tests\fit\test_fit_label_sources.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\tasks\active\T-SYNTH.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\src\curation\ground_truth\benchmarks.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\tests\ground_truth\test_gt_benchmarks.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\.tmp\e12.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\tests\ground_truth\test_gt_defects.py`
+- last changed files: `.tmp\worktrees\tsynth\.tmp\e24.py`; `.tmp\worktrees\tsynth\docs\note\N183-pillow-blur-and-text-overlay-api.md`; `.tmp\worktrees\tsynth\.tmp\e22.py`; `.tmp\worktrees\tsynth\.tmp\dbg.py`; `.tmp\worktrees\tsynth\tests\fit\test_fit_label_sources.py`; `.tmp\worktrees\tsynth\tasks\active\T-SYNTH.md`; `.tmp\worktrees\tsynth\src\curation\ground_truth\benchmarks.py`; `.tmp\worktrees\tsynth\tests\ground_truth\test_gt_benchmarks.py`; `.tmp\worktrees\tsynth\.tmp\e12.py`; `.tmp\worktrees\tsynth\tests\ground_truth\test_gt_defects.py`
 - last assistant text: Now the fit tests.
 
 ## Review (Haiku)

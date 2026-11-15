@@ -391,7 +391,7 @@ Handoff (T-CI-2): **Current status:** done check met; nothing run on GitHub, no 
 
 ## AUTO PROGRESS 2026-11-11T01:14:37+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline):
+- git status (<project>):
   - `## main...origin/main [ahead 12]`
   - `M tasks/STATUS.md`
   - `M tasks/active/T-005-profile-schema-loader.md`
@@ -404,5 +404,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M tools/ci/tests/test_ci_config.py`
   - `M tools/ci/tests/test_gh_ci.py`
   - `?? tools/ci/tests/test_round1.py`
-- last changed files: `D:\Project_github\image-curation-pipeline\tools\ci\tests\fake_cli.py`; `D:\Project_github\image-curation-pipeline\tools\ci\tests\test_round1.py`; `D:\Project_github\image-curation-pipeline\tools\ci\tests\test_gh_ci.py`; `D:\Project_github\image-curation-pipeline\tools\ci\gh_ci.py`; `D:\Project_github\image-curation-pipeline\tools\ci\tests\test_ci_config.py`; `D:\Project_github\image-curation-pipeline\tools\ci\tests\conftest.py`; `D:\Project_github\image-curation-pipeline\tools\ci\ci_config.json`; `D:\Project_github\image-curation-pipeline\tools\ci\ci_config.py`; `D:\Project_github\image-curation-pipeline\tasks\active\T-CI-github-actions.md`; `D:\Project_github\image-curation-pipeline\tools\agent-workflow\tests\test_guard_settings.py`
+- last changed files: `tools\ci\tests\fake_cli.py`; `tools\ci\tests\test_round1.py`; `tools\ci\tests\test_gh_ci.py`; `tools\ci\gh_ci.py`; `tools\ci\tests\test_ci_config.py`; `tools\ci\tests\conftest.py`; `tools\ci\ci_config.json`; `tools\ci\ci_config.py`; `tasks\active\T-CI-github-actions.md`; `tools\agent-workflow\tests\test_guard_settings.py`
 - last assistant text: Now the tests: replace the two lock tests and add the round-1 tests (crash leftovers per phase, live holder, F2, F3, F4, F5, F7). First the reviewer's probes.

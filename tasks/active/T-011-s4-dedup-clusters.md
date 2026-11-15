@@ -279,7 +279,7 @@ Checks run: `eol_check` and the doc budget check on the changed files (see the r
 
 ## AUTO PROGRESS 2026-11-12T03:48:28+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev):
+- git status (.tmp\worktrees\s4-dev):
   - `## s4-dev`
   - `M configs/curation.example.yaml`
   - `M contracts/schemas/profile.v0.schema.json`
@@ -293,5 +293,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `?? docs/note/N134-multi-index-hashing.md`
   - `?? src/curation/dedup/`
   - `?? tests/dedup/`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\tasks\active\T-011-s4-dedup-clusters.md`; `D:\Project_github\image-curation-pipeline\pyproject.toml`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\src\curation\dedup\clusters.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\src\curation\dedup\centering.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\src\curation\dedup\mih.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\src\curation\dedup\corpus.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\tests\dedup\test_settings.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\tests\dedup\test_dedup_settings.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\tests\dedup\test_storage_inputs.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\s4-dev\tests\dedup\test_engines.py`
+- last changed files: `.tmp\worktrees\s4-dev\tasks\active\T-011-s4-dedup-clusters.md`; `pyproject.toml`; `.tmp\worktrees\s4-dev\src\curation\dedup\clusters.py`; `.tmp\worktrees\s4-dev\src\curation\dedup\centering.py`; `.tmp\worktrees\s4-dev\src\curation\dedup\mih.py`; `.tmp\worktrees\s4-dev\src\curation\dedup\corpus.py`; `.tmp\worktrees\s4-dev\tests\dedup\test_settings.py`; `.tmp\worktrees\s4-dev\tests\dedup\test_dedup_settings.py`; `.tmp\worktrees\s4-dev\tests\dedup\test_storage_inputs.py`; `.tmp\worktrees\s4-dev\tests\dedup\test_engines.py`
 - last assistant text: Now the mypy config (explicit file list, 'mypy_path') and the type errors in 'mih.py', 'centering.py', 'corpus.py', 'clusters.py'.

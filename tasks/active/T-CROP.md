@@ -211,7 +211,7 @@ Off: no `sem_cos` column and no read of `embedding.parquet`; `PAIRS_SCHEMA` and 
 
 ## AUTO PROGRESS [crop-dev] 2026-11-15T11:05:46+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop):
+- git status (.tmp\worktrees\tcrop):
   - `## tcrop`
   - `M contracts/README.md`
   - `M src/curation/fit/dedup.py`
@@ -219,5 +219,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M tests/fit/test_fit_crop.py`
   - `?? tests/dedup/test_crop_contract_columns.py`
   - `?? tests/fit/test_fit_crop_envelope.py`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tests\dedup\test_crop_contract_columns.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tasks\active\T-CROP.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\contracts\README.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tests\fit\test_fit_crop_envelope.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tests\fit\test_fit_crop.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\src\curation\fit\dedup.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tests\profile\test_examples_and_modes.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\src\curation\dedup\stagehash.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\.tmp\T-CROP\mutants.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\docs\implementation-notes.md`
+- last changed files: `.tmp\worktrees\tcrop\tests\dedup\test_crop_contract_columns.py`; `.tmp\worktrees\tcrop\tasks\active\T-CROP.md`; `.tmp\worktrees\tcrop\contracts\README.md`; `.tmp\worktrees\tcrop\tests\fit\test_fit_crop_envelope.py`; `.tmp\worktrees\tcrop\tests\fit\test_fit_crop.py`; `.tmp\worktrees\tcrop\src\curation\fit\dedup.py`; `.tmp\worktrees\tcrop\tests\profile\test_examples_and_modes.py`; `.tmp\worktrees\tcrop\src\curation\dedup\stagehash.py`; `.tmp\worktrees\tcrop\.tmp\T-CROP\mutants.py`; `.tmp\worktrees\tcrop\docs\implementation-notes.md`
 - last assistant text: Now update the existing assertion and the brute-force property call, then add the new tests.

@@ -187,7 +187,7 @@ The smoke profiles fill only resource and runtime keys: run 1's `a4.base.yaml` v
 
 ## AUTO PROGRESS 2026-11-12T14:05:12+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b):
+- git status (.tmp\worktrees\t020b):
   - `## t020b`
   - `M configs/curation.example.yaml`
   - `M contracts/schemas/profile.v0.schema.json`
@@ -204,5 +204,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M src/curation/ground_truth/build.py`
   - `M src/curation/ground_truth/config.py`
   - `... 16 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\.tmp\T-020b\mutate.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\tasks\active\T-020b-a4-rerun-and-embedding-choice.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\tests\ground_truth\test_t020b_pins.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\src\curation\ground_truth\build.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\tests\profile\test_t020b_profile.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\tests\ground_truth\test_gt_config.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\tests\fit\test_t020b_fitted_binding.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\tests\fit\test_fit_run.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\tests\fit\test_fit_inputs.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020b\tests\embedding_eval\test_t020b_options.py`
+- last changed files: `.tmp\worktrees\t020b\.tmp\T-020b\mutate.py`; `.tmp\worktrees\t020b\tasks\active\T-020b-a4-rerun-and-embedding-choice.md`; `.tmp\worktrees\t020b\tests\ground_truth\test_t020b_pins.py`; `.tmp\worktrees\t020b\src\curation\ground_truth\build.py`; `.tmp\worktrees\t020b\tests\profile\test_t020b_profile.py`; `.tmp\worktrees\t020b\tests\ground_truth\test_gt_config.py`; `.tmp\worktrees\t020b\tests\fit\test_t020b_fitted_binding.py`; `.tmp\worktrees\t020b\tests\fit\test_fit_run.py`; `.tmp\worktrees\t020b\tests\fit\test_fit_inputs.py`; `.tmp\worktrees\t020b\tests\embedding_eval\test_t020b_options.py`
 - last assistant text: Writing the mutation driver (scratch copy, byte-for-byte restore, every pytest through the slot limiter).

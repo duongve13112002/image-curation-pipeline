@@ -152,8 +152,8 @@ Rows and unique pairs: the relabel touched **9 flipped candidate pairs** of 37 (
 
 ## AUTO PROGRESS [tnoise-dev] 2026-11-15T12:02:01+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline):
+- git status (<project>):
   - `## main...origin/main [ahead 1]`
   - `?? tasks/active/T-QPOOL.md`
-- last changed files: `D:\Project_github\image-curation-pipeline\tasks\active\T-NOISE-router-label-check.md`; `D:\Project_github\image-curation-pipeline\.tmp\T-NOISE\decide.py`; `D:\Project_github\image-curation-pipeline\.tmp\T-NOISE\gen_cells.py`; `D:\Project_github\image-curation-pipeline\.tmp\T-NOISE\inspect_result.py`
+- last changed files: `tasks\active\T-NOISE-router-label-check.md`; `.tmp\T-NOISE\decide.py`; `.tmp\T-NOISE\gen_cells.py`; `.tmp\T-NOISE\inspect_result.py`
 - last assistant text: Context nudge: I'll make one last check that pooling is part of the S3 stage hash, then write the Step 0.

@@ -145,7 +145,7 @@ Demo findings met (not fixed, as ordered): the dev example profile cannot run as
 
 ## AUTO PROGRESS 2026-11-12T08:25:41+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t020a):
+- git status (.tmp\worktrees\t020a):
   - `## t020a`
   - `M configs/curation.dev.example.yaml`
   - `M configs/curation.example.yaml`

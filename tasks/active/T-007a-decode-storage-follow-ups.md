@@ -459,8 +459,8 @@ Log read first (`.tmp/ci-run-12/failed.txt`, main checkout, read only): `tests/s
 
 ## AUTO PROGRESS 2026-11-11T13:28:04+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev):
+- git status (.tmp\worktrees\decode2-dev):
   - `## decode2-dev`
   - `M tasks/active/T-007a-decode-storage-follow-ups.md`
-- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\tasks\active\T-007a-decode-storage-follow-ups.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\.tmp\T-007a\probe_err.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\docs\stages\S0-integrity.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\.tmp\T-007a\onmain.sh`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\.tmp\T-007a\mutate.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\.tmp\T-007a\mut.sh`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\tests\stages\test_pass.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\docs\implementation-notes.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\contracts\README.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\decode2-dev\docs\execution.md`
+- last changed files: `.tmp\worktrees\decode2-dev\tasks\active\T-007a-decode-storage-follow-ups.md`; `.tmp\worktrees\decode2-dev\.tmp\T-007a\probe_err.py`; `.tmp\worktrees\decode2-dev\docs\stages\S0-integrity.md`; `.tmp\worktrees\decode2-dev\.tmp\T-007a\onmain.sh`; `.tmp\worktrees\decode2-dev\.tmp\T-007a\mutate.py`; `.tmp\worktrees\decode2-dev\.tmp\T-007a\mut.sh`; `.tmp\worktrees\decode2-dev\tests\stages\test_pass.py`; `.tmp\worktrees\decode2-dev\docs\implementation-notes.md`; `.tmp\worktrees\decode2-dev\contracts\README.md`; `.tmp\worktrees\decode2-dev\docs\execution.md`
 - last assistant text: Writing the class sweep into the task file now, before any code change.

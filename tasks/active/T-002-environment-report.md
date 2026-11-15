@@ -76,7 +76,7 @@ A broken rule fails the handoff.
 
 ## AUTO PROGRESS 2026-11-11T00:36:58+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline):
+- git status (<project>):
   - `## main...origin/main [ahead 1]`
   - `M AGENTS.md`
   - `M configs/curation.example.yaml`
@@ -93,5 +93,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M docs/stages/S7-vlm.md`
   - `M docs/stages/S8-policy.md`
   - `... 8 more lines`
-- last changed files: `D:\Project_github\image-curation-pipeline\tasks\active\T-002-environment-report.md`; `D:\Project_github\image-curation-pipeline\.tmp\T-002\environment-report.md`; `D:\Project_github\image-curation-pipeline\.tmp\T-002\replay_final.py`; `D:\Project_github\image-curation-pipeline\tools\env_report.py`
+- last changed files: `tasks\active\T-002-environment-report.md`; `.tmp\T-002\environment-report.md`; `.tmp\T-002\replay_final.py`; `tools\env_report.py`
 - last assistant text: The project's ruff config points to a 'pyproject.toml' that doesn't exist here, so I'll record that and use the default config, which passes. The 'git status' changes are pre-existing and not from this task. I'll now add Step 0, the result and handoff to the top of the report, and the step log to the task file.

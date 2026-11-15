@@ -145,7 +145,7 @@ Budget: about 70 tool calls.
 
 ## AUTO PROGRESS 2026-11-12T07:40:18+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\t012-s5\.tmp):
+- git status (.tmp\worktrees\t012-s5\.tmp):
   - `## t012-s5`
   - `M ../configs/curation.example.yaml`
   - `M ../contracts/README.md`

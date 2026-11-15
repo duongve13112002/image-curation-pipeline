@@ -253,7 +253,7 @@ QA FEEDBACK round 1 (15 items: F1-F9, P4, G1-G3, CI-1, CI-2, pyproject comment).
 
 ## AUTO PROGRESS 2026-11-11T02:39:39+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
-- git status (D:\Project_github\image-curation-pipeline):
+- git status (<project>):
   - `## main...origin/main [ahead 1]`
   - `M contracts/schemas/vlm_role.v0.schema.json`
   - `M pyproject.toml`
@@ -267,5 +267,5 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `M src/curation/profile/yamlio.py`
   - `M tasks/STATUS.md`
   - `M tasks/active/T-005-profile-schema-loader.md`
-- last changed files: `D:\Project_github\image-curation-pipeline\src\curation\profile\config.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\export.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\roles.py`; `D:\Project_github\image-curation-pipeline\contracts\schemas\vlm_role.v0.schema.json`; `D:\Project_github\image-curation-pipeline\src\curation\profile\spec.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\yamlio.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\rules.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\load.py`; `D:\Project_github\image-curation-pipeline\src\curation\profile\paths.py`; `D:\Project_github\image-curation-pipeline\tasks\active\T-005-profile-schema-loader.md`
+- last changed files: `src\curation\profile\config.py`; `src\curation\profile\export.py`; `src\curation\profile\roles.py`; `contracts\schemas\vlm_role.v0.schema.json`; `src\curation\profile\spec.py`; `src\curation\profile\yamlio.py`; `src\curation\profile\rules.py`; `src\curation\profile\load.py`; `src\curation\profile\paths.py`; `tasks\active\T-005-profile-schema-loader.md`
 - last assistant text: Spec-side fixes (F1, F3, F4) are in. Adding the 'walk' import, then reading 'roles.py' for the F7 role-sentinel rework.
