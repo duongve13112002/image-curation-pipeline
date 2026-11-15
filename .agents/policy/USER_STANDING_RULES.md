@@ -36,3 +36,4 @@ S37 | Cleaning `.tmp/` is required: when a task, agent, worktree or run is done,
 S38 | Never idle at a red or exhausted Claude 5-hour limit: arm a wake just after its reset (PM_POLICY section 1), no worker turn until then | user 2026-11-13 (decision 173) | remembered only
 S39 | Public research datasets are pipeline test data only: never hold one back over licence, privacy or source; record those as facts | user 2026-11-15 (decision 228) | remembered only
 S40 | Stop and retire every finished agent at once (`retire --purge-transcript`); keep a worker only while its task still needs it (RAM and the page file on drive C grow) | user 2026-11-16 (decision 248) | remembered only
+S41 | Spare the SSD: read data, models and worktrees in place; scratch copies hold only the files a change needs; no repeated full rewrites or re-reads of large files; bounded tests; report the GB a heavy run wrote | user 2026-11-16 (decision 250) | remembered only

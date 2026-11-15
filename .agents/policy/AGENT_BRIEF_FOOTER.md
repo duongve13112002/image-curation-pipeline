@@ -8,7 +8,7 @@ A broken rule fails the handoff.
 2. **Never** touch `.secrets/` (open, list, search, copy, print); run Git commands that write `.git` (the PM commits); or edit PM-owned `tasks/STATUS.md`, `PROJECT_CONTEXT.md`, `IMPLEMENTATION_PLAN.md`, `DECISIONS_INDEX.md` unless the brief names the file and the edit. Denied by permission or policy: report, do not retry or reword; your own malformed input: fix it.
 3. **No assumptions.** Verify library behaviour, defaults and file claims against installed source or primary docs; cite; label the rest assumptions. Ambiguous semantics, permissions, model identity: stop, ask.
 4. **Report truthfully:** quote exact lint and `ruff format --check` output; unrun tests or mutants are `not_run` with a reason; a double is never live evidence.
-5. **Mutants and probes** run on a scratch copy of the trees they need, never in place.
+5. **Mutants and probes** run on a scratch copy, never in place; copy only the files they change (S41: read data, models and worktrees in place, never copy those trees; state the GB of any larger copy).
 6. **Faulthandler:** in subprocess tests use only `-X faulthandler` or `faulthandler.enable()`; never pytest `faulthandler_timeout`, `dump_traceback_later` or a repeating timer. Bound hangs by test timeouts; report crashes and hangs, never retry them away.
 7. **Leave nothing running:** stop every process you started, by recorded PID only, never by name or command line.
 8. **Clean up** scratch before handoff (keep small cited reports); never recurse through links or junctions.
