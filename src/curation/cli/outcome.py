@@ -126,17 +126,31 @@ def from_router(summary: Any) -> Outcome:
 
 
 def from_adjudication(summary: Any) -> Outcome:
+    unreadable = (
+        f"; {summary.n_unreadable} original(s) unreadable (retryable; check input.sources: "
+        f"{', '.join(summary.unreadable_sources)})"
+        if summary.n_unreadable
+        else ""
+    )
     if summary.stopped is not None or summary.chunks_not_run:
         return Outcome(
             "S7 vlm",
             NOT_RUN,
-            f"stopped: {summary.stopped}; {summary.chunks_not_run} chunk(s) not run, {summary.n_asked} request(s) sent",
+            f"stopped: {summary.stopped}; {summary.chunks_not_run} chunk(s) not run, {summary.n_sent} request(s) sent"
+            + unreadable,
+        )
+    if summary.n_unreadable:  # finished, but rows remain that a resume must ask: never reported as done
+        return Outcome(
+            "S7 vlm",
+            NOT_RUN,
+            f"{summary.n_queued} queued, {summary.n_sent} request(s) sent" + unreadable,
+            tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
         )
     resumed = sum(1 for c in summary.chunks if c.status == RESUMED)
     return Outcome(
         "S7 vlm",
         _done_or_resumed(len(summary.chunks), resumed),
-        f"{summary.n_queued} queued, {summary.n_asked} request(s) sent",
+        f"{summary.n_queued} queued, {summary.n_sent} request(s) sent",
         tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
     )
 
