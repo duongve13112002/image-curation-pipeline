@@ -78,7 +78,10 @@ def test_pass_scans_remote_and_strips_configuration(scan):
     assert not Path(argv[argv.index("--report-path") + 1]).exists()
 
 
-@pytest.mark.parametrize("case", ["missing", "hash", "version", "refs", "malformed", "object", "report", "shape", "exit", "config", "pin"])
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "hash", "version", "refs", "malformed", "object", "report", "shape", "exit", "config", "pin"],
+)
 def test_fail_closed(scan, case):
     tool, state, _, binary, config = scan
     if case == "missing":

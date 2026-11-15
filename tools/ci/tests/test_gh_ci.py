@@ -45,7 +45,10 @@ def test_private_recovery_ignores_invalid_scan_config(make_env: Make, key: str) 
     ("scenario", "expected"),
     [
         ({}, gh_ci.EXIT_OK),
-        ({"gitleaks_report": '[{"File":"file","Commit":"commit","RuleID":"rule","Secret":"hidden"}]'}, gh_ci.EXIT_REFUSED),
+        (
+            {"gitleaks_report": '[{"File":"file","Commit":"commit","RuleID":"rule","Secret":"hidden"}]'},
+            gh_ci.EXIT_REFUSED,
+        ),
         ({"gitleaks_exit": 2}, gh_ci.EXIT_REFUSED),
         ({"gitleaks_report": "not json"}, gh_ci.EXIT_REFUSED),
     ],

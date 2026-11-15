@@ -152,8 +152,15 @@ class Tool:
         self.env = {**os.environ, **GH_ENV, "GIT_NO_REPLACE_OBJECTS": "1"}
         for key in tuple(self.env):
             if key in {
-                "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE", "GIT_DIR", "GIT_WORK_TREE",
-                "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+                "GIT_GRAFT_FILE",
+                "GIT_SHALLOW_FILE",
+                "GIT_REPLACE_REF_BASE",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_NAMESPACE",
             }:
                 self.env.pop(key, None)
         self.head_mismatch = False
@@ -504,9 +511,17 @@ class Tool:
         def invoke(args: list[str]) -> subprocess.CompletedProcess[str]:
             try:
                 return subprocess.run(
-                    [str(binary), *args], cwd=self.root, env=env, stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=self.cfg.command_timeout_seconds, check=False, **child_isolation(),
+                    [str(binary), *args],
+                    cwd=self.root,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.cfg.command_timeout_seconds,
+                    check=False,
+                    **child_isolation(),
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise Refused("gitleaks could not run or timed out") from exc
@@ -546,25 +561,43 @@ class Tool:
             tmp.mkdir(exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="gitleaks-", dir=tmp) as scratch:
                 report = Path(scratch) / "report.json"
-                result = invoke([
-                    "git", "--log-opts", " ".join(sorted(objects)), "--redact", "--no-banner",
-                    "--report-format", "json", "--report-path", str(report),
-                    "--gitleaks-ignore-path", str(self.cfg.gitleaks_ignore_path), "--ignore-gitleaks-allow", str(self.root),
-                ])
+                result = invoke(
+                    [
+                        "git",
+                        "--log-opts",
+                        " ".join(sorted(objects)),
+                        "--redact",
+                        "--no-banner",
+                        "--report-format",
+                        "json",
+                        "--report-path",
+                        str(report),
+                        "--gitleaks-ignore-path",
+                        str(self.cfg.gitleaks_ignore_path),
+                        "--ignore-gitleaks-allow",
+                        str(self.root),
+                    ]
+                )
                 try:
                     findings = json.loads(report.read_text(encoding="utf-8"))
                     if not isinstance(findings, list):
                         raise ValueError("report is not an array")
-                    if any(not isinstance(item, dict) or any(
-                        not isinstance(item.get(key), str) or not item[key]
-                        for key in ("File", "Commit", "RuleID")
-                    ) for item in findings):
+                    if any(
+                        not isinstance(item, dict)
+                        or any(
+                            not isinstance(item.get(key), str) or not item[key]
+                            for key in ("File", "Commit", "RuleID")
+                        )
+                        for item in findings
+                    ):
                         raise ValueError("invalid finding")
                 except (OSError, ValueError) as exc:
                     raise Refused("gitleaks report missing or unparseable") from exc
                 if findings:
                     for item in findings:
-                        self.log(f"gitleaks finding: file={item['File']!r} commit={item['Commit']!r} rule={item['RuleID']!r}")
+                        self.log(
+                            f"gitleaks finding: file={item['File']!r} commit={item['Commit']!r} rule={item['RuleID']!r}"
+                        )
                     raise Refused("gitleaks found secrets")
                 if result.returncode:
                     raise Refused(f"gitleaks exited non-zero ({result.returncode})")

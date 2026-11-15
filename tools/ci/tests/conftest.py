@@ -112,7 +112,11 @@ def make_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., E
         else:
             binary.write_bytes(f"#!{sys.executable}\n".encode() + script)
             binary.chmod(0o755)
-        pin = {"path": binary.name, "version": "fake-1", "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+        pin = {
+            "path": binary.name,
+            "version": "fake-1",
+            "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        }
         config["gitleaks_pins"] = {"win32": pin, "linux": pin}
         config.update(overrides)
         env.config.write_text(json.dumps(config), encoding="utf-8")
