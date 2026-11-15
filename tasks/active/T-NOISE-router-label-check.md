@@ -149,3 +149,11 @@ Rows and unique pairs: the relabel touched **9 flipped candidate pairs** of 37 (
 **What was already done:** everything in the brief, steps 1 to 5.
 **What the next agent must do:** the PM applies decision 210 (`route` with present auto-accept off), decides whether the folds' 0.986 to 0.989 changes the decider (decision 206), and whether the control negatives ("Sen", "Áo dài") justify auditing more near-cut negatives or joining controls; do not refit at 0.985 without that decision.
 **What must not be repeated:** do not rescore again or rerun the judging (`t-noise-kw-1` is sealed and imported); do not quote 0.9688 or 0.9892 as the true precision; do not overwrite `router_calibrator.json`; do not change `router.precision_target`, a cut or `ece_max` by hand.
+
+## AUTO PROGRESS [tnoise-dev] 2026-11-15T12:02:01+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline):
+  - `## main...origin/main [ahead 1]`
+  - `?? tasks/active/T-QPOOL.md`
+- last changed files: `D:\Project_github\image-curation-pipeline\tasks\active\T-NOISE-router-label-check.md`; `D:\Project_github\image-curation-pipeline\.tmp\T-NOISE\decide.py`; `D:\Project_github\image-curation-pipeline\.tmp\T-NOISE\gen_cells.py`; `D:\Project_github\image-curation-pipeline\.tmp\T-NOISE\inspect_result.py`
+- last assistant text: Context nudge: I'll make one last check that pooling is part of the S3 stage hash, then write the Step 0.
