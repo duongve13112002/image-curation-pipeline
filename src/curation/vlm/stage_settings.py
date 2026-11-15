@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .errors import VlmConfigError
-from .settings import VlmSettings, _choice, _fraction, _get, _int, _text
+from .settings import VlmSettings, _bool, _choice, _fraction, _get, _int, _text
 from .stage_prompts import check_prompt_ids
 
 SCORER, KEYWORD_SCORER = (
@@ -38,6 +38,9 @@ class StageSettings:
     max_calls_per_cluster: int
     keyword_form: str
     keyword_p_min: float
+    keyword_auto_accept: (
+        bool  # router.keyword_auto_accept: false queues every keyword, true only those not present by score
+    )
     sources: tuple[SourceRoot, ...]
 
     @classmethod
@@ -63,6 +66,7 @@ class StageSettings:
             max_calls_per_cluster=_int(config, "vlm.max_calls_per_cluster", 1),
             keyword_form=form,
             keyword_p_min=_fraction(config, "vlm.keyword_verification.p_min"),
+            keyword_auto_accept=_bool(config, "router.keyword_auto_accept"),
             sources=_sources(config),
         )
 

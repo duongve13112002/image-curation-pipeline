@@ -40,7 +40,11 @@ def values() -> dict[str, Any]:
             "review_budget_fraction": 0.5,
             "run": {"workers": 2},
         },
-        "router": {"absent_p_max": 0.1},
+        "router": {
+            "absent_p_max": 0.1,
+            "present_p_min": 0.9,
+            "keyword_auto_accept": True,
+        },  # test-only values
         "filters": {
             "blur": {"signals": ["lap_fixed", "iqa"]},
             "nsfw": {"reject_requires_two_models": True},

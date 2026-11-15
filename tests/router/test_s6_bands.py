@@ -69,7 +69,7 @@ def test_s6_other_edges_change_the_band() -> None:
 
 @pytest.mark.parametrize("n_keywords", [1, 2])
 def test_present_auto_accept_off_routes_to_verifier(n_keywords: int) -> None:
-    disabled = s6_settings(**{"router.present_auto_accept": False})
+    disabled = s6_settings(**{"router.present_auto_accept": False, "router.keyword_auto_accept": False})
     assert assign_band(disabled, Evidence(n_keywords, HI, None)) == UNCERTAIN
 
 
@@ -86,7 +86,11 @@ def test_s6_priority_peaks_in_the_middle_and_missing_evidence_is_first() -> None
 
 @pytest.mark.parametrize("absent_key", [None, "router.absent_p_max", "router.absent_proto_cos_max"])
 def test_unfitted_present_bands_and_priority(absent_key: str | None) -> None:
-    overrides = {"router.present_auto_accept": False, "router.present_p_min": Sentinel("fit_from_gt")}
+    overrides = {
+        "router.present_auto_accept": False,
+        "router.keyword_auto_accept": False,
+        "router.present_p_min": Sentinel("fit_from_gt"),
+    }
     if absent_key is not None:
         overrides[absent_key] = Sentinel("fit_from_gt")
     s = s6_settings(**overrides)

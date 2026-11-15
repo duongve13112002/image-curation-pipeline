@@ -884,6 +884,9 @@ def build_profile_spec() -> Obj:
                 keyword_features=names(enum(*ROUTER_FEATURES)),
             ),
             present_auto_accept=Bool(),
+            # T-KWLEAK (decision 210 for keywords): false = every keyword goes to S7 and a tag is kept only on a
+            # calibrated VLM yes; true = a keyword at or above `keyword_present_p_min` is kept by score alone
+            keyword_auto_accept=Bool(),
             present_p_min=fraction(FG),
             absent_p_max=fraction(FG),
             absent_proto_cos_max=number(FG, min=-1, max=1),  # the second signal of `absent` (S6)

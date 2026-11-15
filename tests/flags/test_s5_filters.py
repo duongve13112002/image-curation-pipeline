@@ -414,7 +414,9 @@ def test_metadata_marks_from_images_follow_actions(root: Path) -> None:
     rows = table(run(settings, images), images)
     assert rows[("software", "ai_metadata_exif_software")][2] == "flag"
     assert rows[("c2pa", "ai_metadata_c2pa")][2] == "review"
-    policy = Policy(0.8, 0.2, 0.1, None, False, TagBook({}, Compare("NFC", True)))
+    policy = Policy(
+        0.8, 0.2, 0.1, 0.9, True, None, False, TagBook({}, Compare("NFC", True))
+    )  # test-only values
 
     def decision_for(name: str, current: FlagsSettings) -> Any:
         flags = tuple(

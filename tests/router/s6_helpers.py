@@ -44,6 +44,7 @@ def s6_values(**overrides: Any) -> dict[str, Any]:
                 "artifact": "router_calibrator.json",
             },
             "present_auto_accept": True,
+            "keyword_auto_accept": True,  # labelled test value: today's behaviour; the examples ship false
             "present_p_min": 0.9,
             "absent_p_max": 0.1,
             "absent_proto_cos_max": 0.2,

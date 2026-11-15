@@ -103,6 +103,7 @@ def stage_hash(s: RouterSettings, cal: Calibrator | None) -> str:
             "artifact": s.artifact,
             "present_p_min": s.present_p_min,
             **({"present_auto_accept": False} if not s.present_auto_accept else {}),
+            "keyword_auto_accept": s.keyword_auto_accept,
             "absent_p_max": s.absent_p_max,
             "absent_proto_cos_max": s.absent_proto_cos_max,
             "candidate_p_min": s.candidate_p_min,

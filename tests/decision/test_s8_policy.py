@@ -4,6 +4,7 @@ application. The policy is called with plain facts: no storage, no profile (the 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 import pytest
 
@@ -27,6 +28,9 @@ BOOK = TagBook(
     Compare("NFC", True),
 )
 PRESENT_MIN, ABSENT_MAX, ROUTER_ABSENT = 0.8, 0.2, 0.1  # test-only band values
+ROUTER_PRESENT = (
+    0.6  # test-only: the S6 cut a candidate must reach for a retag when no member's folder named it
+)
 
 
 class Related:
@@ -45,6 +49,8 @@ def policy(**over: object) -> Policy:
         "vlm_present_p_min": PRESENT_MIN,
         "vlm_absent_p_max": ABSENT_MAX,
         "router_absent_p_max": ROUTER_ABSENT,
+        "router_present_p_min": ROUTER_PRESENT,
+        "keyword_auto_accept": True,  # test-only: today's behaviour; the profile examples ship false
         "max_tags": None,
         "add_parent_tag": False,
         "book": BOOK,
@@ -270,7 +276,7 @@ def test_own_present_keeps_every_keyword() -> None:
 
 
 def test_own_present_adds_other_present_concepts_highest_first_with_multi_concept() -> None:
-    cands = (CandidateFact("a", 1, 0.5), CandidateFact("a", 3, 0.9))
+    cands = (CandidateFact("a", 1, 0.5, "topk"), CandidateFact("a", 3, 0.9, "topk"))
     r = route(
         "present",
         candidates=cands,
@@ -283,7 +289,7 @@ def test_own_present_adds_other_present_concepts_highest_first_with_multi_concep
 
 
 def test_related_and_parent_child_concepts_are_not_added_but_unlabelled_ones_are() -> None:
-    cands = (CandidateFact("a", 1, 0.9), CandidateFact("a", 2, 0.8))
+    cands = (CandidateFact("a", 1, 0.9, "topk"), CandidateFact("a", 2, 0.8, "topk"))
     r = route(
         "present",
         candidates=cands,
@@ -314,7 +320,7 @@ def test_absent_with_no_other_present_is_no_match_with_empty_tags() -> None:
 def test_absent_with_another_concept_present_is_retagged() -> None:
     r = route(
         "absent",
-        candidates=(CandidateFact("a", 1, 0.7),),
+        candidates=(CandidateFact("a", 1, 0.7, "topk"),),
         asked=frozenset({ask("candidate", DOG)}),
         answers={ask("candidate", DOG): ok(0.9)},
     )
@@ -331,7 +337,7 @@ def test_absent_with_a_candidate_that_has_no_usable_answer_is_review_not_no_matc
     ):  # unadjudicated, failed, uncalibrated, between the cut points
         r = route(
             "absent",
-            candidates=(CandidateFact("a", 1, 0.7),),
+            candidates=(CandidateFact("a", 1, 0.7, "topk"),),
             asked=frozenset({ask("candidate", DOG)}),
             answers=answers,
         )
@@ -341,7 +347,7 @@ def test_absent_with_a_candidate_that_has_no_usable_answer_is_review_not_no_matc
 
 def test_a_candidate_the_queue_never_held_is_not_doubt() -> None:
     r = route(
-        "absent", candidates=(CandidateFact("a", 1, 0.7),)
+        "absent", candidates=(CandidateFact("a", 1, 0.7, "topk"),)
     )  # cut by vlm.max_calls_per_cluster: not asked
     assert decide(facts(r), policy()).outcome == "no_match"
 
@@ -349,7 +355,7 @@ def test_a_candidate_the_queue_never_held_is_not_doubt() -> None:
 def test_a_candidate_with_a_confident_no_does_not_block_no_match() -> None:
     r = route(
         "absent",
-        candidates=(CandidateFact("a", 1, 0.7),),
+        candidates=(CandidateFact("a", 1, 0.7, "topk"),),
         asked=frozenset({ask("candidate", DOG)}),
         answers={ask("candidate", DOG): ok(0.05)},
     )
@@ -432,7 +438,7 @@ def test_partial_with_a_verified_keyword_of_another_concept_is_also_retagged() -
     r = route(
         "partial",
         keywords=kws,
-        candidates=(CandidateFact("a", 1, 0.8),),
+        candidates=(CandidateFact("a", 1, 0.8, "topk"),),
         asked=frozenset({ask("keyword", CAT, 1), ask("candidate", DOG)}),
         answers={ask("keyword", CAT, 1): ok(0.1, False), ask("candidate", DOG): ok(0.9)},
     )
@@ -446,6 +452,81 @@ def test_partial_with_none_verified_or_budget_spent_is_review_never_reject_or_no
     for asked in (frozenset[tuple[str, str, int, int | None]](), frozenset({ask("keyword", CAT, 0)})):
         d = decide(facts(route("partial", keywords=kws, asked=asked, answers=no_answers)), policy())
         assert (d.outcome, d.reasons) == ("review", ("UNCERTAIN_CONCEPT",))
+
+
+def test_partial_keyword_by_score_alone_goes_to_review_when_auto_accept_off() -> None:
+    kws = (KeywordFact(0, True), KeywordFact(1, True))  # S6 says both keywords pass the score cut
+    r = route("partial", keywords=kws)  # nothing was answered (budget spent or unusable)
+    on = decide(facts(r), policy(keyword_auto_accept=True))
+    assert (on.outcome, on.tags) == ("keep", ("Cat", "Feline"))  # the switch on keeps today's behaviour
+    off = decide(facts(r), policy(keyword_auto_accept=False))
+    assert (off.outcome, off.reasons, off.queue_reason) == (
+        "review",
+        ("UNCERTAIN_CONCEPT",),
+        "uncertain_concept",
+    )
+    assert off.tags == ()
+
+
+def test_partial_keyword_by_score_and_vlm_yes_keeps() -> None:
+    kws = (KeywordFact(0, True), KeywordFact(1, True))
+    answers = {ask("keyword", CAT, 0): ok(0.9, True)}
+    r = route("partial", keywords=kws, asked=frozenset({ask("keyword", CAT, 0)}), answers=answers)
+    d = decide(facts(r), policy(keyword_auto_accept=False))
+    assert (d.outcome, d.tags, d.reasons) == (
+        "keep",
+        ("Cat",),
+        ("KEYWORD_SUBSET",),
+    )  # only the keyword with a yes
+    both = {ask("keyword", CAT, 0): ok(0.9, True), ask("keyword", CAT, 1): ok(0.9, True)}
+    r = route("partial", keywords=kws, asked=frozenset(both), answers=both)
+    d = decide(facts(r), policy(keyword_auto_accept=False))
+    assert (d.outcome, d.tags, d.reasons) == ("keep", ("Cat", "Feline"), ())
+    no = {ask("keyword", CAT, 0): ok(0.1, False)}
+    r = route("partial", keywords=kws, asked=frozenset(no), answers=no)
+    assert decide(facts(r), policy(keyword_auto_accept=False)).outcome == "review"  # a no is not a yes either
+
+
+def _retag_route(via: str, p: float | None, answer: VlmFact | None, band: str = "absent") -> RouteFact:
+    key = ask("candidate", DOG)
+    return route(
+        band,
+        candidates=(CandidateFact("a", 1, p, via),),
+        asked=frozenset({key}),
+        answers={} if answer is None else {key: answer},
+        keywords=(KeywordFact(0, False), KeywordFact(1, False)),
+    )
+
+
+def test_retagged_candidate_needs_router_evidence_and_vlm_yes() -> None:
+    strong_cases = (
+        ("member_folder", None),  # a near-duplicate member's folder: no S6 probability needed
+        ("topk+member_folder", 0.1),
+        ("topk", ROUTER_PRESENT),  # at the fitted present cut
+        ("topk", 0.95),
+    )
+    for via, p in strong_cases:
+        d = decide(facts(_retag_route(via, p, ok(0.9))), policy())
+        assert (d.outcome, d.tags, d.reasons) == ("keep", ("Dog",), ("RETAGGED",)), (via, p)
+        # strong evidence without the VLM's yes is not a retag
+        assert decide(facts(_retag_route(via, p, ok(0.5))), policy()).outcome == "review", (via, p)
+        assert decide(facts(_retag_route(via, p, None)), policy()).outcome == "review", (via, p)
+    # a VLM yes alone is doubt, never a keep and never `no_match` (R-001)
+    for p in (0.2, ROUTER_PRESENT - 0.01, None):
+        d = decide(facts(_retag_route("topk", p, ok(0.9))), policy())
+        assert (d.outcome, d.reasons) == ("review", ("UNCERTAIN_CONCEPT",)), p
+    # the present cut is not fitted: no score evidence, only the member route
+    unfitted = policy(router_present_p_min=None)
+    assert decide(facts(_retag_route("topk", 1.0, ok(0.9))), unfitted).outcome == "review"
+    assert decide(facts(_retag_route("member_folder", None, ok(0.9))), unfitted).outcome == "keep"
+    # a partial own concept keeps its verified keywords; the retag tag follows only with strong evidence
+    own_yes = {ask("keyword", CAT, 0): ok(0.9, True)}
+    for via, p, tags in (("topk", 0.2, ("Cat",)), ("member_folder", None, ("Cat", "Dog"))):
+        r = _retag_route(via, p, ok(0.9), band="partial")
+        r = replace(r, asked=r.asked | {ask("keyword", CAT, 0)}, answers={**r.answers, **own_yes})
+        d = decide(facts(r), policy(keyword_auto_accept=False))
+        assert d.outcome == "keep" and d.tags == tags, (via, d)
+        assert ("RETAGGED" in d.reasons) is (len(tags) == 2), (via, d.reasons)
 
 
 # ---- routing facts that send the item to review -----------------------------------------------------------------------------

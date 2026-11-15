@@ -139,7 +139,11 @@ def test_s6_every_band_with_its_probabilities(store: Storage) -> None:
 
 
 def test_s6_disabled_present_accept_routes_high_score_to_uncertain(store: Storage) -> None:
-    route(store, scenario(), s6_settings(**{"router.present_auto_accept": False}))
+    route(
+        store,
+        scenario(),
+        s6_settings(**{"router.present_auto_accept": False, "router.keyword_auto_accept": False}),
+    )
     rows = rows_of(store)
     assert rows["k1"]["p_present"] > 0.9
     assert rows["k1"]["band"] == "uncertain"
@@ -252,7 +256,7 @@ def test_s6_a_second_run_resumes_every_shard_and_a_changed_input_recomputes(stor
 @pytest.mark.parametrize(
     ("dotted", "value"),
     [
-        ("router.present_auto_accept", False),
+        ("router.keyword_auto_accept", False),
         ("router.present_p_min", 0.8),
         ("router.absent_p_max", 0.2),
         ("router.absent_proto_cos_max", 0.3),
@@ -301,11 +305,12 @@ def test_s6_a_sentinel_profile_never_reaches_the_stage() -> None:
 
 
 def test_s6_unfitted_cut_changes_hash_and_resume(store: Storage) -> None:
-    base = route(store, scenario(), s6_settings(**{"router.present_auto_accept": False}))
+    off = {"router.present_auto_accept": False, "router.keyword_auto_accept": False}
+    base = route(store, scenario(), s6_settings(**off))
     unfitted = route(
         store,
         scenario(),
-        s6_settings(**{"router.present_auto_accept": False, "router.present_p_min": Sentinel("fit_from_gt")}),
+        s6_settings(**off, **{"router.present_p_min": Sentinel("fit_from_gt")}),
     )
     assert unfitted.stage_hash != base.stage_hash
     assert {s.status for s in unfitted.shards} == {"done"}

@@ -9,6 +9,10 @@ interval) against the design bound `fit.calibration.ece_max` by the `fit.confirm
 or whose data cannot be fitted, is `not_run` with the reason and no file is written. Only the logistic family exists (no
 tree trainer, no scikit-learn in the project environment), so no family comparison runs; the report says so.
 
+Own population (T-KWLEAK): S6 scores the own concept of an image and its keywords, so a head is fitted only when that
+population has at least `ground_truth.min_items_per_class` negatives on `dev` and on `test` (`no_own_population_negatives`),
+and `keyword_present_p_min` is cut on that population, not on the construction rows of other concepts.
+
 Limits (R-001, R-004): `present_p_min` and `keyword_present_p_min` by the precision rule against
 `router.precision_target`; `absent_p_max` and `absent_proto_cos_max` by the recall rule (each signal alone loses at most
 `1 - decision.recall_target` of the present items, and so do the two together); `candidate_p_min` by the recall rule on
@@ -36,7 +40,18 @@ from .calibration import (
     reliability,
 )
 from .cv_settings import REPLICATED_ONCE, CvSettings
-from .pairs import CONCEPT_HEAD, KEYWORD_HEAD, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN, PairRow
+from .pairs import (
+    CONCEPT_HEAD,
+    CONCEPT_OWN_ROLES,
+    KEYWORD_AGENT_ROLES,
+    KEYWORD_HEAD,
+    KEYWORD_OWN_ROLES,
+    KIND_CANDIDATE,
+    KIND_KEYWORD,
+    KIND_OWN,
+    KIND_OWN_WRONG_FOLDER,
+    PairRow,
+)
 from .replicas import collapse
 from .result import DEV, EPS, TEST, FitResult, not_run
 
@@ -51,6 +66,15 @@ CONSTRUCTION_NOTE = (
     "labels: gold present pairs and construction negatives (a concept of another gold folder, sharing no keyword with what "
     "the answer key supports or cannot judge for the image); gold never says 'absent', so a sibling topic that is in fact "
     "visible counts as a negative and the share is unmeasured (an audit sample for agent review is exported)"
+)
+WRONG_FOLDER_NOTE = (
+    "own-folder rows of an image the key places in another folder (`own_wrong_folder`, `keyword_own_wrong_folder`) are labelled "
+    "absent under a pessimistic assumption: the key lists the sitting folder's other keywords as unknown, not absent, so an "
+    "unknown tag counts as not visible here. A sibling topic that is in fact visible is counted wrong, so a false-accept rate "
+    "measured on these rows is an upper bound"
+)
+NO_OWN_NEGATIVES = (
+    "no_own_population_negatives"  # protocol-bound: the refusal code of a head with no S6-time negatives
 )
 KEYWORD_AGENT_NOTE = (
     "keyword head with agent labels (T-022d, decision 182): rows of `keyword_own_agent` are own-folder keywords of "
@@ -105,6 +129,28 @@ def _fill_and_fit(name: str, names: tuple[str, ...], dev: Sequence[PairRow], s: 
     return HeadFit(names, fill, model.coef, model.intercept, shell.rel, False)
 
 
+def own_population(head: str, rows: Sequence[PairRow]) -> list[PairRow]:
+    """The rows that look like what S6 asks the head: the own concept of an image (concept head) or the keywords of the own
+    concept (keyword head). Candidate and cross-concept rows are construction rows S6 never scores through that head."""
+    roles = CONCEPT_OWN_ROLES if head == CONCEPT_HEAD else KEYWORD_OWN_ROLES
+    return [r for r in rows if r.role in roles]
+
+
+def own_negatives_reason(head: str, rows: Sequence[PairRow], s: CalSettings) -> str | None:
+    """Why a head is refused: its S6-time population has fewer than `ground_truth.min_items_per_class` negatives on `dev` or
+    on `test`. A head fitted without them has never seen what it must reject there (the fit would learn the label from a
+    flag or a prior that S6 never reproduces), so its probabilities cannot be trusted on the population S6 asks."""
+    own = own_population(head, rows)
+    for split in (DEV, TEST):
+        n = sum(1 for r in own if r.split == split and r.label is False)
+        if n < s.min_items_per_class:
+            return (
+                f"{head} head: {NO_OWN_NEGATIVES}: {n} negative own-population rows on {split}, fewer than "
+                f"ground_truth.min_items_per_class {s.min_items_per_class}"
+            )
+    return None
+
+
 def _fit_head(
     name: str, names: tuple[str, ...], rows: Sequence[PairRow], s: CalSettings
 ) -> tuple[HeadFit | None, str, dict[str, Any]]:
@@ -118,6 +164,9 @@ def _fit_head(
     small = small_reason([(0.0, r.label) for r in dev], [(0.0, r.label) for r in test], s, f"{name} head")
     if small is not None:
         return None, small, counts
+    no_negatives = own_negatives_reason(name, rows, s)
+    if no_negatives is not None:
+        return None, no_negatives, counts
     fitted = _fill_and_fit(name, names, dev, s)
     if isinstance(fitted, str):
         return None, fitted, counts
@@ -243,8 +292,7 @@ def _fit_router_split(
         if h is not None
     }
     notes: tuple[str, ...] = (NO_FAMILY_COMPARISON, CONSTRUCTION_NOTE)
-    if roles:
-        notes = (*notes, KEYWORD_AGENT_NOTE)
+    notes = (*notes, *role_notes(concept, keyword, roles))
     target = {
         "ece_max": s.ece_max,
         "confirm": s.confirm,
@@ -405,15 +453,31 @@ def _candidate(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray) -> Fit
 
 
 def _keyword(s: CalSettings, keyword: Sequence[PairRow], head: HeadFit) -> FitResult:
+    """`keyword_present_p_min`, cut on the S6 population only (the own concept's keywords): the cross rows are 94% negative
+    in the fit and S6 never scores them, so a cut on the mix sits on a probability scale S6 does not see."""
     assert s.precision_target is not None
-    p = head.predict(keyword)
+    own = own_population(KEYWORD_HEAD, keyword)
+    p = head.predict(own)
     return precision_cut(
         NAMES[4],
         "router.keyword_present_p_min",
-        _points(keyword, p, DEV),
-        _points(keyword, p, TEST),
+        _points(own, p, DEV),
+        _points(own, p, TEST),
         s.precision_target,
         s,
         what="router_keyword_present",
-        notes=(CONSTRUCTION_NOTE,),
+        notes=(CONSTRUCTION_NOTE, WRONG_FOLDER_NOTE),
     )
+
+
+def role_notes(
+    concept: Sequence[PairRow], keyword: Sequence[PairRow], roles: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """The labelling notes of the roles the rows actually hold (one place for the split fit and the folds scope)."""
+    out: list[str] = []
+    if any(r in roles for r in KEYWORD_AGENT_ROLES):
+        out.append(KEYWORD_AGENT_NOTE)
+    held = {r.role for r in (*concept, *keyword)}
+    if held & {KIND_OWN_WRONG_FOLDER, KEYWORD_OWN_ROLES[-1]}:
+        out.append(WRONG_FOLDER_NOTE)
+    return tuple(out)

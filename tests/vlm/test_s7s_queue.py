@@ -41,6 +41,27 @@ def test_s7s_uncertain_asks_the_own_concept_then_candidates_by_probability(root:
     ]
 
 
+def test_s7s_partial_asks_every_keyword_when_the_auto_accept_switch_is_off(root: Path) -> None:
+    rows = [
+        s7s_row(
+            "a",
+            "partial",
+            0.9,
+            ordinal=3,
+            keyword_p=[(0, 0.2, False), (1, 0.7, True), (2, 0.4, False), (3, None, False)],
+            candidates=[(1, 0.9)],
+        )
+    ]
+    got = kinds(queue(root, rows, **{"vlm.max_calls_per_cluster": 9, "router.keyword_auto_accept": False}))
+    assert got == [
+        ("a", "keyword", 3, 1),  # present by score, still asked: score alone never keeps
+        ("a", "keyword", 3, 2),
+        ("a", "keyword", 3, 0),
+        ("a", "keyword", 3, 3),
+        ("a", "candidate", 1, None),
+    ]
+
+
 def test_s7s_partial_asks_only_the_keywords_not_present_by_score_best_first(root: Path) -> None:
     rows = [
         s7s_row(
@@ -52,16 +73,15 @@ def test_s7s_partial_asks_only_the_keywords_not_present_by_score_best_first(root
             candidates=[(1, 0.9)],
         )
     ]
-    got = kinds(queue(root, rows, **{"vlm.max_calls_per_cluster": 9}))
+    got = kinds(queue(root, rows, **{"vlm.max_calls_per_cluster": 9, "router.keyword_auto_accept": True}))
     assert got == [
         ("a", "keyword", 3, 2),  # highest probability first
         ("a", "keyword", 3, 0),
         ("a", "keyword", 3, 3),  # no S3 score: last, never dropped
         ("a", "candidate", 1, None),
     ]  # keyword 1 is present by score and keeps that evidence: not asked again
-    assert {i.role for i in queue(root, rows, **{"vlm.max_calls_per_cluster": 9}) if i.kind == "keyword"} == {
-        "keyword_scorer"
-    }
+    on = {"vlm.max_calls_per_cluster": 9, "router.keyword_auto_accept": True}
+    assert {i.role for i in queue(root, rows, **on) if i.kind == "keyword"} == {"keyword_scorer"}
 
 
 def test_s7s_present_and_absent_clusters_are_asked_only_for_their_candidates(root: Path) -> None:

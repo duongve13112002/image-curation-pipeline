@@ -44,7 +44,7 @@ def test_s6_the_test_values_load_and_expose_every_field() -> None:
             lambda s: s.keyword_features == ("rank_fraction",),
         ),
         ("router.calibrator.artifact", "other.json", lambda s: s.artifact == "other.json"),
-        ("router.present_auto_accept", False, lambda s: s.present_auto_accept is False),
+        ("router.keyword_auto_accept", False, lambda s: s.keyword_auto_accept is False),
         ("router.present_p_min", 0.95, lambda s: s.present_p_min == 0.95),
         ("router.absent_p_max", 0.05, lambda s: s.absent_p_max == 0.05),
         ("router.absent_proto_cos_max", -0.5, lambda s: s.absent_proto_cos_max == -0.5),
@@ -65,6 +65,7 @@ KEYS = [
     "router.calibrator.keyword_features",
     "router.calibrator.artifact",
     "router.present_auto_accept",
+    "router.keyword_auto_accept",
     "router.present_p_min",
     "router.absent_p_max",
     "router.absent_proto_cos_max",
@@ -103,6 +104,8 @@ def test_s6_a_fit_sentinel_is_refused_not_replaced_by_a_value(dotted: str) -> No
         ("router.calibrator.artifact", "dir/file.json"),
         ("router.calibrator.artifact", ""),
         ("router.present_auto_accept", 1),
+        ("router.keyword_auto_accept", 1),
+        ("router.keyword_auto_accept", "false"),
         ("router.present_p_min", 1.5),
         ("router.present_p_min", True),
         ("router.absent_p_max", -0.1),
@@ -121,6 +124,32 @@ def test_s6_a_fit_sentinel_is_refused_not_replaced_by_a_value(dotted: str) -> No
 def test_s6_an_out_of_range_value_is_refused(dotted: str, value: Any) -> None:
     with pytest.raises(RouterConfigError):
         RouterSettings.from_values(s6_values(**{dotted: value}))
+
+
+def test_keyword_auto_accept_missing_refused() -> None:
+    with pytest.raises(RouterConfigError, match="router.keyword_auto_accept is missing"):
+        RouterSettings.from_values(s6_minus(s6_values(), "router.keyword_auto_accept"))
+
+
+def test_keyword_auto_accept_non_bool_refused() -> None:
+    for bad in (0, 1, "true", None):
+        with pytest.raises(RouterConfigError, match="keyword_auto_accept"):
+            RouterSettings.from_values(s6_values(**{"router.keyword_auto_accept": bad}))
+
+
+def test_keyword_auto_accept_true_with_present_auto_accept_false_refused() -> None:
+    both_off = s6_settings(**{"router.present_auto_accept": False, "router.keyword_auto_accept": False})
+    assert both_off.present_auto_accept is False and both_off.keyword_auto_accept is False
+    with pytest.raises(
+        RouterConfigError, match="keyword_auto_accept is true while router.present_auto_accept"
+    ):
+        RouterSettings.from_values(
+            s6_values(**{"router.present_auto_accept": False, "router.keyword_auto_accept": True})
+        )
+    # the other three combinations load
+    for present, keyword in ((True, True), (True, False)):
+        s = s6_settings(**{"router.present_auto_accept": present, "router.keyword_auto_accept": keyword})
+        assert (s.present_auto_accept, s.keyword_auto_accept) == (present, keyword)
 
 
 def test_s6_a_source_with_an_unknown_mode_or_a_repeated_id_is_refused() -> None:

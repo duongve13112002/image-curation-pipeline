@@ -79,6 +79,9 @@ def router_world(seed: int = 5, *, per_split: int = 1, same_test: bool = True) -
     cosine, absent pairs the opposite, with overlap so the calibrator is not perfect. With `same_test` the test split holds
     the dev rows again (so every dev cut is confirmed exactly: the rule is tested, not the luck of a draw)."""
     rng = random.Random(seed)
+    own_rng = random.Random(
+        seed + 1000
+    )  # its own stream: the other rows keep the values they had before T-KWLEAK
     rows: list[PairRow] = []
     for split in ("dev", "test"):
         if split == "test" and same_test:
@@ -172,6 +175,29 @@ def router_world(seed: int = 5, *, per_split: int = 1, same_test: bool = True) -
                     1,
                     0,
                     (rng.uniform(0.2, 1.0), rng.gauss(0, 1), 1.0),
+                    None,
+                    False,
+                )
+            )
+        # own pairs of an image the key places elsewhere: the S6-time negatives (T-KWLEAK). Appended last with a count
+        # that is a multiple of 6, so the position-based groups of the fold tests keep the rows they had before
+        for i in range(18 * per_split):
+            rows.append(
+                PairRow(
+                    "s",
+                    f"{split}-w{i}",
+                    split,
+                    CONCEPT_HEAD,
+                    "own_wrong_folder",
+                    0,
+                    None,
+                    (
+                        own_rng.uniform(0.2, 1.0),
+                        own_rng.gauss(0, 1),
+                        own_rng.gauss(0.01, 0.05),
+                        own_rng.uniform(0.0, 0.6),
+                        1.0,
+                    ),
                     None,
                     False,
                 )

@@ -40,7 +40,7 @@ def routes(draw: st.DrawFn) -> RouteFact | None:
     band = draw(st.sampled_from(["present", "absent", "uncertain", "partial", "general_only"]))
     own = draw(st.one_of(st.none(), st.sampled_from([0, 1, 3])))
     cands = draw(st.lists(st.sampled_from([(0, 0), (1, 1), (3, 3)]), max_size=3, unique=True))
-    candidates = tuple(CandidateFact("a", o, draw(prob)) for o, _ in cands)
+    candidates = tuple(CandidateFact("a", o, draw(prob), "topk") for o, _ in cands)
     keywords = tuple(KeywordFact(i, draw(st.booleans())) for i in range(2)) if own == 0 else ()
     asked = set()
     answers = {}

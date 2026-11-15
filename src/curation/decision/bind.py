@@ -63,9 +63,10 @@ def bind_routes(
     max_calls: int,
     scorer_prompt: str,
     keyword_prompt: str,
+    keyword_auto_accept: bool,
 ) -> tuple[dict[str, RouteFact], dict[str, int]]:
     """(cluster_id -> RouteFact, counts of the binding)."""
-    queue = rebuild_queue(max_calls, scorer_prompt, keyword_prompt, tables)
+    queue = rebuild_queue(max_calls, scorer_prompt, keyword_prompt, keyword_auto_accept, tables)
     by_call, repeated = _vlm_by_call(vlm_rows)
     asked: dict[str, set[RequestKey]] = defaultdict(set)
     answers: dict[str, dict[RequestKey, VlmFact]] = defaultdict(dict)
@@ -99,7 +100,7 @@ def bind_routes(
                     KeywordFact(k["keyword_index"], bool(k["present_by_score"])) for k in r["keyword_p"]
                 ),
                 candidates=tuple(
-                    CandidateFact(c["source_id"], c["concept_ordinal"], c["p_present"])
+                    CandidateFact(c["source_id"], c["concept_ordinal"], c["p_present"], c["via"])
                     for c in r["candidates"]
                 ),
                 asked=frozenset(asked.get(cid, ())),

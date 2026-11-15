@@ -133,11 +133,12 @@ def _need_file(state: ShardState, name: str, what: str) -> str:
 
 
 class _QueueSettings:
-    """The three values `build_queue` reads of the S7 settings, taken from the S8 settings (S7's pure function is imported,
+    """The four values `build_queue` reads of the S7 settings, taken from the S8 settings (S7's pure function is imported,
     never copied: the queue S8 rebuilds is the one S7 asked)."""
 
-    def __init__(self, max_calls: int, scorer: str, keyword: str) -> None:
+    def __init__(self, max_calls: int, scorer: str, keyword: str, keyword_auto_accept: bool) -> None:
         self.max_calls_per_cluster = max_calls
+        self.keyword_auto_accept = keyword_auto_accept
         self.vlm = type("_Vlm", (), {"roles": {"scorer": _Role(scorer), "keyword_scorer": _Role(keyword)}})()
 
 
@@ -147,10 +148,16 @@ class _Role:
 
 
 def rebuild_queue(
-    max_calls: int, scorer_prompt: str, keyword_prompt: str, tables: list[pa.Table]
+    max_calls: int,
+    scorer_prompt: str,
+    keyword_prompt: str,
+    keyword_auto_accept: bool,
+    tables: list[pa.Table],
 ) -> list[Any]:
-    """The S7 request queue of the current routing (a pure function of it and three profile values)."""
-    return build_queue(cast(Any, _QueueSettings(max_calls, scorer_prompt, keyword_prompt)), tables)
+    """The S7 request queue of the current routing (a pure function of it and four profile values)."""
+    return build_queue(
+        cast(Any, _QueueSettings(max_calls, scorer_prompt, keyword_prompt, keyword_auto_accept)), tables
+    )
 
 
 class StorageDecisionInputs:

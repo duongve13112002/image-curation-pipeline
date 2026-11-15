@@ -87,6 +87,7 @@ decision:
 
 router:
   present_auto_accept: false             # decision 210
+  keyword_auto_accept: false             # decision 210 for keywords (T-KWLEAK)
   # Dev smoke value (T-022b, PM decision pending user review): 0.99, as decision 166 did for the seven `fit.precision_min`
   # values; the precision "present" must reach on gold and construction labels. Not a measurement; never leaves the dev
   # machine (purpose: smoke). It lives here and not in curation.dev.fitted.yaml because the router fit writes `router.*`
