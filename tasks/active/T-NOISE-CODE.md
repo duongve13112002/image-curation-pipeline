@@ -183,9 +183,25 @@ This maps guard classes to tests; only the two listed fix-round mutants were rer
 - Step 3: through this worktree's `test_slot.py`, `pytest -q tests/ground_truth/test_noise_pair_contract.py tests/ground_truth/test_noise_cli_audit.py tests/review/test_noise_pair_review.py tests/review/test_noise_cli_settings.py tests/fit/test_noise_concept_pairs.py tests/fit/test_noise_other_pins.py --basetemp <worktree>/.tmp/T-NOISE-CODE/bt`, with `HYPOTHESIS_PROFILE=ci`: **100 passed in 4.27s**.
 - Step 3: larger sets, GPU, model, provider and live agent judge **not_run** per brief; pytest basetemp remains for PM cleanup. No Git writes.
 
+## Fix round 3 (R-007)
+
+- Step 1: annotated test fixtures and values, used public class imports, and retained monkeypatched module values through their namespace; no runtime behavior or configuration changed.
+- Step 1: configuration audit unchanged; no new setting, profile value, schema, evidence field or digest change. No type ignores added.
+- Step 2: `<main-checkout>/.venv/Scripts/python.exe -B -m mypy` (no paths): `Success: no issues found in 483 source files`. Initial run exposed one optional-bytes indexing error; corrected with a type cast.
+- Step 2: `python -m ruff check tests/ground_truth/test_noise_pair_contract.py tests/ground_truth/test_noise_cli_audit.py tests/fit/test_fit_keyword_labels.py tests/decision/test_s8_policy.py`: `All checks passed!`; `python -m ruff format --check` on those four paths: `4 files already formatted`.
+- Step 3: with project `.venv` and `HYPOTHESIS_PROFILE=ci`, `python -B tools/agent-workflow/test_slot.py -- <main-checkout>/.venv/Scripts/python.exe -m pytest -q tests/ground_truth/test_noise_pair_contract.py tests/ground_truth/test_noise_cli_audit.py tests/fit/test_fit_keyword_labels.py tests/decision/test_s8_policy.py tests/fit/test_noise_concept_pairs.py tests/fit/test_noise_other_pins.py --basetemp <worktree>/.tmp/T-NOISE-CODE/bt`: **171 passed in 3.76s**. After replacing two `getattr` calls to satisfy Ruff B009, reran the changed `tests/fit/test_fit_keyword_labels.py` via the same slot and basetemp: **30 passed in 0.25s**.
+- Step 3: larger suites, live models, GPU and providers **not_run** per brief; retained scratch and pytest basetemp for PM cleanup. No Git writes.
+
+## Worker completion
+
+- [x] **Changes:** test-only typing fixes in the four requested files; no runtime changes.
+- [x] **Checks:** bare mypy passed; scoped Ruff and format checks passed; six test files passed, with the changed file rerun after the final edit.
+- [x] **Cleanup:** no processes left running; existing scratch and pytest basetemp retained for PM cleanup.
+- [x] **Remaining:** PM delta review and any larger suite rerun outside this brief.
+
 ## Handoff
 
-- **Current status:** REVIEWING; fix round 2 typing changes ready for delta review.
-- **What was already done:** all 14 reported mypy errors resolved; mypy, scoped ruff and six requested tests passed.
-- **What the next agent must do:** review the typing-only delta; PM handles larger suite rerun and retained scratch.
+- **Current status:** REVIEWING; fix round 3 ready for delta review.
+- **What was already done:** bare mypy, scoped Ruff and the six requested test files passed.
+- **What the next agent must do:** review the typing-only delta; PM handles retained scratch and larger suites.
 - **What must not be repeated:** do not interpret synthetic verdicts as live agent evidence or rerun unchanged checks without a reason.

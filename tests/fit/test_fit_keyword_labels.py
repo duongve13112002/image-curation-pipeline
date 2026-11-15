@@ -441,8 +441,8 @@ def test_concept_join_refuses_stale_identity_and_same_family(monkeypatch: pytest
     from curation.ground_truth.errors import SilverError
 
     _loaded(monkeypatch)
-    monkeypatch.setattr(inputs, "_read_files", cal_inputs._read_files)
-    monkeypatch.setattr(inputs, "one_build", cal_inputs.one_build)
+    monkeypatch.setattr(inputs, "_read_files", vars(cal_inputs)["_read_files"])
+    monkeypatch.setattr(inputs, "one_build", vars(cal_inputs)["one_build"])
     original = cal_inputs._s3_tables
 
     def with_candidate(*args: Any) -> Any:

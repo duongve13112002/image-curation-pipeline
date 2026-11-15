@@ -1,18 +1,29 @@
 """CLI wiring and refusals, using labelled configuration and storage doubles."""
 
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from curation.fit.errors import FitError
 from curation.fit.run import run_fit
+from curation.fit.settings import FitSettings
 from curation.ground_truth import __main__ as gt_cli
 from curation.ground_truth import concept_judge_cli
+from curation.storage import Storage, StorageSettings
 
 
-def test_pair_cli_passes_overrides_and_requires_each_argument(monkeypatch, tmp_path):
-    captured = []
-    monkeypatch.setattr(concept_judge_cli, "run_command", lambda *a, **kw: captured.append((a, kw)) or 0)
+def test_pair_cli_passes_overrides_and_requires_each_argument(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def record(*args: Any, **kwargs: Any) -> int:
+        captured.append((args, kwargs))
+        return 0
+
+    monkeypatch.setattr(concept_judge_cli, "run_command", record)
     args = [
         "pair-export",
         "--profile",
@@ -42,28 +53,30 @@ def test_pair_cli_passes_overrides_and_requires_each_argument(monkeypatch, tmp_p
         assert exc.value.code == 2
 
 
-def test_concept_labels_requires_router_and_cli_passes_override(monkeypatch, tmp_path):
+def test_concept_labels_requires_router_and_cli_passes_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     from curation.fit import __main__ as cli
 
     with pytest.raises(FitError, match="needs --router"):
         run_fit(
+            cast(Storage, None),
             None,
-            None,
-            None,
+            cast(FitSettings, None),
             [],
             project_root=tmp_path,
             run_id="r",
             overlay=tmp_path / "o",
             concept_labels="x",
         )
-    calls = []
+    calls: list[tuple[str, str]] = []
     store = SimpleNamespace(close=lambda run: calls.append(("close", run)))
     monkeypatch.setattr(cli, "load_profile", lambda *a, **kw: SimpleNamespace(get=lambda key: "smoke"))
-    monkeypatch.setattr(cli.FitSettings, "from_config", lambda *a: object())
-    monkeypatch.setattr(cli.StorageSettings, "from_config", lambda *a: object())
-    monkeypatch.setattr(cli.Storage, "open", lambda *a: store)
+    monkeypatch.setattr(FitSettings, "from_config", lambda *a: object())
+    monkeypatch.setattr(StorageSettings, "from_config", lambda *a: object())
+    monkeypatch.setattr(Storage, "open", lambda *a: store)
 
-    def fake_fit(*args, **kwargs):
+    def fake_fit(*args: Any, **kwargs: Any) -> SimpleNamespace:
         calls.append(("fit", kwargs["concept_labels"]))
         return SimpleNamespace(
             results=[], resumed=[], report_files=["report"], overlay_values={}, overlay_released={}

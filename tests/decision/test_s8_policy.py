@@ -190,7 +190,11 @@ def test_several_flags_of_one_evidence_source_are_one_signal(fl: tuple[FlagFact,
 
 
 def test_a_review_or_flag_action_is_not_a_reject_signal() -> None:
-    fl = (FlagFact("watermark_obvious", "reject"), FlagFact("text_heavy", "review"), FlagFact("blur", "flag"))
+    fl: tuple[FlagFact, ...] = (
+        FlagFact("watermark_obvious", "reject"),
+        FlagFact("text_heavy", "review"),
+        FlagFact("blur", "flag"),
+    )
     assert decide(facts(flags=fl), policy()).outcome == "review"
     fl = (FlagFact("watermark_obvious", "reject"), FlagFact("blur", "flag"))
     assert decide(facts(flags=fl), policy()).queue_reason == "single_signal_reject"

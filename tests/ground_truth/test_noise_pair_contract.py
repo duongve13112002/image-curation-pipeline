@@ -1,5 +1,8 @@
 """The enumerated pair table is checked against active build identities."""
 
+from pathlib import Path
+from typing import Any, cast
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -17,8 +20,8 @@ from curation.ground_truth.errors import SilverError
 from curation.ground_truth.judgment_seal import binding_of, check_seal, make_seal
 
 
-def example():
-    row = {
+def example() -> tuple[dict[str, Any], dict[tuple[str, str], dict[str, Any]]]:
+    row: dict[str, Any] = {
         "version": PAIR_VERSION,
         "content_id": "c",
         "source_id": "s",
@@ -32,7 +35,7 @@ def example():
     return row, active
 
 
-def test_active_pair_and_writer():
+def test_active_pair_and_writer() -> None:
     row, active = example()
     assert validate_pairs(pair_table([row]), active) == [row]
 
@@ -41,7 +44,7 @@ def test_active_pair_and_writer():
     "change",
     ["duplicate", "unknown", "keywords", "positive", "version", "split", "role", "source", "path", "content"],
 )
-def test_invalid_pairs_are_refused(change):
+def test_invalid_pairs_are_refused(change: str) -> None:
     row, active = example()
     rows = [row]
     if change == "duplicate":
@@ -81,7 +84,7 @@ def test_invalid_pairs_are_refused(change):
         "bad_occurrence",
     ],
 )
-def test_pair_schema_and_identity_guards(fault):
+def test_pair_schema_and_identity_guards(fault: str) -> None:
     import json
 
     import pyarrow as pa
@@ -109,13 +112,13 @@ def test_pair_schema_and_identity_guards(fault):
         validate_pairs(table, active)
 
 
-def test_resolver_refuses_unknown_value():
+def test_resolver_refuses_unknown_value() -> None:
     with pytest.raises(SilverError, match="invalid judge value"):
         resolve_concept([["visible", "unknown"]])
 
 
 @given(st.lists(st.text(min_size=1), min_size=1, max_size=4), st.integers(min_value=0, max_value=100))
-def test_pair_key_round_trip(words, occurrence):
+def test_pair_key_round_trip(words: list[str], occurrence: int) -> None:
     row, _ = example()
     row["keywords"] = words
     row["concept_key"] = concept_key_of(words, None, occurrence)
@@ -124,7 +127,7 @@ def test_pair_key_round_trip(words, occurrence):
 
 
 @given(st.lists(st.sampled_from(["visible", "not_visible", "unsure"]), min_size=1, max_size=8))
-def test_concept_consensus_requires_every_keyword_to_agree(values):
+def test_concept_consensus_requires_every_keyword_to_agree(values: list[str]) -> None:
     result, reason = resolve_concept([[value, value] for value in values])
     if "unsure" in values:
         assert (result, reason) == (None, "unsure")
@@ -134,12 +137,12 @@ def test_concept_consensus_requires_every_keyword_to_agree(values):
         assert (result, reason) == (values[0] == "visible", None)
 
 
-def test_missing_and_disagreeing_judges_are_excluded():
+def test_missing_and_disagreeing_judges_are_excluded() -> None:
     assert resolve_concept([["visible"]]) == (None, "not_judged")
     assert resolve_concept([["visible", "not_visible"]]) == (None, "judges_disagree")
 
 
-def test_shared_and_repeated_keywords_keep_pair_positions_without_order_leak():
+def test_shared_and_repeated_keywords_keep_pair_positions_without_order_leak() -> None:
     row, _ = example()
     second = {
         **row,
@@ -158,8 +161,8 @@ def test_shared_and_repeated_keywords_keep_pair_positions_without_order_leak():
         questions_and_membership([row], -1)
 
 
-def test_membership_must_cover_questions_and_match_ordered_concept_key():
-    row = {
+def test_membership_must_cover_questions_and_match_ordered_concept_key() -> None:
+    row: dict[str, Any] = {
         "sheet_index": 1,
         "batch_id": "1",
         "keyword_run_id": "r",
@@ -190,9 +193,9 @@ def test_membership_must_cover_questions_and_match_ordered_concept_key():
         "unreferenced",
     ],
 )
-def test_membership_refuses_invalid_structure(fault):
+def test_membership_refuses_invalid_structure(fault: str) -> None:
     member = {"concept_key": concept_key_of(["cat"], None, 0), "role": "candidate", "positions": [0]}
-    row = {
+    row: dict[str, Any] = {
         "sheet_index": 1,
         "batch_id": "1",
         "keyword_run_id": "r",
@@ -222,8 +225,8 @@ def test_membership_refuses_invalid_structure(fault):
         validate_membership([row], 1, "r")
 
 
-def test_binding_changes_when_hidden_membership_changes():
-    row = {
+def test_binding_changes_when_hidden_membership_changes() -> None:
+    row: dict[str, Any] = {
         "sheet_index": 1,
         "source_id": "s",
         "relative_path": "a.jpg",
@@ -237,10 +240,12 @@ def test_binding_changes_when_hidden_membership_changes():
     assert first != second
 
 
-def test_pair_cli_reports_a_ground_truth_refusal(monkeypatch, capsys, tmp_path):
+def test_pair_cli_reports_a_ground_truth_refusal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
     from curation.ground_truth import concept_judge_cli
 
-    def refuse(*args, **kwargs):
+    def refuse(*args: Any, **kwargs: Any) -> None:
         raise SilverError("bad pair")
 
     monkeypatch.setattr(concept_judge_cli, "load_profile", refuse)
@@ -248,7 +253,7 @@ def test_pair_cli_reports_a_ground_truth_refusal(monkeypatch, capsys, tmp_path):
     assert "bad pair" in capsys.readouterr().err
 
 
-def test_seed_override_changes_pair_order():
+def test_seed_override_changes_pair_order() -> None:
     row, _ = example()
     rows = [{**row, "content_id": f"image-{i}", "relative_path": f"{i}.jpg"} for i in range(20)]
     first = [x["content_id"] for x in questions_and_membership(rows, 0)]
@@ -257,8 +262,8 @@ def test_seed_override_changes_pair_order():
 
 
 @pytest.mark.parametrize("fault", ["missing", "truncated", "wrong_run", "wrong_membership", "wrong_question"])
-def test_malformed_seal_matrix_refuses(fault):
-    row = {
+def test_malformed_seal_matrix_refuses(fault: str) -> None:
+    row: dict[str, Any] = {
         "sheet_index": 1,
         "source_id": "s",
         "relative_path": "a.jpg",
@@ -267,7 +272,7 @@ def test_malformed_seal_matrix_refuses(fault):
         "members": [{"concept_key": concept_key_of(["cat"], None, 0), "role": "candidate", "positions": [0]}],
     }
     questions = sealed_questions([row])
-    args = {
+    args: dict[str, Any] = {
         "run_id": "r",
         "batch_id": "1",
         "sheet_file": "sheet",
@@ -277,11 +282,11 @@ def test_malformed_seal_matrix_refuses(fault):
         "prompt_hash": "p",
         "rows": [{"value": "visible"}],
     }
-    seal = make_seal(**args, answer={"value": "visible"})
+    seal: bytes | None = make_seal(**args, answer={"value": "visible"})
     if fault == "missing":
         seal = None
     elif fault == "truncated":
-        seal = seal[:10]
+        seal = cast(bytes, seal)[:10]
     elif fault == "wrong_run":
         args["run_id"] = "another"
     elif fault == "wrong_membership":
@@ -297,8 +302,8 @@ def test_malformed_seal_matrix_refuses(fault):
 @pytest.mark.parametrize(
     "field", ["run_id", "batch_id", "sheet_file", "sheet_sha256", "questions", "judge", "prompt_hash", "rows"]
 )
-def test_seal_refuses_changed_bound_fields(field):
-    args = {
+def test_seal_refuses_changed_bound_fields(field: str) -> None:
+    args: dict[str, Any] = {
         "run_id": "r",
         "batch_id": "1",
         "sheet_file": "sheet",
@@ -323,12 +328,12 @@ def test_seal_refuses_changed_bound_fields(field):
 
 
 @pytest.mark.parametrize("fault", ["format", "integrity", "answer"])
-def test_seal_refuses_corrupt_envelope(fault):
+def test_seal_refuses_corrupt_envelope(fault: str) -> None:
     import json
 
     from curation.ground_truth.judgment_seal import digest
 
-    args = {
+    args: dict[str, Any] = {
         "run_id": "r",
         "batch_id": "1",
         "sheet_file": "sheet",
@@ -366,12 +371,12 @@ def test_seal_refuses_corrupt_envelope(fault):
         "rows_digest",
     ],
 )
-def test_each_seal_field_is_checked_independently(field):
+def test_each_seal_field_is_checked_independently(field: str) -> None:
     import json
 
     from curation.ground_truth.judgment_seal import digest
 
-    args = {
+    args: dict[str, Any] = {
         "run_id": "r",
         "batch_id": "1",
         "sheet_file": "sheet",
