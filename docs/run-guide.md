@@ -14,9 +14,9 @@ The mode is always the first argument (a mode after the options is refused with 
 
 | Step | Command | Stages | Needs |
 | --- | --- | --- | --- |
-| 1 | `score` | S0/S1 decode, S2 GPU pass, S3 concepts and S4 dedup (together when `runtime.parallel_stages: true`), S5 flags | paths, resources and model pins set; thresholds may still be `fit_from_*` |
+| 1 | `score` | S0/S1 decode, S2 GPU pass, S3 concepts and S4 dedup (together when `runtime.parallel_stages: true`), S5 flags | paths, resources and model pins set; thresholds may still be `fit_from_*`, but set `integrity.min_side_px` before the first `score` you keep ([below](#before-the-first-score-integritymin_side_px)) |
 | 2 | `fit` | experiments on ground truth, writes fitted values and an evidence report; the overlay keeps the values of earlier runs and replaces only the keys this run fitted (N151) | finished `score` tables of the ground-truth scenarios; arguments of `python -m curation.fit` (`--overlay`, `--scenario`, `--silver-run`) |
-| 3 | `route` | S6 router, S7 VLM verifier | every router and VLM value fitted, a backend, a call budget |
+| 3 | `route` | S6 router, S7 VLM verifier | every router and VLM value fitted, a backend, a call budget, and a VLM calibration file ([below](#before-route-the-s7-calibration-file)) |
 | 4 | `decide` | S8 decisions, S9 manifest | every value fitted |
 | 5 | `review-export`, agent jobs, `review-import`, `decide` again | review hand-off | a current `decisions` table |
 | 6 | apply script | copy or move kept files by tag | the manifest; dry-run by default (T-013b) |
@@ -37,12 +37,16 @@ Start from the shipped dev smoke profile, [configs/curation.dev.smoke.yaml](../c
 | Storage | `storage.data_root`, `storage.scratch.path` (not inside `data_root`, and not the reverse), `storage.read.*`, `storage.write.*` | an object store needs the `storage.object.*` block |
 | Compute | `runtime.gpus`, `runtime.vram_budget_gb`, `runtime.cpu_workers`, `runtime.shard_size`, `runtime.parallel_stages`, `dedup.candidate_search.compute` | `compute: gpu` needs the GPU faiss build; the CPU build refuses a GPU search, it never falls back; `runtime.parallel_stages` has no code default and is required (the example profile sets `true`) |
 | Sizes | `paths.thumb_long_side`, `paths.thumb_jpeg_quality`, `features.working_size_long_side`, `dedup.candidate_search.*` | the smoke values are not measured; replace them from your benchmark |
-| VLM backend | `vlm.backends.main.base_urls`, `model.revision`, `timeout_s`, `retries`, `vlm.budget_calls` | the smoke profile's values are load-only placeholders (`rev-test`, loopback URL); `route` needs yours and a call budget you decided |
+| VLM backend | `vlm.backends.main.base_urls`, `model.revision`, `timeout_s`, `retries`, `vlm.budget_calls`, `vlm.stage.calibration_artifact` (a collection file for a first run: [below](#before-route-the-s7-calibration-file)) | the smoke profile's values are load-only placeholders (`rev-test`, loopback URL); `route` needs yours and a call budget you decided |
 | Models | `models.*`, `model_store.*`, `paths.models_dir` | pinned in the example; a missing file is acquired only as `model_store` permits |
 
-Not typed by hand, never: the values `fit` produces (`router.*`, `filters.*` thresholds, `dedup.near_dup.*` and `dedup.possible_dup_band`, `concepts.health.*`, `integrity.min_side_px`, `decision.vlm_*`, `vlm.keyword_verification.*`; `fit_from_*` keys are written by `fit`, and the smoke profile types `features.working_size_long_side: 512` as a load-only value, not measured) and the review values from a pilot (`review.batch_size`, `review.contact_sheet.*`, `review.cross_family_check_fraction`, `fit_from_pilot` keys). `fit` writes the dev-fitted values into `configs/curation.dev.fitted.yaml` and refuses a `purpose: production` profile today: values fitted on the dev machine serve dev runs only.
+Not typed by hand, never: the values `fit` produces (`router.*`, `filters.*` thresholds, `dedup.near_dup.*` and `dedup.possible_dup_band`, `concepts.health.*`, `decision.vlm_*`, `vlm.keyword_verification.*`; `fit_from_*` keys are written by `fit`, and the smoke profile types `features.working_size_long_side: 512` as a load-only value, not measured) and the review values from a pilot (`review.batch_size`, `review.contact_sheet.*`, `review.cross_family_check_fraction`, `fit_from_pilot` keys). `fit` writes the dev-fitted values into `configs/curation.dev.fitted.yaml` and refuses a `purpose: production` profile today: values fitted on the dev machine serve dev runs only.
 
 Load a profile alone with `python -m curation.profile <file> --project-root . --mode score`; it lists every remaining sentinel with its hint.
+
+### Before the first `score`: `integrity.min_side_px`
+
+`fit` does **not** produce `integrity.min_side_px`, although its example value is `fit_from_gt`: no mode of `fit` reads or writes it today (a known gap; this guide makes no promise about when a fit will exist), so it is set by hand. `score` accepts its `fit_from_gt` sentinel and then writes `features.below_min_side` as null. `decide` refuses such a table (`features.below_min_side ... is null ... run S1 again`), and the rerun re-decodes every shard and, today, redoes S2 (GPU) and every stage after it. Set the value before the first `score` you want to keep. On the dev machine a smoke-only value may be typed in a scratch overlay, commented "smoke only, uncalibrated" and approved by the PM for that run; it is never a production value, and no result of such a run enters a threshold, a calibration or evidence (R-004).
 
 ## Commands
 
@@ -54,6 +58,16 @@ python -m curation decide --profile configs/curation.server.local.yaml --project
 ```
 
 `route` reads the concept tree as absent (the tree has no mode yet): candidates stay unfiltered, which costs calls, never a concept (the router prints the `relations_absent` warning).
+
+### Before `route`: the S7 calibration file
+
+`route` refuses (`CalibrationError: vlm.stage.calibration_artifact: no file 'vlm_calibration.json' under the data root`) until the file named by `vlm.stage.calibration_artifact` exists. The fitted file comes from `fit --vlm-calls` ([S7](stages/S7-vlm.md)). For a first collection run, or a dev smoke that claims no calibration, write the identity map instead:
+
+```
+python -m curation.fit collect-artifact --profile <profile> --project-root . --run-id <id> --name vlm_collect.json
+```
+
+then set `vlm.stage.calibration_artifact: vlm_collect.json` in the profile of `route`, `decide` and `review-export`. The name must differ from the profile's own `calibration_artifact`. S7 keeps the raw answers and gives no probability: the rows stay `unadjudicated`, the stage prints `warning: CALIBRATION_MISSING xN`, and no decision can read a probability from them. `collect-artifact` loads the profile in `fit` mode, so five fit-only keys must hold values (`fit.min_folders_per_class`, `fit.calibration.ece_max`, `fit.vlm_precision_min.present`, `fit.vlm_precision_min.keyword`, `ground_truth.min_items_per_class`); the header of [configs/curation.dev.fitted.yaml](../configs/curation.dev.fitted.yaml) has them for the dev machine.
 
 ### VRAM check around a GPU mode
 
