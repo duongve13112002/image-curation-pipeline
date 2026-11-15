@@ -41,6 +41,8 @@ AUDIT_COLUMNS = (
     "sscd_cos",
     "via",
 )
+# T-CROP (decision 213): the audit of a run with the option on carries the semantic cosine after `sscd_cos`
+AUDIT_COLUMNS_CROP = (*AUDIT_COLUMNS[:14], "sem_cos", "via")
 
 
 def read_audit(store: Storage, settings: DedupSettings) -> pa.Table:
@@ -71,8 +73,9 @@ def read_audit(store: Storage, settings: DedupSettings) -> pa.Table:
     nodes = store.read_table(center, key_of(center, NODES_FILE))
     parts = [store.read_table(st, key_of(st, PAIRS_FILE)) for st in states]
     pairs = pa.concat_tables(parts) if parts else None
+    columns = AUDIT_COLUMNS_CROP if settings.crop_enabled else AUDIT_COLUMNS
     if pairs is None or pairs.num_rows == 0:
-        return pa.table({name: pa.array([], type=_type(nodes, name)) for name in AUDIT_COLUMNS})
+        return pa.table({name: pa.array([], type=_type(nodes, name)) for name in columns})
     n = max(nodes_total, 1)
     key = pc.add(pc.multiply(pairs["a"], n), pairs["b"]).to_numpy()
     unique, first, inverse = np.unique(key, return_index=True, return_inverse=True)
@@ -95,14 +98,16 @@ def read_audit(store: Storage, settings: DedupSettings) -> pa.Table:
             out[f"{side}_{name}"] = picked[col].combine_chunks()
     out["phash_dist"] = pairs["phash_dist"].combine_chunks()
     out["sscd_cos"] = pairs["sscd_cos"].combine_chunks()
+    if settings.crop_enabled:
+        out["sem_cos"] = pairs["sem_cos"].combine_chunks()
     out["via"] = pa.array(via, type=pa.int8())
-    return pa.table({name: out[name] for name in AUDIT_COLUMNS})
+    return pa.table({name: out[name] for name in columns})
 
 
 def _type(nodes: pa.Table, name: str) -> pa.DataType:
     if name in ("phash_dist",):
         return pa.int16()
-    if name == "sscd_cos":
+    if name in ("sscd_cos", "sem_cos"):
         return pa.float32()
     if name == "via":
         return pa.int8()

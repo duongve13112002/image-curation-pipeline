@@ -180,6 +180,30 @@ def test_score_tolerates_fit_sentinels_in_pending_rows_but_labels_them(
     assert found and "PENDING (PM)" in found[0].message
 
 
+def test_the_crop_copies_keys_have_owners_with_the_option_on_or_off_and_the_modes_treat_the_band_as_pending(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """T-CROP (decision 213): the band is read by S4 only while the option is on, but it keeps an unconditional owner row
+    (`ReadRule.when` compares text and the switch is a bool; `stage_hash_input` feeds S8 only, S4's own hashes enter
+    only while on, tests/dedup/test_crop_copies.py). The sweep therefore needs no conditional rule: both keys have
+    owners whatever the switch says, `score` tolerates the unfitted band, and `fit` never reads it (it fits it)."""
+    from curation.profile import reads
+    from profile_helpers import set_path
+
+    for switch in (False, True):
+        set_path(ready, "dedup.crop_copies.enabled", switch)
+        config = load_data(root, ready)
+        assert reads.readers("dedup.crop_copies.enabled", config.values) == {"S4", "FIT"}
+        assert reads.readers("dedup.crop_copies.band", config.values) == {"S4"}
+        set_path(ready, "dedup.crop_copies.band", "fit_from_audit")
+        assert problems_of(root, ready, "score") == []  # pending: the clusters phase reports `not_run`
+        assert problems_of(root, ready, "fit") == []  # the fit mode produces it, so it never reads it
+        refused = {p.path for p in problems_of(root, ready, "decide") if p.code == "sentinel"}
+        assert "dedup.crop_copies.band" not in refused  # S8 does not read it
+        set_path(ready, "dedup.crop_copies.band", {"sscd_cosine_min": 0.88, "semantic_cosine_min": 0.7})
+        assert problems_of(root, ready, "score") == []
+
+
 def test_the_fit_mode_accepts_the_fit_sentinels_it_produces_and_other_modes_refuse_them(
     root: Path, ready: dict[str, Any]
 ) -> None:

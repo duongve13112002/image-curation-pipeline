@@ -54,10 +54,11 @@ FORMAT_VERSION = (
 # (T-022a piece 2 fix 1; the blur and compression fits share the per-split guard helper and its message).
 # dedup 2 = the two chaining-guard values are fitted from the legitimate groups (T-022b), no longer sentinels.
 # dedup 3 = the possible-duplicate band is fitted under S5's AND rule over every stored pair (T-DUPBAND, decision 191; rounds 1 and 2 are one uncommitted revision).
+# dedup 4 = the crop band (`dedup.crop_copies.band`, T-CROP, decision 213) is fitted when the audit carries the semantic cosine.
 RULE_REVISIONS: dict[str, int] = {
     "technical": 1,
     "health": 1,
-    "dedup": 3,
+    "dedup": 4,
     "soft.blur": 2,
     "soft.compression": 2,
     "soft.watermark": 2,

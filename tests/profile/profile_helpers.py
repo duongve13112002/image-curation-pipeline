@@ -102,6 +102,7 @@ READY_VALUES: dict[str, Any] = {
     "dedup.near_dup.phash_hamming_max": 6,
     "dedup.near_dup.sscd_cosine_min": 0.9,
     "dedup.possible_dup_band": {"phash_hamming_max": 12, "sscd_cosine_min": 0.88},
+    "dedup.crop_copies.band": {"sscd_cosine_min": 0.88, "semantic_cosine_min": 0.7},
     "dedup.max_cluster_size": 50,
     "filters.min_side.flag_below": 256,
     "filters.aspect.flag_above": 4.0,

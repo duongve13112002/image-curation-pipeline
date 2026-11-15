@@ -15,6 +15,12 @@ content no key row names, is excluded and counted.
   stored pair of the split. The near edges plus the flagged `possible` edges cover at least `decision.recall_target` of
   the true pairs on dev while the contents of the flagged edges stay within `decision.review_budget_fraction` of the
   dev contents; among those, the most true pairs covered, then fewest contents to review, then the tightest.
+- `dedup.crop_copies.band` (T-CROP, decision 213; only when the audit carries the semantic cosine, i.e. the option was on
+  when S4 searched): a pair that fails `near_dup` merges when its SSCD cosine AND its main-model embedding cosine reach the
+  band. Among cuts drawn from the observed true pairs (SSCD cut at most the near cut), the one that adds the most true
+  pairs while the crop edges' own precision reaches `fit.dup_merge_precision_min`; ties go to the tighter cuts. The test
+  split confirms the crop-edge precision by `fit.confirm`. Negatives are every other stored pair, same-folder look-alikes
+  included. A crop under the search envelope is never stored and counted as unreachable.
 - `dedup.max_cluster_size` and `dedup.medoid_cosine_min` (T-022b): fitted from the legitimate groups, the contents that
   share a `near_dup_group` (groups of different `near_duplicates` scenarios that share a content are one group, as S4
   merges contents). The guard (`dedup/clusters.py:72-99`) runs only on a near-edge component larger than the cap, i.e.
@@ -42,7 +48,7 @@ from typing import Any
 
 import numpy as np
 
-from curation.dedup.clusters import signal_masks
+from curation.dedup.clusters import crop_mask, signal_masks
 from curation.flags.filters import in_band
 
 from .result import (
@@ -66,6 +72,8 @@ MEDOID = "dedup.medoid_cosine_min"
 KEY_NEAR_H = "dedup.near_dup.phash_hamming_max"
 KEY_NEAR_C = "dedup.near_dup.sscd_cosine_min"
 KEY_BAND = "dedup.possible_dup_band"
+CROP = "dedup.crop_copies"  # T-CROP (decision 213): fitted only when the audit carries the semantic cosine
+KEY_CROP = "dedup.crop_copies.band"
 
 
 @dataclass(frozen=True)
@@ -76,6 +84,9 @@ class DupPair:
     cos: float
     positive: bool
     split: str
+    sem: float | None = (
+        None  # T-CROP: cosine of the main-model embeddings; None: not stored or a side has none
+    )
 
 
 @dataclass(frozen=True)
@@ -100,6 +111,9 @@ class DupData:
     excluded: Mapping[str, int]  # {"cross_split": n, "unlabelled_content": n}
     largest_group: int  # contents of the largest construction group
     groups: tuple[DupGroup, ...] = ()  # the legitimate groups, for the two chaining-guard values
+    semantic: bool = (
+        False  # T-CROP: the audit carries the semantic cosine (`dedup.crop_copies.enabled` was on)
+    )
 
 
 @dataclass(frozen=True)
@@ -109,6 +123,7 @@ class _Arrays:
     pos: np.ndarray
     a: list[str]
     b: list[str]
+    sem: np.ndarray  # NaN where the pair has no semantic cosine
 
 
 def _pack(sel: Sequence[DupPair]) -> _Arrays:
@@ -118,6 +133,7 @@ def _pack(sel: Sequence[DupPair]) -> _Arrays:
         np.asarray([p.positive for p in sel], dtype=bool),
         [p.a for p in sel],
         [p.b for p in sel],
+        np.asarray([np.nan if p.sem is None else p.sem for p in sel], dtype=np.float64),
     )
 
 
@@ -421,6 +437,162 @@ def fit_band(data: DupData, settings: FitSettings, near: FitResult, info: Mappin
     )
 
 
+# ---- dedup.crop_copies --------------------------------------------------------------------------------------------
+# T-CROP (decision 213). The rule S4 applies (`dedup/clusters.py` `crop_mask`, the same call here): a pair that is not
+# `near` merges when its SSCD cosine reaches the band's first cut AND its main-model embedding cosine reaches the second,
+# whatever its pHash distance. The truth is the same as for `near_dup` (a shared `near_dup_group`), with no transform
+# label, so the band is not crop-specific and no rule about crops is typed: it admits the gold pairs `near` misses.
+# Negatives are EVERY other stored pair of the split, so distinct images of one folder (look-alike scenes) that sit inside
+# the envelope count as false merges; the evidence counts how many the SSCD cut alone and the semantic cut alone would
+# have admitted, so the second signal's work is measured, not assumed.
+CROP_NOTE = (
+    "The crop band merges a pair that fails `near_dup` when its SSCD cosine AND its main-model embedding cosine both "
+    "reach the band (R-001: two signals). Precision is measured on the crop edges alone (the pairs the band adds), "
+    "against every stored pair that no key row names as true, so look-alike distinct images count as false merges. A "
+    "crop whose SSCD cosine is under the search envelope `dedup.near_dup.start.sscd_cosine_min` is never searched for "
+    "and stays unreachable; its count is in the reason."
+)
+
+
+def _crop_edges(x: _Arrays, near: tuple[int, float], band: tuple[float, float]) -> np.ndarray:
+    """The crop edges at these bounds: S4's own `crop_mask`, so the fit and the stage cannot disagree."""
+    near_mask, _ = _edges(x, near)
+    return crop_mask(x.cos, x.sem, near_mask, band[0], band[1])
+
+
+def _best_crop(
+    x: _Arrays, near: tuple[int, float], p_min: float
+) -> tuple[tuple[int, int, float, float] | None, int]:
+    """(best (true pairs added, edges added, SSCD cut, semantic cut), candidates scanned). Cuts are drawn from the
+    observed values of the true pairs the band could add; the SSCD cut is at most the near cut (the profile rule). The
+    best adds the most true pairs with the crop edges' own precision at least `p_min`; ties go to the tighter cuts."""
+    near_mask, _ = _edges(x, near)
+    c_n = near[1]
+    eligible = ~near_mask & np.isfinite(x.cos) & np.isfinite(x.sem)
+    positives = np.flatnonzero(eligible & x.pos)
+    best: tuple[int, int, float, float] | None = None
+    scanned = 0
+    for lo in sorted({min(float(x.cos[i]), c_n) for i in positives}, reverse=True):
+        pool = np.flatnonzero(eligible & (x.cos >= lo))
+        pool = pool[np.argsort(-x.sem[pool], kind="stable")]
+        sem = x.sem[pool]
+        tp = np.cumsum(x.pos[pool])
+        n_pass = np.arange(1, len(pool) + 1)
+        ends = np.flatnonzero(
+            np.append(sem[1:] != sem[:-1], True)
+        )  # the last pair of each distinct semantic cosine
+        ok = ends[(tp[ends] >= 1) & (tp[ends] / n_pass[ends] >= p_min - EPS)]
+        scanned += len(ends)
+        if not len(ok):
+            continue
+        top = int(tp[ok].max())
+        pick = ok[tp[ok] == top][0]  # the first of equal counts is the highest semantic cut: the tightest
+        key = (-top, -lo, -float(sem[pick]))
+        if best is None or key < (-best[0], -best[2], -best[3]):
+            best = (top, int(n_pass[pick]), lo, float(sem[pick]))
+    return best, scanned
+
+
+def fit_crop(data: DupData, settings: FitSettings, near: FitResult, info: Mapping[str, Any]) -> FitResult:
+    target = {
+        "dup_merge_precision_min": settings.dup_merge_precision_min,
+        "confirm": settings.confirm,
+        "start": {"sscd_cosine_min": settings.start_sscd_cosine_min},
+    }
+    base = {**_base(data, settings), "target": target, "data": info, "notes": (CROP_NOTE,)}
+    if not data.semantic:
+        return not_run(
+            CROP,
+            "the audit export carries no semantic cosine: run S4 with dedup.crop_copies.enabled true "
+            "(the band cannot be fitted on one signal)",
+            **base,
+        )
+    if not near.adopted:
+        return not_run(
+            CROP, f"needs a fitted and confirmed dedup.near_dup (its status: {near.status})", **base
+        )
+    if (reason := _too_few(data, settings)) is not None:
+        return not_run(CROP, reason, **base)
+    near_at = (int(near.values[KEY_NEAR_H]), float(near.values[KEY_NEAR_C]))
+    c0 = settings.start_sscd_cosine_min
+    dev, test = _all_arrays(data.pairs, DEV), _all_arrays(data.pairs, TEST)
+    p_dev, p_test = data.positives.get(DEV, 0), data.positives.get(TEST, 0)
+    method, conf = settings.interval_method, settings.confidence
+    p_min = settings.dup_merge_precision_min
+    reach = {
+        s: int(np.count_nonzero(x.pos)) for s, x in ((DEV, dev), (TEST, test))
+    }  # true pairs that were stored at all
+    unreachable = (
+        f"{p_dev - reach[DEV]} true dev pairs and {p_test - reach[TEST]} true test pairs were never stored"
+    )
+    best, scanned = _best_crop(dev, near_at, p_min)
+    if best is None:
+        return not_run(
+            CROP,
+            f"no band reaches crop-edge precision {p_min} on dev with at least one true pair added "
+            f"({scanned} candidates; {unreachable}: outside the envelope, sscd_cosine_min {c0:.9g}, they cannot be reached)",
+            **base,
+        )
+    added, _, lo, sem_cut = best
+    band = (lo, sem_cut)
+    d_crop, t_crop = _crop_edges(dev, near_at, band), _crop_edges(test, near_at, band)
+    d_tp, d_n = int(np.count_nonzero(d_crop & dev.pos)), int(np.count_nonzero(d_crop))
+    t_tp, t_n = int(np.count_nonzero(t_crop & test.pos)), int(np.count_nonzero(t_crop))
+    d_near, _ = _edges(dev, near_at)
+    t_near, _ = _edges(test, near_at)
+    near_tp_dev, near_tp_test = (
+        int(np.count_nonzero(d_near & dev.pos)),
+        int(np.count_nonzero(t_near & test.pos)),
+    )
+    metrics = (
+        metric("crop_edge_precision", DEV, d_tp, d_n, method, conf),
+        metric("true_pairs_merged_by_near_and_crop", DEV, near_tp_dev + d_tp, p_dev, method, conf),
+        metric("crop_edge_precision", TEST, t_tp, t_n, method, conf),
+        metric("true_pairs_merged_by_near_and_crop", TEST, near_tp_test + t_tp, p_test, method, conf),
+    )
+    # what each signal alone would have admitted at the fitted cuts (dev, pairs not near, no key row names as true):
+    # the semantic cut's work is the SSCD-only false pairs it refuses (look-alike scenes in the envelope)
+    free = ~d_near & ~dev.pos & np.isfinite(dev.cos)
+    with np.errstate(invalid="ignore"):
+        by_sscd, by_sem = free & (dev.cos >= lo), free & (dev.sem >= sem_cut)
+    counts = {
+        **base["counts"],
+        "dev_false_pairs_admitted_by_sscd_cut_alone": int(np.count_nonzero(by_sscd)),
+        "dev_false_pairs_admitted_by_semantic_cut_alone": int(np.count_nonzero(by_sem)),
+        "dev_false_pairs_admitted_by_both": int(np.count_nonzero(by_sscd & by_sem)),
+    }
+    confirmed = meets(t_tp, t_n, p_min, settings.confirm, method, conf)
+    detail = (
+        f"sscd_cosine_min {lo:.9g}, semantic_cosine_min {sem_cut:.9g} (near: {near_at[0]}, {near_at[1]:.9g}): dev adds "
+        f"{d_tp}/{d_n} true crop edges ({added} true pairs beyond near's {near_tp_dev}); test adds {t_tp}/{t_n}; "
+        f"unlabelled pairs count as false merges; {unreachable}"
+    )
+    sample = _unlabelled(dev, d_crop, DEV, "crop_unlabelled") + _unlabelled(
+        test, t_crop, TEST, "crop_unlabelled"
+    )
+    shared = {
+        **base,
+        "counts": counts,
+        "metrics": metrics,
+        "tables": {"dedup_unlabelled_pairs": tuple(sample)},
+    }
+    if not confirmed:
+        return FitResult(
+            CROP,
+            UNCONFIRMED,
+            f"the test split does not confirm the dev band (rule {settings.confirm}, crop-edge precision target "
+            f"{p_min}; an empty set never confirms); {detail}",
+            **shared,
+        )
+    return FitResult(
+        CROP,
+        FITTED,
+        detail,
+        values={KEY_CROP: {"sscd_cosine_min": lo, "semantic_cosine_min": sem_cut}},
+        **shared,
+    )
+
+
 # ---- chaining guard values: not fitted ---------------------------------------------------------------------------
 def _components(pairs: Sequence[DupPair], h: int, c: float) -> int:
     """Size (contents) of the largest connected component of the pairs that pass both near bounds."""
@@ -592,12 +764,15 @@ def fit_medoid_cut(
 def fit_dedup(data: DupData, settings: FitSettings, info: Mapping[str, Any]) -> list[FitResult]:
     near = fit_near(data, settings, info)
     band = fit_band(data, settings, near, info)
-    return [
+    results = [
         near,
         band,
         fit_cluster_cap(data, settings, near, info),
         fit_medoid_cut(data, settings, near, info),
     ]
+    if data.semantic:  # the crop band exists only for an audit that carries the semantic cosine (option on)
+        results.append(fit_crop(data, settings, near, info))
+    return results
 
 
 __all__ = [
@@ -607,6 +782,7 @@ __all__ = [
     "Metric",
     "fit_band",
     "fit_cluster_cap",
+    "fit_crop",
     "fit_dedup",
     "fit_medoid_cut",
     "fit_near",

@@ -25,6 +25,10 @@ FITTED_KEYS: dict[str, str] = {
     "dedup.medoid_cosine_min": "medoid_cosine_min",
 }
 
+# the crop band (T-CROP) is fitted by the same experiment, jointly (one sentinel for both cuts); it is a fitted value
+# only while the option is on, so it is not in FITTED_KEYS
+CROP_BAND_KEY = "dedup.crop_copies.band"
+
 
 @dataclass(frozen=True, slots=True)
 class DedupSettings:
@@ -54,6 +58,13 @@ class DedupSettings:
     sscd_cosine_min: float | None
     max_cluster_size: int | None
     medoid_cosine_min: float | None
+    # crop copies (T-CROP, decision 213): off by default; the band is fitted (None while a sentinel)
+    crop_enabled: bool
+    crop_sscd_cosine_min: float | None
+    crop_semantic_cosine_min: float | None
+    semantic: (
+        ModelSpec | None
+    )  # the main-embedding model of S2, the second signal; None while the option is off
     # runtime
     gpus: tuple[int, ...] | None
     workers: int
@@ -83,6 +94,16 @@ class DedupSettings:
             raise DedupConfigError(
                 f"embedding.copy_descriptor.model {model_key!r} has no descriptor slot with a width"
             )
+        crop = _block(dedup, "dedup.crop_copies", name="crop_copies")
+        crop_enabled = _get(crop, "dedup.crop_copies", "enabled")
+        if not isinstance(crop_enabled, bool):
+            raise DedupConfigError(f"dedup.crop_copies.enabled must be true or false, got {crop_enabled!r}")
+        crop_sscd, crop_semantic = _crop_band(crop)
+        semantic = next((sl.model for sl in gpu.slots if sl.slot == "main_embedding"), None)
+        if (
+            crop_enabled and semantic is None
+        ):  # the GPU-pass settings always carry the slot; a caller-built value may not
+            raise DedupConfigError("dedup.crop_copies.enabled needs the embedding.main_model.chosen model")
         features = _block(values, "features")
         phash_bits = _int(features, "features", "phash_bits", 1)
         method = _get(search, "dedup.candidate_search", "method")
@@ -133,6 +154,10 @@ class DedupSettings:
             sscd_cosine_min=_fitted_cosine(near, "dedup.near_dup", "sscd_cosine_min"),
             max_cluster_size=_fitted_int(dedup, "dedup", "max_cluster_size", 2),
             medoid_cosine_min=_fitted_cosine(dedup, "dedup", "medoid_cosine_min"),
+            crop_enabled=crop_enabled,
+            crop_sscd_cosine_min=crop_sscd,
+            crop_semantic_cosine_min=crop_semantic,
+            semantic=semantic if crop_enabled else None,
             gpus=gpu.gpus,
             workers=workers,
             retry_limit=_int(runtime, "runtime", "retry_limit", 0),
@@ -167,6 +192,17 @@ class DedupSettings:
                 f"dedup.near_dup.start.sscd_cosine_min ({self.start_sscd_cosine_min})"
             )
 
+        low, near = self.crop_sscd_cosine_min, self.sscd_cosine_min
+        if low is not None and low < self.start_sscd_cosine_min:
+            raise DedupConfigError(
+                f"dedup.crop_copies.band.sscd_cosine_min ({low}) is below the search envelope "
+                f"dedup.near_dup.start.sscd_cosine_min ({self.start_sscd_cosine_min})"
+            )
+        if low is not None and near is not None and low > near:
+            raise DedupConfigError(
+                f"dedup.crop_copies.band.sscd_cosine_min ({low}) is tighter than dedup.near_dup.sscd_cosine_min ({near})"
+            )
+
     @property
     def vram_budget_gb(self) -> float:
         """`runtime.vram_budget_gb`, per device (GiB)."""
@@ -183,7 +219,10 @@ class DedupSettings:
 
     def unfitted(self) -> list[str]:
         """Profile keys of the clusters phase that still hold a `fit_from_*` sentinel."""
-        return [key for key, attr in FITTED_KEYS.items() if getattr(self, attr) is None]
+        out = [key for key, attr in FITTED_KEYS.items() if getattr(self, attr) is None]
+        if self.crop_enabled and self.crop_sscd_cosine_min is None:
+            out.append(CROP_BAND_KEY)
+        return out
 
 
 def _get(block: Mapping[str, Any], where: str, key: str) -> Any:
@@ -258,6 +297,23 @@ def _unfitted(block: Mapping[str, Any], key: str) -> bool:
     """True for a `fit_from_*` sentinel (an experiment fits it); any other sentinel is refused by `_get`."""
     value = block.get(key)
     return isinstance(value, Sentinel) and value.name.startswith("fit_from_")
+
+
+def _crop_band(crop: Mapping[str, Any]) -> tuple[float | None, float | None]:
+    """(SSCD cut, semantic cut) of `dedup.crop_copies.band`; both None while the band is a `fit_from_*` sentinel."""
+    where = "dedup.crop_copies"
+    if _unfitted(crop, "band"):
+        return None, None
+    band = _get(crop, where, "band")
+    if not isinstance(band, Mapping) or set(band) != {"sscd_cosine_min", "semantic_cosine_min"}:
+        raise DedupConfigError(
+            f"{where}.band must be a fit_from_* sentinel or a mapping of exactly sscd_cosine_min and "
+            f"semantic_cosine_min, got {band!r}"
+        )
+    sscd = _cosine(band, f"{where}.band", "sscd_cosine_min")
+    if sscd == -1:  # a cut of -1 would admit every pair (the profile schema keeps this bound open)
+        raise DedupConfigError(f"{where}.band.sscd_cosine_min must be a number in (-1, 1], got {sscd!r}")
+    return sscd, _cosine(band, f"{where}.band", "semantic_cosine_min")
 
 
 def _fitted_int(block: Mapping[str, Any], where: str, key: str, low: int) -> int | None:

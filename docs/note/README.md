@@ -10,7 +10,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | --- | --- | --- | --- |
 | N000 | [Origin of this repository's pipeline design](N000-proposal-provenance.md) | assumption | all stages |
 | N001 | [Institutional Books: Visual Elements (arXiv 2608.18957)](N001-institutional-books-ve.md) | source-verified | S1, S2b, S4 |
-| N002 | [SSCD: self-supervised descriptor for copy detection (CVPR 2022)](N002-sscd.md) | documented | S2b, S4 |
+| N002 | [SSCD: self-supervised descriptor for copy detection (CVPR 2022)](N002-sscd.md) | documented (crops: see N179) | S2b, S4 |
 | N003 | [SemDeDup (arXiv 2303.09540)](N003-semdedup.md) | documented | S4 (explicitly not used to merge) |
 | N004 | [Z-Image technical report (arXiv 2511.22699)](N004-z-image.md) | documented | S1, S4, S5 |
 | N005 | [Qwen-Image technical report (arXiv 2508.02324)](N005-qwen-image.md) | documented | S1, S5 |
@@ -176,3 +176,5 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N176 | [T-022a blur and JPEG-compression benchmark candidates: KADID-10k, CERTH, ImageNet-C, RealBlur, GoPro, KonIQ](N176-t022a-blur-and-compression-benchmark-candidates.md) | source-verified (hub API, HTTP header), documented (project pages), assumption (CERTH contents, KADID naming, teacher outcome) | tasks/active/T-022a-benchmarks.md (decision 175) |
 | N177 | [T-022a NSFW benchmark candidates (UnsafeBench, DiffusionDB) and the rejected sets with reasons](N177-t022a-nsfw-benchmark-candidates-and-rejections.md) | source-verified (hub API, cards), documented (paper), assumption (Sexual count) | tasks/active/T-022a-benchmarks.md (decision 175), R-009 |
 | N178 | [T-022a soft-fit benchmark pools: downloaded files, pinned revisions and SHA-256](N178-t022a-benchmark-pool-downloads.md) | experiment (hashes re-read and equal to the hub LFS record) | data/datasets/t022a/manifest.json (decisions 175, 180) |
+| N179 | [SSCD and crops: no crop-robustness claim in the primary text read; the smoke record's three crop cosines](N179-sscd-crop-robustness-not-documented.md) | assumption, documented (abstract, README), experiment (run record) | S4 `dedup.crop_copies` (decision 213) |
+| N180 | [The stored main-model embedding as the second crop signal](N180-main-embedding-as-the-second-crop-signal.md) | source-verified, assumption (independence from SSCD) | S4 `dedup.crop_copies` (decision 213) |

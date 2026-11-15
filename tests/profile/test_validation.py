@@ -159,6 +159,17 @@ OVERRIDES = [
     case("filters.blur.threshold", 0.2, "0.2"),
     case("dedup.possible_dup_band", {"phash_hamming_max": 14, "sscd_cosine_min": 0.87}, "other band"),
     case("dedup.possible_dup_action", "review", "review"),
+    # T-CROP (decision 213): the switch and the band (the helper profile: envelope 0.86, near_dup 0.9)
+    case("dedup.crop_copies.enabled", True, "on"),
+    case("dedup.crop_copies.band", {"sscd_cosine_min": 0.87, "semantic_cosine_min": 0.5}, "other band"),
+    case(
+        "dedup.crop_copies.band",
+        {"sscd_cosine_min": 0.86, "semantic_cosine_min": -1},
+        "envelope edge, any semantic",
+    ),
+    case(
+        "dedup.crop_copies.band", {"sscd_cosine_min": 0.9, "semantic_cosine_min": 1}, "as tight as near_dup"
+    ),
     case("filters.min_side.actions.low_quality", "review", "review"),
     case("filters.aspect.actions.low_quality", "review", "review"),
     case("filters.file_bytes.actions.low_quality", "review", "review"),
@@ -433,6 +444,29 @@ REFUSALS = [
     case("filters.blur.threshold", 1.5, "a fraction above 1"),
     case("filters.compression.threshold", -0.1, "a negative fraction"),
     case("dedup.possible_dup_action", "reject", "one signal is never a reject"),
+    case("dedup.crop_copies.enabled", "yes", "a switch is a bool"),
+    case("dedup.crop_copies.enabled", 1, "a switch is not a number"),
+    case(
+        "dedup.crop_copies.band", {"sscd_cosine_min": 0.5, "semantic_cosine_min": 0.5}, "below the envelope"
+    ),
+    case(
+        "dedup.crop_copies.band",
+        {"sscd_cosine_min": 0.95, "semantic_cosine_min": 0.5},
+        "tighter than near_dup",
+    ),
+    case(
+        "dedup.crop_copies.band",
+        {"sscd_cosine_min": -1, "semantic_cosine_min": 0.5},
+        "cosine -1 is every pair",
+    ),
+    case("dedup.crop_copies.band", {"sscd_cosine_min": 0.88, "semantic_cosine_min": 1.5}, "semantic above 1"),
+    case("dedup.crop_copies.band", {"sscd_cosine_min": 0.88}, "missing semantic cut"),
+    case("dedup.crop_copies.band", {"semantic_cosine_min": 0.5}, "missing SSCD cut"),
+    case(
+        "dedup.crop_copies.band",
+        {"sscd_cosine_min": 0.88, "semantic_cosine_min": 0.5, "x": 1},
+        "unknown field",
+    ),
     case("dedup.possible_dup_band", {"phash_hamming_max": -1, "sscd_cosine_min": 0.5}, "negative distance"),
     case("dedup.possible_dup_band", {"phash_hamming_max": 3, "sscd_cosine_min": 1.5}, "cosine above 1"),
     case("dedup.possible_dup_band", {"phash_hamming_max": 3}, "missing cosine"),

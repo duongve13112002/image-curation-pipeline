@@ -664,6 +664,21 @@ def build_profile_spec() -> Obj:
                 sscd_cosine_min=number(FA, min=-1, max=1),
                 start=obj(phash_hamming_max=integer(min=0), sscd_cosine_min=number(min=-1, max=1)),
             ),
+            # T-CROP (decision 213): crop copies as near-duplicates, default off. Enabled, S4 also stores the semantic
+            # (main-model) cosine of every pair and merges a pair that fails `near_dup` when BOTH signals pass the band:
+            # the SSCD cosine at least `sscd_cosine_min` (looser than near_dup, inside the envelope) AND the semantic
+            # cosine at least `semantic_cosine_min`, whatever the pHash distance. One experiment (A7) fits both, so
+            # the sentinel stands for the whole mapping (R-004); a still-unfitted band leaves the clusters phase `not_run`
+            crop_copies=obj(
+                enabled=Bool(),
+                band=Obj(
+                    fields={
+                        "sscd_cosine_min": number(min=-1, max=1, min_open=True),
+                        "semantic_cosine_min": number(min=-1, max=1),
+                    },
+                    sentinels=(FA,),
+                ),
+            ),
             # S5 (T-012, PM decision pending user review): a `possible` edge of S4 raises `possible_dup` when its hash
             # distance is within `phash_hamming_max` AND its cosine is at least `sscd_cosine_min` (decision 191); one
             # experiment (A7) fits both, so the sentinel stands for the whole mapping. T-022a: the band is looser

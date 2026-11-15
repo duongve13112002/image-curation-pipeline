@@ -33,6 +33,9 @@ class PairBlock:
     cos: F32  # NaN where a side has no usable descriptor
     via: NDArray[np.int8]
     meta: dict[str, int]
+    sem_cos: F32 | None = (
+        None  # T-CROP: cosine of the main-model embeddings (NaN: a side has none); None while off
+    )
 
 
 def pair_cosine(corpus: Corpus, a: I64, b: I64, chunk: int) -> F32:
@@ -91,6 +94,7 @@ def compute_block(
                 "embedding_pairs": 0,
                 "pairs": 0,
             },
+            sem_cos=np.zeros(0, dtype=np.float32) if settings.crop_enabled else None,
         )
     key = np.concatenate([ha * n + hb, ea * n + eb])
     via = np.concatenate(
@@ -115,6 +119,7 @@ def compute_block(
             "embedding_pairs": int(len(ea)),
             "pairs": int(len(a)),
         },
+        sem_cos=corpus.semantic_cosine(a, b, settings.block_rows) if settings.crop_enabled else None,
     )
 
 

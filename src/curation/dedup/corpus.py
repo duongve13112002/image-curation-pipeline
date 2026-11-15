@@ -20,7 +20,7 @@ from curation.gpu_pass.errors import GpuPassInputError, GpuPassStale
 from curation.gpu_pass.plan import STAGE as GPU_STAGE
 from curation.gpu_pass.plan import plan_jobs
 from curation.gpu_pass.reader import check_current, read_tables
-from curation.gpu_pass.tables import DESCRIPTOR_FILE, vectors_of
+from curation.gpu_pass.tables import DESCRIPTOR_FILE, EMBEDDING_FILE, vectors_of
 from curation.storage import Storage
 
 from .centering import DEGENERATE_NORM, F16, F32, F64, center_normalise, centered_norms
@@ -51,6 +51,12 @@ class RawInputs:
     notes: dict[str, float | int] = field(
         default_factory=dict
     )  # for the report, for example `descriptor_spread`
+    # T-CROP (decision 213): the main-model embeddings, read only while `dedup.crop_copies.enabled`; None otherwise
+    sem_ids: list[str] = field(
+        default_factory=list
+    )  # content ids that have a main-model embedding, one row each
+    sem_vectors: F16 | None = None  # (len(sem_ids), width), the stored L2-normalised embedding
+    sem_model_id: str | None = None
 
 
 class InputProvider(Protocol):
@@ -78,6 +84,11 @@ class StorageInputs:
 
         put("dedup.corpus.v1")
         put(self.settings.descriptor.model_ref)
+        if (
+            self.settings.semantic is not None
+        ):  # only while the crop option is on: the off digest is unchanged
+            put("dedup.corpus.semantic.v1")
+            put(self.settings.semantic.model_ref)
         for source in self.settings.source_ids:
             try:
                 check_current(self.store, gpu, source)
@@ -177,6 +188,10 @@ class StorageInputs:
                         "raise it on a machine with more RAM"
                     )
         matrix = np.concatenate(chunks) if chunks else np.zeros((0, s.dim), dtype=np.float16)
+        sem_ids: list[str] = []
+        sem_matrix: F16 | None = None
+        if s.semantic is not None:
+            sem_ids, sem_matrix = self._load_semantic(node_of, max_vector_bytes - int(matrix.nbytes))
         return RawInputs(
             content_ids=content_ids,
             phash=np.frombuffer(b"".join(phash), dtype=np.uint8).reshape(n, -1)
@@ -191,7 +206,62 @@ class StorageInputs:
             vectors=matrix,
             model_id=model_ref if desc_ids else None,
             notes={"descriptor_spread": spread},
+            sem_ids=sem_ids,
+            sem_vectors=sem_matrix,
+            sem_model_id=s.semantic.model_ref if s.semantic is not None else None,
         )
+
+    def _load_semantic(self, node_of: dict[str, int], budget: int) -> tuple[list[str], F16]:
+        """The main-model embeddings of S2 (`embedding.parquet`), one row per content id (the first one read), for the
+        crop-copy signal. A table of another model or width, or a content without features, is refused; a missing file
+        raises `GpuPassStale` like the descriptors (no fallback, AGENTS.md section 5)."""
+        s = self.settings
+        assert s.semantic is not None
+        model_ref = s.semantic.model_ref
+        seen: set[str] = set()
+        ids: list[str] = []
+        chunks: list[F16] = []
+        width: int | None = None
+        used = 0
+        for source in s.source_ids:
+            for _, table in read_tables(self.store, s.gpu_pass, source, EMBEDDING_FILE):
+                if table.num_rows == 0:
+                    continue
+                models = set(table["model_id"].to_pylist())
+                if models != {model_ref}:
+                    raise DedupInputError(
+                        f"source {source!r}: main embeddings of {sorted(models)} found, expected only {model_ref}"
+                    )
+                vectors = vectors_of(table)
+                if width is None:
+                    width = int(vectors.shape[1])
+                if vectors.shape[1] != width:
+                    raise DedupInputError(
+                        f"source {source!r}: main embeddings have width {vectors.shape[1]}, expected {width}"
+                    )
+                keep: list[int] = []
+                for row, cid in enumerate(table["content_id"].to_pylist()):
+                    if cid not in node_of:
+                        raise DedupInputError(
+                            f"main embedding of {cid} has no features row (inconsistent inputs)"
+                        )
+                    if cid not in seen:  # a content id decoded in two shards: the first embedding read counts
+                        seen.add(cid)
+                        ids.append(cid)
+                        keep.append(row)
+                chunks.append(vectors[keep])
+                used += len(keep) * width * 2
+                if used > budget:
+                    raise DedupInputError(
+                        f"the descriptor and main-embedding matrices exceed dedup.candidate_search.max_resident_gb "
+                        f"({s.max_resident_gb}); raise it on a machine with more RAM"
+                    )
+        if not chunks:
+            raise DedupInputError(
+                "dedup.crop_copies.enabled needs the main embeddings of S2, and no shard holds any "
+                f"({EMBEDDING_FILE}); run the GPU pass first"
+            )
+        return ids, np.concatenate(chunks)
 
 
 class Corpus:
@@ -210,6 +280,10 @@ class Corpus:
             self.vec_row[node_of[cid]] = row
         self.status = np.where(self.vec_row >= 0, OK, ABSENT).astype(np.int8)
         self.mean: F32 | None = None
+        # T-CROP: the row of a node in `raw.sem_vectors`, -1 when it has none (all -1 while the option is off)
+        self.sem_row = np.full(self.n, -1, dtype=np.int64)
+        for row, cid in enumerate(raw.sem_ids):
+            self.sem_row[node_of[cid]] = row
 
     def apply_mean(self, mean: F64, block_rows: int) -> None:
         """Centre on `mean` (float64, from the committed centering table); descriptors that vanish are degenerate."""
@@ -225,6 +299,28 @@ class Corpus:
 
     def status_name(self, node: int) -> str:
         return _STATUS[int(self.status[node])]
+
+    @property
+    def has_semantic(self) -> bool:
+        return self.raw.sem_vectors is not None
+
+    def semantic_cosine(self, a: I64, b: I64, chunk: int) -> F32:
+        """Cosine of the stored main-model embeddings of each pair (float32, no centering); NaN when either side has no
+        embedding. The vectors are stored L2-normalised in float16, so the norm is taken again in float32."""
+        out = np.full(len(a), np.nan, dtype=np.float32)
+        vectors = self.raw.sem_vectors
+        if vectors is None:
+            return out
+        ok = (self.sem_row[a] >= 0) & (self.sem_row[b] >= 0)
+        where = np.flatnonzero(ok)
+        for lo in range(0, len(where), chunk):
+            idx = where[lo : lo + chunk]
+            va = vectors[self.sem_row[a[idx]]].astype(np.float32)
+            vb = vectors[self.sem_row[b[idx]]].astype(np.float32)
+            norm = np.linalg.norm(va, axis=1) * np.linalg.norm(vb, axis=1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                out[idx] = np.where(norm > 0, (va * vb).sum(axis=1) / norm, np.nan)
+        return out
 
     def centered(self, nodes: I64) -> F32:
         """Centred, re-normalised float32 descriptors of `nodes` (all must have a descriptor)."""

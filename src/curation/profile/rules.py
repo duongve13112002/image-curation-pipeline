@@ -520,6 +520,20 @@ def _band(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         _err(ctx, "cross", f"{key}.sscd_cosine_min", f"{cos} is tighter than dedup.near_dup ({cos_n})")
 
 
+@rule(
+    "crop_copies_band_bounds",
+    "dedup.crop_copies.band.sscd_cosine_min lies inside the search envelope dedup.near_dup.start and is not tighter than dedup.near_dup",
+)
+def _crop_band(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    cos = g(v, "dedup.crop_copies.band.sscd_cosine_min")
+    cos0, cos_n = g(v, "dedup.near_dup.start.sscd_cosine_min"), g(v, "dedup.near_dup.sscd_cosine_min")
+    key = "dedup.crop_copies.band.sscd_cosine_min"
+    if isinstance(cos, (int, float)) and isinstance(cos0, (int, float)) and cos < cos0:
+        _err(ctx, "cross", key, f"{cos} is below the search envelope ({cos0})")
+    if isinstance(cos, (int, float)) and isinstance(cos_n, (int, float)) and cos > cos_n:
+        _err(ctx, "cross", key, f"{cos} is tighter than dedup.near_dup.sscd_cosine_min ({cos_n})")
+
+
 # protocol-bound: the machine-readable record the fit mode writes beside its evidence report (src/curation/fit/evidence.py)
 FIT_RECORD = "fit_result.json"
 # protocol-bound: a bounded parser limit for that record (it holds a few dozen values and counts)

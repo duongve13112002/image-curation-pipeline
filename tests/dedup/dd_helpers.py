@@ -47,6 +47,8 @@ def dd_values(root: Path, **overrides: Any) -> dict[str, Any]:
         # the profile shape (S5 reads it, S4 does not): a band of the two signals and the action of the flag
         "possible_dup_band": {"phash_hamming_max": 8, "sscd_cosine_min": 0.8},
         "possible_dup_action": "flag",
+        # T-CROP: off, with a real band (inside the test envelope 0.8 and under near_dup 0.95)
+        "crop_copies": {"enabled": False, "band": {"sscd_cosine_min": 0.85, "semantic_cosine_min": 0.5}},
         "max_cluster_size": 10,
         "medoid_cosine_min": 0.5,
         "representative_order": ["resolution"],
@@ -108,7 +110,8 @@ class MemoryInputs:
 
     def load(self, max_vector_bytes: int) -> RawInputs:
         self.loads += 1
-        if self.raw.vectors.nbytes > max_vector_bytes:
+        sem = self.raw.sem_vectors.nbytes if self.raw.sem_vectors is not None else 0
+        if self.raw.vectors.nbytes + sem > max_vector_bytes:
             from curation.dedup import DedupInputError
 
             raise DedupInputError("the descriptor matrix exceeds dedup.candidate_search.max_resident_gb")
@@ -117,14 +120,22 @@ class MemoryInputs:
 
 def make_raw(
     items: Sequence[tuple[str, np.ndarray, np.ndarray | None, int]],
+    sem: dict[str, np.ndarray] | None = None,
 ) -> RawInputs:
-    """`items`: (content id, 18-byte code, descriptor or None, number of occurrences)."""
+    """`items`: (content id, 18-byte code, descriptor or None, number of occurrences). `sem` (T-CROP): the main-model
+    embedding of the content ids that have one (a TEST DOUBLE of the `embedding.parquet` rows); None: the option is off."""
     ids = [i[0] for i in items]
     with_vec = [i for i in items if i[2] is not None]
     vectors: F16 = (
         np.stack([i[2] for i in with_vec if i[2] is not None]).astype(np.float16)
         if with_vec
         else np.zeros((0, DIM), dtype=np.float16)
+    )
+    sem_ids = [cid for cid in ids if sem is not None and cid in sem]
+    sem_vectors = (
+        np.stack([sem[cid] for cid in sem_ids]).astype(np.float16)
+        if sem is not None and sem_ids
+        else (np.zeros((0, DIM), dtype=np.float16) if sem is not None else None)
     )
     return RawInputs(
         content_ids=ids,
@@ -138,6 +149,9 @@ def make_raw(
         vectors=vectors,
         model_id="repo/sscd-disc-mixup@rev-a:0000000000000000",
         notes={"descriptor_spread": 0.0},
+        sem_ids=sem_ids,
+        sem_vectors=sem_vectors,
+        sem_model_id="repo/siglip2@rev-a:0000000000000000" if sem is not None else None,
     )
 
 
