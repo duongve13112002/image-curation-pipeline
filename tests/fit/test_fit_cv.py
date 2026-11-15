@@ -110,13 +110,17 @@ def test_a_fold_without_counts_fails_and_a_run_of_empty_folds_confirms_nothing(
     assert run_plan(monkeypatch, {NAMES[1]: empty}, 1)[NAMES[1]].status == UNCONFIRMED
 
 
-def test_absent_needs_a_confirmed_present_and_the_calibrator_needs_its_folds(
+def test_absent_does_not_wait_for_a_confirmed_present_and_the_calibrator_needs_its_folds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # T-ABSPOP: the absent cut is capped by the own-population present cut computed in the same fit, so an unconfirmed
+    # `present` (sentinel stays) no longer blocks it; the folds' own confirmation still decides
     plan: Plan = {NAMES[1]: [(F, 20, 50)] * 3, NAMES[2]: [(C, 48, 50)] * 3}
     got = run_plan(monkeypatch, plan, 2)
-    assert got[NAMES[1]].status == UNCONFIRMED
-    assert got[NAMES[2]].status == NOT_RUN and "not confirmed" in got[NAMES[2]].reason
+    assert got[NAMES[1]].status == UNCONFIRMED and not got[NAMES[1]].values
+    assert got[NAMES[2]].status == FITTED and "router.absent_p_max" in got[NAMES[2]].values
+    failing: Plan = {NAMES[1]: [(F, 20, 50)] * 3, NAMES[2]: [(F, 20, 50)] * 3}
+    assert run_plan(monkeypatch, failing, 2)[NAMES[2]].status == UNCONFIRMED
     bad_cal = run_plan(monkeypatch, {NAMES[0]: [(C, None, None), (F, None, None), (F, None, None)]}, 2)
     assert (
         bad_cal[NAMES[0]].status == NOT_RUN

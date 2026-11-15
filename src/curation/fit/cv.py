@@ -47,7 +47,6 @@ from .router import (
     role_notes,
 )
 from .settings import CONFIRM_RULES
-from .soft import cut_curve, loosest_cut
 
 OUT_OF_FOLD = "out_of_fold"  # protocol-bound: the `Metric.split` word of a pooled out-of-fold count
 CONFIRMED, FAILED, NOT_FITTED = (
@@ -158,14 +157,8 @@ def _fold_run(
             what="router_present",
         )
         out[NAMES[1]] = _outcome(NAMES[1], f, present)
-        chosen = loosest_cut(cut_curve(_points(c_rows, p, DEV)), s.precision_target)
-        # the absent limit is capped below this fold's own present cut, whether or not the held-out fold confirmed it
-        stand_in = (
-            not_run(NAMES[1], "no training cut reaches the precision target")
-            if chosen is None
-            else FitResult(NAMES[1], FITTED, "stand-in", values={"router.present_p_min": chosen.cut})
-        )
-        out[NAMES[2]] = _outcome(NAMES[2], f, _absent(s, c_rows, p, stand_in))
+        # T-ABSPOP: `_absent` caps its limit with the own-population training cut itself, so it needs no confirmed present
+        out[NAMES[2]] = _outcome(NAMES[2], f, _absent(s, c_rows, p, present))
         out[NAMES[3]] = _outcome(NAMES[3], f, _candidate(s, c_rows, p))
     if k_fit is None:
         out[NAMES[4]] = Outcome(NAMES[4], f, NOT_FITTED, reason=k_why)
@@ -360,7 +353,6 @@ def fit_router_folds(
         ),
         tables=tables,
     )
-    present_ok = False
     cuts: list[FitResult] = []
     for name, goal, what in (
         (NAMES[1], s.precision_target, "router_present_precision"),
@@ -375,15 +367,6 @@ def fit_router_folds(
         pooled = {"k": total_k, "n": total_n, "confirmed": pooled_ok, "folds_without_counts": k - len(got)}
         extra: dict[str, Any] = {"counts": {"folds": block(name, pooled)}}
         base = shipped[name]
-        if name == NAMES[2] and not present_ok:
-            cuts.append(
-                not_run(
-                    name,
-                    f"{NAMES[1]} is not confirmed: {NAMES[2]} is capped below it, so it needs it",
-                    **extra,
-                )
-            )
-            continue
         if base.status == NOT_RUN:
             cuts.append(replace(base, **extra))
             continue
@@ -415,7 +398,6 @@ def fit_router_folds(
             cuts.append(
                 replace(base, reason=f"cut fitted on all pooled rows; {say}", values=base.values, **common)
             )
-            present_ok = present_ok or name == NAMES[1]
         else:
             cuts.append(
                 replace(

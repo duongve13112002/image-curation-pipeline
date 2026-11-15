@@ -80,7 +80,8 @@ RULE_REVISIONS: dict[str, int] = {
     # T-022b: one shard per stage family, because the limits are probabilities of the calibrator fitted in the same shard
     # router 2 = T-KWLEAK: own-folder wrong-folder rows, the keyword cut on the S6 population, the no_own_population_negatives refusal
     # router 3 = T-REFITFIX: the keyword head is trained, calibrated and gated on the own-concept keywords only
-    "router": 3,
+    # router 4 = T-ABSPOP: absent_p_max and its joint check are cut on the own pairs, capped by the own-population present cut
+    "router": 4,
     "vlm": 1,
 }
 RESULTS_FILE = "results.json"

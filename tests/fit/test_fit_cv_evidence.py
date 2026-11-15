@@ -122,8 +122,12 @@ def test_default_router_report_bytes_match_prechange_evidence(project: Path) -> 
         "curve_router.present.parquet": "b1e9dcd96371d4d10145e4af36f8adae2b730803a28e57caf3a2c06974a02716",
         # re-pinned by T-REFITFIX: the report gains `counts.keyword.cross_rows_not_fitted` and the own-population note;
         # every table file is byte-equal to before (this world holds no cross row)
-        "fit_evidence.md": "c33021dc244de4398ed92bb017bd7e6483a1adbd2e3c632a1599aeb8baa42aaf",
-        "fit_result.json": "683de90fcc48aeec176d3d9c0c60a374a50f1da9d43282e9b6d258fc96eda367",
+        # re-pinned by T-ABSPOP: in this world `present` is unconfirmed, so `router.absent` was `not_run` ("present_p_min is
+        # not fitted"); it is fitted on the own pairs now, so the report gains its result and `curve_router.absent.parquet`;
+        # the other six files are byte-equal to before
+        "curve_router.absent.parquet": "a63fdb0be477501804d1304538b8ca3861403e2fbe5328b61c28b451630a182a",
+        "fit_evidence.md": "2058c956d21d28f477c6701d100ae403f0b2e8016c490b82e6c353c059f0c7ab",
+        "fit_result.json": "a8336d7b0276bb9fcab6ef97779f8df2ff5280fb5fa1d3231c9fad25643d2248",
         "reliability_router_concept_test.parquet": "5642eff09ebea2082a6363a1281e766ed5e9afb32fe6d5a030f6231de17e820c",
         "reliability_router_keyword_test.parquet": "d2e04a81e92330588f53b68e479d975c2b1b0b6b059492e061afeb44b67d3e96",
     }
