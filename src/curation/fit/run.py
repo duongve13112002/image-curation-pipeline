@@ -11,14 +11,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from curation.ground_truth.benchmarks import read_benchmark_labels
 from curation.ground_truth.build import listed_key
 from curation.ground_truth.concept_review import read_concept_labels
+from curation.ground_truth.hooks import load_defect_rows
 from curation.ground_truth.keyword_agent_labels import read_keyword_labels
 from curation.ground_truth.silver import read_silver
 from curation.ground_truth.silver_agent_labels import read_agent_labels
@@ -34,13 +36,15 @@ from .errors import FitConfigError, FitError
 from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
 from .health import fit_health
 from .inputs import FitInputs, load_inputs
+from .label_sources import DEFECTS, LabelSources
 from .overlay import check_overlay, write_overlay
 from .result import FitResult, not_run
 from .router import fit_router
 from .settings import FitSettings
-from .soft import fit_blur, fit_compression, fit_nsfw_level_map, fit_nsfw_nudenet, fit_watermark
-from .soft_inputs import load_soft_inputs
+from .soft import SoftData, fit_blur, fit_compression, fit_nsfw_level_map, fit_nsfw_nudenet, fit_watermark
+from .soft_inputs import load_defect_inputs, load_soft_inputs
 from .soft_settings import SoftSettings
+from .soft_sources import fit_with_sources
 from .technical import fit_technical
 from .vlm import fit_vlm
 
@@ -127,6 +131,16 @@ def _experiment(
     return results, False
 
 
+def _source_fit(
+    defect: str,
+    ss: SoftSettings,
+    ls: LabelSources,
+    by_source: Mapping[str, SoftData],
+    info: Mapping[str, Any],
+) -> Callable[[], list[FitResult]]:
+    return lambda: [fit_with_sources(defect, ss, ls, by_source, info)]
+
+
 def run_experiments(
     store: Storage,
     settings: FitSettings,
@@ -136,6 +150,7 @@ def run_experiments(
     cal_settings: CalSettings | None = None,
     cv_settings: CvSettings | None = None,
     router_only: bool = False,
+    label_settings: LabelSources | None = None,
 ) -> tuple[list[FitResult], list[str]]:
     """Run (or resume) the experiments; results come back in the order technical, health, dedup and, when the inputs
     carry silver data, blur, compression, watermark, the NSFW label map and the NudeNet cuts (T-022a piece 2), then the
@@ -189,9 +204,42 @@ def run_experiments(
                     lambda: fit_vlm(cs, vrows, roles, info),
                 )
             )
-    if (inputs.soft is None) != (soft_settings is None):
+    if (inputs.soft is None and inputs.defect is None) != (soft_settings is None):
         raise FitError("the silver data and the soft settings are given together or not at all")
-    if inputs.soft is not None and soft_settings is not None:
+    if (inputs.defect is None) != (label_settings is None):
+        raise FitError("the labelled-source data and fit.label_sources are given together or not at all")
+    if label_settings is not None and inputs.defect is not None and soft_settings is not None:
+        # T-SYNTH: the blur, compression and watermark fits read the listed label classes; the NSFW fits stay silver-only
+        ls, ss = label_settings, soft_settings
+        by_source: dict[str, SoftData] = dict(inputs.defect)
+        if inputs.soft is not None:
+            by_source["silver"] = inputs.soft
+        available = [
+            s for s in ls.sources if s in by_source
+        ]  # a listed class with no labels in this run is skipped
+        source_digest: dict[str, Any] = {
+            name: [asdict(i) for i in by_source[name].images] for name in available
+        }
+        if "silver" in available:
+            source_digest["silver_run"] = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
+        sources_digest: dict[str, Any] = {"sources": source_digest, "label_sources": ls.view()}
+        soft_jobs = [(d, sources_digest, _source_fit(d, ss, ls, by_source, info)) for d in DEFECTS]
+        if inputs.soft is not None:
+            silver = inputs.soft
+            silver_id = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
+            nsfw_digest: dict[str, Any] = {
+                "images": [asdict(i) for i in silver.images],
+                "nsfw_labels": silver.nsfw_labels,
+                "silver": silver_id,
+            }
+            soft_jobs.append(
+                (
+                    "nsfw",
+                    nsfw_digest,
+                    lambda: [fit_nsfw_level_map(ss, silver, info), fit_nsfw_nudenet(ss, silver, info)],
+                )
+            )
+    elif inputs.soft is not None and soft_settings is not None:
         soft, ss = inputs.soft, soft_settings
         silver_id = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
         if "agent_labels" in info["silver"]:  # the explicit join of T-022c: which judges and which import
@@ -237,7 +285,16 @@ def run_experiments(
     resumed: list[str] = []
     views: dict[str, Mapping[str, Any]] = {name: settings.view() for name, _, _ in jobs}
     if soft_settings is not None:
-        views.update({f"soft.{name}": soft_settings.view() for name, _, _ in soft_jobs})
+        views.update(
+            {
+                f"soft.{name}": (
+                    {**soft_settings.view(), "label_sources": label_settings.view()}
+                    if label_settings is not None and name in DEFECTS
+                    else soft_settings.view()
+                )
+                for name, _, _ in soft_jobs
+            }
+        )
     if cal_settings is not None:
         views.update({name: {**cal_settings.view(), **cv.view()} for name, _, _ in cal_jobs})
     all_jobs = [*jobs, *((f"soft.{n}", d, c) for n, d, c in soft_jobs), *cal_jobs]
@@ -278,6 +335,7 @@ def run_fit(
     keyword_labels: str | None = None,
     concept_labels: str | None = None,
     router_only: bool = False,
+    benchmark_sources: Sequence[str] = (),
 ) -> RunReport:
     if concept_labels is not None and not router:
         raise FitError("--concept-labels needs --router")
@@ -326,6 +384,34 @@ def run_fit(
             else:
                 inputs.info[key] = value
     soft_settings: SoftSettings | None = None
+    label_settings = settings.label_sources
+    if label_settings is None and benchmark_sources:
+        raise FitError("--benchmark-source needs the profile block fit.label_sources")
+    if label_settings is not None:
+        if benchmark_sources and "benchmark" not in label_settings.sources:
+            raise FitError("--benchmark-source is given but fit.label_sources does not list `benchmark`")
+        by_class: dict[str, list[Any]] = {}
+        if "synthetic" in label_settings.sources:
+            synthetic = [
+                row
+                for sid in scenario_ids
+                if inputs.info["scenarios"].get(sid) == "defect_positives"
+                for row in load_defect_rows(store, sid)
+            ]
+            if synthetic:
+                by_class["synthetic"] = synthetic
+        if "benchmark" in label_settings.sources and benchmark_sources:
+            by_class["benchmark"] = [
+                row for sid in benchmark_sources for row in read_benchmark_labels(store, sid)
+            ]
+        if by_class:
+            inputs.defect, defect_info = load_defect_inputs(store, config, by_class, label_settings.sources)
+            inputs.info["label_sources"] = defect_info
+            soft_settings = SoftSettings.from_config(config)
+        elif silver_run is not None:
+            inputs.defect = {}  # the silver labels are the only class of this run
+        else:
+            label_settings = None  # nothing labelled to read: the gold fits only, as without the block
     if silver_agent_labels and silver_run is None:
         raise FitError(
             "--silver-agent-labels joins the agent labels of a silver run: name it with --silver-run"
@@ -343,8 +429,15 @@ def run_fit(
         extra["cv_settings"] = cv
     if router_only:
         extra["router_only"] = True
+    if label_settings is not None:  # T-SYNTH: passed only when the profile has the block
+        extra["label_settings"] = label_settings
     results, resumed = run_experiments(
-        store, settings, inputs, soft_settings, cal_settings=cal_settings, **extra
+        store,
+        settings,
+        inputs,
+        soft_settings,
+        cal_settings=cal_settings,
+        **extra,
     )
     evidence = report_dir(project_root, settings.evidence_root, run_id)
     bulk = report_dir(project_root, settings.report_root, run_id)

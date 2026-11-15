@@ -153,6 +153,9 @@ READY_VALUES: dict[str, Any] = {
     "review.cross_family_check_fraction": 0.1,
     "ground_truth.min_items_per_class": 5,
     "fit.min_folders_per_class": 3,  # T-022a
+    "fit.label_sources.assumed_prevalence.blur": 0.1,  # T-SYNTH
+    "fit.label_sources.assumed_prevalence.compression": 0.1,
+    "fit.label_sources.assumed_prevalence.watermark": 0.1,
     # T-022a piece 2: test values, never a recommendation
     "fit.precision_min.blur": 0.9,
     "fit.precision_min.compression": 0.9,

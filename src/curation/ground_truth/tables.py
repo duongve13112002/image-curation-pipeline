@@ -70,6 +70,27 @@ FILES_SCHEMA = pa.schema(
 )
 
 
+# `labels_defect` (T-SYNTH, decision 221): labels of blur, compression and watermark that come from provenance (a
+# synthetic transform, or a benchmark's own classes); never gold, never silver (R-007). One row per (file, field).
+DEFECT_SCHEMA = pa.schema(
+    [
+        pa.field("occurrence_id", OCCURRENCE, nullable=False),
+        pa.field("scenario_id", _STR, nullable=False),
+        pa.field("field", _STR, nullable=False),
+        pa.field("level", _STR, nullable=False),
+        pa.field("label_source", _STR, nullable=False),
+        pa.field("strength", _STR),  # canonical JSON of the op and its parameters; null for a negative
+        pa.field(
+            "provenance", _STR, nullable=False
+        ),  # JSON: op, parameters, seed, library, source occurrence
+        pa.field("source_occurrence_id", OCCURRENCE, nullable=False),
+        pa.field("split", _STR, nullable=False),
+        pa.field("split_group", _STR, nullable=False),
+        pa.field("seed", pa.int64(), nullable=False),
+    ]
+)
+
+
 def make_table(rows: list[dict[str, Any]], schema: pa.Schema) -> Any:
     """A table with exactly this schema; a missing column, a wrong type or a null in a required column raises."""
     return pa.Table.from_pylist(rows, schema=schema)

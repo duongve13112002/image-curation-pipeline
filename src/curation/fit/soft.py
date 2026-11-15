@@ -32,6 +32,9 @@ WATERMARK_LEVELS = (
     ("watermark_medium", "medium_min", 2),
     ("watermark_obvious", "obvious_min", 3),
 )
+STRENGTH_SUFFIX = (
+    ".strength"  # protocol-bound: `labels["<field>.strength"]` holds the op JSON of a constructed positive
+)
 NSFW_FIELD = "nsfw_level"
 EXPLICIT = "nsfw_explicit"  # protocol-bound: flag names of contracts/README.md#enums
 SUGGESTIVE = "nsfw_suggestive"

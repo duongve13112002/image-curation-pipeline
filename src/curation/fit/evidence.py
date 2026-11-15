@@ -128,6 +128,7 @@ def render_markdown(
     bulk: str,
 ) -> str:
     silver = info.get("silver")
+    labelled = info.get("label_sources")  # T-SYNTH: present only when the profile has `fit.label_sources`
     out: list[str] = [
         f"# Fit evidence, run {run_id}",
         "",
@@ -135,6 +136,9 @@ def render_markdown(
             "Gold fits and silver-label fits (no model call in this run); fitted on `dev`, confirmed on `test`; origin "
             "`dev`: values serve dev runs only (decisions 55, 61, 71)."
             if isinstance(silver, Mapping)
+            else "Gold fits and fits on labels from provenance (no teacher, no model call); fitted on `dev`, confirmed on "
+            "`test`; origin `dev`: values serve dev runs only (decisions 55, 61, 71, 221)."
+            if isinstance(labelled, Mapping)
             else "Fits on gold only (no silver labels, no model call); fitted on `dev`, confirmed on `test`; origin `dev`: "
             "values serve dev runs only (decisions 55, 61, 71)."
         ),
@@ -168,6 +172,24 @@ def render_markdown(
                 f"{json.dumps(agent.get('excluded', {}), sort_keys=True)}; judges "
                 f"{json.dumps(agent.get('judges', []), sort_keys=True, ensure_ascii=False)}"
             )
+    if isinstance(labelled, Mapping):  # T-SYNTH (decision 221): label classes are never mixed
+        out.append(
+            "- Labelled sources (labels come from provenance: a builder transform or a benchmark's own classes; a "
+            "separate class from gold and silver, R-007):"
+        )
+        for name in sorted(k for k, v in labelled.items() if isinstance(v, Mapping) and "rows" in v):
+            body = labelled[name]
+            out.append(
+                f"  - `{name}`: {body.get('rows')} label rows of sources {body.get('sources')}, levels "
+                f"{json.dumps(body.get('levels', {}), sort_keys=True)}, join counts "
+                f"{json.dumps(body.get('join', {}), sort_keys=True)}, label digest `{body.get('label_digest')}`"
+            )
+        out.append(
+            "  - Caveats: a constructed label set has a positive rate set by its construction (F3), so precision and "
+            "shares are also re-weighted to `fit.label_sources.assumed_prevalence`; synthetic positives may not match "
+            "the crawl distribution; benchmark images differ from the crawl; per-source counts and test-split precision "
+            "are in each fit's `label_sources` counts"
+        )
     kw = info.get("keyword_labels")
     if isinstance(
         kw, Mapping

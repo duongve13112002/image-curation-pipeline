@@ -38,8 +38,8 @@ from .plan import GOLD_SOURCE_ID, KEEP, TASK_CONCEPT, Ctx, Plan
 from .rng import Stream, derive_seed, digest_hex
 from .scenarios import SCENARIO_FUNCS, units_of
 from .split import PinError, assign_split
-from .tables import FILES_SCHEMA, LABELS_SCHEMA, SCENARIOS_SCHEMA, make_table
-from .transforms import validate_format, validate_resample
+from .tables import DEFECT_SCHEMA, FILES_SCHEMA, LABELS_SCHEMA, SCENARIOS_SCHEMA, make_table
+from .transforms import validate_format, validate_resample, validate_watermark_font
 
 STAGE = "ground_truth"  # protocol-bound: the stage name in storage keys and state files
 CRAWL_PREFIX = "crawl-"  # protocol-bound: crawl directory name before the attempt id
@@ -49,6 +49,8 @@ SCENARIOS_FILE, LABELS_FILE, FILES_FILE, REPORT_FILE = (
     "crawl_files.parquet",
     "report.json",
 )
+DEFECT_FILE = "labels_defect.parquet"  # protocol-bound: written only by `defect_positives` (T-SYNTH)
+LABEL_SOURCE_SYNTHETIC = "synthetic"  # protocol-bound: `labels_defect.label_source`
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,13 @@ def preflight(settings: GroundTruthSettings, store: Storage, project_root: Path)
                     validate_format(t.params["format"])
                 elif t.op == "resize":
                     validate_resample(t.params["resample"])
+    defect = settings.scenarios.get("defect_positives")
+    if defect is not None and defect.enabled:
+        for d in defect.params["defects"]:
+            if d.op == "reencode":
+                validate_format(d.params["format"])
+            elif d.op == "watermark":
+                validate_watermark_font()
     if settings.scenarios["csv_mapping"].enabled and not settings.folder_mode.csv_name_column_enabled:
         raise BuildError("csv_mapping needs input.folder_mode.concept_csv.name_column_enabled to be true")
     return gold_root, prefix
@@ -311,6 +320,37 @@ def _label_rows(
     return labels, files
 
 
+def _defect_rows(scenario_id: str, seed: int, plan: Plan) -> list[dict[str, Any]]:
+    """`labels_defect` rows: one per (file, field), from the provenance the plan carries."""
+    rows: list[dict[str, Any]] = []
+    for entry in plan.entries:
+        for d in entry.defects:
+            rows.append(
+                {
+                    "occurrence_id": {"source_id": scenario_id, "relative_path": entry.dest},
+                    "scenario_id": scenario_id,
+                    "field": d.field,
+                    "level": d.level,
+                    "label_source": LABEL_SOURCE_SYNTHETIC,
+                    "strength": d.strength,
+                    "provenance": json.dumps(
+                        {**d.provenance, "seed": seed}, ensure_ascii=False, sort_keys=True
+                    ),
+                    "source_occurrence_id": {"source_id": GOLD_SOURCE_ID, "relative_path": d.source_rel},
+                    "split": d.side,
+                    "split_group": d.split_group,
+                    "seed": seed,
+                }
+            )
+    rows.sort(key=lambda r: (r["occurrence_id"]["relative_path"], r["field"]))
+    return rows
+
+
+def _defect_report(rows: list[dict[str, Any]]) -> dict[str, int]:
+    counts: Counter[str] = Counter(f"{r['split']}/{r['field']}/{r['level']}" for r in rows)
+    return dict(sorted(counts.items()))
+
+
 def build_instance(
     settings: GroundTruthSettings,
     store: Storage,
@@ -347,6 +387,7 @@ def build_instance(
                 "the gold folders changed while the build was running; nothing is committed"
             )
         labels, files = _label_rows(settings, scenario_id, seed, plan, realised)
+        defect_rows = _defect_rows(scenario_id, seed, plan)
         report = {
             "kind": kind,
             "instance_index": index,
@@ -362,6 +403,8 @@ def build_instance(
             },
             **_class_report(labels, settings.min_items_per_class),
         }
+        if defect_rows:
+            report["defect_class_sizes"] = _defect_report(defect_rows)
         scenarios_row = {
             "scenario_id": scenario_id,
             "kind": kind,
@@ -372,13 +415,16 @@ def build_instance(
             "steps": json.dumps(plan.ops, ensure_ascii=False, sort_keys=True),
             "materialise": settings.materialise,
             "root": crawl,
-            "n_rows": len(labels),
+            "n_rows": len(labels)
+            + len(defect_rows),  # `labels_gt` rows, or `labels_defect` rows for defect_positives
             "skipped_reason": plan.skipped_reason,
         }
         with store.shard_writer(STAGE, shard, stage_hash, gold.fingerprint) as writer:
             writer.write_parquet(LABELS_FILE, make_table(labels, LABELS_SCHEMA))
             writer.write_parquet(FILES_FILE, make_table(files, FILES_SCHEMA))
             writer.write_parquet(SCENARIOS_FILE, make_table([scenarios_row], SCENARIOS_SCHEMA))
+            if defect_rows:
+                writer.write_parquet(DEFECT_FILE, make_table(defect_rows, DEFECT_SCHEMA))
             writer.write_bytes(
                 REPORT_FILE, json.dumps(report, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
             )
@@ -388,7 +434,9 @@ def build_instance(
         raise
     sweep_crawls(store, prefix, scenario_id, crawl)
     status = "skipped" if plan.skipped_reason else "built"
-    return ScenarioResult(scenario_id, kind, index, status, len(labels), crawl, plan.skipped_reason)
+    return ScenarioResult(
+        scenario_id, kind, index, status, len(labels) + len(defect_rows), crawl, plan.skipped_reason
+    )
 
 
 def build_context(settings: GroundTruthSettings, gold: GoldSet, project_root: Path | None = None) -> Ctx:

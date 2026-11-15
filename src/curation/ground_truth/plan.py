@@ -47,6 +47,19 @@ class Row:
 
 
 @dataclass
+class DefectLabel:
+    """One `labels_defect` row of a crawl file (T-SYNTH): the level of one field, known from how the file was made."""
+
+    field: str  # blur | compression | watermark
+    level: str  # `none`, or the level the profile gave the defect entry
+    strength: str | None  # canonical JSON of the op and its parameters; None for a negative
+    provenance: dict[str, Any]
+    source_rel: str  # gold occurrence the file derives from
+    side: str
+    split_group: str
+
+
+@dataclass
 class Entry:
     dest: str  # relative path inside the crawl, forward slashes
     role: str  # image | side | orphan | concept | csv
@@ -55,6 +68,7 @@ class Entry:
         None  # bytes given by the plan (rewritten concept file, mapping CSV, transformed image)
     )
     row: Row | None = None  # None for concept files and the mapping CSV (they are never listed, S0)
+    defects: tuple[DefectLabel, ...] = ()  # `defect_positives` only; such an entry has no `labels_gt` row
 
 
 @dataclass

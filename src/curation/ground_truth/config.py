@@ -154,6 +154,120 @@ def _transforms(value: Any, path: str) -> tuple[Transform, ...]:
     return tuple(out)
 
 
+# ---- defect entries of `defect_positives` (T-SYNTH, decision 221) -----------------------------------------------
+# protocol-bound: the op's fitted field and the levels `teacher_label.v0` (fit/soft_settings.py) names for it; the
+# profile gives the level of every entry, no mapping from strength to level exists in source
+DEFECT_FIELD = {"blur": "blur", "reencode": "compression", "watermark": "watermark"}
+DEFECT_LEVELS = {
+    "blur": ("mild", "severe"),
+    "compression": ("mild", "severe"),
+    "watermark": ("slight", "medium", "obvious"),
+}
+# protocol-bound: structural anchors of `watermark.position`; `random` draws the box from the seeded stream
+WATERMARK_ANCHORS = ("center", "top_left", "top_right", "bottom_left", "bottom_right", "random")
+BLUR_KINDS = ("gaussian", "motion")
+WATERMARK_KINDS = ("text",)  # a `logo` kind waits for logo assets (T-SYNTH: no stub)
+
+
+@dataclass(frozen=True)
+class Defect:
+    """One defect of the `defect_positives` scenario: a transform, the field it labels and the profile's level."""
+
+    op: str
+    params: Mapping[str, Any]
+    level: str
+
+    @property
+    def field(self) -> str:
+        return DEFECT_FIELD[self.op]
+
+
+def v_positive(value: Any, path: str) -> float:
+    num = _number(value, path)
+    if num <= 0:
+        raise _bad(path, f"must be > 0, got {value!r}")
+    return num
+
+
+def v_finite(value: Any, path: str) -> float:
+    return _number(value, path)
+
+
+def v_texts(value: Any, path: str) -> list[str]:
+    if not isinstance(value, list) or not value or not all(isinstance(t, str) and t for t in value):
+        raise _bad(path, "must be a non-empty list of non-empty strings")
+    return list(value)
+
+
+def v_color(value: Any, path: str) -> list[int]:
+    if (
+        not isinstance(value, list)
+        or len(value) != 3
+        or not all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in value)
+    ):
+        raise _bad(path, f"must be three integers 0 to 255 (red, green, blue), got {value!r}")
+    return list(value)
+
+
+def _defects(value: Any, path: str) -> tuple[Defect, ...]:
+    if not isinstance(value, list) or not value:
+        raise _bad(path, "must be a non-empty list")
+    out: list[Defect] = []
+    for i, item in enumerate(value):
+        p = f"{path}[{i}]"
+        if not isinstance(item, Mapping) or "op" not in item:
+            raise _bad(p, "must be a mapping with an 'op'")
+        op = v_enum(*DEFECT_FIELD)(item["op"], f"{p}.op")
+        params: dict[str, Any]
+        if op == "blur":
+            kind = v_enum(*BLUR_KINDS)(item.get("kind"), f"{p}.kind")
+            if kind == "gaussian":
+                block = only_keys(item, p, ("op", "kind", "level", "radius"))
+                params = {"kind": kind, "radius": v_positive(block["radius"], f"{p}.radius")}
+            else:
+                block = only_keys(item, p, ("op", "kind", "level", "length_px", "angle_degrees"))
+                params = {
+                    "kind": kind,
+                    "length_px": v_int(2)(block["length_px"], f"{p}.length_px"),
+                    "angle_degrees": v_finite(block["angle_degrees"], f"{p}.angle_degrees"),
+                }
+        elif op == "reencode":
+            block = only_keys(item, p, ("op", "level", "format", "quality"))
+            quality = v_int(1)(block["quality"], f"{p}.quality")
+            if quality > 100:
+                raise _bad(f"{p}.quality", f"must be 1 to 100, got {quality}")
+            params = {"format": v_text(block["format"], f"{p}.format"), "quality": quality}
+        else:
+            kind = v_enum(*WATERMARK_KINDS)(item.get("kind"), f"{p}.kind")
+            block = only_keys(
+                item,
+                p,
+                (
+                    "op",
+                    "kind",
+                    "level",
+                    "texts",
+                    "font_size_fraction",
+                    "opacity",
+                    "position",
+                    "rotation_degrees",
+                    "color",
+                ),
+            )
+            params = {
+                "kind": kind,
+                "texts": v_texts(block["texts"], f"{p}.texts"),
+                "font_size_fraction": v_fraction_open(block["font_size_fraction"], f"{p}.font_size_fraction"),
+                "opacity": v_fraction_closed(block["opacity"], f"{p}.opacity"),
+                "position": v_enum(*WATERMARK_ANCHORS)(block["position"], f"{p}.position"),
+                "rotation_degrees": v_finite(block["rotation_degrees"], f"{p}.rotation_degrees"),
+                "color": v_color(block["color"], f"{p}.color"),
+            }
+        level = v_enum(*DEFECT_LEVELS[DEFECT_FIELD[op]])(block["level"], f"{p}.level")
+        out.append(Defect(op, params, level))
+    return tuple(out)
+
+
 CHAIN_STEPS = ("merged_folders", "wrong_folder", "split_folder", "near_duplicates", "free_style_mix")
 
 
@@ -183,6 +297,8 @@ SCENARIO_PARAMS: dict[str, dict[str, Callable[[Any, str], Any]]] = {
     "composite_receives_single": {"images_moved_fraction": v_fraction_closed},
     "composite_split_by_keyword": {},
     "shared_keyword_folders": {},
+    # T-SYNTH (decision 221): labelled defect copies; `images_fraction` of the exact gold images, one copy per entry
+    "defect_positives": {"images_fraction": v_fraction_closed, "defects": _defects},
     # decision 86: one simulated crawl built by chaining the listed steps on one working copy; the parameter
     # names are those of the single scenarios, `steps` says which run and in which order
     "composed_crawl": {
@@ -197,6 +313,9 @@ SCENARIO_PARAMS: dict[str, dict[str, Callable[[Any, str], Any]]] = {
     },
 }
 SCENARIO_KINDS = tuple(SCENARIO_PARAMS)
+# a profile written before T-SYNTH has no block for these; absent means the scenario is not built (nothing else
+# about the profile changes), so earlier profiles, stage hashes and config hashes stay as they were
+OPTIONAL_SCENARIOS = ("defect_positives",)
 
 
 @dataclass(frozen=True)
@@ -326,7 +445,8 @@ class GroundTruthSettings:
         # `silver` (T-022a piece 2) belongs to the silver-label step, which validates it itself (`silver.py`); the
         # builder neither reads nor hashes it, so editing it never rebuilds a scenario or changes a `config_hash`
         # `keyword_judging` (T-022d) likewise belongs to the keyword-judging step (`keyword_review.py`)
-        block = {k: v for k, v in block.items() if k not in ("silver", "keyword_judging")}
+        # `benchmarks` (T-SYNTH) belongs to `benchmark-import` (`benchmarks.py`), the same way
+        block = {k: v for k, v in block.items() if k not in ("silver", "keyword_judging", "benchmarks")}
         only_keys(block, p, top)
         gold = only_keys(block["gold_source"], f"{p}.gold_source", ("root", "layout", "exclude"))
         exclude = gold["exclude"]
@@ -340,7 +460,7 @@ class GroundTruthSettings:
             if name not in SCENARIO_PARAMS:
                 raise _bad(f"{p}.scenarios.{name}", f"unknown scenario name; known: {list(SCENARIO_PARAMS)}")
         for name in SCENARIO_PARAMS:
-            if name not in scen_block:
+            if name not in scen_block and name not in OPTIONAL_SCENARIOS:
                 raise _bad(f"{p}.scenarios.{name}", "missing")
         split = only_keys(block["split"], f"{p}.split", ("strategy", "dev_fraction", "pinned"))
         pinned = split["pinned"]
@@ -364,7 +484,11 @@ class GroundTruthSettings:
             output_root=v_text(out["root"], f"{p}.output.root"),
             materialise=v_enum("copies", "manifests")(out["materialise"], f"{p}.output.materialise"),
             seed=v_int(0)(block["seed"], f"{p}.seed"),
-            scenarios={n: _scenario(n, scen_block[n], f"{p}.scenarios.{n}") for n in SCENARIO_PARAMS},
+            scenarios={
+                n: _scenario(n, scen_block[n], f"{p}.scenarios.{n}")
+                for n in SCENARIO_PARAMS
+                if n in scen_block
+            },
             split_strategy=v_enum("keyword_components", "per_folder")(
                 split["strategy"], f"{p}.split.strategy"
             ),

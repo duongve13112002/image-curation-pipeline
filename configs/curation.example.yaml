@@ -638,6 +638,11 @@ fit:                                     # `fit` mode (docs/execution.md, T-022a
   # T-022d (decision 182, PM decision pending user review): when the router fit joins agent keyword labels, `keep` the keyword rows of other concepts as construction negatives (the only negatives of single-keyword folders; they model an image in the wrong folder) or `drop` them; the evidence reports own-agent and cross rows apart either way
   keyword_labels: {cross_concept_rows: keep}
   positive_levels: {blur: [severe], compression: [severe]}
+  # T-SYNTH (decision 221; PM decision pending user review): which label classes the blur, compression and watermark fits read (silver | synthetic | benchmark), which one decides each value (the others are cross-checks, never pooled; Kwentar has real camera blur, so it decides blur), and the crawl prevalence of the defect that the constructed label sets are re-weighted to (F3 of T-022). While a prevalence is a sentinel, a fit decided by a constructed set is `not_run`. Leave the block out for silver only
+  label_sources:
+    sources: [silver, synthetic, benchmark]
+    decisive: {blur: benchmark, compression: synthetic, watermark: synthetic}
+    assumed_prevalence: {blur: fit_from_pilot, compression: fit_from_pilot, watermark: fit_from_pilot}
   # what each level of the teacher's `nsfw_level` answer means as a flag, used to turn the model's labels into `filters.nsfw.level_map` (example values, user review pending)
   nsfw: {teacher_levels: {neutral: none, low: none, medium: nsfw_suggestive, high: nsfw_explicit}}
 
@@ -686,6 +691,18 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
     composite_receives_single: {enabled: true, instances: 2, images_moved_fraction: 0.2}
     composite_split_by_keyword: {enabled: true, instances: 1}
     shared_keyword_folders: {enabled: true, instances: 1}
+    # T-SYNTH (decision 221): labelled defect copies of gold images, so the blur, compression and watermark fits have positives (labels from provenance, never gold). Each entry carries its own `level`; ops: blur (kind gaussian: radius | motion: length_px, angle_degrees) | reencode (format, quality) | watermark (kind text). The strengths are example values, to be set from an experiment
+    defect_positives:
+      enabled: true
+      instances: 1
+      images_fraction: 0.2
+      defects:
+        - {op: blur, kind: gaussian, radius: 3.0, level: mild}
+        - {op: blur, kind: gaussian, radius: 8.0, level: severe}
+        - {op: blur, kind: motion, length_px: 15, angle_degrees: 30, level: severe}
+        - {op: reencode, format: jpeg, quality: 20, level: severe}
+        - {op: watermark, kind: text, texts: ["sample", "(c) studio"], font_size_fraction: 0.08, opacity: 0.25, position: random, rotation_degrees: 0, color: [255, 255, 255], level: slight}
+        - {op: watermark, kind: text, texts: ["PREVIEW"], font_size_fraction: 0.15, opacity: 0.6, position: center, rotation_degrees: 30, color: [255, 255, 255], level: obvious}
     composed_crawl:                      # decision 86: ONE shuffled, augmented copy (the T-014 pilot input); the steps run in the listed order on one working copy
       enabled: true
       instances: 1
@@ -705,3 +722,24 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
   min_items_per_class: design_required   # from the confidence-interval width the experiment needs
   keyword_judging: {max_images_per_split: null, max_images_per_folder: null}   # T-022d (decision 182, PM decision pending user review): the gold images of multi-keyword folders the agents are asked about, in the seeded order of `ground_truth.seed`; the per-folder cap applies first, then the per-split cap to dev and test apart; null = no cap (all of them: the dev gold has 114 such images)
   silver: {max_images: null, chunk_images: 16, families: {}}   # G step 3 (T-022a piece 2): max_images = how many images the teacher labels (null: every image of the scenarios named; a cloud teacher needs a cap inside its call budget, 2 calls per image); chunk_images = images per resumable shard (example value, not measured: a finished chunk is kept when a run is interrupted); families = {<model id>: <family name>}, models of one family never score each other's silver labels, {} = every model id is its own family (R-007)
+  # T-SYNTH (decision 222): downloaded benchmarks as a labelled source, imported by `python -m curation.ground_truth benchmark-import`; the folders are read only. Levels come from this profile only (neither benchmark grades severity). Kwentar: class folder -> blur level (`none` = negatives), the file-name suffix of the class (the rest of the name is the triplet, the split group) and the other fields its files are clean for. PITA: every row is watermarked, so it has positives only (a cross-check, never decisive); `max_images` caps the seeded sample written as files under data_root
+  benchmarks:
+    kwentar:
+      source_id: bench-kwentar
+      root: data/datasets/kwentar-blur/extracted/blur_dataset
+      checksums: data/datasets/kwentar-blur/extracted.sha256.json
+      dev_fraction: 0.5
+      seed: 11
+      classes:
+        sharp: {level: none, suffix: _S, clean_fields: [watermark]}
+        defocused_blurred: {level: severe, suffix: _F, clean_fields: []}
+        motion_blurred: {level: severe, suffix: _M, clean_fields: []}
+    pita:
+      source_id: bench-pita
+      root: data/datasets/pita-dea5711/default
+      manifest: data/datasets/t-dsdl-manifest.json
+      manifest_key: pita
+      level: medium
+      max_images: 2000
+      dev_fraction: 0.5
+      seed: 11

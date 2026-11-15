@@ -19,7 +19,7 @@ from curation.ground_truth.silver import SilverTables, silver_for_scorer
 from curation.ground_truth.silver_agent_labels import AgentLabels, agent_for_scorer
 
 from .errors import FitInputError
-from .soft import SoftData, SoftImage
+from .soft import STRENGTH_SUFFIX, SoftData, SoftImage
 from .soft_settings import SoftSettings
 
 Row = Mapping[str, Any]
@@ -202,15 +202,11 @@ def silver_info(tables: SilverTables, data: SoftData, agent: AgentLabels | None 
     return info
 
 
-def load_soft_inputs(
-    store: Any,
-    config: Any,
-    scenario_ids: Sequence[str],
-    tables: SilverTables,
-    settings: SoftSettings,
-    agent: AgentLabels | None = None,
-) -> tuple[SoftData, dict[str, Any]]:
-    """Read the stage tables of the scenarios, check the families, join. Returns the data and the evidence `info`."""
+def read_stage_tables(
+    store: Any, config: Any, scenario_ids: Sequence[str]
+) -> tuple[list[Row], dict[str, Row], dict[str, dict[str, tuple[float, str | None]]], dict[str, str]]:
+    """The S0 `files`, S1 `features` and S2 `scores` of the sources, through the S5 input reader (read only). Returns
+    (files, features by content id, scores by signal and content id, the model id of each signal)."""
     from curation.flags.errors import FlagsError
     from curation.flags.inputs import StorageFlagInputs
     from curation.flags.settings import FlagsSettings
@@ -249,6 +245,87 @@ def load_soft_inputs(
                     scores[signal].setdefault(row["content_id"], (float(row["value"]), row["extra"]))
     except FlagsError as exc:
         raise FitInputError(f"stage S0/S1/S2 (decode and GPU pass tables): {exc}") from exc
+    return files, features, scores, models
+
+
+def load_defect_inputs(
+    store: Any, config: Any, rows_by_source: Mapping[str, Sequence[Row]], sources: Sequence[str]
+) -> tuple[dict[str, SoftData], dict[str, Any]]:
+    """The `labels_defect` rows of each label class (`synthetic`, `benchmark`) joined to the stage tables of the sources
+    that carry them (T-SYNTH). The labels come from provenance, so there is no teacher and no family check (R-007).
+    Each class is joined on its own: they are never pooled. Returns the data by class and the evidence `info`."""
+    all_sources = sorted({r["occurrence_id"]["source_id"] for rows in rows_by_source.values() for r in rows})
+    files, features, scores, models = read_stage_tables(store, config, all_sources)
+    data: dict[str, SoftData] = {}
+    info: dict[str, Any] = {}
+    for label_source, rows in sorted(rows_by_source.items()):
+        joined = join_defect_data(rows, files, features, scores)
+        data[label_source] = joined
+        info[label_source] = {
+            "sources": sorted({r["occurrence_id"]["source_id"] for r in rows}),
+            "rows": len(rows),
+            "label_digest": defect_digest(rows),
+            "join": dict(joined.counts),
+            "levels": _level_counts(rows),
+        }
+    info["score_models"] = dict(sorted(models.items()))
+    info["listed"] = list(sources)
+    return data, info
+
+
+def join_defect_data(
+    rows: Sequence[Row],
+    files: Sequence[Row],
+    features: Mapping[str, Row],
+    scores: Mapping[str, Mapping[str, tuple[float, str | None]]],
+) -> SoftData:
+    """`labels_defect` rows as the images of one label class with their scores: the level of every field is a label,
+    and the strength of a positive travels as the label `<field>.strength` (the op and its parameters, or the benchmark
+    class). Pure; the join and its drops are those of `join_soft_data`."""
+    labels: list[Row] = []
+    for r in rows:
+        occ = r["occurrence_id"]
+        base = {"source_id": occ["source_id"], "relative_path": occ["relative_path"], "split": r["split"]}
+        labels.append({**base, "field": r["field"], "value": r["level"]})
+        if r["strength"] is not None:
+            labels.append({**base, "field": r["field"] + STRENGTH_SUFFIX, "value": r["strength"]})
+    return join_soft_data(labels, [], files, features, scores)
+
+
+def defect_digest(rows: Sequence[Row]) -> str:
+    """SHA-256 over the rows' keys and labels, so that the stage resumes only on the same label table."""
+    import hashlib
+
+    keys = sorted(
+        (
+            r["occurrence_id"]["source_id"],
+            r["occurrence_id"]["relative_path"],
+            r["field"],
+            r["level"],
+            r["split"],
+        )
+        for r in rows
+    )
+    return "sha256:" + hashlib.sha256(json.dumps(keys, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _level_counts(rows: Sequence[Row]) -> dict[str, int]:
+    out: dict[str, int] = defaultdict(int)
+    for r in rows:
+        out[f"{r['split']}/{r['field']}/{r['level']}"] += 1
+    return dict(sorted(out.items()))
+
+
+def load_soft_inputs(
+    store: Any,
+    config: Any,
+    scenario_ids: Sequence[str],
+    tables: SilverTables,
+    settings: SoftSettings,
+    agent: AgentLabels | None = None,
+) -> tuple[SoftData, dict[str, Any]]:
+    """Read the stage tables of the scenarios, check the families, join. Returns the data and the evidence `info`."""
+    files, features, scores, models = read_stage_tables(store, config, scenario_ids)
     # raises SameFamilyError (R-007) when the teacher is of a scorer's family; the run is refused, nothing is filtered
     silver_for_scorer(tables, scorer_models(settings, models), settings.families)
     scorer_ids = scorer_models(settings, models)
