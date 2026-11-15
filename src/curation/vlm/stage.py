@@ -573,6 +573,9 @@ class StageSummary:
     chunks_not_run: int
     warnings: dict[str, int]  # stage warning code -> number of rows of the chunks written in this run
     n_asked: int = 0  # requests handed to the client in this run (answers found in the store are not asked)
+    n_sent: int = 0  # attempts that left the client (a retry counts, a request the ledger refused does not)
+    n_unreadable: int = 0  # rows written in this run because the original could not be read (retryable)
+    unreadable_sources: tuple[str, ...] = ()  # the source ids of those rows, sorted, never a path
 
     def status_counts(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
@@ -623,7 +626,8 @@ def run_adjudication(
     warnings: dict[str, int] = defaultdict(int)
     infos: dict[tuple[str, int], ConceptInfo] = {}
     stopped: str | None = None
-    n_asked = 0
+    n_asked = n_sent = 0
+    unreadable: dict[str, int] = defaultdict(int)
     try:
         for index, items in enumerate(chunks):
             shard = shard_id_for("vlm", str(index))
@@ -667,10 +671,11 @@ def run_adjudication(
                         settings,
                         calibration,
                     )
-            asked, stop, n = _ask_in_waves(
+            asked, stop, n, sent = _ask_in_waves(
                 store, settings, inputs, active, answers, todo, keys, infos, wave_size
             )
             n_asked += n
+            n_sent += sent
             for i in todo:
                 row = asked[i.call_id]
                 rows[i.call_id] = (
@@ -684,6 +689,8 @@ def run_adjudication(
             for final_row in final:
                 for w in final_row.warnings:
                     warnings[w] += 1  # every warning of a row is counted in the stage report
+                if final_row.reason == IMAGE_READ_FAILED:
+                    unreadable[final_row.source_id] += 1
             with store.shard_writer(STAGE, shard, shash, digest) as writer:
                 writer.write_parquet(CALLS_FILE, calls_table(final, shash))
             results.append(ChunkResult(shard, status, len(items), _count(final)))
@@ -694,7 +701,16 @@ def run_adjudication(
         if own_client:
             active.close()
     return StageSummary(
-        shash, results, len(queue), stopped, len(chunks) - len(results), dict(warnings), n_asked
+        shash,
+        results,
+        len(queue),
+        stopped,
+        len(chunks) - len(results),
+        dict(warnings),
+        n_asked,
+        n_sent,
+        sum(unreadable.values()),
+        tuple(sorted(unreadable)),
     )
 
 
@@ -715,23 +731,25 @@ def _ask_in_waves(
     keys: dict[str, str],
     infos: dict[tuple[str, int], ConceptInfo],
     wave_size: int,
-) -> tuple[dict[str, Any], str | None, int]:
+) -> tuple[dict[str, Any], str | None, int, int]:
     """Ask `todo` in waves of the client's pool width, storing each wave's final answers before the next wave starts.
-    Returns, per call id, either the stored `Answer` or a retryable row; the stop reason; the number of
-    requests handed to the client. A request whose ask key repeats inside `todo` is asked once."""
+    Returns, per call id, either the stored `Answer` or a retryable row; the stop reason; the number of requests
+    handed to the client; the number of attempts that left it. A request whose ask key repeats inside `todo` is
+    asked once."""
     leaders: dict[str, QueueItem] = {}
     for i in todo:
         leaders.setdefault(keys[i.call_id], i)
     order = list(leaders.items())
     by_key: dict[str, Result] = {}
     stop: str | None = None
-    n_asked = 0
+    n_asked = n_sent = 0
     for start in range(0, len(order), wave_size):
         if stop is not None:
             break
         wave = order[start : start + wave_size]
-        wave_results, stop, sent = _run_wave(store, settings, inputs, client, wave, infos)
-        n_asked += sent
+        wave_results, stop, handed, sent = _run_wave(store, settings, inputs, client, wave, infos)
+        n_asked += handed
+        n_sent += sent
         answers.put([r.answer for r in wave_results.values() if r.answer is not None])
         by_key.update(wave_results)
     out: dict[str, Any] = {}
@@ -750,7 +768,7 @@ def _ask_in_waves(
         else:
             assert res.verdict is not None
             out[i.call_id] = row_from_error(i, folder, res.verdict, res.attempts_sent)
-    return out, stop, n_asked
+    return out, stop, n_asked, n_sent
 
 
 def _run_wave(
@@ -760,10 +778,11 @@ def _run_wave(
     client: VlmClient,
     wave: list[tuple[str, QueueItem]],
     infos: dict[tuple[str, int], ConceptInfo],
-) -> tuple[dict[str, Result], str | None, int]:
+) -> tuple[dict[str, Result], str | None, int, int]:
     """Build the requests of one wave (the originals are read through the storage layer, read only, and only for this
     wave), run them concurrently and map every outcome. The stop reason is the first one met, or `BACKEND_DOWN` when
-    nothing reached the backend successfully and everything sent failed on the connection."""
+    nothing reached the backend successfully and everything sent failed on the connection. The counts are the requests
+    handed to the client and the attempts that left it (the ledger refuses some handed requests, so they differ)."""
     paths = sorted({(i.source_id, i.relative_path) for _, i in wave})
 
     def fetch(p: tuple[str, str]) -> tuple[bytes | None, str | None]:
@@ -795,12 +814,13 @@ def _run_wave(
         sendable.append((key, i))
     outcomes = client.run(requests) if requests else []
     stop: str | None = None
-    sent = answered = connection_failures = 0
+    sent = answered = connection_failures = attempts = 0
     for (key, _i), out_i in zip(sendable, outcomes, strict=True):
         result = result_of(key, out_i)
         out[key] = result
         if result.verdict is not None and result.verdict.stop is not None and stop is None:
             stop = result.verdict.stop
+        attempts += out_i.attempts_sent
         if out_i.sent:
             sent += 1
             if out_i.result is not None:
@@ -811,4 +831,4 @@ def _run_wave(
                 connection_failures += 1
     if stop is None and sent > 0 and answered == 0 and connection_failures == sent:
         stop = BACKEND_DOWN
-    return out, stop, len(requests)
+    return out, stop, len(requests), attempts
