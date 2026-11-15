@@ -157,3 +157,29 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `... 17 more lines`
 - last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\.tmp\e24.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\docs\note\N183-pillow-blur-and-text-overlay-api.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\.tmp\e22.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\.tmp\dbg.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\tests\fit\test_fit_label_sources.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\tasks\active\T-SYNTH.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\src\curation\ground_truth\benchmarks.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\tests\ground_truth\test_gt_benchmarks.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\.tmp\e12.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tsynth\tests\ground_truth\test_gt_defects.py`
 - last assistant text: Now the fit tests.
+
+## Review (Haiku)
+
+Read-only review of `git diff 36adbb1 d9a8819` (tests and failure paths). Verdict: **PASS** (no proven P0-P2 defect).
+
+**Probes (3 pytest runs through `test_slot.py`, interpreter `.venv`, `PYTHONPATH` = worktree `src`, `-p no:cacheprovider`):**
+1. `tests/fit/test_fit_label_sources.py tests/ground_truth/test_gt_benchmarks.py tests/ground_truth/test_gt_defects.py`: **89 passed** (6.07 s).
+2. Pins and hash tests (`test_noise_other_pins.py`, `test_t020b_pins.py`, `test_fit_run.py`, `test_fit_inputs.py`): 84 passed, 1 failed with `StorageKeyError: ... is 260 characters, over the Windows limit of 259`. Cause: my own long `--basetemp`, not the code.
+3. `test_t020b_pins.py` rerun with `--basetemp=.tmp/r`: **27 passed**. The pin suites and `tests/fit/test_fit_run.py`/`test_fit_inputs.py` are unedited (`git diff --stat` empty for them).
+
+**Checks against the brief:**
+- Silver-only byte identity: `LabelSources.from_values` returns None without the block; `run.py` keeps the old `views`/`all_jobs` path; pins pass unedited. Holds.
+- `labels_defect` never gold: `defect_positives` emits `DefectLabel` rows only, no `labels_gt` row; `labels_gt` readers (`hooks.py`, `embedding_eval/compare.py`) read `labels_gt.parquet` only; `load_defect_rows` is called only from the fit path. Holds (R-007).
+- No fit value while a sentinel holds: `soft_sources.py` lines 204-209 and 343-348 return `not_run` for `pi is None`; cross-checks write no value; `SENTINEL_NAMES` includes `fit_from_pilot`. Holds (R-004).
+- Stage hash and input digest: `views[soft.<defect>]` and `sources_digest` both carry `ls.view()`; `shards.py:216-220` refuses on `stage_hash` or `input_digest` mismatch. Holds (R-031).
+- Synthetic copies and the split: `defect_positives` takes `side` and `group` from the source folder, so copies cannot straddle dev and test. Holds.
+- `benchmark-import`: root and checksums go through `_under_project` (`resolve` + `is_under`); outputs through `check_output_root`; size and SHA-256 checked per file (`BuildError`); PITA manifest set equality checked. Holds. Not probed: a symlinked file inside a Kwentar class folder (`path.stat()` follows it; the hash still has to match).
+- Profile keys: schema (3 `label_sources`/`assumed_prevalence` hits, 2 `defect_positives`/`benchmarks`) and example (fit block with `fit_from_pilot`) present; override and refusal tests per the audit table.
+- **M8 (survivor): equivalent.** `sources_digest` carries `label_sources: ls.view()` into `input_digest` for each defect job, and resume refuses on either mismatch. Dropping the view from the stage hash alone does not change resume behaviour.
+- **`RULE_REVISIONS` not bumped: safe.** A profile without the block gives unchanged stage hashes. With the block, `rule: label-sources-1` moves the hash. Silver-only output bytes rest on the pins (green), not on a proof, because `soft_inputs.py` (97 lines) and `evidence.py` (22) changed without a bump.
+
+**Not run / open:** a real fit on S2 scores (GPU, out of scope); mutants not re-run (the worker's M1-M11 results are cited, not re-checked); the resume path was checked by reading, not by a live two-run probe.
+
+**Noticed, not done:** (1) the 260-character Windows path in `test_t020b_pins` appears when basetemp is long; a shorter default basetemp would prevent it. (2) `_cross_share` with a sentinel (`pi is None`) flags by rank, which is a reporting shortcut; it is labelled `weighted_* = None`, so it is not a defect.
+
+Scratch: `.tmp/tsynth-review/` and `.tmp/r` under the worktree, removed after the probes; no processes started.
