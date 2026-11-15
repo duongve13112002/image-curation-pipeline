@@ -1,8 +1,7 @@
 """Evidence byte pins for synthetic technical, health and dedup fits."""
 
-import hashlib
-
 from cal_helpers import cal_settings, vlm_world
+from report_pin import report_hash
 from test_fit_cal_fits import ROLES
 from test_fit_run import fit_settings, world
 from test_fit_soft_run import fit_settings as soft_fit_settings
@@ -35,15 +34,15 @@ def test_default_other_fit_report_matches_prechange_bytes(project):
         overlay="overlay",
         bulk="bulk",
     )
-    assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in written} == {
-        "curve_concepts.health.parquet": "c89c875e15c6529c45e7a398bfbcc2bbb7100007021f6327db4fae2f9dc1cf4f",
-        "curve_dedup.near_dup.parquet": "58230205b07ec867763eaacd4630c3b9fd45b388bf93361ee6146aef10488e2c",
-        "curve_technical.aspect.parquet": "27e37e59a6197cc6f9586dc41902534ce69eb4446bd8d7ceba6183245e5d3671",
-        "curve_technical.file_bytes.parquet": "6d762b32db870c17a715e728af543ab3bc5e400ac2e4567432d176fcc24293e0",
-        "curve_technical.min_side.parquet": "9cc1064913cf3b7f35b9d315d8580e3a58a4f1e1a1c37bb7d3f44882336247d6",
-        "dedup_unlabelled_pairs.parquet": "ead713fb1f8cdadc857b1c3308ac1689a1b168e7dd8d550c0e914114eae10f14",
-        "fit_evidence.md": "4b8c92abb504511940c05a3a9daeebfcede59a6e9abf2301cd4993cafbb4336c",
-        "fit_result.json": "b3969ecf0b8032bb4c16b7f73ef92f5af7119cc394dcc66637a394bd17b80d15",
+    assert {p.name: report_hash(p) for p in written} == {
+        "curve_concepts.health.parquet": "71ad4703f0bd8c9bbc93d0c39c8b128e07f19ded77297ce0b5b46e204a0fcc6b",
+        "curve_dedup.near_dup.parquet": "62e1ddc546efbb8ef83cc44921bc5585ebc1fcf0296765b8164d2eee0671cde9",
+        "curve_technical.aspect.parquet": "ed935fe2fc2a8637b23aac0a8523bcc032bc99bf20d9d352079dba4161a016f7",
+        "curve_technical.file_bytes.parquet": "369cf662e62a63fe8997dcfcd0f2eddf12b2e392ea77566610fc217976a57a8d",
+        "curve_technical.min_side.parquet": "e1b8888944b9a2b8a076fec6b7e20c3fa699f39bbf4450a65a9b7e5a17f2226a",
+        "dedup_unlabelled_pairs.parquet": "46ec8844093c388ffeb8b1c00c3ab223f510f957f29017175b2a2b5d3e7dbdfe",
+        "fit_evidence.md": "8a2accf446025f917b034c4a37641a61c1e99e7d09fe1e798265aeb42f3ecc6b",
+        "fit_result.json": "8d0893f3de0a2313f6799da0c7f68c46204e271fd35026c709cbbdb815d5bac8",
     }
 
 
@@ -66,15 +65,15 @@ def test_soft_and_vlm_fit_report_match_prechange_bytes(project):
         overlay="overlay",
         bulk="bulk",
     )
-    assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in written} == {
-        "curve_soft.blur.parquet": "3e1babeca7239f6d33e73a32bfd32401c454fdc950cc1c1ec739534823f89e5c",
-        "curve_soft.compression.parquet": "3e1babeca7239f6d33e73a32bfd32401c454fdc950cc1c1ec739534823f89e5c",
-        "curve_soft.watermark.parquet": "a8fa8205ed03d81ff3cfcd95e3bc88f180808e507aa136ccfcae5570486d0e2b",
-        "curve_vlm.absent.parquet": "c2abbb28ee0084083de8b6b59ffeb938fb0e10f55222649456c8c9660c57e373",
-        "curve_vlm.keyword.parquet": "acfce358267b8d2b2a548546be29bb19d1f9e471e0c12db2cf8ec9351ed35720",
-        "curve_vlm.present.parquet": "86cd38e9e24eed78710087ecd7e5521f688665aabb438487fbe30f35784d0278",
-        "fit_evidence.md": "293d5833ebfad588b6d85f79eb03c4ead1b33d99739bbdd29485a317c60b31de",
-        "fit_result.json": "bdc968a3f3538cd68addbec86f024b54304adaf4a9b14ae05519dd41bd70e0d1",
-        "reliability_vlm_test.parquet": "8e2286332884fb362b2db368e5e1d5a6de73e720fc2251e9218ac8019801ae04",
-        "vlm_calibration_keys.parquet": "27729fe363086414adb25df20e375ab35ba893a14cf30f967ed452e85386efa2",
+    assert {p.name: report_hash(p) for p in written} == {
+        "curve_soft.blur.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
+        "curve_soft.compression.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
+        "curve_soft.watermark.parquet": "89c9854ed56838d4d4af1a3d9ad65e27b7f3a9320e49da4fec14eda8b8374386",
+        "curve_vlm.absent.parquet": "95c906fa427acae367c68e888131b3d563661dc8b29ddb5d1a3f97dbcad99ad1",
+        "curve_vlm.keyword.parquet": "7ea8ad0f98e4505799cf9190dd81ce3f3246c03b7f4a89e308befea39bbb5291",
+        "curve_vlm.present.parquet": "b60193640c825bff21f4c9c3b09f72327c6f799f37e76ecd11fe669cbfa57a0b",
+        "fit_evidence.md": "ca92f046e3f8df60c3dfaeeaf42ee84efbe822029b7987f3aa7c89d461e23d95",
+        "fit_result.json": "4263563a83f6b4d8570742ac832f9574fab1c793ff5fb9557515e9fdfebf072e",
+        "reliability_vlm_test.parquet": "3d44089380e2f462a0994b5f4ef4c80ac76a0ddb540c9e9e5b6ba9fedc5f9b84",
+        "vlm_calibration_keys.parquet": "9cc2e8e8770bcd992b6cfea7a869a2550702c37e2a68ce30eb9ddb1d99b62392",
     }
