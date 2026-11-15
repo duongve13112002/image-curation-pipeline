@@ -19,9 +19,9 @@
 | absent | none present | `no_match`, empty tags, `NO_MATCH` |
 | absent | another present by VLM yes alone (no strong evidence) | review (`UNCERTAIN_CONCEPT`), never `no_match` (R-001) |
 | partial (several keywords, composite not present) | per-keyword evidence: with `router.keyword_auto_accept` true a keyword present by S6 score is kept and the others need the S7 verifier; with it false only the S7 verifier keeps a keyword (score alone never keeps) | `keep`, tags = the keywords kept, `KEYWORD_SUBSET`; a present candidate with strong evidence (below) gives `RETAGGED`; none kept, or budget spent: review (`UNCERTAIN_CONCEPT`), never `reject` or `no_match` |
+| uncertain | any | to the review queue (`UNCERTAIN_CONCEPT`) |
 
 **Strong evidence for a retag (T-KWLEAK).** A candidate concept replaces or follows a partial own concept only when the VLM says yes **and** one of: it was found through a near-duplicate cluster member's folder (`routing.candidates.via` is `member_folder` or `topk+member_folder`: pHash and SSCD agree, R-005), or its S6 `p_present` is at or above the fitted `router.present_p_min` (unfitted: no score evidence, only the member route). `MULTI_CONCEPT` extra tags on a present own concept still rest on the VLM yes alone (unchanged, listed for the PM).
-| uncertain | any | to the review queue (`UNCERTAIN_CONCEPT`) |
 
 5. **Free-style:** steps 1 to 3 only; no tags.
 6. **Review queue:** items sent to review get outcome `review` until a verdict arrives; `decide` reruns S8 after each verdict import (below).

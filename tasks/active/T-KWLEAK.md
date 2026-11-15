@@ -121,3 +121,45 @@ No new path, device, model, timeout, retry, worker or budget value; no threshold
 - `MULTI_CONCEPT` extra tags (`policy.py:358-360`, `_compose` with `present`) also rest on a VLM yes alone; the doc row does not require strong evidence there. Not changed; one line for the PM.
 - Experiment script bug (wrong-folder id set for Ka/Kb/Kc rows) does not affect the table: `neg_passing` used.
 - Scratch `.tmp/kw/` holds `pairs.pkl` (90 MB): removed at handoff; small `exp.out.json` and scripts kept.
+
+## Review (Opus)
+
+Step 0 (read-only reviewer): scope = range `ee3020e..1e784df` as it stands; unknowns: none blocking; plan: read the source diff (fit, router, vlm, decision, profile), trace the role and switch consumers, check docs against code, run the delta tests once and 3 mutants, write findings. Finish line: this section plus PASS or FAIL.
+
+**Verdict: PASS** (no proven P0-P2 defect; four P3 findings below).
+
+Checked, no defect:
+- `fit/pairs.py:388-422`: the wrong-folder branch comes before the agent branch but cannot override an agent label: `keyword_labels` refuses a label whose keyword is not in `truth.present` (`pairs.py:205-208`), and `unknown` (from `ground_truth/plan.py:104-107`, only foreign rows) never meets `present`. Concept rows: `own_wrong_folder` only when the own keywords meet `unknown` and not `present` (`pairs.py:97-100`, 291-296); a partly supported own concept stays excluded.
+- Role `keyword` -> `keyword_cross` without verdicts: the only role consumers are `fit/router.py` (`own_population`, `_by_role:207-208`, `role_notes`) and `replicas.collapse` (role is part of the key, so cross and own rows never collapse together); `_by_role` now emits a per-role table where it used to emit none (intended: more evidence, no consumer breaks). No other module reads `PairRow.role`.
+- `no_own_population_negatives` (`router.py:139-151`): counts label-False rows of the own roles on `dev` and `test` against `min_items_per_class`, called in `_fit_head` after `small_reason`, so the folds scope (`cv.py:117-118`) applies it per fold too. `_keyword` cuts on the own population (`router.py:455-468`). `RULE_REVISIONS["router"]` 2.
+- `router.keyword_auto_accept`: `Bool()` with no source default, schema `required`, `false` in both base examples (every other profile `extends` one of them), refused true with `present_auto_accept: false` by the profile rule (`profile/rules.py:525-537`) and `RouterSettings` (`router/settings.py:63-72`); read rule `("S6","S7","S8")`; in the S6 hash (`router/run.py:106`), the S7 hash (`vlm/stage.py:296`) and the S8 hash through `stage_hash_input("S8")`.
+- S7 queue (`vlm/stage.py:227`) and the S8 rebuild (`decision/inputs.py:135-160`, `bind.py:69`) call the same function with the same switch.
+- `decision/policy.py`: `present_by_score` is read only at `policy.py:316`, gated by the switch; every keep path of a partial own set uses `idx` from `_own_state`, so with the switch false no keyword is kept by score on any path. Retag paths (`policy.py:386-401`) use `retag` (strong: `via` member route or `p_present >= router.present_p_min`, `_strong:281-290`); a present but weak candidate on an absent own concept now gives review, never `no_match`. The full-keyword-set and present-band extras still use `present` (documented, listed by the builder). Salt v3 is justified: the rule changed in code while the S8 profile keys alone would not re-key cached decisions.
+- Scratch-script edits: no unintended edit found in the final diff; the odd wraps (`pairs.py:292-295`, `stage_settings.py:41-43`, `decision/settings.py:33-35`) are `ruff format` output around trailing comments.
+
+Findings (none blocking):
+
+| # | Sev | File:line | Observed vs expected | Reproduction | Minimal fix |
+| --- | --- | --- | --- | --- | --- |
+| 1 | P3 docs | `docs/stages/S8-policy.md:23-24` | The new "Strong evidence" paragraph sits inside the outcome table, so the row `\| uncertain \| any \| ... \|` (line 24) is cut off from the table and renders as a stray line. Expected: the row stays in the table. | Read lines 14-24 | Move the paragraph after line 24 |
+| 2 | P3 docs | `docs/implementation-notes.md:603` (and the "Refusal" bullet) | "a profile that lists `is_own` in the keyword head is refused at fit time only through the new negatives rule": the rule counts label-False own rows whatever the features (`router.py:139-151`), so with wrong-folder rows present such a profile is fitted, not refused. "It fires on the stored data (keyword 1 dev / 2 test, concept 0)" does not say it describes the pre-change labels; with this code the D1 data holds 414/402 keyword and 302/374 concept wrong-folder rows. Expected: the notes say `is_own` in `keyword_features` is not refused at all, and which labels the counts describe. | Read the code path; compare the D1 table | Reword the two sentences |
+| 3 | P3 tests | `tests/router/test_s6_router.py` (hash parametrize, about line 250) | `("router.present_auto_accept", False)` was replaced by `("router.keyword_auto_accept", False)`, so the S6 hash no longer has a test for `present_auto_accept` (the helper's switch default `True` makes the old row an illegal combination). Expected: both keys covered. | Read the diff | Add a row that flips both to false, or one that flips `present_auto_accept` with the helper's keyword switch set to false |
+| 4 | P3 tests | `tests/decision/test_s8_property.py` (`Policy(..., 0.9, True, ...)`) | The Hypothesis property suite runs only with `keyword_auto_accept=True`; the new default path (false) has unit tests only. Expected: the switch drawn, with "no keyword kept by score alone when false" as a property. | Read the diff | Draw the switch with `st.booleans()` and add that property |
+
+Probes and tests (one run each, through `test_slot.py`, `PYTHONPATH` = worktree `src`, import origin asserted):
+- Delta: `tests/fit/test_kwleak_fit.py`, `test_fit_keyword_labels.py`, `test_fit_cv_evidence.py`, `tests/decision`, `tests/router/test_s6_{bands,router,settings}.py`, `tests/vlm/test_s7s_{queue,settings,stage}.py`, `tests/profile/test_examples_and_modes.py`, `tests/flags/test_s5_filters.py`: **592 passed in 49.07s**.
+- `ruff check` on the 33 changed Python files: `All checks passed!`; `ruff format --check`: `33 files already formatted`.
+- Mutants (scratch copies `.tmp/krv/m1..m3` of `src`, `tests`, `configs`, `contracts`, `pyproject.toml`; deleted after): m1 `policy.py:316` drop the switch gate -> killed by `test_partial_keyword_by_score_alone_goes_to_review_when_auto_accept_off`; m2 `policy.py:401` drop `and not present` -> killed by `test_retagged_candidate_needs_router_evidence_and_vlm_yes`; m3 `router.py:459` cut on all keyword rows -> killed by `test_the_keyword_cut_is_fitted_on_the_own_population_not_on_cross_rows`. 3 of 3 killed.
+- The 22 setup errors of `tests/review/test_rvw_silver_judge.py`: the file imports `s8_helpers.values`, which this change edits only by adding two plain dict values (`router.present_p_min`, `router.keyword_auto_accept`). A deterministic cause there would also fail when the file runs alone, so errors that pass alone point to order or parallel interference, most likely not this change. `not_run`: not reproduced (out of the delta budget).
+- `not_run`: full suite (the brief forbids it); refit on stored data (not in scope).
+
+Noticed, not done: `role_notes` picks the wrong-folder keyword role as `KEYWORD_OWN_ROLES[-1]` (`router.py:481`), which is fragile to reordering; the S6 hash now includes `keyword_auto_accept` though S6 output does not depend on it (it re-keys every S6 shard once; harmless).
+
+## Fix round 1 (the four P3 of `## Review (Opus)`)
+
+1. `docs/stages/S8-policy.md`: the "Strong evidence for a retag" paragraph now sits below the outcome table; the `uncertain` row is back inside it.
+2. `docs/implementation-notes.md` (Refusal and "Not changed" bullets): nothing refuses a profile that lists `is_own` by name; the negatives rule counts label-false own rows whatever the features, so such a profile is fitted. The "fires on the stored data" counts are now stated as the own-folder negatives of the stored `routerv1-fit-1` inputs before the wrong-folder rows existed: keyword 1 dev / 2 test (agent labels, `keyword_own_agent`), concept 0 (gold, every own row present).
+3. `tests/router/test_s6_router.py`: new `test_s6_present_auto_accept_changes_the_stage_hash` flips only `present_auto_accept` with the keyword switch false (a legal pair), beside the `keyword_auto_accept` row.
+4. `tests/decision/test_s8_property.py`: the four property tests draw the switch with `st.booleans()`; new property `test_no_keyword_is_kept_by_score_alone_when_the_switch_is_off`.
+
+Checks (one run, through `test_slot.py`): `test_s8_property.py`, `test_s8_policy.py`, `test_s6_router.py` 112 passed; `ruff check` all passed; `ruff format --check src tests` 574 files formatted; `python -m mypy` no issues in 504 files. Not rerun: the wider sweep (only two test files and two docs changed). Base temps removed.

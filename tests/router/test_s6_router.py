@@ -304,6 +304,16 @@ def test_s6_a_sentinel_profile_never_reaches_the_stage() -> None:
         RouterSettings.from_values(s6_values(**{"router.present_p_min": Sentinel("fit_from_gt")}))
 
 
+def test_s6_present_auto_accept_changes_the_stage_hash(store: Storage) -> None:
+    """The old hash row: flipping only `present_auto_accept` (the keyword switch stays false, a legal pair)."""
+    keyword_off = {"router.keyword_auto_accept": False}
+    inputs = scenario()
+    on = route(store, inputs, s6_settings(**keyword_off))
+    off = route(store, inputs, s6_settings(**keyword_off, **{"router.present_auto_accept": False}))
+    assert off.stage_hash != on.stage_hash
+    assert {s.status for s in off.shards} == {"done"}
+
+
 def test_s6_unfitted_cut_changes_hash_and_resume(store: Storage) -> None:
     off = {"router.present_auto_accept": False, "router.keyword_auto_accept": False}
     base = route(store, scenario(), s6_settings(**off))

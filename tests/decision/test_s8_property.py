@@ -83,11 +83,11 @@ def all_facts(draw: st.DrawFn) -> Facts:
     )
 
 
-@given(all_facts(), st.one_of(st.none(), st.integers(1, 4)), st.booleans())
+@given(all_facts(), st.one_of(st.none(), st.integers(1, 4)), st.booleans(), st.booleans())
 def test_the_policy_is_deterministic_and_order_independent(
-    f: Facts, max_tags: int | None, parent: bool
+    f: Facts, max_tags: int | None, parent: bool, switch: bool
 ) -> None:
-    p = policy(max_tags=max_tags, add_parent_tag=parent)
+    p = policy(max_tags=max_tags, add_parent_tag=parent, keyword_auto_accept=switch)
     first = _decide(f, p)
     assert first == _decide(f, p)
     r = f.route
@@ -138,13 +138,13 @@ def _signals(f: Facts, weights: dict[str, int]) -> int:
 weights_st = st.fixed_dictionaries({"nsfw_explicit": st.integers(1, 2), "blur": st.integers(1, 4)})
 
 
-@given(all_facts(), weights_st)
+@given(all_facts(), weights_st, st.booleans())
 def test_reject_needs_at_least_two_independent_reject_signals_on_a_representative_that_is_not_a_hard_case(
-    f: Facts, weights: dict[str, int]
+    f: Facts, weights: dict[str, int], switch: bool
 ) -> None:
     """Decision 214, R-001: `reject` only with two independent reject signals; fewer (but one) go to review with the
     reject reason codes kept and the queue reason `single_signal_reject`; two or more always reject."""
-    d = _decide(f, policy(signal_weights=weights))
+    d = _decide(f, policy(signal_weights=weights, keyword_auto_accept=switch))
     reached = f.status == "ok" and f.is_rep and not f.zero_variance and not f.below_min_side
     rejects = {FLAG_REASON[x.flag] for x in f.flags if x.action == "reject"}
     n = _signals(f, weights)
@@ -158,9 +158,9 @@ def test_reject_needs_at_least_two_independent_reject_signals_on_a_representativ
         assert rejects <= set(d.reasons)
 
 
-@given(all_facts())
-def test_no_match_needs_two_agreeing_signals_and_no_doubt(f: Facts) -> None:
-    d = _decide(f, policy())
+@given(all_facts(), st.booleans())
+def test_no_match_needs_two_agreeing_signals_and_no_doubt(f: Facts, switch: bool) -> None:
+    d = _decide(f, policy(keyword_auto_accept=switch))
     if d.outcome != "no_match":
         return
     r = f.route
@@ -186,11 +186,11 @@ def test_no_match_needs_two_agreeing_signals_and_no_doubt(f: Facts) -> None:
             )
 
 
-@given(all_facts(), st.one_of(st.none(), st.integers(1, 4)))
+@given(all_facts(), st.one_of(st.none(), st.integers(1, 4)), st.booleans())
 def test_tags_are_distinct_run_keywords_within_max_tags_and_review_has_a_reason(
-    f: Facts, max_tags: int | None
+    f: Facts, max_tags: int | None, switch: bool
 ) -> None:
-    d = _decide(f, policy(max_tags=max_tags))
+    d = _decide(f, policy(max_tags=max_tags, keyword_auto_accept=switch))
     run = BOOK.run_keywords()
     assert set(d.tags) <= run and len(set(map(BOOK.fold, d.tags))) == len(d.tags)
     if max_tags is not None:
@@ -200,6 +200,31 @@ def test_tags_are_distinct_run_keywords_within_max_tags_and_review_has_a_reason(
     assert (d.queue_reason is not None) == (d.outcome == "review")
     if d.outcome == "keep" and f.route is not None and f.source_mode == "folder" and not d.tags:
         raise AssertionError("a folder-mode keep carries tags")
+
+
+@given(all_facts())
+def test_no_keyword_is_kept_by_score_alone_when_the_switch_is_off(f: Facts) -> None:
+    """T-KWLEAK: with `keyword_auto_accept` false a partial own concept keeps a keyword only on an S7 `verified` answer, so
+    the own concept's tags appear only when some keyword has one (or a candidate is the own concept itself)."""
+    r = f.route
+    d = _decide(f, policy(keyword_auto_accept=False))
+    if (
+        d.outcome != "keep"
+        or r is None
+        or r.band != "partial"
+        or r.ordinal != 0
+        or any(c.ordinal == 0 for c in r.candidates)
+    ):
+        return
+    verified = any(
+        (a := r.answers.get(ask("keyword", CAT, k.keyword_index))) is not None
+        and a.status == "ok"
+        and a.verified
+        for k in r.keywords
+    )
+    if not verified:
+        own = {BOOK.fold(t) for t in BOOK.tags_of(CAT)}
+        assert not own & {BOOK.fold(t) for t in d.tags}
 
 
 def test_band_values_are_inside_the_unit_interval() -> None:
