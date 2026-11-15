@@ -23,6 +23,7 @@ Read the Rules digest before every task (AGENTS.md section 9). Each line is a pr
 Older entries keep their title and Prevention here; the Symptom and Root cause narrative is verbatim in [the archive](archive/LESSONS_LEARNED-2026-11-15.md).
 
 - **2026-11-10, condensing dropped a rule.** Prevention: when condensing, list each rule of the old file and mark where it now lives (or that it was archived on purpose) before deleting the old text.
+- **2026-11-15, NSFW set held back after the user had waived source concerns (decision 222 "đừng care về nguồn").** Prevention: before adding a safety gate to a user decision, re-read its verbatim source text; widely used Hugging Face research sets are used as is (decision 228).
 - **2026-11-11, supervisor armed at 28 minutes instead of 45.** Prevention: the heartbeat is always 45 minutes; when the Monitor tool cannot hold it, run `pm-supervisor.ps1 -MaxMinutes 45 -ExitOnEvent` as a background job (its completion notice is the wake-up) and re-arm it after each wake.
 - **2026-11-11, the PM's own reader cut a review and the tool was blamed.** Prevention: a reader of a worker or review result prints the whole text and its length; before reporting a tool defect, read the raw result file once; a reply that ends without the verdict the prompt asked for is re-read from the raw file, not relayed.
 - **2026-11-11, an empty task note cost a scout run.** Prevention: check that `notes/<task>.md` is not empty before starting a job (the tool should refuse: tooling fix list), and name only files that exist in the workspace.
