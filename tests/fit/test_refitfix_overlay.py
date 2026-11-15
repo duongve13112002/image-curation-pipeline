@@ -140,6 +140,26 @@ def test_a_release_that_cannot_load_is_refused_before_anything_is_written(
     fit_overlay.check_overlay(overlay, project, adopt(SENTINEL_KEY), [REL_2], ["sc-a"])
 
 
+def test_the_dry_run_never_overwrites_or_deletes_a_file_it_did_not_create(
+    project: Path, unfitted: Path
+) -> None:
+    """Review finding 4: a file already named `<overlay>.plan` is the user's (or a killed run's): the dry run refuses and
+    leaves it byte for byte; its own file is gone after a refused load and after a good one."""
+    from curation.fit import overlay as fit_overlay
+
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    _fit(overlay, project, "r-1", adopt(ANCHOR, SENTINEL_KEY), ["sc-a"])
+    plan = overlay.with_name(overlay.name + ".plan")
+    plan.write_bytes(b"mine\n")
+    before = overlay.read_bytes()
+    with pytest.raises(FitError, match=r"will not overwrite or delete a file it did not create"):
+        fit_overlay.check_overlay(overlay, project, refuse(SENTINEL_KEY), [REL_2], ["sc-a"])
+    assert plan.read_bytes() == b"mine\n" and overlay.read_bytes() == before
+    plan.unlink()
+    fit_overlay.check_overlay(overlay, project, refuse(SENTINEL_KEY), [REL_2], ["sc-a"])  # a good load
+    assert not plan.exists()
+
+
 # ---- what is still refused -------------------------------------------------------------------------------------------------
 def drop_from_keys(overlay: Path, key: str) -> None:
     """Remove `key` from `fitted.keys` and from its record, keeping its value in the region (a hand edit)."""
@@ -177,7 +197,7 @@ def test_a_concrete_default_key_dropped_from_the_list_is_not_a_fitted_claim(
     project: Path, unfitted: Path
 ) -> None:
     """The artifact name equals the example default, so dropping it from `fitted.keys` changes nothing the profile says:
-    the rule no longer calls it a fitted value (it checks the keys the fit writes over a sentinel)."""
+    the rule no longer calls it a fitted value (its value equals what the parent files give it)."""
     overlay = unfitted / "curation.dev.fitted.yaml"
     _fit(overlay, project, "r-1", adopt(ANCHOR, CONCRETE_KEY), ["sc-a"])
     drop_from_keys(overlay, "router.calibrator.artifact")
@@ -190,27 +210,60 @@ def test_a_concrete_default_key_dropped_from_the_list_is_not_a_fitted_claim(
     assert "router.calibrator.artifact" not in text
 
 
-def test_a_profile_without_provenance_keeps_the_strict_rule(tmp_path: Path) -> None:
-    """`record_value_problems` with `unlisted_checked=None` (a one-file profile, a caller with no root) checks every key."""
+def test_a_renamed_concrete_default_key_dropped_from_the_list_is_still_refused(
+    project: Path, unfitted: Path
+) -> None:
+    """Review finding 2: a fitted value that differs from the inherited default is a fitted claim, so dropping it from
+    `fitted.keys` by hand is refused (only a value equal to the default is no claim)."""
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    renamed = ("router.calibrator", {**CONCRETE_KEY[1], "router.calibrator.artifact": "other.json"})
+    _fit(overlay, project, "r-1", adopt(ANCHOR, renamed), ["sc-a"])
+    assert _loaded(overlay, project)["router"]["calibrator"]["artifact"] == "other.json"  # listed: loads
+    drop_from_keys(overlay, "router.calibrator.artifact")
+    with pytest.raises(ProfileError, match=r"'router\.calibrator\.artifact' was fitted but is not listed"):
+        load_profile(overlay, project_root=project)
+
+
+def test_a_profile_without_provenance_keeps_the_strict_rule() -> None:
+    """`record_value_problems` with `inherited=None` (a one-file profile, a caller with no parents) checks every key."""
     values = {"x.artifact": "f.json"}
-    assert record_value_problems(values, {"x.artifact": "f.json"}, [], ["other"], None) == [
-        "'x.artifact' was fitted but is not listed in fitted.keys"
-    ]
-    assert record_value_problems(values, {"x.artifact": "f.json"}, [], ["other"], frozenset()) == []
+    strict = ["'x.artifact' was fitted but is not listed in fitted.keys"]
+    assert record_value_problems(values, {"x.artifact": "f.json"}, [], ["other"], None) == strict
+    found = {"x.artifact": "f.json"}
+    assert record_value_problems(values, found, [], ["other"], {}) == strict  # no inherited value
+    assert record_value_problems(values, found, [], ["other"], {"x.artifact": "f.json"}) == []
+    assert record_value_problems(values, found, [], ["other"], {"x.artifact": "g.json"}) == strict
 
 
 def test_the_pure_rule_cases() -> None:
     values = {"k": 1, "j": 2}
-    checked = frozenset({"k", "j"})
-    assert record_value_problems(values, {"k": 1, "j": 2}, ["k", "j"], ["k", "j"], checked) == []
-    got = record_value_problems(values, {"k": 9}, ["k"], ["k"], checked)
+    assert record_value_problems(values, {"k": 1, "j": 2}, ["k", "j"], ["k", "j"], {}) == []
+    got = record_value_problems(values, {"k": 9}, ["k"], ["k"], {})
     assert any("'k' is 9" in p for p in got)  # a bound key that differs
-    assert any("fitted.keys[0] 'zz'" in p for p in record_value_problems(values, {}, ["zz"], ["zz"], checked))
-    # a legacy block (no `records`): an adopted value that is in the profile and not in `keys` is a problem when checked
-    assert record_value_problems(values, {"k": 1, "j": 2}, ["k"], None, checked) == [
+    assert any("fitted.keys[0] 'zz'" in p for p in record_value_problems(values, {}, ["zz"], ["zz"], {}))
+    # a legacy block (no `records`): an adopted value that is in the profile and not in `keys` is a problem unless it is
+    # the inherited default
+    assert record_value_problems(values, {"k": 1, "j": 2}, ["k"], None, {}) == [
         "'j' was fitted but is not listed in fitted.keys"
     ]
-    assert record_value_problems(values, {"k": 1, "j": 2}, ["k"], None, frozenset({"k"})) == []
+    assert record_value_problems(values, {"k": 1, "j": 2}, ["k"], None, {"j": 2}) == []
+
+
+@given(
+    adopted=st.integers(0, 3),
+    inherited=st.one_of(st.none(), st.dictionaries(st.just("k"), st.integers(0, 3) | st.just("SENT"))),
+    changed=st.booleans(),
+)
+def test_the_unlisted_rule_is_exactly_the_inherited_default_rule(
+    adopted: int, inherited: dict[str, Any] | None, changed: bool
+) -> None:
+    """A key that stands at its adopted value and is listed nowhere is a problem iff no parent file gives it that same
+    value; a key whose profile value changed is never an `unlisted` problem (the bound-key rule speaks for it)."""
+    found = {"k": adopted + 1 if changed else adopted}
+    got = record_value_problems({"k": adopted}, found, [], ["other"], inherited)
+    expected = (not changed) and (inherited is None or "k" not in inherited or inherited["k"] != adopted)
+    assert (got == ["'k' was fitted but is not listed in fitted.keys"]) is expected
+    assert got == [] or got == ["'k' was fitted but is not listed in fitted.keys"]
 
 
 # ---- the property: merge + generated_block always satisfy the loader rule ------------------------------------------------------
@@ -231,7 +284,6 @@ ROOT_DEFAULT: dict[str, Any] = {
     "b.cut": "SENT",
     "c.artifact": "default.json",
 }
-SENTINELS = frozenset(k for k, v in ROOT_DEFAULT.items() if v == "SENT")
 ACTIONS = ("adopt", "not_run", "absent")
 
 
@@ -294,7 +346,14 @@ def test_merge_and_generated_block_always_satisfy_the_loader_rule(
             for r in block["records"]:
                 recorded = records[r["evidence"]]
                 found = {k: profile[k] for k in recorded}
-                assert record_value_problems(recorded, found, r["keys"], block["keys"], SENTINELS) == []
+                assert record_value_problems(recorded, found, r["keys"], block["keys"], ROOT_DEFAULT) == []
+                # a key dropped from the list by hand is refused unless it equals its inherited default (review finding 2)
+                for key in r["keys"]:
+                    left = [k for k in r["keys"] if k != key]
+                    rest = [k for k in block["keys"] if k != key]
+                    problems = record_value_problems(recorded, found, left, rest, ROOT_DEFAULT)
+                    refused = f"'{key}' was fitted but is not listed in fitted.keys" in problems
+                    assert refused is (recorded[key] != ROOT_DEFAULT[key]), (key, problems)
         previous = Previous(
             merged.values,
             merged.source,
@@ -310,4 +369,4 @@ def test_the_unrestricted_rule_would_have_refused_a_released_concrete_default() 
     found = {"a.cut": "SENT", "c.artifact": "default.json"}
     keys, all_keys = [], ["b.cut"]  # the record is cited by another key only
     assert record_value_problems(recorded, found, keys, all_keys, None) != []
-    assert record_value_problems(recorded, found, keys, all_keys, SENTINELS) == []
+    assert record_value_problems(recorded, found, keys, all_keys, ROOT_DEFAULT) == []

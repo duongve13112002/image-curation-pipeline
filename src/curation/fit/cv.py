@@ -229,7 +229,7 @@ def fit_router_folds(
     k, need = cv.folds, cv.min_confirming_folds
     concept = [r for r in pairs if r.head == CONCEPT_HEAD]
     # the own-concept keywords S6 scores: the folds fit and gate on them only (T-REFITFIX)
-    keyword, _ = keyword_rows(pairs)
+    keyword, not_fitted = keyword_rows(pairs)
     fold_of = build_folds(weights_of([(r.group, r.content_id) for r in pairs]), k, cv.seed)
     with ThreadPoolExecutor(max_workers=k) as pool:  # one worker per fold; the folds share nothing
         runs = list(pool.map(lambda f: _fold_run(s, concept, keyword, fold_of, f), range(k)))
@@ -314,7 +314,11 @@ def fit_router_folds(
     }
     counts: dict[str, Any] = {
         "concept": {"rows": len(concept), "present": sum(r.label for r in concept)},
-        "keyword": {"rows": len(keyword), "present": sum(r.label for r in keyword)},
+        "keyword": {
+            "rows": len(keyword),
+            "present": sum(r.label for r in keyword),
+            "cross_rows_not_fitted": not_fitted,  # as the split path reports it (T-REFITFIX)
+        },
         "folds": block(
             NAMES[0],
             {

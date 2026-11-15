@@ -117,6 +117,9 @@ def test_the_folds_scope_fits_and_gates_the_keyword_head_on_the_own_rows_too() -
     mixed = fit_router_folds(s, [*world, *crossed], INFO, cv_settings(6, 4))[0]
     own_count = len(keyword_rows(world)[0])
     assert mixed.counts["keyword"]["rows"] == plain.counts["keyword"]["rows"] == own_count
+    # review finding 3: the folds report carries the cross-row count like the split path
+    assert mixed.counts["keyword"]["cross_rows_not_fitted"] == {"dev": 60, "test": 60}
+    assert plain.counts["keyword"]["cross_rows_not_fitted"] == {"dev": 0, "test": 0}
     assert mixed.counts["folds"]["rows_with_out_of_fold_probability"]["keyword"] <= own_count
     assert mixed.counts["folds"]["pooled"]["keyword"] == pytest.approx(
         plain.counts["folds"]["pooled"]["keyword"]

@@ -342,9 +342,21 @@ def check_overlay(
 
 
 def _dry_run(path: Path, project_root: Path, text: str) -> None:
+    """Load the planned text as `<overlay>.plan` (beside the overlay: its `extends` is relative to the file). The file is
+    created exclusively: one that exists already is never overwritten or deleted, the run is refused and names it (a
+    previous run killed mid-load leaves one; remove it by hand). The file this call creates is removed on every exit it
+    can handle, an interrupt included."""
     plan = path.with_name(path.name + ".plan")
-    plan.write_bytes(text.encode("utf-8"))
     try:
+        handle = plan.open("xb")
+    except FileExistsError:
+        raise FitError(
+            f"{plan.name} exists beside {path.name}: the dry run of the overlay will not overwrite or delete a file it did "
+            "not create; remove it if a killed fit left it, then run again"
+        ) from None
+    try:
+        with handle:
+            handle.write(text.encode("utf-8"))
         load_profile(plan, project_root=project_root)
     except ProfileError as exc:
         raise FitError(f"the planned {path.name} does not load (nothing was written): {exc}") from exc
