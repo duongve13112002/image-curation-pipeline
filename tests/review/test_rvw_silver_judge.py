@@ -156,20 +156,24 @@ def exported(root: Path, items: list[dict[str, Any]] | None = None, batch_size: 
     return store
 
 
+# decision 190: a family is only what the map says, so the test providers' models are mapped one family each
+OWN_FAMILIES = {f"model-{who}": f"model-{who}" for who in "ABCDEF"}
+
+
 def judge(store: Storage, root: Path, providers: dict[str, dict[str, Any]], **kw: Any) -> Any:
     return run_silver_judge(
         store,
         silver_agents(root, providers),
         RUN,
         project_root=project(root),
-        families={},
+        families=OWN_FAMILIES,
         now=lambda: FIXED,
         **kw,
     )
 
 
 def import_silver_judgments(store: Storage, run_id: str, items: Any) -> Any:
-    return _import_silver_judgments(store, run_id, items, {})
+    return _import_silver_judgments(store, run_id, items, OWN_FAMILIES)
 
 
 def rows_of(store: Storage, n: int, who: str) -> list[dict[str, Any]]:
@@ -484,13 +488,18 @@ def labels_by(model: str) -> Any:
 
 
 def test_a_judge_of_a_scorers_family_is_refused_and_another_family_passes() -> None:
-    assert agent_for_scorer(labels_by("sonnet"), ["scorer-model"], {}) == [
+    own = {"sonnet": "sonnet", "scorer-model": "scorer-model", "same": "same"}
+    assert agent_for_scorer(labels_by("sonnet"), ["scorer-model"], own) == [
         {"judges": labels_by("sonnet").labels[0]["judges"]}
     ]
     with pytest.raises(SameFamilyError, match="R-007"):
-        agent_for_scorer(labels_by("sonnet"), ["scorer-model"], {"scorer-model": "sonnet"})
+        agent_for_scorer(
+            labels_by("sonnet"), ["scorer-model"], {"sonnet": "sonnet", "scorer-model": "sonnet"}
+        )
     with pytest.raises(SameFamilyError):
-        agent_for_scorer(labels_by("same"), ["same"], {})
+        agent_for_scorer(labels_by("same"), ["same"], own)
+    # decision 235: an id with no entry is its own family (one warning), so another unmapped scorer passes
+    assert agent_for_scorer(labels_by("sonnet"), ["scorer-model"], {}) == labels_by("sonnet").labels
 
 
 def test_the_answer_schema_options_are_the_teacher_schemas() -> None:
@@ -513,7 +522,9 @@ def test_fresh_export_judge_seal_import_and_fit_join(root: Path) -> None:
     key = f"{PREFIX}/silver-verdicts-1-{agent_key('A')}.parquet"
     assert store.backend.read(seal_key(key))
     import_silver_judgments(store, RUN, ITEMS)
-    labels = agent_for_scorer(read_agent_labels(store, RUN), ["other-scorer"], {})
+    labels = agent_for_scorer(
+        read_agent_labels(store, RUN), ["other-scorer"], {**OWN_FAMILIES, "other-scorer": "x"}
+    )
     files = [
         {"source_id": "s1", "relative_path": f"f/{i}.jpg", "content_id": str(i), "status": "ok"}
         for i in range(3)
@@ -550,8 +561,8 @@ def test_missing_seal_and_missing_stored_family_are_refused(root: Path) -> None:
         import_silver_judgments(store, RUN, ITEMS)
     labels = labels_by("model")
     del labels.labels[0]["judges"][0]["family"]
-    with pytest.raises(SilverError, match="no stored family"):
-        agent_for_scorer(labels, ["other"], {})
+    with pytest.raises(SilverError, match="recorded with family None"):
+        agent_for_scorer(labels, ["other"], {"model": "model", "other": "other"})
 
 
 def test_silver_judge_stores_profile_family_and_refuses_changed_mapping(root: Path) -> None:

@@ -393,7 +393,7 @@ def _loaded(monkeypatch: pytest.MonkeyPatch) -> None:
 def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:
     from curation.ground_truth.keyword_agent_labels import KeywordLabels
 
-    # the family a real label stores (import writes it, equal to the model id when the profile maps none)
+    # the family a real label stores (import writes the profile's name for the model, here the model id itself)
     judge = {
         "agent": "A",
         "model": model,
@@ -417,7 +417,10 @@ def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:
 
 
 class _Config:
-    values: dict[str, Any] = {"ground_truth": {"silver": {"families": {}}}}
+    # decision 190: a family is only what the map says; each model of these tests is mapped to itself
+    values: dict[str, Any] = {
+        "ground_truth": {"silver": {"families": {m: m for m in ("sonnet", "emb", "emb-1", "judge", "m")}}}
+    }
 
 
 def _load(keyword_labels: Any) -> Any:
@@ -467,10 +470,10 @@ def test_concept_join_refuses_stale_identity_and_same_family(monkeypatch: pytest
     }
     record = {"judges": [{"agent": "A", "model": "judge", "family": "judge"}]}
 
-    def load(rows: Any, info: Any) -> Any:
+    def load(rows: Any, info: Any, config: Any = None) -> Any:
         return cal_inputs.load_cal_inputs(
             None,
-            _Config(),
+            config or _Config(),
             Path("."),
             ["s"],
             cal_settings(vlm=False),
@@ -484,6 +487,29 @@ def test_concept_join_refuses_stale_identity_and_same_family(monkeypatch: pytest
         load([{**row, "content_id": "stale"}], record)
     with pytest.raises(FitInputError, match="R-007"):
         load([row], {"judges": [{"agent": "A", "model": "emb", "family": "emb"}]})
+    with pytest.raises(
+        SilverError, match="recorded with family 'judge-old'"
+    ):  # stored family differs from the map's
+        load([row], {"judges": [{"agent": "A", "model": "judge", "family": "judge-old"}]})
+    # decision 235: a judge model with no entry is its own family (warned once), so it is not the scorer's
+    assert load([row], {"judges": [{"agent": "A", "model": "unmapped", "family": "unmapped"}]}).info[
+        "concept_labels"
+    ]
+
+    # decision 190, fix round 1: a legacy label (stored under `{}`: the family is the model id itself) is compared by the
+    # recomputed family. The map now puts judge and scorer in one family `F`: the stored `judge` must not hide the clash.
+    class _Joined(_Config):
+        values: dict[str, Any] = {"ground_truth": {"silver": {"families": {"judge": "F", "emb": "F"}}}}
+
+    legacy = {"judges": [{"agent": "A", "model": "judge", "family": "judge"}]}
+    with pytest.raises(FitInputError, match="matches the scorer"):
+        load([row], legacy, _Joined())
+
+    # the same legacy label with a map that keeps the judge apart from the scorer is accepted (stored column ignored)
+    class _Apart(_Config):
+        values: dict[str, Any] = {"ground_truth": {"silver": {"families": {"judge": "F", "emb": "G"}}}}
+
+    assert load([row], legacy, _Apart()).info["concept_labels"] == legacy
 
 
 def test_the_load_path_joins_the_labels_and_records_who_judged_and_what_was_counted(
@@ -510,16 +536,20 @@ def test_the_load_path_refuses_labels_of_an_unfitted_source_and_a_judge_of_the_s
         _load(_kw_labels(source="other"))
     with pytest.raises(SameFamilyError, match="R-007"):
         _load(_kw_labels(model="emb"))  # the S3 embedding model id is the scorer under test
-    # review round 2: the stored family decides, whatever the profile maps today
+    # decision 190: the family is recomputed from the model id; a stored family is never trusted, whichever way it differs
     stored = _kw_labels(model="sonnet")
     for r in stored.labels:
         r["judges"] = [{**j, "family": "emb"} for j in r["judges"]]
-    with pytest.raises(SameFamilyError, match="family emb"):
+    with pytest.raises(SilverError, match="recorded with family 'emb'") as excinfo:
         _load(stored)  # the stored family `emb` is the scorer's although the profile maps `sonnet` to itself
+    assert not isinstance(excinfo.value, SameFamilyError) and "'sonnet'" in str(excinfo.value)
     for r in stored.labels:
         r["judges"] = [{**j, "family": "other"} for j in r["judges"]]
     with pytest.raises(SilverError, match="import the judgments again"):
         _load(stored)  # a stored family the profile does not give the model today is refused as stale
+    assert _load(
+        _kw_labels(model="unmapped-judge")
+    )  # an id with no entry is its own family (decision 235), not refused
 
 
 def test_the_router_job_digest_binds_the_keyword_labels_so_another_run_recomputes(project: Path) -> None:

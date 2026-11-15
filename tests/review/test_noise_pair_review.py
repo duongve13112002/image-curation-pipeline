@@ -25,6 +25,9 @@ from curation.review.export import _put_table, numbered, read_parquet
 from curation.review.settings import ReviewSettings
 from stage_helpers import open_store
 
+# decision 190: a family is only what the map says; each test judge model is mapped to itself
+OWN_FAMILIES = {f"model-{who}": f"model-{who}" for who in "ABCD"}
+
 
 def test_blind_export_sealed_import_and_resume(root):
     store = open_store(root)
@@ -80,7 +83,7 @@ def test_blind_export_sealed_import_and_resume(root):
         )
         _put(store, seal_key(key), seal)
         _put_table(store, key, table)
-    report = import_pairs(store, "noise", {}, 2)
+    report = import_pairs(store, "noise", OWN_FAMILIES, 2)
     assert report["by_role"] == {"candidate": {"visible": 1}}
     verdicts, _ = read_concept_labels(store, "noise")
     assert verdicts[0]["value"] is True
@@ -211,7 +214,7 @@ def test_import_refuses_malformed_seal(root, fault):
         _put(store, seal_key(key), seal[:12] if fault == "truncated" else seal)
     _put_table(store, key, table)
     with pytest.raises(SilverError):
-        import_pairs(store, "noise", {}, 2)
+        import_pairs(store, "noise", OWN_FAMILIES, 2)
     store.close("run-1")
 
 
@@ -288,5 +291,5 @@ def test_import_refuses_invalid_minimum_before_reading_store(minimum):
 def test_import_refuses_a_run_without_batches(root):
     store = open_store(root)
     with pytest.raises(SilverError, match="no exported batches"):
-        import_pairs(store, "noise", {}, 2)
+        import_pairs(store, "noise", OWN_FAMILIES, 2)
     store.close("run-1")

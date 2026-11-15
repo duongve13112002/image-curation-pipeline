@@ -32,6 +32,7 @@ from typing import Any, Protocol
 
 import pyarrow as pa
 
+from curation.profile.families import warn_unmapped
 from curation.storage import Storage, shard_id_for
 from curation.vlm.types import OK, REFUSED, Outcome, VlmRequest
 
@@ -777,8 +778,31 @@ def read_silver(store: Storage, run_id: str) -> SilverTables:
 
 
 def family_of(model_id: str, families: Mapping[str, str]) -> str:
-    """The family of a model id: the profile's name for it, else the id itself (every model its own family)."""
-    return families.get(model_id, model_id)
+    """The family of a model id: the admin's name for it (`ground_truth.silver.families`, decision 235). An id with no entry is
+    its own family and the run continues; the one consequence is a warning naming the id, once per id per process
+    (`profile.families.warn_unmapped`, the logger `curation.profile.families`)."""
+    family = families.get(model_id)
+    if not isinstance(family, str) or not family:
+        warn_unmapped(model_id, "a label or scorer comparison")
+        return model_id
+    return family
+
+
+def recorded_family(stored: object, model_id: str, families: Mapping[str, str], where: str) -> str:
+    """The family of a recorded judge, recomputed from its model id through the current map: the guards compare THIS value, never
+    the stored column. A stored family that is neither the recomputed family nor the model id itself is a provenance conflict
+    (a missing or foreign value, or a name from a map that has since changed) and is refused naming both. The model id itself
+    is what a judge stored while its model had no entry, so labels written under an empty map stay usable once the map names
+    their model: the stored column is then ignored, which is safe because the model id (the evidence of who judged) is
+    recorded verbatim next to it and the comparison always uses the current map."""
+    family = family_of(model_id, families)
+    if stored not in (family, model_id):
+        raise SilverError(
+            f"{where}: judge {model_id!r} is recorded with family {stored!r}, but ground_truth.silver.families gives "
+            f"{family!r} (and the model id itself is the only other value accepted): import the judgments again under the "
+            "current map"
+        )
+    return family
 
 
 def silver_for_scorer(

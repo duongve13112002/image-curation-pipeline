@@ -97,6 +97,35 @@ storage:
   data_root: data
   backend: posix
 
+ground_truth:
+  silver:
+    # R-007, decisions 190, 234 and 235: model id -> family, an admin setting. An id left out is its own family and the fit,
+    # silver-judge and keyword-judge modes warn once about it, never refuse. The ids are the ones of this profile (the
+    # `models:` block, `vlm.backends`, `gpu_pass.heads.iqa.model`) and of the runs recorded on stored labels: the Claude ids
+    # (`sonnet` is the alias of the base example's review provider) are one family, so Claude-judged labels never reach the
+    # Haiku scorer; the other ids are one family each, named after the id.
+    families:
+      claude-haiku-5-5: claude
+      claude-sonnet-5-5: claude
+      sonnet: claude
+      gpt-6.1-sol: codex
+      Qwen3.5-4B: qwen
+      gemini-3.8-flash-high: gemini-3.8-flash-high   # the base example's agy review provider
+      gemini-3.1-flash-lite: gemini-3.1-flash-lite   # `vlm.backends.cloud_gemini`
+      siglip2-so400m: siglip2-so400m
+      siglip2-so400m-text: siglip2-so400m-text
+      qwen3-vl-embedding-2b: qwen3-vl-embedding-2b
+      qwen3-vl-embedding-2b-text: qwen3-vl-embedding-2b-text
+      sscd-disc-mixup: sscd-disc-mixup
+      topiq-nr: topiq-nr
+      freepik-nsfw: freepik-nsfw
+      nudenet-320n: nudenet-320n
+      nudenet-640m: nudenet-640m
+      ppocrv6-tiny-det: ppocrv6-tiny-det
+      ppocrv6-small-det: ppocrv6-small-det
+      ppocrv6-medium-det: ppocrv6-medium-det
+      watermark-siglip2: watermark-siglip2
+
 vlm:
   backends:
     main:
@@ -119,7 +148,7 @@ vlm:
       api_key_file: .secrets/gemini.api-key   # the user's key file name (decision 236); overrides the base example's name
   image_max_side: 1024                  # decision 89: the dev machine currently sends images no larger than 1024 on the longest side
   max_calls_per_cluster: 1
-  budget_calls: {main: 200, cloud_claude: 2000, cloud_gemini: 5}   # decision 88: totals the user set for testing that the pipeline works
+  budget_calls: {main: 200, cloud_claude: 5000, cloud_gemini: 5}   # decision 188: 5000 Claude calls in total (replaces decision 88's 2000); decision 88 keeps the Gemini total of 5
   roles:
     scorer:
       image: {format: jpeg, jpeg_quality: 90, transport: data_uri}   # format and quality apply only to a downscaled copy
