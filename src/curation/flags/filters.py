@@ -195,6 +195,10 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
     labels: tuple[str, ...] | None = None
     rows: list[FlagRow] = []
     notes = {"capped_to_review": 0, "uncertain": 0}
+    safe_labels: tuple[str, ...] = f.thresholds.get("safe_labels", ())
+    safe_cut: float | None = f.thresholds.get("safe_probability_max")  # None: the pair is absent
+    if safe_cut is not None:
+        notes.update({"safe_cut_promoted": 0, "safe_cut_capped_to_review": 0})
     # models that scored each image: an image seen by one model only never reaches `reject` (R-001), even when
     # another model scored other images. Whether a second model also agrees on the level is decided where its
     # output is mapped (the later NudeNet head); here only the presence of an independent score counts.
@@ -210,12 +214,36 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
                     f"filters.nsfw.level_map has the labels {sorted(level_map)} but the model stores "
                     f"{list(labels)}; the map needs exactly one target per label"
                 )
+            if not set(safe_labels) <= set(labels):
+                raise FlagsInputError(
+                    f"filters.nsfw.safe_labels {list(safe_labels)} is not within the labels the model stores "
+                    f"{list(labels)}"
+                )
         elif got != labels:
             raise FlagsInputError(
                 f"the NSFW labels of {x.content_ids[node]} differ from the others; run S2 again"
             )
         label = labels[max(range(len(probs)), key=lambda i: (probs[i], -i))]  # first label of the largest p
         target = level_map[label]
+        # The fitted cut on the summed safe probability only promotes (T-NSFWFIT2): a `none` or `review` row becomes
+        # `nsfw_suggestive`; a row the map already made suggestive or explicit is left alone, and the action never falls
+        # below the one the map gave. It never writes `nsfw_explicit` and never reads `level_map` for its own level.
+        cut_hit = (
+            safe_cut is not None
+            and target in ("none", "review")
+            and sum(p for lab, p in zip(labels, probs, strict=True) if lab in safe_labels) <= safe_cut
+        )
+        if cut_hit:
+            action = f.actions["nsfw_suggestive"]
+            if action == "reject" and f.reject_requires_two_models:
+                action = "review"  # the cut is one model's evidence: it never rejects alone (R-001)
+                notes["safe_cut_capped_to_review"] += 1
+            if target == "review":
+                assert f.uncertain is not None
+                action = max(action, f.uncertain, key=lambda a: ACTION_RANK[a])
+            notes["safe_cut_promoted"] += 1
+            rows.append(FlagRow(node, "nsfw_suggestive", f.name, f"safe_p<=cut:{label}", action, value))
+            continue
         if target == "none":
             continue
         if target == "review":

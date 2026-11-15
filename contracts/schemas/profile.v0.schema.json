@@ -1190,6 +1190,8 @@
                 "explicit": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
               }
             },
+            "safe_labels": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+            "safe_probability_max": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "uncertain": {"enum": ["flag", "review"]},
             "reject_requires_two_models": {"type": "boolean"},
             "actions": {
@@ -2646,6 +2648,10 @@
     {
       "id": "nudenet_cuts",
       "rule": "filters.nsfw.nudenet_cuts.suggestive does not exceed .explicit (a suggestive cut above the explicit one never fires)"
+    },
+    {
+      "id": "nsfw_safe_pair",
+      "rule": "filters.nsfw.safe_labels and filters.nsfw.safe_probability_max are given together or not at all (a cut without labels has nothing to sum, labels without a cut would be ignored)"
     },
     {
       "id": "onnx_block_matches_adapter",

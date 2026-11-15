@@ -542,3 +542,12 @@ Behaviour: [G-ground-truth](stages/G-ground-truth.md#labels-from-provenance-synt
 - Rows with no image bytes or a header PIL cannot read are dropped and counted (`dropped.no_bytes`, `dropped.unreadable`); a technical hard reason, not a content decision.
 - `BenchmarkSettings.unsafebench` imports its module lazily (that module reuses the helpers of `benchmarks.py`); `labels_defect.seed` is 0 because the import samples nothing.
 - Not done: the real import and the GPU run (the PM's run message), the explicit side, near-duplicate leak check (needs S4 clusters), the teacher-based level split.
+
+## T-NSFWFIT2: fitted cut on the safe probability (PM decisions pending user review where marked)
+
+- Why: the NudeNet cut reaches the target but S5 never reads it; the `nsfw_level` model (rank AUC 0.86/0.87 on UnsafeBench) is the stronger signal, and its argmax label hides it (`1 - p(neutral)` saturates near 0.9998, so a cut is on `safe_p <= cut`, a value near 2e-4, not on the label).
+- The cut is an optional pair (`safe_labels`, `safe_probability_max`), absent from the example profile as an active key (a sentinel there would make `score` runs of the dev profile `not_run` for NSFW): it is written in the example's comment and set by a fit overlay. Absent = byte-identical S5 outputs, stage hash and fit shard hashes (the new `nsfw_p` field of `SoftImage` is left out of the digests unless the pair is set).
+- S5 rule: promote only (`none` or `review` -> `nsfw_suggestive`); never explicit, never lower, never `level_map`; the action is the stricter of the map's `uncertain` and `actions.nsfw_suggestive`; `reject` from the cut alone is always capped to `review` while `reject_requires_two_models` is true, also when a second NSFW signal exists, because S5 does not read the second model for this rule (stricter than the explicit path: R-001). PM decision pending user review.
+- The fit measures precision over every benchmark image, whatever `level_map` already flags, so it is a slightly pessimistic bound on the rows the cut alone adds. `counts.recall` is evidence, not a target.
+- The prevalence stays a sentinel (decision 224); the run reports the grid 0.01, 0.03, 0.10, 0.30 on scratch overlays and adopts nothing.
+- `nudenet_explicit` is not used: a binary label cannot show the explicit class, and S5 has no rule for it.

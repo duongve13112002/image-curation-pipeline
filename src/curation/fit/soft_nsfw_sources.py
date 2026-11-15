@@ -4,8 +4,12 @@ A benchmark such as UnsafeBench labels an image `none` or `nsfw_suggestive`, whe
 suggestive" (suggestive or explicit): a binary safety label cannot show the split between the two, and the importer
 refuses a rule that names `nsfw_explicit`. So this module can fit only what that label supports:
 
+* `filters.nsfw.safe_probability_max` (T-NSFWFIT2, only for a profile with `filters.nsfw.safe_labels`): the loosest cut on
+  the `nsfw_level` model's summed safe probability whose re-weighted precision for "at least suggestive" reaches the
+  target on dev, confirmed on test. S5 reads it (a promote-only rule); the prevalence stays a sentinel until a run sets it.
 * `filters.nsfw.nudenet_cuts.suggestive`: the loosest NudeNet cut whose re-weighted precision for "at least suggestive"
-  reaches `fit.precision_min.nsfw_suggestive` on dev, confirmed on test (`fit.confirm`). The explicit cut stays `not_run`.
+  reaches `fit.precision_min.nsfw_suggestive` on dev, confirmed on test (`fit.confirm`). S5 does not read it (evidence
+  only). The explicit cut stays `not_run`.
 * the level map: evidence only. Per label of the NSFW model, the share of its images in each benchmark class on each
   split, raw and re-weighted. Nothing is written: a map needs the suggestive/explicit split, which only a teacher's levels
   (a silver run) can show.
@@ -18,8 +22,9 @@ a hash screening; the NSFW model flags and review judges.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, cast
 
 from curation.ground_truth.benchmark_nsfw import FIELD, POSITIVE_TARGET
 
@@ -45,6 +50,9 @@ LEVEL_MAP, NUDENET = (
     "soft.nsfw_level_map",
     "soft.nsfw_nudenet",
 )  # protocol-bound: the experiment names of soft.py
+SAFE_P = "soft.nsfw_safe_probability"  # protocol-bound: the experiment name of the safe-probability cut (T-NSFWFIT2)
+SAFE_KEY = "filters.nsfw.safe_probability_max"  # protocol-bound: the profile key that fit may write
+SAFE_LABELS_KEY = "filters.nsfw.safe_labels"  # protocol-bound: written beside it (the pair loads whole)
 CUT_KEY = "filters.nsfw.nudenet_cuts.suggestive"  # protocol-bound: the profile key this fit may write
 SIGNAL = "nudenet_suggestive"  # protocol-bound: the S2 signal of the cut (contracts/README.md `scores`)
 POSITIVE = (POSITIVE_TARGET,)
@@ -68,7 +76,12 @@ def fit_nsfw_benchmark(
     """The two NSFW experiments from the benchmark class; `data` is None when this run has no benchmark labels."""
     common: dict[str, Any] = {"target": _target_dict(settings, (SUGGESTIVE, EXPLICIT)), "data": info}
     results = []
-    for name, fit in ((LEVEL_MAP, _level_map), (NUDENET, _nudenet)):
+    experiments = [(LEVEL_MAP, _level_map), (NUDENET, _nudenet)]
+    if (
+        settings.nsfw_safe_labels is not None
+    ):  # only a profile with the pair asks for the third; others keep two results
+        experiments.append((SAFE_P, _safe_probability))
+    for name, fit in experiments:
         if not settings.enabled["nsfw"]:
             results.append(not_run(name, "filters.nsfw.enabled is false: nothing to fit", **common))
         elif data is None or not any(i.labels.get(FIELD) is not None for i in data.images):
@@ -154,11 +167,96 @@ def _level_map(
 def _nudenet(
     settings: SoftSettings, labels: LabelSources, data: SoftData, common: Mapping[str, Any]
 ) -> FitResult:
-    pi = labels.prevalence["nsfw"]
     why_explicit = f"{EXPLICIT}: not fitted, a binary benchmark label cannot show the explicit class (nudenet_cuts.explicit stays not_run)"
+    # S5 does not read `nudenet_cuts` (T-008c wrote the key, no rule uses it): the cut is evidence for a later reader
+    note = (
+        "the positive class is 'at least suggestive' (UnsafeBench `Sexual`+`Unsafe`): a NudeNet body-part detector can miss "
+        "such an image (`counts.recall` shows how many of the benchmark's positives the cut flags); S5 does not read it (the key `filters.nsfw.nudenet_cuts` has no "
+        "reader yet), and the profile refuses a suggestive cut above the explicit cut, so check that order before adopting"
+    )
+    return _fit_cut(
+        settings,
+        labels,
+        data,
+        common,
+        Cut(
+            NUDENET,
+            CUT_KEY,
+            lambda i: i.values[SIGNAL] if SIGNAL in i.values else None,
+            lambda score: score,
+            tail=why_explicit,
+            notes=(note, why_explicit),
+        ),
+    )
+
+
+def _safe_probability(
+    settings: SoftSettings, labels: LabelSources, data: SoftData, common: Mapping[str, Any]
+) -> FitResult:
+    safe = settings.nsfw_safe_labels
+    assert safe is not None  # the caller runs this fit only when the profile has the pair
+    stored = data.nsfw_labels
+    if stored is None:
+        return _not_fitted(
+            SAFE_P, "no labelled image has an `nsfw_level` score (gpu_pass.heads.nsfw_level)", common
+        )
+    if not set(safe) <= set(stored):
+        return _not_fitted(
+            SAFE_P,
+            f"filters.nsfw.safe_labels {list(safe)} is not within the labels the model stores {list(stored)}",
+            common,
+        )
+    at = [stored.index(lab) for lab in safe]
+
+    def score(image: SoftImage) -> float | None:
+        # a lower summed safe probability is more positive, so the curve runs on its negative: `score >= -cut` is S5's `safe_p <= cut`
+        return None if image.nsfw_p is None else -sum(image.nsfw_p[k] for k in at)
+
+    note = (
+        "the cut is on the summed probability of safe_labels, read by S5 as `safe_p <= cut`; it promotes a `review` or "
+        "`none` row to nsfw_suggestive and never lowers one, never writes nsfw_explicit and never rejects alone; the "
+        "precision here is over every benchmark image, whatever `level_map` already says of it; `counts.recall` is the "
+        "share of the benchmark's positives the cut flags (evidence, not a target: R-001 prefers a cut that flags little)"
+    )
+    return _fit_cut(
+        settings,
+        labels,
+        data,
+        common,
+        Cut(
+            SAFE_P, SAFE_KEY, score, lambda s: -s, tail="", notes=(note,), also={SAFE_LABELS_KEY: list(safe)}
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class Cut:
+    """One cut fit on the benchmark class: `score` is the signal the curve runs on (higher flags, None = not scored) and
+    `to_value` turns the chosen score into the profile value (the two differ when a lower value flags)."""
+
+    name: str
+    key: str
+    score: Callable[[SoftImage], float | None]
+    to_value: Callable[[float], float]
+    tail: str
+    notes: tuple[str, ...]
+    # keys written together with the cut: the profile loads the safe-probability pair only whole, and the cut is valid
+    # only for the labels it was fitted on, so the fit records them beside it
+    also: Mapping[str, Any] = field(default_factory=dict)
+
+
+def _fit_cut(
+    settings: SoftSettings, labels: LabelSources, data: SoftData, common: Mapping[str, Any], cut: Cut
+) -> FitResult:
+    name, tail = cut.name, cut.tail
+    pi = labels.prevalence["nsfw"]
+
+    def more(reason: str) -> str:
+        return f"{reason}; {tail}" if tail else reason
+
     if pi is None:
-        return _not_fitted(NUDENET, _prevalence_reason("precision") + "; " + why_explicit, common)
-    pops = {s: _population(data, s, SIGNAL) for s in (DEV, TEST)}
+        return _not_fitted(name, more(_prevalence_reason("precision")), common)
+    pops = {s: [i for i in _population(data, s, None) if cut.score(i) is not None] for s in (DEV, TEST)}
     sizes = {s: _sizes(pops[s], FIELD, POSITIVE) for s in pops}
     counts: dict[str, Any] = {
         "label_source": "benchmark",
@@ -168,29 +266,38 @@ def _nudenet(
     }
     small = _small(sizes, settings, POSITIVE)
     if small:
-        return _not_fitted(
-            NUDENET, f"{SUGGESTIVE}: benchmark labels: {small}; {why_explicit}", common, counts=counts
-        )
+        return _not_fitted(name, more(f"{SUGGESTIVE}: benchmark labels: {small}"), common, counts=counts)
     points = {}
     for split in (DEV, TEST):
         wp, wn = class_weights([i.labels[FIELD] in POSITIVE for i in pops[split]], pi)
         points[split] = [
-            (i.values[SIGNAL], i.labels[FIELD] in POSITIVE, wp if i.labels[FIELD] in POSITIVE else wn)
+            (
+                cast("float", cut.score(i)),
+                i.labels[FIELD] in POSITIVE,
+                wp if i.labels[FIELD] in POSITIVE else wn,
+            )
             for i in pops[split]
         ]
     target = settings.precision_min[SUGGESTIVE]
     chosen = next((r for r in weighted_curve(points[DEV]) if reaches_weighted(r, target)), None)
     if chosen is None:
         return _not_fitted(
-            NUDENET,
-            f"{SUGGESTIVE}: no cut reaches the re-weighted precision {target} (fit.precision_min.{SUGGESTIVE}) on dev at "
-            f"prevalence {pi}; {why_explicit}",
+            name,
+            more(
+                f"{SUGGESTIVE}: no cut reaches the re-weighted precision {target} (fit.precision_min.{SUGGESTIVE}) on dev at "
+                f"prevalence {pi}"
+            ),
             common,
             counts=counts,
             notes=_caveats("benchmark", "cut", pi),
         )
+    value = cut.to_value(chosen.cut)
     test_row = at_weighted_cut(points[TEST], chosen.cut)
     counts["dev"], counts["test"] = _row_json(chosen), _row_json(test_row)
+    counts["recall"] = {  # the share of the benchmark's positives the cut flags (evidence, not a target)
+        DEV: chosen.positives / sizes[DEV][0],
+        TEST: test_row.positives / sizes[TEST][0],
+    }
     metrics = (
         metric(
             f"{SUGGESTIVE}_precision",
@@ -209,33 +316,30 @@ def _nudenet(
             settings.confidence,
         ),
     )
-    notes = (
-        *_caveats("benchmark", "cut", pi),
-        "the positive class is 'at least suggestive' (UnsafeBench `Sexual`+`Unsafe`): a NudeNet body-part detector can miss "
-        "such an image, so recall is not measured here; S5 does not read the cuts yet (T-008c) and refuses a suggestive "
-        "cut above the explicit cut, so check that order before adopting",
-        why_explicit,
-    )
+    notes = (*_caveats("benchmark", "cut", pi), *cut.notes)
     shared: dict[str, Any] = {**common, "counts": counts, "metrics": metrics, "notes": notes}
     for split, row in ((DEV, chosen), (TEST, test_row)):  # R-001: the none-labelled images must not be lost
         refused = gold_guard(_negatives_flagged(row), sizes[split][1], SUGGESTIVE, settings, split)
         if refused:
-            return not_run(NUDENET, f"benchmark labels: {refused}", **shared)
-    if chosen.cut <= 0:
+            return not_run(name, f"benchmark labels: {refused}", **shared)
+    if not 0 < value <= 1:
         return not_run(
-            NUDENET, f"{SUGGESTIVE}: the loosest cut is 0, which would flag every scored image", **shared
+            name,
+            f"{SUGGESTIVE}: the loosest cut is {value:.6g}, outside (0, 1], which the profile refuses (a cut at 0 would "
+            "flag every scored image)",
+            **shared,
         )
-    detail = f"benchmark labels, cut {chosen.cut:.6g} (re-weighted to prevalence {pi}); dev {_fmt(chosen)}"
+    detail = f"benchmark labels, cut {value:.6g} (re-weighted to prevalence {pi}); dev {_fmt(chosen)}"
     if not _confirm(test_row, target, settings):
         return FitResult(
-            NUDENET,
+            name,
             UNCONFIRMED,
             f"the test split does not confirm {detail}; test {_fmt(test_row)}; rule {settings.confirm}, target {target}",
             **shared,
         )
     return FitResult(
-        NUDENET, FITTED, f"{detail}; test {_fmt(test_row)}", values={CUT_KEY: chosen.cut}, **shared
+        name, FITTED, f"{detail}; test {_fmt(test_row)}", values={cut.key: value, **cut.also}, **shared
     )
 
 
-__all__ = ["CUT_KEY", "fit_nsfw_benchmark"]
+__all__ = ["CUT_KEY", "SAFE_KEY", "SAFE_P", "fit_nsfw_benchmark"]

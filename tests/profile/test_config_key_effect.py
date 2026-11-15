@@ -38,6 +38,8 @@ def variant(root: Path, ready: dict[str, Any]) -> Config:
     )
     set_path(ready, "vlm.roles.teacher.backend", "cloud_claude")
     set_path(ready, "vlm.roles.relation_labeler.backend", "cloud_gemini")
+    set_path(ready, "filters.nsfw.safe_labels", ["neutral"])  # T-NSFWFIT2: the optional pair, given whole
+    set_path(ready, "filters.nsfw.safe_probability_max", 0.0002)
     evidence = root / "evidence" / "fit" / "r1" / "fit_evidence.md"  # the `fitted` block cites a report
     evidence.parent.mkdir(parents=True)
     evidence.write_text("# evidence", encoding="utf-8")

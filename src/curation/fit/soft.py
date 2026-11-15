@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from fractions import Fraction
 from typing import Any
 
@@ -54,6 +54,9 @@ class SoftImage:
     ]  # score signal (lap_fixed, iqa, bytes_per_pixel, watermark_p, nudenet_*) -> value
     nsfw_label: str | None
     labels: Mapping[str, str]  # silver field -> value
+    nsfw_p: tuple[float, ...] | None = (
+        None  # the NSFW model's probabilities, in the order of `SoftData.nsfw_labels`
+    )
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,15 @@ class SoftData:
     images: tuple[SoftImage, ...]
     nsfw_labels: tuple[str, ...] | None  # the labels the NSFW model stores, None while it wrote no scores
     counts: Mapping[str, Any]  # what the join dropped, by reason
+
+
+def image_digest(image: SoftImage, with_probabilities: bool = False) -> dict[str, Any]:
+    """The image as hashed into a fit shard. `nsfw_p` is left out unless a fit reads it (the safe-probability cut,
+    T-NSFWFIT2), so the shard hash of every other fit is the one it had before the field existed."""
+    row = asdict(image)
+    if not with_probabilities:
+        del row["nsfw_p"]
+    return row
 
 
 def on(images: Sequence[SoftImage], split: str) -> list[SoftImage]:

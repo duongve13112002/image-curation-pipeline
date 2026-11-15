@@ -37,6 +37,12 @@ def _finite(value: Any) -> float | None:
 
 def argmax_label(extra: str | None, content_id: str) -> tuple[tuple[str, ...], str]:
     """(labels, the label of the largest probability, the first on a tie) of an `nsfw_level` row: the rule of S5's `_nsfw`."""
+    labels, probs = label_probabilities(extra, content_id)
+    return labels, labels[max(range(len(probs)), key=lambda i: (probs[i], -i))]
+
+
+def label_probabilities(extra: str | None, content_id: str) -> tuple[tuple[str, ...], tuple[float, ...]]:
+    """(labels, probabilities) of an `nsfw_level` row, in the model's label order."""
     try:
         body: Any = json.loads(extra) if extra is not None else None
         labels = tuple(body["labels"])
@@ -49,7 +55,7 @@ def argmax_label(extra: str | None, content_id: str) -> tuple[tuple[str, ...], s
         raise FitInputError(
             f"the `nsfw_level` row of {content_id} has {len(labels)} labels for {len(probs)} values"
         )
-    return labels, labels[max(range(len(probs)), key=lambda i: (probs[i], -i))]
+    return labels, tuple(probs)
 
 
 def join_soft_data(
@@ -138,12 +144,14 @@ def join_soft_data(
                 if v is not None:
                     values[signal] = v
         label: str | None = None
+        nsfw_p: tuple[float, ...] | None = None
         for signal in SCORE_SIGNALS:
             row = scores.get(signal, {}).get(content)
             if row is None:
                 continue
             if signal == "nsfw_level":
-                got, label = argmax_label(row[1], content)
+                got, nsfw_p = label_probabilities(row[1], content)
+                label = got[max(range(len(nsfw_p)), key=lambda i: (nsfw_p[i], -i))]
                 if nsfw_labels is None:
                     nsfw_labels = got
                 elif got != nsfw_labels:
@@ -159,6 +167,7 @@ def join_soft_data(
                 values,
                 label,
                 {k: v for k, v in merged[content].items() if v is not None},
+                nsfw_p,
             )
         )
     counts["without_features"] = without_features

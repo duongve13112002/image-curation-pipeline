@@ -41,7 +41,15 @@ from .overlay import check_overlay, write_overlay
 from .result import FitResult, not_run
 from .router import fit_router
 from .settings import FitSettings
-from .soft import SoftData, fit_blur, fit_compression, fit_nsfw_level_map, fit_nsfw_nudenet, fit_watermark
+from .soft import (
+    SoftData,
+    fit_blur,
+    fit_compression,
+    fit_nsfw_level_map,
+    fit_nsfw_nudenet,
+    fit_watermark,
+    image_digest,
+)
 from .soft_inputs import load_defect_inputs, load_soft_inputs
 from .soft_nsfw_sources import fit_nsfw_benchmark
 from .soft_settings import SoftSettings
@@ -220,7 +228,7 @@ def run_experiments(
             s for s in ls.sources if s in by_source
         ]  # a listed class with no labels in this run is skipped
         source_digest: dict[str, Any] = {
-            name: [asdict(i) for i in by_source[name].images] for name in available
+            name: [image_digest(i) for i in by_source[name].images] for name in available
         }
         if "silver" in available:
             source_digest["silver_run"] = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
@@ -230,7 +238,10 @@ def run_experiments(
             # T-NSFWFIT (decision 228): the NSFW fits read the benchmark class, re-weighted to `assumed_prevalence.nsfw`
             bench = by_source.get("benchmark")
             bench_digest: dict[str, Any] = {
-                "images": [asdict(i) for i in bench.images] if bench is not None else [],
+                # the probabilities only when a fit reads them (`filters.nsfw.safe_labels`, T-NSFWFIT2)
+                "images": [image_digest(i, ss.nsfw_safe_labels is not None) for i in bench.images]
+                if bench is not None
+                else [],
                 "nsfw_labels": bench.nsfw_labels if bench is not None else None,
                 "label_sources": ls.view(),
             }
@@ -239,7 +250,7 @@ def run_experiments(
             silver = inputs.soft
             silver_id = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
             nsfw_digest: dict[str, Any] = {
-                "images": [asdict(i) for i in silver.images],
+                "images": [image_digest(i) for i in silver.images],
                 "nsfw_labels": silver.nsfw_labels,
                 "silver": silver_id,
             }
@@ -256,7 +267,7 @@ def run_experiments(
         if "agent_labels" in info["silver"]:  # the explicit join of T-022c: which judges and which import
             silver_id["agent_labels"] = info["silver"]["agent_labels"]
         digest = {
-            "images": [asdict(i) for i in soft.images],
+            "images": [image_digest(i) for i in soft.images],
             "nsfw_labels": soft.nsfw_labels,
             "silver": silver_id,
         }
