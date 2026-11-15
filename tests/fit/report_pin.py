@@ -28,8 +28,9 @@ def report_hash(path: Path) -> str:
         value = json.loads(path.read_text(encoding="utf-8"))
     else:
         text = path.read_text(encoding="utf-8")
+        # Keep identifiers and dotted versions intact while accepting units, ranges and punctuation.
         value = re.sub(
-            r"(?<![\w.-])-?\d+\.\d+(?:[eE][+-]?\d+)?(?![\w.-])",
+            r"(?<![\w.])(?<![A-Za-z]-)[+-]?(?:\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?!\.\d)(?!-[A-Za-z_])",
             lambda match: str(round(float(match.group()), 7) + 0.0),
             text,
         )

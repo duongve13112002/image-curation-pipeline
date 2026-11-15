@@ -72,6 +72,47 @@ def test_markdown_identifiers_and_negative_zero(tmp_path: Path) -> None:
     assert report_hash(path) != original
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "threshold {}.",
+        "latency {}ms",
+        "range {}-0.3",
+        "range 0.1-{}",
+        "rate {}%",
+        "interval ({}) [{}]",
+        "| metric | {} |",
+        "positive +{}",
+        "negative -{}",
+        "scientific {}e-3",
+    ],
+)
+def test_markdown_numeric_contexts(tmp_path: Path, pattern: str) -> None:
+    path = tmp_path / "report.md"
+
+    def fingerprint(value: str) -> str:
+        path.write_text(pattern.replace("{}", value), encoding="utf-8")
+        return report_hash(path)
+
+    assert fingerprint("0.12500000") == fingerprint("0.12500001")
+    assert fingerprint("0.12500000") != fingerprint("0.12600000")
+
+
+def test_markdown_exponent_and_identifier_boundaries(tmp_path: Path) -> None:
+    path = tmp_path / "report.md"
+    path.write_text("value -1e-12, R-004.5, T-022, release 1.20.3", encoding="utf-8")
+    original = report_hash(path)
+    path.write_text("value 0.0, R-004.5, T-022, release 1.20.3", encoding="utf-8")
+    assert report_hash(path) == original
+    for text in (
+        "R-4.5, T-022, release 1.20.3",
+        "R-004.5, T-023, release 1.20.3",
+        "R-004.5, T-022, release 1.2.3",
+    ):
+        path.write_text("value 0.0, " + text, encoding="utf-8")
+        assert report_hash(path) != original
+
+
 def test_json_keys_strings_and_identifiers_are_preserved(tmp_path: Path) -> None:
     path = tmp_path / "report.json"
     path.write_text('{"ece": 0.0, "id": "R-004.5"}', encoding="utf-8")

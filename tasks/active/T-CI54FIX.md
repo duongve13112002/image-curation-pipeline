@@ -81,15 +81,15 @@ No runtime setting, profile, model, provider, resource, path, evidence or digest
 
 ## Worker completion
 
-- [x] **Changes:** fix round 1 normalizes signed zero, preserves Markdown identifiers and adds boundary and structure tests; no production code changed.
-- [x] **Checks:** 642 fit tests and 20 targeted tests in each CPU mode passed; bare mypy, Ruff and the negative-zero mutant check passed.
+- [x] **Changes:** fix round 2 narrows Markdown numeric boundaries and adds context tests; no production code changed.
+- [x] **Checks:** 653 fit tests and 31 targeted tests in each CPU mode passed; bare mypy, Ruff and the old-lookahead mutant check passed.
 - [x] **Cleanup:** no processes left running; existing scratch and supplied CI log retained for PM cleanup.
-- [x] **Remaining:** PM delta review and CI matrix rerun; actual runner CPU dispatch remains unverified.
+- [x] **Remaining:** PM fix-round-2 delta review and CI matrix rerun; actual runner CPU dispatch remains unverified.
 
 ## Handoff
 
-- **Current status:** REVIEWING; fix round 1 ready for delta review.
-- **What was already done:** signed-zero, identifier and structure fixes verified under both CPU modes, including a killed mutant.
+- **Current status:** REVIEWING; fix round 2 ready for delta review.
+- **What was already done:** Markdown context and identifier fixes verified under both CPU modes, including a killed old-lookahead mutant.
 - **What the next agent must do:** review the fix-round delta and run CI on both operating systems; clean retained scratch.
 - **What must not be repeated:** do not infer a failure from dictionary display order or claim the actual CI dispatch was observed.
 
@@ -115,6 +115,15 @@ Scope: delta `1e07745..e588fc2`. Production code unchanged (diff touches only te
 
 **FAIL**
 
+## Fix round 2 (R-004, R-031)
+
+- Step 1: changed only the test helper's Markdown pattern and added a one-line explanation. It accepts numeric units, sentence punctuation and range endpoints, preserves letter-hyphen identifiers and dotted versions, and handles signed integers in exponent notation. Existing report pin hashes remain unchanged.
+- Step 1: research: `src/curation/fit/evidence.py:85-116,120-245` writes profile values in prose, JSON values, rates and confidence intervals in tables, percentages, brackets, names and notes; `:285-307` uses `render_markdown` for the fit report. `overlay.py` writes configuration overlay text rather than this report. Names, notes and metadata may contain other contexts; tests cover requested examples rather than claiming an exhaustive grammar.
+- Step 2: class sweep in `test_markdown_numeric_contexts`: sentence end, suffix units, both ends of a range, percent, parentheses and brackets, table cell, explicit plus and minus signs, and decimal exponent; each tests both tolerated noise and a material change. `test_markdown_exponent_and_identifier_boundaries` covers `-1e-12`, `R-004.5`, `T-022` and dotted versions; previous identifier and signed-zero tests remain active.
+- Step 2: via worktree slot: `python -m pytest -q tests/fit/test_report_pin.py tests/fit/test_fit_cv_evidence.py tests/fit/test_noise_other_pins.py --basetemp <worktree>/.tmp/T-CI54FIX/fix2-bt`: **31 passed in 3.04s**; with `OPENBLAS_CORETYPE=Sandybridge`, `NPY_DISABLE_CPU_FEATURES=AVX2,FMA3` and `fix2-alt` basetemp: **31 passed in 2.97s**.
+- Step 3: via worktree slot: `python -m pytest -q -n 2 tests/fit --basetemp <worktree>/.tmp/T-CI54FIX/fix2-bt`: **653 passed in 59.16s**. Scratch mutant restoring `(?![\w.-])` was killed by the sentence-end, unit and first-range-end cases: **3 failed, 21 passed**, as expected.
+- Step 3: bare `python -B -m mypy`: `Success: no issues found in 485 source files`; `python -m ruff check src tests`: `All checks passed!`; `python -m ruff format --check src tests`: `553 files already formatted`. No runtime configuration changed. CI matrix **not_run**, PM-owned; scratch retained for PM cleanup.
+
 ## Fix round 1 (R-004, R-031)
 
 - Step 1: normalized signed zero after rounding for JSON, Parquet and Markdown, and restricted Markdown numbers to tokens not adjoining identifiers or hyphens. Existing pin values remained unchanged; no production or configuration change.
@@ -123,3 +132,30 @@ Scope: delta `1e07745..e588fc2`. Production code unchanged (diff touches only te
 - Step 2: worktree slot: `python -m pytest -q -n 2 tests/fit --basetemp <worktree>/.tmp/T-CI54FIX/fix1-bt`: **642 passed in 48.41s**. This preceded the final additional trailing-hyphen identifier check; the affected focused files were rerun after that change.
 - Step 3: scratch mutant dropping both `+ 0.0` operations was killed by `test_numeric_boundaries`, `test_markdown_identifiers_and_negative_zero`, and `test_json_keys_strings_and_identifiers_are_preserved`: **8 failed, 5 passed**, expected mutant failure, via the slot.
 - Step 3: bare `python -B -m mypy`: `Success: no issues found in 485 source files`; `python -m ruff check src tests`: `All checks passed!`; `python -m ruff format --check src tests`: `553 files already formatted`. CI matrix **not_run**, PM-owned.
+
+## Re-review (Haiku)
+
+Scope: delta `e588fc2..6af907b` (`tests/fit/report_pin.py`, `tests/fit/test_report_pin.py`; task file only otherwise). Verdict: **FAIL** (one P2 regression introduced by the fix).
+
+### Findings
+
+- **P2, `tests/fit/report_pin.py:32`** (Markdown lookahead `(?![\w.-])`): the fix over-restricts normalisation. A decimal followed by `.`, a letter, or `-` is no longer normalised, so platform noise in such a number fails the pin. The old pattern `(?<![\w.])-?\d+\.\d+(?:[eE][+-]?\d+)?` normalised these.
+  - Reproduction: scratch probe `probe2.py` (run through `test_slot.py`) compares `report_hash` of `e588fc2` (old) and `6af907b` (new) on Markdown pairs that differ only by noise in the last digit.
+  - Observed (e588fc2 / 6af907b): `threshold 0.12500000.` vs `0.12500001.` → equal / **differ**; `latency 0.12500000ms` vs `…01ms` → equal / **differ**; `band 0.12500000-0.3` vs `…01-0.3` → equal / **differ**.
+  - Expected: equal (noise absorbed, as on e588fc2). No new test covers these forms, so the suite misses it. The current three pins still pass, so this is not shown to break CI today; it is the same noise class the helper exists to absorb.
+  - Minimal fix: narrow the lookahead to `(?!\.\d)(?!-[A-Za-z_])` (keep the lookbehind `(?<![\w.-])`). Candidate run (scratch, not committed): the 13 tests in `tests/fit/test_report_pin.py` pass with it (`13 passed in 1.13s`). The three regressions above are reasoned to be normalised under it; not run as a probe.
+- **P3, `tests/fit/test_report_pin.py` (`test_report_file_mapping_detects_missing_and_extra_files`):** asserts on dict literals built in the test, not on the production comparison in `test_fit_cv_evidence.py:117` or `test_noise_other_pins.py:37,68`. Non-blocking.
+- **P3, pre-existing, not a regression:** Markdown exponent without a decimal point (`ece: -1e-12`) is not normalised on either version, so `0.0` vs `-1e-12` still differs. Not reached by the pinned reports as far as the probes show. Non-blocking.
+
+### Checks
+
+- Finding 1 (negative zero, P2 at e588fc2): **fixed** for decimal forms. Probe: `ece: 0.0` vs `ece: -0.00000001` → e588fc2 differ, 6af907b equal.
+- Finding 2 (identifiers, P3 at e588fc2): **fixed**. `R-004.5 done` vs `R-4.5 done` → e588fc2 equal (hidden), 6af907b differ. `release 1.20.3` vs `1.2.3` also changes from hidden (e588fc2) to detected (6af907b).
+- Finding 3 (tests, P3): **addressed** for numeric, identifier, JSON-key and Parquet-schema changes. Missing/extra file membership is covered by the production assertions, not by the trivial test above.
+- Hidden-change check: the new regex matches a strict subset of the old matches (lookarounds only add exclusions), so it cannot hide a change the old pattern exposed. Numeric tolerance: any difference above 1e-7 maps to different 7-decimal bins, so it is detected.
+- New tests vs e588fc2 (probe 1, `test_report_pin.py` against the e588fc2 helper, via slot): **8 failed, 5 passed**. Failing: `test_numeric_boundaries` (6 cases), `test_markdown_identifiers_and_negative_zero`, `test_json_keys_strings_and_identifiers_are_preserved`. Passing on e588fc2 by design: the three original material-change cases, `test_parquet_schema_and_string_changes_are_detected`, and `test_report_file_mapping_detects_missing_and_extra_files` (the last is tautological, see P3).
+- `+ 0.0` is correct for IEEE signed zero: `round(-1e-12, 7) + 0.0 == 0.0`, and `json.dumps` then writes `0.0`.
+- Probes used: 3 (probe 1 new tests vs e588fc2; probe 2 Markdown comparison of both versions; probe 3 candidate helper against the new test file). Probe 3 ran the candidate test file only, not the regression cases. Scratch `.tmp/T-CI54FIX-rv/` removed after the run.
+- Not run: the three named test sets on `6af907b` (fix1 run by the worker is 20 passed in both CPU modes; not repeated, per delta-only scope); CI matrix; mypy and Ruff (worker reported them; not repeated).
+
+**FAIL**
