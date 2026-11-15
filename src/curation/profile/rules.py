@@ -20,6 +20,7 @@ from .enums import (
     GPU_PROMPTED_ADAPTERS,
     GPU_VECTOR_ADAPTERS,
     ONNX_ADAPTERS,
+    SAMPLING_NAMES,
     STORAGE_BACKENDS,
     TEXT_DETECTOR_ADAPTERS,
 )
@@ -171,6 +172,34 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 "cross",
                 f"vlm.backends.{name}.thinking_off_wire",
                 f"the {dialect} dialect switches thinking through reasoning.template_kwargs_key: use null",
+            )
+
+
+@rule(
+    "role_sampling_allowed",
+    "a role sets only the sampling.* keys that its backend lists in vlm.backends.<name>.sampling_fields; null (and an empty stop) leaves a key out (T-ANTHFIX)",
+)
+def _role_sampling(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    roles, backends = g(v, "vlm.roles"), g(v, "vlm.backends")
+    if not isinstance(roles, dict) or not isinstance(backends, dict):
+        return
+    for role_name, role in roles.items():
+        if not isinstance(role, dict) or not isinstance(role.get("sampling"), dict):
+            continue
+        backend = backends.get(role.get("backend"))
+        allowed = backend.get("sampling_fields") if isinstance(backend, dict) else None
+        if not isinstance(allowed, list):
+            continue  # an unknown backend or a failed list is reported by its own check
+        for key in SAMPLING_NAMES:
+            value = g(v, f"vlm.roles.{role_name}.sampling.{key}")
+            if value is None or value == [] or key in allowed:
+                continue
+            _err(
+                ctx,
+                "cross",
+                f"vlm.roles.{role_name}.sampling.{key}",
+                f"backend {role['backend']!r} does not take {key} (vlm.backends.{role['backend']}.sampling_fields "
+                f"lists {allowed}): set it to null",
             )
 
 

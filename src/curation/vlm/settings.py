@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from curation.profile.enums import IMAGE_FORMAT_NAMES
+from curation.profile.enums import IMAGE_FORMAT_NAMES, SAMPLING_NAMES
 from curation.profile.sentinels import SENTINEL_HINTS, Sentinel
 from curation.profile.waits import sleep_limit_s, wait_problem
 
@@ -88,6 +88,7 @@ class BackendSettings:
         Mapping[str, Any] | None
     )  # the body fragment that turns thinking off (anthropic, gemini, openai_generic); None for the template dialects
     structured_max_tokens: int
+    sampling_fields: tuple[str, ...]  # the `sampling.*` keys this backend's API takes; a role sets only these
     capability_probe: bool
     accepted_image_formats: tuple[
         str, ...
@@ -132,6 +133,7 @@ class VlmSettings:
                 backends[role.backend] = _backend(config, role.backend)
         _same_model_same_budget(backends)
         _role_formats_accepted(role_settings, backends)
+        _role_sampling_allowed(role_settings, backends)
         side = _get(config, "vlm.image_max_side")
         if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
             raise VlmConfigError(f"vlm.image_max_side: expected null or a positive integer, got {side!r}")
@@ -399,6 +401,7 @@ def _backend(config: Any, name: str) -> BackendSettings:
         admission_pause_s=_number(config, f"{base}.admission.pause_s", 0, open_low=True),
         thinking_off_wire=_thinking_off_wire(config, base, provider, dialect),
         structured_max_tokens=_int(config, f"{base}.structured_max_tokens", 1),
+        sampling_fields=_sampling_fields(config, f"{base}.sampling_fields"),
         capability_probe=_bool(config, f"{base}.capability_probe"),
         accepted_image_formats=_image_formats(config, f"{base}.accepted_image_formats"),
         budget=budget,
@@ -426,6 +429,41 @@ def _image_formats(config: Any, path: str) -> tuple[str, ...]:
     if len(set(value)) != len(value):
         raise VlmConfigError(f"{path}: repeats a format: {list(value)!r}")
     return tuple(sorted(value))
+
+
+def _sampling_fields(config: Any, path: str) -> tuple[str, ...]:
+    """The `sampling.*` keys a backend takes: a list (empty allowed: the API takes none), each one of
+    `SAMPLING_NAMES`, no repeat. A missing key or a sentinel is refused (a provider fact, no silent default)."""
+    value = _get(config, path)
+    if not isinstance(value, list | tuple):
+        raise VlmConfigError(
+            f"{path}: expected a list of sampling keys ({', '.join(SAMPLING_NAMES)}), got {value!r}"
+        )
+    for i, item in enumerate(value):
+        if isinstance(item, Sentinel):
+            raise VlmConfigError(f"{path}[{i}]: holds the sentinel {item.name!r}")
+        if item not in SAMPLING_NAMES:
+            raise VlmConfigError(f"{path}[{i}]: {item!r} is not one of {', '.join(SAMPLING_NAMES)}")
+    if len(set(value)) != len(value):
+        raise VlmConfigError(f"{path}: repeats a key: {list(value)!r}")
+    return tuple(value)
+
+
+def _role_sampling_allowed(
+    roles: Mapping[str, RoleSettings], backends: Mapping[str, BackendSettings]
+) -> None:
+    """A role sets a `sampling.*` key only when its backend lists it: the request is built from documented fields,
+    never from a 400 learned at run time (a sampling value for a Claude API 2026-10-21 backend is a 400)."""
+    for role in roles.values():
+        allowed = backends[role.backend].sampling_fields
+        for key in SAMPLING_NAMES:
+            value = role.sampling[key]
+            if value is None or value == [] or key in allowed:
+                continue
+            raise VlmConfigError(
+                f"vlm.roles.{role.name}.sampling.{key}: backend {role.backend!r} does not take {key} "
+                f"(vlm.backends.{role.backend}.sampling_fields lists {list(allowed)!r}): set it to null"
+            )
 
 
 def _role_formats_accepted(

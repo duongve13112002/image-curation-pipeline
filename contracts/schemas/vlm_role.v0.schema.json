@@ -90,37 +90,37 @@
       ],
       "properties": {
         "temperature": {
-          "type": "number",
+          "type": ["number", "null"],
           "minimum": 0,
           "x-curation-sentinels": ["design_required"]
         },
         "top_p": {
-          "type": "number",
+          "type": ["number", "null"],
           "exclusiveMinimum": 0,
           "maximum": 1,
           "x-curation-sentinels": ["design_required"]
         },
         "top_k": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 0,
           "x-curation-sentinels": ["design_required"]
         },
         "min_p": {
-          "type": "number",
+          "type": ["number", "null"],
           "minimum": 0,
           "maximum": 1,
           "x-curation-sentinels": ["design_required"]
         },
         "presence_penalty": {
-          "type": "number",
+          "type": ["number", "null"],
           "x-curation-sentinels": ["design_required"]
         },
         "frequency_penalty": {
-          "type": "number",
+          "type": ["number", "null"],
           "x-curation-sentinels": ["design_required"]
         },
         "repetition_penalty": {
-          "type": "number",
+          "type": ["number", "null"],
           "exclusiveMinimum": 0,
           "x-curation-sentinels": ["design_required"]
         },

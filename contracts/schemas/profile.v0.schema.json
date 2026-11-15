@@ -1323,6 +1323,7 @@
               "extra_headers",
               "extra_body",
               "accepted_image_formats",
+              "sampling_fields",
               "max_concurrency",
               "timeout_s",
               "retries",
@@ -1397,6 +1398,23 @@
                   },
                   {"enum": ["deploy_required"]}
                 ]
+              },
+              "sampling_fields": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "temperature",
+                    "top_p",
+                    "top_k",
+                    "min_p",
+                    "presence_penalty",
+                    "frequency_penalty",
+                    "repetition_penalty",
+                    "seed",
+                    "stop"
+                  ]
+                },
+                "uniqueItems": true
               },
               "max_concurrency": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench", "design_required"]}]},
               "timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
@@ -2441,15 +2459,20 @@
             "stop"
           ],
           "properties": {
-            "temperature": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]},
+            "temperature": {"anyOf": [{"type": ["number", "null"], "minimum": 0}, {"enum": ["design_required"]}]},
             "top_p": {
-              "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+              "anyOf": [
+                {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1},
+                {"enum": ["design_required"]}
+              ]
             },
-            "top_k": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
-            "min_p": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["design_required"]}]},
-            "presence_penalty": {"anyOf": [{"type": "number"}, {"enum": ["design_required"]}]},
-            "frequency_penalty": {"anyOf": [{"type": "number"}, {"enum": ["design_required"]}]},
-            "repetition_penalty": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+            "top_k": {"anyOf": [{"type": ["integer", "null"], "minimum": 0}, {"enum": ["design_required"]}]},
+            "min_p": {
+              "anyOf": [{"type": ["number", "null"], "minimum": 0, "maximum": 1}, {"enum": ["design_required"]}]
+            },
+            "presence_penalty": {"anyOf": [{"type": ["number", "null"]}, {"enum": ["design_required"]}]},
+            "frequency_penalty": {"anyOf": [{"type": ["number", "null"]}, {"enum": ["design_required"]}]},
+            "repetition_penalty": {"anyOf": [{"type": ["number", "null"], "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
             "seed": {"anyOf": [{"type": ["integer", "null"]}, {"enum": ["design_required"]}]},
             "stop": {"type": "array", "items": {"type": "string"}}
           }
@@ -2548,6 +2571,10 @@
     {
       "id": "provider_fields",
       "rule": "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a)"
+    },
+    {
+      "id": "role_sampling_allowed",
+      "rule": "a role sets only the sampling.* keys that its backend lists in vlm.backends.<name>.sampling_fields; null (and an empty stop) leaves a key out (T-ANTHFIX)"
     },
     {
       "id": "keyword_judges_independent",

@@ -152,6 +152,9 @@ class VlmClient:
         self._lock = threading.Lock()
         self._role_locks = {name: threading.Lock() for name in settings.roles}
         self._plans: dict[str, Plan] = {}
+        self._learned: dict[
+            str, dict[str, str]
+        ] = {}  # per role: fields a 400 dropped, whether or not a plan was stored
         # circuit breaker, per backend, for the client's life: why no further request is sent to it
         self._stopped: dict[str, VlmError] = {}
         self._warned: set[tuple[str, str, str]] = set()
@@ -426,6 +429,8 @@ class VlmClient:
             if existing is not None:  # another thread finished the probe
                 return existing, self._execute(request, existing, tally)
             plan = self._initial_plan(role, backend, self._shape(role, backend))
+            with self._lock:
+                plan.dropped.update(self._learned.get(role.name, {}))  # a failed earlier probe's drops
             try:
                 result = self._execute(request, plan, tally, probe=True)
             except _NoLogprobs:
@@ -549,6 +554,7 @@ class VlmClient:
             prompt = request.prompt_text
         started = self._clock()
         attempts = transient = rejected_fields = 0
+        first_fields: int | None = None
         built: BuiltRequest
         while True:
             self._raise_if_stopped(
@@ -571,6 +577,8 @@ class VlmClient:
                 dropped=dropped_now,
             )
             built = adapter.build(inp)
+            if first_fields is None:
+                first_fields = len(built.wire_to_field)
             if want_logprobs and "logprobs.enabled" in built.dropped:
                 self._no_logprobs(probe, "the provider rejected the logprobs field")
             index, base = self._next_base(backend)
@@ -637,16 +645,22 @@ class VlmClient:
                 transient += 1
                 self._sleep_for(wait)  # computed above, inside the slot
                 continue
-            if resp.status == 400 and rejected_fields < len(built.wire_to_field):
+            # The bound is the field count of the FIRST build: `wire_to_field` shrinks with every drop, and testing it
+            # against the shrinking map ended a request after a few drops with the last 400 unread (row8b-route-2).
+            if resp.status == 400 and rejected_fields < first_fields:
                 wire = named_field(
                     doc, [w for w, f in built.wire_to_field.items() if f not in built.required_fields]
                 )
                 if wire is not None:
                     profile_field = built.wire_to_field[wire]
-                    self._learn_drop(backend, plan, profile_field, f"the provider rejected it: {message}")
+                    self._learn_drop(
+                        backend, role.name, plan, profile_field, f"the provider rejected it: {message}"
+                    )
                     rejected_fields += 1
                     continue
-            raise ProviderRejected(f"{backend.name}: HTTP {resp.status}: {message}", status=resp.status)
+            raise ProviderRejected(
+                f"{backend.name}: HTTP {resp.status}: {message}", status=resp.status, detail=message
+            )
         latency_ms = (self._clock() - started) * 1000.0
         return self._result(
             request,
@@ -852,9 +866,14 @@ class VlmClient:
         if delay > 0:
             self._sleep(delay)
 
-    def _learn_drop(self, backend: BackendSettings, plan: Plan, profile_field: str, reason: str) -> None:
+    def _learn_drop(
+        self, backend: BackendSettings, role_name: str, plan: Plan, profile_field: str, reason: str
+    ) -> None:
         with self._lock:
             plan.dropped[profile_field] = reason
+            # kept for the client's life even when the plan is never stored (a failed first request): the next
+            # probe of the role starts from these drops and does not pay for the same 400 again
+            self._learned.setdefault(role_name, {})[profile_field] = reason
         self._warn_once(backend.name, ClientWarning(PARAM_UNSUPPORTED, profile_field, reason))
         if plan.probed:
             self._save_probe(backend, plan)

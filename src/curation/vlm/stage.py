@@ -94,7 +94,7 @@ from .types import (
     VlmRequest,
 )
 
-CODE_VERSION = "vlm_stage.v2"  # bump when a table layout or a rule changes: it enters every stage hash
+CODE_VERSION = "vlm_stage.v3"  # bump when a table layout or a rule changes: it enters every stage hash
 BACKEND_DOWN = (
     "BACKEND_DOWN"  # protocol-bound: stop reason of a chunk in which no request reached the backend
 )
@@ -425,7 +425,10 @@ def result_of(ask_key: str, outcome: Outcome) -> Result:
         verdict = classify(outcome.error or VlmError("no result and no error"))
         if verdict.retryable:
             return Result(None, verdict, outcome.attempts_sent)
-        answer = Answer(ask_key, ST_FAILED, outcome.attempts_sent, reason=verdict.reason)
+        detail = outcome.error.detail if isinstance(outcome.error, ProviderRejected) else None
+        answer = Answer(
+            ask_key, ST_FAILED, outcome.attempts_sent, reason=verdict.reason, reason_detail=detail
+        )
         return Result(answer, verdict, outcome.attempts_sent)
     res = outcome.result
     common: dict[str, Any] = {
@@ -506,7 +509,7 @@ def row_from_answer(
     row.request_hash, row.latency_ms = a.request_hash, a.latency_ms
     row.warnings = list(a.warnings)
     if a.status == ST_FAILED:
-        row.reason = a.reason
+        row.reason, row.reason_detail = a.reason, a.reason_detail
         if a.reason is not None:
             row.warnings = [a.reason]
         return row
@@ -576,6 +579,9 @@ class StageSummary:
     n_sent: int = 0  # attempts that left the client (a retry counts, a request the ledger refused does not)
     n_unreadable: int = 0  # rows written in this run because the original could not be read (retryable)
     unreadable_sources: tuple[str, ...] = ()  # the source ids of those rows, sorted, never a path
+    n_rejected: int = (
+        0  # rows written in this run that a provider rejected for good (`vlm_calls.reason_detail`)
+    )
 
     def status_counts(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
@@ -626,7 +632,7 @@ def run_adjudication(
     warnings: dict[str, int] = defaultdict(int)
     infos: dict[tuple[str, int], ConceptInfo] = {}
     stopped: str | None = None
-    n_asked = n_sent = 0
+    n_asked = n_sent = n_rejected = 0
     unreadable: dict[str, int] = defaultdict(int)
     try:
         for index, items in enumerate(chunks):
@@ -691,6 +697,8 @@ def run_adjudication(
                     warnings[w] += 1  # every warning of a row is counted in the stage report
                 if final_row.reason == IMAGE_READ_FAILED:
                     unreadable[final_row.source_id] += 1
+                if final_row.reason == REQUEST_REJECTED and final_row.reason_detail is not None:
+                    n_rejected += 1
             with store.shard_writer(STAGE, shard, shash, digest) as writer:
                 writer.write_parquet(CALLS_FILE, calls_table(final, shash))
             results.append(ChunkResult(shard, status, len(items), _count(final)))
@@ -711,6 +719,7 @@ def run_adjudication(
         n_sent,
         sum(unreadable.values()),
         tuple(sorted(unreadable)),
+        n_rejected,
     )
 
 

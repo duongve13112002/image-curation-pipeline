@@ -115,6 +115,17 @@ REFUSALS: list[tuple[str, Any]] = [
         "vlm.backends.main.accepted_image_formats",
         ["png", "webp"],
     ),  # the scorer role encodes its copies as jpeg
+    ("vlm.backends.main.sampling_fields", Sentinel("deploy_required")),
+    ("vlm.backends.main.sampling_fields", None),
+    ("vlm.backends.main.sampling_fields", "temperature"),
+    ("vlm.backends.main.sampling_fields", ["temperature", "temperature"]),
+    ("vlm.backends.main.sampling_fields", ["temp"]),
+    ("vlm.backends.main.sampling_fields", ["Temperature"]),
+    ("vlm.backends.main.sampling_fields", ["stop", Sentinel("deploy_required")]),
+    (
+        "vlm.backends.main.sampling_fields",
+        ["stop"],
+    ),  # the scorer role sets temperature, which this backend would not take
     ("vlm.backends.main.provider", "other"),
     ("vlm.image_max_side", 0),
     ("vlm.image_max_side", "big"),
@@ -157,6 +168,7 @@ def test_vlm_settings_missing_keys_are_refused_not_defaulted(root: Path) -> None
         "vlm.backends.main.thinking_off_wire",
         "vlm.backends.main.structured_max_tokens",
         "vlm.backends.main.accepted_image_formats",
+        "vlm.backends.main.sampling_fields",
         "vlm.backends.main.dialect",
         "vlm.budget_ledger",
         "vlm.budget_calls",
@@ -196,6 +208,17 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     cfg.set("vlm.backends.main.dialect", "vllm")
     cfg.set("vlm.backends.main.capability_probe", False)
     cfg.set("vlm.backends.main.accepted_image_formats", ["webp", "png", "jpeg"])
+    cfg.set("vlm.backends.main.sampling_fields", ["temperature", "stop"])
+    for key in (
+        "top_p",
+        "top_k",
+        "min_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "seed",
+    ):
+        cfg.set(f"vlm.roles.scorer.sampling.{key}", None)  # the role sets only what the backend takes
     cfg.set("vlm.backends.main.base_urls", ["http://127.0.0.1:9/v1", "https://models.example.invalid/v1"])
     cfg.set("vlm.backends.main.extra_headers", {"x-team": "a"})
     cfg.set("vlm.backends.main.extra_body", {"k": [1, 2]})
@@ -212,6 +235,7 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
     assert (b.structured_max_tokens, b.dialect, b.capability_probe, b.budget) == (77, "vllm", False, 3)
     assert b.base_urls == ("http://127.0.0.1:9/v1", "https://models.example.invalid/v1")
     assert b.accepted_image_formats == ("jpeg", "png", "webp")  # a sorted set: the order is not content
+    assert b.sampling_fields == ("temperature", "stop")
     assert dict(b.extra_headers) == {"x-team": "a"} and dict(b.extra_body) == {"k": [1, 2]}
     assert (s.ledger_folder, s.image_max_side, s.image_resample) == ("ledger-x", 333, "BICUBIC")
     assert s.max_image_pixels == 333000  # `integrity.max_image_pixels`, the one pixel rule of decode and VLM
@@ -373,13 +397,43 @@ def test_vlm_settings_cloud_backend_rules(root: Path) -> None:
     assert (b.provider, b.dialect, b.api_key_file, b.model_id) == (
         "anthropic",
         None,
-        ".secrets/anthropic.key",
+        ".secrets/claude.api-key",
         "claude-haiku-5-5",
     )
     with pytest.raises(VlmConfigError, match="dialect"):
         build(copy.deepcopy(cfg).set("vlm.backends.cloud_claude.dialect", "vllm"), root)
     with pytest.raises(VlmConfigError, match="api_key_file"):
         build(copy.deepcopy(cfg).set("vlm.backends.cloud_claude.api_key_file", None), root)
+
+
+NO_SAMPLING = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty")
+
+
+def test_vlm_settings_a_backend_that_takes_no_sampling_refuses_a_role_value(root: Path) -> None:
+    """T-ANTHFIX: the Claude API 2026-10-21 takes no temperature/top_p/top_k, so a role value for such a backend is
+    refused at load (not learned from a 400 at run time), and null leaves the key out."""
+    cfg = dict_config(root, scorer="cloud_claude").set("vlm.backends.cloud_claude.sampling_fields", ["stop"])
+    with pytest.raises(VlmConfigError, match=r"vlm\.roles\.scorer\.sampling\.temperature.*sampling_fields"):
+        build(cfg, root)
+    for key in (*NO_SAMPLING, "repetition_penalty", "seed"):
+        cfg.set(f"vlm.roles.scorer.sampling.{key}", None)
+    cfg.set("vlm.roles.scorer.sampling.stop", [])
+    assert build(cfg, root).backends["cloud_claude"].sampling_fields == ("stop",)
+    cfg.set("vlm.roles.scorer.sampling.stop", ["END"])  # stop is listed, so it may be set
+    build(cfg, root)
+    cfg.set("vlm.backends.cloud_claude.sampling_fields", [])  # an API that takes none at all
+    with pytest.raises(VlmConfigError, match=r"sampling\.stop"):
+        build(cfg, root)
+
+
+def test_vlm_settings_the_shipped_example_lists_what_each_api_takes(root: Path) -> None:
+    from profile_helpers import EXAMPLE, read_yaml
+
+    backends = read_yaml(root, EXAMPLE)["vlm"]["backends"]
+    assert backends["cloud_claude"]["sampling_fields"] == ["stop"]
+    assert "temperature" in backends["cloud_gemini"]["sampling_fields"]
+    assert "min_p" not in backends["cloud_gemini"]["sampling_fields"]
+    assert len(backends["main"]["sampling_fields"]) == 9
 
 
 BAD_FRAGMENTS: list[Any] = [

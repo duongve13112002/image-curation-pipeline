@@ -69,6 +69,8 @@ CALLS_SCHEMA = pa.schema(
         pa.field("scoring_mode", S),
         pa.field("status", S, nullable=False),
         pa.field("reason", S),  # why there is no calibrated probability (null for `ok`)
+        # a final provider rejection (`REQUEST_REJECTED`): the provider's error text, scrubbed and cut; else null
+        pa.field("reason_detail", S),
         pa.field("retryable", pa.bool_(), nullable=False),  # a resume asks this request again
         pa.field("attempts_sent", pa.int32(), nullable=False),
         pa.field(
@@ -114,6 +116,7 @@ class CallRow:
     model_id: str | None = None
     scoring_mode: str | None = None
     reason: str | None = None
+    reason_detail: str | None = None
     p_a: float | None = None
     p_b: float | None = None
     p_c: float | None = None

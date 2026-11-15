@@ -559,3 +559,10 @@ Behaviour: [G-ground-truth](stages/G-ground-truth.md#labels-from-provenance-synt
 - The fit measures precision over every benchmark image, whatever `level_map` already flags, so it is a slightly pessimistic bound on the rows the cut alone adds. `counts.recall` is evidence, not a target.
 - The prevalence stays a sentinel (decision 224); the run reports the grid 0.01, 0.03, 0.10, 0.30 on scratch overlays and adopts nothing.
 - `nudenet_explicit` is not used: a binary label cannot show the explicit class, and S5 has no rule for it.
+
+## T-ANTHFIX: the cloud S7 request is built from documented rules (2026-11-15)
+
+- Cause of the 20 paid, 0 answered requests of `row8b-route-2`: sampling values the API version `2026-10-21` removed, an answer schema with a `$comment` (and, unseen, numeric ranges) that the grammar refuses, and a drop bound that shrank with every drop so the 4th 400 was never read (`client.py`). Primary pages: N127, N128.
+- Decisions (PM approval of Step 0, pending user review): required backend key `sampling_fields` and the nullable numeric sampling keys of `vlm_role.v0` (null = not sent); `wire_schema` strips documented-unsupported keywords and the three annotation keywords from the wire copy only (the full schema still validates every answer); drops learned by a failed first request are kept per role for the client's life (a stored probe record would claim a mode that never completed: rejected); `reason_detail` column (`vlm_answers.v2`, `vlm_stage.v3`) holds the scrubbed provider text of a final rejection; a distinct-details list in the run record was rejected (it needs a length bound).
+- Assumptions kept visible: Gemini `responseJsonSchema` keyword handling and the Gemini thinking-off fragment are `assumption` (N128); the annotation keywords `$schema`, `$id`, `title` are stripped for Claude although the page neither lists nor excludes them; count_tokens as a free validator of the full body is `assumption` until one experiment.
+- Not claimed: that the cleaned Haiku or Gemini request is accepted; the next paid run is that evidence.

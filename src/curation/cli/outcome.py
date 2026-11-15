@@ -132,25 +132,31 @@ def from_adjudication(summary: Any) -> Outcome:
         if summary.n_unreadable
         else ""
     )
+    rejected = (
+        f"; {summary.n_rejected} request(s) rejected by the provider (the error text is in vlm_calls.reason_detail)"
+        if summary.n_rejected
+        else ""
+    )
     if summary.stopped is not None or summary.chunks_not_run:
         return Outcome(
             "S7 vlm",
             NOT_RUN,
             f"stopped: {summary.stopped}; {summary.chunks_not_run} chunk(s) not run, {summary.n_sent} request(s) sent"
-            + unreadable,
+            + unreadable
+            + rejected,
         )
     if summary.n_unreadable:  # finished, but rows remain that a resume must ask: never reported as done
         return Outcome(
             "S7 vlm",
             NOT_RUN,
-            f"{summary.n_queued} queued, {summary.n_sent} request(s) sent" + unreadable,
+            f"{summary.n_queued} queued, {summary.n_sent} request(s) sent" + unreadable + rejected,
             tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
         )
     resumed = sum(1 for c in summary.chunks if c.status == RESUMED)
     return Outcome(
         "S7 vlm",
         _done_or_resumed(len(summary.chunks), resumed),
-        f"{summary.n_queued} queued, {summary.n_sent} request(s) sent",
+        f"{summary.n_queued} queued, {summary.n_sent} request(s) sent" + rejected,
         tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
     )
 

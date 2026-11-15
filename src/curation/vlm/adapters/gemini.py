@@ -28,6 +28,7 @@ from .base import (
     merge_extra_body,
     merged_headers,
     thinking_off_wire,
+    wire_schema,
 )
 
 DEFAULT_BASE = "https://generativelanguage.googleapis.com"  # artifact-bound; base_urls overrides it
@@ -37,6 +38,10 @@ MODEL_ID = re.compile(
 # protocol-bound (N128): reasons for which a candidate carries no answer because the provider declined
 REFUSAL_FINISH = frozenset({"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"})
 THINKING_LEVELS = {"minimal": "MINIMAL", "low": "LOW", "medium": "MEDIUM", "high": "HIGH"}  # N128
+# artifact-bound: annotation keywords of a JSON Schema document that constrain nothing and that the Gemini pages
+# neither list as supported nor exclude (N128, assumption); a constraint keyword is never removed here (`minimum` and
+# `maximum` are listed as supported there; `minLength` and the like are "stripped and ignored" by the API itself).
+UNSUPPORTED_SCHEMA_KEYWORDS = frozenset({"$schema", "$id", "$comment"})
 
 
 class GeminiAdapter:
@@ -185,7 +190,7 @@ class GeminiAdapter:
             gen["responseMimeType"] = "application/json"
             if fmt == "json_schema":
                 assert inp.schema is not None
-                gen["responseJsonSchema"] = dict(inp.schema)
+                gen["responseJsonSchema"] = wire_schema(inp.schema, UNSUPPORTED_SCHEMA_KEYWORDS)
         if inp.role.output["strict"]:
             m.unsupported("output.strict", "no strict flag in the Gemini API (N128)")
         else:
