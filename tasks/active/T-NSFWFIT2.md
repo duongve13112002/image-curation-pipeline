@@ -116,3 +116,27 @@ No hidden default, no ignored setting, no unclassified literal.
 - **What was already done:** profile keys, S5 reader, fit experiment, tests, docs (S5, G, implementation notes), schema, example comment, mutants, CPU refit and `runs/nsfwfit/report.md` section 8.
 - **What the next agent must do:** review once (fresh agent), then the orchestrator commits and pushes; decide the prevalence and adopt a cut only after a measured crawl sample (decision 224); if the cut is adopted, set the pair in a profile and run S5 on a real run to see the promoted share.
 - **What must not be repeated:** the pair-less overlay write (the fit must write `safe_labels` with the cut); re-running the refit under the same run id after a code change without moving a hashed setting (shards resume); a cut fitted on the argmax label or on `1 - p(neutral)` (saturates near 0.9998).
+
+## Review 2
+
+**Step 0 (read-only, continued).** Unknowns: none blocking. Plan: (1) byte-identity of the absent pair against a base copy (718cb22), (2) S5 and fit edge probes, (3) R-031 shard identity, (4) three mutants, (5) the named test sets. Finish line: every hunt item answered with a probe or a source line.
+
+**Verdict: PASS. No proven P0-P2 defect.**
+
+Evidence (scratch `.tmp/T-NSFWFIT2-r2/`, probes on copies, worktree untouched):
+- **Absent pair is byte-identical.** `flags_hash`, `_filter_keys(nsfw)`, S5 rows and notes, `SoftSettings.view()` (+ sha) and the `image_digest` of a `SoftImage` match base 718cb22 exactly (`diff dump_new.json dump_base.json` differs only in the import-origin line I added; origin checked as base/new `src`).
+- **Pair loads whole or not at all:** profile rule `nsfw_safe_pair`, `_safe_pair` and fit `_safe_labels` each refuse a half pair; a sentinel cut is `None` and listed by `unfitted()` (filter `not_run`), never a number; `True`, `0`, `1.5`, `"0.2"` refused. Source read plus the suite.
+- **Cut semantics:** `filters.py:231-248` only fires on `none`/`review` targets, writes only `nsfw_suggestive`, action is `max(map action, uncertain)` so it never lowers; the cap to `review` applies with `reject_requires_two_models`; `<=` matches the fit's `score >= -cut` (exact negation). Safe labels not stored: refused at run time (`filters.py:217-221`) and `not_run` in the fit.
+- **Stale resume:** the S5 hash and the fit view both hold `safe_labels` (and S5 the cut), the benchmark digest holds `nsfw_p` and `nsfw_labels`; changing the pair recomputes (suite + `M2`). Overlay release is symmetrical (both keys share one owner in the fit record).
+- **R-031 / the worker's nudge:** not a defect of this change. `_experiment` (`fit/run.py:127`) hashes `FORMAT_VERSION`, name, `RULE_REVISIONS[name]` and the settings view by design; code identity is the manual revision (documented at `run.py:62-71`, tested by `test_fit_soft_run.py:377`). The nudge is the documented workaround; the proper lever is bumping `RULE_REVISIONS`. Not bumped here on purpose (brief: digests byte-identical).
+- **Schema/model/docs:** schema entries match `model.py` (min/max open, minItems, uniqueItems); the `schema_export` test was still running when I wrote this (see below); docs (S5, G, implementation-notes, example comment) match the code. The example profile holds the pair only in a comment (as the audit says).
+- **Tests:** `tests/flags`, `test_fit_nsfw_safe_probability.py`, `test_nsfw_safe_pair_profile.py`: 280 passed serially. Under `-n 2` 7 `test_s5_storage_inputs.py` tests failed once and passed alone and serially: an xdist race in my run (not investigated, not caused by this change: it does not touch that file).
+- **Mutants (3, all killed):** M1 `<=` to `<` in `filters.py:234` (`test_nsfw_safe_cut.py`); M2 `nsfw_safe_labels` always in the view (`test_fit_nsfw_safe_probability.py`); M3 profile rule `!=` to `has_labels and not has_cut` (`test_nsfw_safe_pair_profile.py`).
+
+**P3 notes (not blocking, not fixed):**
+1. `fit/soft_nsfw_sources.py:55-60` and `fit/soft_inputs.py`: the fit sums the safe probabilities in `safe_labels` order, S5 (`filters.py:234`) in the model's label order; for 3+ labels listed out of model order the sums can differ by 1 ULP (probe: p=[0.2091,0.3159,0.1924,0.1322], safe [c,a,b]: 0.7174150378266979 vs 0.7174150378266978), so an image exactly on the cut can fall either side. Fix: sum in model order in the fit (`sorted(at)`).
+2. A profile with the pair on a silver-decisive NSFW run gets no `soft.nsfw_safe_probability` result and no reason (`fit/run.py:249-262`); the cut stays a sentinel silently.
+3. The fit note says "never rejects alone", true only while `reject_requires_two_models` is true (S5 test and doc say so).
+4. The nudenet result gains `counts.recall` and new note text without a `RULE_REVISIONS["soft.nsfw"]` bump, so a shard committed before resumes with the old text (same values). Consistent with the brief; flagged because the revision comment asks for a bump when evidence changes.
+
+`tests/profile -k schema` (includes `test_schema_export.py`): 555 passed, 1380 deselected, in 253 s (it exceeded the 120 s foreground limit and finished in the background after the verdict was written); the committed schema is in sync with the model.
