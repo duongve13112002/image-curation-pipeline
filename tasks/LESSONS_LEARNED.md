@@ -9,6 +9,7 @@ Read the Rules digest before every task (AGENTS.md section 9). Each line is a pr
 - A research agent's number is a lead. In the first round, agents misreported a pHash F1 (0.70, real 0.72), the captioning model (GPT-4.1, real GPT-4.1-nano) and a watermark model's accuracy filed under AI-generated detection ([N080](../docs/note/N080-research-report-audit.md)); open the primary source (PDF text or API) before a number enters a note or a threshold.
 - A benchmark on a tiny or different domain proves a ranking at most, never a threshold ([N001](../docs/note/N001-institutional-books-ve.md): 376 book-illustration crops).
 - Timing from FLOP counts is an estimate; label it and plan a measurement.
+- A file-age snapshot does not prove a chat session is closed. On 2026-11-16 a generated delete list held two live PM sessions of other projects; the caption PM noticed it before anything was deleted. Any delete script for chat stores dry-runs by default, re-checks age when it runs, excludes the session IDs that their owners confirm are live, and goes to those owners before the user runs it.
 
 ### Agents and process
 
