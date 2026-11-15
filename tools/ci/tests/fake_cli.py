@@ -210,11 +210,20 @@ def git(args: list[str], scenario: dict) -> int:
     if args[:2] == ["rev-parse", "HEAD"]:
         print(scenario["head_sha"])
         return 0
+    if args[:2] == ["rev-parse", "--is-shallow-repository"]:
+        print(scenario.get("shallow", "false"))
+        return 0
+    if args[:3] == ["rev-parse", "--git-path", "info/grafts"]:
+        print(scenario.get("grafts_path", ".git/info/grafts"))
+        return 0
     if args[:1] == ["ls-remote"]:
         sha = scenario.get("remote_sha")
         if sha:
-            print(f"{sha}\t{args[-1]}")
+            ref = "refs/heads/main" if "--heads" in args else args[-1]
+            print(f"{sha}\t{ref}")
         return 0
+    if args[:2] == ["cat-file", "-e"]:
+        return 1 if scenario.get("missing_remote_object") else 0
     if args[:2] == ["ls-files", "--"]:
         for path in scenario.get("tracked_forbidden", []):
             print(path)

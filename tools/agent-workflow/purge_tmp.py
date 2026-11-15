@@ -73,7 +73,8 @@ MAX_REPORT_BYTES = 2 * 1024 * 1024
 PROTECTED_NAMES = frozenset(
     {"pm-state", "pm-archive", "models", ".venv", "runs", ".secrets", "cli-jobs"}
 )
-PROTECTED_PAIRS = (("agy-work", "_results"),)  # (parent name, name): Gemini job results
+# (parent name, name): Gemini job results; pinned tool binaries such as gitleaks (decision 229)
+PROTECTED_PAIRS = (("agy-work", "_results"), (".tmp", "tools"))
 # Every checkout holds `.secrets/README.md` and `models/README.md` (tracked placeholders): such a nested directory
 # contains nothing to protect. Only a nested directory qualifies, never a target named on the command line.
 PLACEHOLDER_DIRS = frozenset({".secrets", "models"})

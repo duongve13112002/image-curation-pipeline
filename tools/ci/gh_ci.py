@@ -21,6 +21,7 @@ Settings: tools/ci/ci_config.json (tools/ci/ci_config.py). Standard library only
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import io
 import json
@@ -30,6 +31,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -147,7 +149,13 @@ class Tool:
         self.root = root
         self.dry_run = dry_run
         self.log_stream = log if log is not None else sys.stderr
-        self.env = {**os.environ, **GH_ENV}
+        self.env = {**os.environ, **GH_ENV, "GIT_NO_REPLACE_OBJECTS": "1"}
+        for key in tuple(self.env):
+            if key in {
+                "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE", "GIT_DIR", "GIT_WORK_TREE",
+                "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+            }:
+                self.env.pop(key, None)
         self.head_mismatch = False
         self.status_unknown = False
         self.interrupted = False
@@ -459,6 +467,110 @@ class Tool:
         self.lock_token = None
 
     # ---- run ---------------------------------------------------------------------------------------------------
+    def scan_secrets(self) -> None:
+        """Check the pinned scanner and every advertised remote head and tag before publication."""
+        pin = self.cfg.gitleaks_pins.get(sys.platform)
+        if pin is None:
+            raise Refused("gitleaks pin_required for this platform")
+        binary, version, digest = pin
+        try:
+            if hashlib.sha256(binary.read_bytes()).hexdigest() != digest:
+                raise Refused("gitleaks binary SHA-256 differs")
+        except OSError as exc:
+            raise Refused("gitleaks binary missing or unreadable") from exc
+        if (self.root / ".gitleaks.toml").exists():
+            raise Refused("repository gitleaks configuration is not permitted")
+        if os.path.lexists(self.root / ".gitleaksignore"):
+            raise Refused("repository root .gitleaksignore is not permitted")
+        if self.cfg.gitleaks_ignore_path is None or self.cfg.gitleaks_ignore_sha256 is None:
+            raise Refused("gitleaks scan configuration is missing")
+        try:
+            ignore_bytes = self.cfg.gitleaks_ignore_path.read_bytes()
+            if hashlib.sha256(ignore_bytes).hexdigest() != self.cfg.gitleaks_ignore_sha256:
+                raise Refused("accepted-findings file changed; review it and update the pin")
+            lines = ignore_bytes.decode("utf-8").splitlines()
+        except (OSError, UnicodeError) as exc:
+            raise Refused("accepted-findings file missing or unreadable") from exc
+        previous = ""
+        for line in lines:
+            if line.strip() and not line.startswith("#"):
+                if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64}):.+:[^:\s]+:[1-9][0-9]*", line):
+                    raise Refused("accepted-findings file has an invalid fingerprint")
+                if not previous.startswith("#") or not previous[1:].strip():
+                    raise Refused("accepted-findings fingerprint needs a preceding reason")
+            previous = line
+        env = {k: v for k, v in self.env.items() if k not in {"GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML"}}
+
+        def invoke(args: list[str]) -> subprocess.CompletedProcess[str]:
+            try:
+                return subprocess.run(
+                    [str(binary), *args], cwd=self.root, env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=self.cfg.command_timeout_seconds, check=False, **child_isolation(),
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise Refused("gitleaks could not run or timed out") from exc
+
+        result = invoke(["version"])
+        if result.returncode or result.stdout.strip() != version:
+            raise Refused("gitleaks version differs or cannot be checked")
+        try:
+            if self.git("rev-parse", "--is-shallow-repository").strip() != "false":
+                raise Refused("shallow or unknown repository history; fetch full history first")
+            graft_name = self.git("rev-parse", "--git-path", "info/grafts").strip()
+            if not graft_name or "\n" in graft_name or "\r" in graft_name:
+                raise Refused("cannot determine git grafts path")
+            graft_path = self.root / graft_name
+            try:
+                os.lstat(graft_path)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Refused("git grafts file exists; complete history cannot be verified")
+            lines = self.git("ls-remote", "--heads", "--tags", self.cfg.git_remote).splitlines()
+            objects = set()
+            for line in lines:
+                oid, ref = line.split("\t", 1)
+                if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) or not ref.startswith(
+                    ("refs/heads/", "refs/tags/")
+                ):
+                    raise ValueError("invalid ref")
+                self.git("cat-file", "-e", f"{oid}^{{commit}}")
+                objects.add(oid)
+            if not objects:
+                raise ValueError("no refs")
+        except (CommandError, ValueError, OSError) as exc:
+            raise Refused("cannot inspect remote refs; fetch the remote first") from exc
+        try:
+            tmp = ci_config.contained_path(".tmp", "gitleaks report directory", self.root)
+            tmp.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="gitleaks-", dir=tmp) as scratch:
+                report = Path(scratch) / "report.json"
+                result = invoke([
+                    "git", "--log-opts", " ".join(sorted(objects)), "--redact", "--no-banner",
+                    "--report-format", "json", "--report-path", str(report),
+                    "--gitleaks-ignore-path", str(self.cfg.gitleaks_ignore_path), "--ignore-gitleaks-allow", str(self.root),
+                ])
+                try:
+                    findings = json.loads(report.read_text(encoding="utf-8"))
+                    if not isinstance(findings, list):
+                        raise ValueError("report is not an array")
+                    if any(not isinstance(item, dict) or any(
+                        not isinstance(item.get(key), str) or not item[key]
+                        for key in ("File", "Commit", "RuleID")
+                    ) for item in findings):
+                        raise ValueError("invalid finding")
+                except (OSError, ValueError) as exc:
+                    raise Refused("gitleaks report missing or unparseable") from exc
+                if findings:
+                    for item in findings:
+                        self.log(f"gitleaks finding: file={item['File']!r} commit={item['Commit']!r} rule={item['RuleID']!r}")
+                    raise Refused("gitleaks found secrets")
+                if result.returncode:
+                    raise Refused(f"gitleaks exited non-zero ({result.returncode})")
+        except (OSError, ci_config.ConfigError) as exc:
+            raise Refused("gitleaks report could not be safely created or removed") from exc
+
     def preflight(self, ref: str) -> tuple[str, str, str]:
         """Every check is read-only; any failure refuses before the public switch."""
         try:
@@ -693,6 +805,7 @@ class Tool:
 
     def run(self, ref: str) -> int:
         repo, head, before = self.preflight(ref)
+        self.scan_secrets()
         nonce = uuid.uuid4().hex
         if self.dry_run:
             return self.plan(repo, ref, head, nonce)
@@ -895,8 +1008,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
-        cfg = ci_config.load(args.config, root)
-        ref = cfg.ref or ci_config.integration_branch(root)
+        cfg = ci_config.load(args.config, root, validate_scan=args.command == "run")
+        ref = (cfg.ref or ci_config.integration_branch(root)) if args.command == "run" else ""
     except ci_config.ConfigError as exc:
         print(f"[gh_ci] configuration refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED

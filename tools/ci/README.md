@@ -12,6 +12,12 @@ GitHub Actions CI ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)) r
 
 ## Use
 
+Before public opening, `run` checks the configured platform gitleaks binary's path, SHA-256 and version, enumerates remote heads and tags, requires their objects locally, and scans their reachable history with built-in rules. Missing pins or objects, scan failures, malformed reports and findings refuse the window. Findings identify only file, commit and rule; temporary reports are removed. Windows is pinned to 8.30.1; Linux remains `pin_required`. `ensure-private` never requires a scan. See [N184](../../docs/note/N184-gitleaks-8-30-1.md).
+
+The scan refuses shallow or grafted history, disables Git replacement objects and removes environment overrides that redirect Git history. Scanner-only settings are validated for `run`; private recovery does not depend on them.
+
+The configured `gitleaks_ignore_path` contains only reviewed exact fingerprints, each immediately preceded by a reason comment, and `gitleaks_ignore_sha256` pins its bytes. To add an entry, the PM reviews the finding at its commit, adds its fingerprint and reason, updates the SHA-256 pin and commits the change. A real secret must never be accepted: revoke it and tell the user. The tool refuses a root `.gitleaksignore`, invalid entries, missing reasons, a missing file or a changed hash.
+
 ```
 python tools/ci/gh_ci.py run --dry-run     # read-only preflight, then the commands it would run
 python tools/ci/gh_ci.py run               # the window: exits with the run's result
@@ -42,9 +48,11 @@ The SessionStart hook `tools/agent-workflow/hooks/ci_visibility.py` warns when t
 
 ## Residual risks (accepted, not mitigated by code)
 
+- Remote refs outside heads and tags (such as GitHub `refs/pull`, which the PM states contain no local commits of ours) are unscanned; a local attacker able to swap `.tmp/tools` between hashing and execution already controls the machine.
+
 - **Forks and copies made during the window** stay outside the owner's control. Forking can be turned off only for private repositories owned by an organization (documented, [N100](../../docs/note/N100-repository-visibility-consequences.md)); no documented setting stops forks of this user-owned public repository.
 - **Kill, power loss or network outage during a window:** no watchdog daemon or scheduled task exists (no detached or system-level process is allowed). Recovery is the state file, the SessionStart warning and `ensure-private`, which works at once after a crash (the dead holder's lock is recognised by PID and creation time; no PID probe by signal, since `os.kill` terminates on Windows).
 - **Lock takeover window (milliseconds):** between moving a dead holder's lock aside and putting back a lock that changed meanwhile, a third invocation can create its own lock, so two holders can coexist briefly; the operator sees two invocations start, and the second `run` is still refused by the preflight's "a run is queued or in progress" check. If both reach the public switch anyway, run `python tools/ci/gh_ci.py ensure-private` after they end.
 - **Ctrl-C a few bytecodes before the restore starts:** a first Ctrl-C landing between the end of the wait and the first line of the restore aborts the restore; the operator sees a traceback with exit 130 and the state file left in place (the SessionStart hook warns). Recovery: `python tools/ci/gh_ci.py ensure-private`.
-- **Secrets in history:** the preflight refuses paths under `forbidden_tracked_paths` in the tree and in history reachable from local refs, but it does not scan file content, and commits only on the server (refs never fetched) are not seen; a secret committed under another path, or present only remotely, would be published.
+- **Secrets in history:** gitleaks detects only what its built-in rules recognize; unknown secrets can still be published. Remote objects that have not been fetched cause refusal.
 - **Token permission:** assumed that `contents: read` lets the workflow token read the repository's `visibility` (the REST page names no permission); confirmed only by the first run.

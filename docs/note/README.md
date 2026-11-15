@@ -8,6 +8,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N184 | [Gitleaks 8.30.1 release](N184-gitleaks-8-30-1.md) | source-verified (PM) | CI visibility window |
 | N000 | [Origin of this repository's pipeline design](N000-proposal-provenance.md) | assumption | all stages |
 | N001 | [Institutional Books: Visual Elements (arXiv 2608.18957)](N001-institutional-books-ve.md) | source-verified | S1, S2b, S4 |
 | N002 | [SSCD: self-supervised descriptor for copy detection (CVPR 2022)](N002-sscd.md) | documented (crops: see N179) | S2b, S4 |

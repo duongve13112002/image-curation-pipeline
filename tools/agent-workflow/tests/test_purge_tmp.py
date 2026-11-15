@@ -199,6 +199,18 @@ def test_gemini_results_are_protected_but_other_agy_work_is_not(pt: ModuleType) 
     assert not (tmp / "agy-work" / "scratch-1").exists()
 
 
+def test_pinned_tools_under_tmp_are_protected_but_a_nested_tools_dir_is_not(pt: ModuleType) -> None:
+    tmp = pt.PROJECT / ".tmp"
+    pinned = tmp / "tools" / "gitleaks" / "8.30.1" / "bin"
+    pinned.mkdir(parents=True)
+    (pinned / "gitleaks.exe").write_bytes(b"pinned")
+    (tmp / "scratch" / "tools").mkdir(parents=True)
+    assert pt.purge_children(str(tmp), ["tools"]) == 1
+    assert (pinned / "gitleaks.exe").exists()
+    assert pt.purge_children(str(tmp / "scratch"), ["tools"]) == 0
+    assert not (tmp / "scratch" / "tools").exists()
+
+
 @pytest.mark.parametrize("name", ["pm-state", "pm-archive", "cli-jobs", "runs"])
 def test_a_protected_name_given_as_the_target_is_refused(pt: ModuleType, name: str) -> None:
     target = pt.PROJECT / ".tmp" / name

@@ -33,6 +33,31 @@ def cancelled_ids(env: Env) -> list[str]:
     return [c[2] for c in env.gh_calls() if c[:2] == ["run", "cancel"]]
 
 
+@pytest.mark.parametrize("key", ["gitleaks_pins", "gitleaks_ignore_path", "gitleaks_ignore_sha256"])
+def test_private_recovery_ignores_invalid_scan_config(make_env: Make, key: str) -> None:
+    env = make_env({"visibility": "public"}, **{key: None})
+    assert run(env, command="ensure-private") == gh_ci.EXIT_OK
+    assert env.edits() == ["private"]
+    assert run(env) == gh_ci.EXIT_REFUSED
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ({}, gh_ci.EXIT_OK),
+        ({"gitleaks_report": '[{"File":"file","Commit":"commit","RuleID":"rule","Secret":"hidden"}]'}, gh_ci.EXIT_REFUSED),
+        ({"gitleaks_exit": 2}, gh_ci.EXIT_REFUSED),
+        ({"gitleaks_report": "not json"}, gh_ci.EXIT_REFUSED),
+    ],
+)
+def test_gitleaks_subprocess_gate(make_env: Make, scenario: dict, expected: int, capsys) -> None:
+    env = make_env(scenario)
+    assert run(env) == expected
+    assert ("public" in env.edits()) == (expected == gh_ci.EXIT_OK)
+    assert not list((env.root / ".tmp").glob("gitleaks-*"))
+    assert "hidden" not in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("fault", ["run_view_404", "run_view_500"])
 def test_transient_view_error_recovers(make_env: Make, fault: str) -> None:
     env = make_env({"fail": {fault: 1}})
