@@ -15,6 +15,7 @@ import pyarrow as pa
 
 from curation.decode import STAGE as DECODE_STAGE
 from curation.decode import IndexStale
+from curation.decode.digest import projected_digest
 from curation.gpu_pass.errors import GpuPassInputError
 from curation.gpu_pass.plan import STAGE as GPU_STAGE
 from curation.gpu_pass.plan import ShardJob, plan_jobs
@@ -36,6 +37,7 @@ class ShardRef:
 
     job: ShardJob
     gpu_attempt_id: str
+    files_digest: str
 
 
 def file_key(state: ShardState, name: str) -> str:
@@ -83,7 +85,11 @@ def plan_s2(store: Storage, settings: ConceptsSettings, source_id: str) -> list[
             raise ConceptsInputError(
                 f"S2 is not current for source {source_id!r} ({exc}); run the GPU pass first"
             ) from exc
-        refs.append(ShardRef(job, state.attempt_id))
+        decode = store.read_state(DECODE_STAGE, job.shard_id)
+        if decode is None or decode.attempt_id != job.decode_attempt_id:
+            raise IndexStale(f"decode shard {job.shard_id} is not the attempt the index lists")
+        files_digest = projected_digest(store, decode, "files.parquet", ("content_id", "folder", "status"))
+        refs.append(ShardRef(job, state.attempt_id, files_digest))
     if not refs:
         raise ConceptsInputError(f"source {source_id!r} has no S2 shard")
     return refs
@@ -92,7 +98,7 @@ def plan_s2(store: Storage, settings: ConceptsSettings, source_id: str) -> list[
 def s2_digest(refs: Iterable[ShardRef]) -> str:
     h = hashlib.sha256()
     for ref in refs:
-        for part in (ref.job.shard_id, ref.job.input_digest, ref.gpu_attempt_id):
+        for part in (ref.job.shard_id, ref.job.input_digest, ref.gpu_attempt_id, ref.files_digest):
             raw = part.encode("utf-8", errors="surrogatepass")
             h.update(len(raw).to_bytes(8, "big"))
             h.update(raw)

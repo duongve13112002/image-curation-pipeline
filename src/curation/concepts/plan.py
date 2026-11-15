@@ -163,4 +163,11 @@ def stats_blocks(
 
 
 def scores_digest(ref: ShardRef, concepts_attempt: str, stats_attempts: Sequence[str]) -> str:
-    return digest_of("scores", ref.job.input_digest, ref.gpu_attempt_id, concepts_attempt, *stats_attempts)
+    return digest_of(
+        "scores",
+        ref.job.input_digest,
+        ref.gpu_attempt_id,
+        ref.files_digest,
+        concepts_attempt,
+        *stats_attempts,
+    )

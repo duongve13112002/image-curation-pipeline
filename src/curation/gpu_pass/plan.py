@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from curation.decode import IndexStale, read_index
+from curation.decode.digest import projected_digest
 from curation.storage import Storage
 
 from .errors import GpuPassInputError
@@ -26,11 +27,10 @@ class ShardJob:
     input_digest: str
 
 
-def input_digest_of(shard_id: str, decode_attempt_id: str, decode_input_digest: str) -> str:
-    """Length-prefixed hash of what the shard reads: a re-decoded shard (new attempt) changes it, so the GPU pass
-    redoes exactly the shards whose thumbnails changed."""
+def input_digest_of(shard_id: str, thumbnail_digest: str) -> str:
+    """Bind a shard to its ordered thumbnail mapping and the referenced tar contents."""
     h = hashlib.sha256()
-    for part in ("gpu_pass.input.v1", shard_id, decode_attempt_id, decode_input_digest):
+    for part in ("gpu_pass.input.v2", shard_id, thumbnail_digest):
         raw = part.encode("utf-8", errors="surrogatepass")
         h.update(len(raw).to_bytes(8, "big"))
         h.update(raw)
@@ -49,6 +49,16 @@ def plan_jobs(
         except (LookupError, IndexStale) as exc:
             raise GpuPassInputError(f"source {source_id!r}: {exc}") from exc
         for e in entries:
+            state = store.read_state("decode", e.shard_id)
+            if state is None or state.attempt_id != e.attempt_id:
+                raise IndexStale(f"decode shard {e.shard_id} is not the attempt the index lists")
+            thumbnail_digest = projected_digest(
+                store,
+                state,
+                "features.parquet",
+                ("content_id", "thumb_shard", "thumb_offset"),
+                thumbnails=True,
+            )
             jobs.append(
                 ShardJob(
                     e.source_id,
@@ -56,7 +66,7 @@ def plan_jobs(
                     e.shard_id,
                     e.attempt_id,
                     e.input_digest,
-                    input_digest_of(e.shard_id, e.attempt_id, e.input_digest),
+                    input_digest_of(e.shard_id, thumbnail_digest),
                 )
             )
     return jobs

@@ -45,9 +45,79 @@ from gp_helpers import (
     FixedProbe,
     ThreadLauncher,
     build_decoded,
+    rewrite_decode_column,
     run_pass,
     settings_of,
 )
+from stage_helpers import run_inline
+
+
+def test_s2_input_digest_default_pin() -> None:
+    from curation.gpu_pass.plan import input_digest_of
+
+    assert input_digest_of("shard-a", "sha256:thumbnail") == (
+        "sha256:80cc0b81427933acac9ce9d39244e7d409b3fb7ac6f786f1de551e0a130a22d3"
+    )
+
+
+def test_thumbnail_digest_binds_tar_hash_and_refuses_missing_tar(root: Path, monkeypatch: Any) -> None:
+    from curation.decode.digest import projected_digest
+    from curation.storage import StorageError
+
+    store, _, _ = build_decoded(root, 4)
+    shard = read_index(store, "main")[0].shard_id
+    state = store.read_state("decode", shard)
+    assert state is not None
+    columns = ("content_id", "thumb_shard", "thumb_offset")
+    baseline = projected_digest(store, state, "features.parquet", columns, thumbnails=True)
+    tar = next(f for f in state.files if f.key.endswith(".tar"))
+    changed = dataclasses.replace(
+        state, files=tuple(dataclasses.replace(f, sha256="0" * 64) if f == tar else f for f in state.files)
+    )
+    monkeypatch.setattr(store, "read_state", lambda *_: changed)
+    assert projected_digest(store, changed, "features.parquet", columns, thumbnails=True) != baseline
+    missing = dataclasses.replace(state, files=tuple(f for f in state.files if f != tar))
+    monkeypatch.setattr(store, "read_state", lambda *_: missing)
+    with pytest.raises(StorageError, match="invalid thumbnail shard"):
+        projected_digest(store, missing, "features.parquet", columns, thumbnails=True)
+
+
+def test_projection_refuses_decode_state_replaced_during_read(root: Path, monkeypatch: Any) -> None:
+    from curation.decode import IndexStale
+    from curation.decode.digest import projected_digest
+
+    store, _, _ = build_decoded(root, 4)
+    shard = read_index(store, "main")[0].shard_id
+    state = store.read_state("decode", shard)
+    assert state is not None
+    states = iter((state, dataclasses.replace(state, attempt_id="other")))
+    monkeypatch.setattr(store, "read_state", lambda *_: next(states))
+    with pytest.raises(IndexStale, match="changed while"):
+        projected_digest(store, state, "files.parquet", ("content_id", "folder", "status"))
+
+
+def test_min_side_change_redoes_decode_but_resumes_s2(root: Path) -> None:
+    store, decode, _ = build_decoded(root, 6)
+    settings = settings_of(root)
+    log = root / "events"
+    log.mkdir()
+    first = run_pass(store, settings, FaultPlan(str(log)))
+    again_decode = run_inline(store, dataclasses.replace(decode, min_side_px=987))
+    assert all(not shard.skipped for shard in again_decode.shards)
+    again = run_pass(store, settings, FaultPlan(str(log)))
+    assert not again.shards and set(again.already_done) == {s.shard_id for s in first.shards}
+
+
+def test_changed_thumbnail_mapping_invalidates_s2(root: Path) -> None:
+    store, _, _ = build_decoded(root, 4)
+    settings = settings_of(root)
+    log = root / "events"
+    log.mkdir()
+    run_pass(store, settings, FaultPlan(str(log)))
+    rewrite_decode_column(store, "features.parquet", "thumb_offset", lambda offset: offset + 512)
+    with pytest.raises(GpuPassStale, match="input_digest_mismatch"):
+        check_current(store, settings, "main")
+    assert run_pass(store, settings, FaultPlan(str(log))).shards
 
 
 def _features(store: Storage) -> list[dict[str, Any]]:

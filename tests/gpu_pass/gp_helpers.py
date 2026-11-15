@@ -4,12 +4,15 @@ sizes and hashes, a decoded synthetic tree, labelled launcher and probe doubles.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import queue
 import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+import pyarrow as pa
 
 from checkout_guard import refuse_checkout_target
 from curation.decode import DecodeSettings, PassReport
@@ -23,6 +26,38 @@ from curation.gpu_pass.worker import WorkerArgs, worker_main
 from curation.storage import Storage
 from gp_doubles import FaultPlan, factory_for
 from stage_helpers import jpeg, open_store, profile_values, run_inline, write_tree
+
+
+def rewrite_decode_column(store: Storage, filename: str, column: str, value: Any) -> None:
+    """Test-only: commit one changed decode row and publish its new index."""
+    from curation.decode import read_index
+    from curation.decode.index import index_shard_id, write_index
+
+    entries = read_index(store, "main")
+    entry = entries[0]
+    state = store.read_state("decode", entry.shard_id)
+    index = store.read_state("decode_index", index_shard_id("main"))
+    assert state is not None and index is not None
+    with store.shard_writer("decode", entry.shard_id, state.stage_hash, state.input_digest) as writer:
+        for f in state.files:
+            name = f.key.rpartition("/")[2]
+            if name == filename:
+                table = store.read_table(state, f.key)
+                values = table[column].to_pylist()
+                values[0] = value(values[0])
+                writer.write_parquet(
+                    name,
+                    table.set_column(
+                        table.schema.get_field_index(column),
+                        column,
+                        pa.array(values, type=table.schema.field(column).type),
+                    ),
+                )
+            else:
+                writer.write_bytes(name, store.read_listed(state, f.key))
+    entries[0] = dataclasses.replace(entry, attempt_id=writer.result.attempt_id)
+    write_index(store, index.stage_hash, "main", entries)
+
 
 MODEL_IDS = ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr", "freepik-nsfw", "watermark-siglip2")
 SIGLIP_DIM = 16  # test-only widths of the double's vectors
