@@ -83,7 +83,10 @@ def test_the_band_is_fitted_confirmed_and_adds_the_crop_copies_beyond_near() -> 
     by_name = {(m.name, m.split): m for m in r.metrics}
     assert by_name[("crop_edge_precision", "dev")].k == 10 and by_name[("crop_edge_precision", "dev")].n == 10
     assert by_name[("true_pairs_merged_by_near_and_crop", "test")].k == 30
-    assert "3 true dev pairs and 3 true test pairs were never stored" in r.reason  # the unreachable crops
+    # the unreachable crops, named against the envelope: three true pairs a split were never stored
+    assert "dev 3 of 33, test 3 of 33" in r.reason
+    assert r.counts["dev_true_pairs_never_stored"] == r.counts["test_true_pairs_never_stored"] == 3
+    assert r.counts["dev_true_pairs_in_envelope"] == 30 and r.counts["dev_true_pairs_below_envelope"] == 0
 
 
 def test_look_alike_distinct_images_in_the_envelope_are_negatives_and_counted_by_signal() -> None:
@@ -174,18 +177,22 @@ def test_a_stricter_precision_target_tightens_or_refuses_the_band() -> None:
         max_size=14,
     ),
     st.floats(0.5, 1.0),
+    st.floats(0.5, 0.95),
 )
 def test_the_scan_finds_the_brute_force_optimum(
-    rows: list[tuple[int, float, float, bool]], p_min: float
+    rows: list[tuple[int, float, float, bool]], p_min: float, c0: float
 ) -> None:
     pairs = tuple(
         pair("dev", "r", i, d, round(c, 3), round(s, 3), pos) for i, (d, c, s, pos) in enumerate(rows)
     )
     x = _all_arrays(pairs, "dev")
     near = (6, 0.97)
-    best, _ = _best_crop(x, near, p_min)
+    best, _ = _best_crop(x, near, p_min, c0)
     near_mask, _ = _edges(x, near)
-    cuts = product(sorted({min(float(v), near[1]) for v in x.cos}), sorted({float(v) for v in x.sem}))
+    inside = {
+        min(float(v), near[1]) for v in x.cos if v >= c0
+    }  # the envelope is the lowest cut a profile accepts
+    cuts = product(sorted(inside), sorted({float(v) for v in x.sem}))
     want: tuple[int, float, float] | None = None
     for lo, s in cuts:
         crop = crop_mask(x.cos, x.sem, near_mask, lo, s)
@@ -198,6 +205,10 @@ def test_the_scan_finds_the_brute_force_optimum(
         assert best is None
     else:
         assert best is not None and best[0] == want[0] and best[2] == want[1] and best[3] == want[2]
+    if best is not None:
+        assert (
+            c0 <= best[2] <= near[1]
+        )  # the fitted SSCD cut is inside the envelope and not tighter than near
 
 
 # ---- evidence ----------------------------------------------------------------------------------------------------

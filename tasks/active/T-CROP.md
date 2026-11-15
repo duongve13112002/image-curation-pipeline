@@ -173,9 +173,51 @@ Off: no `sem_cos` column and no read of `embedding.parquet`; `PAIRS_SCHEMA` and 
 - **Not run (`not_run`):** the real fit on real data (separate task), any GPU or model run, any run over `data/`, `faiss` GPU paths, full suite (worktree rule).
 - **Risks:** the semantic signal's independence from SSCD is unmeasured on real data; the semantic cosine is uncentered; a crop under the 0.86 envelope stays unreachable; enabling the option also merges the old "embedding only" `possible` pairs when the semantic cosine agrees.
 
+## Fix round 1 (Gemini review of `8543cf0`: FAIL)
+
+- **P1 fixed** in `src/curation/fit/dedup.py`: `_best_crop(x, near, p_min, c0)` takes the envelope `dedup.near_dup.start.sscd_cosine_min`; eligible pairs need `cos >= c0` and `cos > -1` (the open bound), so no pair under the envelope gives a cut; `_pack` clips `sem` to [-1, 1]. `fit_crop` counts true pairs per split as `in_envelope`, `below_envelope` (stored through the hash channel with SSCD under it) and `never_stored`; the reach figure in the reason is now "inside the envelope" and names the envelope and the outside pairs separately. `CROP_NOTE` and the module header say the same.
+- **P2 fixed** in `contracts/README.md`: the `dedup_pairs` row lists `sem_cos` after `via` (as `PAIRS_SCHEMA_CROP` appends it) and says the `dup_edges` table puts it before `via`; schemas unchanged. New test `tests/dedup/test_crop_contract_columns.py` parses the documented column lists (the `dedup_pairs` row, the `dup_edges` row, the summary row) and asserts they equal `PAIRS_SCHEMA_CROP.names`, `EDGES_SCHEMA_CROP.names`, and, with `sem_cos` removed, the unchanged off-path `PAIRS_SCHEMA` and `EDGES_SCHEMA`. No earlier test compared the document with the schema.
+- **Class sweep** (a fitted value's candidate range must equal what the profile accepts; every count names its envelope). All values the dedup fit returns, loaded together through `DedupSettings.from_values` and the `RULES` `dedup_envelope`, `possible_dup_band_bounds`, `crop_copies_band_bounds`:
+
+| Fitted value | Fit candidate range | Validator rule | Pinning test (`tests/fit/test_fit_crop_envelope.py` unless named) |
+|---|---|---|---|
+| `near_dup.phash_hamming_max` | pairs with `dist <= start h` (`fit_near`, `:146`) | `dedup_envelope`; `DedupSettings._check` | `test_every_value_the_dedup_fit_returns_is_accepted_by_the_profile`; `test_fit_dedup.py` |
+| `near_dup.sscd_cosine_min` | pairs with `cos >= start c` (`:146`) | `dedup_envelope`; `_check` | same |
+| `possible_dup_band.{phash,sscd}` | `_scan_band` takes the envelope and the near cuts as limits | `possible_dup_band_bounds`; `_check` | same; `test_fit_dedup.py` band tests |
+| `crop_copies.band.sscd_cosine_min` | **was** any stored true pair; **now** `[start c, near cut]`, above -1 (`_best_crop`) | `crop_copies_band_bounds`; `_check`; schema `(-1, 1]` | `test_true_pairs_under_the_envelope_never_give_the_crop_band_a_cut_under_it` (the QA repro), `test_a_pair_under_the_envelope_is_never_eligible...`, `test_an_envelope_of_minus_one...`; the brute-force property in `test_fit_crop.py` (draws `c0`) |
+| `crop_copies.band.semantic_cosine_min` | cosines of eligible pairs, clipped to [-1, 1]; NaN excluded (`isfinite`) | model `number(min=-1, max=1)`; `_crop_band` | `test_a_semantic_cosine_that_rounding_pushed_past_one...`; sweep test |
+| `max_cluster_size` | the largest legitimate dev group; groups under 2 members are dropped at `fit/inputs.py:233` | `integer(min=2)`; `_fitted_int(..., 2)` | `test_the_cap_and_the_medoid_cut_the_fit_returns_load_through_the_profile_too` (new); `test_fit_dedup.py` cap tests |
+| `medoid_cosine_min` | smallest member cosine, finite only, clamped to [-1, 1] (`:751-767`) | `number(min=-1, max=1)`; `_fitted_cosine` | same new test (a descriptor of 1.0000001); `test_fit_dedup.py` |
+| `reach` counts of the crop fit | `{dev,test}_true_pairs_in_envelope`, `_below_envelope`, `_never_stored` (each names the envelope in the reason) | n/a (evidence) | `test_the_evidence_counts_true_pairs_by_where_the_search_left_them`; `test_fit_crop.py` first test |
+
+  No other defect found: the near and band fits already filtered to the envelope; the crop fit was the only range that exceeded its validator. The band fit's own recall counts (`no_edge`, `under_budget`) use the dev pairs the search stored, which lie inside the near/possible envelope by construction.
+- **Checks (this round):** `tests/dedup tests/fit tests/profile/test_config_key_effect.py tests/profile/test_schema_export.py` through the worktree test slot with `-n 2`: 1393 passed (before the one added cap and medoid sweep test; that test and the envelope module re-run: 7 passed); `tests/dedup/test_crop_off_path_pins.py` unchanged (`git status` shows no change to it) and passing; bare `python -m mypy`: no issues (480 files); `ruff check src tests` clean; `ruff format --check`: one finding, `docs/dependencies-and-environments.md:72` (a Python block in a doc this task did not touch). The configs sweep is not touched (no new key); `test_evidence_hash_scopes` and `test_json_depth` do not exist, the evidence depth and hash-scope tests in `tests/fit` cover them and pass.
+- **Mutants (this round, scratch copy `.tmp/T-CROP/mutants_r1.py`):** R1 drop the `>= c0` filter: KILLED (`test_fit_crop_envelope.py`, 1 failed); R2 drop the open-bound guard: KILLED; R3 sem not clipped to [-1, 1]: KILLED. The scratch copy was removed.
+- **Not run:** the real fit on real data, any GPU or model run, the full suite (worktree rule), importer suites (no importer of the changed code besides `tests/fit`, which ran).
+
+## Worker completion
+
+- **Result:** both QA findings fixed and the class swept (table above). Changed files this round: `src/curation/fit/dedup.py`, `contracts/README.md`, `tests/fit/test_fit_crop.py`, new `tests/fit/test_fit_crop_envelope.py`, new `tests/dedup/test_crop_contract_columns.py`, this file. No schema, profile key, stage hash or `CODE_VERSION` change; the off-path pins are untouched and pass. `RULE_REVISIONS["dedup"]` stays 4 (the fit's output changes, the experiment revision was bumped in the build and not yet released).
+- **Configuration audit:** unchanged from the build report; no new key or literal. The one retained literal in the new code is `-1.0` (the open bound of the SSCD cut and the cosine range): `protocol-bound`.
+- **Noticed, not done:** in the build I edited a tracked file through a scratch script once, which the write guard flagged; later edits use the Edit and Write tools. `ruff format --check` flags `docs/dependencies-and-environments.md:72` (not mine).
+- **Noticed, for the PM:** the `RULE_REVISIONS["dedup"]` bump to 4 already invalidates a cached dedup fit; whether to bump again for this fix is a PM decision pending user review (my pick: no, the fix has not been released).
+
 ## Handoff
 
-- **Current status:** built and tested as above; uncommitted in this worktree (no Git writes by me).
-- **What was already done:** schema, rule, reads, example, S4 code, fit code, tests, notes N179 and N180, docs.
-- **What the next agent must do:** (PM) review, commit; a separate authorised task runs S4 with `crop_copies.enabled` on the dev scenarios and then fit mode, writes the band into the fitted overlay or leaves the sentinel; optionally an S5 review route for one-signal crop pairs, or geometric verification if the semantic band fails its fit.
-- **What must not be repeated:** typing any band value; bumping the shared `CODE_VERSION`; re-running the importer suites on unchanged bytes.
+- **Current status:** fix round 1 done and tested as above; uncommitted in this worktree (no Git writes by me).
+- **What was already done:** schema, rule, reads, example, S4 code, fit code (now with the envelope-bounded crop scan and the three reach counts), tests, notes N179 and N180, docs, the contract column order, the column-order test.
+- **What the next agent must do:** (PM) re-review the delta only (`_best_crop`, `fit_crop` counts, the contract row, three test files), commit; a separate authorised task runs S4 with `crop_copies.enabled` on the dev scenarios and then fit mode, writes the band into the fitted overlay or leaves the sentinel; optionally an S5 review route for one-signal crop pairs, or geometric verification if the semantic band fails its fit.
+- **What must not be repeated:** typing any band value; bumping the shared `CODE_VERSION`; re-running the importer suites on unchanged bytes; taking a band cut from a pair the search envelope excludes.
+
+## AUTO PROGRESS [crop-dev] 2026-11-15T11:05:46+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop):
+  - `## tcrop`
+  - `M contracts/README.md`
+  - `M src/curation/fit/dedup.py`
+  - `M tasks/active/T-CROP.md`
+  - `M tests/fit/test_fit_crop.py`
+  - `?? tests/dedup/test_crop_contract_columns.py`
+  - `?? tests/fit/test_fit_crop_envelope.py`
+- last changed files: `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tests\dedup\test_crop_contract_columns.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tasks\active\T-CROP.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\contracts\README.md`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tests\fit\test_fit_crop_envelope.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tests\fit\test_fit_crop.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\src\curation\fit\dedup.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\tests\profile\test_examples_and_modes.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\src\curation\dedup\stagehash.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\.tmp\T-CROP\mutants.py`; `D:\Project_github\image-curation-pipeline\.tmp\worktrees\tcrop\docs\implementation-notes.md`
+- last assistant text: Now update the existing assertion and the brute-force property call, then add the new tests.

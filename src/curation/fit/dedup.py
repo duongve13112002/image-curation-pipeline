@@ -20,7 +20,9 @@ content no key row names, is excluded and counted.
   band. Among cuts drawn from the observed true pairs (SSCD cut at most the near cut), the one that adds the most true
   pairs while the crop edges' own precision reaches `fit.dup_merge_precision_min`; ties go to the tighter cuts. The test
   split confirms the crop-edge precision by `fit.confirm`. Negatives are every other stored pair, same-folder look-alikes
-  included. A crop under the search envelope is never stored and counted as unreachable.
+  included. Only pairs whose SSCD cosine reaches the search envelope `dedup.near_dup.start.sscd_cosine_min` give a cut
+  (the profile refuses a band cut under it); true pairs under the envelope or never stored are counted apart as
+  unreachable.
 - `dedup.max_cluster_size` and `dedup.medoid_cosine_min` (T-022b): fitted from the legitimate groups, the contents that
   share a `near_dup_group` (groups of different `near_duplicates` scenarios that share a content are one group, as S4
   merges contents). The guard (`dedup/clusters.py:72-99`) runs only on a near-edge component larger than the cap, i.e.
@@ -133,7 +135,9 @@ def _pack(sel: Sequence[DupPair]) -> _Arrays:
         np.asarray([p.positive for p in sel], dtype=bool),
         [p.a for p in sel],
         [p.b for p in sel],
-        np.asarray([np.nan if p.sem is None else p.sem for p in sel], dtype=np.float64),
+        # a float32 cosine can overshoot [-1, 1] by rounding; the profile accepts a cut only inside it, so the fit works on
+        # the clipped value (NaN stays NaN)
+        np.clip(np.asarray([np.nan if p.sem is None else p.sem for p in sel], dtype=np.float64), -1.0, 1.0),
     )
 
 
@@ -449,8 +453,9 @@ CROP_NOTE = (
     "The crop band merges a pair that fails `near_dup` when its SSCD cosine AND its main-model embedding cosine both "
     "reach the band (R-001: two signals). Precision is measured on the crop edges alone (the pairs the band adds), "
     "against every stored pair that no key row names as true, so look-alike distinct images count as false merges. A "
-    "crop whose SSCD cosine is under the search envelope `dedup.near_dup.start.sscd_cosine_min` is never searched for "
-    "and stays unreachable; its count is in the reason."
+    "crop whose SSCD cosine is under the search envelope `dedup.near_dup.start.sscd_cosine_min` gives no cut (the "
+    "profile refuses a band cut under it) and stays unreachable; the counts of true pairs in the envelope, under it "
+    "and never stored are in the evidence."
 )
 
 
@@ -461,14 +466,19 @@ def _crop_edges(x: _Arrays, near: tuple[int, float], band: tuple[float, float]) 
 
 
 def _best_crop(
-    x: _Arrays, near: tuple[int, float], p_min: float
+    x: _Arrays, near: tuple[int, float], p_min: float, c0: float
 ) -> tuple[tuple[int, int, float, float] | None, int]:
     """(best (true pairs added, edges added, SSCD cut, semantic cut), candidates scanned). Cuts are drawn from the
-    observed values of the true pairs the band could add; the SSCD cut is at most the near cut (the profile rule). The
-    best adds the most true pairs with the crop edges' own precision at least `p_min`; ties go to the tighter cuts."""
+    observed values of the true pairs the band could add. The candidate range is the range the profile accepts
+    (`crop_copies_band_bounds`, `DedupSettings._check`): the SSCD cut lies in `[c0, near cut]` with `c0` the search
+    envelope `dedup.near_dup.start.sscd_cosine_min` and above -1 (an open bound), so a pair under the envelope is never
+    eligible and never gives a cut; the semantic cut lies in [-1, 1] (`_pack` clips the values) and is never NaN. The best
+    adds the most true pairs with the crop edges' own precision at least `p_min`; ties go to the tighter cuts."""
     near_mask, _ = _edges(x, near)
     c_n = near[1]
-    eligible = ~near_mask & np.isfinite(x.cos) & np.isfinite(x.sem)
+    with np.errstate(invalid="ignore"):
+        inside = (x.cos >= c0) & (x.cos > -1.0)  # NaN compares False
+    eligible = ~near_mask & inside & np.isfinite(x.sem)
     positives = np.flatnonzero(eligible & x.pos)
     best: tuple[int, int, float, float] | None = None
     scanned = 0
@@ -519,18 +529,32 @@ def fit_crop(data: DupData, settings: FitSettings, near: FitResult, info: Mappin
     p_dev, p_test = data.positives.get(DEV, 0), data.positives.get(TEST, 0)
     method, conf = settings.interval_method, settings.confidence
     p_min = settings.dup_merge_precision_min
-    reach = {
-        s: int(np.count_nonzero(x.pos)) for s, x in ((DEV, dev), (TEST, test))
-    }  # true pairs that were stored at all
+    # true pairs by where the search left them: inside the envelope (SSCD cosine at least `c0`: the only ones a band
+    # can reach), stored under it (found through the hash channel, a band may not go there), or never stored
+    stored = {s: int(np.count_nonzero(x.pos)) for s, x in ((DEV, dev), (TEST, test))}
+    with np.errstate(invalid="ignore"):
+        inside = {s: int(np.count_nonzero(x.pos & (x.cos >= c0))) for s, x in ((DEV, dev), (TEST, test))}
+    totals = {DEV: p_dev, TEST: p_test}
+    out = {
+        f"{s}_true_pairs_{what}": n
+        for s in (DEV, TEST)
+        for what, n in (
+            ("in_envelope", inside[s]),
+            ("below_envelope", stored[s] - inside[s]),
+            ("never_stored", totals[s] - stored[s]),
+        )
+    }
+    base["counts"] = {**base["counts"], **out}
     unreachable = (
-        f"{p_dev - reach[DEV]} true dev pairs and {p_test - reach[TEST]} true test pairs were never stored"
+        f"true pairs the band cannot reach (SSCD cosine under the envelope {c0:.9g}, or never stored): dev "
+        f"{p_dev - inside[DEV]} of {p_dev}, test {p_test - inside[TEST]} of {p_test}"
     )
-    best, scanned = _best_crop(dev, near_at, p_min)
+    best, scanned = _best_crop(dev, near_at, p_min, c0)
     if best is None:
         return not_run(
             CROP,
             f"no band reaches crop-edge precision {p_min} on dev with at least one true pair added "
-            f"({scanned} candidates; {unreachable}: outside the envelope, sscd_cosine_min {c0:.9g}, they cannot be reached)",
+            f"({scanned} candidates; {unreachable})",
             **base,
         )
     added, _, lo, sem_cut = best
