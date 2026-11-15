@@ -94,7 +94,8 @@ def test_retry_limit_override_changes_effect(make_env: Make) -> None:
 
 
 def test_connection_error_during_poll_does_not_cancel(make_env: Make) -> None:
-    env = make_env({"net_error_at_view": 3, "run_completes_after_views": 5})
+    # five fake `gh` polls take about 4 s on Windows, so the 5 s default wait flakes under load
+    env = make_env({"net_error_at_view": 3, "run_completes_after_views": 5}, run_wait_timeout_seconds=30)
     assert run(env) == gh_ci.EXIT_OK
     assert not cancelled_ids(env)
     assert_private_and_clean(env)

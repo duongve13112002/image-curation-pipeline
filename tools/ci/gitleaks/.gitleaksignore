@@ -1,16 +1,21 @@
 # Accepted gitleaks findings: each is a reviewed false positive in history that cannot be rewritten.
 # Format: one gitleaks fingerprint per line (commit:file:rule-id:line), each preceded by its reason.
+# Reasons describe the value and never quote it, so this file does not itself match a rule.
 # SHA-256 pin of a parquet fixture whose file name contains "key"
 e588fc21b1d2eaf0845daff482f385b7d6d09190:tests/fit/test_noise_other_pins.py:generic-api-key:78
 # audit-table text naming the test "key and occurrence" guards
 385afcf85de01f1e6b5aa2c181428b63e258ad6a:tasks/active/T-NOISE-CODE.md:generic-api-key:171
 # SHA-256 pin of a parquet fixture whose file name contains "key"
 ac3f21540b59851ed2f02841adf6f236109e244a:tests/fit/test_noise_other_pins.py:generic-api-key:79
-# dummy test token "0123456789abcdef"
+# dummy sixteen-hex-digit test token of the review run tests
 a7f63a9b7edec9742f8548af0ac8daa173e25492:tests/review/test_rvw_run.py:generic-api-key:763
-# dummy test key "sk-DUMMY-..."
+# dummy test key with the word DUMMY in it, of the VLM secret tests
 4dc9da6971f646b8b4de903626e2e7641008057b:tests/vlm/test_vlm_secret.py:generic-api-key:20
-# redaction fixture "api_key = abcd1234efgh5678" of the recall tool tests
+# redaction fixture (an api_key assignment with a made-up value) of the recall tool tests
 43a7aa7724f81c0c74c1e14a02fa30c284f55fc5:tools/agent-workflow/tests/test_recall.py:generic-api-key:169
 # redaction fixture with a truncated fake PEM block of the recall tool tests
 43a7aa7724f81c0c74c1e14a02fa30c284f55fc5:tools/agent-workflow/tests/test_recall.py:private-key:180
+# an earlier version of this file whose reason line quoted the recall fixture value
+b95c9c16becd8a3e0e4b2a473480a6fd1058ef1f:tools/ci/gitleaks/.gitleaksignore:generic-api-key:13
+# reviewer probe description in this task file quoting a dummy AWS documentation-style access key id
+1b400dc70f46db48dc7e5881fb863cfb5e888f6b:tasks/active/T-GITLEAKS.md:aws-access-token:156

@@ -153,7 +153,7 @@ Ruff: `python -m ruff check src tests tools` -> `All checks passed!`; `python -m
 ### Findings
 
 1. **P2 (fail-open) `tools/ci/gh_ci.py:510-520`: a shallow local checkout scans clean.** `cat-file -e <oid>^{commit}` passes for the shallow tip, and `gitleaks git --log-opts <sha>` stops at the shallow boundary, so history before it is never scanned.
-   - Reproduction: probe `.tmp/rv2/shallow.py`. Commit 1 holds `AKIAIOSFODNN7ABCDEFG`, commit 2 removes it, commit 3 is clean. Push to a local bare remote, then `git clone --depth 1`. Copy the pinned binary and ignore file into the clone and call `Tool.scan_secrets()`. Observed: returns clean (`git rev-parse --is-shallow-repository` prints `true`). Expected: `Refused`, because the scan is documented to cover every remote head and tag.
+   - Reproduction: probe `.tmp/rv2/shallow.py`. Commit 1 holds a dummy AWS-style access key id (documentation example form; the literal is not repeated here), commit 2 removes it, commit 3 is clean. Push to a local bare remote, then `git clone --depth 1`. Copy the pinned binary and ignore file into the clone and call `Tool.scan_secrets()`. Observed: returns clean (`git rev-parse --is-shallow-repository` prints `true`). Expected: `Refused`, because the scan is documented to cover every remote head and tag.
    - The current checkout is not shallow (`false`), so the defect is latent.
    - Minimal fix: before the scan, refuse unless `self.git("rev-parse", "--is-shallow-repository").strip() == "false"` ("fetch full history first"). Add a test with a fake git returning `true`.
 2. **P3 (test gaps; mutants survived on scratch copies, `test_gitleaks.py` + `test_gh_ci.py`, 90 passed each time):**
