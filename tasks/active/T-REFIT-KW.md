@@ -128,3 +128,40 @@ B needs no decision (a defect fix); the user's `concepts.health.min_coherence` o
 ### Noticed, not done
 - `evidence/fit/routerv1-fit-2/` (untracked) documents a refused overlay write; the PM decides whether to keep it.
 - Header of fit evidence says "gold only" while agent labels are joined (known P3, STATUS).
+
+## Run 2 (routerv1-fit-3)
+
+Requirements R-004, R-007, R-001; decisions 210, 223, 226. Code: main `3f912ac` (T-REFITFIX). Run task, no source edit.
+
+### Step 0
+**Unknowns:** (1) the own-population keyword ECE is 0.0475 on the scratch refit vs bound 0.05 (`point_estimate`); a miss refuses the whole router shard as in fit-2; (2) keyword cut precision 0.9888 on test misses 0.99, so `keyword_present_p_min` is expected `unconfirmed` (sentinel, allowed with `keyword_auto_accept: false`); (3) gate REFUSED for the missing manifest only (checked: `REFUSED: no approval manifest routerv1-fit-3.json: record it after the user approved the profile`); proceed as fit-2 did, PM decision pending user review. No question needs an answer first.
+
+**Command (one job, CPU only; launcher records the PID in `.tmp/T-REFIT-KW/fit3.pid`, exit in `fit3.exit`, log `fit3.log`):**
+`PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=<root>/src CUDA_VISIBLE_DEVICES=-1 TEMP=TMP=.tmp/T-REFIT-KW/tmp .venv/Scripts/python.exe -B .tmp/T-REFIT-KW/launch.py fit3 -- -m curation.fit --profile .tmp/T-REFIT-KW/cell.yaml --project-root . --run-id routerv1-fit-3 --overlay configs/curation.dev.fitted.yaml --router --router-only --keyword-labels t022d-kw-v1-20261114-1 --concept-labels t-noise-kw-1 --scenario <14 ids of .tmp/T-ROUTERV1/scenarios.txt>`
+
+**Scratch profile:** `.tmp/T-REFIT-KW/{cell,score,base}.yaml`, rebuilt from `.tmp/T-ROUTERV1/{cell,score,base}-adopt.yaml` (same text; only the scratch path moved to `.tmp/T-REFIT-KW/scratch`, the `extends` names renamed). Chain: cell -> score (the 14 sources under `data/t022b-cal/ground_truth/`) -> base (`extends ../../configs/curation.dev.fitted.yaml`, `storage.data_root: data/t022b-cal`, the smoke fills). Not committed.
+
+**Keys it may write:** only the router shard runs (`--router-only`): `router.calibrator.{kind,artifact}`, `router.keyword_present_p_min`, `router.candidate_p_min`; `present_p_min` and `absent_*` stay sentinels (decision 223 and T-ABSPOP-RCA). Keys of other owners (`concepts.health.min_coherence`, `dedup.*`, `filters.*`) are never touched. Also overwrites `data/t022b-cal/router_calibrator.json` and writes `evidence/fit/routerv1-fit-3/`, `runs/fit/routerv1-fit-3/`.
+
+**Pre copies (done):** `.tmp/T-REFIT-KW/pre/{curation.dev.fitted.yaml,router_calibrator.json}` (sha256 `23f4c6e4...`, `5b799616...`, equal to the current files).
+
+**Expected:** exit 0 with `fit_result.json`; calibrator adopted; concept test ECE about 0.018; keyword own-population test ECE about 0.0475; keyword cut `unconfirmed` (key released to the sentinel); `candidate_p_min` released/`unconfirmed` (0.9791 precision on the scratch refit). Exit 2 = a refusal: reported, never worked around. **CPU time:** 7-15 min (fit-1/fit-2 about 7 min). `gpu_preflight`: not applicable (CPU-only fit, no model loaded).
+
+### Result (run 2, `routerv1-fit-3`, exit 0; evidence `evidence/fit/routerv1-fit-3/`)
+Gate REFUSED for the missing manifest only (PM decision pending user review, logged in STATUS). One job, CPU, no GPU (`gpu_preflight` not applicable). `git diff --stat configs/`: `curation.dev.fitted.yaml` 2 insertions, 8 deletions: the evidence path `fit-1` -> `fit-3` (2 lines) and the removal of `router.candidate_p_min` (0.008418984217515746) and `router.keyword_present_p_min` (0.6349206950070423) from `fitted.keys`, the cited record and the values. `router.calibrator.{kind,artifact}` unchanged (logistic, `router_calibrator.json`), now cited to `fit-3`; the artifact file is rewritten (sha256 `5b799616...` -> `f99c644d...`). `concepts.health.min_coherence` still 1.0.
+
+| Key | fit-1 (committed before) | fit-3 |
+|---|---|---|
+| `router.calibrator.*` | adopted (leaky heads) | fitted (own-population keyword head) |
+| `router.keyword_present_p_min` | 0.6349 | unconfirmed: cut 0.672419, dev 5097/5148, test 5554/5617 = 0.9888 < 0.99; released to sentinel |
+| `router.candidate_p_min` | 0.008419 | unconfirmed: cut 0.00867972, dev recall 1556/1586, test 424/433 = 0.9792 < 0.98; released |
+| `router.present_p_min` | sentinel | unconfirmed: cut 0.605836, dev 6290/6353, test 6151/6282 = 0.9791 |
+| `router.absent_*` | sentinel | not_run (present_p_min not fitted) |
+
+Test ECE: concept 0.0184 [0.0180, 0.0191]; keyword (own population) 0.0475 [0.0440, 0.0520] (bound 0.05, `point_estimate`: passes). Keyword `by_role` test ECE: `keyword_own_gold` 0.0645 [0.0608, 0.0682] (5900 present), `keyword_own_agent` 0.0908 [0.0022, 0.2370] (14 present / 2 absent), `keyword_own_wrong_folder` 0.2170 [0.1879, 0.2484] (415 absent). Own counts dev 439 absent / 5161 present, test 417 / 5914. `cross_rows_not_fitted` dev 41512, test 32160.
+
+**Profile check** (`python -m curation.profile`, on the scratch chain over the new overlay; the overlay alone is not a run profile): inspect accepted. `--mode route` refused, 6 problems: `router.candidate_p_min` (sentinel, the released key), `vlm.image_resample`, `vlm.keyword_verification.form`, `vlm.keyword_verification.p_min`, `vlm.roles.scorer.sampling.seed`, `vlm.roles.keyword_scorer.sampling.seed` (the last five predate this run). `router.keyword_present_p_min`, `present_p_min` and `absent_*` do not refuse `route`. `--mode decide` refused, 13 problems: `router.candidate_p_min`, `decision.vlm_{present_p_min,absent_p_max}`, `integrity.min_side_px`, filters thresholds (10 keys, PENDING PM stage-mode note); only `router.candidate_p_min` is new from this run.
+
+Cleanup: scratch removed; kept `.tmp/T-REFIT-KW/{pre/,fit3.log,fit3.exit}`. No process left.
+
+**Plan (Step 0):** (1) gate, the one job; (2) read `fit_result.json`, `git diff --stat configs/`, overlay diff; (3) report old vs new; (4) clean scratch, keep `pre/` and small reports. **Finish line:** exit code reported, overlay diff limited to router keys and `fitted.*`, `min_coherence` still 1.0.
