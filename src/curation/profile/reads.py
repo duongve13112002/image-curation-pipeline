@@ -218,6 +218,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),
     # router
     ReadRule("router.calibrator.**", ("S6", "FIT")),
+    ReadRule("router.present_auto_accept", ("S6",)),
     ReadRule("router.present_p_min", ("S6", "S8")),
     ReadRule("router.absent_p_max", ("S6", "S8")),
     ReadRule("router.absent_proto_cos_max", ("S6", "S8")),

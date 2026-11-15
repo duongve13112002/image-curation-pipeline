@@ -360,6 +360,17 @@ def test_a_candidate_with_a_confident_no_does_not_block_no_match() -> None:
 OWN_Q = ask("own", CAT)
 
 
+def test_high_router_score_with_exhausted_verifier_stays_in_review() -> None:
+    r = route(
+        "uncertain",
+        p_present=0.99,
+        asked=frozenset({OWN_Q}),
+        answers={OWN_Q: VlmFact("unadjudicated", None)},
+    )
+    d = decide(facts(r), policy())
+    assert (d.outcome, d.reasons, d.queue_reason) == ("review", ("UNCERTAIN_CONCEPT",), "uncertain_concept")
+
+
 @pytest.mark.parametrize(
     ("answer", "router_p", "outcome"),
     [

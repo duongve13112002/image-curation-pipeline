@@ -430,6 +430,7 @@ filters:                                 # each filter maps levels to actions: f
 
 router:                                  # S6: calibrated p_present per (image, concept) from rank, z, margin, prototype
   calibrator: {kind: fit_from_gt, features: [rank_fraction, z, margin, proto_cos, is_own], artifact: router_calibrator.json, keyword_features: [rank_fraction, z, is_own]}   # artifact: `router_calibrator.v0` written by the fit mode, a plain name directly under the data root (contracts/schemas); keyword_features: the keyword head (S3 gives no margin or prototype per keyword)
+  present_auto_accept: false             # decision 210: verify present-head pairs
   present_p_min: fit_from_gt
   absent_p_max: fit_from_gt
   absent_proto_cos_max: fit_from_gt     # the second signal of `absent`: own prototype cosine at or below it (a null cosine never gives absent)

@@ -138,6 +138,14 @@ def test_s6_every_band_with_its_probabilities(store: Storage) -> None:
     assert summary.warnings == [RELATIONS_ABSENT]  # no concept tree: candidates are not filtered
 
 
+def test_s6_disabled_present_accept_routes_high_score_to_uncertain(store: Storage) -> None:
+    route(store, scenario(), s6_settings(**{"router.present_auto_accept": False}))
+    rows = rows_of(store)
+    assert rows["k1"]["p_present"] > 0.9
+    assert rows["k1"]["band"] == "uncertain"
+    assert rows["k9"]["band"] == "uncertain"
+
+
 def test_s6_folder_review_follows_the_unhealthy_folder_not_the_band(store: Storage) -> None:
     route(store, scenario())
     rows = rows_of(store)
@@ -244,6 +252,7 @@ def test_s6_a_second_run_resumes_every_shard_and_a_changed_input_recomputes(stor
 @pytest.mark.parametrize(
     ("dotted", "value"),
     [
+        ("router.present_auto_accept", False),
         ("router.present_p_min", 0.8),
         ("router.absent_p_max", 0.2),
         ("router.absent_proto_cos_max", 0.3),

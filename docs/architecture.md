@@ -78,6 +78,8 @@ S0 and S1 are one decode pass per shard; S2a, S2b and S2c run in parallel on the
 
 Decode once and reuse thumbnails (decode is the costliest CPU step). Hash, SSCD and embedding before the VLM so decisions are per cluster and the VLM sees only representatives. Quality scores before the router because they are cheap and the representative choice needs them. VLM after the router because it is the most expensive model step; agent review after the VLM because it spends subscription quota. Policy separate from scoring so changing a threshold costs CPU only. The apply script is separate so no file moves without a dry run.
 
+Decision 210 disables present-head auto-accept in the example profiles through `router.present_auto_accept`. Such pairs enter the normal VLM queue as uncertain; if no usable answer is available within the call budget, they go to review. Candidate routing is unchanged.
+
 ## Outcomes
 
 Every occurrence ends with one outcome (`keep`, `no_match`, `review`, `reject`, `duplicate`, `non_image`, `invalid`), tags, flags and reason codes; the full enums and the outcome-to-`remove` table are in [contracts](../contracts/README.md#enums), the decision logic in [S8](stages/S8-policy.md). A tag is one keyword verbatim (decisions 68, 79); free-style rows have none.

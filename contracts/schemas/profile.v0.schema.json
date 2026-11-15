@@ -1253,6 +1253,7 @@
       "additionalProperties": false,
       "required": [
         "calibrator",
+        "present_auto_accept",
         "present_p_min",
         "absent_p_max",
         "absent_proto_cos_max",
@@ -1282,6 +1283,7 @@
             }
           }
         },
+        "present_auto_accept": {"type": "boolean"},
         "present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "absent_proto_cos_max": {"anyOf": [{"type": "number", "minimum": -1, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
