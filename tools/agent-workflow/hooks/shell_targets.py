@@ -1848,9 +1848,9 @@ class PathPolicy:
             text = re.sub(r"^(\\\\|//)[?.][\\/]UNC[\\/]", r"\\\\", text, flags=re.I)
             text = re.sub(r"^(\\\\|//)[?.][\\/]", "", text)
             if shell == "bash":
-                drive = re.match(r"^/(?:cygdrive/|mnt/)?([A-Za-z])(?=/|$)", text)
-                if drive:
-                    text = drive.group(1) + ":/" + text[drive.end() :].lstrip("/")
+                mapped = git_bash_drive_path(text)
+                if mapped is not None:
+                    text = mapped
                 elif text.startswith("/") and not text.startswith("//"):
                     return "a POSIX absolute path, which Git Bash maps outside the project (Git install or OS temp)"
             if re.match(r"^[A-Za-z]:(?![\\/])", text):
@@ -1990,6 +1990,16 @@ def _basename(path: str) -> str:
     return parts[-1] if parts else "x"
 
 
+GIT_BASH_DRIVE = re.compile(r"^/(?:cygdrive/|mnt/)?([A-Za-z])(?=/|$)")
+
+
+def git_bash_drive_path(text: str) -> str | None:
+    """`/d/x`, `/cygdrive/d/x` or `/mnt/d/x` as Git Bash on Windows maps it (`d:/x`); None for any other spelling.
+    Pure text: the caller decides whether the platform is Windows (a POSIX path on Linux is never rewritten)."""
+    drive = GIT_BASH_DRIVE.match(text)
+    return None if drive is None else drive.group(1) + ":/" + text[drive.end() :].lstrip("/")
+
+
 def cwd_candidates(cwd: Path, changes: list[str], shell: str) -> list[Path] | None:
     """Every working directory a relative target may resolve against; None when a `cd` is dynamic.
     The parser does not keep `&&`/`;`/subshell scoping, so each `cd` adds a candidate instead of replacing one."""
@@ -1997,6 +2007,9 @@ def cwd_candidates(cwd: Path, changes: list[str], shell: str) -> list[Path] | No
     for change in changes:
         if any(ch in change for ch in "$`%") or change in ("-", "+"):
             return None
+        if WINDOWS and shell == "bash":
+            # Git Bash `cd /d/x` means `D:\x`; as a bare POSIX path pathlib would join it onto the base as `D:\d\x`.
+            change = git_bash_drive_path(change) or change
         if change == "~" or change.startswith(("~/", "~\\")):
             new = [Path.home() / change[2:]]
         elif Path(change).is_absolute():
