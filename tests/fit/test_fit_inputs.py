@@ -173,6 +173,18 @@ def near_dup_world() -> list[ScenarioRows]:
     ]
 
 
+def test_the_semantic_cosine_of_the_audit_rows_reaches_the_pairs_only_when_the_audit_carries_it() -> None:
+    """T-CROP (decision 213): `sem_cos` is in the audit only while the crop option is on; a null stays None."""
+    plain = [fit_audit("k1", "k1a", 3, 0.95)]
+    with_sem = [
+        {**fit_audit("k1", "k1a", 3, 0.95), "sem_cos": 0.9},
+        {**fit_audit("k1", "k1b", 5, 0.9), "sem_cos": None},
+    ]
+    off, on = dup_data(near_dup_world(), plain), dup_data(near_dup_world(), with_sem)
+    assert off.semantic is False and [p.sem for p in off.pairs] == [None]
+    assert on.semantic is True and [p.sem for p in on.pairs] == [0.9, None]
+
+
 def test_true_pairs_come_from_near_dup_groups_and_every_audit_pair_is_judged() -> None:
     audit = [
         fit_audit("k1", "k1a", 3, 0.95),  # true

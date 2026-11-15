@@ -141,3 +141,49 @@ def test_descriptors_of_another_model_inside_the_committed_tables_are_refused(ro
     other = dataclasses.replace(s, descriptor=dataclasses.replace(s.descriptor, revision="rev-z"))
     with pytest.raises(DedupInputError, match="expected only"):
         run_dedup(store, other)
+
+
+# ---- T-CROP (decision 213): the main-model embeddings through the real reader -------------------------------------
+CROP_ON: dict[str, Any] = {
+    "dedup.crop_copies.enabled": True,
+    "dedup.crop_copies.band": {"sscd_cosine_min": 0.7, "semantic_cosine_min": 0.5},
+    "dedup.near_dup.start.sscd_cosine_min": 0.6,
+}
+
+
+def test_the_crop_option_reads_the_stored_main_embeddings_and_writes_the_semantic_cosine(root: Path) -> None:
+    store, _ = prepared(root)
+    summary = run_dedup(store, settings_of(root, **CROP_ON))
+    assert [p.status for p in summary.phases] == ["done", "done", "done"]
+    from curation.dedup import read_audit
+
+    audit = read_audit(store, settings_of(root, **CROP_ON))
+    assert "sem_cos" in audit.column_names
+    assert all(v is None or -1.0 <= v <= 1.0 for v in audit["sem_cos"].to_pylist())
+
+
+def test_the_corpus_digest_follows_the_semantic_model_only_while_the_option_is_on(root: Path) -> None:
+    store, _ = prepared(root)
+    off, on = settings_of(root), settings_of(root, **CROP_ON)
+    assert StorageInputs(store, on).digest() != StorageInputs(store, off).digest()
+    assert on.semantic is not None
+    other = dataclasses.replace(on, semantic=dataclasses.replace(on.semantic, revision="rev-z"))
+    assert StorageInputs(store, other).digest() != StorageInputs(store, on).digest()
+
+
+def test_main_embeddings_of_another_model_inside_the_committed_tables_are_refused(root: Path) -> None:
+    store, _ = prepared(root)
+    s = settings_of(root, **CROP_ON)
+    assert s.semantic is not None
+    other = dataclasses.replace(s, semantic=dataclasses.replace(s.semantic, revision="rev-z"))
+    with pytest.raises(DedupInputError, match="main embeddings of .* expected only"):
+        run_dedup(store, other)
+
+
+def test_the_memory_budget_counts_the_main_embeddings_too(root: Path) -> None:
+    store, _ = prepared(root)
+    descriptors = 7 * 8 * 2  # seven contents, the double's descriptor width 8, float16
+    budget = {"dedup.candidate_search.max_resident_gb": (descriptors + 8) / 2**30}
+    run_dedup(store, settings_of(root, **budget))  # the option is off: the descriptors alone fit
+    with pytest.raises(DedupInputError, match="main-embedding matrices exceed"):
+        run_dedup(store, settings_of(root, **budget, **CROP_ON))

@@ -13,6 +13,10 @@ from typing import Any
 from .settings import DedupSettings
 
 CODE_VERSION = "dedup.v2"  # bump when a table layout, an edge rule or the guard changes: it enters every hash
+# artifact-bound: the revision of the crop-copy rule (T-CROP, decision 213). It enters a hash only while the option is on,
+# so every hash of the default-off path is what it was before the option existed (a shared CODE_VERSION bump would stale
+# every committed S4 state of every run); advance it when the crop edge rule or its pairs column changes.
+CROP_RULE = "dedup.crop.v1"
 
 
 def faiss_version() -> str:
@@ -66,6 +70,13 @@ def center_hash(s: DedupSettings) -> str:
     return _hash("dedup_center", _descriptor(s), library_versions("numpy", "pyarrow"))
 
 
+def _crop_pairs(s: DedupSettings) -> dict[str, Any]:
+    """What the pairs phase adds while `dedup.crop_copies.enabled`: it stores the semantic cosine of every pair, so the
+    main-embedding model decides the stored values. The band is not here: it is a threshold of the clusters phase."""
+    assert s.semantic is not None  # DedupSettings.from_values sets it whenever the option is on
+    return {"rule": CROP_RULE, "model_ref": s.semantic.model_ref, "identity": s.semantic.identity()}
+
+
 def pairs_hash(s: DedupSettings, *, approximate: bool) -> str:
     """`approximate`: the corpus is at or above `exact_below_occurrences`, so the index engine and its parameters
     decide which pairs exist; below it the engine is exact and those keys cannot change a result."""
@@ -84,6 +95,8 @@ def pairs_hash(s: DedupSettings, *, approximate: bool) -> str:
         if approximate
         else "exact",
     }
+    if s.crop_enabled:
+        keys["crop"] = _crop_pairs(s)
     libs = ("numpy", "pyarrow", "faiss") if approximate else ("numpy", "pyarrow")
     return _hash("dedup_pairs", keys, library_versions(*libs))
 
@@ -94,10 +107,16 @@ def recall_hash(s: DedupSettings) -> str:
 
 
 def clusters_hash(s: DedupSettings) -> str:
-    keys = {
+    keys: dict[str, Any] = {
         "phash_hamming_max": s.phash_hamming_max,
         "sscd_cosine_min": s.sscd_cosine_min,
         "max_cluster_size": s.max_cluster_size,
         "medoid_cosine_min": s.medoid_cosine_min,
     }
+    if s.crop_enabled:  # only while on: the off hash is the pre-T-CROP one
+        keys["crop"] = {
+            "rule": CROP_RULE,
+            "sscd_cosine_min": s.crop_sscd_cosine_min,
+            "semantic_cosine_min": s.crop_semantic_cosine_min,
+        }
     return _hash("dedup_clusters", keys, library_versions("numpy", "pyarrow"))

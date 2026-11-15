@@ -194,6 +194,11 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("dedup.max_cluster_size", ("S4",), tolerant_in=("score",)),
     ReadRule("dedup.medoid_cosine_min", ("S4",), tolerant_in=("score",)),
     # applied after S5: how close a possible pair must be to raise `possible_dup`, and the representative choice
+    # T-CROP (decision 213): S4 reads the switch always and the band when the switch is on; the owner row is
+    # unconditional (`when` compares text, and a key the stage owns but ignores while off is only a view, not a hash).
+    # The fit reads the switch (does the audit carry the semantic cosine?) and FITS the band, so it never reads it.
+    ReadRule("dedup.crop_copies.enabled", ("S4", "FIT")),
+    ReadRule("dedup.crop_copies.band.**", ("S4",), tolerant_in=("score",)),
     ReadRule("dedup.possible_dup_band.**", ("S5",), tolerant_in=("score",)),
     ReadRule("dedup.possible_dup_action", ("S5", "S8")),
     ReadRule("dedup.representative_order", ("S5",)),

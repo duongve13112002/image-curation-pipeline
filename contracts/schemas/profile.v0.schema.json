@@ -902,6 +902,7 @@
       "required": [
         "candidate_search",
         "near_dup",
+        "crop_copies",
         "possible_dup_band",
         "possible_dup_action",
         "max_cluster_size",
@@ -967,6 +968,28 @@
                 "phash_hamming_max": {"type": "integer", "minimum": 0},
                 "sscd_cosine_min": {"type": "number", "minimum": -1, "maximum": 1}
               }
+            }
+          }
+        },
+        "crop_copies": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "band"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "band": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["sscd_cosine_min", "semantic_cosine_min"],
+                  "properties": {
+                    "sscd_cosine_min": {"type": "number", "exclusiveMinimum": -1, "maximum": 1},
+                    "semantic_cosine_min": {"type": "number", "minimum": -1, "maximum": 1}
+                  }
+                },
+                {"enum": ["fit_from_audit"]}
+              ]
             }
           }
         },
@@ -2352,6 +2375,10 @@
     {
       "id": "possible_dup_band_bounds",
       "rule": "dedup.possible_dup_band lies inside the search envelope dedup.near_dup.start and is looser than dedup.near_dup on both signals"
+    },
+    {
+      "id": "crop_copies_band_bounds",
+      "rule": "dedup.crop_copies.band.sscd_cosine_min lies inside the search envelope dedup.near_dup.start and is not tighter than dedup.near_dup"
     },
     {
       "id": "fitted_origin",

@@ -31,6 +31,9 @@ EMB_DEGENERATE = "degenerate"  # the descriptor equals the corpus mean: no direc
 # `dup_edges.kind` and `pairs.via` (a bit mask: which channel found the pair)
 KIND_NEAR = "near"
 KIND_POSSIBLE = "possible"
+KIND_CROP = (
+    "crop"  # T-CROP (decision 213): SSCD in the crop band AND semantic cosine at the band, merged like `near`
+)
 VIA_HASH = 1
 VIA_EMBEDDING = 2
 
@@ -79,6 +82,12 @@ PAIRS_SCHEMA = pa.schema(
         pa.field("via", pa.int8(), nullable=False),
     ]
 )
+# T-CROP: the layout of a run with `dedup.crop_copies.enabled`; the off layout above is unchanged, byte for byte
+PAIRS_SCHEMA_CROP = PAIRS_SCHEMA.append(
+    pa.field(
+        "sem_cos", pa.float32(), nullable=True
+    )  # cosine of the stored main-model embeddings; null when a side has none
+)
 RECALL_SCHEMA = pa.schema(
     [
         pa.field("query", pa.int64(), nullable=False),
@@ -101,6 +110,10 @@ EDGES_SCHEMA = pa.schema(
         ),  # both ends ended in one cluster (the guard may cut a near edge)
     ]
 )
+# T-CROP: `dup_edges` of a run with the option on adds the semantic cosine (the off layout is unchanged)
+EDGES_SCHEMA_CROP = EDGES_SCHEMA.insert(
+    5, pa.field("sem_cos", pa.float32(), nullable=True)
+)  # after sscd_cos; `via` and `in_cluster` follow
 CLUSTERS_SCHEMA = pa.schema(
     [
         pa.field("content_id", pa.string(), nullable=False),

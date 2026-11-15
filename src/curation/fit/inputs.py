@@ -267,7 +267,9 @@ def dup_data(
         positives[content_split[a]] += 1
     pairs: list[DupPair] = []
     excluded = {"cross_split": 0, "unlabelled_content": 0}
+    semantic = False  # T-CROP: True when the audit rows carry `sem_cos` (the crop option was on in S4)
     for r in audit:
+        semantic = semantic or "sem_cos" in r
         a, b = r["a_content_id"], r["b_content_id"]
         if a not in content_split or b not in content_split:
             excluded["unlabelled_content"] += 1
@@ -282,6 +284,7 @@ def dup_data(
                     float(r["sscd_cos"]),
                     frozenset((a, b)) in positive,
                     content_split[a],
+                    None if r.get("sem_cos") is None else float(r["sem_cos"]),
                 )
             )
     contents = {s: sum(1 for v in content_split.values() if v == s) for s in SPLITS}
@@ -292,6 +295,7 @@ def dup_data(
         excluded,
         max((len(m) for m in groups.values()), default=0),
         legitimate_groups(groups.values(), content_split, cosines),
+        semantic,
     )
 
 
@@ -366,7 +370,10 @@ def _read_audit(store: Any, config: Any) -> list[Row]:
         table = read_audit(store, DedupSettings.from_config(config))
     except (DedupError, ValueError) as exc:
         raise FitInputError(f"stage S4 (dedup pairs): no current audit export: {exc}") from exc
-    rows: list[Row] = table.select(["a_content_id", "b_content_id", "phash_dist", "sscd_cos"]).to_pylist()
+    # T-CROP: the semantic cosine is in the audit only while `dedup.crop_copies.enabled` (read_audit decides)
+    columns = ["a_content_id", "b_content_id", "phash_dist", "sscd_cos"]
+    columns += ["sem_cos"] if "sem_cos" in table.column_names else []
+    rows: list[Row] = table.select(columns).to_pylist()
     return rows
 
 

@@ -34,6 +34,9 @@ class Thresholds:
     sscd_cosine_min: float
     max_cluster_size: int
     medoid_cosine_min: float
+    # T-CROP (decision 213): the fitted crop band; None while the option is off (then no crop edge exists)
+    crop_sscd_cosine_min: float | None = None
+    crop_semantic_cosine_min: float | None = None
 
 
 @dataclass
@@ -60,6 +63,24 @@ def edge_masks(
     """(near, possible) masks over the stored pairs."""
     hash_ok, emb_ok = signal_masks(dist, cos, t.phash_hamming_max, t.sscd_cosine_min)
     return hash_ok & emb_ok, hash_ok ^ emb_ok
+
+
+def crop_mask(
+    cos: NDArray[Any],
+    sem: NDArray[Any] | None,
+    near: NDArray[np.bool_],
+    sscd_min: float | None,
+    sem_min: float | None,
+) -> NDArray[np.bool_]:
+    """The crop edges (T-CROP, decision 213): a pair that is not `near` whose SSCD cosine AND main-model embedding
+    cosine both reach the fitted band, whatever its pHash distance (a crop breaks the pHash). Two signals must agree
+    (R-001): one signal alone is never an edge. NaN (a side has no descriptor or no embedding) compares False. The one
+    definition, shared by S4 and the fit (`fit/dedup.py`); with no band or no semantic cosine there is no crop edge."""
+    if sem is None or sscd_min is None or sem_min is None:
+        return np.zeros(len(cos), dtype=np.bool_)
+    with np.errstate(invalid="ignore"):
+        both: NDArray[np.bool_] = (cos >= sscd_min) & (sem >= sem_min)
+    return both & ~near
 
 
 def cluster(

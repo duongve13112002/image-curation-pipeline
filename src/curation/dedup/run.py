@@ -37,6 +37,7 @@ from .clusters import (
     Thresholds,
     cluster_from_labels,
     cluster_ids,
+    crop_mask,
     edge_masks,
 )
 from .corpus import ABSENT, DEGENERATE, Corpus, InputProvider, StorageInputs
@@ -55,6 +56,8 @@ from .tables import (
     CLUSTERS_STAGE,
     EDGES_FILE,
     EDGES_SCHEMA,
+    EDGES_SCHEMA_CROP,
+    KIND_CROP,
     KIND_NEAR,
     KIND_POSSIBLE,
     NODES_FILE,
@@ -62,6 +65,7 @@ from .tables import (
     PAIRS_FILE,
     PAIRS_META_FILE,
     PAIRS_SCHEMA,
+    PAIRS_SCHEMA_CROP,
     PAIRS_STAGE,
     RECALL_FILE,
     RECALL_SCHEMA,
@@ -355,16 +359,20 @@ class _Run:
             for attempt in range(s.retry_limit + 1):
                 try:
                     block = compute_block(corpus, nodes, mih, searcher, s)
-                    table = pa.table(
-                        {
-                            "a": block.a,
-                            "b": block.b,
-                            "phash_dist": block.phash_dist,
-                            "sscd_cos": pa.array(block.cos, mask=np.isnan(block.cos), type=pa.float32()),
-                            "via": block.via,
-                        },
-                        schema=PAIRS_SCHEMA,
-                    )
+                    columns: dict[str, Any] = {
+                        "a": block.a,
+                        "b": block.b,
+                        "phash_dist": block.phash_dist,
+                        "sscd_cos": pa.array(block.cos, mask=np.isnan(block.cos), type=pa.float32()),
+                        "via": block.via,
+                    }
+                    if (
+                        block.sem_cos is not None
+                    ):  # T-CROP: the extra column exists only while the option is on
+                        columns["sem_cos"] = pa.array(
+                            block.sem_cos, mask=np.isnan(block.sem_cos), type=pa.float32()
+                        )
+                    table = pa.table(columns, schema=PAIRS_SCHEMA_CROP if s.crop_enabled else PAIRS_SCHEMA)
                     meta = {**block.meta, "engine": searcher.name if searcher is not None else "none"}
                     with self.store.shard_writer(PAIRS_STAGE, shard(b), stage_hash, digest(b)) as w:
                         w.write_parquet(PAIRS_FILE, table)
@@ -407,28 +415,42 @@ class _Run:
             return PhaseResult("clusters", "resumed", counts=report["clusters"])
         assert s.phash_hamming_max is not None and s.sscd_cosine_min is not None
         assert s.max_cluster_size is not None and s.medoid_cosine_min is not None
-        t = Thresholds(s.phash_hamming_max, s.sscd_cosine_min, s.max_cluster_size, s.medoid_cosine_min)
+        t = Thresholds(
+            s.phash_hamming_max,
+            s.sscd_cosine_min,
+            s.max_cluster_size,
+            s.medoid_cosine_min,
+            s.crop_sscd_cosine_min if s.crop_enabled else None,
+            s.crop_semantic_cosine_min if s.crop_enabled else None,
+        )
         corpus = self.centered_corpus()
-        a, b, dist, cos, via, labels, meta = self._read_pairs(corpus.n, t)
+        a, b, dist, cos, via, labels, meta, sem = self._read_pairs(corpus.n, t)
         near, possible = edge_masks(dist, cos, t)
-        result = cluster_from_labels(corpus, labels, a[near], b[near], t, s.block_rows)
+        crop = crop_mask(cos, sem, near, t.crop_sscd_cosine_min, t.crop_semantic_cosine_min)
+        possible = possible & ~crop  # a pair that merges as a crop copy is not also a `possible` one
+        merge = near | crop
+        result = cluster_from_labels(corpus, labels, a[merge], b[merge], t, s.block_rows)
         ids = cluster_ids(corpus.content_ids, result.labels)
         sizes = np.bincount(result.labels, minlength=corpus.n)[result.labels]
-        report = self._report(corpus, t, result.stats, sizes, near, possible, meta)
+        report = self._report(corpus, t, result.stats, sizes, near, possible, meta, crop)
         with store.shard_writer(CLUSTERS_STAGE, shard_id_for(CLUSTERS_STAGE, "all"), stage_hash, digest) as w:
             w.write_parquet(CLUSTERS_FILE, self._clusters_table(corpus, ids, sizes, result.guard))
             w.write_parquet(
-                EDGES_FILE, self._edges_table(corpus, a, b, dist, cos, via, near, possible, result.labels)
+                EDGES_FILE,
+                self._edges_table(corpus, a, b, dist, cos, via, near, possible, result.labels, crop, sem),
             )
             w.write_bytes(REPORT_FILE, json.dumps(report, sort_keys=True, indent=1).encode("ascii"))
         return PhaseResult("clusters", "done", counts=report["clusters"])
 
-    def _read_pairs(self, n_nodes: int, t: Thresholds) -> tuple[Any, Any, Any, Any, Any, Any, dict[str, Any]]:
+    def _read_pairs(
+        self, n_nodes: int, t: Thresholds
+    ) -> tuple[Any, Any, Any, Any, Any, Any, dict[str, Any], Any]:
         """One block at a time: its `near` pairs go straight into the union-find and only the thresholded edges
         (`near` or `possible`, at most `block_rows * (k + 1 + hash_k)` rows a block) are kept; the pairs inside the envelope
         that fail both signals are never held together. Returns the deduplicated edges, the union-find labels and
-        the search counters."""
+        the search counters, and (T-CROP) the semantic cosine of those edges (None while the option is off)."""
         uf = UnionFind(n_nodes)
+        with_sem = self.s.crop_enabled
         kept: list[tuple[Any, ...]] = []
         metas = []
         for st in self.pair_states:
@@ -438,15 +460,21 @@ class _Run:
             dist = table["phash_dist"].to_numpy().astype(np.int16)
             cos = table["sscd_cos"].to_numpy(zero_copy_only=False).astype(np.float32)  # nulls become NaN
             via = table["via"].to_numpy().astype(np.int8)
+            sem = table["sem_cos"].to_numpy(zero_copy_only=False).astype(np.float32) if with_sem else None
             near, possible = edge_masks(dist, cos, t)
-            uf.union_batch(a[near], b[near])
-            edge = near | possible
-            kept.append((a[edge], b[edge], dist[edge], cos[edge], via[edge]))
+            crop = crop_mask(cos, sem, near, t.crop_sscd_cosine_min, t.crop_semantic_cosine_min)
+            uf.union_batch(a[near | crop], b[near | crop])
+            edge = near | possible | crop
+            kept.append(
+                (a[edge], b[edge], dist[edge], cos[edge], via[edge])
+                + ((sem[edge],) if sem is not None else ())
+            )
             metas.append(json.loads(self.store.read_listed(st, key_of(st, PAIRS_META_FILE))))
-        empties = [np.zeros(0, dtype=d) for d in (np.int64, np.int64, np.int16, np.float32, np.int8)]
-        a, b, dist, cos, via = (
-            np.concatenate([empty, *(part[i] for part in kept)]) for i, empty in enumerate(empties)
-        )
+        dtypes = (np.int64, np.int64, np.int16, np.float32, np.int8) + ((np.float32,) if with_sem else ())
+        empties = [np.zeros(0, dtype=d) for d in dtypes]
+        columns = [np.concatenate([empty, *(part[i] for part in kept)]) for i, empty in enumerate(empties)]
+        a, b, dist, cos, via = columns[:5]
+        sem_all = columns[5] if with_sem else None
         n = max(self.nodes, 1)
         unique, first, inverse = np.unique(a * n + b, return_index=True, return_inverse=True)
         merged = np.zeros(len(unique), dtype=np.int8)
@@ -467,6 +495,7 @@ class _Run:
                 "hash_queries": sum(m["hash_queries"] for m in metas),
                 "engines": sorted({m["engine"] for m in metas}),
             },
+            sem_all[first] if sem_all is not None else None,
         )
 
     def _clusters_table(self, c: Corpus, ids: list[str], sizes: Any, guard: Any) -> pa.Table:
@@ -483,25 +512,36 @@ class _Run:
         )
 
     def _edges_table(
-        self, c: Corpus, a: Any, b: Any, dist: Any, cos: Any, via: Any, near: Any, possible: Any, labels: Any
+        self,
+        c: Corpus,
+        a: Any,
+        b: Any,
+        dist: Any,
+        cos: Any,
+        via: Any,
+        near: Any,
+        possible: Any,
+        labels: Any,
+        crop: Any,
+        sem: Any,
     ) -> pa.Table:
-        keep = np.flatnonzero(near | possible)
+        keep = np.flatnonzero(near | possible | crop)
         ids = np.array(c.content_ids, dtype=object)
         ea, eb = ids[a[keep]], ids[b[keep]]
         swap = ea > eb  # a < b by content id, so an edge has one spelling
         first, second = np.where(swap, eb, ea), np.where(swap, ea, eb)
-        return pa.table(
-            {
-                "a": pa.array(first.tolist(), type=pa.string()),
-                "b": pa.array(second.tolist(), type=pa.string()),
-                "kind": [KIND_NEAR if near[i] else KIND_POSSIBLE for i in keep],
-                "phash_dist": dist[keep],
-                "sscd_cos": pa.array(cos[keep], mask=np.isnan(cos[keep]), type=pa.float32()),
-                "via": via[keep],
-                "in_cluster": labels[a[keep]] == labels[b[keep]],
-            },
-            schema=EDGES_SCHEMA,
-        )
+        columns: dict[str, Any] = {
+            "a": pa.array(first.tolist(), type=pa.string()),
+            "b": pa.array(second.tolist(), type=pa.string()),
+            "kind": [KIND_NEAR if near[i] else KIND_CROP if crop[i] else KIND_POSSIBLE for i in keep],
+            "phash_dist": dist[keep],
+            "sscd_cos": pa.array(cos[keep], mask=np.isnan(cos[keep]), type=pa.float32()),
+            "via": via[keep],
+            "in_cluster": labels[a[keep]] == labels[b[keep]],
+        }
+        if sem is not None:  # T-CROP: the semantic cosine column exists only while the option is on
+            columns["sem_cos"] = pa.array(sem[keep], mask=np.isnan(sem[keep]), type=pa.float32())
+        return pa.table(columns, schema=EDGES_SCHEMA_CROP if sem is not None else EDGES_SCHEMA)
 
     def _report(
         self,
@@ -512,6 +552,7 @@ class _Run:
         near: Any,
         possible: Any,
         meta: dict[str, Any],
+        crop: Any,
     ) -> dict[str, Any]:
         s = self.s
         counts = np.bincount(
@@ -531,7 +572,7 @@ class _Run:
                 "found": found_total,
                 "recall": (found_total / true_total) if true_total else None,
             }
-        return {
+        report: dict[str, Any] = {
             "corpus": {
                 "nodes": c.n,
                 "searchable": self.searchable,
@@ -570,3 +611,8 @@ class _Run:
                 **stats,
             },
         }
+        if s.crop_enabled:  # T-CROP: added only while the option is on, so the off report is unchanged
+            report["thresholds"]["crop_sscd_cosine_min"] = t.crop_sscd_cosine_min
+            report["thresholds"]["crop_semantic_cosine_min"] = t.crop_semantic_cosine_min
+            report["clusters"]["crop_edges"] = int(crop.sum())
+        return report
