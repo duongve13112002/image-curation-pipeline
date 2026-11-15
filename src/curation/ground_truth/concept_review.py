@@ -191,10 +191,10 @@ def import_pairs(store: Storage, run_id: str, families: Mapping[str, str], minim
         expected: dict[Any, Any] = {}
         for row in rows:
             for k, word in enumerate(row["keywords"]):
-                key = (row["source_id"], row["relative_path"], k)
-                if key in expected:
+                question_key = (row["source_id"], row["relative_path"], k)
+                if question_key in expected:
                     raise SilverError("concept pairs: ambiguous questions")
-                expected[key] = {
+                expected[question_key] = {
                     "number": n,
                     "batch_id": row["batch_id"],
                     "sheet_index": row["sheet_index"],
@@ -207,15 +207,17 @@ def import_pairs(store: Storage, run_id: str, families: Mapping[str, str], minim
                 }
         answers: dict[Any, list[dict[str, Any]]] = defaultdict(list)
         digests.append((batch_key, hashlib.sha256(raw_batch).hexdigest()))
-        for tag, key in sorted(files.get(n, {}).items()):
-            raw = store.backend.read(key)
-            judged = _check_judgments(key, n, tag, pq.read_table(pa.BufferReader(raw)), expected, families)
+        for tag, verdict_key in sorted(files.get(n, {}).items()):
+            raw = store.backend.read(verdict_key)
+            judged = _check_judgments(
+                verdict_key, n, tag, pq.read_table(pa.BufferReader(raw)), expected, families
+            )
             try:
-                seal = store.backend.read(seal_key(key))
+                seal = store.backend.read(seal_key(verdict_key))
             except ObjectNotFound:
                 seal = None
             answer = check_seal(
-                key,
+                verdict_key,
                 seal,
                 run_id=run_id,
                 batch_id=str(n),
@@ -238,21 +240,21 @@ def import_pairs(store: Storage, run_id: str, families: Mapping[str, str], minim
                 answers[(judgment["source_id"], judgment["relative_path"], judgment["keyword_index"])].append(
                     judgment
                 )
-            digests.append((key, hashlib.sha256(raw).hexdigest()))
+            digests.append((verdict_key, hashlib.sha256(raw).hexdigest()))
             assert seal is not None
-            digests.append((seal_key(key), hashlib.sha256(seal).hexdigest()))
+            digests.append((seal_key(verdict_key), hashlib.sha256(seal).hexdigest()))
         for row in rows:
             for member in row["members"]:
-                key = (row["content_id"], member["concept_key"])
+                pair_key = (row["content_id"], member["concept_key"])
                 if (
-                    key in seen
+                    pair_key in seen
                     or not member["positions"]
                     or any(
                         type(i) is not int or not 0 <= i < len(row["keywords"]) for i in member["positions"]
                     )
                 ):
                     raise SilverError("concept pairs: invalid or duplicate membership")
-                seen.add(key)
+                seen.add(pair_key)
                 per_word = []
                 for i in member["positions"]:
                     js = answers[(row["source_id"], row["relative_path"], i)]
@@ -264,8 +266,8 @@ def import_pairs(store: Storage, run_id: str, families: Mapping[str, str], minim
                     raise SilverError("concept pairs: invalid role")
                 verdicts.append(
                     {
-                        "content_id": key[0],
-                        "concept_key": key[1],
+                        "content_id": pair_key[0],
+                        "concept_key": pair_key[1],
                         "source_id": row["source_id"],
                         "relative_path": row["relative_path"],
                         "split": row["split"],
@@ -342,8 +344,8 @@ def export_pairs(
                 )
                 for r in old
             ]
-            sheet, digest = sheet_identity(old)
-            if actual != wanted or sheet_digest(store.backend.read(sheet)) != digest:
+            existing_sheet, digest = sheet_identity(old)
+            if actual != wanted or sheet_digest(store.backend.read(existing_sheet)) != digest:
                 raise SilverError("concept pair export: existing batch or sheet differs")
             continue
         images = [read_image(*entry["identity"][:2]) for entry in chunk]

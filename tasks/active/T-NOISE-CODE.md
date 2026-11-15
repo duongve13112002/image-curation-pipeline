@@ -62,8 +62,8 @@ Step 0 prepared; runtime code, tests, mutants, lint and live runs **not_run** (p
 
 ## Worker completion
 
-- [x] **Changes:** Fix round 1 adds candidate-role protection, refuses batches without judgment files, records not-judged counts, uses `ROLES`, repairs contract text and expands guard tests.
-- [x] **Checks:** Six specified test files: 123 passed in 6.99s; both requested scratch mutants killed; ruff `All checks passed!` and format `5 files already formatted`.
+- [x] **Changes:** Fix round 2 resolves mypy errors by annotating Arrow rows and separating tuple, path, keyword-list and sheet variables; no intended behavior change.
+- [x] **Checks:** `mypy src`: `Success: no issues found in 277 source files`; six specified test files: 100 passed; ruff `All checks passed!` and `2 files already formatted`.
 - [x] **Cleanup:** Scratch copies and pytest basetemp remain; prior recursive cleanup was blocked by policy and PM owns cleanup. No live judge or GPU started.
 - [x] **Remaining:** Independently verify guard-removal coverage beyond the two tested mutants, perform delta re-review and PM rerun of larger sets outside sandbox; cross-platform byte stability and full CLI-to-storage fit remain unverified.
 
@@ -174,9 +174,18 @@ The task is not complete and the new production paths are drafts, not safe for a
 
 This maps guard classes to tests; only the two listed fix-round mutants were rerun, so individual mutation kills are not claimed for every branch in the sweep.
 
+## Fix round 2 (R-007)
+
+- Step 1: renamed differently typed local variables in `concept_pairs.py` and `concept_review.py`, and typed the Arrow row list; inputs, branches, values and serialization remain unchanged.
+- Step 1: configuration impact is none: no operational value, schema, profile, default or retained literal changed. Existing Configuration audit remains applicable.
+- Step 2: `<main-checkout>/.venv/Scripts/python.exe -B -m mypy src`: `Success: no issues found in 277 source files`; no errors outside the task files remained.
+- Step 2: `ruff check src/curation/ground_truth/concept_pairs.py src/curation/ground_truth/concept_review.py`: `All checks passed!`; `ruff format --check` on the same files: `2 files already formatted`.
+- Step 3: through this worktree's `test_slot.py`, `pytest -q tests/ground_truth/test_noise_pair_contract.py tests/ground_truth/test_noise_cli_audit.py tests/review/test_noise_pair_review.py tests/review/test_noise_cli_settings.py tests/fit/test_noise_concept_pairs.py tests/fit/test_noise_other_pins.py --basetemp <worktree>/.tmp/T-NOISE-CODE/bt`, with `HYPOTHESIS_PROFILE=ci`: **100 passed in 4.27s**.
+- Step 3: larger sets, GPU, model, provider and live agent judge **not_run** per brief; pytest basetemp remains for PM cleanup. No Git writes.
+
 ## Handoff
 
-- **Current status:** REVIEWING; fix round 1 is ready for delta re-review; overall acceptance remains pending PM suite rerun.
-- **What was already done:** six feedback items, guard-class tests, 123 passing tests including byte pins and both requested killed mutants.
-- **What the next agent must do:** delta re-review the fix, rerun larger sets outside sandbox with short basetemp, assess cross-platform pins and clean retained scratch.
-- **What must not be repeated:** do not count synthetic verdicts as live agent evidence or start live judging; do not repeat the two verified mutants on unchanged bytes.
+- **Current status:** REVIEWING; fix round 2 typing changes ready for delta review.
+- **What was already done:** all 14 reported mypy errors resolved; mypy, scoped ruff and six requested tests passed.
+- **What the next agent must do:** review the typing-only delta; PM handles larger suite rerun and retained scratch.
+- **What must not be repeated:** do not interpret synthetic verdicts as live agent evidence or rerun unchanged checks without a reason.
