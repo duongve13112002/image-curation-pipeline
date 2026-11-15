@@ -222,6 +222,35 @@ def _role_sampling(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "generate_role_logprobs",
+    "a generate role sets logprobs.enabled only when its backend's logprobs is not unsupported: the model would reject the field (T-LOGPROBFB)",
+)
+def _generate_role_logprobs(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    roles, backends = g(v, "vlm.roles"), g(v, "vlm.backends")
+    if not isinstance(roles, dict) or not isinstance(backends, dict):
+        return
+    for role_name, role in roles.items():
+        if not isinstance(role, dict) or role.get("mode") != "generate":
+            continue
+        logprobs = role.get("logprobs")
+        name = role.get("backend")
+        backend = backends.get(name) if isinstance(name, str) else None
+        if (
+            isinstance(logprobs, dict)
+            and logprobs.get("enabled") is True
+            and isinstance(backend, dict)
+            and backend.get("logprobs") == "unsupported"
+        ):
+            _err(
+                ctx,
+                "cross",
+                f"vlm.roles.{role_name}.logprobs.enabled",
+                f"backend {name!r} says vlm.backends.{name}.logprobs is unsupported, so a generate role cannot ask "
+                "for logprobs: set it to false",
+            )
+
+
+@rule(
     "keyword_judges_independent",
     "review.keyword_judge.min_judges does not exceed the number of distinct families among the models of review.agents.providers "
     "(family = ground_truth.silver.families.<model>, else the model itself with a warning in the modes that compare judges: decision 235): "

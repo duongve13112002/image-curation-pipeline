@@ -197,12 +197,15 @@ class VlmClient:
         """Build the role's request once with no image and no text. Nothing is sent: the adapter raises
         `VlmConfigError` here when the profile's `extra_body` would replace a field the request cannot do without
         (the thinking-off switch, `max_tokens`, the model, the messages), so the profile is refused at construction
-        and not after a counted call."""
+        and not after a counted call. It builds the form the role will send first: a first-token role on a backend
+        that is `unsupported` (or whose API has no logprobs) starts on the structured answer, so that is the request
+        checked (T-LOGPROBFB)."""
         schema_id = role.output["schema_id"]
         schema = self._schemas[schema_id][0] if needs_schema else None
-        if role.mode == MODE_FIRST_TOKEN:
+        plan = self._initial_plan(role, backend, "")
+        if plan.mode == MODE_FIRST_TOKEN:
             output_format, schema_use = "none", None
-        elif role.mode == MODE_STRUCTURED:
+        elif plan.mode == MODE_STRUCTURED:
             output_format, schema_use = "json_schema", schema
         else:
             output_format = str(role.output["format"])
@@ -214,9 +217,9 @@ class VlmClient:
                 image=None,
                 image_path=None,
                 prompt_text="",
-                effective_mode=role.mode,
-                max_tokens=backend.structured_max_tokens if role.mode == MODE_STRUCTURED else role.max_tokens,
-                logprobs_requested=role.mode == MODE_FIRST_TOKEN or bool(role.logprobs["enabled"]),
+                effective_mode=plan.mode,
+                max_tokens=backend.structured_max_tokens if plan.mode == MODE_STRUCTURED else role.max_tokens,
+                logprobs_requested=plan.logprobs,
                 output_format=output_format,
                 schema=schema_use,
                 schema_name=schema_id,

@@ -2583,6 +2583,10 @@
       "rule": "a role sets only the sampling.* keys that its backend lists in vlm.backends.<name>.sampling_fields; null (and an empty stop) leaves a key out (T-ANTHFIX)"
     },
     {
+      "id": "generate_role_logprobs",
+      "rule": "a generate role sets logprobs.enabled only when its backend's logprobs is not unsupported: the model would reject the field (T-LOGPROBFB)"
+    },
+    {
       "id": "keyword_judges_independent",
       "rule": "review.keyword_judge.min_judges does not exceed the number of distinct families among the models of review.agents.providers (family = ground_truth.silver.families.<model>, else the model itself with a warning in the modes that compare judges: decision 235): two agent names on one model are one judge (decision 184)"
     },

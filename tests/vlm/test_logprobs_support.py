@@ -166,6 +166,103 @@ def test_a_structured_answer_role_cannot_hold_a_limit_that_would_be_ignored(root
         VlmSettings.from_config(cfg, root, ("scorer",))
 
 
+# ---- fix round 1: a generate role on an `unsupported` backend, and the construction-time build -------------------------
+
+
+def test_a_generate_role_cannot_ask_for_logprobs_on_an_unsupported_backend_settings(root: Path) -> None:
+    cfg = dict_config(root)
+    cfg.set("vlm.backends.main.logprobs", "unsupported").set("vlm.roles.teacher.logprobs.enabled", True)
+    with pytest.raises(VlmConfigError, match=r"vlm\.roles\.teacher\.logprobs\.enabled.*unsupported"):
+        VlmSettings.from_config(cfg, root, ("teacher",))
+    cfg.set(
+        "vlm.roles.teacher.logprobs.enabled", False
+    )  # the same backend with no logprobs asked for is fine
+    assert VlmSettings.from_config(cfg, root, ("teacher",)).roles["teacher"].logprobs["enabled"] is False
+    cfg.set("vlm.backends.main.logprobs", "supported").set("vlm.roles.teacher.logprobs.enabled", True)
+    assert VlmSettings.from_config(cfg, root, ("teacher",)).roles["teacher"].logprobs["enabled"] is True
+
+
+def test_a_generate_role_cannot_ask_for_logprobs_on_an_unsupported_backend_profile(root: Path) -> None:
+    def tweak(data: dict[str, Any], backend_value: str) -> None:
+        data["vlm"]["backends"]["main"]["logprobs"] = backend_value
+        data["vlm"]["roles"]["teacher"]["logprobs"]["enabled"] = True
+
+    with pytest.raises(ProfileError) as err:
+        make_profile(root, tweak=lambda d: tweak(d, "unsupported"))
+    assert any(p.path == "vlm.roles.teacher.logprobs.enabled" for p in err.value.problems)
+    make_profile(root, tweak=lambda d: tweak(d, "supported"))  # accepted: the model returns them
+
+
+@pytest.mark.parametrize(
+    ("provider_backend", "adapter_class"),
+    [("main", OpenAICompatibleAdapter), ("cloud_claude", AnthropicAdapter)],
+)
+def test_the_construction_time_build_is_the_request_the_role_sends_first(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+    provider_backend: str,
+    adapter_class: type,
+) -> None:
+    """A first-token role on an `unsupported` backend starts on the structured answer, so that is what the dry build
+    at construction checks (a conflicting `extra_body` is then refused before any counted call). Labelled spy."""
+    seen: list[Any] = []
+    real = adapter_class.build
+
+    def spy(self: Any, inp: Any) -> Any:
+        seen.append(inp)
+        return real(self, inp)
+
+    monkeypatch.setattr(adapter_class, "build", spy)
+    write_key(root, DUMMY_KEYS["cloud_claude"], KEY)
+    d = make_double(NO_LOGPROBS_ANSWER)
+    rigs(
+        root,
+        posix_store,
+        urls={provider_backend: d.url},
+        scorer=provider_backend,
+        budgets={provider_backend: 5},
+        tweak=tweak_backend(provider_backend, logprobs="unsupported"),
+    )
+    assert d.count == 0 and len(seen) == 1  # nothing was sent
+    inp = seen[0]
+    assert inp.effective_mode == "structured_answer" and inp.output_format == "json_schema"
+    assert inp.logprobs_requested is False and inp.schema is not None
+    backend = inp.backend
+    assert inp.max_tokens == backend.structured_max_tokens
+
+
+def test_the_construction_time_build_of_a_supported_first_token_role_stays_first_token(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[Any] = []
+    real = OpenAICompatibleAdapter.build
+
+    def spy(self: Any, inp: Any) -> Any:
+        seen.append(inp)
+        return real(self, inp)
+
+    monkeypatch.setattr(OpenAICompatibleAdapter, "build", spy)
+    main_rig(
+        rigs,
+        root,
+        posix_store,
+        make_double(NO_LOGPROBS_ANSWER),
+        tweak=tweak_backend("main", logprobs="probe"),
+    )
+    assert (
+        len(seen) == 1
+        and seen[0].effective_mode == "score_first_token"
+        and seen[0].logprobs_requested is True
+    )
+
+
 # ---- the profile value: override and refusal ---------------------------------------------------------------------------
 
 

@@ -140,6 +140,7 @@ class VlmSettings:
         _same_model_same_budget(backends)
         _role_formats_accepted(role_settings, backends)
         _role_sampling_allowed(role_settings, backends)
+        _role_generate_logprobs_allowed(role_settings, backends)
         side = _get(config, "vlm.image_max_side")
         if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
             raise VlmConfigError(f"vlm.image_max_side: expected null or a positive integer, got {side!r}")
@@ -482,6 +483,22 @@ def _role_sampling_allowed(
                 f"vlm.roles.{role.name}.sampling.{key}: backend {role.backend!r} does not take {key} "
                 f"(vlm.backends.{role.backend}.sampling_fields lists {list(allowed)!r}): set it to null"
             )
+
+
+def _role_generate_logprobs_allowed(
+    roles: Mapping[str, RoleSettings], backends: Mapping[str, BackendSettings]
+) -> None:
+    """A `generate` role asks for logprobs only on a backend whose model returns them: on `unsupported` the request
+    would carry a field the model rejects (a paid, final 400 on `gemini-3.1-flash-lite`, N128). A first-token role is
+    exempt: it falls back to the structured answer, which asks for none (T-LOGPROBFB)."""
+    for role in roles.values():
+        if role.mode == "generate" and role.logprobs["enabled"] is True:
+            if backends[role.backend].logprobs == "unsupported":
+                raise VlmConfigError(
+                    f"vlm.roles.{role.name}.logprobs.enabled: backend {role.backend!r} says "
+                    f"vlm.backends.{role.backend}.logprobs is unsupported, so a generate role cannot ask for "
+                    "logprobs: set it to false"
+                )
 
 
 def _role_formats_accepted(
