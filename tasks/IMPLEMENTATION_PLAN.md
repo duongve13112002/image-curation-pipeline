@@ -35,6 +35,8 @@ Plan only. **Implementation (T-005 onward) starts only after an explicit user co
 
 ## Phase 2: accuracy and filters
 
+T-020 to T-024 are started by the user's command (decision 211, 2026-11-15) and are taken up when MVP work is blocked or done; T-025 still needs its own command.
+
 | ID | Task | Kind | R-IDs |
 | --- | --- | --- | --- |
 | T-020 | Bake-offs: main embedding, text-query form, VLM and prompt (A3, A4, A5), watermark, IQA, NSFW | run | R-006, R-008 |

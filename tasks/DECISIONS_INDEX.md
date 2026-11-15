@@ -169,19 +169,24 @@ Provenance of rules in `AGENTS.md`, [PM_POLICY.md](../.agents/policy/PM_POLICY.m
 | 192 | 2026-11-15 | Silver agent labels get the T-022d sealing for new runs ... | user answer "Seal once ... | applied: tasks/STATUS.md |
 | 193 | 2026-11-15 | If the Codex judge fails the T-022d smoke, find and fix the root cause ... | user answer "Tui nghĩ bạn ... | applied: tasks/STATUS.md |
 | 194 | 2026-11-15 | When both judges pass the T-022d one-sheet smoke, the PM continues ... | user answer "Yes, continue ... | applied: tasks/STATUS.md |
-| 195 | 2026-11-15 | `write_report` replaces the fit record atomically (new files complete beside the old, then replace; never delete first) | user answer "Agree (Recommended)" | applied: tasks/STATUS.md |
+| 195 | 2026-11-15 | `write_report` replaces the fit record atomically ... | user answer "Agree ..." | applied: tasks/STATUS.md |
 | 196 | 2026-11-15 | Keyword-judge prompt: no per-provider prompt; a shared v1 prompt is tried ... | user answer "Thử nghiệm ... | applied: tasks/STATUS.md |
 | 197 | 2026-11-15 | Keyword visibility meaning: `visible` when the image matches its appearance ... | user answer "visible nếu ... | applied: tasks/STATUS.md |
-| 198 | 2026-11-15 | The 14 lost calibration scenarios are rebuilt into `data/t022b-cal` of the canonical checkout and re-scored on the dev GPU (a one-scenario smoke, then the full score; VRAM before and after, GPU peer notices); then a control router fit without labels and the fit with the v1 keyword labels | user answer "Ok nha" to the PM question of 2026-11-15 | applied: tasks/STATUS.md |
+| 198 | 2026-11-15 | The 14 lost calibration scenarios are rebuilt into `data/t022b-cal` and re-scored ... | user answer "Ok nha" | applied: tasks/STATUS.md |
 | 199 | 2026-11-15 | The PM pushes main as usual after a clean pre-push lint, then CI with the private read-back; the one permission denial was not a user block | user answer "Push bình thường (Recommended)" | applied: tasks/STATUS.md |
 | 200 | 2026-11-15 | The lost silver run is run again now, sealed by T-SILSEAL from the start ... | user answer "Chạy lại ngay" | applied: tasks/STATUS.md |
 | 201 | 2026-11-15 | Push main now (13 commits) after the pre-push lint, then CI 52 with the private read-back | user answer "Push và chạy CI (Recommended)" | applied: tasks/STATUS.md |
-| 202 | 2026-11-15 | `router.present` keeps the 0.99 precision target; first an agent label-noise check of the router's false positives, relabel, refit; if 0.99 is still not reached, 0.985 is acceptable | user answer "Tui thấy option A ok nhưng nếu ko dc thi ngưỡng kia tui thấy cũng tạm rùi nha" | applied: tasks/STATUS.md |
-| 203 | 2026-11-15 | T-AIMETA is approved as merged (per-mark actions; `exif_software: flag`, the five generation marks `review`), equivalent to its implementation command | user answer "Duyệt như hiện tại (Recommended)" | applied: tasks/STATUS.md |
-| 204 | 2026-11-15 | Implementation command for T-NOISE: the concept-label path (cross-pair export, concept-verdict import, `fit --concept-labels`, tests), then the judging run and refits | user answer "BẮT ĐẦU IMPLEMENTATION T-NOISE (Recommended)" | applied: tasks/STATUS.md |
-| 205 | 2026-11-15 | A construction negative becomes positive only if both judges say `visible` for every keyword of the concept; both `not_visible` keeps it; mixed, `unsure` or disagreement excludes the pair | user answer "Mọi keyword, cả 2 judge (Recommended)" | applied: tasks/STATUS.md |
-| 206 | 2026-11-15 | The shipped `test_split` design decides the 0.99 check after relabelling; k 4 and k 5 folds are reported only | user answer "Split hiện tại quyết (Recommended)" | applied: tasks/STATUS.md |
-| 207 | 2026-11-15 | Work is shared evenly between Codex and Claude (decision 185); the user deletes the folders a Codex sandbox leaves locked | user answer "OK, giao đều, tôi xóa tay (Recommended)" | applied: .agents/policy/PM_POLICY.md |
+| 202 | 2026-11-15 | `router.present` keeps 0.99; label-noise check first; else 0.985 ... | user answer "Tui thấy option A ok ..." | applied: tasks/STATUS.md |
+| 203 | 2026-11-15 | T-AIMETA approved as merged ... | user answer "Duyệt như hiện tại ..." | applied: tasks/STATUS.md |
+| 204 | 2026-11-15 | Implementation command for T-NOISE (code, then run) ... | user answer "BẮT ĐẦU IMPLEMENTATION T-NOISE ..." | applied: tasks/STATUS.md |
+| 205 | 2026-11-15 | A construction negative flips only if both judges say `visible` for every keyword ... | user answer "Mọi keyword, cả 2 judge ..." | applied: tasks/STATUS.md |
+| 206 | 2026-11-15 | `test_split` decides the 0.99 check; folds reported only ... | user answer "Split hiện tại quyết ..." | applied: tasks/STATUS.md |
+| 207 | 2026-11-15 | Work shared evenly Codex/Claude; user deletes locked Codex folders ... | user answer "OK, giao đều ..." | applied: .agents/policy/PM_POLICY.md |
+| 208 | 2026-11-15 | While the user is away, the PM does every task that is not blocked and stops only when no task is left (restates S02, S29, S35) | user message "nếu task nào có thể làm dc ko block thì bạn cứ làm ... thực sự hết task mới dừng" | applied: tasks/STATUS.md |
+| 209 | 2026-11-15 | If `router.candidate` stays below 0.98 recall on `test_split` after relabelling, it counts as confirmed when the pooled k 4 or k 5 folds reach 0.98, stated in the evidence | user answer "Nhận nếu fold đạt (Recommended)" | applied: tasks/STATUS.md |
+| 210 | 2026-11-15 | `present` NEITHER: route runs, present auto-accept off ... | user answer "Tắt auto-accept ..." | applied: tasks/STATUS.md |
+| 211 | 2026-11-15 | Implementation command for T-020 to T-024 ... | user answer "BẮT ĐẦU T-020 đến T-024 ..." | applied: tasks/IMPLEMENTATION_PLAN.md |
+| 212 | 2026-11-15 | Test early instead of assuming: run end-to-end pipeline smokes and tests as soon as they can run, find problems, root-cause them | user message "nếu cần chạy full pipeline hay test thử thì bạn cứ test nha" | applied: tasks/STATUS.md |
 | 188 | 2026-11-14 | VLM collection split and paid budget: the local `llama-server` VLM ... | user message "Tui nghĩ nên ... | applied: tasks/STATUS.md |
 | 189 | 2026-11-14 | The dev-machine S7 verifier for `route` is the Anthropic "haiku 5.5" ... | user answer "Haiku làm ... | applied: tasks/STATUS.md |
 | 190 | 2026-11-14 | R-007 for the Claude-family verifier: the "haiku 5.5" calibration and ... | user answer "Gold + nhãn ... | applied: tasks/STATUS.md |
