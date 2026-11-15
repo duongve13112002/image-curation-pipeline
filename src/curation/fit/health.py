@@ -20,7 +20,8 @@ image badly, so the clean constraint never bound). Status `unconfirmed`, reason 
 (with both shares) in the evidence for the user to choose an operating point. No setting within the budget is
 `unconfirmed` with reason `review_budget`; a setting that flags no mixed folder is not a fit (`not_run`).
 
-The `test` split confirms by `fit.confirm` on the clean share and needs at least one mixed folder flagged. Every number
+The `test` split confirms by `fit.confirm` on the clean share, needs its clean false-flag share within the same review
+budget (point estimate, as the near-duplicate fit) and at least one mixed folder flagged. Every number
 is reported with its interval; the sample size of an interval is the number of split-group components, not the number
 of folders, because the scenarios copy the same gold folders (folders that share a `split_group` are not independent).
 A class below `fit.min_folders_per_class` on either split is `not_run` with the counts.
@@ -119,11 +120,18 @@ def _group_counts(items: Sequence[FolderItem]) -> tuple[int, int]:
 
 
 def _effective(k: int, n: int, groups: int) -> tuple[int, int]:
-    """k of n folders restated on `groups` independent units (the same rate on the sample size of the interval)."""
+    """k of n folders restated on `groups` independent units (about the same rate on the sample size of the interval).
+    The rounded count is clamped so a rate that is neither 0 nor 1 never becomes 0 or 1 (169 of 170 on 20 groups is
+    19 of 20, not 20 of 20): the interval must not describe a perfect or empty rate the data does not show."""
     if n == 0:
         return 0, 0
     g = min(groups, n)
-    return round(k * g / n), g
+    ke = round(k * g / n)
+    if 0 < k < n:
+        ke = max(
+            0, min(max(ke, 1), g - 1)
+        )  # g - 1 is 0 for one group: a partial rate on one unit counts as no success
+    return ke, g
 
 
 def _metric(name: str, split: str, k: int, n: int, groups: int, method: str, confidence: float) -> Metric:
@@ -265,26 +273,34 @@ def fit_health(items: Sequence[FolderItem], settings: FitSettings, data: Mapping
         "curve": tuple(rows),
     }
     if on_edge or plateau:
-        why = (
-            "the chosen min_coherence is the largest candidate of its fraction"
-            if on_edge
-            else "every candidate of the chosen fraction keeps every clean dev folder healthy"
-        )
+        cases = []
+        if on_edge:
+            cases.append("the chosen min_coherence is the largest candidate of its fraction")
+        if plateau:
+            cases.append(
+                "every candidate of the chosen fraction keeps every clean dev folder healthy, so the clean-recall "
+                "target never bound there"
+            )
         return FitResult(
             NAME,
             UNCONFIRMED,
-            f"{EDGE_VALUE}: {why}, so the clean-recall target did not bind and the value is a boundary of the "
-            f"candidate set, not a fit (R-004); the curve with the clean false-flag share (A) and the share of all "
-            f"folders flagged (B) is in the evidence for the user to choose an operating point; {detail}",
+            f"{EDGE_VALUE}: {' and '.join(cases)}; the value is a boundary of the candidate set, not a fit "
+            f"(R-004); the curve with the clean false-flag share (A) and the share of all folders flagged (B) is in "
+            f"the evidence for the user to choose an operating point; {detail}",
             **shared,
         )
-    confirmed = _confirms(t_clean_ok, n[TEST][0], groups[TEST][0], settings) and t_flagged > 0
-    if not confirmed:
+    # the held-out split confirms both constraints the dev split chose under: clean recall and the review budget (A),
+    # as the near-duplicate fit does (`dedup.py`); the budget uses the point estimate, whatever `fit.confirm` says
+    t_false_flag = (n[TEST][0] - t_clean_ok) / n[TEST][0]
+    recall_ok = _confirms(t_clean_ok, n[TEST][0], groups[TEST][0], settings)
+    budget_ok = t_false_flag <= budget + EPS
+    if not (recall_ok and budget_ok and t_flagged > 0):
         return FitResult(
             NAME,
             UNCONFIRMED,
             f"the test split does not confirm the dev setting (rule {settings.confirm}, target "
-            f"{settings.recall_target}, at least one mixed folder flagged); {detail}",
+            f"{settings.recall_target}, at least one mixed folder flagged, test clean false-flag share "
+            f"{t_false_flag:.4g} against decision.review_budget_fraction {budget}); {detail}",
             **shared,
         )
     return FitResult(

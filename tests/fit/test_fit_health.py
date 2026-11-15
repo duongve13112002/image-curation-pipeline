@@ -15,6 +15,8 @@ from curation.fit.health import (
     KEY_MIN,
     REVIEW_BUDGET,
     FolderItem,
+    _effective,
+    _metric,
     _shares,
     fit_health,
 )
@@ -355,3 +357,47 @@ def test_for_any_ranks_the_chosen_setting_never_exceeds_the_review_budget(
         assert (m.n - m.k) / m.n <= budget + 1e-9
     if r.values:
         assert dev and r.status == FITTED
+        # a fitted value was confirmed on the held-out split under the same budget (fix round 1)
+        test = next(m for m in r.metrics if m.name == "clean_folders_healthy" and m.split == "test")
+        assert (test.n - test.k) / test.n <= budget + 1e-9
+
+
+def test_the_test_split_confirms_the_review_budget_too() -> None:
+    # the reviewer's probe (fix round 1): a valid non-default profile where 1 - recall_target exceeds the budget
+    stray2 = tuple(
+        list(CLEAN[:8]) + [19, 19]
+    )  # two images ranked last: share 0.8 inside any fraction below 0.95
+    test_clean = [item("test", f"c{i}", False, stray2 if i < 3 else CLEAN) for i in range(10)]
+    items = folders("dev", 10, 4, strays=1) + test_clean + [i for i in folders("test", 0, 4)]
+    probe = {"decision.recall_target": 0.5, "decision.review_budget_fraction": 0.05}
+    r = fit_health(items, fit_settings(**probe), DATA)
+    assert (
+        r.status == UNCONFIRMED and not r.values
+    )  # dev is within the budget, test sends 3 of 10 clean folders
+    assert "does not confirm" in r.reason and "0.3 against decision.review_budget_fraction 0.05" in r.reason
+    test = next(x for x in r.metrics if x.name == "clean_folders_healthy" and x.split == "test")
+    assert (test.n - test.k) / test.n == pytest.approx(0.3)
+    # the same data under a budget that admits 0.3 is confirmed: the budget is what refuses it
+    loose = {"decision.recall_target": 0.5, "decision.review_budget_fraction": 0.3}
+    assert fit_health(items, fit_settings(**loose), DATA).status == FITTED
+
+
+def test_the_edge_reason_names_the_case_that_fired() -> None:
+    edge = fit_health(_near_world(), fit_settings(**{"decision.recall_target": 0.7}), DATA)
+    assert "largest candidate" in edge.reason and "never bound" not in edge.reason  # the target did bind here
+    plateau = fit_health(
+        folders("dev", 10, 4, strays=0) + folders("test", 10, 4, strays=0), fit_settings(), DATA
+    )
+    assert "never bound" in plateau.reason
+
+
+def test_a_rate_that_is_not_perfect_never_becomes_perfect_on_the_groups() -> None:
+    assert _effective(169, 170, 20) == (19, 20)  # plain rounding gives 20 of 20
+    assert _effective(1, 170, 20) == (1, 20)  # and a rare success stays one, not zero
+    assert _effective(170, 170, 20) == (20, 20) and _effective(0, 170, 20) == (0, 20)
+    assert _effective(1, 2, 1) == (0, 1)  # one unit with a partial rate counts as no success
+    assert _effective(0, 0, 0) == (0, 0)
+    m = _metric("m", "dev", 169, 170, 20, "wilson", 0.95)
+    assert (m.lower, m.upper) == interval(
+        19, 20, "wilson", 0.95
+    ) and m.upper < 1.0  # not a perfect rate's interval
