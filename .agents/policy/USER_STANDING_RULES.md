@@ -35,3 +35,4 @@ S36 | No hardcode, rule-based content logic or brute force, keywords included (d
 S37 | Cleaning `.tmp/` is required: when a task, agent, worktree or run is done, delete its trees (worktree, base temps, scratch, model copies equal to `models/`) that session; keep small cited reports; report what stays and why | user 2026-11-12 (decision 153) | `purge_tmp.py`
 S38 | Never idle at a red or exhausted Claude 5-hour limit: arm a wake just after its reset (PM_POLICY section 1), no worker turn until then | user 2026-11-13 (decision 173) | remembered only
 S39 | Public research datasets are pipeline test data only: never hold one back over licence, privacy or source; record those as facts | user 2026-11-15 (decision 228) | remembered only
+S40 | Stop and retire every finished agent at once (`retire --purge-transcript`); keep a worker only while its task still needs it (RAM and the page file on drive C grow) | user 2026-11-16 (decision 248) | remembered only
