@@ -159,3 +159,23 @@ Scope: delta `e588fc2..6af907b` (`tests/fit/report_pin.py`, `tests/fit/test_repo
 - Not run: the three named test sets on `6af907b` (fix1 run by the worker is 20 passed in both CPU modes; not repeated, per delta-only scope); CI matrix; mypy and Ruff (worker reported them; not repeated).
 
 **FAIL**
+
+## Re-review 2 (Haiku)
+
+Scope: delta `6af907b..3318e8b` (`tests/fit/report_pin.py`, `tests/fit/test_report_pin.py`; task file only otherwise). Verdict: **PASS**.
+
+### Findings
+
+None at P0-P2.
+
+Noticed, not reported (P3, non-blocking): the Markdown hyphen lookbehind `(?<![A-Za-z]-)` at `tests/fit/report_pin.py:33` is ASCII-only. `Đ-004.5 done` and `Đ-4.5 done` hash equal, so a leading-zero change in a non-ASCII identifier is hidden. Probe: `.tmp/T-CI54FIX-rv3/p3/edge.py` (1 failed expectation). A fix would be `(?<![^\W\d_]-)`. Repository identifiers are ASCII (R-IDs), so this is outside the stated scope.
+
+### Checks
+
+- Round-1 P2 (negative zero): **fixed**. `+ 0.0` is applied in the JSON, Parquet and Markdown paths; the Markdown pair `-0.00000001` vs `0.0` is equal.
+- Round-2 P2 (regression at `6af907b`): **fixed**. The old lookahead, run as the actual `6af907b` helper with the HEAD tests (probe 2, via slot), gives **5 failed**: `threshold {}.`, `latency {}ms`, both `range` contexts, and the exponent/identifier test. On HEAD the same pairs are equal.
+- Class sweep on HEAD: sentence end, units, both range ends, percent, parentheses/brackets, table cell, signs and exponent all pass the noise and material-change checks in `test_markdown_numeric_contexts`.
+- Hidden-change edge probe on HEAD (probe 3, via slot): 5 equal and 7 differ expectations met except the P3 above. Checked: `R-004.5`/`R-4.5`, `v1.20`/`v1.2`, `1.20-rc1`/`1.2-rc1`, `R-0.5`/`R-0.6`, `1.5-beta`/`1.5-gamma`. Exponent-only forms such as `1e-12` are now normalised, which is formatting and within the 1e-7 tolerance, not a hidden value change.
+- New tests vs `e588fc2` (probe 1, HEAD test file with the `e588fc2` helper, via slot): **9 failed, 15 passed**. Failing: `test_numeric_boundaries` (6 cases), `test_markdown_identifiers_and_negative_zero`, `test_markdown_exponent_and_identifier_boundaries`, `test_json_keys_strings_and_identifiers_are_preserved`. `test_markdown_numeric_contexts` passes on `e588fc2` by design, because that helper normalises every decimal; it guards the round-2 regression and fails on `6af907b`.
+- Named test sets on HEAD, in the worktree (read-only, via slot): `tests/fit/test_report_pin.py tests/fit/test_fit_cv_evidence.py tests/fit/test_noise_other_pins.py`: **31 passed**. `test_evidence_hash_scopes` and `test_json_depth` are not in this tree, as the brief said.
+- Probes used: 3 scratch probes (1 each for `e588fc2`, `6af907b`, and the edge script) plus 1 in-tree run of the named test sets. Mypy and Ruff were not re-run (delta is tests only; worker's output is in the fix-round sections). CI matrix **not_run**.
