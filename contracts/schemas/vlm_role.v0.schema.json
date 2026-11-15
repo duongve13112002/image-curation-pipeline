@@ -302,6 +302,9 @@
           "image": {
             "type": "object"
           },
+          "max_tokens": {
+            "const": 1
+          },
           "output": {
             "properties": {
               "format": {

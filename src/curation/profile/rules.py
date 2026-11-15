@@ -117,7 +117,7 @@ def _budget(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "provider_fields",
-    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a)",
+    "openai_compatible backends need base_urls and a dialect; cloud providers need api_key_file and no dialect; thinking_off_wire is required for anthropic, gemini and the openai_generic dialect and null for llama_server and vllm (decision 59, T-012a); an anthropic backend has logprobs unsupported and logprobs probe needs capability_probe true (T-LOGPROBFB)",
 )
 def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     backends = g(v, "vlm.backends")
@@ -172,6 +172,23 @@ def _providers(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 "cross",
                 f"vlm.backends.{name}.thinking_off_wire",
                 f"the {dialect} dialect switches thinking through reasoning.template_kwargs_key: use null",
+            )
+        # T-LOGPROBFB: whether the model returns token logprobs is a profile fact; the Messages API has no logprobs
+        # field (N127) and `probe` is the one value that needs the stored capability record
+        logprobs = b.get("logprobs")
+        if provider == "anthropic" and logprobs in ("supported", "probe"):
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.logprobs",
+                "the anthropic provider has no token logprobs (N127): use unsupported",
+            )
+        if logprobs == "probe" and b.get("capability_probe") is False:
+            _err(
+                ctx,
+                "cross",
+                f"vlm.backends.{name}.logprobs",
+                "probe needs capability_probe true: the probe is where the finding is made and stored",
             )
 
 

@@ -16,6 +16,7 @@ from ..errors import MalformedResponse, VlmConfigError
 from ..images import PreparedImage
 from ..settings import BackendSettings, RoleSettings
 from ..transport import AuthScheme
+from ..types import TokenUsage
 
 # The profile fields a provider adapter must account for (the role fields of contracts/vlm-request.md that reach a
 # request). `reasoning.template_kwargs_key` is a name, not a value, and `output.transport` is checked at load.
@@ -73,6 +74,24 @@ class BuiltRequest:
     overridden: dict[str, str] = field(default_factory=dict)
 
 
+def count_of(value: Any) -> int | None:
+    """A provider's token count as an int, or None: a missing field, a boolean, a float, text or a negative number is
+    not a count (the column stays null rather than hold a guess)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def count_at(doc: Any, *path: str) -> int | None:
+    """`count_of` of the value at a key path of nested objects; None when any step is not an object or is missing."""
+    cur: Any = doc
+    for key in path:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return count_of(cur)
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedResponse:
     text: str | None
@@ -82,6 +101,7 @@ class ParsedResponse:
     # (token, logprob) of the first generated token, the sampled one included; None: the response has no logprobs
     entries: tuple[tuple[str, float], ...] | None
     usage: dict[str, Any] | None
+    tokens: TokenUsage = field(default_factory=TokenUsage)  # the documented usage counts read from `usage`
 
 
 class Adapter(Protocol):

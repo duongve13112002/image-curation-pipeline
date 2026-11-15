@@ -43,6 +43,7 @@ def main() -> None:
         sampling_fields=(),
         accepted_image_formats=("jpeg", "png"),
         capability_probe=False,
+        logprobs="supported",
         budget=budget,
         budget_sentinel=None,
     )

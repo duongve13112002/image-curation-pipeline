@@ -183,6 +183,8 @@ def test_s7s_two_clusters_that_ask_the_same_thing_pay_once(
         "model_revision",
         "sampling",
         "capability_probe",
+        "logprobs",
+        "structured_max_tokens",
         "image_resample",
         "accepted_image_formats",
     ],
@@ -207,7 +209,16 @@ def test_s7s_what_a_request_asks_is_part_of_the_answer_key(
     elif change == "sampling":
         over = {"vlm.roles.scorer.max_tokens": 3}
     elif change == "capability_probe":
-        over = {"vlm.backends.main.capability_probe": False}
+        # `probe` needs capability_probe true (T-LOGPROBFB), so the switch comes with the one value that allows it
+        over = {"vlm.backends.main.capability_probe": False, "vlm.backends.main.logprobs": "supported"}
+    elif change == "logprobs":
+        over = {
+            "vlm.backends.main.logprobs": "supported"
+        }  # a different statement about the model: another key
+    elif change == "structured_max_tokens":
+        over = {
+            "vlm.backends.main.structured_max_tokens": 129
+        }  # the limit of a structured request (T-LOGPROBFB)
     elif change == "image_resample":
         over = {"vlm.image_resample": "BILINEAR"}
     elif change == "accepted_image_formats":

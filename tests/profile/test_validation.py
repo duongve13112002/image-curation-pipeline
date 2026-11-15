@@ -200,6 +200,8 @@ OVERRIDES = [
     case("vlm.backends.main.max_concurrency", 4, "4"),
     case("vlm.backends.main.dialect", "vllm", "other dialect"),  # T-012a
     case("vlm.backends.main.structured_max_tokens", 256, "256"),  # T-012a
+    case("vlm.backends.main.logprobs", "unsupported", "no logprobs"),  # T-LOGPROBFB
+    case("vlm.backends.main.logprobs", "supported", "logprobs stated"),  # T-LOGPROBFB
     case("vlm.budget_ledger", "other-ledger", "other folder"),  # T-012a
     case(
         "vlm.backends.main.retries.retry_429_without_retry_after", False, "no 429 retry"
@@ -505,6 +507,12 @@ REFUSALS = [
     case("vlm.backends.main.dialect", "other_engine", "unknown dialect"),
     case("vlm.backends.cloud_claude.dialect", "vllm", "cloud provider with a dialect"),
     case("vlm.backends.main.structured_max_tokens", 0, "zero"),
+    case("vlm.backends.main.logprobs", "maybe", "unknown logprobs value"),  # T-LOGPROBFB
+    case("vlm.backends.main.logprobs", DELETE, "missing logprobs value"),  # T-LOGPROBFB
+    case(
+        "vlm.backends.main.capability_probe", False, "logprobs probe without a capability probe"
+    ),  # T-LOGPROBFB
+    case("vlm.backends.cloud_claude.logprobs", "probe", "anthropic with logprobs"),  # T-LOGPROBFB
     case("vlm.budget_ledger", "a/b", "ledger folder with a separator"),
     case(
         "vlm.backends.main.retries.retry_429_without_retry_after", "yes", "text instead of a boolean"
@@ -604,6 +612,8 @@ REPORTED_AT = {
     ("filters.watermark.slight_min", "0.9"): "filters.watermark.medium_min",
     ("filters.watermark.medium_min", "0.8"): "filters.watermark.obvious_min",
     ("fit.precision_min.watermark_slight", "0.95"): "fit.precision_min.watermark_medium",
+    # `logprobs: probe` needs the capability probe: the rule reports at the logprobs key (T-LOGPROBFB)
+    ("vlm.backends.main.capability_probe", "False"): "vlm.backends.main.logprobs",
 }
 
 
@@ -624,7 +634,9 @@ def _apply(data: dict[str, Any], path: str, value: Any) -> None:
 
 def _prepare_override(data: dict[str, Any], path: str, value: Any) -> None:
     if path == "vlm.roles.scorer.mode":
-        set_path(data, "vlm.roles.scorer.max_tokens", 64)
+        set_path(
+            data, "vlm.roles.scorer.max_tokens", 1
+        )  # a structured role holds 1 (T-LOGPROBFB: the limit is the backend's)
         set_path(data, "vlm.roles.scorer.output.format", "json_schema")
     if path == "vlm.roles.teacher.output.format":
         set_path(data, "vlm.roles.teacher.output.schema_id", "teacher_label.v0")

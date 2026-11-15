@@ -92,6 +92,18 @@ class SentImage:
 
 
 @dataclass(frozen=True, slots=True)
+class TokenUsage:
+    """The token counts a provider reported for one answer, each read from that provider's documented field (N127,
+    N128, N185); None when the provider sent none. The counts are verbatim, never derived: whether `output` already
+    holds the `thinking` tokens depends on the provider (Anthropic and OpenAI-style: included; Gemini: counted
+    separately), so a cost figure is made from the provider's own rule, not by adding two columns blindly."""
+
+    input: int | None = None
+    output: int | None = None
+    thinking: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class VlmResult:
     request_id: str
     role: str
@@ -114,6 +126,7 @@ class VlmResult:
     probe: bool
     raw: dict[str, Any] = field(default_factory=dict)  # the scrubbed response body, for audit and replay
     image_sent: SentImage | None = None  # None: the request carried no image
+    tokens: TokenUsage = field(default_factory=TokenUsage)  # the provider's documented usage counts
 
 
 @dataclass(frozen=True, slots=True)

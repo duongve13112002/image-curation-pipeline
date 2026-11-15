@@ -22,4 +22,11 @@
 
 ## Not verified (assumptions; each has a test that says so)
 
-The header name `x-api-key` is from the errors page example only; the response shape (`content[]` blocks, `stop_reason` values, `usage`) was not reached on the Messages page (the refusal and `max_tokens` stop reasons are documented on the structured-output page); `seed` and token `logprobs` are not fields of the API as far as the pages show; whether the annotation keywords `$schema`, `$id`, `$comment` and `title` are accepted by the grammar is unknown (they are stripped).
+The header name `x-api-key` is from the errors page example only; the response `content[]` blocks and `stop_reason` values were not reached on the Messages page (the refusal and `max_tokens` stop reasons are documented on the structured-output page; the `usage` object was read, see the last section); `seed` and token `logprobs` are not fields of the API as far as the pages show; whether the annotation keywords `$schema`, `$id`, `$comment` and `title` are accepted by the grammar is unknown (they are stripped).
+
+## Response `usage` (read 2026-11-15, T-LOGPROBFB)
+
+- **Source:** <https://platform.claude.com/docs/en/api/messages> (characters 100000 to 200000 of the page, `Returns` > `Message` > `Usage`, read through a summarising web tool) and two example responses on <https://platform.claude.com/docs/en/build-with-claude/working-with-messages> (raw markdown, `"usage": {"input_tokens": 12, "output_tokens": 6}`). **Class:** documented.
+- **Fields:** `input_tokens` (number): "The number of input tokens which were used."; `output_tokens` (number): "The number of output tokens which were used."; `output_tokens_details` (object or null) with `thinking_tokens`: "Number of output tokens the model generated as internal reasoning, including the thinking-block delimiter tokens", and `output_tokens` "remains the inclusive, authoritative total used for billing". Also `cache_creation_input_tokens`, `cache_read_input_tokens`, `cache_creation`, `server_tool_use`, `service_tier`, `inference_geo`, `speed` (not stored by this project). Total input is `input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens` (page statement).
+- **Used by:** the usage columns of the answer store (`src/curation/vlm/stage_answers.py`): input from `usage.input_tokens`, output from `usage.output_tokens`, thinking from `usage.output_tokens_details.thinking_tokens` (null when absent).
+- **Still not verified:** whether `thinking_tokens` is present when thinking is off (the object is nullable; the column stays null then).

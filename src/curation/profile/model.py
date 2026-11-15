@@ -158,9 +158,14 @@ def _backend() -> Obj:
         # Its value depends on the model (N127, N128, N129), so it is a profile value; null for the dialects whose
         # switch is `reasoning.template_kwargs_key` (rules.py `provider_fields`); the loader checks the leaves.
         thinking_off_wire=MapOf(value=Opaque(), min_items=1, sentinels=(DEP,), nullable=True),
-        # T-012a: token limit of the structured-answer fallback (a first-token role has max_tokens 1)
+        # T-012a, T-LOGPROBFB: token limit of every structured-answer request, direct or fallback (a first-token or
+        # structured-answer role has max_tokens 1: the role's own limit is not used there)
         structured_max_tokens=integer(DES, min=1),
         capability_probe=Bool(),
+        # T-LOGPROBFB: does the model behind this backend return token logprobs (a provider fact per model, N128): a
+        # `score_first_token` role goes straight to the structured answer on `unsupported`, finds out at its first
+        # request on `probe`, and refuses a response without logprobs on `supported`
+        logprobs=enum("supported", "unsupported", "probe"),
         scoring_fallback=text(),
         unsupported_param_policy=text(),
     )

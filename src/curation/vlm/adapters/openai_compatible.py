@@ -14,12 +14,14 @@ from ..errors import ImageTransportUnsupported, MalformedResponse
 from ..scoring import valid_logprob
 from ..settings import BackendSettings
 from ..transport import AuthScheme
+from ..types import TokenUsage
 from .base import (
     EFFORT_DEFAULT,
     BuildInput,
     BuiltRequest,
     Mapper,
     ParsedResponse,
+    count_at,
     json_text_parts,
     map_sampling,
     merge_extra_body,
@@ -256,6 +258,12 @@ class OpenAICompatibleAdapter:
             first_token=first_token,
             entries=entries,
             usage=usage if isinstance(usage, dict) else None,
+            # N185: `completion_tokens` includes the reasoning tokens; the details object is optional
+            tokens=TokenUsage(
+                input=count_at(usage, "prompt_tokens"),
+                output=count_at(usage, "completion_tokens"),
+                thinking=count_at(usage, "completion_tokens_details", "reasoning_tokens"),
+            ),
         )
 
     @staticmethod

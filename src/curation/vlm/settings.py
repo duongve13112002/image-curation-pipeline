@@ -34,6 +34,11 @@ FALLBACK_POLICY = "structured_answer"  # protocol-bound: the only fallback the c
 PARAM_POLICY = "warn"  # protocol-bound: the only unsupported-field policy (decision 54)
 LOOPBACK_NAMES = frozenset({"localhost"})
 BACKOFF_SHAPES = ("linear", "exponential")  # protocol-bound: the shapes `retry_backoff` implements (T-012b)
+# protocol-bound: the three states of `vlm.backends.<n>.logprobs` (T-LOGPROBFB). Whether the model behind a backend
+# returns token logprobs is a provider fact per model: `supported` (first-token scoring, a response without logprobs is
+# refused), `unsupported` (the structured answer from the first request, no call spent to find out), `probe` (the first
+# real request finds out and the finding is stored).
+LOGPROBS_SUPPORT = ("supported", "unsupported", "probe")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,9 +92,10 @@ class BackendSettings:
     thinking_off_wire: (
         Mapping[str, Any] | None
     )  # the body fragment that turns thinking off (anthropic, gemini, openai_generic); None for the template dialects
-    structured_max_tokens: int
+    structured_max_tokens: int  # the token limit of every structured-answer request (direct or fallback)
     sampling_fields: tuple[str, ...]  # the `sampling.*` keys this backend's API takes; a role sets only these
     capability_probe: bool
+    logprobs: str  # one of `LOGPROBS_SUPPORT`: does the model behind this backend return token logprobs
     accepted_image_formats: tuple[
         str, ...
     ]  # sorted names the backend takes unchanged; any other format is re-encoded
@@ -367,6 +373,17 @@ def _backend(config: Any, name: str) -> BackendSettings:
         raise VlmConfigError(
             f"{base}.unsupported_param_policy: only {PARAM_POLICY!r} is implemented (decision 54)"
         )
+    logprobs = _choice(config, f"{base}.logprobs", LOGPROBS_SUPPORT)
+    capability_probe = _bool(config, f"{base}.capability_probe")
+    if provider == "anthropic" and logprobs != "unsupported":
+        # the Messages API has no logprobs field (N127): a first-token request would be sent for nothing
+        raise VlmConfigError(
+            f"{base}.logprobs: the anthropic provider has no token logprobs; use unsupported"
+        )
+    if logprobs == "probe" and not capability_probe:
+        raise VlmConfigError(
+            f"{base}.logprobs: probe needs {base}.capability_probe true (the probe is where the finding is made and stored)"
+        )
     budget_path = f"vlm.budget_calls.{name}"
     if not _has(config, budget_path):
         raise VlmConfigError(
@@ -402,7 +419,8 @@ def _backend(config: Any, name: str) -> BackendSettings:
         thinking_off_wire=_thinking_off_wire(config, base, provider, dialect),
         structured_max_tokens=_int(config, f"{base}.structured_max_tokens", 1),
         sampling_fields=_sampling_fields(config, f"{base}.sampling_fields"),
-        capability_probe=_bool(config, f"{base}.capability_probe"),
+        capability_probe=capability_probe,
+        logprobs=logprobs,
         accepted_image_formats=_image_formats(config, f"{base}.accepted_image_formats"),
         budget=budget,
         budget_sentinel=sentinel,
@@ -570,13 +588,21 @@ def _role(config: Any, name: str) -> RoleSettings:
             f"{base}.output.transport: engine_native is not implemented by any adapter; use response_format, "
             "or put the engine's own field in vlm.backends.<name>.extra_body"
         )
+    max_tokens = _int(config, f"{base}.max_tokens", 1)
+    if mode == "structured_answer" and max_tokens != 1:
+        # every structured request takes `vlm.backends.<backend>.structured_max_tokens`, so a larger role limit would
+        # be a value that is silently ignored (T-LOGPROBFB); 1 is the neutral value the first-token roles use as well
+        raise VlmConfigError(
+            f"{base}.max_tokens: a structured_answer role takes its limit from the backend's structured_max_tokens; "
+            f"use 1 here, got {max_tokens!r}"
+        )
     return RoleSettings(
         name=name,
         backend=_text(config, f"{base}.backend"),
         mode=mode,
         prompt_id=_text(config, f"{base}.prompt_id"),
         image=image,
-        max_tokens=_int(config, f"{base}.max_tokens", 1),
+        max_tokens=max_tokens,
         sampling=blocks["sampling"],
         logprobs=blocks["logprobs"],
         reasoning=blocks["reasoning"],

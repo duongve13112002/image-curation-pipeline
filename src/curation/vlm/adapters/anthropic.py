@@ -16,12 +16,14 @@ from typing import Any
 from ..errors import MalformedResponse
 from ..settings import BackendSettings
 from ..transport import AuthScheme
+from ..types import TokenUsage
 from .base import (
     EFFORT_DEFAULT,
     BuildInput,
     BuiltRequest,
     Mapper,
     ParsedResponse,
+    count_at,
     map_sampling,
     merge_extra_body,
     merged_headers,
@@ -212,4 +214,10 @@ class AnthropicAdapter:
             first_token=None,
             entries=None,
             usage=usage if isinstance(usage, dict) else None,
+            # N127 (documented): `output_tokens` is the inclusive billing total, `thinking_tokens` a part of it
+            tokens=TokenUsage(
+                input=count_at(usage, "input_tokens"),
+                output=count_at(usage, "output_tokens"),
+                thinking=count_at(usage, "output_tokens_details", "thinking_tokens"),
+            ),
         )

@@ -18,12 +18,14 @@ from ..errors import MalformedResponse, VlmConfigError
 from ..scoring import valid_logprob
 from ..settings import BackendSettings
 from ..transport import AuthScheme
+from ..types import TokenUsage
 from .base import (
     EFFORT_DEFAULT,
     BuildInput,
     BuiltRequest,
     Mapper,
     ParsedResponse,
+    count_at,
     map_sampling,
     merge_extra_body,
     merged_headers,
@@ -206,7 +208,13 @@ class GeminiAdapter:
         if not isinstance(candidates, list) or not candidates:
             if block:
                 return ParsedResponse(
-                    None, True, _reason(block), None, None, usage if isinstance(usage, dict) else None
+                    None,
+                    True,
+                    _reason(block),
+                    None,
+                    None,
+                    usage if isinstance(usage, dict) else None,
+                    _tokens(usage),
                 )
             raise MalformedResponse("the answer has no candidates")
         cand = candidates[0]
@@ -227,7 +235,18 @@ class GeminiAdapter:
             first_token=first,
             entries=entries,
             usage=usage if isinstance(usage, dict) else None,
+            tokens=_tokens(usage),
         )
+
+
+def _tokens(usage: Any) -> TokenUsage:
+    """N128 (documented): `candidatesTokenCount` counts the answer only; the thoughts are `thoughtsTokenCount`, and the
+    total adds the two, so `output` here does not include `thinking` (unlike Anthropic and OpenAI-style)."""
+    return TokenUsage(
+        input=count_at(usage, "promptTokenCount"),
+        output=count_at(usage, "candidatesTokenCount"),
+        thinking=count_at(usage, "thoughtsTokenCount"),
+    )
 
 
 def _reason(block: Any) -> str:
