@@ -7,7 +7,7 @@ Brief: `.tmp/pm-state/briefs/T-ROUTERV1.md`. Kind: run (merged code `4c5dd60`, n
 - **Task name:** T-ROUTERV1.
 - **Responsible role:** run agent (Claude Code, Sonnet 5.5).
 - **Reasoning effort and reason:** default; a CLI run plus reading results.
-- **Current status:** Step 0 written, waiting for PM approval.
+- **Current status:** run finished (2026-11-15); see `## Worker completion`.
 - **What was already done:** nothing run. Research below.
 - **Expected output:** goal: adopt the v1 router fit through `python -m curation.fit` only. Done check: the fit and adopt recorded here (commands, run ids, metrics table, evidence path and hash, changed profile keys, `not_run`); a committed example profile holds adopted values only with their evidence.
 - **Constraints:** no GPU, paid API, `agy` or CLI judge; runs under `runs/`, `evidence/fit/` (the CLI's own roots) and the data root `data/t022b-cal`; never `dataset/` or `.secrets/`; no Git writes; stop every process by PID. `gpu_preflight`: not applicable.
@@ -57,4 +57,46 @@ No source or schema change. Values touched only through the fit's own writer: ov
 
 ## Steps
 
-(none yet: waiting for PM approval)
+1. Setup: `.tmp/T-ROUTERV1/gen.py` wrote the scratch profiles from `.tmp/T-NOISE/` (14 scenario ids, `cell-{smoke,k4,k5,adopt}.yaml`), `launch.py` records PIDs. Pre-run `sha256`: overlay `ba505fcf...`, `router_calibrator.json` `866d10d5...`, both copied to `.tmp/T-ROUTERV1/pre/`.
+2. Gate for the four ids: each printed `REFUSED: no approval manifest <id>.json: record it after the user approved the profile` (`routerv1-smoke-1`, `routerv1-fit-1`, `routerv1-k4-1`, `routerv1-k5-1`); continued under decisions 172 and 220.
+3. Smoke `routerv1-smoke-1` (scratch overlay and artifact name, exit 0, PID 12836): present 6280/6482, candidate 425/433, keyword ECE 0.0497 [0.0484, 0.0510], concept ECE 0.0187; `report.py --cmp` against `noise-ts-1`: absent, candidate, keyword_present and present results IDENTICAL; only the artifact name and bootstrap interval bounds (about 1e-5) differ. ECE gate passed, so the adopt run went ahead.
+4. Adopt `routerv1-fit-1` (committed overlay, exit 0, PID 19928) in parallel with `routerv1-k4-1` (PID 16116), then `routerv1-k5-1` (PID 5084); all exit 0, all three equal their T-NOISE counterparts on every router result (present, absent, candidate, keyword).
+5. Overlay `diff` against `pre/`: only the router block and `fitted` metadata. Tests (step 6) green.
+
+## Worker completion
+
+**Commands (project root, `PYTHONPATH=src`, CPU only, `CUDA_VISIBLE_DEVICES=-1`, launcher `.tmp/T-ROUTERV1/launch.py`; scenario ids in `.tmp/T-ROUTERV1/scenarios.txt`):**
+`python -B -m curation.fit --profile .tmp/T-ROUTERV1/cell-<c>.yaml --project-root . --run-id <id> --overlay <overlay> --router --router-only --keyword-labels t022d-kw-v1-20261114-1 --concept-labels t-noise-kw-1 --scenario <14 ids>` for `routerv1-smoke-1` (scratch overlay, `routerv1_smoke.json`), `routerv1-fit-1` (overlay `configs/curation.dev.fitted.yaml`, default roots `evidence/fit`, `runs/fit`, artifact `router_calibrator.json`), `routerv1-k4-1` (folds k 4, 3 of 4, rows `once`) and `routerv1-k5-1` (k 5, 4 of 5, rows `once`), the last two on scratch overlays.
+
+**Metrics (held-out k/n; `test_split` decides, decision 206; folds are reported only):**
+
+| Head | `test_split` (`routerv1-fit-1`, same as smoke) | k 4 pooled | k 5 pooled | Result |
+|---|---|---|---|---|
+| `router.present` (target 0.99) | 6280/6482 = 0.9688 [0.9643, 0.9728]; dev 6379/6443 at cut 0.37538 | 1091/1106 = 0.9864 (3 of 4 folds, needs 3) | 1102/1114 = 0.9892 (4 of 5, needs 4) | unconfirmed, not adopted (decision 210) |
+| `router.candidate` (recall 0.98) | 425/433 = 0.9815 [0.9640, 0.9906]; dev 1557/1586; cut 0.008419 | 537/546 = 0.9835 (fitted) | 528/546 = 0.9670 (unconfirmed) | **fitted on `test_split`, adopted** |
+| `router.keyword_present` (0.99) | 6062/6063 = 0.99984; dev 5260/5313; cut 0.6349207 | 1145/1162 = 0.9854, unconfirmed (2 of 4) | 1141/1153 = 0.9896, unconfirmed (2 of 5) | fitted on `test_split`, adopted (value unchanged) |
+| `router.absent` | not_run: `present_p_min` not fitted | not_run | not_run | sentinel stays |
+| Calibrator ECE (bound 0.05) | concept 0.0187 [0.0181, 0.0193]; keyword **0.0497 [0.0484, 0.0510]** (point estimate passes, upper end 0.0510 does not) | pooled out-of-fold concept 0.0051, keyword 0.0093 | concept 0.0057, keyword 0.0139 | gate passed on `test_split` |
+
+Keyword ECE by role (test): `keyword_cross` 0.0587 alone (unchanged; the head passes only because gold own rows dilute it). Concept head rows (dev/test): 7845 present, 55539 absent / 6483, 57314. Smoke equals `noise-ts-1`, and `routerv1-k4-1`/`-k5-1` equal `noise-k4-1`/`-k5-1` on every router result (`report.py --cmp`).
+
+**Evidence:** `evidence/fit/routerv1-fit-1/fit_evidence.md` `sha256 c97aed786f75466bd6dc6253832a428a87df917debf177453cf9016fb90d7047`; `fit_result.json` `sha256 d0df4eff6e45807c2895afc1c9f6f894d6c6710ccb51d5eb48ce313d8a8f9bb5`; bulky tables `runs/fit/routerv1-fit-1/` (Git-ignored); smoke and fold evidence `.tmp/T-ROUTERV1/evidence/routerv1-{smoke,k4,k5}-1/`. Calibrator `data/t022b-cal/router_calibrator.json` (Git-ignored data root) `sha256 5b799616ef002620f69b02e442ce53404a8139fd23da116806f01c3a5f4d416c`, replaced from `866d10d5...` (backup in `.tmp/T-ROUTERV1/pre/`); the concept labels changed its training rows. Overlay `configs/curation.dev.fitted.yaml` `sha256 23f4c6e4733f029b49c339b47f64b8cbe3571e672ab000441ae198e4101fc9ed` (was `ba505fcf...`).
+
+**Changed profile keys (overlay, all cite `routerv1-fit-1`):** new `router.candidate_p_min` = 0.008418984217515746; re-adopted under the new evidence: `router.calibrator.kind` = logistic, `router.calibrator.artifact` = `router_calibrator.json`, `router.keyword_present_p_min` = 0.6349206950070423 (value unchanged). `fitted.keys`, `fitted.records`, `fitted.evidence` updated by the writer; the v1-1 record keeps only its technical and health keys. Nothing typed by hand.
+
+**Stay sentinels (`fit_from_gt`), with reasons:** `router.present_p_min` (0.9688 on `test_split` is below 0.99 and 0.985; the dev cut 0.37538 lives only in the evidence); `router.absent_p_max` and `router.absent_proto_cos_max` (`absent` needs an adopted `present_p_min`). `router.precision_target` and `fit.calibration.ece_max` are inputs, unchanged.
+
+**Limit of the labels (state for every reader):** the joined concept verdicts are silver (two agent judges, prompt v1, 256 px cells), not gold. They relabel candidate negatives only (9 of 37 candidate pairs flipped to present, 5 excluded; controls are measurement only and not joined). The audit is one-sided (only negatives that scored above a cut were audited), so unaudited negatives and wrong positives stay. `router.candidate_p_min` is therefore fitted against partly agent-relabelled labels (decision 209), and the keyword head also uses the 297 agent keyword labels. Line 1 of the evidence header still says "Fits on gold only (no silver labels...)": generic text, contradicted by lines 9 and 10 of the same file.
+
+**Tests (overlay changed; once, through `test_slot.py`, `-n 2`, CPU, absolute interpreter):** `tests/profile/test_config_key_effect.py`, the configs sweep (`rg -l "configs/" tests`: 18 test files; the two `gpu_pass` files and the two helper modules left out) and the digest-pin suites (`tests/fit/test_report_pin.py`, `test_noise_other_pins.py`, `test_fit_cv_evidence.py`): **1116 passed, 1 skipped in 193.22 s**. A first attempt with a relative interpreter path never started (`test_slot: cannot run '.venv/Scripts/python.exe'`); not counted.
+
+**not_run:** `router.present` and `router.absent` cuts (sentinels, reasons above); `route` and any VLM step; `tests/gpu_pass/test_gpu_smoke.py` and `test_real_models.py` (GPU); ruff and mypy (no source change); the full suite. **Scratch cleanup not done:** a shell `rm -rf` of `.tmp/T-ROUTERV1/{tmp/pt,scratch,runs}` was denied by the permission policy and not retried; about 382 MB remains under `.tmp/T-ROUTERV1`. The data root also keeps small scratch artifacts `routerv1_{smoke,k4,k5}.json` and the scratch fit shards of the four run ids.
+
+**Noticed, not done:** (1) **the present-cut gap:** `router.present_p_min` stays a sentinel, S6 (`router/settings.py:62`) reads it as required, so `route` cannot load the dev profile although decision 210 assumes the present cut decides `uncertain`; the PM raises it with the user (a code task allowing an unconfirmed dev cut when `present_auto_accept` is false, or `route` stays blocked); no value typed. (2) The evidence header "gold only" line is stale. (3) The keyword gate sits at its edge (0.0497) and the folds do not confirm `keyword_present_p_min` (2 of 4, 2 of 5); only `test_split` does (decision 206 decides).
+
+**Lifecycle:** fit PIDs 12836, 19928, 16116 and 5084 exited 0 and are gone; no process left; `nvidia-smi` 0 MiB, no GPU used; no paid API, no `agy`, no judge call; `dataset/` and `.secrets/` untouched; no Git write. About 40 tool calls.
+
+**Current status:** `routerv1-fit-1` adopted `router.candidate_p_min` and re-adopted the calibrator and `keyword_present_p_min` into `configs/curation.dev.fitted.yaml` with `evidence/fit/routerv1-fit-1/`; present and absent stay sentinels; tests green.
+**What was already done:** steps 1 to 7 except the scratch deletion.
+**What the next agent must do:** the PM commits the overlay, `evidence/fit/routerv1-fit-1/` and this file and raises the present-cut gap with the user; then deletes `.tmp/T-ROUTERV1/{tmp,scratch,runs}` and, if wanted, the scratch artifacts in the data root.
+**What must not be repeated:** the fits, the judging or the re-score; a hand edit of `router_calibrator.json`, a cut, `router.precision_target` or `ece_max`; quoting 0.9688 or 0.9892 as a true precision.

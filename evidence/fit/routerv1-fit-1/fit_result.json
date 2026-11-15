@@ -1,0 +1,630 @@
+{
+ "config_hash": "sha256:205ff8d0d65b657d417e0973270feef93aa938372a3501c55577b4d73d96a962",
+ "embedding_model": {
+  "model": "siglip2-so400m",
+  "repository": "google/siglip2-so400m-patch14-384",
+  "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+ },
+ "info": {
+  "calibration": {
+   "router_pairs": {
+    "sc-098e622c3ce122e1": {
+     "candidate_unknown_or_partial": 185,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 306,
+     "keyword_unknown": 10,
+     "own_unknown_or_partial": 10,
+     "pairs": 15299,
+     "scored_without_label": 1
+    },
+    "sc-21878ec1e5808fea": {
+     "candidate_unknown_or_partial": 215,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 5,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 318,
+     "keyword_unknown": 35,
+     "own_unknown_or_partial": 35,
+     "pairs": 15696,
+     "scored_without_label": 1
+    },
+    "sc-6333676d054a2b1b": {
+     "candidate_unknown_or_partial": 221,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 335,
+     "keyword_unknown": 84,
+     "own_unknown_or_partial": 94,
+     "pairs": 15170,
+     "scored_without_label": 3
+    },
+    "sc-640e47d3d3744bee": {
+     "candidate_unknown_or_partial": 228,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 8,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 360,
+     "keyword_unknown": 85,
+     "own_unknown_or_partial": 94,
+     "pairs": 15127,
+     "scored_without_label": 1
+    },
+    "sc-87b82fc10f56b235": {
+     "candidate_unknown_or_partial": 170,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 291,
+     "pairs": 12983,
+     "scored_without_label": 1
+    },
+    "sc-886f6f812b9be676": {
+     "candidate_unknown_or_partial": 220,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 323,
+     "keyword_unknown": 87,
+     "own_unknown_or_partial": 92,
+     "pairs": 15157,
+     "scored_without_label": 3
+    },
+    "sc-9915e4ddefdfa4da": {
+     "candidate_unknown_or_partial": 215,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 316,
+     "keyword_unknown": 80,
+     "own_unknown_or_partial": 93,
+     "pairs": 15192,
+     "scored_without_label": 3
+    },
+    "sc-9c6d1c82c4549097": {
+     "candidate_unknown_or_partial": 212,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 318,
+     "keyword_unknown": 44,
+     "own_unknown_or_partial": 44,
+     "pairs": 15341,
+     "scored_without_label": 1
+    },
+    "sc-a5b968921837a27d": {
+     "candidate_unknown_or_partial": 222,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 8,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 356,
+     "keyword_unknown": 75,
+     "own_unknown_or_partial": 94,
+     "pairs": 15137,
+     "scored_without_label": 3
+    },
+    "sc-b1665be689982cf0": {
+     "candidate_unknown_or_partial": 211,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 339,
+     "keyword_unknown": 9,
+     "own_unknown_or_partial": 9,
+     "pairs": 15214,
+     "scored_without_label": 2
+    },
+    "sc-c8f43171d7d7688b": {
+     "candidate_unknown_or_partial": 213,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 318,
+     "keyword_unknown": 74,
+     "own_unknown_or_partial": 74,
+     "pairs": 15467,
+     "scored_without_label": 1
+    },
+    "sc-c9d9e2cd9a8ffbbd": {
+     "candidate_unknown_or_partial": 213,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 318,
+     "keyword_unknown": 52,
+     "own_unknown_or_partial": 52,
+     "pairs": 15475,
+     "scored_without_label": 1
+    },
+    "sc-d0bc086ce2646b01": {
+     "candidate_unknown_or_partial": 212,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_agent_excluded": 21,
+     "keyword_cross_text_judged": 140,
+     "keyword_labelled_images": 114,
+     "pairs": 15447,
+     "scored_without_label": 2
+    },
+    "sc-e7c102b2e78b8b79": {
+     "candidate_unknown_or_partial": 203,
+     "concept_verdict_excluded": 5,
+     "concept_verdict_negative": 23,
+     "concept_verdict_positive": 9,
+     "keyword_labelled_images": 0,
+     "keyword_own_not_judged": 348,
+     "keyword_unknown": 13,
+     "own_unknown_or_partial": 15,
+     "pairs": 15226,
+     "scored_without_label": 1
+    }
+   },
+   "truth": {
+    "sc-098e622c3ce122e1": {
+     "conflicting_labels": 1,
+     "images": 930
+    },
+    "sc-21878ec1e5808fea": {
+     "conflicting_labels": 1,
+     "images": 930
+    },
+    "sc-6333676d054a2b1b": {
+     "conflicting_labels": 2,
+     "images": 929
+    },
+    "sc-640e47d3d3744bee": {
+     "conflicting_labels": 1,
+     "images": 930
+    },
+    "sc-87b82fc10f56b235": {
+     "conflicting_labels": 1,
+     "images": 930
+    },
+    "sc-886f6f812b9be676": {
+     "conflicting_labels": 2,
+     "images": 929
+    },
+    "sc-9915e4ddefdfa4da": {
+     "conflicting_labels": 2,
+     "images": 929
+    },
+    "sc-9c6d1c82c4549097": {
+     "conflicting_labels": 1,
+     "images": 930
+    },
+    "sc-a5b968921837a27d": {
+     "conflicting_labels": 2,
+     "images": 929
+    },
+    "sc-b1665be689982cf0": {
+     "conflicting_labels": 2,
+     "images": 929
+    },
+    "sc-c8f43171d7d7688b": {
+     "conflicting_labels": 1,
+     "images": 930
+    },
+    "sc-c9d9e2cd9a8ffbbd": {
+     "conflicting_labels": 1,
+     "images": 930
+    },
+    "sc-d0bc086ce2646b01": {
+     "conflicting_labels": 1,
+     "images": 930
+    },
+    "sc-e7c102b2e78b8b79": {
+     "conflicting_labels": 1,
+     "images": 930
+    }
+   }
+  },
+  "concept_labels": {
+   "by_role": {
+    "candidate": {
+     "judges_disagree": 2,
+     "not_visible": 23,
+     "unsure": 3,
+     "visible": 9
+    },
+    "control_negative": {
+     "judges_disagree": 2,
+     "mixed": 1,
+     "not_visible": 19,
+     "unsure": 1,
+     "visible": 7
+    },
+    "control_positive": {
+     "judges_disagree": 3,
+     "visible": 27
+    }
+   },
+   "input_digest": "sha256:217649c4cb4acce135904c9e1dea81002fdda94c8d15cc61890a0ce6a58ffc38",
+   "judges": [
+    {
+     "agent": "codex_example",
+     "family": "gpt-6.1-sol",
+     "model": "gpt-6.1-sol"
+    },
+    {
+     "agent": "claude_example",
+     "family": "claude-sonnet-5-5",
+     "model": "claude-sonnet-5-5"
+    }
+   ],
+   "min_judges": 2,
+   "not_judged": 0,
+   "run_id": "t-noise-kw-1"
+  },
+  "construction_negatives": true,
+  "embedding_model": {
+   "model": "siglip2-so400m",
+   "repository": "google/siglip2-so400m-patch14-384",
+   "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+  },
+  "embedding_model_id": "google/siglip2-so400m-patch14-384@e8e487298228002f3d8a82e0cd5c8ea9c567f57f:34b59800a51e01b9",
+  "gold_fingerprints": [
+   "sha256:65a7f1cd91601150f2545eaee0c05868f7535fed9c0c09f5b560f8d15aa8c1c7"
+  ],
+  "health": {
+   "sc-098e622c3ce122e1": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-21878ec1e5808fea": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-6333676d054a2b1b": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-640e47d3d3744bee": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-886f6f812b9be676": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-9915e4ddefdfa4da": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-9c6d1c82c4549097": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-a5b968921837a27d": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-c8f43171d7d7688b": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-c9d9e2cd9a8ffbbd": {
+    "folders": 41,
+    "without_concept": 0,
+    "without_scores": 0
+   },
+   "sc-d0bc086ce2646b01": {
+    "folders": 43,
+    "without_concept": 0,
+    "without_scores": 0
+   }
+  },
+  "ignored_scenarios": [],
+  "keyword_labels": {
+   "cross_concept_rows": "keep",
+   "excluded": {
+    "judges_disagree": 14,
+    "unsure": 7
+   },
+   "input_digest": "sha256:bfd629e54edef7f31eb35adfc87d89985daa711f578a548370975fd86a572428",
+   "judges": [
+    {
+     "agent": "claude_example",
+     "effort": "medium",
+     "family": "claude-sonnet-5-5",
+     "model": "claude-sonnet-5-5",
+     "prompt_hash": "ee48f8e5cdf448254b84f93242c80b9908d225b71c7cb7694b1bc12368fd7c73",
+     "prompt_id": "keyword_visibility_v1"
+    },
+    {
+     "agent": "codex_example",
+     "effort": "medium",
+     "family": "gpt-6.1-sol",
+     "model": "gpt-6.1-sol",
+     "prompt_hash": "ee48f8e5cdf448254b84f93242c80b9908d225b71c7cb7694b1bc12368fd7c73",
+     "prompt_id": "keyword_visibility_v1"
+    }
+   ],
+   "labels": 297,
+   "labels_by_value": {
+    "not_visible": 3,
+    "visible": 294
+   },
+   "min_judges": 2,
+   "run_id": "t022d-kw-v1-20261114-1"
+  },
+  "scenarios": {
+   "sc-098e622c3ce122e1": "merged_folders",
+   "sc-21878ec1e5808fea": "merged_folders",
+   "sc-6333676d054a2b1b": "wrong_folder",
+   "sc-640e47d3d3744bee": "wrong_folder",
+   "sc-87b82fc10f56b235": "composite_split_by_keyword",
+   "sc-886f6f812b9be676": "wrong_folder",
+   "sc-9915e4ddefdfa4da": "wrong_folder",
+   "sc-9c6d1c82c4549097": "merged_folders",
+   "sc-a5b968921837a27d": "wrong_folder",
+   "sc-b1665be689982cf0": "composite_receives_single",
+   "sc-c8f43171d7d7688b": "merged_folders",
+   "sc-c9d9e2cd9a8ffbbd": "merged_folders",
+   "sc-d0bc086ce2646b01": "gold_baseline",
+   "sc-e7c102b2e78b8b79": "composite_receives_single"
+  },
+  "skipped_scenarios": [],
+  "split_strategies": [
+   "keyword_components"
+  ],
+  "technical": {
+   "sc-d0bc086ce2646b01": {
+    "kept_gold_images": 926,
+    "not_decoded_excluded": 0
+   }
+  }
+ },
+ "origin": "dev",
+ "results": [
+  {
+   "counts": {
+    "concept": {
+     "dev_absent": 55539,
+     "dev_present": 7845,
+     "test_absent": 57314,
+     "test_ece": 0.018672953598635793,
+     "test_ece_lower": 0.018079436133507175,
+     "test_ece_upper": 0.01926882673072297,
+     "test_present": 6483
+    },
+    "keyword": {
+     "by_role": {
+      "keyword_cross": {
+       "dev_absent": 38465,
+       "dev_present": 3047,
+       "test_absent": 31741,
+       "test_ece": 0.05866680782250733,
+       "test_ece_lower": 0.05712633843219057,
+       "test_ece_upper": 0.060223231167646,
+       "test_present": 419
+      },
+      "keyword_own_agent": {
+       "dev_absent": 1,
+       "dev_present": 280,
+       "test_absent": 2,
+       "test_ece": 0.06041471790037367,
+       "test_ece_lower": 0.0002991866483377487,
+       "test_ece_upper": 0.18118157537624055,
+       "test_present": 14
+      },
+      "keyword_own_gold": {
+       "dev_absent": 0,
+       "dev_present": 4881,
+       "test_absent": 0,
+       "test_ece": 0.0038860112162734076,
+       "test_ece_lower": 0.003169640341473319,
+       "test_ece_upper": 0.004719977772501051,
+       "test_present": 5900
+      }
+     },
+     "dev_absent": 38466,
+     "dev_present": 8208,
+     "test_absent": 31743,
+     "test_ece": 0.04969020098792793,
+     "test_ece_lower": 0.04842756793210738,
+     "test_ece_upper": 0.050957706129500395,
+     "test_present": 6333
+    }
+   },
+   "curve_rows": 0,
+   "data": {},
+   "metrics": [],
+   "name": "router.calibrator",
+   "notes": [
+    "only the logistic family is built (no tree trainer, no scikit-learn in the project environment): no calibrator-family comparison ran; a gradient-boosted comparison is a listed follow-up",
+    "labels: gold present pairs and construction negatives (a concept of another gold folder, sharing no keyword with what the answer key supports or cannot judge for the image); gold never says 'absent', so a sibling topic that is in fact visible counts as a negative and the share is unmeasured (an audit sample for agent review is exported)",
+    "keyword head with agent labels (T-022d, decision 182): rows of `keyword_own_agent` are own-folder keywords of multi-keyword folders labelled visible or not visible by the agent judges, so on those rows the test ECE measures agreement with the agents, not with ground truth; `keyword_own_gold` rows keep gold's label; `keyword_cross` rows are construction negatives. `counts.keyword.by_role` gives the class counts and the test ECE of each role apart",
+    "test ECE concept 0.0187 [0.0181, 0.0193], keyword 0.0497 [0.0484, 0.0510]; bound 0.05 is a design value (`fit.calibration.ece_max`, not a measurement)"
+   ],
+   "reason": "ridge logistic regression per head fitted on dev; calibration on test within the ECE bound",
+   "status": "fitted",
+   "target": {
+    "bootstrap_resamples": 1000,
+    "confirm": "point_estimate",
+    "ece_max": 0.05,
+    "min_items_per_class": 30,
+    "reliability_bins": 10
+   },
+   "values": {
+    "router.calibrator.artifact": "router_calibrator.json",
+    "router.calibrator.kind": "logistic"
+   }
+  },
+  {
+   "counts": {},
+   "curve_rows": 37155,
+   "data": {},
+   "metrics": [
+    {
+     "k": 6379,
+     "lower": 0.9873364098238396,
+     "n": 6443,
+     "name": "router_present_precision",
+     "rate": 0.9900667390966941,
+     "split": "dev",
+     "upper": 0.9922130393656846
+    },
+    {
+     "k": 6280,
+     "lower": 0.9643212428294825,
+     "n": 6482,
+     "name": "router_present_precision",
+     "rate": 0.9688367787719839,
+     "split": "test",
+     "upper": 0.972796945857348
+    }
+   ],
+   "name": "router.present",
+   "notes": [
+    "labels: gold present pairs and construction negatives (a concept of another gold folder, sharing no keyword with what the answer key supports or cannot judge for the image); gold never says 'absent', so a sibling topic that is in fact visible counts as a negative and the share is unmeasured (an audit sample for agent review is exported)"
+   ],
+   "reason": "cut 0.37538 reaches precision 0.99 on dev (6379/6443) but not on test (6280/6482) by the `point_estimate` rule",
+   "status": "unconfirmed",
+   "target": {
+    "confirm": "point_estimate",
+    "min_items_per_class": 30,
+    "precision_min": 0.99
+   },
+   "values": {}
+  },
+  {
+   "counts": {},
+   "curve_rows": 0,
+   "data": {},
+   "metrics": [],
+   "name": "router.absent",
+   "notes": [],
+   "reason": "present_p_min is not fitted (unconfirmed): absent_p_max is capped below it, so it needs it",
+   "status": "not_run",
+   "target": {},
+   "values": {}
+  },
+  {
+   "counts": {},
+   "curve_rows": 32553,
+   "data": {},
+   "metrics": [
+    {
+     "k": 1557,
+     "lower": 0.9738631553867753,
+     "n": 1586,
+     "name": "router_candidate_p_min_recall",
+     "rate": 0.9817150063051703,
+     "split": "dev",
+     "upper": 0.9872389667917679
+    },
+    {
+     "k": 425,
+     "lower": 0.9639707514516606,
+     "n": 433,
+     "name": "router_candidate_p_min_recall",
+     "rate": 0.9815242494226328,
+     "split": "test",
+     "upper": 0.9906089743961138
+    },
+    {
+     "k": 30283,
+     "lower": 0.5411122361175621,
+     "n": 55539,
+     "name": "router_candidate_p_min_absent_past_cut",
+     "rate": 0.545256486432957,
+     "split": "dev",
+     "upper": 0.5493944766822684
+    },
+    {
+     "k": 30729,
+     "lower": 0.5320667191378257,
+     "n": 57314,
+     "name": "router_candidate_p_min_absent_past_cut",
+     "rate": 0.5361517255818823,
+     "split": "test",
+     "upper": 0.5402318862270887
+    }
+   ],
+   "name": "router.candidate",
+   "notes": [
+    "labels: gold present pairs and construction negatives (a concept of another gold folder, sharing no keyword with what the answer key supports or cannot judge for the image); gold never says 'absent', so a sibling topic that is in fact visible counts as a negative and the share is unmeasured (an audit sample for agent review is exported)"
+   ],
+   "reason": "extreme dev cut that keeps recall >= 0.98, confirmed on test (425/433)",
+   "status": "fitted",
+   "target": {
+    "confirm": "point_estimate",
+    "min_items_per_class": 30,
+    "recall_target": 0.98
+   },
+   "values": {
+    "router.candidate_p_min": 0.008418984217515746
+   }
+  },
+  {
+   "counts": {},
+   "curve_rows": 22736,
+   "data": {},
+   "metrics": [
+    {
+     "k": 5260,
+     "lower": 0.9869758254713457,
+     "n": 5313,
+     "name": "router_keyword_present_precision",
+     "rate": 0.9900244682853379,
+     "split": "dev",
+     "upper": 0.9923650182097339
+    },
+    {
+     "k": 6062,
+     "lower": 0.9990662655584049,
+     "n": 6063,
+     "name": "router_keyword_present_precision",
+     "rate": 0.999835065149266,
+     "split": "test",
+     "upper": 0.9999708843555418
+    }
+   ],
+   "name": "router.keyword_present",
+   "notes": [
+    "labels: gold present pairs and construction negatives (a concept of another gold folder, sharing no keyword with what the answer key supports or cannot judge for the image); gold never says 'absent', so a sibling topic that is in fact visible counts as a negative and the share is unmeasured (an audit sample for agent review is exported)"
+   ],
+   "reason": "loosest dev cut with precision >= 0.99, confirmed on test (6062/6063)",
+   "status": "fitted",
+   "target": {
+    "confirm": "point_estimate",
+    "min_items_per_class": 30,
+    "precision_min": 0.99
+   },
+   "values": {
+    "router.keyword_present_p_min": 0.6349206950070423
+   }
+  }
+ ],
+ "run_id": "routerv1-fit-1",
+ "values": {
+  "router.calibrator.artifact": "router_calibrator.json",
+  "router.calibrator.kind": "logistic",
+  "router.candidate_p_min": 0.008418984217515746,
+  "router.keyword_present_p_min": 0.6349206950070423
+ }
+}
