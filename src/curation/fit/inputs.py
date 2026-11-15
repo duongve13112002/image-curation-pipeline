@@ -112,11 +112,20 @@ def folder_items(
     by_occ = files_by_occurrence(files)
     mixed: dict[str, bool] = {}
     split: dict[str, str] = {}
+    groups: dict[str, set[str]] = defaultdict(set)
     for row in labels:
         f = by_occ.get(occurrence(row))
         if f is None or f.get("content_id") is None or f["status"] != STATUS_OK:
             continue  # side files, orphans and hard technical reasons say nothing about a folder's images
         folder = f["folder"]
+        group = row.get("split_group")
+        if not group:
+            raise FitInputError(
+                f"image {row['occurrence_id']['relative_path']!r} of scenario {scenario_id} has no `split_group`: "
+                "the labelled rows come from a build that wrote none, so the folder-health intervals cannot "
+                "tell scenario copies of one gold folder from independent folders"
+            )
+        groups[folder].add(str(group))
         mixed[folder] = mixed.get(folder, False) or bool(row["mixed_folder"])
         side = _split_of(row)
         if split.setdefault(folder, side) != side:
@@ -136,7 +145,13 @@ def folder_items(
             continue
         items.append(
             FolderItem(
-                scenario_id, folder, split[folder], mixed[folder], n_concepts, tuple(sorted(own.values()))
+                scenario_id,
+                folder,
+                split[folder],
+                mixed[folder],
+                n_concepts,
+                tuple(sorted(own.values())),
+                tuple(sorted(groups[folder])),
             )
         )
     return items, {

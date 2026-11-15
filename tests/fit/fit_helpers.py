@@ -79,9 +79,10 @@ def fit_label(
     mixed: bool = False,
     near_group: str | None = None,
     strategy: str = "keyword_components",
+    split_group: str | None = None,
 ) -> dict[str, Any]:
-    """A `labels_gt` row with the columns the fit reads."""
-    return {
+    """A `labels_gt` row with the columns the fit reads (`split_group` only when given: older builds wrote none)."""
+    row: dict[str, Any] = {
         "occurrence_id": {"source_id": scenario, "relative_path": rel},
         "label_certainty": certainty,
         "expected_outcome": outcome,
@@ -92,6 +93,9 @@ def fit_label(
         "near_dup_group": near_group,
         "split_strategy": strategy,
     }
+    if split_group is not None:
+        row["split_group"] = split_group
+    return row
 
 
 def fit_file(

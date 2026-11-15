@@ -73,6 +73,7 @@ def test_an_out_of_range_value_is_refused_with_its_key(key: str, value: Any) -> 
     [
         "decision",
         "decision.recall_target",
+        "decision.review_budget_fraction",  # the health fit reads it (T-HEALTHFIT)
         "ground_truth.intervals",
         "ground_truth.min_items_per_class",
         "fit",

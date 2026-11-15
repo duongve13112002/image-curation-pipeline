@@ -70,6 +70,10 @@ python -m curation decide --profile configs/curation.server.local.yaml --project
 
 `route` reads the concept tree as absent (the tree has no mode yet): candidates stay unfiltered, which costs calls, never a concept (the router prints the `relations_absent` warning).
 
+### `fit` and folder health: when `concepts.health.*` stays a sentinel
+
+The health experiment refuses a boundary value: with gold folders that are all perfectly coherent (the usual case, gold is hand-sorted) the clean-recall target never binds, the best setting is the largest `min_coherence`, and the experiment reports `unconfirmed`, reason `edge_value`, instead of writing it. Read `curve_concepts.health.parquet` in the fit evidence: each candidate carries `dev_clean_false_flag_share` (A, bounded by `decision.review_budget_fraction`; vacuous while `1 - decision.recall_target` is below it) and `dev_flagged_share_all_folders` (B). `route` stops on the null `healthy` until you record an operating point as a decision with that curve as evidence, or fit on data whose clean folders are not all perfectly coherent. The answer key must carry `split_group` (the intervals resample whole groups); a build without it is refused.
+
 ### Before `route`: the S7 calibration file
 
 `route` refuses (`CalibrationError: vlm.stage.calibration_artifact: no file 'vlm_calibration.json' under the data root`) until the file named by `vlm.stage.calibration_artifact` exists. The fitted file comes from `fit --vlm-calls` ([S7](stages/S7-vlm.md)). For a first collection run, or a dev smoke that claims no calibration, write the identity map instead:

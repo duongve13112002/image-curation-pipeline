@@ -35,14 +35,14 @@ def test_default_other_fit_report_matches_prechange_bytes(project):
         bulk="bulk",
     )
     assert {p.name: report_hash(p) for p in written} == {
-        "curve_concepts.health.parquet": "71ad4703f0bd8c9bbc93d0c39c8b128e07f19ded77297ce0b5b46e204a0fcc6b",
+        "curve_concepts.health.parquet": "50fa0a4533f27edcb8339a15cc507051e1c8549a2b8014fbd980667953472f53",
         "curve_dedup.near_dup.parquet": "62e1ddc546efbb8ef83cc44921bc5585ebc1fcf0296765b8164d2eee0671cde9",
         "curve_technical.aspect.parquet": "ed935fe2fc2a8637b23aac0a8523bcc032bc99bf20d9d352079dba4161a016f7",
         "curve_technical.file_bytes.parquet": "369cf662e62a63fe8997dcfcd0f2eddf12b2e392ea77566610fc217976a57a8d",
         "curve_technical.min_side.parquet": "e1b8888944b9a2b8a076fec6b7e20c3fa699f39bbf4450a65a9b7e5a17f2226a",
         "dedup_unlabelled_pairs.parquet": "46ec8844093c388ffeb8b1c00c3ab223f510f957f29017175b2a2b5d3e7dbdfe",
-        "fit_evidence.md": "8a2accf446025f917b034c4a37641a61c1e99e7d09fe1e798265aeb42f3ecc6b",
-        "fit_result.json": "8d0893f3de0a2313f6799da0c7f68c46204e271fd35026c709cbbdb815d5bac8",
+        "fit_evidence.md": "e1f907f325f16f4b1fb5868e4b71ec62eeacccb9ca95395e47f5598521269294",
+        "fit_result.json": "be39ece9c9035d1bbd4b4813f06d9aa3759e42874fae724eb4eefeb089ae6eb3",
     }
 
 
