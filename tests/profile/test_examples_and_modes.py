@@ -125,12 +125,40 @@ def test_a_mode_refuses_a_sentinel_in_a_key_it_reads(
 ) -> None:
     from profile_helpers import set_path
 
+    if path == "router.present_p_min":
+        set_path(ready, "router.present_auto_accept", True)
     set_path(ready, path, [sentinel] if path.endswith("base_urls") else sentinel)
     assert problems_of(root, ready) == []  # inspect level always accepts a sentinel here
     problems = problems_of(root, ready, mode)
     found = [p for p in problems if p.code == "sentinel" and p.path.split("[")[0] == path]
     assert found, text_of(problems)
     assert sentinel in found[0].message
+
+
+@pytest.mark.parametrize("mode", ["route", "decide"])
+def test_unfitted_present_cut_is_allowed_only_when_auto_accept_is_off(
+    root: Path, ready: dict[str, Any], mode: str
+) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, "router.present_p_min", "fit_from_gt")
+    set_path(ready, "router.present_auto_accept", False)
+    assert not [p for p in problems_of(root, ready, mode) if p.path == "router.present_p_min"]
+    set_path(ready, "router.present_auto_accept", True)
+    assert any(p.path == "router.present_p_min" for p in problems_of(root, ready, mode))
+
+
+def test_route_allows_unfitted_absent_cuts_only_with_unfitted_present(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from profile_helpers import set_path
+
+    set_path(ready, "router.present_auto_accept", False)
+    for path in ("router.present_p_min", "router.absent_p_max", "router.absent_proto_cos_max"):
+        set_path(ready, path, "fit_from_gt")
+    assert not [p for p in problems_of(root, ready, "route") if p.path.startswith("router.")]
+    set_path(ready, "router.present_p_min", 0.9)
+    assert any(p.path == "router.absent_p_max" for p in problems_of(root, ready, "route"))
 
 
 @pytest.mark.parametrize(

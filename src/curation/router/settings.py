@@ -1,7 +1,4 @@
-"""Validated settings of stage S6. Every value comes from the profile; a missing, mistyped, out-of-range or sentinel value
-is refused with its dotted key (AGENTS.md section 5). S6 runs in the `route` mode, which needs fitted values, so a
-`fit_from_*` sentinel is refused here too (R-004): the calibrator, the cut points and the second signal of `absent` come
-from the `fit` mode, never from this code."""
+"""Validated S6 profile settings. Unfitted cuts are permitted only under decision 223; other sentinels are refused."""
 
 from __future__ import annotations
 
@@ -37,9 +34,9 @@ class RouterSettings:
     keyword_features: tuple[str, ...]
     artifact: str
     present_auto_accept: bool
-    present_p_min: float
-    absent_p_max: float
-    absent_proto_cos_max: float
+    present_p_min: float | None
+    absent_p_max: float | None
+    absent_proto_cos_max: float | None
     candidate_p_min: float
     keyword_present_p_min: float
     precision_target: float
@@ -59,9 +56,29 @@ class RouterSettings:
             )
         features = _names(cal, "router.calibrator", "features", FEATURES)
         keyword_features = _names(cal, "router.calibrator", "keyword_features", KEYWORD_FEATURES)
-        present = _fraction(router, "router", "present_p_min")
-        absent = _fraction(router, "router", "absent_p_max")
-        if not absent < present:
+        present_auto_accept = _get(router, "router", "present_auto_accept")
+        if not isinstance(present_auto_accept, bool):
+            raise RouterConfigError("router.present_auto_accept must be a boolean")
+        raw_present = router.get("present_p_min")
+        unfitted = (
+            not present_auto_accept
+            and isinstance(raw_present, Sentinel)
+            and raw_present.name == "fit_from_gt"
+        )
+        present = None if unfitted else _fraction(router, "router", "present_p_min")
+        raw_absent = router.get("absent_p_max")
+        absent = (
+            None
+            if unfitted and isinstance(raw_absent, Sentinel) and raw_absent.name == "fit_from_gt"
+            else _fraction(router, "router", "absent_p_max")
+        )
+        raw_proto = router.get("absent_proto_cos_max")
+        proto = (
+            None
+            if unfitted and isinstance(raw_proto, Sentinel) and raw_proto.name == "fit_from_gt"
+            else _number(router, "router", "absent_proto_cos_max", -1.0, 1.0)
+        )
+        if absent is not None and present is not None and not absent < present:
             raise RouterConfigError(
                 f"router.absent_p_max ({absent}) must be below router.present_p_min ({present}): the bands must not overlap"
             )
@@ -77,9 +94,6 @@ class RouterSettings:
                 f"runtime.cpu_workers must be 'auto' or an integer >= 1, got {workers_raw!r}"
             )
         concepts = _block(values, "concepts")
-        present_auto_accept = _get(router, "router", "present_auto_accept")
-        if not isinstance(present_auto_accept, bool):
-            raise RouterConfigError("router.present_auto_accept must be a boolean")
         return cls(
             kind=kind,
             features=features,
@@ -88,7 +102,7 @@ class RouterSettings:
             present_auto_accept=present_auto_accept,
             present_p_min=present,
             absent_p_max=absent,
-            absent_proto_cos_max=_number(router, "router", "absent_proto_cos_max", -1.0, 1.0),
+            absent_proto_cos_max=proto,
             candidate_p_min=_fraction(router, "router", "candidate_p_min"),
             keyword_present_p_min=_fraction(router, "router", "keyword_present_p_min"),
             precision_target=_fraction(router, "router", "precision_target", open_low=True),
@@ -110,8 +124,10 @@ class RouterSettings:
         raise RouterConfigError(f"source {source_id!r} is not in input.sources")
 
     @property
-    def mid(self) -> float:
+    def mid(self) -> float | None:
         """The middle of the two edges of the cheap decision: the most uncertain probability (priority = closeness)."""
+        if self.absent_p_max is None or self.present_p_min is None:
+            return None
         return (self.absent_p_max + self.present_p_min) / 2
 
 
