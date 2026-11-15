@@ -83,14 +83,14 @@ CONCEPTS = [
 
 def health_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     labels = [
-        fit_label(SC, "a/1.jpg"),
-        fit_label(SC, "a/2.jpg"),
-        fit_label(SC, "b/1.jpg", mixed=True, split="test"),
+        fit_label(SC, "a/1.jpg", split_group="ga"),
+        fit_label(SC, "a/2.jpg", split_group="ga"),
+        fit_label(SC, "b/1.jpg", mixed=True, split="test", split_group="gb"),
         fit_label(
-            SC, "b/2.jpg", mixed=False, split="test"
-        ),  # one row says mixed, the other not: the folder is mixed
-        fit_label(SC, "c/1.jpg"),
-        fit_label(SC, "d/1.jpg"),  # a folder S3 did not make a concept
+            SC, "b/2.jpg", mixed=False, split="test", split_group="gc"
+        ),  # one row says mixed, the other not: the folder is mixed; its images carry two groups
+        fit_label(SC, "c/1.jpg", split_group="gc"),
+        fit_label(SC, "d/1.jpg", split_group="gd"),  # a folder S3 did not make a concept
         fit_label(SC, "a/side.json", outcome="non_image"),
     ]
     files = [
@@ -128,12 +128,26 @@ def test_folder_items_carry_ranks_truth_and_split() -> None:
         and by["a"].n_concepts == 3
     )
     assert by["b"].ranks == (5, 9) and by["b"].mixed is True and by["b"].split == "test"
+    assert by["a"].groups == ("ga",) and by["b"].groups == (
+        "gb",
+        "gc",
+    )  # the split groups of the folder's images
     assert "c" not in by and "d" not in by  # c has no scores, d has no concept
     assert counts == {"folders": 2, "without_concept": 1, "without_scores": 1}
 
 
+def test_a_labelled_image_without_a_split_group_is_refused_by_the_health_inputs() -> None:
+    labels, files, scores = health_rows()
+    labels[0] = fit_label(SC, "a/1.jpg")  # a build that wrote no `split_group`
+    with pytest.raises(FitInputError, match="no `split_group`"):
+        folder_items(SC, labels, files, CONCEPTS, scores)
+
+
 def test_a_folder_on_both_split_sides_is_refused() -> None:
-    labels = [fit_label(SC, "a/1.jpg"), fit_label(SC, "a/2.jpg", split="test")]
+    labels = [
+        fit_label(SC, "a/1.jpg", split_group="ga"),
+        fit_label(SC, "a/2.jpg", split="test", split_group="ga"),
+    ]
     files = [
         fit_file(SC, "a/1.jpg", folder="a", content="c1"),
         fit_file(SC, "a/2.jpg", folder="a", content="c2"),
@@ -301,8 +315,10 @@ def _run_two_builds(
 ) -> None:
     """Two scenarios sharing one content id, on `dev` in the first and on `split` in the second."""
     scenarios = {
-        "sc-a": loaded("sc-a", kinds[0], [fit_label("sc-a", "x/1.jpg", split="dev")]),
-        "sc-b": loaded("sc-b", kinds[1], [fit_label("sc-b", "x/1.jpg", split=split)], **second),
+        "sc-a": loaded("sc-a", kinds[0], [fit_label("sc-a", "x/1.jpg", split="dev", split_group="gx")]),
+        "sc-b": loaded(
+            "sc-b", kinds[1], [fit_label("sc-b", "x/1.jpg", split=split, split_group="gx")], **second
+        ),
     }
     monkeypatch.setattr(fit_inputs, "load_scenario", lambda store, sid: scenarios[sid])
     monkeypatch.setattr(
@@ -422,8 +438,8 @@ def test_load_inputs_routes_scenarios_by_kind_and_reports_the_rest(
     monkeypatch: pytest.MonkeyPatch, project: Path
 ) -> None:
     scenarios = {
-        "sc-b": loaded("sc-b", "gold_baseline", [fit_label("sc-b", "x/1.jpg")]),
-        "sc-m": loaded("sc-m", "merged_folders", [fit_label("sc-m", "x/1.jpg")]),
+        "sc-b": loaded("sc-b", "gold_baseline", [fit_label("sc-b", "x/1.jpg", split_group="gx")]),
+        "sc-m": loaded("sc-m", "merged_folders", [fit_label("sc-m", "x/1.jpg", split_group="gx")]),
         "sc-s": loaded("sc-s", "split_folder", []),
         "sc-k": loaded("sc-k", "near_duplicates", [], skipped="no structure"),
     }
