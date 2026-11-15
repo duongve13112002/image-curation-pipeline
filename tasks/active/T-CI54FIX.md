@@ -81,14 +81,45 @@ No runtime setting, profile, model, provider, resource, path, evidence or digest
 
 ## Worker completion
 
-- [x] **Changes:** three report pins normalized and a test-only fingerprint helper and tests added; no runtime code changed.
-- [x] **Checks:** 812 fit/decision tests passed; 10 targeted tests passed under both CPU modes; mypy, Ruff and one targeted mutant passed their checks.
-- [x] **Cleanup:** no processes left running; scratch and supplied CI log retained for PM inspection/cleanup.
-- [x] **Remaining:** PM review and CI matrix rerun; actual runner CPU dispatch remains unverified.
+- [x] **Changes:** fix round 1 normalizes signed zero, preserves Markdown identifiers and adds boundary and structure tests; no production code changed.
+- [x] **Checks:** 642 fit tests and 20 targeted tests in each CPU mode passed; bare mypy, Ruff and the negative-zero mutant check passed.
+- [x] **Cleanup:** no processes left running; existing scratch and supplied CI log retained for PM cleanup.
+- [x] **Remaining:** PM delta review and CI matrix rerun; actual runner CPU dispatch remains unverified.
 
 ## Handoff
 
-- **Current status:** REVIEWING; test-only fix ready for delta review.
-- **What was already done:** reproduced CPU-dispatch sensitivity; verified normalized pins, requested suites and mutant locally.
-- **What the next agent must do:** review tolerance and run CI on both operating systems; clean retained scratch.
+- **Current status:** REVIEWING; fix round 1 ready for delta review.
+- **What was already done:** signed-zero, identifier and structure fixes verified under both CPU modes, including a killed mutant.
+- **What the next agent must do:** review the fix-round delta and run CI on both operating systems; clean retained scratch.
 - **What must not be repeated:** do not infer a failure from dictionary display order or claim the actual CI dispatch was observed.
+
+## Review (Haiku)
+
+Scope: delta `1e07745..e588fc2`. Production code unchanged (diff touches only tests and the task file). Verdict: **FAIL** (one P2, minimal fix below).
+
+### Findings
+
+- **P2, `tests/fit/report_pin.py:14` and `:33`:** negative zero is not canonical. `round(-1e-12, 7)` is `-0.0`, and `json.dumps` writes `-0.0`, so roundoff that flips an exact `0.0` to a tiny negative changes the hash, the same noise class the helper exists to absorb.
+  - Reproduction: scratch probe `.tmp/T-CI54FIX-rv/test_probe_helper.py`, run through `test_slot.py`. JSON `{"ece": 0.0}` vs `{"ece": -1e-12}` gives different hashes; Markdown `ece: 0.0` vs `ece: -0.00000001` also differs (3 failed, see below).
+  - Observed: hashes differ. Expected: equal.
+  - Minimal fix: add `+ 0.0` after each rounding (`round(value, 7) + 0.0` at line 14; `str(round(float(match.group()), 7) + 0.0)` at line 33). IEEE `-0.0 + 0.0` is `+0.0`. I did not run this fix.
+  - Not shown: whether any of the three pinned reports contains a value that flips sign of zero. The pinned tests still pass.
+
+### Checks
+
+- Dispatch probe: `OPENBLAS_CORETYPE=Sandybridge NPY_DISABLE_CPU_FEATURES=AVX2,FMA3` on `tests/dedup/test_crop_off_path_pins.py` and `tests/fit/test_noise_concept_pairs.py` (both still hash float values) gives **11 passed**. Those digests did not reproduce the failure, so the byte-pin sweep finds no missed pin that fails in this probe.
+- Helper probe, Markdown identifier: `requirement R-004.5 passes` vs `R-4.5` gives identical hashes, because the regex strips leading zeros in dotted identifiers. P3, non-blocking, not a finding: it hides only dotted identifiers with leading or trailing zeros.
+- Coverage gap, P3, non-blocking: `tests/fit/test_report_pin.py` covers only numeric changes. The task-file claim that key, schema, row-count and string changes are detected is true by construction (JSON keys, Parquet schema and rows, Markdown text) but untested.
+- Not checked: map or tuple Parquet columns (none in `src/curation/fit`, per grep), and the rounding-boundary flip rate (worker's own disclosed risk).
+- Probes used: 2 test runs (the dispatch probe and the helper probe). Two earlier attempts failed before any test ran (wrong venv path). Scratch `.tmp/T-CI54FIX-rv/` removed after the run.
+
+**FAIL**
+
+## Fix round 1 (R-004, R-031)
+
+- Step 1: normalized signed zero after rounding for JSON, Parquet and Markdown, and restricted Markdown numbers to tokens not adjoining identifiers or hyphens. Existing pin values remained unchanged; no production or configuration change.
+- Step 1: `test_numeric_boundaries` exercises zero, half-way, NaN and signed infinities for JSON, Markdown and Parquet, with float32/float64 Parquet columns; JSON/Markdown have no typed float32 representation. `test_markdown_identifiers_and_negative_zero`, `test_json_keys_strings_and_identifiers_are_preserved`, and `test_parquet_schema_and_string_changes_are_detected` cover identifiers and schema/type changes; `test_report_file_mapping_detects_missing_and_extra_files` covers file membership. Nonfinite values retain Python JSON/Markdown conventions rather than being coerced.
+- Step 2: worktree slot: `python -m pytest -q tests/fit/test_report_pin.py tests/fit/test_fit_cv_evidence.py tests/fit/test_noise_other_pins.py --basetemp <worktree>/.tmp/T-CI54FIX/fix1-bt`: **20 passed in 5.14s**; with `OPENBLAS_CORETYPE=Sandybridge` and `NPY_DISABLE_CPU_FEATURES=AVX2,FMA3` and `fix1-alt` basetemp: **20 passed in 3.07s**.
+- Step 2: worktree slot: `python -m pytest -q -n 2 tests/fit --basetemp <worktree>/.tmp/T-CI54FIX/fix1-bt`: **642 passed in 48.41s**. This preceded the final additional trailing-hyphen identifier check; the affected focused files were rerun after that change.
+- Step 3: scratch mutant dropping both `+ 0.0` operations was killed by `test_numeric_boundaries`, `test_markdown_identifiers_and_negative_zero`, and `test_json_keys_strings_and_identifiers_are_preserved`: **8 failed, 5 passed**, expected mutant failure, via the slot.
+- Step 3: bare `python -B -m mypy`: `Success: no issues found in 485 source files`; `python -m ruff check src tests`: `All checks passed!`; `python -m ruff format --check src tests`: `553 files already formatted`. CI matrix **not_run**, PM-owned.
