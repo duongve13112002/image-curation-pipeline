@@ -2,6 +2,10 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## T-GITLEAKS accepted findings
+
+**PM decision pending user review:** permit only the seven reviewed historical false positives in the configured, SHA-256-pinned gitleaks ignore file. A second root ignore file, malformed or unreasoned fingerprints, or a changed pin refuse the window; real secrets are revoked and reported to the user, never accepted. See [N184](note/N184-gitleaks-8-30-1.md).
+
 ## T-PRESENTSENT queue priority
 
 **PM decision pending user review:** when an unfitted probability cut makes the S6 midpoint undefined, order by calibrated `p_own` descending with the existing tie-break; missing evidence keeps its existing priority. Pairs beyond the VLM budget go to review. Numeric cuts retain the existing order.

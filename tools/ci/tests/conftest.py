@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import sys
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,7 @@ TESTS = Path(__file__).resolve().parent
 CI_DIR = TESTS.parent
 REPO_ROOT = CI_DIR.parents[1]
 FAKE = TESTS / "fake_cli.py"
+FAKE_GITLEAKS = TESTS / "fake_gitleaks.py"
 sys.path.insert(0, str(CI_DIR))
 
 hypothesis.configuration.set_hypothesis_home_dir(
@@ -91,6 +95,25 @@ def make_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., E
         for leftover in ("fake-state.json", "transcript.jsonl"):
             (root / leftover).unlink(missing_ok=True)
         config = base_config()
+        ignore = root / "reviewed.ignore"
+        ignore.write_text("# fake test finding\n" + HEAD + ":file:rule:1\n", encoding="utf-8")
+        config["gitleaks_ignore_path"] = ignore.name
+        config["gitleaks_ignore_sha256"] = hashlib.sha256(ignore.read_bytes()).hexdigest()
+        script = FAKE_GITLEAKS.read_bytes()
+        binary = root / ("fake-gitleaks.exe" if sys.platform == "win32" else "fake-gitleaks")
+        if sys.platform == "win32":
+            import pip._vendor.distlib as distlib
+
+            launcher = (Path(distlib.__file__).parent / "t64.exe").read_bytes()
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr("__main__.py", script)
+            binary.write_bytes(launcher + f'#!"{sys.executable}"\n'.encode() + archive.getvalue())
+        else:
+            binary.write_bytes(f"#!{sys.executable}\n".encode() + script)
+            binary.chmod(0o755)
+        pin = {"path": binary.name, "version": "fake-1", "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+        config["gitleaks_pins"] = {"win32": pin, "linux": pin}
         config.update(overrides)
         env.config.write_text(json.dumps(config), encoding="utf-8")
         merged = {"head_sha": HEAD, "remote_sha": HEAD, "visibility": "private"}
