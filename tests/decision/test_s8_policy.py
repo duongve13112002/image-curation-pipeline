@@ -11,6 +11,7 @@ from curation.decision import Decision, Facts, Policy, RouteFact, TagBook, Verdi
 from curation.decision.errors import DecisionInputError
 from curation.decision.policy import CandidateFact, FlagFact, KeywordFact, VlmFact
 from curation.ground_truth.keywords import Compare
+from curation.profile.enums import AI_MARKS
 
 CAT, DOG, BIRD, FISH = ("a", 0), ("a", 1), ("a", 2), ("a", 3)
 BOOK = TagBook(
@@ -66,15 +67,16 @@ def facts(r: RouteFact | None = None, /, **kw: object) -> Facts:
     return Facts(route=r, **base)  # type: ignore[arg-type]
 
 
-def test_metadata_mark_reasons_preserve_identity_and_action() -> None:
+@pytest.mark.parametrize("mark", [m for m in AI_MARKS if m != "exif_software"])
+def test_metadata_mark_reasons_preserve_identity_and_action(mark: str) -> None:
     software = FlagFact("ai_metadata_exif_software", "flag")
-    c2pa = FlagFact("ai_metadata_c2pa", "review")
+    c2pa = FlagFact(f"ai_metadata_{mark}", "review")
     d = decide(facts(source_mode="free_style", flags=(software,)), policy())
     assert d.outcome == "keep" and d.flags == ("ai_metadata_exif_software",)
     d = decide(facts(source_mode="free_style", flags=(software, c2pa)), policy())
-    assert d.outcome == "review" and d.reasons == ("AI_METADATA_C2PA",)
+    assert d.outcome == "review" and d.reasons == (f"AI_METADATA_{mark.upper()}",)
     d = decide(facts(source_mode="free_style", flags=(software, FlagFact(c2pa.flag, "reject"))), policy())
-    assert d.outcome == "reject" and d.reasons == ("AI_METADATA_C2PA",)
+    assert d.outcome == "reject" and d.reasons == (f"AI_METADATA_{mark.upper()}",)
 
 
 def ask(kind: str, c: tuple[str, int], kw: int | None = None) -> tuple[str, str, int, int | None]:

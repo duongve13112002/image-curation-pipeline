@@ -20,6 +20,7 @@ from curation.flags.tables import (
     REP_SCHEMA,
     REP_STAGE,
 )
+from curation.profile.enums import AI_MARKS
 from curation.storage import Storage, shard_id_for
 from s5_helpers import UNFITTED, S5Image, S5Memory, s5_inputs, s5_settings, s5_store, s5_unfitted_settings
 
@@ -194,7 +195,7 @@ def test_s5_a_profile_change_reruns_only_the_stage_that_reads_it(root: Path) -> 
         {"filters.aspect.flag_above": 2.0},
         {"filters.nsfw.reject_requires_two_models": False},
         {"filters.watermark.actions.watermark_obvious": "review"},
-        {"filters.ai_metadata.actions.c2pa": "reject"},
+        *({f"filters.ai_metadata.actions.{mark}": "reject"} for mark in AI_MARKS),
         {"dedup.possible_dup_action": "review"},
         {"dedup.possible_dup_band": {"phash_hamming_max": 1, "sscd_cosine_min": 0.99}},
         {"filters.blur.signals": ["iqa"]},
