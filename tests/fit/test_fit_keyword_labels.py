@@ -470,10 +470,10 @@ def test_concept_join_refuses_stale_identity_and_same_family(monkeypatch: pytest
     }
     record = {"judges": [{"agent": "A", "model": "judge", "family": "judge"}]}
 
-    def load(rows: Any, info: Any) -> Any:
+    def load(rows: Any, info: Any, config: Any = None) -> Any:
         return cal_inputs.load_cal_inputs(
             None,
-            _Config(),
+            config or _Config(),
             Path("."),
             ["s"],
             cal_settings(vlm=False),
@@ -495,6 +495,21 @@ def test_concept_join_refuses_stale_identity_and_same_family(monkeypatch: pytest
     assert load([row], {"judges": [{"agent": "A", "model": "unmapped", "family": "unmapped"}]}).info[
         "concept_labels"
     ]
+
+    # decision 190, fix round 1: a legacy label (stored under `{}`: the family is the model id itself) is compared by the
+    # recomputed family. The map now puts judge and scorer in one family `F`: the stored `judge` must not hide the clash.
+    class _Joined(_Config):
+        values: dict[str, Any] = {"ground_truth": {"silver": {"families": {"judge": "F", "emb": "F"}}}}
+
+    legacy = {"judges": [{"agent": "A", "model": "judge", "family": "judge"}]}
+    with pytest.raises(FitInputError, match="matches the scorer"):
+        load([row], legacy, _Joined())
+
+    # the same legacy label with a map that keeps the judge apart from the scorer is accepted (stored column ignored)
+    class _Apart(_Config):
+        values: dict[str, Any] = {"ground_truth": {"silver": {"families": {"judge": "F", "emb": "G"}}}}
+
+    assert load([row], legacy, _Apart()).info["concept_labels"] == legacy
 
 
 def test_the_load_path_joins_the_labels_and_records_who_judged_and_what_was_counted(

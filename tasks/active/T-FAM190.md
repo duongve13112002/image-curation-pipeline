@@ -178,3 +178,65 @@ Pre-mortem (three ways the change could pass a same-family label or block a vali
 1. **A stored `family` is trusted.** A label written under `{}` stores `claude-sonnet-5-5` as its own family; after the map joins the two Claude ids a guard comparing the stored value would still pass it. Caught by: tests that store the id as family (and a stale mapped name) and expect a refusal naming the stored and the recomputed family at `agent_for_scorer`, `keyword_for_scorer`, `keyword_labels_for_scorer`, `keyword_labels_of_families` and the `cal_inputs` concept-judge check.
 2. **An id spelling or entry is missing.** The alias `sonnet` and the recorded `claude-sonnet-5-5` are two ids; a map listing one lets the other through as its own family. Caught by: unmapped label id and unmapped scorer id refused at every guard (`FamilyUnmapped`), a map naming only one spelling refused, and a Hypothesis test over generated maps (an id absent from the map is always refused; present always yields the mapped family).
 3. **A valid run is blocked.** The check could fire in `score` or `route` (no label read), on a `deploy_required` / `fit_from_*` sentinel, or a gold-only fit (no silver or keyword label supplied) could be refused by the strict lookup. Caught by: `check_mode` tests (accepting `score` and `route` with an incomplete map, refusing `fit`, `silver-judge`, `keyword-judge`), a sentinel-exempt test, and the existing gold-only VLM fit tests staying green.
+
+## Review (Opus)
+
+**Step 0 (read-only reviewer, 2026-11-15).** Unknowns: whether any comparison still reads the stored `family` column; how the real `t022a-silver` labels behave under the dev map; whether the warning is deduplicated across threads and processes. No questions (the brief settles the scope). Plan: (1) read the diff and every `family` use in `src`; (2) run probes on a scratch copy, including the real stored labels read only; (3) run 3 mutants; (4) run the targeted class sweep. Finish line: findings below, then PASS or FAIL.
+
+**Scope read:** `ef6d233..81f892f`. I checked every `family_of` and `["family"]` use in `src/curation`.
+
+**Check 1: every comparison uses the recomputed family**
+- `silver_for_scorer` (`silver.py:813-818`), `agent_for_scorer` (`silver_agent_labels.py:405-415`), `keyword_for_scorer` and `keyword_labels_of_families`/`_for_scorer` (`keyword_agent_labels.py:441-500`) and the `cal_inputs.py:213-221` concept check all compare `family_of`/`recorded_family`.
+- `min_judges` uses the map: the rule at `rules.py:190-193` and `min_judges_of` at `keyword_judge.py:120`.
+- The imports compare the stored family with `family_of` under the current map: `silver_agent_labels.py:240`, `keyword_agent_labels.py:256` (reused by `concept_review.import_pairs`). Because of that check, the later stored-family grouping in `family_values` (`:157`) and `concept_review.py:261` uses values already validated against the map.
+- `silver_judge` stores `family_of(p.model)` (`silver_judge.py:313`). No path decides on the stored column alone.
+- Probe: a Sonnet label (stored as `claude` or as its own id) is refused for `claude-haiku-5-5` at every guard, and a Codex label is accepted. The alias `sonnet` also maps to `claude` and is refused.
+
+**Check 2: real labels from `data/t022a-silver`, read only**
+- The table holds 179 rows, all judged by (`claude-sonnet-5-5`, stored family `claude-sonnet-5-5`).
+- `agent_for_scorer` with the dev map refuses them for `claude-haiku-5-5` ("claude-sonnet-5-5 (family claude)"). It accepts them for `gpt-6.1-sol` and `Qwen3.5-4B`, and with `{}` (179 rows).
+- The stored data holds no Codex-judged rows, so I relabelled the same rows synthetically as `gpt-6.1-sol`: they are accepted for Haiku.
+
+**Check 3: unmapped ids and warnings**
+- An unmapped id never raises. 8 threads × 50 calls produced one warning per id per process. Two subprocesses produced one warning each. An empty family name is treated as unmapped and gives no second warning.
+- `FAMILY_MODES` holds only `fit`, `silver-judge` and `keyword-judge`; `concept_judge_cli` loads in `keyword-judge` mode. `test_score_and_route_stay_silent_with_an_incomplete_map` passed under `-n 2`; the dedupe set lives per process, and the tests call `reset_warned()`.
+
+**Check 4: stale names and `{}` labels**
+- A stored `anthropic` is refused with a `SilverError` naming both `'anthropic'` and `'claude'`. A missing (None) family is refused.
+- Labels stored under `{}` stay usable.
+
+**Mutants** (scratch copies under `.tmp/fam-rv/m1..m3`; each ran 5 test files, 197 tests):
+- M3 (`silver_for_scorer` ignores the map for the teacher): **killed** (2 failed).
+- M1 (`cal_inputs` concept check compares the stored family): **survived**.
+- M2 (`keyword_labels_of_families` excluded branch selects by the stored family): **survived**.
+
+**Findings (none is P0-P2):**
+1. **P3, test gap.**
+   - Where: `tests/fit/test_fit_keyword_labels.py`, the concept-label `load` cases.
+   - Observed: M1 survives because every concept test maps each model to itself, so the stored and recomputed families never differ. Pre-mortem item 1 claims the legacy `{}` case is covered at each guard, but `cal_inputs` is not.
+   - Expected: a concept record whose judge is stored under its own id (for example `{"model": "judge", "family": "judge"}`) with `families = {"judge": "F", "emb": "F"}` raises `FitInputError` ("matches the scorer").
+   - Fix: add that case. The code is correct (my probe and a read of the code agree).
+2. **P3, test gap.**
+   - Where: `tests/ground_truth/test_family_guard.py:155-172`.
+   - Observed: M2 survives because the excluded answers store the mapped name. With the mutant, a legacy excluded answer (`gpt-6.1-sol` stored as its own id) is dropped from `keyword_labels_for_scorer`. That loses recall but leaks no label; the real code keeps it (my probe returned row `c3`).
+   - Fix: add one excluded answer stored under its own id and assert its row is returned.
+3. **P3, robustness.**
+   - Where: the import checks at `silver_agent_labels.py:240` and `keyword_agent_labels.py:256`.
+   - Observed: they still require stored == mapped, while `recorded_family` also accepts the model id. Judgment files written under `{}` therefore cannot be re-imported after the map is set (refused with both names). That fails closed, and the labels already imported stay usable.
+   - Decide whether to accept the model id at import too, or keep this documented as "judge again".
+
+**Targeted class sweep** (clean tree, `test_slot.py`, `-n 2`): the configs sweep, `test_config_key_effect`, schema export and digest pins, and every test file importing a changed module.
+- Result: 2116 passed, 1 skipped, 37 errors.
+- The 37 errors were all in `test_rvw_silver_judge.py`: the fixture refused my 96-character basetemp (limit 93). Rerun with a shorter basetemp: 41 passed.
+- `not_run`: `tests/gpu_pass/test_gpu_smoke.py`, `test_real_models.py` (GPU and models, not authorized).
+- No network, provider or GPU call. `.secrets/` was not touched. The scratch folder `.tmp/fam-rv/` was removed.
+
+**Verdict: PASS** (no P0-P2; three P3 items, non-blocking).
+
+## Fix round 1 (tests only; no source changed)
+
+- **M1 (P3, test gap), fixed:** `tests/fit/test_fit_keyword_labels.py::test_concept_join_refuses_stale_identity_and_same_family` gains two cases for the `cal_inputs` concept check. A legacy judge stored under its own id (`{"model": "judge", "family": "judge"}`) with the map `{"judge": "F", "emb": "F"}` raises `FitInputError` ("matches the scorer"); the same legacy label with `{"judge": "F", "emb": "G"}` is accepted (stored column ignored). The test's `load` helper takes an optional config.
+- **M2 (P3, test gap), fixed:** `tests/ground_truth/test_family_guard.py::test_an_excluded_answer_stored_under_its_own_model_id_is_selected_by_the_recomputed_family`: an excluded keyword whose Codex answer is stored under its own id (`gpt-6.1-sol`) and a Sonnet answer; `keyword_labels_for_scorer(..., claude-haiku-5-5, ...)` returns the Codex-only row (value `visible`), and `keyword_labels_of_families` selects by `codex` and `claude` through the recomputed family.
+- **Third P3:** unchanged, PM decision (the import still requires stored == mapped; "judge again" after a map change).
+- **Mutants, scratch copies, reviewer's M1 and M2:** M1 (concept check compares the stored family) killed by the new `cal_inputs` case; M2 (excluded branch selects by the stored family) killed by the new excluded-answer test. Both ran 40 tests (`test_fit_keyword_labels.py`, `test_family_guard.py`) against the mutated `src`; each fails exactly the one new test.
+- **Checks:** `test_slot.py` on the two touched files: `40 passed`; `ruff check`: "All checks passed!"; `ruff format --check`: only `docs/dependencies-and-environments.md` (pre-existing, not mine); bare `python -m mypy`: "Success: no issues found in 502 source files"; `eol_check` clean. Scratch removed. Not committed (worker).

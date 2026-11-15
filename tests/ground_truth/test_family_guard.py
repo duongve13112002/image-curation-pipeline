@@ -172,6 +172,27 @@ def test_the_scorer_selection_keeps_only_judges_of_other_families() -> None:
     assert got[1]["value"] == "visible"  # the excluded keyword is resolved from the Codex answer alone
 
 
+def test_an_excluded_answer_stored_under_its_own_model_id_is_selected_by_the_recomputed_family() -> None:
+    """Fix round 1 (review M2): a legacy excluded answer stores the model id as its family (`{}` at judging time). The excluded
+    branch must select it by the family recomputed through the current map (`codex`), not by the stored column."""
+    legacy_codex = judge(CODEX, CODEX, "visible")  # stored family = the model id itself
+    excluded = {
+        "source_id": "s",
+        "relative_path": "c/3.jpg",
+        "keyword": "bird",
+        "reason": "judges_disagree",
+        "answers": [legacy_codex, judge(SONNET, SONNET, "not_visible")],
+    }
+    labels = keyword_labels(excluded=[excluded])
+    got = keyword_labels_for_scorer(labels, HAIKU, FAMILIES)
+    assert [r["relative_path"] for r in got] == [
+        "c/3.jpg"
+    ]  # the Codex answer is kept, the Sonnet one is dropped
+    assert got[0]["value"] == "visible" and got[0]["judges"] == [legacy_codex]
+    assert keyword_labels_of_families(labels, ["codex"], FAMILIES)[0]["judges"] == [legacy_codex]
+    assert keyword_labels_of_families(labels, ["claude"], FAMILIES)[0]["judges"][0]["model"] == SONNET
+
+
 # ---- the lookup itself -------------------------------------------------------------------------------------------------
 
 
