@@ -40,6 +40,7 @@ def main() -> None:
         admission_pause_s=0.01,
         thinking_off_wire=None,
         structured_max_tokens=1,
+        sampling_fields=(),
         accepted_image_formats=("jpeg", "png"),
         capability_probe=False,
         budget=budget,

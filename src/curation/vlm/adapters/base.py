@@ -211,6 +211,53 @@ def map_sampling(
             target[wire] = list(value) if key == "stop" else value
 
 
+# protocol-bound (JSON Schema 2020-12 structure): where a schema keyword holds sub-schemas. `wire_schema` descends only
+# here, so a property that is *named* like a keyword, an `enum` value or a `required` entry is never touched.
+_SUBSCHEMA_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+_SUBSCHEMA_LISTS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SUBSCHEMA_ONE = frozenset(
+    {
+        "items",
+        "additionalProperties",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contains",
+        "propertyNames",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+
+
+def wire_schema(schema: Mapping[str, Any], unsupported: frozenset[str]) -> dict[str, Any]:
+    """The copy of `schema` that goes on the wire: every keyword in `unsupported` removed at every schema node.
+
+    The contract file keeps its documentation and ranges, and the client validates every answer against the FULL
+    schema (`scoring.validate_against`), so nothing a provider's grammar cannot take is lost locally. The provider's
+    list is the adapter's own documented fact; a keyword outside it is never removed."""
+
+    def node(s: Any) -> Any:
+        if not isinstance(s, Mapping):
+            return copy.deepcopy(s)  # a boolean schema
+        out: dict[str, Any] = {}
+        for key, value in s.items():
+            if key in unsupported:
+                continue
+            if key in _SUBSCHEMA_MAPS and isinstance(value, Mapping):
+                out[key] = {name: node(sub) for name, sub in value.items()}
+            elif key in _SUBSCHEMA_LISTS and isinstance(value, list):
+                out[key] = [node(sub) for sub in value]
+            elif key in _SUBSCHEMA_ONE:
+                out[key] = [node(sub) for sub in value] if isinstance(value, list) else node(value)
+            else:
+                out[key] = copy.deepcopy(value)
+        return out
+
+    return dict(node(schema))
+
+
 def merged_headers(
     base: Mapping[str, str], backend: BackendSettings, overridden: dict[str, str]
 ) -> dict[str, str]:

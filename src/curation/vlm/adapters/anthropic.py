@@ -1,10 +1,12 @@
 """`anthropic`: the Claude Messages API over HTTP (N127). No SDK is used.
 
 Documented there: the image block, `stop_sequences`, `thinking`, `output_config`, the error shapes, and that a forced
-tool is refused by the newer models (so structured output uses `output_config.format`, never a tool). NOT found on
-the page that was read: `temperature`, `top_p`, `top_k`, `seed`, token logprobs and the response shape; the tests for
-those say `assumption`. The Messages API has no token logprobs as far as that page shows, so `supports_logprobs`
-is False and a first-token role goes to the structured-answer fallback without spending a call to find out."""
+tool is refused by the newer models (so structured output uses `output_config.format`, never a tool). API version
+2026-10-21 removed `temperature`, `top_p` and `top_k` (a 400 on every model, N127): the profile's
+`sampling_fields` for the backend lists what it takes and the loader refuses a role value outside it, so this adapter
+never sends one by default. The answer schema goes out through `wire_schema` without the keywords the grammar cannot
+take. The Messages API has no token logprobs as far as the page shows, so `supports_logprobs` is False and a
+first-token role goes to the structured-answer fallback without spending a call to find out."""
 
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ from .base import (
     merge_extra_body,
     merged_headers,
     thinking_off_wire,
+    wire_schema,
 )
 
 DEFAULT_BASE = (
@@ -34,6 +37,24 @@ MEDIA_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"}) 
 EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})  # N127: output_config.effort
 REFUSAL_STOP = "refusal"  # assumption (N127: the response section was not reached)
 NO_LOGPROBS = "the Messages API shows no token logprobs (N127)"
+# artifact-bound: schema keywords the structured-output grammar cannot take (N127, documented: numerical and string
+# constraints are "not supported", a 400 with details) plus the annotations that constrain nothing and that the page
+# neither lists nor excludes (`$comment` was a 400 in run row8b-route-2, experiment). Ranges stay enforced locally.
+UNSUPPORTED_SCHEMA_KEYWORDS = frozenset(
+    {
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "$schema",
+        "$id",
+        "$comment",
+        "title",
+    }
+)
 
 
 class AnthropicAdapter:
@@ -160,7 +181,10 @@ class AnthropicAdapter:
         else:
             assert inp.schema is not None
             if m.use("output.format", "output_config.format", path=("output_config", "format")):
-                output_config["format"] = {"type": "json_schema", "schema": dict(inp.schema)}
+                output_config["format"] = {
+                    "type": "json_schema",
+                    "schema": wire_schema(inp.schema, UNSUPPORTED_SCHEMA_KEYWORDS),
+                }
         if inp.role.output["strict"]:
             m.unsupported(
                 "output.strict", "no strict flag beside output_config.format in the page read (N127)"

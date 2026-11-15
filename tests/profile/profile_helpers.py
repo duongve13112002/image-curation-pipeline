@@ -204,6 +204,19 @@ for _backend in ("cloud_claude", "cloud_gemini"):
     READY_VALUES[f"vlm.backends.{_backend}.retries.max"] = 2
     READY_VALUES[f"vlm.backends.{_backend}.retries.backoff_s"] = 1.0
     READY_VALUES[f"vlm.backends.{_backend}.structured_max_tokens"] = 128
+    # test-only: every sampling key allowed, so the adapter-level tests can bind the example roles' neutral sampling
+    # values to a cloud backend and pin each provider's wire names; the shipped example lists what each API takes
+    READY_VALUES[f"vlm.backends.{_backend}.sampling_fields"] = [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "seed",
+        "stop",
+    ]
 for _backend in ("main", "cloud_claude", "cloud_gemini"):  # T-012a fix round 1
     READY_VALUES[f"vlm.backends.{_backend}.retries.max_retry_after_s"] = 30
     READY_VALUES[f"vlm.backends.{_backend}.retries.jitter"] = 0.25

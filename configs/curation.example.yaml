@@ -449,6 +449,7 @@ vlm:
       extra_headers: {}
       extra_body: {}
       accepted_image_formats: deploy_required   # the formats the engine behind this backend decodes (llama-server, vLLM and others differ: dev profile N174); every other format is sent as the role's re-encoded copy
+      sampling_fields: [temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repetition_penalty, seed, stop]   # the sampling.* keys the engine behind this backend takes (llama-server and vLLM take all nine; an engine that ignores one is warned and dropped); a role bound here sets only these, null leaves a key out (T-ANTHFIX)
       max_concurrency: fit_from_bench
       timeout_s: design_required
       # retry_429_without_retry_after: retry a rate-limit answer that has no Retry-After; max_retry_after_s: the longest Retry-After waited for, a longer one gives up without a send; jitter: fraction 0..1 added to each wait (T-012a)
@@ -468,6 +469,7 @@ vlm:
       extra_headers: {anthropic-version: "2026-10-21"}   # the value of the documented request example (N127); the client sends no version of its own
       extra_body: {}
       accepted_image_formats: [jpeg, png, gif, webp]   # documented: N172 (Anthropic vision guide); an animated GIF is a hard reason earlier, only the first frame is read
+      sampling_fields: [stop]            # documented (N127): API version 2026-10-21 removed temperature, top_p and top_k (a 400 on every model); only stop_sequences remains. A role bound here sets the other sampling keys to null
       max_concurrency: design_required
       timeout_s: design_required
       # false: an Anthropic spend-cap 429 has no Retry-After and keeps failing (N127), so it is not retried
@@ -488,6 +490,7 @@ vlm:
       extra_headers: {}
       extra_body: {}
       accepted_image_formats: [jpeg, png, webp]   # documented: N173 (Gemini image understanding guide lists PNG, JPEG, WEBP, HEIC, HEIF; GIF is not listed, so a GIF is re-encoded)
+      sampling_fields: [temperature, top_p, top_k, presence_penalty, frequency_penalty, seed, stop]   # documented (N128): the generationConfig fields; min_p and repetition_penalty have none. temperature, topP and topK are ignored on Gemini 3.6 Flash and newer
       max_concurrency: design_required
       timeout_s: design_required
       retries: {max: design_required, backoff_s: design_required, retry_429_without_retry_after: true, max_retry_after_s: design_required, jitter: design_required, backoff_shape: linear}

@@ -2,7 +2,7 @@
 
 - **Source:** <https://aistudio.google.com/api-reference/generate-content> (the old `ai.google.dev/api/generate-content` redirects here)
 - **Class:** documented (read through a page-summarising web tool by the T-012a developer, not as raw markdown; the summary said the generation fields appear in the page's auth-token section, so their placement in the request body is itself unconfirmed)
-- **Checked:** 2026-11-11
+- **Checked:** 2026-11-11; read again 2026-11-15 (T-ANTHFIX, see below)
 - **Used in:** src/curation/vlm/adapters/gemini.py, docs/stages/S7-vlm.md
 
 ## What this project relies on
@@ -10,6 +10,12 @@
 - **URL:** `POST /v1beta/models/{model}:generateContent`.
 - **Request (documented):** `Content` has `parts` and an optional `role` (`user` or `model`); an image part is `inlineData` with `mimeType` and `data` (camelCase only on the page). Generation fields named on the page: `temperature`, `topP`, `topK`, `maxOutputTokens`, `stopSequences`, `seed`, `presencePenalty`, `frequencyPenalty`, `responseLogprobs`, `logprobs`, `responseMimeType`, `responseJsonSchema`, and `thinkingConfig` with `thinkingBudget` and `thinkingLevel` (values `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`).
 - **Response (documented):** `candidates[].content`, `candidates[].finishReason` (values include `STOP`, `MAX_TOKENS`, `SAFETY`, `RECITATION`, `MALFORMED_FUNCTION_CALL`, `CONTINUATION` and others), `candidates[].logprobsResult` with `topCandidates` and `chosenCandidates`, each entry having `token`, `tokenId` and `logProbability`; `promptFeedback.blockReason` (values include `SAFETY`, `OTHER`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `IMAGE_SAFETY`); `usageMetadata`.
+
+## Read again 2026-11-15 (T-ANTHFIX; `ai.google.dev` answered 301 to `aistudio.google.com`, the redirected pages were read through a page-summarising tool)
+
+- <https://ai.google.dev/api/generate-content> (now <https://aistudio.google.com/api-reference/generate-content>), `documented`: `temperature` ("Values can range from [0.0, 2.0]"), `topP`, `topK`: "no longer supported and silently ignored on Gemini 3.6 Flash and newer models" (ignored, not rejected; the example model `gemini-3.1-flash-lite` is older); `seed`, `presencePenalty`, `frequencyPenalty`, `stopSequences` (up to 5), `maxOutputTokens`, `responseMimeType` (`application/json`), `responseLogprobs`, `logprobs` (0 to 20, only with `responseLogprobs`); `thinkingConfig`: "An error will be returned if this field is set for models that don't support thinking"; `thinkingLevel` "Recommended for Gemini 3 or later models. Use with earlier models results in an error"; which field turns thinking off per model is **not on the page** (`assumption`, a profile value). `inlineData` is a Blob with `mimeType` and `data`. The description of `responseJsonSchema` on that page is self-referential ("Use `responseJsonSchema` rather than this field"). The auth header and the error body shape are not on the page (`assumption`).
+- <https://ai.google.dev/gemini-api/docs/structured-output> (now <https://aistudio.google.com/docs/structured-output>), `documented` for the **interactions API `response_format`**, not for `generateContent`'s `responseJsonSchema` (so for that field every keyword row below is `assumption`): supported `title`, `description`, `properties`, `required`, `additionalProperties`, `enum`, `format`, `minimum`, `maximum`, `items`, `prefixItems`, `minItems`, `maxItems`, `anyOf`, `$ref`/`$defs`; `minLength`, `maxLength`, `minProperties`, `maxProperties`, `uniqueItems`, `contains` are "automatically stripped and ignored ... rather than returning an error"; an over-complex schema is `400 INVALID_ARGUMENT`; `$schema`, `$id`, `$comment` are neither listed nor excluded. Rule applied in the adapter: only the three annotations are stripped (they constrain nothing); `minimum`, `maximum` and `title` are listed as supported and stay.
+- The profile's `vlm.backends.cloud_gemini.sampling_fields` lists the seven documented generation fields; `min_p` and `repetition_penalty` have no field.
 
 ## Not verified (assumptions; each has a test that says so)
 

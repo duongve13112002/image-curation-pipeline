@@ -113,7 +113,11 @@ vlm:
       accepted_image_formats: [jpeg, png]   # the local llama-server build b12329: WebP fails to decode (experiment, N174), JPEG and PNG are decoded (documented, N055); every other format is re-encoded as the role's format
       max_concurrency: 1
       structured_max_tokens: 128         # test value for the dev machine: the structured-answer fallback (T-012a)
-  image_max_side: 1024                   # decision 89: the dev machine currently sends images no larger than 1024 on the longest side
+    cloud_claude:
+      api_key_file: .secrets/claude.api-key   # the user's key file name (decision 233); overrides the base example's name
+    cloud_gemini:
+      api_key_file: .secrets/gemini.api-key   # the user's key file name (decision 236); overrides the base example's name
+  image_max_side: 1024                  # decision 89: the dev machine currently sends images no larger than 1024 on the longest side
   max_calls_per_cluster: 1
   budget_calls: {main: 200, cloud_claude: 2000, cloud_gemini: 5}   # decision 88: totals the user set for testing that the pipeline works
   roles:

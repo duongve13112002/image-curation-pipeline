@@ -53,9 +53,12 @@ class ProviderError(VlmError):
 class ProviderRejected(ProviderError):
     """A non-transient 4xx answer (or a 3xx): the request is never retried and never repaired by guessing."""
 
-    def __init__(self, message: str, *, status: int) -> None:
+    def __init__(self, message: str, *, status: int, detail: str | None = None) -> None:
         super().__init__(message)
         self.status = status
+        # the provider's own error text, already scrubbed of the key and cut (`redact_cut`): what a stored row may
+        # keep as the reason of a final rejection. Never a header, never a request body.
+        self.detail = detail
 
 
 class ProviderUnavailable(ProviderError):

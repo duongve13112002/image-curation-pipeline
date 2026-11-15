@@ -472,7 +472,10 @@ def test_s7s_a_deterministic_per_request_rejection_is_that_requests_failure_and_
     assert summary.stopped is None
     bad = got["c01/ownNone"]
     assert (bad["status"], bad["reason"], bad["retryable"]) == ("failed", "REQUEST_REJECTED", False)
+    # T-ANTHFIX: the provider's own error text is kept on the failed row, and only there
+    assert bad["reason_detail"] == "the image is not acceptable" and summary.n_rejected == 1
     assert got["c00/ownNone"]["status"] == got["c02/ownNone"]["status"] == "ok"  # the others went through
+    assert got["c00/ownNone"]["reason_detail"] is None and got["c02/ownNone"]["reason_detail"] is None
     before = d.count
     run_adjudication(posix_store, s, S7Inputs(rows_in))
     assert d.count == before  # not retryable

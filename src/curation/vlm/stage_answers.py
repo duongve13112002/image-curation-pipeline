@@ -35,7 +35,7 @@ from .stage_tables import F, S
 STAGE = "vlm_answers"  # protocol-bound: stage name
 ANSWERS_FILE = "answers.parquet"
 LAYOUT = (
-    "vlm_answers.v1"  # protocol-bound: bump when a column or the key's meaning changes; enters the shard hash
+    "vlm_answers.v2"  # protocol-bound: bump when a column or the key's meaning changes; enters the shard hash
 )
 
 ANSWER_SCHEMA = pa.schema(
@@ -43,6 +43,9 @@ ANSWER_SCHEMA = pa.schema(
         pa.field("ask_key", S, nullable=False),
         pa.field("status", S, nullable=False),  # the client's status, or `failed`
         pa.field("reason", S),  # for `failed`: the fixed reason code
+        # for a final provider rejection: the provider's own error text, scrubbed of the key and cut to
+        # `ERROR_TEXT_CHARS` (it may echo request text; never a key or a header); null otherwise
+        pa.field("reason_detail", S),
         pa.field("provider", S),
         pa.field("model_id", S),
         pa.field("scoring_mode", S),
@@ -67,6 +70,7 @@ class Answer:
     status: str
     attempts_sent: int
     reason: str | None = None
+    reason_detail: str | None = None
     provider: str | None = None
     model_id: str | None = None
     scoring_mode: str | None = None

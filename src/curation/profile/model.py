@@ -28,6 +28,7 @@ from .enums import (
     ONNX_PROVIDERS,
     OUTCOMES,
     RELATIONS,
+    SAMPLING_NAMES,
     STORAGE_BACKENDS,
     TEACHER_NSFW_TARGETS,
     TEXT_AREA_MODES,
@@ -127,6 +128,10 @@ def _backend() -> Obj:
         accepted_image_formats=Union(
             options=(ListOf(item=enum(*IMAGE_FORMAT_NAMES), min_items=1, unique=True),), sentinels=(DEP,)
         ),
+        # T-ANTHFIX: the `sampling.*` keys this backend's API accepts (a provider fact: Claude API version 2026-10-21 takes
+        # none of temperature, top_p, top_k). A role bound to the backend may set only these keys (null leaves a key
+        # out); rules.py `role_sampling_allowed` and the loader refuse the rest, so no request relies on a runtime 400.
+        sampling_fields=ListOf(item=enum(*SAMPLING_NAMES), unique=True),
         max_concurrency=integer(FB, DES, min=1),
         timeout_s=number(DES, min=0, min_open=True),
         # T-012a fix round 1: `retry_429_without_retry_after` says whether a rate-limit answer without `Retry-After`

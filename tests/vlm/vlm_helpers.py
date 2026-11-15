@@ -27,8 +27,8 @@ from curation.vlm import VlmSettings  # noqa: E402
 from profile_helpers import load_data, make_root, ready_data  # noqa: E402
 
 DUMMY_KEYS = {
-    "cloud_claude": ".secrets/anthropic.key",
-    "cloud_gemini": ".secrets/gemini.key",
+    "cloud_claude": ".secrets/claude.api-key",  # the dev example's names (decisions 233, 236)
+    "cloud_gemini": ".secrets/gemini.api-key",
     "main": ".secrets/main.key",
 }
 LETTERS = ("A", "B", "C", "D")
