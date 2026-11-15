@@ -156,6 +156,7 @@ READY_VALUES: dict[str, Any] = {
     "fit.label_sources.assumed_prevalence.blur": 0.1,  # T-SYNTH
     "fit.label_sources.assumed_prevalence.compression": 0.1,
     "fit.label_sources.assumed_prevalence.watermark": 0.1,
+    "fit.label_sources.assumed_prevalence.nsfw": 0.1,  # T-NSFWFIT
     # T-022a piece 2: test values, never a recommendation
     "fit.precision_min.blur": 0.9,
     "fit.precision_min.compression": 0.9,

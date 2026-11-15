@@ -289,7 +289,27 @@ def _defect_variants() -> dict[str, Obj]:
 def _benchmarks() -> Obj:
     """`ground_truth.benchmarks` (T-SYNTH, decision 222): downloaded benchmarks as a labelled source."""
     return obj(
-        _optional=("kwentar", "pita"),
+        _optional=("kwentar", "pita", "unsafebench"),
+        # T-NSFWFIT (decision 228): UnsafeBench as an NSFW label source. `files.dev` and `files.test` are the dataset's own
+        # split files; `label_rules` map a (category, safety label) pair to a target (first match wins, category null =
+        # any); `nsfw_explicit` is refused (a binary label cannot show that split)
+        unsafebench=obj(
+            source_id=text(),
+            manifest=Str(kind="relative"),
+            files=obj(
+                dev=obj(path=Str(kind="relative"), manifest_file=text()),
+                test=obj(path=Str(kind="relative"), manifest_file=text()),
+            ),
+            columns=obj(image=text(), safety_label=text(), category=text(), group_text=text(), origin=text()),
+            label_rules=ListOf(
+                item=obj(
+                    category=text(nullable=True),
+                    safety_label=text(),
+                    target=enum("none", "nsfw_suggestive", "exclude"),
+                ),
+                min_items=2,
+            ),
+        ),
         kwentar=obj(
             source_id=text(),
             root=Str(kind="relative"),
@@ -993,14 +1013,18 @@ def build_profile_spec() -> Obj:
             label_sources=obj(
                 sources=names(enum("silver", "synthetic", "benchmark")),
                 decisive=obj(
+                    _optional=("nsfw",),  # T-NSFWFIT: absent = the NSFW fits stay silver only
                     blur=enum("silver", "synthetic", "benchmark"),
                     compression=enum("silver", "synthetic", "benchmark"),
                     watermark=enum("silver", "synthetic", "benchmark"),
+                    nsfw=enum("silver", "benchmark"),
                 ),
                 assumed_prevalence=obj(
+                    _optional=("nsfw",),
                     blur=fraction(FP, lo_open=True, hi_open=True),
                     compression=fraction(FP, lo_open=True, hi_open=True),
                     watermark=fraction(FP, lo_open=True, hi_open=True),
+                    nsfw=fraction(FP, lo_open=True, hi_open=True),
                 ),
             ),
             # what each level of the teacher's `nsfw_level` answer means as a flag (the fit maps the model's labels
