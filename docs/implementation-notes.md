@@ -493,3 +493,13 @@ All rows are PM-approved at Step 0 (2026-11-12) unless marked; commands are exam
 - **Decision:** S1 marks record presence alone; the example flags EXIF Software and reviews the other five marks. Each mark has its own configurable action, flag and reason. A configured `reject` is still honored by the existing S8 policy; the general single-soft-reject rule is outside this task.
 - **Rejected alternatives:** all marks `reject` (a mark is not proof of generation and loses recall, R-001); one merged `ai_metadata` flag (the per-mark action and reason would be lost); deleting the Software mark (editors and camera firmware write it, but its presence is still a useful weak signal).
 
+## T-S8TWO: S8 rejects only on two independent signals (2026-11-15; R-001, R-002, R-003; decision 214; reading of "independent" is "PM decision pending user review")
+
+- **Decision 214 (user):** one signal goes to review; S8 auto-rejects only when at least two independent signals agree. Implemented in `decision/policy.py`; no table schema and no profile key changes.
+- **Reading of "independent" (PM decision pending user review):** an evidence source counts once, with the largest weight inside it (sources in `SIGNAL_SOURCE`, the S1 header and byte facts being one source because they are correlated); a fused flag counts as the models S5 required to agree: `nsfw_explicit` 2 when `filters.nsfw.reject_requires_two_models` is true, `blur` the length of `filters.blur.signals`, so `lap_fixed` and `iqa` are two signals that must both agree. **Conservative alternative, not taken:** `blur` counts 1 (a blur `reject` would always go to review). A `review` or `flag` action is not a signal.
+- **Deviation from the approved wording (agent finding):** the weight 2 is attached to the flag `nsfw_explicit`, not to every `nsfw_*` flag, because S5 caps only `nsfw_explicit` to one-model review; an `nsfw_suggestive` flag with action `reject` rests on one model and counts 1.
+- **Reason codes:** outcome `review`, reasons = the reject codes plus any `review` codes, `queue_reason` `single_signal_reject` (wins over `filter`; added to the contracts).
+- **Constant, not key:** `REJECT_MIN_SIGNALS = 2` is `safety-bound` (R-001 text, decision 214); a profile value could only be refused below 2 and nobody asked for 3 or more. **Rejected alternative:** `decision.reject_min_signals` (int >= 2).
+- **Cache:** the S8 stage-hash salt is now `decisions.policy.v2`; a code-only rule change would otherwise leave resumed runs on the old rejects.
+- **Not changed (noticed):** the S5 representative election `not_rejected` still ranks a member with a `reject`-action flag last (a ranking, recall-safe).
+

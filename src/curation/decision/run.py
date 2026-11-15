@@ -109,6 +109,7 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         add_parent_tag=settings.add_parent_tag,
         book=TagBook(inputs.concept_keywords(), settings.compare),
         relations=relations,
+        signal_weights=settings.signal_weights,
     )
     return policy, warnings
 

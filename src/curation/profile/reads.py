@@ -200,7 +200,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     # filters
     ReadRule("filters.*.enabled", ("S5", "S8")),
     ReadRule("filters.*.actions.**", ("S5", "S8")),
-    ReadRule("filters.*.signals", ("S5",)),
+    ReadRule(
+        "filters.*.signals", ("S5", "S8")
+    ),  # S8 counts the signals a `blur` reject stands for (decision 214)
     ReadRule("filters.*.signal", ("S5",)),  # T-008b: the score `filters.text_heavy` reads
     ReadRule("filters.*.start", ("FIT",)),
     ReadRule("filters.nsfw.uncertain", ("S5", "S8")),

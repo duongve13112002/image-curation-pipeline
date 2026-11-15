@@ -76,6 +76,60 @@ def test_a_bad_value_is_refused_with_its_key(path: str, value: Any, message: str
         settings(set_in(values(), path, value))
 
 
+@pytest.mark.parametrize(
+    ("path", "value", "check"),
+    [
+        ("filters.nsfw.reject_requires_two_models", False, lambda s: s.signal_weights["nsfw_explicit"] == 1),
+        ("filters.blur.signals", ["lap_fixed"], lambda s: s.signal_weights["blur"] == 1),
+        ("filters.blur.signals", ["a", "b", "c"], lambda s: s.signal_weights["blur"] == 3),
+    ],
+)
+def test_the_fused_signal_weights_follow_the_profile(path: str, value: Any, check: Any) -> None:
+    default = settings().signal_weights
+    assert default == {
+        "nsfw_explicit": 2,
+        "blur": 2,
+    }  # the test profile: two models required, two blur signals
+    assert check(settings(set_in(values(), path, value)))
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        ("filters.nsfw.reject_requires_two_models", "yes", "true or false"),
+        ("filters.nsfw.reject_requires_two_models", None, "must not be null"),
+        ("filters.blur.signals", [], "non-empty list of distinct"),
+        ("filters.blur.signals", ["iqa", "iqa"], "non-empty list of distinct"),
+        ("filters.blur.signals", "iqa", "non-empty list of distinct"),
+        ("filters.blur.signals", Sentinel("fit_from_gt"), "sentinel"),
+    ],
+)
+def test_a_bad_fused_signal_value_is_refused_with_its_key(path: str, value: Any, message: str) -> None:
+    with pytest.raises(DecisionConfigError, match=message):
+        settings(set_in(values(), path, value))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "filters",
+        "filters.blur",
+        "filters.blur.signals",
+        "filters.nsfw",
+        "filters.nsfw.reject_requires_two_models",
+    ],
+)
+def test_a_missing_fused_signal_key_is_refused_and_never_defaulted(path: str) -> None:
+    v = values()
+    *head, last = path.split(".")
+    cur = v
+    for part in head:
+        cur = cur[part]
+    del cur[last]
+    with pytest.raises(DecisionConfigError, match="missing"):
+        settings(v)
+
+
 def test_the_vlm_bands_must_not_overlap() -> None:
     bad = set_in(set_in(values(), "decision.vlm_present_p_min", 0.4), "decision.vlm_absent_p_max", 0.4)
     with pytest.raises(DecisionConfigError, match="must be below decision.vlm_present_p_min"):

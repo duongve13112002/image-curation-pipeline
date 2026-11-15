@@ -36,6 +36,7 @@ class DecisionSettings:
     add_parent_tag: bool
     compare: Compare
     sources: tuple[SourceMode, ...]
+    signal_weights: Mapping[str, int]  # flag -> signals S5 required to agree (decision 214); see `Policy`
     max_calls_per_cluster: int  # of the S7 queue S8 rebuilds, to tell "not asked" from "unadjudicated"
     scorer_prompt_id: str
     keyword_prompt_id: str
@@ -68,7 +69,9 @@ class DecisionSettings:
             raise DecisionConfigError(f"concepts.add_parent_tag must be true or false, got {parent!r}")
         vlm = _block(values, "vlm")
         roles = _block(vlm, "vlm.roles", name="roles")
-        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v1\0" + stage_input).hexdigest()
+        # the salt names the policy version: v2 = a lone `reject` signal goes to review (decision 214). A rule change in
+        # code leaves the profile keys alone, so only a new salt makes a resumed run recompute the cached decisions.
+        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v2\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
@@ -79,6 +82,7 @@ class DecisionSettings:
             add_parent_tag=parent,
             compare=_compare(values),
             sources=_sources(values),
+            signal_weights=_signal_weights(values),
             max_calls_per_cluster=_int(vlm, "vlm", "max_calls_per_cluster", 0),
             scorer_prompt_id=_prompt(roles, "scorer"),
             keyword_prompt_id=_prompt(roles, "keyword_scorer"),
@@ -119,6 +123,31 @@ def _compare(values: Mapping[str, Any]) -> Compare:
             f"input.folder_mode.keyword_compare.case_fold must be true or false, got {fold!r}"
         )
     return Compare(normalization=norm, case_fold=fold)
+
+
+def _signal_weights(values: Mapping[str, Any]) -> dict[str, int]:
+    """How many signals a lone `reject` flag stands for. S5 writes `nsfw_explicit` with action `reject` only when both
+    NSFW models agreed (`filters.nsfw.reject_requires_two_models`, else one model suffices), and `blur` only when every
+    listed signal (`filters.blur.signals`) agreed; the other flags rest on one signal."""
+    filters = _block(values, "filters")
+    nsfw = _block(filters, "filters.nsfw", name="nsfw")
+    both = _get(nsfw, "filters.nsfw", "reject_requires_two_models")
+    if not isinstance(both, bool):
+        raise DecisionConfigError(
+            f"filters.nsfw.reject_requires_two_models must be true or false, got {both!r}"
+        )
+    blur = _block(filters, "filters.blur", name="blur")
+    listed = _get(blur, "filters.blur", "signals")
+    if (
+        not isinstance(listed, list | tuple)
+        or not listed
+        or any(not isinstance(s, str) or not s.strip() for s in listed)
+        or len(set(listed)) != len(listed)
+    ):
+        raise DecisionConfigError(
+            f"filters.blur.signals must be a non-empty list of distinct names, got {listed!r}"
+        )
+    return {"nsfw_explicit": 2 if both else 1, "blur": len(listed)}
 
 
 def _prompt(roles: Mapping[str, Any], name: str) -> str:
