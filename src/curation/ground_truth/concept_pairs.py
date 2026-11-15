@@ -95,7 +95,7 @@ def validate_pairs(
     """
     if not table.schema.equals(PAIR_SCHEMA, check_metadata=False):
         raise SilverError("concept pairs: wrong table schema")
-    rows = table.to_pylist()
+    rows: list[dict[str, Any]] = table.to_pylist()
     if not rows:
         raise SilverError("concept pairs: empty table")
     seen: set[tuple[str, str]] = set()
@@ -168,20 +168,20 @@ def validate_against_build(
                 continue
             file = files_by_path.get((sid, row["relative_path"]))
             item = truth.get(row["content_id"])
-            words = keys.get(row["concept_key"])
+            concept_words = keys.get(row["concept_key"])
             if (
                 file is None
                 or file["status"] != "ok"
                 or file["content_id"] != row["content_id"]
                 or item is None
-                or words is None
+                or concept_words is None
             ):
                 raise SilverError("concept pairs: identity is not in the active build")
             active[(row["content_id"], row["concept_key"])] = {
                 "source_id": sid,
                 "relative_path": row["relative_path"],
                 "split": item.split,
-                "keywords": words,
-                "gold_label": label_concept(words, item),
+                "keywords": concept_words,
+                "gold_label": label_concept(concept_words, item),
             }
     return validate_pairs(table, active)
