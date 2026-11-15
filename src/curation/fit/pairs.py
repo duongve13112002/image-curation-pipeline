@@ -234,6 +234,7 @@ def router_pairs(
     top_k: int,
     n_keyword_texts: int,
     verdicts: KeywordVerdicts | None = None,
+    concept_verdicts: Mapping[tuple[str, str], bool | None] | None = None,
 ) -> tuple[list[PairRow], dict[str, int]]:
     """The own pair and the top-K candidate pairs of every labelled image, and its keyword pairs, with the features S6 would
     hand its calibrator (the same `feature_row`, the same index rules as `router/run.py` `_own_features`). `verdicts` are the
@@ -263,6 +264,18 @@ def router_pairs(
         if label is None:
             counts[f"{role}_unknown_or_partial"] += 1
             return
+        key = concept_key_of(by_ordinal[ordinal]["keywords"], None, occurrence[ordinal])
+        if (
+            role == KIND_CANDIDATE
+            and label is False
+            and concept_verdicts is not None
+            and (content, key) in concept_verdicts
+        ):
+            label = concept_verdicts[(content, key)]
+            if label is None:
+                counts["concept_verdict_excluded"] += 1
+                return
+            counts["concept_verdict_positive" if label else "concept_verdict_negative"] += 1
         out.append(
             PairRow(
                 scenario_id,
@@ -276,7 +289,7 @@ def router_pairs(
                 proto,
                 label,
                 item.group,
-                concept_key_of(by_ordinal[ordinal]["keywords"], None, occurrence[ordinal]),
+                key,
             )
         )
 

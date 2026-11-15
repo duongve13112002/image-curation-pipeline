@@ -435,6 +435,57 @@ def _load(keyword_labels: Any) -> Any:
     )
 
 
+def test_concept_join_refuses_stale_identity_and_same_family(monkeypatch: pytest.MonkeyPatch) -> None:
+    from curation.fit import cal_inputs, inputs
+    from curation.fit.pairs import concept_key_of
+    from curation.ground_truth.errors import SilverError
+
+    _loaded(monkeypatch)
+    monkeypatch.setattr(inputs, "_read_files", cal_inputs._read_files)
+    monkeypatch.setattr(inputs, "one_build", cal_inputs.one_build)
+    original = cal_inputs._s3_tables
+
+    def with_candidate(*args: Any) -> Any:
+        concepts, scores, keywords, count, model = original(*args)
+        return (
+            [*concepts, {"concept_ordinal": 1, "folder": "cats", "keywords": ["cat"], "model_id": "emb"}],
+            scores,
+            keywords,
+            count,
+            model,
+        )
+
+    monkeypatch.setattr(cal_inputs, "_s3_tables", with_candidate)
+    row = {
+        "content_id": "c1",
+        "source_id": "s",
+        "relative_path": "dogs/1.jpg",
+        "split": "dev",
+        "concept_key": concept_key_of(["cat"], None, 0),
+        "role": "candidate",
+        "value": True,
+    }
+    record = {"judges": [{"agent": "A", "model": "judge", "family": "judge"}]}
+
+    def load(rows: Any, info: Any) -> Any:
+        return cal_inputs.load_cal_inputs(
+            None,
+            _Config(),
+            Path("."),
+            ["s"],
+            cal_settings(vlm=False),
+            router=True,
+            vlm=False,
+            concept_labels=(rows, info),
+        )
+
+    assert load([row], record).info["concept_labels"] == record
+    with pytest.raises(SilverError, match="active build"):
+        load([{**row, "content_id": "stale"}], record)
+    with pytest.raises(FitInputError, match="R-007"):
+        load([row], {"judges": [{"agent": "A", "model": "emb", "family": "emb"}]})
+
+
 def test_the_load_path_joins_the_labels_and_records_who_judged_and_what_was_counted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

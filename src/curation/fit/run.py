@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from curation.ground_truth.build import listed_key
+from curation.ground_truth.concept_review import read_concept_labels
 from curation.ground_truth.keyword_agent_labels import read_keyword_labels
 from curation.ground_truth.silver import read_silver
 from curation.ground_truth.silver_agent_labels import read_agent_labels
@@ -175,6 +176,8 @@ def run_experiments(
             }
             if "keyword_labels" in info:  # T-022d: which judges and which import the keyword rows rest on
                 router_digest["keyword_labels"] = info["keyword_labels"]
+            if "concept_labels" in info:
+                router_digest["concept_labels"] = info["concept_labels"]
             cal_jobs.append(("router", router_digest, lambda: fit_router(cs, pairs, info, cv)))
         if cal.vlm is not None:
             vrows, roles = cal.vlm, cal.roles
@@ -272,8 +275,11 @@ def run_fit(
     router: bool = False,
     vlm_calls: bool = False,
     keyword_labels: str | None = None,
+    concept_labels: str | None = None,
     router_only: bool = False,
 ) -> RunReport:
+    if concept_labels is not None and not router:
+        raise FitError("--concept-labels needs --router")
     if keyword_labels is not None and not router:
         raise FitError(
             "--keyword-labels joins agent keyword labels into the router keyword head: it needs --router"
@@ -307,6 +313,11 @@ def run_fit(
             router=router,
             vlm=vlm_calls,
             keyword_labels=read_keyword_labels(store, keyword_labels) if keyword_labels is not None else None,
+            **(
+                {"concept_labels": read_concept_labels(store, concept_labels)}
+                if concept_labels is not None
+                else {}
+            ),
         )
         for key, value in inputs.cal.info.items():
             if key == "embedding_model":

@@ -180,6 +180,11 @@ def render_markdown(
             f"`{kw.get('input_digest')}`; keyword rows of other concepts: `{kw.get('cross_concept_rows')}`. On the "
             "own-folder rows the agents labelled, the test ECE measures agreement with the agents, not with ground truth"
         )
+    concept = info.get("concept_labels")
+    if isinstance(concept, Mapping):
+        out.append(
+            f"- Agent concept labels joined (R-007): {json.dumps(concept, sort_keys=True, ensure_ascii=False)}"
+        )
     scope = info.get("confirm_scope")
     if isinstance(
         scope, Mapping
