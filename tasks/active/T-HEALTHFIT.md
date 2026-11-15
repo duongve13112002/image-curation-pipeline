@@ -160,3 +160,21 @@ Noticed, not done: the two last rows above (grep-level only); no other step with
 **Checks.** `test_slot.py -- pytest tests/fit tests/profile/test_config_key_effect.py -q -n 2`: 765 passed (the fit dir holds every test importing `fit/health.py`: `test_fit_health`, `test_fit_run`, `test_fit_cv`, `test_noise_other_pins`; the pins are unchanged, their world has no budget-binding test split). `python -m mypy`: `Success: no issues found in 504 source files`. `ruff check src tests`: `All checks passed!`; `ruff format --check src tests`: `573 files already formatted`. Mutants on the fixed lines (scratch root, baseline 53 passed), 4 of 4 killed: `budget_ok = True`; `budget_ok = t_false_flag < budget - EPS`; clamp removed (`if 0 < k < n` to `if False`); `if plateau` to `if True` (message case).
 
 **Handoff.** Current status: fix round 1 built and checked, not committed. Already done: P2 fixed with a regression test from the probe; P3 2, 3 and 4 done. Next agent: re-review the delta (`health.py` confirmation and `_effective`), then the PM runs the real fit after the merge. Must not be repeated: do not drop the budget term from the test confirmation, and do not search only the top level of `tests/` for a test name.
+
+## Re-review 1 (Opus)
+
+This re-review covers only the delta `924bdd8..7b35c22` (read only apart from this section).
+
+**Checks.** `test_slot.py -- python -m pytest -q tests/fit/test_fit_health.py`: `25 passed in 0.52s`. Two mutants on a scratch copy (`.tmp/hrv/mut`, baseline 25 passed, deleted afterwards), both killed:
+- R1 drops `budget_ok` from the confirmation condition: KILLED.
+- R2 makes the clamp floor-only, `ke = max(0, min(ke, g - 1))`, so a rare success can round to 0: KILLED.
+
+**Delta verified**
+- **P2 (fixed), `health.py:293-296`:** test confirmation now needs `recall_ok and budget_ok and t_flagged > 0`. `budget_ok` is the point-estimate test clean false-flag share, at most `budget + EPS`, the same as `dedup.py`. `n[TEST][0] >= 1` is guaranteed by the folder minimum (at least 1), so there is no division by zero. The reason names the share and the budget. `test_the_test_split_confirms_the_review_budget_too` reproduces my probe as `unconfirmed`, and passes as `fitted` with a budget of 0.3. The Hypothesis property also asserts the test share for fitted results.
+- **P3 2 (fixed):** the message names only the case that fired (edge, plateau, or both joined by "and"). "never bound" appears only for the plateau case, which `test_the_edge_reason_names_the_case_that_fired` checks.
+- **P3 3 (fixed), `_effective`:** for `0 < k < n` the effective count stays in `[1, g-1]`, and one group with a partial rate gives 0 of 1. A perfect or empty rate is left unchanged. The tests cover 169/170 on 20 groups, 1/170, 170/170, 0/170, 1/2 on 1 group and 0/0, plus the metric interval.
+- **Docs:** the S3 paragraph, the module docstring and the implementation notes describe the budget check on the test split and the clamp, and they match the code.
+
+**Findings:** none at P0-P3.
+
+**Verdict:** PASS.
