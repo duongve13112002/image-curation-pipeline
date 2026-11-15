@@ -36,6 +36,18 @@ Public repositories, fetched without a token. SigLIP 2 So400m is a provisional s
 | `nudenet` (nudenet-320n) | `https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx` | `sha256:c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f` | `320n.onnx` | 12150158 | `c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f` | AGPL-3.0 (N157; accepted for research use, PM answer pending user review) |
 | `nudenet` (nudenet-640m) | `https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx` | `sha256:04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb` | `640m.onnx` | 103538690 | `04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb` | AGPL-3.0 (N157) |
 
+### Server-only pin: `qwen3-vl-embedding-8b` (T-QWEN8B, decision 232; nothing is downloaded on the dev machine)
+
+Hugging Face `Qwen/Qwen3-VL-Embedding-8B`, revision `2c4565515e0f265c6511776e7193b22c0968ddc7` (hub commit read 2026-11-15; licence not re-read for this pin, check the model card before use). Folder `models/qwen3-vl-embedding-8b/` on the server, 15 files (image and text entries share the list). The hub's LFS SHA-256 is used for the shards and `tokenizer.json`; the other files are SHA-256 of the bytes downloaded for this pin. Authoritative values: `models.qwen3-vl-embedding-8b.files` in `configs/curation.server.qwen8b.example.yaml` (a server-only profile that extends the production example; no dev profile has the entry).
+
+| File | Size (bytes) | SHA-256 |
+|---|---|---|
+| `model-00001-of-00004.safetensors` | 4998056552 | `79ef275ec5f751d5fb59357c00d473268f9fd74abf5e38aa30137d268e7733c4` |
+| `model-00002-of-00004.safetensors` | 4915962464 | `a4da61f512e84fc0f0b80bcb7bcc5137eb3bf25b658a7d55f84f4056078545f0` |
+| `model-00003-of-00004.safetensors` | 4915962496 | `7fb17cf8f06d6fe5aaacf114e85c4e6d8318799f24b517f50d1ec154a8d47007` |
+| `model-00004-of-00004.safetensors` | 1459698112 | `000213b6d1d03ed9023fac23716da51ec4c5be221a04526c2f732d31d8fed1f5` |
+| `model.safetensors.index.json` | 67737 | `f8656aa4a0a666568f6f6befe980a2ba02d9702eb909bd4c211d6f5db1f980ea` |
+
 ### Dev test VLM and server build (T-022a phase A, downloaded 2026-11-13 by the T-022a worker under decisions 82, 87, 13)
 
 Files live in the canonical project `models/` (shared by all worktrees). The server listens on loopback only; N171 holds the flags and the smoke.

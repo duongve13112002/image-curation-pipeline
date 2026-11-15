@@ -1,0 +1,89 @@
+# SERVER-ONLY profile with Qwen3-VL-Embedding-8B as the main embedding (T-QWEN8B, decision 232): the production example with
+# the two pinned 8B model entries and the four keys a main-model switch changes together, and nothing else. It never runs on
+# the dev machine: the BF16 weights are 15.2 GiB in four shards and the dev GPU has 8 GB (docs/note/N010). No dev profile
+# extends this file, so the dev profiles carry no 8B entry and their `score` runs are not affected by its sentinels.
+#
+# Why a profile and not an overlay: an overlay may carry only deployment, storage, runtime, paths and pvc
+# (contracts/README.md#profile-contract); `models` and the main-model keys are not allowed in one. `extends` merges maps by
+# key (src/curation/profile/load.py:38-48), so the two new `models` keys are added to the parent's map.
+#
+# What a switch changes (as for the 2B, configs/curation.dev.qwen3vl.example.yaml):
+# - embedding.main_model.chosen and concepts.text_model: one embedding space, checked at load (rules.py `main_text_pair`);
+# - embedding.query_instruction: null = the model card's default system prompt;
+# - concepts.query_text.lowercase: false = the cased arm (T-020b).
+# What a switch costs: every S2 slot reruns (S2 has one stage hash), and so do S3 and the stages after it; values fitted on
+# another main model (concepts.health.*, router.*) are refused until refitted on this one, and S6 refuses a calibrator fitted
+# on another model.
+#
+# batch_size and vram_gb stay `fit_from_bench`: the registry refuses the sentinel, so copy this file to
+# configs/curation.server.local.yaml, keep `extends:` pointing here, and type the values you measured on the server GPU
+# (docs/run-guide.md, "Server only: the A4 arm"). Revision, sizes and hashes are the hub's, read 2026-11-15: the LFS SHA-256
+# for the shards and tokenizer.json, the SHA-256 of the downloaded bytes for the small files (equal to the 2B's where the
+# file is identical). The adapter refuses an output_dim that differs from the checkpoint width (text_config.hidden_size 4096).
+schema_version: 1
+extends: curation.example.yaml
+status: template
+
+embedding:
+  main_model: {chosen: qwen3-vl-embedding-8b}   # already a name in embedding.main_model.candidates
+  query_instruction: null
+
+concepts:
+  text_model: qwen3-vl-embedding-8b-text
+  query_text: {lowercase: false}
+
+models:
+  qwen3-vl-embedding-8b:                 # S2a image side of the 8B A4 candidate
+    adapter: qwen3vl_embedding_vision
+    source: huggingface
+    path: null
+    repository: Qwen/Qwen3-VL-Embedding-8B
+    revision: 2c4565515e0f265c6511776e7193b22c0968ddc7
+    files:
+      - {path: config.json, size_bytes: 1539, sha256: 1eaa88d8d8824a47304e864c14101fe9efe3286607a7573f27eb723637f0d73d}
+      - {path: preprocessor_config.json, size_bytes: 784, sha256: d6ccdc0fe0f6b49aaeb3c10d2687289a057233ed685b30155202898a0e5e470f}
+      - {path: video_preprocessor_config.json, size_bytes: 817, sha256: 59c5c9eb52182eb14c06ffb10ca9effd29adce5f238a95de23ca14a38dbd2cb1}
+      - {path: tokenizer.json, size_bytes: 11423705, sha256: def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a}
+      - {path: tokenizer_config.json, size_bytes: 5404, sha256: 355f2b4e5bad7b01f11ef6cb68ebc176f61b95c3276092ea225b1bea0e01e95c}
+      - {path: vocab.json, size_bytes: 2776833, sha256: ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910}
+      - {path: merges.txt, size_bytes: 1671853, sha256: 8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5}
+      - {path: special_tokens_map.json, size_bytes: 613, sha256: 76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd}
+      - {path: added_tokens.json, size_bytes: 707, sha256: c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680}
+      - {path: chat_template.jinja, size_bytes: 5519, sha256: a47e6afb389f86f45be7810f17d2686fd42b2bec7ba6e6958abf85845af258c5}
+      - {path: model.safetensors.index.json, size_bytes: 67737, sha256: f8656aa4a0a666568f6f6befe980a2ba02d9702eb909bd4c211d6f5db1f980ea}
+      - {path: model-00001-of-00004.safetensors, size_bytes: 4998056552, sha256: 79ef275ec5f751d5fb59357c00d473268f9fd74abf5e38aa30137d268e7733c4}
+      - {path: model-00002-of-00004.safetensors, size_bytes: 4915962464, sha256: a4da61f512e84fc0f0b80bcb7bcc5137eb3bf25b658a7d55f84f4056078545f0}
+      - {path: model-00003-of-00004.safetensors, size_bytes: 4915962496, sha256: 7fb17cf8f06d6fe5aaacf114e85c4e6d8318799f24b517f50d1ec154a8d47007}
+      - {path: model-00004-of-00004.safetensors, size_bytes: 1459698112, sha256: 000213b6d1d03ed9023fac23716da51ec4c5be221a04526c2f732d31d8fed1f5}
+    output_dim: 4096                     # text_config.hidden_size; pooling_mode lasttoken (1_Pooling/config.json embedding_dimension 4096)
+    precision: bf16                      # the checkpoint's own dtype (config.json)
+    batch_size: fit_from_bench           # measured on the server (run guide)
+    vram_gb: fit_from_bench
+    input: {resize: none, size: null, resample: BICUBIC, mean: null, std: null, max_pixels: 1310720, system_prompt: "Represent the user's input."}   # the 8B checkpoint's own preprocessor_config.json (resample 3 = BICUBIC, max_pixels 1310720, min_pixels 4096) and the model card's default system prompt
+  qwen3-vl-embedding-8b-text:            # S3 query side of the SAME checkpoint: shares the folder of qwen3-vl-embedding-8b
+    adapter: qwen3vl_embedding_text
+    source: huggingface
+    path: models/qwen3-vl-embedding-8b   # the folder of the image entry, used as is (decision 122)
+    repository: Qwen/Qwen3-VL-Embedding-8B
+    revision: 2c4565515e0f265c6511776e7193b22c0968ddc7
+    files:                               # the same list as qwen3-vl-embedding-8b (the one checkpoint)
+      - {path: config.json, size_bytes: 1539, sha256: 1eaa88d8d8824a47304e864c14101fe9efe3286607a7573f27eb723637f0d73d}
+      - {path: preprocessor_config.json, size_bytes: 784, sha256: d6ccdc0fe0f6b49aaeb3c10d2687289a057233ed685b30155202898a0e5e470f}
+      - {path: video_preprocessor_config.json, size_bytes: 817, sha256: 59c5c9eb52182eb14c06ffb10ca9effd29adce5f238a95de23ca14a38dbd2cb1}
+      - {path: tokenizer.json, size_bytes: 11423705, sha256: def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a}
+      - {path: tokenizer_config.json, size_bytes: 5404, sha256: 355f2b4e5bad7b01f11ef6cb68ebc176f61b95c3276092ea225b1bea0e01e95c}
+      - {path: vocab.json, size_bytes: 2776833, sha256: ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910}
+      - {path: merges.txt, size_bytes: 1671853, sha256: 8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5}
+      - {path: special_tokens_map.json, size_bytes: 613, sha256: 76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd}
+      - {path: added_tokens.json, size_bytes: 707, sha256: c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680}
+      - {path: chat_template.jinja, size_bytes: 5519, sha256: a47e6afb389f86f45be7810f17d2686fd42b2bec7ba6e6958abf85845af258c5}
+      - {path: model.safetensors.index.json, size_bytes: 67737, sha256: f8656aa4a0a666568f6f6befe980a2ba02d9702eb909bd4c211d6f5db1f980ea}
+      - {path: model-00001-of-00004.safetensors, size_bytes: 4998056552, sha256: 79ef275ec5f751d5fb59357c00d473268f9fd74abf5e38aa30137d268e7733c4}
+      - {path: model-00002-of-00004.safetensors, size_bytes: 4915962464, sha256: a4da61f512e84fc0f0b80bcb7bcc5137eb3bf25b658a7d55f84f4056078545f0}
+      - {path: model-00003-of-00004.safetensors, size_bytes: 4915962496, sha256: 7fb17cf8f06d6fe5aaacf114e85c4e6d8318799f24b517f50d1ec154a8d47007}
+      - {path: model-00004-of-00004.safetensors, size_bytes: 1459698112, sha256: 000213b6d1d03ed9023fac23716da51ec4c5be221a04526c2f732d31d8fed1f5}
+    output_dim: 4096
+    precision: bf16
+    batch_size: fit_from_bench           # queries per forward pass
+    vram_gb: fit_from_bench
+    input: {resize: none, size: null, resample: BICUBIC, mean: null, std: null, max_pixels: 1310720, system_prompt: "Represent the user's input."}   # system_prompt is the default of the query side; embedding.query_instruction replaces it when set; max_pixels is required by the registry shape and unused by a text tower
