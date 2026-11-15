@@ -1,31 +1,9 @@
 # Decisions Index
 
-Provenance of rules in `AGENTS.md`, [PM_POLICY.md](../.agents/policy/PM_POLICY.md) and the task files. One row per user decision; a rule in AGENTS.md that carries "(decision N)" with N below 100 comes from this table, while larger numbers in the archived seed text named decisions of the sibling project (live files no longer cite them). A valid `applied:` marker names repository files (`decisions_applied.py check`); `applied: pending` means decided, not yet applied. PM proposals are not decisions: see [STATUS.md](STATUS.md). Rows 1-190 are condensed (ending in "..."); full rows: [archive](archive/DECISIONS_INDEX-2026-11-15.md).
+Provenance of rules in `AGENTS.md`, [PM_POLICY.md](../.agents/policy/PM_POLICY.md) and the task files. One row per user decision; a rule in AGENTS.md that carries "(decision N)" with N below 100 comes from this table, while larger numbers in the archived seed text named decisions of the sibling project (live files no longer cite them). A valid `applied:` marker names repository files (`decisions_applied.py check`); `applied: pending` means decided, not yet applied. PM proposals are not decisions: see [STATUS.md](STATUS.md). Rows 1-22 (2026-11-09 setup) live only in the [archive](archive/DECISIONS_INDEX-2026-11-15.md); rows 23-190 are condensed (ending in "..."), full rows there.
 
 | ID | Date | Decision | Source | Applied |
 | --- | --- | --- | --- | --- |
-| 1 | 2026-11-09 | Language: every repository file is English; chat with the user is ... | user form answer | applied: CLAUDE.md, AGENTS.md |
-| 2 | 2026-11-09 | Scope: everything; folder-keyword concept verification is a ... | user form answer ("tất cả, ... | applied: docs/architecture.md |
-| 3 | 2026-11-09 | Training target is a general text-to-image (diffusion) model | user form answer | applied: tasks/REQUIREMENTS.md |
-| 4 | 2026-11-09 | Licences: research use, so a licence does not block a model choice ... | user form answer | applied: docs/note/README.md |
-| 5 | 2026-11-09 | Ground truth does not exist; agents will look at images and label them | user form answer | applied: docs/stages/G-ground-truth.md |
-| 6 | 2026-11-09 | Research agents are started with Haiku 5.5 | user message | applied: docs/agents/README.md |
-| 7 | 2026-11-09 | The mock repository holds documentation, configuration examples and a ... | user form answer | applied: README.md |
-| 8 | 2026-11-09 | `tools/agent-workflow` is copied verbatim with a guide and a list of ... | user form answer | applied: docs/agents/research.md, .agents/project.json |
-| 9 | 2026-11-09 | Policy files are kept verbatim, state files are new, project history ... | user form answer | applied: tasks/STATUS.md |
-| 10 | 2026-11-09 | Agents are Claude Code on Windows as in the sibling project; its ... | user form answer | applied: .agents/project.json, docs/agents/README.md |
-| 11 | 2026-11-09 | Two Vietnamese opening prompts (session start and first kickoff) ... | user form answer | applied: README.md |
-| 12 | 2026-11-09 | The user's dev and test machine is an RTX 5070 with 8 GB VRAM; the ... | user message | applied: docs/dev-machine.md, configs/curation.dev.example.yaml |
-| 13 | 2026-11-09 | The 2-bit file for the dev machine is `Qwen3.5-4B-UD-Q2_K_XL.gguf` ... | user message | applied: configs/curation.dev.example.yaml, docs/dev-machine.md |
-| 14 | 2026-11-09 | The VLM call configuration supports top-k, top-p, penalties ... | user message | applied: contracts/vlm-request.md, configs/curation.example.yaml |
-| 15 | 2026-11-09 | The pipeline must work fast not only on a machine with an SSD but ... | user message | applied: docs/storage-backends.md, configs/curation.example.yaml |
-| 16 | 2026-11-09 | The VLM call configuration supports structured output with ... | user message | applied: contracts/vlm-request.md, contracts/schemas/vlm_role.v0.schema.json |
-| 17 | 2026-11-09 | Object storage is MinIO (S3-compatible) | user message | applied: configs/overlays/k8s-minio-pvc.example.yaml, docs/storage-backends.md |
-| 18 | 2026-11-09 | The PVC is ReadWriteMany and is mounted directly in the Kubernetes ... | user message | applied: configs/overlays/k8s-minio-pvc.example.yaml, docs/storage-backends.md |
-| 19 | 2026-11-09 | Raw images and durable results live on MinIO; the PVC is scratch | user form answer | applied: configs/overlays/k8s-minio-pvc.example.yaml |
-| 20 | 2026-11-09 | GPU work runs as separate Kubernetes Jobs or pods with GPUs that ... | user form answer | applied: docs/storage-backends.md |
-| 21 | 2026-11-09 | The user built the environment; the agent's task is to make the ... | user message | applied: docs/storage-backends.md |
-| 22 | 2026-11-09 | Code is edited in the VS Code dev environment and the user deploys it ... | user message | applied: configs/overlays/k8s-minio-pvc.example.yaml |
 | 23 | 2026-11-10 | Keep `tools/agent-workflow` (multi-agent tooling) and make it ... | user answer ("giữ để agent sử ... | applied: .agents/project.json, tools/agent-workflow/setup_project.py, .agents/skills/agent-setup/SKILL.md |
 | 24 | 2026-11-10 | Agent CLIs in use: Claude Code, Codex CLI and Antigravity (`agy`) | user answer | applied: .agents/project.json, .agents/policy/PM_POLICY.md |
 | 25 | 2026-11-10 | Keep the PM / DELEGATE orchestration model, condensed | user answer | applied: AGENTS.md, .agents/ORCHESTRATION.md, .agents/policy/PM_POLICY.md |
@@ -190,6 +168,13 @@ Provenance of rules in `AGENTS.md`, [PM_POLICY.md](../.agents/policy/PM_POLICY.m
 | 213 | 2026-11-15 | Crop copies as near-duplicates: a profile option, default off ... | user answer "Có config nha default là ko" | applied: tasks/STATUS.md |
 | 214 | 2026-11-15 | S8 auto-rejects only when two independent signals agree; one filter `reject` goes to review (R-001) | user answer "1 tín hiệu → review (Recommended)" | applied: tasks/STATUS.md |
 | 215 | 2026-11-15 | T-NOISE sheets carry hidden controls: 30 true positives, 30 score-matched negatives | user answer "Duyệt 30 + 30 (Recommended)" | applied: tasks/STATUS.md |
+| 216 | 2026-11-15 | S8: a blur reject counts `len(filters.blur.signals)` signals (lap_fixed and IQA must both agree) | user answer "Giữ 2 (Recommended)" | applied: docs/implementation-notes.md |
+| 217 | 2026-11-15 | Crop option, when enabled, merges crop pairs only after the fit confirms merge precision on `test_split` (not review-only) | user answer "Gộp sau khi fit đạt (Recommended)" | applied: tasks/STATUS.md |
+| 218 | 2026-11-15 | When the pipeline is complete and fully tested, deliver a final best config: a production server profile with fitted values, evidence and a run guide | user message "... final best config"; answer "Server production (Recommended)" | applied: pending |
+| 219 | 2026-11-15 | PM decisions approved: an import of a batch with no judgment file is refused; nsfw weight 2 for `nsfw_explicit` only; T-CROP keeps `CODE_VERSION` and the 0.86 envelope; geometric verification is the follow-up | user multi-select answer | applied: tasks/STATUS.md |
+| 220 | 2026-11-15 | One dev-GPU re-score of the 14 `data/t022b-cal` scenarios under the S2 digest v2 (no paid call; VRAM check, peer notices; must reproduce 64/322 and 1077/1093) | user answer "Cho phép chạy (Recommended)" | applied: tasks/STATUS.md |
+| 221 | 2026-11-15 | Missing positives for the blur, compression and watermark fits: synthetic positives (blur and watermark transforms in the GT builder, `reencode` for compression; labels from provenance) AND a scout lists public benchmarks, downloaded under decision 162; NSFW: the user asked why the PM does not download (PM: a scraped NSFW set has no hash screening, R-009, so the candidate goes to the user first) | user answer "Tổng hợp + scout benchmark (Recommended)"; "Bạn ko tự download dc hả" | applied: tasks/STATUS.md |
+| 222 | 2026-11-15 | Research datasets: the PM downloads them itself, NSFW included, without asking per dataset; source and licence are recorded only, never a reason to skip (decision 162 budget and notes still apply). PM keeps one check: an NSFW set must document filtering of illegal content, since none is screened here (R-009). Hosts: reputable only (Hugging Face, the authors' official or university page, Zenodo, the paper's GitHub release); image and label files only, no executables; checksums verified where published; archives unpacked into their own folder and nothing in them run | user messages "đừng care về nguồn ... nghiên cứu phát triển", "tải trang uy tín ... ko ... dính virus" | applied: tasks/STATUS.md |
 | 188 | 2026-11-14 | VLM collection split and paid budget: the local `llama-server` VLM ... | user message "Tui nghĩ nên ... | applied: tasks/STATUS.md |
 | 189 | 2026-11-14 | The dev-machine S7 verifier for `route` is the Anthropic "haiku 5.5" ... | user answer "Haiku làm ... | applied: tasks/STATUS.md |
 | 190 | 2026-11-14 | R-007 for the Claude-family verifier: the "haiku 5.5" calibration and ... | user answer "Gold + nhãn ... | applied: tasks/STATUS.md |
