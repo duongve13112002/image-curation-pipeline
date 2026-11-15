@@ -125,6 +125,57 @@ def test_build_block_from_transcript(tmp_path: Path) -> None:
     assert "git status failed" in block or "git status unavailable" in block
 
 
+def test_block_names_no_absolute_root_path(tmp_path: Path) -> None:
+    root = tmp_path / "work tree"
+    root.mkdir()
+    outside = tmp_path / "elsewhere" / "deep" / "o.py"
+    inside = root / "src" / "a.py"
+    dotted = os.path.join(str(root), "src", "..", "src", "b.py")
+    text = f"edited {inside} and {str(inside).replace(os.sep, '/')} and {outside} sibling {root}-x"
+    path = transcript(tmp_path / "t.jsonl", [str(inside), str(outside), dotted, "rel/c.py"], text)
+    event = {"cwd": str(root), "transcript_path": str(path)}
+    unrelated = tmp_path / "unrelated"  # the default project root may contain tmp_path
+    block = wp.build_block(
+        event, with_progress(max_files=9, max_excerpt_chars=900), project_root=unrelated
+    )
+    assert "- git status (.):" in block
+    assert "`rel/c.py`; `src/b.py`; `<outside-root>/o.py`; `src/a.py`" in block
+    excerpt = block.split("- last assistant text: ", 1)[1]
+    assert excerpt.replace("\\", "/").startswith("edited ./src/a.py and ./src/a.py and ")
+    assert str(outside) in excerpt  # any other absolute path is left alone
+    assert f"sibling {root}-x" in excerpt  # a sibling of the root is not the root
+    assert str(root) not in block.replace(f"{root}-x", "")
+
+
+def test_excerpt_marks_the_project_root_from_a_worktree(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    worktree = project / ".tmp" / "worktrees" / "w1"
+    worktree.mkdir(parents=True)
+    canonical = project / ".venv" / "Scripts" / "python.exe"
+    text = f"ran {canonical} in {worktree}{os.sep}src sibling {project}-x"
+    path = transcript(tmp_path / "t.jsonl", [], text)
+    event = {"cwd": str(worktree), "transcript_path": str(path)}
+    block = wp.build_block(event, with_progress(max_excerpt_chars=900), project_root=project)
+    excerpt = block.split("- last assistant text: ", 1)[1].replace("\\", "/")
+    assert excerpt.startswith("ran <project-root>/.venv/Scripts/python.exe in ./src sibling ")
+    assert f"{project.as_posix()}-x" in excerpt
+    # A cwd equal to the project root: the worker rule wins.
+    same = wp.relativize_root(f"at {project}{os.sep}x", project, project)
+    assert same == f"at .{os.sep}x"
+
+
+def test_display_path_outside_cases(tmp_path: Path) -> None:
+    root = tmp_path / "r"
+    assert wp.display_path("../r2/x.py", root) == "<outside-root>/x.py"
+    assert wp.display_path("..", root) == "<outside-root>/.."
+    assert wp.display_path(str(root / "a" / "b.py"), root) == "a/b.py"
+    if os.name == "nt":
+        assert wp.display_path(str(root).upper() + "\\A\\b.py", root) == "A/b.py"
+        assert wp.display_path("Z:\\other\\drive.py", root) == "<outside-root>/drive.py"
+        flipped = str(root).replace("\\", "/")
+        assert wp.relativize_root(f"see {flipped.swapcase()}/x", root) == "see ./x"
+
+
 def test_build_block_git_status_and_limits(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

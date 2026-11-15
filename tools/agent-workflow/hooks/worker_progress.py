@@ -99,17 +99,65 @@ def _single_line(text: str) -> str:
     return " ".join(text.split()).replace("`", "'")
 
 
+# A changed file outside the worker root: this marker plus its base name only.
+OUTSIDE_MARKER = "<outside-root>/"
+# The canonical project checkout, as named in an excerpt written from a worktree.
+PROJECT_MARKER = "<project-root>"
+
+
+def display_path(value: str, root: Path) -> str:
+    """`value` relative to `root` with forward slashes, or `OUTSIDE_MARKER` plus its base name.
+
+    `..` is resolved lexically (abspath); links are never followed, so the text depends only on the strings."""
+    root_abs = os.path.abspath(root)
+    try:
+        # relpath compares case-insensitively on Windows (normcase) and raises across drives.
+        rel = os.path.relpath(os.path.abspath(os.path.join(root_abs, value)), root_abs)
+    except ValueError:
+        rel = ".."
+    rel = rel.replace("\\", "/")
+    if rel == ".." or rel.startswith("../") or os.path.isabs(rel):
+        return OUTSIDE_MARKER + value.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return rel
+
+
+def _replace_root(text: str, root: Path, marker: str) -> str:
+    """Replace the known root prefix (both separator styles; case-insensitive on Windows) by `marker`."""
+    root_abs = os.path.abspath(root)
+    real = os.path.realpath(root)
+    forms = {root_abs, root_abs.replace("\\", "/"), real, real.replace("\\", "/")}
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    for form in sorted(forms, key=len, reverse=True):
+        # Not followed by a name character, so a sibling such as `<root>-x` stays untouched.
+        pattern = re.escape(form.rstrip("\\/")) + r"(?![A-Za-z0-9_.-])"
+        text = re.sub(pattern, lambda _m: marker, text, flags=flags)
+    return text
+
+
+def relativize_root(text: str, root: Path, project_root: Path | None = None) -> str:
+    """The worker root becomes `.`; then the project root (the canonical checkout) becomes `PROJECT_MARKER`.
+
+    The worker root goes first, so a cwd equal to the project root stays `.`."""
+    text = _replace_root(text, root, ".")
+    return text if project_root is None else _replace_root(text, project_root, PROJECT_MARKER)
+
+
 def worker_label(name: str) -> str:
     """The worker name as it appears inside a heading: characters outside `[A-Za-z0-9._-]` become `_`."""
     return re.sub(r"[^A-Za-z0-9._-]", "_", name)
 
 
-def build_block(event: dict[str, Any], cfg: dict[str, Any], worker: str | None = None) -> str:
+def build_block(
+    event: dict[str, Any],
+    cfg: dict[str, Any],
+    worker: str | None = None,
+    project_root: Path = gc.ROOT,
+) -> str:
     wp = cfg["worker_progress"]
     cwd = Path(event["cwd"]) if isinstance(event.get("cwd"), str) and event["cwd"] else Path.cwd()
     transcript = event.get("transcript_path")
     files, text = transcript_facts(Path(transcript) if isinstance(transcript, str) else None, cfg)
-    excerpt = _single_line(text)
+    excerpt = relativize_root(_single_line(text), cwd, project_root)
     if len(excerpt) > wp["max_excerpt_chars"]:
         excerpt = excerpt[: wp["max_excerpt_chars"]] + " ..."
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -117,10 +165,10 @@ def build_block(event: dict[str, Any], cfg: dict[str, Any], worker: str | None =
     lines = [
         f"{wp['heading']}{who} {stamp} (PreCompact, trigger={event.get('trigger', '?')})",
         "Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.",
-        f"- git status ({cwd}):",
+        "- git status (.):",
         *[f"  - `{_single_line(line)}`" for line in git_status(cwd, cfg)],
         "- last changed files: "
-        + ("; ".join(f"`{_single_line(f)}`" for f in files) or "none recorded"),
+        + ("; ".join(f"`{_single_line(display_path(f, cwd))}`" for f in files) or "none recorded"),
         "- last assistant text: " + (excerpt or "none recorded"),
         "",
     ]
