@@ -147,6 +147,8 @@ Requirements R-004, R-007, R-001; decisions 210, 223, 226. Code: main `3f912ac` 
 
 **Expected:** exit 0 with `fit_result.json`; calibrator adopted; concept test ECE about 0.018; keyword own-population test ECE about 0.0475; keyword cut `unconfirmed` (key released to the sentinel); `candidate_p_min` released/`unconfirmed` (0.9791 precision on the scratch refit). Exit 2 = a refusal: reported, never worked around. **CPU time:** 7-15 min (fit-1/fit-2 about 7 min). `gpu_preflight`: not applicable (CPU-only fit, no model loaded).
 
+**Plan (Step 0, run 2):** (1) gate, the one job; (2) read `fit_result.json`, `git diff --stat configs/`, overlay diff; (3) report old vs new; (4) clean scratch, keep `pre/` and small reports. **Finish line:** exit code reported, overlay diff limited to router keys and `fitted.*`, `min_coherence` still 1.0.
+
 ### Result (run 2, `routerv1-fit-3`, exit 0; evidence `evidence/fit/routerv1-fit-3/`)
 Gate REFUSED for the missing manifest only (PM decision pending user review, logged in STATUS). One job, CPU, no GPU (`gpu_preflight` not applicable). `git diff --stat configs/`: `curation.dev.fitted.yaml` 2 insertions, 8 deletions: the evidence path `fit-1` -> `fit-3` (2 lines) and the removal of `router.candidate_p_min` (0.008418984217515746) and `router.keyword_present_p_min` (0.6349206950070423) from `fitted.keys`, the cited record and the values. `router.calibrator.{kind,artifact}` unchanged (logistic, `router_calibrator.json`), now cited to `fit-3`; the artifact file is rewritten (sha256 `5b799616...` -> `f99c644d...`). `concepts.health.min_coherence` still 1.0.
 
@@ -164,4 +166,22 @@ Test ECE: concept 0.0184 [0.0180, 0.0191]; keyword (own population) 0.0475 [0.04
 
 Cleanup: scratch removed; kept `.tmp/T-REFIT-KW/{pre/,fit3.log,fit3.exit}`. No process left.
 
-**Plan (Step 0):** (1) gate, the one job; (2) read `fit_result.json`, `git diff --stat configs/`, overlay diff; (3) report old vs new; (4) clean scratch, keep `pre/` and small reports. **Finish line:** exit code reported, overlay diff limited to router keys and `fitted.*`, `min_coherence` still 1.0.
+## Run 3 (routerv1-folds-exp-1, experiment only; R-004, R-007, R-001; decisions 202, 226)
+**Plan (3 lines):** (1) scratch tree `.tmp/T-REFIT-KW/exp/`: overlay copy of the committed `configs/curation.dev.fitted.yaml` (`extends` re-pointed to `../../../configs/`), profile chain with `fit.confirm_scope: folds`, `folds: {k: 4, min_confirming_folds: 3}`, `replicated_rows: once`, `fit.evidence_root` and `fit.report_root` under the scratch tree, scratch artifact name (as the T-NOISE cell-k4); (2) gate check, the one job (`--router --router-only`, same labels and 14 scenarios, `--overlay` the scratch copy), CPU only; (3) read `fit_result.json`, compare per cut with fit-3 (`test_split`), confirm `configs/` and `evidence/` unchanged, clean scratch except `pre/` and the report. Disclosed write: `Storage.open` leaves its probe record under `data/t022b-cal/` (as every fit run).
+
+### Result (run 3, `routerv1-folds-exp-1`, exit 0; report `.tmp/T-REFIT-KW/exp/evidence/routerv1-folds-exp-1/`)
+Deviation: a scratch artifact name is refused by the loader (`router.calibrator.artifact` is 'x' but the fit record adopted 'router_calibrator.json'), so the run kept the default name; the folds run wrote no artifact (not adopted): sha256 of `data/t022b-cal/router_calibrator.json` (`f99c644d...`) and of `configs/curation.dev.fitted.yaml` (`6468f5cb...`) unchanged; `evidence/` did not get the run (`fit.evidence_root` in the scratch profile). Gate: REFUSED for the missing manifest only.
+
+**Outcome: every `router.*` is `not_run`**: "only 0 of 4 folds confirm the calibration, 3 are needed". Per-fold held-out ECE concept / keyword: 0.0289 / 0.1285, 0.0203 / 0.1069, 0.0245 / 0.0681, 0.0123 / 0.0758 (bound 0.05: the keyword head fails every fold, the concept head passes every fold). Pooled out-of-fold ECE (point only, no interval in the evidence): concept 0.0067, keyword 0.0347. The scratch overlay: 0 values written, `router.calibrator.{kind,artifact}` released.
+
+Per-fold cut confirmation (`point_estimate`; the tool does not pool when the calibrator is `not_run`, so the pooled column is my sum of the fold counts, not a tool result):
+
+| Cut | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Folds ok | Pooled (derived) | fit-3 `test_split` |
+|---|---|---|---|---|---|---|---|
+| keyword_present (prec >= 0.99) | 39/39 ok | 218/240 no (cut 0.961438) | 35/35 ok | 92/92 ok | 3 of 4 | 384/406 = 0.9458 | 5554/5617 = 0.9888 unconfirmed |
+| candidate (recall >= 0.98) | 202/204 ok | 115/117 ok | 110/111 ok | 109/114 no (cut 0.0119373) | 3 of 4 | 536/546 = 0.9817 | 424/433 = 0.9792 unconfirmed |
+| present (prec >= 0.99) | 72/72 ok | 239/262 no (cut 0.8839) | 98/98 ok | 112/112 ok | 3 of 4 | 521/544 = 0.9577 | 6151/6282 = 0.9791 unconfirmed |
+| absent (recall >= 0.98) | 434/445 no (cut 0.0173502) | not_run (proto cut) | 337/341 ok | 333/345 no (cut 0.0210419) | 1 of 4 | 1104/1131 = 0.9761 | not_run |
+
+The cut value of a confirmed fold is not recorded in the evidence or `cv_folds_router.parquet`. fit-3 side: calibrator fitted, test ECE concept 0.0184 [0.0180, 0.0191], keyword 0.0475 [0.0440, 0.0520]; cuts keyword 0.672419, candidate 0.00867972, present 0.605836.
+If the per-head ECE gate did not veto the others (the coupling noted in the RCA, option 3): keyword, candidate and present reach 3 of 4 folds, but only the candidate (0.9817) also passes the pooled count; keyword and present fail it; absent fails folds. Nothing is adopted under either scope today.
