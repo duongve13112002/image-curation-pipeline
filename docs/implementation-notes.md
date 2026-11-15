@@ -2,6 +2,10 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## T-QWEN8B pinned 8B embedding entries (server only)
+
+**PM decision D (user review pending):** two entries (`qwen3-vl-embedding-8b`, `-text`) and the four main-model switch keys live in the new `configs/curation.server.qwen8b.example.yaml`, which extends the production example; no dev profile extends it, so decision 232 holds by structure. Rejected: entries in the example itself (their `fit_from_bench` sentinels made every `score` load of a derived profile refuse, 17 tests failed), a dev override and a change of the sentinel scan. The registry lists the four shards and the index like any files (only ONNX entries are limited to one file); the loader reads the folder with `from_pretrained`, which follows the index. `output_dim` is checked only by the adapter at load (checkpoint width), not by the profile validator. The licence of the 8B was not re-read; `docs/run-guide.md` has the server steps.
+
 ## T-GITLEAKS accepted findings
 
 **PM decision pending user review:** permit only the seven reviewed historical false positives in the configured, SHA-256-pinned gitleaks ignore file. A second root ignore file, malformed or unreasoned fingerprints, or a changed pin refuse the window; real secrets are revoked and reported to the user, never accepted. See [N184](note/N184-gitleaks-8-30-1.md).
