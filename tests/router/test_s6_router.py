@@ -300,6 +300,17 @@ def test_s6_a_sentinel_profile_never_reaches_the_stage() -> None:
         RouterSettings.from_values(s6_values(**{"router.present_p_min": Sentinel("fit_from_gt")}))
 
 
+def test_s6_unfitted_cut_changes_hash_and_resume(store: Storage) -> None:
+    base = route(store, scenario(), s6_settings(**{"router.present_auto_accept": False}))
+    unfitted = route(
+        store,
+        scenario(),
+        s6_settings(**{"router.present_auto_accept": False, "router.present_p_min": Sentinel("fit_from_gt")}),
+    )
+    assert unfitted.stage_hash != base.stage_hash
+    assert {s.status for s in unfitted.shards} == {"done"}
+
+
 def test_s6_a_null_health_value_is_refused_not_guessed() -> None:
     table = pa.table({"concept_ordinal": pa.array([0, 1], pa.int32()), "healthy": pa.array([True, None])})
     with pytest.raises(RouterInputError, match="null `healthy`"):

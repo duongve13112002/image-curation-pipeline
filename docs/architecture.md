@@ -80,6 +80,8 @@ Decode once and reuse thumbnails (decode is the costliest CPU step). Hash, SSCD 
 
 Decision 210 disables present-head auto-accept in the example profiles through `router.present_auto_accept`. Such pairs enter the normal VLM queue as uncertain; if no usable answer is available within the call budget, they go to review. Candidate routing is unchanged.
 
+Decision 223 permits an unfitted present cut while auto-accept is off; S6 emits no present band and handles unfitted absent cuts conservatively as described in [S6](stages/S6-router.md).
+
 ## Outcomes
 
 Every occurrence ends with one outcome (`keep`, `no_match`, `review`, `reject`, `duplicate`, `non_image`, `invalid`), tags, flags and reason codes; the full enums and the outcome-to-`remove` table are in [contracts](../contracts/README.md#enums), the decision logic in [S8](stages/S8-policy.md). A tag is one keyword verbatim (decisions 68, 79); free-style rows have none.

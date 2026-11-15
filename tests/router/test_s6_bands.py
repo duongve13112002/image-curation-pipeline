@@ -8,11 +8,13 @@ from hypothesis import given
 from hypothesis import strategies as st
 from s6_helpers import s6_settings
 
+from curation.profile.sentinels import Sentinel
 from curation.router import ABSENT, PARTIAL, PRESENT, UNCERTAIN, Evidence, assign_band, priority
 from curation.router.bands import present_by_score
 
 S = s6_settings()
 HI, LO, COS = S.present_p_min, S.absent_p_max, S.absent_proto_cos_max
+assert HI is not None and LO is not None and COS is not None
 
 
 @pytest.mark.parametrize(
@@ -46,6 +48,7 @@ def test_s6_band_rule(n_keywords: int, p: float | None, cos: float | None, band:
 def test_s6_property_a_multi_keyword_concept_is_never_absent_and_absent_needs_both_signals(
     n: int, p: float | None, cos: float | None
 ) -> None:
+    assert HI is not None and LO is not None and COS is not None
     band = assign_band(S, Evidence(n, p, cos))
     if n > 1:
         assert band in (PRESENT, PARTIAL)
@@ -71,6 +74,7 @@ def test_present_auto_accept_off_routes_to_verifier(n_keywords: int) -> None:
 
 
 def test_s6_priority_peaks_in_the_middle_and_missing_evidence_is_first() -> None:
+    assert S.mid is not None
     assert priority(S, S.mid) == pytest.approx(1.0)
     assert priority(S, None) == 1.0
     assert priority(S, 0.0) == pytest.approx(1 - S.mid / max(S.mid, 1 - S.mid))
@@ -78,6 +82,20 @@ def test_s6_priority_peaks_in_the_middle_and_missing_evidence_is_first() -> None
     assert priority(S, 0.6) == pytest.approx(priority(S, 0.4))  # symmetric around the middle of THESE edges
     lopsided = s6_settings(**{"router.present_p_min": 0.95, "router.absent_p_max": 0.3})
     assert priority(lopsided, lopsided.mid) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("absent_key", [None, "router.absent_p_max", "router.absent_proto_cos_max"])
+def test_unfitted_present_bands_and_priority(absent_key: str | None) -> None:
+    overrides = {"router.present_auto_accept": False, "router.present_p_min": Sentinel("fit_from_gt")}
+    if absent_key is not None:
+        overrides[absent_key] = Sentinel("fit_from_gt")
+    s = s6_settings(**overrides)
+    assert assign_band(s, Evidence(2, 1.0, -1.0)) == PARTIAL
+    assert assign_band(s, Evidence(1, 1.0, -1.0)) == UNCERTAIN
+    assert assign_band(s, Evidence(1, 0.0, -1.0)) == (ABSENT if absent_key is None else UNCERTAIN)
+    assert assign_band(s, Evidence(1, 0.0, None)) == UNCERTAIN
+    assert priority(s, 0.8) > priority(s, 0.2)
+    assert priority(s, None) == 1.0
 
 
 @given(st.floats(0, 1))

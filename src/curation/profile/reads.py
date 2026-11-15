@@ -404,6 +404,14 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
             continue
         if mode == "fit" and leaf.name in FIT_SENTINELS:
             continue  # the `fit` mode produces these values
+        router = values.get("router", {})
+        if isinstance(router, Mapping) and router.get("present_auto_accept") is False:
+            present = router.get("present_p_min")
+            if isinstance(present, Sentinel) and present.name == "fit_from_gt" and leaf.name == "fit_from_gt":
+                if path == "router.present_p_min" and mode in ("route", "decide"):
+                    continue
+                if mode == "route" and path in ("router.absent_p_max", "router.absent_proto_cos_max"):
+                    continue
         if leaf.name in FIT_SENTINELS and all(mode in rule.tolerant_in for rule, _ in hit):
             continue
         stages = tuple(sorted({s for _, st in hit for s in st}))

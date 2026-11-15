@@ -37,14 +37,16 @@ def assign_band(s: RouterSettings, e: Evidence) -> str:
     signals, R-001) and never applies to a multi-keyword concept (the composite alone would lose an image that shows only
     some keywords, decisions 79 and 81): that one is `partial`. A missing signal is never `absent`."""
     p = e.p_own
-    if p is not None and p >= s.present_p_min:
+    if p is not None and s.present_p_min is not None and p >= s.present_p_min:
         return PRESENT if s.present_auto_accept else UNCERTAIN
     if e.n_keywords > 1:
         return PARTIAL
     if (
         p is not None
+        and s.absent_p_max is not None
         and p <= s.absent_p_max
         and e.proto_cos_own is not None
+        and s.absent_proto_cos_max is not None
         and e.proto_cos_own <= s.absent_proto_cos_max
     ):
         return ABSENT
@@ -54,10 +56,12 @@ def assign_band(s: RouterSettings, e: Evidence) -> str:
 def priority(s: RouterSettings, p_own: float | None) -> float:
     """VLM queue order, highest first: closeness of the composite probability to the middle of the cheap decision's two
     edges, scaled to [0, 1] by the farthest end of the probability range. A pair with no evidence is as uncertain as can
-    be, so it is first. Derived from profile values only."""
+    be, so it is first. If the midpoint is undefined, use the calibrated probability in descending order."""
     if p_own is None:
         return 1.0
     mid = s.mid
+    if mid is None:
+        return p_own
     return 1.0 - abs(p_own - mid) / max(mid, 1.0 - mid)
 
 
