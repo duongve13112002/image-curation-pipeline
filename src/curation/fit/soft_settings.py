@@ -72,6 +72,9 @@ class SoftSettings:
     actions: Mapping[str, str]  # precision flag -> action of its filter
     blur_signals: tuple[str, ...]
     families: Mapping[str, str]
+    # T-NSFWFIT2: the labels of the NSFW model that mean "safe" (`filters.nsfw.safe_labels`); None when the profile has
+    # no pair, then the safe-probability cut is not fitted and the view (so every stage hash) is unchanged
+    nsfw_safe_labels: tuple[str, ...] | None = None
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> SoftSettings:
@@ -126,6 +129,7 @@ class SoftSettings:
             isinstance(k, str) and isinstance(v, str) and v for k, v in families.items()
         ):
             raise _bad("ground_truth.silver.families", "must map model ids to non-empty family names")
+        safe_labels = _safe_labels(_block(filters, "filters", "nsfw"))
         return cls(
             recall_target=_number(
                 decision, "decision", "recall_target", lambda v: 0 < v <= 1, "a number in (0, 1]"
@@ -151,6 +155,7 @@ class SoftSettings:
             actions=actions,
             blur_signals=tuple(signals_raw),
             families=dict(families),
+            nsfw_safe_labels=safe_labels,
         )
 
     @classmethod
@@ -161,7 +166,7 @@ class SoftSettings:
 
     def view(self) -> dict[str, Any]:
         """Every value that changes a soft fit result (hashed into the stage hash of each fit shard)."""
-        return {
+        view: dict[str, Any] = {
             "recall_target": self.recall_target,
             "interval": [self.interval_method, self.confidence],
             "min_items_per_class": self.min_items_per_class,
@@ -173,10 +178,32 @@ class SoftSettings:
             "actions": dict(self.actions),
             "blur_signals": list(self.blur_signals),
         }
+        if self.nsfw_safe_labels is not None:  # only when set: a profile without the pair keeps its hash
+            view["nsfw_safe_labels"] = list(self.nsfw_safe_labels)
+        return view
 
     def rejects(self, flag: str) -> bool:
         """Whether the profile's action for this flag is `reject` (then the R-001 gold guard applies)."""
         return self.actions[flag] == REJECT
+
+
+def _safe_labels(nsfw: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """`filters.nsfw.safe_labels` when the profile has the pair (T-NSFWFIT2), else None. The pair is validated again here
+    because the fit reads a plain mapping: a list of distinct non-empty names, and its cut beside it."""
+    if "safe_labels" not in nsfw and "safe_probability_max" not in nsfw:
+        return None
+    if "safe_labels" not in nsfw or "safe_probability_max" not in nsfw:
+        missing = "safe_probability_max" if "safe_labels" in nsfw else "safe_labels"
+        raise _bad(f"filters.nsfw.{missing}", "is missing: safe_labels and safe_probability_max go together")
+    raw = nsfw["safe_labels"]
+    if (
+        not isinstance(raw, list | tuple)
+        or not raw
+        or len(set(raw)) != len(raw)
+        or any(not isinstance(x, str) or not x for x in raw)
+    ):
+        raise _bad("filters.nsfw.safe_labels", f"must be a non-empty list of distinct names, got {raw!r}")
+    return tuple(raw)
 
 
 def require_known(flag: str) -> str:

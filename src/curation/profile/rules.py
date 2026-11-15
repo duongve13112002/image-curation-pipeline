@@ -886,6 +886,26 @@ def _nudenet_cuts(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "nsfw_safe_pair",
+    "filters.nsfw.safe_labels and filters.nsfw.safe_probability_max are given together or not at all (a cut without "
+    "labels has nothing to sum, labels without a cut would be ignored)",
+)
+def _nsfw_safe_pair(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    block = g(v, "filters.nsfw")
+    if not isinstance(block, dict):
+        return
+    has_labels, has_cut = "safe_labels" in block, "safe_probability_max" in block
+    if has_labels != has_cut:
+        missing = "safe_probability_max" if has_labels else "safe_labels"
+        _err(
+            ctx,
+            "cross",
+            f"filters.nsfw.{missing}",
+            "is required together with its pair (safe_labels and safe_probability_max)",
+        )
+
+
+@rule(
     "onnx_block_matches_adapter",
     "models.<id>.onnx is required by the adapters onnx_detector and onnx_text_detector and refused by the others; an "
     "ONNX entry lists one file and precision fp32; an onnx_detector entry has resize squash or pad and null mean and "

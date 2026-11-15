@@ -94,6 +94,8 @@ _FILTER_THRESHOLDS = (
     "obvious_min",
     "level_map",
     "nudenet_cuts",  # T-008c
+    "safe_labels",  # T-NSFWFIT2
+    "safe_probability_max",  # T-NSFWFIT2
 )
 
 READ_RULES: tuple[ReadRule, ...] = (

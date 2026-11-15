@@ -209,6 +209,8 @@ def _filter(block: Mapping[str, Any], name: str) -> FilterSettings:
     thresholds: dict[str, Any] = {}
     for key, kind in kinds.items():
         thresholds[key] = _threshold(raw, f"{where}.{key}", key, kind)
+    if name == "nsfw":
+        thresholds.update(_safe_pair(raw, where))
     if name == "watermark":
         _require_rising(where, thresholds)
     actions: dict[str, str] = {}
@@ -255,6 +257,32 @@ def _filter(block: Mapping[str, Any], name: str) -> FilterSettings:
                 f"{where}.signal must be one of {', '.join(TEXT_HEAVY_SIGNALS)}, got {signal!r}"
             )
     return FilterSettings(name, enabled, thresholds, actions, signals, uncertain, both, signal)
+
+
+def _safe_pair(raw: Mapping[str, Any], where: str) -> dict[str, Any]:
+    """The optional pair of the NSFW filter (T-NSFWFIT2): the labels that mean "safe" and the cut on their summed
+    probability. Both or neither; neither adds no key, so the stage hash of a profile without the pair is unchanged.
+    The cut is `None` while a `fit_from_*` sentinel (listed by `unfitted()`)."""
+    has_labels, has_cut = "safe_labels" in raw, "safe_probability_max" in raw
+    if has_labels != has_cut:
+        missing = "safe_probability_max" if has_labels else "safe_labels"
+        raise FlagsConfigError(
+            f"{where}.{missing} is missing: safe_labels and safe_probability_max go together"
+        )
+    if not has_labels:
+        return {}
+    labels = _get(raw, where, "safe_labels")
+    if (
+        not isinstance(labels, list | tuple)
+        or not labels
+        or len(set(labels)) != len(labels)
+        or any(not isinstance(x, str) or not x for x in labels)
+    ):
+        raise FlagsConfigError(
+            f"{where}.safe_labels must be a non-empty list of distinct names, got {labels!r}"
+        )
+    cut = _threshold(raw, f"{where}.safe_probability_max", "safe_probability_max", "unit_above_0")
+    return {"safe_labels": tuple(labels), "safe_probability_max": cut}
 
 
 def _require_rising(where: str, cuts: Mapping[str, Any]) -> None:

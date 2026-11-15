@@ -85,14 +85,18 @@ def action() -> Enum:
 
 
 def _filter(
-    *, thresholds: dict[str, Spec] | None = None, actions: tuple[str, ...] = (), **extra: Spec
+    *,
+    thresholds: dict[str, Spec] | None = None,
+    actions: tuple[str, ...] = (),
+    optional: tuple[str, ...] = (),
+    **extra: Spec,
 ) -> Obj:
     fields: dict[str, Spec] = {"enabled": Bool()}
     fields.update(thresholds or {})
     fields.update(extra)
     if actions:
         fields["actions"] = Obj(fields={a: action() for a in actions})
-    return Obj(fields=fields)
+    return Obj(fields=fields, optional=frozenset(optional))
 
 
 def _backend() -> Obj:
@@ -847,6 +851,12 @@ def build_profile_spec() -> Obj:
                 ),
                 # T-008c: cut points of the two NudeNet level scores (S5 combines them with `level_map`, fitted by T-022)
                 nudenet_cuts=obj(suggestive=number(FG, min=0, max=1), explicit=number(FG, min=0, max=1)),
+                # T-NSFWFIT2: an optional pair. `safe_labels` names the labels of the NSFW model that mean "safe"; S5 sums
+                # their probabilities and promotes a `review` or `none` row to `nsfw_suggestive` when the sum is at or
+                # below `safe_probability_max` (a cut in (0, 1], fitted from ground truth). Absent = the cut is off
+                safe_labels=names(text()),
+                safe_probability_max=number(FG, min=0, max=1, min_open=True),
+                optional=("safe_labels", "safe_probability_max"),
                 actions=("nsfw_suggestive", "nsfw_explicit"),
                 uncertain=enum("flag", "review"),  # a doubtful level is never an automatic reject (R-001)
                 reject_requires_two_models=Bool(),
