@@ -186,7 +186,8 @@ def _role_sampling(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     for role_name, role in roles.items():
         if not isinstance(role, dict) or not isinstance(role.get("sampling"), dict):
             continue
-        backend = backends.get(role.get("backend"))
+        name = role.get("backend")  # a non-text name is another check's finding
+        backend = backends.get(name) if isinstance(name, str) else None
         allowed = backend.get("sampling_fields") if isinstance(backend, dict) else None
         if not isinstance(allowed, list):
             continue  # an unknown backend or a failed list is reported by its own check

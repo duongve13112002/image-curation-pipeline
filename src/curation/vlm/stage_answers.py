@@ -44,7 +44,7 @@ ANSWER_SCHEMA = pa.schema(
         pa.field("status", S, nullable=False),  # the client's status, or `failed`
         pa.field("reason", S),  # for `failed`: the fixed reason code
         # for a final provider rejection: the provider's own error text, scrubbed of the key and cut to
-        # `ERROR_TEXT_CHARS` (no header, no request body); null otherwise
+        # `ERROR_TEXT_CHARS` (it may echo request text; never a key or a header); null otherwise
         pa.field("reason_detail", S),
         pa.field("provider", S),
         pa.field("model_id", S),

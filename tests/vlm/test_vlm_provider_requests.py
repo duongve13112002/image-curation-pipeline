@@ -215,6 +215,17 @@ def test_the_profile_check_refuses_a_sampling_value_a_backend_does_not_take(root
     assert problems_of(root, data) == []
 
 
+@pytest.mark.parametrize("bad", [["cloud_claude"], {"name": "cloud_claude"}, 7])
+def test_the_profile_check_reports_a_non_text_role_backend_without_crashing(root: Path, bad: object) -> None:
+    """A role `backend` that is not text is a finding, never a `TypeError` out of the sampling rule (T-ANTHFIX F1)."""
+    from profile_helpers import problems_of, ready_data, text_of
+
+    data = copy.deepcopy(ready_data(root))
+    data["vlm"]["roles"]["scorer"]["backend"] = bad
+    text = text_of(problems_of(root, data))
+    assert "vlm.roles.scorer.backend" in text
+
+
 # ---- wire_schema ----------------------------------------------------------------------------------------------------------
 
 
