@@ -1,7 +1,7 @@
-"""Validated settings of stage S8 (docs/stages/S8-policy.md). Every value comes from the profile; a missing, mistyped,
-out-of-range or sentinel value is refused with its dotted key (AGENTS.md section 5). S8 runs in the `decide` mode, which
-needs fitted values, so a `fit_from_*` sentinel is refused here too (R-004): the VLM cut points come from the `fit` mode,
-never from this code. Nothing here imports torch."""
+"""Validated settings of stage S8 (docs/stages/S8-policy.md). Values come from the profile; missing, mistyped and
+out-of-range values are refused with their dotted key (AGENTS.md section 5). Fitted VLM cut points come from `fit` and
+their sentinels are refused (R-004). The router absent probability cut may remain `fit_from_gt`; it supplies no absent
+signal until fitted. Nothing here imports torch."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ class SourceMode:
 class DecisionSettings:
     vlm_present_p_min: float
     vlm_absent_p_max: float
-    router_absent_p_max: float  # the first signal of an `absent` own concept found by the VLM (second signal)
+    router_absent_p_max: float | None  # None means no fitted router signal for an own-concept rejection
     review_budget_fraction: float
     workers: int
     max_tags: int | None
@@ -58,6 +58,12 @@ class DecisionSettings:
             )
         run = _block(decision, "decision.run", name="run")
         router = _block(values, "router")
+        raw_router_absent = router.get("absent_p_max")
+        router_absent = (
+            None
+            if isinstance(raw_router_absent, Sentinel) and raw_router_absent.name == "fit_from_gt"
+            else _fraction(router, "router", "absent_p_max")
+        )
         concepts = _block(values, "concepts")
         max_tags = concepts.get("max_tags", _MISSING)
         if max_tags is _MISSING:
@@ -75,7 +81,7 @@ class DecisionSettings:
         return cls(
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
-            router_absent_p_max=_fraction(router, "router", "absent_p_max"),
+            router_absent_p_max=router_absent,
             review_budget_fraction=_fraction(decision, "decision", "review_budget_fraction"),
             workers=_int(run, "decision.run", "workers", 1),
             max_tags=None if max_tags is None else int(max_tags),

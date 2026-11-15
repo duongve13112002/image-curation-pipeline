@@ -132,8 +132,8 @@ def test_score_refuses_its_own_sentinel_and_names_the_key(
 @pytest.mark.parametrize(
     ("mode", "keys"),
     [
-        ("route", ["router.present_p_min", "router.calibrator.kind"]),
-        ("decide", ["filters.blur.threshold", "integrity.min_side_px"]),
+        ("route", ["router.calibrator.kind", "router.candidate_p_min"]),
+        ("decide", ["filters.blur.threshold", "integrity.min_side_px", "decision.vlm_absent_p_max"]),
         # its own keys (`RX`) and the S8 keys of `decide`, which `DecisionSettings` reads for it
         (
             "review-export",
@@ -150,6 +150,9 @@ def test_later_modes_refuse_the_smoke_profile_naming_their_sentinel_keys(
     assert code == 1 and calls.log == []
     for key in keys:
         assert key in err
+    if mode in ("route", "decide"):
+        for key in ("router.present_p_min", "router.absent_p_max", "router.absent_proto_cos_max"):
+            assert key not in err
 
 
 def test_a_mode_does_not_refuse_sentinels_of_keys_it_does_not_read(

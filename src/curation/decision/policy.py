@@ -167,7 +167,7 @@ class NoRelations:
 class Policy:
     vlm_present_p_min: float
     vlm_absent_p_max: float
-    router_absent_p_max: float
+    router_absent_p_max: float | None
     max_tags: int | None
     add_parent_tag: bool
     book: TagBook
@@ -284,7 +284,12 @@ def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, .
                 return PRESENT, ()
             # absent needs two independent signals: the VLM's confident no and the embedding score at or below the
             # router's absent cut (the second signal of the band `absent` was missing, so the band stayed uncertain)
-            if q <= p.vlm_absent_p_max and r.p_present is not None and r.p_present <= p.router_absent_p_max:
+            if (
+                q <= p.vlm_absent_p_max
+                and r.p_present is not None
+                and p.router_absent_p_max is not None
+                and r.p_present <= p.router_absent_p_max
+            ):
                 return ABSENT, ()
         return UNCERTAIN, ()
     if r.band == PARTIAL:

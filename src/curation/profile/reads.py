@@ -404,6 +404,12 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
             continue
         if mode == "fit" and leaf.name in FIT_SENTINELS:
             continue  # the `fit` mode produces these values
+        if (
+            mode == "decide"
+            and path in ("router.absent_p_max", "router.absent_proto_cos_max")
+            and leaf.name == "fit_from_gt"
+        ):
+            continue
         router = values.get("router", {})
         if isinstance(router, Mapping) and router.get("present_auto_accept") is False:
             present = router.get("present_p_min")

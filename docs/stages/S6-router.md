@@ -20,7 +20,7 @@
 
 **Compute.** CPU.
 
-When the priority midpoint is undefined because a probability cut is unfitted, priority is calibrated `p_present` descending; missing evidence retains priority 1.0. Numeric cuts keep the existing midpoint rule. The S6 hash records unfitted cuts, so a numeric-cut shard cannot resume under an unfitted cut. S8 still requires a fitted `router.absent_p_max`.
+When the priority midpoint is undefined because a probability cut is unfitted, priority is calibrated `p_present` descending; missing evidence retains priority 1.0. Numeric cuts keep the existing midpoint rule. The S6 hash records unfitted cuts, so a numeric-cut shard cannot resume under an unfitted cut. S8 also accepts an unfitted `router.absent_p_max`; see [S8](S8-policy.md).
 
 **Depends on.** S3, S4, S5. All thresholds, including `router.keyword_present_p_min`, are `fit_from_gt`.
 
