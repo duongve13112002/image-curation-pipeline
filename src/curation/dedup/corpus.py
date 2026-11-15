@@ -15,6 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from curation.decode import IndexStale, read_current_rows
+from curation.decode.digest import projected_digest
 from curation.gpu_pass.errors import GpuPassInputError, GpuPassStale
 from curation.gpu_pass.plan import STAGE as GPU_STAGE
 from curation.gpu_pass.plan import plan_jobs
@@ -85,6 +86,18 @@ class StorageInputs:
                 raise DedupInputError(f"source {source!r}: {exc}; run the earlier stage first") from exc
             put(source)
             for job in jobs:
+                decode = self.store.read_state("decode", job.shard_id)
+                if decode is None or decode.attempt_id != job.decode_attempt_id:
+                    raise DedupInputError(f"decode shard {job.shard_id} changed while planning")
+                put(
+                    projected_digest(
+                        self.store,
+                        decode,
+                        "features.parquet",
+                        ("content_id", "phash144", "thumb_shard", "thumb_offset"),
+                    )
+                )
+                put(projected_digest(self.store, decode, "files.parquet", ("content_id", "relative_path")))
                 state = self.store.read_state(GPU_STAGE, job.shard_id)
                 if state is None:
                     raise DedupInputError(f"source {source!r}: shard {job.shard_id} has no GPU-pass state")

@@ -5,6 +5,7 @@ plain numpy, so the tests check the stage against arithmetic, not against itself
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,7 @@ from curation.concepts.compute import score_shard
 from curation.concepts.errors import ConceptsError, ConceptsInputError
 from curation.concepts.inputs import file_key, plan_s2, read_embeddings, read_files_rows
 from curation.concepts.loader import load_text
-from curation.concepts.plan import stage_hash, text_shard_id
+from curation.concepts.plan import scores_digest, stage_hash, text_shard_id
 from curation.concepts.queries import keyword_text, text_hash
 from curation.concepts.settings import ConceptsSettings
 from curation.concepts.tables import (
@@ -60,7 +61,7 @@ from curation.concepts.tables import (
 from curation.decode import DecodeSettings
 from curation.gpu_pass import GpuPassSettings
 from gp_doubles import FaultPlan
-from gp_helpers import FixedProbe, gp_values
+from gp_helpers import FixedProbe, gp_values, rewrite_decode_column
 from stage_helpers import open_store, profile_values, run_inline, write_tree
 
 
@@ -83,6 +84,35 @@ def run(p: Project, **overrides: Any) -> Any:
         launcher=launcher if launcher is not None else ThreadLauncher(),
         probe=idle_probe(),
         sleep=lambda s: None,
+    )
+
+
+def test_changed_decode_folder_invalidates_scores_without_s2_recompute(proj: Project) -> None:
+    from curation.gpu_pass import check_current
+
+    run(proj)
+    rewrite_decode_column(proj.store, "files.parquet", "folder", lambda _: "dogs")
+    check_current(proj.store, proj.gpu, "main")
+    report = run(proj)
+    assert STAGE_SCORES in report.sources["main"].ran
+
+
+def test_score_digest_binds_decode_rows_even_when_other_inputs_match(proj: Project) -> None:
+    ref = plan_s2(proj.store, proj.settings(), "main")[0]
+    other = dataclasses.replace(ref, files_digest="sha256:other")
+    assert scores_digest(ref, "concept-attempt", ["stats-attempt"]) != scores_digest(
+        other, "concept-attempt", ["stats-attempt"]
+    )
+
+
+def test_score_digest_default_pin() -> None:
+    from curation.concepts.inputs import ShardRef
+    from curation.gpu_pass.plan import ShardJob
+
+    job = ShardJob("source", 0, "shard", "decode-attempt", "decode-input", "gpu-input")
+    ref = ShardRef(job, "gpu-attempt", "files")
+    assert scores_digest(ref, "concepts", ["stats"]) == (
+        "sha256:c6867fc7ec039625aa312db84b93aad8f6f67f4d1cb174a906a1c9c21acdb552"
     )
 
 

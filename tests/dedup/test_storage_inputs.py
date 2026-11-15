@@ -7,7 +7,9 @@ here uses a GPU, spawn or a 3.12-only call."""
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -18,8 +20,16 @@ from curation.gpu_pass import GpuPassSettings
 from curation.storage import Storage
 from dd_helpers import committed, dd_values, fresh_store, settings_of
 from gp_doubles import FaultPlan
-from gp_helpers import gp_values, run_pass
+from gp_helpers import gp_values, rewrite_decode_column, run_pass
 from stage_helpers import jpeg, profile_values, run_inline, write_tree
+
+
+def test_pairs_input_digest_default_pin() -> None:
+    from curation.dedup.run import digest_of
+
+    assert digest_of("dedup_pairs.input.v1", "center", 0, 64, 100) == (
+        "sha256:007487e236e916f3a7bcc64d8377b993e35b49e506d642eec4f51da11c788742"
+    )
 
 
 def prepared(root: Path) -> tuple[Storage, GpuPassSettings]:
@@ -34,6 +44,26 @@ def prepared(root: Path) -> tuple[Storage, GpuPassSettings]:
     log.mkdir()
     run_pass(store, gpu, FaultPlan(str(log)))
     return store, gpu
+
+
+@pytest.mark.parametrize(
+    ("filename", "column", "change"),
+    [
+        ("features.parquet", "phash144", lambda value: bytes([value[0] ^ 1]) + value[1:]),
+        ("files.parquet", "relative_path", lambda value: value + ".changed"),
+    ],
+)
+def test_decode_columns_invalidate_center_without_s2_recompute(
+    root: Path, filename: str, column: str, change: Callable[[Any], Any]
+) -> None:
+    store, gpu = prepared(root)
+    settings = settings_of(root)
+    assert run_dedup(store, settings).phases[0].status == "done"
+    rewrite_decode_column(store, filename, column, change)
+    from curation.gpu_pass import check_current
+
+    check_current(store, gpu, "main")
+    assert run_dedup(store, settings).phases[0].status == "done"
 
 
 def test_the_stage_reads_the_decode_and_gpu_pass_tables_and_counts_the_occurrences(root: Path) -> None:

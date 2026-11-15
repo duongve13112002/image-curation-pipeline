@@ -1,5 +1,7 @@
 # S4 Global duplicate clusters
 
+The center input digest binds the ordered decode content IDs, phashes, thumbnail locations and occurrence paths independently of the S2 digest. A changed phash or path therefore invalidates the center even if S2 resumes.
+
 **Purpose.** Group copies and near-copies across all sources and folders, both input modes, so decisions run per cluster. The code is `src/curation/dedup/` (T-011); R-001, R-003, R-005, R-030 to R-032, R-037.
 
 **Input and output.** Per distinct `content_id` of `features` (first-seen order across sources, one node each): `phash144` and the SSCD descriptor of S2b (L2-normalised raw, fp16). Output tables, all Parquet ([contracts](../../contracts/README.md#s4-tables)): `nodes`, `centering`, `pairs` (the A7 audit export), `recall`, `dup_edges`, `clusters`. Every occurrence of one `content_id` belongs to one node, so an exact duplicate is `clusters.n_occurrences > 1`, never an edge (decision of T-011: no `exact` rows in `dup_edges`).

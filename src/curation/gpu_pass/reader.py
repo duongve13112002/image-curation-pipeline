@@ -1,7 +1,7 @@
 """Read the committed GPU-pass tables of a source, refusing anything that is not the current result.
 
 A reader asks for one source and gets, per current decode shard in listing order, the table of one file. Every shard
-must be committed under THIS stage hash and the thumbnails' current decode attempt; a missing shard or a shard written
+must be committed under THIS stage hash and the current thumbnail content digest; a missing shard or a shard written
 under other model revisions raises `GpuPassStale`, so a run interrupted between two model revisions is never mixed.
 
 The check reads the state file itself and does not use `Storage.resume_check`: that call also answers "not done" when
