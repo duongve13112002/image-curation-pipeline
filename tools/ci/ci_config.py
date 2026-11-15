@@ -32,8 +32,8 @@ class CiConfig:
     gh_command: tuple[str, ...]
     git_command: tuple[str, ...]
     git_remote: str
-    gitleaks_ignore_path: Path
-    gitleaks_ignore_sha256: str
+    gitleaks_ignore_path: Path | None
+    gitleaks_ignore_sha256: str | None
     gitleaks_pins: dict[str, tuple[Path, str, str] | None]
     workflow_file: str
     ref: str | None
@@ -167,14 +167,15 @@ FIELDS = (
 )
 
 
-def parse(data: Any, root: Path) -> CiConfig:
+def parse(data: Any, root: Path, *, validate_scan: bool = True) -> CiConfig:
     """Validate a decoded JSON object against the schema; raise ConfigError on the first problem."""
     if not isinstance(data, dict):
         raise ConfigError("configuration: expected a JSON object")
     unknown = sorted(set(data) - set(FIELDS) - {COMMENT_KEY})
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)}")
-    missing = [key for key in FIELDS if key not in data]
+    scan_keys = {"gitleaks_pins", "gitleaks_ignore_path", "gitleaks_ignore_sha256"}
+    missing = [key for key in FIELDS if key not in data and (validate_scan or key not in scan_keys)]
     if missing:
         raise ConfigError(f"missing key(s): {', '.join(missing)}")
     version = data["schema_version"]
@@ -184,29 +185,32 @@ def parse(data: Any, root: Path) -> CiConfig:
     if ref is not None:
         ref = _name(ref, "ref")
     forbidden = forbidden_paths(data["forbidden_tracked_paths"], root)
-    ignore_path = contained_path(data["gitleaks_ignore_path"], "gitleaks_ignore_path", root)
-    ignore_digest = data["gitleaks_ignore_sha256"]
-    if not isinstance(ignore_digest, str) or len(ignore_digest) != 64 or any(
-        c not in "0123456789abcdef" for c in ignore_digest
-    ):
-        raise ConfigError("gitleaks_ignore_sha256: expected lowercase SHA-256")
-    raw_pins = data["gitleaks_pins"]
-    if not isinstance(raw_pins, dict) or set(raw_pins) != {"win32", "linux"}:
-        raise ConfigError("gitleaks_pins: expected win32 and linux")
     pins: dict[str, tuple[Path, str, str] | None] = {}
-    for platform, pin in raw_pins.items():
-        if pin == "pin_required":
-            pins[platform] = None
-            continue
-        if not isinstance(pin, dict) or set(pin) != {"path", "version", "sha256"}:
-            raise ConfigError(f"gitleaks_pins.{platform}: expected path, version and sha256")
-        digest = pin["sha256"]
-        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise ConfigError(f"gitleaks_pins.{platform}.sha256: expected lowercase SHA-256")
-        pins[platform] = (
-            contained_path(pin["path"], f"gitleaks_pins.{platform}.path", root),
-            _name(pin["version"], f"gitleaks_pins.{platform}.version"), digest,
-        )
+    ignore_path = None
+    ignore_digest = None
+    if validate_scan:
+        ignore_path = contained_path(data["gitleaks_ignore_path"], "gitleaks_ignore_path", root)
+        ignore_digest = data["gitleaks_ignore_sha256"]
+        if not isinstance(ignore_digest, str) or len(ignore_digest) != 64 or any(
+            c not in "0123456789abcdef" for c in ignore_digest
+        ):
+            raise ConfigError("gitleaks_ignore_sha256: expected lowercase SHA-256")
+        raw_pins = data["gitleaks_pins"]
+        if not isinstance(raw_pins, dict) or set(raw_pins) != {"win32", "linux"}:
+            raise ConfigError("gitleaks_pins: expected win32 and linux")
+        for platform, pin in raw_pins.items():
+            if pin == "pin_required":
+                pins[platform] = None
+                continue
+            if not isinstance(pin, dict) or set(pin) != {"path", "version", "sha256"}:
+                raise ConfigError(f"gitleaks_pins.{platform}: expected path, version and sha256")
+            digest = pin["sha256"]
+            if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ConfigError(f"gitleaks_pins.{platform}.sha256: expected lowercase SHA-256")
+            pins[platform] = (
+                contained_path(pin["path"], f"gitleaks_pins.{platform}.path", root),
+                _name(pin["version"], f"gitleaks_pins.{platform}.version"), digest,
+            )
     workflow_file = _name(data["workflow_file"], "workflow_file")
     if "/" in workflow_file or "\\" in workflow_file:
         raise ConfigError("workflow_file: expected a file name in .github/workflows, not a path")
@@ -263,14 +267,14 @@ def parse(data: Any, root: Path) -> CiConfig:
     )
 
 
-def load(path: Path, root: Path) -> CiConfig:
+def load(path: Path, root: Path, *, validate_scan: bool = True) -> CiConfig:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except OSError as exc:
         raise ConfigError(f"cannot read {path.name}: {exc.strerror or exc}") from exc
     except ValueError as exc:
         raise ConfigError(f"{path.name} is not valid JSON: {exc}") from exc
-    return parse(data, root)
+    return parse(data, root, validate_scan=validate_scan)
 
 
 def integration_branch(root: Path) -> str:

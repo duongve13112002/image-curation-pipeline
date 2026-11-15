@@ -39,6 +39,10 @@ def scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     def git(*args):
         calls.append(args)
+        if args[:2] == ("rev-parse", "--is-shallow-repository"):
+            return state.get("shallow", "false")
+        if args[:2] == ("rev-parse", "--git-path"):
+            return str(tool.root / "grafts")
         if args[0] == "ls-remote":
             return state["refs"]
         if state.get("missing"):
@@ -62,10 +66,11 @@ def test_pass_scans_remote_and_strips_configuration(scan):
     tool.env.update(GITLEAKS_CONFIG="bad", GITLEAKS_CONFIG_TOML="bad")
     tool.cfg = replace(tool.cfg, git_remote="another-remote", command_timeout_seconds=7)
     tool.scan_secrets()
-    assert calls[1] == ("ls-remote", "--heads", "--tags", "another-remote")
+    assert ("ls-remote", "--heads", "--tags", "another-remote") in calls
     argv, env, timeout = calls[-1]
     assert timeout == 7
     assert "GITLEAKS_CONFIG" not in env and "GITLEAKS_CONFIG_TOML" not in env
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
     assert argv[argv.index("--log-opts") + 1] == "a" * 40
     assert argv[argv.index("--gitleaks-ignore-path") + 1] == str(tool.root / "different.ignore")
     assert {"--redact", "--no-banner", "--ignore-gitleaks-allow"} <= set(argv)
@@ -137,6 +142,49 @@ def test_public_opening_is_refused_before_state_write(scan, monkeypatch):
     monkeypatch.setattr(tool, "write_state", lambda state: pytest.fail("state written before scan"))
     with pytest.raises(gh_ci.Refused, match="scan failed"):
         tool.run("main")
+
+
+def test_dry_run_scans_before_plan(scan, monkeypatch):
+    tool, _, _, _, _ = scan
+    tool.dry_run = True
+    monkeypatch.setattr(tool, "preflight", lambda ref: ("owner/repo", "head", "private"))
+    monkeypatch.setattr(tool, "scan_secrets", lambda: (_ for _ in ()).throw(gh_ci.Refused("scan failed")))
+    with pytest.raises(gh_ci.Refused, match="scan failed"):
+        tool.run("main")
+
+
+def test_tags_are_scanned_and_objects_peeled(scan):
+    tool, state, calls, _, _ = scan
+    state["refs"] = "b" * 40 + "\trefs/tags/release\n"
+    tool.scan_secrets()
+    assert ("cat-file", "-e", "b" * 40 + "^{commit}") in calls
+    argv, _, _ = calls[-1]
+    assert argv[argv.index("--log-opts") + 1] == "b" * 40
+
+
+@pytest.mark.parametrize("value", ["true", "unexpected", ""])
+def test_shallow_or_unknown_history_is_refused(scan, value):
+    tool, state, _, _, _ = scan
+    state["shallow"] = value
+    with pytest.raises(gh_ci.Refused, match="history"):
+        tool.scan_secrets()
+
+
+def test_grafts_refused(scan):
+    tool, _, _, _, _ = scan
+    (tool.root / "grafts").touch()
+    with pytest.raises(gh_ci.Refused, match="grafts"):
+        tool.scan_secrets()
+
+
+def test_git_history_environment_is_sanitized(scan, monkeypatch):
+    tool, _, _, _, _ = scan
+    for key in ("GIT_DIR", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"):
+        monkeypatch.setenv(key, "untrusted")
+    monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "0")
+    fresh = gh_ci.Tool(tool.cfg, tool.root)
+    assert fresh.env["GIT_NO_REPLACE_OBJECTS"] == "1"
+    assert all(key not in fresh.env for key in ("GIT_DIR", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"))
 
 
 @pytest.mark.parametrize("case", ["missing", "root", "mismatch", "malformed", "no_reason", "empty_reason"])

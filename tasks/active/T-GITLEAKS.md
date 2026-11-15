@@ -55,6 +55,14 @@ Per-platform binary path, version and SHA-256 belong in `tools/ci/ci_config.json
 
 ## Steps
 
+- QA fix round 1: refuse shallow or grafted history, disable replace objects, test dry-run scanning, tag coverage and commit peeling, and decouple private recovery from scanner configuration. Residual risks: non-head/tag refs and local hash-then-exec swaps.
+- Configuration impact: existing `gitleaks_pins`, `gitleaks_ignore_path` and `gitleaks_ignore_sha256` remain strictly validated for `run`; recovery and status must not depend on these scan-only values. No new deployment settings.
+- Round 1 implementation: shallow or unknown repositories and graft files refuse the scan; replace objects and Git history redirection environment variables are disabled. Recovery and status skip scan-only configuration validation. Focused checks: 163 passed; Ruff check `All checks passed!`; Ruff format `563 files already formatted`.
+- Final CI check: `<venv python> -B tools/agent-workflow/test_slot.py -- <venv python> -m pytest -q -x -n 2 tools/ci/tests --basetemp=.tmp/tgitleaks-r1/final2` -> 285 passed. An earlier attempt failed Git ownership checking because sanitization removed the sandbox's `safe.directory` configuration; the final change preserves Git configuration and removes only history redirection variables.
+- Reviewer mutants killed on scratch copies through `test_slot.py`: skip scan for dry-run (`test_dry_run_scans_before_plan`); refuse tag refs; drop `^{commit}` (`test_tags_are_scanned_and_objects_peeled`). Each exited 1 with one failing test.
+- Residual risks (PM): GitHub refs outside heads and tags, including `refs/pull`, are unscanned and the PM states they carry no local commits of ours; a local attacker able to swap `.tmp/tools` between hashing and execution already owns the machine.
+- Cleanup: mutant copies and bases removed; purge refused four test scratch trees because they contain protected `pm-state` fixtures. PM cleanup remains.
+
 ### Step 0: accepted findings (R-008, R-031)
 
 - **Unknowns and failure modes:** A missing, outside-root or unreadable configured file, malformed fingerprint, absent adjacent reason or second root ignore file must refuse the scan. Colons in paths and empty comments require careful parsing; suppressions must not widen beyond the exact PM-reviewed fingerprints. A remaining finding must still refuse public opening; recovery must remain independent.
@@ -119,17 +127,61 @@ Ruff: `python -m ruff check src tests tools` -> `All checks passed!`; `python -m
 | Accepted-findings file path | `gitleaks_ignore_path` | Required root-contained path; missing/unreadable file refused at scan | `tools/ci/ci_config.json` | `test_pass_scans_remote_and_strips_configuration` uses `different.ignore`; `test_accepted_findings_configuration_refuses_bad_values` and `test_accepted_findings_refusals[missing]` | configurable |
 | Accepted-findings SHA-256 | `gitleaks_ignore_sha256` | Required 64 lowercase hex; compared to file bytes | `tools/ci/ci_config.json` | `test_pass_scans_remote_and_strips_configuration` uses a test-derived non-default pin; `test_accepted_findings_refusals[mismatch]` and `test_accepted_findings_configuration_refuses_bad_values` | configurable |
 | Fingerprint and reason syntax; root ignore refusal | Gitleaks fingerprint protocol and PM decision | Strict commit, file, rule and positive line; immediate nonempty reason; root ignore refused | `tools/ci/gitleaks/.gitleaksignore` | `test_accepted_findings_refusals`, `test_fingerprint_line_must_be_positive` | protocol-bound / safety-bound |
+| History integrity and Git environment | Git protocol and safety behavior, no deployment setting | Shallow/unknown and graft files refused; replacement objects disabled; history-redirection environment stripped | CI tool | `test_shallow_or_unknown_history_is_refused`, `test_grafts_refused`, `test_git_history_environment_is_sanitized`, `test_tags_are_scanned_and_objects_peeled` | safety-bound / protocol-bound |
+| Scanner config on recovery | `gitleaks_pins`, `gitleaks_ignore_path`, `gitleaks_ignore_sha256` | Strict for run; ignored for recovery/status | CI configuration | `test_private_recovery_ignores_invalid_scan_config` proves each invalid key permits recovery and refuses run | configurable |
 
 ## Handoff
 
-- **Current status:** TESTING complete for accepted findings; PM live scan, review and protected scratch cleanup remain.
-- **What was already done:** Seven reviewed fingerprints, configurable path and SHA-256, strict validation, documentation, 274 CI tests and two new killed mutants.
-- **What the next agent must do:** PM reviews the decision, runs the canonical scan and sandbox-limited tests, and handles protected scratch.
+- **Current status:** QA round 1 fixes complete; PM review and protected scratch cleanup remain.
+- **What was already done:** History integrity checks, independent recovery, three reviewer mutants killed, CI suite 285 passed and Ruff clean.
+- **What the next agent must do:** Review the delta, run the canonical scan if needed and handle protected scratch.
 - **What must not be repeated:** Do not retry the denied Git command, perform a real scan or change visibility.
 
 ## Worker completion
 
-- [x] Changes: Added seven PM-reviewed accepted findings, configurable path and pin, validation and documentation.
-- [x] Checks: CI 274 passed; two new mutants killed; Ruff clean; real scan not_run.
-- [x] Cleanup: Mutant and focused scratch removed; suite scratch refused due to protected `pm-state`; PM research retained.
-- [x] Remaining: PM real scan, sandbox-limited tests, review and protected scratch cleanup; Linux pin_required.
+- [x] Changes: QA fixes for shallow history, grafts, replace refs, environment and recovery; residual risks documented.
+- [x] Checks: CI 285 passed; three reviewer mutants killed; Ruff clean; real scan not_run.
+- [x] Cleanup: Mutant scratch removed; four test scratch trees refused due to protected `pm-state`; PM research retained.
+- [x] Remaining: PM delta review, canonical scan if needed and protected scratch cleanup; Linux pin_required.
+
+## Review 2
+
+**Step 0 (read-only, reviewer 2; R-008, R-031):** unknowns: real-binary behaviour of tags, `--log-opts`, suppression sources; plan: read diff, probe the pinned binary on scratch repos with a local bare remote (no network), 3 mutants, run `tools/ci/tests` and the purge tests. No question needed.
+
+**Verdict: FAIL** (one proven P2; the rest are P3 notes).
+
+### Findings
+
+1. **P2 (fail-open) `tools/ci/gh_ci.py:510-520`: a shallow local checkout scans clean.** `cat-file -e <oid>^{commit}` passes for the shallow tip, and `gitleaks git --log-opts <sha>` stops at the shallow boundary, so history before it is never scanned.
+   - Reproduction: probe `.tmp/rv2/shallow.py`. Commit 1 holds `AKIAIOSFODNN7ABCDEFG`, commit 2 removes it, commit 3 is clean. Push to a local bare remote, then `git clone --depth 1`. Copy the pinned binary and ignore file into the clone and call `Tool.scan_secrets()`. Observed: returns clean (`git rev-parse --is-shallow-repository` prints `true`). Expected: `Refused`, because the scan is documented to cover every remote head and tag.
+   - The current checkout is not shallow (`false`), so the defect is latent.
+   - Minimal fix: before the scan, refuse unless `self.git("rev-parse", "--is-shallow-repository").strip() == "false"` ("fetch full history first"). Add a test with a fake git returning `true`.
+2. **P3 (test gaps; mutants survived on scratch copies, `test_gitleaks.py` + `test_gh_ci.py`, 90 passed each time):**
+   - M1: scan moved after the dry-run return. No test pins "dry-run also scans".
+   - M2: `refs/tags/` refused in the ref check. No test feeds a tag ref, although tags are the point of the change. The real-binary probe handles the tag correctly.
+   - M3: `^{commit}` dropped from `cat-file`.
+   - Add tests for all three.
+3. **P3 (recovery coupling, pre-existing pattern):** `main` loads the whole config before dispatch (`gh_ci.py:991`). A malformed new gitleaks key (exact `win32`/`linux` set, ignore SHA) therefore also refuses `ensure-private`. Scan logic itself is never reached by recovery (`test_private_recovery_never_calls_scanner`).
+
+### Probed and clean (real gitleaks 8.30.1, SHA matches the pin)
+
+- Annotated tag whose commit is only reachable from the tag: found, report removed, no `gitleaks-*` directory left.
+- Clean scan writes `[]`, exit 0.
+- Root `.gitleaks.toml` is refused.
+- Inline `gitleaks:allow` is ignored through `--ignore-gitleaks-allow`.
+- Findings expose only `File`, `Commit` and `RuleID`. The `Secret` and `Match` fields are `REDACTED` in the report.
+- Only `GITLEAKS_CONFIG` and `GITLEAKS_CONFIG_TOML` exist in the binary strings, and both are stripped.
+- Ordering: scan runs after `preflight` and before `write_state` and `set_visibility`; `Refused` propagates and nothing is swallowed.
+- `.tmp/tools` purge pair matches only a `tools` directory whose parent is named `.tmp`; the new test passes.
+- Tests: `tools/ci/tests` 275 passed; `test_purge_tmp.py` 180 passed. Running both paths in one pytest command gives 7 collection ImportErrors; each run alone passes (invocation artefact, not a defect).
+
+### Noticed, not done
+
+- Hash-then-exec and ignore-file read-then-use TOCTOU exist (local-actor threat, inherent).
+- Remote refs outside heads and tags (`refs/pull/*`, notes) are not scanned.
+- The built-in default allowlist skips paths such as `*.svg` and `gitleaks.toml`.
+- `.git/info/grafts` and `refs/replace` can hide history.
+
+### Cleanup
+
+Scratch `.tmp/rv2/` (probe scripts, scratch repos holding a dummy AKIA example key, and a copy of the pinned binary) remains. `purge_tmp.py purge-children` refused (`PermissionError` listing `.tmp/tgitleaks-ci`, not mine). It was not retried. PM purges `.tmp/rv2`.

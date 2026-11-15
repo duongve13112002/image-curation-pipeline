@@ -149,7 +149,13 @@ class Tool:
         self.root = root
         self.dry_run = dry_run
         self.log_stream = log if log is not None else sys.stderr
-        self.env = {**os.environ, **GH_ENV}
+        self.env = {**os.environ, **GH_ENV, "GIT_NO_REPLACE_OBJECTS": "1"}
+        for key in tuple(self.env):
+            if key in {
+                "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE", "GIT_DIR", "GIT_WORK_TREE",
+                "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+            }:
+                self.env.pop(key, None)
         self.head_mismatch = False
         self.status_unknown = False
         self.interrupted = False
@@ -476,6 +482,8 @@ class Tool:
             raise Refused("repository gitleaks configuration is not permitted")
         if os.path.lexists(self.root / ".gitleaksignore"):
             raise Refused("repository root .gitleaksignore is not permitted")
+        if self.cfg.gitleaks_ignore_path is None or self.cfg.gitleaks_ignore_sha256 is None:
+            raise Refused("gitleaks scan configuration is missing")
         try:
             ignore_bytes = self.cfg.gitleaks_ignore_path.read_bytes()
             if hashlib.sha256(ignore_bytes).hexdigest() != self.cfg.gitleaks_ignore_sha256:
@@ -507,6 +515,18 @@ class Tool:
         if result.returncode or result.stdout.strip() != version:
             raise Refused("gitleaks version differs or cannot be checked")
         try:
+            if self.git("rev-parse", "--is-shallow-repository").strip() != "false":
+                raise Refused("shallow or unknown repository history; fetch full history first")
+            graft_name = self.git("rev-parse", "--git-path", "info/grafts").strip()
+            if not graft_name or "\n" in graft_name or "\r" in graft_name:
+                raise Refused("cannot determine git grafts path")
+            graft_path = self.root / graft_name
+            try:
+                os.lstat(graft_path)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Refused("git grafts file exists; complete history cannot be verified")
             lines = self.git("ls-remote", "--heads", "--tags", self.cfg.git_remote).splitlines()
             objects = set()
             for line in lines:
@@ -519,7 +539,7 @@ class Tool:
                 objects.add(oid)
             if not objects:
                 raise ValueError("no refs")
-        except (CommandError, ValueError) as exc:
+        except (CommandError, ValueError, OSError) as exc:
             raise Refused("cannot inspect remote refs; fetch the remote first") from exc
         try:
             tmp = ci_config.contained_path(".tmp", "gitleaks report directory", self.root)
@@ -988,8 +1008,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
-        cfg = ci_config.load(args.config, root)
-        ref = cfg.ref or ci_config.integration_branch(root)
+        cfg = ci_config.load(args.config, root, validate_scan=args.command == "run")
+        ref = (cfg.ref or ci_config.integration_branch(root)) if args.command == "run" else ""
     except ci_config.ConfigError as exc:
         print(f"[gh_ci] configuration refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED

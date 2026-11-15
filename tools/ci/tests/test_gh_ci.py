@@ -33,6 +33,14 @@ def cancelled_ids(env: Env) -> list[str]:
     return [c[2] for c in env.gh_calls() if c[:2] == ["run", "cancel"]]
 
 
+@pytest.mark.parametrize("key", ["gitleaks_pins", "gitleaks_ignore_path", "gitleaks_ignore_sha256"])
+def test_private_recovery_ignores_invalid_scan_config(make_env: Make, key: str) -> None:
+    env = make_env({"visibility": "public"}, **{key: None})
+    assert run(env, command="ensure-private") == gh_ci.EXIT_OK
+    assert env.edits() == ["private"]
+    assert run(env) == gh_ci.EXIT_REFUSED
+
+
 @pytest.mark.parametrize(
     ("scenario", "expected"),
     [

@@ -210,6 +210,12 @@ def git(args: list[str], scenario: dict) -> int:
     if args[:2] == ["rev-parse", "HEAD"]:
         print(scenario["head_sha"])
         return 0
+    if args[:2] == ["rev-parse", "--is-shallow-repository"]:
+        print(scenario.get("shallow", "false"))
+        return 0
+    if args[:3] == ["rev-parse", "--git-path", "info/grafts"]:
+        print(scenario.get("grafts_path", ".git/info/grafts"))
+        return 0
     if args[:1] == ["ls-remote"]:
         sha = scenario.get("remote_sha")
         if sha:

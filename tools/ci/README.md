@@ -14,6 +14,8 @@ GitHub Actions CI ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)) r
 
 Before public opening, `run` checks the configured platform gitleaks binary's path, SHA-256 and version, enumerates remote heads and tags, requires their objects locally, and scans their reachable history with built-in rules. Missing pins or objects, scan failures, malformed reports and findings refuse the window. Findings identify only file, commit and rule; temporary reports are removed. Windows is pinned to 8.30.1; Linux remains `pin_required`. `ensure-private` never requires a scan. See [N184](../../docs/note/N184-gitleaks-8-30-1.md).
 
+The scan refuses shallow or grafted history, disables Git replacement objects and removes environment overrides that redirect Git history. Scanner-only settings are validated for `run`; private recovery does not depend on them.
+
 The configured `gitleaks_ignore_path` contains only reviewed exact fingerprints, each immediately preceded by a reason comment, and `gitleaks_ignore_sha256` pins its bytes. To add an entry, the PM reviews the finding at its commit, adds its fingerprint and reason, updates the SHA-256 pin and commits the change. A real secret must never be accepted: revoke it and tell the user. The tool refuses a root `.gitleaksignore`, invalid entries, missing reasons, a missing file or a changed hash.
 
 ```
@@ -45,6 +47,8 @@ The SessionStart hook `tools/agent-workflow/hooks/ci_visibility.py` warns when t
 - **To private:** forks made while public **stay public** and are detached, so the return to private does not undo a fork; stars and watchers are erased; code scanning becomes unavailable without Code Security; a GitHub Pages site is unpublished on GitHub Free.
 
 ## Residual risks (accepted, not mitigated by code)
+
+- Remote refs outside heads and tags (such as GitHub `refs/pull`, which the PM states contain no local commits of ours) are unscanned; a local attacker able to swap `.tmp/tools` between hashing and execution already controls the machine.
 
 - **Forks and copies made during the window** stay outside the owner's control. Forking can be turned off only for private repositories owned by an organization (documented, [N100](../../docs/note/N100-repository-visibility-consequences.md)); no documented setting stops forks of this user-owned public repository.
 - **Kill, power loss or network outage during a window:** no watchdog daemon or scheduled task exists (no detached or system-level process is allowed). Recovery is the state file, the SessionStart warning and `ensure-private`, which works at once after a crash (the dead holder's lock is recognised by PID and creation time; no PID probe by signal, since `os.kill` terminates on Windows).
