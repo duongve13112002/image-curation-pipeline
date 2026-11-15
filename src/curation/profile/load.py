@@ -20,6 +20,7 @@ from .model import PROFILE_SPEC
 from .paths import schema_dir
 from .problems import Ctx, Problem, ProfileError
 from .rules import run_rules
+from .spec import INVALID
 from .yamlio import Entry, MapNode, Mark, Node, Scalar, YamlProblem, parse_yaml
 
 # protocol-bound: contracts/README.md#profile-contract (overlays may override only these blocks).
@@ -158,6 +159,32 @@ def _split_parent(
     return MapNode(entries, node.mark), parent_key, parent_text
 
 
+def flat_values(values: Any, prefix: str = "") -> dict[str, Any]:
+    """{dotted path: value} of the mapping leaves of a validated profile (a list is one value, an invalid leaf is left out)."""
+    if isinstance(values, dict) and values:
+        out: dict[str, Any] = {}
+        for key, value in values.items():
+            out.update(flat_values(value, f"{prefix}.{key}" if prefix else str(key)))
+        return out
+    return {} if values is INVALID or not prefix else {prefix: values}
+
+
+def inherited_values(chain: list[_File], root: Path) -> dict[str, Any] | None:
+    """The values the parent files of the file holding `fitted` give each key (T-REFITFIX), or None when there is no such file
+    (a one-file profile, or `fitted` in the root file): the fit record rule then stays strict. The parents are merged and
+    validated alone, only to read their values (their problems are the loader's own, reported for the whole chain). A
+    sentinel stays a `Sentinel`, so a fit-written key, a sentinel in the root or in a middle file, never equals its fitted
+    value; a key with a concrete default equals it only while the profile still holds that default."""
+    holder = max((i for i, f in enumerate(chain) if "fitted" in f.node.entries), default=0)
+    if holder == 0:
+        return None
+    parents: Node = chain[0].node
+    for later in chain[1:holder]:
+        parents = merge_nodes(parents, later.node)
+    checked: Any = PROFILE_SPEC.check(parents, "", Ctx(schema_dir=schema_dir(root)))
+    return flat_values(checked) if isinstance(checked, dict) else None
+
+
 def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None = None) -> Config:
     """Load `path` (relative paths are relative to `project_root`) into one validated, immutable `Config`.
 
@@ -179,7 +206,7 @@ def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None
     merged: Node = chain[0].node
     for later in chain[1:]:
         merged = merge_nodes(merged, later.node)
-    ctx = Ctx(schema_dir=schema_dir(root))
+    ctx = Ctx(schema_dir=schema_dir(root), inherited=inherited_values(chain, root))
     values: Any = PROFILE_SPEC.check(merged, "", ctx)
     if isinstance(values, dict):
         run_rules(values, ctx, root)

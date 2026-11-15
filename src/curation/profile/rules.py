@@ -9,7 +9,7 @@ them and they must still be discoverable from the schema file.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -641,12 +641,51 @@ def _value_at(v: dict[str, Any], dotted: str) -> tuple[bool, Any]:
     return True, cur
 
 
+def record_value_problems(
+    values: Mapping[str, Any],
+    found: Mapping[str, Any],
+    keys: Sequence[Any],
+    all_keys: Sequence[Any] | None = None,
+    inherited: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Pure (T-REFITFIX): the value problems of one fit record against a profile. `values` is what the record adopted,
+    `found` the profile's value for each of those keys that exists in it, `keys` the keys bound to this record and `all_keys`
+    every key of the block (None: the block has no `records`). A bound key must be one the record adopted and equal in the
+    profile; a value the record adopted that still stands unchanged and is listed nowhere is refused ("fitted but not listed"),
+    except when `inherited` (the values the parent files of the file holding `fitted` give each key) holds that same value: a
+    key with a concrete default (an artifact file name) that falls back to it on release equals the old record without having
+    been fitted and dropped from the list. A key whose inherited value is a sentinel, differs, or is absent is checked, so a
+    fitted value that differs from the default cannot be dropped by hand. `None` checks every key (a caller with no
+    provenance keeps the strict rule)."""
+    problems: list[str] = []
+
+    def checked(key: str) -> bool:
+        return inherited is None or key not in inherited or inherited[key] != values[key]
+
+    for key, expected in values.items():
+        equal = key in found and found[key] == expected
+        if all_keys is None or key in keys:
+            if not equal:
+                problems.append(
+                    f"{key!r} is {found.get(key)!r} in this profile but the fit record adopted {expected!r}"
+                )
+            elif key not in keys and checked(key):
+                problems.append(f"{key!r} was fitted but is not listed in fitted.keys")
+        elif equal and key not in all_keys and checked(key):
+            problems.append(f"{key!r} was fitted but is not listed in fitted.keys")
+    for i, key in enumerate(keys):
+        if isinstance(key, str) and key not in values:
+            problems.append(f"fitted.keys[{i}] {key!r} is not a value the fit record adopted")
+    return problems
+
+
 def _fitted_record_problems(
     v: dict[str, Any],
     origin: Any,
     keys: list[Any],
     record_file: Path,
     all_keys: list[Any] | None = None,
+    inherited: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """The record of a fit run against this profile: same origin, and every value it adopted is in the profile
     unchanged and listed in `fitted.keys` (so a hand-edited value, a relabelled origin or a key dropped from the list
@@ -668,19 +707,12 @@ def _fitted_record_problems(
     problems: list[str] = []
     if record["origin"] != origin:
         problems.append(f"fitted.origin is {origin!r} but the fit record says {record['origin']!r}")
-    for key, expected in values.items():
-        found, got = _value_at(v, key)
-        equal = found and got == expected
-        if all_keys is None or key in keys:
-            if not equal:
-                problems.append(f"{key!r} is {got!r} in this profile but the fit record adopted {expected!r}")
-            elif key not in keys:
-                problems.append(f"{key!r} was fitted but is not listed in fitted.keys")
-        elif equal and key not in all_keys:
-            problems.append(f"{key!r} was fitted but is not listed in fitted.keys")
-    for i, key in enumerate(keys):
-        if isinstance(key, str) and key not in values:
-            problems.append(f"fitted.keys[{i}] {key!r} is not a value the fit record adopted")
+    present: dict[str, Any] = {}
+    for key in values:
+        exists, got = _value_at(v, key)
+        if exists:
+            present[key] = got
+    problems.extend(record_value_problems(values, present, keys, all_keys, inherited))
     bound = values if all_keys is None else [k for k in keys if isinstance(k, str)]
     problem = _embedding_binding_problem(
         v, record, sorted(k for k in bound if k.startswith(EMBEDDING_FITTED_PREFIXES))
@@ -776,19 +808,25 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         _fitted_records(v, ctx, root, origin, keys, block.get("evidence"), records)
         return
     for i, rel in enumerate(block.get("evidence") or []):
-        for problem in _evidence_problems(v, origin, keys, root, rel):
+        for problem in _evidence_problems(v, origin, keys, root, rel, None, ctx.inherited):
             _err(ctx, "cross", f"fitted.evidence[{i}]", problem)
 
 
 def _evidence_problems(
-    v: dict[str, Any], origin: Any, keys: list[Any], root: Path, rel: Any, all_keys: list[Any] | None = None
+    v: dict[str, Any],
+    origin: Any,
+    keys: list[Any],
+    root: Path,
+    rel: Any,
+    all_keys: list[Any] | None = None,
+    inherited: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Problems of one cited evidence report: it exists, and its fit record agrees with the profile for `keys`."""
     if not (isinstance(rel, str) and not P.has_parent_segment(rel) and not P.looks_absolute(rel)):
         return []  # the schema check reports it
     if not (root / rel).is_file():
         return [f"the evidence report {rel!r} does not exist (R-004)"]
-    return _fitted_record_problems(v, origin, keys, (root / rel).with_name(FIT_RECORD), all_keys)
+    return _fitted_record_problems(v, origin, keys, (root / rel).with_name(FIT_RECORD), all_keys, inherited)
 
 
 def _fitted_records(
@@ -811,7 +849,13 @@ def _fitted_records(
     for i, entry in enumerate(entries):
         own = entry.get("keys")
         for problem in _evidence_problems(
-            v, origin, own if isinstance(own, list) else [], root, entry.get("evidence"), keys
+            v,
+            origin,
+            own if isinstance(own, list) else [],
+            root,
+            entry.get("evidence"),
+            keys,
+            ctx.inherited,
         ):
             _err(ctx, "cross", f"fitted.records[{i}].evidence", problem)
 

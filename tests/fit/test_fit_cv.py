@@ -497,7 +497,7 @@ def test_one_under_sized_fold_counts_as_one_failing_fold_when_fewer_than_all_are
 def test_the_keyword_role_counts_leave_out_the_rows_of_an_unfitted_fold() -> None:
     """With more than the plain role, `counts.keyword.by_role` is built: it must hold only rows with a probability."""
     rows = [
-        replace(r, role="keyword_own_gold" if i % 2 else "keyword_cross") if r.head == "keyword" else r
+        replace(r, role="keyword_own_gold" if i % 2 else "keyword_own_agent") if r.head == "keyword" else r
         for i, r in enumerate(one_unfittable_keyword_fold())
     ]
     s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})

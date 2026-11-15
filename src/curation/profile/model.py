@@ -886,6 +886,7 @@ def build_profile_spec() -> Obj:
             present_auto_accept=Bool(),
             # T-KWLEAK (decision 210 for keywords): false = every keyword goes to S7 and a tag is kept only on a
             # calibrated VLM yes; true = a keyword at or above `keyword_present_p_min` is kept by score alone
+            # (T-REFITFIX: `keyword_present_p_min` may stay `fit_from_gt` only while this is false; S6 and S8 refuse it otherwise)
             keyword_auto_accept=Bool(),
             present_p_min=fraction(FG),
             absent_p_max=fraction(FG),

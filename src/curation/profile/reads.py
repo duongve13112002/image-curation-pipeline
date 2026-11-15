@@ -421,6 +421,14 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
                     continue
                 if mode == "route" and path in ("router.absent_p_max", "router.absent_proto_cos_max"):
                     continue
+        if (
+            isinstance(router, Mapping)
+            and router.get("keyword_auto_accept") is False
+            and path == "router.keyword_present_p_min"
+            and leaf.name == "fit_from_gt"
+            and mode in ("route", "decide")
+        ):
+            continue  # T-REFITFIX: with auto-accept off the keyword cut drives no decision (decision 223 analogue)
         if leaf.name in FIT_SENTINELS and all(mode in rule.tolerant_in for rule, _ in hit):
             continue
         stages = tuple(sorted({s for _, st in hit for s in st}))

@@ -262,7 +262,9 @@ def _with_roles(world: list[Any]) -> list[Any]:
         if r.head == "keyword":
             flip += 1
             # positives and negatives alternate in the world: both roles get both classes (the own population needs negatives)
-            r = dataclasses.replace(r, role=KIND_KEYWORD_OWN_AGENT if flip // 2 % 2 else KIND_KEYWORD_CROSS)
+            # (T-REFITFIX: a `keyword_cross` row is no longer fitted, so the second own role is `keyword_own_gold`)
+            role = KIND_KEYWORD_OWN_AGENT if flip // 2 % 2 else KIND_KEYWORD_OWN_GOLD
+            r = dataclasses.replace(r, role=role)
         out.append(r)
     return out
 
@@ -273,7 +275,7 @@ def test_the_router_fit_reports_class_counts_and_test_ece_per_keyword_role_when_
     assert "by_role" not in plain.counts["keyword"] and KEYWORD_AGENT_NOTE not in plain.notes
     result = fit_router(s, _with_roles(router_world()), INFO)[0]
     by_role = result.counts["keyword"]["by_role"]
-    assert set(by_role) == {KIND_KEYWORD_OWN_AGENT, KIND_KEYWORD_CROSS}
+    assert set(by_role) == {KIND_KEYWORD_OWN_AGENT, KIND_KEYWORD_OWN_GOLD}
     total = sum(e["dev_present"] + e["dev_absent"] for e in by_role.values())
     assert total == result.counts["keyword"]["dev_present"] + result.counts["keyword"]["dev_absent"]
     assert all("test_ece" in e for e in by_role.values()) and KEYWORD_AGENT_NOTE in result.notes
@@ -286,7 +288,7 @@ def test_the_by_role_breakdown_says_why_a_role_has_no_ece() -> None:
             role=KIND_KEYWORD_OWN_AGENT
             if r.split == "dev"
             else (
-                KIND_KEYWORD_CROSS if r.label else KIND_KEYWORD_OWN_WRONG_FOLDER
+                KIND_KEYWORD_OWN_GOLD if r.label else KIND_KEYWORD_OWN_WRONG_FOLDER
             ),  # the own population keeps test negatives
         )
         if r.head == "keyword"
@@ -295,7 +297,7 @@ def test_the_by_role_breakdown_says_why_a_role_has_no_ece() -> None:
     ]
     by_role = fit_router(cal_settings(vlm=False), rows, INFO)[0].counts["keyword"]["by_role"]
     assert by_role[KIND_KEYWORD_OWN_AGENT]["test_ece"] == "not computed: no test rows of this role"
-    assert isinstance(by_role[KIND_KEYWORD_CROSS]["test_ece"], float)
+    assert isinstance(by_role[KIND_KEYWORD_OWN_GOLD]["test_ece"], float)
 
 
 def test_the_evidence_page_names_the_keyword_run_the_judges_and_what_the_ece_measures() -> None:

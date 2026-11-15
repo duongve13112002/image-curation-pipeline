@@ -30,7 +30,7 @@ from .calibration import CalibrationRefused, Reliability, ece_confirms, reliabil
 from .cv_settings import CvSettings
 from .folds import assignment_digest, build_folds, groups_of_fold, weights_of
 from .intervals import interval
-from .pairs import CONCEPT_HEAD, KEYWORD_HEAD, PairRow
+from .pairs import CONCEPT_HEAD, PairRow
 from .result import DEV, FITTED, NOT_RUN, TEST, UNCONFIRMED, FitResult, Metric, meets, metric, not_run
 from .router import (
     CONSTRUCTION_NOTE,
@@ -43,6 +43,7 @@ from .router import (
     _fit_router_split,
     _keyword,
     _points,
+    keyword_rows,
     role_notes,
 )
 from .settings import CONFIRM_RULES
@@ -227,7 +228,8 @@ def fit_router_folds(
     assert s.precision_target is not None and cv.folds is not None and cv.min_confirming_folds is not None
     k, need = cv.folds, cv.min_confirming_folds
     concept = [r for r in pairs if r.head == CONCEPT_HEAD]
-    keyword = [r for r in pairs if r.head == KEYWORD_HEAD]
+    # the own-concept keywords S6 scores: the folds fit and gate on them only (T-REFITFIX)
+    keyword, not_fitted = keyword_rows(pairs)
     fold_of = build_folds(weights_of([(r.group, r.content_id) for r in pairs]), k, cv.seed)
     with ThreadPoolExecutor(max_workers=k) as pool:  # one worker per fold; the folds share nothing
         runs = list(pool.map(lambda f: _fold_run(s, concept, keyword, fold_of, f), range(k)))
@@ -312,7 +314,11 @@ def fit_router_folds(
     }
     counts: dict[str, Any] = {
         "concept": {"rows": len(concept), "present": sum(r.label for r in concept)},
-        "keyword": {"rows": len(keyword), "present": sum(r.label for r in keyword)},
+        "keyword": {
+            "rows": len(keyword),
+            "present": sum(r.label for r in keyword),
+            "cross_rows_not_fitted": not_fitted,  # as the split path reports it (T-REFITFIX)
+        },
         "folds": block(
             NAMES[0],
             {

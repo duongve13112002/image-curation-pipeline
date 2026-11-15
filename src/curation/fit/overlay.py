@@ -332,8 +332,36 @@ def check_overlay(
     and the merge: the caller hands the region back to `write_overlay`, because the record it was read against is
     rewritten in between, and prints the merge's `released` keys."""
     previous = read_previous(path, project_root)
-    _, _, merged = _plan(path, project_root, results, evidence, scenarios, previous)
+    _, new, merged = _plan(path, project_root, results, evidence, scenarios, previous)
+    if not merged.adopted:
+        # T-REFITFIX: nothing is adopted, so the block cites only records that exist already: load the plan now and refuse
+        # a loader problem before the report and the artifacts are written. With an adopted value the block cites the new
+        # record, which does not exist yet; the reload after the write (and its restore) stays the net for that case.
+        _dry_run(path, project_root, new)
     return previous, merged
+
+
+def _dry_run(path: Path, project_root: Path, text: str) -> None:
+    """Load the planned text as `<overlay>.plan` (beside the overlay: its `extends` is relative to the file). The file is
+    created exclusively: one that exists already is never overwritten or deleted, the run is refused and names it (a
+    previous run killed mid-load leaves one; remove it by hand). The file this call creates is removed on every exit it
+    can handle, an interrupt included."""
+    plan = path.with_name(path.name + ".plan")
+    try:
+        handle = plan.open("xb")
+    except FileExistsError:
+        raise FitError(
+            f"{plan.name} exists beside {path.name}: the dry run of the overlay will not overwrite or delete a file it did "
+            "not create; remove it if a killed fit left it, then run again"
+        ) from None
+    try:
+        with handle:
+            handle.write(text.encode("utf-8"))
+        load_profile(plan, project_root=project_root)
+    except ProfileError as exc:
+        raise FitError(f"the planned {path.name} does not load (nothing was written): {exc}") from exc
+    finally:
+        plan.unlink(missing_ok=True)
 
 
 def write_overlay(
