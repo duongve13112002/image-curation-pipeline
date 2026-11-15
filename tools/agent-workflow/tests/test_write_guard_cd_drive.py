@@ -200,6 +200,7 @@ def test_the_same_commands_without_the_cd_were_and_stay_allowed(repo: Path, mode
         "newfile.txt",
         ".git/config",
         "../outside.txt",
+        ".secrets/key",  # review F1: the secrets refusal also holds after the drive mapping
     ],
 )
 def test_refusal_a_tracked_or_non_allowlisted_target_still_blocks_after_the_cd(
