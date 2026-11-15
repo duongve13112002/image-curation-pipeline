@@ -204,7 +204,7 @@ def test_the_construction_time_build_is_the_request_the_role_sends_first(
     make_double: Callable[..., Double],
     monkeypatch: pytest.MonkeyPatch,
     provider_backend: str,
-    adapter_class: type,
+    adapter_class: Any,
 ) -> None:
     """A first-token role on an `unsupported` backend starts on the structured answer, so that is what the dry build
     at construction checks (a conflicting `extra_body` is then refused before any counted call). Labelled spy."""
