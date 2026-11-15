@@ -23,6 +23,7 @@ SOURCES = (
     "benchmark",
 )  # protocol-bound: the label classes (docs/stages/G-ground-truth.md)
 DEFECTS = ("blur", "compression", "watermark")  # protocol-bound: the fits that read these sources
+NSFW = "nsfw"  # protocol-bound: the optional NSFW entry of `decisive` and `assumed_prevalence` (silver or benchmark only)
 RULE = "label-sources-1"  # artifact-bound: revision of the per-source fit rule, in the stage hash of a block's fits
 
 
@@ -64,11 +65,27 @@ class LabelSources:
             raise _bad(f"{path}.sources", f"must be a non-empty list of distinct values of {list(SOURCES)}")
         decisive: dict[str, str] = {}
         prevalence: dict[str, float | None] = {}
-        for name in DEFECTS:
+        # T-NSFWFIT: `nsfw` is optional and travels in both maps or in neither; absent keys leave every hash as it was
+        nsfw_keys = [
+            k
+            for k in ("decisive", "assumed_prevalence")
+            if isinstance(block[k], Mapping) and NSFW in block[k]
+        ]
+        if nsfw_keys and len(nsfw_keys) != 2:
+            raise _bad(
+                f"{path}.{nsfw_keys[0]}.{NSFW}",
+                "needs its pair: set it in both decisive and assumed_prevalence",
+            )
+        for name in (*DEFECTS, *((NSFW,) if nsfw_keys else ())):
             d = block["decisive"].get(name) if isinstance(block["decisive"], Mapping) else None
             if not isinstance(d, str) or d not in sources:
                 raise _bad(
                     f"{path}.decisive.{name}", f"must be one of the listed sources {list(sources)}, got {d!r}"
+                )
+            if name == NSFW and d == "synthetic":
+                raise _bad(
+                    f"{path}.decisive.{name}",
+                    "must be `silver` or `benchmark`: no synthetic NSFW label exists",
                 )
             decisive[name] = d
             p = (

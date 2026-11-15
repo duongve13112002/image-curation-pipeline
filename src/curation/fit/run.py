@@ -36,13 +36,14 @@ from .errors import FitConfigError, FitError
 from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
 from .health import fit_health
 from .inputs import FitInputs, load_inputs
-from .label_sources import DEFECTS, LabelSources
+from .label_sources import DEFECTS, NSFW, LabelSources
 from .overlay import check_overlay, write_overlay
 from .result import FitResult, not_run
 from .router import fit_router
 from .settings import FitSettings
 from .soft import SoftData, fit_blur, fit_compression, fit_nsfw_level_map, fit_nsfw_nudenet, fit_watermark
 from .soft_inputs import load_defect_inputs, load_soft_inputs
+from .soft_nsfw_sources import fit_nsfw_benchmark
 from .soft_settings import SoftSettings
 from .soft_sources import fit_with_sources
 from .technical import fit_technical
@@ -210,6 +211,7 @@ def run_experiments(
         raise FitError("the labelled-source data and fit.label_sources are given together or not at all")
     if label_settings is not None and inputs.defect is not None and soft_settings is not None:
         # T-SYNTH: the blur, compression and watermark fits read the listed label classes; the NSFW fits stay silver-only
+        # unless `decisive.nsfw` names the benchmark (T-NSFWFIT)
         ls, ss = label_settings, soft_settings
         by_source: dict[str, SoftData] = dict(inputs.defect)
         if inputs.soft is not None:
@@ -224,7 +226,16 @@ def run_experiments(
             source_digest["silver_run"] = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
         sources_digest: dict[str, Any] = {"sources": source_digest, "label_sources": ls.view()}
         soft_jobs = [(d, sources_digest, _source_fit(d, ss, ls, by_source, info)) for d in DEFECTS]
-        if inputs.soft is not None:
+        if ls.decisive.get(NSFW) == "benchmark":
+            # T-NSFWFIT (decision 228): the NSFW fits read the benchmark class, re-weighted to `assumed_prevalence.nsfw`
+            bench = by_source.get("benchmark")
+            bench_digest: dict[str, Any] = {
+                "images": [asdict(i) for i in bench.images] if bench is not None else [],
+                "nsfw_labels": bench.nsfw_labels if bench is not None else None,
+                "label_sources": ls.view(),
+            }
+            soft_jobs.append(("nsfw", bench_digest, lambda: fit_nsfw_benchmark(ss, ls, bench, info)))
+        elif inputs.soft is not None:
             silver = inputs.soft
             silver_id = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
             nsfw_digest: dict[str, Any] = {
@@ -289,7 +300,10 @@ def run_experiments(
             {
                 f"soft.{name}": (
                     {**soft_settings.view(), "label_sources": label_settings.view()}
-                    if label_settings is not None and name in DEFECTS
+                    if label_settings is not None
+                    and (
+                        name in DEFECTS or (name == NSFW and label_settings.decisive.get(NSFW) == "benchmark")
+                    )
                     else soft_settings.view()
                 )
                 for name, _, _ in soft_jobs

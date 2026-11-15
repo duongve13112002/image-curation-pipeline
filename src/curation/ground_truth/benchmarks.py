@@ -20,7 +20,7 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
 from PIL import Image
@@ -42,6 +42,9 @@ from .errors import BuildError, GroundTruthConfigError
 from .rng import Stream, digest_hex
 from .tables import DEFECT_SCHEMA, make_table
 from .transforms import format_extension
+
+if TYPE_CHECKING:
+    from .benchmark_nsfw import UnsafeBenchSettings
 
 STAGE = "benchmark_import"  # protocol-bound: the stage name in storage keys and state files
 FORMAT_VERSION = "bench-1"  # artifact-bound: changes when the importer's row layout or rules change
@@ -88,6 +91,9 @@ class PitaSettings:
 class BenchmarkSettings:
     kwentar: KwentarSettings | None
     pita: PitaSettings | None
+    unsafebench: UnsafeBenchSettings | None = (
+        None  # T-NSFWFIT: absent block = not imported (no source default)
+    )
 
     @classmethod
     def from_values(cls, block: Mapping[str, Any] | None) -> BenchmarkSettings | None:
@@ -97,12 +103,15 @@ class BenchmarkSettings:
         p = "ground_truth.benchmarks"
         if not isinstance(block, Mapping):
             raise _bad(p, "must be a mapping")
-        extra = sorted(set(block) - {"kwentar", "pita"})
+        extra = sorted(set(block) - {"kwentar", "pita", "unsafebench"})
         if extra:
             raise _bad(p, f"unknown key(s) {extra}")
+        from .benchmark_nsfw import parse_unsafebench  # lazy: that module imports the helpers of this one
+
         return cls(
             _kwentar(block["kwentar"], f"{p}.kwentar") if "kwentar" in block else None,
             _pita(block["pita"], f"{p}.pita") if "pita" in block else None,
+            parse_unsafebench(block["unsafebench"], f"{p}.unsafebench") if "unsafebench" in block else None,
         )
 
     @classmethod
@@ -462,6 +471,10 @@ def import_benchmarks(
         out.append(import_kwentar(settings.kwentar, store, project_root))
     if settings.pita is not None:
         out.append(import_pita(settings.pita, store, project_root, prefix))
+    if settings.unsafebench is not None:
+        from .benchmark_nsfw import import_unsafebench
+
+        out.append(import_unsafebench(settings.unsafebench, store, project_root, prefix))
     return out
 
 

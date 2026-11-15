@@ -530,3 +530,13 @@ Behaviour: [G-ground-truth](stages/G-ground-truth.md#labels-from-provenance-synt
 - **Deviation 4:** the PITA cross-check's clean negatives are the Kwentar sharp images (`clean_fields: [watermark]`); the untouched gold originals stay in the synthetic class, so the classes are not mixed.
 - A listed class with no labels in a run is skipped (cross-check not evaluated); a decisive class with none makes that fit `not_run` with the reason. The profile blocks are optional so that profiles and hashes written earlier stay valid.
 - Not done: a `logo` watermark kind (no logo assets, an op without them would be a stub); the real fit (needs S0 to S2 and a GPU run on the new images); the text/logo mapping of PITA `category_id` (N181 assumption).
+
+## T-NSFWFIT: UnsafeBench NSFW fit (decision 228; PM decision pending user review for the prevalence)
+
+- The binary label maps to one class, `nsfw_suggestive` read as "at least suggestive"; mapping it to explicit would count suggestive images as explicit positives and overstate precision (rejected). The profile refuses a rule that names `nsfw_explicit`.
+- Deviation from Step 0: the benchmark level map is evidence only and writes nothing. `filters.nsfw.level_map` is one whole-map key, so a partial map of `none` labels would overwrite the teacher-fitted entries of the other labels.
+- The assumed crawl prevalence of NSFW (`fit.label_sources.assumed_prevalence.nsfw`) is a PM decision pending user review (as decision 224): the run reports the grid 0.01, 0.03, 0.10, 0.30 on scratch roots; nothing is adopted until a measured crawl sample exists.
+- S5 refuses a suggestive cut above the explicit cut: adopting only the suggestive cut needs that order checked against the profile's explicit cut first (not checked by the fit).
+- Rows with no image bytes or a header PIL cannot read are dropped and counted (`dropped.no_bytes`, `dropped.unreadable`); a technical hard reason, not a content decision.
+- `BenchmarkSettings.unsafebench` imports its module lazily (that module reuses the helpers of `benchmarks.py`); `labels_defect.seed` is 0 because the import samples nothing.
+- Not done: the real import and the GPU run (the PM's run message), the explicit side, near-duplicate leak check (needs S4 clusters), the teacher-based level split.
