@@ -337,6 +337,23 @@ def test_a_default_run_keeps_its_stage_hash_view_and_digest_rows(
     assert all("group" in r and "concept_key" in r for r in digest["pairs"])
 
 
+def test_concept_label_provenance_changes_only_router_digest(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = capture(monkeypatch)
+    settings = cal_settings(vlm=False)
+    inputs = router_inputs()
+    run_experiments(NO_STORE, base_settings(), inputs, cal_settings=settings)
+    before = {name: digest for name, _, digest in seen}
+    seen.clear()
+    inputs.info["concept_labels"] = {"run_id": "different", "input_digest": "sha256:123"}
+    run_experiments(NO_STORE, base_settings(), inputs, cal_settings=settings)
+    after = {name: digest for name, _, digest in seen}
+    assert after["router"]["concept_labels"] == inputs.info["concept_labels"]
+    assert "concept_labels" not in before["router"]
+    assert {k: v for k, v in before.items() if k != "router"} == {
+        k: v for k, v in after.items() if k != "router"
+    }
+
+
 def test_the_folds_scope_refuses_the_fits_that_have_no_fold_builder_and_router_only_skips_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

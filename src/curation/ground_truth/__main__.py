@@ -103,7 +103,29 @@ def main(argv: list[str] | None = None) -> int:
             kj.add_argument(
                 "--plan-only", action="store_true", help="print the sheets and calls; start nothing"
             )
+    for name in ("pair-export", "pair-judge", "pair-import"):
+        pair = sub.add_parser(name, help="cross-concept keyword review")
+        pair.add_argument("--profile", required=True, type=Path)
+        pair.add_argument("--project-root", required=True, type=Path)
+        pair.add_argument("--run-id", required=True)
+        if name == "pair-export":
+            pair.add_argument("--pairs", required=True)
+            pair.add_argument("--scenario", action="append", required=True)
+        if name != "pair-import":
+            pair.add_argument("--plan-only", action="store_true")
     args = parser.parse_args(argv)
+    if args.command in ("pair-export", "pair-judge", "pair-import"):
+        from .concept_judge_cli import run_command
+
+        return run_command(
+            args.command,
+            args.profile,
+            args.project_root,
+            args.run_id,
+            pairs=getattr(args, "pairs", None),
+            scenarios=getattr(args, "scenario", []),
+            plan_only=getattr(args, "plan_only", False),
+        )
     if args.command == "keyword-export":
         from .keyword_judge_cli import run_export_command
 

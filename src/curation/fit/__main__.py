@@ -84,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
         help="fit the S7 calibration, vlm.keyword_verification and decision.vlm_* limits (T-022b) from the committed raw "
         "answers of a collection run (see `collect-artifact`); needs fit.vlm_precision_min in the profile",
     )
+    parser.add_argument(
+        "--concept-labels", metavar="CONCEPT_RUN", help="join imported concept-pair verdicts with --router"
+    )
     args = parser.parse_args(args_in)
     root = args.project_root.resolve()
     overlay = args.overlay if args.overlay.is_absolute() else root / args.overlay
@@ -110,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             router=args.router,
             vlm_calls=args.vlm_calls,
             keyword_labels=args.keyword_labels,
+            concept_labels=args.concept_labels,
             router_only=args.router_only,
         )
     except (FitError, GroundTruthError, StorageError, OSError) as exc:

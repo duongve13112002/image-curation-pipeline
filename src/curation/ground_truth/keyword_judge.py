@@ -310,6 +310,9 @@ class _KeywordRunner(_Runner):
             + "\n"
         )
 
+    def _verdict_key(self, number: int, agent: str) -> str:
+        return f"{self.prefix}/keyword-verdicts-{number}-{agent_key(agent)}.parquet"
+
     def _judge(self, p: ProviderSettings, batch: _Batch, result: ChildResult) -> tuple[str, str]:
         if result.outcome != EXIT:
             return result.outcome, "" if result.error is None else result.error
@@ -333,7 +336,7 @@ class _KeywordRunner(_Runner):
             )
         except AnswerError as exc:
             return exc.code, str(exc)[:300]
-        key = f"{self.prefix}/keyword-verdicts-{batch.number}-{agent_key(p.agent)}.parquet"
+        key = self._verdict_key(batch.number, p.agent)
         table = pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
         first = batch.table.slice(0, 1).to_pylist()[0]
         sheet_file, sheet_sha256 = sheet_identity([first])

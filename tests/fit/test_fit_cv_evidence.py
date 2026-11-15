@@ -8,6 +8,7 @@ resume round trip loses nothing.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -96,6 +97,61 @@ def test_the_record_stays_shallow_small_and_survives_the_resume_round_trip(proje
     assert (
         depth([r.to_json(full=True) for r in results]) <= MAX_RECORD_DEPTH + 2
     )  # the tables add one list level
+
+
+def test_default_router_report_bytes_match_prechange_evidence(project: Path) -> None:
+    info = {"embedding_model_id": "model-x", "embedding_model": DEV_EMBEDDING}
+    settings = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})
+    results = fit_router(settings, grouped_world(), info)
+    paths = write_report(
+        project / "evidence",
+        project / "bulk",
+        results,
+        run_id="pin",
+        config_hash="hash",
+        settings=fit_settings(),
+        info=info,
+        overlay="overlay",
+        bulk="bulk",
+    )
+    got = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    assert got == {
+        "curve_router.candidate.parquet": "b2f5326a03b1ceb162cc51bf4d43ea2645d13f641fa9a347d0957fa0ceaa4dca",
+        "curve_router.keyword_present.parquet": "8b2e6abdc4562f58d502bf277cc298371c180f3b5c005296dd014d590215db78",
+        "curve_router.present.parquet": "254d7bf8dbe158ef3df547aa19d6ae9f094c03eb7ddbc115cd3b01ff3044cb6c",
+        "fit_evidence.md": "d5e0d0b7421f2c65821fc3a9bde50dd3e1ccdd99b7637aaf5db413737882c7d9",
+        "fit_result.json": "91048ddab6e43df364ff495c6ac83492ef78f861c4be9b0b3e4f5361017f611d",
+        "reliability_router_concept_test.parquet": "5e83e8148f077754d28c01fd57fee7533103e7570bc9e18a4ec021202404c7c0",
+        "reliability_router_keyword_test.parquet": "23c8ed2d141ffe97ca6a4e20e553f164ee388ca0f72ee9a6e522d152db7329de",
+    }
+
+
+def test_concept_provenance_keeps_record_depth_bounded(project: Path) -> None:
+    info = {
+        **INFO,
+        "concept_labels": {
+            "run_id": "r",
+            "input_digest": "sha256:x",
+            "min_judges": 2,
+            "judges": [{"agent": "a", "model": "m", "family": "f"}],
+            "by_role": {"candidate": {"mixed": 1}},
+        },
+    }
+    directory = project / "evidence"
+    write_report(
+        directory,
+        project / "bulk",
+        folds_results(),
+        run_id="r",
+        config_hash="c",
+        settings=fit_settings(),
+        info=info,
+        overlay="o",
+        bulk="b",
+    )
+    record = json.loads((directory / REPORT_JSON).read_text(encoding="utf-8"))
+    assert record["info"]["concept_labels"] == info["concept_labels"]
+    assert depth(record) <= MAX_RECORD_DEPTH
 
 
 def test_a_folds_result_binds_into_the_overlay_and_the_loader_checks_it_against_the_record(

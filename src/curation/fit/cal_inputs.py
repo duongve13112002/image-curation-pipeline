@@ -142,6 +142,7 @@ def load_cal_inputs(
     router: bool,
     vlm: bool,
     keyword_labels: KeywordLabels | None = None,
+    concept_labels: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> CalData:
     loaded = _scenarios(store, scenario_ids)
     kinds = {sid: str(sc.scenario["kind"]) for sid, sc in loaded.items()}
@@ -176,6 +177,47 @@ def load_cal_inputs(
             raise FitInputError(f"the scenarios were scored with {len(models)} embedding models; need one")
         info["embedding_model_id"] = models.pop()
         info["embedding_model"] = embedding_identity(config)
+        concept_map: dict[tuple[str, str], bool | None] | None = None
+        if concept_labels is not None:
+            import json
+
+            from curation.ground_truth.concept_pairs import PAIR_VERSION, pair_table, validate_against_build
+            from curation.ground_truth.silver import family_of
+
+            rows, record = concept_labels
+            pair_rows = []
+            for row in rows:
+                try:
+                    words = json.loads(row["concept_key"])["keywords"]
+                    pair_rows.append(
+                        {
+                            **{
+                                k: row[k]
+                                for k in (
+                                    "content_id",
+                                    "source_id",
+                                    "relative_path",
+                                    "concept_key",
+                                    "split",
+                                    "role",
+                                )
+                            },
+                            "version": PAIR_VERSION,
+                            "keywords": words,
+                        }
+                    )
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise FitInputError("concept labels: invalid pair identity") from exc
+            validate_against_build(pair_table(pair_rows), store, config, live)
+            families = _families(config)
+            scorer_family = family_of(info["embedding_model_id"], families)
+            for judge in record["judges"]:
+                if judge["family"] != family_of(judge["model"], families) or judge["family"] == scorer_family:
+                    raise FitInputError("concept labels: judge family is stale or matches the scorer (R-007)")
+            concept_map = {
+                (r["content_id"], r["concept_key"]): r["value"] for r in rows if r["role"] == "candidate"
+            }
+            info["concept_labels"] = record
         counts_by: dict[str, Any] = {}
         agent_rows: list[dict[str, Any]] = []
         if keyword_labels is not None:
@@ -222,6 +264,7 @@ def load_cal_inputs(
                 top_k=s.top_k,
                 n_keyword_texts=n_texts,
                 verdicts=verdicts,
+                **({"concept_verdicts": concept_map} if concept_map is not None else {}),
             )
             data.pairs += got
             counts_by[sid] = {**counts, **vcounts}
