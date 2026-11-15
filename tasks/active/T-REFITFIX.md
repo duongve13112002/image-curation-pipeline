@@ -125,6 +125,17 @@ Results (all through `test_slot.py`, `-n 2`):
 - Not present in this tree: `test_evidence_hash_scopes`, `test_json_depth`, digest-pin suites (not run, nothing to run).
 - Dry-run option chosen (finding 4): refuse when `<overlay>.plan` already exists (opened with `"xb"`, never overwritten or deleted); the file must sit beside the overlay because `extends` is relative. A hard kill can leave the file; the next run refuses with a message and never deletes it.
 
+## Re-review (Opus)
+
+Delta `8eee4cb..06b7d58` only. Checks (through `test_slot.py`): `tests/fit/test_refitfix_{keyword,overlay}.py tests/profile/test_refitfix_loader.py tests/fit/test_fit_cv.py`: 65 passed. Probe `.tmp/trefitfix-review/probe_inherited.py` on the shipped `configs/curation.dev.fitted.yaml` chain: the parents (example + dev.example) validate alone, `inherited` has 942 keys (not None, so no silent fall back to the strict rule), `router.calibrator.artifact` = `'router_calibrator.json'`, `router.calibrator.kind` and `router.keyword_present_p_min` = `Sentinel('fit_from_gt')`, `vlm.stage.calibration_artifact` = `'vlm_calibration.json'`; the shipped overlay loads. Fits write only scalar values (`fit/router.py:358`, `fit/vlm.py:221`), so a tuple-versus-list mismatch cannot hit a fitted key.
+| # | Status | Line | Evidence |
+|---|---|---|---|
+| 1 middle-file sentinel | fixed | `profile/load.py:172-185`, `:209` | inherited = validated merge of `chain[0:holder]`; a middle-file sentinel stays a `Sentinel`, never equal to a fitted value, so it is checked (`test_a_sentinel_set_by_a_middle_file_is_checked_too`) |
+| 2 renamed concrete default | fixed | `profile/rules.py:663` | the check is skipped only when `inherited[key] == values[key]`; a hand-dropped value that differs from the inherited default is refused (`test_a_renamed_concrete_default_key_dropped_from_the_list_is_still_refused`, `test_a_fitted_value_that_differs...`); a release to the default loads (matrix, `test_a_chain_whose_parents_hold_a_concrete_default...`) |
+| 3 folds cross-row count | fixed | `fit/cv.py:232`, `:320` | `counts.keyword.cross_rows_not_fitted` in the folds report, same shape as the split path |
+| 4 `.plan` clobber | fixed | `fit/overlay.py:349-364` | `open("xb")`; an existing file is refused with a message that names it and says to remove it, and is kept byte for byte; after removal the next run proceeds and leaves no file (`test_the_dry_run_never_overwrites...`). It cannot block a refit for good: the dry run runs only when nothing is adopted, and the message gives the fix. |
+No new finding. **Verdict: PASS.**
+
 ## Worker log
 - Step 0 written; no runtime edit, no test run, no process started. Tool calls about 33.
 - **Approved by PM** (answers 1-5 as proposed). Built: `fit/router.py` (`keyword_rows`, own-first refusal order, `OWN_IMBALANCE_NOTE`, `cross_rows_not_fitted`), `fit/cv.py`, `fit/run.py` (`router` 3), `router/{settings,bands}.py`, `profile/{reads,model,problems,load,rules}.py`, `fit/overlay.py` (dry run), docs (`S6-router.md`, implementation-notes pending append from `.tmp/rf/notes_append.md`). New tests: `tests/fit/test_refitfix_{keyword,overlay}.py`, `tests/router/test_refitfix_sentinel.py`, `tests/profile/test_refitfix_loader.py`; changed tests: `test_fit_cv.py`, `test_fit_keyword_labels.py` (roles), `test_fit_cv_evidence.py` (two report hashes re-pinned, table files byte-equal), `test_s6_bands.py` (mypy narrowing).
