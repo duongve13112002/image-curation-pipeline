@@ -213,3 +213,80 @@ def test_import_refuses_malformed_seal(root, fault):
     with pytest.raises(SilverError):
         import_pairs(store, "noise", {}, 2)
     store.close("run-1")
+
+
+@pytest.mark.parametrize("judge_count", [0, 1, 2])
+def test_import_requires_a_judgment_and_counts_distinct_families(root, judge_count):
+    store = open_store(root)
+    data = jpeg()
+    row = {
+        "version": PAIR_VERSION,
+        "content_id": "sha256:" + hashlib.sha256(data).hexdigest(),
+        "source_id": "s",
+        "relative_path": "a.jpg",
+        "concept_key": concept_key_of(["cat"], None, 0),
+        "keywords": ["cat"],
+        "split": "dev",
+        "role": "candidate",
+    }
+    settings = ReviewSettings.from_values(set_in(values(), "review.batch_size", 2))
+    export_pairs(store, settings, "noise", [row], 7, lambda *_: data)
+    batch = read_parquet(store, numbered(store, "review/noise", PAIR_BATCH_FILE)[1])
+    item = batch.to_pylist()[0]
+    questions = sealed_questions([item])
+    binding = binding_of("noise", "1", item["sheet_file"], item["sheet_sha256"], questions)
+    agents = keyword_agents(root, {name: provider(name, "ok", root / "log") for name in ("A", "B")})
+    families = {agent.model: "shared-family" for agent in agents.providers}
+    for agent in agents.providers[:judge_count]:
+        answer = {
+            "batch_id": "1",
+            "binding": binding,
+            "judgments": [{"sheet_index": 1, "answers": [{"keyword_index": 0, "value": "visible"}]}],
+        }
+        rows = judgment_rows(
+            answer,
+            batch,
+            agent,
+            prompt_id="p",
+            prompt_hash="h",
+            judged_at=datetime(2026, 1, 1, tzinfo=UTC),
+            family="shared-family",
+            binding=binding,
+        )
+        key = f"review/noise/concept-pair-verdicts-1-{agent_key(agent.agent)}.parquet"
+        table = pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
+        seal = make_seal(
+            run_id="noise",
+            batch_id="1",
+            sheet_file=item["sheet_file"],
+            sheet_sha256=item["sheet_sha256"],
+            questions=questions,
+            judge=judge_identity(rows[0]),
+            prompt_hash="h",
+            answer=answer,
+            rows=table.to_pylist(),
+        )
+        _put(store, seal_key(key), seal)
+        _put_table(store, key, table)
+    if judge_count == 0:
+        with pytest.raises(SilverError, match="no judgment file"):
+            import_pairs(store, "noise", families, 2)
+    else:
+        record = import_pairs(store, "noise", families, 2)
+        verdicts, persisted = read_concept_labels(store, "noise")
+        assert verdicts[0]["value"] is None and verdicts[0]["reason"] == "not_judged"
+        assert record["not_judged"] == persisted["not_judged"] == 1
+    store.close("run-1")
+
+
+@pytest.mark.parametrize("minimum", [0, 1, True])
+def test_import_refuses_invalid_minimum_before_reading_store(minimum):
+    with pytest.raises(SilverError, match="at least two"):
+        import_pairs(None, "noise", {}, minimum)
+
+
+def test_import_refuses_a_run_without_batches(root):
+    store = open_store(root)
+    with pytest.raises(SilverError, match="no exported batches"):
+        import_pairs(store, "noise", {}, 2)
+    store.close("run-1")

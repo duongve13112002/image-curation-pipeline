@@ -170,6 +170,9 @@ def import_pairs(store: Storage, run_id: str, families: Mapping[str, str], minim
     files = pair_judgment_files(store, prefix)
     if set(files) - set(batches):
         raise SilverError("concept pairs: judgments for unknown batch")
+    missing_batches = sorted(set(batches) - set(files))
+    if missing_batches:
+        raise SilverError(f"concept pairs: no judgment file for batch(es) {missing_batches}")
     verdicts: list[dict[str, Any]] = []
     digests: list[Any] = []
     judges: dict[str, dict[str, str]] = {}
@@ -257,7 +260,7 @@ def import_pairs(store: Storage, run_id: str, families: Mapping[str, str], minim
                     per_word.append([j["value"] for j in js] if len(families_seen) >= minimum else [])
                 value, reason = resolve_concept(per_word)
                 role = member["role"]
-                if role not in {"candidate", "control_positive", "control_negative"}:
+                if role not in ROLES:
                     raise SilverError("concept pairs: invalid role")
                 verdicts.append(
                     {
@@ -279,6 +282,7 @@ def import_pairs(store: Storage, run_id: str, families: Mapping[str, str], minim
         "input_digest": digest,
         "judges": list(judges.values()),
         "by_role": counts,
+        "not_judged": sum(role_counts.get("not_judged", 0) for role_counts in counts.values()),
         "min_judges": minimum,
     }
     shard = shard_id_for("final", run_id)

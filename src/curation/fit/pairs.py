@@ -265,7 +265,12 @@ def router_pairs(
             counts[f"{role}_unknown_or_partial"] += 1
             return
         key = concept_key_of(by_ordinal[ordinal]["keywords"], None, occurrence[ordinal])
-        if label is False and concept_verdicts is not None and (content, key) in concept_verdicts:
+        if (
+            role == KIND_CANDIDATE
+            and label is False
+            and concept_verdicts is not None
+            and (content, key) in concept_verdicts
+        ):
             label = concept_verdicts[(content, key)]
             if label is None:
                 counts["concept_verdict_excluded"] += 1

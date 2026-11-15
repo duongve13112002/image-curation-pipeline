@@ -71,3 +71,24 @@ def test_default_router_pairs_bytes_match_prechange_pin():
         hashlib.sha256(encoded).hexdigest()
         == "b3a02396af3beb91d8a1557dbe88ec1c8c2e48ed649f0c8db0ab8a2b6d491a76"
     )
+
+
+@pytest.mark.parametrize("verdict", [True, None])
+def test_gold_false_own_row_is_not_relabelled(verdict):
+    truth = {"c1": ImageTruth("dev", "dogs", frozenset({"other"}), frozenset())}
+    key = concept_key_of(["dog"], None, 0)
+    rows, counts = router_pairs(
+        "s",
+        truth,
+        concept_rows(),
+        [score_row("c1")],
+        [],
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=2,
+        n_keyword_texts=8,
+        concept_verdicts={("c1", key): verdict},
+    )
+    own = next(row for row in rows if row.role == "own")
+    assert own.label is False
+    assert "concept_verdict_excluded" not in counts and "concept_verdict_positive" not in counts

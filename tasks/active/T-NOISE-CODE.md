@@ -62,10 +62,10 @@ Step 0 prepared; runtime code, tests, mutants, lint and live runs **not_run** (p
 
 ## Worker completion
 
-- [x] **Changes:** QA adds CLI/configuration, malformed-seal and teardown tests, plus synthetic byte pins for technical, health, dedup, soft and VLM evidence. Runtime code unchanged in this feedback turn.
-- [x] **Checks:** QA test sets: 37 passed; expanded CLI settings file: 9 passed, then 10 passed; the subsequently changed provider override/refusal test passed. Ruff: `All checks passed!`; format: `5 files already formatted`. Prior accepted 86 + 15 tests and five mutants were not repeated.
-- [x] **Cleanup:** Per PM instruction, mutant scratch remains untouched; pytest basetemp and new small pin probe outputs remain for PM cleanup.
-- [x] **Remaining:** PM reruns the brief's larger suites outside sandbox and arranges independent review; cross-platform byte stability and full CLI-to-storage fit remain unverified.
+- [x] **Changes:** Fix round 1 adds candidate-role protection, refuses batches without judgment files, records not-judged counts, uses `ROLES`, repairs contract text and expands guard tests.
+- [x] **Checks:** Six specified test files: 123 passed in 6.99s; both requested scratch mutants killed; ruff `All checks passed!` and format `5 files already formatted`.
+- [x] **Cleanup:** Scratch copies and pytest basetemp remain; prior recursive cleanup was blocked by policy and PM owns cleanup. No live judge or GPU started.
+- [x] **Remaining:** Independently verify guard-removal coverage beyond the two tested mutants, perform delta re-review and PM rerun of larger sets outside sandbox; cross-platform byte stability and full CLI-to-storage fit remain unverified.
 
 ## Build progress (2026-11-15)
 
@@ -150,9 +150,33 @@ The task is not complete and the new production paths are drafts, not safe for a
 | Consensus | decision 205, `resolve_concept` | property and missing/disagreement tests; distinct families enforced only by future import | protocol-bound; incomplete |
 | Optional verdict map | argument to `router_pairs` | `test_concept_verdict_applies_to_replays_only_for_negatives`; CLI and provenance pending | runtime input; incomplete |
 
+## Fix round 1 (R-007, R-001, R-004)
+
+- Step 1: guarded relabeling to candidate rows, refused any batch without a judgment file, retained partial-batch `not_judged` and recorded its count; changed the duplicate role set to `ROLES` and updated the contract paragraph.
+- Step 1: added same-family, no-judgment, partial-batch, wrong-split, own-gold-false and guard-class tests. No new profile key, deployment value or model setting.
+- Step 2: through this worktree's `test_slot.py`, `pytest -q tests/ground_truth/test_noise_pair_contract.py tests/review/test_noise_pair_review.py tests/fit/test_noise_other_pins.py tests/fit/test_fit_cv_evidence.py tests/fit/test_noise_concept_pairs.py tests/fit/test_fit_cv.py --basetemp <worktree>/.tmp/T-NOISE-CODE/bt` with `HYPOTHESIS_PROFILE=ci`: **123 passed in 6.99s**. First run had 96 pass and 1 test-fixture failure: rows were strings rather than mappings; corrected the fixture and reran.
+- Step 2: scratch mutant `len(families_seen) >= minimum` -> `len(js) >= minimum` killed by `test_import_requires_a_judgment_and_counts_distinct_families[2]` (observed `True` instead of `None`); identity-conflict guard -> `if False` killed by `test_invalid_pairs_are_refused[split]` (did not raise). Both ran through the slot on `.tmp/T-NOISE-CODE/fix1-mutants` and exited 1 as expected.
+- Step 3: `ruff check` on changed code/tests: `All checks passed!`; `ruff format --check` on those five files: `5 files already formatted`. `tests/profile`, larger suites, live judging and GPU: **not_run**, per brief. Retained scratch for PM cleanup.
+- Step 3: Configuration audit unchanged except the new candidate-only and nonempty-batch guards: protocol-bound safety behavior, verified by `test_gold_false_own_row_is_not_relabelled` and `test_import_requires_a_judgment_and_counts_distinct_families`; no new operational value or example-profile change.
+
+### Guard class sweep
+
+| Guard class | Test exercising refusal or boundary | Mutation evidence |
+|---|---|---|
+| Seal missing/truncated; run, batch, sheet, sheet hash, question, judge, prompt and row binding | `test_import_refuses_malformed_seal`; `test_seal_refuses_changed_bound_fields`; `test_each_seal_field_is_checked_independently` | Binding mutant killed in prior QA; no fresh mutant for every field |
+| Seal envelope format, integrity and answer digest | `test_seal_refuses_corrupt_envelope` | Not individually mutated |
+| Membership index, batch/run identity, empty/duplicate keywords, role, positions, duplicate pairs and coverage | `test_membership_refuses_invalid_structure`; `test_membership_must_cover_questions_and_match_ordered_concept_key` | Not individually mutated |
+| Two independent judge families; zero judgment files versus partial batch | `test_import_requires_a_judgment_and_counts_distinct_families` | Same-family mutant killed this round |
+| Minimum judge count and invalid verdict value | `test_import_refuses_invalid_minimum_before_reading_store`; `test_resolver_refuses_unknown_value` | One-judge mutant killed in prior QA |
+| Pair version, schema, null/empty values, key and occurrence, duplicate/unknown pair | `test_pair_schema_and_identity_guards`; `test_invalid_pairs_are_refused` | Not individually mutated |
+| Role and construction-negative eligibility; own gold-false remains untouched | `test_invalid_pairs_are_refused`; `test_gold_false_own_row_is_not_relabelled` | Prior role/label mutant killed; own-row guard not separately mutated |
+| Split, source, relative path and content identity | `test_invalid_pairs_are_refused[split/source/path/content]`; `test_concept_join_refuses_stale_identity_and_same_family` | Identity-conflict mutant killed this round |
+
+This maps guard classes to tests; only the two listed fix-round mutants were rerun, so individual mutation kills are not claimed for every branch in the sweep.
+
 ## Handoff
 
-- **Current status:** REVIEWING; QA-requested audit cases and synthetic fit-mode pins are complete; overall feature acceptance remains pending PM suite rerun and independent review.
-- **What was already done:** pair-CLI override/refusal tests, five malformed-seal import cases, owned dummy-process teardown, synthetic pins for router, technical, health, dedup, soft and VLM, and five killed mutants.
-- **What the next agent must do:** rerun the brief's larger test sets outside the sandbox with short basetemp, review the full change independently, assess cross-platform byte pins and clean retained scratch.
-- **What must not be repeated:** do not rerun the previously accepted seven pins or five mutants for this feedback; do not interpret synthetic verdicts as live agent evidence or start live judging.
+- **Current status:** REVIEWING; fix round 1 is ready for delta re-review; overall acceptance remains pending PM suite rerun.
+- **What was already done:** six feedback items, guard-class tests, 123 passing tests including byte pins and both requested killed mutants.
+- **What the next agent must do:** delta re-review the fix, rerun larger sets outside sandbox with short basetemp, assess cross-platform pins and clean retained scratch.
+- **What must not be repeated:** do not count synthetic verdicts as live agent evidence or start live judging; do not repeat the two verified mutants on unchanged bytes.
