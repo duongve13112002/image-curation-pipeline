@@ -514,3 +514,15 @@ All rows are PM-approved at Step 0 (2026-11-12) unless marked; commands are exam
 - **Cache:** the S8 stage-hash salt is now `decisions.policy.v2`; a code-only rule change would otherwise leave resumed runs on the old rejects.
 - **Not changed (noticed):** the S5 representative election `not_rejected` still ranks a member with a `reject`-action flag last (a ranking, recall-safe).
 
+## T-SYNTH: labelled positives for the blur, compression and watermark fits (2026-11-15; R-004, R-007, R-003, R-031, R-030, R-032; decisions 221, 222)
+
+Behaviour: [G-ground-truth](stages/G-ground-truth.md#labels-from-provenance-synthetic-defects-and-benchmarks-t-synth-decisions-221-and-222-r-004-r-007), table `labels_defect` in the contracts, note N183.
+
+- **PM decision pending user review: which source decides each value.** The example profile has `fit.label_sources.decisive = {blur: benchmark, compression: synthetic, watermark: synthetic}`: Kwentar has real camera blur; compression and watermark have no real positives, so the synthetic copies decide, and PITA stays a cross-check (it has no clean images and no strength).
+- Re-weighting to `fit.label_sources.assumed_prevalence` (accepted proposal): a constructed set's raw precision and share do not transfer to a crawl (F3 of T-022). The interval of a re-weighted precision uses the raw flagged count as its sample size: an approximation, labelled in the report.
+- **Deviation 1:** the prevalence sentinel is the existing `fit_from_pilot`, not `fit_from_silver`: a new sentinel name touches the contracts, the profile schema and six test files for no behavioural gain.
+- **Deviation 2:** `RULE_REVISIONS` of `soft.blur/compression/watermark` stay 2 (the Step 0 plan said 3): the silver path is unchanged, a bump would move the stage hashes of existing silver runs, and the byte-identity of the existing pins is a requirement. A profile with `fit.label_sources` hashes `rule: label-sources-1` and the block inside the view, so its shards never resume against a silver-only one.
+- **Deviation 3:** the evidence reports recall per strength at the chosen cut (flagged over positives), not precision per strength: negatives carry no strength.
+- **Deviation 4:** the PITA cross-check's clean negatives are the Kwentar sharp images (`clean_fields: [watermark]`); the untouched gold originals stay in the synthetic class, so the classes are not mixed.
+- A listed class with no labels in a run is skipped (cross-check not evaluated); a decisive class with none makes that fit `not_run` with the reason. The profile blocks are optional so that profiles and hashes written earlier stay valid.
+- Not done: a `logo` watermark kind (no logo assets, an op without them would be a stub); the real fit (needs S0 to S2 and a GPU run on the new images); the text/logo mapping of PITA `category_id` (N181 assumption).

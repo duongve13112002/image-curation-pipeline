@@ -18,6 +18,7 @@ folders; see `keyword_judge_cli.py`."""
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -38,6 +39,13 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument("--profile", required=True, type=Path, help="profile file (extends allowed)")
     build.add_argument("--project-root", required=True, type=Path)
     build.add_argument("--run-id", required=True, help="one path component naming this run in the registry")
+    bench = sub.add_parser(
+        "benchmark-import",
+        help="label the downloaded benchmarks (Kwentar, PITA) as a separate label class (T-SYNTH); reads data/datasets read only",
+    )
+    bench.add_argument("--profile", required=True, type=Path, help="profile file (extends allowed)")
+    bench.add_argument("--project-root", required=True, type=Path)
+    bench.add_argument("--run-id", required=True, help="one path component naming this run in the registry")
     pin = sub.add_parser(
         "pin-split",
         help="write the current dev/test side of every gold folder to a Parquet pin file (T-020b), before gold grows",
@@ -138,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
         from .keyword_judge_cli import run_import_command
 
         return run_import_command(args.profile, args.project_root, args.run_id)
+    if args.command == "benchmark-import":
+        return _benchmark_import(args.profile, args.project_root.resolve(), args.run_id)
     if args.command == "pin-split":
         return _pin_split(args.profile, args.project_root.resolve(), args.out)
     if args.command == "silver":
@@ -166,6 +176,31 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     finally:
         store.close(args.run_id)
+    return 0
+
+
+def _benchmark_import(profile: Path, root: Path, run_id: str) -> int:
+    """Import the benchmarks the profile lists (`ground_truth.benchmarks`); nothing under `data/datasets/` is written."""
+    from .benchmarks import BenchmarkSettings, import_benchmarks
+
+    try:
+        config = load_profile(profile, project_root=root)
+        settings = GroundTruthSettings.from_config(config)
+        bench = BenchmarkSettings.from_config(config)
+        if bench is None:
+            raise GroundTruthError("the profile has no ground_truth.benchmarks block")
+        store = Storage.open(StorageSettings.from_config(config), root, run_id)
+    except (ProfileError, GroundTruthError, StorageError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    try:
+        for line in import_benchmarks(settings, bench, store, root):
+            print(json.dumps(line, sort_keys=True))
+    except (GroundTruthError, StorageError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        store.close(run_id)
     return 0
 
 

@@ -10,17 +10,20 @@ from __future__ import annotations
 import csv
 import dataclasses
 import io
+import json
 from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
-from .config import BASELINE, ScenarioSettings
+from .config import BASELINE, DEFECT_LEVELS, Defect, ScenarioSettings
 from .errors import BuildError
 from .gold import GoldFile, GoldFolder, read_verified
 from .keywords import render_concept_text
 from .plan import (
     CONSTRUCTION_ONLY,
     GOLD_PARTIAL,
+    OPAQUE_HEX_DIGITS,
     Ctx,
+    DefectLabel,
     Entry,
     FolderOut,
     Item,
@@ -362,6 +365,80 @@ def near_duplicates(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
     )
 
 
+NONE_LEVEL = (
+    "none"  # protocol-bound: the level of a field the file does not show (`teacher_label.v0` vocabulary)
+)
+
+
+def defect_positives(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
+    """Labelled defect copies (T-SYNTH, decision 221). `images_fraction` of the gold images each give the untouched
+    file (a negative for every defect field) and one copy per configured defect entry (a positive for that entry's
+    field only, with the profile's level). Labels come from provenance: the op, its parameters and the seed. The
+    crawl is flat with opaque names (no answer leak); a copy keeps the split side of its source image, so no
+    pair straddles dev and test. There are no `labels_gt` rows: gold is not extended by a synthetic label (R-007)."""
+    defects = s.params["defects"]
+    pool = [(f, img) for f in ctx.folders for img in f.images]
+    if not pool:
+        return skipped("the gold set holds no image")
+    want = count_of(s.params["images_fraction"], len(pool))
+    names = NameSource(stream.child("names"), OPAQUE_HEX_DIGITS)
+    made: list[
+        tuple[str, int, str, Entry]
+    ] = []  # (source rel, order, extension, entry) before names are drawn
+    skipped_sources: list[dict[str, str]] = []
+    chosen = 0
+    for f, img in stream.child("select").shuffled(pool):
+        if chosen >= want:
+            break
+        data = read_verified(img)
+        side, group = ctx.split.side[f.name], ctx.split.group[f.name]
+        copies: list[tuple[int, Defect, bytes, str, dict[str, Any]]] = []
+        try:
+            for j, d in enumerate(defects):
+                out, ext, record = apply_transform(
+                    d.op, d.params, data, stream.child("defect", img.rel, str(j))
+                )
+                copies.append((j, d, out, ext, record))
+        except TransformSkip as exc:
+            skipped_sources.append({"source": img.rel, "reason": str(exc)})
+            continue
+        chosen += 1
+        base = {"source": img.rel, "stream": "defect"}
+        negatives = tuple(
+            DefectLabel(
+                field,
+                NONE_LEVEL,
+                None,
+                {**base, "op": "none", "note": "the untouched gold file"},
+                img.rel,
+                side,
+                group,
+            )
+            for field in DEFECT_LEVELS
+        )
+        made.append((img.rel, 0, img.suffix, Entry("", "image", img, None, None, negatives)))
+        for j, d, out, ext, record in copies:
+            strength = json.dumps({"op": d.op, **d.params}, sort_keys=True, ensure_ascii=False)
+            label = DefectLabel(
+                d.field,
+                d.level,
+                strength,
+                {**base, "defect_index": j, "transform": record},
+                img.rel,
+                side,
+                group,
+            )
+            made.append((img.rel, j + 1, ext, Entry("", "image", None, out, None, (label,))))
+    if not chosen:
+        return skipped("no image could be transformed")
+    plan = Plan(report={"images_used": chosen, "transform_skipped": skipped_sources})
+    for rel, order, ext, entry in sorted(made, key=lambda m: (m[0], m[1])):
+        entry.dest = f"{names.next()}{ext}"
+        plan.entries.append(entry)
+        plan.ops.append({"op": "defect_copy" if order else "original", "source": rel, "dest": entry.dest})
+    return plan
+
+
 def composite_receives_single(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
     fold = ctx.settings.folder_mode.compare.fold
     moves: dict[str, GoldFolder] = {}
@@ -469,4 +546,5 @@ SCENARIO_FUNCS: dict[str, Callable[[Ctx, ScenarioSettings, Stream], Plan]] = {
     "composite_receives_single": composite_receives_single,
     "composite_split_by_keyword": composite_split_by_keyword,
     "shared_keyword_folders": shared_keyword_folders,
+    "defect_positives": defect_positives,
 }

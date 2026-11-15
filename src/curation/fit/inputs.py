@@ -310,6 +310,7 @@ class FitInputs:
     soft: SoftData | None = (
         None  # the silver-label data (T-022a piece 2), set by `run_fit` when a silver run is given
     )
+    defect: Any = None  # T-SYNTH: label class -> SoftData of the synthetic / benchmark labels, set by `run_fit` on request
     cal: Any = None  # the router and VLM calibration data (T-022b, `cal_inputs.CalData`), set by `run_fit` on request
 
 

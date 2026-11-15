@@ -255,6 +255,70 @@ def _near_dup_transform_variants() -> dict[str, Obj]:
     }
 
 
+def _defect_variants() -> dict[str, Obj]:
+    """The entries of `ground_truth.scenarios.defect_positives.defects` (T-SYNTH): a transform, its strength
+    parameters and the label level the entry stands for. Kind-specific fields are checked by the builder's loader."""
+    blur_levels = enum("mild", "severe")
+    return {
+        "blur": obj(
+            _optional=("radius", "length_px", "angle_degrees"),
+            op=enum("blur"),
+            kind=enum("gaussian", "motion"),
+            level=blur_levels,
+            radius=number(min=0, min_open=True),
+            length_px=integer(min=2),
+            angle_degrees=number(),
+        ),
+        "reencode": obj(
+            op=enum("reencode"), level=blur_levels, format=text(), quality=integer(min=1, max=100)
+        ),
+        "watermark": obj(
+            op=enum("watermark"),
+            kind=enum("text"),
+            level=enum("slight", "medium", "obvious"),
+            texts=ListOf(item=text(), min_items=1),
+            font_size_fraction=number(min=0, max=1, min_open=True, max_open=True),
+            opacity=number(min=0, max=1, min_open=True),
+            position=enum("center", "top_left", "top_right", "bottom_left", "bottom_right", "random"),
+            rotation_degrees=number(),
+            color=ListOf(item=integer(min=0, max=255), min_items=3),
+        ),
+    }
+
+
+def _benchmarks() -> Obj:
+    """`ground_truth.benchmarks` (T-SYNTH, decision 222): downloaded benchmarks as a labelled source."""
+    return obj(
+        _optional=("kwentar", "pita"),
+        kwentar=obj(
+            source_id=text(),
+            root=Str(kind="relative"),
+            checksums=Str(kind="relative"),
+            dev_fraction=number(min=0, max=1, min_open=True, max_open=True),
+            seed=integer(min=0),
+            # class folder -> its blur level (`none` = negatives), the file-name suffix that marks it, and the other
+            # fields its files are labelled clean for
+            classes=MapOf(
+                value=obj(
+                    level=enum("none", "mild", "severe"),
+                    suffix=text(),
+                    clean_fields=ListOf(item=enum("compression", "watermark"), min_items=0, unique=True),
+                )
+            ),
+        ),
+        pita=obj(
+            source_id=text(),
+            root=Str(kind="relative"),
+            manifest=Str(kind="relative"),
+            manifest_key=text(),
+            level=enum("slight", "medium", "obvious"),
+            max_images=integer(min=1),
+            dev_fraction=number(min=0, max=1, min_open=True, max_open=True),
+            seed=integer(min=0),
+        ),
+    )
+
+
 def _review_provider() -> Obj:
     """One agent CLI of `review.agents.providers` (T-013c). `command` is an argv template (no shell): an element may
     hold the placeholders `{prompt}`, `{prompt_file}`, `{sheet}`, `{model}`, `{effort}` and `{work_dir}` (review/agent_settings.py)."""
@@ -279,6 +343,7 @@ def _scenarios() -> Obj:
     inst = integer(min=1)
     frac = fraction(lo_open=True)
     return obj(
+        _optional=("defect_positives",),
         merged_folders=obj(enabled=Bool(), instances=inst, folders_per_merge=integer(min=2)),
         wrong_folder=obj(enabled=Bool(), instances=inst, images_moved_fraction=frac),
         split_folder=obj(enabled=Bool(), instances=inst, parts=integer(min=2)),
@@ -295,6 +360,13 @@ def _scenarios() -> Obj:
         composite_receives_single=obj(enabled=Bool(), instances=inst, images_moved_fraction=frac),
         composite_split_by_keyword=obj(enabled=Bool(), instances=inst),
         shared_keyword_folders=obj(enabled=Bool(), instances=inst),
+        # T-SYNTH (decision 221): labelled defect copies of gold images (blur, compression, watermark); may be left out
+        defect_positives=obj(
+            enabled=Bool(),
+            instances=inst,
+            images_fraction=frac,
+            defects=ListOf(item=Tagged(tag="op", variants=_defect_variants()), min_items=1),
+        ),
         # decision 86: one simulated crawl, the steps chained on one working copy in the listed order; parameter
         # names are those of the single scenarios
         composed_crawl=obj(
@@ -858,7 +930,7 @@ def build_profile_spec() -> Obj:
         # smallest class size for a folder-level fit, the confirmation rule and the evidence directory
         fit=obj(
             # T-FITCV: the three keys below may be left out (a profile that names none of them fits as before)
-            _optional=("confirm_scope", "replicated_rows", "folds"),
+            _optional=("confirm_scope", "replicated_rows", "folds", "label_sources"),
             dup_merge_precision_min=fraction(lo_open=True),
             min_folders_per_class=integer(DES, min=1),
             confirm=enum("point_estimate", "ci_lower"),
@@ -914,6 +986,22 @@ def build_profile_spec() -> Obj:
                 blur=names(enum("mild", "severe")),
                 compression=names(enum("mild", "severe")),
             ),
+            # T-SYNTH (decision 221): which label classes the blur, compression and watermark fits read, which one decides
+            # each value, and the crawl prevalence the constructed label sets are re-weighted to (F3 of T-022); may be left
+            # out (silver only, as before)
+            label_sources=obj(
+                sources=names(enum("silver", "synthetic", "benchmark")),
+                decisive=obj(
+                    blur=enum("silver", "synthetic", "benchmark"),
+                    compression=enum("silver", "synthetic", "benchmark"),
+                    watermark=enum("silver", "synthetic", "benchmark"),
+                ),
+                assumed_prevalence=obj(
+                    blur=fraction(FP, lo_open=True, hi_open=True),
+                    compression=fraction(FP, lo_open=True, hi_open=True),
+                    watermark=fraction(FP, lo_open=True, hi_open=True),
+                ),
+            ),
             # what each level of the teacher's `nsfw_level` answer means as a flag (the fit maps the model's labels
             # through it); the four level names are the teacher schema's, the targets are the profile's choice
             nsfw=obj(
@@ -968,6 +1056,7 @@ def build_profile_spec() -> Obj:
             chunk_ops=integer(min=1),
         ),
         ground_truth=obj(
+            _optional=("benchmarks",),
             gold_source=obj(
                 root=Str(kind="project_dir"),
                 # layout is protocol-bound: the gold set is folders of images (R-007, docs/stages/G-ground-truth.md)
@@ -988,6 +1077,7 @@ def build_profile_spec() -> Obj:
                 method=enum("wilson", "normal"), confidence=number(min=0, max=1, min_open=True, max_open=True)
             ),
             min_items_per_class=integer(DES, min=1),
+            benchmarks=_benchmarks(),  # T-SYNTH: may be left out (read by `benchmark-import` only)
             # T-022a piece 2: the teacher's silver labels (docs/stages/G-ground-truth.md step 3): how many images it
             # labels (null: every image of the scenarios named) and which model ids count as one family (R-007)
             silver=obj(

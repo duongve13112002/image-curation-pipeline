@@ -87,6 +87,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--concept-labels", metavar="CONCEPT_RUN", help="join imported concept-pair verdicts with --router"
     )
+    parser.add_argument(
+        "--benchmark-source",
+        action="append",
+        default=[],
+        dest="benchmark_sources",
+        metavar="SOURCE_ID",
+        help="an imported benchmark source (`python -m curation.ground_truth benchmark-import`); needs fit.label_sources",
+    )
     args = parser.parse_args(args_in)
     root = args.project_root.resolve()
     overlay = args.overlay if args.overlay.is_absolute() else root / args.overlay
@@ -115,6 +123,7 @@ def main(argv: list[str] | None = None) -> int:
             keyword_labels=args.keyword_labels,
             concept_labels=args.concept_labels,
             router_only=args.router_only,
+            benchmark_sources=tuple(args.benchmark_sources),
         )
     except (FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)

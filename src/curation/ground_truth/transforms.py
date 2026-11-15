@@ -8,21 +8,29 @@ the ICC profile (JPEG, WebP), so EXIF and ICC are passed explicitly from the sou
 provenance marks are data, PM default 2); a mode the target format cannot hold raises `OSError`, in which case the
 image is converted to RGB (recorded in the step).
 
-`resize` and `crop` write a lossless PNG, because the profile gives them no quality value and a lossy re-save would
-need a hidden encoder default. `reencode` writes the configured format and quality.
+`resize`, `crop`, `blur` and `watermark` write a lossless PNG, because the profile gives them no quality value and a
+lossy re-save would need a hidden encoder default. `reencode` writes the configured format and quality.
+
+`blur` and `watermark` (T-SYNTH, decision 221) are the defect ops of the `defect_positives` scenario. Their strength
+parameters are all profile values; the builder records them with the seed as the label's provenance.
 """
 
 from __future__ import annotations
 
 import io
+import math
 from collections.abc import Mapping
 from typing import Any
 
+import numpy as np
 import PIL
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
 
 from .errors import BuildError
 from .rng import Stream
+
+# protocol-bound: the working modes the blur and watermark ops keep (8 bits per band); any other mode is converted
+WORKING_MODES = ("L", "LA", "RGB", "RGBA")
 
 PNG_COMPRESS_LEVEL = (
     6  # protocol-bound: zlib level of the lossless PNG; changes bytes, never pixels (recorded in steps)
@@ -107,6 +115,96 @@ def _save(im: Image.Image, fmt: str, params: dict[str, Any]) -> tuple[bytes, str
     raise BuildError("unreachable")  # pragma: no cover
 
 
+def validate_watermark_font() -> None:
+    """The text watermark uses the library's bundled default font at a profile-set size, which needs FreeType."""
+    if not features.check("freetype2"):
+        raise BuildError(
+            "watermark text needs Pillow built with FreeType (features.check('freetype2') is false)"
+        )
+
+
+def _working(im: Image.Image) -> Image.Image:
+    """The image in an 8-bit mode the defect ops handle; metadata (EXIF, ICC) travels with it."""
+    if im.mode in WORKING_MODES:
+        return im
+    alpha = "A" in im.getbands() or "transparency" in im.info
+    out = im.convert("RGBA" if alpha else "RGB")
+    out.info.update(im.info)
+    return out
+
+
+def motion_blur(im: Image.Image, length_px: int, angle_degrees: float) -> Image.Image:
+    """Linear motion blur: the mean of `length_px` copies of the image shifted along a line.
+
+    Construction (pinned by `test_gt_motion_blur_kernel`): sample t = 0..L-1 sits at s = t - (L - 1) / 2 along the
+    line through the pixel at `angle_degrees` (counter-clockwise from +x, image y pointing down); its integer
+    offset is (floor(s cos a + 0.5), floor(-s sin a + 0.5)). Edges replicate. Pillow's `ImageFilter.Kernel` holds
+    3x3 or 5x5 only (docs/note/N183), so longer lines cannot be a Pillow kernel; numpy shifts are exact and
+    deterministic. The weights sum to one, so a flat image is unchanged.
+    """
+    arr = np.asarray(im, dtype=np.float32)
+    height, width = arr.shape[:2]
+    pad = length_px
+    padded = np.pad(arr, ((pad, pad), (pad, pad)) + ((0, 0),) * (arr.ndim - 2), mode="edge")
+    theta = math.radians(angle_degrees)
+    total = np.zeros_like(arr)
+    for t in range(length_px):
+        s = t - (length_px - 1) / 2
+        dx = math.floor(s * math.cos(theta) + 0.5)
+        dy = math.floor(-s * math.sin(theta) + 0.5)
+        total += padded[pad + dy : pad + dy + height, pad + dx : pad + dx + width]
+    out = Image.fromarray(np.clip(np.floor(total / length_px + 0.5), 0, 255).astype(np.uint8), im.mode)
+    out.info.update(im.info)
+    return out
+
+
+def _blur(im: Image.Image, params: Mapping[str, Any]) -> Image.Image:
+    kind = params["kind"]
+    if kind == "gaussian":
+        out = im.filter(ImageFilter.GaussianBlur(params["radius"]))
+        out.info.update(im.info)
+        return out
+    if kind == "motion":
+        return motion_blur(im, params["length_px"], params["angle_degrees"])
+    raise BuildError(f"unknown blur kind {kind!r}")
+
+
+def _watermark(
+    im: Image.Image, params: Mapping[str, Any], stream: Stream
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Alpha-composite one text, drawn in the bundled default font, onto the image. The text and, for `random`, the
+    box come from the seeded stream (text first, then position)."""
+    if params["kind"] != "text":
+        raise BuildError(f"unknown watermark kind {params['kind']!r}")
+    width, height = im.size
+    size_px = max(1, round(params["font_size_fraction"] * min(width, height)))
+    font = ImageFont.load_default(size=size_px)
+    text = stream.choice(params["texts"])
+    left, top, right, bottom = ImageDraw.Draw(Image.new("L", (1, 1))).textbbox((0, 0), text, font=font)
+    layer = Image.new(
+        "RGBA", (max(1, math.ceil(right - left)), max(1, math.ceil(bottom - top))), (0, 0, 0, 0)
+    )
+    ImageDraw.Draw(layer).text((-left, -top), text, font=font, fill=(*params["color"], 255))
+    if params["rotation_degrees"]:
+        layer = layer.rotate(params["rotation_degrees"], expand=True, resample=Image.Resampling.BICUBIC)
+    opacity = params["opacity"]
+    layer.putalpha(layer.getchannel("A").point([round(a * opacity) for a in range(256)]))
+    box_w, box_h = layer.size
+    if box_w > width or box_h > height:
+        raise TransformSkip("watermark text does not fit the image")
+    position = params["position"]
+    if position == "random":
+        x, y = stream.below(width - box_w + 1), stream.below(height - box_h + 1)
+    else:
+        x = {"top_left": 0, "bottom_left": 0, "center": (width - box_w) // 2}.get(position, width - box_w)
+        y = {"top_left": 0, "top_right": 0, "center": (height - box_h) // 2}.get(position, height - box_h)
+    base = im.convert("RGBA")
+    base.alpha_composite(layer, dest=(x, y))
+    out = base.convert(im.mode)
+    out.info.update(im.info)
+    return out, {"text": text, "font_size_px": size_px, "box": [x, y, x + box_w, y + box_h]}
+
+
 def apply_transform(
     op: str, params: Mapping[str, Any], data: bytes, stream: Stream
 ) -> tuple[bytes, str, dict[str, Any]]:
@@ -141,6 +239,18 @@ def apply_transform(
         if fmt == "JPEG":
             enc.update(optimize=False, progressive=False)
         record.update(format=fmt, quality=params["quality"])
+    elif op in ("blur", "watermark"):
+        im = _working(im)
+        record["working_mode"] = im.mode
+        enc = {"compress_level": PNG_COMPRESS_LEVEL, "optimize": False}
+        fmt, ext = "PNG", ".png"
+        if op == "blur":
+            im = _blur(im, params)
+            record.update(params)
+        else:
+            im, drawn = _watermark(im, params, stream)
+            record.update(params)  # list values (texts, color) are lists already: the record goes into JSON
+            record.update(drawn)
     else:
         raise BuildError(f"unknown transform op {op!r}")
     out, converted, passed = _save(im, fmt, enc)

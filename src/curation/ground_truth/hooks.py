@@ -16,7 +16,16 @@ from typing import Any
 
 from curation.storage import Storage, shard_id_for
 
-from .build import FILES_FILE, LABELS_FILE, REPORT_FILE, SCENARIOS_FILE, STAGE, listed_key, read_rows
+from .build import (
+    DEFECT_FILE,
+    FILES_FILE,
+    LABELS_FILE,
+    REPORT_FILE,
+    SCENARIOS_FILE,
+    STAGE,
+    listed_key,
+    read_rows,
+)
 from .config import GroundTruthSettings
 from .errors import GroundTruthConfigError
 from .plan import CONSTRUCTION_ONLY
@@ -49,6 +58,14 @@ def load_scenario(store: Storage, scenario_id: str) -> LoadedScenario | None:
         read_rows(store, state, FILES_FILE),
         json.loads(store.read_listed(state, listed_key(state, REPORT_FILE))),
     )
+
+
+def load_defect_rows(store: Storage, scenario_id: str) -> list[dict[str, Any]]:
+    """The `labels_defect` rows of a finished `defect_positives` scenario (T-SYNTH); empty for any other scenario."""
+    state = store.read_state(STAGE, shard_id_for(scenario_id))
+    if state is None or all(e.key.rsplit("/", 1)[-1] != DEFECT_FILE for e in state.files):
+        return []
+    return read_rows(store, state, DEFECT_FILE)
 
 
 def concept_reference_rows(labels: list[dict[str, Any]]) -> list[dict[str, Any]]:

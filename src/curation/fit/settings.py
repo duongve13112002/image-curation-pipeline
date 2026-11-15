@@ -15,6 +15,7 @@ from typing import Any
 
 from .errors import FitConfigError
 from .intervals import METHODS
+from .label_sources import LabelSources
 
 CONFIRM_RULES = ("point_estimate", "ci_lower")  # protocol-bound: the two rules the `fit.confirm` key names
 SCOPE_TEST, SCOPE_FOLDS = "test_split", "folds"
@@ -121,6 +122,9 @@ class FitSettings:
     file_bytes: CutSettings
     start_phash_hamming_max: int
     start_sscd_cosine_min: float
+    # T-SYNTH: the label classes of the blur, compression and watermark fits; None = silver only (absent block). Not part
+    # of `view()`: the per-source fits hash `LabelSources.view()` themselves
+    label_sources: LabelSources | None = None
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> FitSettings:
@@ -141,6 +145,7 @@ class FitSettings:
             )
 
         return cls(
+            label_sources=LabelSources.from_values(values),
             recall_target=_number(
                 decision, "decision", "recall_target", lambda v: 0 < v <= 1, "a number in (0, 1]"
             ),
