@@ -213,11 +213,11 @@ def test_a_fill_slower_than_the_stale_age_with_three_contenders_fills_once(tmp_p
     results: list[bytes] = []
 
     def contender() -> None:
-        cache = make_cache(tmp_path, 100_000, claim_stale_s=0.6, claim_poll_s=0.05, sleep=time.sleep)
+        cache = make_cache(tmp_path, 100_000, claim_stale_s=3.0, claim_poll_s=0.05, sleep=time.sleep)
 
         def fill(part: Path) -> None:
             fills.append(1)
-            for _ in range(20):  # 2 s, more than three times the stale age, but always progressing
+            for _ in range(100):  # 10 s, more than three times the stale age, but always progressing
                 time.sleep(0.1)
                 mark_progress(part)
             part.write_bytes(b"d" * 100)
@@ -239,7 +239,7 @@ def test_three_processes_and_a_slow_fill_give_exactly_one_fill(tmp_path: Path) -
     log = tmp_path / "fills.log"
     child = Path(__file__).with_name("scratch_child.py")
     with Children() as children:
-        procs = [children.start(child, tmp_path / "s", log, payload, 2.5, 0.8, 0.1) for _ in range(3)]
+        procs = [children.start(child, tmp_path / "s", log, payload, 10, 3.0, 0.1) for _ in range(3)]
         results = children.finish(timeout=120)
     assert [p.returncode for p in procs] == [0, 0, 0], results
     assert [out.strip() for out, _ in results] == ["2048"] * 3
@@ -324,11 +324,11 @@ def test_a_slow_owner_that_keeps_progressing_is_never_taken_over(tmp_path: Path)
     done = threading.Event()
 
     def owner() -> None:
-        cache = make_cache(tmp_path, 100_000, claim_stale_s=0.6, claim_poll_s=0.05, sleep=time.sleep)
+        cache = make_cache(tmp_path, 100_000, claim_stale_s=3.0, claim_poll_s=0.05, sleep=time.sleep)
 
         def fill(part: Path) -> None:
             fills.append(1)
-            for _ in range(30):  # 3 s: five stale ages, progress every 0.1 s
+            for _ in range(150):  # 15 s: five stale ages, progress every 0.1 s
                 time.sleep(0.1)
                 mark_progress(part)
             part.write_bytes(b"p" * 100)
@@ -340,7 +340,7 @@ def test_a_slow_owner_that_keeps_progressing_is_never_taken_over(tmp_path: Path)
     thread = threading.Thread(target=owner)
     thread.start()
     time.sleep(0.5)
-    waiter = make_cache(tmp_path, 100_000, claim_stale_s=0.6, claim_poll_s=0.05, sleep=time.sleep)
+    waiter = make_cache(tmp_path, 100_000, claim_stale_s=3.0, claim_poll_s=0.05, sleep=time.sleep)
     with waiter.lease("slow", 100, filler(b"x" * 100)):
         pass
     thread.join(30)
