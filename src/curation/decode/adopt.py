@@ -4,6 +4,10 @@
 a stored column. Every other key of `DecodeSettings.hash_view()` defines a stored column (the perceptual hash width, the
 working size, the thumbnail geometry and encoding: S4 compares hashes across shards, S2 reads the thumbnails), so it is
 a `format.<key>` component and a difference is refused. Library versions and the code version are identity too.
+
+`integrity.decode_fallbacks` is identity as well, though it is a row-policy key: it decides which decoder produces the
+pixels of an image the primary decoder refuses, and adding or removing `opencv` also adds or removes its version from the
+library list, so a toggle would be refused as "library versions changed". Naming the key gives the honest message.
 """
 
 from __future__ import annotations
@@ -18,7 +22,6 @@ STAGE = "decode"  # protocol-bound: the state stage name (`decode.shard.STAGE`; 
 CONFIG_KEYS = frozenset(
     {
         "integrity.max_image_pixels",
-        "integrity.decode_fallbacks",
         "integrity.animated_formats",
         "integrity.other_multi_frame",
         "integrity.min_side_px",

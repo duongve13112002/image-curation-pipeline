@@ -112,6 +112,21 @@ def test_recomputing_a_stale_shard_changes_the_counts_and_rebuilds_the_manifest(
     assert (counts["stale_shards"], counts["new_shards"]) == (1, 2)
 
 
+def test_the_published_digest_is_the_one_a_second_reader_recomputes_with_the_same_provenance(
+    root: Path,
+) -> None:
+    """Reviewer probe of F1: the apply script's check (d) calls `input_digest(committed_shards(...), adopted)`."""
+    store, w, _a, b, _inp = mixed(root)
+    listed = collect(store, ["decode"], b, None)
+    assert run_export(store, export_settings(), S8, w, run_id="r1", adopted=listed).status == "done"
+    latest = json.loads((root / "data" / LATEST_KEY).read_bytes())
+    shards = committed_shards(store, S8, w)
+    assert input_digest(shards, listed) == latest["input_digest"]
+    assert (
+        input_digest(shards) != latest["input_digest"]
+    )  # without the provenance the digest differs: the F1 defect
+
+
 def test_without_a_listed_stage_the_report_and_the_digest_are_those_of_a_run_without_the_key(
     root: Path,
 ) -> None:

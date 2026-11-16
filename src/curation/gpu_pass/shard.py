@@ -212,11 +212,12 @@ class ShardProcessor:
         self._host = host
         self._groups = groups
         self._device_label = device_label
+        # computed once per worker: both re-read the installed library versions, and neither changes during the pass
+        self._adopt = adoption_of(settings)
+        self._parts = hash_parts(settings)
 
     def run(self, job: ShardJob) -> ShardResult:
-        verdict = self._store.resume_check(
-            STAGE, job.shard_id, self._hash, job.input_digest, adoption_of(self._settings)
-        )
+        verdict = self._store.resume_check(STAGE, job.shard_id, self._hash, job.input_digest, self._adopt)
         result = ShardResult(job.shard_id, job.source_id, job.position, resume_reason=verdict.reason)
         if verdict.done and verdict.state is not None:
             result.skipped = True
@@ -251,7 +252,7 @@ class ShardProcessor:
         files = self._build_tables(order, status, outputs, labels)
         meta = self._meta(order, status, peak)
         with self._store.shard_writer(
-            STAGE, job.shard_id, self._hash, job.input_digest, hash_parts(self._settings)
+            STAGE, job.shard_id, self._hash, job.input_digest, self._parts
         ) as writer:
             for name, table in files.items():
                 writer.write_parquet(name, table)

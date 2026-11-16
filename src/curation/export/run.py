@@ -63,18 +63,21 @@ class ExportSummary:
 
 
 def input_digest(
-    shards: Sequence[tuple[ShardRef, ShardState]], adopted: Mapping[str, Mapping[str, Any]] | None = None
+    shards: Sequence[tuple[ShardRef, ShardState]], adopted: Mapping[str, StageStates] | None = None
 ) -> str:
-    """Hash of every `decisions` shard S9 reads, in listing order. Their stage hashes and input digests carry everything S8
-    read (profile keys, `vlm_calls`, verdicts), so nothing else needs binding here. `adopted` (the provenance counts of a
-    run whose profile lists stages in `runtime.adopt_stale_config`, T-ADOPTSTALE) is bound only when given: recomputing a
-    stale shard changes the counts and rebuilds the manifest; without it the digest is the one of a run without the key."""
+    """The S9 input digest, the one formula S9 (`run_export`) and the apply script's check (d) both call. It hashes every
+    `decisions` shard S9 reads, in listing order. Their stage hashes and input digests carry everything S8 read (profile
+    keys, `vlm_calls`, verdicts), so nothing else needs binding here. `adopted` (what `adopted.collect` returns for a
+    profile that lists stages in `runtime.adopt_stale_config`, T-ADOPTSTALE) is bound as its provenance counts only when
+    non-empty: recomputing a stale shard changes the counts and rebuilds the manifest; without it the digest is the one
+    of a run without the key."""
     parts: list[str] = []
     for ref, st in shards:
         parts += [ref.source_id, st.shard, st.attempt_id, st.stage_hash, st.input_digest]
         parts += [f"{f.key}\0{f.size}\0{f.sha256}" for f in st.files]
     if adopted:
-        parts += [REPORT_KEY, json.dumps(adopted, sort_keys=True, separators=(",", ":"), ensure_ascii=True)]
+        counts = json.dumps(provenance(adopted), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        parts += [REPORT_KEY, counts]
     return digest_parts(STAGE, *parts)
 
 
@@ -273,8 +276,8 @@ def run_export(
         shards = committed_shards(store, dsettings, inputs)
     except DecisionNotRun as exc:
         return ExportSummary("not_run", str(exc))
-    counts = provenance(adopted) if adopted else None
-    digest = input_digest(shards, counts)
+    digest = input_digest(shards, adopted)
+    counts = provenance(adopted) if adopted else None  # the report key; the digest binds the same counts
     verdict = store.resume_check(STAGE, SHARD, settings.stage_hash, digest)
     if verdict.done and verdict.state is not None:
         state = verdict.state

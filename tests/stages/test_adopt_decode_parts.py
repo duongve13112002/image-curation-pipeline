@@ -40,10 +40,47 @@ def test_the_stage_name_is_the_one_the_shards_write_and_is_listed() -> None:
     assert STAGE == SHARD_STAGE and STAGE in ADOPTABLE_STAGES
 
 
-def test_every_integrity_key_of_the_view_is_declared_config_and_only_those(tmp_path: Path) -> None:
+def test_every_integrity_key_of_the_view_is_declared_config_except_the_fallback_set(tmp_path: Path) -> None:
     view = set(_settings(tmp_path).hash_view())
     assert CONFIG_KEYS <= view  # a renamed key must not silently fall out of the config set
-    assert {k for k in view if k.startswith("integrity.")} == set(CONFIG_KEYS)
+    assert {k for k in view if k.startswith("integrity.")} == set(CONFIG_KEYS) | {
+        "integrity.decode_fallbacks"
+    }
+
+
+def test_a_fallback_toggle_that_moves_the_library_list_is_refused_naming_the_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # labelled double: `library_versions` lists opencv exactly when the fallback is on, as the real one does
+    # (a real import of OpenCV is not needed to prove the classification)
+    real = decode_run.library_versions
+    monkeypatch.setattr(
+        decode_run,
+        "library_versions",
+        lambda s: {**real(s), **({"opencv": "9.9.9"} if "opencv" in s.decode_fallbacks else {})},
+    )
+    base = _settings(tmp_path)
+    assert (
+        "opencv" in base.decode_fallbacks
+    )  # the test profile turns the fallback on; the toggle turns it off
+    other = dataclasses.replace(base, decode_fallbacks=())
+    assert changed(base, other) == {"format.integrity.decode_fallbacks", "libraries"}
+    listed = dataclasses.replace(other, adopt_stale_config=("decode",))
+    adoption = adoption_of(listed, decode_run.meta_document(listed))
+    assert adoption is not None
+    state = ShardState(
+        STAGE,
+        "x",
+        decode_run.stage_hash_of(base),
+        "d",
+        "a" * 32,
+        "2026-01-01T00:00:00+00:00",
+        (),
+        hash_parts=tuple(sorted(_parts(base).items())),
+    )
+    result = classify(state, decode_run.stage_hash_of(listed), "d", adoption)
+    assert result.kind == "identity_changed"
+    assert "format key changed: integrity.decode_fallbacks" in result.detail
 
 
 @pytest.mark.parametrize(

@@ -14,7 +14,6 @@ import pytest
 from checkout_guard import refuse_checkout_target
 from curation.gpu_pass import GpuPassSettings, GpuPassStale, check_current, read_tables, stagehash
 from curation.gpu_pass import shard as shard_mod
-from curation.gpu_pass.adopt import hash_parts
 from curation.gpu_pass.plan import STAGE
 from curation.gpu_pass.stagehash import stage_hash_of
 from curation.storage import Storage
@@ -184,16 +183,16 @@ def test_a_mixed_corpus_with_one_identity_stale_shard_keeps_nothing(
     reset_counters()
     store, _, _ = build_decoded(root, 10)
     calls: list[int] = []
-    real = hash_parts
+    real = Storage.shard_writer
 
-    def one_foreign(s: GpuPassSettings) -> dict[str, str]:
+    def one_foreign(self: Storage, stage: str, shard: str, h: str, d: str, parts: Any = None) -> Any:
+        # the processor computes its parts once per worker, so the second committed shard is forged here instead
         calls.append(1)
-        parts = real(s)
-        if len(calls) == 2:
-            parts["model.nudenet"] = "sha256:" + "0" * 64
-        return parts
+        if len(calls) == 2 and parts is not None:
+            parts = {**parts, "model.nudenet": "sha256:" + "0" * 64}
+        return real(self, stage, shard, h, d, parts)
 
-    monkeypatch.setattr(shard_mod, "hash_parts", one_foreign)
+    monkeypatch.setattr(Storage, "shard_writer", one_foreign)
     base = settings(root)
     log = root / "events"
     log.mkdir()
@@ -206,3 +205,19 @@ def test_a_mixed_corpus_with_one_identity_stale_shard_keeps_nothing(
     with pytest.raises(AdoptRefused, match=r"1 committed shard\(s\)"):
         second(root, store, gated, launcher)
     assert launcher.started == [] and attempts(store, gated) == before
+
+
+def test_the_parts_and_the_adoption_are_computed_once_per_worker_not_per_shard(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _, before = first_run(root)
+    calls: list[str] = []
+    real_parts, real_adopt = shard_mod.hash_parts, shard_mod.adoption_of
+    monkeypatch.setattr(shard_mod, "hash_parts", lambda s: calls.append("parts") or real_parts(s))
+    monkeypatch.setattr(shard_mod, "adoption_of", lambda s: calls.append("adopt") or real_adopt(s))
+    redo = settings(root, **{"gpu_pass.heads.nudenet.run_on": GATE})  # not listed: every shard is recomputed
+    launcher = ThreadLauncher()
+    assert not second(root, store, redo, launcher).failed
+    workers = len(launcher.started)
+    assert workers >= 1 and len(before) > workers  # more shards than workers, or the count proves nothing
+    assert calls.count("parts") == workers and calls.count("adopt") == workers
