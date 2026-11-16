@@ -1497,10 +1497,31 @@
         "stage": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["chunk_requests", "calibration_artifact"],
+          "required": ["chunk_requests", "calibration_artifact", "calibration_kinds", "calibration_probes"],
           "properties": {
             "chunk_requests": {"type": "integer", "minimum": 1},
-            "calibration_artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"}
+            "calibration_artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+            "calibration_kinds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["own", "candidate", "keyword"],
+              "properties": {
+                "own": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
+                "candidate": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
+                "keyword": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]}
+              }
+            },
+            "calibration_probes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["seed", "other_keyword_fraction", "own_keyword_fraction", "other_keyword_source"],
+              "properties": {
+                "seed": {"type": "integer", "minimum": 0},
+                "other_keyword_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+                "own_keyword_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+                "other_keyword_source": {"enum": ["top_candidate", "seeded_concept"]}
+              }
+            }
           }
         },
         "roles": {
@@ -1620,12 +1641,22 @@
     "decision": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["recall_target", "review_budget_fraction", "vlm_present_p_min", "vlm_absent_p_max", "run"],
+      "required": [
+        "recall_target",
+        "review_budget_fraction",
+        "vlm_present_p_min",
+        "vlm_absent_p_max",
+        "vlm_candidate_present_p_min",
+        "vlm_candidate_absent_p_max",
+        "run"
+      ],
       "properties": {
         "recall_target": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "review_budget_fraction": {"type": "number", "minimum": 0, "maximum": 1},
         "vlm_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+        "vlm_candidate_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+        "vlm_candidate_absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "run": {
           "type": "object",
           "additionalProperties": false,
@@ -1646,6 +1677,8 @@
         "precision_min",
         "calibration",
         "vlm_precision_min",
+        "vlm_artifact",
+        "vlm_runs",
         "keyword_labels",
         "positive_levels",
         "nsfw"
@@ -1748,11 +1781,28 @@
         "vlm_precision_min": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["present", "keyword"],
+          "required": ["present", "keyword", "candidate"],
           "properties": {
             "present": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["ask_user"]}]},
-            "keyword": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["ask_user"]}]}
+            "keyword": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["ask_user"]}]},
+            "candidate": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["ask_user"]}]}
           }
+        },
+        "vlm_artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+        "vlm_runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "data_root"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1},
+              "data_root": {
+                "anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "location_data"}, {"type": "null"}]
+              }
+            }
+          },
+          "minItems": 1
         },
         "keyword_labels": {
           "type": "object",
@@ -2674,6 +2724,10 @@
     {
       "id": "vlm_decision_bands",
       "rule": "decision.vlm_absent_p_max is below decision.vlm_present_p_min (the VLM's absent and present bands must not overlap)"
+    },
+    {
+      "id": "vlm_candidate_bands",
+      "rule": "decision.vlm_candidate_absent_p_max is below decision.vlm_candidate_present_p_min when both are fitted (the candidate kind's bands must not overlap)"
     },
     {
       "id": "hamming_within_bits",

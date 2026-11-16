@@ -1,7 +1,7 @@
 """Helpers of the S7 stage tests (test-only code, never imported by the package).
 
 LABELLED DOUBLES and synthetic tables: the routing tables are built with the stage's own row type, the calibration file is a
-hand-made identity map (`vlm_calibration.v0` isotonic from [0, 1] to [0, 1], so the calibrated probability equals the raw
+hand-made identity map (`vlm_calibration.v1` isotonic from [0, 1] to [0, 1], so the calibrated probability equals the raw
 `P_present` and a test sets it through the double server's letter probabilities), the inputs are in memory, and the backend is
 the loopback double of `doubles.py`. Nothing here is a fit and no number is a recommendation."""
 
@@ -22,7 +22,7 @@ from curation.storage.keys import shard_id_for
 from curation.vlm.stage import ConceptInfo
 from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL
 from curation.vlm.stage_prompts import ConceptText
-from curation.vlm.stage_settings import StageSettings
+from curation.vlm.stage_settings import REQUEST_KINDS, ROLE_OF_KIND, StageSettings
 from curation.vlm.stage_tables import STAGE
 from doubles import Double, Reply, openai_reply
 from vlm_helpers import FOUR, dict_config, image_bytes
@@ -65,32 +65,35 @@ def s7s_settings(root: Path, **kw: Any) -> StageSettings:
 
 
 def s7s_calibration_doc(
-    settings: StageSettings, *, modes: tuple[str, ...] = ("score_first_token", "structured_answer")
+    settings: StageSettings,
+    *,
+    modes: tuple[str, ...] = ("score_first_token", "structured_answer"),
+    kinds: tuple[str, ...] = REQUEST_KINDS,
 ) -> dict[str, Any]:
-    """An identity calibration DOUBLE for both roles in the given modes (isotonic x = y on [0, 1])."""
+    """An identity calibration DOUBLE for every request kind's group in the given modes (isotonic x = y on [0, 1]);
+    `kinds` limits it to some kinds (default all three, one entry per distinct key)."""
     entries = []
-    for role in ("scorer", "keyword_scorer"):
-        r = settings.vlm.roles[role]
+    seen: set[str] = set()
+    for kind in kinds:
+        r = settings.vlm.roles[ROLE_OF_KIND[kind]]
         b = settings.vlm.backends[r.backend]
         for mode in modes:
-            entries.append(
-                {
-                    "key": {
-                        "scoring_mode": mode,
-                        "provider": b.provider,
-                        "model_id": b.model_id,
-                        "model_revision": b.model_revision,
-                        "prompt_id": r.prompt_id,
-                        "image_max_side": settings.vlm.image_max_side,
-                        "image_source": IMAGE_SOURCE_ORIGINAL,
-                    },
-                    "method": "isotonic",
-                    "x": [0.0, 1.0],
-                    "y": [0.0, 1.0],
-                }
-            )
+            key = {
+                "scoring_mode": mode,
+                "provider": b.provider,
+                "model_id": b.model_id,
+                "model_revision": b.model_revision,
+                "prompt_id": r.prompt_id,
+                "image_max_side": settings.vlm.image_max_side,
+                "image_source": IMAGE_SOURCE_ORIGINAL,
+                "request_kind": settings.group_of(kind),
+            }
+            if json.dumps(key, sort_keys=True) in seen:  # two kinds of one group and role share one entry
+                continue
+            seen.add(json.dumps(key, sort_keys=True))
+            entries.append({"key": key, "method": "isotonic", "x": [0.0, 1.0], "y": [0.0, 1.0]})
     doc: dict[str, Any] = {
-        "schema": "vlm_calibration.v0",
+        "schema": "vlm_calibration.v1",
         "identity": {"fit_id": "fit-test", "evidence_report": "reports/test.md"},
         "entries": entries,
     }

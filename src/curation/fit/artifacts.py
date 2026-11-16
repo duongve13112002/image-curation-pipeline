@@ -128,7 +128,7 @@ def collect_document(keys: Sequence[tuple[Any, ...]]) -> dict[str, Any]:
     if not seen:
         raise FitError("a collection file needs at least one calibration key")
     for key in seen:
-        if key[-1] != IMAGE_SOURCE_ORIGINAL:
+        if key[KEY_FIELDS.index("image_source")] != IMAGE_SOURCE_ORIGINAL:
             raise FitError(f"unexpected image source in the calibration key {key!r}")
     doc: dict[str, Any] = {
         "schema": VLM_SCHEMA,

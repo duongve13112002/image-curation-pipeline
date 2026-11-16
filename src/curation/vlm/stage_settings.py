@@ -12,6 +12,7 @@ from typing import Any
 from .errors import VlmConfigError
 from .settings import VlmSettings, _bool, _choice, _fraction, _get, _int, _text
 from .stage_prompts import check_prompt_ids
+from .stage_tables import KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN
 
 SCORER, KEYWORD_SCORER = (
     "scorer",
@@ -21,6 +22,38 @@ PER_KEYWORD_CALLS, SUBSET_CALL = (
     "per_keyword_calls",
     "subset_call",
 )  # protocol-bound: `vlm.keyword_verification.form`
+REQUEST_KINDS = (KIND_OWN, KIND_CANDIDATE, KIND_KEYWORD)  # protocol-bound: `vlm_calls.request_kind`
+ROLE_OF_KIND = {
+    KIND_OWN: SCORER,
+    KIND_CANDIDATE: SCORER,
+    KIND_KEYWORD: KEYWORD_SCORER,
+}  # protocol-bound: the role (so the prompt) each request kind uses (`build_queue`)
+TOP_CANDIDATE, SEEDED_CONCEPT = (
+    "top_candidate",
+    "seeded_concept",
+)  # protocol-bound: `vlm.stage.calibration_probes.other_keyword_source`
+OTHER_KEYWORD_SOURCES = (TOP_CANDIDATE, SEEDED_CONCEPT)
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationProbes:
+    """Extra keyword requests of a calibration collection (decision 260; T-VLMKINDS). Both fractions 0 is the production
+    setting: the queue is then exactly the routed one."""
+
+    seed: int
+    other_keyword_fraction: (
+        float  # share of clusters asked about a keyword of ANOTHER concept (a construction negative)
+    )
+    own_keyword_fraction: (
+        float  # share of clusters asked about a keyword of their OWN concept (a gold-present positive)
+    )
+    other_keyword_source: (
+        str  # how the other concept is chosen: `top_candidate` (S6's ranking) or `seeded_concept`
+    )
+
+    @property
+    def enabled(self) -> bool:
+        return self.other_keyword_fraction > 0 or self.own_keyword_fraction > 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +75,12 @@ class StageSettings:
         bool  # router.keyword_auto_accept: false queues every keyword, true only those not present by score
     )
     sources: tuple[SourceRoot, ...]
+    calibration_kinds: Mapping[str, str]  # request kind -> the calibration group (the key's `request_kind`)
+    probes: CalibrationProbes
+
+    def group_of(self, kind: str) -> str:
+        """The calibration group of a request kind (two kinds with one group share one map on purpose)."""
+        return self.calibration_kinds[kind]
 
     @classmethod
     def from_config(cls, config: Any, project_root: Any) -> StageSettings:
@@ -68,6 +107,17 @@ class StageSettings:
             keyword_p_min=_fraction(config, "vlm.keyword_verification.p_min"),
             keyword_auto_accept=_bool(config, "router.keyword_auto_accept"),
             sources=_sources(config),
+            calibration_kinds=calibration_kinds_of(config),
+            probes=CalibrationProbes(
+                seed=_int(config, "vlm.stage.calibration_probes.seed", 0),
+                other_keyword_fraction=_fraction(
+                    config, "vlm.stage.calibration_probes.other_keyword_fraction"
+                ),
+                own_keyword_fraction=_fraction(config, "vlm.stage.calibration_probes.own_keyword_fraction"),
+                other_keyword_source=_choice(
+                    config, "vlm.stage.calibration_probes.other_keyword_source", OTHER_KEYWORD_SOURCES
+                ),
+            ),
         )
 
     def root_of(self, source_id: str) -> str:
@@ -75,6 +125,12 @@ class StageSettings:
             if s.id == source_id:
                 return s.root
         raise VlmConfigError(f"source {source_id!r} is not in input.sources")
+
+
+def calibration_kinds_of(config: Any) -> dict[str, str]:
+    """`vlm.stage.calibration_kinds`: request kind -> calibration group. Every kind needs a group (a missing or empty one is
+    refused, never defaulted); one group name for several kinds pools them on purpose."""
+    return {kind: _text(config, f"vlm.stage.calibration_kinds.{kind}") for kind in REQUEST_KINDS}
 
 
 def _sources(config: Any) -> tuple[SourceRoot, ...]:

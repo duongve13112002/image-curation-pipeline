@@ -170,8 +170,11 @@ class NoRelations:
 
 @dataclass(frozen=True, slots=True)
 class Policy:
-    vlm_present_p_min: float
+    vlm_present_p_min: float  # the own kind's cuts
     vlm_absent_p_max: float
+    # the candidate kind's cuts (its own calibration, T-VLMKINDS); None: unfitted, so an asked candidate stays UNCERTAIN
+    vlm_candidate_present_p_min: float | None
+    vlm_candidate_absent_p_max: float | None
     router_absent_p_max: float | None
     # None: `router.candidate_strong_p_min` is unfitted, so a candidate has no S6 score evidence for a retag
     candidate_strong_p_min: float | None
@@ -272,9 +275,10 @@ def _candidate_state(r: RouteFact, p: Policy, c: CandidateFact) -> str:
     )  # a request with no usable answer is unadjudicated, never absent (decision 138)
     if q is None:
         return UNCERTAIN
-    if q >= p.vlm_present_p_min:
+    # the candidate kind's own cuts: its calibrated probability is on another map's scale than the own kind's (T-VLMKINDS)
+    if p.vlm_candidate_present_p_min is not None and q >= p.vlm_candidate_present_p_min:
         return PRESENT
-    if q <= p.vlm_absent_p_max:
+    if p.vlm_candidate_absent_p_max is not None and q <= p.vlm_candidate_absent_p_max:
         return ABSENT
     return UNCERTAIN
 

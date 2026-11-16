@@ -1,4 +1,4 @@
-"""The calibration file (`vlm_calibration.v0`) and the two prompts of S7: exact keys, refusal on any mismatch, no 0.5, and the
+"""The calibration file (`vlm_calibration.v1`) and the two prompts of S7: exact keys, refusal on any mismatch, no 0.5, and the
 concept text put in verbatim (R-032: no rule on content)."""
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ def key(**over: Any) -> tuple[Any, ...]:
         "prompt_id": "p",
         "image_max_side": None,
         "image_source": "original",
+        "request_kind": "own",
     }
     base.update(over)
     return tuple(base.values())
@@ -35,7 +36,7 @@ def key(**over: Any) -> tuple[Any, ...]:
 
 def doc_of(*entries: dict[str, Any]) -> dict[str, Any]:
     doc: dict[str, Any] = {
-        "schema": "vlm_calibration.v0",
+        "schema": "vlm_calibration.v1",
         "identity": {"fit_id": "f", "evidence_report": "r"},
         "entries": list(entries),
     }
@@ -54,6 +55,7 @@ def entry(method: str = "platt", **over: Any) -> dict[str, Any]:
                 "prompt_id",
                 "image_max_side",
                 "image_source",
+                "request_kind",
             ),
             key(**over),
             strict=True,
@@ -94,9 +96,10 @@ def test_s7s_property_a_platt_map_with_a_positive_slope_is_monotone_and_inside_t
         {"prompt_id": "other"},
         {"image_max_side": 1024},
         {"image_source": "thumbnail"},
+        {"request_kind": "candidate"},  # T-VLMKINDS: a kind's map never serves another kind
     ],
 )
-def test_s7s_a_calibration_never_transfers_to_another_mode_model_prompt_or_image_size(
+def test_s7s_a_calibration_never_transfers_to_another_mode_model_prompt_image_size_or_kind(
     over: dict[str, Any],
 ) -> None:
     cal = parse_calibration(doc_of(entry("platt")))
@@ -117,7 +120,10 @@ def mutated(path: str, value: Any) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "doc",
     [
-        mutated("schema", "vlm_calibration.v1"),
+        mutated("schema", "vlm_calibration.v2"),
+        mutated("schema", "vlm_calibration.v0"),  # retired: no request kind in its key
+        mutated("entries.0.key.request_kind", ""),
+        mutated("entries.0.key.request_kind", 3),
         mutated("identity.fit_id", ""),
         mutated("entries", []),
         mutated("entries.0.method", "isotonic"),  # then the members do not fit the method
@@ -141,6 +147,21 @@ def test_s7s_a_malformed_calibration_is_refused(doc: dict[str, Any]) -> None:
         parse_calibration(doc)
 
 
+def test_s7s_a_v0_file_or_a_key_without_a_request_kind_is_refused_naming_the_fix() -> None:
+    old = doc_of(entry("platt"))
+    old["schema"] = "vlm_calibration.v0"
+    for e in old["entries"]:
+        e["key"].pop("request_kind")
+    old["sha256"] = body_sha256(old)
+    with pytest.raises(CalibrationError, match=r"collect-artifact.*vlm_calibration\.v1"):
+        parse_calibration(old)
+    keyless = doc_of(entry("platt"))
+    keyless["entries"][0]["key"].pop("request_kind")  # a v1 file with a v0 key shape
+    keyless["sha256"] = body_sha256(keyless)
+    with pytest.raises(CalibrationError, match="key must hold exactly"):
+        parse_calibration(keyless)
+
+
 def test_s7s_a_changed_body_fails_the_hash_and_extra_members_are_refused() -> None:
     doc = doc_of(entry("platt"))
     doc["entries"][0]["a"] = 5.0  # not re-signed
@@ -158,7 +179,7 @@ def test_s7s_the_file_is_read_from_the_data_root(root: Path, posix_store: Any) -
     s = s7s_settings(root)
     s7s_write_calibration(posix_store, s7s_calibration_doc(s))
     cal = load_calibration(posix_store, CAL_NAME)
-    assert cal.fit_id == "fit-test" and len(cal.entries) == 4
+    assert cal.fit_id == "fit-test" and len(cal.entries) == 6  # three kinds x two modes
 
 
 # ---- prompts -----------------------------------------------------------------------------------------------------------

@@ -31,6 +31,7 @@ from curation.flags.tables import rep_shard_id
 from curation.router import RouterInputError, read_routing
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.stage import build_queue
+from curation.vlm.stage_settings import TOP_CANDIDATE, CalibrationProbes
 from curation.vlm.stage_tables import CALLS_FILE
 from curation.vlm.stage_tables import STAGE as VLM_STAGE
 
@@ -139,6 +140,8 @@ class _QueueSettings:
     def __init__(self, max_calls: int, scorer: str, keyword: str, keyword_auto_accept: bool) -> None:
         self.max_calls_per_cluster = max_calls
         self.keyword_auto_accept = keyword_auto_accept
+        # S8 rebuilds only the routed queue: a calibration collection's probe requests (T-VLMKINDS) are never a decision input
+        self.probes = CalibrationProbes(0, 0.0, 0.0, TOP_CANDIDATE)
         self.vlm = type("_Vlm", (), {"roles": {"scorer": _Role(scorer), "keyword_scorer": _Role(keyword)}})()
 
 

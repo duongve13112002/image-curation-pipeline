@@ -65,15 +65,20 @@ def test_soft_and_vlm_fit_report_match_prechange_bytes(project):
         overlay="overlay",
         bulk="bulk",
     )
+    # re-pinned by T-VLMKINDS: the soft curves are unchanged; the VLM part is now per request kind (new candidate curves and the
+    # `vlm_kind_balance` table, a calibration key with its request kind)
     assert {p.name: report_hash(p) for p in written} == {
         "curve_soft.blur.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
         "curve_soft.compression.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
         "curve_soft.watermark.parquet": "89c9854ed56838d4d4af1a3d9ad65e27b7f3a9320e49da4fec14eda8b8374386",
-        "curve_vlm.absent.parquet": "95c906fa427acae367c68e888131b3d563661dc8b29ddb5d1a3f97dbcad99ad1",
-        "curve_vlm.keyword.parquet": "7ea8ad0f98e4505799cf9190dd81ce3f3246c03b7f4a89e308befea39bbb5291",
-        "curve_vlm.present.parquet": "b60193640c825bff21f4c9c3b09f72327c6f799f37e76ecd11fe669cbfa57a0b",
-        "fit_evidence.md": "ca92f046e3f8df60c3dfaeeaf42ee84efbe822029b7987f3aa7c89d461e23d95",
-        "fit_result.json": "4263563a83f6b4d8570742ac832f9574fab1c793ff5fb9557515e9fdfebf072e",
-        "reliability_vlm_test.parquet": "3d44089380e2f462a0994b5f4ef4c80ac76a0ddb540c9e9e5b6ba9fedc5f9b84",
-        "vlm_calibration_keys.parquet": "9cc2e8e8770bcd992b6cfea7a869a2550702c37e2a68ce30eb9ddb1d99b62392",
+        "curve_vlm.absent.parquet": "eb1ae61dc27c04986e485bf31cadcf51a0a856b399db17e09a3e7f43d7f49324",
+        "curve_vlm.candidate_absent.parquet": "934dcc0432b40f1e3d42ef010082a230430e4cea10b7992324ea80f7141824d2",
+        "curve_vlm.candidate_present.parquet": "234a3fc4c1ef12fe4914cf5da99766013a7478970058f66c4da874376bdba974",
+        "curve_vlm.keyword.parquet": "bae0a9b5d709c5de9fd6fd72ecf9a4c9913cf0603dcc702321ac07741843f5b3",
+        "curve_vlm.present.parquet": "ebb6f48cb2f4458d775fe53da84e01ecdcb026862616eb49423ccbfd9bfeb190",
+        "fit_evidence.md": "d9e967777ca761d56720529c66991c55ab00a16afcc2e3f077dadeddb9ca8044",
+        "fit_result.json": "c0b8d971cd36dd985cde489e4d5cb650e9a0bf532ade15aa410217d7ef9f3c28",
+        "reliability_vlm_test.parquet": "743e63af42d58db050aa51b67fd68d59126fa4892ada987142a1c2e0987e46c3",
+        "vlm_calibration_keys.parquet": "122a0c34d2a95c2a8faed622434f73387d2728b2610528b2e4824fefd1b4f463",
+        "vlm_kind_balance.parquet": "4d4ccab28eb84c2e05f024d3bf562fb1bf45b303c6bf5a3f9b57f03411c316c8",
     }

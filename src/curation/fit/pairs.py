@@ -460,6 +460,13 @@ class RoleIdentity:
     mode: str  # the role's configured scoring mode (the cuts are fitted on that mode's calibration only)
 
 
+POP_GOLD, POP_CONSTRUCTION, POP_OWN_WRONG_FOLDER = (
+    "gold",
+    "construction",
+    "own_wrong_folder",
+)  # protocol-bound: where a VLM row's label comes from (gold present; construction negative; pessimistic own-folder negative)
+
+
 @dataclass(frozen=True)
 class VlmRow:
     source_id: str
@@ -470,10 +477,27 @@ class VlmRow:
     key: Key
     raw: float
     label: bool
+    # T-VLMKINDS: where the label comes from, and what identifies the question so a row read from two collection runs counts
+    # once (same image content, same concept words, same keyword, same calibration key)
+    population: str = POP_GOLD
+    relative_path: str = ""
+    words: tuple[str, ...] = ()
+    keyword: str | None = None
+
+    def identity(self) -> tuple[Any, ...]:
+        """What the same question about the same image has in common in two runs. The ask_key (what the backend is paid for)
+        is the prompt text, the content and the preparation, so two rows with one content, one set of concept words, one
+        keyword and one key are one stored answer. The occurrence (source, path) is NOT part of it: the copies of a gold
+        image in several scenarios are one image, and counting them twice would inflate a class size (T-VLMKINDS, wider
+        than 'same ask_key and same occurrence'; PM decision pending user review)."""
+        return (self.content_id, self.kind, self.words, self.keyword, self.key)
 
 
-def calibration_key_of(role: RoleIdentity, scoring_mode: str, provider: str, model_id: str) -> Key:
-    """The exact key of `vlm/stage.py` `calibration_key` (a test pins the equality)."""
+def calibration_key_of(
+    role: RoleIdentity, scoring_mode: str, provider: str, model_id: str, group: str
+) -> Key:
+    """The exact key of `vlm/stage.py` `calibration_key` (a test pins the equality); `group` is the calibration group of the
+    request kind (`vlm.stage.calibration_kinds`)."""
     return (
         scoring_mode,
         provider,
@@ -482,6 +506,7 @@ def calibration_key_of(role: RoleIdentity, scoring_mode: str, provider: str, mod
         role.prompt_id,
         role.image_max_side,
         IMAGE_SOURCE_ORIGINAL,
+        group,
     )
 
 
@@ -490,8 +515,16 @@ def vlm_rows(
     truth: Mapping[str, Mapping[str, ImageTruth]],
     keywords_of: Mapping[tuple[str, int], Sequence[str]],
     roles: Mapping[str, RoleIdentity],
+    kind_groups: Mapping[str, str],
 ) -> tuple[list[VlmRow], dict[str, int]]:
-    """The raw `P_present` of every answered call with its construction label, keyed like S7's calibration entry.
+    """The raw `P_present` of every answered call with its label, keyed like S7's calibration entry (the key's last field is
+    the request kind's calibration group, `kind_groups`).
+
+    Labels: gold present, or a construction negative (a concept or keyword the key neither supports nor cannot judge for
+    the image), or, for an own-concept or own-keyword request about the image's own folder that the key places elsewhere
+    (`own_wrong_folder`), the pessimistic negative of the module docstring (population `own_wrong_folder`, counted apart:
+    a false-accept rate measured on it is an upper bound). A keyword of another concept asked by a calibration probe is a
+    construction negative under the same assumption as a candidate row: gold never says absent.
 
     Refused (`FitInputError`): a call with a calibrated `p_present` (the run was not a collection run: its answers went
     through a real map, and a fit on them would calibrate a calibration), and a call whose prompt is not its role's."""
@@ -519,15 +552,29 @@ def vlm_rows(
         if item is None or words is None:
             counts["without_label"] += 1
             continue
+        own_folder = c["concept_source_id"] == c["source_id"] and c["concept_folder"] == item.folder
+        keyword: str | None = None
+        population = POP_GOLD
         if kind == KIND_KEYWORD:
             k = c["keyword_index"]
-            label = label_keyword(words[k], item) if k is not None and 0 <= k < len(words) else None
+            keyword = words[k] if k is not None and 0 <= k < len(words) else None
+            label = None if keyword is None else label_keyword(keyword, item)
+            if keyword is not None and own_folder and keyword in item.unknown:
+                label, population = (
+                    False,
+                    POP_OWN_WRONG_FOLDER,
+                )  # pessimistic: an unknown own keyword counts as absent
         else:
             label = label_concept(words, item)
+            if label is None and kind == KIND_OWN and own_folder and own_wrong_folder(words, item):
+                label, population = False, POP_OWN_WRONG_FOLDER
         if label is None:
             counts["unknown_or_partial"] += 1
             continue
-        key = calibration_key_of(role, c["scoring_mode"], c["provider"], c["model_id"])
+        if not label and population == POP_GOLD:
+            population = POP_CONSTRUCTION
+        counts[f"{kind}_{'present' if label else 'absent'}_{population}"] += 1
+        key = calibration_key_of(role, c["scoring_mode"], c["provider"], c["model_id"], kind_groups[kind])
         out.append(
             VlmRow(
                 c["source_id"],
@@ -538,7 +585,41 @@ def vlm_rows(
                 key,
                 float(c["raw_p_present"]),
                 label,
+                population,
+                str(c["relative_path"]),
+                tuple(words),
+                keyword,
             )
         )
     counts["rows"] = len(out)
     return out, dict(counts)
+
+
+def merge_runs(
+    runs: Sequence[tuple[str, Sequence[VlmRow]]],
+) -> tuple[list[VlmRow], dict[str, Any]]:
+    """The labelled rows of several collection runs, one list: a row that two runs hold (the same `VlmRow.identity`) counts
+    once. Two runs that hold one question with two different labels or raw answers are refused (a stored answer is one
+    value; two would mean the runs disagree about the gold, and no row is guessed). Returns the rows and a count per run."""
+    seen: dict[tuple[Any, ...], tuple[str, VlmRow]] = {}
+    out: list[VlmRow] = []
+    per_run: dict[str, dict[str, int]] = {}
+    for run_id, rows in runs:
+        stats = per_run.setdefault(run_id, {"rows": 0, "kept": 0, "duplicate_of_an_earlier_run": 0})
+        for r in rows:
+            stats["rows"] += 1
+            first = seen.get(r.identity())
+            if first is None:
+                seen[r.identity()] = (run_id, r)
+                out.append(r)
+                stats["kept"] += 1
+                continue
+            other_run, other = first
+            if other.label != r.label or other.split != r.split or other.raw != r.raw:
+                raise FitInputError(
+                    f"collection runs {other_run!r} and {run_id!r} hold the same question ({r.kind}, {r.relative_path}) "
+                    f"with different answers or labels (raw {other.raw} vs {r.raw}, label {other.label} vs {r.label}): "
+                    "the runs do not describe one collection"
+                )
+            stats["duplicate_of_an_earlier_run"] += 1
+    return out, {"runs": per_run}

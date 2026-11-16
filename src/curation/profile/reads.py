@@ -278,6 +278,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("decision.review_budget_fraction", ("S8", "S9", "FIT")),
     ReadRule("decision.vlm_present_p_min", ("S8",)),  # fitted by `fit`, refused while a sentinel in `decide`
     ReadRule("decision.vlm_absent_p_max", ("S8",)),
+    ReadRule("decision.vlm_candidate_present_p_min", ("S8",)),  # T-VLMKINDS: the candidate kind's cuts
+    ReadRule("decision.vlm_candidate_absent_p_max", ("S8",)),
     ReadRule("decision.run.workers", ("S8",)),
     ReadRule("export.untagged_folder", ("S9", "APPLY")),
     # APPLY compares the S9 stage hash (the whole export block) with `exports/latest.json` (T-013b check b)

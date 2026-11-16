@@ -131,6 +131,11 @@ READY_VALUES: dict[str, Any] = {
     "router.keyword_present_p_min": 0.8,
     "decision.vlm_present_p_min": 0.8,  # T-012 piece 3
     "decision.vlm_absent_p_max": 0.2,
+    "decision.vlm_candidate_present_p_min": 0.85,  # T-VLMKINDS: the candidate kind's own pair
+    "decision.vlm_candidate_absent_p_max": 0.15,
+    "vlm.stage.calibration_kinds.own": "own",  # T-VLMKINDS: one calibration group per request kind
+    "vlm.stage.calibration_kinds.candidate": "candidate",
+    "vlm.stage.calibration_kinds.keyword": "keyword",
     "vlm.backends.main.base_urls": ["http://127.0.0.1:8080/v1"],
     "vlm.backends.main.model.revision": "rev-test",
     "vlm.backends.main.timeout_s": 60,
@@ -171,6 +176,7 @@ READY_VALUES: dict[str, Any] = {
     "fit.calibration.ece_max": 0.05,  # design_required in the main example (T-022b fix round 1)
     "fit.vlm_precision_min.present": 0.9,
     "fit.vlm_precision_min.keyword": 0.9,
+    "fit.vlm_precision_min.candidate": 0.9,  # T-VLMKINDS
 }
 # test-only: the S2 registry of the dev example, every pinned or benchmarked value replaced by an arbitrary valid one
 for _model in ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr", "freepik-nsfw", "watermark-siglip2"):

@@ -15,7 +15,8 @@ from curation.fit.pairs import KEYWORD_SCORER, SCORER, RoleIdentity, calibration
 from curation.vlm.stage_calibration import load_calibration, parse_calibration
 from fit_helpers import fit_open_store
 
-KEY = ("score_first_token", "openai_compatible", "m", None, "p", None, "original")
+KEY = ("score_first_token", "openai_compatible", "m", None, "p", None, "original", "own")
+GROUPS = {"own": "own", "candidate": "candidate", "keyword": "keyword"}  # vlm.stage.calibration_kinds
 
 
 def _vlm(*, mode: str = "score_first_token") -> Any:
@@ -50,24 +51,40 @@ def test_a_collection_file_needs_a_key_and_the_original_image_source() -> None:
     with pytest.raises(FitError, match="at least one"):
         collect_document([])
     with pytest.raises(FitError, match="image source"):
-        collect_document([(*KEY[:-1], "crop")])
+        collect_document([(*KEY[:6], "crop", KEY[7])])
 
 
-def test_write_collect_file_writes_the_keys_of_both_roles_and_refuses_the_fitted_name_and_bad_names(
+def test_write_collect_file_writes_one_key_per_request_kind_and_refuses_the_fitted_name_and_bad_names(
     project: Path,
 ) -> None:
     store = fit_open_store(project, "collect-1")
     try:
-        keys = write_collect_file(store, _vlm(), "vlm_collect.json", "vlm_calibration.json")
+        keys = write_collect_file(store, _vlm(), "vlm_collect.json", "vlm_fitted.json", GROUPS)
         assert KEY in keys and load_calibration(store, "vlm_collect.json").collect
-        expected = calibration_key_of(
-            RoleIdentity("p", None, None, "score_first_token"), "score_first_token", "openai_compatible", "m"
-        )
-        assert keys == [expected, expected]
+        role = RoleIdentity("p", None, None, "score_first_token")
+        expected = [
+            calibration_key_of(role, "score_first_token", "openai_compatible", "m", g)
+            for g in ("own", "candidate", "keyword")
+        ]
+        assert keys == expected and len(load_calibration(store, "vlm_collect.json").entries) == 3
         for name in ("", "..", "a/b.json", "a\\b.json"):
             with pytest.raises(FitError, match="plain file name"):
-                write_collect_file(store, _vlm(), name, "vlm_calibration.json")
+                write_collect_file(store, _vlm(), name, "vlm_fitted.json", GROUPS)
         with pytest.raises(FitError, match="must not overwrite"):
-            write_collect_file(store, _vlm(), "vlm_calibration.json", "vlm_calibration.json")
+            write_collect_file(store, _vlm(), "vlm_fitted.json", "vlm_fitted.json", GROUPS)
     finally:
         store.close("collect-1")
+
+
+def test_two_kinds_of_one_group_write_one_entry_and_a_missing_kind_is_refused(project: Path) -> None:
+    store = fit_open_store(project, "collect-2")
+    try:
+        pooled = {"own": "scorer", "candidate": "scorer", "keyword": "keyword"}
+        keys = write_collect_file(store, _vlm(), "vlm_collect.json", "vlm_fitted.json", pooled)
+        assert len(keys) == 3 and len(load_calibration(store, "vlm_collect.json").entries) == 2
+        with pytest.raises(
+            KeyError
+        ):  # a group map that lacks a kind is a bug of the caller, never a silent default
+            write_collect_file(store, _vlm(), "vlm_collect.json", "vlm_fitted.json", {"own": "own"})
+    finally:
+        store.close("collect-2")
