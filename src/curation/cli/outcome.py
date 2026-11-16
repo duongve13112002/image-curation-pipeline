@@ -71,6 +71,12 @@ def from_decode(report: Any) -> Outcome:
             f"{sid}: warning: {n} file(s) below a subfolder of a reference folder are not listed and not curated "
             f"(e.g. {_examples(examples.get(sid, ()))}); move them out of the reference folder"
         )
+    info_examples = getattr(report, "info_other_examples", {})
+    for sid, n in sorted(getattr(report, "info_other", {}).items()):
+        lines.append(
+            f"{sid}: warning: {n} file(s) in the info tree are neither a concept text file nor directly in a "
+            f"reference folder and are ignored (e.g. {_examples(info_examples.get(sid, ()))})"
+        )
     for where, note in sorted(getattr(report, "index_problems", {}).items()):
         lines.append(f"{where}: warning: pass index housekeeping failed ({note}); the pass itself finished")
     return Outcome(

@@ -24,7 +24,8 @@ import numpy as np
 import pyarrow as pa
 
 from curation.decode.index import read_current_rows
-from curation.decode.listing import REFERENCE_ENTRY
+from curation.decode.listing import INFO_REFERENCE_ENTRY, ORIGIN_DATASET, ORIGIN_INFO_TREE, REFERENCE_ENTRY
+from curation.decode.settings import DecodeConfigError, check_info_root
 from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory, default_adapter_factory
 from curation.gpu_pass.devices import VramReading
@@ -119,7 +120,18 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
         raise ConceptsInputError(f"source {source.id!r} has no folder that holds images")
     refuse_reference_images(settings, source.id, counts)
     view = store.input_view(source.root, what=f"input.sources[{source.id}].root")
-    discovery = discover(view, source, settings.rules, counts, reference_files(store, settings, source.id))
+    info_view = None
+    if source.info_root is not None:  # T-REFINFO B2: the info tree, checked again after resolving links now
+        try:
+            check_info_root(
+                store.project_root, store.settings.data_root, source.id, source.root, source.info_root
+            )
+        except DecodeConfigError as exc:
+            raise ConceptsInputError(str(exc)) from None
+        info_view = store.input_view(source.info_root, what=f"input.sources[{source.id}].info_root")
+    discovery = discover(
+        view, source, settings.rules, counts, reference_files(store, settings, source), info_view
+    )
     queries = tuple(build_queries(discovery.concepts, settings.queries, settings.query_text))
     n_images = sum(store.map_reads(lambda r: embedded_rows(store, r), list(refs)))
     if n_images == 0:
@@ -164,17 +176,28 @@ def refuse_reference_images(settings: ConceptsSettings, source_id: str, counts: 
         )
 
 
-def reference_files(store: Storage, settings: ConceptsSettings, source_id: str) -> tuple[ReferenceFile, ...]:
-    """The files of the source's reference shards (decode's reference index), empty when the reference folder is
-    disabled. A missing or unfinished reference index is a refusal: run the decode pass (it writes the index even when
-    the source has no reference folder)."""
+def reference_files(
+    store: Storage, settings: ConceptsSettings, source: SourceInput
+) -> tuple[ReferenceFile, ...]:
+    """The files of the source's reference shards (decode's reference index, origin `dataset`) and, with an info tree,
+    of its info-tree reference shards (origin `info_tree`); empty when the reference folder is disabled. A missing or
+    unfinished index is a refusal: run the decode pass (it writes each index even when it lists nothing), so a decode
+    pass made without the info tree is never read as "the info tree has no reference"."""
     if not settings.rules.folder_mode.reference.enabled:
         return ()
-    try:
-        rows = list(read_current_rows(store, source_id, "files", REFERENCE_ENTRY))
-    except LookupError as exc:  # IndexStale is a LookupError
-        raise ConceptsInputError(f"source {source_id!r}: {exc}; run the decode pass first") from exc
-    return tuple(ReferenceFile(r["relative_path"], r["folder"], r["status"], r["content_id"]) for r in rows)
+    places = [(REFERENCE_ENTRY, ORIGIN_DATASET)]
+    if source.info_root is not None:
+        places.append((INFO_REFERENCE_ENTRY, ORIGIN_INFO_TREE))
+    out: list[ReferenceFile] = []
+    for place, origin in places:
+        try:
+            rows = list(read_current_rows(store, source.id, "files", place))
+        except LookupError as exc:  # IndexStale is a LookupError
+            raise ConceptsInputError(f"source {source.id!r}: {exc}; run the decode pass first") from exc
+        out += [
+            ReferenceFile(r["relative_path"], r["folder"], r["status"], r["content_id"], origin) for r in rows
+        ]
+    return tuple(out)
 
 
 def n_keywords_of(queries: tuple[QueryRow, ...]) -> int:
@@ -466,6 +489,7 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
     if settings.rules.folder_mode.reference.enabled:
         rep.references = prep.discovery.reference_report()
         rep.notes.extend(prep.discovery.reference_notes)
+    rep.notes.extend(prep.discovery.info_notes)  # info tree collisions and info-only folders (T-REFINFO B2)
     h = prep.hashes
     # 2. text
     t_shard, t_digest = text_plan(prep)

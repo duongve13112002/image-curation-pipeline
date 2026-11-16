@@ -16,7 +16,7 @@ deployment:                              # read by the run guide (T-013a); overl
 
 input:                                   # R-011, R-013, docs/execution.md
   sources:
-    - {id: main, root: deploy_required, mode: folder, concept_csv: auto}   # mode: folder | free_style; concept_csv: auto | null (no CSV) | path relative to root
+    - {id: main, root: deploy_required, mode: folder, concept_csv: auto, info_root: null}   # mode: folder | free_style; concept_csv: auto | null (no CSV) | path relative to root; info_root: null | a separate read-only tree mirroring the folders with concept text files and reference folders only, which wins per item (decision 274; folder mode only)
   folder_mode:
     concept_text_file: {enabled: true, names: [infor.txt, info.txt], encoding: utf-8}   # decision 274: names in order of precedence (other .txt files are ignored); BOM tolerated; a rename with the same content recomputes nothing
     reference_folder: {enabled: true, name: reference, max_images: null, order: natural}   # decisions 273, 274: <concept>/reference/ holds trusted reference images (not a concept, not curated, not in the manifest); name compared after keyword_compare; max_images null = all, first k in natural file-name order; order diverse stays off until an experiment proves it

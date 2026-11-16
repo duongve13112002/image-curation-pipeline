@@ -8,11 +8,13 @@ import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from curation.ground_truth.config import ReferenceFolder, compare_of
 from curation.ground_truth.errors import GroundTruthConfigError
 from curation.profile.adopt import parse_adopt_list
+from curation.profile.paths import locations_overlap
 from curation.profile.sentinels import Sentinel
 
 from .opencv_guard import load_opencv, opencv_pixel_limit
@@ -48,6 +50,42 @@ class SourceSpec:
     concept_csv: (
         str | None
     )  # None: no CSV; "auto": the folder-mode auto name; else a path relative to the root
+    # `input.sources[].info_root` (T-REFINFO B2, decision 274): a read-only tree that mirrors the source's folders and
+    # holds only concept text files and reference folders; None: no info tree
+    info_root: str | None = None
+
+
+def info_root_of(item: Mapping[str, Any], where: str, mode: Any, root: Any) -> str | None:
+    """The validated `info_root` of one source mapping (None when null or absent from a raw test mapping; the profile
+    model refuses a missing key). A set value on a `free_style` source is refused (folder names are ignored there, so
+    the tree could never apply), as is the same text as the root (overlap with the data root and links are checked
+    where locations resolve: the profile rule `info_root_disjoint` and `check_info_root`)."""
+    value = item.get("info_root")
+    if value is None:
+        return None
+    if isinstance(value, Sentinel) or not isinstance(value, str) or not value:
+        raise DecodeConfigError(f"{where}.info_root must be null or a path or URI, got {value!r}")
+    if mode != "folder":
+        raise DecodeConfigError(
+            f"{where}.info_root is set on a {mode} source: an info tree mirrors concept folders, which only folder "
+            "mode has; set it to null or the mode to folder"
+        )
+    if value == root:
+        raise DecodeConfigError(f"{where}.info_root equals its root: the info tree must be a separate folder")
+    return value
+
+
+def check_info_root(project_root: Path, data_root: str, sid: str, root: str, info_root: str | None) -> None:
+    """Refuse an info tree that overlaps (is, holds or lies inside) the source root or the data root, compared after
+    resolving links now (a link made after the profile loaded is seen here)."""
+    if info_root is None:
+        return
+    for key, other in ((f"input.sources[{sid}].root", root), ("storage.data_root", data_root)):
+        if locations_overlap(project_root, info_root, other):
+            raise DecodeConfigError(
+                f"input.sources[{sid}].info_root ({info_root}) overlaps {key} ({other}): the info tree is a separate "
+                "read-only folder, never inside or around the images or the working data"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +195,7 @@ class DecodeSettings:
             csv_ref = item.get("concept_csv")
             if csv_ref is not None and not isinstance(csv_ref, str):
                 raise DecodeConfigError(f"{where}.concept_csv must be 'auto', null or a path")
-            sources.append(SourceSpec(sid, root, mode, csv_ref))
+            sources.append(SourceSpec(sid, root, mode, csv_ref, info_root_of(item, where, mode, root)))
         if len({s.id for s in sources}) != len(sources):
             raise DecodeConfigError("input.sources ids must be unique")
         workers = _get(runtime, "runtime", "cpu_workers")

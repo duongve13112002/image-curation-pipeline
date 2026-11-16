@@ -28,7 +28,7 @@ import pyarrow as pa
 
 from curation.storage import ShardState, StateFileError, Storage, StorageError, shard_id_for
 
-from .listing import IMAGE_ENTRY, REFERENCE_ENTRY
+from .listing import IMAGE_ENTRY, INFO_REFERENCE_ENTRY, REFERENCE_ENTRY
 
 INDEX_STAGE = "decode_index"
 INDEX_FILE = "pass_index.parquet"
@@ -70,6 +70,8 @@ def index_shard_id(source_id: str, place: str = IMAGE_ENTRY) -> str:
     stage that reads the image index can never meet a reference image."""
     if place == REFERENCE_ENTRY:
         return shard_id_for(source_id, "decode-reference-index")
+    if place == INFO_REFERENCE_ENTRY:  # the reference folders of the source's info tree (T-REFINFO B2)
+        return shard_id_for(source_id, "decode-info-reference-index")
     if place != IMAGE_ENTRY:
         raise ValueError(f"unknown listing place {place!r}")
     return shard_id_for(source_id, "decode-pass-index")

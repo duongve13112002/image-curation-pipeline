@@ -449,6 +449,9 @@ def build_profile_spec() -> Obj:
                         options=(enum("auto"), Str(kind="relative")),
                         nullable=True,
                     ),
+                    # T-REFINFO B2 (decision 274): a read-only tree mirroring the folders, with concept text files and
+                    # reference folders only; null = none; folder mode only, disjoint from `root` and the data root
+                    info_root=Str(kind="location_input", nullable=True),
                 ),
             ),
             folder_mode=obj(

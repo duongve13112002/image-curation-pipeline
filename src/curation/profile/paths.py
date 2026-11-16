@@ -73,6 +73,20 @@ def resolve_location(root: Path, text: str) -> Path:
     return fspath.resolve(p if p.is_absolute() else root / p)
 
 
+def locations_overlap(root: Path, a: str, b: str) -> bool:
+    """True when two configured locations are the same place or one lies below the other: paths after resolving links
+    against the project root (`root`), URIs by scheme and whole path segments; a path and a URI never overlap."""
+    ua, ub = uri_parts(a), uri_parts(b)
+    if ua is None and ub is None:
+        return fspath.is_nested(resolve_location(root, a), resolve_location(root, b))
+    if ua is None or ub is None or ua[0] != ub[0]:
+        return False
+    sa = [s for s in ua[1].split("/") if s]
+    sb = [s for s in ub[1].split("/") if s]
+    n = min(len(sa), len(sb))
+    return sa[:n] == sb[:n]
+
+
 def _foreign_absolute(text: str) -> str | None:
     if looks_absolute(text) and not Path(text).is_absolute():
         return f"{text!r} is an absolute path of another operating system (or a drive-less rooted path)"

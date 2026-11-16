@@ -52,6 +52,7 @@ OVERRIDES = [
     case("deployment.where", "server", "server"),
     case("deployment.agent_runs_kubectl", True, "true"),
     case("input.sources[0].mode", "free_style", "free_style"),
+    case("input.sources[0].info_root", "dataset/info", "an info tree (T-REFINFO B2)"),
     case("input.folder_mode.keyword_separator", ";", "semicolon"),
     case(
         "input.folder_mode.keyword_separator", ",", "comma (decision 152: no tag separator to collide with)"
@@ -293,6 +294,8 @@ REFUSALS = [
     case("input.sources", [], "no source"),
     case("input.sources[0].mode", "both", "unknown mode"),
     case("input.sources[0].root", "../outside", "dotdot root"),
+    case("input.sources[0].info_root", "../outside", "dotdot info root"),
+    case("input.sources[0].info_root", 3, "not a location"),
     case("input.folder_mode.keyword_separator", "", "empty separator"),
     case("input.folder_mode.precedence", [], "empty precedence"),
     case("input.listing.decode_to_detect", 1, "int for bool"),
@@ -801,6 +804,31 @@ def test_an_input_root_may_be_an_object_uri_only_with_an_object_backend(
     set_path(ready, "storage.backend", "object")
     set_path(ready, "storage.data_root", "s3://bucket/work")
     assert problems_of(root, ready) == []
+
+
+def test_an_info_root_is_refused_on_free_style_and_where_it_overlaps(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """T-REFINFO B2: `info_root` must be a separate folder of a folder-mode source (rule `info_root_disjoint`)."""
+    key = "input.sources[0].info_root"
+    set_path(ready, key, "elsewhere/info")
+    assert problems_of(root, ready) == []
+    source_root = get_path(ready, "input.sources[0].root")
+    data_root = get_path(ready, "storage.data_root")
+    for overlapping in (source_root, f"{source_root}/info", f"{data_root}/info", data_root):
+        set_path(ready, key, overlapping)
+        assert has_problem(problems_of(root, ready), key, "cross"), overlapping
+    set_path(ready, key, "elsewhere/info")
+    set_path(ready, "input.sources[0].mode", "free_style")
+    assert has_problem(problems_of(root, ready), key, "cross")
+    set_path(ready, "input.sources[0].mode", "folder")
+    set_path(ready, "storage.backend", "object")
+    set_path(ready, "storage.data_root", "s3://bucket/work")
+    set_path(ready, "input.sources[0].root", "s3://bucket/images")
+    set_path(ready, key, "s3://bucket/images-info")  # a sibling prefix, not a path segment below the root
+    assert problems_of(root, ready) == []
+    set_path(ready, key, "s3://bucket/images/info")
+    assert has_problem(problems_of(root, ready), key, "cross")
 
 
 # --- generic walks over the schema ------------------------------------------------------------------------
