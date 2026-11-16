@@ -15,7 +15,7 @@ from curation.profile import ProfileError, load_profile, thaw
 from curation.storage import Storage, StorageError, StorageSettings
 
 from .errors import GroundTruthError
-from .user_verdicts import compare_of, import_user_verdicts
+from .user_verdicts import compare_of, import_user_verdicts, separator_of
 
 
 def run_import_command(
@@ -34,6 +34,7 @@ def run_import_command(
         if not isinstance(name, str):
             raise GroundTruthError("the profile names no fit.user_verdicts.file: there is no table to write")
         compare = compare_of(values)
+        separator = separator_of(values)
         text = source.read_text(encoding="utf-8")
         store = Storage.open(StorageSettings.from_config(config), root, run_id)
     except (ProfileError, GroundTruthError, StorageError, OSError, UnicodeError) as exc:
@@ -43,7 +44,7 @@ def run_import_command(
         loaded = _scenarios(store, list(scenario_ids))
         files = {sid: _read_files(store, sid) for sid in loaded}
         labels = {sid: loaded[sid].labels for sid in loaded}
-        report = import_user_verdicts(store, name, text, files, labels, compare)
+        report = import_user_verdicts(store, name, text, files, labels, compare, separator)
     except (GroundTruthError, FitError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

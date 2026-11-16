@@ -11,15 +11,18 @@ Table `user_verdicts.v1`, one row per (image, asked keyword list):
   does not inherit the verdict (the fit counts it);
 - `gold_source_relative_path`: the gold file behind it (`labels_gt.source_occurrence_id`), provenance only;
 - `source_id`, `relative_path`: where the user's file named the image (scenario id and crawl-relative path), provenance only;
-- `keywords`: the asked text, verbatim; one entry for a keyword question and for a single-keyword concept;
+- `keywords`: the asked text split by structure with the profile's `input.folder_mode.keyword_separator` (pieces verbatim
+  after trimming): one entry for a keyword question and for a single-keyword concept, several for a multi-keyword concept
+  (the VLM prompt shows a concept as its keywords joined by ` | `, so the default separator reads it back). An empty or
+  repeated piece is refused as ambiguous; the user's own words stay verbatim in `user_words`;
 - `verdict`: `present`, `absent` or `unsure` (`unsure` leaves a row out);
 - `origin`: `asked` (the question the VLM was asked) or `named_concept` (decision 277: the user named the true concept of
   the image; the fit gives a present row only when exactly one concept of the scenario has that text);
 - `asked_kind`, `user_words`: what the user's file held, copied verbatim and never parsed for meaning;
 - `source_sha256`, `source_row`: the digest of the user's file and the row number in it.
 
-The import reads the Markdown tables of the user's verdict file by structure (header names, `|` cells, the first token of the
-verdict cell against the fixed vocabulary); a row it cannot read or resolve is refused, naming it.
+The import reads the Markdown tables of the user's verdict file by structure (header names, `|` cells with `\\|` as a literal
+bar, the first token of the verdict cell against the fixed vocabulary); a row it cannot read or resolve is refused, naming it.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ from curation.storage import Storage, shard_id_for
 
 from .build import listed_key, read_rows
 from .errors import GroundTruthError
-from .keywords import Compare
+from .keywords import Compare, split_keywords
 
 STAGE = "user_verdicts"  # protocol-bound: the stage name in storage keys and state files
 FILE = "user_verdicts.parquet"  # protocol-bound: file names inside the shard
@@ -70,6 +73,9 @@ SCHEMA = pa.schema(
         pa.field("source_row", pa.int32(), nullable=False),
     ]
 )
+_CELL_BREAK = re.compile(
+    r"(?<!\\)\|"
+)  # protocol-bound: a Markdown cell break; `\|` is a literal bar (a keyword list)
 _SEPARATOR_CELL = re.compile(r"^:?-{1,}:?$")  # protocol-bound: a Markdown table separator cell
 
 
@@ -99,6 +105,30 @@ def compare_of(values: Mapping[str, Any]) -> Compare:
             f"{list(NORMALIZATIONS)} and a boolean case_fold, got {dict(block)!r}"
         )
     return Compare(norm, fold)
+
+
+def separator_of(values: Mapping[str, Any]) -> str:
+    """The profile's `input.folder_mode.keyword_separator`: the one that splits a concept's keywords, so it splits the asked
+    text of a verdict too. A missing or empty one is refused, never defaulted."""
+    block = values.get("input", {}).get("folder_mode") if values else None
+    sep = block.get("keyword_separator") if isinstance(block, Mapping) else None
+    if not isinstance(sep, str) or not sep:
+        raise UserVerdictError(
+            "input.folder_mode.keyword_separator is missing or empty: the asked text of a verdict is split with it"
+        )
+    return sep
+
+
+def split_asked(text: str, separator: str, compare: Compare, line: str) -> list[str]:
+    """The keyword list of an asked or named text, by structure only (no word list). An empty piece or a piece that repeats
+    another after the profile's normalisation is ambiguous and refuses the import, naming the row."""
+    parsed = split_keywords(text, separator, compare)
+    if parsed.problems or not parsed.keywords:
+        raise UserVerdictError(
+            f"verdict file line {line}: the text {text!r} does not split into distinct keywords with the separator "
+            f"{separator!r} ({', '.join(parsed.problems) or 'no keyword'})"
+        )
+    return list(parsed.keywords)
 
 
 def canonical_digest(rows: Iterable[Mapping[str, Any]]) -> str:
@@ -159,12 +189,13 @@ def check_rows(rows: Sequence[Mapping[str, Any]], compare: Compare, where: str) 
 def _cells(line: str) -> list[str]:
     inner = line.strip()
     inner = inner[1:-1] if inner.endswith("|") and len(inner) > 1 else inner[1:]
-    return [c.strip() for c in inner.split("|")]
+    return [c.strip().replace("\\|", "|") for c in _CELL_BREAK.split(inner)]
 
 
 def parse_tables(text: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """The asked-question rows and the named-concept rows of the verdict file, by header names. Tables with other headers are
-    ignored; a data row whose cell count differs from its header is refused (a `|` inside a cell would shift the columns)."""
+    ignored; a data row whose cell count differs from its header is refused (an unescaped `|` inside a cell would shift the
+    columns; a keyword list is written with the Markdown escape `\\|`)."""
     asked: list[dict[str, str]] = []
     named: list[dict[str, str]] = []
     header: list[str] | None = None
@@ -211,10 +242,12 @@ def build_rows(
     files: Mapping[str, Sequence[Mapping[str, Any]]],
     labels: Mapping[str, Sequence[Mapping[str, Any]]],
     compare: Compare,
+    separator: str,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Verdict rows of the user's file, each path resolved to the decoded content of the committed S0 `files` and to the gold
-    file of `labels_gt` of its scenario. `files`/`labels` are plain rows by scenario id. Every row that cannot be read or
-    resolved refuses the import (nothing is dropped silently)."""
+    file of `labels_gt` of its scenario. `files`/`labels` are plain rows by scenario id; `separator` splits the asked and
+    named texts into keyword lists. Every row that cannot be read or resolved refuses the import (nothing is dropped
+    silently)."""
     asked, named = parse_tables(text)
     if not asked:
         raise UserVerdictError(f"the verdict file holds no table with the header {' | '.join(ASKED_HEADER)}")
@@ -260,8 +293,8 @@ def build_rows(
         image_of[n] = (content, gold_path, sid, rel)
         rows.append(
             _row(
-                content, gold_path, sid, rel, raw["Asked"], _verdict_of(raw["Verdict"], line), ORIGIN_ASKED,
-                raw["Kind"], raw["User answer (verbatim)"], digest, n,
+                content, gold_path, sid, rel, split_asked(raw["Asked"], separator, compare, line),
+                _verdict_of(raw["Verdict"], line), ORIGIN_ASKED, raw["Kind"], raw["User answer (verbatim)"], digest, n,
             )
         )  # fmt: skip
         counts["asked"] += 1
@@ -274,8 +307,11 @@ def build_rows(
         content, gold_path, sid, rel = image_of[n]
         text_named = raw["Named concept (verbatim)"]
         rows.append(
-            _row(content, gold_path, sid, rel, text_named, PRESENT, ORIGIN_NAMED, None, text_named, digest, n)
-        )
+            _row(
+                content, gold_path, sid, rel, split_asked(text_named, separator, compare, line),
+                PRESENT, ORIGIN_NAMED, None, text_named, digest, n,
+            )
+        )  # fmt: skip
         counts["named_concept"] += 1
     check_rows(rows, compare, "verdict file")
     return rows, counts
@@ -286,7 +322,7 @@ def _row(
     gold_path: str,
     sid: str,
     rel: str,
-    keyword: str,
+    keywords: list[str],
     verdict: str,
     origin: str,
     kind: str | None,
@@ -300,7 +336,7 @@ def _row(
         "gold_source_relative_path": gold_path,
         "source_id": sid,
         "relative_path": rel,
-        "keywords": [keyword.strip()],
+        "keywords": keywords,
         "verdict": verdict,
         "origin": origin,
         "asked_kind": kind,
@@ -332,10 +368,11 @@ def import_user_verdicts(
     files: Mapping[str, Sequence[Mapping[str, Any]]],
     labels: Mapping[str, Sequence[Mapping[str, Any]]],
     compare: Compare,
+    separator: str,
 ) -> ImportReport:
     """Commit the verdict table `name` (the profile's `fit.user_verdicts.file`) from the user's file. Idempotent: the same rows
     commit nothing new (R-031); other rows under the same name replace the table (the digest names which one a fit read)."""
-    rows, _ = build_rows(text, files, labels, compare)
+    rows, _ = build_rows(text, files, labels, compare, separator)
     digest = canonical_digest(rows)
     stage_hash = "sha256:" + hashlib.sha256(FORMAT_VERSION.encode()).hexdigest()
     shard = shard_of(name)
