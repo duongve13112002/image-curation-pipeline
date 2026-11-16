@@ -57,7 +57,8 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     - **Question to the user (pending):** who confirms those labels.
     - PM decision pending user review: T-VLMFIT2 applies `ece_max` in the VLM fit and lets a kind whose map does not beat the raw answer use an identity entry (raw answer used as is, ECE checked). Gemini Flash and Opus both PASS. **Merged** (`12db34e`); the main suite is running.
       - Raw test ECE: own 0.0345, which gives an identity entry; candidate 0.342 and keyword 0.169, which give no entry.
-      - Opus P3 F1, a user question: own's map loses to raw by only 0.0004 Brier, yet on raw the own absent cut drops 38 of 437 present test rows (unconfirmed, so it is not adopted), against 1 of 437 with the map.
+      - **Decision 268 (user, 2026-11-17):** prefer the fitted map when its Brier is not significantly worse than raw (a bootstrap interval that contains 0) and its ECE confirms. Code task T-VLMMAPTIE, then a free refit. **Decision 269:** `ece_max` stays 0.05 until there is experiment evidence. The negative-label question was re-explained to the user.
+      - Opus P3 F1 (answered by decision 268): own's map loses to raw by only 0.0004 Brier, yet on raw the own absent cut drops 38 of 437 present test rows (unconfirmed, so it is not adopted), against 1 of 437 with the map.
       - Opus P3 F2 and F3: messages only (`_group_reasons` splits the key string).
       - Next: a free refit.
   - F4: the exported schema patterns were unanchored; fixed (`profile/spec.py` `json_pattern`, after 3 `test_schema_export` failures in the main suite). Then a free S7 rerun per source with its own chunk set, then the per-kind fit.
