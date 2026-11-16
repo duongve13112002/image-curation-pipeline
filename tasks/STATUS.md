@@ -65,9 +65,18 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
         - Refit, part 1: the import wrote 13 rows into `data/t022b-cal`: 8 present, 5 absent, SHA-256 `6a4b7f43…`. Both fits then refused with 0 requests: the data root predates the B1 reference decode index.
         - PM decision pending user review: a CPU decode pass (S0/S1) over the 14 scenario sources, plus the stale CPU S3 stages, then the two fits. If a GPU stage turns out to be needed, the worker stops and the user is asked. Running (worker `lfrefit`).
         - Upgrade effect of B1: every data root decoded before `17696e7` needs one decode pass before S3 runs.
+        - **Refit done** (`runs/labelfix-refit1/refit-run.md`, 0 requests): 12 of 13 verdicts were used (row 6 `named_concept_unmatched`).
+          - own: test ECE 0.0220; it is now in the artifact; R-001 keeps 437 of 438.
+          - candidate: test ECE 0.0858, lower bound 0.0665. keyword: test ECE 0.1197, lower bound 0.0563. Both still miss `ece_max` 0.05, so decision 278 applies.
+          - Plan T-COLLECT278 (`runs/collect278/plan.md`), PM-approved under decision 278: the 20-request smoke (running), then Phase A, 491 requests over the 11 other embedded scenarios, then Phase B, 845 keyword probes at 0.5 / 0.5 on a, b, c. 1336 in total; the 664 reserve is not approved.
+          - Candidate: the miss is bias, not noise, and the existing scenarios cannot add enough present rows. A candidate fix needs new G scenarios with GPU embeddings: ask the user.
+          - PM decision pending user review: the stale S3 stages ran with `concepts.run.compute: cpu`. Earlier scores came from the GPU, and the float difference is not measured.
+          - Hazard: the router-profile S3 overwrote `concept_health`, so each fit needs its own S3 concepts run first.
   - **T-REFINFO (decisions 273-276):** info file `[infor.txt, info.txt]`, `reference` folder, info tree; Step 0 approved, builds B1-B5, experiment E1 (GPU step E1b approved after the reviewed builds merge).
     - **B1 merged (17696e7):** Gemini PASS; Opus FAIL, fixed, then PASS on the delta. P3 G1 is folded into B2.
-    - B2 (info tree) is building (worker `refinfo-b2`, worktree `trefinfo`).
+    - **B2 (info tree):** built `8bc5d3a`; Gemini PASS; Opus FAIL F1 P2: `tests/apply` profiles lack the newly required `info_root` key. P3 findings F2-F6.
+      - Fix round 1 is running (worker `refinfo-b2-fix`).
+      - PM decision pending user review (F6): an unreadable info-tree text file is a counted warning, and precedence moves on to the dataset's text file, then the CSV, then the folder name.
       - Opus P3 F1 (answered by decision 268): own's map loses to raw by only 0.0004 Brier, yet on raw the own absent cut drops 38 of 437 present test rows (unconfirmed, so it is not adopted), against 1 of 437 with the map.
       - Opus P3 F2 and F3: messages only (`_group_reasons` splits the key string).
       - Next: a free refit.
