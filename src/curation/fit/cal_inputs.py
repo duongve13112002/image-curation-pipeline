@@ -13,7 +13,7 @@ from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.keyword_agent_labels import KeywordLabels, keyword_for_scorer
-from curation.vlm.chunk_sets import chunk_shard_id
+from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
 
 from .cal_settings import CalSettings
 from .errors import FitInputError
@@ -138,6 +138,14 @@ def _vlm_calls(
         hashes[state.stage_hash] = hashes.get(state.stage_hash, 0) + 1
         rows += read_listed_table(store, state, CALLS_FILE).to_pylist()
         index += 1
+    if index == 0 and chunk_set is not None:
+        marker, _ = chunk_set_status(store, STAGE, chunk_set)
+        if marker:
+            raise FitInputError(
+                f"stage S7 (vlm_calls), run {run_id!r}: chunk set {chunk_set!r} has its marker but no committed chunk 0 "
+                "(S7 stopped before its first chunk, for example on the call budget); run S7 again under this set"
+            )
+        raise FitInputError(f"stage S7 (vlm_calls), run {run_id!r}: {unknown_chunk_set_message(chunk_set)}")
     if index == 0:
         raise FitInputError(
             f"stage S7 (vlm_calls), run {run_id!r}: no committed chunk; run the collection (S7 with the collect-artifact "

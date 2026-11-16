@@ -361,6 +361,13 @@ def run_decisions(
             keyword_prompt=settings.keyword_prompt_id,
             keyword_auto_accept=settings.keyword_auto_accept,
         )
+        if binding["queued"]:
+            # T-VLMFITP3: a named chunk set S7 never wrote (a wrong name) would read as "every request unadjudicated";
+            # refused here, before any shard is written, so it is never mistaken for a run without answers
+            try:
+                inputs.require_chunk_set()
+            except DecisionNotRun as exc:
+                return DecideSummary("not_run", str(exc))
         verdict_rows = inputs.verdicts()
         ctx = _Ctx(
             settings,

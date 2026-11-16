@@ -195,6 +195,36 @@ def test_a_missing_earlier_stage_is_not_run_with_its_reason(root: Path) -> None:
     )
 
 
+def test_an_unknown_chunk_set_is_not_run_before_any_shard_is_written_when_the_queue_is_not_empty(
+    root: Path,
+) -> None:
+    """T-VLMFITP3 (F2): the check is the reader's (`require_chunk_set`); the stage calls it only for a non-empty queue, and a
+    refusal is `not_run` with the reader's reason, with nothing committed."""
+
+    class Unknown(MemInputs):
+        def require_chunk_set(self) -> None:
+            raise DecisionNotRun("vlm.stage.chunk_set 'typo' has no marker and no committed chunk")
+
+    store, w = open_store(root), Unknown()
+    w.__dict__.update({k: v for k, v in world().__dict__.items()})
+    summary = run_decisions(store, S, w, run_id="r1")
+    assert (summary.status, summary.shards) == ("not_run", ())
+    assert "'typo'" in summary.detail
+    assert all(store.read_state(STAGE, shard_id(ref)) is None for ref in w.shards())
+
+
+def test_an_empty_queue_needs_no_chunk_set(root: Path) -> None:
+    class Unknown(MemInputs):
+        def require_chunk_set(self) -> None:
+            raise DecisionNotRun("must not be asked: nothing is queued")
+
+    w = Unknown()
+    w.__dict__.update({k: v for k, v in world().__dict__.items()})
+    w.routing_tables = []  # no routed cluster: the rebuilt queue is empty
+    summary = run_decisions(open_store(root), S, w, run_id="r1")
+    assert summary.status != "not_run"
+
+
 def test_committed_shards_refuses_a_stale_decision(root: Path) -> None:
     store, w = open_store(root), world()
     with pytest.raises(DecisionNotRun, match="run `decide` first"):

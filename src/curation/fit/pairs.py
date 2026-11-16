@@ -644,14 +644,26 @@ def merge_runs(
     as. Rows with different ask_keys stay separate even when their image and keywords agree (their prompts differ, so they
     are two paid answers). One ask_key with two different labels, splits or raw answers is refused, whatever the kind (a
     stored answer is one value, and a copy of an image inherits its original's split; two values would mean the runs
-    disagree about the gold, and no row is guessed). Returns the rows and a count per run."""
+    disagree about the gold, and no row is guessed). A repeat within a kind keeps the row of the earlier run (the order of
+    `fit.vlm_runs`); when its population differs it is counted (`population_differs` per run, `population_differs_pairs`
+    overall, both populations named), not refused. Returns the rows and a count per run."""
     seen: dict[tuple[str, str], tuple[str, VlmRow]] = {}  # (ask_key, kind) -> first run and row
     by_ask: dict[str, tuple[str, VlmRow]] = {}  # ask_key -> first run and row, whatever the kind
     out: list[VlmRow] = []
     per_run: dict[str, dict[str, int]] = {}
+    population_pairs: dict[
+        str, int
+    ] = {}  # "<kept population>|<dropped population>" -> repeats within one kind
     for run_id, rows in runs:
         stats = per_run.setdefault(
-            run_id, {"rows": 0, "kept": 0, "kept_as_another_kind": 0, "duplicate_of_an_earlier_run": 0}
+            run_id,
+            {
+                "rows": 0,
+                "kept": 0,
+                "kept_as_another_kind": 0,
+                "duplicate_of_an_earlier_run": 0,
+                "population_differs": 0,
+            },
         )
         for r in rows:
             stats["rows"] += 1
@@ -663,7 +675,10 @@ def merge_runs(
             # one answer is one value: label, split and raw agree for every row of an ask_key, in whatever kind it was
             # asked. The population (gold, construction, own_wrong_folder) is NOT compared here: it follows the kind (an
             # own-folder request can be `own_wrong_folder` where the same answer asked as a candidate is `construction`),
-            # so it can differ across kinds with the label unchanged; within one kind it is the same value by construction
+            # so it can differ across kinds with the label unchanged. Within one kind it can still differ between two
+            # scenarios that judge the same content with different gold (T-VLMFITP3): the row of the earlier entry of
+            # `fit.vlm_runs` is kept and the difference is counted, never refused (the population feeds the report counts,
+            # not the fitted map)
             first_of_ask = by_ask.get(r.ask_key)
             if first_of_ask is not None:
                 _same_answer(first_of_ask, (run_id, r))
@@ -671,13 +686,18 @@ def merge_runs(
                 by_ask[r.ask_key] = (run_id, r)
             if r.identity() in seen:
                 stats["duplicate_of_an_earlier_run"] += 1
+                kept_population = seen[r.identity()][1].population
+                if kept_population != r.population:
+                    stats["population_differs"] += 1
+                    pair = f"{kept_population}|{r.population}"
+                    population_pairs[pair] = population_pairs.get(pair, 0) + 1
                 continue
             seen[r.identity()] = (run_id, r)
             out.append(r)
             stats["kept"] += 1
             if first_of_ask is not None:
                 stats["kept_as_another_kind"] += 1
-    return out, {"runs": per_run}
+    return out, {"runs": per_run, "population_differs_pairs": dict(sorted(population_pairs.items()))}
 
 
 def _same_answer(first: tuple[str, VlmRow], now: tuple[str, VlmRow]) -> None:

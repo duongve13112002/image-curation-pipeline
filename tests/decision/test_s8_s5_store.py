@@ -119,6 +119,40 @@ def test_s8_reads_the_chunks_of_the_configured_set_only(root: Path) -> None:
     assert [s.attempt_id for s in reader(store, root, "sc-b")._chunk_states()] == before
 
 
+def test_s8_a_named_set_needs_its_marker_or_a_chunk_0_and_the_unnamed_layout_is_exempt(root: Path) -> None:
+    """T-VLMFITP3 (F2), labelled real store: a wrong name has neither; a set S7 stopped in before chunk 0 has the marker; a set
+    written before markers existed has chunk 0 and no marker (it stays readable with no migration)."""
+    from curation.vlm.chunk_sets import chunk_marker_shard, chunk_shard_id
+    from curation.vlm.stage_tables import STAGE as VLM_STAGE
+
+    store = open_store(root)
+    commit(store, VLM_STAGE, chunk_marker_shard("marked"))
+    commit(store, VLM_STAGE, chunk_shard_id("legacy", 0))
+    reader(store, root, "marked").require_chunk_set()
+    reader(store, root, "legacy").require_chunk_set()
+    reader(store, root, None).require_chunk_set()  # no marker, no chunk: every existing data root
+    with pytest.raises(DecisionNotRun, match="'typo' has no marker and no committed chunk"):
+        reader(store, root, "typo").require_chunk_set()
+    # another set's chunk or marker never vouches for this name
+    with pytest.raises(DecisionNotRun, match="'marked2'"):
+        reader(store, root, "marked2").require_chunk_set()
+    # the pure readers still work for it (the currency check and the export go through them)
+    assert reader(store, root, "typo")._chunk_states() == []
+    assert reader(store, root, "marked")._chunk_states() == []
+
+
+def test_s8_the_marker_is_not_in_the_digest(root: Path) -> None:
+    """A marker write must not recompute S8: the digest holds the chunk attempt ids only."""
+    from curation.vlm.chunk_sets import chunk_marker_shard
+    from curation.vlm.stage_tables import STAGE as VLM_STAGE
+
+    store = open_store(root)
+    r = reader(store, root, "sc-a")
+    assert r._chunk_states() == []
+    commit(store, VLM_STAGE, chunk_marker_shard("sc-a"))
+    assert r._chunk_states() == []
+
+
 def test_s8_an_agent_reviews_table_without_content_ids_is_refused_with_the_way_out(root: Path) -> None:
     from curation.decision.inputs import REVIEWS_FILE, REVIEWS_STAGE
     from curation.decision.verdicts import REVIEWS_SCHEMA

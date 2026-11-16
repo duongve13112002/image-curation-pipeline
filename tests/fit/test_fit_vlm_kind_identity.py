@@ -50,12 +50,14 @@ def test_one_answer_asked_as_own_in_one_run_and_candidate_in_another_counts_once
         "kept": 1,
         "kept_as_another_kind": 0,
         "duplicate_of_an_earlier_run": 0,
+        "population_differs": 0,
     }
     assert stats["runs"]["b"] == {
         "rows": 1,
         "kept": 1,
         "kept_as_another_kind": 1,
         "duplicate_of_an_earlier_run": 0,
+        "population_differs": 0,
     }
 
 
@@ -83,6 +85,7 @@ def test_the_same_question_in_the_same_kind_twice_counts_once() -> None:
         "kept": 0,
         "kept_as_another_kind": 0,
         "duplicate_of_an_earlier_run": 2,
+        "population_differs": 0,
     }
     assert len(merge_runs([("a", [first, again])])[0]) == 1  # inside one run too
 
@@ -130,6 +133,33 @@ def test_the_population_follows_the_kind_and_is_not_compared_across_kinds() -> N
         ("own", POP_OWN_WRONG_FOLDER),
         ("candidate", POP_CONSTRUCTION),
     ]
+
+
+def test_a_repeat_in_one_kind_with_another_population_keeps_the_earlier_run_and_names_both_populations() -> (
+    None
+):
+    """T-VLMFITP3 (F1): the same content judged with different gold in two scenarios (same label, so no conflict) used to
+    keep whichever run came first without a trace. The earlier entry of `fit.vlm_runs` wins, in either list order, and the
+    difference is counted with both populations named."""
+    wrong = row("own", "ak:1", population=POP_OWN_WRONG_FOLDER)
+    built = row("own", "ak:1", population=POP_CONSTRUCTION, relative_path="copy/c1.png")
+    merged, stats = merge_runs([("r1", [wrong]), ("r2", [built])])
+    assert [r.population for r in merged] == [POP_OWN_WRONG_FOLDER]
+    assert stats["runs"]["r1"]["population_differs"] == 0 and stats["runs"]["r2"]["population_differs"] == 1
+    assert stats["population_differs_pairs"] == {f"{POP_OWN_WRONG_FOLDER}|{POP_CONSTRUCTION}": 1}
+    merged, stats = merge_runs([("r2", [built]), ("r1", [wrong])])
+    assert [r.population for r in merged] == [POP_CONSTRUCTION]
+    assert stats["runs"]["r1"]["population_differs"] == 1 and stats["runs"]["r2"]["population_differs"] == 0
+    assert stats["population_differs_pairs"] == {f"{POP_CONSTRUCTION}|{POP_OWN_WRONG_FOLDER}": 1}
+
+
+def test_equal_populations_and_other_kinds_are_not_counted_as_a_population_difference() -> None:
+    a = row("own", "ak:1", population=POP_CONSTRUCTION)
+    same = row("own", "ak:1", population=POP_CONSTRUCTION)
+    other_kind = row("candidate", "ak:1", population=POP_OWN_WRONG_FOLDER)
+    _, stats = merge_runs([("a", [a]), ("b", [same, other_kind])])
+    assert stats["population_differs_pairs"] == {}
+    assert sum(s["population_differs"] for s in stats["runs"].values()) == 0
 
 
 def test_different_ask_keys_of_one_image_stay_separate_in_every_kind() -> None:

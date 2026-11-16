@@ -29,7 +29,7 @@ from curation.router.inputs import digest_parts
 from curation.storage import ShardState, Storage
 
 from .answer_modes import expected_modes_of
-from .chunk_sets import chunk_shard_id
+from .chunk_sets import chunk_marker_shard, chunk_shard_id
 from .client import BACKEND_STOP_STATUSES, VlmClient
 from .errors import (
     BudgetExhausted,
@@ -790,6 +790,13 @@ def run_adjudication(
     n_asked = n_sent = n_rejected = 0
     unreadable: dict[str, int] = defaultdict(int)
     try:
+        if settings.chunk_set is not None:
+            # T-VLMFITP3: the marker is committed before chunk 0, so a budget stop at chunk 0 still leaves a readable set
+            marker_digest = digest_parts("vlm.chunk_set.marker", settings.chunk_set)
+            marker_shard = chunk_marker_shard(settings.chunk_set)
+            if not store.resume_check(STAGE, marker_shard, shash, marker_digest).done:
+                with store.shard_writer(STAGE, marker_shard, shash, marker_digest):
+                    pass  # a state without files: its existence is the whole content
         for index, items in enumerate(chunks):
             shard = chunk_shard_id(settings.chunk_set, index)
             for i in items:
