@@ -130,6 +130,52 @@ All through `python -B tools/agent-workflow/test_slot.py -- <venv python> -B -m 
 
 ---
 
+## Review (Opus)
+
+Reviewer: Claude Opus 5.5 (fresh agent, did not write the change). Scope: `git diff 6ecf8f4 HEAD` (commit `34d4a5f`). Read-only on tracked files except this section.
+
+### Step 0 (read-only role, then continued)
+- Unknowns: whether any reader of `vlm_calls` besides S7/S8/fit enumerates shards (would mix sets); whether `stage_hash` hashes the whole settings object (would move the null path); whether the PM's approval note "population compared within a kind only" is implemented; whether the other-data-root branch of `load_cal_inputs` is tested with a named set.
+- Plan: (1) pre-mortem; (2) read the source diff and every `vlm_calls` reader; (3) run the changed tests once; (4) 2 revert spot-checks + at most 3 own mutants through a one-module overlay (`.tmp/rv/plug/mutplug.py`, a meta-path finder serving ONE scratch file; src never edited); (5) findings. Finish line: items 1-7 of the brief answered with evidence.
+
+### Pre-mortem (how this change could silently lose answers, read another set's chunks, or double-count a fit row)
+1. A reader still builds `shard_id_for("vlm", i)` by hand (reads the null layout under a named profile). Checked: grep of `src/` finds only `chunk_shard_id` call sites (S7 `vlm/stage.py:794`, S8 `decision/inputs.py:224`, fit `fit/cal_inputs.py:137`); no shard listing API exists (`storage/`), so nothing enumerates all sets. Held.
+2. `stage_hash` serialises the whole `StageSettings` (the new field would move the null-path hash and force a chunk rebuild). Checked: `vlm/stage.py:410-436` names its fields; `chunk_set` is absent. Held.
+3. A fit pools one set twice: blocked by distinct `(data_root, chunk_set)` strings, and even an alias of one root (`null` vs the explicit path, string-distinct; pre-existing) only yields `(ask_key, kind)` duplicates that `merge_runs` drops. Held.
+4. A conflict check lost when the key widened: `_same_answer` runs for every row of an ask_key against its first row, same kind or not (`fit/pairs.py:667-671`); x1 below confirms a test pins the same-kind branch. Held.
+5. S8 reads an empty set after a profile edit and treats every request as unadjudicated: real, R-001-safe, see F2.
+6. Order dependence: per-kind counts are order-free (tested over 6 orders); the population of a within-kind repeat is first-wins: see F1.
+
+### Checks 1-7
+1. **Null path**: `chunk_shard_id(None, i)` = `shard_id_for("vlm", str(i))` (`vlm/chunk_sets.py:40-44`, pinned by `test_the_unnamed_layout_is_the_one_every_existing_data_root_has`); stage hash and chunk digest (`vlm/stage.py:804-811`) unchanged; answer-store keys untouched; S8 and fit read the same ids for `null`. Old data roots read unchanged. PASS.
+2. **Name rule**: `shard_id_for` length-prefixes parts (`storage/keys.py:137-145`), so 3-part ids never equal 2-part ids and two names never collide short of a SHA-256 truncation collision. Python validation uses `re.fullmatch` (`profile/spec.py:180`, `chunk_sets.py:33`). Classification protocol-bound is right (bounded token, not a deployment choice). PASS (see F4 for the exported JSON schema).
+3. **Isolation**: S7 resume uses `resume_check(STAGE, shard, ...)` with the set's shard id, so it resumes only in its own set; S8 and the fit read only the configured set; `_vlm_calls` stale-hash and duplicate-call-id checks run per set (`test_one_sets_stage_hash_and_call_id_checks_ignore_the_other_sets`). PASS.
+4. **Identity (A)**: `(ask_key, kind)`; repeats within a kind count once; label/split/raw conflicts refused across and within kinds; no split leak (split is compared for every row of an ask_key). Population is NOT compared within a kind: F1.
+5. **Refusals**: absent `vlm.stage.chunk_set` refused in S7 (`_get` raises, `vlm/settings.py:164-171`), S8 (`decision/settings.py:289-299`) and the schema (`required`); absent `fit.vlm_runs[].chunk_set` refused (`fit/cal_settings.py:249`, schema `required`). Example profile and exported schema agree with the model. S8 profile-view hash moves once (even for `null`, because `profile/reads.py:250` lists S8 as a reader): ACCEPTABLE, S8 is a pure function of stored scores (R-002), recompute is free and sends no request, and the move is the honest signal that S8 now depends on the key.
+6. **S8 typo guard**: F2 (P3).
+7. **Old-code failure**: r1 (revert `identity()` to `ask_key`) -> `test_one_answer_asked_as_own...counts_once_per_kind` FAILED; r2 (revert `decision/inputs.py:224` to `shard_id_for("vlm", str(n))`) -> `tests/decision/test_s8_s5_store.py` 1 failed, 3 passed. The implementer's `.tmp/tvlmfitid/mutants_report.txt` lists m1-m14 all killed, matching the claim.
+
+### Reviewer mutants (3, one-module overlay, src untouched)
+| id | mutation | tests | result |
+|---|---|---|---|
+| x1 | `fit/pairs.py`: conflict check only when the first row's kind differs (same-kind repeat unchecked) | kind_identity, cal_fits, keyword_labels | killed (1 failed, 7 passed) |
+| x2 | `decision/inputs.py`: S8 silently falls back to the null layout when the named set has no chunk 0 | test_s8_s5_store | killed (1 failed, 3 passed) |
+| x3 | `fit/cal_inputs.py:348`: the other-data-root branch drops the entry's set (`_vlm_calls(other, entry_id, None)`) | test_fit_vlm_runs, keyword_labels, cal_fits | **survived** (112 passed): F3 |
+
+### Findings index (none blocks)
+- **F1 P3** `src/curation/fit/pairs.py:673-675` (and comment `:664-666`). The PM's approval note (Build header: "population compared within a kind only") and brief item 4 are not implemented: a within-kind repeat is dropped without comparing `population`. Reproduction (probe `.tmp/rv/probes/test_probe_pop.py`, deleted): `row("own","ak:1",population=own_wrong_folder)` in r1 and `row("own","ak:1",population=construction)` in r2 -> merge keeps `own_wrong_folder` for order r1,r2 and `construction` for r2,r1, no error. Expected: compared (refused, or at least counted). Impact: `population` is read only by the report counts (`fit/vlm.py:218`), not by the fitted values, and it needs two scenarios with different gold items for one content; hence P3. Minimal fix: in the `r.identity() in seen` branch, `if seen[r.identity()][1].population != r.population: raise FitInputError(...)` (or a `population_disagrees_within_kind` count if the PM prefers counting), plus one test; correct the "same value by construction" comment.
+- **F2 P3** `src/curation/decision/inputs.py:219-227`. An S8 whose `vlm.stage.chunk_set` differs from the set S7 wrote reads no chunks; every request is unadjudicated, VLM evidence lost without a refusal. P3 because S7 and S8 read the same key of one profile (a mismatch needs a profile edit between them, e.g. switching `null` to a name and running `decide` before S7 reruns), the direction is R-001-safe (doubt goes to review, nothing auto-rejected), and old behaviour is unchanged. Shard ids are hashes and the store has no listing, so S8 cannot discover another named set; proposed guard: (a) cheap: refuse a named set with no chunk 0 while the null layout's chunk 0 exists and the rebuilt queue is non-empty (names the cause: "rerun S7 under the set; it is free from the answer store"); (b) complete: S7 commits a per-set marker state (`shard_id_for("vlm", name, "set")`, a non-digit third part so it cannot equal a chunk id) at run start, BEFORE chunk 0, and S8 refuses a named set with a non-empty queue and no marker. A budget stop at chunk 0 leaves the marker, so it keeps working as today; the null layout stays exempt (old data roots).
+- **F3 P3 (test gap)** `src/curation/fit/cal_inputs.py:348`. No test reaches the other-data-root branch of `load_cal_inputs` with a named set (only settings-level tests use a non-null `data_root`; implementer's m9 mutated only the profile-root branch at `:340`). Code is correct today. Fix: one loader test with an entry `{data_root: <second root>, chunk_set: "s1"}` whose chunks sit only under `s1` (kills x3).
+- **F4 P3 (pre-existing convention)** `contracts/schemas/profile.v0.schema.json` chunk_set `pattern`: the exporter (`profile/spec.py:203-204`) writes Python fullmatch patterns unanchored, and JSON Schema `pattern` is a search, so an external validator would accept `a/b` or `../x`. The repository's own loader is correct (fullmatch), and the shard id hashes the name, so no path hazard. Same for the existing `sha256` pattern. Fix (separate task): anchor in the exporter (`^(?:...)$`).
+
+Noticed, not done: (1) a same-set rerun after an S6 change with fewer chunks leaves trailing chunks with the same stage hash that `_vlm_calls` reads (pre-existing since T-VLMKINDS; S8 is safe because it binds by call id); (2) `fit.vlm_runs` distinctness compares root strings, so `null` and the explicit path of the same root pass (pre-existing; harmless because `merge_runs` dedups).
+
+Commands (worktree, `PYTHONPATH=<worktree>/src`, all through `tools/agent-workflow/test_slot.py`, basetemp `.tmp/rv/bt/<n>`): changed test files `tests/fit/{test_fit_vlm_kind_identity,test_fit_vlm_runs,test_fit_keyword_labels,test_fit_cal_fits,test_fit_round1}.py tests/vlm/{test_s7s_chunk_sets,test_s7s_settings}.py tests/decision/{test_s8_s5_store,test_s8_settings}.py -n 2`: `377 passed in 22.04s`; `tests/profile/test_validation.py -k "chunk_set or vlm_runs"`: `11 passed, 518 deselected`; r1, r2, x1-x3 as above. `not_run`: the full suite (section 13), the Hypothesis `explore` profile, a live S7/S8 on `data/t022b-cal`, ruff/mypy (implementer's quoted output not re-run on the same bytes). Scratch `.tmp/rv` (45 MB, base temps and probes) deleted after the run; no links found in it.
+
+**Verdict: PASS** (no P0-P2; F1-F4 are P3).
+
+---
+
 ## Brief header (template, kept below)
 
 - **Goal:** one result, finished in one run; a redo loop is the failure.
