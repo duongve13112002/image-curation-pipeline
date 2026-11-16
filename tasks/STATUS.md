@@ -54,6 +54,7 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     | 8 | T-014 pilot and rerun, T-ABSPOP, T-CANDKEYS, fit-4 | done 2026-11-16 |
     | 8a | T-VLMCAL: Haiku collection and VLM fit | done 2026-11-16, nothing adopted |
     | 8a2 | T-VLMKINDS build, reviews, merge; re-collection (under 300 requests) and per-kind VLM fit | 2026-11-17 16:00 |
+    | 8f | T-ADOPTSTALE (decision 265): `runtime.adopt_stale_config` per-shard stages; Step 0, build, reviews, merge | 2026-11-18 12:00 |
     | 8b | T-CANDEXT build, reviews, merge; CI run | 2026-11-16 21:00 |
     | 8c | T-CANDEXT run: VOC2012 download, import, dev-GPU score, external fit, decision 256 | 2026-11-17 12:00 |
     | 8d | T-RETAGVLM (decision 258, only if the external cut fails), T-VLMHELD | 2026-11-17 18:00 |
