@@ -124,8 +124,10 @@ def recall_cut(
     below: bool,
     s: CalSettings,
     limit: float | None = None,
+    target: float | None = None,
 ) -> RecallCut:
-    """The extreme observed dev cut that still lets `decision.recall_target` of the present items through.
+    """The extreme observed dev cut that still lets `decision.recall_target` of the present items through (`target`, when
+    given, replaces it: `router.candidate_recall_target` for `candidate_p_min`, T-CANDKEYS).
 
     `below=True` is an *absent* limit: an item with value <= cut is called absent, so the present items at or below the cut
     are the losses; the highest cut that loses at most `1 - recall_target` of them. `below=False` is a *candidate* limit: an
@@ -149,7 +151,8 @@ def recall_cut(
         return RecallCut(
             math.nan, (0, 0), (0, 0), False, (), f"no observed dev value below the limit {limit}"
         )
-    allowed = math.floor((1 - s.recall_target) * len(pos) + EPS)
+    goal = s.recall_target if target is None else target
+    allowed = math.floor((1 - goal) * len(pos) + EPS)
     ok = [c for c in candidates if lost(dev, c) <= allowed]
     if below:
         if not ok:
@@ -173,7 +176,7 @@ def recall_cut(
         for c in candidates
     )
     dev_k, test_k = kept(dev, cut), kept(test, cut)
-    confirmed = meets(test_k[0], test_k[1], s.recall_target, s.confirm, s.interval_method, s.confidence)
+    confirmed = meets(test_k[0], test_k[1], goal, s.confirm, s.interval_method, s.confidence)
     return RecallCut(cut, dev_k, test_k, confirmed, curve, "")
 
 
@@ -188,14 +191,22 @@ def recall_result(
     what: str,
     below: bool,
     notes: Sequence[str] = (),
+    recall: float | None = None,
+    recall_key: str = "decision.recall_target",
 ) -> FitResult:
     """A `FitResult` of a recall cut with its metrics: present items kept (recall) and absent items past the cut (the
-    benefit, what the limit saves) on both splits, each with its interval."""
+    benefit, what the limit saves) on both splits, each with its interval. `recall` / `recall_key` name a target other than
+    `decision.recall_target` (the one the cut was made with) so the report says which profile key set it."""
+    goal = s.recall_target if recall is None else recall
     target = {
-        "recall_target": s.recall_target,
+        "recall_target": goal,
         "confirm": s.confirm,
         "min_items_per_class": s.min_items_per_class,
     }
+    if (
+        recall is not None
+    ):  # only a result with its own target names the key, so the others keep their report bytes
+        target["recall_target_key"] = recall_key
     if cut.reason:
         return not_run(name, f"{what}: {cut.reason}", target=target, notes=tuple(notes))
 
@@ -214,7 +225,7 @@ def recall_result(
         return FitResult(
             name,
             UNCONFIRMED,
-            f"cut {cut.value:.6g} keeps recall >= {s.recall_target} on dev but not on test "
+            f"cut {cut.value:.6g} keeps recall >= {goal} on dev but not on test "
             f"({cut.test_kept[0]}/{cut.test_kept[1]}) by the `{s.confirm}` rule",
             target=target,
             metrics=metrics,
@@ -224,7 +235,7 @@ def recall_result(
     return FitResult(
         name,
         FITTED,
-        f"extreme dev cut that keeps recall >= {s.recall_target}, confirmed on test "
+        f"extreme dev cut that keeps recall >= {goal}, confirmed on test "
         f"({cut.test_kept[0]}/{cut.test_kept[1]})",
         values=values,
         target=target,

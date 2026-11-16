@@ -57,6 +57,9 @@ RELATIONS_ABSENT = "RELATIONS_ABSENT"
 ORPHAN_VERDICT = "ORPHAN_VERDICT"  # a verdict on an occurrence that is no longer the representative or whose content changed
 STALE_VERDICT = "STALE_VERDICT"  # a `keep` verdict whose tags are not keywords of this run
 PROVIDER_REFUSED = "PROVIDER_REFUSED"
+CANDIDATE_STRONG_UNFITTED = (
+    "CANDIDATE_STRONG_UNFITTED"  # router.candidate_strong_p_min is still `fit_from_gt` (T-CANDKEYS)
+)
 REVIEW_BUDGET_EXCEEDED = "REVIEW_BUDGET_EXCEEDED"
 PENDING, UNRESOLVED = "pending", "unresolved"  # protocol-bound: `review_queue.status`
 
@@ -94,6 +97,10 @@ def shard_id(ref: ShardRef) -> str:
 def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Policy, list[str]]:
     """The pure policy of this run and the report warnings of its construction."""
     warnings: list[str] = []
+    if settings.candidate_strong_p_min is None:
+        warnings.append(
+            CANDIDATE_STRONG_UNFITTED
+        )  # router.candidate_strong_p_min is a sentinel: those candidates go to review
     rel = inputs.relations()
     if rel is None:
         if any(s.mode == FOLDER for s in settings.sources):
@@ -105,7 +112,7 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         vlm_present_p_min=settings.vlm_present_p_min,
         vlm_absent_p_max=settings.vlm_absent_p_max,
         router_absent_p_max=settings.router_absent_p_max,
-        router_present_p_min=settings.router_present_p_min,
+        candidate_strong_p_min=settings.candidate_strong_p_min,
         keyword_auto_accept=settings.keyword_auto_accept,
         max_tags=settings.max_tags,
         add_parent_tag=settings.add_parent_tag,

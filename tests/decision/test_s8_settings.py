@@ -23,12 +23,22 @@ class _InputsDouble:
 
 
 @pytest.mark.parametrize("switch", [True, False])
-def test_the_policy_carries_the_keyword_switch_and_the_router_present_cut(switch: bool) -> None:
+def test_the_policy_carries_the_keyword_switch_and_the_candidate_strong_cut(switch: bool) -> None:
     from curation.decision.run import build_policy
 
-    v = set_in(set_in(values(), "router.keyword_auto_accept", switch), "router.present_p_min", 0.7)
+    v = set_in(set_in(values(), "router.keyword_auto_accept", switch), "router.candidate_strong_p_min", 0.7)
     policy, _ = build_policy(settings(v), _InputsDouble())  # type: ignore[arg-type]
-    assert policy.keyword_auto_accept is switch and policy.router_present_p_min == 0.7
+    assert policy.keyword_auto_accept is switch and policy.candidate_strong_p_min == 0.7
+
+
+def test_an_unfitted_strong_cut_loads_as_none_and_the_run_warns_naming_it() -> None:
+    from curation.decision.run import CANDIDATE_STRONG_UNFITTED, build_policy
+
+    s = settings(set_in(values(), "router.candidate_strong_p_min", Sentinel("fit_from_gt")))
+    assert s.candidate_strong_p_min is None
+    policy, warnings = build_policy(s, _InputsDouble())  # type: ignore[arg-type]
+    assert policy.candidate_strong_p_min is None and CANDIDATE_STRONG_UNFITTED in warnings
+    assert CANDIDATE_STRONG_UNFITTED not in build_policy(settings(), _InputsDouble())[1]  # type: ignore[arg-type]
 
 
 def test_values_are_read_from_the_profile() -> None:
@@ -48,7 +58,7 @@ def test_values_are_read_from_the_profile() -> None:
         ("decision.run.workers", 7, lambda s: s.workers == 7),
         ("decision.review_budget_fraction", 0.01, lambda s: s.review_budget_fraction == 0.01),
         ("router.absent_p_max", 0.3, lambda s: s.router_absent_p_max == 0.3),
-        ("router.present_p_min", 0.7, lambda s: s.router_present_p_min == 0.7),
+        ("router.candidate_strong_p_min", 0.7, lambda s: s.candidate_strong_p_min == 0.7),
         ("router.keyword_auto_accept", False, lambda s: s.keyword_auto_accept is False),
         ("concepts.max_tags", 3, lambda s: s.max_tags == 3),
         ("concepts.add_parent_tag", True, lambda s: s.add_parent_tag is True),
@@ -74,8 +84,9 @@ def test_a_non_default_value_is_taken(path: str, value: Any, check: Any) -> None
         ("decision.vlm_absent_p_max", Sentinel("fit_from_gt"), "sentinel"),
         ("router.absent_p_max", Sentinel("fit_from_bench"), "sentinel"),
         ("router.absent_p_max", -0.1, "in \\[0, 1\\]"),
-        ("router.present_p_min", 1.5, "in \\[0, 1\\]"),
-        ("router.present_p_min", Sentinel("fit_from_bench"), "sentinel"),
+        ("router.candidate_strong_p_min", 1.5, "in \\[0, 1\\]"),
+        ("router.candidate_strong_p_min", Sentinel("fit_from_bench"), "sentinel"),
+        ("router.candidate_strong_p_min", True, "in \\[0, 1\\]"),
         ("router.keyword_auto_accept", "yes", "true or false"),
         ("router.keyword_auto_accept", 1, "true or false"),
         ("router.keyword_auto_accept", Sentinel("fit_from_gt"), "sentinel"),
@@ -180,7 +191,7 @@ def test_a_missing_block_is_refused(missing: str) -> None:
     [
         "decision.vlm_present_p_min",
         "router.absent_p_max",
-        "router.present_p_min",
+        "router.candidate_strong_p_min",
         "router.keyword_auto_accept",
         "decision.run",
         "concepts.max_tags",
@@ -208,8 +219,8 @@ def test_the_stage_hash_follows_the_stage_view_only() -> None:
 
 
 def test_numeric_stage_hash_matches_94a11e0() -> None:
-    # re-pinned by T-KWLEAK: the policy salt is v3 (keyword and retag evidence rules changed in code)
-    assert settings().stage_hash == "sha256:99cde3646b6c1d7998f43b26774305920e806f7ce30d77407f32bbffe032ea53"
+    # re-pinned by T-CANDKEYS: the policy salt is v4 (the retag evidence is the candidate-population cut; was v3, T-KWLEAK)
+    assert settings().stage_hash == "sha256:3121983dc2b2202641366975317b17d6be00b70aba3ea2c04c69a4999044839b"
 
 
 def test_unfitted_router_absent_cut_loads() -> None:

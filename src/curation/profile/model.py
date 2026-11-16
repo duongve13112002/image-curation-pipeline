@@ -892,6 +892,12 @@ def build_profile_spec() -> Obj:
             absent_p_max=fraction(FG),
             absent_proto_cos_max=number(FG, min=-1, max=1),  # the second signal of `absent` (S6)
             candidate_p_min=fraction(FG),
+            # T-CANDKEYS (decision 244, 246): the recall `candidate_p_min` is fitted against; a user number, so no sentinel,
+            # and `decision.recall_target` stays the target of every other fit
+            candidate_recall_target=fraction(lo_open=True),
+            # T-CANDKEYS (decision 242): S8's retag evidence cut, a precision cut fitted on the candidate population; a
+            # `fit_from_gt` sentinel until fitted (S8 then sends every candidate that needs score evidence to review)
+            candidate_strong_p_min=fraction(FG),
             precision_target=fraction(FG, lo_open=True),
             keyword_present_p_min=fraction(FG),
         ),
@@ -975,7 +981,17 @@ def build_profile_spec() -> Obj:
         # smallest class size for a folder-level fit, the confirmation rule and the evidence directory
         fit=obj(
             # T-FITCV: the three keys below may be left out (a profile that names none of them fits as before)
-            _optional=("confirm_scope", "replicated_rows", "folds", "label_sources"),
+            _optional=("confirm_scope", "replicated_rows", "folds", "label_sources", "operating_points"),
+            # T-CANDKEYS (decision 245): profile keys that hold a value the USER chose (not a fit result). The fit still
+            # writes the curve evidence but never adopts these keys, and releases a fitted value the overlay holds for them
+            operating_points=ListOf(
+                item=obj(
+                    keys=names(Str(pattern=r"[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*")),
+                    decision=integer(min=1),  # the DECISIONS_INDEX row that records the user's choice
+                    source=text(),  # where the evidence behind the choice is (a file and line)
+                ),
+                min_items=1,
+            ),
             dup_merge_precision_min=fraction(lo_open=True),
             min_folders_per_class=integer(DES, min=1),
             confirm=enum("point_estimate", "ci_lower"),

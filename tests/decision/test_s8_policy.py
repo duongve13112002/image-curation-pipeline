@@ -49,7 +49,7 @@ def policy(**over: object) -> Policy:
         "vlm_present_p_min": PRESENT_MIN,
         "vlm_absent_p_max": ABSENT_MAX,
         "router_absent_p_max": ROUTER_ABSENT,
-        "router_present_p_min": ROUTER_PRESENT,
+        "candidate_strong_p_min": ROUTER_PRESENT,
         "keyword_auto_accept": True,  # test-only: today's behaviour; the profile examples ship false
         "max_tags": None,
         "add_parent_tag": False,
@@ -515,8 +515,8 @@ def test_retagged_candidate_needs_router_evidence_and_vlm_yes() -> None:
     for p in (0.2, ROUTER_PRESENT - 0.01, None):
         d = decide(facts(_retag_route("topk", p, ok(0.9))), policy())
         assert (d.outcome, d.reasons) == ("review", ("UNCERTAIN_CONCEPT",)), p
-    # the present cut is not fitted: no score evidence, only the member route
-    unfitted = policy(router_present_p_min=None)
+    # the candidate cut is not fitted: no score evidence, only the member route
+    unfitted = policy(candidate_strong_p_min=None)
     assert decide(facts(_retag_route("topk", 1.0, ok(0.9))), unfitted).outcome == "review"
     assert decide(facts(_retag_route("member_folder", None, ok(0.9))), unfitted).outcome == "keep"
     # a partial own concept keeps its verified keywords; the retag tag follows only with strong evidence
@@ -527,6 +527,31 @@ def test_retagged_candidate_needs_router_evidence_and_vlm_yes() -> None:
         d = decide(facts(r), policy(keyword_auto_accept=False))
         assert d.outcome == "keep" and d.tags == tags, (via, d)
         assert ("RETAGGED" in d.reasons) is (len(tags) == 2), (via, d.reasons)
+
+
+def test_the_strong_cut_is_the_candidate_cut_not_the_own_present_cut() -> None:
+    """T-CANDKEYS (decision 242): a non-default cut moves the verdict of a candidate with a fixed score."""
+    route = _retag_route("topk", 0.75, ok(0.9))
+    assert decide(facts(route), policy(candidate_strong_p_min=0.7)).outcome == "keep"
+    assert decide(facts(route), policy(candidate_strong_p_min=0.8)).outcome == "review"
+    assert decide(facts(route), policy(candidate_strong_p_min=0.75)).outcome == "keep"  # at the cut counts
+
+
+def test_an_unfitted_strong_cut_sends_every_candidate_that_needs_score_evidence_to_review() -> None:
+    """Decision 242 answer 4: never silently untagged, never auto-accepted; review with a reason code."""
+    unfitted = policy(candidate_strong_p_min=None)
+    own_yes = {ask("keyword", CAT, 0): ok(0.9, True)}
+    for via, p, outcome in (("topk", 0.95, "review"), ("member_folder", None, "keep")):
+        r = _retag_route(via, p, ok(0.9), band="partial")
+        r = replace(r, asked=r.asked | {ask("keyword", CAT, 0)}, answers={**r.answers, **own_yes})
+        d = decide(facts(r), replace(unfitted, keyword_auto_accept=False))
+        assert d.outcome == outcome, (via, d)
+        if outcome == "review":
+            assert (d.reasons, d.queue_reason) == (("UNCERTAIN_CONCEPT",), "uncertain_concept")
+    # the same partial case with a fitted cut keeps the keywords (a candidate below the cut is not tagged: unchanged)
+    r = _retag_route("topk", 0.2, ok(0.9), band="partial")
+    r = replace(r, asked=r.asked | {ask("keyword", CAT, 0)}, answers={**r.answers, **own_yes})
+    assert decide(facts(r), policy(keyword_auto_accept=False)).outcome == "keep"
 
 
 # ---- routing facts that send the item to review -----------------------------------------------------------------------------

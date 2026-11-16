@@ -165,7 +165,7 @@ Written by `src/curation/decision/` and `src/curation/review/` (T-012 piece 3; [
 
 New silver batches include `sheet_sha256`; the answer includes `binding`, and verdicts and label judges include the stored `family`. Each verdict has a `.seal.json` sidecar checked on import and resume; unsealed judgments and batches without sheet hashes are refused.
 
-**Warnings** of S8 (run report and `review_queue.warnings`): `RELATIONS_ABSENT`, `ORPHAN_VERDICT`, `STALE_VERDICT`, `PROVIDER_REFUSED`, `REVIEW_BUDGET_EXCEEDED`.
+**Warnings** of S8 (run report and `review_queue.warnings`): `RELATIONS_ABSENT`, `ORPHAN_VERDICT`, `STALE_VERDICT`, `PROVIDER_REFUSED`, `REVIEW_BUDGET_EXCEEDED`, `CANDIDATE_STRONG_UNFITTED` (`router.candidate_strong_p_min` is still `fit_from_gt`: the candidates that need score evidence go to review, T-CANDKEYS).
 
 ## Enums
 

@@ -173,7 +173,8 @@ class Policy:
     vlm_present_p_min: float
     vlm_absent_p_max: float
     router_absent_p_max: float | None
-    router_present_p_min: float | None  # None: unfitted, so a candidate has no S6 score evidence for a retag
+    # None: `router.candidate_strong_p_min` is unfitted, so a candidate has no S6 score evidence for a retag
+    candidate_strong_p_min: float | None
     keyword_auto_accept: bool  # router.keyword_auto_accept: false = a keyword needs a calibrated VLM yes
     max_tags: int | None
     add_parent_tag: bool
@@ -280,14 +281,20 @@ def _candidate_state(r: RouteFact, p: Policy, c: CandidateFact) -> str:
 
 def _strong(p: Policy, c: CandidateFact) -> bool:
     """Evidence beyond the VLM's yes for a retag: a near-duplicate member's folder, or an S6 probability at the fitted
-    present cut (unfitted: no score evidence, so only the member route)."""
+    candidate-population cut `router.candidate_strong_p_min` (unfitted: no score evidence, so only the member route)."""
     if c.via in RETAG_VIA:
         return True
     return (
         c.p_present is not None
-        and p.router_present_p_min is not None
-        and c.p_present >= p.router_present_p_min
+        and p.candidate_strong_p_min is not None
+        and c.p_present >= p.candidate_strong_p_min
     )
+
+
+def _needs_score_evidence(p: Policy, present: Sequence[CandidateFact]) -> bool:
+    """True while the cut is unfitted and a present candidate has no member-route evidence: such a candidate could only
+    have been judged by a cut that does not exist yet, so it is doubt, never silently left untagged (R-001)."""
+    return p.candidate_strong_p_min is None and any(c.via not in RETAG_VIA for c in present)
 
 
 def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, ...]]:
@@ -385,6 +392,8 @@ def _concept(f: Facts, p: Policy) -> Decision:
         assert own is not None
         reasons: list[str] = []
         if len(idx) < p.book.n_keywords(own):
+            if _needs_score_evidence(p, present):
+                return _review(UNCERTAIN_CONCEPT, "uncertain_concept")
             tags, added = _compose(p, own, idx, retag)  # a retag needs strong evidence besides the VLM yes
             reasons.append("KEYWORD_SUBSET")
             if added:
@@ -395,7 +404,7 @@ def _concept(f: Facts, p: Policy) -> Decision:
                 reasons.append("MULTI_CONCEPT")
         return Decision(KEEP, tags, reasons=tuple(reasons))
     if state in (ABSENT, PARTIAL):
-        if retag:
+        if retag and not _needs_score_evidence(p, present):
             tags, _ = _compose(p, None, None, retag)
             return Decision(KEEP, tags, reasons=("RETAGGED",))
         # a candidate with a VLM yes but no strong evidence is doubt, never a no match (R-001)

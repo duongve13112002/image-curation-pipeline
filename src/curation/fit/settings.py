@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .errors import FitConfigError
 from .intervals import METHODS
 from .label_sources import LabelSources
+from .operating import OperatingPoint, read_operating_points
 
 CONFIRM_RULES = ("point_estimate", "ci_lower")  # protocol-bound: the two rules the `fit.confirm` key names
 SCOPE_TEST, SCOPE_FOLDS = "test_split", "folds"
@@ -125,6 +126,9 @@ class FitSettings:
     # T-SYNTH: the label classes of the blur, compression and watermark fits; None = silver only (absent block). Not part
     # of `view()`: the per-source fits hash `LabelSources.view()` themselves
     label_sources: LabelSources | None = None
+    # T-CANDKEYS (decision 245): keys the user chose; the fit never adopts them and releases a fitted value the overlay
+    # holds. Not part of `view()`: it acts after the experiments, on their results, so no cached shard changes
+    operating_points: Mapping[str, OperatingPoint] = field(default_factory=dict)
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> FitSettings:
@@ -146,6 +150,7 @@ class FitSettings:
 
         return cls(
             label_sources=LabelSources.from_values(values),
+            operating_points=read_operating_points(values),
             recall_target=_number(
                 decision, "decision", "recall_target", lambda v: 0 < v <= 1, "a number in (0, 1]"
             ),

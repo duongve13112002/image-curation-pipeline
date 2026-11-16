@@ -39,6 +39,7 @@ from .router import (
     _absent,
     _by_role,
     _candidate,
+    _candidate_strong,
     _fit_head,
     _fit_router_split,
     _keyword,
@@ -142,7 +143,7 @@ def _fold_run(
     oof_c: dict[int, float] = {}
     oof_k: dict[int, float] = {}
     if c_fit is None:
-        for name in NAMES[1:4]:
+        for name in (*NAMES[1:4], NAMES[5]):
             out[name] = Outcome(name, f, NOT_FITTED, reason=c_why)
     else:
         p = c_fit.predict(c_rows)
@@ -160,6 +161,7 @@ def _fold_run(
         # T-ABSPOP: `_absent` caps its limit with the own-population training cut itself, so it needs no confirmed present
         out[NAMES[2]] = _outcome(NAMES[2], f, _absent(s, c_rows, p, present))
         out[NAMES[3]] = _outcome(NAMES[3], f, _candidate(s, c_rows, p))
+        out[NAMES[5]] = _outcome(NAMES[5], f, _candidate_strong(s, c_rows, p))
     if k_fit is None:
         out[NAMES[4]] = Outcome(NAMES[4], f, NOT_FITTED, reason=k_why)
     else:
@@ -354,11 +356,13 @@ def fit_router_folds(
         tables=tables,
     )
     cuts: list[FitResult] = []
+    assert s.candidate_recall_target is not None
     for name, goal, what in (
         (NAMES[1], s.precision_target, "router_present_precision"),
         (NAMES[2], s.recall_target, "router_absent_p_max_recall"),
-        (NAMES[3], s.recall_target, "router_candidate_p_min_recall"),
+        (NAMES[3], s.candidate_recall_target, "router_candidate_p_min_recall"),  # decisions 244, 246
         (NAMES[4], s.precision_target, "router_keyword_present_precision"),
+        (NAMES[5], s.precision_target, "router_candidate_strong_precision"),  # decision 242
     ):
         got = [o for o in (run.outcomes[name] for run in runs) if o.k is not None and o.n is not None]
         total_k, total_n = sum(o.k or 0 for o in got), sum(o.n or 0 for o in got)

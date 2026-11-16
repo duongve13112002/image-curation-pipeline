@@ -222,10 +222,15 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("router.calibrator.**", ("S6", "FIT")),
     ReadRule("router.present_auto_accept", ("S6",)),
     ReadRule("router.keyword_auto_accept", ("S6", "S7", "S8")),
-    ReadRule("router.present_p_min", ("S6", "S8")),
+    ReadRule(
+        "router.present_p_min", ("S6",)
+    ),  # S8 no longer reads it: its retag evidence is `candidate_strong_p_min`
     ReadRule("router.absent_p_max", ("S6", "S8")),
     ReadRule("router.absent_proto_cos_max", ("S6", "S8")),
     ReadRule("router.candidate_p_min", ("S6", "S8")),
+    # T-CANDKEYS: S8 only; a `fit_from_gt` sentinel is tolerated in `decide` (see `refusals`)
+    ReadRule("router.candidate_strong_p_min", ("S8",)),
+    ReadRule("router.candidate_recall_target", ("FIT",)),  # the recall `candidate_p_min` is fitted against
     ReadRule("router.keyword_present_p_min", ("S6", "S8")),
     ReadRule("router.precision_target", ("S6", "FIT")),
     # vlm
@@ -409,15 +414,16 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
             continue  # the `fit` mode produces these values
         if (
             mode == "decide"
-            and path in ("router.absent_p_max", "router.absent_proto_cos_max")
+            and path
+            in ("router.absent_p_max", "router.absent_proto_cos_max", "router.candidate_strong_p_min")
             and leaf.name == "fit_from_gt"
         ):
-            continue
+            continue  # S8 reads each as "no such evidence yet"; `candidate_strong_p_min` sends the candidates to review
         router = values.get("router", {})
         if isinstance(router, Mapping) and router.get("present_auto_accept") is False:
             present = router.get("present_p_min")
             if isinstance(present, Sentinel) and present.name == "fit_from_gt" and leaf.name == "fit_from_gt":
-                if path == "router.present_p_min" and mode in ("route", "decide"):
+                if path == "router.present_p_min" and mode == "route":
                     continue
                 if mode == "route" and path in ("router.absent_p_max", "router.absent_proto_cos_max"):
                     continue

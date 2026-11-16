@@ -1,0 +1,184 @@
+"""T-CANDKEYS (decisions 242, 244, 245, 246): the profile keys `router.candidate_strong_p_min`, `router.candidate_recall_target`
+and the record `fit.operating_points`. A non-default value loads, a bad or missing one is refused with its key, and the
+shipped examples carry what the decisions say (the user's operating point is recorded as such, never as a fitted value)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from curation.decision import DecisionSettings
+from curation.profile import load_profile, reads, thaw
+from profile_helpers import DEV_EXAMPLE, EXAMPLE, del_path, has_problem, load_data, problems_of, set_path
+
+HEALTH = ["concepts.health.coherence_rank_fraction", "concepts.health.min_coherence"]
+POINT = {"keys": HEALTH, "decision": 245, "source": "tasks/active/T-014-RCA.md line 71"}
+
+
+@pytest.mark.parametrize(
+    ("path", "value"), [("router.candidate_strong_p_min", 0.5), ("router.candidate_recall_target", 0.9)]
+)
+def test_a_non_default_value_loads_and_reaches_its_reader(
+    root: Path, ready: dict[str, Any], path: str, value: float
+) -> None:
+    default = load_data(root, ready).get(path)
+    set_path(ready, path, value)
+    config = load_data(root, ready, "decide")
+    assert config.get(path) == value != default
+    if path.endswith("strong_p_min"):
+        assert DecisionSettings.from_config(config).candidate_strong_p_min == value
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("router.candidate_strong_p_min", 1.5),
+        ("router.candidate_strong_p_min", -0.1),
+        ("router.candidate_strong_p_min", "high"),
+        (
+            "router.candidate_strong_p_min",
+            "fit_from_pilot",
+        ),  # only the sentinel the fit mode produces from gold
+        ("router.candidate_recall_target", 0),  # (0, 1]: a recall of zero is no target
+        ("router.candidate_recall_target", 1.5),
+        ("router.candidate_recall_target", "high"),
+        ("router.candidate_recall_target", "fit_from_gt"),  # a user number: no sentinel
+    ],
+)
+def test_a_bad_value_is_refused_with_its_key(
+    root: Path, ready: dict[str, Any], path: str, value: Any
+) -> None:
+    set_path(ready, path, value)
+    assert has_problem(problems_of(root, ready), path)
+
+
+@pytest.mark.parametrize("path", ["router.candidate_strong_p_min", "router.candidate_recall_target"])
+def test_a_missing_key_is_refused(root: Path, ready: dict[str, Any], path: str) -> None:
+    del_path(ready, path)
+    assert has_problem(problems_of(root, ready), path)
+
+
+def test_the_two_keys_are_read_by_the_stages_that_use_them_and_no_other(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    values = load_data(root, ready).values
+    assert reads.readers("router.candidate_strong_p_min", values) == {"S8"}
+    assert reads.readers("router.candidate_recall_target", values) == {"FIT"}
+    assert "S8" not in reads.readers("router.present_p_min", values)  # S8's evidence moved to its own key
+
+
+def test_stage_hashes_follow_the_readers(root: Path, ready: dict[str, Any]) -> None:
+    base = load_data(root, ready)
+    strong = set_path_copy(root, ready, "router.candidate_strong_p_min", 0.55)
+    assert strong.stage_hash_input("S8") != base.stage_hash_input("S8")
+    assert strong.stage_hash_input("S6") == base.stage_hash_input("S6")
+    target = set_path_copy(root, ready, "router.candidate_recall_target", 0.9)
+    assert target.stage_hash_input("S6") == base.stage_hash_input("S6")
+    assert target.stage_hash_input("S8") == base.stage_hash_input("S8")
+    assert target.config_hash() != base.config_hash()
+
+
+def set_path_copy(root: Path, ready: dict[str, Any], path: str, value: Any) -> Any:
+    import copy
+
+    data = copy.deepcopy(ready)
+    set_path(data, path, value)
+    return load_data(root, data)
+
+
+def test_an_unfitted_strong_cut_is_tolerated_by_decide_and_by_nothing_it_does_not_read(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    set_path(ready, "router.candidate_strong_p_min", "fit_from_gt")
+    for mode in ("decide", "route", "fit"):
+        assert not [p for p in problems_of(root, ready, mode) if p.path == "router.candidate_strong_p_min"], (
+            mode
+        )
+    settings = DecisionSettings.from_config(load_data(root, ready, "decide"))
+    assert settings.candidate_strong_p_min is None  # S8 sends the candidates that need it to review
+
+
+def test_the_other_sentinel_decide_exemptions_stay_exactly_as_they_were(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    set_path(ready, "router.candidate_p_min", "fit_from_gt")
+    assert has_problem(problems_of(root, ready, "decide"), "router.candidate_p_min", "sentinel")
+
+
+# ---- fit.operating_points ---------------------------------------------------------------------------------------------------
+def test_an_operating_point_record_loads_and_names_its_decision(root: Path, ready: dict[str, Any]) -> None:
+    set_path(ready, "fit.operating_points", [dict(POINT, decision=300)])
+    config = load_data(root, ready)
+    assert thaw(config.get("fit.operating_points"))[0]["decision"] == 300
+
+
+@pytest.mark.parametrize(
+    ("point", "code"),
+    [
+        (dict(POINT, decision=0), None),
+        (dict(POINT, decision="245"), None),
+        (dict(POINT, source=""), None),
+        (dict(POINT, keys=[]), None),
+        (dict(POINT, keys=["Concepts.Health"]), None),  # not a dotted lower-case name
+        (dict(POINT, keys=["concepts.health.nope"]), "cross"),  # names no key of this profile
+        (dict(POINT, keys=[HEALTH[1], HEALTH[1]]), None),  # a repeated key in the list
+        ({k: v for k, v in POINT.items() if k != "decision"}, None),
+        ({**POINT, "extra": 1}, None),
+    ],
+)
+def test_a_bad_operating_point_is_refused(
+    root: Path, ready: dict[str, Any], point: dict[str, Any], code: str | None
+) -> None:
+    set_path(ready, "fit.operating_points", [point])
+    problems = problems_of(root, ready)
+    assert any(p.path.startswith("fit.operating_points") for p in problems), problems
+    if code is not None:
+        assert any(p.path.startswith("fit.operating_points") and p.code == code for p in problems)
+
+
+def test_an_operating_point_over_a_sentinel_and_a_key_listed_twice_are_refused(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    set_path(ready, HEALTH[1], "fit_from_gt")
+    set_path(ready, "fit.operating_points", [POINT])
+    problems = problems_of(root, ready)
+    assert any(p.path.startswith("fit.operating_points") and "sentinel" in p.message for p in problems), (
+        problems
+    )
+    set_path(ready, HEALTH[1], 0.9)
+    set_path(ready, "fit.operating_points", [POINT, dict(POINT, keys=[HEALTH[1]])])
+    assert any("listed twice" in p.message for p in problems_of(root, ready))
+
+
+def test_a_profile_without_the_block_loads_as_before(root: Path, ready: dict[str, Any]) -> None:
+    ready["fit"].pop("operating_points", None)
+    assert problems_of(root, ready) == []
+
+
+# ---- the shipped examples ----------------------------------------------------------------------------------------------------
+def test_the_main_example_asks_for_the_strong_cut_and_keeps_the_production_candidate_target(
+    root: Path,
+) -> None:
+    config = load_profile(EXAMPLE, project_root=root)
+    assert config.get("router.candidate_recall_target") == config.get("decision.recall_target") == 0.98
+    assert str(config.get("router.candidate_strong_p_min")) == "fit_from_gt"
+    assert "operating_points" not in thaw(config.values)["fit"]  # production holds no operating point
+
+
+def test_the_dev_example_records_the_health_operating_point_as_the_users_not_as_fitted(root: Path) -> None:
+    config = load_profile(DEV_EXAMPLE, project_root=root)
+    assert config.get("router.candidate_recall_target") == 0.975
+    assert config.get("decision.recall_target") == 0.98  # every other fit keeps it
+    assert (
+        config.get("concepts.health.coherence_rank_fraction"),
+        config.get("concepts.health.min_coherence"),
+    ) == (
+        0.4878,
+        0.9,
+    )
+    record = thaw(config.get("fit.operating_points"))
+    assert [(r["decision"], r["keys"]) for r in record] == [(245, HEALTH)]
+    assert "T-014-RCA" in record[0]["source"]
+    assert "fitted" not in thaw(config.values)  # nothing here is presented as fitted evidence

@@ -57,6 +57,7 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
                 "artifact": "router_cal.json",
             },
             "precision_target": 0.9,
+            "candidate_recall_target": 0.85,  # T-CANDKEYS: differs from decision.recall_target (0.9) on purpose
         },
         "vlm": {"stage": {"calibration_artifact": "vlm_cal.json"}},
         "concepts": {"top_k": 3},
