@@ -46,6 +46,12 @@ def main(argv: list[str] | None = None) -> int:
     bench.add_argument("--profile", required=True, type=Path, help="profile file (extends allowed)")
     bench.add_argument("--project-root", required=True, type=Path)
     bench.add_argument("--run-id", required=True, help="one path component naming this run in the registry")
+    voc = sub.add_parser(
+        "import-voc",
+        help="turn a VOC-layout dataset into folder-mode gold folders and a label sidecar (T-CANDEXT); reads the source only",
+    )
+    voc.add_argument("--profile", required=True, type=Path, help="profile file (extends allowed)")
+    voc.add_argument("--project-root", required=True, type=Path)
     pin = sub.add_parser(
         "pin-split",
         help="write the current dev/test side of every gold folder to a Parquet pin file (T-020b), before gold grows",
@@ -148,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_import_command(args.profile, args.project_root, args.run_id)
     if args.command == "benchmark-import":
         return _benchmark_import(args.profile, args.project_root.resolve(), args.run_id)
+    if args.command == "import-voc":
+        return _import_voc(args.profile, args.project_root.resolve())
     if args.command == "pin-split":
         return _pin_split(args.profile, args.project_root.resolve(), args.out)
     if args.command == "silver":
@@ -201,6 +209,21 @@ def _benchmark_import(profile: Path, root: Path, run_id: str) -> int:
         return 2
     finally:
         store.close(run_id)
+    return 0
+
+
+def _import_voc(profile: Path, root: Path) -> int:
+    """Copy the chosen subset of a VOC-layout dataset into folder-mode gold and write its label sidecar."""
+    from .voc_import import VocImportSettings, import_voc
+
+    try:
+        config = load_profile(profile, project_root=root)
+        settings = VocImportSettings.from_config(config)
+        report = import_voc(settings, root)
+    except (ProfileError, GroundTruthError, OSError, KeyError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     return 0
 
 

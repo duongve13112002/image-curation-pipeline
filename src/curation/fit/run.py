@@ -27,7 +27,7 @@ from curation.ground_truth.silver_agent_labels import read_agent_labels
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
-from .artifacts import write_artifacts
+from .artifacts import info_with_hashes, planned_artifact_hashes, write_artifacts
 from .cal_inputs import load_cal_inputs
 from .cal_settings import CalSettings, overlay_view
 from .cv_settings import CvSettings
@@ -39,6 +39,7 @@ from .inputs import FitInputs, load_inputs
 from .label_sources import DEFECTS, NSFW, LabelSources
 from .operating import apply_operating_points
 from .overlay import check_overlay, write_overlay
+from .owned import release_to_owner
 from .result import FitResult, not_run
 from .router import fit_router
 from .settings import FitSettings
@@ -84,6 +85,7 @@ RULE_REVISIONS: dict[str, int] = {
     # router 4 = T-ABSPOP: absent_p_max and its joint check are cut on the own pairs, capped by the own-population present cut
     # router 5 = T-CANDKEYS: `candidate_p_min` against `router.candidate_recall_target`, and the new `candidate_strong_p_min` result
     "router": 5,
+    "external": 1,  # T-CANDEXT: the frozen-head external fit of the candidate-strong cut (external.py)
     "vlm": 1,
 }
 RESULTS_FILE = "results.json"
@@ -477,6 +479,9 @@ def run_fit(
         **extra,
     )
     # T-CANDKEYS (decision 245): a key the user chose is never adopted, and the overlay releases a fitted value it holds for it
+    results = release_to_owner(
+        results
+    )  # `combine` alone adopts the keys of `owned.OWNED_KEYS` (also from a cached shard)
     results = apply_operating_points(results, settings.operating_points)
     operating = {key: point.why() for key, point in settings.operating_points.items()}
     evidence = report_dir(project_root, settings.evidence_root, run_id)
@@ -488,7 +493,9 @@ def run_fit(
     # (the merge reads the old overlay's records now: the report below rewrites the one of a rerun of the same run id)
     # the scope is what the record will say (`info.scenarios`), so a later run compares like with like
     scope = sorted(inputs.info.get("scenarios") or scenario_ids)
-    previous, merged = check_overlay(overlay, root, results, [md_rel], scope, operating)
+    # RR1: a cut on the scale of an artifact this run replaces is released, so the hash it will write is needed now
+    replaced = planned_artifact_hashes(results, run_id, md_rel)  # empty unless a result carries an artifact
+    previous, merged = check_overlay(overlay, root, results, [md_rel], scope, operating, replaced)
     # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
     old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}
     # the artifacts go first and are put back with the record: a calibrator must not outlive the report and overlay that cite
@@ -497,6 +504,9 @@ def run_fit(
         write_artifacts(store, results, cal_settings, run_id, md_rel) if cal_settings is not None else None
     )
     try:
+        info = info_with_hashes(
+            inputs.info, written
+        )  # the record names the hash of each artifact this run wrote
         files = write_report(
             evidence,
             bulk,
@@ -504,12 +514,19 @@ def run_fit(
             run_id=run_id,
             config_hash=config.config_hash(),
             settings=settings,
-            info=inputs.info,
+            info=info,
             overlay=overlay_rel,
             bulk=bulk.relative_to(root).as_posix(),
         )
         values = write_overlay(
-            overlay, root, results, [md_rel], scenarios=scope, previous=previous, operating=operating
+            overlay,
+            root,
+            results,
+            [md_rel],
+            scenarios=scope,
+            previous=previous,
+            operating=operating,
+            calibrators=replaced,
         )
     except BaseException:
         if written is not None:

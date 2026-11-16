@@ -57,6 +57,9 @@ class CalData:
     vlm: list[VlmRow] | None = None
     roles: dict[str, RoleIdentity] = field(default_factory=dict)
     info: dict[str, Any] = field(default_factory=dict)
+    # (scenario id, content id) -> the image's folder in that scenario's crawl: the external fit's per-concept-pair table
+    # names it (T-CANDEXT); no fit reads it, and it is no part of a pair, so no pair digest moves
+    folders: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
 def _scenarios(store: Any, scenario_ids: Sequence[str]) -> dict[str, LoadedScenario]:
@@ -204,6 +207,7 @@ def load_cal_inputs(
         truth[sid], counts = truth_of(sid, loaded[sid].labels, files[sid])
         info["calibration"]["truth"][sid] = counts
     data = CalData(info=info)
+    data.folders = {(sid, content): item.folder for sid in live for content, item in truth[sid].items()}
     tables = {sid: _s3_tables(store, config, sid) for sid in live}
     if router:
         data.pairs = []

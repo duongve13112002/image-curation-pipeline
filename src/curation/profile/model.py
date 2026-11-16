@@ -1003,7 +1003,17 @@ def build_profile_spec() -> Obj:
         # smallest class size for a folder-level fit, the confirmation rule and the evidence directory
         fit=obj(
             # T-FITCV: the three keys below may be left out (a profile that names none of them fits as before)
-            _optional=("confirm_scope", "replicated_rows", "folds", "label_sources", "operating_points"),
+            _optional=(
+                "confirm_scope",
+                "replicated_rows",
+                "folds",
+                "label_sources",
+                "operating_points",
+                "external_validation",
+            ),
+            # T-CANDEXT: the frozen-head external fit (`python -m curation.fit external`): the adopted calibrator it applies
+            # (a data-root artifact name, never refitted) and the evidence directory of the combined cut it writes
+            external_validation=obj(calibrator=Str(kind="filename")),
             # T-CANDKEYS (decision 245): profile keys that hold a value the USER chose (not a fit result). The fit still
             # writes the curve evidence but never adopts these keys, and releases a fitted value the overlay holds for them
             operating_points=ListOf(
@@ -1155,7 +1165,26 @@ def build_profile_spec() -> Obj:
             chunk_ops=integer(min=1),
         ),
         ground_truth=obj(
-            _optional=("benchmarks",),
+            _optional=("benchmarks", "gold_labels", "voc_import"),
+            # T-CANDEXT: a Parquet sidecar of extra per-image tags (1 present, -1 absent, 0 unknown) for multi-label gold
+            gold_labels=obj(file=Str(kind="relative")),
+            # T-CANDEXT: the VOC-layout importer (`python -m curation.ground_truth import-voc`); read by it only
+            voc_import=obj(
+                source_root=Str(kind="project_dir"),  # the dataset, read only
+                target_root=Str(kind="project_dir"),  # the gold folders it writes (a new or an empty folder)
+                labels_file=Str(kind="relative"),  # the sidecar it writes (`gold_labels.file` reads it)
+                images_dir=text(),  # below source_root
+                annotations_dir=text(),
+                image_sets_dir=text(),
+                image_set=text(),  # the id list `<image_sets_dir>/<image_set>.txt`
+                image_suffix=text(),
+                label_source=enum("class_files", "xml"),
+                classes=integer(min=1),  # how many concept folders
+                images_per_class=integer(min=1),
+                multi_label_fraction=fraction(),  # least share of a folder's images with 2+ positive classes
+                seed=integer(min=0),
+                workers=integer(min=1),  # threads of the label reads and the image copies
+            ),
             gold_source=obj(
                 root=Str(kind="project_dir"),
                 # layout is protocol-bound: the gold set is folders of images (R-007, docs/stages/G-ground-truth.md)

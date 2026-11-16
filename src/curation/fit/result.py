@@ -9,13 +9,16 @@ Statuses (the report and the overlay use these words, never a softer one):
 - `not_run`: the data cannot support the fit (too few items, no separating setting, a missing prerequisite); the
   sentinel stays and `reason` says why with the counts;
 - `operating_point` (T-CANDKEYS, decision 245): the profile holds a value the user chose for these keys (`fit.operating_points`),
-  so the fit keeps its curve as evidence but adopts nothing; the user's value stays.
+  so the fit keeps its curve as evidence but adopts nothing; the user's value stays;
+- `evidence_only` (T-CANDEXT fix round 1, decisions 253 and 256): the cut is fitted and confirmed, but another step owns the
+  key (`owned.OWNED_KEYS`), so the fit adopts nothing; the value stays in `data["evidence_values"]` of the record, where that
+  step reads it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .intervals import interval
@@ -25,8 +28,12 @@ START_RETAINED = "start_retained"
 UNCONFIRMED = "unconfirmed"
 NOT_RUN = "not_run"
 OPERATING_POINT = "operating_point"
-STATUSES = (FITTED, START_RETAINED, UNCONFIRMED, NOT_RUN, OPERATING_POINT)
+EVIDENCE_ONLY = "evidence_only"
+STATUSES = (FITTED, START_RETAINED, UNCONFIRMED, NOT_RUN, OPERATING_POINT, EVIDENCE_ONLY)
 ADOPTED = (FITTED, START_RETAINED)
+EVIDENCE_VALUES = (
+    "evidence_values"  # protocol-bound: the `data` field that keeps an evidence-only result's value
+)
 
 DEV = "dev"  # protocol-bound: `labels_gt.split` values (docs/stages/G-ground-truth.md)
 TEST = "test"
@@ -135,6 +142,24 @@ class FitResult:
 
 def not_run(name: str, reason: str, **kwargs: Any) -> FitResult:
     return FitResult(name=name, status=NOT_RUN, reason=reason, **kwargs)
+
+
+def evidence_only(result: FitResult, owner: str) -> FitResult:
+    """A fitted result whose keys another step owns: no value is adopted, the values move to `data["evidence_values"]`.
+    Any other status (unconfirmed, not_run) has no value and stays as it is."""
+    if result.status not in ADOPTED or not result.values:
+        return result
+    say = (
+        f"the cut is fitted and confirmed, but {', '.join(sorted(result.values))} is adopted only by `{owner}` "
+        "(decisions 253 and 256), so this fit keeps the value as evidence and writes nothing to the overlay"
+    )
+    return replace(
+        result,
+        status=EVIDENCE_ONLY,
+        reason=f"{say}; {result.reason}",
+        values={},
+        data={**result.data, EVIDENCE_VALUES: dict(result.values)},
+    )
 
 
 EPS = 1e-9  # numeric tolerance of a share compared with a target (float representation), not a threshold
