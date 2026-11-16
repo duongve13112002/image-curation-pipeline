@@ -43,6 +43,15 @@ class Backend(Protocol):
 
     def rank_features(self, x: np.ndarray, prepared: Prepared, cols: np.ndarray, k: int) -> RankFeatures: ...
 
+    def prepare_units(self, mat: np.ndarray) -> Any:
+        """`mat` (C x d float64 unit rows) on the backend's device, in float64 (`reference_stats`, T-REFINFO B4)."""
+        ...
+
+    def unit_cosines(self, units: np.ndarray, prepared: Any) -> np.ndarray:
+        """(n, C) float32 on the host: float64 products of the unit rows `units` with `prepare_units` columns, rounded
+        to float32 (the rounding hides the last float64 bits of another image block size or device)."""
+        ...
+
 
 def _features_from_sorted(
     order: np.ndarray, svals: np.ndarray, cols: np.ndarray, k: int
@@ -88,6 +97,12 @@ class NumpyBackend:
         svals = np.take_along_axis(s, order, axis=1)
         return RankFeatures(*_features_from_sorted(order, svals, cols, k))
 
+    def prepare_units(self, mat: np.ndarray) -> Any:
+        return np.ascontiguousarray(mat, dtype=np.float64)
+
+    def unit_cosines(self, units: np.ndarray, prepared: Any) -> np.ndarray:
+        return np.asarray(np.asarray(units, dtype=np.float64) @ prepared.T, dtype=np.float32)
+
 
 class TorchBackend:
     """The same arithmetic on a torch device. `device` is a torch device string (`cuda:0` in a worker that sees one GPU,
@@ -117,6 +132,15 @@ class TorchBackend:
     def scores(self, x: np.ndarray, prepared: Prepared) -> np.ndarray:
         with self._torch.inference_mode():
             return np.asarray(self._scores(x, prepared).cpu().numpy(), dtype=np.float32)
+
+    def prepare_units(self, mat: np.ndarray) -> Any:
+        return self._torch.from_numpy(np.ascontiguousarray(mat, dtype=np.float64)).to(self._device)
+
+    def unit_cosines(self, units: np.ndarray, prepared: Any) -> np.ndarray:
+        t = self._torch
+        with t.inference_mode():
+            ut = t.from_numpy(np.ascontiguousarray(units, dtype=np.float64)).to(self._device)
+            return np.asarray((ut @ prepared.T).cpu().numpy(), dtype=np.float32)
 
     def rank_features(self, x: np.ndarray, prepared: Prepared, cols: np.ndarray, k: int) -> RankFeatures:
         t = self._torch

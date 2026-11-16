@@ -91,6 +91,8 @@ class Step:
     stages: tuple[
         str, ...
     ] = ()  # stage names whose committed Parquet rows the summary counts (none: no rows line)
+    # S2 only (T-REFINFO): the sources whose reference shards are counted apart from the image shards of the same stage
+    reference_sources: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -276,7 +278,7 @@ def _with_facts(
             continue  # a step that never started has neither
         parts = []
         if s.stages:
-            parts.append(rows_mod.describe(store, s.stages))
+            parts.append(rows_mod.describe(store, s.stages, s.reference_sources))
         parts.append(f"elapsed this invocation {timings[s.name]:.1f} s")
         scope = f"({s.name}, all phases) " if len(outs) > 1 else ""
         out[s.name] = [replace(outs[0], lines=(*outs[0].lines, scope + "; ".join(parts))), *outs[1:]]
@@ -310,13 +312,23 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                 ],
                 ("S0/S1 decode",),
                 (GPU_PASS,),
+                reference_sources=gpu.source_ids,
             ),
             # S3 and S4 read only S2 outputs and write different stages: they run together when the profile allows it
             Step(
                 "S3 concepts",
                 lambda: [oc.from_concepts(r.concepts(store, concepts, run_id=run_id))],
                 ("S2 gpu_pass",),
-                (ct.STAGE_TEXT, ct.STAGE_CONCEPTS, ct.STAGE_STATS, ct.STAGE_SCORES, ct.STAGE_HEALTH),
+                (
+                    ct.STAGE_TEXT,
+                    ct.STAGE_CONCEPTS,
+                    ct.STAGE_STATS,
+                    ct.STAGE_SCORES,
+                    ct.STAGE_HEALTH,
+                    ct.STAGE_REFERENCES,
+                    ct.STAGE_REF_STATS,
+                    ct.STAGE_REF_SCORES,
+                ),
             ),
             Step(
                 "S4 dedup",

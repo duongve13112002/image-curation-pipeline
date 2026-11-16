@@ -173,6 +173,33 @@ def run_text_task(
 
 
 # ---- 2. statistics of one block of columns -------------------------------------------------------------------------
+def fill_slab(
+    store: Storage,
+    refs: Sequence[ShardRef],
+    dim: int,
+    step: int,
+    n_images: int,
+    width: int,
+    score: Callable[[np.ndarray], np.ndarray],
+) -> np.ndarray:
+    """The `(width, n_images)` float32 slab of one block of columns over every embedded image of `refs`, in S2 shard
+    order, `step` images per call of `score` (which returns `(rows, width)`). Shared by `concept_stats` and
+    `reference_stats` (T-REFINFO B4); a row count other than `n_images` is `ConceptsStale`."""
+    slab = np.empty((width, n_images), np.float32)
+    offset = 0
+    for _cids, x in store.prefetch(list(refs), lambda ref: read_embeddings(store, ref, dim)):
+        for start in range(0, len(x), step):
+            part = score(x[start : start + step])  # (m, width)
+            end = offset + start + len(part)
+            if end > n_images:
+                raise ConceptsStale("S2 holds more embedded rows than the statistics were planned for")
+            slab[:, offset + start : end] = part.T
+        offset += len(x)
+    if offset != n_images:
+        raise ConceptsStale(f"S2 holds {offset} embedded rows, the statistics were planned for {n_images}")
+    return slab
+
+
 def run_stats_task(
     store: Storage,
     settings: ConceptsSettings,
@@ -190,21 +217,15 @@ def run_stats_task(
     mats = text.concept_mats if block.space == SPACE_CONCEPT else [text.keyword_mat]
     prepared = backend.prepare([m[block.lo : block.hi] for m in mats])
     dim = int(settings.main.output_dim or 0)
-    slab = np.empty((block.hi - block.lo, ctx.n_images), np.float32)
-    offset = 0
-    step = settings.run.score_block
-    for _cids, x in store.prefetch(list(ctx.refs), lambda ref: read_embeddings(store, ref, dim)):
-        for start in range(0, len(x), step):
-            part = backend.scores(x[start : start + step], prepared)  # (m, width)
-            end = offset + start + len(part)
-            if end > ctx.n_images:
-                raise ConceptsStale("S2 holds more embedded rows than the statistics were planned for")
-            slab[:, offset + start : end] = part.T
-        offset += len(x)
-    if offset != ctx.n_images:
-        raise ConceptsStale(
-            f"S2 holds {offset} embedded rows, the statistics were planned for {ctx.n_images}"
-        )
+    slab = fill_slab(
+        store,
+        ctx.refs,
+        dim,
+        settings.run.score_block,
+        ctx.n_images,
+        block.hi - block.lo,
+        lambda x: backend.scores(x, prepared),
+    )
     median, mad = exact_median_mad(slab)
     n = len(median)
     stage_hash = ctx.hashes.stats

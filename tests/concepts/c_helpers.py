@@ -252,7 +252,15 @@ CONCEPTS: dict[str, Any] = {
         "worker_stop_s": 10,
     },
     "health": {"coherence_rank_fraction": 0.5, "min_coherence": 0.5},
-    "references": {"outlier_z": Sentinel("fit_from_reference_outliers")},  # T-REFINFO B3: unfitted, no `far`
+    "references": {
+        "outlier_z": Sentinel("fit_from_reference_outliers"),  # T-REFINFO B3: unfitted, no `far`
+        "top_m": 2,  # T-REFINFO B4 test values (arbitrary valid ones)
+        "ann": {
+            "neighbors": 3,
+            "exact_below_references": 1000,
+            "index": {"factory": "IVF2,Flat", "nprobe": 2, "train_rows": 1000},
+        },
+    },
 }
 
 

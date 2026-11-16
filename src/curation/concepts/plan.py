@@ -25,6 +25,9 @@ from .tables import (
     SPACE_KEYWORD,
     STAGE_CONCEPTS,
     STAGE_HEALTH,
+    STAGE_REF_NEAREST,
+    STAGE_REF_SCORES,
+    STAGE_REF_STATS,
     STAGE_REFERENCES,
     STAGE_SCORES,
     STAGE_STATS,
@@ -72,6 +75,14 @@ def stage_hash(settings: ConceptsSettings, stage: str, versions: dict[str, str] 
         view = settings.health_view()
     elif stage == STAGE_REFERENCES:
         view = settings.references_view()
+    elif stage == STAGE_REF_NEAREST:
+        # what selects the references (with the layout tag); the z scale and the outlier cut only change the rows the
+        # parent assembles, so they rerun no nearest-centroid product
+        view = {k: v for k, v in settings.references_view().items() if k not in ("mad_scale", "outlier_z")}
+    elif stage == STAGE_REF_STATS:
+        view = settings.reference_stats_view()
+    elif stage == STAGE_REF_SCORES:
+        view = settings.reference_scores_view()
     else:
         raise ValueError(f"unknown S3 stage {stage!r}")
     body = canonical(
@@ -101,6 +112,16 @@ def references_shard_id(source_id: str) -> str:
     return shard_id_for(source_id, "concept-references")
 
 
+def ref_nearest_shard_id(source_id: str, part: str) -> str:
+    """`reference_nearest`: part `inputs` (written by the parent) or the S2 reference shard id of one task."""
+    return shard_id_for(source_id, "reference-nearest", part)
+
+
+def ref_stats_shard_id(source_id: str, lo: int, hi: int) -> str:
+    """One `reference_stats` shard per block of reference concepts (positions [lo, hi) in ordinal order)."""
+    return shard_id_for(source_id, "reference-stats", str(lo), str(hi))
+
+
 def stats_shard_id(source_id: str, space: str, lo: int, hi: int) -> str:
     return shard_id_for(source_id, "concept-stats", space, str(lo), str(hi))
 
@@ -125,6 +146,17 @@ class StatsBlock:
 
 
 @dataclass(frozen=True, slots=True)
+class RefStatsBlock:
+    """One `reference_stats` block (T-REFINFO B4 fix round 1): the reference concepts at positions [lo, hi) of the
+    source's ascending reference-concept ordinals, one worker task and one committed shard."""
+
+    lo: int
+    hi: int
+    shard_id: str
+    input_digest: str
+
+
+@dataclass(frozen=True, slots=True)
 class Hashes:
     text: str
     concepts: str
@@ -132,6 +164,9 @@ class Hashes:
     scores: str
     health: str
     references: str  # `concept_references` (T-REFINFO B3)
+    ref_stats: str  # `reference_stats` (T-REFINFO B4)
+    ref_scores: str  # `reference_scores` (T-REFINFO B4); its shards reuse the S2 image shard ids
+    ref_nearest: str  # `reference_nearest` (B4 fix round 1b): the view of `concept_references`
 
 
 @dataclass(frozen=True, slots=True)

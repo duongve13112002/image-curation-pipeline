@@ -22,6 +22,7 @@ from curation.profile.sentinels import Sentinel
 
 from .discover import FolderRules, SourceInput
 from .errors import ConceptsConfigError
+from .tables import REFERENCES_LAYOUT
 
 POOLINGS = ("max", "mean")  # protocol-bound: how a concept's queries combine (`embedding.query_pooling`)
 # artifact-bound: the text adapter that shares the embedding space of each main-embedding adapter (enums.EMBEDDING_TEXT_PAIRS);
@@ -51,10 +52,34 @@ class HealthSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ReferenceAnnSettings:
+    """`concepts.references.ann` (T-REFINFO B4): the nearest selected references of every image, never all pairs."""
+
+    neighbors: int
+    exact_below_references: int
+    index_factory: str
+    nprobe: int
+    train_rows: int
+
+    def approximate(self, n_references: int) -> bool:
+        """True when a source with this many selected reference vectors is searched with FAISS."""
+        return n_references >= self.exact_below_references
+
+    def engine_name(self, n_references: int) -> str:
+        """The engine and, for FAISS, every value that changes its candidates (an input digest part: the exact engine
+        does not depend on the index values, so changing them reruns nothing below the cut)."""
+        if not self.approximate(n_references):
+            return "exact"
+        return f"faiss:{self.index_factory}:nprobe={self.nprobe}:train_rows={self.train_rows}"
+
+
+@dataclass(frozen=True, slots=True)
 class ReferenceSettings:
     outlier_z: (
         float | None
     )  # None while `concepts.references.outlier_z` is the fit_from_reference_outliers sentinel
+    top_m: int  # T-REFINFO B4: `ref_topm` = mean of the top_m cosines to a concept's selected references
+    ann: ReferenceAnnSettings
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,7 +220,7 @@ class ConceptsSettings:
                 min_coherence=_fitted_fraction(health, "concepts.health", "min_coherence", open_low=False),
             ),
             resume=resume,
-            references=ReferenceSettings(_outlier_z(_block(concepts, "concepts", name="references"))),
+            references=_references(_block(concepts, "concepts", name="references")),
         )
 
     @classmethod
@@ -233,10 +258,27 @@ class ConceptsSettings:
         recomputes the text, concepts, statistics, scores or health shards."""
         ref = self.rules.folder_mode.reference
         return {
+            "layout": REFERENCES_LAYOUT,
             "main": self.main.identity(),
             "reference_folder": [ref.enabled, ref.name, ref.max_images, ref.order],
             "mad_scale": self.mad_scale,
             "outlier_z": self.references.outlier_z,
+        }
+
+    def reference_stats_view(self) -> dict[str, Any]:
+        """`reference_stats` (T-REFINFO B4): what selects the references, plus `top_m` (the leave-one-out `ref_topm`
+        distribution). `outlier_z` only changes the `far` verdict, which no B4 value reads, so it stays out."""
+        view = {k: v for k, v in self.references_view().items() if k != "outlier_z"}
+        return {**view, "top_m": self.references.top_m}
+
+    def reference_scores_view(self) -> dict[str, Any]:
+        """`reference_scores` (T-REFINFO B4): the text scores it recomputes (`scores_view`), the reference statistics and
+        the neighbour count. The ANN engine and its index values enter the input digest instead (`engine_name`), so the
+        exact engine reruns nothing when only the FAISS values change."""
+        return {
+            **self.scores_view(),
+            "references": self.reference_stats_view(),
+            "neighbors": self.references.ann.neighbors,
         }
 
     def health_view(self) -> dict[str, Any]:
@@ -319,6 +361,24 @@ def _outlier_z(block: Mapping[str, Any]) -> float | None:
     if isinstance(value, Sentinel) and value.name == "fit_from_reference_outliers":
         return None
     return _number(block, where, key)
+
+
+def _references(block: Mapping[str, Any]) -> ReferenceSettings:
+    """`concepts.references` (T-REFINFO B3, B4); every key is required, a sentinel other than `outlier_z`'s is refused."""
+    ann = _block(block, "concepts.references", name="ann")
+    index = _block(ann, "concepts.references.ann", name="index")
+    where = "concepts.references.ann"
+    return ReferenceSettings(
+        outlier_z=_outlier_z(block),
+        top_m=_int(block, "concepts.references", "top_m", 1),
+        ann=ReferenceAnnSettings(
+            neighbors=_int(ann, where, "neighbors", 1),
+            exact_below_references=_int(ann, where, "exact_below_references", 0),
+            index_factory=_text(index, f"{where}.index", "factory"),
+            nprobe=_int(index, f"{where}.index", "nprobe", 1),
+            train_rows=_int(index, f"{where}.index", "train_rows", 1),
+        ),
+    )
 
 
 def _fitted_fraction(block: Mapping[str, Any], where: str, key: str, *, open_low: bool) -> float | None:
