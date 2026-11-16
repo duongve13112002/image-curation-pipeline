@@ -365,6 +365,7 @@ class FolderModeSettings:
     separator: str
     compare: Compare
     precedence: tuple[str, ...]
+    reference: ReferenceFolder
 
     @classmethod
     def from_values(cls, block: Mapping[str, Any]) -> FolderModeSettings:
@@ -416,7 +417,51 @@ class FolderModeSettings:
                 v_bool(need(compare, f"{p}.keyword_compare", "case_fold"), f"{p}.keyword_compare.case_fold"),
             ),
             precedence=tuple(precedence),
+            reference=ReferenceFolder.from_values(need(block, p, "reference_folder"), compare_of(compare)),
         )
+
+
+def compare_of(block: Mapping[str, Any]) -> Compare:
+    p = "input.folder_mode.keyword_compare"
+    return Compare(
+        v_enum(*NORMALIZATIONS)(need(block, p, "unicode_normalization"), f"{p}.unicode_normalization"),
+        v_bool(need(block, p, "case_fold"), f"{p}.case_fold"),
+    )
+
+
+@dataclass(frozen=True)
+class ReferenceFolder:
+    """`input.folder_mode.reference_folder` (decisions 273, 274): the subfolder of a concept folder whose name equals
+    `name` after `keyword_compare` holds the concept's trusted reference images."""
+
+    enabled: bool
+    name: str
+    max_images: int | None  # None: every reference
+    order: str  # natural | diverse
+    compare: Compare
+
+    @classmethod
+    def from_values(cls, raw: Any, compare: Compare) -> ReferenceFolder:
+        p = "input.folder_mode.reference_folder"
+        block = only_keys(raw, p, ("enabled", "name", "max_images", "order"))
+        name = v_text(block["name"], f"{p}.name")
+        if "/" in name or "\\" in name or name in (".", ".."):
+            raise _bad(f"{p}.name", "must be one folder name (no path separator, not . or ..)")
+        k = block["max_images"]
+        return cls(
+            enabled=v_bool(block["enabled"], f"{p}.enabled"),
+            name=name,
+            max_images=None if k is None else v_int(1)(k, f"{p}.max_images"),
+            order=v_enum("natural", "diverse")(block["order"], f"{p}.order"),
+            compare=compare,
+        )
+
+    def is_reference(self, folder_name: str) -> bool:
+        """True when `folder_name` (one path segment) names the reference folder; always False when disabled."""
+        return self.enabled and self.compare.fold(folder_name) == self.compare.fold(self.name)
+
+    def hash_view(self) -> list[Any]:
+        return [self.enabled, self.name, self.max_images, self.order]
 
 
 # ---- ground_truth -------------------------------------------------------------------------------------------

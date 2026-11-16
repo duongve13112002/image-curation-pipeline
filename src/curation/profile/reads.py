@@ -116,8 +116,11 @@ READ_RULES: tuple[ReadRule, ...] = (
     # G (ground-truth builder, docs/stages/G-ground-truth.md) reads concept files and keywords the way S3 does
     ReadRule("input.folder_mode.concept_text_file.**", ("S0", "S3", "G", "APPLY")),
     ReadRule("input.folder_mode.concept_csv.**", ("S0", "S3", "G", "APPLY")),
+    # the reference folder (decisions 273, 274): S0 lists its images apart, S3 attaches them, G reads them in gold
+    ReadRule("input.folder_mode.reference_folder.**", ("S0", "S3", "G")),
     ReadRule("input.folder_mode.keyword_separator", ("S3", "G")),
-    ReadRule("input.folder_mode.keyword_compare.**", ("S3", "S8", "G")),
+    # S0 compares folder names with the reference folder name after these rules
+    ReadRule("input.folder_mode.keyword_compare.**", ("S0", "S3", "S8", "G")),
     ReadRule("input.folder_mode.csv_match.**", ("S3",)),
     ReadRule("input.folder_mode.precedence", ("S3", "G")),
     ReadRule("input.folder_mode.root_level_images", ("S3",)),

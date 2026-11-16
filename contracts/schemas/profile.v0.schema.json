@@ -84,6 +84,7 @@
           "required": [
             "concept_text_file",
             "concept_csv",
+            "reference_folder",
             "keyword_separator",
             "keyword_compare",
             "csv_match",
@@ -126,6 +127,17 @@
                 "name_column": {"type": "integer", "minimum": 1},
                 "description_column": {"type": "integer", "minimum": 1},
                 "name_column_enabled": {"type": "boolean"}
+              }
+            },
+            "reference_folder": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled", "name", "max_images", "order"],
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "name": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+                "max_images": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+                "order": {"enum": ["natural", "diverse"]}
               }
             },
             "keyword_separator": {"type": "string", "minLength": 1},

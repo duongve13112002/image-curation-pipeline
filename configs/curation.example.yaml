@@ -18,14 +18,15 @@ input:                                   # R-011, R-013, docs/execution.md
   sources:
     - {id: main, root: deploy_required, mode: folder, concept_csv: auto}   # mode: folder | free_style; concept_csv: auto | null (no CSV) | path relative to root
   folder_mode:
-    concept_text_file: {enabled: true, names: [info.txt], encoding: utf-8}   # names in order of precedence; BOM tolerated
+    concept_text_file: {enabled: true, names: [infor.txt, info.txt], encoding: utf-8}   # decision 274: names in order of precedence (other .txt files are ignored); BOM tolerated; a rename with the same content recomputes nothing
+    reference_folder: {enabled: true, name: reference, max_images: null, order: natural}   # decisions 273, 274: <concept>/reference/ holds trusted reference images (not a concept, not curated, not in the manifest); name compared after keyword_compare; max_images null = all, first k in natural file-name order; order diverse stays off until an experiment proves it
     concept_csv: {auto_name: mapping.csv, encoding: utf-8, header: true, folder_column: 1, name_column: 2, description_column: 3, name_column_enabled: true}   # the name column holds one or more keywords (keyword_separator)
     keyword_separator: "|"               # decision 79: splits text-file line 1 and the CSV name column; trimmed pieces; refused when empty; a keyword may contain any other character (decision 152: manifest tags are a list); the folder-name fallback is never split
     keyword_compare: {unicode_normalization: NFC, case_fold: true}   # decision 83: keywords equal after NFC and case folding are one tag (accents still distinguish); normalization NFC | NFD | NFKC | NFKD
     csv_match: {by: [relative_folder_path, leaf_name], unicode_normalization: NFC, trim: true}   # leaf name only when unique
     precedence: [text_file, csv, folder_name]
     root_level_images: root_folder_concept
-  listing: {decode_to_detect: true, exclude_concept_files: true}     # R-019; info.txt and the CSV are never listed
+  listing: {decode_to_detect: true, exclude_concept_files: true}     # R-019; the concept text files and the CSV are never listed; reference folders go to their own shards
 
 paths:
   models_dir: models                     # default model folders are models_dir/<model id> (decision 122)

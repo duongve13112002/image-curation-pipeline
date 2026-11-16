@@ -16,7 +16,7 @@ from curation.storage import Storage, adopt_preflight
 from . import thumbs
 from .adopt import adoption_of, hash_parts
 from .index import IndexEntry, sweep_index, write_index
-from .listing import ShardPlan, list_source, plan_shards
+from .listing import IMAGE_ENTRY, REFERENCE_ENTRY, ShardPlan, list_source, plan_shards
 from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool
 from .settings import DecodeSettings, ensure_decoders_available
@@ -41,6 +41,11 @@ class PassReport:
     # counts of a listed stage (`current`, `kept_stale`, `no_parts`, `redo`; `ran_new` is added at the end of the
     # pass); empty when `decode` is not listed in `runtime.adopt_stale_config`
     adopted: dict[str, int] = field(default_factory=dict)
+    # source id -> files below a subfolder of a reference folder: listed nowhere (decisions 273, 274), warned
+    nested_references: dict[str, int] = field(default_factory=dict)
+    # the same two maps for the reference index of each folder-mode source (`indexes` stays the image index only)
+    reference_indexes: dict[str, bool] = field(default_factory=dict)
+    reference_index_notes: dict[str, str] = field(default_factory=dict)
 
     @property
     def skipped(self) -> int:
@@ -122,11 +127,15 @@ def run_decode_pass(
     # T-ADOPTSTALE: a listed stage refuses, before any pool or write, when a committed shard of the same listing was made
     # under another identity (a format key, library or code version); the listing is read twice, bounded memory
     adoption = adoption_of(settings, meta_document(settings))
+    places = places_of(settings)
     if adoption is not None and store.settings.resume:
         items: list[tuple[str, str]] = []
         for spec in settings.sources:
-            entries = list_source(views[spec.id], spec, settings)
-            items += [(p.shard_id, p.digest) for p in plan_shards(spec.id, entries, settings.shard_size)]
+            for place in places[spec.id]:
+                entries = list_source(views[spec.id], spec, settings, place)
+                items += [
+                    (p.shard_id, p.digest) for p in plan_shards(spec.id, entries, settings.shard_size, place)
+                ]
         summary = adopt_preflight(store, STAGE, items, stage_hash, adoption)
         report.adopted = {**summary.as_dict()}
     own_pool = pool is None
@@ -162,11 +171,12 @@ def run_decode_pass(
             errors.append(exc)
         stop.set()
 
-    def produce(source_id: str, spec_index: int) -> None:
+    def produce(source_id: str, spec_index: int, place: str) -> None:
         try:
             spec = settings.sources[spec_index]
-            entries = list_source(views[spec.id], spec, settings)
-            for plan in plan_shards(source_id, entries, settings.shard_size):
+            nested = [0]
+            entries = list_source(views[spec.id], spec, settings, place, nested)
+            for plan in plan_shards(source_id, entries, settings.shard_size, place):
                 while not stop.is_set():
                     try:
                         plans.put(plan, timeout=QUEUE_POLL_S)
@@ -175,6 +185,9 @@ def run_decode_pass(
                         continue
                 if stop.is_set():
                     return
+            if place == IMAGE_ENTRY and nested[0]:  # both listings meet them: counted once
+                with lock:
+                    report.nested_references[source_id] = nested[0]
         except BaseException as exc:  # noqa: BLE001
             fail(exc)
 
@@ -195,8 +208,11 @@ def run_decode_pass(
                 report.shards.append(shard_report)
 
     producers = [
-        threading.Thread(target=produce, args=(spec.id, n), name=f"decode-list-{n}", daemon=True)
+        threading.Thread(
+            target=produce, args=(spec.id, n, place), name=f"decode-list-{n}-{place}", daemon=True
+        )
         for n, spec in enumerate(settings.sources)
+        for place in places[spec.id]
     ]
     consumers = [
         threading.Thread(target=consume, name=f"decode-shard-{n}", daemon=True) for n in range(consumers_n)
@@ -216,7 +232,7 @@ def run_decode_pass(
         for t in consumers:
             join_interruptible(t, stop)
         if not errors and not stop.is_set():  # every shard of every source has committed
-            _write_indexes(store, settings, stage_hash, report)
+            _write_indexes(store, places, stage_hash, report)
     finally:
         stop.set()
         if own_pool and active is not None:
@@ -225,27 +241,49 @@ def run_decode_pass(
             t.join()
     if errors:
         raise errors[0]
-    report.shards.sort(key=lambda s: (s.source_id, s.position))
+    report.shards.sort(key=lambda s: (s.source_id, s.place, s.position))
     if adoption is not None:
         report.adopted["ran_new"] = sum(1 for s in report.shards if not s.skipped)
     return report
 
 
-def _write_indexes(store: Storage, settings: DecodeSettings, stage_hash: str, report: PassReport) -> None:
-    """One pass index per source (see `index.py`), written once all shards of the pass have committed. After each
-    write attempt, whatever its outcome, the index shard's own leftovers are swept."""
-    by_source: dict[str, list[IndexEntry]] = {spec.id: [] for spec in settings.sources}
+def places_of(settings: DecodeSettings) -> dict[str, tuple[str, ...]]:
+    """The listings of each source: the image listing always; the reference listing for a folder-mode source while
+    `input.folder_mode.reference_folder.enabled` (its index is written even when empty, so S3 can tell "no reference"
+    from "decode pass not run")."""
+    return {
+        spec.id: (IMAGE_ENTRY, REFERENCE_ENTRY)
+        if spec.mode == "folder" and settings.reference.enabled
+        else (IMAGE_ENTRY,)
+        for spec in settings.sources
+    }
+
+
+def _write_indexes(
+    store: Storage, places: dict[str, tuple[str, ...]], stage_hash: str, report: PassReport
+) -> None:
+    """One pass index per source and listing (see `index.py`), written once all shards of the pass have committed.
+    After each write attempt, whatever its outcome, the index shard's own leftovers are swept. The image index reports
+    into `indexes` and `index_notes`, the reference index into `reference_indexes` and `reference_index_notes`."""
+    by_place: dict[tuple[str, str], list[IndexEntry]] = {
+        (sid, place): [] for sid, kinds in places.items() for place in kinds
+    }
     for r in report.shards:
         if r.attempt_id is None:
             raise RuntimeError(f"shard {r.shard_id} finished without a committed attempt id")
-        by_source[r.source_id].append(
+        by_place[(r.source_id, r.place)].append(
             IndexEntry(r.source_id, r.position, r.shard_id, r.files, r.input_digest, r.attempt_id)
         )
-    for source_id, entries in by_source.items():
+    for (source_id, place), entries in by_place.items():
+        written, notes = (
+            (report.indexes, report.index_notes)
+            if place == IMAGE_ENTRY
+            else (report.reference_indexes, report.reference_index_notes)
+        )
         try:
-            report.indexes[source_id] = write_index(store, stage_hash, source_id, entries)
+            written[source_id] = write_index(store, stage_hash, source_id, entries, place)
         finally:
-            report.index_notes[source_id] = sweep_index(store, source_id)
+            notes[source_id] = sweep_index(store, source_id, place)
 
 
 def join_interruptible(thread: threading.Thread, stop: threading.Event) -> None:

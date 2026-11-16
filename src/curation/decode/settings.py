@@ -10,6 +10,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from curation.ground_truth.config import ReferenceFolder, compare_of
+from curation.ground_truth.errors import GroundTruthConfigError
 from curation.profile.adopt import parse_adopt_list
 from curation.profile.sentinels import Sentinel
 
@@ -81,6 +83,8 @@ class DecodeSettings:
     concept_text_names: tuple[str, ...]  # empty when concept text files are disabled
     concept_csv_auto_name: str
     exclude_concept_files: bool
+    # `input.folder_mode.reference_folder` (decisions 273, 274): its images go to reference shards of folder-mode sources
+    reference: ReferenceFolder
     # `runtime.adopt_stale_config` (T-ADOPTSTALE): the stages whose committed shards survive a config-only change
     adopt_stale_config: tuple[str, ...] = ()
 
@@ -127,6 +131,13 @@ class DecodeSettings:
         auto_name = _get(csv, "input.folder_mode.concept_csv", "auto_name")
         if not isinstance(auto_name, str) or not auto_name:
             raise DecodeConfigError("input.folder_mode.concept_csv.auto_name must be a file name")
+        try:
+            reference = ReferenceFolder.from_values(
+                _get(folder_mode, "input.folder_mode", "reference_folder"),
+                compare_of(_block(folder_mode, "input.folder_mode.keyword_compare", name="keyword_compare")),
+            )
+        except GroundTruthConfigError as exc:
+            raise DecodeConfigError(str(exc)) from None
         raw_sources = _get(inp, "input", "sources")
         if not isinstance(raw_sources, list | tuple) or not raw_sources:
             raise DecodeConfigError("input.sources must be a non-empty list")
@@ -191,6 +202,7 @@ class DecodeSettings:
             concept_text_names=tuple(names) if enabled else (),
             concept_csv_auto_name=auto_name,
             exclude_concept_files=exclude,
+            reference=reference,
             adopt_stale_config=adopt,
         )
 

@@ -28,6 +28,8 @@ import pyarrow as pa
 
 from curation.storage import ShardState, StateFileError, Storage, StorageError, shard_id_for
 
+from .listing import IMAGE_ENTRY, REFERENCE_ENTRY
+
 INDEX_STAGE = "decode_index"
 INDEX_FILE = "pass_index.parquet"
 # protocol-bound: the one file of the "open" marker (a layer shard written by `mark_open`) and its input digest
@@ -60,7 +62,13 @@ class IndexEntry:
     attempt_id: str
 
 
-def index_shard_id(source_id: str) -> str:
+def index_shard_id(source_id: str, place: str = IMAGE_ENTRY) -> str:
+    """The index shard of a source's image shards, or of its reference shards (decisions 273, 274): two indexes, so a
+    stage that reads the image index can never meet a reference image."""
+    if place == REFERENCE_ENTRY:
+        return shard_id_for(source_id, "decode-reference-index")
+    if place != IMAGE_ENTRY:
+        raise ValueError(f"unknown listing place {place!r}")
     return shard_id_for(source_id, "decode-pass-index")
 
 
@@ -92,13 +100,13 @@ def is_open_marker(state: ShardState) -> bool:
     return any(f.key.rpartition("/")[2] == OPEN_FILE for f in state.files)
 
 
-def mark_open(store: Storage, stage_hash: str, source_id: str) -> bool:
+def mark_open(store: Storage, stage_hash: str, source_id: str, place: str = IMAGE_ENTRY) -> bool:
     """Replace the committed index of `source_id` by the "open" marker, unless there is none (a reader gets
     `LookupError` then) or the marker is already there; True when written. Called before the first shard of a pass that
     changes anything commits. The decision is read from the state file on shared storage, never from process memory;
     two threads or processes that both write the marker end with one complete state file (layer rule, decision 92).
     A state file that cannot be parsed is left for the final `write_index` and fails every reader meanwhile."""
-    sid = index_shard_id(source_id)
+    sid = index_shard_id(source_id, place)
     try:
         state = store.read_state(INDEX_STAGE, sid)
     except StateFileError:
@@ -110,11 +118,13 @@ def mark_open(store: Storage, stage_hash: str, source_id: str) -> bool:
     return True
 
 
-def write_index(store: Storage, stage_hash: str, source_id: str, entries: Sequence[IndexEntry]) -> bool:
+def write_index(
+    store: Storage, stage_hash: str, source_id: str, entries: Sequence[IndexEntry], place: str = IMAGE_ENTRY
+) -> bool:
     """Commit the index of `source_id` unless the committed one is already exactly this (the "open" marker never is);
     True when written. A transient refusal of a read while the state file is replaced is retried by the layer."""
     ordered = sorted(entries, key=lambda e: e.position)
-    sid, digest = index_shard_id(source_id), index_digest(ordered)
+    sid, digest = index_shard_id(source_id, place), index_digest(ordered)
     if store.resume_check(INDEX_STAGE, sid, stage_hash, digest).done:
         return False
     with store.shard_writer(INDEX_STAGE, sid, stage_hash, digest) as writer:
@@ -122,24 +132,26 @@ def write_index(store: Storage, stage_hash: str, source_id: str, entries: Sequen
     return True
 
 
-def sweep_index(store: Storage, source_id: str) -> str:
+def sweep_index(store: Storage, source_id: str, place: str = IMAGE_ENTRY) -> str:
     """Remove the index shard's own leftovers (superseded attempts, markers, killed writes), never a decode shard
     (decision 107) and never the attempt the state file names (`sweep_orphans` skips it, re-reads the state file before
     each removal and keeps what was superseded less than `storage.write.orphan_min_age_s` ago). A failure is a note,
     never an error of a finished pass."""
     try:
-        sweep = store.sweep_orphans(INDEX_STAGE, index_shard_id(source_id))
+        sweep = store.sweep_orphans(INDEX_STAGE, index_shard_id(source_id, place))
     except (OSError, StorageError) as exc:
         return f"sweep failed: {exc!r}"
     return f"deleted={len(sweep.deleted)} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
 
 
-def read_index(store: Storage, source_id: str) -> list[IndexEntry]:
-    """The current shards of a source in listing order; `LookupError` when no index is committed, `IndexStale` while a
-    pass over the source is unfinished (the "open" marker)."""
-    state = store.read_state(INDEX_STAGE, index_shard_id(source_id))
+def read_index(store: Storage, source_id: str, place: str = IMAGE_ENTRY) -> list[IndexEntry]:
+    """The current shards of a source in listing order (image shards, or reference shards with `REFERENCE_ENTRY`);
+    `LookupError` when no index is committed, `IndexStale` while a pass over the source is unfinished (the "open"
+    marker)."""
+    state = store.read_state(INDEX_STAGE, index_shard_id(source_id, place))
     if state is None:
-        raise LookupError(f"no committed decode index for source {source_id!r}")
+        suffix = "" if place == IMAGE_ENTRY else f" ({place} shards)"
+        raise LookupError(f"no committed decode index for source {source_id!r}{suffix}")
     if is_open_marker(state):
         raise IndexStale(f"a decode pass over source {source_id!r} started and did not finish; run it again")
     key = next(f.key for f in state.files if f.key.rpartition("/")[2] == INDEX_FILE)
@@ -147,12 +159,14 @@ def read_index(store: Storage, source_id: str) -> list[IndexEntry]:
     return [IndexEntry(**r) for r in sorted(rows, key=lambda r: r["position"])]
 
 
-def read_current_rows(store: Storage, source_id: str, table: str = "files") -> Iterator[dict[str, Any]]:
+def read_current_rows(
+    store: Storage, source_id: str, table: str = "files", place: str = IMAGE_ENTRY
+) -> Iterator[dict[str, Any]]:
     """Every row of `files` or `features` of the CURRENT shards of a source, in listing order, by following the index.
     `IndexStale` when a listed shard was replaced after the index was written or a pass is unfinished."""
     from .shard import STAGE
 
-    for entry in read_index(store, source_id):
+    for entry in read_index(store, source_id, place):
         state = store.read_state(STAGE, entry.shard_id)
         if state is None or state.attempt_id != entry.attempt_id:
             raise IndexStale(f"shard {entry.shard_id} is not the attempt {entry.attempt_id} the index lists")

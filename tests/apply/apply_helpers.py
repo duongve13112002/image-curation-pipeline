@@ -38,6 +38,7 @@ BYTES: dict[str, bytes] = {
     "c7": b"free two bytes",
 }
 NOTES = b"plain text, not an image"
+REFERENCE_FOLDER = {"enabled": True, "name": "reference", "max_images": None, "order": "natural"}
 INFO = b"Cat|Feline\nA small cat.\n"  # the folder's concept text file (never in a real manifest)
 PATHS: dict[tuple[str, str], str | None] = {
     ("a", "cats/1.jpg"): "c1",
@@ -124,6 +125,7 @@ def apply_values(root: Path, **changes: Any) -> dict[str, Any]:
             ],
             "folder_mode": {
                 "concept_text_file": {"enabled": True, "names": ["info.txt"], "encoding": "utf-8"},
+                "reference_folder": REFERENCE_FOLDER,
                 "concept_csv": {"auto_name": "mapping.csv"},
             },
         },

@@ -47,6 +47,7 @@ class ShardReport:
     position: int = 0  # order of the shard in its source's listing
     input_digest: str = ""
     adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
+    place: str = "image"  # `listing.IMAGE_ENTRY` or `REFERENCE_ENTRY`: the pass index that lists the shard
 
 
 class ShardRunner:
@@ -106,6 +107,7 @@ class ShardRunner:
             resume_reason=verdict.reason,
             position=plan.position,
             input_digest=plan.digest,
+            place=plan.place,
         )
         if verdict.done and verdict.state is not None:
             if self._settings.redo_undecided_shards and self._holds_undecided_rows(verdict.state):
@@ -117,7 +119,7 @@ class ShardRunner:
                 return report
         # This shard will be written: a committed pass index of the source stops being true now, so it becomes the "open"
         # marker before any change commits (index.py); a no-change rerun never gets here and leaves the index alone.
-        mark_open(self._store, self._stage_hash, plan.source_id)
+        mark_open(self._store, self._stage_hash, plan.source_id, plan.place)
         entries = plan.entries
         n = len(entries)
         view = self._views[plan.source_id]

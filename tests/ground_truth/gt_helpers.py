@@ -162,6 +162,7 @@ def only(kind: str, **overrides: Any) -> dict[str, dict[str, Any]]:
 def folder_mode_values() -> dict[str, Any]:
     return {
         "concept_text_file": {"enabled": True, "names": ["info.txt"], "encoding": "utf-8"},
+        "reference_folder": {"enabled": True, "name": "reference", "max_images": None, "order": "natural"},
         "concept_csv": {
             "auto_name": "mapping.csv",
             "encoding": "utf-8",

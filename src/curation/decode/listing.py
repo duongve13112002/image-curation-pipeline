@@ -32,6 +32,7 @@ class ShardPlan:
     entries: tuple[Entry, ...]
     digest: str  # input digest: hash of every member's path, size and modification time
     position: int = 0  # order of the shard in the source's listing (the pass index keeps it)
+    place: str = "image"  # IMAGE_ENTRY or REFERENCE_ENTRY: which pass index of the source lists the shard
 
 
 def concept_file_filter(spec: SourceSpec, settings: DecodeSettings) -> frozenset[str]:
@@ -51,14 +52,43 @@ def is_concept_file(relative_path: str, csv_paths: frozenset[str], settings: Dec
     return relative_path.rpartition("/")[2] in settings.concept_text_names
 
 
-def list_source(view: ReadOnlyView, spec: SourceSpec, settings: DecodeSettings) -> Iterator[Entry]:
-    """Every file under the source root except configured concept files, in the backend's listing order, one page
-    at a time."""
+IMAGE_ENTRY, REFERENCE_ENTRY, NESTED_REFERENCE = "image", "reference", "nested_reference"
+
+
+def reference_place(relative_path: str, spec: SourceSpec, settings: DecodeSettings) -> str:
+    """Where a listed key belongs (decisions 273, 274; folder-mode sources only, free-style ignores the rule): a file
+    directly in a folder named like `input.folder_mode.reference_folder.name` (after `keyword_compare`) is a reference
+    image of the parent folder's concept; a file deeper below such a folder is a nested reference, listed nowhere
+    (S0 counts it); every other key is an image entry. The first matching folder segment decides."""
+    if spec.mode != "folder" or not settings.reference.enabled:
+        return IMAGE_ENTRY
+    folders = relative_path.split("/")[:-1]
+    for i, segment in enumerate(folders):
+        if settings.reference.is_reference(segment):
+            return REFERENCE_ENTRY if i == len(folders) - 1 else NESTED_REFERENCE
+    return IMAGE_ENTRY
+
+
+def list_source(
+    view: ReadOnlyView,
+    spec: SourceSpec,
+    settings: DecodeSettings,
+    place: str = IMAGE_ENTRY,
+    skipped: list[int] | None = None,
+) -> Iterator[Entry]:
+    """Every file under the source root of one place (`IMAGE_ENTRY` or `REFERENCE_ENTRY`) except configured concept
+    files, in the backend's listing order, one page at a time. `skipped[0]` (when given) counts the nested references
+    passed over."""
     csv_paths = concept_file_filter(spec, settings)
     for page in view.list_pages(""):
         for info in page.items:
-            if not is_concept_file(info.key, csv_paths, settings):
+            if is_concept_file(info.key, csv_paths, settings):
+                continue
+            where = reference_place(info.key, spec, settings)
+            if where == place:
                 yield entry_of(info)
+            elif where == NESTED_REFERENCE and skipped is not None:
+                skipped[0] += 1
 
 
 def entry_of(info: ObjectInfo) -> Entry:
@@ -79,12 +109,17 @@ def input_digest(entries: Iterable[Entry]) -> str:
     return "sha256:" + h.hexdigest()
 
 
-def shard_id_of(source_id: str, entries: tuple[Entry, ...]) -> str:
-    """`(source_id, first relative_path, count)` of docs/execution.md, as a storable id."""
+def shard_id_of(source_id: str, entries: tuple[Entry, ...], place: str = IMAGE_ENTRY) -> str:
+    """`(source_id, first relative_path, count)` of docs/execution.md, as a storable id; a reference shard's id has
+    its own namespace (artifact-bound), so it can never equal an image shard's."""
+    if place == REFERENCE_ENTRY:
+        return shard_id_for(source_id, REFERENCE_ENTRY, entries[0].relative_path, str(len(entries)))
     return shard_id_for(source_id, entries[0].relative_path, str(len(entries)))
 
 
-def plan_shards(source_id: str, entries: Iterable[Entry], shard_size: int) -> Iterator[ShardPlan]:
+def plan_shards(
+    source_id: str, entries: Iterable[Entry], shard_size: int, place: str = IMAGE_ENTRY
+) -> Iterator[ShardPlan]:
     """Cut a stream of entries into consecutive shards of `shard_size` (the last may be shorter). Every entry lands in
     exactly one shard and the cut depends only on the order and the size."""
     if shard_size < 1:
@@ -94,13 +129,15 @@ def plan_shards(source_id: str, entries: Iterable[Entry], shard_size: int) -> It
     for entry in entries:
         batch.append(entry)
         if len(batch) == shard_size:
-            yield _plan(source_id, batch, position)
+            yield _plan(source_id, batch, position, place)
             batch = []
             position += 1
     if batch:
-        yield _plan(source_id, batch, position)
+        yield _plan(source_id, batch, position, place)
 
 
-def _plan(source_id: str, batch: list[Entry], position: int) -> ShardPlan:
+def _plan(source_id: str, batch: list[Entry], position: int, place: str) -> ShardPlan:
     members = tuple(batch)
-    return ShardPlan(source_id, shard_id_of(source_id, members), members, input_digest(members), position)
+    return ShardPlan(
+        source_id, shard_id_of(source_id, members, place), members, input_digest(members), position, place
+    )

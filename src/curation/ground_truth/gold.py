@@ -18,7 +18,9 @@ from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
-from .config import FolderModeSettings
+from curation.naturalorder import natural_key
+
+from .config import FolderModeSettings, ReferenceFolder
 from .errors import GoldChangedError, GoldError
 from .keywords import ConceptText, read_concept_text, split_keywords
 
@@ -58,6 +60,8 @@ class GoldFolder:
     keywords_source: str  # text_file | folder_name
     description: str
     folds: frozenset[str]  # keywords made comparable (normalisation and case folding)
+    # images of the folder's reference subfolder(s) in natural order (decisions 273, 274): trusted examples, never rows
+    references: tuple[GoldFile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -102,15 +106,23 @@ def sniff_image(path: Path) -> str | None:
         return None
 
 
-def _scan_folder(root: Path, name: str) -> list[GoldFile]:
+def _scan_folder(
+    root: Path, name: str, reference: ReferenceFolder | None = None, subfolders: list[str] | None = None
+) -> list[GoldFile]:
+    """The files directly in `root/name`. A subfolder is refused (layout 'folder' is one level), except a reference
+    folder (`reference.is_reference`), whose name is appended to `subfolders` for the caller to read."""
     files: list[GoldFile] = []
     with os.scandir(root / name) as it:
         for entry in sorted(it, key=lambda e: e.name):
             if is_link_like(entry):
                 raise GoldError(f"gold path {name}/{entry.name} is a link; links are refused")
             if entry.is_dir(follow_symlinks=False):
+                if reference is not None and subfolders is not None and reference.is_reference(entry.name):
+                    subfolders.append(entry.name)
+                    continue
                 raise GoldError(
-                    f"gold folder {name} holds a folder {entry.name}; layout 'folder' is one level of folders"
+                    f"gold folder {name} holds a folder {entry.name}; layout 'folder' is one level of folders "
+                    "(only a reference folder, input.folder_mode.reference_folder, may sit in it)"
                 )
             path = Path(entry.path)
             sha, size = hash_file(path)
@@ -130,8 +142,22 @@ def _scan_folder(root: Path, name: str) -> list[GoldFile]:
     return files
 
 
+def _read_references(root: Path, name: str, subfolders: list[str]) -> tuple[GoldFile, ...]:
+    """The images of the reference subfolder(s) of gold folder `name`, in natural order (folder, then file). A folder or
+    a non-image inside a reference folder is refused: the gold set is the user's labelled truth, kept exact."""
+    out: list[GoldFile] = []
+    for sub in sorted(subfolders, key=natural_key):
+        for f in sorted(_scan_folder(root, f"{name}/{sub}"), key=lambda f: natural_key(f.name)):
+            if not f.is_image:
+                raise GoldError(f"gold reference file {f.rel} is not an image")
+            out.append(f)
+    return tuple(out)
+
+
 def _read_folder(root: Path, name: str, fm: FolderModeSettings) -> GoldFolder:
-    files = _scan_folder(root, name)
+    subfolders: list[str] = []
+    files = _scan_folder(root, name, fm.reference, subfolders)
+    references = _read_references(root, name, subfolders)
     concept_names = set(fm.text_names) | {fm.csv_name}
     concept_file: GoldFile | None = None
     if fm.text_enabled:  # names are in order of precedence
@@ -179,6 +205,7 @@ def _read_folder(root: Path, name: str, fm: FolderModeSettings) -> GoldFolder:
         keywords_source=source,
         description=description,
         folds=frozenset(fm.compare.fold(k) for k in keywords),
+        references=references,
     )
 
 
@@ -197,7 +224,13 @@ def scan_gold(root: Path, exclude: tuple[str, ...], fm: FolderModeSettings) -> G
     digest = hashlib.sha256()
     n_files = 0
     for folder in folders:
-        everything = [*folder.images, *(s for v in folder.sides.values() for s in v), *folder.orphans]
+        # references enter the digest (a gold set without them hashes exactly as before)
+        everything = [
+            *folder.images,
+            *(s for v in folder.sides.values() for s in v),
+            *folder.orphans,
+            *folder.references,
+        ]
         if folder.concept_file is not None:
             everything.append(folder.concept_file)
         for f in sorted(everything, key=lambda x: x.rel):
