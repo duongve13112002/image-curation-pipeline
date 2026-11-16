@@ -33,7 +33,7 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     - The subset size is configurable (run: 20 × 150).
     - The archive is deleted after the subset copy.
     - VOC class names are used verbatim as keywords.
-  - **Asked in chat (default B):** if the external cut also fails, should a retag need the VLM verifier as a second signal (A), or keep going to review (B)?
+  - **Decision 258:** if the external cut also fails, a retag needs the calibrated VLM verifier as a second signal. Until then the item goes to review. A follow-up task comes after T-CANDEXT and T-VLMCAL.
   - **Plan with target times (PM estimates, not commitments):**
 
     | # | Task | Target |
