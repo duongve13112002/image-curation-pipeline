@@ -676,8 +676,14 @@ def test_marking_wrong_folder_rows_as_verdict_confirmed_moves_no_cut() -> None:
     before, after = fit_router(s, rows, INFO), fit_router(s, marked, INFO)
 
     def cuts(rs: list[FitResult]) -> list[Any]:
-        return [(r.name, r.status, r.reason, dict(r.values), r.metrics, r.curve) for r in rs]
+        return [
+            (
+                r.name, r.status, r.reason, dict(r.values), r.metrics, r.curve,
+                dict(r.target), dict(r.data), dict(r.tables), dict(r.artifacts), dict(r.counts),
+            )
+            for r in rs
+        ]  # fmt: skip
 
     assert cuts(before) == cuts(after) and cuts(
         before
-    )  # counts and notes differ, no cut, metric or curve does
+    )  # notes differ, no cut, metric, curve, target, data, table, artifact or count does

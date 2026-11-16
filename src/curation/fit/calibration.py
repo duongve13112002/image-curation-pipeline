@@ -223,7 +223,9 @@ def choose_method(
 ) -> MethodChoice:
     """Platt or isotonic by the lower K-fold Brier score on the given rows (the dev split). Isotonic is compared only when
     both classes reach `isotonic_min_per_class`; a tie goes to Platt. A method whose fold cannot be fitted is skipped with
-    the reason; when Platt itself cannot be fitted the choice is refused."""
+    the reason; when Platt itself cannot be fitted the choice is refused. The point Brier here only picks which map is
+    offered, on dev rows alone; the decision-268 interval (`brier_difference`) is then taken on the test rows for that one map
+    against raw, so choosing the method by the test interval would select on the test split."""
     r, ys = _raw_scores(raw, y)
     if folds < 2 or isotonic_min_per_class < 1:
         raise CalibrationRefused("folds must be at least 2 and isotonic_min_per_class at least 1")

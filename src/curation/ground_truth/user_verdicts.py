@@ -188,7 +188,9 @@ def check_rows(rows: Sequence[Mapping[str, Any]], compare: Compare, where: str) 
 # ---- the user's Markdown file --------------------------------------------------------------------------------------
 def _cells(line: str) -> list[str]:
     inner = line.strip()
-    inner = inner[1:-1] if inner.endswith("|") and len(inner) > 1 else inner[1:]
+    # the closing bar is a cell break only when it is not the escape `\|` of the last cell's own text
+    closed = inner.endswith("|") and not inner.endswith("\\|") and len(inner) > 1
+    inner = inner[1:-1] if closed else inner[1:]
     return [c.strip().replace("\\|", "|") for c in _CELL_BREAK.split(inner)]
 
 
