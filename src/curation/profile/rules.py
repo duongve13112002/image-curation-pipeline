@@ -524,13 +524,16 @@ def _bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "fit_operating_points",
-    "each key of fit.operating_points names a key of this profile that holds a value (not a sentinel) and is listed once: an operating point is a value the user chose (decision 245), so it cannot be a placeholder",
+    "each key of fit.operating_points names a key of this profile that a fit result declares eligible (today the folder-health keys), holds a value (not a sentinel) and is listed once: an operating point is a value the user chose (decision 245), so it cannot be a placeholder, and a fitted key is never typed (R-004)",
 )
 def _operating_points(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     fit = v.get("fit")
     points = fit.get("operating_points") if isinstance(fit, dict) else None
     if not isinstance(points, list):
         return
+    # deferred: the declaration lives with the fit result (`fit.health`), and the fit package reads this one
+    from curation.fit.operating import ineligible_reason
+
     seen: set[str] = set()
     for i, entry in enumerate(points):
         keys = entry.get("keys") if isinstance(entry, dict) else None
@@ -544,6 +547,10 @@ def _operating_points(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             problem = _fitted_key_problem(v, key)
             if problem is not None:
                 _err(ctx, "cross", where, f"{key!r} {problem.replace('a fitted key', 'an operating point')}")
+                continue
+            reason = ineligible_reason(key)
+            if reason is not None:
+                _err(ctx, "cross", where, reason)
 
 
 @rule(

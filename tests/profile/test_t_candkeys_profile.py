@@ -4,6 +4,7 @@ shipped examples carry what the decisions say (the user's operating point is rec
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 
 from curation.decision import DecisionSettings
 from curation.profile import load_profile, reads, thaw
+from curation.profile.load import shadowed_operating_points
 from profile_helpers import DEV_EXAMPLE, EXAMPLE, del_path, has_problem, load_data, problems_of, set_path
 
 HEALTH = ["concepts.health.coherence_rank_fraction", "concepts.health.min_coherence"]
@@ -150,6 +152,63 @@ def test_an_operating_point_over_a_sentinel_and_a_key_listed_twice_are_refused(
     set_path(ready, HEALTH[1], 0.9)
     set_path(ready, "fit.operating_points", [POINT, dict(POINT, keys=[HEALTH[1]])])
     assert any("listed twice" in p.message for p in problems_of(root, ready))
+
+
+@pytest.mark.parametrize(
+    "key", ["router.candidate_strong_p_min", "router.absent_p_max", "router.candidate_p_min"]
+)
+def test_a_fitted_router_key_typed_as_an_operating_point_is_refused_with_its_key_and_reason(
+    root: Path, ready: dict[str, Any], key: str
+) -> None:
+    """F1 (R-004): a key holding a value is not enough; the fit must declare it can yield an operating point."""
+    set_path(ready, key, 0.3)
+    set_path(ready, "fit.operating_points", [{"keys": [key], "decision": 999999, "source": "x"}])
+    problems = problems_of(root, ready)
+    bad = [p for p in problems if p.path == "fit.operating_points[0].keys"]
+    assert len(bad) == 1 and key in bad[0].message and "no fit result declares one" in bad[0].message, (
+        problems
+    )
+
+
+def test_a_health_key_next_to_a_fitted_key_is_refused_for_the_fitted_key_only(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    set_path(ready, "router.absent_p_max", 0.3)
+    point = {**POINT, "keys": [*HEALTH, "router.absent_p_max"]}
+    set_path(ready, "fit.operating_points", [point])
+    bad = [p for p in problems_of(root, ready) if p.path.startswith("fit.operating_points")]
+    assert len(bad) == 1 and "router.absent_p_max" in bad[0].message
+
+
+# ---- F5: a fitted overlay value over a recorded operating point warns -----------------------------------------------------------
+def test_the_shadowing_check_names_the_key_the_operating_point_and_the_effective_value() -> None:
+    values = {
+        "fit": {"operating_points": [{"keys": HEALTH, "decision": 245, "source": "s"}]},
+        "fitted": {"keys": [HEALTH[1], "filters.min_side.flag_below"]},
+        "concepts": {"health": {"coherence_rank_fraction": 0.4878, "min_coherence": 1.0}},
+    }
+    inherited = {HEALTH[0]: 0.4878, HEALTH[1]: 0.9}
+    got = shadowed_operating_points(values, inherited)
+    assert len(got) == 1 and got[0].startswith(HEALTH[1]) and "0.9" in got[0] and "1.0" in got[0]
+    assert "decision 245" in got[0]
+    assert (
+        "unknown" in shadowed_operating_points(values, None)[0]
+    )  # one file: the operating point is not recoverable
+    assert (
+        shadowed_operating_points({**values, "fitted": {"keys": ["filters.min_side.flag_below"]}}, inherited)
+        == []
+    )
+    assert shadowed_operating_points({"fit": values["fit"]}, inherited) == []  # no fit record
+    assert shadowed_operating_points({"fitted": values["fitted"]}, inherited) == []  # no operating points
+
+
+def test_the_parent_alone_holds_the_users_value_and_loading_it_does_not_warn(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="curation.profile.load")
+    load_profile(DEV_EXAMPLE, project_root=root)
+    assert not [r for r in caplog.records if r.name == "curation.profile.load"]
+    # the loaded-overlay case (the warning names key, operating point, effective value) is in tests/fit/test_candkeys_fit.py
 
 
 def test_a_profile_without_the_block_loads_as_before(root: Path, ready: dict[str, Any]) -> None:

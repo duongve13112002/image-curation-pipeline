@@ -10,6 +10,11 @@ evidence is. The fit still runs and writes its curve and report, but
 
 The rule that keeps R-004 visible: an operating point is recorded as such (key, decision, source) and is never listed in
 `fitted.keys`, so no report or loader presents it as fitted evidence.
+
+Eligibility (T-CANDKEYS fix 1, R-004): only a key of a fit result that DECLARES it can yield an operating point may be
+listed (`health.OPERATING_POINT_KEYS`). Any other key holds a fitted value, and listing it would let a typed number
+replace the fit on every refit. `OperatingPoint`, `read_operating_points`, `overlay.merge` and the profile rule
+`fit_operating_points` all ask `ineligible_reason`.
 """
 
 from __future__ import annotations
@@ -22,11 +27,34 @@ from .errors import FitConfigError
 from .result import OPERATING_POINT, FitResult
 
 
+def eligible_keys() -> frozenset[str]:
+    """The keys a fit result declares it can yield an operating point for. The import is deferred: `health` reads the
+    settings module, which reads this one."""
+    from .health import OPERATING_POINT_KEYS
+
+    return frozenset(OPERATING_POINT_KEYS)
+
+
+def ineligible_reason(key: str) -> str | None:
+    """None when `key` may be an operating point, else why it may not (a fitted key stays fitted, R-004)."""
+    if key in eligible_keys():
+        return None
+    return (
+        f"{key!r} cannot be an operating point: no fit result declares one for it (only the folder-health fit does, "
+        f"because gold alone cannot identify its values, T-HEALTHFIT); a fitted key is fitted, never typed (R-004)"
+    )
+
+
 @dataclass(frozen=True)
 class OperatingPoint:
     key: str
     decision: int  # the DECISIONS_INDEX row
     source: str
+
+    def __post_init__(self) -> None:
+        reason = ineligible_reason(self.key)
+        if reason is not None:
+            raise FitConfigError(f"fit.operating_points: {reason}")
 
     def why(self) -> str:
         return f"operating point of decision {self.decision} ({self.source})"
@@ -47,7 +75,7 @@ def _value_at(values: Mapping[str, Any], dotted: str) -> tuple[bool, Any]:
 
 def read_operating_points(values: Mapping[str, Any]) -> dict[str, OperatingPoint]:
     """{dotted key: point} of the profile; empty when the block is absent. A malformed entry, a key the profile does not
-    have, a sentinel (a placeholder is not a user's value) or a key listed twice is refused with its position."""
+    have, a key no fit result declares eligible, a sentinel (a placeholder is not a user's value) or a key listed twice is refused with its position."""
     fit = values.get("fit")
     raw = fit.get("operating_points") if isinstance(fit, Mapping) else None
     if raw is None:
@@ -74,6 +102,9 @@ def read_operating_points(values: Mapping[str, Any]) -> dict[str, OperatingPoint
             exists, value = _value_at(values, key)
             if not exists:
                 raise _bad(f"{at}.keys", f"{key!r} names no key of this profile")
+            reason = ineligible_reason(key)
+            if reason is not None:
+                raise _bad(f"{at}.keys", reason)
             if type(value).__name__ == "Sentinel":
                 raise _bad(
                     f"{at}.keys",

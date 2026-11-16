@@ -9,6 +9,8 @@ directory, so the same files give the same configuration anywhere.
 from __future__ import annotations
 
 import hashlib
+import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,10 @@ from .problems import Ctx, Problem, ProfileError
 from .rules import run_rules
 from .spec import INVALID
 from .yamlio import Entry, MapNode, Mark, Node, Scalar, YamlProblem, parse_yaml
+
+LOG = logging.getLogger(
+    "curation.profile.load"
+)  # the project's warning path: a `curation.*` logger, as `curation.profile.families` and `curation.vlm`
 
 # protocol-bound: contracts/README.md#profile-contract (overlays may override only these blocks).
 OVERLAY_BLOCKS: frozenset[str] = frozenset({"deployment", "storage", "runtime", "paths", "pvc"})
@@ -169,6 +175,30 @@ def flat_values(values: Any, prefix: str = "") -> dict[str, Any]:
     return {} if values is INVALID or not prefix else {prefix: values}
 
 
+def shadowed_operating_points(values: Mapping[str, Any], inherited: Mapping[str, Any] | None) -> list[str]:
+    """One text per key of `fit.operating_points` that the fit record also lists in `fitted.keys` (T-CANDKEYS fix 1, F5):
+    the user's operating point sits in a parent file, the overlay's fitted value is the effective one until the next fit
+    releases it. `inherited` (the parents' values) gives the operating point; without it only the effective value is known."""
+    fit, fitted = values.get("fit"), values.get("fitted")
+    points = fit.get("operating_points") if isinstance(fit, Mapping) else None
+    fitted_keys = fitted.get("keys") if isinstance(fitted, Mapping) else None
+    if not isinstance(points, list) or not isinstance(fitted_keys, list):
+        return []
+    out: list[str] = []
+    for entry in points:
+        for key in entry.get("keys", ()) if isinstance(entry, Mapping) else ():
+            if key not in fitted_keys:
+                continue
+            node: Any = values
+            for part in str(key).split("."):
+                node = node.get(part) if isinstance(node, Mapping) else None
+            held = inherited.get(key, "unknown") if inherited is not None else "unknown"
+            out.append(
+                f"{key}: operating point {held!r} (decision {entry.get('decision')}), effective fitted value {node!r}"
+            )
+    return out
+
+
 def inherited_values(chain: list[_File], root: Path) -> dict[str, Any] | None:
     """The values the parent files of the file holding `fitted` give each key (T-REFITFIX), or None when there is no such file
     (a one-file profile, or `fitted` in the root file): the fit record rule then stays strict. The parents are merged and
@@ -212,6 +242,12 @@ def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None
         run_rules(values, ctx, root)
     if ctx.problems:
         raise ProfileError(ctx.problems)
+    if isinstance(values, dict):
+        shadowed = shadowed_operating_points(values, ctx.inherited)
+        if shadowed:
+            LOG.warning(
+                "%s", "a fitted overlay value shadows a recorded operating point: " + "; ".join(shadowed)
+            )
     origins = {p: str(m) for p, m in ctx.marks.items() if p}
     config = Config(
         values=FrozenDict(values),

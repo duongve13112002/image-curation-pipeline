@@ -7,6 +7,7 @@ the folds scope, and the real overlay merge with the profile reload for the oper
 from __future__ import annotations
 
 import copy
+import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -17,14 +18,21 @@ from cal_helpers import cal_settings, cal_values
 from cv_helpers import cv_settings, fit_settings_for_cv, grouped_world
 from hypothesis import given
 from hypothesis import strategies as st
-from test_fit_merge import ASPECT, MIN_SIDE, _bound, _loaded, _subset, _write_record
+from test_fit_merge import ASPECT, _bound, _loaded, _subset, _write_record
 from test_fit_run import fitted_results
 
-from curation.fit import FitConfigError, FitSettings
+from curation.fit import FitConfigError, FitError, FitSettings
 from curation.fit.cal_cuts import recall_cut, recall_result
 from curation.fit.cal_settings import CalSettings
 from curation.fit.cv import fit_router_folds
-from curation.fit.operating import OperatingPoint, apply_operating_points, read_operating_points
+from curation.fit.health import OPERATING_POINT_KEYS
+from curation.fit.operating import (
+    OperatingPoint,
+    apply_operating_points,
+    eligible_keys,
+    ineligible_reason,
+    read_operating_points,
+)
 from curation.fit.overlay import Previous, check_overlay, merge, write_overlay
 from curation.fit.pairs import CONCEPT_HEAD, PairRow
 from curation.fit.result import FITTED, NOT_RUN, OPERATING_POINT, UNCONFIRMED, FitResult
@@ -298,12 +306,12 @@ def test_property_the_reader_returns_points_or_refuses_with_fit_config_error_nev
     assert set(got) <= {"concepts.health.min_coherence"}  # only a key the profile holds can be named
 
 
-@given(st.lists(st.sampled_from(["a.b", "a.c", "x.y"]), min_size=1, max_size=4, unique=True))
+@given(st.lists(st.sampled_from(HEALTH), min_size=1, max_size=2, unique=True))
 def test_property_a_value_for_a_recorded_key_is_stripped_and_every_other_value_kept(keys: list[str]) -> None:
     held = {k: OperatingPoint(k, 7, "s") for k in keys}
-    result = FitResult("r", FITTED, "x", values={"a.b": 1, "a.c": 2, "z.z": 3})
-    got = apply_operating_points([result], held)[0]
-    left = {k: v for k, v in {"a.b": 1, "a.c": 2, "z.z": 3}.items() if k not in keys}
+    every = {HEALTH[0]: 1, HEALTH[1]: 2, "z.z": 3}
+    got = apply_operating_points([FitResult("r", FITTED, "x", values=every)], held)[0]
+    left = {k: v for k, v in every.items() if k not in keys}
     assert dict(got.values) == left
     assert got.adopted is bool(left)
     assert (got.status == OPERATING_POINT) is (not left)
@@ -336,6 +344,38 @@ def test_an_operating_point_is_never_adopted_and_its_curve_stays_as_evidence() -
     assert apply_operating_points([health_result()], {})[0].adopted
 
 
+FITTED_ROUTER_KEYS = ("router.candidate_strong_p_min", "router.absent_p_max", "router.candidate_p_min")
+
+
+@pytest.mark.parametrize("key", FITTED_ROUTER_KEYS)
+def test_a_fitted_key_typed_as_an_operating_point_is_refused_by_the_reader_naming_key_and_reason(
+    key: str,
+) -> None:
+    """F1 (R-004): the key exists and holds a value, but no fit result declares an operating point for it."""
+    values = values_with_point()
+    values["router"] = {key.split(".")[1]: 0.3}
+    values["fit"]["operating_points"] = [{"keys": [key], "decision": 999999, "source": "x"}]
+    with pytest.raises(FitConfigError, match=r"fit\.operating_points\[0\]\.keys.*" + key) as err:
+        read_operating_points(values)
+    assert "no fit result declares one" in str(err.value)
+    with pytest.raises(FitConfigError, match="no fit result declares one"):
+        FitSettings.from_values(values)  # the same refusal at the fit's start
+
+
+@pytest.mark.parametrize("key", FITTED_ROUTER_KEYS)
+def test_the_point_object_and_the_overlay_merge_refuse_a_fitted_key_too(key: str) -> None:
+    with pytest.raises(FitConfigError, match="no fit result declares one"):
+        OperatingPoint(key, 1, "s")
+    with pytest.raises(FitError, match="no fit result declares one"):
+        merge(Previous({}, {}, {}, {}), [], [], None, {key: "operating point of decision 1"})
+
+
+def test_only_the_health_result_declares_an_operating_point() -> None:
+    assert eligible_keys() == frozenset(HEALTH) == frozenset(OPERATING_POINT_KEYS)
+    assert all(ineligible_reason(k) is None for k in HEALTH)
+    assert all(ineligible_reason(k) is not None for k in FITTED_ROUTER_KEYS)
+
+
 def test_a_status_with_values_outside_the_adopted_ones_is_still_refused() -> None:
     with pytest.raises(ValueError, match="only a fitted"):
         FitResult("x", OPERATING_POINT, "r", values={"a.b": 1})
@@ -360,29 +400,44 @@ def test_merge_releases_a_fitted_value_for_an_operating_point_whatever_ran() -> 
 
 
 def test_the_overlay_drops_the_fitted_value_of_an_operating_point_and_the_loader_accepts_the_result(
-    project: Path, unfitted: Path
+    project: Path, unfitted: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     overlay = unfitted / "curation.dev.fitted.yaml"
-    tech = _subset(fitted_results(project), "technical")
+    tech = [*_subset(fitted_results(project), "technical"), health_result()]
     rel = "evidence/fit/r-1/fit_evidence.md"
     previous, _ = check_overlay(overlay, project, tech, [rel], ["sc-a"])
     _write_record(project, "r-1", tech, ["sc-a"])
     write_overlay(overlay, project, tech, [rel], scenarios=["sc-a"], previous=previous)
-    assert MIN_SIDE in _bound(overlay)["r-1"]
-    # the user then records MIN_SIDE as an operating point; a later run (router only: no technical result) must release it
-    operating = {MIN_SIDE: "operating point of decision 245"}
-    kept = [r for r in tech if r.name != "technical.min_side"]
+    assert HEALTH[1] in _bound(overlay)["r-1"]
+    # F5: while the overlay lists a recorded key as fitted, the loader says so once, with key, operating point, effective value
+    caplog.set_level(logging.WARNING, logger="curation.profile.load")
+    caplog.clear()
+    assert (
+        _loaded(overlay, project)["concepts"]["health"]["min_coherence"] == 1.0
+    )  # the fitted value is effective
+    texts = [str(r.args[0]) for r in caplog.records if r.name == "curation.profile.load"]  # type: ignore[index]
+    assert len(texts) == 1, texts
+    assert (
+        f"{HEALTH[1]}: operating point 0.9 (decision" in texts[0] and "effective fitted value 1.0" in texts[0]
+    )
+    assert f"{HEALTH[0]}: operating point 0.4878" in texts[0] and "effective fitted value 0.5" in texts[0]
+    # the user then records the health keys as an operating point; a later run (no health result) must release them
+    operating = dict.fromkeys(HEALTH, "operating point of decision 245")
+    kept = [r for r in tech if r.name != "concepts.health"]
     rel2 = "evidence/fit/r-2/fit_evidence.md"
     previous, merged = check_overlay(overlay, project, kept, [rel2], ["sc-b"], operating)
     _write_record(project, "r-2", kept, ["sc-b"])
     write_overlay(overlay, project, kept, [rel2], scenarios=["sc-b"], previous=previous, operating=operating)
-    assert set(merged.released) == {MIN_SIDE}
-    assert MIN_SIDE not in {k for keys in _bound(overlay).values() for k in keys}
+    assert set(merged.released) == set(HEALTH)
+    assert not set(HEALTH) & {k for keys in _bound(overlay).values() for k in keys}
     assert ASPECT in {k for keys in _bound(overlay).values() for k in keys}  # an unrelated key stays
     loaded = _loaded(overlay, project)
-    assert isinstance(
-        loaded["filters"]["min_side"]["flag_below"], Sentinel
-    )  # the parent's value stands again
+    assert loaded["concepts"]["health"]["min_coherence"] == 0.9  # the parent's value stands again
+    caplog.clear()
+    _loaded(overlay, project)
+    assert not [
+        r for r in caplog.records if r.name == "curation.profile.load"
+    ]  # released: nothing shadows it
 
 
 def test_the_fit_adopts_nothing_for_an_operating_point_when_the_experiment_would_have_fitted_it(
@@ -390,17 +445,18 @@ def test_the_fit_adopts_nothing_for_an_operating_point_when_the_experiment_would
 ) -> None:
     """The two halves together on real technical results: the apply step strips the value, so the overlay never lists it."""
     overlay = unfitted / "curation.dev.fitted.yaml"
-    tech = _subset(fitted_results(project), "technical")
-    held = {MIN_SIDE: OperatingPoint(MIN_SIDE, 245, "RCA")}
+    tech = [*_subset(fitted_results(project), "technical"), health_result()]
+    held = {k: OperatingPoint(k, 245, "RCA") for k in HEALTH}
     results = apply_operating_points(tech, held)
-    assert {r.name: r.status for r in results}["technical.min_side"] == OPERATING_POINT
+    assert {r.name: r.status for r in results}["concepts.health"] == OPERATING_POINT
     rel = "evidence/fit/r-1/fit_evidence.md"
-    previous, _ = check_overlay(overlay, project, results, [rel], ["sc-a"], {MIN_SIDE: "p"})
+    operating = dict.fromkeys(HEALTH, "p")
+    previous, _ = check_overlay(overlay, project, results, [rel], ["sc-a"], operating)
     _write_record(project, "r-1", results, ["sc-a"])
     adopted = write_overlay(
-        overlay, project, results, [rel], scenarios=["sc-a"], previous=previous, operating={MIN_SIDE: "p"}
+        overlay, project, results, [rel], scenarios=["sc-a"], previous=previous, operating=operating
     )
-    assert MIN_SIDE not in adopted and ASPECT in adopted
+    assert not set(HEALTH) & set(adopted) and ASPECT in adopted
 
 
 def test_values_are_not_mutated_by_reading_the_points() -> None:

@@ -28,6 +28,7 @@ from curation.profile import ProfileError, load_profile, thaw
 from curation.profile.rules import FIT_RECORD, FIT_RECORD_MAX_BYTES
 
 from .errors import FitError
+from .operating import ineligible_reason
 from .result import FitResult
 
 MARKER = "# --- below this line: written by `python -m curation.fit` ---"  # protocol-bound: splits the file
@@ -194,6 +195,10 @@ def merge(
     the profile records}, T-CANDKEYS) lists keys that hold a value the user chose: an old fitted value for one is always
     released, whatever ran, because the overlay sits over its parent and would shadow the user's value."""
     held = operating or {}
+    for key in held:
+        reason = ineligible_reason(key)
+        if reason is not None:
+            raise FitError(f"overlay merge: {reason}")
     if len(evidence) > 1:
         raise FitError("one run writes one evidence report")
     rel = evidence[0] if evidence else None
