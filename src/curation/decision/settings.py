@@ -27,8 +27,12 @@ class SourceMode:
 
 @dataclass(frozen=True, slots=True)
 class DecisionSettings:
-    vlm_present_p_min: float
+    vlm_present_p_min: float  # the OWN kind's cuts (own requests have their own calibration, T-VLMKINDS)
     vlm_absent_p_max: float
+    # the CANDIDATE kind's cuts, on the candidate map's scale. None: still `fit_from_gt`, so no candidate answer is `present`
+    # (or `absent`) and every asked candidate stays `UNCERTAIN`, which goes to review (R-001)
+    vlm_candidate_present_p_min: float | None
+    vlm_candidate_absent_p_max: float | None
     router_absent_p_max: float | None  # None means no fitted router signal for an own-concept rejection
     # router.candidate_strong_p_min (T-CANDKEYS, decision 242). None: unfitted, so no candidate has S6 score evidence for a
     # retag and every candidate that would need it goes to review
@@ -61,6 +65,13 @@ class DecisionSettings:
             raise DecisionConfigError(
                 f"decision.vlm_absent_p_max ({absent}) must be below decision.vlm_present_p_min ({present}): "
                 "the VLM bands must not overlap"
+            )
+        cand_present = _fraction_or_unfitted(decision, "vlm_candidate_present_p_min")
+        cand_absent = _fraction_or_unfitted(decision, "vlm_candidate_absent_p_max")
+        if cand_present is not None and cand_absent is not None and not cand_absent < cand_present:
+            raise DecisionConfigError(
+                f"decision.vlm_candidate_absent_p_max ({cand_absent}) must be below decision.vlm_candidate_present_p_min "
+                f"({cand_present}): the candidate bands must not overlap"
             )
         run = _block(decision, "decision.run", name="run")
         router = _block(values, "router")
@@ -97,10 +108,13 @@ class DecisionSettings:
         # evidence is a score at `router.candidate_strong_p_min` (its own cut, decision 242), and while that cut is unfitted
         # a candidate that needs it goes to review (T-CANDKEYS). A rule change in code leaves the profile keys alone, so
         # only a new salt makes a resumed run recompute the cached decisions.
-        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v4\0" + stage_input).hexdigest()
+        # v5 = the candidate kind has its own VLM cuts (T-VLMKINDS)
+        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v5\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
+            vlm_candidate_present_p_min=cand_present,
+            vlm_candidate_absent_p_max=cand_absent,
             router_absent_p_max=router_absent,
             candidate_strong_p_min=candidate_strong,
             keyword_auto_accept=keyword_auto_accept,
@@ -246,6 +260,14 @@ def _fraction(block: Mapping[str, Any], where: str, key: str) -> float:
     if not ok:
         raise DecisionConfigError(f"{where}.{key} must be a number in [0, 1], got {value!r}")
     return float(value)
+
+
+def _fraction_or_unfitted(decision: Mapping[str, Any], key: str) -> float | None:
+    """A cut that may still hold the `fit_from_gt` sentinel (None: S8 then sends the answers it would read to review)."""
+    raw = decision.get(key)
+    if isinstance(raw, Sentinel) and raw.name == "fit_from_gt":
+        return None
+    return _fraction(decision, "decision", key)
 
 
 # the validators are shared with the review hand-off settings, so both refuse with the same wording

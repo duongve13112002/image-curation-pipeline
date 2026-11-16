@@ -24,7 +24,10 @@ OWNED_KEYS: dict[str, str] = {"router.candidate_strong_p_min": COMBINE_NAME}
 # a different artifact than the one its record says the cut was fitted against. `router.absent_proto_cos_max` is a cosine
 # of the prototype, not a probability of the head, so it is not listed.
 ROUTER_ARTIFACT_KEY = "router.calibrator.artifact"  # protocol-bound: names the router head file
-VLM_ARTIFACT_KEY = "vlm.stage.calibration_artifact"  # protocol-bound: names the VLM calibration file
+# The VLM fit writes the file named by `fit.vlm_artifact` and adopts that name as the overlay value of this key, which is the
+# file S7 reads (T-VLMKINDS); the collection file name in the base profile is never written by the fit. One file holds every
+# request kind's entry, so a refit that changes any entry changes the hash and releases every VLM cut (coarser than a kind, safe).
+VLM_ARTIFACT_KEY = "vlm.stage.calibration_artifact"  # protocol-bound: names the VLM calibration file S7 reads
 SCALE_BOUND: dict[str, str] = {  # protocol-bound: profile key -> key of the artifact it is on the scale of
     "router.present_p_min": ROUTER_ARTIFACT_KEY,
     "router.keyword_present_p_min": ROUTER_ARTIFACT_KEY,
@@ -33,6 +36,8 @@ SCALE_BOUND: dict[str, str] = {  # protocol-bound: profile key -> key of the art
     "router.candidate_strong_p_min": ROUTER_ARTIFACT_KEY,
     "decision.vlm_present_p_min": VLM_ARTIFACT_KEY,
     "decision.vlm_absent_p_max": VLM_ARTIFACT_KEY,
+    "decision.vlm_candidate_present_p_min": VLM_ARTIFACT_KEY,
+    "decision.vlm_candidate_absent_p_max": VLM_ARTIFACT_KEY,
     "vlm.keyword_verification.p_min": VLM_ARTIFACT_KEY,
 }
 

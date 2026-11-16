@@ -33,6 +33,8 @@ from .pairs import (
     RoleIdentity,
     VlmRow,
     keyword_verdicts,
+    merge_runs,
+    modes_of_answers,
     router_pairs,
     truth_of,
     vlm_rows,
@@ -118,21 +120,53 @@ def _families(config: Any) -> dict[str, str]:
     return dict(families)
 
 
-def _vlm_calls(store: Any) -> list[dict[str, Any]]:
-    """Every row of the committed `vlm_calls` chunks (`vlm/0`, `vlm/1`, ... until a state is missing)."""
+def _vlm_calls(store: Any, run_id: str = "the profile's data root") -> list[dict[str, Any]]:
+    """Every row of the committed `vlm_calls` chunks of one collection run (`vlm/0`, `vlm/1`, ... until a state is missing).
+
+    Refused: no chunk; chunks of more than one stage hash (an earlier, longer run left its chunks behind a newer one, so
+    reading them all would pool two runs, T-VLMKINDS); a call id twice (the same cause with an equal stage hash)."""
     from curation.concepts.inputs import read_listed_table
     from curation.vlm.stage_tables import CALLS_FILE, STAGE
 
     rows: list[dict[str, Any]] = []
     index = 0
+    hashes: dict[str, int] = {}
     while (state := store.read_state(STAGE, shard_id_for("vlm", str(index)))) is not None:
+        hashes[state.stage_hash] = hashes.get(state.stage_hash, 0) + 1
         rows += read_listed_table(store, state, CALLS_FILE).to_pylist()
         index += 1
     if index == 0:
         raise FitInputError(
-            "stage S7 (vlm_calls): no committed chunk; run the collection (S7 with the collect-artifact calibration) first"
+            f"stage S7 (vlm_calls), run {run_id!r}: no committed chunk; run the collection (S7 with the collect-artifact "
+            "calibration) first"
+        )
+    if len(hashes) > 1:
+        raise FitInputError(
+            f"stage S7 (vlm_calls), run {run_id!r}: its {index} chunks hold {len(hashes)} stage hashes "
+            f"({', '.join(f'{h[:19]} x{n}' for h, n in sorted(hashes.items()))}); chunks of an earlier run were left behind "
+            "a newer one. Collect in a data root of its own, or run the collection to its end, and list each run in fit.vlm_runs"
+        )
+    call_ids = [r["call_id"] for r in rows]
+    if len(set(call_ids)) != len(call_ids):
+        raise FitInputError(
+            f"stage S7 (vlm_calls), run {run_id!r}: {len(call_ids) - len(set(call_ids))} call id(s) appear in more than one "
+            "chunk (chunks of two runs share this data root)"
         )
     return rows
+
+
+def _open_run_store(store: Any, config: Any, project_root: Path, data_root: str, run_id: str) -> Any:
+    """A store over another collection run's data root: the profile's storage settings with that root (the same containment
+    and backend rules apply). Only read from; the caller closes it."""
+    import dataclasses
+
+    from curation.storage import Storage, StorageError, StorageSettings
+
+    try:
+        settings = dataclasses.replace(StorageSettings.from_config(config), data_root=data_root)
+        return Storage.open(settings, project_root, run_id)
+    except (StorageError, OSError) as exc:
+        raise FitInputError(f"fit.vlm_runs: the data root {data_root!r} cannot be opened: {exc}") from exc
 
 
 def load_cal_inputs(
@@ -146,6 +180,8 @@ def load_cal_inputs(
     vlm: bool,
     keyword_labels: KeywordLabels | None = None,
     concept_labels: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
+    run_id: str
+    | None = None,  # the fit's run id: names the probe record of another data root in `fit.vlm_runs`
 ) -> CalData:
     loaded = _scenarios(store, scenario_ids)
     kinds = {sid: str(sc.scenario["kind"]) for sid, sc in loaded.items()}
@@ -293,8 +329,30 @@ def load_cal_inputs(
         keywords_of = {
             (sid, int(c["concept_ordinal"])): tuple(c["keywords"]) for sid in live for c in tables[sid][0]
         }
-        data.vlm, counts = vlm_rows(_vlm_calls(store), truth, keywords_of, data.roles)
-        info["calibration"]["vlm_rows"] = counts
+        per_run: list[tuple[str, list[VlmRow]]] = []
+        run_counts: dict[str, Any] = {}
+        for entry_id, entry_root in s.vlm_runs:
+            if entry_root is None:
+                calls = _vlm_calls(store, entry_id)
+            else:
+                if run_id is None:
+                    raise FitInputError(
+                        "fit.vlm_runs names another data root: load_cal_inputs needs the fit's run id"
+                    )
+                other = _open_run_store(store, config, project_root, entry_root, run_id)
+                try:
+                    calls = _vlm_calls(other, entry_id)
+                finally:
+                    other.close(run_id)
+            run_rows, run_counts[entry_id] = vlm_rows(
+                calls, truth, keywords_of, data.roles, s.vlm_kind_groups
+            )
+            per_run.append((entry_id, run_rows))
+        data.vlm, merged = merge_runs(per_run)
+        # the mode of an answer is the one it was scored in, not the profile's (a first-token role answered by the fallback)
+        data.roles, followed = modes_of_answers(data.roles, data.vlm)
+        info["calibration"]["vlm_rows"] = {**merged, "per_run_rows": run_counts}
+        info["calibration"]["vlm_mode_follows_answers"] = followed
         info["calibration"]["vlm_roles"] = {
             n: {
                 "prompt_id": r.prompt_id,

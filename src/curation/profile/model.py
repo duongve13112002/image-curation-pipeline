@@ -915,7 +915,25 @@ def build_profile_spec() -> Obj:
             budget_ledger=Str(kind="filename"),
             # T-012 piece 2 (S7 stage): requests per resumable shard of the priority-ordered queue, and the fitted
             # calibration file (`vlm_calibration.v0`), a plain name directly under the data root
-            stage=obj(chunk_requests=integer(min=1), calibration_artifact=Str(kind="filename")),
+            # T-VLMKINDS: `calibration_artifact` is the file S7 READS (a collection run's identity map, then the fitted map the
+            # fit's overlay points at; the fit never writes it, `fit.vlm_artifact` is its output). `calibration_kinds` maps each
+            # request kind to its calibration group (the key's `request_kind`; one name for two kinds pools them). `calibration_probes`
+            # are the extra keyword requests of a calibration collection (both fractions 0 = off, the production setting)
+            stage=obj(
+                chunk_requests=integer(min=1),
+                calibration_artifact=Str(kind="filename"),
+                calibration_kinds=obj(
+                    own=text(DES),
+                    candidate=text(DES),
+                    keyword=text(DES),
+                ),
+                calibration_probes=obj(
+                    seed=integer(min=0),
+                    other_keyword_fraction=fraction(),
+                    own_keyword_fraction=fraction(),
+                    other_keyword_source=enum("top_candidate", "seeded_concept"),
+                ),
+            ),
             roles=obj(
                 scorer=RoleSpec(),
                 keyword_scorer=RoleSpec(),
@@ -975,6 +993,10 @@ def build_profile_spec() -> Obj:
             # the first and `absent` at or below the second (R-006: fitted per mode and model, never 0.5)
             vlm_present_p_min=fraction(FG),
             vlm_absent_p_max=fraction(FG),
+            # T-VLMKINDS: the two cuts above are the OWN kind's (own requests have their own calibration); the candidate kind
+            # has its own pair, on its own map's scale. A sentinel leaves every candidate `UNCERTAIN` in S8 (review, R-001)
+            vlm_candidate_present_p_min=fraction(FG),
+            vlm_candidate_absent_p_max=fraction(FG),
             run=obj(workers=integer(min=1)),  # decode shards decided in parallel
         ),
         # T-022a: the `fit` mode (docs/execution.md); operating points other than the decision block's, the
@@ -1048,6 +1070,18 @@ def build_profile_spec() -> Obj:
             vlm_precision_min=obj(
                 present=fraction(ASK, lo_open=True),
                 keyword=fraction(ASK, lo_open=True),
+                candidate=fraction(
+                    ASK, lo_open=True
+                ),  # T-VLMKINDS: the candidate kind's own precision target
+            ),
+            # T-VLMKINDS: the fitted VLM calibration is written HERE (a plain file name under the data root), never to the
+            # collection file S7 reads (`vlm.stage.calibration_artifact`); the two must differ. `vlm_runs` are the collection
+            # runs the VLM fit reads: one entry per run, a distinct id and its data root (null = the profile's own); the labelled
+            # rows of all listed runs are pooled per request kind, a question held by two runs counting once
+            vlm_artifact=Str(kind="filename"),
+            vlm_runs=ListOf(
+                item=obj(id=text(), data_root=Str(kind="location_data", nullable=True)),
+                min_items=1,
             ),
             # T-022d: how the router fit treats the keyword rows of other concepts when agent keyword labels are joined
             # (`keep` them as construction negatives, or `drop` them)

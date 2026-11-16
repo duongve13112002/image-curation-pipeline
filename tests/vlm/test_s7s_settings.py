@@ -41,6 +41,25 @@ def test_s7s_the_ready_profile_loads_with_the_stage_values(root: Path) -> None:
         ("vlm.image_max_side", 1024, lambda s: s.vlm.image_max_side == 1024),
         ("vlm.image_max_side", 512, lambda s: s.vlm.image_max_side == 512),
         ("integrity.max_image_pixels", 333000, lambda s: s.vlm.max_image_pixels == 333000),
+        ("vlm.stage.calibration_kinds.own", "pooled", lambda s: s.group_of("own") == "pooled"),
+        ("vlm.stage.calibration_kinds.candidate", "c2", lambda s: s.group_of("candidate") == "c2"),
+        ("vlm.stage.calibration_kinds.keyword", "k2", lambda s: s.group_of("keyword") == "k2"),
+        ("vlm.stage.calibration_probes.seed", 7, lambda s: s.probes.seed == 7),
+        (
+            "vlm.stage.calibration_probes.other_keyword_fraction",
+            0.25,
+            lambda s: s.probes.other_keyword_fraction == 0.25 and s.probes.enabled,
+        ),
+        (
+            "vlm.stage.calibration_probes.own_keyword_fraction",
+            1,
+            lambda s: s.probes.own_keyword_fraction == 1 and s.probes.enabled,
+        ),
+        (
+            "vlm.stage.calibration_probes.other_keyword_source",
+            "seeded_concept",
+            lambda s: s.probes.other_keyword_source == "seeded_concept",
+        ),
         (
             "input.sources",
             [{"id": "z", "root": "elsewhere", "mode": "folder"}],
@@ -64,6 +83,13 @@ def test_s7s_a_non_default_value_reaches_the_settings(
         "vlm.keyword_verification.p_min",
         "router.keyword_auto_accept",
         "input.sources",
+        "vlm.stage.calibration_kinds.own",
+        "vlm.stage.calibration_kinds.candidate",
+        "vlm.stage.calibration_kinds.keyword",
+        "vlm.stage.calibration_probes.seed",
+        "vlm.stage.calibration_probes.other_keyword_fraction",
+        "vlm.stage.calibration_probes.own_keyword_fraction",
+        "vlm.stage.calibration_probes.other_keyword_source",
     ],
 )
 def test_s7s_a_missing_key_is_refused_with_its_name(root: Path, dotted: str) -> None:
@@ -83,6 +109,20 @@ def test_s7s_a_missing_key_is_refused_with_its_name(root: Path, dotted: str) -> 
 )
 def test_s7s_a_sentinel_is_refused(root: Path, dotted: str) -> None:
     cfg = s7s_config(root).set(dotted, Sentinel("fit_from_gt"))
+    with pytest.raises(VlmConfigError, match="sentinel"):
+        StageSettings.from_config(cfg, root)
+
+
+@pytest.mark.parametrize(
+    "dotted",
+    [
+        "vlm.stage.calibration_kinds.own",  # `design_required` in the main example: a profile must choose the groups
+        "vlm.stage.calibration_kinds.candidate",
+        "vlm.stage.calibration_kinds.keyword",
+    ],
+)
+def test_s7s_a_design_required_kind_group_is_refused(root: Path, dotted: str) -> None:
+    cfg = s7s_config(root).set(dotted, Sentinel("design_required"))
     with pytest.raises(VlmConfigError, match="sentinel"):
         StageSettings.from_config(cfg, root)
 
@@ -113,6 +153,15 @@ def test_s7s_an_unset_call_budget_refuses_the_stage(root: Path) -> None:
         ("integrity.max_image_pixels", True),
         ("input.sources", []),
         ("input.sources", [{"id": "a", "mode": "folder"}]),  # no root
+        ("vlm.stage.calibration_kinds.own", ""),
+        ("vlm.stage.calibration_kinds.candidate", 3),
+        ("vlm.stage.calibration_probes.seed", -1),
+        ("vlm.stage.calibration_probes.seed", 1.5),
+        ("vlm.stage.calibration_probes.other_keyword_fraction", 1.5),
+        ("vlm.stage.calibration_probes.other_keyword_fraction", -0.1),
+        ("vlm.stage.calibration_probes.own_keyword_fraction", float("nan")),
+        ("vlm.stage.calibration_probes.own_keyword_fraction", "0.1"),
+        ("vlm.stage.calibration_probes.other_keyword_source", "any_concept"),
     ],
 )
 def test_s7s_an_out_of_range_value_is_refused(root: Path, dotted: str, value: Any) -> None:

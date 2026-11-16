@@ -90,6 +90,9 @@ CALLS_SCHEMA = pa.schema(
         pa.field("warnings", pa.list_(S), nullable=False),
         pa.field("request_hash", S),
         pa.field("latency_ms", F),
+        # T-VLMKINDS: the answer store's key of this request (`ask_key_of`, the prompt text, the image and the role identity):
+        # what "the same question" means across collection runs (the fit's merge). Null only in a row that has no request.
+        pa.field("ask_key", S),
         pa.field("stage_hash", S, nullable=False),
     ]
 )
@@ -128,6 +131,7 @@ class CallRow:
     warnings: list[str] = field(default_factory=list)
     request_hash: str | None = None
     latency_ms: float | None = None
+    ask_key: str | None = None
 
 
 def calls_table(rows: Sequence[CallRow], stage_hash: str) -> pa.Table:

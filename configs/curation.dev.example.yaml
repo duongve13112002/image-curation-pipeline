@@ -169,6 +169,9 @@ vlm:
       logprobs: unsupported              # experiment (N128): gemini-3.1-flash-lite answered 400 "Logprobs is not enabled for this model" in T-ROW8B row8g-route-1 (one request); a first-token role goes straight to the structured answer, no call spent to find out
   image_max_side: 1024                  # decision 89: the dev machine currently sends images no larger than 1024 on the longest side
   max_calls_per_cluster: 1
+  # T-VLMKINDS (PM decision pending user review): one calibration group per request kind, so own, candidate and keyword
+  # requests each get their own map and cuts; the probes stay off (they belong to a calibration collection profile only)
+  stage: {calibration_kinds: {own: own, candidate: candidate, keyword: keyword}}
   budget_calls: {main: 200, cloud_claude: 5000, cloud_gemini: 5}   # decision 188: 5000 Claude calls in total (replaces decision 88's 2000); decision 88 keeps the Gemini total of 5
   roles:
     scorer:

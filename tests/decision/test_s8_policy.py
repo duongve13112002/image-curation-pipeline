@@ -48,6 +48,8 @@ def policy(**over: object) -> Policy:
         "signal_weights": {},
         "vlm_present_p_min": PRESENT_MIN,
         "vlm_absent_p_max": ABSENT_MAX,
+        "vlm_candidate_present_p_min": PRESENT_MIN,  # T-VLMKINDS: test-only, the same band as the own kind
+        "vlm_candidate_absent_p_max": ABSENT_MAX,
         "router_absent_p_max": ROUTER_ABSENT,
         "candidate_strong_p_min": ROUTER_PRESENT,
         "keyword_auto_accept": True,  # test-only: today's behaviour; the profile examples ship false
@@ -540,6 +542,52 @@ def test_the_strong_cut_is_the_candidate_cut_not_the_own_present_cut() -> None:
     assert decide(facts(route), policy(candidate_strong_p_min=0.7)).outcome == "keep"
     assert decide(facts(route), policy(candidate_strong_p_min=0.8)).outcome == "review"
     assert decide(facts(route), policy(candidate_strong_p_min=0.75)).outcome == "keep"  # at the cut counts
+
+
+def test_a_candidate_answer_follows_the_candidate_cuts_and_an_own_answer_the_own_cuts() -> None:
+    """T-VLMKINDS: the candidate kind's calibrated probability is read against its own pair, never the own kind's."""
+    route = _retag_route("topk", 0.75, ok(0.75))  # 0.75: between the own cuts (0.2, 0.8)
+    assert (
+        decide(facts(route), policy(vlm_candidate_present_p_min=0.7)).outcome == "keep"
+    )  # present for the candidate
+    assert (
+        decide(facts(route), policy(vlm_candidate_present_p_min=0.8)).outcome == "review"
+    )  # at the own cut: no
+    # the own cut moves nothing for a candidate answer
+    assert (
+        decide(facts(route), policy(vlm_present_p_min=0.9, vlm_candidate_present_p_min=0.7)).outcome == "keep"
+    )
+    assert (
+        decide(facts(route), policy(vlm_present_p_min=0.5, vlm_candidate_present_p_min=0.8)).outcome
+        == "review"
+    )
+
+
+def test_unfitted_candidate_cuts_leave_every_asked_candidate_uncertain_never_present_or_absent() -> None:
+    """Sentinel -> None -> UNCERTAIN (review), whatever the answer says; the own kind is untouched."""
+    unfitted = policy(vlm_candidate_present_p_min=None, vlm_candidate_absent_p_max=None)
+    for q in (0.0, 0.5, 1.0):
+        route = _retag_route("topk", 1.0, ok(q))
+        d = decide(facts(route), unfitted)
+        assert d.outcome == "review", q
+        assert d.outcome != "no_match" and d.reasons != ("RETAGGED",), q
+
+
+def test_a_confident_candidate_absent_needs_the_candidate_absent_cut() -> None:
+    """The candidate absent cut also unlocks `no_match`; a non-default value moves the verdict."""
+    r = route(
+        "absent",
+        candidates=(CandidateFact("a", 1, 0.7, "topk"),),
+        asked=frozenset({ask("candidate", DOG)}),
+        answers={
+            ask("candidate", DOG): ok(0.25)
+        },  # above the own absent cut 0.2, below the candidate cut 0.3
+    )
+    assert decide(facts(r), policy(vlm_candidate_absent_p_max=0.3)).outcome == "no_match"
+    unsure = decide(facts(r), policy(vlm_candidate_absent_p_max=0.2))
+    assert (unsure.outcome, unsure.reasons) == ("review", ("UNCERTAIN_CONCEPT",))
+    # the own absent cut does not stand in for it
+    assert decide(facts(r), policy(vlm_absent_p_max=0.4, vlm_candidate_absent_p_max=0.2)).outcome == "review"
 
 
 def test_an_unfitted_strong_cut_sends_every_candidate_that_needs_score_evidence_to_review() -> None:

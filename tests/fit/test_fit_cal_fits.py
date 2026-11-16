@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
-from cal_helpers import ROLES, cal_settings, cal_values, router_world, vlm_world
+from cal_helpers import GROUPS, ROLES, cal_settings, cal_values, router_world, vlm_world
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -30,9 +31,13 @@ from curation.fit.errors import FitConfigError, FitError, FitInputError
 from curation.fit.inputs import FitInputs
 from curation.fit.pairs import (
     ImageTruth,
+    RoleIdentity,
+    VlmRow,
     calibration_key_of,
     label_concept,
     label_keyword,
+    merge_runs,
+    modes_of_answers,
     router_pairs,
     truth_of,
     vlm_rows,
@@ -326,12 +331,15 @@ def test_the_vlm_fit_writes_one_entry_per_key_the_stage_reader_loads_and_the_lim
     results = by_name(fit_vlm(s, vlm_world(), ROLES, {}))
     assert list(results) == list(VLM_NAMES)
     cal = results["vlm.calibration"]
-    assert cal.status == FITTED and cal.values == {"vlm.stage.calibration_artifact": "vlm_cal.json"}
-    entries = cal.artifacts["vlm_cal.json"]["entries"]
+    # the fit writes to fit.vlm_artifact, never over the collection file the profile's S7 reads (T-VLMKINDS)
+    assert cal.status == FITTED and cal.values == {"vlm.stage.calibration_artifact": "vlm_fitted.json"}
+    entries = cal.artifacts["vlm_fitted.json"]["entries"]
     assert (
-        len(entries) == 2
+        len(entries) == 3  # one entry per request kind
+        and {e["key"]["request_kind"] for e in entries} == {"own", "candidate", "keyword"}
         and {e["key"]["prompt_id"] for e in entries} == {"p-scorer", "p-keyword"}
         and {e["key"]["scoring_mode"] for e in entries} == {"score_first_token"}
+        and cal.counts["kinds_without_entry"] == {}
     )
     keyword, present, absent = results["vlm.keyword"], results["vlm.present"], results["vlm.absent"]
     assert keyword.values["vlm.keyword_verification.form"] == "per_keyword_calls" and any(
@@ -339,11 +347,19 @@ def test_the_vlm_fit_writes_one_entry_per_key_the_stage_reader_loads_and_the_lim
     )
     assert present.status == FITTED and absent.status == FITTED
     assert absent.values["decision.vlm_absent_p_max"] < present.values["decision.vlm_present_p_min"]
+    cand_present, cand_absent = results["vlm.candidate_present"], results["vlm.candidate_absent"]
+    assert cand_present.status == FITTED and cand_absent.status == FITTED
+    assert set(cand_present.values) == {"decision.vlm_candidate_present_p_min"}
+    assert (
+        cand_absent.values["decision.vlm_candidate_absent_p_max"]
+        < cand_present.values["decision.vlm_candidate_present_p_min"]
+    )
+    assert {r["kind"] for r in cal.tables["vlm_kind_balance"]} == {"own", "candidate", "keyword"}
     store = fit_open_store(project)
     try:
         write_artifacts(store, list(results.values()), s, "run-8", "evidence/fit/run-8/fit_evidence.md")
-        loaded = load_calibration(store, "vlm_cal.json")
-        key = calibration_key_of(ROLES["scorer"], "score_first_token", "openai_compatible", "model-a")
+        loaded = load_calibration(store, "vlm_fitted.json")
+        key = calibration_key_of(ROLES["scorer"], "score_first_token", "openai_compatible", "model-a", "own")
         high, low = loaded.calibrate(key, 0.9), loaded.calibrate(key, 0.1)
         assert not loaded.collect and loaded.fit_id == "run-8"
         assert high is not None and low is not None and high > low
@@ -357,12 +373,63 @@ def test_the_vlm_fit_writes_one_entry_per_key_the_stage_reader_loads_and_the_lim
 def test_two_answer_modes_are_two_keys_and_a_thin_mode_gets_no_entry() -> None:
     rows = vlm_world() + vlm_world(seed=4, mode="structured_answer", per_class=3)
     cal = by_name(fit_vlm(cal_settings(router=False), rows, ROLES, {}))["vlm.calibration"]
-    modes = {e["key"]["scoring_mode"] for e in cal.artifacts["vlm_cal.json"]["entries"]}
+    modes = {e["key"]["scoring_mode"] for e in cal.artifacts["vlm_fitted.json"]["entries"]}
     assert (
         modes == {"score_first_token"}
-        and len(cal.counts["left_out"]) == 2
+        and len(cal.counts["left_out"]) == 3  # one thin key per request kind
         and "minimum" in cal.counts["left_out"][0]
     )
+
+
+def _entry_of(cal: Any, kind: str) -> dict[str, Any]:
+    (found,) = [e for e in cal.artifacts["vlm_fitted.json"]["entries"] if e["key"]["request_kind"] == kind]
+    return found  # type: ignore[no-any-return]
+
+
+def test_no_kind_degrades_another_a_kinds_map_and_cuts_ignore_the_other_kinds_rows() -> None:
+    """The point of T-VLMKINDS: moving, thinning or dropping one kind's rows changes nothing of another kind's map or cuts."""
+    s = cal_settings(router=False)
+    base = by_name(fit_vlm(s, vlm_world(), ROLES, {}))
+    moved = by_name(fit_vlm(s, vlm_world(shift={"candidate": -0.3}), ROLES, {}))  # candidate answers drift
+    dropped = by_name(fit_vlm(s, vlm_world(kinds=("own", "keyword")), ROLES, {}))  # no candidate rows at all
+    for other in (moved, dropped):
+        for kind in ("own", "keyword"):
+            assert _entry_of(other["vlm.calibration"], kind) == _entry_of(base["vlm.calibration"], kind), kind
+        assert other["vlm.present"].values == base["vlm.present"].values
+        assert other["vlm.absent"].values == base["vlm.absent"].values
+        assert other["vlm.keyword"].values == base["vlm.keyword"].values
+    # and the moved kind's own map did change, so the test can fail
+    assert _entry_of(moved["vlm.calibration"], "candidate") != _entry_of(base["vlm.calibration"], "candidate")
+
+
+def test_a_kind_without_enough_rows_is_named_and_the_others_are_still_fitted() -> None:
+    """Per-kind refusal: the artifact lists the kind that blocks S7's start, the other kinds keep their entries and cuts."""
+    rows = [r for r in vlm_world() if r.kind != "candidate"] + [
+        r for r in vlm_world(per_class=2) if r.kind == "candidate"
+    ]
+    res = by_name(fit_vlm(cal_settings(router=False), rows, ROLES, {}))
+    cal = res["vlm.calibration"]
+    assert set(cal.counts["kinds_without_entry"]) == {"candidate"}
+    assert "request kind(s) candidate have no entry" in cal.reason
+    assert {e["key"]["request_kind"] for e in cal.artifacts["vlm_fitted.json"]["entries"]} == {
+        "own",
+        "keyword",
+    }
+    assert res["vlm.present"].status == FITTED and res["vlm.keyword"].status == FITTED
+    assert res["vlm.candidate_present"].status == NOT_RUN and res["vlm.candidate_absent"].status == NOT_RUN
+    assert "candidate" in res["vlm.candidate_present"].reason  # the refusal names the kind
+
+
+def test_two_kinds_named_one_group_pool_their_rows_on_purpose() -> None:
+    pooled = {"own": "scorer", "candidate": "scorer", "keyword": "keyword"}
+    s = cal_settings(router=False, **{"vlm.stage.calibration_kinds": pooled})
+    res = by_name(fit_vlm(s, vlm_world(groups=pooled), ROLES, {}))
+    entries = res["vlm.calibration"].artifacts["vlm_fitted.json"]["entries"]
+    assert sorted(e["key"]["request_kind"] for e in entries) == [
+        "keyword",
+        "scorer",
+    ]  # one map for both kinds
+    assert res["vlm.present"].status == FITTED and res["vlm.candidate_present"].status == FITTED
 
 
 def test_a_vlm_world_with_no_usable_key_is_not_run_with_the_reasons() -> None:
@@ -393,6 +460,8 @@ def test_vlm_rows_refuse_a_calibrated_run_and_another_prompt_and_count_the_unlab
             "request_kind": "own",
             "concept_source_id": "s",
             "concept_ordinal": 0,
+            "concept_folder": "dogs",
+            "relative_path": "dogs/a.png",
             "keyword_index": None,
             "prompt_id": "p-scorer",
             "scoring_mode": "score_first_token",
@@ -400,21 +469,276 @@ def test_vlm_rows_refuse_a_calibrated_run_and_another_prompt_and_count_the_unlab
             "model_id": "m",
             "raw_p_present": 0.7,
             "p_present": None,
+            "ask_key": "ak-0",
             **over,
         }
 
     rows, counts = vlm_rows(
-        [call(), call(concept_ordinal=1), call(content_id="zz"), call(raw_p_present=None)], truth, kw, ROLES
+        [call(), call(concept_ordinal=1), call(content_id="zz"), call(raw_p_present=None)],
+        truth,
+        kw,
+        ROLES,
+        GROUPS,
     )
     assert (
         [(r.label, r.raw) for r in rows] == [(True, 0.7), (False, 0.7)]
         and counts["without_label"] == 1
         and counts["no_raw_probability"] == 1
     )
+    assert [r.key[-1] for r in rows] == ["own", "own"] and [r.population for r in rows] == [
+        "gold",
+        "construction",
+    ]
     with pytest.raises(FitInputError, match="not from a collection run"):
-        vlm_rows([call(p_present=0.4)], truth, kw, ROLES)
+        vlm_rows([call(p_present=0.4)], truth, kw, ROLES, GROUPS)
     with pytest.raises(FitInputError, match="another prompt"):
-        vlm_rows([call(prompt_id="other")], truth, kw, ROLES)
+        vlm_rows([call(prompt_id="other")], truth, kw, ROLES, GROUPS)
+
+
+def test_the_request_kind_group_is_the_last_key_field_and_follows_the_profile() -> None:
+    truth = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}}
+    kw = {("s", 0): ("dog",), ("s", 1): ("cat",)}
+    base = {
+        "call_id": "k1",
+        "source_id": "s",
+        "content_id": "c1",
+        "concept_source_id": "s",
+        "concept_ordinal": 0,
+        "prompt_id": "p-scorer",
+        "scoring_mode": "score_first_token",
+        "provider": "prov",
+        "model_id": "m",
+        "raw_p_present": 0.7,
+        "p_present": None,
+        "relative_path": "a/b.png",
+        "concept_folder": "dogs",
+        "ask_key": "ak-0",
+    }
+    own = {**base, "request_kind": "own", "keyword_index": None}
+    cand = {**base, "request_kind": "candidate", "concept_ordinal": 1, "keyword_index": None}
+    rows, _ = vlm_rows([own, cand], truth, kw, ROLES, {"own": "g1", "candidate": "g2", "keyword": "g3"})
+    assert [(r.kind, r.key[-1]) for r in rows] == [("own", "g1"), ("candidate", "g2")]
+    rows, _ = vlm_rows([own, cand], truth, kw, ROLES, {"own": "one", "candidate": "one", "keyword": "g3"})
+    assert {r.key for r in rows} == {rows[0].key}  # one group name: one key, kinds pooled on purpose
+
+
+def _kcall(kind: str, content: str, **over: Any) -> dict[str, Any]:
+    return {
+        "call_id": f"{kind}-{content}",
+        "source_id": "s",
+        "content_id": content,
+        "request_kind": kind,
+        "concept_source_id": "s",
+        "concept_ordinal": 0,
+        "concept_folder": "dogs",
+        "keyword_index": None,
+        "prompt_id": "p-keyword" if kind == "keyword" else "p-scorer",
+        "scoring_mode": "score_first_token",
+        "provider": "prov",
+        "model_id": "m",
+        "raw_p_present": 0.1,
+        "p_present": None,
+        "relative_path": f"dogs/{content}.png",
+        # what S7 stores: the answer store's key, one per question (never the path: a copy of an image asks the same question)
+        "ask_key": f"ak:{kind}:{content}:{over.get('concept_ordinal', 0)}:{over.get('keyword_index')}",
+        **over,
+    }
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["c1", "c2", "c3"]),
+            st.sampled_from(["own", "candidate", "keyword"]),
+            st.booleans(),
+        ),
+        max_size=12,
+    )
+)
+def test_property_merging_runs_is_idempotent_and_keeps_one_row_per_question(
+    spec: list[tuple[str, str, bool]],
+) -> None:
+    rows = {
+        (c, k): VlmRow("s", c, "dev", "scorer", k, ("m",) * 8, 0.5, label, words=("w",), ask_key=f"{c}|{k}")
+        for c, k, label in spec  # one label per question: two labels for one question are a refusal, tested apart
+    }
+    run = list(rows.values())
+    merged, _ = merge_runs([("a", run), ("b", run), ("c", list(reversed(run)))])
+    assert sorted((r.content_id, r.kind) for r in merged) == sorted(rows)
+
+
+def test_an_own_request_for_a_wrong_folder_image_is_a_pessimistic_negative_counted_apart() -> None:
+    # the image sits in folder "dogs" (own concept: dogs) but its key names another folder: not judgeable as present, so the
+    # fit labels it absent under population `own_wrong_folder` (T-VLMKINDS decision 251/259), never mixed with gold absent
+    wrong = ImageTruth(
+        "dev",
+        "dogs",
+        frozenset({"cat"}),
+        frozenset({"dog"}),
+    )
+    truth = {"s": {"c1": wrong}}
+    kw = {("s", 0): ("dog",)}
+    rows, counts = vlm_rows([_kcall("own", "c1")], truth, kw, ROLES, GROUPS)
+    assert [(r.label, r.population) for r in rows] == [(False, "own_wrong_folder")]
+    assert counts["own_absent_own_wrong_folder"] == 1
+    # a candidate request on the same pair is not an own request: it stays dropped (unknown), never relabelled
+    rows, counts = vlm_rows([_kcall("candidate", "c1")], truth, kw, ROLES, GROUPS)
+    assert rows == [] and counts["unknown_or_partial"] == 1
+
+
+def test_a_keyword_the_key_does_not_know_for_the_own_folder_is_a_pessimistic_negative() -> None:
+    truth = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"cat"}), frozenset({"dog"}))}}
+    kw = {("s", 0): ("dog", "cat")}
+    rows, _ = vlm_rows(
+        [_kcall("keyword", "c1", keyword_index=0), _kcall("keyword", "c1", keyword_index=1, call_id="x")],
+        truth,
+        kw,
+        ROLES,
+        GROUPS,
+    )
+    assert [(r.keyword, r.label, r.population) for r in rows] == [
+        ("dog", False, "own_wrong_folder"),
+        ("cat", True, "gold"),
+    ]
+
+
+def test_a_gold_image_copied_into_two_scenarios_counts_once_and_runs_agree_or_are_refused() -> None:
+    """PM answer 6: row identity = the ask_key (the question asked); the occurrence is not part of it."""
+    truth = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}}
+    kw = {("s", 0): ("dog",)}
+    here, _ = vlm_rows([_kcall("own", "c1", relative_path="dogs/a.png")], truth, kw, ROLES, GROUPS)
+    copy, _ = vlm_rows(
+        [_kcall("own", "c1", relative_path="copy/a.png")], truth, kw, ROLES, GROUPS
+    )  # same content
+    other, _ = vlm_rows(
+        [_kcall("own", "c2", relative_path="dogs/b.png")], {"s": {"c2": truth["s"]["c1"]}}, kw, ROLES, GROUPS
+    )
+    merged, stats = merge_runs([("main", here + other), ("extra", copy + other)])
+    assert [r.content_id for r in merged] == ["c1", "c2"]
+    assert stats["runs"]["extra"] == {"rows": 2, "kept": 0, "duplicate_of_an_earlier_run": 2}
+    # inside one run a copy counts once too
+    assert len(merge_runs([("main", here + copy)])[0]) == 1
+    # the same question with another kind, keyword or key is another row
+    cand, _ = vlm_rows([_kcall("candidate", "c1")], truth, kw, ROLES, GROUPS)
+    assert len(merge_runs([("main", here), ("extra", cand)])[0]) == 2
+    # two keywords of one concept asked about one image are two rows (same content, kind, words and key; the keyword differs)
+    two = {("s", 0): ("dog", "cat")}
+    kt = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"dog", "cat"}), frozenset())}}
+    k0, _ = vlm_rows([_kcall("keyword", "c1", keyword_index=0)], kt, two, ROLES, GROUPS)
+    k1, _ = vlm_rows([_kcall("keyword", "c1", keyword_index=1, call_id="x")], kt, two, ROLES, GROUPS)
+    assert [r.keyword for r in merge_runs([("main", k0), ("extra", k1)])[0]] == ["dog", "cat"]
+    # two runs that disagree about one question are refused, never guessed
+    changed, _ = vlm_rows([_kcall("own", "c1", raw_p_present=0.9)], truth, kw, ROLES, GROUPS)
+    with pytest.raises(FitInputError, match="different answers, labels or splits"):
+        merge_runs([("main", here), ("extra", changed)])
+
+
+def _two_runs(**second: Any) -> tuple[list[VlmRow], list[VlmRow]]:
+    """One own question about one gold image, read from two runs (the second run's call may differ in `second`)."""
+    truth = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}}
+    kw = {("s", 0): ("dog",)}
+    first, _ = vlm_rows([_kcall("own", "c1")], truth, kw, ROLES, GROUPS)
+    other, _ = vlm_rows([_kcall("own", "c1", **second)], truth, kw, ROLES, GROUPS)
+    return first, other
+
+
+def test_two_prompts_for_one_image_and_keywords_are_two_questions_not_a_refusal() -> None:
+    """F1 (Opus review): the prompt also holds the concept's description and its sibling keywords, so two runs that agree on
+    the image, the words and the keyword but not on those ask two paid questions (two ask_keys, two raw answers). They are
+    two rows, never one question and never a disagreement."""
+    first, other = _two_runs(ask_key="ak:own:c1:0:other-description", raw_p_present=0.35)
+    assert (first[0].words, first[0].keyword, first[0].key) == (
+        other[0].words,
+        other[0].keyword,
+        other[0].key,
+    )
+    merged, stats = merge_runs([("main", first), ("extra", other)])
+    assert [r.raw for r in merged] == [0.1, 0.35]
+    assert stats["runs"]["extra"] == {"rows": 1, "kept": 1, "duplicate_of_an_earlier_run": 0}
+    # the same ask_key (the same question) counts once, whatever the occurrence
+    first, same = _two_runs(relative_path="copy/a.png")
+    assert len(merge_runs([("main", first), ("extra", same)])[0]) == 1
+
+
+@pytest.mark.parametrize("what", ["split", "label", "raw"])
+def test_one_ask_key_with_another_split_label_or_raw_answer_is_refused(what: str) -> None:
+    """F3: the leak guard. A copy of an image inherits its original's split (`ground_truth/split.py`), so one question
+    that two runs put on both sides of the split, give two labels or two answers would leak or contradict: refused."""
+    dog = ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())
+    kw = {("s", 0): ("dog",)}
+    first, _ = vlm_rows([_kcall("own", "c1")], {"s": {"c1": dog}}, kw, ROLES, GROUPS)
+    changed_truth = {
+        "split": ImageTruth("test", "dogs", frozenset({"dog"}), frozenset()),
+        "label": ImageTruth("dev", "dogs", frozenset({"cat"}), frozenset()),
+        "raw": dog,
+    }[what]
+    raw = 0.9 if what == "raw" else 0.1  # `_kcall`'s own answer: only one thing differs
+    other, _ = vlm_rows(
+        [_kcall("own", "c1", raw_p_present=raw)], {"s": {"c1": changed_truth}}, kw, ROLES, GROUPS
+    )
+    assert (other[0].split, other[0].label, other[0].raw) != (first[0].split, first[0].label, first[0].raw)
+    assert other[0].ask_key == first[0].ask_key
+    with pytest.raises(FitInputError, match="different answers, labels or splits"):
+        merge_runs([("main", first), ("extra", other)])
+
+
+def test_a_row_without_an_ask_key_is_refused_by_the_reader_and_the_merge() -> None:
+    truth = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}}
+    kw = {("s", 0): ("dog",)}
+    call = _kcall("own", "c1")
+    for broken in ({**call, "ask_key": None}, {k: v for k, v in call.items() if k != "ask_key"}):
+        with pytest.raises(FitInputError, match="no ask_key.*vlm_stage.v5"):
+            vlm_rows([broken], truth, kw, ROLES, GROUPS)
+    rows, _ = vlm_rows([call], truth, kw, ROLES, GROUPS)
+    with pytest.raises(FitInputError, match="no ask_key"):
+        merge_runs([("main", [replace(rows[0], ask_key="")])])
+
+
+def _structured_roles() -> tuple[dict[str, RoleIdentity], list[VlmRow]]:
+    return dict(ROLES), vlm_world(mode="structured_answer")
+
+
+def test_the_mode_of_an_answer_is_the_stored_one_not_the_profiles() -> None:
+    """Scoring-mode note: a first-token role answered by the client's fallback stores `structured_answer`; the fit follows
+    the rows (and says so), keeps the configured mode when the rows hold it, and refuses several modes that are not it."""
+    roles, rows = _structured_roles()
+    assert {r.mode for r in roles.values()} == {"score_first_token"}
+    followed, notes = modes_of_answers(roles, rows)
+    assert {r.mode for r in followed.values()} == {"structured_answer"}
+    assert notes == {n: {"configured": "score_first_token", "stored": "structured_answer"} for n in ROLES}
+    assert all(followed[n].prompt_id == roles[n].prompt_id for n in roles)  # only the mode moves
+    unchanged, none = modes_of_answers(roles, vlm_world(mode="score_first_token"))
+    assert unchanged == roles and none == {}
+    mixed = vlm_world(mode="score_first_token") + vlm_world(mode="structured_answer")
+    assert modes_of_answers(roles, mixed)[1] == {}  # the configured mode is among them: nothing changes
+    only_other = [replace(r, key=("another_mode", *r.key[1:])) for r in mixed[: len(mixed) // 2]] + [
+        r for r in vlm_world(mode="structured_answer")
+    ]
+    with pytest.raises(FitInputError, match="scored in 2 modes.*another_mode.*structured_answer"):
+        modes_of_answers(roles, only_other)
+
+
+def test_a_fit_on_answers_scored_in_another_mode_than_the_profiles_gets_its_limits_and_states_the_consequence() -> (
+    None
+):
+    roles, rows = _structured_roles()
+    assert (
+        "configured mode"
+        in by_name(fit_vlm(cal_settings(router=False), rows, roles, {}))["vlm.present"].reason
+    )
+    followed, notes = modes_of_answers(roles, rows)
+    res = by_name(
+        fit_vlm(
+            cal_settings(router=False), rows, followed, {"calibration": {"vlm_mode_follows_answers": notes}}
+        )
+    )
+    assert res["vlm.present"].status == FITTED
+    assert "stored structured_answer, configured score_first_token" in res["vlm.calibration"].reason
+    # S7's start check follows the mode the role's backend answers in (F4), so the fit no longer says it refuses to start
+    assert (
+        "S7 starts on this file when the role's backend answers in that mode" in res["vlm.calibration"].reason
+    )
+    assert "S7 refuses to start on this file until" not in res["vlm.calibration"].reason
 
 
 # ---- the run: resume, revisions, artifacts that never outlive a failed run ----------------------------------------------
@@ -464,21 +788,25 @@ def test_an_artifact_is_put_back_when_the_run_fails_after_writing_it(project: Pa
     try:
         results = fit_vlm(s, vlm_world(), ROLES, {})
         old = collect_document(
-            [calibration_key_of(ROLES["scorer"], "score_first_token", "openai_compatible", "model-a")]
+            [
+                calibration_key_of(
+                    ROLES["scorer"], "score_first_token", "openai_compatible", "model-a", "own"
+                ),
+            ]
         )
         from curation.router.artifact import canonical
         from curation.storage.base import write_bytes
 
-        write_bytes(store.backend, "vlm_cal.json", canonical(old))
+        write_bytes(store.backend, "vlm_fitted.json", canonical(old))
         written = write_artifacts(store, results, s, "run-9", "ev.md")
-        assert not load_calibration(store, "vlm_cal.json").collect
+        assert not load_calibration(store, "vlm_fitted.json").collect
         written.undo()
-        assert load_calibration(store, "vlm_cal.json").collect  # the previous bytes are back
-        store.backend.delete("vlm_cal.json")
+        assert load_calibration(store, "vlm_fitted.json").collect  # the previous bytes are back
+        store.backend.delete("vlm_fitted.json")
         fresh = write_artifacts(store, results, s, "run-9", "ev.md")
         fresh.undo()
         with pytest.raises(ObjectNotFound):
-            store.backend.read("vlm_cal.json")  # a file that did not exist before the run is gone again
+            store.backend.read("vlm_fitted.json")  # a file that did not exist before the run is gone again
     finally:
         store.close("run-1")
 
@@ -488,17 +816,17 @@ def test_a_bad_artifact_is_refused_by_the_reader_before_anything_is_written(proj
     s = cal_settings(router=False)
     try:
         good = fit_vlm(s, vlm_world(), ROLES, {})
-        doc = good[0].artifacts["vlm_cal.json"]
+        doc = good[0].artifacts["vlm_fitted.json"]
         broken = type(good[0])(
             **{
                 **good[0].__dict__,
-                "artifacts": {"vlm_cal.json": {**doc, "entries": [doc["entries"][0], doc["entries"][0]]}},
+                "artifacts": {"vlm_fitted.json": {**doc, "entries": [doc["entries"][0], doc["entries"][0]]}},
             }
         )
         with pytest.raises(Exception, match="repeats the key"):
             write_artifacts(store, [broken], s, "run-9", "ev.md")
         with pytest.raises(ObjectNotFound):
-            store.backend.read("vlm_cal.json")
+            store.backend.read("vlm_fitted.json")
     finally:
         store.close("run-1")
 
@@ -518,12 +846,66 @@ def test_a_bad_artifact_is_refused_by_the_reader_before_anything_is_written(proj
         ("router.calibrator.artifact", "a/b.json"),
         ("router.calibrator.features", ["z", "z"]),
         ("fit.vlm_precision_min.present", 0),
+        ("fit.vlm_precision_min.candidate", 0),
+        ("fit.vlm_precision_min.candidate", "ask_user"),
         ("vlm.stage.calibration_artifact", ".."),
+        ("fit.vlm_artifact", "a/b.json"),
+        (
+            "fit.vlm_artifact",
+            "vlm_cal.json",
+        ),  # equals vlm.stage.calibration_artifact: would overwrite the collection file
+        ("vlm.stage.calibration_kinds", {"own": "o", "candidate": "", "keyword": "k"}),
+        ("vlm.stage.calibration_kinds", {"own": "o", "candidate": 3, "keyword": "k"}),
+        ("fit.vlm_runs", []),
+        ("fit.vlm_runs", [{"id": "a", "data_root": None}, {"id": "a", "data_root": "x"}]),  # ids not distinct
+        (
+            "fit.vlm_runs",
+            [{"id": "a", "data_root": "x"}, {"id": "b", "data_root": "x"}],
+        ),  # one root read twice
+        ("fit.vlm_runs", [{"id": "a", "data_root": None, "extra": 1}]),
+        ("fit.vlm_runs", [{"id": " ", "data_root": None}]),
+        ("fit.vlm_runs", [{"id": "a", "data_root": ""}]),
     ],
 )
 def test_a_bad_calibration_setting_is_refused_with_its_key(dotted: str, value: Any) -> None:
     with pytest.raises(FitConfigError, match=dotted.split(".")[-1]):
         CalSettings.from_values(cal_values(**{dotted: value}), router=True, vlm=True)
+
+
+def test_a_non_default_vlm_kind_run_and_artifact_setting_is_taken() -> None:
+    s = cal_settings(
+        **{
+            "fit.vlm_artifact": "other_fit.json",
+            "vlm.stage.calibration_kinds": {"own": "a", "candidate": "a", "keyword": "b"},
+            "fit.vlm_runs": [{"id": "r1", "data_root": None}, {"id": "r2", "data_root": "data/other"}],
+            "fit.vlm_precision_min.candidate": 0.75,
+        }
+    )
+    assert s.vlm_artifact == "other_fit.json" and s.vlm_collection_artifact == "vlm_cal.json"
+    assert s.vlm_kind_groups == {"own": "a", "candidate": "a", "keyword": "b"}
+    assert s.vlm_runs == (("r1", None), ("r2", "data/other")) and s.vlm_precision_candidate == 0.75
+
+
+@given(
+    st.lists(
+        st.tuples(st.text(min_size=1, max_size=4), st.one_of(st.none(), st.text(min_size=1, max_size=4))),
+        min_size=1,
+        max_size=5,
+    )
+)
+def test_property_fit_vlm_runs_accepts_exactly_distinct_ids_and_distinct_roots(
+    entries: list[tuple[str, str | None]],
+) -> None:
+    runs = [{"id": i, "data_root": r} for i, r in entries]
+    blank = any(not i.strip() or (r is not None and not r.strip()) for i, r in entries)
+    ids, roots = [i for i, _ in entries], [r for _, r in entries]
+    distinct = len(set(ids)) == len(ids) and len(set(roots)) == len(roots)
+    try:
+        s = CalSettings.from_values(cal_values(**{"fit.vlm_runs": runs}), router=False, vlm=True)
+    except FitConfigError:
+        assert blank or not distinct
+        return
+    assert not blank and distinct and s.vlm_runs == tuple(entries)
 
 
 def test_the_router_and_vlm_targets_are_read_only_by_the_fit_that_needs_them() -> None:

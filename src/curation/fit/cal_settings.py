@@ -16,7 +16,7 @@ from typing import Any
 from curation.profile.sentinels import Sentinel
 
 from .intervals import METHODS
-from .pairs import CROSS_RULES
+from .pairs import CROSS_RULES, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN
 from .settings import CONFIRM_RULES, _block, _get, _int, _number, _text_in
 
 NULLABLE = (
@@ -54,6 +54,13 @@ class CalSettings:
     candidate_recall_target: float | None
     vlm_precision_present: float | None  # fit.vlm_precision_min.present; read only for the VLM fit
     vlm_precision_keyword: float | None
+    # T-VLMKINDS (read only for the VLM fit): the candidate kind's precision target, the calibration group of each request
+    # kind (`vlm.stage.calibration_kinds`), the collection runs the fit reads (`fit.vlm_runs`: id, data root or None for the
+    # profile's own) and the profile's collection artifact name (`vlm.stage.calibration_artifact`, never the fit's output)
+    vlm_precision_candidate: float | None
+    vlm_kind_groups: Mapping[str, str]
+    vlm_runs: tuple[tuple[str, str | None], ...]
+    vlm_collection_artifact: str | None
     # T-ABSPOP fix round 1: the band keys the profile already holds (an earlier fit's overlay), read only for the router fit.
     # They are never fitted values of this run: they bound this run's other band cut so the merged profile keeps
     # `router.absent_p_max < router.present_p_min` (profile rule `router_bands`). None: not held (a `fit_from_*` sentinel or no
@@ -104,6 +111,16 @@ class CalSettings:
             return _number(block, path, key, lambda v: 0 < v <= 1, "a number in (0, 1]")
 
         vp = _block(fit, "fit", "vlm_precision_min") if vlm else {}
+        vlm_artifact = _plain_name(fit, "fit", "vlm_artifact") if vlm else ""
+        collection_artifact = _plain_name(stage, "vlm.stage", "calibration_artifact") if vlm else None
+        if vlm and vlm_artifact == collection_artifact:
+            from .settings import _bad
+
+            raise _bad(
+                "fit.vlm_artifact",
+                f"{vlm_artifact!r} is the profile's vlm.stage.calibration_artifact: the fit would overwrite the collection "
+                "file S7 reads (the identity map of the collection run); name another file for the fitted map",
+            )
         held_rtr = rtr if held is None else {} if isinstance(held, str) else _block(held, "", "router")
         held_present, present_problem = _held_cut(held_rtr, "present_p_min") if router else (None, None)
         held_absent, absent_problem = _held_cut(held_rtr, "absent_p_max") if router else (None, None)
@@ -139,11 +156,15 @@ class CalSettings:
             if router
             else None,
             router_artifact=_plain_name(calibrator, "router.calibrator", "artifact"),
-            vlm_artifact=_plain_name(stage, "vlm.stage", "calibration_artifact"),
+            vlm_artifact=vlm_artifact,
             precision_target=fraction(rtr, "router", "precision_target") if router else None,
             candidate_recall_target=fraction(rtr, "router", "candidate_recall_target") if router else None,
             vlm_precision_present=fraction(vp, "fit.vlm_precision_min", "present") if vlm else None,
             vlm_precision_keyword=fraction(vp, "fit.vlm_precision_min", "keyword") if vlm else None,
+            vlm_precision_candidate=fraction(vp, "fit.vlm_precision_min", "candidate") if vlm else None,
+            vlm_kind_groups=_kind_groups(stage) if vlm else {},
+            vlm_runs=_vlm_runs(fit) if vlm else (),
+            vlm_collection_artifact=collection_artifact,
         )
 
     @classmethod
@@ -185,6 +206,51 @@ def _held_cut(router: Mapping[str, Any], key: str) -> tuple[float | None, str | 
     if isinstance(raw, bool) or not isinstance(raw, int | float) or not 0 < raw <= 1:
         return None, f"router.{key} is held as {raw!r}, which is not a number in (0, 1]"
     return float(raw), None
+
+
+def _kind_groups(stage: Mapping[str, Any]) -> dict[str, str]:
+    from .settings import _bad
+
+    block = _block(stage, "vlm.stage", "calibration_kinds")
+    out: dict[str, str] = {}
+    for kind in (KIND_OWN, KIND_CANDIDATE, KIND_KEYWORD):
+        value = _get(block, "vlm.stage.calibration_kinds", kind)
+        if not isinstance(value, str) or not value.strip():
+            raise _bad(
+                f"vlm.stage.calibration_kinds.{kind}", f"must be a non-empty group name, got {value!r}"
+            )
+        out[kind] = value
+    return out
+
+
+def _vlm_runs(fit: Mapping[str, Any]) -> tuple[tuple[str, str | None], ...]:
+    """`fit.vlm_runs`: the collection runs the VLM fit reads, one entry per run: a distinct id and a data root (None: the
+    profile's own). Two entries may not name one data root (the same chunks would be read twice)."""
+    from .settings import _bad
+
+    raw = _get(fit, "fit", "vlm_runs")
+    if not isinstance(raw, list | tuple) or not raw:
+        raise _bad("fit.vlm_runs", "must be a non-empty list of {id, data_root} entries")
+    out: list[tuple[str, str | None]] = []
+    for i, item in enumerate(raw):
+        where = f"fit.vlm_runs[{i}]"
+        if not isinstance(item, Mapping) or set(item) != {"id", "data_root"}:
+            raise _bad(where, f"must hold exactly id and data_root, got {item!r}")
+        run_id, root = item["id"], item["data_root"]
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise _bad(f"{where}.id", f"must be a non-empty text, got {run_id!r}")
+        if root is not None and (not isinstance(root, str) or not root.strip()):
+            raise _bad(
+                f"{where}.data_root",
+                f"must be null (the profile's data root) or a non-empty location, got {root!r}",
+            )
+        out.append((run_id, root))
+    if len({r for r, _ in out}) != len(out):
+        raise _bad("fit.vlm_runs", f"run ids must be distinct, got {[r for r, _ in out]!r}")
+    roots = [r for _, r in out]
+    if len(set(roots)) != len(roots):
+        raise _bad("fit.vlm_runs", "two entries name one data root: the same chunks would be read twice")
+    return tuple(out)
 
 
 def _plain_name(block: Mapping[str, Any], path: str, key: str) -> str:

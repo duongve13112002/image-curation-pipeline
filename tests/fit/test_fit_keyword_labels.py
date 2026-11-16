@@ -595,3 +595,69 @@ def test_the_router_job_digest_binds_the_keyword_labels_so_another_run_recompute
         assert run_experiments(store, fit_settings(), inputs("b"), cal_settings=s)[1] == []
     finally:
         store.close("run-1")
+
+
+def _vlm_call(**over: Any) -> dict[str, Any]:
+    return {
+        "call_id": "k1",
+        "source_id": "s",
+        "content_id": "c1",
+        "request_kind": "own",
+        "concept_source_id": "s",
+        "concept_ordinal": 0,
+        "concept_folder": "dogs",
+        "relative_path": "dogs/1.jpg",
+        "keyword_index": None,
+        "prompt_id": "p-scorer",
+        "scoring_mode": "structured_answer",
+        "provider": "prov",
+        "model_id": "m",
+        "raw_p_present": 0.8,
+        "p_present": None,
+        "ask_key": "ak-1",
+        **over,
+    }
+
+
+def _load_vlm(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]], mode: str) -> Any:
+    """The VLM branch of `load_cal_inputs` over `_loaded` and stored calls (the profile's roles are TEST DOUBLES)."""
+    import types
+
+    from curation.fit import cal_inputs
+    from curation.vlm.settings import VlmSettings
+
+    _loaded(monkeypatch)
+    roles = {
+        "scorer": types.SimpleNamespace(prompt_id="p-scorer", mode=mode, backend="main"),
+        "keyword_scorer": types.SimpleNamespace(prompt_id="p-keyword", mode=mode, backend="main"),
+    }
+    fake = types.SimpleNamespace(
+        roles=roles, backends={"main": types.SimpleNamespace(model_revision=None)}, image_max_side=1024
+    )
+    monkeypatch.setattr(VlmSettings, "from_config", classmethod(lambda cls, *a, **k: fake))
+    monkeypatch.setattr(cal_inputs, "_vlm_calls", lambda store, run_id="main": calls)
+    return cal_inputs.load_cal_inputs(
+        None, _Config(), Path("."), ["s"], cal_settings(vlm=True), router=False, vlm=True
+    )
+
+
+def test_the_loader_follows_the_scoring_mode_the_answers_were_stored_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scoring-mode note (T-VLMKINDS review): a role configured `score_first_token` whose answers are all
+    `structured_answer` (the client's fallback) is fitted on the stored mode, and the report says so; a role whose rows hold
+    the configured mode is left alone."""
+    data = _load_vlm(monkeypatch, [_vlm_call()], "score_first_token")
+    assert len(data.vlm) == 1 and data.vlm[0].key[0] == "structured_answer"
+    # only the role that has answers follows them; a role with no row keeps what the profile says
+    assert {n: r.mode for n, r in data.roles.items()} == {
+        "scorer": "structured_answer",
+        "keyword_scorer": "score_first_token",
+    }
+    assert data.info["calibration"]["vlm_mode_follows_answers"] == {
+        "scorer": {"configured": "score_first_token", "stored": "structured_answer"}
+    }
+    assert data.info["calibration"]["vlm_roles"]["scorer"]["mode"] == "structured_answer"
+    same = _load_vlm(monkeypatch, [_vlm_call()], "structured_answer")
+    assert same.info["calibration"]["vlm_mode_follows_answers"] == {}
+    assert same.roles["scorer"].mode == "structured_answer"

@@ -581,6 +581,21 @@ def _vlm_bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "vlm_candidate_bands",
+    "decision.vlm_candidate_absent_p_max is below decision.vlm_candidate_present_p_min when both are fitted (the candidate kind's bands must not overlap)",
+)
+def _vlm_candidate_bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    lo, hi = g(v, "decision.vlm_candidate_absent_p_max"), g(v, "decision.vlm_candidate_present_p_min")
+    if isinstance(lo, int | float) and isinstance(hi, int | float) and lo >= hi:
+        _err(
+            ctx,
+            "cross",
+            "decision.vlm_candidate_absent_p_max",
+            f"{lo} is not below decision.vlm_candidate_present_p_min ({hi})",
+        )
+
+
+@rule(
     "hamming_within_bits",
     "dedup.near_dup hamming values do not exceed features.phash_bits; dedup.possible_dup_band stays below it",
 )

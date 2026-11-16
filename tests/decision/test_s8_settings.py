@@ -55,6 +55,8 @@ def test_values_are_read_from_the_profile() -> None:
     [
         ("decision.vlm_present_p_min", 0.9, lambda s: s.vlm_present_p_min == 0.9),
         ("decision.vlm_absent_p_max", 0.05, lambda s: s.vlm_absent_p_max == 0.05),
+        ("decision.vlm_candidate_present_p_min", 0.95, lambda s: s.vlm_candidate_present_p_min == 0.95),
+        ("decision.vlm_candidate_absent_p_max", 0.01, lambda s: s.vlm_candidate_absent_p_max == 0.01),
         ("decision.run.workers", 7, lambda s: s.workers == 7),
         ("decision.review_budget_fraction", 0.01, lambda s: s.review_budget_fraction == 0.01),
         ("router.absent_p_max", 0.3, lambda s: s.router_absent_p_max == 0.3),
@@ -96,6 +98,11 @@ def test_a_non_default_value_is_taken(path: str, value: Any, check: Any) -> None
         ("decision.vlm_absent_p_max", float("nan"), "in \\[0, 1\\]"),
         ("decision.vlm_present_p_min", True, "in \\[0, 1\\]"),
         ("decision.vlm_present_p_min", "0.8", "in \\[0, 1\\]"),
+        ("decision.vlm_candidate_present_p_min", 1.5, "in \\[0, 1\\]"),
+        ("decision.vlm_candidate_absent_p_max", -0.1, "in \\[0, 1\\]"),
+        ("decision.vlm_candidate_absent_p_max", True, "in \\[0, 1\\]"),
+        ("decision.vlm_candidate_present_p_min", "0.7", "in \\[0, 1\\]"),
+        ("decision.vlm_candidate_present_p_min", Sentinel("fit_from_bench"), "sentinel"),
         ("decision.run.workers", 0, ">= 1"),
         ("decision.run.workers", 1.5, ">= 1"),
         ("decision.review_budget_fraction", 2, "in \\[0, 1\\]"),
@@ -175,6 +182,37 @@ def test_the_vlm_bands_must_not_overlap() -> None:
         settings(bad)
 
 
+def test_the_candidate_vlm_bands_must_not_overlap_and_are_independent_of_the_own_bands() -> None:
+    bad = set_in(
+        set_in(values(), "decision.vlm_candidate_present_p_min", 0.4),
+        "decision.vlm_candidate_absent_p_max",
+        0.4,
+    )
+    with pytest.raises(DecisionConfigError, match="must be below decision.vlm_candidate_present_p_min"):
+        settings(bad)
+    # a candidate pair that would overlap the own pair is fine: it is another map's scale
+    ok = set_in(
+        set_in(values(), "decision.vlm_candidate_present_p_min", 0.5),
+        "decision.vlm_candidate_absent_p_max",
+        0.4,
+    )
+    s = settings(ok)
+    assert (s.vlm_candidate_present_p_min, s.vlm_candidate_absent_p_max) == (0.5, 0.4)
+    assert (s.vlm_present_p_min, s.vlm_absent_p_max) == (0.8, 0.2)
+
+
+def test_unfitted_candidate_cuts_load_as_none_and_the_run_warns_naming_the_kind() -> None:
+    from curation.decision.run import CANDIDATE_VLM_UNFITTED, build_policy
+
+    for key in ("decision.vlm_candidate_present_p_min", "decision.vlm_candidate_absent_p_max"):
+        s = settings(set_in(values(), key, Sentinel("fit_from_gt")))
+        assert getattr(s, key.split(".")[1]) is None
+        policy, warnings = build_policy(s, _InputsDouble())  # type: ignore[arg-type]
+        assert CANDIDATE_VLM_UNFITTED in warnings
+        assert getattr(policy, key.split(".")[1]) is None
+    assert CANDIDATE_VLM_UNFITTED not in build_policy(settings(), _InputsDouble())[1]  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize(
     "missing",
     ["decision", "router", "concepts", "vlm", "input", "review"],
@@ -190,6 +228,8 @@ def test_a_missing_block_is_refused(missing: str) -> None:
     "path",
     [
         "decision.vlm_present_p_min",
+        "decision.vlm_candidate_present_p_min",
+        "decision.vlm_candidate_absent_p_max",
         "router.absent_p_max",
         "router.candidate_strong_p_min",
         "router.keyword_auto_accept",
@@ -220,7 +260,8 @@ def test_the_stage_hash_follows_the_stage_view_only() -> None:
 
 def test_numeric_stage_hash_matches_94a11e0() -> None:
     # re-pinned by T-CANDKEYS: the policy salt is v4 (the retag evidence is the candidate-population cut; was v3, T-KWLEAK)
-    assert settings().stage_hash == "sha256:3121983dc2b2202641366975317b17d6be00b70aba3ea2c04c69a4999044839b"
+    # re-pinned by T-VLMKINDS: the policy salt is v5 (the candidate kind has its own present and absent cuts; was v4)
+    assert settings().stage_hash == "sha256:f74dec991a89fecd8d5f5859d60a263d006b289fac427509c276bb3f47cb50f1"
 
 
 def test_unfitted_router_absent_cut_loads() -> None:

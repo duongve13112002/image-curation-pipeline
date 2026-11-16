@@ -27,6 +27,7 @@ own-folder population stays separable.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -460,6 +461,13 @@ class RoleIdentity:
     mode: str  # the role's configured scoring mode (the cuts are fitted on that mode's calibration only)
 
 
+POP_GOLD, POP_CONSTRUCTION, POP_OWN_WRONG_FOLDER = (
+    "gold",
+    "construction",
+    "own_wrong_folder",
+)  # protocol-bound: where a VLM row's label comes from (gold present; construction negative; pessimistic own-folder negative)
+
+
 @dataclass(frozen=True)
 class VlmRow:
     source_id: str
@@ -470,10 +478,28 @@ class VlmRow:
     key: Key
     raw: float
     label: bool
+    # T-VLMKINDS: where the label comes from, the occurrence (for messages), and the question's own identity: the answer
+    # store's key of the request (`vlm_calls.ask_key`, written by S7 with the function that keys the store)
+    population: str = POP_GOLD
+    relative_path: str = ""
+    words: tuple[str, ...] = ()
+    keyword: str | None = None
+    ask_key: str = ""
+
+    def identity(self) -> str:
+        """What the same question has in common in two runs: the ask_key itself (the prompt text, with the concept's
+        description and sibling keywords, the content and its preparation, the role and backend identity). Never a rebuilt
+        part of it: a rebuild that leaves out the description would call two paid questions one. The occurrence (source,
+        path) is not part of it: the copies of a gold image in several scenarios are one image asked one question once
+        (the PM's rule 'the same ask_key counts once'); two different ask_keys stay two rows."""
+        return self.ask_key
 
 
-def calibration_key_of(role: RoleIdentity, scoring_mode: str, provider: str, model_id: str) -> Key:
-    """The exact key of `vlm/stage.py` `calibration_key` (a test pins the equality)."""
+def calibration_key_of(
+    role: RoleIdentity, scoring_mode: str, provider: str, model_id: str, group: str
+) -> Key:
+    """The exact key of `vlm/stage.py` `calibration_key` (a test pins the equality); `group` is the calibration group of the
+    request kind (`vlm.stage.calibration_kinds`)."""
     return (
         scoring_mode,
         provider,
@@ -482,6 +508,7 @@ def calibration_key_of(role: RoleIdentity, scoring_mode: str, provider: str, mod
         role.prompt_id,
         role.image_max_side,
         IMAGE_SOURCE_ORIGINAL,
+        group,
     )
 
 
@@ -490,8 +517,16 @@ def vlm_rows(
     truth: Mapping[str, Mapping[str, ImageTruth]],
     keywords_of: Mapping[tuple[str, int], Sequence[str]],
     roles: Mapping[str, RoleIdentity],
+    kind_groups: Mapping[str, str],
 ) -> tuple[list[VlmRow], dict[str, int]]:
-    """The raw `P_present` of every answered call with its construction label, keyed like S7's calibration entry.
+    """The raw `P_present` of every answered call with its label, keyed like S7's calibration entry (the key's last field is
+    the request kind's calibration group, `kind_groups`).
+
+    Labels: gold present, or a construction negative (a concept or keyword the key neither supports nor cannot judge for
+    the image), or, for an own-concept or own-keyword request about the image's own folder that the key places elsewhere
+    (`own_wrong_folder`), the pessimistic negative of the module docstring (population `own_wrong_folder`, counted apart:
+    a false-accept rate measured on it is an upper bound). A keyword of another concept asked by a calibration probe is a
+    construction negative under the same assumption as a candidate row: gold never says absent.
 
     Refused (`FitInputError`): a call with a calibrated `p_present` (the run was not a collection run: its answers went
     through a real map, and a fit on them would calibrate a calibration), and a call whose prompt is not its role's."""
@@ -506,6 +541,13 @@ def vlm_rows(
         if c["raw_p_present"] is None:
             counts["no_raw_probability"] += 1
             continue
+        ask_key = c.get("ask_key")
+        if not ask_key:
+            raise FitInputError(
+                f"stage S7 (vlm_calls): call {c['call_id']} has no ask_key: the chunk was written before the column existed "
+                "(vlm_stage.v5). Run S7 again on that data root: the stage hash changed, so the chunks are rebuilt from the "
+                "answer store and no request is sent (a stored answer is never asked again)"
+            )
         kind = c["request_kind"]
         role_name = KEYWORD_SCORER if kind == KIND_KEYWORD else SCORER
         role = roles[role_name]
@@ -519,15 +561,29 @@ def vlm_rows(
         if item is None or words is None:
             counts["without_label"] += 1
             continue
+        own_folder = c["concept_source_id"] == c["source_id"] and c["concept_folder"] == item.folder
+        keyword: str | None = None
+        population = POP_GOLD
         if kind == KIND_KEYWORD:
             k = c["keyword_index"]
-            label = label_keyword(words[k], item) if k is not None and 0 <= k < len(words) else None
+            keyword = words[k] if k is not None and 0 <= k < len(words) else None
+            label = None if keyword is None else label_keyword(keyword, item)
+            if keyword is not None and own_folder and keyword in item.unknown:
+                label, population = (
+                    False,
+                    POP_OWN_WRONG_FOLDER,
+                )  # pessimistic: an unknown own keyword counts as absent
         else:
             label = label_concept(words, item)
+            if label is None and kind == KIND_OWN and own_folder and own_wrong_folder(words, item):
+                label, population = False, POP_OWN_WRONG_FOLDER
         if label is None:
             counts["unknown_or_partial"] += 1
             continue
-        key = calibration_key_of(role, c["scoring_mode"], c["provider"], c["model_id"])
+        if not label and population == POP_GOLD:
+            population = POP_CONSTRUCTION
+        counts[f"{kind}_{'present' if label else 'absent'}_{population}"] += 1
+        key = calibration_key_of(role, c["scoring_mode"], c["provider"], c["model_id"], kind_groups[kind])
         out.append(
             VlmRow(
                 c["source_id"],
@@ -538,7 +594,75 @@ def vlm_rows(
                 key,
                 float(c["raw_p_present"]),
                 label,
+                population,
+                str(c["relative_path"]),
+                tuple(words),
+                keyword,
+                ask_key,
             )
         )
     counts["rows"] = len(out)
     return out, dict(counts)
+
+
+def modes_of_answers(
+    roles: Mapping[str, RoleIdentity], rows: Sequence[VlmRow]
+) -> tuple[dict[str, RoleIdentity], dict[str, dict[str, str]]]:
+    """The scoring mode of each role as the STORED answers have it (T-VLMKINDS). A role configured `score_first_token` on a
+    backend without logprobs is answered in `structured_answer` (the client's fallback), so the rows carry the mode the
+    answer was scored in and the calibration key follows it; the profile's mode is not the truth about an answer. A role
+    whose rows include its configured mode keeps it (nothing changes); one whose rows all hold one other mode follows
+    them and says so (returned notes); several modes and none the configured one is refused (no mode is guessed, and a
+    calibration is never fitted across modes)."""
+    out = dict(roles)
+    notes: dict[str, dict[str, str]] = {}
+    for name, role in roles.items():
+        modes = sorted({r.key[0] for r in rows if r.role == name})
+        if not modes or role.mode in modes:
+            continue
+        if len(modes) > 1:
+            raise FitInputError(
+                f"stage S7 (vlm_calls): the answers of role {name!r} were scored in {len(modes)} modes ({', '.join(modes)}) "
+                f"and none is the configured mode {role.mode!r}; a calibration is never fitted across modes, so no mode "
+                "is chosen here: collect again in one mode, or set the role's mode to the one that should be fitted"
+            )
+        out[name] = dataclasses.replace(role, mode=modes[0])
+        notes[name] = {"configured": role.mode, "stored": modes[0]}
+    return out, notes
+
+
+def merge_runs(
+    runs: Sequence[tuple[str, Sequence[VlmRow]]],
+) -> tuple[list[VlmRow], dict[str, Any]]:
+    """The labelled rows of several collection runs, one list: a row that two runs hold (the same ask_key,
+    `VlmRow.identity`) counts once; rows with different ask_keys stay separate even when their image and keywords agree
+    (their prompts differ, so they are two paid answers). One ask_key with two different labels, splits or raw answers is
+    refused (a stored answer is one value, and a copy of an image inherits its original's split; two values would mean the
+    runs disagree about the gold, and no row is guessed). Returns the rows and a count per run."""
+    seen: dict[str, tuple[str, VlmRow]] = {}
+    out: list[VlmRow] = []
+    per_run: dict[str, dict[str, int]] = {}
+    for run_id, rows in runs:
+        stats = per_run.setdefault(run_id, {"rows": 0, "kept": 0, "duplicate_of_an_earlier_run": 0})
+        for r in rows:
+            stats["rows"] += 1
+            if not r.ask_key:
+                raise FitInputError(
+                    f"collection run {run_id!r}: a {r.kind} row ({r.relative_path}) has no ask_key, so it cannot be told "
+                    "from another question"
+                )
+            first = seen.get(r.identity())
+            if first is None:
+                seen[r.identity()] = (run_id, r)
+                out.append(r)
+                stats["kept"] += 1
+                continue
+            other_run, other = first
+            if other.label != r.label or other.split != r.split or other.raw != r.raw:
+                raise FitInputError(
+                    f"collection runs {other_run!r} and {run_id!r} hold the same question ({r.kind}, {r.relative_path}) "
+                    f"with different answers, labels or splits (raw {other.raw} vs {r.raw}, label {other.label} "
+                    f"vs {r.label}, split {other.split} vs {r.split}): the runs do not describe one collection"
+                )
+            stats["duplicate_of_an_earlier_run"] += 1
+    return out, {"runs": per_run}

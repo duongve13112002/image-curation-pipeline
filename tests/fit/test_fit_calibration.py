@@ -243,14 +243,14 @@ def test_the_ece_is_a_share_and_the_brier_score_is_bounded(points: list[tuple[fl
 
 
 # ---- the collection file and the artifact identity ------------------------------------------------------------------
-def _key() -> tuple[str, str, str, str | None, str, int | None, str]:
-    return calibration_key_of(ROLES["scorer"], "score_first_token", "prov", "model-a")
+def _key(group: str = "own") -> tuple[str, str, str, str | None, str, int | None, str, str]:
+    return calibration_key_of(ROLES["scorer"], "score_first_token", "prov", "model-a", group)
 
 
 def _doc(entry: dict[str, object]) -> dict[str, object]:
     return finalize(
         {
-            "schema": "vlm_calibration.v0",
+            "schema": "vlm_calibration.v1",
             "identity": {"fit_id": "", "evidence_report": ""},
             "entries": [{"key": dict(zip(_names(), _key(), strict=True)), **entry}],
         },
@@ -269,6 +269,8 @@ def test_the_collection_file_loads_but_never_gives_a_probability() -> None:
     cal = parse_calibration(collect_document([_key(), _key()]))
     assert cal.collect and len(cal.entries) == 1 and cal.has(_key())
     assert cal.calibrate(_key(), 0.7) is None  # the stage keeps raw_p_present and the row stays unadjudicated
+    kinds = parse_calibration(collect_document([_key("own"), _key("candidate"), _key("own")]))
+    assert len(kinds.entries) == 2 and kinds.has(_key("candidate")) and not kinds.has(_key("keyword"))
     real = parse_calibration(_doc({"method": "platt", "a": 2.0, "b": -1.0}))
     assert not real.collect and real.calibrate(_key(), 0.7) is not None
 

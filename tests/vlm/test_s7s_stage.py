@@ -616,7 +616,7 @@ def test_s7s_the_storage_inputs_read_the_original_from_the_input_root_read_only(
 def test_s7s_the_calibration_loader_names_the_profile_file(root: Path, posix_store: Storage) -> None:
     s = StageSettings.from_config(s7s_config(root), root)
     s7s_write_calibration(posix_store, s7s_calibration_doc(s))
-    assert len(load_calibration(posix_store, s.calibration_artifact).entries) == 4
+    assert len(load_calibration(posix_store, s.calibration_artifact).entries) == 6  # three kinds x two modes
     del root
 
 

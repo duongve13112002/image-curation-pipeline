@@ -28,6 +28,7 @@ from s7s_helpers import (
 from curation.router.artifact import body_sha256
 from curation.storage import Storage
 from curation.vlm.stage import run_adjudication
+from curation.vlm.stage_answers import AnswerStore
 from doubles import Double
 
 TWO_PER_WAVE = {"vlm.backends.main.max_concurrency": 2}
@@ -173,6 +174,35 @@ def test_s7s_two_clusters_that_ask_the_same_thing_pay_once(
     run_adjudication(posix_store, s, S7Inputs(rows))
     assert d.count == 1
     assert {r["status"] for r in calls(posix_store)} == {"ok"} and len(calls(posix_store)) == 2
+
+
+def test_s7s_every_calls_row_stores_the_ask_key_of_its_answer(
+    root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """F1 (T-VLMKINDS): the row says which stored answer it is a view of, so a reader (the fit's merge of collection runs)
+    identifies a question by the key the backend was paid for, never by a rebuilt part of it. Two requests that ask the
+    same thing share one key; a different content has its own."""
+    d = make_double(OK)
+    s = settings_for(root, posix_store, d)
+    rows = [
+        s7s_row("c00", "uncertain", 0.9, content="sha256:same"),
+        s7s_row("c01", "uncertain", 0.8, content="sha256:same"),
+        s7s_row("c02", "uncertain", 0.7, content="sha256:other"),
+    ]
+    run_adjudication(posix_store, s, S7Inputs(rows))
+    store = AnswerStore(posix_store)
+    store.load()
+    got = calls(posix_store)
+    assert len(got) == 3 and all(r["ask_key"] in store.answers for r in got)
+    assert set(store.answers) == {
+        r["ask_key"] for r in got
+    }  # no key that is not a row's, no row without its answer
+    by_content = {
+        r["content_id"]: {x["ask_key"] for x in got if x["content_id"] == r["content_id"]} for r in got
+    }
+    assert [len(v) for v in by_content.values()] == [1, 1] and len(
+        {*by_content["sha256:same"], *by_content["sha256:other"]}
+    ) == 2
 
 
 @pytest.mark.parametrize(

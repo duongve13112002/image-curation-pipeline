@@ -37,6 +37,8 @@ def values() -> dict[str, Any]:
         "decision": {
             "vlm_present_p_min": 0.8,
             "vlm_absent_p_max": 0.2,
+            "vlm_candidate_present_p_min": 0.7,  # T-VLMKINDS: the candidate kind's own pair (test-only values)
+            "vlm_candidate_absent_p_max": 0.3,
             "review_budget_fraction": 0.5,
             "run": {"workers": 2},
         },

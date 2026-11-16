@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import random
+from dataclasses import replace
 from typing import Any
 
 from curation.fit.cal_settings import CalSettings
@@ -47,7 +48,9 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
                 "bootstrap_resamples": 50,
                 "ece_max": 0.2,
             },
-            "vlm_precision_min": {"present": 0.9, "keyword": 0.9},
+            "vlm_precision_min": {"present": 0.9, "keyword": 0.9, "candidate": 0.9},
+            "vlm_artifact": "vlm_fitted.json",  # T-VLMKINDS: the fit's output, never the collection file below
+            "vlm_runs": [{"id": "main", "data_root": None}],
             "keyword_labels": {"cross_concept_rows": "keep"},
         },
         "router": {
@@ -59,7 +62,12 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
             "precision_target": 0.9,
             "candidate_recall_target": 0.85,  # T-CANDKEYS: differs from decision.recall_target (0.9) on purpose
         },
-        "vlm": {"stage": {"calibration_artifact": "vlm_cal.json"}},
+        "vlm": {
+            "stage": {
+                "calibration_artifact": "vlm_cal.json",
+                "calibration_kinds": {"own": "own", "candidate": "candidate", "keyword": "keyword"},
+            }
+        },
         "concepts": {"top_k": 3},
     }
     for dotted, value in overrides.items():
@@ -212,43 +220,53 @@ ROLES = {
 }
 
 
-def vlm_world(seed: int = 9, *, mode: str = "score_first_token", per_class: int = 60) -> list[VlmRow]:
-    """Raw answers of both roles on both splits: present items answer high, absent items low, with overlap."""
-    rng = random.Random(seed)
+KIND_ROLES = (("own", SCORER), ("candidate", SCORER), ("keyword", KEYWORD_SCORER))  # request kind -> its role
+GROUPS = {
+    "own": "own",
+    "candidate": "candidate",
+    "keyword": "keyword",
+}  # `vlm.stage.calibration_kinds` of cal_values
+
+
+def vlm_world(
+    seed: int = 9,
+    *,
+    mode: str = "score_first_token",
+    per_class: int = 60,
+    groups: dict[str, str] | None = None,
+    kinds: tuple[str, ...] = ("own", "candidate", "keyword"),
+    shift: dict[str, float] | None = None,
+) -> list[VlmRow]:
+    """Raw answers of every request kind on both splits: present items answer high, absent items low, with overlap. A kind
+    has its own seeded stream (`seed`, kind), so changing one kind's rows (`shift`: added to that kind's mean answers) or
+    leaving it out (`kinds`) never moves another kind's rows."""
     rows: list[VlmRow] = []
-    for role, kind in ((SCORER, "own"), (KEYWORD_SCORER, "keyword")):
-        key = calibration_key_of(ROLES[role], mode, "openai_compatible", "model-a")
-        for split in ("dev", "test"):
-            if split == "test":  # the test split repeats the dev answers: every dev cut is confirmed exactly
-                rows += [
-                    VlmRow(r.source_id, "t" + r.content_id, "test", r.role, r.kind, r.key, r.raw, r.label)
-                    for r in rows
-                    if r.role == role
-                ]
-                break
-            for i in range(per_class):
-                rows.append(
+    for kind, role in KIND_ROLES:
+        if kind not in kinds:
+            continue
+        rng = random.Random(f"{seed}-{kind}")
+        move = (shift or {}).get(kind, 0.0)
+        key = calibration_key_of(ROLES[role], mode, "openai_compatible", "model-a", (groups or GROUPS)[kind])
+        mine: list[VlmRow] = []
+        for i in range(per_class):
+            for label, mean, sd in ((True, 0.8, 0.15), (False, 0.25, 0.2)):
+                mine.append(
                     VlmRow(
                         "s",
-                        f"{split}-{role}-p{i}",
-                        split,
+                        f"dev-{kind}-{'p' if label else 'n'}{i}",
+                        "dev",
                         role,
                         kind,
                         key,
-                        min(1.0, max(0.0, rng.gauss(0.8, 0.15))),
-                        True,
+                        min(1.0, max(0.0, rng.gauss(mean + move, sd))),
+                        label,
+                        "gold" if label else "construction",
+                        words=(kind,),
+                        ask_key=f"ak-{kind}-{'p' if label else 'n'}{i}",
                     )
                 )
-                rows.append(
-                    VlmRow(
-                        "s",
-                        f"{split}-{role}-n{i}",
-                        split,
-                        role,
-                        kind,
-                        key,
-                        min(1.0, max(0.0, rng.gauss(0.25, 0.2))),
-                        False,
-                    )
-                )
+        # the test split repeats the dev answers: every dev cut is confirmed exactly
+        rows += mine + [
+            replace(r, content_id="t" + r.content_id, split="test", ask_key="t" + r.ask_key) for r in mine
+        ]
     return rows

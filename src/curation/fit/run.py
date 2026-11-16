@@ -409,6 +409,7 @@ def run_fit(
             cal_settings,
             router=router,
             vlm=vlm_calls,
+            run_id=run_id,
             keyword_labels=read_keyword_labels(store, keyword_labels) if keyword_labels is not None else None,
             **(
                 {"concept_labels": read_concept_labels(store, concept_labels)}

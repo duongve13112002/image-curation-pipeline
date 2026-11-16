@@ -1,26 +1,30 @@
-"""The S7 and S8 fit (T-022b): the `vlm_calibration.v0` artifact per answer mode, `vlm.keyword_verification.{form, p_min}`
-and `decision.vlm_present_p_min` / `vlm_absent_p_max`, from the raw answers of a collection run (pairs.py `vlm_rows`).
+"""The S7 and S8 fit (T-022b, T-VLMKINDS): the `vlm_calibration.v1` artifact per answer mode and request kind,
+`vlm.keyword_verification.{form, p_min}` and the per-kind `decision.vlm_*` limits, from the raw answers of the collection
+runs listed in `fit.vlm_runs` (pairs.py `vlm_rows`, `merge_runs`).
 
 Calibration (R-006, VLM_VERIFIER_RULES 3, 6, 7): one entry per exact key (mode, provider, model id and revision, prompt, image
-size, image source); the modes never mix. Per key the method (Platt or isotonic) is chosen on `dev` by the K-fold Brier
-score, and the map is confirmed on `test` when it does not score worse than the raw probability (Brier) and the test ECE is
-reported with its interval. A key whose classes are too small has no entry: its mode then gives `CALIBRATION_MISSING` in S7.
+size, image source, request kind group); the modes never mix, and the kinds mix only when `vlm.stage.calibration_kinds`
+gives them one group name. Per key the method (Platt or isotonic) is chosen on `dev` by the K-fold Brier score, and the map
+is confirmed on `test` when it does not score worse than the raw probability (Brier) and the test ECE is reported with its
+interval. A key whose classes are too small has no entry: S7 then refuses to start and names the kind.
 
-Limits: fitted on the calibrated probability of the role's configured mode, never pooled across modes. `p_min` and
-`vlm_present_p_min` by the precision rule against `fit.vlm_precision_min.*`; `vlm_absent_p_max` by the recall rule (R-001).
-S8 also needs the router's second signal before it calls a pair absent; that is S6's value, not fitted here.
+Limits: one pair of cuts per kind, fitted on that kind's rows only through the map of the kind's group (a limit is never
+fitted across modes or kinds): own (`decision.vlm_present_p_min`, `vlm_absent_p_max`), candidate (`decision.vlm_candidate_*`)
+and keyword (`vlm.keyword_verification.p_min`). `p_min` and the present cuts by the precision rule against
+`fit.vlm_precision_min.*`; the absent cuts by the recall rule (R-001). S8 also needs the router's second signal before it
+calls a pair absent; that is S6's value, not fitted here.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-from curation.vlm.stage_calibration import KEY_FIELDS, Key
+from curation.vlm.stage_calibration import KEY_FIELDS, SCHEMA_ID, Key
 
 from .cal_cuts import Point, precision_cut, recall_cut, recall_result, small_reason
 from .cal_settings import CalSettings
@@ -36,16 +40,36 @@ from .calibration import (
     choose_method,
     reliability,
 )
-from .pairs import KEYWORD_SCORER, SCORER, RoleIdentity, VlmRow
+from .pairs import KEYWORD_SCORER, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN, SCORER, RoleIdentity, VlmRow
 from .result import DEV, EPS, FITTED, TEST, FitResult, not_run
 
-SCHEMA_ID = "vlm_calibration.v0"  # protocol-bound: the artifact format id
 PER_KEYWORD_CALLS = "per_keyword_calls"  # protocol-bound: `vlm.keyword_verification.form`
-NAMES = ("vlm.calibration", "vlm.keyword", "vlm.present", "vlm.absent")
+NAMES = (
+    "vlm.calibration",
+    "vlm.keyword",
+    "vlm.present",
+    "vlm.absent",
+    "vlm.candidate_present",
+    "vlm.candidate_absent",
+)
+ROLE_OF = {
+    KIND_OWN: SCORER,
+    KIND_CANDIDATE: SCORER,
+    KIND_KEYWORD: KEYWORD_SCORER,
+}  # protocol-bound: the S7 role (so the prompt) of each request kind
 CONSTRUCTION_NOTE = (
     "labels: gold present items and construction negatives (a concept or keyword the answer key neither supports nor "
     "cannot judge for the image); gold never says 'absent', so the share of visible-but-unlabelled items among the "
-    "negatives is unmeasured (an audit sample for agent review is exported). No teacher or silver label is used (R-007)"
+    "negatives is unmeasured (an audit sample for agent review is exported). No teacher or silver label is used (R-007). "
+    "A keyword of another concept asked by a calibration probe (the top-ranked candidate concept's keyword, or a seeded "
+    "concept's) is a construction negative under the same assumption as a candidate row"
+)
+KIND_NOTE = (
+    "per request kind (T-VLMKINDS): each kind's calibration and cuts rest on that kind's labelled rows only. Own-concept "
+    "negatives are `own_wrong_folder` rows: the image sits in a folder whose keywords the key cannot judge and the key "
+    "supports another folder, labelled absent under the pessimistic assumption (a visible sibling topic counts wrong, so a "
+    "false-accept rate measured on them is an upper bound); the table `vlm_kind_balance` counts every kind, class, split "
+    "and population"
 )
 KEYWORD_FORM_NOTE = (
     "form per_keyword_calls: the only form with a contract (subset_call is refused at load until experiment A16 gives it "
@@ -96,7 +120,13 @@ def _fit_key(
         "reason": "",
     }
     role = KEYWORD_SCORER if any(r.role == KEYWORD_SCORER for r in rows) else SCORER
-    small = small_reason([(r.raw, r.label) for r in dev], [(r.raw, r.label) for r in test], s, "calibration")
+    kinds = ", ".join(sorted({r.kind for r in rows}))
+    small = small_reason(
+        [(r.raw, r.label) for r in dev],
+        [(r.raw, r.label) for r in test],
+        s,
+        f"calibration of the {kinds} requests",
+    )
     if small is not None:
         row["reason"] = small
         return None, row, {}
@@ -162,14 +192,34 @@ def _calibrated(rows: Sequence[VlmRow], fit: KeyFit, split: str) -> list[Point]:
     return [(float(v), r.label) for r, v in zip(part, p, strict=True)]
 
 
-def _the_fit(fits: Mapping[Key, KeyFit], role: str, identity: RoleIdentity) -> tuple[KeyFit | None, str]:
-    """The one fitted key of the role's configured mode, or why there is none (never a pool across modes)."""
-    found = [f for f in fits.values() if f.role == role and f.key[0] == identity.mode]
+def _kind_fit(
+    fits: Mapping[Key, KeyFit], kind: str, role: str, identity: RoleIdentity, group: str
+) -> tuple[KeyFit | None, str]:
+    """The one fitted key of the kind's calibration group in the role's configured mode, or why there is none (never a pool
+    across modes, kinds or groups)."""
+    found = [
+        f
+        for f in fits.values()
+        if f.role == role and f.key[0] == identity.mode and f.key[KEY_FIELDS.index("request_kind")] == group
+    ]
     if len(found) == 1:
         return found[0], ""
     return None, (
-        f"{len(found)} calibrated keys for role {role!r} in its configured mode {identity.mode!r}; the limit needs exactly "
-        "one (a limit is never fitted across modes, providers or models)"
+        f"{len(found)} calibrated keys for the {kind!r} requests (calibration group {group!r}, role {role!r}, configured "
+        f"mode {identity.mode!r}); the limit needs exactly one (a limit is never fitted across modes, providers, models "
+        "or request kinds)"
+    )
+
+
+def balance_table(rows: Sequence[VlmRow]) -> tuple[dict[str, Any], ...]:
+    """Rows per request kind x split x class x population (where the label comes from): what each kind's calibration and
+    cuts rest on, readable before any fitted number."""
+    counts: Counter[tuple[str, str, str, str]] = Counter(
+        (r.kind, r.split, "present" if r.label else "absent", r.population) for r in rows
+    )
+    return tuple(
+        {"kind": k, "split": sp, "class": c, "population": p, "n": n}
+        for (k, sp, c, p), n in sorted(counts.items())
     )
 
 
@@ -177,6 +227,7 @@ def fit_vlm(
     s: CalSettings, rows: Sequence[VlmRow], roles: Mapping[str, RoleIdentity], info: Mapping[str, Any]
 ) -> list[FitResult]:
     assert s.vlm_precision_present is not None and s.vlm_precision_keyword is not None
+    assert s.vlm_precision_candidate is not None
     groups = _group(rows)
     fits: dict[Key, KeyFit] = {}
     table: list[dict[str, Any]] = []
@@ -190,7 +241,11 @@ def fit_vlm(
         if num:
             numbers[row["key"]] = {k: v for k, v in num.items() if k != "reliability"}
             reliab += [{"key": row["key"], **r} for r in num["reliability"]]
-    tables = {"vlm_calibration_keys": tuple(table), "reliability_vlm_test": tuple(reliab)}
+    tables = {
+        "vlm_calibration_keys": tuple(table),
+        "reliability_vlm_test": tuple(reliab),
+        "vlm_kind_balance": balance_table(rows),
+    }
     target = {
         "confirm": s.confirm,
         "min_items_per_class": s.min_items_per_class,
@@ -213,24 +268,69 @@ def fit_vlm(
         "entries": [f.entry() for f in fits.values()],
     }
     left_out = [r for r in table if r["status"] != "fitted"]
+    # a configured kind whose group has no fitted entry: S7 refuses to start on this file and names the kind (T-VLMKINDS)
+    blocked = {
+        kind: why
+        for kind, group in s.vlm_kind_groups.items()
+        if (why := _kind_fit(fits, kind, ROLE_OF[kind], roles[ROLE_OF[kind]], group)[1])
+    }
+    followed = dict(info.get("calibration", {}).get("vlm_mode_follows_answers") or {})
     calibration = FitResult(
         NAMES[0],
         FITTED,
         f"{len(fits)} key(s) calibrated on dev, none worse than the raw probability on test"
-        + (f"; {len(left_out)} key(s) without an entry (see the table)" if left_out else ""),
+        + (f"; {len(left_out)} key(s) without an entry (see the table)" if left_out else "")
+        + (
+            "; the answers were scored in another mode than the profile's roles name ("
+            + ", ".join(
+                f"role {n}: stored {v['stored']}, configured {v['configured']}"
+                for n, v in sorted(followed.items())
+            )
+            + "): the entries are keyed on the stored mode; S7 starts on this file when the role's backend answers in that mode "
+            "(`vlm.backends.<n>.logprobs`), whatever the role's configured mode"
+            if followed
+            else ""
+        )
+        + (
+            f"; request kind(s) {', '.join(sorted(blocked))} have no entry, so S7 refuses to start on this file"
+            if blocked
+            else ""
+        ),
         values={"vlm.stage.calibration_artifact": s.vlm_artifact},
         target=target,
-        counts={"keys": numbers, "left_out": [f"{r['key']}: {r['reason']}" for r in left_out]},
-        notes=(CONSTRUCTION_NOTE,),
+        counts={
+            "keys": numbers,
+            "left_out": [f"{r['key']}: {r['reason']}" for r in left_out],
+            "kinds_without_entry": blocked,
+        },
+        notes=(CONSTRUCTION_NOTE, KIND_NOTE),
         tables=tables,
         artifacts={s.vlm_artifact: doc},
     )
-    scorer_rows = [r for r in rows if r.role == SCORER]
-    keyword_rows = [r for r in rows if r.role == KEYWORD_SCORER]
+    by_kind = {kind: [r for r in rows if r.kind == kind] for kind in ROLE_OF}
     return [
         calibration,
-        _keyword(s, fits, keyword_rows, roles[KEYWORD_SCORER]),
-        *_limits(s, fits, scorer_rows, roles[SCORER]),
+        _keyword(s, fits, by_kind[KIND_KEYWORD], roles[KEYWORD_SCORER]),
+        *_limits(
+            s,
+            fits,
+            by_kind[KIND_OWN],
+            roles[SCORER],
+            kind=KIND_OWN,
+            names=(NAMES[2], NAMES[3]),
+            keys=("decision.vlm_present_p_min", "decision.vlm_absent_p_max"),
+            precision=s.vlm_precision_present,
+        ),
+        *_limits(
+            s,
+            fits,
+            by_kind[KIND_CANDIDATE],
+            roles[SCORER],
+            kind=KIND_CANDIDATE,
+            names=(NAMES[4], NAMES[5]),
+            keys=("decision.vlm_candidate_present_p_min", "decision.vlm_candidate_absent_p_max"),
+            precision=s.vlm_precision_candidate,
+        ),
     ]
 
 
@@ -238,7 +338,7 @@ def _keyword(
     s: CalSettings, fits: Mapping[Key, KeyFit], rows: Sequence[VlmRow], identity: RoleIdentity
 ) -> FitResult:
     assert s.vlm_precision_keyword is not None
-    fit, why = _the_fit(fits, KEYWORD_SCORER, identity)
+    fit, why = _kind_fit(fits, KIND_KEYWORD, KEYWORD_SCORER, identity, s.vlm_kind_groups[KIND_KEYWORD])
     if fit is None:
         return not_run(NAMES[1], why)
     mine = [r for r in rows if r.key == fit.key]
@@ -251,53 +351,64 @@ def _keyword(
         s,
         what="vlm_keyword",
         extra_values={"vlm.keyword_verification.form": PER_KEYWORD_CALLS},
-        notes=(KEYWORD_FORM_NOTE, CONSTRUCTION_NOTE),
+        notes=(KEYWORD_FORM_NOTE, CONSTRUCTION_NOTE, KIND_NOTE),
     )
 
 
 def _limits(
-    s: CalSettings, fits: Mapping[Key, KeyFit], rows: Sequence[VlmRow], identity: RoleIdentity
+    s: CalSettings,
+    fits: Mapping[Key, KeyFit],
+    rows: Sequence[VlmRow],
+    identity: RoleIdentity,
+    *,
+    kind: str,
+    names: tuple[str, str],
+    keys: tuple[str, str],
+    precision: float,
 ) -> list[FitResult]:
-    assert s.vlm_precision_present is not None
-    fit, why = _the_fit(fits, SCORER, identity)
+    """The present (precision) and absent (recall) cuts of ONE request kind, on that kind's rows only, through the map of the
+    kind's calibration group."""
+    present_name, absent_name = names
+    fit, why = _kind_fit(fits, kind, SCORER, identity, s.vlm_kind_groups[kind])
     if fit is None:
-        return [not_run(NAMES[2], why), not_run(NAMES[3], why)]
+        return [not_run(present_name, why), not_run(absent_name, why)]
     mine = [r for r in rows if r.key == fit.key]
     dev, test = _calibrated(mine, fit, DEV), _calibrated(mine, fit, TEST)
     present = precision_cut(
-        NAMES[2],
-        "decision.vlm_present_p_min",
+        present_name,
+        keys[0],
         dev,
         test,
-        s.vlm_precision_present,
+        precision,
         s,
-        what="vlm_present",
-        notes=(CONSTRUCTION_NOTE,),
+        what=f"vlm_{kind}_present",
+        notes=(CONSTRUCTION_NOTE, KIND_NOTE),
     )
-    small = small_reason(dev, test, s, "vlm_absent")
+    small = small_reason(dev, test, s, f"vlm_{kind}_absent")
     if small is not None:
-        return [present, not_run(NAMES[3], small)]
-    present_cut = present.values.get("decision.vlm_present_p_min")
+        return [present, not_run(absent_name, small)]
+    present_cut = present.values.get(keys[0])
     if present_cut is None:
         return [
             present,
             not_run(
-                NAMES[3],
-                f"vlm_present_p_min is not fitted ({present.status}): vlm_absent_p_max is capped below it",
+                absent_name,
+                f"{keys[0]} is not fitted ({present.status}): {keys[1]} is capped below it",
             ),
         ]
     cut = recall_cut(dev, test, below=True, s=s, limit=present_cut)  # strictly below `present` (S8 load rule)
     absent = recall_result(
-        NAMES[3],
-        {"decision.vlm_absent_p_max": cut.value},
+        absent_name,
+        {keys[1]: cut.value},
         cut,
         dev,
         test,
         s,
-        what="vlm_absent_p_max",
+        what=keys[1],
         below=True,
         notes=(
             CONSTRUCTION_NOTE,
+            KIND_NOTE,
             "S8 calls a pair absent only when the router's second signal agrees (decision.policy); this limit is the VLM's half",
         ),
     )

@@ -60,6 +60,7 @@ PROVIDER_REFUSED = "PROVIDER_REFUSED"
 CANDIDATE_STRONG_UNFITTED = (
     "CANDIDATE_STRONG_UNFITTED"  # router.candidate_strong_p_min is still `fit_from_gt` (T-CANDKEYS)
 )
+CANDIDATE_VLM_UNFITTED = "CANDIDATE_VLM_UNFITTED"  # decision.vlm_candidate_present_p_min or vlm_candidate_absent_p_max is still `fit_from_gt`
 REVIEW_BUDGET_EXCEEDED = "REVIEW_BUDGET_EXCEEDED"
 PENDING, UNRESOLVED = "pending", "unresolved"  # protocol-bound: `review_queue.status`
 
@@ -101,6 +102,10 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         warnings.append(
             CANDIDATE_STRONG_UNFITTED
         )  # router.candidate_strong_p_min is a sentinel: those candidates go to review
+    if settings.vlm_candidate_present_p_min is None or settings.vlm_candidate_absent_p_max is None:
+        warnings.append(
+            CANDIDATE_VLM_UNFITTED
+        )  # the candidate kind's cuts are sentinels: asked candidates stay review
     rel = inputs.relations()
     if rel is None:
         if any(s.mode == FOLDER for s in settings.sources):
@@ -111,6 +116,8 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
     policy = Policy(
         vlm_present_p_min=settings.vlm_present_p_min,
         vlm_absent_p_max=settings.vlm_absent_p_max,
+        vlm_candidate_present_p_min=settings.vlm_candidate_present_p_min,
+        vlm_candidate_absent_p_max=settings.vlm_candidate_absent_p_max,
         router_absent_p_max=settings.router_absent_p_max,
         candidate_strong_p_min=settings.candidate_strong_p_min,
         keyword_auto_accept=settings.keyword_auto_accept,

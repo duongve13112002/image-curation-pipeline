@@ -40,6 +40,8 @@ def _other(dotted: str, value: Any) -> Any:
         return next(m for m in METHODS if m != value)
     if dotted == "fit.keyword_labels.cross_concept_rows":  # an enum: any other text is refused
         return "drop" if value == "keep" else "keep"
+    if dotted == "fit.vlm_runs":  # a list that may not be empty: add a second run instead of removing one
+        return [*value, {"id": "extra", "data_root": "data/other"}]
     if isinstance(value, list):
         return value[:-1]
     if isinstance(value, str):
@@ -79,7 +81,7 @@ def test_a_renamed_artifact_recomputes_both_shards_and_the_overlay_values_name_t
         renamed = cal_settings(
             **{
                 "router.calibrator.artifact": "other_router.json",
-                "vlm.stage.calibration_artifact": "other_vlm.json",
+                "fit.vlm_artifact": "other_vlm.json",  # the fit's output; vlm.stage.calibration_artifact is the read side
             }
         )
         results, resumed = run_experiments(store, fit_settings(), world_inputs(), cal_settings=renamed)
@@ -97,7 +99,9 @@ def test_both_artifact_keys_are_adopted_values_of_the_fitted_block() -> None:
     router = {r.name: r for r in fit_router(cal_settings(vlm=False), router_world(), INFO)}
     assert router["router.calibrator"].values["router.calibrator.artifact"] == "router_cal.json"
     vlm = fit_vlm(cal_settings(router=False), vlm_world(), ROLES, {})
-    assert vlm[0].values["vlm.stage.calibration_artifact"] == "vlm_cal.json"
+    assert (
+        vlm[0].values["vlm.stage.calibration_artifact"] == "vlm_fitted.json"
+    )  # the overlay points S7 at the fit's file
 
 
 # ---- fit.calibration.ece_max: the user's acceptance bound -------------------------------------------------------------

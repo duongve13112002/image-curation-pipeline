@@ -29,6 +29,7 @@ from curation.router.inputs import digest_parts
 from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
 
+from .answer_modes import expected_modes_of
 from .client import BACKEND_STOP_STATUSES, VlmClient
 from .errors import (
     BudgetExhausted,
@@ -51,7 +52,14 @@ from .stage_answers import LAYOUT as ANSWER_LAYOUT
 from .stage_answers import Answer, AnswerStore
 from .stage_calibration import IMAGE_SOURCE_ORIGINAL, Calibration, CalibrationError, Key, load_calibration
 from .stage_prompts import LETTERS, ConceptText, concept_prompt, keyword_prompt
-from .stage_settings import KEYWORD_SCORER, SCORER, StageSettings
+from .stage_settings import (
+    KEYWORD_SCORER,
+    REQUEST_KINDS,
+    ROLE_OF_KIND,
+    SCORER,
+    TOP_CANDIDATE,
+    StageSettings,
+)
 from .stage_tables import (
     BUDGET_EXHAUSTED,
     CALIBRATION_MISSING,
@@ -94,7 +102,7 @@ from .types import (
     VlmRequest,
 )
 
-CODE_VERSION = "vlm_stage.v4"  # bump when a table layout or a rule changes: it enters every stage hash
+CODE_VERSION = "vlm_stage.v5"  # bump when a table layout or a rule changes: it enters every stage hash (v5: `vlm_calls.ask_key`)
 BACKEND_DOWN = (
     "BACKEND_DOWN"  # protocol-bound: stop reason of a chunk in which no request reached the backend
 )
@@ -203,10 +211,122 @@ def call_id_of(
     )[:39]
 
 
-def build_queue(settings: StageSettings, tables: list[pa.Table]) -> list[QueueItem]:
+PROBE_DOMAIN = (
+    "vlm_probe.v1"  # protocol-bound: the domain of the seeded probe draws (a new rule is a new domain)
+)
+PROBE_OTHER, PROBE_OTHER_CONCEPT, PROBE_OTHER_KEYWORD, PROBE_OWN, PROBE_OWN_KEYWORD = (
+    "other",
+    "other_concept",
+    "other_keyword",
+    "own",
+    "own_keyword",
+)  # protocol-bound: the tags that keep the draws of one cluster independent of each other
+
+
+def _unit(seed: int, tag: str, cluster_id: str) -> float:
+    """A seeded draw in [0, 1) of (seed, tag, cluster): pure (no shared random state), so the queue does not depend on the
+    order clusters are visited or on a resume."""
+    digest = hashlib.sha256(f"{PROBE_DOMAIN}|{seed}|{tag}|{cluster_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64
+
+
+def _pick(seed: int, tag: str, cluster_id: str, n: int) -> int:
+    return min(n - 1, int(_unit(seed, tag, cluster_id) * n))
+
+
+def _concepts_by_source(rows: list[dict[str, Any]]) -> dict[str, list[int]]:
+    """The concept ordinals the routing mentions per source (own concepts and candidates): the structural pool of a seeded
+    draw, sorted so that the draw is stable."""
+    found: dict[str, set[int]] = defaultdict(set)
+    for r in rows:
+        if r["concept_ordinal"] is not None:
+            found[r["source_id"]].add(r["concept_ordinal"])
+        for c in r["candidates"]:
+            found[c["source_id"]].add(c["concept_ordinal"])
+    return {s: sorted(v) for s, v in found.items()}
+
+
+def _other_concept(
+    settings: StageSettings, r: dict[str, Any], pool: dict[str, list[int]]
+) -> tuple[str, int] | None:
+    """The concept a calibration probe asks about instead of the own one: the cluster's top-ranked candidate other than the
+    own concept (`top_candidate`, S6's ranking), or, with `seeded_concept` or when it has no candidate, a seeded draw among
+    the concepts of its source other than the own one. None when there is none."""
+    p = settings.probes
+    own = (r["source_id"], r["concept_ordinal"]) if r["concept_ordinal"] is not None else None
+    if p.other_keyword_source == TOP_CANDIDATE:
+        for c in r["candidates"]:
+            if (c["source_id"], c["concept_ordinal"]) != own:
+                return c["source_id"], c["concept_ordinal"]
+    others = [o for o in pool.get(r["source_id"], []) if (r["source_id"], o) != own]
+    if not others:
+        return None
+    return r["source_id"], others[_pick(p.seed, PROBE_OTHER_CONCEPT, r["cluster_id"], len(others))]
+
+
+def _probe_items(
+    settings: StageSettings,
+    rows: list[dict[str, Any]],
+    keywords_of: Callable[[str, int], int],
+    taken: set[str],
+) -> list[QueueItem]:
+    """The extra keyword requests of a calibration collection (decision 260): per cluster a seeded share asks one keyword of
+    ANOTHER concept (a construction negative for the keyword kind) and a seeded share one keyword of its OWN concept (a
+    gold-present positive). Extra to `vlm.max_calls_per_cluster`; a request the routed queue already holds is not repeated."""
+    p = settings.probes
+    keyword_prompt_id = settings.vlm.roles[KEYWORD_SCORER].prompt_id
+    pool = _concepts_by_source(rows)
+    out: list[QueueItem] = []
+
+    def add(r: dict[str, Any], source: str, ordinal: int, keyword: int) -> None:
+        call_id = call_id_of(r["cluster_id"], KIND_KEYWORD, source, ordinal, keyword, keyword_prompt_id)
+        if call_id in taken:
+            return
+        taken.add(call_id)
+        out.append(
+            QueueItem(
+                call_id=call_id,
+                cluster_id=r["cluster_id"],
+                content_id=r["content_id"],
+                source_id=r["source_id"],
+                relative_path=r["relative_path"],
+                kind=KIND_KEYWORD,
+                concept_source_id=source,
+                concept_ordinal=ordinal,
+                keyword_index=keyword,
+                priority=r["priority"],
+                prompt_id=keyword_prompt_id,
+                role=KEYWORD_SCORER,
+            )
+        )
+
+    for r in rows:
+        cid = r["cluster_id"]
+        if p.other_keyword_fraction > 0 and _unit(p.seed, PROBE_OTHER, cid) < p.other_keyword_fraction:
+            target = _other_concept(settings, r, pool)
+            n = keywords_of(*target) if target is not None else 0
+            if target is not None and n > 0:
+                add(r, target[0], target[1], _pick(p.seed, PROBE_OTHER_KEYWORD, cid, n))
+        if p.own_keyword_fraction > 0 and _unit(p.seed, PROBE_OWN, cid) < p.own_keyword_fraction:
+            n_own = r["n_keywords"] or 0
+            if r["concept_ordinal"] is not None and n_own > 0:
+                add(r, r["source_id"], r["concept_ordinal"], _pick(p.seed, PROBE_OWN_KEYWORD, cid, n_own))
+    return out
+
+
+def build_queue(
+    settings: StageSettings,
+    tables: list[pa.Table],
+    keywords_of: Callable[[str, int], int] | None = None,
+) -> list[QueueItem]:
     """The requests in the order they are asked: clusters by priority (highest first, ties by cluster id), inside a cluster
     the own concept or the keywords (all of them unless `router.keyword_auto_accept` keeps the ones present by score), then the candidates by probability; cut at
-    `vlm.max_calls_per_cluster`. Pure: the same routing and settings give the same queue."""
+    `vlm.max_calls_per_cluster`. Pure: the same routing and settings give the same queue.
+
+    With `vlm.stage.calibration_probes` on (a calibration collection only), the probe requests of `_probe_items` follow the
+    routed ones, in the same cluster order: the routed queue stays an exact prefix, so S8 rebuilds it without probes, and a
+    collection with probes resumes the chunks of one without. `keywords_of(source, ordinal)` gives a concept's keyword count
+    and is required then (a probe asks about a concept the routing holds no keyword count for)."""
     scorer_prompt = settings.vlm.roles[SCORER].prompt_id
     keyword_prompt_id = settings.vlm.roles[KEYWORD_SCORER].prompt_id
     rows: list[dict[str, Any]] = []
@@ -249,6 +369,12 @@ def build_queue(settings: StageSettings, tables: list[pa.Table]) -> list[QueueIt
                     role=role,
                 )
             )
+    if settings.probes.enabled:
+        if keywords_of is None:
+            raise ValueError(
+                "build_queue: calibration probes are on, so keywords_of(source, ordinal) is required"
+            )
+        out += _probe_items(settings, rows, keywords_of, {i.call_id for i in out})
     return out
 
 
@@ -301,16 +427,29 @@ def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
         "roles": _plain(dict(v.roles)),
         "backends": _plain({b.name: backend_identity(b) for b in v.backends.values()}),
         "calibration": calibration.sha256,
+        "calibration_kinds": dict(settings.calibration_kinds),  # which entry each request kind reads
     }
+    if (
+        settings.probes.enabled
+    ):  # only while on: a production run keeps the stage hash it had before the probes existed
+        p = settings.probes
+        body["calibration_probes"] = {
+            "seed": p.seed,
+            "other_keyword_fraction": p.other_keyword_fraction,
+            "own_keyword_fraction": p.own_keyword_fraction,
+            "other_keyword_source": p.other_keyword_source,
+            "domain": PROBE_DOMAIN,
+        }
     return "sha256:" + hashlib.sha256(canonical(body)).hexdigest()
 
 
 def calibration_key(
-    settings: StageSettings, role_name: str, scoring_mode: str, provider: str, model_id: str
+    settings: StageSettings, kind: str, scoring_mode: str, provider: str, model_id: str
 ) -> Key:
     """The exact key of a calibration entry (never a neighbour's): mode, provider, model id and revision, prompt id,
-    `vlm.image_max_side` and the image source."""
-    role = settings.vlm.roles[role_name]
+    `vlm.image_max_side`, the image source and the calibration group of the request kind (`vlm.stage.calibration_kinds`);
+    the role, so the prompt, is the kind's (`ROLE_OF_KIND`)."""
+    role = settings.vlm.roles[ROLE_OF_KIND[kind]]
     return (
         scoring_mode,
         provider,
@@ -319,6 +458,7 @@ def calibration_key(
         role.prompt_id,
         settings.vlm.image_max_side,
         IMAGE_SOURCE_ORIGINAL,
+        settings.group_of(kind),
     )
 
 
@@ -548,7 +688,7 @@ def row_from_answer(
     row.raw_p_present = raw
     assert a.scoring_mode is not None and a.provider is not None and a.model_id is not None
     calibrated = calibration.calibrate(
-        calibration_key(settings, item.role, a.scoring_mode, a.provider, a.model_id), raw
+        calibration_key(settings, item.kind, a.scoring_mode, a.provider, a.model_id), raw
     )
     if calibrated is None:
         row.warnings.append(CALIBRATION_MISSING)
@@ -616,18 +756,26 @@ def run_adjudication(
     cleanly after storing what the current wave answered and recording the rest of the chunk as unadjudicated; the chunks
     after it are not run (a resume runs them)."""
     calibration = load_calibration(store, settings.calibration_artifact)
-    for role in (SCORER, KEYWORD_SCORER):
-        r = settings.vlm.roles[role]
+    for kind in (
+        REQUEST_KINDS
+    ):  # every configured kind needs its own entry, whether or not the queue asks it (T-VLMKINDS)
+        r = settings.vlm.roles[ROLE_OF_KIND[kind]]
         backend = settings.vlm.backends[r.backend]
-        key = calibration_key(settings, role, r.mode, backend.provider, backend.model_id)
-        if not calibration.has(key):
+        modes = expected_modes_of(r, backend)  # the mode(s) the answers will carry, not the configured one
+        entry_keys = [calibration_key(settings, kind, m, backend.provider, backend.model_id) for m in modes]
+        if not any(calibration.has(k) for k in entry_keys):
             raise CalibrationError(
-                f"vlm calibration: no entry for role {role!r} {key!r}; a calibration never transfers between modes, "
-                "models, prompts or image sizes (run the fit mode for this configuration)"
+                f"vlm calibration: no entry for the {kind!r} requests (group "
+                f"{settings.group_of(kind)!r}, role {ROLE_OF_KIND[kind]!r}) {entry_keys[0]!r} (answer mode(s) expected: "
+                f"{', '.join(modes)}); a calibration never transfers "
+                "between modes, models, prompts, image sizes or request kinds (run the fit mode for this configuration, "
+                "or name the same group for kinds that may share a map in vlm.stage.calibration_kinds)"
             )
     shash = stage_hash(settings, calibration)
     tables, routing_digest = inputs.routing()
-    queue = build_queue(settings, tables)
+    queue = build_queue(
+        settings, tables, lambda source, ordinal: len(inputs.concept(source, ordinal).text.keywords)
+    )
     chunks = [queue[i : i + settings.chunk_requests] for i in range(0, len(queue), settings.chunk_requests)]
     answers = AnswerStore(store)
     wave_size = max(
@@ -699,6 +847,9 @@ def run_adjudication(
                     else row
                 )
             final = [rows[i.call_id] for i in items]
+            for i, final_row in zip(items, final, strict=True):
+                # the key the answer store was keyed with (`ask_key_of`), never a copy of that function
+                final_row.ask_key = keys[i.call_id]
             for final_row in final:
                 for w in final_row.warnings:
                     warnings[w] += 1  # every warning of a row is counted in the stage report
