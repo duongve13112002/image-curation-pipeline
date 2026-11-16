@@ -121,3 +121,20 @@ An unclassified runtime literal, ignored configured field, hidden material defau
 - **What was already done:** code, tests, docs, 7 mutants (all killed), live read-only check of the 13 committed verdicts (same keys and digest); scratch removed except `.tmp/p3/live_ro.py` and `.tmp/p3/mut.py`.
 - **What the next agent must do:** review the diff (the PM commits); add `applied:` markers for decision 282 (PM-owned); when a verdict file holds a multi-keyword concept, write the cell as `A \| B` and reimport (the committed 13-row table needs no reimport).
 - **What must not be repeated:** `Storage.open` on the main data root for a read-only check (it registers a probe record); mutant patterns copied from unformatted source (reformatted lines do not match); two concurrent `pytest -n 2` runs.
+
+## Review (Claude)
+
+**Step 0 (read-only):** unknowns: can `\|` shift a column or merge rows; can the new unused reason mislabel a real pair; does the F4 pin cover every fit result field. Plan: read the diff, probe `_cells`/`split_asked`, read `for_scenario`/`report`, run the two changed test files (`-n 1`, short basetemp, deleted), 2 own mutants. Finish line: findings index + Verdict.
+
+**Evidence:** `tests/fit/test_labelfix_verdicts.py` + `tests/ground_truth/test_user_verdicts.py`: 59 passed (`-n 1`). Mutants (scratch copy of `src`, run with `-o pythonpath=<copy>`; without it pytest's `pythonpath = ["src"]` silently loads the worktree source): M1 `all(...)` to `any(...)` in `report`, killed by `test_a_text_no_scenario_has_is_told_apart_...`; M2 drop `parsed.problems` in `split_asked`, killed by 2 ambiguity cases. Written: about 8 MB (two `src` copies), deleted.
+
+**Item 1 probes:** `\|` mid-cell and before a tight closing bar: literal bar, no shift. Doubled backslash `x \\| y`: one cell `x \| y`, no shift. Unescaped `|`: extra cell, refused by the count check. `parse_tables` is line-based, so no row merge is possible. `a | | b` and `a | A`: refused naming the line. Only the profile separator is used. A concept keyword cannot contain the profile separator (S3 splits it first), so that case does not arise.
+
+**Item 2:** no wrong reason found. `REASON_NO_TEXT` is chosen only when every scenario holding the image blocks the row; a text askable in any scenario is `pair_not_built`. The askable set (concept sets plus single keywords) is exactly what concept and keyword rows ask.
+
+**Findings (none blocking):**
+- P3 `tests/fit/test_labelfix_verdicts.py:664` (F4 pin): compares name, status, reason, values, metrics, curve only; `target`, `data`, `tables`, `artifacts` (the fitted router doc) and `counts` are not compared. Probe: they are equal today (only `router.calibrator` notes differ), so no defect, but a mutant moving the artifact would survive. Fix: also assert equality of those fields.
+- P3 `src/curation/ground_truth/user_verdicts.py:189` (`_cells`): a row with no closing bar whose last cell ends in `\|` loses the bar (`| a | x \|` gives `x \`); with a closing bar it works. `\|` is unescaped in every cell, so `user_words` is not byte-verbatim for such a cell. Fix: unescape only the `Asked` and `Named concept` cells, or document.
+- P3 `src/curation/ground_truth/user_verdicts.py:123` (`split_asked`): with a profile separator other than `|` (e.g. `;`), a multi-keyword concept asked as `a | b` (protocol `KEYWORD_JOIN`) stays one keyword, is imported, and reports `asked_text_matches_no_concept_or_keyword` instead of being refused. Matches decision 282 (profile separator only); state it in the docs.
+
+**Verdict: PASS.**
