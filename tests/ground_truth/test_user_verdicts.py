@@ -296,6 +296,27 @@ def test_the_key_ignores_the_unicode_form_the_order_and_repeats(
     assert fold_key(a, compare) == fold_key(b, compare)
 
 
+# ---- T-P3BATCH1 item 4: a last cell that ends in an escaped bar keeps the bar --------------------------------------------
+@pytest.mark.parametrize("closing", [" |", "|", ""])
+def test_a_last_cell_ending_in_an_escaped_bar_keeps_the_bar_with_or_without_a_closing_bar(
+    closing: str,
+) -> None:
+    table = f"| # | Named concept (verbatim) |\n|---|---|\n| 2 | Phục \\| lễ \\|{closing}\n"
+    _, named = parse_tables(table)
+    assert [r["Named concept (verbatim)"] for r in named] == [
+        "Phục | lễ |"
+    ]  # verbatim: the escape is only syntax
+    assert named[0]["#"] == "2"
+
+
+# ---- T-P3BATCH1 item 5: a bar is the profile's separator only when the profile says so (decision 277) -----------------------
+def test_an_escaped_bar_under_another_separator_is_one_keyword_and_stays_unmatched_not_refused() -> None:
+    # the profile's separator is `;`: the cell `Sen | Hoa sen` is ONE keyword. It is not refused (the text is well formed);
+    # the S3 matching of decision 277 then leaves it out as `named_concept_unmatched` when no concept has that keyword.
+    rows, counts = build_rows(with_asked(r"Sen \| Hoa sen"), files(), labels(), NFC, ";")
+    assert rows[0]["keywords"] == ["Sen | Hoa sen"] and counts["asked"] == 3
+
+
 @given(words, words)
 def test_texts_that_differ_after_normalisation_are_different_keys(a: str, b: str) -> None:
     compare = Compare("NFC", True)

@@ -239,6 +239,8 @@ def _fit_key(
             lost.append(f"{compared}, entirely above 0: the map is significantly worse")
         elif not ece_confirms(shown, s.ece_max, s.confirm):
             fallback = RULE_IDENTITY_ECE
+            # the map's Brier numbers leave the identity row's columns (below); the reason keeps them
+            lost.append(f"{compared}, contains 0 or lies below it: not significantly worse")
             lost.append(_ece_text(f"the {choice.method} map's", shown, s))
         else:
             row["status"] = "fitted"
@@ -267,15 +269,22 @@ def _fit_key(
         row["reason"] = "; ".join([*lost, _ece_text("the raw probability's (identity)", raw_rel, s)])
         return None, row, numbers
     # the identity entry: the fitted map did not qualify, the raw probability is already calibrated within the bound
+    # The identity carries no other method's numbers: the refused map's Brier difference (and its interval) is null here, the
+    # columns stay in the schema, and the numbers stay readable in `reason` (T-P3BATCH1 item 2).
     numbers.update(
         method=IDENTITY,
         test_brier_calibrated=raw_brier,
         test_brier_raw=raw_brier,
         test_ece=raw_rel.ece,
         test_ece_interval=[raw_rel.lower, raw_rel.upper],
+        brier_diff=None,
+        brier_diff_interval=None,
         reliability=[dict(r) for r in raw_rel.rows],
     )
     row.update(
+        brier_diff=None,
+        brier_diff_lower=None,
+        brier_diff_upper=None,
         method=IDENTITY,
         test_brier_calibrated=raw_brier,
         test_brier_raw=raw_brier,
