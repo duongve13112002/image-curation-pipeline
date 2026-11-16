@@ -607,3 +607,48 @@ Noticed, not done: for a free-style source with `info_root` set, the profile rul
 - An exact tie between the own leave-one-out centroid and another concept's centroid (same direction, different contents) is decided by float rounding; deterministic for the same inputs, but not stable under a different summation order.
 
 Retained literals: `"fit_from_reference_outliers"` (protocol-bound: sentinel name, contracts profile list); `PLACE_OF_ORIGIN` (protocol-bound); `"gpu_pass.reference.v1"`, `"references.basis.v1"`, `"concept-references"`, `STAGE_REFERENCES` and the three file names (artifact-bound); `EPS = 1e-12` (safety-bound: a zero-length centroid has no direction); `NON_IMAGE` (protocol-bound, `files.status`). No new threshold, no default for a missing key (a missing `concepts.references` block or key is refused).
+
+## B3 review (Opus)
+
+### Step 0 (read-only reviewer)
+
+Unknowns: whether S2 and S3 share one winner function; whether any value depends on block size, worker count or shard order; whether the image S2 digest is byte-identical without references. Plan: read `references.py`, `gpu_pass/plan.py`, `concepts/run.py` and the tests; probe origin switch, order invariance and isolation; at most 3 mutants on a scratch copy; findings index; verdict. Finish line: every brief check 1-7 answered with evidence.
+
+### Pre-mortem (how B3 could fail)
+
+- Wrong or nondeterministic set: k-center ties broken by float rounding or shard order; `max_images: null` mistaken for 0; unusable (undecodable) references counted inside k.
+- Losing origin read: S2 and S3 compute winners from different inputs (S3 reads text files, S2 does not), or S3 reads reference S2 shards by `content_id` only so a dataset-origin shard with the same content satisfies an info-tree plan.
+- Leak: reference S2 shards found by a glob over `gpu_pass` in an image reader (S4-S9, `rows.py`), or `content_ids` filter absent so a reference job embeds image rows.
+- Silent digest move: `content_ids=None` changing `input_digest_of` bytes; new key entering `concepts_view`.
+- Resume: the new stage as one parent attempt with no per-shard records, so an interruption reruns all sources; a stale reference S2 shard accepted after an origin switch.
+
+### Checks
+
+1. Selection (source-verified, `references.py:117-137`, `discover.py:487`). `natural` takes indexes `0..min(k,n)-1`; `max_images: null` gives `used = len(images)`, and `[: None]` embeds all of them. `diverse` starts at row 0 and uses `argmax`, so the first maximum (lowest natural rank) wins a tie; k=0, k>n and None are bounded. No output depends on `score_block`: there is one matrix-vector product per reference (`:251-264`), and `block` is gone. Worker count and shard order: vectors are keyed by content (`setdefault` in plan order, `run.py`), the plan is in ordinal order and centroids are sorted. The builder's Hypothesis test reverses the plan and shuffles the vectors. Probe `test_ties` passed: an exact tie goes to the lower rank, plus k=0, k>n and None.
+2. Statistics: `own` is None when `count < 2` (`:257`). A duplicate content leaves the centroid by content, so k copies give None. `misplaced` is the comparison `near > loo` (`:287`), with no threshold. `far` is None while `outlier_z` is None (`:288`), and `_outlier_z` maps only the named sentinel to None and refuses any other sentinel (`settings.py`). Probe: with 1 selected, `loo_*` and `far` are null; with null k, every row is selected and measured, and `far` is null.
+3. Origins: S2 (`reference_plan`) and S3 (`discover`) call the same `match_info` and `attach_references` over the same inputs. Jobs are planned per origin and place (`plan_reference_jobs`), and `content_ids` enter `input_digest`. S3 re-plans the jobs and requires the S2 commit with that digest (`plan_reference_s2`). The basis binds `info_root`, both index digests and the plan. **Probe `test_sw` (end to end, S0, S2 and S3 doubles) passed.** Run 1 used the dataset references of B. Run 2 added an info tree with `B/reference/i1.jpg`: S3 without S2 refused with "run the GPU pass"; after S2, the rows are `{(B/reference/i1.jpg, info_tree)}` only. Run 3 set the info tree back to null: the dataset S2 shard was still current, and the rows were dataset-only again.
+4. Isolation: `plan_jobs` is unchanged and is the only S2 plan of S4-S9. The only reader that lists the `registry/state` directory is `cli/rows.py`, a count that the builder already noted. S2 builds no global artifact from `jobs` (`gpu_pass/run.py:97-99`). `run_gpu_pass` has one caller (`compose.py:309`). `_no_reference_in_image_tables` covers image `files`, the S2 embedding and `concept_scores`.
+5. Resume and hashes: `references_view` is used only by `STAGE_REFERENCES`. The other views are unchanged, and `test_reference_values_move_only_the_references_hash` checks that. `input_digest_of` adds parts only when `content_ids` is set, so the image S2 bytes are unchanged. The stage commits one atomic shard per source, so an interruption resumes at the next source. That is source-verified; no interruption test was run (`not_run`). `test_nat` checks that adding a reference reruns only `concept_references`.
+6. R1: `other_mode` is parametrized over `folder` and `free_style`. R2: a `latin-1` test. R3: parametrized with and without a dataset file, with a counted warning. All present and passing.
+7. Configuration audit: the rows match the code. The pins moved only in `profile.v0.schema.json` and `profile_helpers.SENTINELS`, as named in the handoff.
+
+Commands (test_slot, `-n 1`, `PYTHONPATH=<worktree>/src`). Changed test files `test_refsel.py test_info_tree.py test_reference_discovery.py tests/cli/test_curate_mode_position.py tests/cli/test_curate_modes.py`: **86 passed**. Probes: **3 passed** (origin assertion, `test_sw`, `test_ties`). Mutants ran on scratch copies of `src` with `-o pythonpath=<copy>`; the import origin printed the copy. The unmutated copy gave 39 passed (`test_refsel` + `test_info_tree`).
+- X1, a tie goes to the highest index: SURVIVED the builder's tests; KILLED only by probe `test_ties`.
+- X2, a shared content is left out only of its own concept's centroid: SURVIVED everything (with the probes).
+- X3, `mad_scale` dropped from `references_view`: SURVIVED, also `test_s3_settings`, `test_s3_stage` and `test_config_key_effect` (116 passed).
+
+Basetemps with names of 3 or more characters hit the 259-character key limit in `test_nat`, `test_div` and `test_sw`; those runs are void and were rerun with 1-character basetemps. Written: 0.057 GB under `.tmp/rv4`, deleted, including the probe file.
+
+### Findings index
+
+| ID | Sev | file:line | Observed vs expected | Reproduction | Minimal fix |
+|---|---|---|---|---|---|
+| Q1 | P3 (test gap) | `tests/concepts/test_refsel.py:184` (`references.py:133`) | The tie rule "lowest natural rank wins" has no test. The Hypothesis property checks only start 0, uniqueness and determinism. | X1 survives | Assert `select_diverse([[1,0,0],[0,1,0],[0,0,1],[0,1,0]], 2) == [0, 1]` |
+| Q2 | P3 (test gap) | `references.py:254-256` | Nothing checks that a shared content is left out of the other concepts' centroids it belongs to (pre-mortem item 4). `test_nat` asserts only "not None". | X2 survives | In `test_misplaced_and_far...`, add a content shared by A and B, and assert `nearest` equals the leave-out cosine computed by hand |
+| Q3 | P3 (config audit) | `concepts/settings.py:238` | `mad_scale` in `references_view` has no override test. It is the only binding that reruns `loo_z` (it is not in `concepts_view`). | X3 survives | Add `("concepts.stats.mad_scale", 1.0)` to `test_reference_values_move_only_the_references_hash`, asserting that the references hash moves |
+
+Noticed, not done:
+- For B4: when a source loses every reference, or the folder is disabled, the stage is skipped, and the old `concept_references` shard stays committed. A B4 reader must check the plan, not only the state.
+- The `concept_references` keys are within 1 character of the Windows limit in these tests, so worktree basetemps must stay at 1-2 characters.
+
+**Verdict: PASS** (no P0-P2. Q1-Q3 are P3 test gaps; the code they cover is correct by source reading and probes.)
