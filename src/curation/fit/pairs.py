@@ -39,6 +39,14 @@ from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL, Key
 
 from .errors import FitInputError
 from .inputs import STATUS_OK, files_by_occurrence, occurrence, split_of
+from .user_verdicts import (
+    LABEL_SOURCE,
+    PRIOR_CONSTRUCTION,
+    PRIOR_GOLD,
+    PRIOR_UNKNOWN,
+    PRIOR_WRONG_FOLDER,
+    ScenarioVerdicts,
+)
 
 Row = Mapping[str, Any]
 GOLD_CERTAINTY = (
@@ -238,6 +246,9 @@ class PairRow:
     concept_key: str = (
         ""  # what the pair asks about, free of the scenario's ordinal (T-FITCV: `fit.replicated_rows`)
     )
+    label_source: str = (
+        ""  # T-LABELFIX: `user_verdict` when a user verdict set the label, else empty (left out of digests)
+    )
 
 
 def concept_key_of(keywords: Sequence[str], keyword_index: int | None, occurrence: int) -> str:
@@ -263,10 +274,13 @@ def router_pairs(
     n_keyword_texts: int,
     verdicts: KeywordVerdicts | None = None,
     concept_verdicts: Mapping[tuple[str, str], bool | None] | None = None,
+    user: ScenarioVerdicts | None = None,
 ) -> tuple[list[PairRow], dict[str, int]]:
     """The own pair and the top-K candidate pairs of every labelled image, and its keyword pairs, with the features S6 would
     hand its calibrator (the same `feature_row`, the same index rules as `router/run.py` `_own_features`). `verdicts` are the
-    agent keyword labels of T-022d (module docstring); `None` builds the keyword rows from gold and construction alone."""
+    agent keyword labels of T-022d (module docstring); `None` builds the keyword rows from gold and construction alone. `user`
+    (T-LABELFIX) holds the user's sight verdicts of this scenario: they come first, over gold, construction and agent labels
+    (a present verdict gives a present row, an absent one a gold-absent row, `unsure` leaves the row out; all counted)."""
     by_ordinal = {int(c["concept_ordinal"]): c for c in concepts}
     ordinal_of = {c["folder"]: int(c["concept_ordinal"]) for c in concepts}
     n_concepts = len(by_ordinal)
@@ -288,8 +302,34 @@ def router_pairs(
         feats: list[float],
         proto: float | None,
     ) -> None:
-        label = label_concept(by_ordinal[ordinal]["keywords"], item)
-        if label is None and role == KIND_OWN and own_wrong_folder(by_ordinal[ordinal]["keywords"], item):
+        words = by_ordinal[ordinal]["keywords"]
+        label = label_concept(words, item)
+        wrong = role == KIND_OWN and label is None and own_wrong_folder(words, item)
+        key = concept_key_of(words, None, occurrence[ordinal])
+        source = ""
+        hit = user.lookup(content, words) if user is not None else None
+        applied = False
+        if user is not None and hit is not None:
+            prior = (
+                PRIOR_GOLD
+                if label is True
+                else PRIOR_CONSTRUCTION
+                if label is False
+                else PRIOR_WRONG_FOLDER
+                if wrong
+                else PRIOR_UNKNOWN
+            )
+            if hit.value is None:
+                counts["user_verdict_unsure"] += 1
+                return
+            applied = user.note(counts, hit, hit.value, prior, content, words)
+        if hit is not None and hit.value is not None and applied:
+            if concept_verdicts is not None and (content, key) in concept_verdicts:
+                counts["agent_concept_verdict_superseded"] += 1
+            if not hit.value and wrong:
+                role = KIND_OWN_WRONG_FOLDER  # keeps its place in S6's own population; its label is now gold
+            label, source = hit.value, LABEL_SOURCE
+        elif wrong:
             role, label = (
                 KIND_OWN_WRONG_FOLDER,
                 False,
@@ -298,9 +338,9 @@ def router_pairs(
         if label is None:
             counts[f"{role}_unknown_or_partial"] += 1
             return
-        key = concept_key_of(by_ordinal[ordinal]["keywords"], None, occurrence[ordinal])
         if (
-            role == KIND_CANDIDATE
+            not applied
+            and role == KIND_CANDIDATE
             and label is False
             and concept_verdicts is not None
             and (content, key) in concept_verdicts
@@ -324,6 +364,7 @@ def router_pairs(
                 label,
                 item.group,
                 key,
+                source,
             )
         )
 
@@ -386,9 +427,37 @@ def router_pairs(
             counts["keyword_index_out_of_range"] += 1
             continue
         word = words[k]
-        role, own_row, label = KIND_KEYWORD, True, None
+        role, own_row, label, source = KIND_KEYWORD, True, None, ""
         in_own_folder = ordinal == ordinal_of.get(item.folder)
-        if in_own_folder and word in item.unknown:
+        hit = user.lookup(content, [word]) if user is not None else None
+        applied = False
+        if user is not None and hit is not None:
+            gold = label_keyword(word, item)
+            wrong = in_own_folder and word in item.unknown
+            prior = (
+                PRIOR_GOLD
+                if gold is True
+                else PRIOR_WRONG_FOLDER
+                if wrong
+                else PRIOR_CONSTRUCTION
+                if gold is False
+                else PRIOR_UNKNOWN
+            )
+            if hit.value is None:
+                counts["user_verdict_unsure"] += 1
+                continue
+            applied = user.note(counts, hit, hit.value, prior, content, [word])
+        if hit is not None and hit.value is not None and applied:
+            if verdicts is not None and word in verdicts.by_content.get(content, {}):
+                counts["agent_keyword_label_superseded"] += 1
+            label, source = hit.value, LABEL_SOURCE
+            wrong = in_own_folder and word in item.unknown
+            own_row = True if verdicts is None else in_own_folder
+            if not in_own_folder:
+                role = KIND_KEYWORD_CROSS
+            elif not label and wrong:
+                role = KIND_KEYWORD_OWN_WRONG_FOLDER
+        elif in_own_folder and word in item.unknown:
             role, label = KIND_KEYWORD_OWN_WRONG_FOLDER, False  # pessimistic: unknown counts as absent
             counts[KIND_KEYWORD_OWN_WRONG_FOLDER] += 1
         elif verdicts is None:
@@ -444,6 +513,7 @@ def router_pairs(
                 label,
                 item.group,
                 concept_key_of(words, k, occurrence[ordinal]),
+                source,
             )
         )
     counts["pairs"] = len(out)
@@ -461,11 +531,13 @@ class RoleIdentity:
     mode: str  # the role's configured scoring mode (the cuts are fitted on that mode's calibration only)
 
 
-POP_GOLD, POP_CONSTRUCTION, POP_OWN_WRONG_FOLDER = (
+POP_GOLD, POP_CONSTRUCTION, POP_OWN_WRONG_FOLDER, POP_USER_VERDICT = (
     "gold",
     "construction",
     "own_wrong_folder",
-)  # protocol-bound: where a VLM row's label comes from (gold present; construction negative; pessimistic own-folder negative)
+    LABEL_SOURCE,
+)  # protocol-bound: where a VLM row's label comes from (gold present; construction negative; pessimistic own-folder negative;
+# a user's sight verdict, T-LABELFIX)
 
 
 @dataclass(frozen=True)
@@ -522,9 +594,13 @@ def vlm_rows(
     keywords_of: Mapping[tuple[str, int], Sequence[str]],
     roles: Mapping[str, RoleIdentity],
     kind_groups: Mapping[str, str],
+    user: Mapping[str, ScenarioVerdicts] | None = None,
 ) -> tuple[list[VlmRow], dict[str, int]]:
     """The raw `P_present` of every answered call with its label, keyed like S7's calibration entry (the key's last field is
     the request kind's calibration group, `kind_groups`).
+
+    A user's sight verdict (`user`, by scenario id; T-LABELFIX) comes first: it sets the label of the call whatever gold,
+    construction or the pessimistic assumption said (population `user_verdict`); `unsure` leaves the call out, counted.
 
     Labels: gold present, or a construction negative (a concept or keyword the key neither supports nor cannot judge for
     the image), or, for an own-concept or own-keyword request about the image's own folder that the key places elsewhere
@@ -581,6 +657,29 @@ def vlm_rows(
             label = label_concept(words, item)
             if label is None and kind == KIND_OWN and own_folder and own_wrong_folder(words, item):
                 label, population = False, POP_OWN_WRONG_FOLDER
+        scoped = None if user is None else user.get(c["source_id"])
+        hit = (
+            None
+            if scoped is None
+            else scoped.lookup(c["content_id"], [keyword] if keyword is not None else words)
+        )
+        if scoped is not None and hit is not None:
+            prior = (
+                PRIOR_GOLD
+                if label is True
+                else PRIOR_WRONG_FOLDER
+                if population == POP_OWN_WRONG_FOLDER
+                else PRIOR_CONSTRUCTION
+                if label is False
+                else PRIOR_UNKNOWN
+            )
+            if hit.value is None:
+                counts["user_verdict_unsure"] += 1
+                continue
+            if scoped.note(
+                counts, hit, hit.value, prior, c["content_id"], [keyword] if keyword is not None else words
+            ):
+                label, population = hit.value, POP_USER_VERDICT
         if label is None:
             counts["unknown_or_partial"] += 1
             continue

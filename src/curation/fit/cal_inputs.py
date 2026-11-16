@@ -22,6 +22,7 @@ from .inputs import (
     _read_files,
     content_splits,
     embedding_identity,
+    files_by_occurrence,
     one_build,
 )
 from .pairs import (
@@ -39,6 +40,7 @@ from .pairs import (
     truth_of,
     vlm_rows,
 )
+from .user_verdicts import ScenarioVerdicts, UserVerdicts, gold_copies
 
 # protocol-bound: the scenario kinds whose answer key says which concepts an image shows (docs/stages/G-ground-truth.md
 # "Feeds": the S6/S8 threshold fit and the keyword-level evidence of A16)
@@ -222,6 +224,23 @@ def load_cal_inputs(
     data = CalData(info=info)
     data.folders = {(sid, content): item.folder for sid in live for content, item in truth[sid].items()}
     tables = {sid: _s3_tables(store, config, sid) for sid in live}
+    user_table: UserVerdicts | None = None
+    scoped: dict[str, ScenarioVerdicts] = {}
+    if s.user_verdicts_file is not None and s.keyword_compare is not None:
+        from curation.ground_truth.user_verdicts import UserVerdictError, read_user_verdicts
+
+        try:
+            v_rows, v_record = read_user_verdicts(store, s.user_verdicts_file, s.keyword_compare)
+        except UserVerdictError as exc:
+            raise FitInputError(f"fit.user_verdicts.file: {exc}") from exc
+        user_table = UserVerdicts(s.user_verdicts_file, v_rows, v_record["digest"], s.keyword_compare)
+        for sid in live:
+            scoped[sid] = user_table.for_scenario(
+                sid,
+                [c["keywords"] for c in tables[sid][0]],
+                truth[sid].keys(),
+                gold_copies(loaded[sid].labels, files_by_occurrence(files[sid])),
+            )
     if router:
         data.pairs = []
         models = {t[4] for t in tables.values()}
@@ -321,6 +340,7 @@ def load_cal_inputs(
                 top_k=s.top_k,
                 n_keyword_texts=n_texts,
                 verdicts=verdicts,
+                user=scoped.get(sid),
                 **({"concept_verdicts": concept_map} if concept_map is not None else {}),
             )
             data.pairs += got
@@ -357,7 +377,7 @@ def load_cal_inputs(
                 finally:
                     other.close(run_id)
             run_rows, run_counts[entry_id] = vlm_rows(
-                calls, truth, keywords_of, data.roles, s.vlm_kind_groups
+                calls, truth, keywords_of, data.roles, s.vlm_kind_groups, scoped or None
             )
             per_run.append((entry_id, run_rows))
         data.vlm, merged = merge_runs(per_run)
@@ -374,4 +394,6 @@ def load_cal_inputs(
             }
             for n, r in data.roles.items()
         }
+    if user_table is not None:
+        info["user_verdicts"] = user_table.report(list(scoped.values()))
     return data

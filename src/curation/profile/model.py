@@ -1017,7 +1017,12 @@ def build_profile_spec() -> Obj:
                 "label_sources",
                 "operating_points",
                 "external_validation",
+                "user_verdicts",
             ),
+            # T-LABELFIX (decisions 270-272, 277): the table of the user's sight verdicts the calibration fits read as gold
+            # label overrides (a plain name under the data root, written by `ground_truth user-verdicts-import`); null or the
+            # block left out = none
+            user_verdicts=obj(file=Str(kind="filename", nullable=True)),
             # T-CANDEXT: the frozen-head external fit (`python -m curation.fit external`): the adopted calibrator it applies
             # (a data-root artifact name, never refitted) and the evidence directory of the combined cut it writes
             external_validation=obj(calibrator=Str(kind="filename")),

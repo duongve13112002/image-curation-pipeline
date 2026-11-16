@@ -207,6 +207,19 @@ def render_markdown(
         out.append(
             f"- Agent concept labels joined (R-007): {json.dumps(concept, sort_keys=True, ensure_ascii=False)}"
         )
+    verdicts = info.get("user_verdicts")
+    if isinstance(
+        verdicts, Mapping
+    ):  # T-LABELFIX (decisions 270-272, 277): the user's sight verdicts override the labels
+        out.append(
+            f"- User verdicts applied (R-007, gold by sight; user over gold over construction) from table "
+            f"`{verdicts.get('file')}` (digest `{verdicts.get('digest')}`): {verdicts.get('rows')} rows "
+            f"{json.dumps(verdicts.get('by_verdict', {}), sort_keys=True)}, {verdicts.get('used')} used; unused "
+            f"{json.dumps(verdicts.get('unused', []), sort_keys=True, ensure_ascii=False)}; contradicting gold "
+            f"{json.dumps(verdicts.get('over_gold', []), sort_keys=True, ensure_ascii=False)}. A row a verdict relabelled "
+            "is `label_source` `user_verdict` (router pairs) or population `user_verdict` (VLM rows) and no longer rests "
+            "on the construction or pessimistic assumption; the other negatives are still unchecked"
+        )
     scope = info.get("confirm_scope")
     if isinstance(
         scope, Mapping

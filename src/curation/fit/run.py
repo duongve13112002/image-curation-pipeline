@@ -199,8 +199,12 @@ def run_experiments(
         if cal.pairs is not None:
             pairs = cal.pairs
             # the two T-FITCV fields enter the digest only when a setting reads them: a default run keeps its digest
-            skip = (() if cv.by_folds else ("group",)) + (
-                () if cv.replicated_rows == "once" else ("concept_key",)
+            skip = (
+                (() if cv.by_folds else ("group",))
+                + (() if cv.replicated_rows == "once" else ("concept_key",))
+                + (
+                    () if any(p.label_source for p in pairs) else ("label_source",)
+                )  # T-LABELFIX: only when a verdict set a label
             )
             router_digest: dict[str, Any] = {
                 "pairs": [{k: v for k, v in asdict(p).items() if k not in skip} for p in pairs],
@@ -210,16 +214,20 @@ def run_experiments(
                 router_digest["keyword_labels"] = info["keyword_labels"]
             if "concept_labels" in info:
                 router_digest["concept_labels"] = info["concept_labels"]
+            if (
+                "user_verdicts" in info
+            ):  # T-LABELFIX: which table (name, digest) and what it did rest the labels on
+                router_digest["user_verdicts"] = info["user_verdicts"]
             cal_jobs.append(("router", router_digest, lambda: fit_router(cs, pairs, info, cv)))
         if cal.vlm is not None:
             vrows, roles = cal.vlm, cal.roles
-            cal_jobs.append(
-                (
-                    "vlm",
-                    {"rows": [asdict(r) for r in vrows], "roles": {k: asdict(v) for k, v in roles.items()}},
-                    lambda: fit_vlm(cs, vrows, roles, info),
-                )
-            )
+            vlm_digest: dict[str, Any] = {
+                "rows": [asdict(r) for r in vrows],
+                "roles": {k: asdict(v) for k, v in roles.items()},
+            }
+            if "user_verdicts" in info:
+                vlm_digest["user_verdicts"] = info["user_verdicts"]
+            cal_jobs.append(("vlm", vlm_digest, lambda: fit_vlm(cs, vrows, roles, info)))
     if (inputs.soft is None and inputs.defect is None) != (soft_settings is None):
         raise FitError("the silver data and the soft settings are given together or not at all")
     if (inputs.defect is None) != (label_settings is None):
