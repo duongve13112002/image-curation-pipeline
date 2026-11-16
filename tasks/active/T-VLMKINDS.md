@@ -489,3 +489,76 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
 - **What was already done:** free S7 rerun with `ask_key` (0 requests), v1 collection file, three-source count (396 new, as the pre-count), 20 paid answers (all candidate, all `ok`).
 - **What the next agent must do:** PM decides the `merge_runs` kind identity and how the three sources' chunks are kept for the fit; then phase 2 (the remaining 376 new requests, cap 1890 + 376 = 2266 objects; the pre-count says 2246 = 1850 + 396, the extra 20 are existing failed and retried ledger objects) on the same three profiles one after another, with the new count taken from the answer store after each source.
 - **What must not be repeated:** do not set the cap to answered + N (it counts ledger objects); do not use the v0 collection file; do not pool rows by ask_key alone when reporting kind counts; do not re-run S4-S6 for the sources needlessly (it rewrites states).
+
+## Run phase 2 (T-VLMKINDS run; worker Sonnet 5.5; decisions 259, 266; no code change)
+
+**Plan (Step 0 approved by decision 266 and the PM's phase-1 read):**
+1. Counts before: Haiku ledger objects 1890 (all folders 1947), answered rows from the store; cap = 1890 + 376 = 2266 (one fixed cap for the whole phase, so the three sources together cannot pass 376 new objects).
+2. Per source in turn (a sc-6333676d054a2b1b, b sc-a5b968921837a27d, c sc-9915e4ddefdfa4da): S4-S6 on CPU (`.tmp/vkrun/s456.py`), `count_s7.py` for its queue, gate check, `route` with the cap; stop and check counts before the next source.
+3. Free S7 rerun per source (cap = ledger objects then, so 0 can be admitted): prove 0 sent, ledger before = after.
+4. Sample of 5 across kinds, final totals, clean scratch, no commit.
+
+**Cap decision (PM decision pending user review):** the store holds **1871** ok Haiku answers before this phase (the brief says 1870), so 1871 + 376 = 2247 would pass the decision 259 ceiling of 2246 by one. I set the one fixed cap to 1890 + **375** = **2265** ledger objects (`.tmp/vkrun/p4-{a,b,c}.yaml`, concurrency 1, retries max 1). The consequence is one request of the 396 stays unanswered (see source c).
+
+### Counts before (step 1)
+Haiku ledger folder `26f6cf65acbd6086`: 1890 objects (all folders 1947); answers in the store: 1871 ok `structured_answer` (Haiku), 50 ok `score_first_token` (local backend), 6 failed.
+
+### Sources in turn (steps 2-3; each: `.tmp/vkrun/s456.py` S4-S6 on CPU, `count_s7.py`, gate, `python -m curation route --profile .tmp/vkrun/p4-X.yaml ...`; logs `runs/vlmkinds-run1/p2-*.out`)
+Gate: `run_approval_gate.py check --run vlmkinds-run1 --profile .tmp/vkrun/p4-{a,b,c}.yaml` printed only `REFUSED: no approval manifest vlmkinds-run1.json ...` each time (the known missing-manifest case); continued.
+
+| Source | queue | stored at start | new at start | S7 line | answered | failed | retried | unanswered left | ledger after |
+|---|---|---|---|---|---|---|---|---|---|
+| a sc-6333676d054a2b1b | 1535 | 1352 | 183 (own 49, keyword 116, candidate 18) | `done: 1535 queued, 183 request(s) sent`, exit 0 | 183 | 0 | 0 | 0 | 2073 |
+| b sc-a5b968921837a27d | 1758 | 1642 | 116 (own 58, keyword 48, candidate 10) | `done: 1758 queued, 116 request(s) sent`, exit 0 | 116 | 0 | 0 | 0 | 2189 |
+| c sc-9915e4ddefdfa4da | 1540 | 1463 | 77 (own 53, keyword 18, candidate 6) | `not_run: stopped: BUDGET_EXHAUSTED; 0 chunk(s) not run, 76 request(s) sent`, exit 4 | 76 | 0 | 0 | **1** | 2265 |
+
+183 + 116 + 77 = 376 = the pre-count's 396 minus the 20 of phase 1. Each count matched the stored answers of the earlier sources (shared questions paid once). The stop on source c is the cap working as set (one request over my 375).
+
+### Free S7 rerun per source (step 4; `bash .tmp/vkrun/rerun.sh`, cap 2265 = ledger objects, so nothing can be admitted; logs `p2-free-route-*.out`)
+| Source | S7 line | requests sent | Haiku ledger before / after |
+|---|---|---|---|
+| a | `done: 1535 queued, 0 request(s) sent` | 0 | 2265 / 2265 |
+| b | `done: 1758 queued, 0 request(s) sent` | 0 | 2265 / 2265 |
+| c | `not_run: stopped: BUDGET_EXHAUSTED; 0 chunk(s) not run, 0 request(s) sent` (the 1 unanswered request is refused by the cap; 0 sent) | 0 | 2265 / 2265 |
+
+So issue B holds for a and b: a free rerun regenerates each source's `vlm_calls` chunks from the store. For c the rerun is complete only after its last request is answered (or the cap is raised by one).
+
+### Answers of this phase by kind and gold label (`.tmp/vkrun/p2_report.py`; 375 of 376 new keys have a chunk row; raw = `raw_p_present`; "wrong side" = raw on the other side of 0.5 than the label)
+| kind | gold | n | mean raw | median | min-max | wrong side |
+|---|---|---|---|---|---|---|
+| own | present | 10 | 0.966 | 0.965 | 0.96-0.98 | 0 |
+| own | absent (`own_wrong_folder`, pessimistic) | 151 | 0.099 | 0.020 | 0.01-0.96 | 13 |
+| candidate | present | 5 | 0.938 | 0.950 | 0.90-0.96 | 0 |
+| candidate | absent (construction) | 14 | 0.434 | 0.200 | 0.02-0.95 | 6 |
+| candidate | unlabelled | 14 | 0.657 | 0.850 | 0.10-0.955 | - |
+| keyword | present | 64 | 0.960 | 0.960 | 0.92-1.00 | 0 |
+| keyword (other-folder probe) | absent (construction) | 67 | 0.339 | 0.040 | 0.02-0.96 | 23 |
+| keyword absent (`own_wrong_folder`) | 50 | 0.186 | 0.040 | 0.01-0.95 | 8 |
+
+### Sample of 5 (kinds: own, candidate, probe; gold from the key; verdicts mine from raw numbers and labels, plus one image I opened)
+| # | kind | image (under `data/t022b-cal/ground_truth/<scenario>/`) | asked | raw answer p_a..p_d -> raw p | mode | gold | verdict |
+|---|---|---|---|---|---|---|---|
+| 1 | own | sc-a5b968921837a27d `Bún_Đậu_Mắm_Tôm/db70d9b03d56e4501838.jpg` | Bún đậu mắm tôm | 0.02, 0.01, 0.07, 0.9 -> 0.97 | structured_answer | present (dev) | meets target |
+| 2 | own | sc-6333676d054a2b1b `Luc_quan_Mùa_hè/996022960ac292161008.jpg` | Lục quân Việt Nam - Trang phục xuân, hè | 0.02, 0.02, 0.1, 0.86 -> 0.96 | structured_answer | absent (`own_wrong_folder`, pessimistic; test) | misses the label; the label is the pessimistic negative of the pre-count, so the answer may be right (image not opened) |
+| 3 | candidate | sc-9915e4ddefdfa4da `Hầu_đồng/2923752a14a7eacbed73.jpg` | Áo bà ba | 0.72, 0.08, 0.12, 0.08 -> 0.20 | structured_answer | absent (construction, dev) | partial (right side of 0.5, but a median raw of 0.2 is high for a clear absent) |
+| 4 | keyword probe | sc-a5b968921837a27d `Bản_đồ_Việt_Nam_process/bd75d94c35865c9c3534.jpg` | Biểu tượng Đảng Cộng sản Việt Nam | 0.93, 0.03, 0.02, 0.02 -> 0.04 | structured_answer | absent (construction, test) | meets target |
+| 5 | keyword probe | sc-9915e4ddefdfa4da `Luc_quan_Mùa_hè/0e8ce9477d127c818959.jpg` | Sen | 0.02, 0.02, 0.8, 0.16 -> 0.96 | structured_answer | absent (construction, test) | misses the label, but I opened the image: it shows a woman holding lotus flowers, so the answer is right and the gold-absent label is wrong (a mis-sorted image in a uniform folder) |
+
+Reading: present labels are answered high with no exception (79 of 79); the "wrong side" cases are all gold-absent (50 of 282), and the one I checked was a label error, so these counts are an upper bound for the false-accept rate (the construction negative assumes the key names every tag of the image, which a mixed crawl folder breaks). Not checked: the other 49 wrong-side items.
+
+### Final totals (step 6)
+- Haiku ledger objects **2265** (all folders 2322); phase 2 used 375 objects, 0 retries, 0 failed.
+- Answered Haiku (ok) in the store **2246** (1871 + 375) = the decision 259 ceiling of 2246 reached by the store count; of the 3000 that leaves 754 answers (3000 - 2246) or 735 ledger objects (3000 - 2265).
+- New paid requests of decision 266 so far: 20 + 375 = **395 of 396** (1 outstanding on source c, not asked because of the ceiling).
+
+### Data written, scratch, processes
+`data/t022b-cal`: 1858 files, 0.015 GB (S4-S6 states and shards rewritten per source, S7 chunks and answer shards, ledger objects). Scratch `.tmp/vkrun/scratch` (recreated by each stage run, no links) deleted; `.tmp/vkrun/` keeps 2 MB of scripts, profiles and reports; logs in `runs/vlmkinds-run1/`. No GPU, no process left running (all foreground), no `.secrets/` access, no git write, no commit.
+
+### Noticed, not done
+(1) The last request of source c is unasked; the PM may raise the cap by one if the ceiling basis (1870 vs 1871) allows it. (2) The data root now holds source c's S4-S6 and S7 chunk states (last run of the free reruns); the fit task regenerates each source with a free rerun as decided. (3) Label noise in construction negatives (item 5) is not fixed here. (4) The brief's 1870 answered differs from the store's 1871 ok Haiku rows (one row of unknown origin, not investigated).
+
+### Handoff labels (run phase 2)
+- **Current status:** phase 2 done; 395 of 396 collection requests answered, ledger 2265, store 2246 answered; free reruns prove 0 requests for a and b (c needs its last request); uncommitted.
+- **What was already done:** three sources routed and paid in turn within the cap, free reruns, sample with an image check.
+- **What the next agent must do:** the Issue A code fix (kind identity in `merge_runs`), then the per-kind fit with a free S7 rerun per source (and the PM's decision on the last request of c); decide how to handle construction-negative label noise before trusting false-accept rates.
+- **What must not be repeated:** do not raise the cap beyond ledger objects + the decided count; do not rerun S4-S6 for a source unless its chunks are needed; do not treat the 1870 figure as the store's answered count.
