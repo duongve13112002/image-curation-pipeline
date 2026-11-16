@@ -246,6 +246,9 @@ class MemInputs:
     def vlm_rows(self) -> list[dict[str, Any]]:
         return list(self.vlm)
 
+    def require_chunk_set(self) -> None:
+        return None  # the set check is the real reader's (tests/decision/test_s8_chunk_set_guard.py)
+
     def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]:
         return dict(self.keywords)
 

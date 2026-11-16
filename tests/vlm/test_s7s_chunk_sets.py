@@ -121,3 +121,64 @@ def test_an_interrupted_run_resumes_in_its_own_set_only(
     assert resumed.stopped is None and len(calls(posix_store, "sc-a")) == 5
     again = run_adjudication(posix_store, roomy, S7Inputs(uncertain(5)))
     assert [c.status for c in again.chunks] == ["resumed", "resumed"] and again.n_sent == 0
+
+
+# ---- T-VLMFITP3 (F2): the marker of a named set ---------------------------------------------------------------------------
+def test_the_marker_id_is_never_a_chunk_id_of_any_set() -> None:
+    from curation.vlm.chunk_sets import chunk_marker_shard
+
+    markers = {chunk_marker_shard(s) for s in ("a", "b", "set", "0a")}
+    chunks = {chunk_shard_id(s, i) for s in (None, "a", "b", "set", "0a") for i in range(60)}
+    assert len(markers) == 4 and not markers & chunks
+
+
+def test_a_named_set_commits_a_file_less_marker_and_the_unnamed_layout_none(
+    root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    from curation.vlm.chunk_sets import chunk_marker_shard, chunk_set_status
+
+    d = make_double(OK)
+    run(root, posix_store, d, None)
+    assert chunk_set_status(posix_store, STAGE, "sc-a") == (
+        False,
+        False,
+    )  # the unnamed run vouches for no name
+    run(root, posix_store, d, "sc-a")
+    state = posix_store.read_state(STAGE, chunk_marker_shard("sc-a"))
+    assert state is not None and state.files == ()
+    assert chunk_set_status(posix_store, STAGE, "sc-a") == (True, True)
+    assert chunk_set_status(posix_store, STAGE, "sc-b") == (False, False)
+
+
+def test_a_run_that_dies_before_chunk_0_still_leaves_the_marker(
+    root: Path, posix_store: Storage, make_double: Callable[..., Double], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A budget stop writes its chunk first, so the real way to end before chunk 0 is a failure while chunk 0 is built (a
+    kill, a full disk, a client error). The marker is committed before the loop, so the set stays a known set."""
+    from curation.vlm.chunk_sets import chunk_set_status
+
+    real = posix_store.shard_writer
+    first = chunk_shard_id("sc-a", 0)
+
+    def failing(stage: str, shard: str, *args: object, **kwargs: object) -> object:
+        if shard == first:
+            raise OSError("disk full (TEST DOUBLE)")
+        return real(stage, shard, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(posix_store, "shard_writer", failing)
+    with pytest.raises(OSError, match="disk full"):
+        run(root, posix_store, make_double(OK), "sc-a")
+    assert chunk_set_status(posix_store, STAGE, "sc-a") == (True, False)
+
+
+def test_a_rerun_does_not_rewrite_the_marker(
+    root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    from curation.vlm.chunk_sets import chunk_marker_shard
+
+    d = make_double(OK)
+    run(root, posix_store, d, "sc-a")
+    first = posix_store.read_state(STAGE, chunk_marker_shard("sc-a"))
+    run(root, posix_store, d, "sc-a")
+    again = posix_store.read_state(STAGE, chunk_marker_shard("sc-a"))
+    assert first is not None and again is not None and again.attempt_id == first.attempt_id

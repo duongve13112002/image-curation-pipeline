@@ -631,6 +631,7 @@ def test_a_gold_image_copied_into_two_scenarios_counts_once_and_runs_agree_or_ar
         "kept": 0,
         "kept_as_another_kind": 0,
         "duplicate_of_an_earlier_run": 2,
+        "population_differs": 0,
     }
     # inside one run a copy counts once too
     assert len(merge_runs([("main", here + copy)])[0]) == 1
@@ -675,6 +676,7 @@ def test_two_prompts_for_one_image_and_keywords_are_two_questions_not_a_refusal(
         "kept": 1,
         "kept_as_another_kind": 0,
         "duplicate_of_an_earlier_run": 0,
+        "population_differs": 0,
     }
     # the same ask_key (the same question) counts once, whatever the occurrence
     first, same = _two_runs(relative_path="copy/a.png")

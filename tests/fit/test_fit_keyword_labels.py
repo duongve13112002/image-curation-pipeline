@@ -627,6 +627,7 @@ def _load_vlm(
     by_set: dict[str | None, list[dict[str, Any]]] | None = None,
     runs: list[dict[str, Any]] | None = None,
     asked: list[tuple[str, str | None]] | None = None,
+    run_id: str | None = None,
 ) -> Any:
     """The VLM branch of `load_cal_inputs` over `_loaded` and stored calls (the profile's roles are TEST DOUBLES).
     `by_set` gives each chunk set its own stored calls (T-VLMFITID) and `asked` records (run id, chunk set) per read."""
@@ -652,7 +653,48 @@ def _load_vlm(
 
     monkeypatch.setattr(cal_inputs, "_vlm_calls", stored)
     settings = cal_settings(vlm=True, **({"fit.vlm_runs": runs} if runs is not None else {}))
-    return cal_inputs.load_cal_inputs(None, _Config(), Path("."), ["s"], settings, router=False, vlm=True)
+    return cal_inputs.load_cal_inputs(
+        None, _Config(), Path("."), ["s"], settings, router=False, vlm=True, run_id=run_id
+    )
+
+
+def test_an_entry_with_another_data_root_is_read_there_under_its_own_chunk_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T-VLMFITP3 (F3): the other-data-root branch of `load_cal_inputs` passes the entry's chunk set too. Before, only the
+    profile-root branch was tested, so an entry `{data_root: <other>, chunk_set: "sc-x"}` could silently read the unnamed `vlm/N`
+    layout of the other root (reviewer mutant x3). The stores and stored calls are TEST DOUBLES."""
+    import types
+
+    from curation.fit import cal_inputs
+
+    opened: list[tuple[str, str]] = []
+    closed: list[str] = []
+
+    def fake_open(store: Any, config: Any, root: Path, data_root: str, run_id: str) -> Any:
+        opened.append((data_root, run_id))
+        return types.SimpleNamespace(close=closed.append)
+
+    monkeypatch.setattr(cal_inputs, "_open_run_store", fake_open)
+    by_set: dict[str | None, list[dict[str, Any]]] = {
+        "sc-main": [_vlm_call()],
+        "sc-x": [_vlm_call(call_id="k2")],
+    }
+    runs: list[dict[str, Any]] = [
+        {"id": "main", "data_root": None, "chunk_set": "sc-main"},
+        {"id": "other", "data_root": "other-root", "chunk_set": "sc-x"},
+    ]
+    asked: list[tuple[str, str | None]] = []
+    data = _load_vlm(
+        monkeypatch, [], "structured_answer", by_set=by_set, runs=runs, asked=asked, run_id="fit-run"
+    )
+    assert asked == [
+        ("main", "sc-main"),
+        ("other", "sc-x"),
+    ]  # a mutant that drops the set reads (other, None)
+    assert opened == [("other-root", "fit-run")] and closed == ["fit-run"]
+    assert len(data.vlm) == 1  # the same question in both runs, counted once
+    assert data.info["calibration"]["vlm_rows"]["runs"]["other"]["duplicate_of_an_earlier_run"] == 1
 
 
 def test_the_loader_reads_each_listed_chunk_set_and_pools_one_answer_once_per_kind(

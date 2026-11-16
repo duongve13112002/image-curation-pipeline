@@ -30,7 +30,7 @@ from curation.flags.tables import REP_STAGE as S5_REP_STAGE
 from curation.flags.tables import rep_shard_id
 from curation.router import RouterInputError, read_routing
 from curation.storage import ShardState, Storage, shard_id_for
-from curation.vlm.chunk_sets import chunk_shard_id
+from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
 from curation.vlm.stage import build_queue
 from curation.vlm.stage_settings import TOP_CANDIDATE, CalibrationProbes
 from curation.vlm.stage_tables import CALLS_FILE
@@ -97,6 +97,11 @@ class DecisionInputs(Protocol):
 
     def vlm_rows(self) -> list[dict[str, Any]]:
         """Every `vlm_calls` row of the committed chunks, in chunk order (the binding to the queue is done by the caller)."""
+        ...
+
+    def require_chunk_set(self) -> None:
+        """Raise `DecisionNotRun` when the configured chunk set cannot be a set S7 wrote (T-VLMFITP3). Called only when the
+        rebuilt queue is not empty: an empty queue needs no S7 answer, so any name is harmless then."""
         ...
 
     def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]: ...
@@ -286,6 +291,16 @@ class StorageDecisionInputs:
             return read_routing(self.store)[0]
         except RouterInputError as exc:
             raise DecisionNotRun(str(exc)) from exc
+
+    def require_chunk_set(self) -> None:
+        """A named set needs its marker or chunk 0 (a set written before markers existed has chunk 0). The unnamed layout
+        is exempt: every existing data root has it and no marker. A reader never decides this alone: `_chunk_states` stays a
+        pure reader so the currency check and the export keep working."""
+        if self.chunk_set is None:
+            return
+        marker, chunk0 = chunk_set_status(self.store, VLM_STAGE, self.chunk_set)
+        if not (marker or chunk0):
+            raise DecisionNotRun(unknown_chunk_set_message(self.chunk_set))
 
     def vlm_rows(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []

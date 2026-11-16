@@ -20,9 +20,13 @@ class ChunkStore:
     """TEST DOUBLE: `read_state(STAGE, shard)` for chunks 0..n-1, each with a stage hash and its call rows."""
 
     def __init__(
-        self, chunks: list[tuple[str, list[str]]], sets: dict[str, list[tuple[str, list[str]]]] | None = None
+        self,
+        chunks: list[tuple[str, list[str]]],
+        sets: dict[str, list[tuple[str, list[str]]]] | None = None,
+        markers: tuple[str, ...] = (),
     ) -> None:
-        """`chunks` are the unnamed `vlm/N` layout; `sets` maps a chunk set name to its `vlm/<name>/N` chunks."""
+        """`chunks` are the unnamed `vlm/N` layout; `sets` maps a chunk set name to its `vlm/<name>/N` chunks; `markers`
+        names the sets whose marker state (`vlm/<name>/set`, written out here, T-VLMFITP3) is committed."""
         self.states = {
             shard_id_for("vlm", str(i)): SimpleNamespace(stage_hash=h, calls=[{"call_id": c} for c in ids])
             for i, (h, ids) in enumerate(chunks)
@@ -32,6 +36,8 @@ class ChunkStore:
                 self.states[shard_id_for("vlm", name, str(i))] = SimpleNamespace(
                     stage_hash=h, calls=[{"call_id": c} for c in ids]
                 )
+        for name in markers:
+            self.states[shard_id_for("vlm", name, "set")] = SimpleNamespace(stage_hash="sha256:m", calls=[])
 
     def read_state(self, stage: str, shard: str) -> Any:
         assert stage == STAGE
@@ -78,6 +84,22 @@ def test_a_set_without_chunks_is_refused_naming_the_run_even_when_another_set_ha
     store = ChunkStore([("sha256:u", ["u0"])], {"sc-a": [("sha256:aa", ["a0"])]})
     with pytest.raises(FitInputError, match=r"run 'c'.*no committed chunk"):
         _vlm_calls(store, "c", "sc-c")
+
+
+def test_a_set_with_a_marker_and_no_chunk_0_says_s7_stopped_before_its_first_chunk() -> None:
+    """T-VLMFITP3 (F2): the marker tells that S7 ran under the name; the refusal says so, apart from a wrong name."""
+    store = ChunkStore([], markers=("sc-a",))
+    with pytest.raises(FitInputError, match=r"run 'a'.*'sc-a' has its marker but no committed chunk 0"):
+        _vlm_calls(store, "a", "sc-a")
+    with pytest.raises(FitInputError, match=r"run 'b'.*'sc-b' has no marker and no committed chunk"):
+        _vlm_calls(store, "b", "sc-b")
+    # a set written before markers existed (chunks, no marker) is read as before
+    assert [
+        r["call_id"] for r in _vlm_calls(ChunkStore([], {"old": [("sha256:o", ["o0"])]}), "o", "old")
+    ] == ["o0"]
+    # the marker alone never makes chunks appear, and the unnamed layout keeps its old message
+    with pytest.raises(FitInputError, match=r"run 'u'.*no committed chunk; run the collection"):
+        _vlm_calls(ChunkStore([], markers=("sc-a",)), "u")
 
 
 def test_one_sets_stage_hash_and_call_id_checks_ignore_the_other_sets() -> None:
