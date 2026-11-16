@@ -116,3 +116,30 @@ PM answers (approved Step 0): Q1 fraction 0.4878 (T-014-RCA.md line 71); Q2 no h
 | `RULE_REVISIONS["router"]` 5, S8 salt `v4` | identities | n/a | n/a | `test_the_router_fit_returns_the_sixth_result_after_the_five_old_ones`, `test_numeric_stage_hash_matches_94a11e0` | artifact-bound |
 
 No unclassified literal remains in the changed lines; no `defect` row.
+
+## Delta 1 (decisions 253, 254, 256 and the silent candidate drop)
+
+**Step 0 (PM pre-approved).** Root cause: in the partial-subset branch of `_concept` the tags are composed from `retag`, the present candidates that pass `_strong` (`policy.py:373-377`; branch `:388-394`, `_compose(p, own, idx, retag)` at `:394`). A candidate present by the VLM yes and by `router.candidate_p_min` but not strong is in `present` and not in `retag`, so `_compose` never sees it and nothing records the loss: `KEEP` with `KEYWORD_SUBSET` only. **Not new in `558a533`:** main `19561d4` has the same line (`19561d4:policy.py:388`, `_compose(p, own, idx, retag)`, with the own-population `router_present_p_min` as the cut); `558a533` only fixed the unfitted-cut case (`_needs_score_evidence`) and left the fitted case, as its "Noticed, not done" says. Plan: (1) one `weak` list (present and not strong), both retag branches send the item to review while it is non-empty; (2) 0.975 in `curation.example.yaml`, its tests and docs; (3) one sentence each on the validate-on-a-second-source rule in S6, S8 and implementation-notes.
+
+**Class sweep** (S8 branches comparing a candidate or keyword p to a cut; grep of `_strong`, `candidate_p_min`, `present_p_min`, `candidate_strong_p_min` in `src/curation/decision/`; line numbers after the fix):
+
+| # | file:line | Compares | Discards a present tag with no reason code? | Routes to review after this delta |
+|---|---|---|---|---|
+| 1 | `policy.py:282-291` `_strong` | candidate p vs `candidate_strong_p_min` | no: it only classifies | n/a (feeds `weak` / `retag`) |
+| 2 | `policy.py:388-394` partial-subset branch | present candidate that is not strong | YES, silent (also on main `19561d4:388`): `KEEP` without its tag | yes: `if weak:` -> `UNCERTAIN_CONCEPT` / `uncertain_concept` (fixed for the fitted and the unfitted cut; `_needs_score_evidence` removed) |
+| 3 | `policy.py:403-406` absent / partial-without-keywords branch | a strong and a weak present candidate together | YES, silent (main `19561d4:398`): `RETAGGED` kept only the strong tag | yes: `if retag and not weak:` (fixed); no strong candidate already fell to review at `:411` |
+| 4 | `policy.py:399` all keywords verified | present candidates | no: `_compose(present)` adds all of them | n/a |
+| 5 | `policy.py:385-386` own present | present candidates | no: all added (VLM yes alone, unchanged) | n/a |
+| 6 | `policy.py:266-279` `_candidate_state` | VLM q vs `vlm_present_p_min` / `vlm_absent_p_max` | no: between the cuts is `UNCERTAIN` -> `doubtful` -> review; at or below the absent cut is a calibrated "no", not a present tag | already review |
+| 7 | `policy.py:304-316` `_own_state` | own p vs `router.absent_p_max` | no: a miss leaves `UNCERTAIN` -> review | already review |
+| 8 | `policy.py:317-324` keyword present by score | `present_by_score` (S6 cut, read in `bind.py:100`) | a keyword with neither score nor VLM yes is not a present tag; subset keeps `KEYWORD_SUBSET`; none kept -> review | already review / reason coded |
+
+No member whose fix changes product meaning beyond "goes to review". Not in the class, listed only: a candidate `not_asked` (cut by `vlm.max_calls_per_cluster`, `:268`) is neither present nor doubtful, so an absent own concept with only `not_asked` candidates ends `NO_MATCH` (a budget behaviour, not a p-cut comparison).
+
+**Done.** `policy.py`: `weak` list (`:378`), guards `:392` and `:404`, `_needs_score_evidence` removed. Tests: `tests/decision/test_s8_policy.py::test_a_present_candidate_below_the_fitted_strong_cut_goes_to_review_never_silently_dropped` (bands `partial` and `absent`: alone, next to a strong one, both strong keeps, the cut moves the verdict; fitted and unfitted cut); two old "unchanged" assertions now expect review. Item 1: `configs/curation.example.yaml` 0.975 (the dev example already 0.975); `tests/profile/test_t_candkeys_profile.py` pins 0.975 for the main example and 0.98 for `decision.recall_target`; docs `S6-router.md`, `implementation-notes.md`. Item 2: one sentence each in `S6-router.md`, `S8-policy.md`, `implementation-notes.md` (no code); `S8-policy.md` also states the review rule.
+
+**Checks.** `tests/decision tests/profile tests/router` (configs sweep and `test_config_key_effect` inside): 2406 passed, 2 skipped. `tests/fit` (digest-pin suites inside): 853 passed. Scratch `.tmp/ck/` (base temps, mutant files) held 0.168 GB, no links inside; deleted. ruff check and `ruff format` clean on the three changed `.py` files (format reflowed the new test once); mypy `policy.py` + `test_s8_policy.py`: `Success: no issues found`. Mutants (6 on the changed lines, mutated file served by a meta-path plugin, no source copy): `weak = []`, subset guard off, absent guard `retag` only, `weak` = the strong ones, `>=` -> `>` in `_strong`, subset guard only for the unfitted cut: 6 of 6 killed. `test_evidence_hash_scopes`, `test_json_depth`: `not_run` (absent in this tree).
+
+**Configuration audit rows (delta).** `router.candidate_recall_target`: main example 0.975 (was 0.98); override and refusal tests unchanged, main-example pin `test_the_main_example_asks_for_the_strong_cut_and_holds_the_candidate_target_of_decision_254`. `router.candidate_strong_p_min`: the review rule for a present candidate below the fitted cut is `protocol-bound` (reuses `UNCERTAIN_CONCEPT`), test above; the second-source validation (decisions 253, 256) is documentation only, no config value. No new literal.
+
+**Noticed, not done.** (a) `not_asked` candidates can leave `NO_MATCH` for an absent own concept (PM question). (b) `MULTI_CONCEPT` on a present own concept still rests on the VLM yes alone (unchanged).

@@ -291,12 +291,6 @@ def _strong(p: Policy, c: CandidateFact) -> bool:
     )
 
 
-def _needs_score_evidence(p: Policy, present: Sequence[CandidateFact]) -> bool:
-    """True while the cut is unfitted and a present candidate has no member-route evidence: such a candidate could only
-    have been judged by a cut that does not exist yet, so it is doubt, never silently left untagged (R-001)."""
-    return p.candidate_strong_p_min is None and any(c.via not in RETAG_VIA for c in present)
-
-
 def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, ...]]:
     """(state, indices of the keywords present) of the own concept."""
     if r.band == PRESENT:
@@ -379,6 +373,9 @@ def _concept(f: Facts, p: Policy) -> Decision:
     retag = [
         c for c in present if _strong(p, c)
     ]  # the only candidates that may replace or follow a partial own set
+    # a present candidate without strong evidence (it misses a fitted cut, or the cut is unfitted) would be dropped by a
+    # retag with no reason code; that is doubt and goes to review, never a silent loss of a tag (R-001)
+    weak = [c for c in present if c not in retag]
     doubtful = UNCERTAIN in states
     idx: tuple[int, ...]
     if own is None:
@@ -392,7 +389,7 @@ def _concept(f: Facts, p: Policy) -> Decision:
         assert own is not None
         reasons: list[str] = []
         if len(idx) < p.book.n_keywords(own):
-            if _needs_score_evidence(p, present):
+            if weak:
                 return _review(UNCERTAIN_CONCEPT, "uncertain_concept")
             tags, added = _compose(p, own, idx, retag)  # a retag needs strong evidence besides the VLM yes
             reasons.append("KEYWORD_SUBSET")
@@ -404,7 +401,7 @@ def _concept(f: Facts, p: Policy) -> Decision:
                 reasons.append("MULTI_CONCEPT")
         return Decision(KEEP, tags, reasons=tuple(reasons))
     if state in (ABSENT, PARTIAL):
-        if retag and not _needs_score_evidence(p, present):
+        if retag and not weak:
             tags, _ = _compose(p, None, None, retag)
             return Decision(KEEP, tags, reasons=("RETAGGED",))
         # a candidate with a VLM yes but no strong evidence is doubt, never a no match (R-001)

@@ -158,11 +158,12 @@ def test_a_profile_without_the_block_loads_as_before(root: Path, ready: dict[str
 
 
 # ---- the shipped examples ----------------------------------------------------------------------------------------------------
-def test_the_main_example_asks_for_the_strong_cut_and_keeps_the_production_candidate_target(
+def test_the_main_example_asks_for_the_strong_cut_and_holds_the_candidate_target_of_decision_254(
     root: Path,
 ) -> None:
     config = load_profile(EXAMPLE, project_root=root)
-    assert config.get("router.candidate_recall_target") == config.get("decision.recall_target") == 0.98
+    assert config.get("router.candidate_recall_target") == 0.975  # decision 254, every example profile
+    assert config.get("decision.recall_target") == 0.98  # every other fit keeps it
     assert str(config.get("router.candidate_strong_p_min")) == "fit_from_gt"
     assert "operating_points" not in thaw(config.values)["fit"]  # production holds no operating point
 
