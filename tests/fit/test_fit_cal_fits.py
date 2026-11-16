@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -30,11 +31,13 @@ from curation.fit.errors import FitConfigError, FitError, FitInputError
 from curation.fit.inputs import FitInputs
 from curation.fit.pairs import (
     ImageTruth,
+    RoleIdentity,
     VlmRow,
     calibration_key_of,
     label_concept,
     label_keyword,
     merge_runs,
+    modes_of_answers,
     router_pairs,
     truth_of,
     vlm_rows,
@@ -466,6 +469,7 @@ def test_vlm_rows_refuse_a_calibrated_run_and_another_prompt_and_count_the_unlab
             "model_id": "m",
             "raw_p_present": 0.7,
             "p_present": None,
+            "ask_key": "ak-0",
             **over,
         }
 
@@ -508,6 +512,7 @@ def test_the_request_kind_group_is_the_last_key_field_and_follows_the_profile() 
         "p_present": None,
         "relative_path": "a/b.png",
         "concept_folder": "dogs",
+        "ask_key": "ak-0",
     }
     own = {**base, "request_kind": "own", "keyword_index": None}
     cand = {**base, "request_kind": "candidate", "concept_ordinal": 1, "keyword_index": None}
@@ -534,6 +539,8 @@ def _kcall(kind: str, content: str, **over: Any) -> dict[str, Any]:
         "raw_p_present": 0.1,
         "p_present": None,
         "relative_path": f"dogs/{content}.png",
+        # what S7 stores: the answer store's key, one per question (never the path: a copy of an image asks the same question)
+        "ask_key": f"ak:{kind}:{content}:{over.get('concept_ordinal', 0)}:{over.get('keyword_index')}",
         **over,
     }
 
@@ -552,7 +559,7 @@ def test_property_merging_runs_is_idempotent_and_keeps_one_row_per_question(
     spec: list[tuple[str, str, bool]],
 ) -> None:
     rows = {
-        (c, k): VlmRow("s", c, "dev", "scorer", k, ("m",) * 8, 0.5, label, words=("w",))
+        (c, k): VlmRow("s", c, "dev", "scorer", k, ("m",) * 8, 0.5, label, words=("w",), ask_key=f"{c}|{k}")
         for c, k, label in spec  # one label per question: two labels for one question are a refusal, tested apart
     }
     run = list(rows.values())
@@ -596,7 +603,7 @@ def test_a_keyword_the_key_does_not_know_for_the_own_folder_is_a_pessimistic_neg
 
 
 def test_a_gold_image_copied_into_two_scenarios_counts_once_and_runs_agree_or_are_refused() -> None:
-    """PM answer 1: row identity = (content, kind, concept words, keyword, key); the occurrence is not part of it."""
+    """PM answer 6: row identity = the ask_key (the question asked); the occurrence is not part of it."""
     truth = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}}
     kw = {("s", 0): ("dog",)}
     here, _ = vlm_rows([_kcall("own", "c1", relative_path="dogs/a.png")], truth, kw, ROLES, GROUPS)
@@ -622,8 +629,112 @@ def test_a_gold_image_copied_into_two_scenarios_counts_once_and_runs_agree_or_ar
     assert [r.keyword for r in merge_runs([("main", k0), ("extra", k1)])[0]] == ["dog", "cat"]
     # two runs that disagree about one question are refused, never guessed
     changed, _ = vlm_rows([_kcall("own", "c1", raw_p_present=0.9)], truth, kw, ROLES, GROUPS)
-    with pytest.raises(FitInputError, match="different answers or labels"):
+    with pytest.raises(FitInputError, match="different answers, labels or splits"):
         merge_runs([("main", here), ("extra", changed)])
+
+
+def _two_runs(**second: Any) -> tuple[list[VlmRow], list[VlmRow]]:
+    """One own question about one gold image, read from two runs (the second run's call may differ in `second`)."""
+    truth = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}}
+    kw = {("s", 0): ("dog",)}
+    first, _ = vlm_rows([_kcall("own", "c1")], truth, kw, ROLES, GROUPS)
+    other, _ = vlm_rows([_kcall("own", "c1", **second)], truth, kw, ROLES, GROUPS)
+    return first, other
+
+
+def test_two_prompts_for_one_image_and_keywords_are_two_questions_not_a_refusal() -> None:
+    """F1 (Opus review): the prompt also holds the concept's description and its sibling keywords, so two runs that agree on
+    the image, the words and the keyword but not on those ask two paid questions (two ask_keys, two raw answers). They are
+    two rows, never one question and never a disagreement."""
+    first, other = _two_runs(ask_key="ak:own:c1:0:other-description", raw_p_present=0.35)
+    assert (first[0].words, first[0].keyword, first[0].key) == (
+        other[0].words,
+        other[0].keyword,
+        other[0].key,
+    )
+    merged, stats = merge_runs([("main", first), ("extra", other)])
+    assert [r.raw for r in merged] == [0.1, 0.35]
+    assert stats["runs"]["extra"] == {"rows": 1, "kept": 1, "duplicate_of_an_earlier_run": 0}
+    # the same ask_key (the same question) counts once, whatever the occurrence
+    first, same = _two_runs(relative_path="copy/a.png")
+    assert len(merge_runs([("main", first), ("extra", same)])[0]) == 1
+
+
+@pytest.mark.parametrize("what", ["split", "label", "raw"])
+def test_one_ask_key_with_another_split_label_or_raw_answer_is_refused(what: str) -> None:
+    """F3: the leak guard. A copy of an image inherits its original's split (`ground_truth/split.py`), so one question
+    that two runs put on both sides of the split, give two labels or two answers would leak or contradict: refused."""
+    dog = ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())
+    kw = {("s", 0): ("dog",)}
+    first, _ = vlm_rows([_kcall("own", "c1")], {"s": {"c1": dog}}, kw, ROLES, GROUPS)
+    changed_truth = {
+        "split": ImageTruth("test", "dogs", frozenset({"dog"}), frozenset()),
+        "label": ImageTruth("dev", "dogs", frozenset({"cat"}), frozenset()),
+        "raw": dog,
+    }[what]
+    raw = 0.9 if what == "raw" else 0.1  # `_kcall`'s own answer: only one thing differs
+    other, _ = vlm_rows(
+        [_kcall("own", "c1", raw_p_present=raw)], {"s": {"c1": changed_truth}}, kw, ROLES, GROUPS
+    )
+    assert (other[0].split, other[0].label, other[0].raw) != (first[0].split, first[0].label, first[0].raw)
+    assert other[0].ask_key == first[0].ask_key
+    with pytest.raises(FitInputError, match="different answers, labels or splits"):
+        merge_runs([("main", first), ("extra", other)])
+
+
+def test_a_row_without_an_ask_key_is_refused_by_the_reader_and_the_merge() -> None:
+    truth = {"s": {"c1": ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset())}}
+    kw = {("s", 0): ("dog",)}
+    call = _kcall("own", "c1")
+    for broken in ({**call, "ask_key": None}, {k: v for k, v in call.items() if k != "ask_key"}):
+        with pytest.raises(FitInputError, match="no ask_key.*vlm_stage.v5"):
+            vlm_rows([broken], truth, kw, ROLES, GROUPS)
+    rows, _ = vlm_rows([call], truth, kw, ROLES, GROUPS)
+    with pytest.raises(FitInputError, match="no ask_key"):
+        merge_runs([("main", [replace(rows[0], ask_key="")])])
+
+
+def _structured_roles() -> tuple[dict[str, RoleIdentity], list[VlmRow]]:
+    return dict(ROLES), vlm_world(mode="structured_answer")
+
+
+def test_the_mode_of_an_answer_is_the_stored_one_not_the_profiles() -> None:
+    """Scoring-mode note: a first-token role answered by the client's fallback stores `structured_answer`; the fit follows
+    the rows (and says so), keeps the configured mode when the rows hold it, and refuses several modes that are not it."""
+    roles, rows = _structured_roles()
+    assert {r.mode for r in roles.values()} == {"score_first_token"}
+    followed, notes = modes_of_answers(roles, rows)
+    assert {r.mode for r in followed.values()} == {"structured_answer"}
+    assert notes == {n: {"configured": "score_first_token", "stored": "structured_answer"} for n in ROLES}
+    assert all(followed[n].prompt_id == roles[n].prompt_id for n in roles)  # only the mode moves
+    unchanged, none = modes_of_answers(roles, vlm_world(mode="score_first_token"))
+    assert unchanged == roles and none == {}
+    mixed = vlm_world(mode="score_first_token") + vlm_world(mode="structured_answer")
+    assert modes_of_answers(roles, mixed)[1] == {}  # the configured mode is among them: nothing changes
+    only_other = [replace(r, key=("another_mode", *r.key[1:])) for r in mixed[: len(mixed) // 2]] + [
+        r for r in vlm_world(mode="structured_answer")
+    ]
+    with pytest.raises(FitInputError, match="scored in 2 modes.*another_mode.*structured_answer"):
+        modes_of_answers(roles, only_other)
+
+
+def test_a_fit_on_answers_scored_in_another_mode_than_the_profiles_gets_its_limits_and_states_the_consequence() -> (
+    None
+):
+    roles, rows = _structured_roles()
+    assert (
+        "configured mode"
+        in by_name(fit_vlm(cal_settings(router=False), rows, roles, {}))["vlm.present"].reason
+    )
+    followed, notes = modes_of_answers(roles, rows)
+    res = by_name(
+        fit_vlm(
+            cal_settings(router=False), rows, followed, {"calibration": {"vlm_mode_follows_answers": notes}}
+        )
+    )
+    assert res["vlm.present"].status == FITTED
+    assert "stored structured_answer, configured score_first_token" in res["vlm.calibration"].reason
+    assert "S7 refuses to start" in res["vlm.calibration"].reason
 
 
 # ---- the run: resume, revisions, artifacts that never outlive a failed run ----------------------------------------------

@@ -101,7 +101,7 @@ from .types import (
     VlmRequest,
 )
 
-CODE_VERSION = "vlm_stage.v4"  # bump when a table layout or a rule changes: it enters every stage hash
+CODE_VERSION = "vlm_stage.v5"  # bump when a table layout or a rule changes: it enters every stage hash (v5: `vlm_calls.ask_key`)
 BACKEND_DOWN = (
     "BACKEND_DOWN"  # protocol-bound: stop reason of a chunk in which no request reached the backend
 )
@@ -844,6 +844,9 @@ def run_adjudication(
                     else row
                 )
             final = [rows[i.call_id] for i in items]
+            for i, final_row in zip(items, final, strict=True):
+                # the key the answer store was keyed with (`ask_key_of`), never a copy of that function
+                final_row.ask_key = keys[i.call_id]
             for final_row in final:
                 for w in final_row.warnings:
                     warnings[w] += 1  # every warning of a row is counted in the stage report

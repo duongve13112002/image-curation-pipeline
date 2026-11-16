@@ -274,11 +274,22 @@ def fit_vlm(
         for kind, group in s.vlm_kind_groups.items()
         if (why := _kind_fit(fits, kind, ROLE_OF[kind], roles[ROLE_OF[kind]], group)[1])
     }
+    followed = dict(info.get("calibration", {}).get("vlm_mode_follows_answers") or {})
     calibration = FitResult(
         NAMES[0],
         FITTED,
         f"{len(fits)} key(s) calibrated on dev, none worse than the raw probability on test"
         + (f"; {len(left_out)} key(s) without an entry (see the table)" if left_out else "")
+        + (
+            "; the answers were scored in another mode than the profile's roles name ("
+            + ", ".join(
+                f"role {n}: stored {v['stored']}, configured {v['configured']}"
+                for n, v in sorted(followed.items())
+            )
+            + "): the entries are keyed on the stored mode, and S7 refuses to start on this file until the role's mode is that one"
+            if followed
+            else ""
+        )
         + (
             f"; request kind(s) {', '.join(sorted(blocked))} have no entry, so S7 refuses to start on this file"
             if blocked

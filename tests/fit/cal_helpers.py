@@ -262,8 +262,11 @@ def vlm_world(
                         label,
                         "gold" if label else "construction",
                         words=(kind,),
+                        ask_key=f"ak-{kind}-{'p' if label else 'n'}{i}",
                     )
                 )
         # the test split repeats the dev answers: every dev cut is confirmed exactly
-        rows += mine + [replace(r, content_id="t" + r.content_id, split="test") for r in mine]
+        rows += mine + [
+            replace(r, content_id="t" + r.content_id, split="test", ask_key="t" + r.ask_key) for r in mine
+        ]
     return rows

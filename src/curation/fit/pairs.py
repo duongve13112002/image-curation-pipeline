@@ -27,6 +27,7 @@ own-folder population stays separable.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -477,20 +478,21 @@ class VlmRow:
     key: Key
     raw: float
     label: bool
-    # T-VLMKINDS: where the label comes from, and what identifies the question so a row read from two collection runs counts
-    # once (same image content, same concept words, same keyword, same calibration key)
+    # T-VLMKINDS: where the label comes from, the occurrence (for messages), and the question's own identity: the answer
+    # store's key of the request (`vlm_calls.ask_key`, written by S7 with the function that keys the store)
     population: str = POP_GOLD
     relative_path: str = ""
     words: tuple[str, ...] = ()
     keyword: str | None = None
+    ask_key: str = ""
 
-    def identity(self) -> tuple[Any, ...]:
-        """What the same question about the same image has in common in two runs. The ask_key (what the backend is paid for)
-        is the prompt text, the content and the preparation, so two rows with one content, one set of concept words, one
-        keyword and one key are one stored answer. The occurrence (source, path) is NOT part of it: the copies of a gold
-        image in several scenarios are one image, and counting them twice would inflate a class size (T-VLMKINDS, wider
-        than 'same ask_key and same occurrence'; PM decision pending user review)."""
-        return (self.content_id, self.kind, self.words, self.keyword, self.key)
+    def identity(self) -> str:
+        """What the same question has in common in two runs: the ask_key itself (the prompt text, with the concept's
+        description and sibling keywords, the content and its preparation, the role and backend identity). Never a rebuilt
+        part of it: a rebuild that leaves out the description would call two paid questions one. The occurrence (source,
+        path) is not part of it: the copies of a gold image in several scenarios are one image asked one question once
+        (the PM's rule 'the same ask_key counts once'); two different ask_keys stay two rows."""
+        return self.ask_key
 
 
 def calibration_key_of(
@@ -539,6 +541,13 @@ def vlm_rows(
         if c["raw_p_present"] is None:
             counts["no_raw_probability"] += 1
             continue
+        ask_key = c.get("ask_key")
+        if not ask_key:
+            raise FitInputError(
+                f"stage S7 (vlm_calls): call {c['call_id']} has no ask_key: the chunk was written before the column existed "
+                "(vlm_stage.v5). Run S7 again on that data root: the stage hash changed, so the chunks are rebuilt from the "
+                "answer store and no request is sent (a stored answer is never asked again)"
+            )
         kind = c["request_kind"]
         role_name = KEYWORD_SCORER if kind == KIND_KEYWORD else SCORER
         role = roles[role_name]
@@ -589,25 +598,59 @@ def vlm_rows(
                 str(c["relative_path"]),
                 tuple(words),
                 keyword,
+                ask_key,
             )
         )
     counts["rows"] = len(out)
     return out, dict(counts)
 
 
+def modes_of_answers(
+    roles: Mapping[str, RoleIdentity], rows: Sequence[VlmRow]
+) -> tuple[dict[str, RoleIdentity], dict[str, dict[str, str]]]:
+    """The scoring mode of each role as the STORED answers have it (T-VLMKINDS). A role configured `score_first_token` on a
+    backend without logprobs is answered in `structured_answer` (the client's fallback), so the rows carry the mode the
+    answer was scored in and the calibration key follows it; the profile's mode is not the truth about an answer. A role
+    whose rows include its configured mode keeps it (nothing changes); one whose rows all hold one other mode follows
+    them and says so (returned notes); several modes and none the configured one is refused (no mode is guessed, and a
+    calibration is never fitted across modes)."""
+    out = dict(roles)
+    notes: dict[str, dict[str, str]] = {}
+    for name, role in roles.items():
+        modes = sorted({r.key[0] for r in rows if r.role == name})
+        if not modes or role.mode in modes:
+            continue
+        if len(modes) > 1:
+            raise FitInputError(
+                f"stage S7 (vlm_calls): the answers of role {name!r} were scored in {len(modes)} modes ({', '.join(modes)}) "
+                f"and none is the configured mode {role.mode!r}; a calibration is never fitted across modes, so no mode "
+                "is chosen here: collect again in one mode, or set the role's mode to the one that should be fitted"
+            )
+        out[name] = dataclasses.replace(role, mode=modes[0])
+        notes[name] = {"configured": role.mode, "stored": modes[0]}
+    return out, notes
+
+
 def merge_runs(
     runs: Sequence[tuple[str, Sequence[VlmRow]]],
 ) -> tuple[list[VlmRow], dict[str, Any]]:
-    """The labelled rows of several collection runs, one list: a row that two runs hold (the same `VlmRow.identity`) counts
-    once. Two runs that hold one question with two different labels or raw answers are refused (a stored answer is one
-    value; two would mean the runs disagree about the gold, and no row is guessed). Returns the rows and a count per run."""
-    seen: dict[tuple[Any, ...], tuple[str, VlmRow]] = {}
+    """The labelled rows of several collection runs, one list: a row that two runs hold (the same ask_key,
+    `VlmRow.identity`) counts once; rows with different ask_keys stay separate even when their image and keywords agree
+    (their prompts differ, so they are two paid answers). One ask_key with two different labels, splits or raw answers is
+    refused (a stored answer is one value, and a copy of an image inherits its original's split; two values would mean the
+    runs disagree about the gold, and no row is guessed). Returns the rows and a count per run."""
+    seen: dict[str, tuple[str, VlmRow]] = {}
     out: list[VlmRow] = []
     per_run: dict[str, dict[str, int]] = {}
     for run_id, rows in runs:
         stats = per_run.setdefault(run_id, {"rows": 0, "kept": 0, "duplicate_of_an_earlier_run": 0})
         for r in rows:
             stats["rows"] += 1
+            if not r.ask_key:
+                raise FitInputError(
+                    f"collection run {run_id!r}: a {r.kind} row ({r.relative_path}) has no ask_key, so it cannot be told "
+                    "from another question"
+                )
             first = seen.get(r.identity())
             if first is None:
                 seen[r.identity()] = (run_id, r)
@@ -618,8 +661,8 @@ def merge_runs(
             if other.label != r.label or other.split != r.split or other.raw != r.raw:
                 raise FitInputError(
                     f"collection runs {other_run!r} and {run_id!r} hold the same question ({r.kind}, {r.relative_path}) "
-                    f"with different answers or labels (raw {other.raw} vs {r.raw}, label {other.label} vs {r.label}): "
-                    "the runs do not describe one collection"
+                    f"with different answers, labels or splits (raw {other.raw} vs {r.raw}, label {other.label} "
+                    f"vs {r.label}, split {other.split} vs {r.split}): the runs do not describe one collection"
                 )
             stats["duplicate_of_an_earlier_run"] += 1
     return out, {"runs": per_run}

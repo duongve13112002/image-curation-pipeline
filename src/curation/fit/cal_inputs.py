@@ -34,6 +34,7 @@ from .pairs import (
     VlmRow,
     keyword_verdicts,
     merge_runs,
+    modes_of_answers,
     router_pairs,
     truth_of,
     vlm_rows,
@@ -348,7 +349,10 @@ def load_cal_inputs(
             )
             per_run.append((entry_id, run_rows))
         data.vlm, merged = merge_runs(per_run)
+        # the mode of an answer is the one it was scored in, not the profile's (a first-token role answered by the fallback)
+        data.roles, followed = modes_of_answers(data.roles, data.vlm)
         info["calibration"]["vlm_rows"] = {**merged, "per_run_rows": run_counts}
+        info["calibration"]["vlm_mode_follows_answers"] = followed
         info["calibration"]["vlm_roles"] = {
             n: {
                 "prompt_id": r.prompt_id,
