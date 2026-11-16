@@ -26,6 +26,7 @@ from curation.storage import ShardState, Storage, StorageError
 
 from . import tables
 from .adapters import ModelAdapter
+from .adopt import adoption_of, hash_parts
 from .errors import ModelContractError, VramBudgetExceeded
 from .host import ModelHost
 from .plan import STAGE, ShardJob
@@ -49,6 +50,7 @@ class ShardResult:
     sweep_note: str = ""
     worker_id: int = -1
     process_loads: int = 0  # adapters the worker process had loaded when the shard finished
+    adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
 
 
 @dataclass(frozen=True)
@@ -210,12 +212,16 @@ class ShardProcessor:
         self._host = host
         self._groups = groups
         self._device_label = device_label
+        # computed once per worker: both re-read the installed library versions, and neither changes during the pass
+        self._adopt = adoption_of(settings)
+        self._parts = hash_parts(settings)
 
     def run(self, job: ShardJob) -> ShardResult:
-        verdict = self._store.resume_check(STAGE, job.shard_id, self._hash, job.input_digest)
+        verdict = self._store.resume_check(STAGE, job.shard_id, self._hash, job.input_digest, self._adopt)
         result = ShardResult(job.shard_id, job.source_id, job.position, resume_reason=verdict.reason)
         if verdict.done and verdict.state is not None:
             result.skipped = True
+            result.adopted = verdict.adopted
             result.attempt_id = verdict.state.attempt_id
             return result
         refs = read_thumbnails(self._store, job)
@@ -245,7 +251,9 @@ class ShardProcessor:
         result.peak_vram_mb = peak
         files = self._build_tables(order, status, outputs, labels)
         meta = self._meta(order, status, peak)
-        with self._store.shard_writer(STAGE, job.shard_id, self._hash, job.input_digest) as writer:
+        with self._store.shard_writer(
+            STAGE, job.shard_id, self._hash, job.input_digest, self._parts
+        ) as writer:
             for name, table in files.items():
                 writer.write_parquet(name, table)
             writer.write_bytes(tables.META_FILE, meta)

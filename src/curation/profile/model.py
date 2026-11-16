@@ -499,6 +499,7 @@ def build_profile_spec() -> Obj:
             thumb_jpeg_subsampling=text(),
         ),
         runtime=obj(
+            _optional=("adopt_stale_config",),
             gpus=Union(options=(enum("auto"), ListOf(item=integer(min=0), min_items=1, unique=True))),
             vram_budget_gb=number(DEP, min=0, min_open=True),
             vram_check=obj(
@@ -518,6 +519,8 @@ def build_profile_spec() -> Obj:
             retry_limit=integer(DES, min=0),
             # a resume redoes a committed decode shard that holds a transient `unprocessed` row (T-006/T-007)
             redo_undecided_shards=Bool(),
+            # state stage names whose committed shards survive a config-only change (T-ADOPTSTALE, decision 265)
+            adopt_stale_config=ListOf(item=text()),
         ),
         storage=obj(
             data_root=Str(kind="location_data", sentinels=(DEP,)),

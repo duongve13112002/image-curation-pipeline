@@ -23,6 +23,7 @@ from s9_helpers import export_block
 from curation.apply import ApplySettings, S8Check
 from curation.decision import DecisionSettings, ShardData, run_decisions
 from curation.export import ExportSettings, run_export
+from curation.export.adopted import StageStates
 from curation.storage import Storage
 from stage_helpers import open_store
 
@@ -147,9 +148,10 @@ class World:
     store: Storage
     s8: DecisionSettings
     inputs: MemInputs
+    adopted: Mapping[str, StageStates] | None = None
 
-    def s8_check(self) -> S8Check:
-        return S8Check(self.s8, self.inputs)
+    def s8_check(self, adopted: Mapping[str, StageStates] | None = None) -> S8Check:
+        return S8Check(self.s8, self.inputs, adopted if adopted is not None else self.adopted)
 
 
 def make_world(root: Path, *, export: dict[str, Any] | None = None) -> World:

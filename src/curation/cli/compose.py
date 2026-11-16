@@ -380,6 +380,18 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
         from curation.decision.tables import STAGE as DECISIONS
 
         inputs = StorageDecisionInputs(store, [s.id for s in ds.sources], concepts)
+
+        def export_step() -> list[Any]:
+            extra: dict[str, Any] = {}
+            if concepts.adopt_stale_config:  # T-ADOPTSTALE: the report says which stages kept stale shards
+                from curation.decode import DecodeSettings
+                from curation.export.adopted import collect
+
+                extra["adopted"] = collect(
+                    store, concepts.adopt_stale_config, DecodeSettings.from_config(config), concepts
+                )
+            return [oc.from_export(r.export(store, export, ds, inputs, run_id=run_id, **extra))]
+
         return [
             Step(
                 "S8 decisions",
@@ -388,7 +400,7 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
             ),
             Step(
                 "S9 export",
-                lambda: [oc.from_export(r.export(store, export, ds, inputs, run_id=run_id))],
+                export_step,
                 ("S8 decisions",),
             ),
         ]

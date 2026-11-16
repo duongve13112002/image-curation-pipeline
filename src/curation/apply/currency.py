@@ -5,7 +5,8 @@
 (c) `latest.json` equals the document S9 derives from the committed `export/all` state (`expected_latest`): attempt,
     hashes, every manifest key and every published size and sha256 are bound to the committed file entries (F4);
 (d) when the caller passes the S8 settings and inputs, the current committed `decisions` shards hash to
-    `latest.json`'s input digest (`committed_shards` + `input_digest`, the functions S9 itself uses).
+    `latest.json`'s input digest (`committed_shards` + `input_digest` with the caller's `S8Check.adopted`, the functions
+    and provenance S9 itself uses).
 Delete mode refuses to run without (d). The manifest is read only through `curation.export.read_manifest`.
 
 The manifest's `config_hash` is the hash of the whole profile of the S8 run that wrote each decision, so it changes
@@ -26,6 +27,7 @@ import pyarrow as pa
 from curation.decision import DecisionInputs, DecisionNotRun, DecisionSettings
 from curation.decision.run import committed_shards
 from curation.export import LATEST_KEY, read_manifest
+from curation.export.adopted import StageStates
 from curation.export.errors import ManifestError
 from curation.export.run import LATEST_LAYOUT, SHARD, STAGE, expected_latest, input_digest
 from curation.storage import ObjectInfo, ShardState, Storage
@@ -43,6 +45,9 @@ class S8Check:
 
     settings: DecisionSettings
     inputs: DecisionInputs
+    # `export.adopted.collect(...)` of the same profile, given when it lists `runtime.adopt_stale_config` stages: S9 binds
+    # the provenance counts into its input digest, so check (d) must hash the same inputs (T-ADOPTSTALE F1)
+    adopted: Mapping[str, StageStates] | None = None
 
 
 @dataclass(slots=True)
@@ -119,7 +124,7 @@ def check_current(
         if not isinstance(store, Storage):
             raise ApplyRefused("check (d) needs the storage layer (`Storage`), not a read-only view")
         try:
-            digest = input_digest(committed_shards(store, s8.settings, s8.inputs))
+            digest = input_digest(committed_shards(store, s8.settings, s8.inputs), s8.adopted)
         except DecisionNotRun as exc:
             raise ApplyRefused(f"the S8 decisions are not current ({exc}); {_REBUILD}") from exc
         if digest != latest.get("input_digest"):

@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from curation.profile.adopt import parse_adopt_list
 from curation.profile.sentinels import Sentinel
 
 from .opencv_guard import load_opencv, opencv_pixel_limit
@@ -80,6 +81,8 @@ class DecodeSettings:
     concept_text_names: tuple[str, ...]  # empty when concept text files are disabled
     concept_csv_auto_name: str
     exclude_concept_files: bool
+    # `runtime.adopt_stale_config` (T-ADOPTSTALE): the stages whose committed shards survive a config-only change
+    adopt_stale_config: tuple[str, ...] = ()
 
     @classmethod
     def from_values(
@@ -156,6 +159,10 @@ class DecodeSettings:
         resume = _get(runtime, "runtime", "resume")
         if not isinstance(resume, bool):
             raise DecodeConfigError("runtime.resume must be true or false")
+        try:
+            adopt = parse_adopt_list(runtime)
+        except ValueError as exc:
+            raise DecodeConfigError(str(exc)) from None
         redo = _get(runtime, "runtime", "redo_undecided_shards")
         if not isinstance(redo, bool):
             raise DecodeConfigError("runtime.redo_undecided_shards must be true or false")
@@ -184,6 +191,7 @@ class DecodeSettings:
             concept_text_names=tuple(names) if enabled else (),
             concept_csv_auto_name=auto_name,
             exclude_concept_files=exclude,
+            adopt_stale_config=adopt,
         )
 
     @classmethod

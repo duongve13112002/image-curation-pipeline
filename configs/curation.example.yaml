@@ -45,6 +45,7 @@ runtime:                                 # R-033: no fixed hardware
   resume: true                           # docs/execution.md#resume
   shard_size: fit_from_bench             # occurrences per shard
   retry_limit: design_required
+  adopt_stale_config: []                 # state stage names whose committed shards a resume keeps when only their config changed: any of decode, gpu_pass, concept_scores; [] keeps nothing (decision 265, docs/execution.md#resume); optional
   redo_undecided_shards: true            # a resume redoes a decode shard that holds an unprocessed row with problem read_failed, worker_crash or decode_timeout; false keeps such a shard as committed (PM decision pending review)
 
 storage:                                 # decision 60, docs/storage-backends.md

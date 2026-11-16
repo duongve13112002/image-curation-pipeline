@@ -17,12 +17,13 @@ import hashlib
 import re
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from .adopt import ADOPT, ADOPTED_REASON, StageAdoption, classify
 from .base import AtomicWriter, ObjectInfo, WriteResult, write_bytes
 from .errors import CommitError, ObjectNotFound, StateFileError, StorageError
 from .keys import (
@@ -34,7 +35,7 @@ from .keys import (
     validate_component,
     validate_key,
 )
-from .state import MAX_STATE_BYTES, FileEntry, ShardState, dumps, parse_state, state_key
+from .state import MAX_STATE_BYTES, FileEntry, ShardState, check_hash_parts, dumps, parse_state, state_key
 
 if TYPE_CHECKING:
     from .layer import Storage
@@ -60,10 +61,20 @@ class ShardWriter:
     A kill discards nothing, and needs nothing discarded: the state file is not written.
     """
 
-    def __init__(self, store: Storage, stage: str, shard: str, stage_hash: str, input_digest: str) -> None:
+    def __init__(
+        self,
+        store: Storage,
+        stage: str,
+        shard: str,
+        stage_hash: str,
+        input_digest: str,
+        hash_parts: Mapping[str, str] | None = None,
+    ) -> None:
         self._store = store
         self.stage, self.shard = stage, shard
         self.stage_hash, self.input_digest = stage_hash, input_digest
+        # validated at once: a malformed component fails before any file is written, not at the commit
+        self.hash_parts = None if hash_parts is None else check_hash_parts(dict(hash_parts))
         self.attempt_id = uuid.uuid4().hex
         self._dir = f"{shard_dir(stage, shard, store.settings.write.key_prefix_spread)}/{self.attempt_id}"
         self._results: dict[str, WriteResult] = {}
@@ -148,6 +159,7 @@ class ShardWriter:
             attempt_id=self.attempt_id,
             created_at=datetime.now(UTC).isoformat(),
             files=tuple(FileEntry(k, r.size, r.sha256) for k, r in sorted(results.items())),
+            hash_parts=self.hash_parts,
         )
         with store.backend.open_writer(state_key(self.stage, self.shard)) as writer:
             writer.write(dumps(state))  # the commit point: one atomic replace or PUT
@@ -200,11 +212,21 @@ class ResumeVerdict:
     done: bool
     reason: str  # a stable code, for example "done", "no_state_file", "stage_hash_mismatch"
     state: ShardState | None = None
+    adopted: bool = False  # done, but under another config hash (`StageAdoption`): the state is not rewritten
 
 
-def resume_check(store: Storage, stage: str, shard: str, stage_hash: str, input_digest: str) -> ResumeVerdict:
+def resume_check(
+    store: Storage,
+    stage: str,
+    shard: str,
+    stage_hash: str,
+    input_digest: str,
+    adopt: StageAdoption | None = None,
+) -> ResumeVerdict:
     """Done or not done, from the state file and one size check per listed file. A same-size corruption is
-    not detected here: `verify_shard` is the call that re-hashes."""
+    not detected here: `verify_shard` is the call that re-hashes. `adopt` is given only for a stage the profile
+    lists in `runtime.adopt_stale_config`: a shard that differs from the current result in the `config` component
+    alone is then done too (`adopted`); without it the check is exactly what it always was."""
     if not store.settings.resume:
         return ResumeVerdict(False, "resume_disabled")
     try:
@@ -213,9 +235,15 @@ def resume_check(store: Storage, stage: str, shard: str, stage_hash: str, input_
         return ResumeVerdict(False, f"invalid_state_file: {exc}")
     if state is None:
         return ResumeVerdict(False, "no_state_file")
+    adopted = False
     if state.stage_hash != stage_hash:
-        return ResumeVerdict(False, "stage_hash_mismatch", state)
-    if state.input_digest != input_digest:
+        if adopt is None:
+            return ResumeVerdict(False, "stage_hash_mismatch", state)
+        verdict = classify(state, stage_hash, input_digest, adopt)
+        if verdict.kind != ADOPT:
+            return ResumeVerdict(False, verdict.reason, state)
+        adopted = True
+    elif state.input_digest != input_digest:
         return ResumeVerdict(False, "input_digest_mismatch", state)
 
     def check(entry: FileEntry) -> str | None:
@@ -229,6 +257,8 @@ def resume_check(store: Storage, stage: str, shard: str, stage_hash: str, input_
     problems = [p for p in store.read_pool.map(check, state.files) if p]
     if problems:
         return ResumeVerdict(False, problems[0], state)
+    if adopted:
+        return ResumeVerdict(True, ADOPTED_REASON, state, adopted=True)
     return ResumeVerdict(True, "done", state)
 
 

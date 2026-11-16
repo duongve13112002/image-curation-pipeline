@@ -68,6 +68,11 @@ class ConceptsSettings:
     health: HealthSettings
     resume: bool
 
+    @property
+    def adopt_stale_config(self) -> tuple[str, ...]:
+        """`runtime.adopt_stale_config`, read once by `GpuPassSettings` (T-ADOPTSTALE)."""
+        return self.gpu.adopt_stale_config
+
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> ConceptsSettings:
         """Validate the blocks S3 reads of a profile mapping (the S2 blocks are validated by `GpuPassSettings`)."""

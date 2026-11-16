@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from curation.profile.adopt import parse_adopt_list
 from curation.profile.enums import (
     CHANNEL_ORDERS,
     DETECTOR_LEVELS,
@@ -257,6 +258,8 @@ class GpuPassSettings:
     worker_stop_s: float
     shard_timeout_s: float
     slots: tuple[SlotSpec, ...]
+    # `runtime.adopt_stale_config` (T-ADOPTSTALE): the stages whose committed shards survive a config-only change
+    adopt_stale_config: tuple[str, ...] = ()
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> GpuPassSettings:
@@ -335,6 +338,7 @@ class GpuPassSettings:
             worker_stop_s=_number(gp, "gpu_pass", "worker_stop_s"),
             shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
             slots=slots,
+            adopt_stale_config=_adopt_list(runtime),
         )
         for slot in slots:
             onnx = slot.model.onnx
@@ -781,6 +785,13 @@ def _block(values: Mapping[str, Any], where: str, *, name: str | None = None) ->
     if not isinstance(block, Mapping):
         raise GpuPassConfigError(f"{label} must be a mapping")
     return block
+
+
+def _adopt_list(runtime: Mapping[str, Any]) -> tuple[str, ...]:
+    try:
+        return parse_adopt_list(runtime)
+    except ValueError as exc:
+        raise GpuPassConfigError(str(exc)) from None
 
 
 def _int(block: Mapping[str, Any], where: str, key: str, low: int) -> int:

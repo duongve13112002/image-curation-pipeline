@@ -32,8 +32,9 @@ from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
 from curation.gpu_pass.modelstore import ensure_models
 from curation.gpu_pass.run import PassReport, Worker, drive, teardown
 from curation.ground_truth.config import FolderModeSettings
-from curation.storage import ShardState, Storage
+from curation.storage import ShardState, StageAdoption, Storage, adopt_preflight
 
+from .adopt import adoption_of
 from .compute import commit_shard
 from .discover import Discovery, SourceInput, discover
 from .errors import ConceptsError, ConceptsInputError, ConceptsMemoryError
@@ -82,6 +83,9 @@ class SourceReport:
     ran: list[str] = field(default_factory=list)  # stage names this run executed
     notes: list[str] = field(default_factory=list)
     keyword_sources: dict[str, int] = field(default_factory=dict)  # `keywords_source` -> concepts
+    # stage -> counts (`current`, `kept_stale`, `no_parts`, `redo`, `ran_new`); only for a stage listed in
+    # `runtime.adopt_stale_config` (T-ADOPTSTALE)
+    adopted: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -231,9 +235,15 @@ def current_chain(store: Storage, settings: ConceptsSettings, prep: Prepared) ->
     ctx = make_context(settings, prep, text.attempt_id, concepts.attempt_id)
     stats = tuple(committed(store, STAGE_STATS, b.shard_id, h.stats, b.input_digest) for b in ctx.stats)
     attempts = [s.attempt_id for s in stats]
+    adopt = adoption_of(settings)  # `concept_scores` only: the other S3 stages are global and always rerun
     scores = tuple(
         committed(
-            store, STAGE_SCORES, r.job.shard_id, h.scores, scores_digest(r, concepts.attempt_id, attempts)
+            store,
+            STAGE_SCORES,
+            r.job.shard_id,
+            h.scores,
+            scores_digest(r, concepts.attempt_id, attempts),
+            adopt,
         )
         for r in prep.refs
     )
@@ -350,12 +360,19 @@ def _execute(ex: Execution, tasks: list[Task], *, needs_models: bool) -> None:
         raise err
 
 
-def _pending(store: Storage, stage: str, items: list[tuple[str, str]], stage_hash_: str) -> list[int]:
-    """Indexes of the (shard, digest) items that are not committed for this stage hash and digest."""
+def _pending(
+    store: Storage,
+    stage: str,
+    items: list[tuple[str, str]],
+    stage_hash_: str,
+    adopt: StageAdoption | None = None,
+) -> list[int]:
+    """Indexes of the (shard, digest) items that are not committed for this stage hash and digest (or, for a listed
+    stage, committed under another config hash)."""
     return [
         i
         for i, (shard, digest) in enumerate(items)
-        if not store.resume_check(stage, shard, stage_hash_, digest).done
+        if not store.resume_check(stage, shard, stage_hash_, digest, adopt).done
     ]
 
 
@@ -443,16 +460,19 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
     stats_attempts = [attempt(store, STAGE_STATS, b.shard_id, h.stats, b.input_digest) for b in blocks]
     # 5. scores
     digests = [scores_digest(r, concepts_attempt, stats_attempts) for r in prep.refs]
-    todo = _pending(
-        store, STAGE_SCORES, [(r.job.shard_id, d) for r, d in zip(prep.refs, digests, strict=True)], h.scores
-    )
+    adopt = adoption_of(settings)
+    items = [(r.job.shard_id, d) for r, d in zip(prep.refs, digests, strict=True)]
+    summary = adopt_preflight(store, STAGE_SCORES, items, h.scores, adopt)  # refuses before any scoring write
+    todo = _pending(store, STAGE_SCORES, items, h.scores, adopt)
+    if adopt is not None:
+        rep.adopted[STAGE_SCORES] = {**summary.as_dict(), "ran_new": len(todo)}
     if todo:
         _execute(ex, [ScoreTask(ctx, prep.refs[i], digests[i]) for i in todo], needs_models=False)
         rep.ran.append(STAGE_SCORES)
     else:
         rep.done_before.append(STAGE_SCORES)
     score_states = [
-        committed(store, STAGE_SCORES, r.job.shard_id, h.scores, d)
+        committed(store, STAGE_SCORES, r.job.shard_id, h.scores, d, adopt)
         for r, d in zip(prep.refs, digests, strict=True)
     ]
     # 6. folder health (parent)

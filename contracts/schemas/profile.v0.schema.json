@@ -250,7 +250,8 @@
         "resume": {"type": "boolean"},
         "shard_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
         "retry_limit": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
-        "redo_undecided_shards": {"type": "boolean"}
+        "redo_undecided_shards": {"type": "boolean"},
+        "adopt_stale_config": {"type": "array", "items": {"type": "string", "minLength": 1}}
       }
     },
     "storage": {
@@ -2844,6 +2845,10 @@
     {
       "id": "paths_contained",
       "rule": "configured paths resolve (links included) inside the project unless the key may point anywhere; credentials only under .secrets/"
+    },
+    {
+      "id": "adopt_stale_config_stages",
+      "rule": "runtime.adopt_stale_config lists each per-shard stage that can keep shards (decode, gpu_pass, concept_scores) once"
     }
   ]
 }

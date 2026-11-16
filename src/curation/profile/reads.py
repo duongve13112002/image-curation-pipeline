@@ -142,6 +142,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),  # S2 works on the decode shards, whose size S1 owns
     ReadRule("runtime.retry_limit", PIPELINE_STAGES),
     ReadRule("runtime.redo_undecided_shards", ("S0", "S1")),
+    # read by the resume of S0/S1, S2 and the S3 scoring and by the S9 report (T-ADOPTSTALE); in no stage hash
+    ReadRule("runtime.adopt_stale_config", ("S0", "S1", "S2", "S3", "S9")),
     # storage
     ReadRule("storage.data_root", PIPELINE_STAGES),
     ReadRule("storage.backend", PIPELINE_STAGES),
