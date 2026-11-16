@@ -34,6 +34,12 @@ Measured, not assumed: 31.6 GB of RAM; the page file `C:\pagefile.sys` is set to
 
 Rules on this machine: stop and retire a worker as soon as its task is done (standing rule S40); count both repositories' busy workers against the RAM, not each one alone; prefer fewer concurrent workers to a page file that grows. Changing the page-file setting is a system setting: only the user does that.
 
+**Memory agreement between the three sessions on this machine (2026-11-17, decision 280).** The sessions are this PM, prompt-enhancer and caption training. The binding limit is the commit charge (RAM plus the 8 GB page file, about 39.6 GB), not free physical RAM: commit-free fell to 0.8-1.5 GB while 11 GB of RAM was still free, and that caused MemoryError, page-file errors (WinError 1455) and failed thread starts.
+- Start a heavy job only when free physical RAM (`Win32_OperatingSystem.FreePhysicalMemory`) is at least 8 GB **and** commit-free (`FreeVirtualMemory`) is at least 6 GB. Heavy jobs are: a test suite, a new worker, a data pass. Otherwise wait 10 minutes and check again.
+- Each session runs at most 3 workers and 1 full suite at a time.
+- Send the other two sessions one-line `heavy job start: <what>, about N GB` and `heavy job done` notices, like the GPU notices.
+- A `pytest -n 2` run holds about 7 GB of commit (each xdist worker about 3.6 GB).
+
 ## Capability probe
 
 At start, S7 sends one request with a test image. With token logprobs over the answer letters it scores from them; without them it switches to the structured answer with a `SCORING_FALLBACK` warning (decision 53); unsupported parameters are dropped with a warning (decision 54).
