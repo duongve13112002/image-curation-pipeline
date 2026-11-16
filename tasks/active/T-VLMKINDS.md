@@ -436,3 +436,56 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `... 31 more lines`
 - last changed files: `tasks/active/T-VLMKINDS.md`; `docs/stages/S8-policy.md`; `docs/run-guide.md`; `docs/stages/S7-vlm.md`; `contracts/README.md`; `.tmp/tvlmkinds/count_queue.py`; `.tmp/tvlmkinds/splice_cq.py`; `.tmp/tvlmkinds/cq_main.txt`; `.tmp/tvlmkinds/vk1.yaml`; `tests/vlm/test_s7s_probes.py`
 - last assistant text: Writing the full state, results and next steps to the task file now (context nudge).
+
+## Run phase 1 (T-VLMKINDS run; worker Sonnet 5.5; decisions 259, 264, 266; no code change)
+
+**Plan (Step 0 approved by decision 266):**
+1. Free S7 rerun on `data/t022b-cal` (profile `.tmp/vkrun/p1.yaml`, cap = the 1870 ledger objects already there, so nothing can be admitted): chunks get `ask_key`; prove 0 requests.
+2. Three-scenario route in the same data root (the ledger cannot be copied: `vlm.budget_ledger` is a folder under `data_root`), sources one after another, probes 0.08/0.05, per-kind collection, `max_calls_per_cluster` 2; count the queue by ask_key against stored answers; new paid count must be <= 396.
+3. `run_approval_gate.py check`, then the paid smoke: cap = existing ledger objects + 20, S7, STOP.
+4. Report 5 answers with verdicts; clean `.tmp/vkrun/`; no commit.
+5. Any code defect: stop and report.
+
+**Finding before the run:** ledger objects for the Haiku model folder `26f6cf65acbd6086` = 1870 (stored answers: 1851 ok `structured_answer`, 6 failed, and 50 ok local `score_first_token` rows of another backend). The brief's "cap = answered + 20" read literally (1850 + 20 = 1870) would admit 0 requests, because the cap counts ledger objects (retries and failed attempts included). I use cap = ledger objects + 20 = 1890, which bounds both sent and answered at 20.
+
+### Step 1: free S7 rerun (done, 0 requests)
+- **Blocker found and resolved without code:** the first run stopped at S7 start with `CalibrationError: ... 'vlm_calibration.v0' has no request kind in its key (T-VLMKINDS)`: the stored `vlm_collect_haiku.json` is the old v0 file. Wrote a new v1 file next to it (the old one is untouched): `python -m curation.fit collect-artifact --profile .tmp/vkrun/p-collect.yaml --project-root . --run-id vkrun-collect --name vlm_collect_kinds.json` (3 keys). All later profiles name `vlm_collect_kinds.json`.
+- **Command:** `python -m curation route --profile .tmp/vkrun/p1.yaml --project-root . --run-id vkrun-s1b` (CPU, `CUDA_VISIBLE_DEVICES=-1`, cap 1870 = the ledger objects already there). Output: `S7 vlm: done: 1862 queued, 0 request(s) sent`; exit 0 (log `runs/vlmkinds-run1/step1.out`).
+- **Proof:** the client's counter says 0 sent; ledger files 1927 before and 1927 after (Haiku folder `26f6cf65acbd6086` 1870 before and after); stored answer rows 1907 before and after; the 94 live chunk files hold 1862 rows, every one with a non-empty `ask_key` (`.tmp/vkrun/chk1.py`; 265 chunk files exist on disk, the other 171 are older runs' files, not read).
+
+### Step 2: three-scenario route and count (CPU, no request)
+- **Method:** `vlm.budget_ledger` is a folder under `data_root`, so the ledger cannot be anywhere else without a copy; the three sources therefore run one after another in `data/t022b-cal` itself (profiles `.tmp/vkrun/p2-{a,b,c}.yaml`: one source each, `max_calls_per_cluster` 2, probes seed 1, 0.08 / 0.05, `top_candidate`, cap 1870 so nothing can be admitted). Per source: `.tmp/vkrun/s456.py` (S4 dedup, S5 flags, S6 router on CPU, through the stage runners) then `.tmp/vkrun/count_s7.py` (rebuilds the S7 queue with `build_queue`, the ask_key of each request with `ask_key_of`, looks it up in the answer store; labels with the fit's own `vlm_rows`). The original scripts of the pre-count were lost with the worktree, so these are rewrites; they reproduce the pre-count exactly per source.
+- **Per source (queue / stored / new, new by kind):** sc-6333676d054a2b1b 1535 / 1332 / **203** (keyword 116, own 49, candidate 38); sc-a5b968921837a27d 1758 / 1527 / **231** (keyword 134, own 59, candidate 38); sc-9915e4ddefdfa4da 1540 / 1344 / **196** (keyword 110, own 62, candidate 24). Equals the pre-count (203 / 231 / 196).
+- **NEW PAID COUNT = 396 (union of ask_keys; 630 before sharing). Equals the pre-count, under the 396 limit.** 15 of the 396 give no labelled row. Ledger after the full smoke below: 1890 of the 3000.
+- **Labelled rows, pooled by (ask_key, kind), dev | test (all queue rows, stored and new):** own present 357 | 437, own absent 65 | 88, candidate present 46 | 60, candidate absent 342 | 404, keyword present 229 | 40, keyword absent 73 | 44. New requests only: own absent 64 | 87, keyword absent 73 | 44, keyword present 25 | 40, candidate present 4 | 2, candidate absent 13 | 20, own present 10 | 0.
+- **Differences to the earlier pre-count tables (stated, not resolved):** the superseded and corrected tables above list own present 368 | 454 and candidate present 53 | 78 for (ii) (other counting script); mine are 357 | 437 and 46 | 60. Paid counts agree; the row tables do not. **Cross-kind keys:** 98 ask_keys are the same question under two kinds in different scenarios (own in one, candidate in another; label and split never disagree: 0 conflicts). `fit/pairs.py:634` `merge_runs` identifies by ask_key alone and keeps the first run's kind, so a fit that merges the three runs in the order a, b, c would count candidate present 22 | 27 (below `ground_truth.min_items_per_class` 30: the candidate kind would be refused) instead of 46 | 60; with this identity the kind counts depend on the run order. Not changed here (no code edit): a PM decision before the fit.
+- **Another consequence for the fit (not tested):** S7 chunks are `vlm/0..N` states of one data root, so each source's run replaces the earlier source's chunk states (the answers stay in the store). The fit reads one `vlm_calls` run per data root; the three sources need `fit.vlm_runs` over separate data roots or a rebuild of chunks per source. PM to decide before phase 2.
+
+### Step 3: paid smoke (20 requests, then stop)
+- **Gate:** `run_approval_gate.py check --run vlmkinds-run1 --profile .tmp/vkrun/p3-smoke.yaml` printed `REFUSED: no approval manifest vlmkinds-run1.json: record it after the user approved the profile`: the missing-manifest case only (the known T-ROUTERV1 case); continued as the brief allows. No other refusal text.
+- **Command:** `python -m curation route --profile .tmp/vkrun/p3-smoke.yaml --project-root . --run-id vkrun-smoke` (source sc-6333676d054a2b1b, concurrency 1, retries max 1, cap 1890 = 1870 + 20). Output: `S7 vlm: not_run: stopped: BUDGET_EXHAUSTED; 50 chunk(s) not run, 20 request(s) sent`; exit 4 (the budget stop the brief wants; log `runs/vlmkinds-run1/smoke.out`).
+- **Counts:** answered 20 (status `ok`, scoring mode `structured_answer` for all), failed 0, retried 0 (attempts_sent 1 each, sum 20); Haiku ledger 1870 -> **1890** (all folders 1927 -> 1947: only the 20 new objects). The 20 were all `candidate` requests (the queue asks the candidates before the probe keywords, so the first 20 new ones are all candidates; no keyword or own request was answered in the smoke): 19 labelled gold-absent (construction negatives), 1 unlabelled.
+- **Sample of 5 (raw = `raw_p_present`; gold label from the ground-truth key; target for a gold-absent candidate = raw close to 0):**
+
+| # | kind | image | concept asked (keyword) | raw answer (p_a..p_d) -> raw p | mode | gold | verdict |
+|---|---|---|---|---|---|---|---|
+| 1 | candidate | `Cơm_Tấm/3b6a378aa4c416b86bb8.jpg` | Bánh chưng | 0.93, 0.03, 0.02, 0.02 -> 0.04 | structured_answer | absent | meets target |
+| 2 | candidate | `Cơm_Tấm/ef3e4e6096ecda36a658.jpg` | Bún đậu mắm tôm | 0.72, 0.05, 0.15, 0.08 -> 0.23 | structured_answer | absent | partial (highest of the 20, still well below 0.5, a doubtful image) |
+| 3 | candidate | `Mai_vàng/359e6416db6dfd10f52b.jpg` | Ấm tích | 0.97, 0.01, 0.01, 0.01 -> 0.02 | structured_answer | absent | meets target |
+| 4 | candidate | `Sen/b4cff0c0b270259f6b0b.jpg` | Lăng Chủ tịch Hồ Chí Minh | 0.97, 0.01, 0.01, 0.01 -> 0.02 | structured_answer | absent | meets target |
+| 5 | candidate | `Nhà_giàn_DK1_việt_nam_VnExpress/3dc630cc4ac55c8134e6.jpg` | Đồng phục Cảnh sát giao thông Việt Nam | 0.93, 0.03, 0.02, 0.02 -> 0.04 | structured_answer | unlabelled (not in the gold key's tags for this image) | meets target by the raw answer; no label to score |
+
+  Raw p of all 20: 0.02 to 0.23 (median 0.05); none above 0.25; the verdicts are mine from the raw numbers and the labels, not from an image review (assumption: the labels are right).
+- **Not answered / not tested:** own and keyword answers (none in the smoke), any positive (gold-present) request, the probes; the other 183 new requests of the source and the 193 of the other two (phase 2).
+
+### Data written, scratch, processes
+- Written to `data/t022b-cal`: 426 files, 0.005 GB (S4-S6 states and shards of the three sources, rewritten once each and for source a twice; S7 `vlm/0..` chunks and answer shard for the 20; the new `vlm_collect_kinds.json`; ledger objects). Earlier S4-S6 states of the 14-source route for those three sources were replaced (a later 14-source route recomputes them on CPU). Scratch `.tmp/vkrun/scratch` (0.058 GB, 1370 files, no links) deleted; `.tmp/vkrun/` keeps 1.2 MB of scripts, profiles and reports (cited above). `runs/vlmkinds-run1/` holds the logs. No GPU, no process left (every command ran in the foreground and ended), `.secrets/` not touched, no git write, no commit.
+
+### Noticed, not done
+(1) `merge_runs` kind order and the one-data-root chunk replacement above (PM decision before the fit). (2) The pre-count scripts were lost with the worktree; `.tmp/vkrun/count_s7.py` and `pool.py` are rewrites. (3) The brief's "cap = answered + 20" is the ledger object count + 20 (see Finding). (4) The 14-source `vlm_collect_haiku.json` is v0 and is refused by the new S7; `vlm_collect_kinds.json` replaces it for future runs. (5) Phase 2 order: the queue asks candidates first, so a smoke never shows own or keyword answers; consider a cap of 20 on the keyword probes' chunk if the PM wants to see them first.
+
+### Handoff labels (run phase 1)
+- **Current status:** steps 1-3 done; stopped at the 20-request cap (1890 ledger objects of 3000); uncommitted.
+- **What was already done:** free S7 rerun with `ask_key` (0 requests), v1 collection file, three-source count (396 new, as the pre-count), 20 paid answers (all candidate, all `ok`).
+- **What the next agent must do:** PM decides the `merge_runs` kind identity and how the three sources' chunks are kept for the fit; then phase 2 (the remaining 376 new requests, cap 1890 + 376 = 2266 objects; the pre-count says 2246 = 1850 + 396, the extra 20 are existing failed and retried ledger objects) on the same three profiles one after another, with the new count taken from the answer store after each source.
+- **What must not be repeated:** do not set the cap to answered + N (it counts ledger objects); do not use the v0 collection file; do not pool rows by ask_key alone when reporting kind counts; do not re-run S4-S6 for the sources needlessly (it rewrites states).
