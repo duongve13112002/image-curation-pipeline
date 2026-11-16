@@ -33,7 +33,7 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     - per-kind refusal;
     - candidate cuts with the review sentinel;
     - a fit over a configured list of collection runs.
-  The paid ceiling is 310 requests (total 2160 of 3000), smoke first. PM decision pending user review (2026-11-16): the collection uses all three scenarios (`sc-6333676d054a2b1b`, `sc-a5b96892`, `sc-9915e4dd`), pre-counted at 396 new paid requests (total 2246 of 3000); the sources run one after another in one data root so shared questions are paid once. Reconcile commit `955f8d1`; Gemini Flash and Opus reviews next.
+  The paid ceiling is 310 requests (total 2160 of 3000), smoke first. PM decision pending user review (2026-11-16): the collection uses all three scenarios (`sc-6333676d054a2b1b`, `sc-a5b96892`, `sc-9915e4dd`), pre-counted at 396 new paid requests (total 2246 of 3000); the sources run one after another in one data root so shared questions are paid once. Reconcile commit `955f8d1`. Reviews: Gemini Flash PASS; Opus FAIL (F1 P2 cross-run question identity, F2 P2 double-counted pre-count tables, F3 P3), fix round 1 `3eb4f45` (`ask_key` column in `vlm_calls`, `vlm_stage.v5`; S7 must be rerun, free, before a fit); Opus re-review 1 FAIL on F4 P2 (S7 start check expects the configured mode, not the effective `structured_answer`); fix round 2 of 3 running.
   - **T-CANDEXT merged (6446f0f):** after two fix rounds, Opus re-review 2 PASS (Gemini PASS earlier). What landed:
     - the VOC importer with a label sidecar;
     - the frozen-head external fit;
@@ -45,11 +45,12 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     - RR2-1: a run fitting both heads releases the other head's cuts too. It errs toward release only.
     - RR2-2: no test checks that a re-adopted key is absent from the printed `released` list.
     - RR3: the importer's greedy subset search can still refuse a reachable subset. **Decision 263:** the VOC run is deferred, not dropped. The fit-4 gold strong cut is `unconfirmed` (test 214/379), so `combine` returns `not_run` now (Opus re-review item 4). The code merges, T-RETAGVLM (decision 258, on the T-VLMKINDS candidate cuts) goes first, and the VOC run still happens before the final configuration, with its evidence recorded.
-  - **T-ADOPTSTALE building** (decision 265, worktree `tadoptstale`; merges after T-VLMKINDS). PM decisions pending user review (Step 0 answers, `tasks/active/T-ADOPTSTALE.md` in the worktree):
+  - **T-ADOPTSTALE built** (decision 265, worktree `tadoptstale`, commit `9a7f485`; merges after T-VLMKINDS). Reviews: Gemini Flash PASS; Opus FAIL on F1 P2 (apply check (d), `apply/currency.py:122`, recomputes the S9 digest without the adoption counts, so `delete` mode refuses with a listed stage) plus two P3; fix round 1 of 3 running. PM decisions pending user review (Step 0 answers, `tasks/active/T-ADOPTSTALE.md` in the worktree):
     - adoptable stages are `decode`, `gpu_pass` and `concept_scores`; S5 (`flags`, `dedup_rep`) is one `all` shard, so it is refused like a global stage;
     - format keys (`features.phash_bits`, `features.working_size_long_side`, `paths.thumb_*`) and library versions count as identity, so a change to them is refused; S2 detector keys are config only if the build's research shows the stored columns keep their meaning;
     - additive `storage_state.v2` field `hash_parts`; v1 states keep nothing on the first adopted run;
     - stale versus new shards are counted from the states at S9 time; the manifest report key appears only when the list is non-empty.
+    - build answers: the three stages always write v2 states (with `hash_parts`), even with an empty list, so an existing corpus can be adopted later; stage hashes, input digests and manifests stay byte-identical; S2 `positive_label` and `class_levels` are identity (research `gpu_pass/shard.py:443-472`), the S2 detector gate and S3 `top_k`/`mad_scale` stay config.
   - **Decisions 259-262 (user, "suggest ok"):** a Haiku ceiling of 3000 while away; keyword negatives through a code task; the VOC run allowed after merge; T-RETAGVLM through the normal cycle.
   - **T-CANDEXT building** (worktree `tcandext`). PM decisions pending user review (Step 0 answers):
     - The VOC cut is only reported while the gold cut is a sentinel.
