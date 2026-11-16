@@ -68,7 +68,7 @@ def test_soft_and_vlm_fit_report_match_prechange_bytes(project):
     # re-pinned by T-VLMFIT2: only the calibration summary text (entries now stated against `ece_max`); every table and curve is
     # byte-identical.
     # re-pinned by T-VLMKINDS: the soft curves are unchanged; the VLM part is now per request kind (new candidate curves and the
-    # `vlm_kind_balance` table, a calibration key with its request kind)
+    # `vlm_kind_balance` table, a calibration key with its request kind); T-VLMMAPTIE re-pinned the three files below that moved
     assert {p.name: report_hash(p) for p in written} == {
         "curve_soft.blur.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
         "curve_soft.compression.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
@@ -78,9 +78,9 @@ def test_soft_and_vlm_fit_report_match_prechange_bytes(project):
         "curve_vlm.candidate_present.parquet": "234a3fc4c1ef12fe4914cf5da99766013a7478970058f66c4da874376bdba974",
         "curve_vlm.keyword.parquet": "bae0a9b5d709c5de9fd6fd72ecf9a4c9913cf0603dcc702321ac07741843f5b3",
         "curve_vlm.present.parquet": "ebb6f48cb2f4458d775fe53da84e01ecdcb026862616eb49423ccbfd9bfeb190",
-        "fit_evidence.md": "b498ad658324665f04d055dce19faa767d6c490ca03ad93760506fa4b3a2d378",
-        "fit_result.json": "c48f3f6eecaf739ca15746c84057e5593eea09b65bdd2c5138cf8faf7bb84441",
+        "fit_evidence.md": "5c3f6d9381170e53b44b7cde4e953939d0b86bb1ca09782406d535b45717d368",
+        "fit_result.json": "659582e09e76a4b643e523ca60a457c2267332100b8c9b5de10ba971e6d68981",
         "reliability_vlm_test.parquet": "743e63af42d58db050aa51b67fd68d59126fa4892ada987142a1c2e0987e46c3",
-        "vlm_calibration_keys.parquet": "122a0c34d2a95c2a8faed622434f73387d2728b2610528b2e4824fefd1b4f463",
+        "vlm_calibration_keys.parquet": "94822f0b2359b1b9c7dbaa260cdce5f2a55ab2f839b9794fb9281117a2f4374f",
         "vlm_kind_balance.parquet": "4d4ccab28eb84c2e05f024d3bf562fb1bf45b303c6bf5a3f9b57f03411c316c8",
     }

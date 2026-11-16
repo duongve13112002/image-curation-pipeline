@@ -10,6 +10,7 @@ Every function is pure; a degenerate input raises `CalibrationRefused` with the 
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -278,6 +279,51 @@ def _ece(p: F64, y: F64, bins: int) -> float:
     return total / p.size
 
 
+def _bootstrap_interval(
+    n: int, resamples: int, seed: int, confidence: float, stat: Callable[[Any], float], point: float
+) -> tuple[float, float]:
+    """The one seeded percentile bootstrap of the fit (T-VLMMAPTIE shares it with the ECE interval): `resamples` draws of `n`
+    row indices with replacement from one stream of `seed`, `stat` of each draw, the `(1 - confidence) / 2` and
+    `1 - (1 - confidence) / 2` quantiles, widened to contain `point` (the statistic on the rows themselves)."""
+    rng = np.random.default_rng(seed)
+    draws = np.empty(resamples)
+    for i in range(resamples):
+        draws[i] = stat(rng.integers(0, n, n))
+    lo, hi = np.quantile(draws, [(1 - confidence) / 2, 1 - (1 - confidence) / 2])
+    return float(min(lo, point)), float(max(hi, point))
+
+
+@dataclass(frozen=True)
+class BrierDifference:
+    """Map minus raw test Brier (negative: the map is better) with its paired bootstrap interval."""
+
+    diff: float
+    lower: float
+    upper: float
+
+    @property
+    def not_worse(self) -> bool:
+        """Not significantly worse (decision 268): the interval contains 0 or lies below it."""
+        return self.lower <= 0.0
+
+
+def brier_difference(
+    p_map: Any, p_raw: Any, y: Any, *, resamples: int, seed: int, confidence: float
+) -> BrierDifference:
+    """Paired bootstrap of the Brier difference (map minus raw): both scores use the same resampled rows."""
+    pm, pr, ys = (np.asarray(a, dtype=np.float64) for a in (p_map, p_raw, y))
+    if pm.ndim != 1 or pm.shape != pr.shape or pm.shape != ys.shape or pm.size == 0:
+        raise CalibrationRefused("a Brier difference needs matching, non-empty probabilities and labels")
+    if resamples < 1 or seed < 0 or not 0 < confidence < 1:
+        raise CalibrationRefused("resamples must be at least 1, seed >= 0, confidence in (0, 1)")
+    gap = (pm - ys) ** 2 - (pr - ys) ** 2  # per row; the Brier difference is its mean
+    point = float(gap.mean())
+    lo, hi = _bootstrap_interval(
+        pm.size, resamples, seed, confidence, lambda pick: float(gap[pick].mean()), point
+    )
+    return BrierDifference(point, lo, hi)
+
+
 def reliability(
     p: Any,
     y: Any,
@@ -301,12 +347,9 @@ def reliability(
         )
     yf = ys.astype(np.float64)
     point = _ece(ps, yf, bins)
-    rng = np.random.default_rng(seed)
-    draws = np.empty(resamples)
-    for i in range(resamples):
-        pick = rng.integers(0, ps.size, ps.size)
-        draws[i] = _ece(ps[pick], yf[pick], bins)
-    lo, hi = np.quantile(draws, [(1 - confidence) / 2, 1 - (1 - confidence) / 2])
+    lo, hi = _bootstrap_interval(
+        ps.size, resamples, seed, confidence, lambda pick: _ece(ps[pick], yf[pick], bins), point
+    )
     idx = np.minimum((ps * bins).astype(np.int64), bins - 1)
     rows: list[dict[str, Any]] = []
     for b in range(bins):
@@ -328,7 +371,7 @@ def reliability(
                 "rate_upper": c,
             }
         )
-    return Reliability(point, float(min(lo, point)), float(max(hi, point)), tuple(rows))
+    return Reliability(point, lo, hi, tuple(rows))
 
 
 def ece_confirms(rel: Reliability, bound: float, rule: str) -> bool:
