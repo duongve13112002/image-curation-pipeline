@@ -14,6 +14,7 @@ The parent owns no result: every result is a committed shard, found again from s
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import time
 from collections import Counter
@@ -44,7 +45,7 @@ from curation.storage import ShardState, StageAdoption, Storage, adopt_preflight
 from .adopt import adoption_of
 from .compute import commit_shard
 from .discover import Discovery, ReferenceFile, SourceInput, discover
-from .errors import ConceptsError, ConceptsInputError, ConceptsMemoryError, ConceptsStale
+from .errors import ConceptsConfigError, ConceptsError, ConceptsInputError, ConceptsMemoryError, ConceptsStale
 from .health import folder_counts_of, health_table
 from .inputs import (
     ShardRef,
@@ -63,6 +64,7 @@ from .plan import (
     digest_of,
     health_shard_id,
     queries_digest,
+    ref_stats_shard_id,
     references_shard_id,
     scores_digest,
     stage_hash,
@@ -72,6 +74,13 @@ from .plan import (
 from .prototypes import build_prototypes
 from .queries import KIND_KEYWORD, QueryRow, build_queries, concept_text_hashes
 from .references import compute_references, embedding_wanted, reference_rows, unit_rows
+from .refstage import (
+    ReferenceContext,
+    load_reference_set,
+    ref_scores_digest,
+    ref_stats_digest,
+    write_reference_stats,
+)
 from .settings import ConceptsSettings
 from .tables import (
     CONCEPTS_SCHEMA,
@@ -86,6 +95,8 @@ from .tables import (
     REFERENCES_SCHEMA,
     STAGE_CONCEPTS,
     STAGE_HEALTH,
+    STAGE_REF_SCORES,
+    STAGE_REF_STATS,
     STAGE_REFERENCES,
     STAGE_SCORES,
     STAGE_STATS,
@@ -95,7 +106,7 @@ from .tables import (
     reference_centroids_schema,
     reference_vectors_schema,
 )
-from .worker import ConceptsWorkerArgs, ScoreTask, StatsTask, Task, TextTask, process_entry
+from .worker import ConceptsWorkerArgs, RefScoreTask, ScoreTask, StatsTask, Task, TextTask, process_entry
 
 
 @dataclass
@@ -172,7 +183,16 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     hashes = Hashes(
         *(
             stage_hash(settings, s)
-            for s in (STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, STAGE_HEALTH, STAGE_REFERENCES)
+            for s in (
+                STAGE_TEXT,
+                STAGE_CONCEPTS,
+                STAGE_STATS,
+                STAGE_SCORES,
+                STAGE_HEALTH,
+                STAGE_REFERENCES,
+                STAGE_REF_STATS,
+                STAGE_REF_SCORES,
+            )
         )
     )
     reference_refs: tuple[ShardRef, ...] | None = None
@@ -357,6 +377,55 @@ class Chain:
     stats: tuple[ShardState, ...]
     scores: tuple[ShardState, ...]  # in S2 shard order
     health: ShardState
+    # T-REFINFO B4: None when the CURRENT plan has no reference (disabled, or no concept with a reference folder), even
+    # if shards of an earlier plan are still committed: they are never read
+    references: ReferenceChain | None = None
+
+
+@dataclass(frozen=True)
+class ReferenceChain:
+    references: ShardState  # `concept_references`
+    stats: ShardState  # `reference_stats`
+    scores: tuple[ShardState, ...]  # `reference_scores`, in S2 shard order
+    context: ReferenceContext
+
+
+def ref_stats_plan(prep: Prepared, references_attempt: str) -> tuple[str, str]:
+    return ref_stats_shard_id(prep.source.id), ref_stats_digest(references_attempt, prep.s2, prep.n_images)
+
+
+def reference_context(
+    store: Storage, settings: ConceptsSettings, prep: Prepared, concepts_attempt: str
+) -> tuple[ReferenceContext, ShardState, ShardState, int] | None:
+    """(context, `concept_references` state, `reference_stats` state, selected reference count) of the current plan;
+    None when the plan has no reference. Raises `ConceptsStale` when a named shard is missing or of other inputs."""
+    if prep.reference_refs is None:
+        return None
+    h = prep.hashes
+    r_shard, r_digest = references_plan(prep, concepts_attempt)
+    r_state = committed(store, STAGE_REFERENCES, r_shard, h.references, r_digest)
+    n_refs = read_listed_table(store, r_state, FILE_REFERENCE_VECTORS, ["content_id"]).num_rows
+    s_shard, s_digest = ref_stats_plan(prep, r_state.attempt_id)
+    s_state = committed(store, STAGE_REF_STATS, s_shard, h.ref_stats, s_digest)
+    engine = settings.references.ann.engine_name(n_refs)
+    return ReferenceContext((r_shard, r_digest), (s_shard, s_digest), engine), r_state, s_state, n_refs
+
+
+def ref_scores_digests(
+    prep: Prepared,
+    concepts_attempt: str,
+    stats_attempts: list[str],
+    score_states: list[ShardState],
+    r_state: ShardState,
+    s_state: ShardState,
+    engine: str,
+) -> list[str]:
+    return [
+        ref_scores_digest(
+            r, concepts_attempt, stats_attempts, s.attempt_id, r_state.attempt_id, s_state.attempt_id, engine
+        )
+        for r, s in zip(prep.refs, score_states, strict=True)
+    ]
 
 
 def current_chain(store: Storage, settings: ConceptsSettings, prep: Prepared) -> Chain:
@@ -389,7 +458,18 @@ def current_chain(store: Storage, settings: ConceptsSettings, prep: Prepared) ->
         h.health,
         digest_of("health", concepts.attempt_id, *(s.attempt_id for s in scores)),
     )
-    return Chain(ctx, text, concepts, stats, scores, health)
+    found = reference_context(store, settings, prep, concepts.attempt_id)
+    if found is None:
+        return Chain(ctx, text, concepts, stats, scores, health)
+    rctx, r_state, s_state, _ = found
+    c_attempt, engine = concepts.attempt_id, rctx.engine
+    digests = ref_scores_digests(prep, c_attempt, attempts, list(scores), r_state, s_state, engine)
+    ref_scores = tuple(
+        committed(store, STAGE_REF_SCORES, r.job.shard_id, h.ref_scores, d)
+        for r, d in zip(prep.refs, digests, strict=True)
+    )
+    found_chain = ReferenceChain(r_state, s_state, ref_scores, rctx)
+    return Chain(ctx, text, concepts, stats, scores, health, found_chain)
 
 
 @dataclass
@@ -627,6 +707,9 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
         committed(store, STAGE_SCORES, r.job.shard_id, h.scores, d, adopt)
         for r, d in zip(prep.refs, digests, strict=True)
     ]
+    # 5b. reference evidence (T-REFINFO B4): only when the CURRENT plan has references
+    if prep.reference_refs is not None:
+        _run_reference_evidence(ex, prep, ctx, concepts_attempt, stats_attempts, score_states, rep)
     # 6. folder health (parent)
     hl_shard = health_shard_id(sid)
     hl_digest = digest_of("health", concepts_attempt, *(s.attempt_id for s in score_states))
@@ -639,6 +722,51 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
     table = health_table(scored, coherent, settings.health, settings.main.model_ref, h.health)
     commit_shard(store, STAGE_HEALTH, hl_shard, h.health, hl_digest, {FILE_HEALTH: table})
     rep.ran.append(STAGE_HEALTH)
+
+
+def _run_reference_evidence(
+    ex: Execution,
+    prep: Prepared,
+    ctx: SourceContext,
+    concepts_attempt: str,
+    stats_attempts: list[str],
+    score_states: list[ShardState],
+    rep: SourceReport,
+) -> None:
+    """`reference_stats` (parent, CPU) then `reference_scores` (workers, one task per pending S2 image shard)."""
+    store, settings = ex.store, ex.settings
+    h = prep.hashes
+    r_shard, r_digest = references_plan(prep, concepts_attempt)
+    r_state = committed(store, STAGE_REFERENCES, r_shard, h.references, r_digest)
+    s_shard, s_digest = ref_stats_plan(prep, r_state.attempt_id)
+    if store.resume_check(STAGE_REF_STATS, s_shard, h.ref_stats, s_digest).done:
+        rep.done_before.append(STAGE_REF_STATS)
+    else:
+        refs = load_reference_set(store, r_state, int(settings.main.output_dim or 0))
+        width = block_width(settings, prep.n_images)
+        n = prep.n_images
+        write_reference_stats(store, settings, prep.refs, n, width, refs, h.ref_stats, s_shard, s_digest)
+        rep.ran.append(STAGE_REF_STATS)
+    found = reference_context(store, settings, prep, concepts_attempt)
+    assert found is not None  # prep.reference_refs is set
+    rctx, r_state, s_state, n_refs = found
+    attempts = (concepts_attempt, stats_attempts, score_states)
+    digests = ref_scores_digests(prep, *attempts, r_state, s_state, rctx.engine)
+    items = [(r.job.shard_id, d) for r, d in zip(prep.refs, digests, strict=True)]
+    todo = _pending(store, STAGE_REF_SCORES, items, h.ref_scores)
+    if not todo:
+        rep.done_before.append(STAGE_REF_SCORES)
+        return
+    if settings.references.ann.approximate(n_refs) and importlib.util.find_spec("faiss") is None:
+        raise ConceptsConfigError(
+            f"source {prep.source.id!r} has {n_refs} selected reference vectors, at least "
+            f"concepts.references.ann.exact_below_references ({settings.references.ann.exact_below_references}), but the "
+            "package `faiss` is not installed; the stage refuses instead of comparing all pairs (R-032)"
+        )
+    text_digests = [scores_digest(r, concepts_attempt, stats_attempts) for r in prep.refs]
+    tasks: list[Task] = [RefScoreTask(ctx, rctx, prep.refs[i], text_digests[i], digests[i]) for i in todo]
+    _execute(ex, tasks, needs_models=False)
+    rep.ran.append(STAGE_REF_SCORES)
 
 
 def _write_references(

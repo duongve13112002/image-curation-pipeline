@@ -25,6 +25,8 @@ from .tables import (
     SPACE_KEYWORD,
     STAGE_CONCEPTS,
     STAGE_HEALTH,
+    STAGE_REF_SCORES,
+    STAGE_REF_STATS,
     STAGE_REFERENCES,
     STAGE_SCORES,
     STAGE_STATS,
@@ -72,6 +74,10 @@ def stage_hash(settings: ConceptsSettings, stage: str, versions: dict[str, str] 
         view = settings.health_view()
     elif stage == STAGE_REFERENCES:
         view = settings.references_view()
+    elif stage == STAGE_REF_STATS:
+        view = settings.reference_stats_view()
+    elif stage == STAGE_REF_SCORES:
+        view = settings.reference_scores_view()
     else:
         raise ValueError(f"unknown S3 stage {stage!r}")
     body = canonical(
@@ -99,6 +105,10 @@ def health_shard_id(source_id: str) -> str:
 
 def references_shard_id(source_id: str) -> str:
     return shard_id_for(source_id, "concept-references")
+
+
+def ref_stats_shard_id(source_id: str) -> str:
+    return shard_id_for(source_id, "reference-stats")
 
 
 def stats_shard_id(source_id: str, space: str, lo: int, hi: int) -> str:
@@ -132,6 +142,8 @@ class Hashes:
     scores: str
     health: str
     references: str  # `concept_references` (T-REFINFO B3)
+    ref_stats: str  # `reference_stats` (T-REFINFO B4)
+    ref_scores: str  # `reference_scores` (T-REFINFO B4); its shards reuse the S2 image shard ids
 
 
 @dataclass(frozen=True, slots=True)

@@ -877,9 +877,29 @@
         "references": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["outlier_z"],
+          "required": ["outlier_z", "top_m", "ann"],
           "properties": {
-            "outlier_z": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["fit_from_reference_outliers"]}]}
+            "outlier_z": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["fit_from_reference_outliers"]}]},
+            "top_m": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+            "ann": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["neighbors", "exact_below_references", "index"],
+              "properties": {
+                "neighbors": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+                "exact_below_references": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
+                "index": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["factory", "nprobe", "train_rows"],
+                  "properties": {
+                    "factory": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
+                    "nprobe": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
+                    "train_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]}
+                  }
+                }
+              }
+            }
           }
         },
         "tree": {

@@ -57,6 +57,32 @@ def test_the_summary_shows_committed_rows_and_the_elapsed_time_of_each_stage(
     assert code in (0, 4)
 
 
+def test_reference_shards_of_s2_are_counted_apart(
+    root: Path, smoke: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-REFINFO B3 review (Gemini P3): S2 reference shards share the `gpu_pass` stage with the image shards; the S2
+    line counts them apart. `reference_shards` is replaced by a TEST DOUBLE naming shard `r0` (its real source, the
+    decode reference index, is covered by the S0 tests)."""
+    store = _store(root, smoke)
+    try:
+        for shard, n in (("s0", 3), ("r0", 2)):
+            with store.shard_writer("gpu_pass", shard, "h", "d") as w:
+                w.write_parquet("t.parquet", pa.table({"x": list(range(n))}))
+        monkeypatch.setattr(rows_mod, "reference_shards", lambda st, ids: frozenset({"r0"}))
+        line = rows_mod.describe(store, ("gpu_pass",), ("main",))
+        assert line == (
+            "committed rows 3 in 1 Parquet file(s) of 1 shard(s); "
+            "reference images: committed rows 2 in 1 Parquet file(s) of 1 shard(s)"
+        )
+        everything = rows_mod.describe(store, ("gpu_pass",))
+        assert everything == "committed rows 5 in 2 Parquet file(s) of 2 shard(s)"
+        monkeypatch.undo()
+        # the real one: no reference index here
+        assert rows_mod.reference_shards(store, ("main",)) == frozenset()
+    finally:
+        store.close()
+
+
 def test_a_stage_with_several_phases_labels_the_line_with_all_phases(
     root: Path, smoke: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

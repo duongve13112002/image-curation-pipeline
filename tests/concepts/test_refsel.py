@@ -26,6 +26,8 @@ from curation.concepts.tables import (
     FILE_REFERENCES,
     STAGE_CONCEPTS,
     STAGE_HEALTH,
+    STAGE_REF_SCORES,
+    STAGE_REF_STATS,
     STAGE_REFERENCES,
     STAGE_SCORES,
     STAGE_STATS,
@@ -110,7 +112,7 @@ def test_nat(
         rules = project.settings(**K3).rules
         run_pass(project.store, project.gpu, plan, factory=factory_for(plan), reference_rules=rules)
         again = _s3(project, **K3).sources["main"]
-        assert again.ran == [STAGE_REFERENCES]
+        assert again.ran == [STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES]  # B4 reads the references
         assert set(again.done_before) == {STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, STAGE_HEALTH}
         assert [r["natural_rank"] for r in _rows_of(project) if r["concept_ordinal"] == 0] == [
             1,
@@ -208,6 +210,30 @@ def test_statistics_do_not_depend_on_the_read_order(
         key = lambda r: (r.concept_ordinal, r.natural_rank)  # noqa: E731
         assert sorted(one.rows, key=key) == sorted(two.rows, key=key)
         assert sum(r.selected for r in one.rows) == sum(c.used for _, c in plan)
+
+
+def test_diverse_tie_goes_to_the_lowest_rank() -> None:
+    """Q1 of the B3 review: rows 1, 2 and 3 are equally far from row 0; the lowest natural rank wins."""
+    units = np.asarray([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 1, 0]], np.float64)
+    assert select_diverse(units, 2) == [0, 1]
+    assert select_diverse(units, 3) == [0, 1, 2]
+
+
+def test_shared_content_leaves_every_centroid() -> None:
+    """Q2 of the B3 review: a content of A and B is measured against B's centroid WITHOUT itself. With it, B's centroid
+    would lean towards it (cos 0.707 > its own leave-one-out 0.196) and `misplaced` would flip to True."""
+    a, b = _refs("A", 1), _refs("B", 1)
+    in_a = ReferenceFile("A/reference/s.png", "A/reference", "ok", "S")
+    in_b = ReferenceFile("B/reference/s.png", "B/reference", "ok", "S")
+    plan = [
+        (0, ConceptReferences("A", (*a.images, in_a), 2, ())),
+        (1, ConceptReferences("B", (*b.images, in_b), 2, ())),
+    ]
+    vectors = {"A0": np.asarray([1, 0.2, 0.0]), "B0": np.asarray([0, 0, 1.0]), "S": np.asarray([0, 1.0, 0])}
+    rows = compute_references(plan, vectors, order="natural", mad_scale=1.4826, outlier_z=None, dim=3).rows
+    s_in_a = next(r for r in rows if r.content_id == "S" and r.concept_ordinal == 0)
+    assert s_in_a.loo_cos == pytest.approx(0.2 / np.sqrt(1.04))
+    assert s_in_a.nearest_other_ordinal == 1 and s_in_a.misplaced is False
 
 
 def test_misplaced_and_far_need_no_typed_threshold() -> None:

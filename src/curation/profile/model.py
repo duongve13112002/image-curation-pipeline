@@ -731,7 +731,25 @@ def build_profile_spec() -> Obj:
             health=obj(coherence_rank_fraction=fraction(FG, lo_open=True), min_coherence=fraction(FG)),
             # T-REFINFO B3: a reference is `far` when its leave-one-out robust z is below -outlier_z; until fitted no
             # reference gets a `far` verdict (listed with its statistics, never dropped)
-            references=obj(outlier_z=number("fit_from_reference_outliers", min=0, min_open=True)),
+            references=obj(
+                outlier_z=number("fit_from_reference_outliers", min=0, min_open=True),
+                # T-REFINFO B4: `ref_topm` is the mean of an image's top_m cosines to a concept's selected references
+                top_m=integer(DES, min=1),
+                # T-REFINFO B4: never all pairs (R-032): exact blocked search below exact_below_references selected
+                # reference vectors of a source, FAISS at or above it; candidates are rescored exactly
+                ann=obj(
+                    # nearest references per image; their concepts become candidates
+                    neighbors=integer(DES, min=1),
+                    # compared with the source's selected references
+                    exact_below_references=integer(DES, min=0),
+                    index=obj(
+                        factory=text(DES),  # FAISS index_factory string
+                        nprobe=integer(DES, min=1),
+                        # rows the index is trained on (at most the reference count)
+                        train_rows=integer(DES, min=1),
+                    ),
+                ),
+            ),
             tree=obj(
                 neighbors=integer(DES, min=1),
                 relations=names(enum(*RELATIONS)),

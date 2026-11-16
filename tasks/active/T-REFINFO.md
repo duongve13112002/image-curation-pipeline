@@ -652,3 +652,65 @@ Noticed, not done:
 - The `concept_references` keys are within 1 character of the Windows limit in these tests, so worktree basetemps must stay at 1-2 characters.
 
 **Verdict: PASS** (no P0-P2. Q1-Q3 are P3 test gaps; the code they cover is correct by source reading and probes.)
+
+## B4 (reference evidence and ANN candidates; decisions 273-276; R-011, R-013, R-001, R-005, R-030, R-031, R-032)
+
+### Steps (Step 0 approved by the PM)
+
+1. Profile and settings: `concepts.references.top_m` (int >= 1) and `concepts.references.ann.{neighbors, exact_below_references, index.{factory, nprobe, train_rows}}` (model, ReadRule `concepts.references.**` S3 already, examples, schema, `ready` fill); `ReferenceSettings` gains them; views `reference_stats_view`, `reference_scores_view` (the ANN engine name goes to the input digest, like `concepts/tree`).
+2. `reference_stats` (parent, CPU, one shard per source): exact median/MAD over all images of the cosine to each reference centroid, in column blocks of `block_width` (the `run_stats_task` slab loop, factored into `compute.fill_slab`); plus per concept the median/MAD of the leave-one-out `ref_max` and `ref_topm` among its own selected references (k x k).
+3. `reference_scores` (workers, one shard per S2 image shard, `concepts/refscores.py`): ANN over the source's selected reference vectors (exact blocked below `exact_below_references`, FAISS at or above; candidates rescored exactly per pair; ties by reference ordinal; an image's own content is never its own reference); concepts = own + text top-K (read from the committed `concept_scores` shard) + ANN hits; per concept `ref_max/ref_topm/ref_centroid` and `_z`, text `score/z/rank` recomputed exactly; null when the concept has no references.
+4. The current plan decides what is read: `Chain.references` is None when `prep.reference_refs` is None, so a stale `concept_references` shard (and its B4 children) is never read. B3 P3 fixes Q1-Q3, `cli/rows.py` reference shards counted apart, the S3 step lists the reference stages; path-length measurement (file names shortened if needed).
+5. Tests (finish check, Hypothesis properties of ANN aggregation and ties, overrides and refusals), docs, checks, mutants.
+
+### Pre-mortem (how B4 could fail)
+
+- A stale `concept_references` shard is read after a source loses its references: B4 reads only through the plan (`reference_refs`), never by listing state; tested.
+- Output depends on `score_block`, worker count or shard order: final values are per-pair row sums in float64 (`(R * v).sum(1)`, independent of how rows are grouped); candidate ranking uses float64 products rounded to float32 with ties by ordinal (as `concepts/tree/neighbors.py`); Hypothesis over block sizes and orders.
+- Brute force above the cut (R-032): above `exact_below_references` only FAISS proposes candidates; exact pair work is limited to the concepts already chosen (own, top-K, ANN hits) x their selected references.
+- Identity leak: an image that is itself a reference finds its own concept at cosine 1: its content is excluded from its ANN hits and from its `ref_*` values (like B3's leave-out by content).
+- A null read as 0: lists hold null for a concept without references, a z without scale (MAD 0 or < 2 references).
+- A reference change reruns text/score stages: no reference value enters `concepts_view`/`scores_view`; tested by a rerun after adding one reference.
+
+### Progress
+
+- Steps 1-3 built: profile keys (model, examples, `test_validation` cases), `ReferenceAnnSettings`, views, `compute.fill_slab`, `refscores.py`, `refstage.py`, `RefScoreTask`, `run.py` step 5b and `Chain.references`; B3 file names shortened. `tests/concepts/test_refscore.py`: 35 passed (finish check `test_e2e`, Hypothesis `test_hits`/`test_union`, live FAISS `test_faiss`). Rule slip: `worker.py` was patched once by a shell script (footer rule 15); line endings fixed by `eol_check.py --fix`, no other shell write. Next: Q1/Q2, rows.py, docs, wide run.
+- Steps 4-5: Q1/Q2 tests, Q3 in `test_hashes`; `cli/rows.py` + `compose.py` (S2 reference shards apart; the S3 step now lists `concept_references` and both B4 stages); schema delta applied by Edit from a scratch export (`export --check` exit 0); docs (contracts S3 tables, S3 stage doc, implementation notes B4 (1)-(8)). The formatter's diff was applied by Edit (no `ruff format` write). Mutants 10/10 KILLED. Wide run in progress (`.tmp/b4/wide.log`, collected before the formatting-only src edits); final-bytes rerun of the changed-code files in progress (`.tmp/b4/final.log`). Next: record both results, handoff, clean `.tmp/b4` (keep `keylen.py`, `mutants.py`, logs until handoff).
+
+### Configuration audit (B4)
+
+| Value | Key | Validated in | Example | Override test | Refusal test | Class |
+|---|---|---|---|---|---|---|
+| Top-m | `concepts.references.top_m` | `profile/model.py` (int >= 1 or `design_required`), ReadRule `concepts.references.**` S3; `settings.py::_references` | `curation.example.yaml` 3 (example value, E1 varies it) | `test_refscore.py::test_override[top_m]`, `test_topm`, `test_hashes[top_m]`, `test_validation` case `5` | `test_refusal` (0, True, 1.5), `test_missing[top_m]`, `test_validation` (0, 1.5) | configurable |
+| ANN neighbours | `concepts.references.ann.neighbors` | same (int >= 1) | example `design_required`; dev example 10 | `test_override`, `test_hashes[neighbors]`, `test_validation` `4` | `test_refusal` (0), `test_missing[ann.neighbors]`, `test_validation` (0) | configurable |
+| Exact cut | `concepts.references.ann.exact_below_references` | same (int >= 0) | `design_required`; dev 20000 | `test_override` (0: always FAISS), `test_engine_name`, `test_faiss`, `test_validation` `0` | `test_refusal` (-1), `test_validation` (-1) | configurable |
+| FAISS factory | `concepts.references.ann.index.factory` | text, non-empty; trained/`nprobe` checked by FAISS at build | `design_required`; dev `IVF16,Flat` | `test_override`, `test_faiss` (IVF2), `test_validation` | `test_refusal` (""), `test_missing[ann.index.factory]`, `test_faiss_refusals` (IVF64 untrainable, Flat has no nprobe) | configurable |
+| FAISS probes | `concepts.references.ann.index.nprobe` | int >= 1 | `design_required`; dev 4 | `test_override`, `test_hashes[nprobe]` (no stage hash; engine name in the digest) | `test_refusal` (0) | configurable |
+| FAISS training rows | `concepts.references.ann.index.train_rows` | int >= 1 | `design_required`; dev 2000 | `test_override` | `test_refusal` ("9") | configurable |
+| Exact-search block | `concepts.run.score_block` (existing; rows and columns of the exact product) | existing | 1024 | `test_hits` (block sizes 1-7 give the same hits) | existing | configurable (resource bound) |
+| z scale | `concepts.stats.mad_scale` (existing) | existing | 1.4826 | `test_hashes[mad_scale]` (Q3: moves `concept_references` and both B4 stages) | existing | configurable |
+
+Retained literals: `FOUND_OWN/TEXT/ANN = 1/2/4` (protocol-bound, contracts); `STAGE_REF_STATS`, `STAGE_REF_SCORES`, `FILE_REF_STATS`, `FILE_REF_SCORES`, the shortened B3 file names, `"reference-stats"` shard part, `"reference-stats"`/`"reference-scores"` digest tags (artifact-bound); the engine name format (artifact-bound, digest part); FAISS as the one ANN engine (artifact-bound: the engine the Configuration impact names; no `method` key); `EPS` reused from B3 (safety-bound). No threshold, no default for a missing key.
+
+### Checks (B4)
+
+- Finish check (`tests/concepts/test_refscore.py`): `test_e2e` (A, B, C with references, D without: `ref_*` null exactly for D; `A/x.jpg` gets B with the ann bit and `ref_max` above A's; own text values equal `concept_scores`; ANN-only concepts carry text rank > 1; no reference-only content in `reference_scores` or any image table; a new reference reruns only `concept_references`, `reference_stats`, `reference_scores`; after removing every reference the old shards stay committed and `Chain.references` is None); `test_faiss` (exact = FAISS hits, live faiss-cpu from `.venv`, `find_spec` found it); Hypothesis (`ci` profile) `test_hits` (block size, image order, stored reference order, tie order) and `test_union`; `test_ties`, `test_own_content`, `test_topm`. B3 P3: `test_refsel.py::test_diverse_tie_goes_to_the_lowest_rank` (Q1), `test_shared_content_leaves_every_centroid` (Q2), `test_hashes[mad_scale]` (Q3); `tests/cli/test_curate_fup3.py::test_reference_shards_of_s2_are_counted_apart`.
+- Key lengths (probe `.tmp/b4/keylen.py` over the `test_e2e` data root; relative to `data_root`): `concept_scores` 110, `concept_references` 110 (was 119 with `reference_centroids.parquet`, by the same formula), `reference_scores` 108, `reference_stats` 106, `concept_health` 109; S2 `gpu_pass` 105, decode 96. A realistic root `D:/Project_github/image-curation-pipeline/data` (46 + 1) gives at most 157 characters (194 with a 37-character temporary suffix).
+- `ruff check .`: "All checks passed!"; `ruff format --check .`: "1 file would be reformatted, 1153 files already formatted" (`docs/dependencies-and-environments.md`, pre-existing); `mypy`: "Success: no issues found in 549 source files"; `mypy --platform linux`: same.
+- Mutants (`.tmp/b4/mutants.py`, scratch copy of `src` 0.005 GB, `-o pythonpath=<copy>`, import origin asserted; BASE PASS): M1 ann bit dropped, M2 tie to the highest row, M3 exact search keeps own content, M4 features keep own content, M5 top-m over all, M6 stats hash ignores top_m, M7 chain ignores the plan (stale read), M8 cut off by one, M9 no text top-K, M10 rows not split: **10/10 KILLED**.
+- Wide run (`test_slot.py`, `-n 1`, `-m "not gpu"`, basetemp `.tmp/b4/bw`, `PYTHONPATH=<worktree>/src`, origin printed `src/curation`): `tests/concepts tests/gpu_pass tests/stages tests/profile tests/cli`, the configs sweep (`test_crop_copies`, `test_s9_settings`, `test_fit_{intervals,profile,region_ownership,round1,run,vlm_runs}`, `test_refitfix_overlay`, `test_gt_profile`, `test_s6_rep_store`, `test_s6_settings`, `test_s7s_resume`, `test_vlm_secret`), `test_config_key_effect` (in `tests/profile`), digest pins `test_crop_off_path_pins`, `test_t020b_pins`: **4067 passed, 18 skipped in 1929 s**. It collected the code before the formatting-only src edits, so the changed-code files were rerun on the final bytes (`test_refscore`, `test_refsel`, `test_s3_stage`, `test_s3_spawn`, `test_info_tree`, `test_curate_fup3`, `test_validation`, `test_schema_export`, `test_config_key_effect`): **1254 passed in 910 s**.
+- `not_run`: full suite (worktree rule); GPU tests (`-m "not gpu"`); other `tests/export|fit|router|vlm|decision|dedup|review|storage|embedding_eval|flags|apply` files (no changed import or profile source); no interruption test of the B4 stages (each commits one atomic shard; resume is source-verified only); E1 experiments (later).
+- Pins moved (bytes named): `contracts/schemas/profile.v0.schema.json` (`concepts.references` + `top_m`, `ann.*`); `test_refsel.py::test_nat` (`ran` after a reference change now also lists `reference_stats`, `reference_scores`); B3 file names in `contracts/README.md`. Unmoved: every existing S3 stage hash (`test_hashes`), the image S2 digest, decode hash. `test_evidence_hash_scopes` and `test_json_depth` do not exist in this worktree.
+
+### Handoff (B4)
+
+- **Current status:** B4 built and checked, not committed; waits for review (high-risk: ANN/evidence binding; two reviewers per policy is the PM's call).
+- **What was already done:** stages `reference_stats` (parent, CPU) and `reference_scores` (workers) in `concepts/refscores.py`, `refstage.py`, `run.py` step 5b, `RefScoreTask`; `concepts.references.top_m` and `ann.*` (model, schema, examples, settings, views); `Chain.references` from the current plan only; B3 Q1-Q3 tests; `cli/rows.py` reference shards apart; B3 file names shortened (keys 119 -> 110); docs; 10/10 mutants; wide run green.
+- **What the next agent must do:** review the delta (`refscores.py`, `refstage.py`, `run.py` 5b and `current_chain`, `settings.py` views, `rows.py`); log in STATUS as "PM decision pending user review": `top_m: 3` example value, dev-example ANN values, `reference_stats` on the parent CPU; then B5 (router features, `router.candidates.reference_ann`, scenarios).
+- **What must not be repeated:** shell writes to tracked files (one slip in `worker.py`, fixed; formatter output applied by Edit); test names longer than ~8 characters for tests that write a data root; long basetemps.
+
+### Noticed, not done
+
+- Committed shards of a source that lost its references are never read but stay on disk (no garbage collection of stale stages).
+- `reference_stats` runs on the parent CPU; a worker/GPU block task would mirror `concept_stats` if the cost shows up in E1.
+- `text_score` depends on the backend arithmetic like `concept_scores` (a float32 product per `score_block`); the reference values do not.

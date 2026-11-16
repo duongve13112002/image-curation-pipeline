@@ -20,6 +20,7 @@ from curation.gpu_pass.host import ModelHost
 from curation.gpu_pass.worker import CUDA_ORDER, _text
 from curation.storage import Storage, StorageSettings
 
+from .adopt import adoption_of
 from .compute import (
     ScoringInputs,
     TaskResult,
@@ -34,6 +35,7 @@ from .kernels import Backend, make_backend
 from .loader import TextData, load_text
 from .plan import SourceContext, StatsBlock
 from .queries import QueryRow
+from .refstage import ReferenceContext, ReferenceInputs, load_reference_inputs, score_reference_shard
 from .settings import ConceptsSettings
 
 # errors that every later task would hit again: the worker reports them as fatal and exits
@@ -69,7 +71,23 @@ class ScoreTask:
         return self.ref.job.shard_id
 
 
-Task = TextTask | StatsTask | ScoreTask
+@dataclass(frozen=True)
+class RefScoreTask:
+    """One `reference_scores` shard (T-REFINFO B4): the S2 image shard, its `concept_scores` digest (the text top-K)
+    and the source's reference context."""
+
+    ctx: SourceContext
+    rctx: ReferenceContext
+    ref: ShardRef
+    score_digest: str
+    digest: str
+
+    @property
+    def shard_id(self) -> str:
+        return self.ref.job.shard_id
+
+
+Task = TextTask | StatsTask | ScoreTask | RefScoreTask
 
 
 @dataclass(frozen=True)
@@ -105,6 +123,7 @@ class _Cache:
     def __init__(self) -> None:
         self.text: dict[tuple[str, str], TextData] = {}
         self.inputs: dict[tuple[str, str, str], ScoringInputs] = {}
+        self.references: dict[tuple[str, str, str, str], ReferenceInputs] = {}
 
 
 def _handle(
@@ -145,6 +164,15 @@ def _handle(
     if inputs is None:
         cache.inputs.clear()  # one source at a time: the cache never holds two
         inputs = cache.inputs[ikey] = build_inputs(store, settings, ctx, backend)
+    if isinstance(task, RefScoreTask):
+        rkey = (ctx.source_id, task.rctx.references[1], task.rctx.stats[1], ctx.hashes.ref_scores)
+        rin = cache.references.get(rkey)
+        if rin is None:
+            cache.references.clear()  # one source at a time, as the scoring inputs
+            rin = cache.references[rkey] = load_reference_inputs(store, settings, ctx, task.rctx)
+        adopt = adoption_of(settings)
+        args_ = (task.ref, task.digest, task.score_digest, inputs, rin, backend, adopt)
+        return score_reference_shard(store, settings, ctx, *args_)
     return score_shard(store, settings, ctx, task.ref, task.digest, inputs, backend)
 
 

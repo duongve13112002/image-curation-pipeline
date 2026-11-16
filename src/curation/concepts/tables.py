@@ -28,9 +28,18 @@ FILE_SCORES = "concept_scores.parquet"
 FILE_KEYWORD_SCORES = "keyword_scores.parquet"
 FILE_HEALTH = "folder_health.parquet"
 STAGE_REFERENCES = "concept_references"  # T-REFINFO B3: one shard per source with reference images
-FILE_REFERENCES = "concept_references.parquet"
-FILE_REFERENCE_VECTORS = "reference_vectors.parquet"
-FILE_REFERENCE_CENTROIDS = "reference_centroids.parquet"
+# artifact-bound (T-REFINFO B4): short file names, so that no reference key (`shards/<shard>/<stage>/<attempt>/<file>`)
+# is longer than the longest key the S3 image stages already write (`concept_scores` + `keyword_scores.parquet`, 36
+# characters of stage and file name); Windows refuses paths of 260 characters or more
+FILE_REFERENCES = "references.parquet"
+FILE_REFERENCE_VECTORS = "vectors.parquet"
+FILE_REFERENCE_CENTROIDS = "centroids.parquet"
+STAGE_REF_STATS = "reference_stats"  # T-REFINFO B4: one shard per source with references
+STAGE_REF_SCORES = "reference_scores"  # T-REFINFO B4: one shard per S2 image shard of such a source
+FILE_REF_STATS = "ref_stats.parquet"
+FILE_REF_SCORES = "ref_scores.parquet"
+# protocol-bound (contracts/README.md, `reference_scores.found_by`): how a concept became a candidate of an image
+FOUND_OWN, FOUND_TEXT, FOUND_ANN = 1, 2, 4
 SPACE_CONCEPT = "concept"  # statistics block spaces: composite concept scores, or distinct keyword texts
 SPACE_KEYWORD = "keyword"
 
@@ -194,6 +203,51 @@ def reference_centroids_schema(dim: int) -> pa.Schema:
             pa.field("stage_hash", S, nullable=False),
         ]
     )
+
+
+REF_STATS_SCHEMA = pa.schema(
+    [
+        # concepts with at least one selected reference
+        pa.field("concept_ordinal", pa.int32(), nullable=False),
+        pa.field("n_references", pa.int64(), nullable=False),
+        # cosine to the centroid over every image; raw MAD (no scale factor); null when the selected vectors cancel
+        # (a centroid with no direction)
+        pa.field("centroid_median", pa.float64()),
+        pa.field("centroid_mad", pa.float64()),
+        pa.field("n_images", pa.int64(), nullable=False),
+        # leave-one-out among the concept's selected references (each without its own content): null below 2
+        # distinct contents; raw MAD
+        pa.field("max_median", pa.float64()),
+        pa.field("max_mad", pa.float64()),
+        pa.field("topm_median", pa.float64()),
+        pa.field("topm_mad", pa.float64()),
+        pa.field("model_id", S, nullable=False),
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
+F32 = pa.float32()
+REF_SCORES_SCHEMA = pa.schema(
+    [
+        pa.field("content_id", S, nullable=False),
+        pa.field("model_id", S, nullable=False),
+        pa.field("concept_ids", pa.list_(pa.int32()), nullable=False),  # own, text top-K, ANN hits; ascending
+        # bitmask FOUND_OWN | FOUND_TEXT | FOUND_ANN
+        pa.field("found_by", pa.list_(pa.int8()), nullable=False),
+        # an element is null when the concept has no selected reference (never 0), or none is left without the
+        # image's own content
+        pa.field("ref_max", pa.list_(F32), nullable=False),
+        pa.field("ref_topm", pa.list_(F32), nullable=False),
+        pa.field("ref_centroid", pa.list_(F32), nullable=False),
+        # also null without a scale (MAD 0, < 2 references)
+        pa.field("ref_max_z", pa.list_(F32), nullable=False),
+        pa.field("ref_topm_z", pa.list_(F32), nullable=False),
+        pa.field("ref_centroid_z", pa.list_(F32), nullable=False),
+        pa.field("text_score", pa.list_(F32), nullable=False),  # the concept score of `concept_scores`, exact
+        pa.field("text_z", pa.list_(F32), nullable=False),  # null when the concept's MAD is 0
+        pa.field("text_rank", pa.list_(pa.int32()), nullable=False),  # 1-based among all concepts
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
 
 
 def nullable_floats(values: np.ndarray) -> list[float | None]:
