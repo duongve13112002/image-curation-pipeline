@@ -130,7 +130,7 @@ No unclassified literal remains in the changed lines; no `defect` row.
 | 3 | `policy.py:403-406` absent / partial-without-keywords branch | a strong and a weak present candidate together | YES, silent (main `19561d4:398`): `RETAGGED` kept only the strong tag | yes: `if retag and not weak:` (fixed); no strong candidate already fell to review at `:411` |
 | 4 | `policy.py:399` all keywords verified | present candidates | no: `_compose(present)` adds all of them | n/a |
 | 5 | `policy.py:385-386` own present | present candidates | no: all added (VLM yes alone, unchanged) | n/a |
-| 6 | `policy.py:266-279` `_candidate_state` | VLM q vs `vlm_present_p_min` / `vlm_absent_p_max` | no: between the cuts is `UNCERTAIN` -> `doubtful` -> review; at or below the absent cut is a calibrated "no", not a present tag | already review |
+| 6 | `policy.py:266-279` `_candidate_state` | VLM q vs `vlm_present_p_min` / `vlm_absent_p_max` | no: between the cuts is `UNCERTAIN` -> `doubtful` -> review; at or below the absent cut is a calibrated "no", not a present tag | already review (overstated: Review F4 found a VLM-uncertain candidate ignored in four branches, as on main; kept by user decision 257) |
 | 7 | `policy.py:304-316` `_own_state` | own p vs `router.absent_p_max` | no: a miss leaves `UNCERTAIN` -> review | already review |
 | 8 | `policy.py:317-324` keyword present by score | `present_by_score` (S6 cut, read in `bind.py:100`) | a keyword with neither score nor VLM yes is not a present tag; subset keeps `KEYWORD_SUBSET`; none kept -> review | already review / reason coded |
 
@@ -212,3 +212,29 @@ No member whose fix changes product meaning beyond "goes to review". Not in the 
 **Noticed, not done.** (a) F4 (a VLM-uncertain candidate ignored in four S8 branches, on main too): the PM records it as a follow-up; its Delta 1 sweep row 6 still says "already review" (not edited here). (b) The warning repeats per load; a once-per-process guard would need module state. (c) The deferred import means validating a profile that lists an operating point imports `curation.fit` (numpy and friends), only then.
 
 **Scratch.** `.tmp/ck/` (base temps, mutant files and plugin; no links inside) held 0.175 GB; deleted. Nothing written outside the worktree.
+
+## Re-review 1
+
+**Step 0 (read-only role, continued without a stop).** Scope: `git diff 9f4b2fe HEAD` (530f146), the five checks of the brief. Unknowns: whether the eligibility check can be bypassed through the file chain or an empty list; whether the deferred import creates a cycle. Plan: (1) read the src/schema/docs delta; (2) bypass probes through the real loader; (3) changed test files once; (4) 2 mutants; (5) import probe. Done when each check has a verdict with evidence.
+
+**Findings index**
+
+| # | Sev | file:line | Finding | Reproduction | Observed vs expected | Minimal fix |
+|---|---|---|---|---|---|---|
+| R1 | P3 | `tests/profile/test_t_candkeys_profile.py:160-181` | the profile-layer refusal is tested only for entry `[0]` of `fit.operating_points`; a mutant that checks eligibility only for `i == 0` in `rules.py:551` survives both changed test files (84 passed). The real code has no index dependence, so no defect | mutant M2: `reason = ineligible_reason(key) if i == 0 else None` | survived; expected killed | one parametrisation with the ineligible key in a second entry (`[POINT, {keys: [key], ...}]`), asserting path `fit.operating_points[1].keys` |
+| R2 | P3 | `tasks/active/T-CANDKEYS.md:133` (Delta 1 sweep row 6) | still says a VLM-uncertain candidate is "already review", which decision 257 settles the other way (ignored, as on main); disclosed under Noticed (a) but not corrected. No file under `docs/` makes the claim (grep) | read row 6 vs decision 257 | task file: review; decided: ignored | annotate row 6 "ignored in four branches, kept as on main (decision 257)" at acceptance |
+
+**Checks of the brief**
+1. F1 closed. Probe `.tmp/rv/probe/test_rr_probe.py` (19 cases, real `load_profile`, all refused at `fit.operating_points[*]`): the three router keys typed and listed in one file, in modes `fit`, `decide` and none; listed in a parent file loaded through an `extends` child; listed (with its value) in a child over a clean parent; `keys: []` refused by the schema (`names`, `min_items=1`, `model.py:80`) and by `read_operating_points`; `OperatingPoint(...)` and the reader refuse directly. A `fitted:` record cannot route around it: the only release path, `overlay.merge`, now checks every held key (`overlay.py:198-201`), and `run.py` only forwards validated `OperatingPoint`s. Every path in the class sweep table calls the one `ineligible_reason`. Classification of `OPERATING_POINT_KEYS`: `protocol-bound` agreed (a fact of which fit result publishes a selection curve for a user's choice, bound to code; not a deployment value).
+2. F2, F3: `implementation-notes.md` health/strong-cut bullets and `S8-policy.md:24` now match `policy.py` (retag branches review on a non-strong present candidate; own-present / all-keywords branch adds `MULTI_CONCEPT`, no review). OK.
+3. F5: one `LOG.warning` on `curation.profile.load` (same `logging.getLogger("curation.*")` channel as `profile/families.py:21`, `vlm/client.py:63`) naming key, operating point (from `ctx.inherited`, flat dotted keys) and effective value; not fired with nothing shadowed (`test_the_parent_alone...`, the post-release assertion in `test_candkeys_fit.py:436-440`). My mutant M1 (`LOG.warning` -> `LOG.info`) killed. Deferred import: no cycle (`curation.profile` never imports `curation.fit` at module level; at rule time the profile package is initialised); cost measured 0.165 s, 53 modules, only for a profile that lists an operating point; `curation.decision.run` did not import `curation.fit` before. Acceptable.
+4. F4: not reopened; only R2 (task-file row) contradicts decision 257.
+5. Schema: `test_schema_export.py` passes on HEAD (regenerated file matches the rule text). The touched tests fail on `9f4b2fe`: they import `OPERATING_POINT_KEYS` and `shadowed_operating_points`, both added in this delta (collection error), and the implementer's m1-m4, m7 kill the refusal assertions.
+
+**Tests and mutants (project `.venv`, `test_slot.py`, `-n 2`, base temp `.tmp/rv/bt`)**
+- `.tmp/rv/probe/test_rr_probe.py tests/fit/test_candkeys_fit.py tests/profile/test_t_candkeys_profile.py tests/profile/test_schema_export.py`: **622 passed** (603 + 19 probes).
+- Own mutants (module served from a scratch copy by a meta-path plugin): M1 `load.py:248` warning -> info: killed (`test_the_overlay_drops_the_fitted_value...`); M2 `rules.py:551` entry `[0]` only: **survived** (R1). 1 of 2 killed.
+- `not_run`: full suite, CI matrix, lint (no code of mine).
+- Scratch `.tmp/rv/` (probe, 2 mutant copies, plugin, import probe, base temps): 0.014 GB, no links; deleted after this report.
+
+**Verdict: PASS** (F1 closed; R1, R2 are P3).

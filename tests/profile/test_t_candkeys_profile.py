@@ -180,6 +180,17 @@ def test_a_health_key_next_to_a_fitted_key_is_refused_for_the_fitted_key_only(
     assert len(bad) == 1 and "router.absent_p_max" in bad[0].message
 
 
+def test_an_ineligible_key_in_a_later_entry_is_refused_at_that_entry(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """Re-review 1 R1: every entry is checked, not only the first."""
+    set_path(ready, "router.absent_p_max", 0.3)
+    later = {"keys": ["router.absent_p_max"], "decision": 999999, "source": "x"}
+    set_path(ready, "fit.operating_points", [POINT, later])
+    bad = [p for p in problems_of(root, ready) if p.path.startswith("fit.operating_points")]
+    assert [p.path for p in bad] == ["fit.operating_points[1].keys"], bad
+
+
 # ---- F5: a fitted overlay value over a recorded operating point warns -----------------------------------------------------------
 def test_the_shadowing_check_names_the_key_the_operating_point_and_the_effective_value() -> None:
     values = {
