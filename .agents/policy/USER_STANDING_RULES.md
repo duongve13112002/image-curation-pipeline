@@ -37,3 +37,4 @@ S38 | Never idle at a red or exhausted Claude 5-hour limit: arm a wake just afte
 S39 | Public research datasets are pipeline test data only: never hold one back over licence, privacy or source; record those as facts | decision 228 | remembered only
 S40 | Stop and retire every finished agent at once (`retire --purge-transcript`); keep a worker only while its task still needs it (RAM and the page file grow) | decision 248 | remembered only
 S41 | Spare the SSD: read data, models and worktrees in place; scratch copies hold only the files a change needs; no repeated full rewrites or re-reads of large files; bounded tests; report the GB a heavy run wrote | decision 250 | remembered only
+S42 | A status update to the user lists what is done and every unfinished task with its deadline (plan row target) | user 2026-11-16 11:42 and 16:14 | remembered only

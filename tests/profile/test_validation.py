@@ -8,6 +8,7 @@ refused when missing, every map refusing an unknown key, so no key escapes the c
 from __future__ import annotations
 
 import copy
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -847,12 +848,16 @@ def _link(target: Path, link: Path) -> None:
     try:
         link.symlink_to(target, target_is_directory=True)
     except (OSError, NotImplementedError):
-        try:
+        # The platform check lets mypy skip `_winapi` on Linux, where the module (and its stub) does not exist.
+        if sys.platform == "win32":
             import _winapi
 
-            _winapi.CreateJunction(str(target), str(link))
-        except (ImportError, AttributeError, OSError):
-            pytest.skip("this platform allows neither a symlink nor a junction")
+            try:
+                _winapi.CreateJunction(str(target), str(link))
+                return
+            except OSError:
+                pass
+        pytest.skip("this platform allows neither a symlink nor a junction")
 
 
 def test_an_info_root_never_overlaps_another_sources_root_or_info_root(
