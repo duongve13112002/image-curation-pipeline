@@ -37,7 +37,12 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
   - F1: a repeat within one kind keeps the first run's `population` (affects report counts only, `fit/pairs.py:673`).
   - F2: an S8 `chunk_set` typo reads no chunks and sends every request to review without a refusal. Fix: a set-marker guard (`decision/inputs.py:219`).
   - F3: there is no loader test for a named set in another data root (`fit/cal_inputs.py:348`).
-  - F1-F3 are being fixed in T-VLMFITP3 (worktree `tvlmfitp3`, build approved; PM decision pending user review: S8 refuses a named set only with no marker AND no chunk 0).
+  - F1-F3 fixed in T-VLMFITP3. PM decision pending user review: S8 refuses a named set only when it has no marker AND no chunk 0. Gemini Flash and Opus both PASS. **Merged** (`8c3b379`). P3 follow-ups:
+    - F-R1: the digest test never computes the digest.
+    - F-R2: no test where a row of another kind with another population comes first.
+    - F-R3: no crash-then-resume test.
+    - F-R4: `cli/rows.py:30` counts the marker as one shard.
+    - F-R5: a wrong comment path in `tests/decision/s8_helpers.py`.
   - **Fit run done** (2026-11-16, run `vlmkinds-fit1`; record `.tmp/vkfit/fit-run.md`, to be moved into T-VLMKINDS.md).
     - Free S7 reruns into named chunk sets sent 0 requests for sources a and b.
     - Source c asked the 396th request, answered ok. **Haiku answered: 2247 of 3000.**
