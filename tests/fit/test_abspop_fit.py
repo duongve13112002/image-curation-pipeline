@@ -345,7 +345,7 @@ def test_the_cap_is_computed_from_dev_points_only() -> None:
 def test_a_present_cut_held_by_the_profile_caps_the_absent_cut_like_an_adopted_one() -> None:
     rows, p = own_world()
     got = cuts(rows, p, **{HELD: 0.25})
-    assert (got.limit, got.limit_source) == (0.25, "router.present_p_min held by the profile")
+    assert (got.limit, got.limit_source) == (0.25, "router.present_p_min held by the overlay")
     assert got.p_cut.value == 0.24 < 0.25  # the largest observed dev p strictly below the held cut
     for held in (
         0.9,
@@ -396,7 +396,7 @@ def test_the_folds_scope_caps_every_fold_by_the_held_present_cut(monkeypatch: py
     found = [g for g in seen if isinstance(g, AbsentCuts)]
     assert len(seen) == 4 and found  # three folds and the shipped refit
     assert all(g.limit <= held and g.p_cut.value < held for g in found)
-    assert any(g.limit_source == "router.present_p_min held by the profile" for g in found)
+    assert any(g.limit_source == "router.present_p_min held by the overlay" for g in found)
 
 
 def result(name: str, adopted: bool, **values: float) -> FitResult:

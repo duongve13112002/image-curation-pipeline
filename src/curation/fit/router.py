@@ -485,7 +485,7 @@ def absent_cuts(
     if adopted is not None:
         caps.append((adopted, "adopted router.present_p_min"))
     if s.held_present_p_min is not None:
-        caps.append((s.held_present_p_min, "router.present_p_min held by the profile"))
+        caps.append((s.held_present_p_min, "router.present_p_min held by the overlay"))
     limit, source = min(caps)
     p_cut = recall_cut(
         dev, test, below=True, s=s, limit=limit
@@ -564,7 +564,7 @@ def keep_bands_ordered(s: CalSettings, results: list[FitResult]) -> list[FitResu
         elif s.held_absent_p_max is not None and s.held_absent_p_max >= new_present:
             refused[NAMES[1]] = (
                 f"present_p_min {new_present:.6g} is not above router.absent_p_max {s.held_absent_p_max:.6g} that the "
-                "profile holds from an earlier fit and this run does not replace (router_bands)"
+                "overlay holds from an earlier fit and this run does not replace (router_bands)"
             )
     if new_absent is not None and new_present is None:
         if s.held_present_problem is not None:
@@ -572,7 +572,7 @@ def keep_bands_ordered(s: CalSettings, results: list[FitResult]) -> list[FitResu
         elif s.held_present_p_min is not None and new_absent >= s.held_present_p_min:
             refused[NAMES[2]] = (
                 f"absent_p_max {new_absent:.6g} is not below router.present_p_min {s.held_present_p_min:.6g} that the "
-                "profile holds from an earlier fit and this run does not replace (router_bands)"
+                "overlay holds from an earlier fit and this run does not replace (router_bands)"
             )
     return [not_run(r.name, refused[r.name]) if r.name in refused else r for r in results]
 
