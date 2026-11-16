@@ -127,7 +127,27 @@ def main(argv: list[str] | None = None) -> int:
             pair.add_argument("--scenario", action="append", required=True)
         if name != "pair-import":
             pair.add_argument("--plan-only", action="store_true")
+    uv = sub.add_parser(
+        "user-verdicts-import",
+        help="turn the user's Markdown verdict file into the label-override table of fit.user_verdicts.file (T-LABELFIX)",
+    )
+    uv.add_argument("--profile", required=True, type=Path)
+    uv.add_argument("--project-root", required=True, type=Path)
+    uv.add_argument("--run-id", required=True, help="one path component naming this run")
+    uv.add_argument(
+        "--scenario",
+        action="append",
+        required=True,
+        help="a finished scenario the verdicts refer to; repeatable",
+    )
+    uv.add_argument(
+        "--from", dest="source", required=True, type=Path, help="the user's verdict file (Markdown tables)"
+    )
     args = parser.parse_args(argv)
+    if args.command == "user-verdicts-import":
+        from .user_verdicts_cli import run_import_command as import_verdicts
+
+        return import_verdicts(args.profile, args.project_root, args.run_id, args.scenario, args.source)
     if args.command in ("pair-export", "pair-judge", "pair-import"):
         from .concept_judge_cli import run_command
 

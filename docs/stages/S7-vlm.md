@@ -70,3 +70,5 @@ A16 (on ground truth, per backend and model) compares calibration quality (relia
 **Experiments.** A2 (smoke test on the dev profile), A3 (A to D versus Yes/No), A11 (throughput against the user's backend), A16 (per-keyword calls versus one subset call).
 
 **References.** N017, N019, N020, N049, N055, N057.
+
+- **User verdicts (T-LABELFIX).** With `fit.user_verdicts.file` set, a call whose image and asked text have a user verdict takes the user's label first (population `user_verdict`, counted per kind as `<kind>_<present|absent>_user_verdict`), whatever gold, construction or the pessimistic `own_wrong_folder` assumption said; `unsure` leaves the call out. The same stored answer is relabelled in every scenario that holds the image; no request is sent (the `ask_key` holds no label). Rules and reports: [G](G-ground-truth.md).

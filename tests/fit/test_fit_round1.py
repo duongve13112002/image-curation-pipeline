@@ -65,9 +65,14 @@ def test_every_value_the_settings_read_changes_the_hashed_view(dotted: str) -> N
 
 def test_the_view_holds_every_field_and_nothing_else() -> None:
     s = cal_settings()
-    assert set(s.view()) == {f.name for f in dataclasses.fields(CalSettings)}
+    # T-LABELFIX: the two user-verdict fields enter the view (as `user_verdicts`) only when a table is named, so a profile
+    # without verdicts keeps its stage hashes (test_labelfix_verdicts pins both cases)
+    optional = {"user_verdicts_file", "keyword_compare"}
+    assert set(s.view()) == {f.name for f in dataclasses.fields(CalSettings)} - optional
     assert {"router_artifact", "vlm_artifact"} <= set(s.view())
     for f in dataclasses.fields(CalSettings):  # a view that skipped one field would leave its change unhashed
+        if f.name in optional:
+            continue
         v = getattr(s, f.name)
         assert (list(v) if isinstance(v, tuple) else v) == s.view()[f.name]
 

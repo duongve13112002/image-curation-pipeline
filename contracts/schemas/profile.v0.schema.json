@@ -1706,6 +1706,14 @@
         "nsfw"
       ],
       "properties": {
+        "user_verdicts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file"],
+          "properties": {
+            "file": {"anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "filename"}, {"type": "null"}]}
+          }
+        },
         "external_validation": {
           "type": "object",
           "additionalProperties": false,

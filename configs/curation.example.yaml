@@ -677,6 +677,8 @@ fit:                                     # `fit` mode (docs/execution.md, T-022a
   # which teacher levels of `blur` and `compression` count as the defect when a share is fitted (example values, user review pending: only the strongest level counts, which flags fewer images, the recall-first direction)
   # T-022d (decision 182, PM decision pending user review): when the router fit joins agent keyword labels, `keep` the keyword rows of other concepts as construction negatives (the only negatives of single-keyword folders; they model an image in the wrong folder) or `drop` them; the evidence reports own-agent and cross rows apart either way
   keyword_labels: {cross_concept_rows: keep}
+  # T-LABELFIX (decisions 270-272, 277): the table of the user's sight verdicts the router and VLM fits read as gold label overrides (user over gold over construction), a plain name under the data root written by `python -m curation.ground_truth user-verdicts-import`; null (or the block left out) = none, the labels are gold and construction alone. The fit evidence names the table and its digest
+  user_verdicts: {file: null}
   positive_levels: {blur: [severe], compression: [severe]}
   # T-SYNTH (decision 221; PM decision pending user review): which label classes the blur, compression and watermark fits read (silver | synthetic | benchmark), which one decides each value (the others are cross-checks, never pooled; Kwentar has real camera blur, so it decides blur), and the crawl prevalence of the defect that the constructed label sets are re-weighted to (F3 of T-022). While a prevalence is a sentinel, a fit decided by a constructed set is `not_run`. Leave the block out for silver only
   label_sources:

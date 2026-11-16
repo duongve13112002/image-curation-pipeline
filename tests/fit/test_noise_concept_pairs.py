@@ -64,8 +64,15 @@ def test_default_router_pairs_bytes_match_prechange_pin():
         top_k=2,
         n_keyword_texts=2,
     )
+    # T-LABELFIX: `label_source` is empty unless a user verdict set the label and is left out of the digest then (run.py), so the
+    # pre-change bytes of a default run are the same
     encoded = json.dumps(
-        [[dataclasses.asdict(r) for r in rows], counts], sort_keys=True, separators=(",", ":")
+        [
+            [{k: v for k, v in dataclasses.asdict(r).items() if k != "label_source" or v} for r in rows],
+            counts,
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
     ).encode()
     assert (
         hashlib.sha256(encoded).hexdigest()

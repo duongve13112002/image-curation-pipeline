@@ -13,6 +13,8 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from curation.ground_truth.keywords import Compare
+from curation.ground_truth.user_verdicts import UserVerdictError, compare_of
 from curation.profile.sentinels import Sentinel
 
 from .intervals import METHODS
@@ -69,6 +71,10 @@ class CalSettings:
     held_present_problem: str | None = None
     held_absent_p_max: float | None = None
     held_absent_problem: str | None = None
+    # T-LABELFIX: `fit.user_verdicts.file` (null or absent = no user verdicts) and the keyword comparison the verdicts are
+    # joined through (`input.folder_mode.keyword_compare`, read only when a file is named)
+    user_verdicts_file: str | None = None
+    keyword_compare: Compare | None = None
 
     @classmethod
     def from_values(
@@ -126,7 +132,10 @@ class CalSettings:
         held_absent, absent_problem = _held_cut(held_rtr, "absent_p_max") if router else (None, None)
         if router and isinstance(held, str):
             present_problem = absent_problem = held
+        user_file = _user_verdicts_file(fit)
         return cls(
+            user_verdicts_file=user_file,
+            keyword_compare=_verdict_compare(values) if user_file is not None else None,
             held_present_p_min=held_present,
             held_present_problem=present_problem,
             held_absent_p_max=held_absent,
@@ -180,9 +189,20 @@ class CalSettings:
 
         Derived from the dataclass fields, so a value this class reads cannot be left out of the hash (T-022b fix round 1:
         the two artifact names were, and a renamed artifact resumed and was written under the old name). Every field is
-        read by a fit shard or names the file it writes, so none is excluded.
+        read by a fit shard or names the file it writes, so none is excluded. The two user-verdict fields enter only when a
+        file is named (T-LABELFIX): a profile without verdicts keeps the stage hashes it had.
         """
-        return {f.name: list(v) if isinstance(v := getattr(self, f.name), tuple) else v for f in fields(self)}
+        out = {
+            f.name: list(v) if isinstance(v := getattr(self, f.name), tuple) else v
+            for f in fields(self)
+            if f.name not in ("user_verdicts_file", "keyword_compare")
+        }
+        if self.user_verdicts_file is not None and self.keyword_compare is not None:
+            out["user_verdicts"] = {
+                "file": self.user_verdicts_file,
+                "keyword_compare": [self.keyword_compare.normalization, self.keyword_compare.case_fold],
+            }
+        return out
 
 
 def overlay_view(overlay: Path, project_root: Path) -> Mapping[str, Any] | str:
@@ -269,6 +289,29 @@ def _vlm_runs(fit: Mapping[str, Any]) -> tuple[VlmRunEntry, ...]:
             "two entries name one data root and chunk set: the same chunks would be read twice",
         )
     return tuple(out)
+
+
+def _user_verdicts_file(fit: Mapping[str, Any]) -> str | None:
+    """`fit.user_verdicts.file`: a plain name of the verdict table under the data root, or null / the block left out (none)."""
+    from .settings import _bad
+
+    block = fit.get("user_verdicts")
+    if block is None:
+        return None
+    if not isinstance(block, Mapping) or set(block) != {"file"}:
+        raise _bad("fit.user_verdicts", f"must hold exactly `file`, got {block!r}")
+    if block["file"] is None:
+        return None
+    return _plain_name(block, "fit.user_verdicts", "file")
+
+
+def _verdict_compare(values: Mapping[str, Any]) -> Compare:
+    from .settings import _bad
+
+    try:
+        return compare_of(values)
+    except UserVerdictError as exc:
+        raise _bad("input.folder_mode.keyword_compare", str(exc)) from exc
 
 
 def _plain_name(block: Mapping[str, Any], path: str, key: str) -> str:
