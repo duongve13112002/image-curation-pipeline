@@ -3,6 +3,7 @@ readers, resume and rule revisions, refusal paths. Labelled doubles only: no sta
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,13 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import curation.fit.run as fit_run
-from curation.fit.artifacts import collect_document, write_artifacts
+from curation.fit.artifacts import (
+    CALIBRATOR_ARTIFACTS,
+    Written,
+    collect_document,
+    info_with_hashes,
+    write_artifacts,
+)
 from curation.fit.cal_cuts import recall_cut
 from curation.fit.cal_inputs import CalData
 from curation.fit.cal_settings import CalSettings
@@ -203,6 +210,12 @@ def test_the_router_fit_writes_a_calibrator_the_reader_loads_and_limits_inside_t
             store, list(results.values()), s, "run-7", "evidence/fit/run-7/fit_evidence.md"
         )
         assert written.names == ["router_cal.json"]
+        on_disk = json.loads(store.backend.read("router_cal.json"))
+        assert written.sha256 == {
+            "router_cal.json": on_disk["sha256"]
+        }  # the hash the record will cite (T-CANDEXT F6)
+        assert info_with_hashes({"a": 1}, written) == {"a": 1, CALIBRATOR_ARTIFACTS: written.sha256}
+        assert info_with_hashes({"a": 1}, None) == {"a": 1} == info_with_hashes({"a": 1}, Written([], []))
         shape = type(
             "S",
             (),

@@ -75,6 +75,9 @@ class VocImportSettings:
     text_name: str  # the concept text file name: the first of `input.folder_mode.concept_text.names`
     text_encoding: str
     separator: str
+    # (profile key, configured root) of the roots the import must never write into: the user's gold and every input source
+    # (R-007, AGENTS 6: input roots are read only); read from `ground_truth.gold_source.root` and `input.sources[].root`
+    protected: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any], folder_mode: FolderModeSettings) -> VocImportSettings:
@@ -141,6 +144,7 @@ class VocImportSettings:
             text_name=folder_mode.text_names[0],
             text_encoding=folder_mode.text_encoding,
             separator=folder_mode.separator,
+            protected=protected_roots(values),
         )
 
     @classmethod
@@ -149,6 +153,19 @@ class VocImportSettings:
 
         values = thaw(config.values)
         return cls.from_values(values, FolderModeSettings.from_values(values["input"]["folder_mode"]))
+
+
+def protected_roots(values: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """The configured gold root and input source roots that are plain text (a `deploy_required` placeholder is not a path)."""
+    out: list[tuple[str, str]] = []
+    gold = values.get("ground_truth", {}).get("gold_source")
+    if isinstance(gold, Mapping) and isinstance(gold.get("root"), str):
+        out.append(("ground_truth.gold_source.root", gold["root"]))
+    sources = values.get("input", {}).get("sources")
+    for n, item in enumerate(sources if isinstance(sources, (list, tuple)) else ()):
+        if isinstance(item, Mapping) and isinstance(item.get("root"), str):
+            out.append((f"input.sources[{n}].root", item["root"]))
+    return tuple(out)
 
 
 # ---- pure parsers ---------------------------------------------------------------------------------------------------
@@ -250,37 +267,68 @@ class Selection:
 
 
 def select_subset(labels: Mapping[str, Mapping[str, int]], s: VocImportSettings) -> Selection:
-    """`labels` = id -> {class: label} over every discovered class (an absent entry is not positive). Pure and seeded."""
-    classes = sorted({c for per in labels.values() for c in per})
+    """`labels` = id -> {class: label} over every discovered class (an absent entry is not positive). Pure and seeded.
+
+    Only the chosen classes become concepts (folders), so ownership and the multi-label quota count positives over those classes
+    alone: a class that is not a concept never makes an image multi-label or owns it (T-CANDEXT fix round 1, F4). The chosen
+    set is found by shrinking the discovered classes: every class that cannot fill a folder over the classes still standing
+    leaves at once, and when all stand able but more than `classes` remain, the one whose leaving keeps the most classes able
+    leaves (ties: the last in the seeded class order). An image keeps its owner when other classes leave (the owner is the
+    minimum of a fixed ranking) but its positive count can only fall, so every step re-checks."""
+    discovered = sorted({c for per in labels.values() for c in per})
     positives = {i: sorted(c for c, v in per.items() if v == LABEL_PRESENT) for i, per in labels.items()}
-    owned: dict[str, list[str]] = {c: [] for c in classes}
-    for image, pos in positives.items():
-        if pos:
-            owned[min(pos, key=lambda c: (_rank(s.seed, image, c), c))].append(image)
     need_multi = _share(s.multi_label_fraction, s.images_per_class)
-    feasible = [
-        c
-        for c in classes
-        if len(owned[c]) >= s.images_per_class
-        and sum(1 for i in owned[c] if len(positives[i]) >= 2) >= need_multi
-    ]
-    if len(feasible) < s.classes:
-        detail = {c: (len(owned[c]), sum(1 for i in owned[c] if len(positives[i]) >= 2)) for c in classes}
-        raise GroundTruthConfigError(
-            f"ground_truth.voc_import: {len(feasible)} of {len(classes)} classes can fill a folder (images_per_class "
-            f"{s.images_per_class}, at least {need_multi} with two or more positive classes) but classes is {s.classes}; "
-            f"(images owned, multi-label) per class: {detail}"
-        )
-    chosen = sorted(feasible, key=lambda c: (_rank(s.seed, "class", c), c))[: s.classes]
+
+    def analyse(
+        live: Sequence[str],
+    ) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
+        standing = set(live)
+        held = {i: [c for c in pos if c in standing] for i, pos in positives.items()}
+        owned: dict[str, list[str]] = {c: [] for c in live}
+        for image, pos in held.items():
+            if pos:
+                owned[min(pos, key=lambda c: (_rank(s.seed, image, c), c))].append(image)
+        able = [
+            c
+            for c in live
+            if len(owned[c]) >= s.images_per_class
+            and sum(1 for i in owned[c] if len(held[i]) >= 2) >= need_multi
+        ]
+        return able, owned, held
+
+    live = sorted(discovered, key=lambda c: (_rank(s.seed, "class", c), c))
+    first_able: int | None = None
+    while True:
+        able, owned, held = analyse(live)
+        if first_able is None:
+            first_able = len(able)
+        if len(able) < s.classes:
+            detail = {c: (len(owned[c]), sum(1 for i in owned[c] if len(held[i]) >= 2)) for c in live}
+            raise GroundTruthConfigError(
+                f"ground_truth.voc_import: {len(able)} of {len(live)} classes can fill a folder (images_per_class "
+                f"{s.images_per_class}, at least {need_multi} with two or more positive classes among the chosen classes) "
+                f"but classes is {s.classes}; (images owned, multi-label) per class: {detail}"
+            )
+        if len(able) < len(live):
+            live = able
+        elif len(live) > s.classes:
+            best, best_able = None, -1
+            for c in reversed(live):
+                kept = len(analyse([x for x in live if x != c])[0])
+                if kept > best_able:
+                    best, best_able = c, kept
+            live = [x for x in live if x != best]
+        else:
+            break
     folders: dict[str, tuple[str, ...]] = {}
-    for c in chosen:
+    for c in live:
         ordered = sorted(owned[c], key=lambda i: (_rank(s.seed, "image", i), i))
-        multi = [i for i in ordered if len(positives[i]) >= 2]
+        multi = [i for i in ordered if len(held[i]) >= 2]
         take = multi[:need_multi]
         taken = set(take)
         take += [i for i in ordered if i not in taken][: s.images_per_class - len(take)]
         folders[c] = tuple(sorted(take))
-    return Selection(folders, len(feasible), len(classes))
+    return Selection(folders, first_able, len(discovered))
 
 
 def sidecar_rows(
@@ -414,6 +462,13 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
         raise GroundTruthConfigError(
             "ground_truth.voc_import: source_root and target_root must not contain each other"
         )
+    for key, configured in s.protected:
+        held = resolve(Path(configured) if Path(configured).is_absolute() else root / configured)
+        if is_nested(target, held):
+            raise GroundTruthConfigError(
+                f"ground_truth.voc_import.target_root {target} and {key} {held} contain each other: the import writes only "
+                "to its own folder, never into the user's gold or an input root (read only, R-007)"
+            )
     sidecar = _inside(root, s.labels_file, "ground_truth.voc_import.labels_file")
     if is_nested(target, sidecar):
         raise GroundTruthConfigError("ground_truth.voc_import.labels_file must not lie inside target_root")
@@ -448,9 +503,16 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
         wanted = {resolve(d) for _, d in plan} | {
             resolve(target / f / s.text_name) for f in selection.folders
         }
+        # an interrupted copy leaves `<image>.part` (`_copy_exact`): this import's own temp file of a planned image is a
+        # resumable leftover, not a foreign file (R-031); a link of that name is still foreign
+        own_parts = {resolve(d.with_name(d.name + ".part")) for _, d in plan}
         if target.exists():
             extra = sorted(
-                p.as_posix() for p in target.rglob("*") if p.is_file() and resolve(p) not in wanted
+                p.as_posix()
+                for p in target.rglob("*")
+                if p.is_file()
+                and resolve(p) not in wanted
+                and not (resolve(p) in own_parts and not _is_link(p))
             )
             if extra:
                 raise GroundTruthConfigError(
@@ -464,7 +526,14 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
             raise GroundTruthConfigError(
                 f"{s.labels_file} exists with other rows than this import would write; it is never overwritten"
             )
+        leftovers = [p for p in sorted(own_parts) if p.is_file() and not _is_link(p)]
+        for (
+            part
+        ) in leftovers:  # the copy below starts again from the source, so a half-written leftover is dropped
+            part.unlink()
         done = Counter(pool.map(lambda pair: _copy_exact(pair[0], pair[1]), plan))
+        if leftovers:
+            done["stale_part_files_removed"] = len(leftovers)
     for folder in selection.folders:
         text = f"{folder}\n{folder}\n".encode(s.text_encoding)
         path = target / folder / s.text_name

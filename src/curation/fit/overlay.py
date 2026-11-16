@@ -29,6 +29,7 @@ from curation.profile.rules import FIT_RECORD, FIT_RECORD_MAX_BYTES
 
 from .errors import FitError
 from .operating import ineligible_reason
+from .owned import OWNED_KEYS
 from .result import FitResult
 
 MARKER = "# --- below this line: written by `python -m curation.fit` ---"  # protocol-bound: splits the file
@@ -205,6 +206,11 @@ def merge(
     adopted: dict[str, Any] = {}
     for r in results:
         if r.adopted:
+            for key in r.values:
+                if key in OWNED_KEYS and r.name != OWNED_KEYS[key]:
+                    raise FitError(
+                        f"overlay merge: {key} is adopted only by `{OWNED_KEYS[key]}` (decisions 253 and 256), not by `{r.name}`"
+                    )
             adopted.update(r.values)
     if adopted and rel is None:
         raise FitError("adopted values need the evidence report they come from")
@@ -222,7 +228,12 @@ def merge(
             continue
         old = previous.source[key]
         owner = previous.owner.get(key)
-        if owner is not None and owner in ran and here is not None and previous.scope.get(old) == here:
+        if key in OWNED_KEYS and owner != OWNED_KEYS[key]:
+            released[key] = (
+                f"only `{OWNED_KEYS[key]}` adopts it (decisions 253 and 256); the held value was adopted by "
+                f"{owner or 'an unknown experiment'}, so a stale gold-only value never stands"
+            )
+        elif owner is not None and owner in ran and here is not None and previous.scope.get(old) == here:
             released[key] = f"{owner} ran again on the same scenarios and did not adopt it"
         elif old == rel:
             stranded.append(key)

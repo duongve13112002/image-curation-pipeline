@@ -20,6 +20,7 @@ from curation.ground_truth.gold import scan_gold
 from curation.ground_truth.gold_labels import check_against_gold, read_gold_labels
 from curation.ground_truth.voc_import import (
     VocImportSettings,
+    _rank,
     import_voc,
     parse_annotation,
     parse_id_list,
@@ -40,8 +41,10 @@ def make_spec() -> dict[str, dict[str, int]]:
         own = CLASSES[n % 4]
         labels = {c: -1 for c in CLASSES}
         labels[own] = 1
-        if n % 2 == 0:  # half the images also show the next class
-            labels[CLASSES[(n + 1) % 4]] = 1
+        if (
+            n % 2 == 0
+        ):  # half the images also show another class, rotating over the three others (so any 3 of 4 pair up)
+            labels[CLASSES[(n + 1 + (n // 4) % 3) % 4]] = 1
         if n % 6 == 0:  # a difficult-only class
             labels[CLASSES[(n + 2) % 4]] = (
                 0 if labels[CLASSES[(n + 2) % 4]] == -1 else labels[CLASSES[(n + 2) % 4]]
@@ -205,8 +208,8 @@ def test_the_selection_is_deterministic_seeded_and_meets_the_multi_label_share()
     assert a == b and len(a.folders) == 3 and all(len(v) == 5 for v in a.folders.values())
     spec = make_spec()
     for ids_ in a.folders.values():
-        multi = sum(1 for i in ids_ if sum(1 for v in spec[i].values() if v == 1) >= 2)
-        assert multi >= 2  # ceil(0.4 x 5)
+        # ceil(0.4 x 5), counted over the chosen classes only (F4)
+        assert sum(1 for i in ids_ if sum(spec[i][c] == 1 for c in a.folders) >= 2) >= 2
     assert len({i for v in a.folders.values() for i in v}) == 15  # an image sits in one folder
     others = {
         tuple(sorted(select_subset(make_spec(), settings(seed=n)).folders.items())) for n in range(2, 8)
@@ -316,6 +319,98 @@ def test_a_target_holding_foreign_files_is_refused(voc: Path, project: Path) -> 
     (project / "voc_gold" / "stray.txt").write_text("x", encoding="utf-8")
     with pytest.raises(GroundTruthConfigError, match="would not write"):
         import_voc(settings(), project)
+
+
+def test_an_interrupted_import_leaves_part_files_that_the_rerun_resumes_over(
+    voc: Path, project: Path
+) -> None:
+    """Fix round 1, F2: `<image>.part` is this importer's own temp file, so it is resumable, not foreign (R-031)."""
+    import_voc(settings(), project)
+    images = sorted((project / "voc_gold").rglob("*.jpg"))
+    victim, kept = images[0], images[1]
+    expected = sha(victim)
+    victim.unlink()
+    leftover = victim.with_name(victim.name + ".part")
+    leftover.write_bytes(b"half a copy")
+    kept_part = kept.with_name(kept.name + ".part")  # a leftover beside a finished image is dropped too
+    kept_part.write_bytes(b"stale")
+    (project / "out" / "labels.parquet").unlink()
+    report = import_voc(settings(), project)
+    assert not leftover.exists() and not kept_part.exists() and sha(victim) == expected
+    assert report["files"]["copied"] == 1 and report["files"]["stale_part_files_removed"] == 2
+    assert not list((project / "voc_gold").rglob("*.part"))
+    assert import_voc(settings(), project)["files"] == {"kept": 15}  # and the next run is a plain resume
+
+
+def test_a_part_file_that_is_not_a_planned_images_leftover_is_still_foreign(voc: Path, project: Path) -> None:
+    import_voc(settings(), project)
+    stray = next((project / "voc_gold").rglob("*.jpg")).with_name("not_planned.jpg.part")
+    stray.write_bytes(b"x")
+    with pytest.raises(GroundTruthConfigError, match="would not write"):
+        import_voc(settings(), project)
+    assert stray.read_bytes() == b"x"  # a foreign file is never touched
+
+
+def guarded(**over: Any) -> VocImportSettings:
+    """Settings of a profile whose gold is `dataset/real` and whose input source is `crawl` (and one placeholder root)."""
+    return VocImportSettings.from_values(
+        {
+            "ground_truth": {"voc_import": block(**over), "gold_source": {"root": "dataset/real"}},
+            "input": {"sources": [{"root": "crawl"}, {"root": 7}]},
+        },
+        FolderModeSettings.from_values(folder_mode_values()),
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "key"),
+    [
+        ("dataset/real/voc", "ground_truth.gold_source.root"),
+        ("dataset/real", "ground_truth.gold_source.root"),
+        ("dataset", "ground_truth.gold_source.root"),  # a target that would contain the gold
+        ("crawl/voc", r"input.sources\[0\].root"),
+    ],
+)
+def test_a_target_inside_the_gold_or_an_input_root_is_refused(
+    voc: Path, project: Path, target: str, key: str
+) -> None:
+    """Fix round 1, F3 (R-007, AGENTS 6): the import never writes into the user's gold or an input root."""
+    assert guarded().protected == (
+        ("ground_truth.gold_source.root", "dataset/real"),
+        ("input.sources[0].root", "crawl"),
+    )
+    with pytest.raises(GroundTruthConfigError, match=key):
+        import_voc(guarded(target_root=target), project)
+    assert not (project / target).exists() and not (project / "out" / "labels.parquet").exists()
+    assert import_voc(guarded(target_root="voc_gold"), project)["images"] == 15  # a sibling folder is allowed
+
+
+def test_the_multi_label_quota_counts_only_the_classes_chosen_as_concepts() -> None:
+    """Fix round 1, F4: `zeta` cannot fill a folder, so it is no concept and never makes an image multi-label."""
+    spec: dict[str, dict[str, int]] = {}
+    for n in range(24):
+        image, own = f"img{n:03d}", "alpha" if n % 2 == 0 else "beta"
+        # `zeta` is positive only where it loses the seeded ownership to the image's own class, so it owns nothing
+        with_zeta = _rank(1, image, own) < _rank(1, image, "zeta")
+        spec[image] = {
+            "alpha": int(own == "alpha") or -1,
+            "beta": int(own == "beta") or -1,
+            "zeta": 1 if with_zeta else -1,
+        }
+    zeta_images = {
+        c: sum(1 for i, per in spec.items() if per[c] == 1 and per["zeta"] == 1) for c in ("alpha", "beta")
+    }
+    assert (
+        min(zeta_images.values()) >= 2
+    )  # counted over all three classes, each folder would meet ceil(0.4 x 5)
+    with pytest.raises(
+        GroundTruthConfigError, match=r"0 of 2 classes can fill a folder.*among the chosen classes"
+    ):
+        select_subset(spec, settings(classes=2, images_per_class=5, multi_label_fraction=0.4))
+    # no quota: the two real concepts fill their folders, `zeta` stays out
+    sel = select_subset(spec, settings(classes=2, images_per_class=5, multi_label_fraction=0))
+    assert set(sel.folders) == {"alpha", "beta"} and all(len(v) == 5 for v in sel.folders.values())
+    assert sel.feasible == 2 and sel.discovered == 3
 
 
 def test_a_class_name_that_would_split_into_two_keywords_is_refused(project: Path) -> None:

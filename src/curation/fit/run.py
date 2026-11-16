@@ -27,7 +27,7 @@ from curation.ground_truth.silver_agent_labels import read_agent_labels
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
-from .artifacts import write_artifacts
+from .artifacts import info_with_hashes, write_artifacts
 from .cal_inputs import load_cal_inputs
 from .cal_settings import CalSettings, overlay_view
 from .cv_settings import CvSettings
@@ -39,6 +39,7 @@ from .inputs import FitInputs, load_inputs
 from .label_sources import DEFECTS, NSFW, LabelSources
 from .operating import apply_operating_points
 from .overlay import check_overlay, write_overlay
+from .owned import release_to_owner
 from .result import FitResult, not_run
 from .router import fit_router
 from .settings import FitSettings
@@ -477,6 +478,9 @@ def run_fit(
         **extra,
     )
     # T-CANDKEYS (decision 245): a key the user chose is never adopted, and the overlay releases a fitted value it holds for it
+    results = release_to_owner(
+        results
+    )  # `combine` alone adopts the keys of `owned.OWNED_KEYS` (also from a cached shard)
     results = apply_operating_points(results, settings.operating_points)
     operating = {key: point.why() for key, point in settings.operating_points.items()}
     evidence = report_dir(project_root, settings.evidence_root, run_id)
@@ -497,6 +501,9 @@ def run_fit(
         write_artifacts(store, results, cal_settings, run_id, md_rel) if cal_settings is not None else None
     )
     try:
+        info = info_with_hashes(
+            inputs.info, written
+        )  # the record names the hash of each artifact this run wrote
         files = write_report(
             evidence,
             bulk,
@@ -504,7 +511,7 @@ def run_fit(
             run_id=run_id,
             config_hash=config.config_hash(),
             settings=settings,
-            info=inputs.info,
+            info=info,
             overlay=overlay_rel,
             bulk=bulk.relative_to(root).as_posix(),
         )

@@ -14,13 +14,21 @@ from typing import Any
 import numpy as np
 import pytest
 from cal_helpers import FEATURES, cal_settings
+from cv_helpers import cv_settings, fit_settings_for_cv, grouped_world
 from hypothesis import given
 from hypothesis import strategies as st
-from test_fit_run import DEV_EMBEDDING, fit_settings
+from test_fit_merge import _bound, _loaded, _write_record
+from test_fit_run import DEV_EMBEDDING, StubConfig, fit_settings, fitted_results
+from test_fit_run import world as fit_world
 
 from curation.fit import calibration, router
+from curation.fit import overlay as fit_overlay
+from curation.fit import run as fit_run
 from curation.fit.artifacts import finalize
 from curation.fit.combine import (
+    BASIS_HASH,
+    BASIS_RUN,
+    COMBINED_NAME,
     GOLD_KEY,
     GOLD_NAME,
     combine_cuts,
@@ -29,7 +37,7 @@ from curation.fit.combine import (
     run_combine,
 )
 from curation.fit.cv_settings import CvSettings
-from curation.fit.errors import FitConfigError, FitInputError
+from curation.fit.errors import FitConfigError, FitError, FitInputError
 from curation.fit.evidence import REPORT_JSON, REPORT_MD
 from curation.fit.external import (
     EXTERNAL_KEY,
@@ -40,11 +48,23 @@ from curation.fit.external import (
     load_frozen,
     pair_table,
 )
+from curation.fit.overlay import check_overlay, read_previous, write_overlay
+from curation.fit.owned import OWNED_KEYS, release_to_owner
 from curation.fit.pairs import CONCEPT_HEAD, PairRow, concept_key_of
-from curation.fit.result import FITTED, NOT_RUN, UNCONFIRMED
+from curation.fit.result import (
+    EVIDENCE_ONLY,
+    EVIDENCE_VALUES,
+    FITTED,
+    NOT_RUN,
+    UNCONFIRMED,
+    FitResult,
+    evidence_only,
+)
+from curation.fit.run import run_fit
 from curation.router.artifact import canonical
 from curation.router.calibrator import Calibrator, Head
 from curation.storage import ObjectNotFound
+from fit_helpers import fit_open_store
 
 # every number is a test value
 MODEL = "model-x"
@@ -286,7 +306,13 @@ def test_one_missing_cut_adopts_nothing() -> None:
     )
 
 
-def write_record(project: Path, run: str, results: list[dict[str, Any]], model: Any = DEV_EMBEDDING) -> None:
+def write_record(
+    project: Path,
+    run: str,
+    results: list[dict[str, Any]],
+    model: Any = DEV_EMBEDDING,
+    info: dict[str, Any] | None = None,
+) -> None:
     directory = project / "evidence" / "fit" / run
     directory.mkdir(parents=True, exist_ok=True)
     (directory / REPORT_MD).write_text("# evidence\n", encoding="utf-8")
@@ -294,28 +320,46 @@ def write_record(project: Path, run: str, results: list[dict[str, Any]], model: 
         "origin": "dev",
         "values": {},
         "embedding_model": model,
-        "info": {"scenarios": {}, "embedding_model": model},
+        "info": {"scenarios": {}, "embedding_model": model, **(info or {})},
         "results": results,
     }
     (directory / REPORT_JSON).write_text(json.dumps(record), encoding="utf-8")
 
 
-def gold_result(value: float | None, status: str = FITTED) -> dict[str, Any]:
+def gold_result(value: float | None, status: str = FITTED, shape: str = "evidence") -> dict[str, Any]:
+    """The gold router fit's candidate-strong result in a record. `evidence` is the shape since fix round 1 (the value in
+    `data.evidence_values`); `legacy` is a record written before it (status fitted, the value in `values`)."""
+    if shape == "legacy":
+        return {
+            "name": GOLD_NAME,
+            "status": status,
+            "reason": "r",
+            "values": {} if value is None else {GOLD_KEY: value},
+        }
+    held = status == FITTED and value is not None
     return {
         "name": GOLD_NAME,
-        "status": status,
+        "status": EVIDENCE_ONLY if held else status,
         "reason": "r",
-        "values": {} if value is None else {GOLD_KEY: value},
+        "values": {},
+        "data": {EVIDENCE_VALUES: {GOLD_KEY: value}} if held else {},
     }
 
 
-def external_result(value: float | None, fit_id: str = "gold", status: str = FITTED) -> dict[str, Any]:
+ARTIFACT = "router_calibrator.json"
+
+
+def external_result(
+    value: float | None, fit_id: str = "gold", status: str = FITTED, sha: str = "sha256:good"
+) -> dict[str, Any]:
     return {
         "name": EXTERNAL_NAME,
         "status": status,
         "reason": "r",
         "values": {} if value is None else {EXTERNAL_KEY: value},
-        "counts": {"external": {"frozen_calibrator": {"fit_id": fit_id}}},
+        "counts": {
+            "external": {"frozen_calibrator": {"fit_id": fit_id, "artifact": ARTIFACT, "sha256": sha}}
+        },
     }
 
 
@@ -402,3 +446,236 @@ def test_a_missing_record_or_the_same_run_id_is_refused(project: Path, unfitted:
 class _Config:
     def config_hash(self) -> str:
         return "sha256:combine-test"
+
+
+# ---- fix round 1, F1: `combine` alone adopts router.candidate_strong_p_min (decisions 253 and 256) -----------------------------
+def comb_cfg() -> _Config:
+    return _Config()
+
+
+def run_a_combine(project: Path, overlay: Path, gold: float, external: float, run: str = "comb") -> FitResult:
+    write_record(
+        project, "gold", [gold_result(gold)], info={"calibrator_artifacts": {ARTIFACT: "sha256:good"}}
+    )
+    write_record(project, "ext", [external_result(external)])
+    result, _, _ = run_combine(
+        comb_cfg(),
+        fit_settings(),
+        project_root=project,
+        run_id=run,
+        overlay=overlay,
+        gold_run="gold",
+        external_run="ext",
+    )
+    return result
+
+
+def gold_fit_results(value: float | None = 0.6) -> list[FitResult]:
+    """What the gold router fit hands the overlay for the strong cut: the cut as evidence only, or the status it had."""
+    got = FitResult(
+        GOLD_NAME,
+        FITTED if value is not None else NOT_RUN,
+        "labelled double",
+        values={} if value is None else {GOLD_KEY: value},
+    )
+    return [evidence_only(got, COMBINED_NAME)]
+
+
+def test_the_gold_router_fit_keeps_its_strong_cut_as_evidence_and_adopts_nothing() -> None:
+    s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0, "router.precision_target": 0.5})
+    got = {
+        r.name: r
+        for r in router.fit_router(s, grouped_world(), {"embedding_model_id": "emb-1"}, cv_settings(3, 2))
+    }
+    cut = got[GOLD_NAME]
+    assert cut.status == EVIDENCE_ONLY and not cut.values and not cut.adopted
+    assert isinstance(cut.data[EVIDENCE_VALUES][GOLD_KEY], float) and COMBINED_NAME in cut.reason
+    assert FitResult.from_json(cut.to_json(full=True)) == cut  # the record keeps the value for `combine`
+    assert not any(GOLD_KEY in r.values for r in got.values())  # no result of the router fit carries the key
+
+
+def test_the_split_path_also_reports_the_strong_cut_as_evidence_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fitted(*_: Any) -> FitResult:
+        return FitResult(GOLD_NAME, FITTED, "labelled double", values={GOLD_KEY: 0.7})
+
+    monkeypatch.setattr(
+        router, "_candidate_strong", fitted
+    )  # labelled double: a confirmed cut on the split path
+    s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})
+    got = {r.name: r for r in router.fit_router(s, grouped_world(), {"embedding_model_id": "emb-1"})}
+    assert got[GOLD_NAME].status == EVIDENCE_ONLY and got[GOLD_NAME].data[EVIDENCE_VALUES] == {GOLD_KEY: 0.7}
+    assert (
+        evidence_only(FitResult("x", UNCONFIRMED, "r"), "o").status == UNCONFIRMED
+    )  # no value: left as it is
+
+
+def test_a_gold_fit_leaves_the_key_out_of_the_overlay(project: Path, unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    results = gold_fit_results(0.6)
+    rel = _write_record(project, "g-1", results, ["sc-a"])
+    previous, _ = check_overlay(overlay, project, results, [rel], ["sc-a"])
+    assert write_overlay(overlay, project, results, [rel], scenarios=["sc-a"], previous=previous) == {}
+    assert (
+        dict(read_previous(overlay, project).values) == {}
+    )  # nothing is written: the key stays the sentinel
+    assert not isinstance(_loaded(overlay, project)["router"]["candidate_strong_p_min"], float)
+
+
+def test_a_stale_gold_value_is_released_by_any_later_fit_while_a_combined_one_stays(
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    # an overlay written before the rule: the gold fit adopted the key itself (labelled double of the old writer)
+    old = [FitResult(GOLD_NAME, FITTED, "labelled double", values={GOLD_KEY: 0.6})]
+    monkeypatch.setattr(fit_overlay, "OWNED_KEYS", {})
+    rel = _write_record(project, "g-old", old, ["sc-a"])
+    previous, _ = check_overlay(overlay, project, old, [rel], ["sc-a"])
+    write_overlay(overlay, project, old, [rel], scenarios=["sc-a"], previous=previous)
+    monkeypatch.undo()
+    assert GOLD_KEY in read_previous(overlay, project).values
+    # a gold fit that confirms a cut on other scenarios still releases it (the owner ran or not: a stale value never stands)
+    new = gold_fit_results(0.65)
+    rel2 = _write_record(project, "g-new", new, ["sc-other"])
+    previous, merged = check_overlay(overlay, project, new, [rel2], ["sc-other"])
+    assert GOLD_KEY in merged.released and "decisions 253 and 256" in merged.released[GOLD_KEY]
+    write_overlay(overlay, project, new, [rel2], scenarios=["sc-other"], previous=previous)
+    assert GOLD_KEY not in read_previous(overlay, project).values
+
+
+def test_a_gold_refit_after_a_combine_does_not_replace_the_combined_value(
+    project: Path, unfitted: Path
+) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    assert run_a_combine(project, overlay, 0.6, 0.8).values == {GOLD_KEY: 0.8}
+    assert _loaded(overlay, project)["router"]["candidate_strong_p_min"] == 0.8
+    for scenarios in (
+        ["sc-a"],
+        [],
+    ):  # a refit on other scenarios, and one on none: the combined value is the same
+        results = gold_fit_results(0.65)
+        rel = _write_record(project, "g-2", results, scenarios)
+        previous, merged = check_overlay(overlay, project, results, [rel], scenarios)
+        assert GOLD_KEY not in merged.released
+        write_overlay(overlay, project, results, [rel], scenarios=scenarios, previous=previous)
+        assert _loaded(overlay, project)["router"]["candidate_strong_p_min"] == 0.8
+        assert GOLD_KEY in _bound(overlay)["comb"]  # still bound to the combine record
+
+
+def test_release_to_owner_moves_an_owned_value_and_leaves_everything_else() -> None:
+    assert OWNED_KEYS == {GOLD_KEY: COMBINED_NAME}
+    legacy = FitResult(GOLD_NAME, FITTED, "r", values={GOLD_KEY: 0.6})  # a shard cached before the rule
+    mixed = FitResult("x.y", FITTED, "r", values={GOLD_KEY: 0.7, "a.b": 1})
+    own = FitResult(COMBINED_NAME, FITTED, "r", values={GOLD_KEY: 0.8})
+    plain = FitResult("p", FITTED, "r", values={"a.b": 2})
+    gone = FitResult(GOLD_NAME, UNCONFIRMED, "r")
+    a, b, c, d, e = release_to_owner([legacy, mixed, own, plain, gone])
+    assert (a.status, dict(a.values), a.data[EVIDENCE_VALUES]) == (EVIDENCE_ONLY, {}, {GOLD_KEY: 0.6})
+    assert (b.status, dict(b.values), b.data[EVIDENCE_VALUES]) == (FITTED, {"a.b": 1}, {GOLD_KEY: 0.7})
+    assert (c, d, e) == (own, plain, gone) and not a.adopted and b.adopted
+
+
+def test_run_fit_hands_a_cached_gold_value_back_to_combine(
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A router shard cached before the rule still holds the key in `values`: `run_fit` must not adopt it (nor fail)."""
+    monkeypatch.setattr(
+        fit_run, "load_inputs", lambda store, config, ids: fit_world()
+    )  # labelled double of S0-S4
+    legacy = FitResult(GOLD_NAME, FITTED, "labelled double", values={GOLD_KEY: 0.6})
+    monkeypatch.setattr(
+        fit_run,
+        "run_experiments",
+        lambda store, settings, inputs, soft=None, cal_settings=None: (
+            [*fitted_results(project), legacy],
+            [],
+        ),
+    )
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    store = fit_open_store(project)
+    try:
+        report = run_fit(
+            store, StubConfig(), fit_settings(), ["sc-b"], project_root=project, run_id="r1", overlay=overlay
+        )
+    finally:
+        store.close("run-1")
+    assert GOLD_KEY not in report.overlay_values and report.overlay_values  # other keys are adopted as before
+    assert {r.name: r.status for r in report.results}[GOLD_NAME] == EVIDENCE_ONLY
+    assert GOLD_KEY not in read_previous(overlay, project).values
+
+
+def test_no_result_but_the_combined_one_may_adopt_the_key(project: Path, unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    for name in (GOLD_NAME, EXTERNAL_NAME, "router.present"):
+        rows = [FitResult(name, FITTED, "labelled double", values={GOLD_KEY: 0.9})]
+        rel = _write_record(project, "other", rows, ["sc-a"])
+        with pytest.raises(FitError, match=r"adopted only by `combine\.candidate_strong`"):
+            check_overlay(overlay, project, rows, [rel], ["sc-a"])
+    ok = [FitResult(COMBINED_NAME, FITTED, "labelled double", values={GOLD_KEY: 0.9})]
+    rel = _write_record(project, "mine", ok, [])
+    check_overlay(overlay, project, ok, [rel], None)  # the owner passes
+
+
+def test_a_later_combine_replaces_an_earlier_combined_value(project: Path, unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    run_a_combine(project, overlay, 0.6, 0.8, run="comb-1")
+    run_a_combine(project, overlay, 0.9, 0.8, run="comb-2")
+    assert _loaded(overlay, project)["router"]["candidate_strong_p_min"] == 0.9
+    assert GOLD_KEY in _bound(overlay)["comb-2"] and "comb-1" not in _bound(overlay)
+
+
+def test_combine_reads_the_gold_cut_from_the_evidence_record_and_still_reads_an_older_record(
+    project: Path,
+) -> None:
+    write_record(project, "gold", [gold_result(0.6)])  # evidence_only, value in data.evidence_values
+    write_record(project, "old", [gold_result(0.7, shape="legacy")])  # fitted, value in values
+    write_record(project, "ext", [external_result(0.8)])
+    assert read_cuts(project, "evidence/fit", "gold", "ext")[0].value == 0.6
+    assert read_cuts(project, "evidence/fit", "old", "ext")[0].value == 0.7
+    real = evidence_only(FitResult(GOLD_NAME, FITTED, "r", values={GOLD_KEY: 0.55}), COMBINED_NAME)
+    write_record(project, "real", [real.to_json()])  # the record shape the router fit writes
+    assert read_cuts(project, "evidence/fit", "real", "ext")[0].value == 0.55
+    write_record(project, "none", [gold_result(None, UNCONFIRMED)])
+    assert read_cuts(project, "evidence/fit", "none", "ext")[0].value is None
+
+
+# ---- fix round 1, F6: the one-scale check compares the calibrator hash too -------------------------------------------------
+def combine_with(project: Path, unfitted: Path, gold_hashes: dict[str, str] | None, frozen_sha: str) -> Any:
+    info = None if gold_hashes is None else {"calibrator_artifacts": gold_hashes}
+    write_record(project, "gold", [gold_result(0.6)], info=info)
+    write_record(project, "ext", [external_result(0.8, sha=frozen_sha)])
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    before = overlay.read_bytes()
+    result, _, facts = run_combine(
+        comb_cfg(),
+        fit_settings(),
+        project_root=project,
+        run_id="comb",
+        overlay=overlay,
+        gold_run="gold",
+        external_run="ext",
+    )
+    return result, facts, overlay.read_bytes() == before
+
+
+def test_the_same_run_id_with_another_calibrator_hash_is_not_combined(project: Path, unfitted: Path) -> None:
+    result, facts, untouched = combine_with(project, unfitted, {ARTIFACT: "sha256:good"}, "sha256:refit")
+    assert result.status == NOT_RUN and "artifact changed after the gold run" in result.reason
+    assert "sha256:refit" in result.reason and "sha256:good" in result.reason
+    assert facts["combined"] is None and untouched and facts["scale_check"] == BASIS_HASH
+
+
+def test_the_same_hash_is_combined_and_the_basis_is_recorded(project: Path, unfitted: Path) -> None:
+    result, facts, untouched = combine_with(project, unfitted, {ARTIFACT: "sha256:good"}, "sha256:good")
+    assert result.status == FITTED and facts["scale_check"] == BASIS_HASH and not untouched
+
+
+def test_a_gold_record_that_names_no_such_artifact_is_not_combined(project: Path, unfitted: Path) -> None:
+    result, _, untouched = combine_with(project, unfitted, {"other.json": "sha256:good"}, "sha256:good")
+    assert result.status == NOT_RUN and untouched
+
+
+def test_a_gold_record_without_a_hash_is_compared_by_run_id_only_and_says_so(
+    project: Path, unfitted: Path
+) -> None:
+    result, facts, untouched = combine_with(project, unfitted, None, "sha256:anything")
+    assert result.status == FITTED and facts["scale_check"] == BASIS_RUN and not untouched

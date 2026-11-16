@@ -8,7 +8,10 @@ a `not_run` reason that names which cut is missing (decision 253: the gold test 
 No value is typed: each cut is read from the evidence record (`fit_result.json`) of the run that fitted it, the combined result
 cites both records, and the value goes into the overlay through the one writer (`overlay.py`), so it passes the same checks as
 any fitted value. The two cuts must stand on one probability scale: the external run's frozen calibrator must be the artifact
-the gold run wrote (`fit_id` equal to the gold run id), or the combination is refused (`not_run`).
+the gold run wrote (`fit_id` equal to the gold run id and, when the gold record carries the artifact's SHA-256, the same hash),
+or the combination is refused (`not_run`). `combine` is the only adopter of the key (`owned.py`): the gold router fit keeps its
+cut as evidence (`status: evidence_only`, value in `data.evidence_values`) and this module reads it from there; a record written
+before that rule (`status: fitted`, value in `values`) reads the same.
 """
 
 from __future__ import annotations
@@ -21,16 +24,22 @@ from typing import Any
 
 from curation.profile.rules import FIT_RECORD, FIT_RECORD_MAX_BYTES
 
+from .artifacts import CALIBRATOR_ARTIFACTS
 from .errors import FitError, FitInputError
 from .evidence import REPORT_MD, report_dir
 from .external import EXTERNAL_KEY, EXTERNAL_NAME
-from .result import FITTED, FitResult, not_run
+from .owned import COMBINE_NAME
+from .result import EVIDENCE_ONLY, EVIDENCE_VALUES, FITTED, FitResult, not_run
 
 GOLD_KEY = "router.candidate_strong_p_min"  # protocol-bound: the profile key both cuts are about
 GOLD_NAME = (
     "router.candidate_strong"  # protocol-bound: the router fit's result name for that key (`router.NAMES[5]`)
 )
-COMBINED_NAME = GOLD_NAME  # the combined result replaces the gold one under the same name, so the overlay owner is unchanged
+COMBINED_NAME = COMBINE_NAME  # the one name the overlay merge lets adopt the key (`owned.OWNED_KEYS`)
+FITTED_STATUSES = (
+    EVIDENCE_ONLY,
+    FITTED,
+)  # protocol-bound: evidence_only is today's gold record, fitted an older one
 
 
 @dataclass(frozen=True)
@@ -73,11 +82,12 @@ def _cut_of(record: Mapping[str, Any], name: str, key: str, rel: str) -> Cut:
     """The fitted value of result `name` in `record`, or a `Cut` with the reason there is none (status, missing key)."""
     for item in record.get("results") or []:
         if isinstance(item, dict) and item.get("name") == name:
-            if item.get("status") != FITTED:
+            if item.get("status") not in FITTED_STATUSES:
                 return Cut(
                     None, rel, f"{name} is {item.get('status')!r} in {rel}: {item.get('reason')}", record
                 )
-            value = (item.get("values") or {}).get(key)
+            held = (item.get("values") or {}) or ((item.get("data") or {}).get(EVIDENCE_VALUES) or {})
+            value = held.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return Cut(None, rel, f"{name} is fitted in {rel} but holds no number for {key}", record)
             return Cut(float(value), rel, "", record)
@@ -94,21 +104,38 @@ def read_cuts(project_root: Path, evidence_root: str, gold_run: str, external_ru
     return out[0], out[1]
 
 
-def same_scale_problem(gold_run: str, external: Cut) -> str | None:
-    """Why the two cuts are not on one probability scale (None: they are). The frozen calibrator of the external run must be the
-    artifact the gold run wrote: its identity names the run that fitted it."""
+BASIS_HASH = "run id and calibrator sha256"  # protocol-bound: what the same-scale check compared
+BASIS_RUN = "run id only: the gold record carries no calibrator sha256 (written before fix round 1)"
+
+
+def same_scale_problem(gold_run: str, external: Cut, gold: Cut | None = None) -> tuple[str | None, str]:
+    """(why the two cuts are not on one probability scale or None, what was compared). The frozen calibrator of the external run
+    must be the artifact the gold run wrote: its identity names the run that fitted it, and when the gold record carries the
+    SHA-256 of the artifact it wrote (`info.calibrator_artifacts`), the frozen one must have the same hash, so a gold run id
+    reused after a refit is caught."""
     frozen: Any = None
     for item in (external.record or {}).get("results") or []:
         if isinstance(item, dict) and item.get("name") == EXTERNAL_NAME:
             frozen = ((item.get("counts") or {}).get("external") or {}).get("frozen_calibrator")
     if not isinstance(frozen, dict) or "fit_id" not in frozen:
-        return f"{external.evidence} records no frozen calibrator identity"
+        return f"{external.evidence} records no frozen calibrator identity", BASIS_RUN
     if frozen["fit_id"] != gold_run:
         return (
             f"the external cut was fitted on the calibrator of run {frozen['fit_id']!r}, not the gold run {gold_run!r}: "
             "the two cuts are on different probability scales and are not combined"
-        )
-    return None
+        ), BASIS_RUN
+    cited = ((gold.record if gold is not None else None) or {}).get("info") or {}
+    hashes = cited.get(CALIBRATOR_ARTIFACTS) if isinstance(cited, dict) else None
+    if not isinstance(hashes, dict) or not hashes:
+        return None, BASIS_RUN
+    name, sha = frozen.get("artifact"), frozen.get("sha256")
+    if name not in hashes or hashes[name] != sha:
+        return (
+            f"the external cut was fitted on calibrator {name!r} with sha256 {sha!r}, but the gold run {gold_run!r} wrote "
+            f"{hashes.get(name)!r} for it ({gold.evidence if gold is not None else 'its record'}): the artifact changed after "
+            "the gold run, so the two cuts are on different probability scales and are not combined"
+        ), BASIS_HASH
+    return None, BASIS_HASH
 
 
 def combined_result(
@@ -127,7 +154,8 @@ def combined_result(
     }
     problems = [c.reason for c in (gold, external) if c.value is None]
     if not problems:
-        scale = same_scale_problem(gold_run, external)
+        scale, basis = same_scale_problem(gold_run, external, gold)
+        facts["scale_check"] = basis
         if scale is not None:
             problems.append(scale)
     value = combine_cuts(gold.value, external.value)
