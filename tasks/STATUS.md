@@ -61,7 +61,11 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
       - **T-VLMMAPTIE merged (2026-11-17, 92d0f0b):** Gemini and Opus PASS. Read-only reading of `vlmkinds-fit1`: own now takes the map (difference +0.0004, interval [-0.0045, +0.0052]); candidate and keyword stay without an entry (ECE over 0.05). P3 follow-ups: F1 compare `lower <= EPS` (`calibration.py:307`); F2 an identity row keeps the refused map's `brier_diff*` columns (`vlm.py:269-287`); `choose_method` point Brier.
       - **Labels (decisions 270-272):** the user judged the 9 wrong-side test negatives (`runs/vlmkinds-fit1/user-label-verdicts.md`): 4 labels wrong (present), 5 right. No overlap-pair list (272).
       - **T-LABELFIX merged (b3ecf99):** the profile value `fit.user_verdicts.file` names a Parquet table of user verdicts. In the router and VLM fits the precedence is user, then gold, then construction (decision 277: named concepts on an exact unique match). The `user-verdicts-import` command fills the table. Gemini and Opus both PASS.
-        - P3 follow-ups: F1, a test for the `run.py:206` digest skip (probe kept in `.tmp/pm-state/labelfix-keep/`). F2, a test of `own` on a relabelled cross keyword row (`pairs.py:455`). F3, import always writes the asked text as one keyword, so a multi-keyword concept never matches and gets the reason `pair_not_built` (`ground_truth/user_verdicts.py:303`). F4, the router role counts still include user-confirmed absent rows; no cut moves (`pairs.py:330`, `router.py:668`).
+        - **T-LABELP3 merged (c220a18):** F1-F4 fixed (decision 282); Gemini and Claude both PASS.
+          - Remaining P3: `user_verdicts.py:189`, a last cell ending in `\|` without a closing bar loses the bar, so `user_words` is not byte-verbatim for an escaped cell.
+          - Remaining P3: `user_verdicts.py:123`, with a non-`|` separator a pasted `a | b` is reported as unmatched instead of refused; the docs should state this.
+          - Remaining P3: the F4 pin test does not compare `target`, `data`, `tables`, `artifacts` or `counts`.
+        - Former P3 list (now fixed): F1, a test for the `run.py:206` digest skip (probe kept in `.tmp/pm-state/labelfix-keep/`). F2, a test of `own` on a relabelled cross keyword row (`pairs.py:455`). F3, import always writes the asked text as one keyword, so a multi-keyword concept never matches and gets the reason `pair_not_built` (`ground_truth/user_verdicts.py:303`). F4, the router role counts still include user-confirmed absent rows; no cut moves (`pairs.py:330`, `router.py:668`).
         - Refit, part 1: the import wrote 13 rows into `data/t022b-cal`: 8 present, 5 absent, SHA-256 `6a4b7f43…`. Both fits then refused with 0 requests: the data root predates the B1 reference decode index.
         - PM decision pending user review: a CPU decode pass (S0/S1) over the 14 scenario sources, plus the stale CPU S3 stages, then the two fits. If a GPU stage turns out to be needed, the worker stops and the user is asked. Running (worker `lfrefit`).
         - Upgrade effect of B1: every data root decoded before `17696e7` needs one decode pass before S3 runs.
@@ -70,12 +74,20 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
           - candidate: test ECE 0.0858, lower bound 0.0665. keyword: test ECE 0.1197, lower bound 0.0563. Both still miss `ece_max` 0.05, so decision 278 applies.
           - Plan T-COLLECT278 (`runs/collect278/plan.md`), PM-approved under decision 278: the 20-request smoke (running), then Phase A, 491 requests over the 11 other embedded scenarios, then Phase B, 845 keyword probes at 0.5 / 0.5 on a, b, c. 1336 in total; the 664 reserve is not approved.
           - Candidate: the miss is bias, not noise, and the existing scenarios cannot add enough present rows. A candidate fix needs new G scenarios with GPU embeddings: ask the user.
+          - **Collection done (2026-11-17):** 1327 requests (smoke 20, Phase A 471, Phase B 836), all answered, ledger 2266 -> 3593. About 673 of decision 278's 2000 are unspent.
+            - Refit test ECE: own 0.0199 (identity map: isotonic significantly worse on Brier, decision 268); candidate 0.0809 and keyword 0.0742, both still without an entry. No cut adopted.
+            - Own identity, read offline: its absent cut would demote 55 of 463 present test rows. It is unconfirmed, so it is not adopted (R-001 safe).
+            - Sight audit: 10 keyword negatives with calibrated p >= 0.9; 8 model wrong, 0 label wrong, 2 cannot tell.
+          - PM decisions pending user review: no more paid requests (the remaining error is bias, not noise); `ece_max` stays 0.05 (decision 269); no router refit (its inputs are unchanged).
+          - Question to the user (asked 2026-11-17): what to do with candidate and keyword. PM default meanwhile: they stay without an entry, so S7 asks only `own` and those cases go to review.
           - PM decision pending user review: the stale S3 stages ran with `concepts.run.compute: cpu`. Earlier scores came from the GPU, and the float difference is not measured.
           - Hazard: the router-profile S3 overwrote `concept_health`, so each fit needs its own S3 concepts run first.
   - **T-REFINFO (decisions 273-276):** info file `[infor.txt, info.txt]`, `reference` folder, info tree; Step 0 approved, builds B1-B5, experiment E1 (GPU step E1b approved after the reviewed builds merge).
     - **B1 merged (17696e7):** Gemini PASS; Opus FAIL, fixed, then PASS on the delta. P3 G1 is folded into B2.
     - **B2 (info tree):** built `8bc5d3a`; Gemini PASS; Opus FAIL F1 P2: `tests/apply` profiles lack the newly required `info_root` key. P3 findings F2-F6.
-      - Fix round 1 is running (worker `refinfo-b2-fix`).
+      - Fix round 1 done: F1 (15 test files), F2, F4 upgrade note, F5, F6; 10/10 mutants killed.
+      - Added and committed `8348a2b`: an `info_root` that overlaps any source `root`, another `info_root` or `data_root` is refused (`profile/paths.py` `info_root_conflicts`). The Opus delta re-review is running.
+      - Noticed, pre-existing: two sources whose `root`s overlap are accepted today, and shared files are listed once per source. This needs a decision; follow-up.
       - PM decision pending user review (F6): an unreadable info-tree text file is a counted warning, and precedence moves on to the dataset's text file, then the CSV, then the folder name.
       - Opus P3 F1 (answered by decision 268): own's map loses to raw by only 0.0004 Brier, yet on raw the own absent cut drops 38 of 437 present test rows (unconfirmed, so it is not adopted), against 1 of 437 with the map.
       - Opus P3 F2 and F3: messages only (`_group_reasons` splits the key string).
