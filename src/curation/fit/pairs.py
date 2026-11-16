@@ -486,13 +486,17 @@ class VlmRow:
     keyword: str | None = None
     ask_key: str = ""
 
-    def identity(self) -> str:
-        """What the same question has in common in two runs: the ask_key itself (the prompt text, with the concept's
-        description and sibling keywords, the content and its preparation, the role and backend identity). Never a rebuilt
-        part of it: a rebuild that leaves out the description would call two paid questions one. The occurrence (source,
-        path) is not part of it: the copies of a gold image in several scenarios are one image asked one question once
-        (the PM's rule 'the same ask_key counts once'); two different ask_keys stay two rows."""
-        return self.ask_key
+    def identity(self) -> tuple[str, str]:
+        """What the same question has in common in two runs, WITHIN one request kind: (ask_key, kind). The ask_key is the
+        prompt text, with the concept's description and sibling keywords, the content and its preparation, the role and
+        backend identity; never a rebuilt part of it (a rebuild that leaves out the description would call two paid
+        questions one). The occurrence (source, path) is not part of it: the copies of a gold image in several scenarios are
+        one image asked one question once. The kind is part of it because the calibration population is per kind
+        (`vlm.stage.calibration_kinds`): one stored answer is a valid sample of every kind it was asked as (own in one
+        scenario, candidate in another), and the kinds are fitted apart, so it counts once per kind and never once in all
+        (T-VLMFITID; counted by ask_key alone the kind counts followed the order of the runs). Two different ask_keys stay
+        two rows."""
+        return (self.ask_key, self.kind)
 
 
 def calibration_key_of(
@@ -634,16 +638,21 @@ def modes_of_answers(
 def merge_runs(
     runs: Sequence[tuple[str, Sequence[VlmRow]]],
 ) -> tuple[list[VlmRow], dict[str, Any]]:
-    """The labelled rows of several collection runs, one list: a row that two runs hold (the same ask_key,
-    `VlmRow.identity`) counts once; rows with different ask_keys stay separate even when their image and keywords agree
-    (their prompts differ, so they are two paid answers). One ask_key with two different labels, splits or raw answers is
-    refused (a stored answer is one value, and a copy of an image inherits its original's split; two values would mean the
-    runs disagree about the gold, and no row is guessed). Returns the rows and a count per run."""
-    seen: dict[str, tuple[str, VlmRow]] = {}
+    """The labelled rows of several collection runs, one list: a row that two runs hold (the same ask_key AND request kind,
+    `VlmRow.identity`) counts once; the same ask_key under another kind is another row (kept, and counted per run as
+    `kept_as_another_kind`), because the kinds are fitted apart and one stored answer is a sample of each kind it was asked
+    as. Rows with different ask_keys stay separate even when their image and keywords agree (their prompts differ, so they
+    are two paid answers). One ask_key with two different labels, splits or raw answers is refused, whatever the kind (a
+    stored answer is one value, and a copy of an image inherits its original's split; two values would mean the runs
+    disagree about the gold, and no row is guessed). Returns the rows and a count per run."""
+    seen: dict[tuple[str, str], tuple[str, VlmRow]] = {}  # (ask_key, kind) -> first run and row
+    by_ask: dict[str, tuple[str, VlmRow]] = {}  # ask_key -> first run and row, whatever the kind
     out: list[VlmRow] = []
     per_run: dict[str, dict[str, int]] = {}
     for run_id, rows in runs:
-        stats = per_run.setdefault(run_id, {"rows": 0, "kept": 0, "duplicate_of_an_earlier_run": 0})
+        stats = per_run.setdefault(
+            run_id, {"rows": 0, "kept": 0, "kept_as_another_kind": 0, "duplicate_of_an_earlier_run": 0}
+        )
         for r in rows:
             stats["rows"] += 1
             if not r.ask_key:
@@ -651,18 +660,31 @@ def merge_runs(
                     f"collection run {run_id!r}: a {r.kind} row ({r.relative_path}) has no ask_key, so it cannot be told "
                     "from another question"
                 )
-            first = seen.get(r.identity())
-            if first is None:
-                seen[r.identity()] = (run_id, r)
-                out.append(r)
-                stats["kept"] += 1
+            # one answer is one value: label, split and raw agree for every row of an ask_key, in whatever kind it was
+            # asked. The population (gold, construction, own_wrong_folder) is NOT compared here: it follows the kind (an
+            # own-folder request can be `own_wrong_folder` where the same answer asked as a candidate is `construction`),
+            # so it can differ across kinds with the label unchanged; within one kind it is the same value by construction
+            first_of_ask = by_ask.get(r.ask_key)
+            if first_of_ask is not None:
+                _same_answer(first_of_ask, (run_id, r))
+            else:
+                by_ask[r.ask_key] = (run_id, r)
+            if r.identity() in seen:
+                stats["duplicate_of_an_earlier_run"] += 1
                 continue
-            other_run, other = first
-            if other.label != r.label or other.split != r.split or other.raw != r.raw:
-                raise FitInputError(
-                    f"collection runs {other_run!r} and {run_id!r} hold the same question ({r.kind}, {r.relative_path}) "
-                    f"with different answers, labels or splits (raw {other.raw} vs {r.raw}, label {other.label} "
-                    f"vs {r.label}, split {other.split} vs {r.split}): the runs do not describe one collection"
-                )
-            stats["duplicate_of_an_earlier_run"] += 1
+            seen[r.identity()] = (run_id, r)
+            out.append(r)
+            stats["kept"] += 1
+            if first_of_ask is not None:
+                stats["kept_as_another_kind"] += 1
     return out, {"runs": per_run}
+
+
+def _same_answer(first: tuple[str, VlmRow], now: tuple[str, VlmRow]) -> None:
+    (other_run, other), (run_id, r) = first, now
+    if other.label != r.label or other.split != r.split or other.raw != r.raw:
+        raise FitInputError(
+            f"collection runs {other_run!r} and {run_id!r} hold the same question ({other.kind} and {r.kind}, "
+            f"{r.relative_path}) with different answers, labels or splits (raw {other.raw} vs {r.raw}, label "
+            f"{other.label} vs {r.label}, split {other.split} vs {r.split}): the runs do not describe one collection"
+        )

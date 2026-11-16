@@ -13,7 +13,7 @@ from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.keyword_agent_labels import KeywordLabels, keyword_for_scorer
-from curation.storage.keys import shard_id_for
+from curation.vlm.chunk_sets import chunk_shard_id
 
 from .cal_settings import CalSettings
 from .errors import FitInputError
@@ -120,8 +120,11 @@ def _families(config: Any) -> dict[str, str]:
     return dict(families)
 
 
-def _vlm_calls(store: Any, run_id: str = "the profile's data root") -> list[dict[str, Any]]:
-    """Every row of the committed `vlm_calls` chunks of one collection run (`vlm/0`, `vlm/1`, ... until a state is missing).
+def _vlm_calls(
+    store: Any, run_id: str = "the profile's data root", chunk_set: str | None = None
+) -> list[dict[str, Any]]:
+    """Every row of the committed `vlm_calls` chunks of one collection run: chunk 0, 1, ... of `chunk_set` until a state is
+    missing (`None`: the unnamed `vlm/N` layout; a name: `vlm/<name>/N`, T-VLMFITID). Another set's chunks are never read.
 
     Refused: no chunk; chunks of more than one stage hash (an earlier, longer run left its chunks behind a newer one, so
     reading them all would pool two runs, T-VLMKINDS); a call id twice (the same cause with an equal stage hash)."""
@@ -131,7 +134,7 @@ def _vlm_calls(store: Any, run_id: str = "the profile's data root") -> list[dict
     rows: list[dict[str, Any]] = []
     index = 0
     hashes: dict[str, int] = {}
-    while (state := store.read_state(STAGE, shard_id_for("vlm", str(index)))) is not None:
+    while (state := store.read_state(STAGE, chunk_shard_id(chunk_set, index))) is not None:
         hashes[state.stage_hash] = hashes.get(state.stage_hash, 0) + 1
         rows += read_listed_table(store, state, CALLS_FILE).to_pylist()
         index += 1
@@ -144,7 +147,8 @@ def _vlm_calls(store: Any, run_id: str = "the profile's data root") -> list[dict
         raise FitInputError(
             f"stage S7 (vlm_calls), run {run_id!r}: its {index} chunks hold {len(hashes)} stage hashes "
             f"({', '.join(f'{h[:19]} x{n}' for h, n in sorted(hashes.items()))}); chunks of an earlier run were left behind "
-            "a newer one. Collect in a data root of its own, or run the collection to its end, and list each run in fit.vlm_runs"
+            "a newer one. Collect each run under its own vlm.stage.chunk_set (or in a data root of its own), run the collection "
+            "to its end, and list each run in fit.vlm_runs"
         )
     call_ids = [r["call_id"] for r in rows]
     if len(set(call_ids)) != len(call_ids):
@@ -331,9 +335,9 @@ def load_cal_inputs(
         }
         per_run: list[tuple[str, list[VlmRow]]] = []
         run_counts: dict[str, Any] = {}
-        for entry_id, entry_root in s.vlm_runs:
+        for entry_id, entry_root, entry_set in s.vlm_runs:
             if entry_root is None:
-                calls = _vlm_calls(store, entry_id)
+                calls = _vlm_calls(store, entry_id, entry_set)
             else:
                 if run_id is None:
                     raise FitInputError(
@@ -341,7 +345,7 @@ def load_cal_inputs(
                     )
                 other = _open_run_store(store, config, project_root, entry_root, run_id)
                 try:
-                    calls = _vlm_calls(other, entry_id)
+                    calls = _vlm_calls(other, entry_id, entry_set)
                 finally:
                     other.close(run_id)
             run_rows, run_counts[entry_id] = vlm_rows(

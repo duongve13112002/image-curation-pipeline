@@ -54,6 +54,7 @@ def values() -> dict[str, Any]:
         "concepts": {"max_tags": None, "add_parent_tag": False},
         "vlm": {
             "max_calls_per_cluster": 4,
+            "stage": {"chunk_set": None},  # the unnamed `vlm/N` chunk layout
             "roles": {"scorer": {"prompt_id": SCORER}, "keyword_scorer": {"prompt_id": KEYWORD}},
         },
         "input": {

@@ -247,6 +247,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),  # S8 rebuilds the S7 queue: "not asked" vs "unadjudicated"
     ReadRule("vlm.keyword_verification.**", ("S7",)),
     ReadRule("vlm.stage.**", ("S7",)),
+    ReadRule("vlm.stage.chunk_set", ("S8",)),  # S8 reads the chunks of the set S7 wrote (T-VLMFITID)
     ReadRule("vlm.roles.scorer.**", (ROLE_STAGE["scorer"],)),
     ReadRule("vlm.roles.scorer.prompt_id", ("S8",)),  # the call ids of the S7 queue name the prompt
     ReadRule("vlm.roles.keyword_scorer.**", (ROLE_STAGE["keyword_scorer"],)),

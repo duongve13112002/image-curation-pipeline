@@ -23,6 +23,9 @@ def test_s7s_the_ready_profile_loads_with_the_stage_values(root: Path) -> None:
         0.6,
     )
     assert s.calibration_artifact == "vlm_calibration.json"
+    assert (
+        s.chunk_set is None
+    )  # the ready profile names no chunk set: the unnamed `vlm/N` layout (T-VLMFITID)
     assert s.vlm.image_max_side is None and set(s.vlm.roles) == {"scorer", "keyword_scorer"}
     assert s.vlm.roles["keyword_scorer"].prompt_id == "keyword_visibility_abcd_v0"
     assert [(x.id, x.root, x.mode) for x in s.sources] == [("dataset", "in", "folder")]
@@ -33,6 +36,9 @@ def test_s7s_the_ready_profile_loads_with_the_stage_values(root: Path) -> None:
     ("dotted", "value", "check"),
     [
         ("vlm.stage.chunk_requests", 9, lambda s: s.chunk_requests == 9),
+        ("vlm.stage.chunk_set", "sc-6333676d054a2b1b", lambda s: s.chunk_set == "sc-6333676d054a2b1b"),
+        ("vlm.stage.chunk_set", "a" * 64, lambda s: s.chunk_set == "a" * 64),  # the longest name
+        ("vlm.stage.chunk_set", "Run_2-b", lambda s: s.chunk_set == "Run_2-b"),
         ("vlm.stage.calibration_artifact", "other.json", lambda s: s.calibration_artifact == "other.json"),
         ("vlm.max_calls_per_cluster", 1, lambda s: s.max_calls_per_cluster == 1),
         ("vlm.keyword_verification.p_min", 0.9, lambda s: s.keyword_p_min == 0.9),
@@ -77,6 +83,7 @@ def test_s7s_a_non_default_value_reaches_the_settings(
     "dotted",
     [
         "vlm.stage.chunk_requests",
+        "vlm.stage.chunk_set",  # T-VLMFITID: required; an absent key is never read as null
         "vlm.stage.calibration_artifact",
         "vlm.max_calls_per_cluster",
         "vlm.keyword_verification.form",
@@ -105,6 +112,7 @@ def test_s7s_a_missing_key_is_refused_with_its_name(root: Path, dotted: str) -> 
         "vlm.keyword_verification.form",
         "vlm.keyword_verification.p_min",
         "vlm.stage.chunk_requests",
+        "vlm.stage.chunk_set",
     ],
 )
 def test_s7s_a_sentinel_is_refused(root: Path, dotted: str) -> None:
@@ -139,6 +147,16 @@ def test_s7s_an_unset_call_budget_refuses_the_stage(root: Path) -> None:
         ("vlm.stage.chunk_requests", 0),
         ("vlm.stage.chunk_requests", 2.5),
         ("vlm.stage.chunk_requests", True),
+        ("vlm.stage.chunk_set", "12345"),  # only digits: would read as a chunk index
+        ("vlm.stage.chunk_set", "a/b"),
+        ("vlm.stage.chunk_set", "a\\b"),
+        ("vlm.stage.chunk_set", ".."),
+        ("vlm.stage.chunk_set", "-lead"),
+        ("vlm.stage.chunk_set", "has space"),
+        ("vlm.stage.chunk_set", ""),
+        ("vlm.stage.chunk_set", "a" * 65),  # over the bounded length
+        ("vlm.stage.chunk_set", 7),
+        ("vlm.stage.chunk_set", True),
         ("vlm.stage.calibration_artifact", "a/b.json"),
         ("vlm.stage.calibration_artifact", ""),
         ("vlm.max_calls_per_cluster", 0),

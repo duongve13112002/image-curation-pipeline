@@ -619,8 +619,17 @@ def _vlm_call(**over: Any) -> dict[str, Any]:
     }
 
 
-def _load_vlm(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]], mode: str) -> Any:
-    """The VLM branch of `load_cal_inputs` over `_loaded` and stored calls (the profile's roles are TEST DOUBLES)."""
+def _load_vlm(
+    monkeypatch: pytest.MonkeyPatch,
+    calls: list[dict[str, Any]],
+    mode: str,
+    *,
+    by_set: dict[str | None, list[dict[str, Any]]] | None = None,
+    runs: list[dict[str, Any]] | None = None,
+    asked: list[tuple[str, str | None]] | None = None,
+) -> Any:
+    """The VLM branch of `load_cal_inputs` over `_loaded` and stored calls (the profile's roles are TEST DOUBLES).
+    `by_set` gives each chunk set its own stored calls (T-VLMFITID) and `asked` records (run id, chunk set) per read."""
     import types
 
     from curation.fit import cal_inputs
@@ -635,10 +644,42 @@ def _load_vlm(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]], mode
         roles=roles, backends={"main": types.SimpleNamespace(model_revision=None)}, image_max_side=1024
     )
     monkeypatch.setattr(VlmSettings, "from_config", classmethod(lambda cls, *a, **k: fake))
-    monkeypatch.setattr(cal_inputs, "_vlm_calls", lambda store, run_id="main": calls)
-    return cal_inputs.load_cal_inputs(
-        None, _Config(), Path("."), ["s"], cal_settings(vlm=True), router=False, vlm=True
-    )
+
+    def stored(store: Any, run_id: str = "main", chunk_set: str | None = None) -> list[dict[str, Any]]:
+        if asked is not None:
+            asked.append((run_id, chunk_set))
+        return calls if by_set is None else by_set[chunk_set]
+
+    monkeypatch.setattr(cal_inputs, "_vlm_calls", stored)
+    settings = cal_settings(vlm=True, **({"fit.vlm_runs": runs} if runs is not None else {}))
+    return cal_inputs.load_cal_inputs(None, _Config(), Path("."), ["s"], settings, router=False, vlm=True)
+
+
+def test_the_loader_reads_each_listed_chunk_set_and_pools_one_answer_once_per_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T-VLMFITID: three runs of one data root, one chunk set each (`fit.vlm_runs[].chunk_set`). The loader reads every
+    entry under its own set and the merge counts the answer that set a asked as `own` and set b as `candidate` once per kind,
+    whatever the order of the entries (the stored calls are TEST DOUBLES)."""
+    by_set: dict[str | None, list[dict[str, Any]]] = {
+        "sc-a": [_vlm_call()],
+        "sc-b": [
+            _vlm_call(call_id="k2", request_kind="candidate")
+        ],  # same ask_key, same content: another kind
+        "sc-c": [_vlm_call(call_id="k3")],  # the same own question again: a repeat
+    }
+    for order in (["sc-a", "sc-b", "sc-c"], ["sc-c", "sc-b", "sc-a"]):
+        asked: list[tuple[str, str | None]] = []
+        runs = [{"id": f"run-{n}", "data_root": None, "chunk_set": n} for n in order]
+        data = _load_vlm(monkeypatch, [], "structured_answer", by_set=by_set, runs=runs, asked=asked)
+        assert asked == [(f"run-{n}", n) for n in order]  # each entry is read under its own set
+        assert sorted(r.kind for r in data.vlm) == ["candidate", "own"]
+        merged = data.info["calibration"]["vlm_rows"]["runs"]
+        assert (
+            sum(s["kept"] for s in merged.values()) == 2
+            and sum(s["kept_as_another_kind"] for s in merged.values()) == 1
+        )
+        assert sum(s["duplicate_of_an_earlier_run"] for s in merged.values()) == 1
 
 
 def test_the_loader_follows_the_scoring_mode_the_answers_were_stored_in(

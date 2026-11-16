@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .chunk_sets import chunk_set_problem
 from .errors import VlmConfigError
 from .settings import VlmSettings, _bool, _choice, _fraction, _get, _int, _text
 from .stage_prompts import check_prompt_ids
@@ -67,6 +68,7 @@ class SourceRoot:
 class StageSettings:
     vlm: VlmSettings
     chunk_requests: int
+    chunk_set: str | None  # T-VLMFITID: None = the `vlm/N` layout, a name = `vlm/<name>/N` (`chunk_sets.py`)
     calibration_artifact: str
     max_calls_per_cluster: int
     keyword_form: str
@@ -101,6 +103,7 @@ class StageSettings:
         return cls(
             vlm=vlm,
             chunk_requests=_int(config, "vlm.stage.chunk_requests", 1),
+            chunk_set=chunk_set_of(config),
             calibration_artifact=_plain_name(config, "vlm.stage.calibration_artifact"),
             max_calls_per_cluster=_int(config, "vlm.max_calls_per_cluster", 1),
             keyword_form=form,
@@ -125,6 +128,16 @@ class StageSettings:
             if s.id == source_id:
                 return s.root
         raise VlmConfigError(f"source {source_id!r} is not in input.sources")
+
+
+def chunk_set_of(config: Any) -> str | None:
+    """`vlm.stage.chunk_set`: null (the unnamed `vlm/N` layout) or a shard-id-safe name. The key itself is required: a
+    profile without it is refused, never read as null."""
+    value = _get(config, "vlm.stage.chunk_set")
+    problem = chunk_set_problem(value)
+    if problem is not None:
+        raise VlmConfigError(f"vlm.stage.chunk_set: {problem}")
+    return None if value is None else str(value)
 
 
 def calibration_kinds_of(config: Any) -> dict[str, str]:

@@ -50,7 +50,7 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
             },
             "vlm_precision_min": {"present": 0.9, "keyword": 0.9, "candidate": 0.9},
             "vlm_artifact": "vlm_fitted.json",  # T-VLMKINDS: the fit's output, never the collection file below
-            "vlm_runs": [{"id": "main", "data_root": None}],
+            "vlm_runs": [{"id": "main", "data_root": None, "chunk_set": None}],
             "keyword_labels": {"cross_concept_rows": "keep"},
         },
         "router": {
