@@ -12,6 +12,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 
+from curation.profile.sentinels import Sentinel
+
 from .intervals import METHODS
 from .pairs import CROSS_RULES
 from .settings import CONFIRM_RULES, _block, _get, _int, _number, _text_in
@@ -48,6 +50,14 @@ class CalSettings:
     precision_target: float | None  # router.precision_target; read only for the router fit
     vlm_precision_present: float | None  # fit.vlm_precision_min.present; read only for the VLM fit
     vlm_precision_keyword: float | None
+    # T-ABSPOP fix round 1: the band keys the profile already holds (an earlier fit's overlay), read only for the router fit.
+    # They are never fitted values of this run: they bound this run's other band cut so the merged profile keeps
+    # `router.absent_p_max < router.present_p_min` (profile rule `router_bands`). None: not held (a `fit_from_*` sentinel or no
+    # key); a `*_problem` text: the key is held as something that is not a number in (0, 1], so the bound cannot be read.
+    held_present_p_min: float | None = None
+    held_present_problem: str | None = None
+    held_absent_p_max: float | None = None
+    held_absent_problem: str | None = None
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any], *, router: bool, vlm: bool) -> CalSettings:
@@ -81,7 +91,13 @@ class CalSettings:
             return _number(block, path, key, lambda v: 0 < v <= 1, "a number in (0, 1]")
 
         vp = _block(fit, "fit", "vlm_precision_min") if vlm else {}
+        held_present, present_problem = _held_cut(rtr, "present_p_min") if router else (None, None)
+        held_absent, absent_problem = _held_cut(rtr, "absent_p_max") if router else (None, None)
         return cls(
+            held_present_p_min=held_present,
+            held_present_problem=present_problem,
+            held_absent_p_max=held_absent,
+            held_absent_problem=absent_problem,
             recall_target=fraction(decision, "decision", "recall_target"),
             interval_method=_text_in(intervals, "ground_truth.intervals", "method", METHODS),
             confidence=_number(
@@ -127,6 +143,17 @@ class CalSettings:
         read by a fit shard or names the file it writes, so none is excluded.
         """
         return {f.name: list(v) if isinstance(v := getattr(self, f.name), tuple) else v for f in fields(self)}
+
+
+def _held_cut(router: Mapping[str, Any], key: str) -> tuple[float | None, str | None]:
+    """(value, problem) of a band cut the profile holds. A sentinel or an absent key is not held; a number in (0, 1] is the
+    bound; anything else cannot be read, and the caller refuses the cut that needs the bound instead of guessing one."""
+    raw = router.get(key)
+    if raw is None or isinstance(raw, Sentinel):
+        return None, None
+    if isinstance(raw, bool) or not isinstance(raw, int | float) or not 0 < raw <= 1:
+        return None, f"router.{key} is held as {raw!r}, which is not a number in (0, 1]"
+    return float(raw), None
 
 
 def _plain_name(block: Mapping[str, Any], path: str, key: str) -> str:

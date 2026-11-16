@@ -289,6 +289,7 @@ def fit_router(
         results = fit_router_folds(s, pairs, info, cv)
     else:
         results = _fit_router_split(s, pairs, info)
+    results = keep_bands_ordered(s, results)
     if replicated is None:
         return results
     note = (
@@ -475,10 +476,17 @@ def absent_cuts(
             f"no observed dev cut of the own population reaches router.precision_target {s.precision_target}: "
             "absent_p_max has no present edge to stay below"
         )
+    if s.held_present_problem is not None:
+        return f"{s.held_present_problem}: absent_p_max has no present bound to stay below"
+    # three bounds, the tightest wins: the derived own-population cut, the present cut adopted in this run, and the present
+    # cut the profile already holds from an earlier fit (the merge keeps it when this run does not adopt a new one)
+    caps = [(own_cut, "own-population dev present cut")]
     adopted = present.values.get("router.present_p_min")
-    limit, source = own_cut, "own-population dev present cut"
-    if adopted is not None and adopted < own_cut:
-        limit, source = adopted, "adopted router.present_p_min"
+    if adopted is not None:
+        caps.append((adopted, "adopted router.present_p_min"))
+    if s.held_present_p_min is not None:
+        caps.append((s.held_present_p_min, "router.present_p_min held by the profile"))
+    limit, source = min(caps)
     p_cut = recall_cut(
         dev, test, below=True, s=s, limit=limit
     )  # strictly below the limit: no overlap (S6 load rule)
@@ -533,6 +541,40 @@ def _absent(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray, present: 
     if first.adopted and not c_cut.confirmed:
         return not_run(NAMES[2], f"absent_proto_cos_max {c_cut.value:.6g} is not confirmed on test")
     return first
+
+
+def keep_bands_ordered(s: CalSettings, results: list[FitResult]) -> list[FitResult]:
+    """The one pair of band keys the profile orders (`router_bands`, `profile/rules.py:518`): `absent_p_max` below
+    `present_p_min`. The merged profile holds a key this run does not adopt (an earlier fit's value), so a value adopted
+    here must sit on the right side of the held one, or the reload refuses the overlay and restores it. The absent cut is
+    already capped by the held present cut; this final check covers the other direction (a new present cut at or below a held
+    absent cut) and the folds scope, where the confirmed statuses are known only at the end. The side that breaks the order
+    becomes `not_run` with the reason; nothing is moved or loosened. It errs toward not adopting: a held key that the merge
+    would release anyway (same scenarios, not adopted) still counts, and the next run is free of it."""
+    by_name = {r.name: r for r in results}
+    present, absent = by_name.get(NAMES[1]), by_name.get(NAMES[2])
+    if present is None or absent is None:
+        return results
+    new_present = present.values.get("router.present_p_min") if present.adopted else None
+    new_absent = absent.values.get("router.absent_p_max") if absent.adopted else None
+    refused: dict[str, str] = {}
+    if new_present is not None and new_absent is None:
+        if s.held_absent_problem is not None:
+            refused[NAMES[1]] = f"{s.held_absent_problem}: present_p_min cannot be kept above it"
+        elif s.held_absent_p_max is not None and s.held_absent_p_max >= new_present:
+            refused[NAMES[1]] = (
+                f"present_p_min {new_present:.6g} is not above router.absent_p_max {s.held_absent_p_max:.6g} that the "
+                "profile holds from an earlier fit and this run does not replace (router_bands)"
+            )
+    if new_absent is not None and new_present is None:
+        if s.held_present_problem is not None:
+            refused[NAMES[2]] = f"{s.held_present_problem}: absent_p_max cannot be kept below it"
+        elif s.held_present_p_min is not None and new_absent >= s.held_present_p_min:
+            refused[NAMES[2]] = (
+                f"absent_p_max {new_absent:.6g} is not below router.present_p_min {s.held_present_p_min:.6g} that the "
+                "profile holds from an earlier fit and this run does not replace (router_bands)"
+            )
+    return [not_run(r.name, refused[r.name]) if r.name in refused else r for r in results]
 
 
 def _candidate(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray) -> FitResult:
