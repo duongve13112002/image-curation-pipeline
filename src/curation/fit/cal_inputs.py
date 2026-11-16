@@ -343,11 +343,12 @@ def load_cal_inputs(
                     calls = _vlm_calls(other, entry_id)
                 finally:
                     other.close(run_id)
-            got, run_counts[entry_id] = vlm_rows(calls, truth, keywords_of, data.roles, s.vlm_kind_groups)
-            per_run.append((entry_id, got))
+            run_rows, run_counts[entry_id] = vlm_rows(
+                calls, truth, keywords_of, data.roles, s.vlm_kind_groups
+            )
+            per_run.append((entry_id, run_rows))
         data.vlm, merged = merge_runs(per_run)
-        counts = {**merged, "per_run_rows": run_counts}
-        info["calibration"]["vlm_rows"] = counts
+        info["calibration"]["vlm_rows"] = {**merged, "per_run_rows": run_counts}
         info["calibration"]["vlm_roles"] = {
             n: {
                 "prompt_id": r.prompt_id,

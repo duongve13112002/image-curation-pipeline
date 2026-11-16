@@ -799,18 +799,21 @@ def test_every_scale_bound_key_goes_when_its_artifact_is_replaced_and_stays_othe
 
 def test_the_owned_key_is_scale_bound_and_the_table_names_only_pointer_keys() -> None:
     assert set(OWNED_KEYS) <= set(SCALE_BOUND) and SCALE_BOUND[GOLD_KEY] == POINTER_KEY
-    assert set(
-        SCALE_BOUND
-    ) == {  # the sweep of fix round 2: every cut on the probability scale of a fitted artifact
-        "router.present_p_min",
-        "router.keyword_present_p_min",
-        "router.absent_p_max",
-        "router.candidate_p_min",
-        "router.candidate_strong_p_min",
-        "decision.vlm_present_p_min",
-        "decision.vlm_absent_p_max",
-        "vlm.keyword_verification.p_min",
-    }
+    assert (
+        set(SCALE_BOUND)
+        == {  # the sweep of fix round 2: every cut on the probability scale of a fitted artifact
+            "router.present_p_min",
+            "router.keyword_present_p_min",
+            "router.absent_p_max",
+            "router.candidate_p_min",
+            "router.candidate_strong_p_min",
+            "decision.vlm_present_p_min",
+            "decision.vlm_absent_p_max",
+            "decision.vlm_candidate_present_p_min",  # T-VLMKINDS: the candidate kind's cuts are on the same file's scale
+            "decision.vlm_candidate_absent_p_max",
+            "vlm.keyword_verification.p_min",
+        }
+    )
     assert set(SCALE_BOUND.values()) == {POINTER_KEY, "vlm.stage.calibration_artifact"}
 
 
