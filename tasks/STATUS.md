@@ -34,7 +34,17 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     - candidate cuts with the review sentinel;
     - a fit over a configured list of collection runs.
   The paid ceiling is 310 requests (total 2160 of 3000), smoke first.
-  - **T-CANDEXT:** in fix round 2 of 3. Opus RR1 P2: a combined cut must be released when a gold refit replaces the calibrator. **Decision 263:** the VOC run is deferred, not dropped. The fit-4 gold strong cut is `unconfirmed` (test 214/379), so `combine` returns `not_run` now (Opus re-review item 4). The code merges, T-RETAGVLM (decision 258, on the T-VLMKINDS candidate cuts) goes first, and the VOC run still happens before the final configuration, with its evidence recorded.
+  - **T-CANDEXT merged (6446f0f):** after two fix rounds, Opus re-review 2 PASS (Gemini PASS earlier). What landed:
+    - the VOC importer with a label sidecar;
+    - the frozen-head external fit;
+    - `combine` as the only writer of `router.candidate_strong_p_min`;
+    - release of 8 scale-bound cuts when their calibrator's SHA-256 changes;
+    - one adopter per key per run.
+
+    P3 follow-ups:
+    - RR2-1: a run fitting both heads releases the other head's cuts too. It errs toward release only.
+    - RR2-2: no test checks that a re-adopted key is absent from the printed `released` list.
+    - RR3: the importer's greedy subset search can still refuse a reachable subset. **Decision 263:** the VOC run is deferred, not dropped. The fit-4 gold strong cut is `unconfirmed` (test 214/379), so `combine` returns `not_run` now (Opus re-review item 4). The code merges, T-RETAGVLM (decision 258, on the T-VLMKINDS candidate cuts) goes first, and the VOC run still happens before the final configuration, with its evidence recorded.
   - **Decisions 259-262 (user, "suggest ok"):** a Haiku ceiling of 3000 while away; keyword negatives through a code task; the VOC run allowed after merge; T-RETAGVLM through the normal cycle.
   - **T-CANDEXT building** (worktree `tcandext`). PM decisions pending user review (Step 0 answers):
     - The VOC cut is only reported while the gold cut is a sentinel.
