@@ -12,8 +12,8 @@ report and the overlay that cite it.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from curation.router.artifact import body_sha256, canonical
@@ -47,10 +47,16 @@ class _Shape:
     artifact: str
 
 
+CALIBRATOR_ARTIFACTS = "calibrator_artifacts"  # protocol-bound: the record's `info` field: {artifact name: sha256 it was written with}
+
+
 @dataclass
 class Written:
     names: list[str]
     _undo: list[Callable[[], None]]
+    sha256: dict[str, str] = field(
+        default_factory=dict
+    )  # artifact name -> the hash of the file written (T-CANDEXT F6)
 
     def undo(self) -> None:
         for step in reversed(self._undo):
@@ -112,10 +118,33 @@ def write_artifacts(
                 else:
                     raise FitError(f"artifact {name!r} has the unknown schema {final['schema']!r}")
                 written.names.append(name)
+                written.sha256[name] = final["sha256"]
     except BaseException:
         written.undo()
         raise
     return written
+
+
+def planned_artifact_hashes(
+    results: Sequence[FitResult], run_id: str, evidence_report: str
+) -> dict[str, str]:
+    """{artifact name: the SHA-256 `write_artifacts` will give it} for every adopted result, known before anything is written
+    so the overlay merge can tell a replaced calibrator (T-CANDEXT fix round 2, RR1). The hash covers the run identity, so a
+    refit under another run id always differs; the same run id over the same fit gives the same hash."""
+    return {
+        name: str(finalize(dict(doc), run_id, evidence_report)["sha256"])
+        for r in results
+        if r.adopted
+        for name, doc in r.artifacts.items()
+    }
+
+
+def info_with_hashes(info: Mapping[str, Any], written: Written | None) -> Mapping[str, Any]:
+    """The record's `info` plus the hash of every artifact this run wrote, so `combine` can tell a gold run id reused after a
+    refit (T-CANDEXT F6); the info is returned as it is when nothing was written."""
+    if written is None or not written.sha256:
+        return info
+    return {**info, CALIBRATOR_ARTIFACTS: dict(written.sha256)}
 
 
 def collect_document(keys: Sequence[tuple[Any, ...]]) -> dict[str, Any]:

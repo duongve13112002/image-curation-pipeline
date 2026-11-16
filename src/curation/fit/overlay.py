@@ -27,8 +27,10 @@ import yaml
 from curation.profile import ProfileError, load_profile, thaw
 from curation.profile.rules import FIT_RECORD, FIT_RECORD_MAX_BYTES
 
+from .artifacts import CALIBRATOR_ARTIFACTS
 from .errors import FitError
 from .operating import ineligible_reason
+from .owned import OWNED_KEYS, SCALE_BOUND
 from .result import FitResult
 
 MARKER = "# --- below this line: written by `python -m curation.fit` ---"  # protocol-bound: splits the file
@@ -69,6 +71,8 @@ class Previous:
     source: Mapping[str, str] = field(default_factory=dict)
     owner: Mapping[str, str | None] = field(default_factory=dict)
     scope: Mapping[str, frozenset[str] | None] = field(default_factory=dict)
+    # evidence report -> {artifact name: SHA-256} that its record says it wrote or froze (`info.calibrator_artifacts`)
+    hashes: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -116,8 +120,10 @@ def _bindings(block: Any, name: str) -> dict[str, str]:
     return out
 
 
-def _record_facts(project_root: Path, rel: str) -> tuple[frozenset[str] | None, dict[str, str]]:
-    """(scenario ids, {dotted key: experiment name}) of the fit record beside an evidence report."""
+def _record_facts(
+    project_root: Path, rel: str
+) -> tuple[frozenset[str] | None, dict[str, str], dict[str, str]]:
+    """(scenario ids, {dotted key: experiment name}, {artifact name: SHA-256}) of the fit record beside an evidence report."""
     root = project_root.resolve()
     target = (root / rel).resolve()
     try:
@@ -136,6 +142,10 @@ def _record_facts(project_root: Path, rel: str) -> tuple[frozenset[str] | None, 
         ) from exc
     scenarios = (record.get("info") or {}).get("scenarios") if isinstance(record, dict) else None
     scope = frozenset(str(s) for s in scenarios) if isinstance(scenarios, dict) else None
+    cited = (record.get("info") or {}).get(CALIBRATOR_ARTIFACTS) if isinstance(record, dict) else None
+    hashes = (
+        {str(n): str(h) for n, h in cited.items() if isinstance(h, str)} if isinstance(cited, dict) else {}
+    )
     owner: dict[str, str] = {}
     for item in (record.get("results") or []) if isinstance(record, dict) else []:
         if (
@@ -144,7 +154,7 @@ def _record_facts(project_root: Path, rel: str) -> tuple[frozenset[str] | None, 
             and isinstance(item.get("values"), dict)
         ):
             owner.update({key: item["name"] for key in item["values"]})
-    return scope, owner
+    return scope, owner, hashes
 
 
 def read_previous(path: Path, project_root: Path) -> Previous:
@@ -175,10 +185,36 @@ def read_previous(path: Path, project_root: Path) -> Previous:
         )
     owner: dict[str, str | None] = {}
     scope: dict[str, frozenset[str] | None] = {}
+    hashes: dict[str, Mapping[str, str]] = {}
     for rel in sorted(set(source.values())):
-        scope[rel], by_key = _record_facts(project_root, rel)
+        scope[rel], by_key, hashes[rel] = _record_facts(project_root, rel)
         owner.update({k: by_key.get(k) for k, r in source.items() if r == rel})
-    return Previous(values, source, owner, scope)
+    return Previous(values, source, owner, scope, hashes)
+
+
+def _replaced_scale(
+    key: str, previous: Previous, adopted: Mapping[str, Any], calibrators: Mapping[str, str]
+) -> str | None:
+    """Why the old value of a scale-bound `key` stands on a scale this run replaces, or None. The artifact is named by the
+    key it is on the scale of (this run's value first, else the held one) and by the hashes its record cites; the run
+    replaces it when it writes that name with another SHA-256. A record that names no hash for it cannot show the cut still
+    fits, so the cut is released (R-001: the sentinel sends the item to review)."""
+    pointer = SCALE_BOUND[key]
+    cited = previous.hashes.get(previous.source[key], {})
+    named = adopted.get(pointer, previous.values.get(pointer))
+    for name in sorted({n for n in (named, *cited) if isinstance(n, str)}):
+        if name in calibrators and cited.get(name) != calibrators[name]:
+            was = cited.get(name)
+            return (
+                f"this run writes {name!r} with {calibrators[name]}, "
+                + (
+                    f"not the {was} the cut was fitted against"
+                    if was
+                    else "and its record names no hash the cut was fitted against"
+                )
+                + ": a cut on one probability scale never stands on another (R-004)"
+            )
+    return None
 
 
 def merge(
@@ -187,14 +223,19 @@ def merge(
     evidence: Sequence[str],
     scenarios: Sequence[str] | None,
     operating: Mapping[str, str] | None = None,
+    calibrators: Mapping[str, str] | None = None,
 ) -> Merged:
     """Pure. This run's adopted values replace the old ones key by key (the pointer moves with the value). An old key
     this run did not adopt is released only when the experiment that adopted it ran again on the same scenarios and
     did not adopt it (its sentinel then stays, as the report says); every other old key keeps value and pointer. A kept
     key bound to the evidence report this run rewrites cannot keep it, so that refuses the run. `operating` ({key: what
     the profile records}, T-CANDKEYS) lists keys that hold a value the user chose: an old fitted value for one is always
-    released, whatever ran, because the overlay sits over its parent and would shadow the user's value."""
+    released, whatever ran, because the overlay sits over its parent and would shadow the user's value. `calibrators`
+    ({artifact name: SHA-256} this run writes, `artifacts.planned_artifact_hashes`) releases an old cut on the scale of an
+    artifact (`owned.SCALE_BOUND`) that this run replaces, so a cut never outlives the head it was fitted on (RR1). Two
+    results adopting one key in one run are refused: which one wins would depend on their order (RR2)."""
     held = operating or {}
+    fresh = calibrators or {}
     for key in held:
         reason = ineligible_reason(key)
         if reason is not None:
@@ -203,8 +244,20 @@ def merge(
         raise FitError("one run writes one evidence report")
     rel = evidence[0] if evidence else None
     adopted: dict[str, Any] = {}
+    adopter: dict[str, str] = {}
     for r in results:
         if r.adopted:
+            for key in r.values:
+                if key in OWNED_KEYS and r.name != OWNED_KEYS[key]:
+                    raise FitError(
+                        f"overlay merge: {key} is adopted only by `{OWNED_KEYS[key]}` (decisions 253 and 256), not by `{r.name}`"
+                    )
+                if key in adopter:
+                    raise FitError(
+                        f"overlay merge: {key} is adopted by both `{adopter[key]}` and `{r.name}` in one run; "
+                        "one key has one adopting result"
+                    )
+                adopter[key] = r.name
             adopted.update(r.values)
     if adopted and rel is None:
         raise FitError("adopted values need the evidence report they come from")
@@ -222,7 +275,14 @@ def merge(
             continue
         old = previous.source[key]
         owner = previous.owner.get(key)
-        if owner is not None and owner in ran and here is not None and previous.scope.get(old) == here:
+        if key in OWNED_KEYS and owner != OWNED_KEYS[key]:
+            released[key] = (
+                f"only `{OWNED_KEYS[key]}` adopts it (decisions 253 and 256); the held value was adopted by "
+                f"{owner or 'an unknown experiment'}, so a stale gold-only value never stands"
+            )
+        elif key in SCALE_BOUND and (why := _replaced_scale(key, previous, adopted, fresh)) is not None:
+            released[key] = why
+        elif owner is not None and owner in ran and here is not None and previous.scope.get(old) == here:
             released[key] = f"{owner} ran again on the same scenarios and did not adopt it"
         elif old == rel:
             stranded.append(key)
@@ -318,6 +378,7 @@ def _plan(
     scenarios: Sequence[str] | None,
     previous: Previous | None,
     operating: Mapping[str, str] | None = None,
+    calibrators: Mapping[str, str] | None = None,
 ) -> tuple[bytes, str, Merged]:
     """(old bytes, new text, merge) of a rewrite; refuses a hand-written header that sets a generated key. Pure:
     nothing is written."""
@@ -330,6 +391,7 @@ def _plan(
         evidence,
         scenarios,
         operating,
+        calibrators,
     )
     body = generated_block(merged)
     header = yaml.safe_load(head) or {}
@@ -344,13 +406,14 @@ def check_overlay(
     evidence: Sequence[str],
     scenarios: Sequence[str] | None = None,
     operating: Mapping[str, str] | None = None,
+    calibrators: Mapping[str, str] | None = None,
 ) -> tuple[Previous, Merged]:
     """Refuse a rewrite that `write_overlay` would refuse before it looks at the profile, so the caller can do it
     before it touches the evidence record the overlay will cite (T-FUP-C, review N2). Returns the region as it stands
     and the merge: the caller hands the region back to `write_overlay`, because the record it was read against is
     rewritten in between, and prints the merge's `released` keys."""
     previous = read_previous(path, project_root)
-    _, new, merged = _plan(path, project_root, results, evidence, scenarios, previous, operating)
+    _, new, merged = _plan(path, project_root, results, evidence, scenarios, previous, operating, calibrators)
     if not merged.adopted:
         # T-REFITFIX: nothing is adopted, so the block cites only records that exist already: load the plan now and refuse
         # a loader problem before the report and the artifacts are written. With an adopted value the block cites the new
@@ -391,10 +454,13 @@ def write_overlay(
     scenarios: Sequence[str] | None = None,
     previous: Previous | None = None,
     operating: Mapping[str, str] | None = None,
+    calibrators: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Merge this run into the generated region of `path`; returns {dotted key: value} this run adopted. A caller that
     wants the released keys takes them from `check_overlay`, which it runs first."""
-    old, new, merged = _plan(path, project_root, results, evidence, scenarios, previous, operating)
+    old, new, merged = _plan(
+        path, project_root, results, evidence, scenarios, previous, operating, calibrators
+    )
     tmp = path.with_name(path.name + ".part")
     tmp.write_bytes(new.encode("utf-8"))
     os.replace(tmp, path)

@@ -49,6 +49,7 @@ from .calibration import (
     reliability,
 )
 from .cv_settings import REPLICATED_ONCE, CvSettings
+from .owned import release_to_owner
 from .pairs import (
     CONCEPT_HEAD,
     CONCEPT_OWN_ROLES,
@@ -304,6 +305,8 @@ def fit_router(
     else:
         results = _fit_router_split(s, pairs, info)
     results = keep_bands_ordered(s, results)
+    # decisions 253 and 256: `combine` alone adopts candidate_strong_p_min; the gold cut stays in the record as evidence
+    results = release_to_owner(results)
     if replicated is None:
         return results
     note = (

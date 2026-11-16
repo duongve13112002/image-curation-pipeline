@@ -38,6 +38,11 @@ def main(argv: list[str] | None = None) -> int:
         from .collect import main as collect_main
 
         return collect_main(args_in[1:])
+    if args_in and args_in[0] in (
+        "external",
+        "combine",
+    ):  # T-CANDEXT: the external fit and decision 256's combination
+        return _external_main(args_in[0], args_in[1:])
     parser = argparse.ArgumentParser(prog="python -m curation.fit", description=__doc__)
     parser.add_argument(
         "--profile", required=True, type=Path, help="profile of the score run (extends allowed)"
@@ -138,6 +143,66 @@ def main(argv: list[str] | None = None) -> int:
     print(f"overlay {overlay}: {len(report.overlay_values)} value(s) written")
     for key, why in sorted(report.overlay_released.items()):
         print(f"overlay: released {key}: {why}")
+    return 0
+
+
+def _external_main(command: str, argv: list[str]) -> int:
+    """`external --profile P --project-root R --run-id ID --scenario SID [...]`: the frozen-head fit of the candidate-strong
+    cut on the external scenarios (writes evidence only). `combine --profile P --project-root R --run-id ID --overlay O
+    --gold-run G --external-run E`: decision 256, the stricter of the two fitted cuts, written through the overlay writer."""
+    parser = argparse.ArgumentParser(prog=f"python -m curation.fit {command}")
+    parser.add_argument("--profile", required=True, type=Path)
+    parser.add_argument("--project-root", required=True, type=Path)
+    parser.add_argument("--run-id", required=True, help="one path component naming this run")
+    if command == "external":
+        parser.add_argument("--scenario", required=True, action="append", dest="scenarios")
+    else:
+        parser.add_argument(
+            "--overlay", required=True, type=Path, help="the dev-fitted profile file to update"
+        )
+        parser.add_argument(
+            "--gold-run", required=True, help="run id of the gold router fit that fitted the cut"
+        )
+        parser.add_argument("--external-run", required=True, help="run id of the external fit")
+    args = parser.parse_args(argv)
+    root = args.project_root.resolve()
+    try:
+        config = load_profile(args.profile, project_root=root, mode="fit")
+        _smoke(config, f"profile {args.profile}")
+        settings = FitSettings.from_config(config)
+        if command == "combine":
+            from .combine import run_combine
+
+            overlay = args.overlay if args.overlay.is_absolute() else root / args.overlay
+            _smoke(load_profile(overlay, project_root=root), f"overlay {args.overlay}")
+            result, record, _ = run_combine(
+                config,
+                settings,
+                project_root=root,
+                run_id=args.run_id,
+                overlay=overlay,
+                gold_run=args.gold_run,
+                external_run=args.external_run,
+            )
+            print(f"{result.name}: {result.status}: {result.reason}")
+            print(f"record: {record}")
+            return 0
+        from .external_run import run_external
+
+        store = Storage.open(StorageSettings.from_config(config), root, args.run_id)
+        try:
+            report = run_external(
+                store, config, settings, list(args.scenarios), project_root=root, run_id=args.run_id
+            )
+        finally:
+            store.close(args.run_id)
+    except (ProfileError, FitError, GroundTruthError, StorageError, OSError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    print(f"{report.result.name}: {report.result.status}: {report.result.reason}")
+    if report.resumed:
+        print("resumed from a committed shard")
+    print(f"report: {report.report_files[0]}")
     return 0
 
 

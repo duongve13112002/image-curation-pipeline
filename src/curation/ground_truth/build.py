@@ -18,7 +18,7 @@ import json
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import wait
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -33,6 +33,7 @@ from curation.storage.state import ShardState, state_key
 from .config import BASELINE, GroundTruthSettings, ScenarioSettings
 from .errors import BuildError, GoldChangedError, GroundTruthConfigError
 from .gold import GoldSet, listing_signature, read_verified, scan_gold
+from .gold_labels import ImageLabels, check_against_gold, merge_tags, read_gold_labels
 from .pins import read_pins
 from .plan import GOLD_SOURCE_ID, KEEP, TASK_CONCEPT, Ctx, Plan
 from .rng import Stream, derive_seed, digest_hex
@@ -267,9 +268,15 @@ def _class_report(rows: list[dict[str, Any]], min_items: int | str) -> dict[str,
 
 
 def _label_rows(
-    settings: GroundTruthSettings, scenario_id: str, seed: int, plan: Plan, realised: list[tuple[str, int]]
+    settings: GroundTruthSettings,
+    scenario_id: str,
+    seed: int,
+    plan: Plan,
+    realised: list[tuple[str, int]],
+    extra: Mapping[str, ImageLabels] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Answer-key rows and the file list. `dup_group` comes from the final bytes of the images of this crawl."""
+    """Answer-key rows and the file list. `dup_group` comes from the final bytes of the images of this crawl. `extra` is the
+    gold-label sidecar (T-CANDEXT): its present tags join `known_present_tags`, its unknown tags `unknown_tags`."""
     by_sha: Counter[str] = Counter(
         sha for e, (sha, _) in zip(plan.entries, realised, strict=True) if e.role == "image"
     )
@@ -291,6 +298,9 @@ def _label_rows(
             continue
         dup = f"dg-{sha[:16]}" if entry.role == "image" and by_sha[sha] > 1 else None
         outcome = None if dup and row.expected_outcome == KEEP else row.expected_outcome
+        known, unknown = merge_tags(
+            row.known, row.unknown, extra.get(row.source_rel) if extra is not None else None
+        )
         labels.append(
             {
                 "occurrence_id": {"source_id": scenario_id, "relative_path": entry.dest},
@@ -299,8 +309,8 @@ def _label_rows(
                 "expected_outcome": outcome,
                 "forbidden_outcomes": list(row.forbidden),
                 "expected_tags": list(row.expected),
-                "known_present_tags": list(row.known),
-                "unknown_tags": list(row.unknown),
+                "known_present_tags": list(known),
+                "unknown_tags": list(unknown),
                 "label_certainty": row.certainty,
                 "source_occurrence_id": {"source_id": GOLD_SOURCE_ID, "relative_path": row.source_rel},
                 "dup_group": dup,
@@ -364,7 +374,7 @@ def build_instance(
     gold = ctx.gold
     scenario_id = scenario_id_for(settings, kind, index, gold.fingerprint)
     shard = shard_id_for(scenario_id)
-    stage_hash = settings.stage_hash(kind, ctx.split.pin_digest)
+    stage_hash = settings.stage_hash(kind, ctx.split.pin_digest, ctx.labels_digest)
     verdict = store.resume_check(STAGE, shard, stage_hash, gold.fingerprint)
     if verdict.done and verdict.state is not None and crawl_intact(store, verdict.state):
         row = read_rows(store, verdict.state, SCENARIOS_FILE)[0]
@@ -386,7 +396,7 @@ def build_instance(
             raise GoldChangedError(
                 "the gold folders changed while the build was running; nothing is committed"
             )
-        labels, files = _label_rows(settings, scenario_id, seed, plan, realised)
+        labels, files = _label_rows(settings, scenario_id, seed, plan, realised, ctx.labels)
         defect_rows = _defect_rows(scenario_id, seed, plan)
         report = {
             "kind": kind,
@@ -458,7 +468,16 @@ def build_context(settings: GroundTruthSettings, gold: GoldSet, project_root: Pa
         )
     except PinError as exc:
         raise GroundTruthConfigError(f"ground_truth.split.pinned ({settings.split_pinned}): {exc}") from exc
-    return Ctx(settings, gold, replace(split, pin_digest=digest))
+    labels: dict[str, ImageLabels] = {}
+    labels_digest: str | None = None
+    if (
+        settings.gold_labels_file is not None
+    ):  # T-CANDEXT: the per-image sidecar of extra present and unknown tags
+        if project_root is None:
+            raise GroundTruthConfigError("ground_truth.gold_labels.file is set but no project root was given")
+        labels, labels_digest = read_gold_labels(project_root, settings.gold_labels_file)
+        check_against_gold(labels, gold, f"ground_truth.gold_labels.file ({settings.gold_labels_file})")
+    return Ctx(settings, gold, replace(split, pin_digest=digest), labels, labels_digest)
 
 
 def build_all(

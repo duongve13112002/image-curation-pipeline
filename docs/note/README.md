@@ -184,3 +184,4 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N182 | [Kwentar blur dataset: Drive zip, 350 triplets, per-file hashes](N182-kwentar-blur-dataset-download.md) | documented (README), experiment (hashes, counts, decode) | blur fit (decisions 162, 222) |
 | N183 | [Pillow 13.0.0 blur, convolution kernel (3x3 or 5x5 only) and text overlay API](N183-pillow-blur-and-text-overlay-api.md) | source-verified (installed signatures) | `defect_positives` ops (decision 221) |
 | N186 | [Windows error mode (SetErrorMode) and child inheritance](N186-windows-error-mode.md) | documented, source-verified, experiment | `test_slot.py` child error mode (T-SEMODE) |
+| N187 | [PASCAL VOC devkit layout and label codes](N187-voc-devkit-format.md) | documented (planner reading, not re-verified by the build), assumption | `import-voc` and the external validation (T-CANDEXT) |

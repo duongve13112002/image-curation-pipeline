@@ -389,6 +389,7 @@ def test_every_experiment_declares_a_fit_rule_revision_and_an_unknown_one_is_ref
         "dedup",
         *(f"soft.{n}" for n in ("blur", "compression", "watermark", "nsfw")),
         "router",  # T-022b
+        "external",  # T-CANDEXT
         "vlm",
     }
     store = fit_open_store(project)
