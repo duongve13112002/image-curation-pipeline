@@ -51,10 +51,6 @@ fit:
     ece_max: 0.05
 
 # --- below this line: written by `python -m curation.fit` ---
-concepts:
-  health:
-    coherence_rank_fraction: 0.4878048780487805
-    min_coherence: 1.0
 dedup:
   max_cluster_size: 11
   medoid_cosine_min: 0.783653199672699
@@ -77,12 +73,10 @@ filters:
 fitted:
   evidence:
   - evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
-  - evidence/fit/routerv1-fit-3/fit_evidence.md
+  - evidence/fit/routerv1-fit-4/fit_evidence.md
   - evidence/fit/t022b-A-fit-1/fit_evidence.md
   - evidence/fit/t022b-clrun-fit-1/fit_evidence.md
   keys:
-  - concepts.health.coherence_rank_fraction
-  - concepts.health.min_coherence
   - dedup.max_cluster_size
   - dedup.medoid_cosine_min
   - dedup.near_dup.phash_hamming_max
@@ -93,19 +87,19 @@ fitted:
   - filters.nsfw.level_map
   - router.calibrator.artifact
   - router.calibrator.kind
+  - router.candidate_p_min
   origin: dev
   records:
   - evidence: evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
     keys:
-    - concepts.health.coherence_rank_fraction
-    - concepts.health.min_coherence
     - filters.aspect.flag_above
     - filters.file_bytes.flag_below
     - filters.min_side.flag_below
-  - evidence: evidence/fit/routerv1-fit-3/fit_evidence.md
+  - evidence: evidence/fit/routerv1-fit-4/fit_evidence.md
     keys:
     - router.calibrator.artifact
     - router.calibrator.kind
+    - router.candidate_p_min
   - evidence: evidence/fit/t022b-A-fit-1/fit_evidence.md
     keys:
     - filters.nsfw.level_map
@@ -119,3 +113,4 @@ router:
   calibrator:
     artifact: router_calibrator.json
     kind: logistic
+  candidate_p_min: 0.008943302036629075
