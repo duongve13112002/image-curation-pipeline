@@ -53,7 +53,7 @@ def _decode(project: Path, tree: dict[str, bytes]) -> None:
     write_tree(project / "in", tree)
     values = profile_values(project, project / "in")
     values = override(values, "input.folder_mode.concept_text_file.names", ["infor.txt", "info.txt"])
-    sources = [{"id": "main", "root": "in", "mode": "folder", "concept_csv": None}]
+    sources = [{"id": "main", "root": "in", "mode": "folder", "concept_csv": None, "info_root": None}]
     values = override(values, "input.sources", sources)
     store = open_store(project)
     try:
@@ -70,7 +70,7 @@ def _discover(project: Path, settings: ConceptsSettings) -> tuple[Any, list[dict
         for r in images:
             if r["status"] != "non_image":
                 counts[r["folder"]] = counts.get(r["folder"], 0) + 1
-        refs = reference_files(store, settings, "main")
+        refs = reference_files(store, settings, SOURCE)
         return discover(store.input_view("in"), SOURCE, settings.rules, counts, refs), images
     finally:
         store.close()
@@ -203,9 +203,9 @@ def test_disabled_references_read_nothing_and_a_missing_index_is_refused(
     off = _settings(**{"input.folder_mode.reference_folder.enabled": False})
     store = open_store(project)
     try:
-        assert reference_files(store, off, "main") == ()
+        assert reference_files(store, off, SOURCE) == ()
         with pytest.raises(ConceptsInputError, match="run the decode pass first"):
-            reference_files(store, _settings(), "main")
+            reference_files(store, _settings(), SOURCE)
     finally:
         store.close()
 

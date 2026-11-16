@@ -1321,6 +1321,38 @@ def _paths(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "info_root_disjoint",
+    "input.sources[].info_root is null on a free_style source and never overlaps any source's root, another "
+    "info_root or storage.data_root",
+)
+def _info_root(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    sources = g(v, "input.sources")
+    data_root = g(v, "storage.data_root")
+    if not isinstance(sources, list):
+        return
+    for n, item in enumerate(sources):
+        info = item.get("info_root") if isinstance(item, dict) else None
+        if not isinstance(info, str) or not info:
+            continue
+        path = f"input.sources[{n}].info_root"
+        if item.get("mode") != "folder":
+            _err(
+                ctx,
+                "cross",
+                path,
+                "is set on a free_style source: an info tree mirrors concept folders; set null",
+            )
+            continue
+    labelled = [
+        (f"input.sources[{n}]", item.get("root"), item.get("info_root"))
+        for n, item in enumerate(sources)
+        if isinstance(item, dict)
+    ]
+    for label, message in P.info_root_conflicts(root, labelled, data_root):
+        _err(ctx, "cross", f"{label}.info_root", message)
+
+
+@rule(
     "adopt_stale_config_stages",
     "runtime.adopt_stale_config lists each per-shard stage that can keep shards (decode, gpu_pass, concept_scores) once",
 )

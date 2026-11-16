@@ -15,9 +15,11 @@ import io
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
+from curation.decode.listing import ORIGIN_DATASET, ORIGIN_INFO_TREE
+from curation.decode.settings import DecodeConfigError, info_root_of
 from curation.ground_truth.config import FolderModeSettings
 from curation.ground_truth.errors import GroundTruthConfigError
 from curation.ground_truth.keywords import BOM, Compare, read_concept_text, split_keywords
@@ -39,6 +41,9 @@ class SourceInput:
     concept_csv: (
         str | None
     )  # None: no CSV; "auto": the folder-mode auto name; else a path relative to the root
+    info_root: str | None = (
+        None  # `input.sources[].info_root` (T-REFINFO B2): the info tree, None when not set
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +132,11 @@ class FolderRules:
                 raise ConceptsConfigError(
                     f"{where}.concept_csv must be 'auto', null or a path, got {csv_ref!r}"
                 )
-            sources.append(SourceInput(sid, root if isinstance(root, str) else "", mode, csv_ref))
+            try:
+                info_root = info_root_of(item, where, mode, root)
+            except DecodeConfigError as exc:
+                raise ConceptsConfigError(str(exc)) from None
+            sources.append(SourceInput(sid, root if isinstance(root, str) else "", mode, csv_ref, info_root))
         if len({s.id for s in sources}) != len(sources):
             raise ConceptsConfigError("input.sources ids must be unique")
         return cls(
@@ -184,10 +193,17 @@ class Concept:
 class ReferenceFile:
     """One file of a reference folder, from the `files` table of the source's reference shards (decode)."""
 
-    relative_path: str
+    relative_path: str  # relative to the root of its origin (the source root or the info tree)
     folder: str  # the reference folder itself (`<concept folder>/<reference name>`)
     status: str
     content_id: str | None
+    origin: str = ORIGIN_DATASET  # `dataset` or `info_tree` (T-REFINFO B2)
+
+
+class InfoView(InputView, Protocol):
+    """The info tree's read-only view: discovery also lists it to find its concept text files."""
+
+    def list_pages(self, prefix: str) -> Any: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +218,7 @@ class ConceptReferences:
     unusable: tuple[
         ReferenceFile, ...
     ]  # listed by S0 but not decodable stills (non_image, corrupt, animated, ...)
+    origin: str = ORIGIN_DATASET  # the one origin whose whole reference folder is used (never a merge)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +230,8 @@ class Discovery:
     files_digest: str
     references: tuple[ConceptReferences, ...] = ()  # concepts with a reference folder, in concept order
     reference_notes: tuple[str, ...] = ()  # reference folders without a concept (warned, ignored)
+    # the info tree's collisions and info-only folders (warned, ignored; never part of `files_digest`)
+    info_notes: tuple[str, ...] = ()
 
     def reference_report(self) -> dict[str, Any]:
         """The reference section of the run report (rewritten every run, never part of a committed shard, so a change
@@ -222,6 +241,7 @@ class Discovery:
             "references": [
                 {
                     "folder": r.folder,
+                    "origin": r.origin,
                     "n_images": len(r.images),
                     "n_used": r.used,
                     "n_unusable": len(r.unusable),
@@ -335,22 +355,125 @@ def content_digest(concepts: Sequence[Concept]) -> str:
     return "sha256:" + h.hexdigest()
 
 
+def _utf8(text: str) -> bytes:
+    return text.encode("utf-8", errors="surrogatepass")
+
+
+def _examples(items: Sequence[str]) -> str:
+    return ", ".join(repr(i or "<root>") for i in items[:EXAMPLES])
+
+
+EXAMPLES = 3  # protocol-bound: example folders a note names (display only; the count is exact)
+
+
+@dataclass(frozen=True, slots=True)
+class InfoMatch:
+    """How the info tree's folders map to the dataset's concept folders (T-REFINFO B2, decision 274)."""
+
+    by_concept: Mapping[str, str]  # dataset concept folder -> its one info-tree folder
+    ambiguous: tuple[
+        str, ...
+    ]  # normalised keys that name several folders (the info tree is ignored for them)
+    info_only: tuple[str, ...]  # info-tree folders that match no concept folder
+
+
+@dataclass(slots=True)
+class InfoFindings:
+    """What the info tree overrode or could not give, per source; `warning_lines` turns it into counted outcome lines
+    (never keyword problems, so no digest part)."""
+
+    text_collisions: list[str] = field(default_factory=list)  # concept folders whose two text files differ
+    reference_collisions: list[str] = field(
+        default_factory=list
+    )  # concept folders whose reference folders differ
+    unreadable: list[str] = field(
+        default_factory=list
+    )  # info-tree text files that cannot be decoded (their keys)
+
+    def warning_lines(self, match: InfoMatch | None) -> tuple[str, ...]:
+        ambiguous, info_only = ((), ()) if match is None else (match.ambiguous, match.info_only)
+        groups = (
+            (ambiguous, "info tree folder key(s) match several folders after csv_match normalisation; the info "
+            "tree is ignored for them"),
+            (info_only, "info tree folder(s) match no concept folder of the source and are ignored"),
+            (self.text_collisions, "concept text file(s) differ between the info tree and the dataset; the info "
+            "tree's wins"),
+            (self.reference_collisions, "reference folder(s) differ between the info tree and the dataset; the info "
+            "tree's wins as a whole (no merge)"),
+            (self.unreadable, "info tree text file(s) cannot be decoded and are skipped; the dataset's text file, "
+            "the CSV or the folder name is used instead"),
+        )  # fmt: skip
+        return tuple(f"warning: {len(i)} {what} (e.g. {_examples(i)})" for i, what in groups if i)
+
+
+def info_text_folders(view: InfoView, fm: FolderModeSettings) -> set[str]:
+    """The info-tree folders that hold a concept text file (any configured name), from one streamed listing."""
+    out: set[str] = set()
+    if not fm.text_enabled:
+        return out
+    for page in view.list_pages(""):
+        for info in page.items:
+            folder, _, name = info.key.rpartition("/")
+            if name in fm.text_names:
+                out.add(folder)
+    return out
+
+
+def match_info(rules: FolderRules, folders: Sequence[str], info_folders: set[str]) -> InfoMatch:
+    """Match every info-tree folder to a dataset concept folder by path, both compared after
+    `input.folder_mode.csv_match` normalisation and trim (no OS separator: keys use `/` on every backend). A key that
+    names two info folders, or two dataset folders, is a collision: warned, and none of them uses the info tree (the
+    dataset folder keeps its own files, R-001). An info folder that matches no concept folder is warned and ignored."""
+    info_by_key: dict[str, list[str]] = defaultdict(list)
+    for f in sorted(info_folders, key=_utf8):
+        info_by_key[_norm(rules.csv_match, f)].append(f)
+    data_by_key: dict[str, list[str]] = defaultdict(list)
+    for f in folders:
+        data_by_key[_norm(rules.csv_match, f)].append(f)
+    by_concept: dict[str, str] = {}
+    ambiguous: list[str] = []
+    for key in sorted(info_by_key, key=_utf8):
+        infos, datas = info_by_key[key], data_by_key.get(key, [])
+        if not datas:
+            continue
+        if len(infos) > 1 or len(datas) > 1:
+            ambiguous.append(key)
+            continue
+        by_concept[datas[0]] = infos[0]
+    only = sorted((f for k, v in info_by_key.items() if k not in data_by_key for f in v), key=_utf8)
+    return InfoMatch(by_concept, tuple(ambiguous), tuple(only))
+
+
 def attach_references(
-    rules: FolderRules, concepts: Sequence[Concept], rows: Sequence[ReferenceFile]
+    rules: FolderRules,
+    concepts: Sequence[Concept],
+    rows: Sequence[ReferenceFile],
+    match: InfoMatch | None = None,
+    findings: InfoFindings | None = None,
 ) -> tuple[tuple[ConceptReferences, ...], tuple[str, ...]]:
     """Group the reference shards' files by concept folder (the parent of their reference folder) in natural order.
-    A reference folder whose parent holds no image directly is not a concept: warned and ignored, never dropped
-    silently."""
+    Per concept, the whole reference folder of the info tree wins over the dataset's (no merge; `match` maps the info
+    folders; a differing pair is recorded in `findings.reference_collisions`). A dataset reference folder whose parent
+    holds no image directly is not a concept: warned and ignored, never dropped silently. Returns (references, notes)."""
     ref = rules.folder_mode.reference
     by_concept: dict[str, list[ReferenceFile]] = defaultdict(list)
+    by_info: dict[str, list[ReferenceFile]] = defaultdict(list)
     for row in rows:
-        by_concept[row.folder.rpartition("/")[0]].append(row)
+        (by_info if row.origin == ORIGIN_INFO_TREE else by_concept)[row.folder.rpartition("/")[0]].append(row)
+    info_of = {} if match is None else match.by_concept
     known = {c.folder for c in concepts}
     out: list[ConceptReferences] = []
     notes: list[str] = []
-    for folder in sorted(by_concept, key=lambda f: f.encode("utf-8", errors="surrogatepass")):
+    for folder in sorted(set(by_concept) | {c for c, i in info_of.items() if i in by_info}, key=_utf8):
+        origin, chosen = ORIGIN_DATASET, by_concept.get(folder, [])
+        info_rows = by_info.get(info_of.get(folder, ""), []) if folder in info_of else []
+        if info_rows:
+            if chosen and {f.content_id for f in chosen} != {f.content_id for f in info_rows}:
+                if findings is not None:
+                    findings.reference_collisions.append(folder)
+            origin, chosen = ORIGIN_INFO_TREE, info_rows
         files = sorted(
-            by_concept[folder],
+            chosen,
             key=lambda f: (
                 natural_key(f.folder.rpartition("/")[2]),
                 natural_key(f.relative_path.rpartition("/")[2]),
@@ -365,7 +488,7 @@ def attach_references(
             )
             continue
         used = len(images) if ref.max_images is None else min(ref.max_images, len(images))
-        out.append(ConceptReferences(folder, images, used, unusable))
+        out.append(ConceptReferences(folder, images, used, unusable, origin))
     return tuple(out), tuple(notes)
 
 
@@ -375,10 +498,13 @@ def discover(
     rules: FolderRules,
     folder_counts: Mapping[str, int],
     references: Sequence[ReferenceFile] = (),
+    info_view: InfoView | None = None,
 ) -> Discovery:
     """The concepts of one source from the folders S0 listed (`folder_counts`: relative folder -> image files), the
     concept files in the source and the files of its reference shards (`references`, empty when the reference folder
-    is disabled). Raises `ConceptsInputError` for a configured CSV that is missing or cannot be decoded."""
+    is disabled). With an info tree (`info_view`; decision 274) each concept takes the info tree's text file and
+    reference folder first, then the dataset folder's, then the CSV and the folder name. Raises `ConceptsInputError`
+    for a configured CSV that is missing or cannot be decoded."""
     fm = rules.folder_mode
     notes: list[str] = []
     root_name, note = root_folder_name(source.root, source.id)
@@ -418,6 +544,12 @@ def discover(
         key = _norm(rules.csv_match, csv_row.folder)
         by_path[key].append(csv_row)
         by_leaf[key].append(csv_row)
+    match: InfoMatch | None = None
+    if info_view is not None:
+        info_folders = info_text_folders(info_view, fm)
+        info_folders |= {r.folder.rpartition("/")[0] for r in references if r.origin == ORIGIN_INFO_TREE}
+        match = match_info(rules, folders, info_folders)
+    findings = InfoFindings()
     concepts: list[Concept] = []
     for folder in folders:
         problems: list[str] = []
@@ -427,7 +559,8 @@ def discover(
         description = ""
         for choice in fm.precedence:
             if choice == "text_file" and fm.text_enabled:
-                parsed = _read_text_file(view, folder, fm, problems)
+                info_folder = None if match is None else match.by_concept.get(folder)
+                parsed = _read_text_of(view, info_view, folder, info_folder, fm, problems, findings)
                 if parsed is not None and parsed[0]:
                     keywords, chosen, description = parsed[0], "text_file", parsed[1]
                     break
@@ -465,8 +598,15 @@ def discover(
                 folder_counts[folder],
             )
         )
-    refs, ref_notes = attach_references(rules, concepts, references)
-    return Discovery(tuple(concepts), tuple(notes), content_digest(concepts), refs, ref_notes)
+    refs, ref_notes = attach_references(rules, concepts, references, match, findings)
+    return Discovery(
+        tuple(concepts),
+        tuple(notes),
+        content_digest(concepts),
+        refs,
+        ref_notes,
+        findings.warning_lines(match),
+    )
 
 
 def _match_row(
@@ -497,23 +637,57 @@ def _match_row(
     return None
 
 
-def _read_text_file(
-    view: InputView, folder: str, fm: FolderModeSettings, problems: list[str]
-) -> tuple[tuple[str, ...], str] | None:
-    """The first present name of `concept_text_file.names` (precedence order); any other text file is ignored."""
+def _first_text(view: InputView, folder: str, fm: FolderModeSettings) -> tuple[str, bytes] | None:
+    """(name, bytes) of the first present name of `concept_text_file.names` in one folder of one origin."""
     for name in fm.text_names:
         key = f"{folder}/{name}" if folder else name
-        if view.stat(key) is None:
-            continue
-        raw = view.read(key)
-        try:
-            text = read_concept_text(raw, fm.text_encoding)
-        except UnicodeDecodeError:
-            problems.append(f"text_file:unreadable:{name}")
-            return None
-        parsed = split_keywords(text.first_line, fm.separator, fm.compare)
-        problems.extend(f"text_file:{p}" for p in parsed.problems)
-        if not parsed.keywords:
-            problems.append("text_file:no_keyword")
-        return parsed.keywords, text.description
+        if view.stat(key) is not None:
+            return name, view.read(key)
     return None
+
+
+def _read_text_of(
+    view: InputView,
+    info_view: InputView | None,
+    folder: str,
+    info_folder: str | None,
+    fm: FolderModeSettings,
+    problems: list[str],
+    findings: InfoFindings,
+) -> tuple[tuple[str, ...], str] | None:
+    """The concept text file of one concept: the info tree's (first present name) wins over the dataset folder's, no
+    merge (decision 274). Both present with other bytes: a finding (never a keyword problem, so the content digest
+    stays what the winning file says and a file moved between origins recomputes nothing). An info-tree file that
+    cannot be decoded never hides the dataset's: it is a finding with its path and the dataset's file, then the CSV and
+    the folder name take over (a problem is recorded only when no dataset file is left to read)."""
+    found = _first_text(view, folder, fm)
+    if info_view is not None and info_folder is not None:
+        info_found = _first_text(info_view, info_folder, fm)
+        if info_found is not None:
+            try:
+                read_concept_text(info_found[1], fm.text_encoding)
+            except UnicodeDecodeError:
+                findings.unreadable.append(f"{info_folder}/{info_found[0]}" if info_folder else info_found[0])
+                if found is None:
+                    problems.append(f"text_file:unreadable:{info_found[0]}")
+            else:
+                if found is not None and found[1] != info_found[1]:
+                    findings.text_collisions.append(folder)
+                found = info_found
+    return None if found is None else _parse_text(found[0], found[1], fm, problems)
+
+
+def _parse_text(
+    name: str, raw: bytes, fm: FolderModeSettings, problems: list[str]
+) -> tuple[tuple[str, ...], str] | None:
+    """Keywords and description of a concept text file; any other text file is ignored."""
+    try:
+        text = read_concept_text(raw, fm.text_encoding)
+    except UnicodeDecodeError:
+        problems.append(f"text_file:unreadable:{name}")
+        return None
+    parsed = split_keywords(text.first_line, fm.separator, fm.compare)
+    problems.extend(f"text_file:{p}" for p in parsed.problems)
+    if not parsed.keywords:
+        problems.append("text_file:no_keyword")
+    return parsed.keywords, text.description

@@ -21,8 +21,8 @@ def _profile(root: Path, **changes: object) -> Path:
         data,
         "input.sources",
         [
-            {"id": "a", "root": "in/a", "mode": "folder", "concept_csv": "auto"},
-            {"id": "f", "root": "in/f", "mode": "free_style", "concept_csv": None},
+            {"id": "a", "root": "in/a", "mode": "folder", "concept_csv": "auto", "info_root": None},
+            {"id": "f", "root": "in/f", "mode": "free_style", "concept_csv": None, "info_root": None},
         ],
     )
     set_path(data, "storage.data_root", "data")  # where `make_world` published the export

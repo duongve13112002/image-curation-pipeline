@@ -62,6 +62,7 @@ def profile_values(root: Path, input_root: Path, **sources_extra: Any) -> dict[s
                     "root": str(input_root),
                     "mode": "folder",
                     "concept_csv": "auto",
+                    "info_root": None,
                     **sources_extra,
                 }
             ],

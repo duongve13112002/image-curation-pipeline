@@ -68,7 +68,7 @@ def test_s7s_the_ready_profile_loads_with_the_stage_values(root: Path) -> None:
         ),
         (
             "input.sources",
-            [{"id": "z", "root": "elsewhere", "mode": "folder"}],
+            [{"id": "z", "root": "elsewhere", "mode": "folder", "info_root": None}],
             lambda s: s.root_of("z") == "elsewhere",
         ),
     ],

@@ -16,10 +16,19 @@ from curation.storage import Storage, adopt_preflight
 from . import thumbs
 from .adopt import adoption_of, hash_parts
 from .index import SWEEP_FAILED, IndexEntry, sweep_index, write_index
-from .listing import IMAGE_ENTRY, REFERENCE_ENTRY, NestedSkips, ShardPlan, list_source, plan_shards
+from .listing import (
+    IMAGE_ENTRY,
+    INFO_REFERENCE_ENTRY,
+    REFERENCE_ENTRY,
+    NestedSkips,
+    ShardPlan,
+    list_source,
+    plan_shards,
+    view_key,
+)
 from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool
-from .settings import DecodeSettings, ensure_decoders_available
+from .settings import DecodeSettings, check_info_roots, ensure_decoders_available
 from .shard import STAGE, ShardReport, ShardRunner
 
 CODE_VERSION = (
@@ -47,6 +56,12 @@ class PassReport:
     # the same two maps for the reference index of each folder-mode source (`indexes` stays the image index only)
     reference_indexes: dict[str, bool] = field(default_factory=dict)
     reference_index_notes: dict[str, str] = field(default_factory=dict)
+    # the same two maps for the info-tree reference index (T-REFINFO B2), and per source the info-tree keys that are
+    # neither a concept text file nor a file directly in a reference folder: listed nowhere, counted and warned
+    info_indexes: dict[str, bool] = field(default_factory=dict)
+    info_index_notes: dict[str, str] = field(default_factory=dict)
+    info_other: dict[str, int] = field(default_factory=dict)
+    info_other_examples: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def index_problems(self) -> dict[str, str]:
@@ -57,6 +72,13 @@ class PassReport:
             {
                 f"{sid}/{REFERENCE_ENTRY}": n
                 for sid, n in self.reference_index_notes.items()
+                if n.startswith(SWEEP_FAILED)
+            }
+        )
+        out.update(
+            {
+                f"{sid}/{INFO_REFERENCE_ENTRY}": n
+                for sid, n in self.info_index_notes.items()
                 if n.startswith(SWEEP_FAILED)
             }
         )
@@ -134,11 +156,23 @@ def run_decode_pass(
     ensure_decoders_available(settings)
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
+    # T-REFINFO B2: no info tree may overlap any source root, another info tree or the data root (links resolved now),
+    # checked before any view is built
+    check_info_roots(
+        store.project_root,
+        store.settings.data_root,
+        [(s.id, s.root, s.info_root) for s in settings.sources],
+    )
     # `input_view` resolves a relative root against the project root and refuses a root that is not a directory
     views = {
         spec.id: store.input_view(spec.root, what=f"input.sources[{spec.id}].root")
         for spec in settings.sources
     }
+    for spec in settings.sources:  # the info tree is read through its own read-only view
+        if spec.info_root is not None and spec.mode == "folder":
+            views[view_key(spec.id, INFO_REFERENCE_ENTRY)] = store.input_view(
+                spec.info_root, what=f"input.sources[{spec.id}].info_root"
+            )
     # T-ADOPTSTALE: a listed stage refuses, before any pool or write, when a committed shard of the same listing was made
     # under another identity (a format key, library or code version); the listing is read twice, bounded memory
     adoption = adoption_of(settings, meta_document(settings))
@@ -147,7 +181,7 @@ def run_decode_pass(
         items: list[tuple[str, str]] = []
         for spec in settings.sources:
             for place in places[spec.id]:
-                entries = list_source(views[spec.id], spec, settings, place)
+                entries = list_source(views[view_key(spec.id, place)], spec, settings, place)
                 items += [
                     (p.shard_id, p.digest) for p in plan_shards(spec.id, entries, settings.shard_size, place)
                 ]
@@ -190,7 +224,7 @@ def run_decode_pass(
         try:
             spec = settings.sources[spec_index]
             nested = NestedSkips()
-            entries = list_source(views[spec.id], spec, settings, place, nested)
+            entries = list_source(views[view_key(spec.id, place)], spec, settings, place, nested)
             for plan in plan_shards(source_id, entries, settings.shard_size, place):
                 while not stop.is_set():
                     try:
@@ -204,6 +238,10 @@ def run_decode_pass(
                 with lock:
                     report.nested_references[source_id] = nested.count
                     report.nested_examples[source_id] = tuple(nested.examples)
+            if place == INFO_REFERENCE_ENTRY and nested.count:  # the info tree's other keys
+                with lock:
+                    report.info_other[source_id] = nested.count
+                    report.info_other_examples[source_id] = tuple(nested.examples)
         except BaseException as exc:  # noqa: BLE001
             fail(exc)
 
@@ -266,13 +304,17 @@ def run_decode_pass(
 def places_of(settings: DecodeSettings) -> dict[str, tuple[str, ...]]:
     """The listings of each source: the image listing always; the reference listing for a folder-mode source while
     `input.folder_mode.reference_folder.enabled` (its index is written even when empty, so S3 can tell "no reference"
-    from "decode pass not run")."""
-    return {
-        spec.id: (IMAGE_ENTRY, REFERENCE_ENTRY)
-        if spec.mode == "folder" and settings.reference.enabled
-        else (IMAGE_ENTRY,)
-        for spec in settings.sources
-    }
+    from "decode pass not run"); the info-tree listing for a folder-mode source with an `info_root` (T-REFINFO B2;
+    written even when empty or when the reference folder is disabled, so its other files are always counted)."""
+    out: dict[str, tuple[str, ...]] = {}
+    for spec in settings.sources:
+        places = [IMAGE_ENTRY]
+        if spec.mode == "folder" and settings.reference.enabled:
+            places.append(REFERENCE_ENTRY)
+        if spec.mode == "folder" and spec.info_root is not None:
+            places.append(INFO_REFERENCE_ENTRY)
+        out[spec.id] = tuple(places)
+    return out
 
 
 def _write_indexes(
@@ -291,11 +333,11 @@ def _write_indexes(
             IndexEntry(r.source_id, r.position, r.shard_id, r.files, r.input_digest, r.attempt_id)
         )
     for (source_id, place), entries in by_place.items():
-        written, notes = (
-            (report.indexes, report.index_notes)
-            if place == IMAGE_ENTRY
-            else (report.reference_indexes, report.reference_index_notes)
-        )
+        written, notes = {
+            IMAGE_ENTRY: (report.indexes, report.index_notes),
+            REFERENCE_ENTRY: (report.reference_indexes, report.reference_index_notes),
+            INFO_REFERENCE_ENTRY: (report.info_indexes, report.info_index_notes),
+        }[place]
         try:
             written[source_id] = write_index(store, stage_hash, source_id, entries, place)
         finally:

@@ -77,8 +77,14 @@ def test_s5_rep_a_rejected_member_ranks_after_the_others(root: Path) -> None:
 
 def test_s5_rep_folder_mode_comes_first_and_free_style_last(root: Path) -> None:
     sources = [
-        {"id": "main", "root": str(root / "in"), "mode": "folder", "concept_csv": "auto"},
-        {"id": "free", "root": str(root / "in2"), "mode": "free_style", "concept_csv": None},
+        {"id": "main", "root": str(root / "in"), "mode": "folder", "concept_csv": "auto", "info_root": None},
+        {
+            "id": "free",
+            "root": str(root / "in2"),
+            "mode": "free_style",
+            "concept_csv": None,
+            "info_root": None,
+        },
     ]
     images = [
         S5Image("hi", width=900, height=900, files=(("free", "hi.jpg", "ok"),)),

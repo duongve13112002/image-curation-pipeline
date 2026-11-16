@@ -104,7 +104,9 @@ def test_the_real_pass_runs_on_the_gpu_and_the_vram_returns_to_the_baseline() ->
     files[PAIR[1]] = _structured(99, (288, 216))
     write_tree(tree, files)
     values["input"] = {
-        "sources": [{"id": "main", "root": str(tree), "mode": "folder", "concept_csv": "auto"}]
+        "sources": [
+            {"id": "main", "root": str(tree), "mode": "folder", "concept_csv": "auto", "info_root": None}
+        ]
     }
     # the smoke never downloads (no network in a test, decision 122 / R-038): a missing file is a skip, not a fetch
     values["model_store"]["download"]["enabled"] = False

@@ -113,6 +113,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("input.sources[].id", ("S0", "S2", "S3", "S5", "S6", "S8", "S9", "APPLY")),
     ReadRule("input.sources[].mode", ("S0", "S3", "S5", "S6", "S8", "S9", "APPLY")),
     ReadRule("input.sources[].concept_csv", ("S0", "S3", "APPLY")),
+    ReadRule("input.sources[].info_root", ("S0", "S3")),
     # G (ground-truth builder, docs/stages/G-ground-truth.md) reads concept files and keywords the way S3 does
     ReadRule("input.folder_mode.concept_text_file.**", ("S0", "S3", "G", "APPLY")),
     ReadRule("input.folder_mode.concept_csv.**", ("S0", "S3", "G", "APPLY")),

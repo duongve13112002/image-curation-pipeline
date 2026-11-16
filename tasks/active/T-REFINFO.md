@@ -367,3 +367,188 @@ S3 should refuse when the decode index was made with other `reference_folder`/`k
 Noticed, not done: none beyond the fix round's own list.
 
 **Verdict: PASS** (F1-F6 fixed; G1, G2 are P3 and do not block).
+
+## B2 (info tree; decisions 273-275; R-011, R-013, R-001, R-031, R-032)
+
+### Steps
+
+1. Profile: `input.sources[].info_root` (`location_input`, nullable, required key), schema export, examples `info_root: null`, ReadRule `-> S0, S3`; rule `info_root_disjoint` (refused on `free_style`; overlap with `root` or `storage.data_root` after resolving links; URIs by scheme and path segments).
+2. S0: `SourceSpec.info_root`; a third listing place `info_reference` per folder-mode source with an `info_root` (own shard-id namespace and pass index, so every existing schema stays as is; written even when empty); the info listing keeps only direct files of a reference folder; concept text files pass silently; every other key (stray images, nested references, `notes.bin`, a CSV) counted with 3 examples, printed by `cli/outcome.py`. The shard runner reads an info shard through the info view. Runtime overlap re-check before any view is built.
+3. S3: `ReferenceFile.origin`; `reference_files` reads both indexes; `discover` lists the info tree for text-file folders, matches dataset folders after `csv_match` normalisation + trim, takes per concept the info text file (first present name) then the dataset one, and the whole reference folder of the winning origin; collisions (two folders on one key, differing text bytes, differing reference content ids) and info-only folders are notes, never digest parts.
+4. Tests (finish check, refusals, digest move, G1), docs, checks, mutants.
+
+### Pre-mortem (how B2 could fail)
+
+- An info-tree reference shard read through the dataset view (wrong root): the runner must pick the view by place; tested end to end with distinct bytes.
+- Collision notes entering `keyword_problems` would move the content digest when a file moves: notes go to `Discovery.notes` only; the move test pins the digest.
+- A dataset folder `Café` (NFD) and info folder `Café` (NFC) not matched: matching uses `csv_match.unicode_normalization` on both sides; tested.
+- A decode pass made without `info_root`, S3 with it: the missing info index is refused ("run the decode pass first"), never read as "no info tree".
+- The new required key breaks fixtures that write explicit source lists: found by the test sets and fixed in the helpers.
+
+### Progress
+
+- Steps 1-3 built: profile key + rule + schema (export `cmp` SAME) + examples + ReadRule; S0 `info_reference` place (`listing.info_place`, `view_key`, `PassReport.info_*`, `check_info_root`), CLI line; S3 `match_info`, `_read_text_of`, `attach_references` by origin, `reference_files(source)`. New `tests/concepts/test_info_tree.py` + B1 discovery file: 16 passed. Next: wide test run, lint, mypy, mutants, docs.
+- Step 4: ruff check clean, 6 files reformatted by `ruff format`, mypy clean; mutants N1-N10 (`.tmp/mt/mutants.py`, scratch copy of `src`, origin asserted) 10/10 KILLED; docs S0-integrity, S3, contracts, implementation notes. Next: wide run result.
+
+### Configuration audit (B2)
+
+| Value | Key | Validated in | Example | Override test | Refusal test | Class |
+|---|---|---|---|---|---|---|
+| Info tree root | `input.sources[].info_root` | `profile/model.py` (`location_input`, nullable, required), rule `info_root_disjoint`, `decode/settings.py::info_root_of`, `check_info_root` (S0 and S3 at open) | `info_root: null` in the three profiles | `test_validation.py` OVERRIDES `dataset/info`; `test_info_tree.py::test_b2_finish` (set to `info`) | REFUSALS `../outside`, `3`; `test_an_info_root_is_refused_on_free_style_and_where_it_overlaps` (root, below root, below data root, data root, free_style, URI segment); `test_free_style_and_overlap_are_refused`; `test_the_decode_pass_refuses_an_overlapping_info_root` | configurable |
+
+Retained literals in the changed path: `INFO_REFERENCE_ENTRY = "info_reference"`, `"decode-info-reference-index"` (artifact-bound: shard-id namespaces); `ORIGIN_DATASET`/`ORIGIN_INFO_TREE` (protocol-bound: report values); `view_key` separator `/` (protocol-bound: never in a source id, which is a file name); `EXAMPLES = 3` (protocol-bound, display only). No new threshold, no default for a missing key in the profile (the settings parsers read `.get` like `concept_csv`: implementation note 6 of B2).
+
+### Checks (B2)
+
+- Wide run (`test_slot.py`, `-n 2`, `PYTHONPATH=<worktree>/src`, origin asserted, basetemp `.tmp/mt/bt`): `tests/stages tests/concepts tests/ground_truth tests/profile tests/cli tests/gpu_pass` + configs sweep (`tests/export/test_s9_settings.py`, `tests/fit/test_fit_{intervals,profile,region_ownership,round1,run,cv_evidence}.py`, `tests/fit/test_refitfix_overlay.py`, `tests/router/test_s6_settings.py`, `tests/router/test_refitfix_sentinel.py`, `tests/vlm/test_vlm_secret.py`, `tests/vlm/test_s7s_resume.py`): **40 failed, 4417 passed, 19 skipped, 5 errors in 1200 s**. Causes: (a) 38 failures and 5 errors in `tests/cli`: `cli_helpers.SOURCES` lacked the new required key (`missing key 'info_root'`), fixed; (b) 2 new tests: a store key of 265 characters (Windows limit 259) from long test names under `-n 2`, renamed `test_no_info_index`, `test_g1_prepare`. Rerun of `tests/cli`, the B2/B1 discovery files, `test_validation.py`, `test_schema_export.py`, `test_reference_listing.py`: **1182 passed in 455 s**. After that rerun `ruff format` changed whitespace only in `cli_helpers.py` and `test_info_tree.py`.
+- `tests/decode/`, `test_evidence_hash_scopes`, `test_json_depth` do not exist in this worktree (decode tests are `tests/stages`). `test_config_key_effect` is in `tests/profile` (passed in the wide run). Digest pins: no pin moved (`concepts` digest definition unchanged; S0 stage hash unchanged: `info_root` is a source value, not in `hash_view`); `profile.v0` schema moved by the new key and rule only (export `cmp` SAME).
+- `ruff check`: "All checks passed!"; `ruff format --check`: "1 file would be reformatted, 1141 files already formatted" (only `docs/dependencies-and-environments.md`, pre-existing, not touched); `python -m mypy`: "Success: no issues found in 542 source files"; `eol_check`: clean.
+- `not_run`: full suite (worktree rule); `tests/apply`, `tests/flags`, other `tests/export|fit|router|vlm`, `tests/review`, `tests/storage`, `tests/embedding_eval` (they parse raw source mappings with `.get` and import no changed module); GPU tests.
+
+### Noticed, not done
+
+- B3 must plan S2 jobs only for the winning origin's references (S0 decodes both origins; S3 picks).
+- A concept text file inside an info-tree reference folder makes that folder an info-only folder (warned), not a count of its own.
+- The settings parsers (`DecodeSettings`, `FolderRules`) read `info_root` and `concept_csv` with `.get`; the profile model refuses the missing key, raw mappings do not (existing pattern).
+- `docs/dependencies-and-environments.md` fails `ruff format --check` (pre-existing).
+
+### Handoff (B2)
+
+- **Current status:** B2 built and checked, not committed; waits for the review.
+- **What was already done:** `info_root` key, rule, schema, examples, ReadRule; S0 `info_reference` listing, index and warning line; S3 per-item precedence, matching, collision and info-only notes, `origin`; G1 test; 10/10 mutants killed; docs S0, S3, contracts, implementation notes.
+- **What the next agent must do:** review the delta (`git diff 17696e7`); then B3.
+- **What must not be repeated:** long test names (Windows 259-character keys under `-n 2`); shell heredocs (the hook blocks them: write scripts under `.tmp/` with Write).
+
+## B2 review (Opus)
+
+### Step 0 (read-only reviewer)
+
+Scope `git diff 17696e7 HEAD` (`8bc5d3a`). Unknowns: whether unrun suites break on the new required key; whether S3 notes reach the user aggregated. Plan: read diff, pre-mortem, probes (junction overlap, missing key, unreadable info text, outcome lines), 3 mutants, findings. Finish line: every brief check answered with evidence.
+
+### Pre-mortem (how B2 could fail)
+
+- Wrong text: a broken info-tree file shadows a good dataset file; an ambiguous normalised key gives one dataset folder another folder's text.
+- Wrong references: both origins merged, or the losing origin's shards planned by B3 straight from the indexes; same `relative_path` in both origins confused.
+- Leak: an info-tree image listed in the image index (wrong view or place).
+- Silent digest move: collision notes in `keyword_problems`; `info_root: null` entering a stage hash; a stale info index read after `info_root` changes.
+
+### Checks
+
+1. Precedence: `_read_text_of` takes the info tree's first present name, else the dataset's; `attach_references` takes the whole info folder when it has rows, else the dataset's (never merged: `test_collision`); then `fm.precedence` gives CSV and folder name. Source-verified.
+2. S0 decodes both origins into separate places (`reference`, `info_reference`); image rows read only `IMAGE_ENTRY`, so no reference reaches rows or the manifest. The winner per concept exists only in `Discovery.references` (memory) and the rewritten run report; no committed table holds it (F3).
+3. Refusals: `free_style` refused (profile rule, both settings parsers); overlap refused, including Windows junctions to a folder below the root, to the root and to the data root (probe P2, all three refused). Missing key: `profile.yaml:10: input.sources[0].info_root: missing key 'info_root' [missing_key]` (names the key, not the value; F4).
+4. Warnings: S0 other files: one line with count and 3 examples. S3: info-only: count and examples. Collisions: one uncounted line per concept (F5).
+5. Digests: `info_root` is in neither `DecodeSettings.hash_view` nor `FolderRules.hash_view`; the profile `stage_hash_input` is used only by S8, which does not read it, so `info_root: null` moves no hash. Moving identical text keeps the digest (`test_a_moved_identical_text_file_keeps_the_concepts_digest`); a changed info text reruns `concepts` and later; a changed info reference reruns only its S0 shard (no S3 digest holds references until B3).
+6. Portability: keys use `/` (storage keys); `view_key` uses `/` with a file-name source id; matching uses `_norm` (csv_match normalisation + whole-string trim) on both sides (`test_paths_match_...`).
+
+Commands (test_slot, `-n 1`, basetemp `.tmp/rv3/bt`, origin asserted `src/curation`): new and changed files + probes + `tests/apply/test_apply_cli.py` + `tests/flags/test_s5_rep.py`: 4 apply failures (F1), rest passed; `tests/apply tests/gpu_pass/test_gpu_smoke.py tests/profile/test_reserved_words.py`: **4 failed, 292 passed, 2 skipped**. Mutants (scratch copy of `src`, 0.003 GB, origin asserted) on `test_info_tree.py`, `test_reference_discovery.py`, `test_reference_listing.py`: M1 dataset-side collision dropped SURVIVED; M2 nested info reference listed as a reference SURVIVED; M3 S3 runtime overlap re-check removed SURVIVED (F2). Written: 0.063 GB under `.tmp/rv3`, deleted.
+
+### Findings index
+
+| ID | Sev | file:line | Observed vs expected | Reproduction | Minimal fix |
+|---|---|---|---|---|---|
+| F1 | P2 | `tests/apply/test_apply_cli.py:24-25` | 4 tests fail: `missing key 'info_root'` (profile refused, exit 2). Handoff lists `tests/apply` as `not_run` because it "imports no changed module", but the test loads the profile through the CLI. CI would be red. | `pytest tests/apply/test_apply_cli.py` | add `"info_root": None` to both sources; grep every test that passes a sources list to `main`/`load_profile` (other `not_run` dirs: review, export, vlm) |
+| F2 | P3 | `concepts/discover.py:407`, `decode/listing.py:87`, `concepts/run.py:126` | M1-M3 survive: no test for two dataset folders on one key, a nested info reference (`A/reference/sub/x.png` must be `info_other`), or the S3 runtime overlap re-check | `.tmp/rv3/mut.py` (deleted) | one assertion each |
+| F3 | P3 (B3 input) | `concepts/discover.py:452` | The winning origin is only in memory and the report; both indexes hold rows with possibly equal `relative_path`. Also `info_root` is not in the S0 hash, so S3 alone after changing `info_root` reads the old info index (same class as `root`). | read | B3: plan S2 reference jobs from `discover`'s winner (never straight from both indexes); key references by `(origin, relative_path)`; bind the `concept_references` digest to both index digests and the info-tree identity |
+| F4 | P3 | `profile/spec.py:424`; docs | The message names the key but not `null`; no doc tells an existing profile to add `info_root: null` (the example comment explains values; `docs/architecture.md` does not mention the info tree). | P1, F1 output | a migration line in the run guide or architecture input section; optionally a hint in the message |
+| F5 | P3 | `concepts/discover.py:449,645`; `cli/outcome.py:144` | Text and reference collisions give one uncounted outcome line per concept, without `warning:` (N collisions: N lines). Info-only is counted. | probe P4 (5 collisions: 5 notes + 1 info-only) | aggregate like info-only: count + 3 examples per kind |
+| F6 | P3 (semantics) | `concepts/discover.py:659` | An unreadable info-tree text file shadows a valid dataset file: keywords fall to the folder name with `text_file:unreadable:info.txt` and a collision note (probe P3). Consistent with "first present name wins" (no merge), but the user's readable text is lost. | probe P3 | PM decision: keep (documented) or fall back to the dataset file when the info file is unreadable |
+
+Noticed, not done: `info_root` equal to another source's `root` is not refused (only its own root and the data root).
+
+**Verdict: FAIL** (F1, P2: a test-suite regression from the new required key; the code paths themselves passed every check).
+
+## B2 fix round 1 (F1-F6; decisions 273-275; R-011, R-013, R-001, R-031)
+
+### Step 0 (the brief fixes the plan; no stop)
+
+Unknowns: which tests outside the B2 run sets build a profile `sources` list (swept by grep, then by running them); the exact text of the F6 warning (free; PM decision pending user review). Questions: none blocking. Plan: (1) sweep and add `info_root: None` everywhere; (2) F6 fallback + F5 counted `warning:` lines in `concepts/discover.py` (`InfoFindings`); (3) F4 upgrade hint (`Obj.added`, `obj(_added=...)`) + docs; (4) F2 tests; (5) run sets, lint, mypy, mutants. Finish line: F1-F6 done, `tests/apply` green, no profile source without `info_root`, mutants killed, audit updated.
+
+### Progress
+
+- Step 1: sweep done (list below); `tests/apply tests/flags/test_s5_rep.py tests/gpu_pass tests/router/test_s6_rep_store.py tests/vlm/test_s7s_settings.py tests/stages/test_adopt_decode_pass.py`: **902 passed, 15 skipped** (`-n 1`).
+- Steps 2-4: `InfoFindings` (counted `warning:` lines, 3 examples), unreadable-info fallback, `Obj.added` hint, docs run guide + S0 + S3; 7 new tests + F4 test; mutants 10/10 KILLED (`.tmp/f1/mutants.py`).
+- Step 5: test sets run (below); ruff, format, mypy clean; scratch removed. Done.
+
+### Sweep list (F1)
+
+Added `info_root: None` to every profile `sources` entry in: `tests/apply/apply_helpers.py`, `tests/apply/test_apply_cli.py` (the 4 failing tests), `tests/concepts/c_helpers.py` (extra sources), `tests/concepts/test_reference_discovery.py`, `tests/flags/test_s5_rep.py`, `tests/gpu_pass/gp_helpers.py`, `tests/gpu_pass/test_gpu_smoke.py`, `tests/gpu_pass/test_gpu_settings.py` (2 entries), `tests/stages/stage_helpers.py`, `tests/stages/test_adopt_decode_pass.py` (2), `tests/stages/test_pass.py`, `tests/router/test_s6_rep_store.py`, `tests/vlm/test_s7s_settings.py`, `tests/vlm/s7s_helpers.py`, `tests/decision/test_s8_s5_store.py`. Already carrying it: `tests/cli/cli_helpers.py`, `tests/concepts/test_info_tree.py`, the three `configs/*.yaml`. Checked, nothing to add: `docs/`, `tools/` (no profile source); profile files loaded from `configs/` in `tests/profile`, `tests/fit`, `tests/export`, `tests/ground_truth` (they read the example profile). Left without it on purpose (raw settings-refusal fixtures with no `root` or an invalid mode/duplicate id, never a profile load): `tests/decision/test_s8_settings.py:123`, `tests/decision/s8_helpers.py:61`, `tests/router/test_s6_settings.py:160`, `tests/router/test_s6_router.py:357`, `tests/router/s6_helpers.py:56`, `tests/vlm/test_s7s_settings.py:173`, `tests/stages/test_settings.py:126-128`. Repo-wide grep (`"mode": "folder"|"free_style"` and `concept_csv`): every entry with a `root` carries `info_root`.
+
+### F3 (for B3, no code change)
+
+B3 must: (1) plan reference jobs from `discover`'s result (the winning origin per concept), never from both indexes; (2) key references by `(origin, relative_path)` (the same path can exist in both origins); (3) bind its digest to both indexes and the info tree used (`info_root` is not in the S0 hash, so S3 alone after changing `info_root` reads the old info index).
+
+### Checks (fix round 1)
+
+- `test_slot.py`, `-n 1`, `PYTHONPATH=<worktree>/src`, basetemp `.tmp/f1/bt*` (short): (a) sweep files: **902 passed, 15 skipped**; (b) `tests/concepts tests/profile` (includes `test_config_key_effect`, `test_validation`, `test_obj_builder`, schema export, configs-loading profile tests): **2478 passed, 2 skipped, 2 failed**: both failures are the two new F6 tests as first collected (they used `infor.txt`, which the S3 test settings do not list; fixed in the test, not the code); (c) `tests/stages tests/cli tests/ground_truth tests/apply tests/gpu_pass` + configs sweep files (`test_s9_settings`, `test_s6_settings`, `test_vlm_secret`, `test_refitfix_overlay`, `test_fit_{region_ownership,profile,intervals,round1,run}`) + `test_s5_rep`, `test_s6_rep_store`, `test_s7s_settings`: **2195 passed, 18 skipped**; (d) after the fix: `tests/dedup/test_crop_off_path_pins.py` (digest pins), `test_info_tree.py`, `test_validation.py`, `test_obj_builder.py`: **559 passed**; (e) `tests/decision/test_s8_s5_store.py`, `tests/vlm/test_s7s_settings.py`, `tests/vlm/test_s7s_queue.py` after the last helper edit: **104 passed**. `tests/apply` green in (a) and (c).
+- Do not exist: `tests/decode/`, `test_evidence_hash_scopes`, `test_json_depth` (decode tests are `tests/stages`). The only digest-pin suites found: `tests/dedup/test_crop_off_path_pins.py`, `tests/ground_truth/test_t020b_pins.py` (in (c)); no pin moved.
+- `ruff check`: "All checks passed!"; `ruff format --check`: "1 file would be reformatted, 1141 files already formatted" (only `docs/dependencies-and-environments.md:72`, pre-existing); `python -m mypy`: "Success: no issues found in 542 source files"; `eol_check`: clean.
+- Mutants (scratch copy of `src`, origin asserted, 0.003 GB, deleted): X1 broken info file shadows the dataset file, X2 unreadable not reported, X3 no problem recorded without a dataset file, X4 four examples, X5 no `warning:` prefix, X6 text collision not recorded, X7 no upgrade hint, and the reviewer's M1 (two dataset folders on one key), M2 (nested info reference), M3 (S3 runtime overlap re-check): **10/10 KILLED**.
+- `not_run`: the full suite (worktree rule); `tests/review`, `tests/storage`, `tests/embedding_eval`, `tests/flags` (other than `test_s5_rep`), other `tests/export|fit|router|vlm|decision|dedup` files: they build no profile source and import no changed module; GPU, model, provider and network: none used.
+
+### Configuration audit (fix round 1)
+
+| Value | Key | Validated in | Example | Override test | Refusal test | Class |
+|---|---|---|---|---|---|---|
+| Info tree root (unchanged) | `input.sources[].info_root` | as B2 | `info_root: null` in the three profiles | as B2 | as B2 + `test_a_missing_info_root_names_the_key_and_the_value_to_add` (missing key names the value) | configurable |
+| Examples per warning line | `EXAMPLES = 3` | display only | n/a | `test_collisions_are_counted_lines_with_three_examples` (5 collisions: count 5, 3 examples) | n/a | protocol-bound |
+| `warning:` prefix, upgrade hint text | message strings | n/a | n/a | tests above | n/a | protocol-bound (display) |
+
+No new user value, threshold or default. F6 adds a precedence rule (decode failure of an info file moves on to the dataset file) that is behaviour, not a setting.
+
+### Noticed, not done
+
+- (superseded by the QA item below) `info_root` equal to another source's `root` was not refused.
+- PM-owned `tasks/STATUS.md` was not edited: F6 is "PM decision pending user review" (in this section and in `docs/implementation-notes.md`); please log it there.
+
+### QA item: `info_root` against every location (before the re-review)
+
+Step 0 (fixed by the message): refuse any overlap of an `info_root` with any source `root`, any other `info_root` or `data_root`, at profile load and at the S0/S3 run-time re-check, message naming both sources and both paths; report (not change) whether two sources' roots may overlap. Finish line: refusal and tests in, 3 or more mutants killed, audit row and labels.
+
+- **Built:** `profile/paths.py::info_root_conflicts` (one pure function over `(label, root, info_root)` plus `data_root`, links resolved by `locations_overlap`; each pair once); the profile rule `info_root_disjoint` calls it (labels `input.sources[N]`); `decode/settings.py::check_info_roots` (labels `input.sources[id]`; `check_info_root` stays as the one-source wrapper); S0 calls it for all sources before any view is built (`decode/run.py`); S3 `prepare_source` calls it first for the profile's whole source list with the prepared source standing for its own entry, also when that source has no info tree (another source's tree inside its root would become its image rows).
+- **Two sources' roots today (report only, not changed):** no rule compares two sources' `root`s: profile rules have only `source_ids_unique` and the write-inside-input rule, and neither `decode/settings.py` nor `concepts/` compares roots (source-verified by search, not probed). Overlapping roots are therefore accepted; by reading the listing code, files under both roots would be listed once per source (expectation, not measured). Decision for the PM.
+- **Tests:** `test_validation.py`: `test_an_info_root_never_overlaps_another_sources_root_or_info_root` (disjoint pass; equal, inside, around, other info root equal and nested, a free-style source's root; messages name both sources and paths), `test_an_info_root_behind_a_link_is_seen_as_the_other_sources_root`; `test_info_tree.py`: `test_info_roots_against_every_root`, `test_info_root_through_a_link` (symlink, else junction, else skip: it ran here), `test_s0_refuses_another_sources_overlap`, `test_s3_other_tree` (the main scenario: `other`'s tree inside `main`'s root, `main` has none).
+- **Mutants** (scratch copy of `src`, origin asserted, `.tmp/f2/mutants.py`): Y1 only the own root compared, Y2 two info trees never compared, Y3 S3 compares only its own source, Y4 S0 skips the all-sources check, Y5 profile rule drops the data root: **5/5 KILLED**.
+- **Checks:** `ruff check` "All checks passed!"; `ruff format --check` "1 file would be reformatted, 1141 files already formatted" (only `docs/dependencies-and-environments.md:72`, pre-existing); mypy "Success: no issues found in 542 source files"; `eol_check` clean.
+- **Test run** (`test_slot.py`, `-n 1`, basetemp `.tmp/f2/bt`, origin asserted): `tests/profile tests/concepts/test_info_tree.py tests/stages tests/cli`, `test_t020b_pins`, `test_crop_off_path_pins`, the configs sweep files (`test_s9_settings`, `test_s6_settings`, `test_vlm_secret`, `test_refitfix_overlay`, `test_fit_{region_ownership,profile,intervals,round1,run}`, `test_gt_profile`): **2904 passed, 4 skipped, 6 failed** (the first attempt, run in the background, hit its 10-minute limit at 42% and was rerun once with a longer limit). The 6 failures were `test_schema_export.py` (drift: the committed `contracts/schemas/profile.v0.schema.json` held the old rule description). Fixed by regenerating with `python -m curation.profile.export --dir contracts/schemas --write` (one line changed: the `info_root_disjoint` rule text); `--check` now exits 0; rerun of `test_schema_export.py`, `test_examples_and_modes.py`, `test_canonical_and_cli.py`: **626 passed**. `test_config_key_effect` is in `tests/profile` (passed). `test_evidence_hash_scopes` and `test_json_depth` do not exist in this worktree. Digest pins: no pin moved (no hash input changed).
+- Importers of the changed `concepts/run.py` and `decode/run.py` after the last code change: `tests/concepts tests/gpu_pass tests/apply tests/flags/test_s5_rep.py`: **1179 passed, 15 skipped** (10:48).
+- `not_run`: the full suite; other `tests/export|fit|router|vlm|decision|dedup|review|storage|embedding_eval|flags` files (they build no profile source through a changed module; the round-1 sweep covers their fixtures); GPU, model, network: none used.
+- **Docs:** S0, run guide, implementation notes (5).
+- **Audit row:** `input.sources[].info_root` (configurable; validated in `profile/model.py`, rule `info_root_disjoint`, `check_info_roots` at S0 and S3; example `info_root: null`; override test `test_info_roots_against_every_root` disjoint pair accepted; refusal tests above). No new value, default or literal.
+
+### Handoff (fix round 1)
+
+- **Current status:** F1-F6 and the QA item (`info_root` against every source root, other info roots and the data root) done, checks green, not committed; waits for the delta re-review.
+- **What was already done:** sweep (15 files), `info_root: null` hint (`Obj.added`), counted `warning:` lines (`InfoFindings`), unreadable-info fallback, F2 tests (3 reviewer mutants now killed), docs (run guide upgrade subsection, S0, S3, implementation notes), B3 notes.
+- **What the next agent must do:** review the delta (`git diff 8bc5d3a`); log F6 in STATUS; then B3 per the F3 note.
+- **What must not be repeated:** short test names for tests that build a project (Windows 259-character keys); `infor.txt` in S3 test doubles needs the `names` override (the default list is `info.txt` only); shell writes to tracked files are blocked (use Edit).
+
+## B2 re-review (Opus)
+
+### Step 0 (read-only reviewer)
+
+Scope `git diff 8bc5d3a HEAD` (`8348a2b`), delta only. Unknowns: whether any profile source still lacks `info_root`; whether the F6 fallback can hide a readable file; whether `info_root_conflicts` covers every pair after link resolution. Plan: grep sweep, read the delta, probes (F6 unreadable/absent cases, conflict pairs), 3 mutants, findings. Finish line: brief checks 1-7 answered with evidence.
+
+### Checks
+
+1. F1: a per-file grep comparing `mode: folder|free_style` with `info_root` over `tests configs docs tools src`. Every source entry that has a `root` carries `info_root` or comes from a helper that does (`test_apply_settings.py:58` copies `apply_helpers`; `test_reference_listing.py:110` uses `stage_helpers.profile_values`). The other matches are `source_mode` facts (S5/S8) or the 7 listed omissions. Those 7 go only to `RouterSettings`/`DecisionSettings`/`DecodeSettings`/S7 `from_values`, never to `load_profile` or the CLI, and the raw parser `info_root_of` accepts an absent key (source-verified). The configs without `info_root` (`dev.fitted`, `dev.qwen3vl`, `server.qwen8b`) are `extends:` overlays with no `sources`. `configs/overlays`, `docs`, `tools`: no source entry. Clean.
+2. F2: M1-M3 are reported KILLED by the implementer (X-list). No reviewer rerun, because their mutants are gone (no redundant verification).
+3. F4: `spec.py` `Obj.added` hint, `__post_init__` refuses a hint that names no field, and the message matches `docs/run-guide.md:49` word for word. "No stage reruns" agrees with the B2 hash check (`info_root` is in no stage hash).
+4. F5: `InfoFindings.warning_lines` gives one `warning: <count> ... (e.g. 3 examples)` line per kind (ambiguous, info-only, text, reference, unreadable). These go into `rep.notes` (`concepts/run.py:498`) and never into keyword problems.
+5. F6: probes in `.tmp/rv4/probes` (deleted). P1: info `info.txt` unreadable while info `infor.txt` is readable; the dataset `info.txt` wins (`Delta`) and an unreadable warning names `A/info.txt`. The info tree's readable second-name file goes unused: the same "first present name" rule as one origin alone, and warned. P2: an info file with an empty first line beats the dataset's keywords, so the folder name is used, with problems `empty_piece,no_keyword` and a text-collision warning that says "the info tree's wins". P3: both files unreadable gives the problem `text_file:unreadable:info.txt` plus the warning. Not silent in any case. Unreadability is tested with the same `read_concept_text(raw, fm.text_encoding)` and `UnicodeDecodeError` as `_parse_text`.
+6. `info_root_conflicts`: each info tree is compared with every root (its own and the others', free-style included), every later info tree (the relation is symmetric, so each pair is checked once) and the data root, all through `locations_overlap` (links resolved). It runs in the profile rule, in S0 over all `settings.sources` before any view, and in S3 over `settings.rules.sources` (free-style included) plus the prepared source. That S3 check runs even when the source has no info tree (`test_s3_other_tree`). The message names `input.sources[X].info_root (path)` and `input.sources[Y].root|info_root (path)`.
+7. Roots that overlap other roots: not compared before or after this change. The change only adds refusals and does not make that case worse.
+
+Commands (test_slot, `-n 1`, basetemp `.tmp/rv4/b*`): probes 3 passed. Mutants on a scratch copy of `src`, with the origin asserted inside pytest through `.tmp/rv4/probes/test_origin.py`. The ini option `pythonpath = ["src"]` overrides `PYTHONPATH`, so it needs `-o pythonpath=<copy>`; an earlier run without that is void. Results: Z1 (own root skipped) KILLED (4 tests), Z2 (S0 compares folder sources only) SURVIVED, Z3 (info text decoded as UTF-8, not `text_encoding`) SURVIVED. Changed test files `test_info_tree.py test_validation.py test_reference_discovery.py tests/apply/test_apply_cli.py`: **564 passed, 2 failed** with basetemp `.tmp/rv4/bt/base`. The 2 failures (`test_nested_info_ref`: `StorageKeyError` over the Windows path limit; `test_s3_other_tree`) came from the longer basetemp: rerun with `.tmp/rv4/c`, **2 passed**. Written: 0.24 GB under `.tmp/rv4`, deleted.
+
+### Findings index
+
+| ID | Sev | file:line | Observed vs expected | Reproduction | Minimal fix |
+|---|---|---|---|---|---|
+| R1 | P3 | `tests/concepts/test_info_tree.py:240` (`decode/run.py:162`) | Z2 survives. No S0 test has a free-style source whose root holds another source's info tree (only the profile rule test covers that). | Z2 mutant | add a free-style `other` case to `test_s0_refuses_another_sources_overlap` |
+| R2 | P3 | `concepts/discover.py:668` | Z3 survives. The unreadability check for the info tree has no test with a non-default `text_encoding`. | Z3 mutant | a test with `text_encoding` overridden and the info file in that encoding |
+| R3 | P3 (semantics, PM) | `concepts/discover.py:663-676` | P2: an info file that decodes but has no keyword still beats a dataset file with keywords, so the folder name is used. The warning says "the info tree's wins" (true), but the user's keywords are lost. P1: an unreadable first name hides a readable second name inside the info tree (same rule as one origin alone). Both are warned, never silent. | probes P1, P2 | PM: extend the F6 fallback to "no keyword", or document it |
+
+Noticed, not done: for a free-style source with `info_root` set, the profile rule also reports the overlap errors on top of the free-style error (extra lines only).
+
+**Verdict: PASS** (no P0-P2. F1, F4, F5, F6 and the new rule check out. R1-R3 are P3.)

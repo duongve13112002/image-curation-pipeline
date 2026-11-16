@@ -56,7 +56,7 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["id", "root", "mode", "concept_csv"],
+            "required": ["id", "root", "mode", "concept_csv", "info_root"],
             "properties": {
               "id": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
               "root": {
@@ -73,6 +73,9 @@
                   },
                   {"type": "null"}
                 ]
+              },
+              "info_root": {
+                "anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "location_input"}, {"type": "null"}]
               }
             }
           },
@@ -2884,6 +2887,10 @@
     {
       "id": "paths_contained",
       "rule": "configured paths resolve (links included) inside the project unless the key may point anywhere; credentials only under .secrets/"
+    },
+    {
+      "id": "info_root_disjoint",
+      "rule": "input.sources[].info_root is null on a free_style source and never overlaps any source's root, another info_root or storage.data_root"
     },
     {
       "id": "adopt_stale_config_stages",

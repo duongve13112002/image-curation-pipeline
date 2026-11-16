@@ -728,7 +728,7 @@ def test_two_sources_are_listed_and_decoded_together(root: Path, store: Storage)
     h.write_tree(b, {"1.png": h.png(1), "x/3.png": h.png(3)})
     values = h.profile_values(root, a)
     values["input"]["sources"].append(
-        {"id": "second", "root": str(b), "mode": "free_style", "concept_csv": None}
+        {"id": "second", "root": str(b), "mode": "free_style", "concept_csv": None, "info_root": None}
     )
     report = h.run_inline(store, h.settings_of(values))
     frows, grows = h.read_all(store, report)

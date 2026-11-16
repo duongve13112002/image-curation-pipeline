@@ -9,7 +9,7 @@ purpose: smoke
 
 input:
   sources:
-    - {id: dataset, root: dataset/real_dataset, mode: folder, concept_csv: auto}   # the user's gold subset (read only; decisions 80, 90); scenarios are copies under data/
+    - {id: dataset, root: dataset/real_dataset, mode: folder, concept_csv: auto, info_root: null}   # the user's gold subset (read only; decisions 80, 90); scenarios are copies under data/
 
 deployment:
   where: local

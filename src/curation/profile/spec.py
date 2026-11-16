@@ -387,6 +387,8 @@ class Obj(Spec):
     optional: frozenset[str] = frozenset()
     # Keys that existed once: still refused as unknown, but the message says why they went (a user decision).
     retired: dict[str, str] = field(default_factory=dict)
+    # Required keys added after profiles existed: the missing-key message says what to write (an upgrade hint).
+    added: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -395,6 +397,9 @@ class Obj(Spec):
         both = sorted(set(self.retired) & set(self.fields))
         if both:
             raise ValueError(f"retired keys {both} are also live fields")
+        unknown = sorted(set(self.added) - set(self.fields))
+        if unknown:
+            raise ValueError(f"upgrade hints {unknown} name no field")
         stray = sorted(self.optional - set(self.fields))
         if stray:
             raise ValueError(f"optional keys {stray} are not fields")
@@ -421,7 +426,13 @@ class Obj(Spec):
             out[key] = spec.check(entry.value, sub, ctx)
         for key in self.fields:
             if key not in node.entries and key not in self.optional:
-                ctx.error("missing_key", join(path, key), node.mark, f"missing key {key!r}")
+                hint = self.added.get(key)
+                ctx.error(
+                    "missing_key",
+                    join(path, key),
+                    node.mark,
+                    f"missing key {key!r}" + (f" ({hint})" if hint else ""),
+                )
         return out
 
     def _json(self) -> dict[str, Any]:

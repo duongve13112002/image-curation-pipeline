@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "profile"))
 from curation.profile import load_profile  # noqa: E402
 from profile_helpers import READY_VALUES, set_path  # noqa: E402
 
-SOURCES = {"sources": [{"id": "crawl", "root": "in", "mode": "folder", "concept_csv": "auto"}]}
+SOURCES = {
+    "sources": [{"id": "crawl", "root": "in", "mode": "folder", "concept_csv": "auto", "info_root": None}]
+}
 
 
 def write_child(root: Path, over: dict[str, Any], name: str = "run.yaml") -> Path:

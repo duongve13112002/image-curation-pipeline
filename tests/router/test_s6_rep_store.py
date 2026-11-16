@@ -48,7 +48,12 @@ def committed_store(root: Path) -> Storage:
 def reader(store: Storage, root: Path) -> StorageInputs:
     """Free-style only: S6 reads no S3 chain for it (the representative table is the thing under test)."""
     settings: ConceptsSettings = s3_settings(
-        root, **{"input.sources": [{"id": "main", "root": str(root / "in"), "mode": "free_style"}]}
+        root,
+        **{
+            "input.sources": [
+                {"id": "main", "root": str(root / "in"), "mode": "free_style", "info_root": None}
+            ]
+        },
     )
     return StorageInputs(store, settings)
 

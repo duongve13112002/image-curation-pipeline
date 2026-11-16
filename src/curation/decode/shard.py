@@ -19,7 +19,7 @@ from curation.storage import ReadOnlyView, ShardState, StageAdoption, Storage, S
 from . import tables, thumbs
 from .analyse import Analysis, unknown_facts
 from .index import mark_open
-from .listing import Entry, ShardPlan
+from .listing import Entry, ShardPlan, view_key
 from .pool import DecodeBackend
 from .reading import READ_FAILED, ReadResult, read_and_hash
 from .settings import DecodeSettings
@@ -122,7 +122,7 @@ class ShardRunner:
         mark_open(self._store, self._stage_hash, plan.source_id, plan.place)
         entries = plan.entries
         n = len(entries)
-        view = self._views[plan.source_id]
+        view = self._views[view_key(plan.source_id, plan.place)]  # an info-tree shard reads the info tree
         shared: dict[str, Future[Analysis]] = {}
         lock = threading.Lock()
 
