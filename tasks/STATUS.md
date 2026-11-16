@@ -69,12 +69,12 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     | 7 | Real crop-band fit T-CROPFIT: ran, `unconfirmed` (dev 37/37, test 40/41 = 0.9756 < 0.99); crop option stays off, band sentinel (decision 217; PM: no rerun to chase the target) | done 15:20 |
     | 8 | T-014 pilot and rerun, T-ABSPOP, T-CANDKEYS, fit-4 | done 2026-11-16 |
     | 8a | T-VLMCAL: Haiku collection and VLM fit | done 2026-11-16, nothing adopted |
-    | 8a2 | T-VLMKINDS build, reviews, merge; re-collection (under 300 requests) and per-kind VLM fit | 2026-11-17 16:00 |
-    | 8f | T-ADOPTSTALE (decision 265): `runtime.adopt_stale_config` per-shard stages; Step 0, build, reviews, merge | 2026-11-18 12:00 |
-    | 8b | T-CANDEXT build, reviews, merge; CI run | 2026-11-16 21:00 |
-    | 8c | T-CANDEXT run: VOC2012 download, import, dev-GPU score, external fit, decision 256 | 2026-11-17 12:00 |
-    | 8d | T-RETAGVLM (decision 258, only if the external cut fails), T-VLMHELD | 2026-11-17 18:00 |
-    | 8e | T-014 pilot rerun with the calibrated VLM and the health operating point (smoke) | 2026-11-17 21:00 |
+    | 8b | T-CANDEXT build, reviews, merge; CI run | done 2026-11-16 (`6446f0f`) |
+    | 8a2 | T-VLMKINDS re-review 2, merge, free S7 rerun (adds `ask_key`), collection of 396 requests (decision 266), per-kind VLM fit | 2026-11-17 16:00 |
+    | 8f | T-ADOPTSTALE (decisions 265, 267): fix round 1, re-review, merge after T-VLMKINDS | 2026-11-17 18:00 |
+    | 8d | T-RETAGVLM (decision 258, on the per-kind candidate VLM cuts), T-VLMHELD | 2026-11-18 03:00 |
+    | 8c | T-CANDEXT VOC2012 run (decisions 261, 263): download, import, dev-GPU score, external fit | 2026-11-18 09:00 |
+    | 8e | T-014 pilot rerun with the calibrated VLM and the health operating point (smoke) | 2026-11-18 13:00 |
     | 9 | Final best config (decision 218): production server profile, evidence, run guide (moved from 2026-11-17: refits after T-CANDKEYS) | 2026-11-18 18:00 |
   - **Earlier 2026-11-15 merges and results** (T-E2E-FIX1, T-DIGEST, T-NOISE-CODE, T-S8TWO, T-CROP, T-E2E-SMOKE, T-022d, T-NOISE, T-AIMETA) are verbatim in [the fifth-wave archive](archive/status-2026-11-15-fifth-wave.md) (A5W); fit-positive downloads (decisions 221, 222), the VLM generation-settings answer and the T-NOISE numbers are in A6W.
 - **Queued:** T-ABSENTSENT, T-NSFWFIT, the prevalence-sweep soft fits (decision 224), the real crop-band fit, dev-GPU S7 collection for T-022b, live `curate score`, T-014 pilot.
