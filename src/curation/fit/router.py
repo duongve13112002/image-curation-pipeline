@@ -22,6 +22,9 @@ Limits (R-001, R-004): `present_p_min` and `keyword_present_p_min` by the precis
 `router.precision_target`; `absent_p_max` and `absent_proto_cos_max` by the recall rule (each signal alone loses at most
 `1 - decision.recall_target` of the present items, and so do the two together); `candidate_p_min` by the recall rule on
 candidate pairs. Labels are gold plus construction negatives (pairs.py); the reports say so.
+T-ABSPOP: `absent_p_max` and its joint check are cut on the own pairs (`own`, `own_wrong_folder`) S6 applies them to, never
+on candidate rows, and capped below the own-population dev present cut (computed here, not written) and below an adopted
+`present_p_min`; `absent` no longer needs `present_p_min` to be fitted.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ from typing import Any
 
 import numpy as np
 
-from .cal_cuts import Point, precision_cut, recall_cut, recall_result, small_reason
+from .cal_cuts import Point, RecallCut, precision_cut, recall_cut, recall_result, small_reason
 from .cal_settings import NULLABLE, CalSettings
 from .calibration import (
     CalibrationRefused,
@@ -59,6 +62,7 @@ from .pairs import (
 )
 from .replicas import collapse
 from .result import DEV, EPS, TEST, FitResult, not_run
+from .soft import cut_curve, loosest_cut
 
 LOGISTIC = "logistic"  # protocol-bound: the only calibrator family this fit builds (`router.calibrator.kind`)
 SCHEMA_ID = "router_calibrator.v0"  # protocol-bound: the artifact format id
@@ -285,6 +289,7 @@ def fit_router(
         results = fit_router_folds(s, pairs, info, cv)
     else:
         results = _fit_router_split(s, pairs, info)
+    results = keep_bands_ordered(s, results)
     if replicated is None:
         return results
     note = (
@@ -390,15 +395,71 @@ def _fit_router_split(
     ]
 
 
-def _absent(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray, present: FitResult) -> FitResult:
-    """`absent_p_max` and `absent_proto_cos_max`, each by the recall rule, then both together (R-001: two signals agree)."""
-    dev = _points(concept, p, DEV)
-    test = _points(concept, p, TEST)
-    own = [
-        (r, float(v)) for r, v in zip(concept, p, strict=True) if r.role == KIND_OWN and r.proto is not None
+@dataclass(frozen=True)
+class AbsentCuts:
+    """What `_absent` measured on the own population: both cuts, the cap that bounded the p cut, the joint loss of present
+    pairs and, per split, how many own pairs each signal catches (so a report can say whether p is independent evidence)."""
+
+    p_cut: RecallCut
+    c_cut: RecallCut
+    limit: float
+    limit_source: str
+    dev: list[Point]
+    test: list[Point]
+    joint: dict[str, tuple[int, int]]
+    signals: dict[str, dict[str, int]]
+
+
+def own_present_limit(s: CalSettings, dev: Sequence[Point]) -> float | None:
+    """The loosest dev cut of the own population whose precision reaches `router.precision_target`: the present edge S6 sees
+    for an own pair. Its held-out confirmation is not asked (the folds scope capped its absent limit the same way): a lower
+    cap only narrows the absent band. Derived in the fit and never written; None when no dev cut reaches the target."""
+    assert s.precision_target is not None
+    chosen = loosest_cut(cut_curve(dev), s.precision_target)
+    return None if chosen is None else chosen.cut
+
+
+def _signal_counts(
+    own: Sequence[tuple[PairRow, float]], split: str, p_cut: float, c_cut: float, limit: float
+) -> dict[str, int]:
+    """On the own pairs of `split`: the absent ones each signal catches alone and both together, and the pairs whose p lies
+    between the absent cut and the cap (there p separates nothing: only the prototype signal can)."""
+    rows = [(r, v) for r, v in own if r.split == split]
+    absent = [(r, v) for r, v in rows if not r.label]
+    by_p = [(r, v) for r, v in absent if v <= p_cut]
+    by_proto = [(r, v) for r, v in absent if r.proto is not None and r.proto <= c_cut]
+    both = [(r, v) for r, v in by_p if r.proto is not None and r.proto <= c_cut]
+    between = [(r, v) for r, v in rows if p_cut < v < limit]
+    return {
+        "own_pairs": len(rows),
+        "absent_pairs": len(absent),
+        "caught_by_p": len(by_p),
+        "caught_by_prototype": len(by_proto),
+        "caught_by_both": len(both),
+        "between_cut_and_limit": len(between),
+        "between_present": sum(1 for r, _ in between if r.label),
+        "between_absent": sum(1 for r, _ in between if not r.label),
+    }
+
+
+def absent_cuts(
+    s: CalSettings, concept: Sequence[PairRow], p: np.ndarray, present: FitResult
+) -> AbsentCuts | str:
+    """`absent_p_max` and `absent_proto_cos_max` on the population S6 applies them to (T-ABSPOP): the own pair, so the roles
+    `own` and `own_wrong_folder`, never the candidate rows (97% absent, they pulled the cut to a probability no own pair
+    reaches). Each cut by the recall rule, then both together (R-001: two signals agree). The p cut stays strictly below the
+    own-population present cut and below an adopted `present_p_min`, so the bands cannot overlap. Returns why not as text."""
+    own = [(r, float(v)) for r, v in zip(concept, p, strict=True) if r.role in CONCEPT_OWN_ROLES]
+    dev = [(v, r.label) for r, v in own if r.split == DEV]
+    test = [(v, r.label) for r, v in own if r.split == TEST]
+    # the prototype cut keeps its population: present own pairs that have a prototype cosine (its confirmation is out of scope)
+    has_proto = [(r, v) for r, v in own if r.role == KIND_OWN and r.proto is not None]
+    dev_proto: list[Point] = [
+        (r.proto, r.label) for r, _ in has_proto if r.split == DEV and r.proto is not None
     ]
-    dev_proto: list[Point] = [(r.proto, r.label) for r, _ in own if r.split == DEV and r.proto is not None]
-    test_proto: list[Point] = [(r.proto, r.label) for r, _ in own if r.split == TEST and r.proto is not None]
+    test_proto: list[Point] = [
+        (r.proto, r.label) for r, _ in has_proto if r.split == TEST and r.proto is not None
+    ]
     small = small_reason(dev, test, s, "absent_p_max")
     if small is None:
         for name, pts in (("dev", dev_proto), ("test", test_proto)):
@@ -408,32 +469,51 @@ def _absent(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray, present: 
                     f"{s.min_items_per_class} present own pairs with a prototype cosine"
                 )
     if small is not None:
-        return not_run(NAMES[2], small)
-    present_cut = present.values.get("router.present_p_min")
-    if present_cut is None:
-        return not_run(
-            NAMES[2],
-            f"present_p_min is not fitted ({present.status}): absent_p_max is capped below it, so it needs it",
+        return small
+    own_cut = own_present_limit(s, dev)
+    if own_cut is None:
+        return (
+            f"no observed dev cut of the own population reaches router.precision_target {s.precision_target}: "
+            "absent_p_max has no present edge to stay below"
         )
+    if s.held_present_problem is not None:
+        return f"{s.held_present_problem}: absent_p_max has no present bound to stay below"
+    # three bounds, the tightest wins: the derived own-population cut, the present cut adopted in this run, and the present
+    # cut the profile already holds from an earlier fit (the merge keeps it when this run does not adopt a new one)
+    caps = [(own_cut, "own-population dev present cut")]
+    adopted = present.values.get("router.present_p_min")
+    if adopted is not None:
+        caps.append((adopted, "adopted router.present_p_min"))
+    if s.held_present_p_min is not None:
+        caps.append((s.held_present_p_min, "router.present_p_min held by the overlay"))
+    limit, source = min(caps)
     p_cut = recall_cut(
-        dev, test, below=True, s=s, limit=present_cut
-    )  # strictly below `present`: no overlap (S6 load rule)
+        dev, test, below=True, s=s, limit=limit
+    )  # strictly below the limit: no overlap (S6 load rule)
     c_cut = recall_cut(dev_proto, test_proto, below=True, s=s)
     if p_cut.reason or c_cut.reason:
-        return not_run(
-            NAMES[2], f"absent_p_max: {p_cut.reason or 'ok'}; absent_proto_cos_max: {c_cut.reason or 'ok'}"
-        )
+        return f"absent_p_max: {p_cut.reason or 'ok'}; absent_proto_cos_max: {c_cut.reason or 'ok'}"
     joint = {
         split: (
             sum(
                 1
-                for r, v in own
+                for r, v in has_proto
                 if r.split == split and r.label and v <= p_cut.value and (r.proto or 0.0) <= c_cut.value
             ),
-            sum(1 for r, _ in own if r.split == split and r.label),
+            sum(1 for r, _ in has_proto if r.split == split and r.label),
         )
         for split in (DEV, TEST)
     }
+    signals = {split: _signal_counts(own, split, p_cut.value, c_cut.value, limit) for split in (DEV, TEST)}
+    return AbsentCuts(p_cut, c_cut, limit, source, dev, test, joint, signals)
+
+
+def _absent(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray, present: FitResult) -> FitResult:
+    """The `router.absent` result: the cuts of `absent_cuts`, the joint guard, the dev/test confirmation."""
+    got = absent_cuts(s, concept, p, present)
+    if isinstance(got, str):
+        return not_run(NAMES[2], got)
+    p_cut, c_cut, joint = got.p_cut, got.c_cut, got.joint
     allowed = {split: math.floor((1 - s.recall_target) * n + EPS) for split, (_, n) in joint.items()}
     if any(joint[sp][0] > allowed[sp] for sp in joint):
         return not_run(NAMES[2], f"the two absent signals together lose too many present items: {joint}")
@@ -441,22 +521,60 @@ def _absent(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray, present: 
         NAMES[2],
         {"router.absent_p_max": p_cut.value, "router.absent_proto_cos_max": c_cut.value},
         p_cut,
-        dev,
-        test,
+        got.dev,
+        got.test,
         s,
         what="router_absent_p_max",
         below=True,
         notes=(
             CONSTRUCTION_NOTE,
+            f"absent_p_max {p_cut.value:.6g} is cut on the own pairs S6 scores (roles {', '.join(CONCEPT_OWN_ROLES)}; "
+            f"candidate rows excluded), capped below {got.limit:.6g} ({got.limit_source})",
             f"absent_proto_cos_max {c_cut.value:.6g}: present own pairs kept on dev {c_cut.dev_kept[0]}/{c_cut.dev_kept[1]}, "
             f"on test {c_cut.test_kept[0]}/{c_cut.test_kept[1]}, confirmed {c_cut.confirmed}; both signals together lose "
             f"{joint[DEV][0]}/{joint[DEV][1]} (dev) and {joint[TEST][0]}/{joint[TEST][1]} (test) present own pairs. Gold has "
             "no absent own pair, so the benefit of the prototype signal is not measured, only its guard",
+            f"signals on the own pairs, dev {got.signals[DEV]}, test {got.signals[TEST]}: own pairs between the absent cut "
+            "and the cap are separated by the prototype signal alone",
         ),
     )
     if first.adopted and not c_cut.confirmed:
         return not_run(NAMES[2], f"absent_proto_cos_max {c_cut.value:.6g} is not confirmed on test")
     return first
+
+
+def keep_bands_ordered(s: CalSettings, results: list[FitResult]) -> list[FitResult]:
+    """The one pair of band keys the profile orders (`router_bands`, `profile/rules.py:518`): `absent_p_max` below
+    `present_p_min`. The merged profile holds a key this run does not adopt (an earlier fit's value), so a value adopted
+    here must sit on the right side of the held one, or the reload refuses the overlay and restores it. The absent cut is
+    already capped by the held present cut; this final check covers the other direction (a new present cut at or below a held
+    absent cut) and the folds scope, where the confirmed statuses are known only at the end. The side that breaks the order
+    becomes `not_run` with the reason; nothing is moved or loosened. It errs toward not adopting: a held key that the merge
+    would release anyway (same scenarios, not adopted) still counts, and the next run is free of it."""
+    by_name = {r.name: r for r in results}
+    present, absent = by_name.get(NAMES[1]), by_name.get(NAMES[2])
+    if present is None or absent is None:
+        return results
+    new_present = present.values.get("router.present_p_min") if present.adopted else None
+    new_absent = absent.values.get("router.absent_p_max") if absent.adopted else None
+    refused: dict[str, str] = {}
+    if new_present is not None and new_absent is None:
+        if s.held_absent_problem is not None:
+            refused[NAMES[1]] = f"{s.held_absent_problem}: present_p_min cannot be kept above it"
+        elif s.held_absent_p_max is not None and s.held_absent_p_max >= new_present:
+            refused[NAMES[1]] = (
+                f"present_p_min {new_present:.6g} is not above router.absent_p_max {s.held_absent_p_max:.6g} that the "
+                "overlay holds from an earlier fit and this run does not replace (router_bands)"
+            )
+    if new_absent is not None and new_present is None:
+        if s.held_present_problem is not None:
+            refused[NAMES[2]] = f"{s.held_present_problem}: absent_p_max cannot be kept below it"
+        elif s.held_present_p_min is not None and new_absent >= s.held_present_p_min:
+            refused[NAMES[2]] = (
+                f"absent_p_max {new_absent:.6g} is not below router.present_p_min {s.held_present_p_min:.6g} that the "
+                "overlay holds from an earlier fit and this run does not replace (router_bands)"
+            )
+    return [not_run(r.name, refused[r.name]) if r.name in refused else r for r in results]
 
 
 def _candidate(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray) -> FitResult:

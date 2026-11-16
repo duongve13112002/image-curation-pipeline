@@ -29,7 +29,7 @@ from curation.storage.keys import shard_id_for
 
 from .artifacts import write_artifacts
 from .cal_inputs import load_cal_inputs
-from .cal_settings import CalSettings
+from .cal_settings import CalSettings, overlay_view
 from .cv_settings import CvSettings
 from .dedup import fit_dedup
 from .errors import FitConfigError, FitError
@@ -80,7 +80,8 @@ RULE_REVISIONS: dict[str, int] = {
     # T-022b: one shard per stage family, because the limits are probabilities of the calibrator fitted in the same shard
     # router 2 = T-KWLEAK: own-folder wrong-folder rows, the keyword cut on the S6 population, the no_own_population_negatives refusal
     # router 3 = T-REFITFIX: the keyword head is trained, calibrated and gated on the own-concept keywords only
-    "router": 3,
+    # router 4 = T-ABSPOP: absent_p_max and its joint check are cut on the own pairs, capped by the own-population present cut
+    "router": 4,
     "vlm": 1,
 }
 RESULTS_FILE = "results.json"
@@ -389,7 +390,13 @@ def run_fit(
         }
     cal_settings: CalSettings | None = None
     if router or vlm_calls:
-        cal_settings = CalSettings.from_config(config, router=router, vlm=vlm_calls)
+        # the held router cuts are the values the overlay reload checks, not the `--profile` chain's (it need not extend it)
+        cal_settings = CalSettings.from_config(
+            config,
+            router=router,
+            vlm=vlm_calls,
+            held=overlay_view(overlay, project_root) if router else None,
+        )
         inputs.cal = load_cal_inputs(
             store,
             config,
