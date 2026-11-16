@@ -5,8 +5,11 @@ runs listed in `fit.vlm_runs` (pairs.py `vlm_rows`, `merge_runs`).
 Calibration (R-006, VLM_VERIFIER_RULES 3, 6, 7): one entry per exact key (mode, provider, model id and revision, prompt, image
 size, image source, request kind group); the modes never mix, and the kinds mix only when `vlm.stage.calibration_kinds`
 gives them one group name. Per key the method (Platt or isotonic) is chosen on `dev` by the K-fold Brier score, and the map
-is confirmed on `test` when it does not score worse than the raw probability (Brier) and the test ECE is reported with its
-interval. A key whose classes are too small has no entry: S7 then refuses to start and names the kind.
+is confirmed on `test` when it does not score worse than the raw probability (Brier) and its test ECE is within
+`fit.calibration.ece_max` (the router head's `ece_confirms` rule, `fit.confirm`). A map that loses to the raw probability, or is over the bound, gives way to the identity (raw probability as is, an isotonic
+entry with x = y = [0, 1], labelled `identity` in the fit's table) when the raw probability passes the same bound; when it
+does not either, or a key's classes are too small, the key has no entry: S7 then refuses to start and names the kind, and the
+fit result carries the reason.
 
 Limits: one pair of cuts per kind, fitted on that kind's rows only through the map of the kind's group (a limit is never
 fitted across modes or kinds): own (`decision.vlm_present_p_min`, `vlm_absent_p_max`), candidate (`decision.vlm_candidate_*`)
@@ -34,16 +37,22 @@ from .calibration import (
     CalibrationRefused,
     IsotonicMap,
     PlattMap,
+    Reliability,
     apply_isotonic,
     apply_platt,
     brier,
     choose_method,
+    ece_confirms,
     reliability,
 )
 from .pairs import KEYWORD_SCORER, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN, SCORER, RoleIdentity, VlmRow
 from .result import DEV, EPS, FITTED, TEST, FitResult, not_run
 
 PER_KEYWORD_CALLS = "per_keyword_calls"  # protocol-bound: `vlm.keyword_verification.form`
+IDENTITY = "identity"  # protocol-bound: the fit's label of a raw-probability entry; the artifact carries an isotonic map
+IDENTITY_MAP = IsotonicMap(
+    (0.0, 1.0), (0.0, 1.0)
+)  # protocol-bound: the collection file's identity form (artifacts.py)
 NAMES = (
     "vlm.calibration",
     "vlm.keyword",
@@ -104,10 +113,33 @@ def _group(rows: Sequence[VlmRow]) -> dict[Key, list[VlmRow]]:
     return dict(sorted(out.items(), key=lambda kv: tuple("" if v is None else str(v) for v in kv[0])))
 
 
+def _test_reliability(p: Any, y: Sequence[bool], s: CalSettings) -> Reliability:
+    return reliability(
+        p,
+        y,
+        bins=s.reliability_bins,
+        resamples=s.bootstrap_resamples,
+        seed=s.seed,
+        method=s.interval_method,
+        confidence=s.confidence,
+    )
+
+
+def _ece_text(what: str, rel: Reliability, s: CalSettings) -> str:
+    return (
+        f"{what} test ECE {rel.ece:.4f} (interval [{rel.lower:.4f}, {rel.upper:.4f}]) fails "
+        f"fit.calibration.ece_max {s.ece_max} by the `{s.confirm}` rule"
+    )
+
+
 def _fit_key(
     key: Key, rows: Sequence[VlmRow], s: CalSettings
 ) -> tuple[KeyFit | None, dict[str, Any], dict[str, Any]]:
-    """(the fit or None, the group's table row, the group's numbers). The row says why a key has no entry."""
+    """(the fit or None, the group's table row, the group's numbers). The row says why a key has no entry.
+
+    One rule, the router head's (`router.py` `ece_confirms`), in this order (T-VLMFIT2): the fitted map, when its test Brier
+    is no worse than the raw probability's and its test ECE is within `fit.calibration.ece_max`; else the identity (raw
+    probability as is), when the raw test ECE is within the same bound; else no entry."""
     dev = [r for r in rows if r.split == DEV]
     test = [r for r in rows if r.split == TEST]
     row: dict[str, Any] = {
@@ -130,6 +162,13 @@ def _fit_key(
     if small is not None:
         row["reason"] = small
         return None, row, {}
+    raw_test = np.array([r.raw for r in test])
+    y_test = [r.label for r in test]
+    raw_brier = brier(raw_test, y_test)
+    numbers: dict[str, Any] = {}
+    lost: list[str] = []  # why each candidate before the identity did not qualify
+    map_fit: KeyFit | None = None
+    shown: Reliability | None = None
     try:
         choice = choose_method(
             [r.raw for r in dev],
@@ -141,49 +180,76 @@ def _fit_key(
             isotonic_min_per_class=s.isotonic_min_per_class,
         )
         chosen: PlattMap | IsotonicMap = choice.platt if choice.method == PLATT else choice.isotonic  # type: ignore[assignment]
-        fit = KeyFit(key, role, choice.method, chosen)
-        raw_test = np.array([r.raw for r in test])
-        y_test = [r.label for r in test]
-        p_test = fit.apply(raw_test)
-        rel = reliability(
-            p_test,
-            y_test,
-            bins=s.reliability_bins,
-            resamples=s.bootstrap_resamples,
-            seed=s.seed,
-            method=s.interval_method,
-            confidence=s.confidence,
-        )
+        map_fit = KeyFit(key, role, choice.method, chosen)
+        p_test = map_fit.apply(raw_test)
+        shown = _test_reliability(p_test, y_test, s)
     except CalibrationRefused as exc:
-        row["reason"] = str(exc)
-        return None, row, {}
-    cal_brier, raw_brier = brier(p_test, y_test), brier(raw_test, y_test)
-    numbers = {
-        "method": choice.method,
-        "cv_brier": choice.cv_brier,
-        "skipped": choice.skipped,
-        "test_brier_calibrated": cal_brier,
-        "test_brier_raw": raw_brier,
-        "test_ece": rel.ece,
-        "test_ece_interval": [rel.lower, rel.upper],
-        "reliability": [dict(r) for r in rel.rows],
-    }
-    row.update(
-        method=choice.method,
-        test_brier_calibrated=cal_brier,
-        test_brier_raw=raw_brier,
-        test_ece=rel.ece,
-        test_ece_lower=rel.lower,
-        test_ece_upper=rel.upper,
-    )
-    if cal_brier > raw_brier + EPS:
-        row["status"], row["reason"] = (
-            "unconfirmed",
-            (f"test Brier {cal_brier:.4f} is worse than the raw probability's {raw_brier:.4f}"),
+        lost.append(f"no map: {exc}")
+    if map_fit is not None and shown is not None:
+        cal_brier = brier(p_test, y_test)
+        numbers.update(
+            method=choice.method,
+            cv_brier=choice.cv_brier,
+            skipped=choice.skipped,
+            test_brier_calibrated=cal_brier,
+            test_brier_raw=raw_brier,
+            test_ece=shown.ece,
+            test_ece_interval=[shown.lower, shown.upper],
+            reliability=[dict(r) for r in shown.rows],
         )
+        row.update(
+            method=choice.method,
+            test_brier_calibrated=cal_brier,
+            test_brier_raw=raw_brier,
+            test_ece=shown.ece,
+            test_ece_lower=shown.lower,
+            test_ece_upper=shown.upper,
+        )
+        if cal_brier > raw_brier + EPS:
+            lost.append(f"test Brier {cal_brier:.4f} is worse than the raw probability's {raw_brier:.4f}")
+        elif not ece_confirms(shown, s.ece_max, s.confirm):
+            lost.append(_ece_text(f"the {choice.method} map's", shown, s))
+        else:
+            row["status"] = "fitted"
+            return map_fit, row, numbers
+    try:
+        raw_rel = _test_reliability(raw_test, y_test, s)
+    except CalibrationRefused as exc:
+        row["reason"] = "; ".join([*lost, f"the raw probability: {exc}"])
         return None, row, numbers
-    row["status"] = "fitted"
-    return fit, row, numbers
+    raw_numbers = {
+        "raw_test_ece": raw_rel.ece,
+        "raw_test_ece_interval": [raw_rel.lower, raw_rel.upper],
+    }
+    numbers.update(raw_numbers)
+    numbers.setdefault("test_brier_raw", raw_brier)
+    row.update(raw_test_ece=raw_rel.ece, raw_test_ece_lower=raw_rel.lower, raw_test_ece_upper=raw_rel.upper)
+    if "reliability" not in numbers:
+        numbers["reliability"] = [dict(r) for r in raw_rel.rows]
+    if not ece_confirms(raw_rel, s.ece_max, s.confirm):
+        row["status"] = "unconfirmed"
+        row["reason"] = "; ".join([*lost, _ece_text("the raw probability's (identity)", raw_rel, s)])
+        return None, row, numbers
+    # the identity entry: the fitted map did not qualify, the raw probability is already calibrated within the bound
+    numbers.update(
+        method=IDENTITY,
+        test_brier_calibrated=raw_brier,
+        test_brier_raw=raw_brier,
+        test_ece=raw_rel.ece,
+        test_ece_interval=[raw_rel.lower, raw_rel.upper],
+        reliability=[dict(r) for r in raw_rel.rows],
+    )
+    row.update(
+        method=IDENTITY,
+        test_brier_calibrated=raw_brier,
+        test_brier_raw=raw_brier,
+        test_ece=raw_rel.ece,
+        test_ece_lower=raw_rel.lower,
+        test_ece_upper=raw_rel.upper,
+        status="fitted",
+        reason="identity (raw probability as is); the fitted map did not qualify: " + "; ".join(lost),
+    )
+    return KeyFit(key, role, IDENTITY, IDENTITY_MAP), row, numbers
 
 
 def _calibrated(rows: Sequence[VlmRow], fit: KeyFit, split: str) -> list[Point]:
@@ -209,6 +275,13 @@ def _kind_fit(
         f"mode {identity.mode!r}); the limit needs exactly one (a limit is never fitted across modes, providers, models "
         "or request kinds)"
     )
+
+
+def _group_reasons(left_out: Sequence[Mapping[str, Any]], group: str) -> str:
+    """Why the keys of one calibration group have no entry (the last key member is the group): S7 cannot name it, since the
+    artifact holds no reason, so the fit result does."""
+    mine = [f"{r['key']}: {r['reason']}" for r in left_out if str(r["key"]).rsplit(" | ", 1)[-1] == group]
+    return f"; the fit left them out: {' | '.join(mine)}" if mine else ""
 
 
 def balance_table(rows: Sequence[VlmRow]) -> tuple[dict[str, Any], ...]:
@@ -240,7 +313,7 @@ def fit_vlm(
             fits[key] = fit
         if num:
             numbers[row["key"]] = {k: v for k, v in num.items() if k != "reliability"}
-            reliab += [{"key": row["key"], **r} for r in num["reliability"]]
+            reliab += [{"key": row["key"], **r} for r in num.get("reliability", [])]
     tables = {
         "vlm_calibration_keys": tuple(table),
         "reliability_vlm_test": tuple(reliab),
@@ -270,15 +343,23 @@ def fit_vlm(
     left_out = [r for r in table if r["status"] != "fitted"]
     # a configured kind whose group has no fitted entry: S7 refuses to start on this file and names the kind (T-VLMKINDS)
     blocked = {
-        kind: why
+        kind: why + _group_reasons(left_out, group)
         for kind, group in s.vlm_kind_groups.items()
         if (why := _kind_fit(fits, kind, ROLE_OF[kind], roles[ROLE_OF[kind]], group)[1])
     }
+    identity_keys = [r["key"] for r in table if r.get("method") == IDENTITY and r["status"] == "fitted"]
     followed = dict(info.get("calibration", {}).get("vlm_mode_follows_answers") or {})
     calibration = FitResult(
         NAMES[0],
         FITTED,
-        f"{len(fits)} key(s) calibrated on dev, none worse than the raw probability on test"
+        f"{len(fits)} key(s) with an entry, each within fit.calibration.ece_max {s.ece_max} on test (`{s.confirm}` rule) "
+        "and none worse than the raw probability"
+        + (
+            f"; {len(identity_keys)} of them use the raw probability as is (identity: no fitted map qualified): "
+            + ", ".join(identity_keys)
+            if identity_keys
+            else ""
+        )
         + (f"; {len(left_out)} key(s) without an entry (see the table)" if left_out else "")
         + (
             "; the answers were scored in another mode than the profile's roles name ("

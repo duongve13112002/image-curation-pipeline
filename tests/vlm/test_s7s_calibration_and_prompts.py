@@ -236,3 +236,19 @@ def test_s7s_only_the_two_templated_prompt_ids_are_accepted() -> None:
         check_prompt_ids("keyword_visibility_abcd_v0", "keyword_visibility_abcd_v0")
     with pytest.raises(VlmConfigError):
         check_prompt_ids("concept_visibility_abcd_v0", "concept_visibility_abcd_v0")
+
+
+def test_s7s_the_fits_identity_entry_is_an_ordinary_isotonic_entry_and_old_entries_read_unchanged() -> None:
+    """T-VLMFIT2: the fit's identity (`fit.vlm.IDENTITY_MAP`) is the isotonic x = y = [0, 1] the S7 doubles already use, so
+    S7 reads it with no reader change and no schema bump; the Platt and isotonic entries of earlier files read as before."""
+    from curation.fit.vlm import IDENTITY_MAP, KeyFit
+
+    ident = KeyFit(tuple(entry()["key"].values()), "scorer", "identity", IDENTITY_MAP).entry()
+    assert (ident["method"], ident["x"], ident["y"]) == ("isotonic", [0.0, 1.0], [0.0, 1.0])
+    cal = parse_calibration(doc_of(ident, entry("platt", prompt_id="q"), entry("isotonic", prompt_id="r")))
+    k = key()
+    assert not cal.collect and cal.calibrate(k, 0.37) == pytest.approx(0.37) and cal.calibrate(k, 1.0) == 1.0
+    assert cal.calibrate(key(prompt_id="q"), 0.5) == pytest.approx(
+        0.5
+    )  # platt 4 * 0.5 - 2 = 0 -> sigmoid 0.5
+    assert cal.calibrate(key(prompt_id="r"), 0.25) == pytest.approx(0.1)  # isotonic knots (0, 0), (0.5, 0.2)
