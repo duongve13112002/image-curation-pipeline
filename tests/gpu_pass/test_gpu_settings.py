@@ -457,13 +457,17 @@ def test_vram_check_after_needs_before(root: Path) -> None:
 
 def test_source_ids_must_be_unique_and_present(root: Path) -> None:
     values = gp_values(root)
-    values["input"]["sources"].append({"id": "main", "root": "x", "mode": "folder", "concept_csv": None})
+    values["input"]["sources"].append(
+        {"id": "main", "root": "x", "mode": "folder", "concept_csv": None, "info_root": None}
+    )
     _refuse(values, "unique")
     values = gp_values(root)
     values["input"]["sources"] = []
     _refuse(values, "input.sources")
     values = gp_values(root)
-    values["input"]["sources"].append({"id": "second", "root": "x", "mode": "folder", "concept_csv": None})
+    values["input"]["sources"].append(
+        {"id": "second", "root": "x", "mode": "folder", "concept_csv": None, "info_root": None}
+    )
     assert GpuPassSettings.from_values(values).source_ids == ("main", "second")
 
 

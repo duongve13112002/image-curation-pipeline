@@ -18,6 +18,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
@@ -85,6 +86,47 @@ def locations_overlap(root: Path, a: str, b: str) -> bool:
     sb = [s for s in ub[1].split("/") if s]
     n = min(len(sa), len(sb))
     return sa[:n] == sb[:n]
+
+
+def info_root_conflicts(
+    root: Path,
+    sources: Sequence[tuple[str, object, object]],
+    data_root: object,
+) -> list[tuple[str, str]]:
+    """Every overlap of an info tree with a place it must stay apart from (T-REFINFO B2, QA item): any source's `root`
+    (its own and the others': a source that lists another's info tree would turn its reference images into image rows),
+    any other source's `info_root`, and the data root. `sources` are (label, root, info_root) with the label the key path
+    of the source (`input.sources[0]` or `input.sources[crawl]`); a non-text or empty location is skipped (a sentinel or
+    a free-style source without a root). Returns (label of the info tree's source, message naming both sources and both
+    paths), each pair once; comparison after resolving links (`locations_overlap`)."""
+    named = [
+        (label, r if isinstance(r, str) and r else None, i if isinstance(i, str) and i else None)
+        for label, r, i in sources
+    ]
+    out: list[tuple[str, str]] = []
+
+    def clash(label: str, info: str, what: str, other: str) -> None:
+        if locations_overlap(root, info, other):
+            out.append(
+                (
+                    label,
+                    f"{label}.info_root ({info}) overlaps {what} ({other}): an info tree is a separate read-only "
+                    "folder, never inside or around any source's images, another info tree or the working data",
+                )
+            )
+
+    for n, (label, _, info) in enumerate(named):
+        if info is None:
+            continue
+        for other_label, other_root, _ in named:
+            if other_root is not None:
+                clash(label, info, f"{other_label}.root", other_root)
+        for other_label, _, other_info in named[n + 1 :]:
+            if other_info is not None:
+                clash(label, info, f"{other_label}.info_root", other_info)
+        if isinstance(data_root, str) and data_root:
+            clash(label, info, "storage.data_root", data_root)
+    return out
 
 
 def _foreign_absolute(text: str) -> str | None:

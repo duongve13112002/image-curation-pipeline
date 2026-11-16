@@ -120,8 +120,20 @@ def apply_values(root: Path, **changes: Any) -> dict[str, Any]:
         "export": export_block(),
         "input": {
             "sources": [
-                {"id": "a", "root": str(root / "in" / "a"), "mode": "folder", "concept_csv": "auto"},
-                {"id": "f", "root": str(root / "in" / "f"), "mode": "free_style", "concept_csv": None},
+                {
+                    "id": "a",
+                    "root": str(root / "in" / "a"),
+                    "mode": "folder",
+                    "concept_csv": "auto",
+                    "info_root": None,
+                },
+                {
+                    "id": "f",
+                    "root": str(root / "in" / "f"),
+                    "mode": "free_style",
+                    "concept_csv": None,
+                    "info_root": None,
+                },
             ],
             "folder_mode": {
                 "concept_text_file": {"enabled": True, "names": ["info.txt"], "encoding": "utf-8"},

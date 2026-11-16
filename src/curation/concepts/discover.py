@@ -15,7 +15,7 @@ import io
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 from curation.decode.listing import ORIGIN_DATASET, ORIGIN_INFO_TREE
@@ -371,7 +371,39 @@ class InfoMatch:
     """How the info tree's folders map to the dataset's concept folders (T-REFINFO B2, decision 274)."""
 
     by_concept: Mapping[str, str]  # dataset concept folder -> its one info-tree folder
-    notes: tuple[str, ...]
+    ambiguous: tuple[
+        str, ...
+    ]  # normalised keys that name several folders (the info tree is ignored for them)
+    info_only: tuple[str, ...]  # info-tree folders that match no concept folder
+
+
+@dataclass(slots=True)
+class InfoFindings:
+    """What the info tree overrode or could not give, per source; `warning_lines` turns it into counted outcome lines
+    (never keyword problems, so no digest part)."""
+
+    text_collisions: list[str] = field(default_factory=list)  # concept folders whose two text files differ
+    reference_collisions: list[str] = field(
+        default_factory=list
+    )  # concept folders whose reference folders differ
+    unreadable: list[str] = field(
+        default_factory=list
+    )  # info-tree text files that cannot be decoded (their keys)
+
+    def warning_lines(self, match: InfoMatch | None) -> tuple[str, ...]:
+        ambiguous, info_only = ((), ()) if match is None else (match.ambiguous, match.info_only)
+        groups = (
+            (ambiguous, "info tree folder key(s) match several folders after csv_match normalisation; the info "
+            "tree is ignored for them"),
+            (info_only, "info tree folder(s) match no concept folder of the source and are ignored"),
+            (self.text_collisions, "concept text file(s) differ between the info tree and the dataset; the info "
+            "tree's wins"),
+            (self.reference_collisions, "reference folder(s) differ between the info tree and the dataset; the info "
+            "tree's wins as a whole (no merge)"),
+            (self.unreadable, "info tree text file(s) cannot be decoded and are skipped; the dataset's text file, "
+            "the CSV or the folder name is used instead"),
+        )  # fmt: skip
+        return tuple(f"warning: {len(i)} {what} (e.g. {_examples(i)})" for i, what in groups if i)
 
 
 def info_text_folders(view: InfoView, fm: FolderModeSettings) -> set[str]:
@@ -399,25 +431,17 @@ def match_info(rules: FolderRules, folders: Sequence[str], info_folders: set[str
     for f in folders:
         data_by_key[_norm(rules.csv_match, f)].append(f)
     by_concept: dict[str, str] = {}
-    notes: list[str] = []
+    ambiguous: list[str] = []
     for key in sorted(info_by_key, key=_utf8):
         infos, datas = info_by_key[key], data_by_key.get(key, [])
         if not datas:
             continue
         if len(infos) > 1 or len(datas) > 1:
-            notes.append(
-                f"info tree collision on {key or '<root>'!r}: info folders {_examples(infos)} and dataset folders "
-                f"{_examples(datas)} match one another after csv_match normalisation; the info tree is ignored for them"
-            )
+            ambiguous.append(key)
             continue
         by_concept[datas[0]] = infos[0]
-    only = [f for k, v in info_by_key.items() if k not in data_by_key for f in v]
-    if only:
-        notes.append(
-            f"{len(only)} info tree folder(s) match no concept folder of the source and are ignored "
-            f"(e.g. {_examples(sorted(only, key=_utf8))})"
-        )
-    return InfoMatch(by_concept, tuple(notes))
+    only = sorted((f for k, v in info_by_key.items() if k not in data_by_key for f in v), key=_utf8)
+    return InfoMatch(by_concept, tuple(ambiguous), tuple(only))
 
 
 def attach_references(
@@ -425,11 +449,12 @@ def attach_references(
     concepts: Sequence[Concept],
     rows: Sequence[ReferenceFile],
     match: InfoMatch | None = None,
-) -> tuple[tuple[ConceptReferences, ...], tuple[str, ...], tuple[str, ...]]:
+    findings: InfoFindings | None = None,
+) -> tuple[tuple[ConceptReferences, ...], tuple[str, ...]]:
     """Group the reference shards' files by concept folder (the parent of their reference folder) in natural order.
     Per concept, the whole reference folder of the info tree wins over the dataset's (no merge; `match` maps the info
-    folders, a differing pair is a collision note). A dataset reference folder whose parent holds no image directly is
-    not a concept: warned and ignored, never dropped silently. Returns (references, reference notes, info notes)."""
+    folders; a differing pair is recorded in `findings.reference_collisions`). A dataset reference folder whose parent
+    holds no image directly is not a concept: warned and ignored, never dropped silently. Returns (references, notes)."""
     ref = rules.folder_mode.reference
     by_concept: dict[str, list[ReferenceFile]] = defaultdict(list)
     by_info: dict[str, list[ReferenceFile]] = defaultdict(list)
@@ -439,16 +464,13 @@ def attach_references(
     known = {c.folder for c in concepts}
     out: list[ConceptReferences] = []
     notes: list[str] = []
-    info_notes: list[str] = []
     for folder in sorted(set(by_concept) | {c for c, i in info_of.items() if i in by_info}, key=_utf8):
         origin, chosen = ORIGIN_DATASET, by_concept.get(folder, [])
         info_rows = by_info.get(info_of.get(folder, ""), []) if folder in info_of else []
         if info_rows:
             if chosen and {f.content_id for f in chosen} != {f.content_id for f in info_rows}:
-                info_notes.append(
-                    f"reference folder collision in {folder or '<root>'!r}: the info tree's reference folder wins, "
-                    f"the dataset's ({len(chosen)} files) is not used"
-                )
+                if findings is not None:
+                    findings.reference_collisions.append(folder)
             origin, chosen = ORIGIN_INFO_TREE, info_rows
         files = sorted(
             chosen,
@@ -467,7 +489,7 @@ def attach_references(
             continue
         used = len(images) if ref.max_images is None else min(ref.max_images, len(images))
         out.append(ConceptReferences(folder, images, used, unusable, origin))
-    return tuple(out), tuple(notes), tuple(info_notes)
+    return tuple(out), tuple(notes)
 
 
 def discover(
@@ -527,7 +549,7 @@ def discover(
         info_folders = info_text_folders(info_view, fm)
         info_folders |= {r.folder.rpartition("/")[0] for r in references if r.origin == ORIGIN_INFO_TREE}
         match = match_info(rules, folders, info_folders)
-    info_notes = list(match.notes) if match is not None else []
+    findings = InfoFindings()
     concepts: list[Concept] = []
     for folder in folders:
         problems: list[str] = []
@@ -538,7 +560,7 @@ def discover(
         for choice in fm.precedence:
             if choice == "text_file" and fm.text_enabled:
                 info_folder = None if match is None else match.by_concept.get(folder)
-                parsed = _read_text_of(view, info_view, folder, info_folder, fm, problems, info_notes)
+                parsed = _read_text_of(view, info_view, folder, info_folder, fm, problems, findings)
                 if parsed is not None and parsed[0]:
                     keywords, chosen, description = parsed[0], "text_file", parsed[1]
                     break
@@ -576,14 +598,14 @@ def discover(
                 folder_counts[folder],
             )
         )
-    refs, ref_notes, ref_info_notes = attach_references(rules, concepts, references, match)
+    refs, ref_notes = attach_references(rules, concepts, references, match, findings)
     return Discovery(
         tuple(concepts),
         tuple(notes),
         content_digest(concepts),
         refs,
         ref_notes,
-        (*info_notes, *ref_info_notes),
+        findings.warning_lines(match),
     )
 
 
@@ -631,21 +653,27 @@ def _read_text_of(
     info_folder: str | None,
     fm: FolderModeSettings,
     problems: list[str],
-    info_notes: list[str],
+    findings: InfoFindings,
 ) -> tuple[tuple[str, ...], str] | None:
     """The concept text file of one concept: the info tree's (first present name) wins over the dataset folder's, no
-    merge (decision 274). Both present with other bytes: a collision note (never a keyword problem, so the content
-    digest stays what the winning file says and a file moved between origins recomputes nothing)."""
+    merge (decision 274). Both present with other bytes: a finding (never a keyword problem, so the content digest
+    stays what the winning file says and a file moved between origins recomputes nothing). An info-tree file that
+    cannot be decoded never hides the dataset's: it is a finding with its path and the dataset's file, then the CSV and
+    the folder name take over (a problem is recorded only when no dataset file is left to read)."""
     found = _first_text(view, folder, fm)
     if info_view is not None and info_folder is not None:
         info_found = _first_text(info_view, info_folder, fm)
         if info_found is not None:
-            if found is not None and found[1] != info_found[1]:
-                info_notes.append(
-                    f"concept text collision in {folder or '<root>'!r}: the info tree's {info_found[0]} wins, the "
-                    f"dataset's {found[0]} is not used"
-                )
-            found = info_found
+            try:
+                read_concept_text(info_found[1], fm.text_encoding)
+            except UnicodeDecodeError:
+                findings.unreadable.append(f"{info_folder}/{info_found[0]}" if info_folder else info_found[0])
+                if found is None:
+                    problems.append(f"text_file:unreadable:{info_found[0]}")
+            else:
+                if found is not None and found[1] != info_found[1]:
+                    findings.text_collisions.append(folder)
+                found = info_found
     return None if found is None else _parse_text(found[0], found[1], fm, problems)
 
 

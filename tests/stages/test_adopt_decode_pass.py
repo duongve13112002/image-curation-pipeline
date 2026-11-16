@@ -187,7 +187,13 @@ def test_one_identity_stale_source_refuses_the_whole_stage_and_keeps_the_config_
     def both(**dotted: Any) -> dict[str, Any]:
         vals = values(root, inp, **dotted)
         vals["input"]["sources"].append(
-            {"id": "second", "root": str(second_in), "mode": "folder", "concept_csv": "auto"}
+            {
+                "id": "second",
+                "root": str(second_in),
+                "mode": "folder",
+                "concept_csv": "auto",
+                "info_root": None,
+            }
         )
         return vals
 
@@ -195,7 +201,15 @@ def test_one_identity_stale_source_refuses_the_whole_stage_and_keeps_the_config_
     second_only = h.override(
         values(root, second_in, paths__thumb_long_side=80),
         "input.sources",
-        [{"id": "second", "root": str(second_in), "mode": "folder", "concept_csv": "auto"}],
+        [
+            {
+                "id": "second",
+                "root": str(second_in),
+                "mode": "folder",
+                "concept_csv": "auto",
+                "info_root": None,
+            }
+        ],
     )
     store = h.open_store(root)
     try:

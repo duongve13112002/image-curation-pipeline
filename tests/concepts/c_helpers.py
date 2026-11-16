@@ -326,6 +326,7 @@ def build_project(
             "root": str(root / f"in-{source_id}"),
             "mode": "folder",
             "concept_csv": "auto",
+            "info_root": None,
         }
         decode_values["input"]["sources"].append(dict(spec))
         gpu_values["input"]["sources"].append(dict(spec))

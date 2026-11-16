@@ -53,7 +53,7 @@ def s7s_config(
     cfg.set("vlm.stage.chunk_requests", 4)
     cfg.set("vlm.stage.calibration_artifact", CAL_NAME)
     cfg.set("vlm.image_max_side", None)
-    cfg.set("input.sources", [{"id": SRC, "root": "in", "mode": "folder"}])
+    cfg.set("input.sources", [{"id": SRC, "root": "in", "mode": "folder", "info_root": None}])
     cfg.values["vlm"]["backends"]["main"]["max_concurrency"] = 4
     for dotted, value in (over or {}).items():
         cfg.set(dotted, value)

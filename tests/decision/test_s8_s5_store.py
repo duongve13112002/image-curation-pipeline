@@ -38,7 +38,9 @@ def committed_store(root: Path) -> Storage:
 
 
 def reader(store: Storage, root: Path, chunk_set: str | None = None) -> StorageDecisionInputs:
-    free = {"input.sources": [{"id": "main", "root": str(root / "in"), "mode": "free_style"}]}
+    free = {
+        "input.sources": [{"id": "main", "root": str(root / "in"), "mode": "free_style", "info_root": None}]
+    }
     return StorageDecisionInputs(
         store, [], s3_settings(root, **free), chunk_set=chunk_set
     )  # no folder source: no S3 chain is read; the default is the unnamed chunk layout

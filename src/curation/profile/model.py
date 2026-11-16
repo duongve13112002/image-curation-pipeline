@@ -45,10 +45,21 @@ PIN, DEP, DES, ASK = "pin_required", "deploy_required", "design_required", "ask_
 ROUTER_FEATURES = ("rank_fraction", "z", "margin", "proto_cos", "is_own")
 
 
-def obj(*, _optional: tuple[str, ...] = (), _retired: dict[str, str] | None = None, **fields: Spec) -> Obj:
-    """An object spec whose keys are the keyword arguments. The two meta parameters start with an underscore, which no
+def obj(
+    *,
+    _optional: tuple[str, ...] = (),
+    _retired: dict[str, str] | None = None,
+    _added: dict[str, str] | None = None,
+    **fields: Spec,
+) -> Obj:
+    """An object spec whose keys are the keyword arguments. The meta parameters start with an underscore, which no
     profile key does, so every plain name (`optional`, `retired`, ...) stays free for a profile key."""
-    return Obj(fields=dict(fields), optional=frozenset(_optional), retired=dict(_retired or {}))
+    return Obj(
+        fields=dict(fields),
+        optional=frozenset(_optional),
+        retired=dict(_retired or {}),
+        added=dict(_added or {}),
+    )
 
 
 def text(*sentinels: str, nullable: bool = False) -> Str:
@@ -452,6 +463,9 @@ def build_profile_spec() -> Obj:
                     # T-REFINFO B2 (decision 274): a read-only tree mirroring the folders, with concept text files and
                     # reference folders only; null = none; folder mode only, disjoint from `root` and the data root
                     info_root=Str(kind="location_input", nullable=True),
+                    _added={
+                        "info_root": "add `info_root: null` to this source for no info tree, or the tree's path"
+                    },
                 ),
             ),
             folder_mode=obj(

@@ -6,7 +6,7 @@ from __future__ import annotations
 import importlib
 import math
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,7 +14,7 @@ from typing import Any
 from curation.ground_truth.config import ReferenceFolder, compare_of
 from curation.ground_truth.errors import GroundTruthConfigError
 from curation.profile.adopt import parse_adopt_list
-from curation.profile.paths import locations_overlap
+from curation.profile.paths import info_root_conflicts
 from curation.profile.sentinels import Sentinel
 
 from .opencv_guard import load_opencv, opencv_pixel_limit
@@ -75,17 +75,20 @@ def info_root_of(item: Mapping[str, Any], where: str, mode: Any, root: Any) -> s
     return value
 
 
+def check_info_roots(
+    project_root: Path, data_root: str, sources: Iterable[tuple[str, str | None, str | None]]
+) -> None:
+    """Refuse an info tree that overlaps (is, holds or lies inside) any source's root, another info tree or the data
+    root, compared after resolving links now (a link made after the profile loaded is seen here). `sources` are
+    (source id, root, info_root); the message names both sources and both paths."""
+    labelled = [(f"input.sources[{sid}]", root, info) for sid, root, info in sources]
+    for _, message in info_root_conflicts(project_root, labelled, data_root):
+        raise DecodeConfigError(message)
+
+
 def check_info_root(project_root: Path, data_root: str, sid: str, root: str, info_root: str | None) -> None:
-    """Refuse an info tree that overlaps (is, holds or lies inside) the source root or the data root, compared after
-    resolving links now (a link made after the profile loaded is seen here)."""
-    if info_root is None:
-        return
-    for key, other in ((f"input.sources[{sid}].root", root), ("storage.data_root", data_root)):
-        if locations_overlap(project_root, info_root, other):
-            raise DecodeConfigError(
-                f"input.sources[{sid}].info_root ({info_root}) overlaps {key} ({other}): the info tree is a separate "
-                "read-only folder, never inside or around the images or the working data"
-            )
+    """`check_info_roots` for one source alone (its own root and the data root)."""
+    check_info_roots(project_root, data_root, [(sid, root, info_root)])
 
 
 @dataclass(frozen=True, slots=True)

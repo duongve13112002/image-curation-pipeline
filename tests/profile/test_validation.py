@@ -831,6 +831,88 @@ def test_an_info_root_is_refused_on_free_style_and_where_it_overlaps(
     assert has_problem(problems_of(root, ready), key, "cross")
 
 
+def _two_sources(ready: dict[str, Any]) -> list[dict[str, Any]]:
+    """The profile's one source plus a second folder-mode source on disjoint places (and no info trees)."""
+    first = get_path(ready, "input.sources")[0]
+    first.update(root="in/first", info_root=None)
+    second = {**first, "id": "second", "root": "in/second", "info_root": None}
+    set_path(ready, "input.sources", [first, second])
+    return get_path(ready, "input.sources")  # type: ignore[no-any-return]
+
+
+def _link(target: Path, link: Path) -> None:
+    """A symlink, or a junction where the platform refuses symlinks; skip when neither is possible."""
+    target.mkdir(parents=True, exist_ok=True)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        except (ImportError, AttributeError, OSError):
+            pytest.skip("this platform allows neither a symlink nor a junction")
+
+
+def test_an_info_root_never_overlaps_another_sources_root_or_info_root(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """QA item (T-REFINFO B2): an info tree inside, around or equal to any source's root (or another info tree) would
+    turn its reference images into image rows; refused with both sources and both paths named."""
+    first, second = _two_sources(ready)
+    first["info_root"], second["info_root"] = "info/first", "info/second"
+    assert problems_of(root, ready) == []  # disjoint roots and info roots pass
+    key = "input.sources[0].info_root"
+    for bad in ("in/second", "in/second/info", "in", "in/second/deeper/info"):
+        first["info_root"] = bad
+        found = [
+            p for p in problems_of(root, ready) if p.path == key and "input.sources[1].root" in p.message
+        ]
+        assert len(found) == 1, bad  # "in" also holds the first root: that is another message
+        problem = found[0]
+        assert problem.code == "cross" and "input.sources[1].root (in/second)" in problem.message, bad
+        assert f"({bad})" in problem.message and "input.sources[0].info_root" in problem.message
+    second["root"], first["info_root"] = "in/second", "info/first"
+    first["root"] = "in/first"
+    second["info_root"] = "in/first"  # the second source's tree lies on the first source's root
+    assert has_problem(problems_of(root, ready), "input.sources[1].info_root", "cross")
+    second["info_root"], first["info_root"] = "info/same", "info/same"
+    (problem,) = [p for p in problems_of(root, ready) if p.path == key]
+    assert "input.sources[1].info_root (info/same)" in problem.message
+    second["info_root"] = "info/same/below"
+    assert has_problem(problems_of(root, ready), key, "cross")
+    second["info_root"] = "info/second"
+    first["info_root"] = "info/first"
+    free = {**second, "id": "free", "mode": "free_style", "root": "info/first/free", "info_root": None}
+    get_path(ready, "input.sources").append(free)  # a free-style source's root counts too
+    assert has_problem(problems_of(root, ready), key, "cross")
+
+
+def test_an_info_root_behind_a_link_is_seen_as_the_other_sources_root(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    first, second = _two_sources(ready)
+    _link(root / "in" / "second", root / "elsewhere" / "view")
+    first["info_root"] = "elsewhere/view"  # spelled apart, resolves onto the second source's root
+    assert has_problem(problems_of(root, ready), "input.sources[0].info_root", "cross")
+    first["info_root"] = "info/first"
+    assert problems_of(root, ready) == []
+
+
+def test_a_missing_info_root_names_the_key_and_the_value_to_add(root: Path, ready: dict[str, Any]) -> None:
+    """F4 (upgrade hint): an existing profile without the key is told to add `info_root: null`; other keys get no hint."""
+    key = "input.sources[0].info_root"
+    del_path(ready, key)
+    (problem,) = [p for p in problems_of(root, ready) if p.path == key]
+    assert problem.code == "missing_key"
+    assert "missing key 'info_root'" in problem.message and "add `info_root: null`" in problem.message
+    set_path(ready, key, None)
+    del_path(ready, "input.sources[0].concept_csv")
+    (other,) = [p for p in problems_of(root, ready) if p.code == "missing_key"]
+    assert other.message == "missing key 'concept_csv'"
+
+
 # --- generic walks over the schema ------------------------------------------------------------------------
 
 

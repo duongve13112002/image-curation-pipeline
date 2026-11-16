@@ -1322,7 +1322,8 @@ def _paths(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "info_root_disjoint",
-    "input.sources[].info_root is null on a free_style source and never overlaps its root or storage.data_root",
+    "input.sources[].info_root is null on a free_style source and never overlaps any source's root, another "
+    "info_root or storage.data_root",
 )
 def _info_root(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     sources = g(v, "input.sources")
@@ -1342,9 +1343,13 @@ def _info_root(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 "is set on a free_style source: an info tree mirrors concept folders; set null",
             )
             continue
-        for key, other in ((f"input.sources[{n}].root", item.get("root")), ("storage.data_root", data_root)):
-            if isinstance(other, str) and other and P.locations_overlap(root, info, other):
-                _err(ctx, "cross", path, f"overlaps {key} ({other}): the info tree must be a separate folder")
+    labelled = [
+        (f"input.sources[{n}]", item.get("root"), item.get("info_root"))
+        for n, item in enumerate(sources)
+        if isinstance(item, dict)
+    ]
+    for label, message in P.info_root_conflicts(root, labelled, data_root):
+        _err(ctx, "cross", f"{label}.info_root", message)
 
 
 @rule(

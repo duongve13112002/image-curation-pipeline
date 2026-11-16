@@ -168,7 +168,15 @@ def gp_values(root: Path, **overrides: Any) -> dict[str, Any]:
     registry = overrides.pop("models", None)
     values: dict[str, Any] = {
         "input": {
-            "sources": [{"id": "main", "root": str(root / "in"), "mode": "folder", "concept_csv": "auto"}]
+            "sources": [
+                {
+                    "id": "main",
+                    "root": str(root / "in"),
+                    "mode": "folder",
+                    "concept_csv": "auto",
+                    "info_root": None,
+                }
+            ]
         },
         "paths": {"models_dir": "models", "cache_dir": ".cache"},
         "model_store": {"download": download_values()},

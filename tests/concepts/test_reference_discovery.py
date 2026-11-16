@@ -53,7 +53,7 @@ def _decode(project: Path, tree: dict[str, bytes]) -> None:
     write_tree(project / "in", tree)
     values = profile_values(project, project / "in")
     values = override(values, "input.folder_mode.concept_text_file.names", ["infor.txt", "info.txt"])
-    sources = [{"id": "main", "root": "in", "mode": "folder", "concept_csv": None}]
+    sources = [{"id": "main", "root": "in", "mode": "folder", "concept_csv": None, "info_root": None}]
     values = override(values, "input.sources", sources)
     store = open_store(project)
     try:

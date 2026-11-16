@@ -2882,7 +2882,7 @@
     },
     {
       "id": "info_root_disjoint",
-      "rule": "input.sources[].info_root is null on a free_style source and never overlaps its root or storage.data_root"
+      "rule": "input.sources[].info_root is null on a free_style source and never overlaps any source's root, another info_root or storage.data_root"
     },
     {
       "id": "adopt_stale_config_stages",

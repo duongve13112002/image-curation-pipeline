@@ -7,6 +7,7 @@ keeps the `concepts` digest; both refusals; G1 (re-review): a split-profile S3 r
 from __future__ import annotations
 
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -24,7 +25,7 @@ from curation.concepts.settings import ConceptsSettings
 from curation.decode.index import read_current_rows
 from curation.decode.listing import INFO_REFERENCE_ENTRY
 from curation.decode.run import run_decode_pass
-from curation.decode.settings import DecodeConfigError, check_info_root
+from curation.decode.settings import DecodeConfigError, check_info_root, check_info_roots
 from stage_helpers import open_store, override, png, profile_values, run_inline, settings_of, write_tree
 
 ROOT = Path(".")
@@ -103,7 +104,7 @@ def test_b2_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert [(f.relative_path, f.origin) for f in refs.images] == [("A/reference/r1.png", "info_tree")]
     assert found.reference_report()["references"][0]["origin"] == "info_tree"
     (only,) = found.info_notes
-    assert "1 info tree folder(s) match no concept folder" in only and "'C'" in only
+    assert only.startswith("warning: 1 info tree folder(s) match no concept folder") and "'C'" in only
     # the info tree's reference image was read through the info view (its bytes exist only there)
     store = open_store(tmp_path)
     try:
@@ -122,16 +123,190 @@ def test_collision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     found = _discover(tmp_path, _settings())
     a = next(c for c in found.concepts if c.folder == "A")
     assert a.keywords == ("Alpha", "First") and a.keyword_problems == ()
-    text, ref = (n for n in found.info_notes if "collision" in n)
-    assert "concept text collision in 'A'" in text and "infor.txt wins" in text
-    assert "reference folder collision in 'A'" in ref
+    text, ref = (n for n in found.info_notes if "differ" in n)
+    assert text.startswith("warning: 1 concept text file(s) differ") and "(e.g. 'A')" in text
+    assert ref.startswith("warning: 1 reference folder(s) differ") and "(e.g. 'A')" in ref
     (refs,) = found.references
     assert [f.relative_path for f in refs.images] == ["A/reference/r1.png"]  # d1.png is not merged in
     same = {**DATASET, "A/infor.txt": TREE["A/infor.txt"]}
     (tmp_path / "in/A/infor.txt").write_bytes(same["A/infor.txt"])
     (tmp_path / "in/A/reference/d1.png").unlink()
     _decode(tmp_path, same, TREE)
-    assert not [n for n in _discover(tmp_path, _settings()).info_notes if "collision" in n]
+    assert not [n for n in _discover(tmp_path, _settings()).info_notes if "differ" in n]
+
+
+def test_collisions_are_counted_lines_with_three_examples() -> None:
+    """F5: N colliding concepts give one `warning:` line per kind with the exact count and at most 3 examples."""
+    rules = FolderRules.from_values(s3_values(ROOT))
+    folders = ["a", "b", "c", "d", "e"]
+    dataset = _View({f"{f}/info.txt": f"D{f}\nd".encode() for f in folders})
+    tree = _View({f"{f}/info.txt": f"T{f}\nd".encode() for f in folders})
+    found = discover(dataset, INFO, rules, dict.fromkeys(folders, 1), (), tree)
+    (line,) = found.info_notes
+    assert line.startswith("warning: 5 concept text file(s) differ")
+    assert "'a'" in line and "'c'" in line and "'d'" not in line and "'e'" not in line
+
+
+def test_two_dataset_folders_on_one_key_ignore_the_info_tree() -> None:
+    """F2: `Café` in NFC and NFD are two dataset folders on one normalised key: neither uses the info tree."""
+    rules = FolderRules.from_values(
+        s3_values(ROOT, **{"input.folder_mode.csv_match.unicode_normalization": "NFC"})
+    )
+    nfd, nfc = unicodedata.normalize("NFD", "Café"), unicodedata.normalize("NFC", "Café")
+    found = discover(_View({}), INFO, rules, {nfd: 1, nfc: 1}, (), _View({f"{nfc}/info.txt": b"Coffee\nd"}))
+    assert [c.keywords_source for c in found.concepts] == ["folder_name", "folder_name"]
+    (line,) = found.info_notes
+    assert line.startswith("warning: 1 info tree folder key(s) match several folders")
+
+
+def test_nested_info_ref(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F2: `A/reference/sub/x.png` is below a reference folder: counted as other, never an info reference row."""
+    monkeypatch.chdir(tmp_path)
+    report = _decode(tmp_path, DATASET, {**TREE, "A/reference/sub/x.png": png(5)})
+    assert report.info_other == {"main": 2}
+    assert "A/reference/sub/x.png" in report.info_other_examples["main"]
+    store = open_store(tmp_path)
+    try:
+        rows = list(read_current_rows(store, "main", "files", INFO_REFERENCE_ENTRY))
+        assert [r["folder"] for r in rows] == ["A/reference"]
+    finally:
+        store.close()
+
+
+def test_s3_overlap(tmp_path: Path) -> None:
+    """F2: a profile edited after the decode pass cannot make S3 read an info tree inside the source."""
+    project = build_project(tmp_path, c_helpers.pair_files())
+    try:
+        source = SourceInput("main", str(tmp_path / "in"), "folder", "auto", str(tmp_path / "in" / "sub"))
+        with pytest.raises(ConceptsInputError, match="overlaps"):
+            prepare_source(project.store, project.settings(), source)
+    finally:
+        project.store.close()
+
+
+def _link(target: Path, link: Path) -> None:
+    """A symlink, or a junction where the platform refuses symlinks; skip when neither is possible."""
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        except (ImportError, AttributeError, OSError):
+            pytest.skip("this platform allows neither a symlink nor a junction")
+
+
+def test_info_roots_against_every_root(tmp_path: Path) -> None:
+    """QA item: an info tree is compared with every source's root (its own and the others'), every other info tree and
+    the data root; the message names both sources and both paths."""
+    check_info_roots(tmp_path, "data", [("m", "in", "info"), ("o", "in2", "info2")])  # disjoint: accepted
+    check_info_roots(
+        tmp_path, "data", [("m", "in", None), ("o", "in2", None)]
+    )  # no info tree: nothing to compare
+    for info in ("in2", "in2/x"):  # equal to, and inside, the other source's root
+        with pytest.raises(DecodeConfigError) as err:
+            check_info_roots(tmp_path, "data", [("m", "in", info), ("o", "in2", None)])
+        message = str(err.value)
+        assert f"input.sources[m].info_root ({info}) overlaps input.sources[o].root (in2)" in message
+    with pytest.raises(
+        DecodeConfigError,
+        match=r"input\.sources\[o\]\.info_root \(in/x\) overlaps input\.sources\[m\]\.root \(in\)",
+    ):
+        check_info_roots(tmp_path, "data", [("m", "in", None), ("o", "in2", "in/x")])  # inside the first root
+    with pytest.raises(
+        DecodeConfigError, match=r"input\.sources\[o\]\.info_root \(\.\) overlaps input\.sources\[m\]\.root"
+    ):
+        check_info_roots(tmp_path, "data", [("m", "in", None), ("o", "in2", ".")])  # around both roots
+    with pytest.raises(
+        DecodeConfigError,
+        match=r"input\.sources\[m\]\.info_root \(t\) overlaps input\.sources\[o\]\.info_root \(t/u\)",
+    ):
+        check_info_roots(tmp_path, "data", [("m", "in", "t"), ("o", "in2", "t/u")])  # one tree inside another
+    with pytest.raises(DecodeConfigError, match=r"info_root \(data/i\) overlaps storage\.data_root \(data\)"):
+        check_info_roots(tmp_path, "data", [("m", "in", "data/i"), ("o", "in2", None)])
+
+
+def test_info_root_through_a_link(tmp_path: Path) -> None:
+    """A spelling that differs from the other source's root but resolves onto it is refused (links resolved now)."""
+    _link(tmp_path / "in2", tmp_path / "view")
+    with pytest.raises(
+        DecodeConfigError, match=r"input\.sources\[m\]\.info_root \(view\) overlaps input\.sources\[o\]\.root"
+    ):
+        check_info_roots(tmp_path, "data", [("m", "in", "view"), ("o", "in2", None)])
+
+
+def test_s0_refuses_another_sources_overlap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    write_tree(tmp_path / "in", DATASET)
+    values = override(
+        _values(info_root="info"),
+        "input.sources",
+        [
+            {"id": "main", "root": "in", "mode": "folder", "concept_csv": None, "info_root": "info"},
+            {"id": "other", "root": "info/sub", "mode": "folder", "concept_csv": None, "info_root": None},
+        ],
+    )
+    store = open_store(tmp_path)
+    try:
+        with pytest.raises(
+            DecodeConfigError,
+            match=r"input\.sources\[main\]\.info_root \(info\) overlaps input\.sources\[other\]\.root",
+        ):
+            run_decode_pass(store, settings_of(values), pool=cast(Any, SimpleNamespace()))
+    finally:
+        store.close()
+
+
+def test_s3_other_tree(tmp_path: Path) -> None:
+    """The main scenario: source `other` keeps an info tree inside the root of `main` (which has none); S3 for `main`
+    must refuse, since `main` would list that tree's reference images as its own."""
+    project = build_project(tmp_path, c_helpers.pair_files())
+    try:
+        settings = project.settings()
+        inside = SourceInput("other", str(tmp_path / "in2"), "folder", None, str(tmp_path / "in" / "tree"))
+        rules = replace(settings.rules, sources=(*settings.rules.sources, inside))
+        main = SourceInput("main", str(tmp_path / "in"), "folder", "auto")
+        with pytest.raises(
+            ConceptsInputError,
+            match=r"input\.sources\[other\]\.info_root .* overlaps input\.sources\[main\]\.root",
+        ):
+            prepare_source(project.store, replace(settings, rules=rules), main)
+    finally:
+        project.store.close()
+
+
+UNREADABLE = b"\xff\xfe\xfa"  # not UTF-8
+
+
+def test_an_unreadable_info_text_file_falls_back_to_the_dataset_file() -> None:
+    """F6: a broken info file never hides a valid dataset file; it is a counted warning with its path."""
+    rules = FolderRules.from_values(s3_values(ROOT))
+    found = discover(
+        _View({"A/info.txt": b"Alpha | First\nFrom the dataset."}),
+        INFO,
+        rules,
+        {"A": 1},
+        (),
+        _View({"A/info.txt": UNREADABLE}),
+    )
+    (concept,) = found.concepts
+    assert (concept.keywords, concept.description) == (("Alpha", "First"), "From the dataset.")
+    assert concept.keywords_source == "text_file" and concept.keyword_problems == ()
+    (line,) = found.info_notes
+    assert line.startswith("warning: 1 info tree text file(s) cannot be decoded") and "'A/info.txt'" in line
+
+
+def test_an_unreadable_info_text_file_without_a_dataset_file_moves_on() -> None:
+    """F6: nothing to fall back to: the CSV/folder-name step applies and the concept records the problem."""
+    rules = FolderRules.from_values(s3_values(ROOT))
+    found = discover(_View({}), INFO, rules, {"A": 1}, (), _View({"A/info.txt": UNREADABLE}))
+    (concept,) = found.concepts
+    assert concept.keywords == ("A",) and concept.keywords_source == "folder_name"
+    assert "text_file:unreadable:info.txt" in concept.keyword_problems
+    (line,) = found.info_notes
+    assert "'A/info.txt'" in line
 
 
 def test_a_moved_identical_text_file_keeps_the_concepts_digest() -> None:
@@ -159,7 +334,7 @@ def test_paths_match_after_csv_normalization_and_collide_when_ambiguous() -> Non
     twice = _View({f"{nfc}/info.txt": b"One\nd", f"{nfd}/info.txt": b"Two\nd"})
     clash = discover(_View({}), INFO, rules, {nfd: 1}, (), twice)
     assert clash.concepts[0].keywords_source == "folder_name"
-    assert len(clash.info_notes) == 1 and "info tree collision" in clash.info_notes[0]
+    assert len(clash.info_notes) == 1 and "match several folders" in clash.info_notes[0]
     # an info reference folder of an ambiguous folder is not used either
     ref = ReferenceFile(f"{nfc}/reference/r.png", f"{nfc}/reference", "ok", "sha256:" + "1" * 64, "info_tree")
     assert discover(_View({}), INFO, rules, {nfd: 1}, (ref,), twice).references == ()

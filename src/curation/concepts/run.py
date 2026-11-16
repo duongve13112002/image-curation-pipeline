@@ -25,7 +25,7 @@ import pyarrow as pa
 
 from curation.decode.index import read_current_rows
 from curation.decode.listing import INFO_REFERENCE_ENTRY, ORIGIN_DATASET, ORIGIN_INFO_TREE, REFERENCE_ENTRY
-from curation.decode.settings import DecodeConfigError, check_info_root
+from curation.decode.settings import DecodeConfigError, check_info_roots
 from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory, default_adapter_factory
 from curation.gpu_pass.devices import VramReading
@@ -114,6 +114,18 @@ class Prepared:
 
 
 def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInput) -> Prepared:
+    # T-REFINFO B2: no info tree may overlap any source root (this source lists its own root: another source's info tree
+    # inside it would become image rows), another info tree or the data root; checked again after resolving links now,
+    # before any view is built. `source` stands for its own entry of the profile's list.
+    everyone = [(s.id, s.root, s.info_root) for s in settings.rules.sources if s.id != source.id]
+    try:
+        check_info_roots(
+            store.project_root,
+            store.settings.data_root,
+            [*everyone, (source.id, source.root, source.info_root)],
+        )
+    except DecodeConfigError as exc:
+        raise ConceptsInputError(str(exc)) from None
     refs = plan_s2(store, settings, source.id)
     counts = folder_counts(store, refs)
     if not counts:
@@ -121,13 +133,7 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     refuse_reference_images(settings, source.id, counts)
     view = store.input_view(source.root, what=f"input.sources[{source.id}].root")
     info_view = None
-    if source.info_root is not None:  # T-REFINFO B2: the info tree, checked again after resolving links now
-        try:
-            check_info_root(
-                store.project_root, store.settings.data_root, source.id, source.root, source.info_root
-            )
-        except DecodeConfigError as exc:
-            raise ConceptsInputError(str(exc)) from None
+    if source.info_root is not None:
         info_view = store.input_view(source.info_root, what=f"input.sources[{source.id}].info_root")
     discovery = discover(
         view, source, settings.rules, counts, reference_files(store, settings, source), info_view

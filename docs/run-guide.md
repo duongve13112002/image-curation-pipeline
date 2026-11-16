@@ -33,7 +33,7 @@ Start from the shipped dev smoke profile, [configs/curation.dev.smoke.yaml](../c
 
 | You set | Keys | Notes |
 | --- | --- | --- |
-| Input | `input.sources[].root`, `id`, `mode` | never `dataset/`; a folder under the project root or `data_root` (input roots are read only) |
+| Input | `input.sources[].root`, `id`, `mode`, `info_root` | never `dataset/`; a folder under the project root or `data_root` (input roots are read only); `info_root` is required: `null` for no info tree, else a read-only tree beside the source ([upgrade](#upgrading-an-existing-profile-inputsourcesinfo_root)) |
 | Storage | `storage.data_root`, `storage.scratch.path` (not inside `data_root`, and not the reverse), `storage.read.*`, `storage.write.*` | an object store needs the `storage.object.*` block |
 | Compute | `runtime.gpus`, `runtime.vram_budget_gb`, `runtime.cpu_workers`, `runtime.shard_size`, `runtime.parallel_stages`, `dedup.candidate_search.compute` | `compute: gpu` needs the GPU faiss build; the CPU build refuses a GPU search, it never falls back; `runtime.parallel_stages` has no code default and is required (the example profile sets `true`) |
 | Sizes | `paths.thumb_long_side`, `paths.thumb_jpeg_quality`, `features.working_size_long_side`, `dedup.candidate_search.*` | the smoke values are not measured; replace them from your benchmark |
@@ -43,6 +43,10 @@ Start from the shipped dev smoke profile, [configs/curation.dev.smoke.yaml](../c
 Not typed by hand, never: the values `fit` produces (`router.*`, `filters.*` thresholds, `dedup.near_dup.*` and `dedup.possible_dup_band`, `concepts.health.*`, `decision.vlm_*`, `vlm.keyword_verification.*`; `fit_from_*` keys are written by `fit`, and the smoke profile types `features.working_size_long_side: 512` as a load-only value, not measured) and the review values from a pilot (`review.batch_size`, `review.contact_sheet.*`, `review.cross_family_check_fraction`, `fit_from_pilot` keys). `fit` writes the dev-fitted values into `configs/curation.dev.fitted.yaml` and refuses a `purpose: production` profile today: values fitted on the dev machine serve dev runs only.
 
 Load a profile alone with `python -m curation.profile <file> --project-root . --mode score`; it lists every remaining sentinel with its hint.
+
+### Upgrading an existing profile: `input.sources[].info_root`
+
+Every source of an existing profile needs one new key, or the profile is refused with `input.sources[0].info_root: missing key 'info_root' (add `info_root: null` to this source for no info tree, or the tree's path)`. Add `info_root: null` after `concept_csv` to keep today's behaviour (no info tree; nothing else changes, no stage reruns). To use an info tree, set it to a read-only folder or `s3://` location of a folder-mode source that mirrors the source's folders and holds concept text files and reference folders only; it must not be, hold or lie inside any source's `root`, another source's `info_root` or `storage.data_root`, and `free_style` sources must keep `null` (decision 274; [S0](stages/S0-integrity.md), [S3](stages/S3-concept-scores.md)). The S0 and S3 outcomes print what the info tree overrode or could not give as `warning:` lines with a count and up to three examples.
 
 ### Before the first `score`: `integrity.min_side_px`
 

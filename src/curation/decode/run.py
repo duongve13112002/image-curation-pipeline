@@ -28,7 +28,7 @@ from .listing import (
 )
 from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool
-from .settings import DecodeSettings, check_info_root, ensure_decoders_available
+from .settings import DecodeSettings, check_info_roots, ensure_decoders_available
 from .shard import STAGE, ShardReport, ShardRunner
 
 CODE_VERSION = (
@@ -156,14 +156,20 @@ def run_decode_pass(
     ensure_decoders_available(settings)
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
+    # T-REFINFO B2: no info tree may overlap any source root, another info tree or the data root (links resolved now),
+    # checked before any view is built
+    check_info_roots(
+        store.project_root,
+        store.settings.data_root,
+        [(s.id, s.root, s.info_root) for s in settings.sources],
+    )
     # `input_view` resolves a relative root against the project root and refuses a root that is not a directory
     views = {
         spec.id: store.input_view(spec.root, what=f"input.sources[{spec.id}].root")
         for spec in settings.sources
     }
-    for spec in settings.sources:  # T-REFINFO B2: the info tree is read through its own read-only view
+    for spec in settings.sources:  # the info tree is read through its own read-only view
         if spec.info_root is not None and spec.mode == "folder":
-            check_info_root(store.project_root, store.settings.data_root, spec.id, spec.root, spec.info_root)
             views[view_key(spec.id, INFO_REFERENCE_ENTRY)] = store.input_view(
                 spec.info_root, what=f"input.sources[{spec.id}].info_root"
             )
