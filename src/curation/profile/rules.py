@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import paths as P
+from .adopt import adopt_problems
 from .enums import (
     EMBEDDING_FITTED_PREFIXES,
     EMBEDDING_TEXT_PAIRS,
@@ -1302,6 +1303,19 @@ def _paths(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                     ctx.marks.get(wpath),
                     f"is a writable location inside the read-only input root {ipath} (inputs are never written)",
                 )
+
+
+@rule(
+    "adopt_stale_config_stages",
+    "runtime.adopt_stale_config lists each per-shard stage that can keep shards (decode, gpu_pass, concept_scores) once",
+)
+def _adopt_stale_config(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    listed = g(v, "runtime.adopt_stale_config")
+    if listed is None:  # absent (the key is optional: nothing is kept) or already refused by the shape check
+        return
+    for index, message in adopt_problems(listed):
+        path = "runtime.adopt_stale_config" if index is None else f"runtime.adopt_stale_config[{index}]"
+        _err(ctx, "cross", path, message)
 
 
 RULE_INDEX: tuple[tuple[str, str], ...] = tuple((rid, desc) for rid, desc, _ in RULES)

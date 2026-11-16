@@ -5,6 +5,7 @@
 docs/storage-backends.md; commit protocol: contracts/README.md.
 """
 
+from .adopt import AdoptRefused, PreflightSummary, StageAdoption, adopt_preflight, is_current
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, WriteResult
 from .errors import (
     CapabilityError,
@@ -25,6 +26,7 @@ from .shards import ResumeVerdict, ShardWriter, SweepReport, VerifyReport
 from .state import FileEntry, ShardState, parse_state
 
 __all__ = [
+    "AdoptRefused",
     "AtomicWriter",
     "CapabilityError",
     "CapabilityRecord",
@@ -34,12 +36,14 @@ __all__ = [
     "ObjectInfo",
     "ObjectNotFound",
     "Page",
+    "PreflightSummary",
     "QuotaError",
     "RangeReader",
     "ReadOnlyView",
     "ResumeVerdict",
     "ShardState",
     "ShardWriter",
+    "StageAdoption",
     "StateFileError",
     "Storage",
     "StorageConfigError",
@@ -49,6 +53,8 @@ __all__ = [
     "SweepReport",
     "VerifyReport",
     "WriteResult",
+    "adopt_preflight",
+    "is_current",
     "parse_state",
     "shard_id_for",
 ]

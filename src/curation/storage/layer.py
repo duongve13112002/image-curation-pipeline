@@ -11,7 +11,7 @@ import hashlib
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,6 +20,7 @@ from typing import IO, Any, TypeVar
 from .. import fspath
 from ..profile.paths import looks_absolute, resolve_location
 from . import probe as probe_mod
+from .adopt import StageAdoption
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
 from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
 from .keys import (
@@ -235,14 +236,30 @@ class Storage:
         self.capabilities.require(capability)
 
     # ---- shard results ---------------------------------------------------------------------------------
-    def shard_writer(self, stage: str, shard: str, stage_hash: str, input_digest: str) -> ShardWriter:
-        return ShardWriter(self, stage, shard, stage_hash, input_digest)
+    def shard_writer(
+        self,
+        stage: str,
+        shard: str,
+        stage_hash: str,
+        input_digest: str,
+        hash_parts: Mapping[str, str] | None = None,
+    ) -> ShardWriter:
+        """`hash_parts` (named component hashes of `stage_hash`, T-ADOPTSTALE) is given by a stage that can have
+        its shards kept when only its config changes; the state is then `storage_state.v2`."""
+        return ShardWriter(self, stage, shard, stage_hash, input_digest, hash_parts)
 
     def read_state(self, stage: str, shard: str) -> ShardState | None:
         return read_state(self, stage, shard)
 
-    def resume_check(self, stage: str, shard: str, stage_hash: str, input_digest: str) -> ResumeVerdict:
-        return resume_check(self, stage, shard, stage_hash, input_digest)
+    def resume_check(
+        self,
+        stage: str,
+        shard: str,
+        stage_hash: str,
+        input_digest: str,
+        adopt: StageAdoption | None = None,
+    ) -> ResumeVerdict:
+        return resume_check(self, stage, shard, stage_hash, input_digest, adopt)
 
     def verify_shard(self, state: ShardState) -> VerifyReport:
         return verify_shard(self, state)

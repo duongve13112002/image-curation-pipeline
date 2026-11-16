@@ -15,10 +15,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from curation.storage import Storage
+from curation.storage import Storage, adopt_preflight
 
 from . import devices
 from .adapters import AdapterFactory, default_adapter_factory
+from .adopt import adoption_of
 from .devices import VramReading
 from .environment import check_cache_dir
 from .errors import GpuPassError
@@ -47,6 +48,11 @@ class PassReport:
     after: dict[int, VramReading] = field(default_factory=dict)
     vram_error: str = ""
     worker_close_errors: list[str] = field(default_factory=list)
+    kept_stale: list[str] = field(
+        default_factory=list
+    )  # `already_done` shards kept under another config hash
+    # counts of a listed stage (`current`, `kept_stale`, `no_parts`, `redo`, `ran_new`); empty when not listed
+    adopted: dict[str, int] = field(default_factory=dict)
 
     @property
     def statuses(self) -> Counter[str]:
@@ -78,12 +84,20 @@ def run_gpu_pass(
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
     jobs = plan_jobs(store, settings)
+    adopt = adoption_of(settings)  # None unless `gpu_pass` is listed in `runtime.adopt_stale_config`
+    # a committed shard of another identity refuses the whole stage before any model, GPU or write (T-ADOPTSTALE)
+    summary = adopt_preflight(store, STAGE, [(j.shard_id, j.input_digest) for j in jobs], stage_hash, adopt)
     pending: list[ShardJob] = []
     for job in jobs:
-        if store.resume_check(STAGE, job.shard_id, stage_hash, job.input_digest).done:
+        verdict = store.resume_check(STAGE, job.shard_id, stage_hash, job.input_digest, adopt)
+        if verdict.done:
             report.already_done.append(job.shard_id)
+            if verdict.adopted:
+                report.kept_stale.append(job.shard_id)
         else:
             pending.append(job)
+    if adopt is not None:
+        report.adopted = {**summary.as_dict(), "ran_new": len(pending)}
     if not pending:
         return (
             report  # nothing to do: no GPU is read, no process started, no model loaded, nothing downloaded

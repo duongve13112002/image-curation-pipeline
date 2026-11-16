@@ -11,15 +11,16 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from curation.storage import Storage
+from curation.storage import Storage, adopt_preflight
 
 from . import thumbs
+from .adopt import adoption_of, hash_parts
 from .index import IndexEntry, sweep_index, write_index
 from .listing import ShardPlan, list_source, plan_shards
 from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool
 from .settings import DecodeSettings, ensure_decoders_available
-from .shard import ShardReport, ShardRunner
+from .shard import STAGE, ShardReport, ShardRunner
 
 CODE_VERSION = (
     "decode.v1"  # bump when a feature definition, row rule or tar layout changes: it enters the stage hash
@@ -37,6 +38,9 @@ class PassReport:
     index_notes: dict[str, str] = field(
         default_factory=dict
     )  # source id -> outcome of the index shard's sweep
+    # counts of a listed stage (`current`, `kept_stale`, `no_parts`, `redo`; `ran_new` is added at the end of the
+    # pass); empty when `decode` is not listed in `runtime.adopt_stale_config`
+    adopted: dict[str, int] = field(default_factory=dict)
 
     @property
     def skipped(self) -> int:
@@ -115,12 +119,23 @@ def run_decode_pass(
         spec.id: store.input_view(spec.root, what=f"input.sources[{spec.id}].root")
         for spec in settings.sources
     }
+    # T-ADOPTSTALE: a listed stage refuses, before any pool or write, when a committed shard of the same listing was made
+    # under another identity (a format key, library or code version); the listing is read twice, bounded memory
+    adoption = adoption_of(settings, meta_document(settings))
+    if adoption is not None and store.settings.resume:
+        items: list[tuple[str, str]] = []
+        for spec in settings.sources:
+            entries = list_source(views[spec.id], spec, settings)
+            items += [(p.shard_id, p.digest) for p in plan_shards(spec.id, entries, settings.shard_size)]
+        summary = adopt_preflight(store, STAGE, items, stage_hash, adoption)
+        report.adopted = {**summary.as_dict()}
     own_pool = pool is None
     active: DecodeBackend | None = pool
     try:  # a failure while the pool or the runner is built must still stop the workers already started
         if active is None:
             active = DecodePool(settings)
-        meta = canonical(meta_document(settings))
+        meta_doc = meta_document(settings)
+        meta = canonical(meta_doc)
         runner = ShardRunner(
             store,
             settings,
@@ -129,6 +144,8 @@ def run_decode_pass(
             stage_hash,
             meta,
             window=store.settings.read.parallel_reads + settings.cpu_workers,
+            adoption=adoption,
+            hash_parts=hash_parts(settings, meta_doc),
         )
     except BaseException:
         if own_pool and active is not None:
@@ -209,6 +226,8 @@ def run_decode_pass(
     if errors:
         raise errors[0]
     report.shards.sort(key=lambda s: (s.source_id, s.position))
+    if adoption is not None:
+        report.adopted["ran_new"] = sum(1 for s in report.shards if not s.skipped)
     return report
 
 

@@ -16,6 +16,7 @@ import pyarrow as pa
 from curation.gpu_pass.errors import ModelContractError, VramBudgetExceeded
 from curation.storage import Storage, StorageError
 
+from .adopt import adoption_of, hash_parts
 from .errors import ConceptsStale
 from .inputs import ShardRef, read_embeddings, read_files_rows
 from .kernels import Backend, exact_median_mad, leave_one_out_cosine, z_scores
@@ -59,6 +60,7 @@ class TaskResult:
     peak_vram_mb: float | None = None
     sweep_note: str = ""
     worker_id: int = -1
+    adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
 
 
 def commit_shard(
@@ -69,10 +71,12 @@ def commit_shard(
     digest: str,
     tables: Mapping[str, pa.Table],
     blobs: Mapping[str, bytes] | None = None,
+    hash_parts: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
     """Write the files and commit; returns (attempt id, sweep note). The sweep is housekeeping after the commit: a
-    failure of it is reported and never fails a committed shard."""
-    with store.shard_writer(stage, shard, stage_hash, digest) as writer:
+    failure of it is reported and never fails a committed shard. `hash_parts` is given by the scoring stage only
+    (T-ADOPTSTALE); every other S3 stage commits the state it always did."""
+    with store.shard_writer(stage, shard, stage_hash, digest, hash_parts) as writer:
         for name, table in tables.items():
             writer.write_parquet(name, table)
         for name, data in (blobs or {}).items():
@@ -285,8 +289,10 @@ def score_shard(
     shard = ref.job.shard_id
     result = TaskResult(shard, "scores")
     stage_hash = ctx.hashes.scores
-    if store.resume_check(STAGE_SCORES, shard, stage_hash, digest).done:
+    verdict = store.resume_check(STAGE_SCORES, shard, stage_hash, digest, adoption_of(settings))
+    if verdict.done:
         result.skipped = True
+        result.adopted = verdict.adopted
         return result
     dim = int(settings.main.output_dim or 0)
     cids, x = read_embeddings(store, ref, dim)
@@ -353,7 +359,7 @@ def score_shard(
         FILE_KEYWORD_SCORES: pa.Table.from_pylist(keyword_rows, schema=KEYWORD_SCORES_SCHEMA),
     }
     result.attempt_id, result.sweep_note = commit_shard(
-        store, STAGE_SCORES, shard, stage_hash, digest, tables
+        store, STAGE_SCORES, shard, stage_hash, digest, tables, hash_parts=hash_parts(settings)
     )
     result.statuses["scored"] = len(cids)
     return result

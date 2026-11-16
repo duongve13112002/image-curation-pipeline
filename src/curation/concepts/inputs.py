@@ -16,11 +16,12 @@ import pyarrow as pa
 from curation.decode import STAGE as DECODE_STAGE
 from curation.decode import IndexStale
 from curation.decode.digest import projected_digest
+from curation.gpu_pass.adopt import adoption_of as gpu_adoption_of
 from curation.gpu_pass.errors import GpuPassInputError
 from curation.gpu_pass.plan import STAGE as GPU_STAGE
 from curation.gpu_pass.plan import ShardJob, plan_jobs
 from curation.gpu_pass.stagehash import stage_hash_of
-from curation.storage import ShardState, Storage, StorageError
+from curation.storage import ShardState, StageAdoption, Storage, StorageError, is_current
 
 from .errors import ConceptsInputError, ConceptsStale
 from .settings import ConceptsSettings
@@ -57,13 +58,21 @@ def read_listed_table(
         return pf.read(columns=list(columns))
 
 
-def committed(store: Storage, stage: str, shard: str, stage_hash: str, input_digest: str) -> ShardState:
-    """The shard's state when it is complete under exactly this hash and input digest; else `ConceptsStale`."""
+def committed(
+    store: Storage,
+    stage: str,
+    shard: str,
+    stage_hash: str,
+    input_digest: str,
+    adopt: StageAdoption | None = None,
+) -> ShardState:
+    """The shard's state when it is complete under exactly this hash and input digest; else `ConceptsStale`. `adopt`
+    (a stage listed in `runtime.adopt_stale_config`) also accepts a shard that differs in its config component only."""
     where = f"{stage} shard {shard}"
     state = store.read_state(stage, shard)
     if state is None:
         raise ConceptsStale(f"{where}: no_state_file")
-    if state.stage_hash != stage_hash:
+    if not is_current(state, stage_hash, adopt):
         raise ConceptsStale(f"{where}: stage_hash_mismatch")
     if state.input_digest != input_digest:
         raise ConceptsStale(f"{where}: input_digest_mismatch")
@@ -73,6 +82,7 @@ def committed(store: Storage, stage: str, shard: str, stage_hash: str, input_dig
 def plan_s2(store: Storage, settings: ConceptsSettings, source_id: str) -> list[ShardRef]:
     """The S2 shards of a source in listing order, each checked against the current S2 stage hash."""
     expected = stage_hash_of(settings.gpu)
+    adopt = gpu_adoption_of(settings.gpu)  # None unless `gpu_pass` is listed in `runtime.adopt_stale_config`
     try:
         jobs = plan_jobs(store, settings.gpu, [source_id])
     except GpuPassInputError as exc:
@@ -80,7 +90,7 @@ def plan_s2(store: Storage, settings: ConceptsSettings, source_id: str) -> list[
     refs: list[ShardRef] = []
     for job in jobs:
         try:
-            state = committed(store, GPU_STAGE, job.shard_id, expected, job.input_digest)
+            state = committed(store, GPU_STAGE, job.shard_id, expected, job.input_digest, adopt)
         except ConceptsStale as exc:
             raise ConceptsInputError(
                 f"S2 is not current for source {source_id!r} ({exc}); run the GPU pass first"

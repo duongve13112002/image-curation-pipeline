@@ -16,6 +16,8 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from .adopted import REPORT_KEY
+
 # protocol-bound: layout name of the report document (bumped on any change of its keys)
 LAYOUT = "export_report.v1"
 FOLDER_MODE = "folder"  # protocol-bound: `input.sources[].mode`
@@ -120,6 +122,7 @@ def build_report(
     sources: Mapping[str, dict[str, Any]],
     warnings: dict[str, dict[str, int]],
     review_budget_fraction: float,
+    adopted: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     rows = sum(s["rows"] for s in sources.values())
     queued = sum(s["outcomes"].get(REVIEW, 0) for s in sources.values())
@@ -127,7 +130,7 @@ def build_report(
     exceeded = fraction is not None and fraction > review_budget_fraction
     warnings = {k: dict(v) for k, v in warnings.items()}
     warnings["decisions"][REVIEW_BUDGET_EXCEEDED] = 1 if exceeded else 0
-    return {
+    report: dict[str, Any] = {
         "layout": LAYOUT,
         "built_by_run": run_id,
         "stage_hash": stage_hash,
@@ -145,6 +148,11 @@ def build_report(
         "warnings": warnings,
         "safety": SAFETY_STATEMENT,
     }
+    if (
+        adopted
+    ):  # only a profile that lists stages in `runtime.adopt_stale_config`; else the bytes carry no such key
+        report[REPORT_KEY] = {stage: dict(counts) for stage, counts in sorted(adopted.items())}
+    return report
 
 
 def report_bytes(report: Mapping[str, Any]) -> bytes:
@@ -167,5 +175,7 @@ def report_text(report: Mapping[str, Any], sources: Sequence[str] | None = None)
         lines.append(f"  review rate {rv['fraction']:.4f} (budget {rv['budget_fraction']})")
     for group, codes in sorted(report["warnings"].items()):
         lines += [f"  warning {group}:{c}: {n}" for c, n in sorted(codes.items()) if n]
+    for stage, a in sorted(report.get(REPORT_KEY, {}).items()):
+        lines.append(f"  {REPORT_KEY} {stage}: {a['stale_shards']} stale shards, {a['new_shards']} new")
     lines.append(f"  {report['safety']}")
     return lines

@@ -14,7 +14,7 @@ from collections import Counter
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 
-from curation.storage import ReadOnlyView, ShardState, Storage, StorageError
+from curation.storage import ReadOnlyView, ShardState, StageAdoption, Storage, StorageError
 
 from . import tables, thumbs
 from .analyse import Analysis, unknown_facts
@@ -46,6 +46,7 @@ class ShardReport:
     thumbnails: int = 0
     position: int = 0  # order of the shard in its source's listing
     input_digest: str = ""
+    adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
 
 
 class ShardRunner:
@@ -59,9 +60,15 @@ class ShardRunner:
         meta_json: bytes,
         *,
         window: int,
+        adoption: StageAdoption | None = None,
+        hash_parts: dict[str, str] | None = None,
     ) -> None:
         self._store = store
         self._settings = settings
+        self._adoption = adoption  # None unless `decode` is listed in `runtime.adopt_stale_config`
+        self._hash_parts = (
+            hash_parts  # always written (storage_state.v2), so a later adoption can classify the shard
+        )
         self._pool = pool
         self._views = views
         self._stage_hash = stage_hash
@@ -89,7 +96,9 @@ class ShardRunner:
     def run(self, plan: ShardPlan) -> ShardReport:
         # No stage-side retry: the layer retries a read that Windows refuses while a state file is replaced
         # (`PosixBackend.read`, docs/note/N126), and a `stat` of such a file was never seen to fail.
-        verdict = self._store.resume_check(STAGE, plan.shard_id, self._stage_hash, plan.digest)
+        verdict = self._store.resume_check(
+            STAGE, plan.shard_id, self._stage_hash, plan.digest, self._adoption
+        )
         report = ShardReport(
             plan.shard_id,
             plan.source_id,
@@ -103,6 +112,7 @@ class ShardRunner:
                 report.resume_reason = "redo_undecided"  # redone through the normal commit below
             else:
                 report.skipped = True
+                report.adopted = verdict.adopted
                 report.attempt_id = verdict.state.attempt_id
                 return report
         # This shard will be written: a committed pass index of the source stops being true now, so it becomes the "open"
@@ -131,7 +141,9 @@ class ShardRunner:
         features_rows: list[tables.FeaturesRow] = []
         emitted: set[str] = set()
         try:
-            with self._store.shard_writer(STAGE, plan.shard_id, self._stage_hash, plan.digest) as writer:
+            with self._store.shard_writer(
+                STAGE, plan.shard_id, self._stage_hash, plan.digest, self._hash_parts
+            ) as writer:
                 with thumbs.TarShardWriter(writer.open, THUMB_PREFIX, self._store.shard_target_bytes) as tar:
                     for i, entry in enumerate(entries):
                         while submitted < min(n, i + self._window):

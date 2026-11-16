@@ -31,6 +31,7 @@ from curation.decision.tables import COUNTS_FILE, DECISIONS_FILE, QUEUE_FILE
 from curation.storage import ShardState, Storage
 from curation.storage.keys import validate_component
 
+from .adopted import REPORT_KEY, StageStates, provenance
 from .errors import ExportPublishError
 from .manifest import build_manifest
 from .report import build_report, report_bytes, report_text, source_report, warnings_of
@@ -61,13 +62,19 @@ class ExportSummary:
         return "\n".join(lines)
 
 
-def input_digest(shards: Sequence[tuple[ShardRef, ShardState]]) -> str:
+def input_digest(
+    shards: Sequence[tuple[ShardRef, ShardState]], adopted: Mapping[str, Mapping[str, Any]] | None = None
+) -> str:
     """Hash of every `decisions` shard S9 reads, in listing order. Their stage hashes and input digests carry everything S8
-    read (profile keys, `vlm_calls`, verdicts), so nothing else needs binding here."""
+    read (profile keys, `vlm_calls`, verdicts), so nothing else needs binding here. `adopted` (the provenance counts of a
+    run whose profile lists stages in `runtime.adopt_stale_config`, T-ADOPTSTALE) is bound only when given: recomputing a
+    stale shard changes the counts and rebuilds the manifest; without it the digest is the one of a run without the key."""
     parts: list[str] = []
     for ref, st in shards:
         parts += [ref.source_id, st.shard, st.attempt_id, st.stage_hash, st.input_digest]
         parts += [f"{f.key}\0{f.size}\0{f.sha256}" for f in st.files]
+    if adopted:
+        parts += [REPORT_KEY, json.dumps(adopted, sort_keys=True, separators=(",", ":"), ensure_ascii=True)]
     return digest_parts(STAGE, *parts)
 
 
@@ -87,6 +94,7 @@ def _build(
     *,
     run_id: str,
     digest: str,
+    adopted: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> ShardState:
     def load(item: tuple[ShardRef, ShardState]) -> tuple[pa.Table, dict[str, int], pa.Array]:
         _ref, st = item
@@ -125,6 +133,7 @@ def _build(
         sources=sources,
         warnings=warnings,
         review_budget_fraction=dsettings.review_budget_fraction,
+        adopted=adopted,
     )
     with store.shard_writer(STAGE, SHARD, settings.stage_hash, digest) as w:
         for sid, table in manifests.items():
@@ -253,15 +262,19 @@ def run_export(
     inputs: DecisionInputs,
     *,
     run_id: str,
+    adopted: Mapping[str, StageStates] | None = None,
 ) -> ExportSummary:
     """S9 over the current committed `decisions`. `dsettings` and `inputs` are those of the S8 run (they decide which
-    decisions shards are current); a missing or stale shard makes S9 `not_run` with the reason, and nothing is written."""
+    decisions shards are current); a missing or stale shard makes S9 `not_run` with the reason, and nothing is written.
+    `adopted` is given only when the profile lists stages in `runtime.adopt_stale_config`: the states of those stages'
+    current shards, counted into the report key `adopted_stale_config` and bound into the input digest."""
     validate_component(run_id, what="run id")
     try:
         shards = committed_shards(store, dsettings, inputs)
     except DecisionNotRun as exc:
         return ExportSummary("not_run", str(exc))
-    digest = input_digest(shards)
+    counts = provenance(adopted) if adopted else None
+    digest = input_digest(shards, counts)
     verdict = store.resume_check(STAGE, SHARD, settings.stage_hash, digest)
     if verdict.done and verdict.state is not None:
         state = verdict.state
@@ -270,5 +283,5 @@ def run_export(
         if current is not None:
             return ExportSummary("resumed", latest=current, report=report)
         return ExportSummary("republished", latest=publish(store, state), report=report)
-    state = _build(store, settings, dsettings, inputs, shards, run_id=run_id, digest=digest)
+    state = _build(store, settings, dsettings, inputs, shards, run_id=run_id, digest=digest, adopted=counts)
     return ExportSummary("done", latest=publish(store, state), report=_report_of(store, state))
