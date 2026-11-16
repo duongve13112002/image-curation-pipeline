@@ -34,6 +34,14 @@ INVALID: Any = object()  # marks a value that failed validation (its problem is 
 _BAD_NAME_CHARS = set('<>:"/\\|?*')
 # protocol-bound: names of map entries appear in dotted key paths, so they cannot contain `.` or brackets.
 _KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+
+
+def json_pattern(pattern: str) -> str:
+    """The exported JSON Schema form of a loader pattern. The loader matches the whole text (`re.fullmatch`), but a JSON
+    Schema `pattern` is a search, so it is anchored here; otherwise an outside validator would accept `a/b` (T-VLMFITID F4)."""
+    return "^(?:" + pattern + ")$"
+
+
 _MODEL_ID_KEY = re.compile(
     r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
 )  # protocol-bound: a model id as the backends record it
@@ -201,7 +209,7 @@ class Str(Spec):
     def _json(self) -> dict[str, Any]:
         body: dict[str, Any] = {"type": "string", "minLength": self.min_len}
         if self.pattern is not None:
-            body["pattern"] = self.pattern
+            body["pattern"] = json_pattern(self.pattern)
         if self.kind != "text":
             body["x-curation-kind"] = self.kind
         return body
@@ -463,7 +471,7 @@ class MapOf(Spec):
     def _json(self) -> dict[str, Any]:
         body: dict[str, Any] = {
             "type": "object",
-            "propertyNames": {"pattern": self._pattern.pattern},
+            "propertyNames": {"pattern": json_pattern(self._pattern.pattern)},
             "additionalProperties": self.value.json(),
         }
         if self.min_items:
