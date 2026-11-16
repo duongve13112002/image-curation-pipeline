@@ -9,10 +9,11 @@ from pathlib import Path
 
 import pytest
 
+from curation.cli.outcome import from_decode
 from curation.decode import DecodeConfigError
-from curation.decode.index import read_current_rows, read_index
+from curation.decode.index import SWEEP_FAILED, read_current_rows, read_index
 from curation.decode.listing import IMAGE_ENTRY, NESTED_REFERENCE, REFERENCE_ENTRY, reference_place
-from curation.decode.run import stage_hash_of
+from curation.decode.run import PassReport, stage_hash_of
 from stage_helpers import open_store, override, png, profile_values, run_inline, settings_of, write_tree
 
 TREE = {
@@ -60,6 +61,44 @@ def test_ref_shards(tmp_path: Path) -> None:
     assert set(report.indexes) == {"main"} and set(report.reference_indexes) == {"main"}
 
 
+def test_nested_shown(tmp_path: Path) -> None:
+    """F1 (R-001): files below a subfolder of a reference folder are in no table, so the decode outcome names the
+    count and the first example paths; a clean source prints no warning line."""
+    tree = {
+        "A/a.png": png(1),
+        "A/reference/r.png": png(2),
+        **{f"A/reference/deep/n{i}.png": png(10 + i) for i in range(1, 5)},
+        "B/b.png": png(3),
+    }
+    write_tree(tmp_path / "in", tree)
+    store = open_store(tmp_path)
+    try:
+        report = run_inline(store, settings_of(_values(tmp_path)))
+        resumed = run_inline(store, settings_of(_values(tmp_path)))
+    finally:
+        store.close()
+    assert report.nested_references == {"main": 4}
+    assert report.nested_examples == {"main": tuple(f"A/reference/deep/n{i}.png" for i in (1, 2, 3))}
+    for rep in (report, resumed):  # the listing runs on every pass, a resumed pass warns again
+        (line,) = from_decode(rep).lines
+        assert line.startswith("main: warning: 4 file(s) below a subfolder of a reference folder")
+        assert "'A/reference/deep/n1.png'" in line and "'A/reference/deep/n3.png'" in line
+        assert "n4.png" not in line
+    assert from_decode(resumed).status == "resumed"
+    clean = from_decode(PassReport("h"))
+    assert clean.lines == ()
+
+
+def test_a_failed_index_sweep_is_shown_and_a_routine_one_is_not() -> None:
+    report = PassReport("h", index_notes={"s": "deleted=0 kept_young=0 skipped=None"})
+    report.reference_index_notes["s"] = f"{SWEEP_FAILED}: OSError()"
+    (line,) = from_decode(report).lines
+    assert line.startswith("s/reference: warning: pass index housekeeping failed")
+    assert report.index_problems == {"s/reference": f"{SWEEP_FAILED}: OSError()"}
+    report.index_notes["s"] = f"{SWEEP_FAILED}: OSError()"
+    assert sorted(report.index_problems) == ["s", "s/reference"]
+
+
 def test_the_name_is_compared_after_keyword_compare_and_free_style_ignores_it(tmp_path: Path) -> None:
     settings = settings_of(_values(tmp_path))
     spec = settings.sources[0]
@@ -75,6 +114,13 @@ def test_the_name_is_compared_after_keyword_compare_and_free_style_ignores_it(tm
     renamed = settings_of(override(_values(tmp_path), "input.folder_mode.reference_folder.name", "refs"))
     assert reference_place("A/refs/x.png", renamed.sources[0], renamed) == REFERENCE_ENTRY
     assert reference_place("A/reference/x.png", renamed.sources[0], renamed) == IMAGE_ENTRY
+    # F4 (mutant R2): the configured name is folded as well as the folder name
+    upper = settings_of(override(_values(tmp_path), "input.folder_mode.reference_folder.name", "Reference"))
+    assert reference_place("A/reference/x.png", upper.sources[0], upper) == REFERENCE_ENTRY
+    assert reference_place("A/REFERENCE/x.png", upper.sources[0], upper) == REFERENCE_ENTRY
+    # F4 (mutant R3): the first matching segment decides, a doubled folder is nested
+    assert reference_place("A/reference/reference/r.png", spec, settings) == NESTED_REFERENCE
+    assert reference_place("reference/b/reference/r.png", spec, settings) == NESTED_REFERENCE
 
 
 @pytest.mark.parametrize(

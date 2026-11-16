@@ -32,6 +32,9 @@ from .listing import IMAGE_ENTRY, REFERENCE_ENTRY
 
 INDEX_STAGE = "decode_index"
 INDEX_FILE = "pass_index.parquet"
+SWEEP_FAILED = (
+    "sweep failed"  # protocol-bound: the note of a sweep that raised (a finished pass is never failed by it)
+)
 # protocol-bound: the one file of the "open" marker (a layer shard written by `mark_open`) and its input digest
 OPEN_FILE = "pass_index_open.json"
 OPEN_DIGEST = "sha256:" + hashlib.sha256(b"decode-pass-index-open").hexdigest()
@@ -140,7 +143,7 @@ def sweep_index(store: Storage, source_id: str, place: str = IMAGE_ENTRY) -> str
     try:
         sweep = store.sweep_orphans(INDEX_STAGE, index_shard_id(source_id, place))
     except (OSError, StorageError) as exc:
-        return f"sweep failed: {exc!r}"
+        return f"{SWEEP_FAILED}: {exc!r}"
     return f"deleted={len(sweep.deleted)} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
 
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -117,6 +117,7 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     counts = folder_counts(store, refs)
     if not counts:
         raise ConceptsInputError(f"source {source.id!r} has no folder that holds images")
+    refuse_reference_images(settings, source.id, counts)
     view = store.input_view(source.root, what=f"input.sources[{source.id}].root")
     discovery = discover(view, source, settings.rules, counts, reference_files(store, settings, source.id))
     queries = tuple(build_queries(discovery.concepts, settings.queries, settings.query_text))
@@ -146,6 +147,21 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
             )
         ),
     )
+
+
+def refuse_reference_images(settings: ConceptsSettings, source_id: str, counts: Mapping[str, int]) -> None:
+    """S3 reads `input.folder_mode.reference_folder` and `keyword_compare` itself, S0's stage hash does not hold them: a
+    decode pass made with other values lists a reference folder as an image folder, and it would become a concept here.
+    Such a folder (any segment of its path names the reference folder) is a refusal, never a silent concept."""
+    ref = settings.rules.folder_mode.reference
+    clash = [f for f in sorted(counts) if any(ref.is_reference(s) for s in f.split("/"))]
+    if clash:
+        shown = ", ".join(repr(f) for f in clash[:3])
+        raise ConceptsInputError(
+            f"source {source_id!r}: {len(clash)} folder(s) listed as image folders by the decode pass are reference "
+            f"folders under the current input.folder_mode.reference_folder / keyword_compare settings (e.g. {shown}); "
+            "run the decode pass again with these settings"
+        )
 
 
 def reference_files(store: Storage, settings: ConceptsSettings, source_id: str) -> tuple[ReferenceFile, ...]:

@@ -11,10 +11,18 @@ from typing import Any, cast
 import pytest
 
 from c_helpers import s3_values
+from curation.cli import outcome as oc
 from curation.concepts.discover import FolderRules, ReferenceFile, SourceInput, content_digest, discover
 from curation.concepts.errors import ConceptsConfigError, ConceptsInputError
 from curation.concepts.queries import build_queries
-from curation.concepts.run import Prepared, concepts_plan, reference_files
+from curation.concepts.run import (
+    ConceptsReport,
+    Prepared,
+    SourceReport,
+    concepts_plan,
+    reference_files,
+    refuse_reference_images,
+)
 from curation.concepts.settings import ConceptsSettings
 from curation.decode.index import read_current_rows
 from stage_helpers import open_store, override, png, profile_values, run_inline, settings_of, write_tree
@@ -99,10 +107,15 @@ def test_b1_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     renamed, _ = _discover(project, settings)
     assert renamed.concepts == found.concepts
     assert _concepts_digest(settings, renamed) == before
-    # an edited content changes it
+    # an edited keyword changes it
     (project / "in/A/info.txt").write_bytes(b"Alpha | Second\nFrom infor.")
     edited, _ = _discover(project, settings)
     assert _concepts_digest(settings, edited) != before
+    # a description-only edit changes it too (F3: the description is read from the file and is part of the digest)
+    (project / "in/A/info.txt").write_bytes(b"Alpha | First\nAnother description.")
+    described, _ = _discover(project, settings)
+    assert described.concepts[1].keywords == a.keywords
+    assert _concepts_digest(settings, described) != before
 
 
 def test_max_k(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,6 +130,68 @@ def test_max_k(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(found.reference_notes) == 1 and "'B'" in found.reference_notes[0]
     report = found.reference_report()
     assert report["references"][1]["images"][:2] == ["A/reference/img1.png", "A/reference/img2.png"]
+
+
+def test_unusable_refs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F2: `used` counts decodable stills only; a non-image and an undecodable file are listed as unusable with their
+    status, in the report section the CLI prints."""
+    project = tmp_path
+    broken = {"A/reference/img0.png": b"not an image at all", "A/reference/note.md": b"text"}
+    _decode(project, {**TREE, **broken})
+    monkeypatch.chdir(project)
+    found, _ = _discover(project, _settings(**{"input.folder_mode.reference_folder.max_images": 3}))
+    a = {r.folder: r for r in found.references}["A"]
+    assert [f.relative_path for f in a.images] == [
+        "A/reference/img1.png",
+        "A/reference/img2.png",
+        "A/reference/img10.png",
+    ]
+    assert a.used == 3  # the broken file would have been the first of the natural order
+    assert sorted(f.relative_path for f in a.unusable) == ["A/reference/img0.png", "A/reference/note.md"]
+    section = found.reference_report()["references"][1]
+    assert section["n_unusable"] == 2 and {u["status"] for u in section["unusable"]} >= {"non_image"}
+
+
+def test_a_reference_folder_the_decode_pass_listed_as_images_is_refused_by_s3(tmp_path: Path) -> None:
+    """F6: S0 ran with `reference_folder.enabled: false`, S3 runs with it enabled: `A/reference` would become a
+    concept, so S3 refuses and says to run the decode pass again."""
+    settings = _settings()
+    counts = {"": 1, "A": 1, "A/reference": 3}
+    with pytest.raises(ConceptsInputError, match="run the decode pass again") as err:
+        refuse_reference_images(settings, "main", counts)
+    assert "'A/reference'" in str(err.value) and "1 folder(s)" in str(err.value)
+    refuse_reference_images(settings, "main", {"": 1, "A": 1, "A/references": 2})  # another name: fine
+    off = _settings(**{"input.folder_mode.reference_folder.enabled": False})
+    refuse_reference_images(off, "main", counts)  # disabled: the folder is a concept by design
+    upper = {"B/REFERENCE/deep": 1}
+    with pytest.raises(ConceptsInputError, match="B/REFERENCE/deep"):
+        refuse_reference_images(settings, "main", upper)  # any segment, case folded
+
+
+def test_every_reference_count_and_note_reaches_the_s3_outcome() -> None:
+    """Class sweep of F1: root references, orphan reference folders, usable/used counts and unusable files with examples
+    are lines of the S3 outcome, not only entries of a run-report file."""
+    rules = FolderRules.from_values(s3_values(ROOT, **{"input.folder_mode.reference_folder.max_images": 1}))
+    refs = (
+        _ref("A/reference/1.png"),
+        _ref("A/reference/2.png"),
+        _ref("reference/r.png"),  # root references: the root holds an image, so "" is a concept
+        _ref("B/reference/o.png"),  # B holds no image directly: an orphan reference folder
+        ReferenceFile("A/reference/z.txt", "A/reference", "non_image", None),
+        *(ReferenceFile(f"A/reference/bad{i}.png", "A/reference", "corrupt", None) for i in range(1, 5)),
+    )
+    found = discover(_View({}), SOURCE, rules, {"": 1, "A": 1}, refs)
+    rep = SourceReport("main", notes=list(found.reference_notes), references=found.reference_report())
+    lines = oc.from_concepts(ConceptsReport(sources={"main": rep})).lines
+    assert any("reference folder of 'B' ignored" in line for line in lines)  # orphan
+    assert "main: reference images: 2 concept(s), 2 used of 3 usable" in lines  # root + A, k = 1 each
+    (warn,) = [line for line in lines if "cannot be used" in line]
+    assert "5 reference file(s)" in warn and "corrupt 4, non_image 1" in warn
+    assert warn.count("bad") == 3  # three example paths, not all five files
+    off = SourceReport("main", references={})
+    assert not [
+        line for line in oc.from_concepts(ConceptsReport(sources={"main": off})).lines if "reference" in line
+    ]
 
 
 def test_disabled_references_read_nothing_and_a_missing_index_is_refused(

@@ -4,6 +4,7 @@ reference folders keeps its digest."""
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,8 @@ from gt_helpers import folder_mode_values, gt_values, make_image, override, sett
 
 from curation.ground_truth.errors import GoldError
 from curation.ground_truth.gold import scan_gold
+
+PLAIN_FINGERPRINT = "sha256:893c85f986f0fe5c11c37ba88c3635128d361f965ac2714edceea394c1b25dd4"
 
 
 def _gold(root: Path) -> Path:
@@ -40,6 +43,22 @@ def test_references_enter_the_digest_and_a_plain_gold_set_keeps_its_digest(tmp_p
     (root / "cats" / "Reference").rmdir()
     plain = scan_gold(root, (), fm)
     assert plain.fingerprint != with_refs and plain.folders[0].references == ()
+
+
+def test_the_fingerprint_of_a_set_without_references_is_the_pre_change_value(tmp_path: Path) -> None:
+    """F5: pinned bytes. A plain gold set (no reference folder) hashes `rel NUL size sha256` per sorted file, exactly as
+    before decisions 273, 274; the literal below was computed from that rule on these fixed file bytes."""
+    root = tmp_path / "gold"
+    (root / "cats").mkdir(parents=True)
+    files = {"cats/a.png": b"AAA", "cats/b.png": b"BBBB"}
+    for rel, raw in files.items():
+        make_image(root / rel, rel)  # a real image, then replaced by the fixed bytes below
+        (root / rel).write_bytes(raw)
+    expected = hashlib.sha256()
+    for rel, raw in sorted(files.items()):
+        expected.update(rel.encode() + b"\0" + len(raw).to_bytes(8, "big") + hashlib.sha256(raw).digest())
+    gold = scan_gold(root, (), settings_of(gt_values()).folder_mode)
+    assert gold.fingerprint == "sha256:" + expected.hexdigest() == PLAIN_FINGERPRINT
 
 
 @pytest.mark.parametrize(

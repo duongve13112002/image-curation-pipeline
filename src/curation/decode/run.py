@@ -15,8 +15,8 @@ from curation.storage import Storage, adopt_preflight
 
 from . import thumbs
 from .adopt import adoption_of, hash_parts
-from .index import IndexEntry, sweep_index, write_index
-from .listing import IMAGE_ENTRY, REFERENCE_ENTRY, ShardPlan, list_source, plan_shards
+from .index import SWEEP_FAILED, IndexEntry, sweep_index, write_index
+from .listing import IMAGE_ENTRY, REFERENCE_ENTRY, NestedSkips, ShardPlan, list_source, plan_shards
 from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool
 from .settings import DecodeSettings, ensure_decoders_available
@@ -43,9 +43,24 @@ class PassReport:
     adopted: dict[str, int] = field(default_factory=dict)
     # source id -> files below a subfolder of a reference folder: listed nowhere (decisions 273, 274), warned
     nested_references: dict[str, int] = field(default_factory=dict)
+    nested_examples: dict[str, tuple[str, ...]] = field(default_factory=dict)  # the first few of those paths
     # the same two maps for the reference index of each folder-mode source (`indexes` stays the image index only)
     reference_indexes: dict[str, bool] = field(default_factory=dict)
     reference_index_notes: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def index_problems(self) -> dict[str, str]:
+        """The index sweeps that failed, by `<source>` (image index) or `<source>/reference`; routine sweep outcomes
+        (`deleted=0 ...`) are not problems and stay out."""
+        out = {sid: n for sid, n in self.index_notes.items() if n.startswith(SWEEP_FAILED)}
+        out.update(
+            {
+                f"{sid}/{REFERENCE_ENTRY}": n
+                for sid, n in self.reference_index_notes.items()
+                if n.startswith(SWEEP_FAILED)
+            }
+        )
+        return out
 
     @property
     def skipped(self) -> int:
@@ -174,7 +189,7 @@ def run_decode_pass(
     def produce(source_id: str, spec_index: int, place: str) -> None:
         try:
             spec = settings.sources[spec_index]
-            nested = [0]
+            nested = NestedSkips()
             entries = list_source(views[spec.id], spec, settings, place, nested)
             for plan in plan_shards(source_id, entries, settings.shard_size, place):
                 while not stop.is_set():
@@ -185,9 +200,10 @@ def run_decode_pass(
                         continue
                 if stop.is_set():
                     return
-            if place == IMAGE_ENTRY and nested[0]:  # both listings meet them: counted once
+            if place == IMAGE_ENTRY and nested.count:  # both listings meet them: counted once
                 with lock:
-                    report.nested_references[source_id] = nested[0]
+                    report.nested_references[source_id] = nested.count
+                    report.nested_examples[source_id] = tuple(nested.examples)
         except BaseException as exc:  # noqa: BLE001
             fail(exc)
 

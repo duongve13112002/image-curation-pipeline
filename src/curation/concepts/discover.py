@@ -27,7 +27,7 @@ from curation.profile.sentinels import Sentinel
 from .errors import ConceptsConfigError, ConceptsInputError
 
 ROOT_CONCEPT = "root_folder_concept"  # protocol-bound: contracts/README.md Identity: root files belong to the root folder
-NON_IMAGE = "non_image"  # protocol-bound: `files.status` of a file that is not an image
+OK = "ok"  # protocol-bound: `files.status` of a file that decoded as a still image (contracts/README.md)
 KEYWORD_SOURCES = ("text_file", "csv", "folder_name")
 
 
@@ -199,7 +199,9 @@ class ConceptReferences:
     folder: str  # the concept folder
     images: tuple[ReferenceFile, ...]
     used: int
-    non_images: int  # files of the reference folder that are not images (listed by S0, never used)
+    unusable: tuple[
+        ReferenceFile, ...
+    ]  # listed by S0 but not decodable stills (non_image, corrupt, animated, ...)
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +224,8 @@ class Discovery:
                     "folder": r.folder,
                     "n_images": len(r.images),
                     "n_used": r.used,
-                    "n_non_images": r.non_images,
+                    "n_unusable": len(r.unusable),
+                    "unusable": [{"path": f.relative_path, "status": f.status} for f in r.unusable],
                     "images": [f.relative_path for f in r.images],
                 }
                 for r in self.references
@@ -353,7 +356,8 @@ def attach_references(
                 natural_key(f.relative_path.rpartition("/")[2]),
             ),
         )
-        images = tuple(f for f in files if f.status != NON_IMAGE)
+        images = tuple(f for f in files if f.status == OK)
+        unusable = tuple(f for f in files if f.status != OK)
         if folder not in known:
             notes.append(
                 f"reference folder of {folder or '<root>'!r} ignored: that folder holds no image directly, so it is "
@@ -361,7 +365,7 @@ def attach_references(
             )
             continue
         used = len(images) if ref.max_images is None else min(ref.max_images, len(images))
-        out.append(ConceptReferences(folder, images, used, len(files) - len(images)))
+        out.append(ConceptReferences(folder, images, used, unusable))
     return tuple(out), tuple(notes)
 
 

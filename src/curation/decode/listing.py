@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from curation.storage import ObjectInfo, ReadOnlyView, shard_id_for
 
@@ -69,15 +69,33 @@ def reference_place(relative_path: str, spec: SourceSpec, settings: DecodeSettin
     return IMAGE_ENTRY
 
 
+NESTED_EXAMPLES = (
+    3  # protocol-bound: how many example paths a report carries (display only, the count is exact)
+)
+
+
+@dataclass(slots=True)
+class NestedSkips:
+    """The nested references a listing passed over: the exact count and the first few paths (listing order)."""
+
+    count: int = 0
+    examples: list[str] = field(default_factory=list)
+
+    def add(self, relative_path: str) -> None:
+        self.count += 1
+        if len(self.examples) < NESTED_EXAMPLES:
+            self.examples.append(relative_path)
+
+
 def list_source(
     view: ReadOnlyView,
     spec: SourceSpec,
     settings: DecodeSettings,
     place: str = IMAGE_ENTRY,
-    skipped: list[int] | None = None,
+    skipped: NestedSkips | None = None,
 ) -> Iterator[Entry]:
     """Every file under the source root of one place (`IMAGE_ENTRY` or `REFERENCE_ENTRY`) except configured concept
-    files, in the backend's listing order, one page at a time. `skipped[0]` (when given) counts the nested references
+    files, in the backend's listing order, one page at a time. `skipped` (when given) collects the nested references
     passed over."""
     csv_paths = concept_file_filter(spec, settings)
     for page in view.list_pages(""):
@@ -88,7 +106,7 @@ def list_source(
             if where == place:
                 yield entry_of(info)
             elif where == NESTED_REFERENCE and skipped is not None:
-                skipped[0] += 1
+                skipped.add(info.key)
 
 
 def entry_of(info: ObjectInfo) -> Entry:

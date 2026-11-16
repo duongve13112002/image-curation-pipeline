@@ -54,12 +54,30 @@ def _done_or_resumed(total: int, skipped: int) -> str:
 
 
 # ---- converters: one per stage summary -----------------------------------------------------------------------------
+EXAMPLE_PATHS = 3  # protocol-bound: example paths shown per warning line (display only, counts are exact)
+
+
+def _examples(paths: Iterable[str]) -> str:
+    return ", ".join(repr(p) for p in list(paths)[:EXAMPLE_PATHS])
+
+
 def from_decode(report: Any) -> Outcome:
     total = len(report.shards)
+    lines: list[str] = []
+    # files below a subfolder of a reference folder (decisions 273, 274) are listed nowhere: say so (R-001)
+    examples = getattr(report, "nested_examples", {})
+    for sid, n in sorted(getattr(report, "nested_references", {}).items()):
+        lines.append(
+            f"{sid}: warning: {n} file(s) below a subfolder of a reference folder are not listed and not curated "
+            f"(e.g. {_examples(examples.get(sid, ()))}); move them out of the reference folder"
+        )
+    for where, note in sorted(getattr(report, "index_problems", {}).items()):
+        lines.append(f"{where}: warning: pass index housekeeping failed ({note}); the pass itself finished")
     return Outcome(
         "S0/S1 decode",
         _done_or_resumed(total, report.skipped),
         f"{total} shard(s), {report.skipped} already committed",
+        tuple(lines),
     )
 
 
@@ -79,6 +97,28 @@ def from_gpu_pass(report: Any) -> Outcome:
     return Outcome("S2 gpu_pass", status, f"{n_done} shard(s) written, {n_before} already committed")
 
 
+def _reference_lines(sid: str, section: dict[str, Any]) -> list[str]:
+    """The reference section of a source's S3 run report (`Discovery.reference_report`) as user-visible lines: how many
+    concepts have references and how many are used, and the files that cannot be used, never dropped silently."""
+    items = section.get("references", [])
+    if not items:
+        return []
+    usable = sum(int(i["n_images"]) for i in items)
+    used = sum(int(i["n_used"]) for i in items)
+    out = [f"{sid}: reference images: {len(items)} concept(s), {used} used of {usable} usable"]
+    unusable = [u for i in items for u in i["unusable"]]
+    if unusable:
+        by_status: dict[str, int] = {}
+        for u in unusable:
+            by_status[u["status"]] = by_status.get(u["status"], 0) + 1
+        kinds = ", ".join(f"{k} {v}" for k, v in sorted(by_status.items()))
+        out.append(
+            f"{sid}: warning: {len(unusable)} reference file(s) cannot be used ({kinds}), "
+            f"e.g. {_examples(u['path'] for u in unusable)}"
+        )
+    return out
+
+
 def from_concepts(report: Any) -> Outcome:
     if not report.sources:
         return Outcome("S3 concepts", DONE, "no folder-mode source: S3 has nothing to do")
@@ -96,6 +136,7 @@ def from_concepts(report: Any) -> Outcome:
         ):  # where each concept's keywords came from: a silent fallback would show here (R-011, R-013)
             lines.append(f"{sid}: keywords from " + ", ".join(f"{k} {v}" for k, v in sorted(sources.items())))
         lines.extend(f"{sid}: {n}" for n in getattr(r, "notes", ()))
+        lines.extend(_reference_lines(sid, getattr(r, "references", None) or {}))
     return Outcome("S3 concepts", status, detail, tuple(lines))
 
 
