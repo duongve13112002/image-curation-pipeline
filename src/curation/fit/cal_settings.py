@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import Any
 
 from curation.profile.sentinels import Sentinel
@@ -60,7 +61,16 @@ class CalSettings:
     held_absent_problem: str | None = None
 
     @classmethod
-    def from_values(cls, values: Mapping[str, Any], *, router: bool, vlm: bool) -> CalSettings:
+    def from_values(
+        cls,
+        values: Mapping[str, Any],
+        *,
+        router: bool,
+        vlm: bool,
+        held: Mapping[str, Any] | str | None = None,
+    ) -> CalSettings:
+        """`held` is what the overlay reload checks (`overlay_view`): its values, or the reason they cannot be read. Without
+        it the held cuts come from `values` itself (a caller whose profile is the file the merge keeps)."""
         decision = _block(values, "", "decision")
         truth = _block(values, "", "ground_truth")
         intervals = _block(truth, "ground_truth", "intervals")
@@ -91,8 +101,11 @@ class CalSettings:
             return _number(block, path, key, lambda v: 0 < v <= 1, "a number in (0, 1]")
 
         vp = _block(fit, "fit", "vlm_precision_min") if vlm else {}
-        held_present, present_problem = _held_cut(rtr, "present_p_min") if router else (None, None)
-        held_absent, absent_problem = _held_cut(rtr, "absent_p_max") if router else (None, None)
+        held_rtr = rtr if held is None else {} if isinstance(held, str) else _block(held, "", "router")
+        held_present, present_problem = _held_cut(held_rtr, "present_p_min") if router else (None, None)
+        held_absent, absent_problem = _held_cut(held_rtr, "absent_p_max") if router else (None, None)
+        if router and isinstance(held, str):
+            present_problem = absent_problem = held
         return cls(
             held_present_p_min=held_present,
             held_present_problem=present_problem,
@@ -130,10 +143,12 @@ class CalSettings:
         )
 
     @classmethod
-    def from_config(cls, config: Any, *, router: bool, vlm: bool) -> CalSettings:
+    def from_config(
+        cls, config: Any, *, router: bool, vlm: bool, held: Mapping[str, Any] | str | None = None
+    ) -> CalSettings:
         from curation.profile import thaw
 
-        return cls.from_values(thaw(config.values), router=router, vlm=vlm)
+        return cls.from_values(thaw(config.values), router=router, vlm=vlm, held=held)
 
     def view(self) -> dict[str, Any]:
         """Every value that changes a calibration fit result (hashed into the stage hash of each fit shard).
@@ -143,6 +158,18 @@ class CalSettings:
         read by a fit shard or names the file it writes, so none is excluded.
         """
         return {f.name: list(v) if isinstance(v := getattr(self, f.name), tuple) else v for f in fields(self)}
+
+
+def overlay_view(overlay: Path, project_root: Path) -> Mapping[str, Any] | str:
+    """The values the reload of `overlay` checks (`router_bands` included): `load_profile(overlay)`, the loader and merge
+    `write_overlay` reloads with, never the `--profile` file, which need not extend the overlay. Returns the reason instead
+    when it does not load, so the router fit is `not_run` with it rather than run against a guessed bound."""
+    from curation.profile import ProfileError, load_profile, thaw
+
+    try:
+        return dict(thaw(load_profile(overlay, project_root=project_root).values))
+    except ProfileError as exc:
+        return f"the overlay {overlay.name} does not load, so the held router cuts cannot be read: {exc}"
 
 
 def _held_cut(router: Mapping[str, Any], key: str) -> tuple[float | None, str | None]:

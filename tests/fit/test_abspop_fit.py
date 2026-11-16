@@ -5,16 +5,21 @@ probabilities on plain `PairRow`s (the head is not fitted here), plus the real f
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
-from cal_helpers import cal_settings, router_world
+from cal_helpers import cal_settings, cal_values, router_world
 from cv_helpers import cv_settings, fit_settings_for_cv, grouped_world
+from test_fit_merge import _fit, _loaded
 
 from curation.fit import cv as cv_module
 from curation.fit import router as router_module
+from curation.fit import run as run_module
 from curation.fit.cal_cuts import recall_cut
+from curation.fit.cal_settings import CalSettings, overlay_view
 from curation.fit.cv import fit_router_folds
 from curation.fit.overlay import Previous, merge
 from curation.fit.pairs import CONCEPT_HEAD, PairRow
@@ -434,3 +439,98 @@ def test_an_absent_cut_not_below_a_held_present_cut_is_not_adopted_and_a_replace
     )  # this run replaces both keys: the held ones are gone
     nothing = ordered(no_present, result(NAMES[2], False), **{HELD: 0.1})
     assert nothing[NAMES[1]].status == nothing[NAMES[2]].status == NOT_RUN
+
+
+# ---- fix round 2 (re-review R1, R2): the held cuts are the values the overlay reload checks --------------------------------
+ABSENT_KEY = "router.absent_p_max"
+
+
+def overlay_holding(configs: Path, name: str, key: str, value: float) -> tuple[Path, Path]:
+    """The dev overlay of a temporary project after an earlier fit adopted `key` (the real merge, reload and loader rule);
+    the profile of the tests below does not extend it."""
+    project = configs.parent
+    overlay = configs / "curation.dev.fitted.yaml"
+    _fit(overlay, project, "r-1", [result(name, True, **{key: value})], ["sc-a"])
+    return project, overlay
+
+
+def test_a_present_cut_held_only_in_the_overlay_bounds_absent_and_the_reload_accepts(configs: Path) -> None:
+    project, overlay = overlay_holding(configs, NAMES[1], HELD, 0.25)
+    profile = cal_values()  # a `--profile` that does not hold the key and does not extend the overlay
+    assert (
+        CalSettings.from_values(profile, router=True, vlm=False).held_present_p_min is None
+    )  # the file alone
+    s = CalSettings.from_values(profile, router=True, vlm=False, held=overlay_view(overlay, project))
+    assert s.held_present_p_min == 0.25
+    rows, p = own_world()
+    got = absent_cuts(s, rows, p, NO_PRESENT)
+    assert isinstance(got, AbsentCuts) and got.limit == 0.25 and got.p_cut.value < 0.25
+    _fit(overlay, project, "r-2", [result(NAMES[2], True, **{ABSENT_KEY: got.p_cut.value})], ["sc-a"])
+    loaded = _loaded(
+        overlay, project
+    )  # `router_bands` runs on this reload: it refuses an absent cut at or above 0.25
+    assert loaded["router"]["absent_p_max"] < loaded["router"]["present_p_min"] == 0.25
+
+
+def test_an_absent_cut_held_only_in_the_overlay_keeps_a_new_present_cut_above_it(configs: Path) -> None:
+    project, overlay = overlay_holding(configs, NAMES[2], ABSENT_KEY, 0.4)
+    profile = cal_values()
+    assert CalSettings.from_values(profile, router=True, vlm=False).held_absent_p_max is None
+    s = CalSettings.from_values(profile, router=True, vlm=False, held=overlay_view(overlay, project))
+    assert s.held_absent_p_max == 0.4
+    no_absent = result(NAMES[2], False)
+    for new, adopted in ((0.4, False), (0.3, False), (0.45, True)):
+        got = keep_bands_ordered(
+            s, [not_run(NAMES[0], "x"), result(NAMES[1], True, **{HELD: new}), no_absent]
+        )
+        assert got[1].adopted is adopted
+    _fit(overlay, project, "r-2", [result(NAMES[1], True, **{HELD: 0.45})], ["sc-a"])
+    assert _loaded(overlay, project)["router"]["present_p_min"] == 0.45
+
+
+def test_an_overlay_that_does_not_load_gives_the_reason_and_both_cuts_refuse(configs: Path) -> None:
+    project = configs.parent
+    broken = configs / "broken.yaml"
+    broken.write_text("extends: missing.yaml\n", encoding="utf-8")
+    view = overlay_view(broken, project)
+    assert isinstance(view, str) and "does not load" in view
+    s = CalSettings.from_values(cal_values(), router=True, vlm=False, held=view)
+    rows, p = own_world()
+    assert "does not load" in str(absent_cuts(s, rows, p, NO_PRESENT))
+    new_present = result(NAMES[1], True, **{HELD: 0.5})
+    kept = keep_bands_ordered(s, [not_run(NAMES[0], "x"), new_present, result(NAMES[2], False)])
+    assert kept[1].status == NOT_RUN and "does not load" in kept[1].reason
+
+
+def test_run_fit_hands_the_router_fit_the_overlay_view_not_the_profile_file(
+    configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wiring through the real `run_fit` entry: the input loaders are labelled doubles that stop the run once the settings
+    are built."""
+    project, overlay = overlay_holding(configs, NAMES[1], HELD, 0.25)
+    profile = SimpleNamespace(
+        values=cal_values()
+    )  # labelled double: the fit-ready profile file, no held key in it
+    seen: list[CalSettings] = []
+
+    class Stop(Exception):
+        pass
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        seen.append(args[4])
+        raise Stop
+
+    monkeypatch.setattr(run_module, "load_inputs", lambda *a, **k: SimpleNamespace(info={}, cal=None))
+    monkeypatch.setattr(run_module, "load_cal_inputs", stop)
+    with pytest.raises(Stop):
+        run_module.run_fit(
+            None,  # type: ignore[arg-type]
+            profile,
+            SimpleNamespace(confirm_scope="test_split"),  # type: ignore[arg-type]
+            ["sc-a"],
+            project_root=project,
+            run_id="r-2",
+            overlay=overlay,
+            router=True,
+        )
+    assert seen[0].held_present_p_min == 0.25

@@ -29,7 +29,7 @@ from curation.storage.keys import shard_id_for
 
 from .artifacts import write_artifacts
 from .cal_inputs import load_cal_inputs
-from .cal_settings import CalSettings
+from .cal_settings import CalSettings, overlay_view
 from .cv_settings import CvSettings
 from .dedup import fit_dedup
 from .errors import FitConfigError, FitError
@@ -390,7 +390,13 @@ def run_fit(
         }
     cal_settings: CalSettings | None = None
     if router or vlm_calls:
-        cal_settings = CalSettings.from_config(config, router=router, vlm=vlm_calls)
+        # the held router cuts are the values the overlay reload checks, not the `--profile` chain's (it need not extend it)
+        cal_settings = CalSettings.from_config(
+            config,
+            router=router,
+            vlm=vlm_calls,
+            held=overlay_view(overlay, project_root) if router else None,
+        )
         inputs.cal = load_cal_inputs(
             store,
             config,
