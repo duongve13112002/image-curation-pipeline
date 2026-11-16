@@ -19,9 +19,11 @@ KEY = ("score_first_token", "openai_compatible", "m", None, "p", None, "original
 GROUPS = {"own": "own", "candidate": "candidate", "keyword": "keyword"}  # vlm.stage.calibration_kinds
 
 
-def _vlm(*, mode: str = "score_first_token") -> Any:
+def _vlm(*, mode: str = "score_first_token", logprobs: str = "supported") -> Any:
     role = SimpleNamespace(prompt_id="p", mode=mode, backend="b")
-    backend = SimpleNamespace(provider="openai_compatible", model_id="m", model_revision=None)
+    backend = SimpleNamespace(
+        provider="openai_compatible", model_id="m", model_revision=None, logprobs=logprobs
+    )
     return SimpleNamespace(
         roles={SCORER: role, KEYWORD_SCORER: role}, backends={"b": backend}, image_max_side=None
     )
@@ -74,6 +76,19 @@ def test_write_collect_file_writes_one_key_per_request_kind_and_refuses_the_fitt
             write_collect_file(store, _vlm(), "vlm_fitted.json", "vlm_fitted.json", GROUPS)
     finally:
         store.close("collect-1")
+
+
+def test_the_collection_file_keys_the_mode_the_answers_will_carry(project: Path) -> None:
+    """F4: a first-token role on a backend with `logprobs: unsupported` is answered in `structured_answer`, and S7's start
+    check looks for that entry, so the collection file must hold it (and not the configured mode)."""
+    store = fit_open_store(project, "collect-3")
+    try:
+        keys = write_collect_file(
+            store, _vlm(logprobs="unsupported"), "vlm_collect.json", "vlm_fitted.json", GROUPS
+        )
+        assert {k[0] for k in keys} == {"structured_answer"}
+    finally:
+        store.close("collect-3")
 
 
 def test_two_kinds_of_one_group_write_one_entry_and_a_missing_kind_is_refused(project: Path) -> None:

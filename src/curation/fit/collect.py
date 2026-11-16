@@ -1,7 +1,7 @@
 """`python -m curation.fit collect-artifact --profile P --project-root R --run-id ID --name FILE` (T-022b).
 
 Writes the identity-map calibration file a VLM collection run needs: S7 refuses to start without an entry for the
-configured mode of both roles (`vlm/stage.py` `run_adjudication`), and the first run is the one that collects the raw
+mode both roles' answers will carry (`vlm/answer_modes.py`, `vlm/stage.py` `run_adjudication`), and the first run is the one that collects the raw
 answers the fit calibrates. The file has `identity.fit_id: collect-identity`; S7 never turns it into a probability
 (`Calibration.collect`), so the rows keep `raw_p_present` and stay unadjudicated, and no decision can read a probability
 from them. `FILE` is a plain file name and must not be the profile's `fit.vlm_artifact` (the fitted file); the collection run's profile
@@ -19,6 +19,7 @@ from curation.profile import ProfileError, load_profile, thaw
 from curation.router.artifact import canonical
 from curation.storage import Storage, StorageError, StorageSettings
 from curation.storage.base import write_bytes
+from curation.vlm.answer_modes import expected_modes_of
 from curation.vlm.errors import VlmConfigError
 from curation.vlm.settings import VlmSettings
 from curation.vlm.stage_calibration import load_calibration
@@ -54,9 +55,9 @@ def write_collect_file(
         role = vlm.roles[KEYWORD_SCORER if kind == KIND_KEYWORD else SCORER]
         backend = vlm.backends[role.backend]
         identity = RoleIdentity(role.prompt_id, backend.model_revision, vlm.image_max_side, role.mode)
-        keys.append(
-            calibration_key_of(identity, role.mode, backend.provider, backend.model_id, kind_groups[kind])
-        )
+        # the mode the answers will carry (`vlm/answer_modes.py`), the one S7's start check looks for
+        mode = expected_modes_of(role, backend)[0]
+        keys.append(calibration_key_of(identity, mode, backend.provider, backend.model_id, kind_groups[kind]))
     doc = collect_document(keys)
     write_bytes(store.backend, name, canonical(doc))
     if not load_calibration(store, name).collect:

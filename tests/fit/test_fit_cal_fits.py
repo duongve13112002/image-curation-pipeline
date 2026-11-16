@@ -734,7 +734,11 @@ def test_a_fit_on_answers_scored_in_another_mode_than_the_profiles_gets_its_limi
     )
     assert res["vlm.present"].status == FITTED
     assert "stored structured_answer, configured score_first_token" in res["vlm.calibration"].reason
-    assert "S7 refuses to start" in res["vlm.calibration"].reason
+    # S7's start check follows the mode the role's backend answers in (F4), so the fit no longer says it refuses to start
+    assert (
+        "S7 starts on this file when the role's backend answers in that mode" in res["vlm.calibration"].reason
+    )
+    assert "S7 refuses to start on this file until" not in res["vlm.calibration"].reason
 
 
 # ---- the run: resume, revisions, artifacts that never outlive a failed run ----------------------------------------------

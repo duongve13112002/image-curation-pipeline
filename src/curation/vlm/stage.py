@@ -29,6 +29,7 @@ from curation.router.inputs import digest_parts
 from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
 
+from .answer_modes import expected_modes_of
 from .client import BACKEND_STOP_STATUSES, VlmClient
 from .errors import (
     BudgetExhausted,
@@ -760,11 +761,13 @@ def run_adjudication(
     ):  # every configured kind needs its own entry, whether or not the queue asks it (T-VLMKINDS)
         r = settings.vlm.roles[ROLE_OF_KIND[kind]]
         backend = settings.vlm.backends[r.backend]
-        key = calibration_key(settings, kind, r.mode, backend.provider, backend.model_id)
-        if not calibration.has(key):
+        modes = expected_modes_of(r, backend)  # the mode(s) the answers will carry, not the configured one
+        entry_keys = [calibration_key(settings, kind, m, backend.provider, backend.model_id) for m in modes]
+        if not any(calibration.has(k) for k in entry_keys):
             raise CalibrationError(
                 f"vlm calibration: no entry for the {kind!r} requests (group "
-                f"{settings.group_of(kind)!r}, role {ROLE_OF_KIND[kind]!r}) {key!r}; a calibration never transfers "
+                f"{settings.group_of(kind)!r}, role {ROLE_OF_KIND[kind]!r}) {entry_keys[0]!r} (answer mode(s) expected: "
+                f"{', '.join(modes)}); a calibration never transfers "
                 "between modes, models, prompts, image sizes or request kinds (run the fit mode for this configuration, "
                 "or name the same group for kinds that may share a map in vlm.stage.calibration_kinds)"
             )

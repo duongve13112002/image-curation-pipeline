@@ -322,6 +322,70 @@ No hidden default, no device/endpoint/timeout/budget change, no unclassified lit
 - **What the next agent must do:** re-review the delta; PM decides the production role mode for the Haiku backend; before any fit on the stored collection, run S7 again on its data root (free) so chunks carry `ask_key`.
 - **What must not be repeated:** do not identify a question by a rebuilt subset of the ask_key; do not take the scoring mode of a row from the profile; do not re-run the full suites for this delta.
 
+## Re-review 1 (Opus)
+
+**Step 0 (read-only, continued).** Scope `git diff 955f8d1 HEAD` (3eb4f45). Plan: read the source delta; rerun the changed test files with my probes; spot-check one fix against 955f8d1; verify the fixer's scoring-mode claim with a new S7 probe. Finish line: brief checks 1-4 each with a verdict and file:line.
+
+**Commands (through `test_slot.py`; base temp `.tmp/rv/bt`, removed: 0.007 GB, 826 files, 0 links; scripts `.tmp/rv/run2.sh`, probes `.tmp/rv/test_probe_merge.py`, `.tmp/rv/test_probe_mode.py`).**
+- `test_fit_cal_fits.py`, `test_fit_keyword_labels.py`, `test_s7s_answers.py` + merge probe: `1 failed, 114 passed`. The one failure is my F1 probe: the refusal it reproduced is gone, which is expected.
+- Spot-check on scratch, only the identity hunk reverted to 955f8d1 (`identity` = content, kind, words, keyword, key): `tests/fit/test_fit_cal_fits.py -k "two_prompts or ask_key"` gives `1 failed, 4 passed`. The failure is the F1 refusal ("raw 0.1 vs 0.35 ... do not describe one collection"), so the fix is killed by its test.
+- Mode probe (tests/vlm conftest loaded as a plugin): `1 failed, 1 passed`. The defect test passes, so S7 refuses (see F4). The control fails only on its `p_present` assertion; its first assertion held: every row is keyed `structured_answer`.
+
+### Findings
+
+| ID | Sev | File:line | Finding |
+|---|---|---|---|
+| F1 | fixed | `fit/pairs.py` `VlmRow.identity` = stored `ask_key`; `vlm/stage.py:849` | The column is set from the same `keys` dict that keys the answer store (`stage.py:797`, `:821`, `:917`), not a copy of the formula. `ask_key_of` does not hold `CODE_VERSION` (`stage.py:482-500`, only `ANSWER_LAYOUT`), so the v5 bump rebuilds chunks from stored answers with no request (source-verified; not run on real data). A chunk without the column is refused naming the fix (`pairs.py`, `vlm_rows`). `contracts/README.md:41` lists the column. |
+| F2 | fixed (tables) | task file "Results of fix round 1", `docs/implementation-notes.md` | The corrected numbers equal my `probe_pool.py` recount. `count_queue.py` was fixed but not re-run (`not_run`, stated). |
+| F3 | fixed | `tests/fit/test_fit_cal_fits.py` | The refusal on split, label or raw disagreement is tested (the fixer's m2 = my r3, killed). |
+| F4 | **P2** | `src/curation/vlm/stage.py:758-768` (start check), class-sweep row 13 | **The fixer's claim is true as the code stands, and the check is a defect.** The start check keys on the profile's role mode (`r.mode`). But a first-token role on a backend with `logprobs: unsupported` (forced for `anthropic`, `vlm/settings.py:379-382`) is always answered in `structured_answer`: `client.py:396-397` `_initial_plan`. S7 maps each row by the answer's own mode (`stage.py:688-690`). So the fitted file, which now holds only the `structured_answer` entries the answers need (`modes_of_answers`), is refused at start, and an entry for a mode that backend can never produce is demanded. Reproduction: `.tmp/rv/test_probe_mode.py::test_defect_a_file_with_only_the_mode_actually_used_is_refused_at_start` passes (`CalibrationError: no entry for the 'own' requests`, `d.count == 0`). Expected (R-006, per mode actually used; fallback in `docs/gpu-execution.md`): S7 requires the entry for the mode the role is answered in. The only route given (role mode to `structured_answer`) changes `_plain(role)` in every ask_key (`stage.py:489`), so every stored answer is bought again: about 1,850, beyond what decision 259 leaves. **Minimal fix, no answer re-bought:** move the static part of `_initial_plan` (role mode, `adapter.supports_logprobs`, `backend.logprobs`) into one pure function in `vlm/`, used by the client and by the S7 start check. `unsupported`, or an API without logprobs, gives `structured_answer`; `supported` gives the role mode; `probe` accepts an entry for either of the two modes `_plan_from_record` allows (`client.py:401-405`). The ask_key is unchanged. Test: the probe above, made to pass; plus a `probe` case. The fit summary sentence in `fit/vlm.py` and sweep row 13 then change with it. |
+
+**Check 4 (class-sweep rows marked correct):** rows 3-6, 9, 10 and 12 are re-read and correct. Row 12 holds because the collection file keys on the configured mode, which the start check demands, and the rows are not mapped. **Row 13 is wrong (F4).** `modes_of_answers` keeps the configured mode whenever it is present, and refuses several modes when none is the configured one; that is fine.
+
+**not_run:** the full suite; S7 rerun on the real data root (source-verified only); a `count_queue.py` re-run; Hypothesis `explore`; any GPU or paid call.
+
+**Verdict: FAIL** (F4 P2; F1-F3 fixed).
+
+## Fix round 2 of 3 (F4: S7 start check expects the configured mode; fresh worker, Sonnet 5.5)
+
+**Step 0:** approved by the PM (brief). Finish line: F4 fixed with tests, sweep table, lint/mypy quoted, handoff labels.
+
+### Class sweep (BEFORE the fix): every place that predicts or assumes the scoring mode of answers before they exist
+
+| # | file:line (before the fix) | Mode it uses | Verdict |
+|---|---|---|---|
+| 1 | `vlm/stage.py:763` S7 start check | the role's configured mode | **defect (F4)**; now `expected_modes_of` |
+| 2 | `vlm/client.py:396-397` `_initial_plan` | role mode + `adapter.supports_logprobs` + `backend.logprobs` | right, but the second copy of the rule; now calls the same function |
+| 3 | `vlm/client.py:401-405` `_plan_from_record` `allowed` | role mode -> modes a STORED probe record may hold | correct, a validity check of stored data, not a prediction; kept (looser on purpose: a record is never refused for a backend setting changed later) |
+| 4 | `fit/collect.py:58` collection file keys | the role's configured mode | **defect** (row 12 of fix round 1 called it correct; it was only because the start check used the same wrong mode): with F4 fixed the start check wants `structured_answer` on an `unsupported` backend, so the collection file must hold it; now `expected_modes_of(...)[0]` |
+| 5 | `fit/vlm.py:289` fit summary sentence "S7 refuses to start ... until the role's mode is that one" | text about the start check | **defect (stale)**; reworded, test `test_a_fit_on_answers_scored_in_another_mode...` follows |
+| 6 | `fit/pairs.py:608` `modes_of_answers`, `fit/vlm.py:203` `_kind_fit`, `fit/cal_inputs.py:327,361` | the STORED mode of the rows (the profile's only as the default before rows are read) | correct (fix round 1) |
+| 7 | `vlm/stage.py:688-690` S7 row mapping, `:445` `calibration_key` | the stored answer's mode | correct |
+| 8 | `vlm/stage.py:467` `prompts_of` (`structured` flag), `ask_key_of` (`_plain(role)`) | the role's configured mode (a request property: prompt text, hash of the role) | correct and must stay: it IS the ask_key; changing it would re-buy every answer |
+| 9 | `fit/cal_inputs.py`/count scripts, pre-count, run approval, reports (`rg "\.mode\b" src`) | pre-count (`.tmp/tvlmkinds/count_queue.py`) reads the stored mode (fix round 1); no run-approval or report code predicts a mode | correct; nothing else found |
+
+### Fix
+- New `src/curation/vlm/answer_modes.py`: pure `expected_answer_modes(role_mode, adapter_supports_logprobs, backend_logprobs)` (first element = the mode the client starts with) and `expected_modes_of(role, backend)` (reads the adapter's static `supports_logprobs`). Rule: non-first-token role keeps its mode; first-token role: `unsupported` or an API without logprobs -> `structured_answer`; `supported` -> `score_first_token`; `probe` -> both. An unknown `logprobs` value raises.
+- Callers (no second copy): `client._initial_plan` (`[0]`), `stage.run_adjudication` start check (any of the modes needs an entry; the error names the modes), `fit/collect.write_collect_file`.
+- ask_key unchanged: `ask_key_of` untouched; `tests/vlm/test_answer_modes.py::test_the_stored_ask_keys_equal_the_ones_pinned_before_the_fix` pins the stored keys of two clusters for `unsupported` and `supported`; the pinned values were produced by the code at HEAD 3eb4f45 (`git archive HEAD src` into `.tmp/f2/head`, `.tmp/f2/pin.py`) and equal the keys of the new code (both printed identical).
+- Docs: `docs/stages/S7-vlm.md` (fitted-calibration bullet), `docs/implementation-notes.md` (round-1 entry marked superseded; round-2 entry). Fit summary sentence reworded.
+
+### Results
+- **Tests (new):** `tests/vlm/test_answer_modes.py` (12-row table, unknown value refused, Hypothesis property over role mode x adapter x backend value, S7 start: `unsupported` structured-only file starts and every row maps; `unsupported` first-token-only file refused with 0 requests; `supported` first-token starts, structured-only refused; `probe` either mode starts, neither refused naming both; ask_key pin x2); `tests/fit/test_fit_collect.py::test_the_collection_file_keys_the_mode_the_answers_will_carry`. The reviewer's probe is the `unsupported` cases (defect test inverted: the file with only the used mode now starts).
+- **Suites (through `test_slot.py`, `-n 2`, base temp `.tmp/f2/b`, short):** `tests/review tests/vlm tests/cli tests/concepts tests/router tests/export tests/ground_truth`: 2494 passed, 5 skipped; `tests/fit tests/decision`: 1182 passed (final bytes). `tests/profile` (includes `test_config_key_effect`, digest pins, configs sweep): 2033 passed, 2 skipped, run BEFORE the rename of one local variable in `stage.py` (`keys` -> `entry_keys`, a mypy fix; behaviour identical, `tests/vlm` was rerun after it). An earlier `tests/review` run showed 14-27 setup errors "project root ... is 94 characters; need at most 93": my base temp was too long (`.tmp/f2/bt/r6`), not a defect; with `.tmp/f2/b` it passes.
+- **Mutants (8, scratch copies of `src`, `.tmp/f2/mut.py`, log `.tmp/f2/mut_results.log`):** m1 unsupported goes first-token, m2 probe accepts first-token only, m3 adapter support ignored, m4 non-first-token role changed, m5 start check wants all modes, m6 start check back on the configured mode, m7 client starts on the last mode, m8 collect file on the configured mode: **8 of 8 killed**.
+- **Lint:** `ruff check src tests`: `All checks passed!`; `ruff format --check src tests`: `597 files already formatted`; `mypy src`: `Success: no issues found in 292 source files` (first run found 5 errors from my reuse of the name `keys` in `run_adjudication`; fixed); `eol_check`: clean.
+- **Configuration audit changes:** no new user setting. `vlm.backends.<n>.logprobs` (existing, `configurable`, override and refusal tests in `tests/vlm/test_logprobs_support.py`) now also decides the S7 start check and the collection file key; override tests: the S7 start cases above for `unsupported`, `supported`, `probe`. New literals: none (the mode names are protocol-bound constants from `vlm/types.py`).
+- **not_run:** `test_evidence_hash_scopes`, `test_json_depth` (absent); the whole suite; `tests/gpu_pass` (GPU); Hypothesis `explore`; any paid call, GPU job, download; S7 on the real data root (still needs the free rerun for the `ask_key` column).
+- **Noticed, not done:** (1) `tests/profile` was not rerun after the one-variable rename (see above). (2) The paid profile can now stay `score_first_token` on its `unsupported` backend; the fitted file holds `structured_answer`, S7 starts, no answer is bought again (PM decision pending user review: confirm). (3) `.tmp/f2/` scripts and logs remain (small); `.tmp/f2/head` (git archive of `src`, a few MB) removed.
+- **Git:** no git write command run; uncommitted.
+
+### Handoff labels (fix round 2)
+- **Current status:** F4 fixed and verified as above; not committed.
+- **What was already done:** class sweep, `answer_modes.py`, three callers, collect file key, ask_key pin (before = HEAD 3eb4f45), 8 mutants, docs, suites.
+- **What the next agent must do:** re-review the delta (F4 only); PM commits; run S7 again on the real data root (free) before the fit, then a fit and an S7 start on the fitted file to see the start check pass on the real backend setting.
+- **What must not be repeated:** do not key the start check, the collection file or any pre-answer check on the role's configured mode; do not change the role's mode to reach a different calibration entry (it changes every ask_key); do not use a long base temp for tests that need a short project root.
+
 ## AUTO PROGRESS [vlmkinds-c] 2026-11-16T13:06:15+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (.):

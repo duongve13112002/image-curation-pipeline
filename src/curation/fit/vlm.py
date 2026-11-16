@@ -286,7 +286,8 @@ def fit_vlm(
                 f"role {n}: stored {v['stored']}, configured {v['configured']}"
                 for n, v in sorted(followed.items())
             )
-            + "): the entries are keyed on the stored mode, and S7 refuses to start on this file until the role's mode is that one"
+            + "): the entries are keyed on the stored mode; S7 starts on this file when the role's backend answers in that mode "
+            "(`vlm.backends.<n>.logprobs`), whatever the role's configured mode"
             if followed
             else ""
         )

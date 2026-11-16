@@ -21,6 +21,7 @@ from typing import Any, NoReturn
 from . import scoring
 from .adapters import get_adapter
 from .adapters.base import Adapter, BuildInput, BuiltRequest, named_field
+from .answer_modes import expected_modes_of
 from .errors import (
     BudgetExhausted,
     CapabilityMismatch,
@@ -385,16 +386,14 @@ class VlmClient:
         return True
 
     def _initial_plan(self, role: RoleSettings, backend: BackendSettings, shape: str) -> Plan:
-        adapter = self._adapters[backend.name]
-        if role.mode == MODE_GENERATE:
+        # the mode the answers carry comes from the one rule shared with the S7 start check (`answer_modes`)
+        mode = expected_modes_of(role, backend)[0]
+        if mode == MODE_GENERATE:
             return Plan(MODE_GENERATE, False, bool(role.logprobs["enabled"]), {}, shape)
-        if role.mode == MODE_STRUCTURED:
-            return Plan(MODE_STRUCTURED, False, False, {}, shape)
-        # the provider's API has no token logprobs (static, N127), or the profile says this model returns none
-        # (`vlm.backends.<n>.logprobs: unsupported`, T-LOGPROBFB): the structured answer from the first request, with
-        # no call spent to find out
-        if not adapter.supports_logprobs or backend.logprobs == "unsupported":
-            return Plan(MODE_STRUCTURED, True, False, {}, shape)
+        if mode == MODE_STRUCTURED:
+            # a structured role, or a first-token role on a provider whose API has no token logprobs (static, N127) or a
+            # model the profile says returns none (`unsupported`, T-LOGPROBFB): no call is spent to find out
+            return Plan(MODE_STRUCTURED, role.mode == MODE_FIRST_TOKEN, False, {}, shape)
         return Plan(MODE_FIRST_TOKEN, False, True, {}, shape)
 
     def _plan_from_record(self, role: RoleSettings, rec: ProbeRecord) -> Plan:
