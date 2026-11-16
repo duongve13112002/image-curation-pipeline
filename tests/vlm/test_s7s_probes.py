@@ -4,7 +4,9 @@ an exact prefix. Synthetic routing rows; no backend."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from hypothesis import given, settings
@@ -15,7 +17,12 @@ from curation.decision.inputs import rebuild_queue
 from curation.vlm.stage import QueueItem, build_queue, stage_hash
 from curation.vlm.stage_calibration import parse_calibration
 
+if TYPE_CHECKING:
+    from curation.storage import Storage
+    from doubles import Double
+
 P = "vlm.stage.calibration_probes."
+SEEDED: dict[str, Any] = {P + "other_keyword_source": "seeded_concept"}
 
 
 def n_keywords(source: str, ordinal: int) -> int:
@@ -64,7 +71,7 @@ def test_s7s_probes_on_change_the_stage_hash_by_each_probe_value(root: Path) -> 
         stage_hash(on(root, other=0.5), cal),
         stage_hash(on(root, own=0.5), cal),
         stage_hash(on(root, **{P + "seed": 1}), cal),
-        stage_hash(on(root, **{P + "other_keyword_source": "seeded_concept"}), cal),
+        stage_hash(on(root, **SEEDED), cal),
     }
     assert len(hashes) == 6
 
@@ -135,7 +142,7 @@ def test_s7s_without_a_candidate_the_other_concept_is_a_seeded_draw_among_the_so
     )  # a pool the routing itself mentions
     assert by["b"].concept_ordinal == 2  # b has a candidate: the top one
     # `seeded_concept` ignores the candidates altogether
-    seeded = build_queue(on(root, **{P + "other_keyword_source": "seeded_concept"}), t, n_keywords)
+    seeded = build_queue(on(root, **SEEDED), t, n_keywords)
     sb = {
         i.cluster_id: i for i in probes_of(seeded, 4) if i.kind == "keyword" and i.keyword_index is not None
     }
@@ -187,8 +194,8 @@ def test_s7s_a_fraction_is_the_share_of_clusters_asked(root: Path, fraction: flo
 
 def test_s7s_the_stage_asks_the_probes_with_their_own_concepts_keyword_prompt_and_never_repeats_a_routed_answer(
     root: Path,
-    posix_store,
-    make_double,  # type: ignore[no-untyped-def]
+    posix_store: Storage,
+    make_double: Callable[..., Double],
 ) -> None:
     from s7s_helpers import OK, S7Inputs, by_id, calls, prompts_of, settings_for
 

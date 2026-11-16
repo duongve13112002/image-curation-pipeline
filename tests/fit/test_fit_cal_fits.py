@@ -559,7 +559,18 @@ def test_property_merging_runs_is_idempotent_and_keeps_one_row_per_question(
     spec: list[tuple[str, str, bool]],
 ) -> None:
     rows = {
-        (c, k): VlmRow("s", c, "dev", "scorer", k, ("m",) * 8, 0.5, label, words=("w",), ask_key=f"{c}|{k}")
+        (c, k): VlmRow(
+            "s",
+            c,
+            "dev",
+            "scorer",
+            k,
+            ("m", "m", "m", "m", "m", 0, "m", "m"),
+            0.5,
+            label,
+            words=("w",),
+            ask_key=f"{c}|{k}",
+        )
         for c, k, label in spec  # one label per question: two labels for one question are a refusal, tested apart
     }
     run = list(rows.values())
