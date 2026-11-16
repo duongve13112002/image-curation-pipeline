@@ -340,3 +340,30 @@ S3 should refuse when the decode index was made with other `reference_folder`/`k
 - A concept text file inside a reference folder (`dogs/reference/info.txt`) is dropped by `is_concept_file` without a count (harmless, reported by the reviewer).
 - Broader F6 fix: store a settings fingerprint (`reference_folder.*`, `keyword_compare.*`) in the decode pass index and compare it in S3 (needs an index schema change).
 - `ruff format --check` reports `docs/dependencies-and-environments.md` (untouched by this round, pre-existing).
+
+## Re-review (Opus)
+
+### Step 0 (read-only reviewer, delta `git diff 0d36043 HEAD`, commit `21bf75a`)
+
+- Unknowns: whether F1 lines also appear on a resumed pass and reach every decode route; whether the F6 refusal can fire on a valid folder-mode root; whether `n_non_images` has a reader left. Questions: none. Plan: read the src delta and its callers, run the changed test files + `tests/cli`, an F6 probe, the 3 earlier mutants and 2 new ones on a scratch copy. Finish: findings index + verdict below.
+
+### Checks
+
+- Commands (`test_slot.py`, `PYTHONPATH=<worktree>/src`, origin asserted, basetemp `.tmp/rv2/bt/*`): `tests/concepts/test_reference_discovery.py tests/stages/test_reference_listing.py tests/ground_truth/test_gold_references.py tests/cli`, `-n 2`: **114 passed in 13.01 s**. Two runs with a longer basetemp failed `test_names_change` / `test_unusable_refs` with the storage layer's own clear refusal `StorageKeyError: the path for key 'shards/.../decode_index/...' is 261 characters, over the Windows limit of 259` (environment: this worktree's depth + the basetemp; not a code defect, the passing run used a 2-character shorter basetemp).
+- F1: `list_source` runs on every pass (resumed shards are planned then skipped, `run.py:193-206`), so the count and the first 3 paths are set on a resumed pass too; `from_decode` is the only route (`cli/compose.py:305`). The line gives count, 3 examples and the remedy. Test `test_nested_shown` covers first and resumed pass and the clean case. Fixed as asked.
+- F2: `images` = `status == ok`, `unusable` with status, reported and printed with status counts and 3 paths (`outcome.py:100-119`). Fixed.
+- F3/F4/F5: R1, R2, R3 now KILLED (below); fingerprint pin present. Fixed.
+- F6: S0 (`decode/settings.py:136-137`) and S3 build `ReferenceFolder` from the same `input.folder_mode.reference_folder` and `keyword_compare` keys; `files.folder` is the source-root-relative parent (`decode/tables.py:106`), so the data root's own path never enters the check; `is_reference` is False when disabled (`ground_truth/config.py:459-461`); S3 takes folder-mode sources only (`concepts/settings.py:158`). Under one set of settings S0 puts any path with a matching folder segment into reference or nested, so no image folder can clash. Probe `.tmp/rv2/probe_f6.py` (all trees of depth 0-3 over 7 segments incl. `Reference`, `REFERENCE`, `reference_x`, `référence`; 2 names, enabled/disabled, case fold on/off, 3 normalizations, folder and free-style): **no false refusal over 4576 image folders**; the clash message ends "run the decode pass again with these settings". Fixed, safe.
+- Renamed key: `n_non_images` / `non_images` occur nowhere in `src`, `tests`, `contracts`, `docs` except the historical sentence in `docs/implementation-notes.md` (10) that records the rename. No stale reader.
+- Mutants (`.tmp/rv2/mutants.py`, scratch copy of `src` 4.8 MB = 0.005 GB per mutant, origin asserted, deleted after each): R1 KILLED, R2 KILLED, R3 KILLED; new A (`from_decode` drops the examples) KILLED; new B (the `refuse_reference_images` call deleted from `prepare_source`) **SURVIVED** (114 passed): see G1.
+
+### Findings index
+
+| ID | Sev | File:line | Reproduction | Observed | Expected | Minimal fix |
+|---|---|---|---|---|---|---|
+| G1 | P3 | `tests/concepts/test_reference_discovery.py:155-168`; `src/curation/concepts/run.py:120` | mutant B: delete `refuse_reference_images(settings, source.id, counts)` from `prepare_source` | survived: the test calls the helper directly; nothing checks that S3 calls it | a split-profile run (S0 with `enabled: false`, then S3 with `enabled: true`) is refused through `prepare_source` | one test: decode inline with references disabled, then `prepare_source` (or the S3 run) with them enabled raises `ConceptsInputError` "run the decode pass again" |
+| G2 | P3 | test fixtures under `<worktree>/.tmp/...` | basetemp 2 characters longer than `.tmp/rv2/bt/b3` with `-n 2` | `StorageKeyError` 260-261 characters in `test_names_change`, `test_unusable_refs` | (environment) | none in code; worktree test runs need a short basetemp (lesson already in the B1 handoff) |
+
+Noticed, not done: none beyond the fix round's own list.
+
+**Verdict: PASS** (F1-F6 fixed; G1, G2 are P3 and do not block).
