@@ -386,6 +386,35 @@ No hidden default, no device/endpoint/timeout/budget change, no unclassified lit
 - **What the next agent must do:** re-review the delta (F4 only); PM commits; run S7 again on the real data root (free) before the fit, then a fit and an S7 start on the fitted file to see the start check pass on the real backend setting.
 - **What must not be repeated:** do not key the start check, the collection file or any pre-answer check on the role's configured mode; do not change the role's mode to reach a different calibration entry (it changes every ask_key); do not use a long base temp for tests that need a short project root.
 
+## Re-review 2 (Opus)
+
+**Step 0 (read-only, continued).** Scope `git diff 3eb4f45 HEAD` (108028e). Plan: read the delta; grep for a second copy of the mode rule; run the changed test files and the inverted mode probe; check the collection-key change against old files and pooling. Finish line: brief checks 1-4 each with a verdict.
+- Progress: source delta read (`answer_modes.py`, client `_initial_plan`, S7 start check, `collect.py`, fit summary). Next: grep for a duplicate rule, then tests.
+
+**Commands (through `test_slot.py`; base temp `.tmp/rv/bt`, removed: 0.005 GB, 529 files, 0 links).**
+- `tests/fit/test_fit_cal_fits.py`, `tests/fit/test_fit_collect.py`, `tests/vlm/test_answer_modes.py` (`-n 2`): `93 passed`.
+- Probe `.tmp/rv/test_probe_mode.py` (inverted): `3 passed`. A file holding only `structured_answer` now starts and sends requests on an `unsupported` backend. A file holding only the configured `score_first_token` is still refused with 0 requests sent.
+- Caveat: my probe's double answers `SCHEMA_INVALID` in structured mode, so the probe proves the start and not the mapping. The mapping is asserted by the fixer's `test_unsupported_a_file_with_only_the_structured_mode_starts_and_maps_every_row` (`p_present` not None), which passed above.
+
+**Checks of the brief**
+1. **F4 fixed.** The rule lives in one function, `vlm/answer_modes.py` `expected_answer_modes`:
+   - `unsupported` or no logprobs in the API gives `structured_answer`;
+   - `supported` gives the role's mode;
+   - `probe` gives either mode;
+   - `generate` and `structured_answer` roles keep their own mode.
+
+   Three callers use it: `client._initial_plan`, the S7 start check (`stage.py`, `any(calibration.has(k))` over the expected modes) and `fit/collect.py` (`[0]`). The client builds its adapters with `get_adapter(provider)` (`client.py:134`), the same adapter the function reads. `_initial_plan` returns the same plans as before for every branch (re-read). The other `logprobs` checks in `src` (`vlm/settings.py:496`, `profile/rules.py:186,242`) are generate-role and probe validations, not a second copy of the mode rule.
+2. **ask_key unchanged.** `ask_key_of` still hashes `_plain(role)` with the configured mode (sweep row 8). Pins taken at 3eb4f45 pass: `test_the_stored_ask_keys_equal_the_ones_pinned_before_the_fix` (supported and unsupported), within the 93.
+3. **Collection key change: safe.** A collection file never calibrates, whatever its key (`stage_calibration.py:84`, `self.collect` gives None), so rows keep `raw_p_present` and nothing is pooled. S7 maps a fitted file by the answer's own mode (`stage.py:688-690`). A collection file from 3eb4f45 keyed on `score_first_token` for an `unsupported` backend is now refused at S7 start: fail-closed with a message, and no such file exists in the data root (`vlm_collect_haiku.json` is v0, refused since c2fcdd2).
+4. **Sweep and summary.** Rows 3 and 6-9 are re-read and correct. The reworded summary in `fit/vlm.py` ("S7 starts on this file when the role's backend answers in that mode (`vlm.backends.<n>.logprobs`)") matches the start check.
+
+**Findings:** none at P0-P2.
+- P3: on a `probe` backend the start check accepts a file holding only one of the two modes. If the stored probe record then says the other mode, every row is `CALIBRATION_MISSING` and goes to review. That is fail-safe and the docs say "either". A stricter check could read the stored probe record. Not blocking.
+
+**not_run:** the full suite; a real-data S7 run; any GPU or paid call.
+
+**Verdict: PASS.**
+
 ## AUTO PROGRESS [vlmkinds-c] 2026-11-16T13:06:15+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (.):
