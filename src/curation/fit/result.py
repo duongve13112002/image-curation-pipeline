@@ -7,7 +7,9 @@ Statuses (the report and the overlay use these words, never a softer one):
   the `start`, and the evidence says "not contradicted by gold", which is weaker than "fitted";
 - `unconfirmed`: a dev value exists but the test split did not confirm it; the sentinel stays;
 - `not_run`: the data cannot support the fit (too few items, no separating setting, a missing prerequisite); the
-  sentinel stays and `reason` says why with the counts.
+  sentinel stays and `reason` says why with the counts;
+- `operating_point` (T-CANDKEYS, decision 245): the profile holds a value the user chose for these keys (`fit.operating_points`),
+  so the fit keeps its curve as evidence but adopts nothing; the user's value stays.
 """
 
 from __future__ import annotations
@@ -22,7 +24,8 @@ FITTED = "fitted"
 START_RETAINED = "start_retained"
 UNCONFIRMED = "unconfirmed"
 NOT_RUN = "not_run"
-STATUSES = (FITTED, START_RETAINED, UNCONFIRMED, NOT_RUN)
+OPERATING_POINT = "operating_point"
+STATUSES = (FITTED, START_RETAINED, UNCONFIRMED, NOT_RUN, OPERATING_POINT)
 ADOPTED = (FITTED, START_RETAINED)
 
 DEV = "dev"  # protocol-bound: `labels_gt.split` values (docs/stages/G-ground-truth.md)

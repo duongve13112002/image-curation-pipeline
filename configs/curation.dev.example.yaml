@@ -71,6 +71,16 @@ concepts:
     pair_block: 20
     review_batch_pairs: 20
     rejected_reasks: 1                   # a provider-rejected pair is asked once more on a rerun (PM decision pending user review)
+  # Decision 245 (user answer "Q3: Ok nha"): a USER-CHOSEN OPERATING POINT, not a fitted value. At
+  # coherence_rank_fraction 0.4878 the curve of `runs/fit/rebuild-cal-router-v1-1/curve_concepts.health.parquet`
+  # (tasks/active/T-014-RCA.md line 71) shows min_coherence 0.90 flagging 34 of 111 mixed folders while all 170 of 170 clean
+  # folders stay healthy; the user accepted that point. Both values form one operating point, named in
+  # `fit.operating_points` below: the fit keeps its curve as evidence but never adopts or keeps a fitted value for them, and
+  # neither is listed in any `fitted` block. Refit when labelled real-crawl data exists. A fitted value the overlay
+  # curation.dev.fitted.yaml still holds shadows these two until the next fit run releases it.
+  health:
+    coherence_rank_fraction: 0.4878
+    min_coherence: 0.90
 
 dedup:
   # T-011b (PM decision pending user review): the Windows dev machine has no faiss GPU wheel (N155), so its environment
@@ -93,6 +103,15 @@ router:
   # machine (purpose: smoke). It lives here and not in curation.dev.fitted.yaml because the router fit writes `router.*`
   # below that file's marker and one file cannot hold the same top-level key twice (T-FITHDR).
   precision_target: 0.99
+  # Decisions 244 and 246 (user answers): `router.candidate_p_min` is accepted at a recall of 0.975 on the dev machine (its
+  # measured test recall was 424/433 = 0.9792 against 0.98); `decision.recall_target` stays 0.98 for every other fit.
+  candidate_recall_target: 0.975
+
+fit:
+  operating_points:
+    - keys: [concepts.health.coherence_rank_fraction, concepts.health.min_coherence]
+      decision: 245
+      source: "tasks/active/T-014-RCA.md line 71; runs/fit/rebuild-cal-router-v1-1/curve_concepts.health.parquet"
 
 storage:
   data_root: data

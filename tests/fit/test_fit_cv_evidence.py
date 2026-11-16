@@ -126,8 +126,12 @@ def test_default_router_report_bytes_match_prechange_evidence(project: Path) -> 
         # not fitted"); it is fitted on the own pairs now, so the report gains its result and `curve_router.absent.parquet`;
         # the other six files are byte-equal to before
         "curve_router.absent.parquet": "a63fdb0be477501804d1304538b8ca3861403e2fbe5328b61c28b451630a182a",
-        "fit_evidence.md": "2058c956d21d28f477c6701d100ae403f0b2e8016c490b82e6c353c059f0c7ab",
-        "fit_result.json": "a8336d7b0276bb9fcab6ef97779f8df2ff5280fb5fa1d3231c9fad25643d2248",
+        # re-pinned by T-CANDKEYS: the report gains the sixth result `router.candidate_strong` and its curve file, and the
+        # candidate result names its recall key (`router.candidate_recall_target`, 0.85 in this world); the other seven
+        # table files are byte-equal to before
+        "curve_router.candidate_strong.parquet": "d08bc347fbfda2db0b30d8164c3c0d565a0b919342dc9333f75d8030cdcd5ce8",
+        "fit_evidence.md": "91954a9dffa7e248671ac4988cba1a89677f64b304ea2cfee02ef4517bbda783",
+        "fit_result.json": "91109417287929ce99f215aac2245b08027d734e53c93e711db1334ed3c78e0a",
         "reliability_router_concept_test.parquet": "5642eff09ebea2082a6363a1281e766ed5e9afb32fe6d5a030f6231de17e820c",
         "reliability_router_keyword_test.parquet": "d2e04a81e92330588f53b68e479d975c2b1b0b6b059492e061afeb44b67d3e96",
     }

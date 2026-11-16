@@ -28,6 +28,7 @@ from curation.profile import ProfileError, load_profile, thaw
 from curation.profile.rules import FIT_RECORD, FIT_RECORD_MAX_BYTES
 
 from .errors import FitError
+from .operating import ineligible_reason
 from .result import FitResult
 
 MARKER = "# --- below this line: written by `python -m curation.fit` ---"  # protocol-bound: splits the file
@@ -185,11 +186,19 @@ def merge(
     results: Sequence[FitResult],
     evidence: Sequence[str],
     scenarios: Sequence[str] | None,
+    operating: Mapping[str, str] | None = None,
 ) -> Merged:
     """Pure. This run's adopted values replace the old ones key by key (the pointer moves with the value). An old key
     this run did not adopt is released only when the experiment that adopted it ran again on the same scenarios and
     did not adopt it (its sentinel then stays, as the report says); every other old key keeps value and pointer. A kept
-    key bound to the evidence report this run rewrites cannot keep it, so that refuses the run."""
+    key bound to the evidence report this run rewrites cannot keep it, so that refuses the run. `operating` ({key: what
+    the profile records}, T-CANDKEYS) lists keys that hold a value the user chose: an old fitted value for one is always
+    released, whatever ran, because the overlay sits over its parent and would shadow the user's value."""
+    held = operating or {}
+    for key in held:
+        reason = ineligible_reason(key)
+        if reason is not None:
+            raise FitError(f"overlay merge: {reason}")
     if len(evidence) > 1:
         raise FitError("one run writes one evidence report")
     rel = evidence[0] if evidence else None
@@ -207,6 +216,9 @@ def merge(
     stranded: list[str] = []
     for key, value in previous.values.items():
         if key in adopted:
+            continue
+        if key in held:
+            released[key] = f"the profile holds the user's {held[key]}; a fitted value never stands over it"
             continue
         old = previous.source[key]
         owner = previous.owner.get(key)
@@ -305,6 +317,7 @@ def _plan(
     evidence: Sequence[str],
     scenarios: Sequence[str] | None,
     previous: Previous | None,
+    operating: Mapping[str, str] | None = None,
 ) -> tuple[bytes, str, Merged]:
     """(old bytes, new text, merge) of a rewrite; refuses a hand-written header that sets a generated key. Pure:
     nothing is written."""
@@ -312,7 +325,11 @@ def _plan(
     text = old.decode("utf-8")
     head = text.split(MARKER, 1)[0].rstrip("\n")
     merged = merge(
-        read_previous(path, project_root) if previous is None else previous, results, evidence, scenarios
+        read_previous(path, project_root) if previous is None else previous,
+        results,
+        evidence,
+        scenarios,
+        operating,
     )
     body = generated_block(merged)
     header = yaml.safe_load(head) or {}
@@ -326,13 +343,14 @@ def check_overlay(
     results: Sequence[FitResult],
     evidence: Sequence[str],
     scenarios: Sequence[str] | None = None,
+    operating: Mapping[str, str] | None = None,
 ) -> tuple[Previous, Merged]:
     """Refuse a rewrite that `write_overlay` would refuse before it looks at the profile, so the caller can do it
     before it touches the evidence record the overlay will cite (T-FUP-C, review N2). Returns the region as it stands
     and the merge: the caller hands the region back to `write_overlay`, because the record it was read against is
     rewritten in between, and prints the merge's `released` keys."""
     previous = read_previous(path, project_root)
-    _, new, merged = _plan(path, project_root, results, evidence, scenarios, previous)
+    _, new, merged = _plan(path, project_root, results, evidence, scenarios, previous, operating)
     if not merged.adopted:
         # T-REFITFIX: nothing is adopted, so the block cites only records that exist already: load the plan now and refuse
         # a loader problem before the report and the artifacts are written. With an adopted value the block cites the new
@@ -372,10 +390,11 @@ def write_overlay(
     *,
     scenarios: Sequence[str] | None = None,
     previous: Previous | None = None,
+    operating: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Merge this run into the generated region of `path`; returns {dotted key: value} this run adopted. A caller that
     wants the released keys takes them from `check_overlay`, which it runs first."""
-    old, new, merged = _plan(path, project_root, results, evidence, scenarios, previous)
+    old, new, merged = _plan(path, project_root, results, evidence, scenarios, previous, operating)
     tmp = path.with_name(path.name + ".part")
     tmp.write_bytes(new.encode("utf-8"))
     os.replace(tmp, path)

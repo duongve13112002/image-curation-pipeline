@@ -49,6 +49,9 @@ class CalSettings:
     router_artifact: str
     vlm_artifact: str
     precision_target: float | None  # router.precision_target; read only for the router fit
+    # router.candidate_recall_target (T-CANDKEYS, decisions 244, 246): the recall `candidate_p_min` is fitted against, so
+    # `recall_target` stays the target of every other cut; read only for the router fit
+    candidate_recall_target: float | None
     vlm_precision_present: float | None  # fit.vlm_precision_min.present; read only for the VLM fit
     vlm_precision_keyword: float | None
     # T-ABSPOP fix round 1: the band keys the profile already holds (an earlier fit's overlay), read only for the router fit.
@@ -138,6 +141,7 @@ class CalSettings:
             router_artifact=_plain_name(calibrator, "router.calibrator", "artifact"),
             vlm_artifact=_plain_name(stage, "vlm.stage", "calibration_artifact"),
             precision_target=fraction(rtr, "router", "precision_target") if router else None,
+            candidate_recall_target=fraction(rtr, "router", "candidate_recall_target") if router else None,
             vlm_precision_present=fraction(vp, "fit.vlm_precision_min", "present") if vlm else None,
             vlm_precision_keyword=fraction(vp, "fit.vlm_precision_min", "keyword") if vlm else None,
         )

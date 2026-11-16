@@ -125,6 +125,8 @@ READY_VALUES: dict[str, Any] = {
     "router.absent_p_max": 0.1,
     "router.absent_proto_cos_max": 0.2,
     "router.candidate_p_min": 0.3,
+    "router.candidate_recall_target": 0.975,  # T-CANDKEYS
+    "router.candidate_strong_p_min": 0.7,  # T-CANDKEYS
     "router.precision_target": 0.95,
     "router.keyword_present_p_min": 0.8,
     "decision.vlm_present_p_min": 0.8,  # T-012 piece 3

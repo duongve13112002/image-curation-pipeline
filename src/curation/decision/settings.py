@@ -30,7 +30,9 @@ class DecisionSettings:
     vlm_present_p_min: float
     vlm_absent_p_max: float
     router_absent_p_max: float | None  # None means no fitted router signal for an own-concept rejection
-    router_present_p_min: float | None  # None: unfitted, so no candidate has S6 score evidence for a retag
+    # router.candidate_strong_p_min (T-CANDKEYS, decision 242). None: unfitted, so no candidate has S6 score evidence for a
+    # retag and every candidate that would need it goes to review
+    candidate_strong_p_min: float | None
     keyword_auto_accept: (
         bool  # router.keyword_auto_accept: false = a keyword is kept on a calibrated VLM yes only
     )
@@ -68,11 +70,11 @@ class DecisionSettings:
             if isinstance(raw_router_absent, Sentinel) and raw_router_absent.name == "fit_from_gt"
             else _fraction(router, "router", "absent_p_max")
         )
-        raw_router_present = router.get("present_p_min")
-        router_present = (
+        raw_strong = router.get("candidate_strong_p_min")
+        candidate_strong = (
             None
-            if isinstance(raw_router_present, Sentinel) and raw_router_present.name == "fit_from_gt"
-            else _fraction(router, "router", "present_p_min")
+            if isinstance(raw_strong, Sentinel) and raw_strong.name == "fit_from_gt"
+            else _fraction(router, "router", "candidate_strong_p_min")
         )
         keyword_auto_accept = _get(router, "router", "keyword_auto_accept")
         if not isinstance(keyword_auto_accept, bool):
@@ -91,14 +93,16 @@ class DecisionSettings:
         vlm = _block(values, "vlm")
         roles = _block(vlm, "vlm.roles", name="roles")
         # the salt names the policy version: v2 = a lone `reject` signal goes to review (decision 214); v3 = a keyword
-        # is kept on a VLM yes unless `router.keyword_auto_accept`, and a retag needs strong evidence (T-KWLEAK). A rule change in
-        # code leaves the profile keys alone, so only a new salt makes a resumed run recompute the cached decisions.
-        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v3\0" + stage_input).hexdigest()
+        # is kept on a VLM yes unless `router.keyword_auto_accept`, and a retag needs strong evidence (T-KWLEAK); v4 = the
+        # evidence is a score at `router.candidate_strong_p_min` (its own cut, decision 242), and while that cut is unfitted
+        # a candidate that needs it goes to review (T-CANDKEYS). A rule change in code leaves the profile keys alone, so
+        # only a new salt makes a resumed run recompute the cached decisions.
+        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v4\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
             router_absent_p_max=router_absent,
-            router_present_p_min=router_present,
+            candidate_strong_p_min=candidate_strong,
             keyword_auto_accept=keyword_auto_accept,
             review_budget_fraction=_fraction(decision, "decision", "review_budget_fraction"),
             workers=_int(run, "decision.run", "workers", 1),

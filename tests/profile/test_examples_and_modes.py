@@ -115,7 +115,11 @@ def test_template_status_is_refused_even_when_no_sentinel_is_left(root: Path, re
         ("route", "vlm.roles.scorer.sampling.seed", "design_required"),
         ("route", "vlm.backends.main.base_urls", "deploy_required"),
         ("route", "router.present_p_min", "fit_from_gt"),
-        ("decide", "router.present_p_min", "fit_from_gt"),
+        (
+            "decide",
+            "router.candidate_p_min",
+            "fit_from_gt",
+        ),  # S8 reads it; `present_p_min` it no longer reads (T-CANDKEYS)
         ("review-export", "review.batch_size", "fit_from_pilot"),
         ("apply", "apply.output_root", "deploy_required"),
     ],
@@ -135,7 +139,9 @@ def test_a_mode_refuses_a_sentinel_in_a_key_it_reads(
     assert sentinel in found[0].message
 
 
-@pytest.mark.parametrize("mode", ["route", "decide"])
+@pytest.mark.parametrize(
+    "mode", ["route"]
+)  # S6 only: S8 reads `router.candidate_strong_p_min` instead (T-CANDKEYS)
 def test_unfitted_present_cut_is_allowed_only_when_auto_accept_is_off(
     root: Path, ready: dict[str, Any], mode: str
 ) -> None:
@@ -229,7 +235,12 @@ def test_dev_example_with_both_absent_cuts_unfitted_loads_for_decide(
 @pytest.mark.parametrize(
     ("mode", "path", "sentinel"),
     [
-        ("score", "router.present_p_min", "fit_from_gt"),  # read by S6 and S8 only
+        ("score", "router.present_p_min", "fit_from_gt"),  # read by S6 only
+        (
+            "decide",
+            "router.present_p_min",
+            "fit_from_gt",
+        ),  # S8 reads its own candidate_strong_p_min (T-CANDKEYS)
         ("route", "apply.output_root", "deploy_required"),
         ("decide", "paths.thumb_long_side", "fit_from_bench"),
         ("apply", "vlm.roles.teacher.max_tokens", "design_required"),

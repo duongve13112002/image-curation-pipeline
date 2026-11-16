@@ -37,6 +37,7 @@ from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_re
 from .health import fit_health
 from .inputs import FitInputs, load_inputs
 from .label_sources import DEFECTS, NSFW, LabelSources
+from .operating import apply_operating_points
 from .overlay import check_overlay, write_overlay
 from .result import FitResult, not_run
 from .router import fit_router
@@ -81,7 +82,8 @@ RULE_REVISIONS: dict[str, int] = {
     # router 2 = T-KWLEAK: own-folder wrong-folder rows, the keyword cut on the S6 population, the no_own_population_negatives refusal
     # router 3 = T-REFITFIX: the keyword head is trained, calibrated and gated on the own-concept keywords only
     # router 4 = T-ABSPOP: absent_p_max and its joint check are cut on the own pairs, capped by the own-population present cut
-    "router": 4,
+    # router 5 = T-CANDKEYS: `candidate_p_min` against `router.candidate_recall_target`, and the new `candidate_strong_p_min` result
+    "router": 5,
     "vlm": 1,
 }
 RESULTS_FILE = "results.json"
@@ -473,6 +475,9 @@ def run_fit(
         cal_settings=cal_settings,
         **extra,
     )
+    # T-CANDKEYS (decision 245): a key the user chose is never adopted, and the overlay releases a fitted value it holds for it
+    results = apply_operating_points(results, settings.operating_points)
+    operating = {key: point.why() for key, point in settings.operating_points.items()}
     evidence = report_dir(project_root, settings.evidence_root, run_id)
     bulk = report_dir(project_root, settings.report_root, run_id)
     root = project_root.resolve()
@@ -482,7 +487,7 @@ def run_fit(
     # (the merge reads the old overlay's records now: the report below rewrites the one of a rerun of the same run id)
     # the scope is what the record will say (`info.scenarios`), so a later run compares like with like
     scope = sorted(inputs.info.get("scenarios") or scenario_ids)
-    previous, merged = check_overlay(overlay, root, results, [md_rel], scope)
+    previous, merged = check_overlay(overlay, root, results, [md_rel], scope, operating)
     # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
     old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}
     # the artifacts go first and are put back with the record: a calibrator must not outlive the report and overlay that cite
@@ -502,7 +507,9 @@ def run_fit(
             overlay=overlay_rel,
             bulk=bulk.relative_to(root).as_posix(),
         )
-        values = write_overlay(overlay, root, results, [md_rel], scenarios=scope, previous=previous)
+        values = write_overlay(
+            overlay, root, results, [md_rel], scenarios=scope, previous=previous, operating=operating
+        )
     except BaseException:
         if written is not None:
             written.undo()

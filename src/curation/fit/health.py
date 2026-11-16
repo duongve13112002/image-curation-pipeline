@@ -43,6 +43,10 @@ from .settings import FitSettings
 NAME = "concepts.health"
 KEY_FRACTION = "concepts.health.coherence_rank_fraction"
 KEY_MIN = "concepts.health.min_coherence"
+# T-CANDKEYS fix 1 (R-004): this result may yield a USER'S operating point, so only its keys may be listed in
+# `fit.operating_points`. Gold alone cannot identify them (a plateau, or an edge value the fit refuses, T-HEALTHFIT);
+# the fit keeps the curve and the user chooses from it (decision 245). `fit/operating.py` reads this declaration.
+OPERATING_POINT_KEYS: tuple[str, ...] = (KEY_FRACTION, KEY_MIN)
 EDGE_VALUE = (
     "edge_value"  # protocol-bound: the reason code of a boundary solution (docs/stages/S3-concept-scores.md)
 )

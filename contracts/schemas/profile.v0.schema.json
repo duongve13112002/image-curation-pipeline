@@ -1261,6 +1261,8 @@
         "absent_p_max",
         "absent_proto_cos_max",
         "candidate_p_min",
+        "candidate_recall_target",
+        "candidate_strong_p_min",
         "precision_target",
         "keyword_present_p_min"
       ],
@@ -1292,6 +1294,8 @@
         "absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "absent_proto_cos_max": {"anyOf": [{"type": "number", "minimum": -1, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "candidate_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+        "candidate_recall_target": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "candidate_strong_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "precision_target": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "keyword_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
       }
@@ -1647,6 +1651,25 @@
         "nsfw"
       ],
       "properties": {
+        "operating_points": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["keys", "decision", "source"],
+            "properties": {
+              "keys": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "pattern": "[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*"},
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              "decision": {"type": "integer", "minimum": 1},
+              "source": {"type": "string", "minLength": 1}
+            }
+          },
+          "minItems": 1
+        },
         "dup_merge_precision_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
         "confirm": {"enum": ["point_estimate", "ci_lower"]},
@@ -2639,6 +2662,10 @@
     {
       "id": "router_bands",
       "rule": "router.absent_p_max is below router.present_p_min (the bands must not overlap)"
+    },
+    {
+      "id": "fit_operating_points",
+      "rule": "each key of fit.operating_points names a key of this profile that a fit result declares eligible (today the folder-health keys), holds a value (not a sentinel) and is listed once: an operating point is a value the user chose (decision 245), so it cannot be a placeholder, and a fitted key is never typed (R-004)"
     },
     {
       "id": "keyword_accept_needs_present_accept",

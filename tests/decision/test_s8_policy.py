@@ -49,7 +49,7 @@ def policy(**over: object) -> Policy:
         "vlm_present_p_min": PRESENT_MIN,
         "vlm_absent_p_max": ABSENT_MAX,
         "router_absent_p_max": ROUTER_ABSENT,
-        "router_present_p_min": ROUTER_PRESENT,
+        "candidate_strong_p_min": ROUTER_PRESENT,
         "keyword_auto_accept": True,  # test-only: today's behaviour; the profile examples ship false
         "max_tags": None,
         "add_parent_tag": False,
@@ -515,18 +515,105 @@ def test_retagged_candidate_needs_router_evidence_and_vlm_yes() -> None:
     for p in (0.2, ROUTER_PRESENT - 0.01, None):
         d = decide(facts(_retag_route("topk", p, ok(0.9))), policy())
         assert (d.outcome, d.reasons) == ("review", ("UNCERTAIN_CONCEPT",)), p
-    # the present cut is not fitted: no score evidence, only the member route
-    unfitted = policy(router_present_p_min=None)
+    # the candidate cut is not fitted: no score evidence, only the member route
+    unfitted = policy(candidate_strong_p_min=None)
     assert decide(facts(_retag_route("topk", 1.0, ok(0.9))), unfitted).outcome == "review"
     assert decide(facts(_retag_route("member_folder", None, ok(0.9))), unfitted).outcome == "keep"
-    # a partial own concept keeps its verified keywords; the retag tag follows only with strong evidence
+    # a partial own concept keeps its verified keywords; the retag tag follows only with strong evidence, and a present
+    # candidate without it is review, never dropped (R-001; see the class tests below)
     own_yes = {ask("keyword", CAT, 0): ok(0.9, True)}
-    for via, p, tags in (("topk", 0.2, ("Cat",)), ("member_folder", None, ("Cat", "Dog"))):
+    for via, p, outcome, tags in (
+        ("topk", 0.2, "review", ()),
+        ("topk", ROUTER_PRESENT, "keep", ("Cat", "Dog")),
+        ("member_folder", None, "keep", ("Cat", "Dog")),
+    ):
         r = _retag_route(via, p, ok(0.9), band="partial")
         r = replace(r, asked=r.asked | {ask("keyword", CAT, 0)}, answers={**r.answers, **own_yes})
         d = decide(facts(r), policy(keyword_auto_accept=False))
-        assert d.outcome == "keep" and d.tags == tags, (via, d)
+        assert d.outcome == outcome and d.tags == tags, (via, d)
         assert ("RETAGGED" in d.reasons) is (len(tags) == 2), (via, d.reasons)
+
+
+def test_the_strong_cut_is_the_candidate_cut_not_the_own_present_cut() -> None:
+    """T-CANDKEYS (decision 242): a non-default cut moves the verdict of a candidate with a fixed score."""
+    route = _retag_route("topk", 0.75, ok(0.9))
+    assert decide(facts(route), policy(candidate_strong_p_min=0.7)).outcome == "keep"
+    assert decide(facts(route), policy(candidate_strong_p_min=0.8)).outcome == "review"
+    assert decide(facts(route), policy(candidate_strong_p_min=0.75)).outcome == "keep"  # at the cut counts
+
+
+def test_an_unfitted_strong_cut_sends_every_candidate_that_needs_score_evidence_to_review() -> None:
+    """Decision 242 answer 4: never silently untagged, never auto-accepted; review with a reason code."""
+    unfitted = policy(candidate_strong_p_min=None)
+    own_yes = {ask("keyword", CAT, 0): ok(0.9, True)}
+    for via, p, outcome in (("topk", 0.95, "review"), ("member_folder", None, "keep")):
+        r = _retag_route(via, p, ok(0.9), band="partial")
+        r = replace(r, asked=r.asked | {ask("keyword", CAT, 0)}, answers={**r.answers, **own_yes})
+        d = decide(facts(r), replace(unfitted, keyword_auto_accept=False))
+        assert d.outcome == outcome, (via, d)
+        if outcome == "review":
+            assert (d.reasons, d.queue_reason) == (("UNCERTAIN_CONCEPT",), "uncertain_concept")
+
+
+def _two_candidates(band: str, p_dog: float, via_dog: str = "topk", p_bird: float = 0.95) -> RouteFact:
+    """Own concept `band`, a present Dog candidate and a present Bird candidate (Bird scores `p_bird`, via `topk`)."""
+    own_yes = {ask("keyword", CAT, 0): ok(0.9, True)}
+    r = route(
+        band,
+        keywords=(KeywordFact(0, False), KeywordFact(1, False)),
+        candidates=(CandidateFact("a", 1, p_dog, via_dog), CandidateFact("a", 2, p_bird, "topk")),
+        asked=frozenset({ask("candidate", DOG), ask("candidate", BIRD)}),
+        answers={ask("candidate", DOG): ok(0.9), ask("candidate", BIRD): ok(0.9)},
+    )
+    if band == "partial":
+        r = replace(r, asked=r.asked | {ask("keyword", CAT, 0)}, answers={**r.answers, **own_yes})
+    return r
+
+
+@pytest.mark.parametrize("band", ["partial", "absent"])
+def test_a_present_candidate_below_the_fitted_strong_cut_goes_to_review_never_silently_dropped(
+    band: str,
+) -> None:
+    """The class of the silent drop: a candidate present by the VLM yes that misses the fitted strong cut is doubt (R-001),
+    alone or next to a strong one, in the partial-subset branch and in the absent branch; the unfitted cut routes the same."""
+    cut = ROUTER_PRESENT  # the policy() default of `candidate_strong_p_min`
+    below = 0.2
+    # alone: below the cut
+    for strong_policy in (
+        policy(keyword_auto_accept=False),
+        policy(keyword_auto_accept=False, candidate_strong_p_min=None),
+    ):
+        r = _retag_route("topk", below, ok(0.9), band=band)
+        if band == "partial":
+            r = replace(
+                r,
+                asked=r.asked | {ask("keyword", CAT, 0)},
+                answers={**r.answers, ask("keyword", CAT, 0): ok(0.9, True)},
+            )
+        d = decide(facts(r), strong_policy)
+        assert (d.outcome, d.reasons, d.queue_reason) == (
+            "review",
+            ("UNCERTAIN_CONCEPT",),
+            "uncertain_concept",
+        )
+        assert d.tags == ()
+    # next to a strong one (Bird at 0.95 >= cut, Dog below): the strong tag may not hide the weak one
+    d = decide(facts(_two_candidates(band, below)), policy(keyword_auto_accept=False))
+    assert (d.outcome, d.reasons, d.queue_reason) == ("review", ("UNCERTAIN_CONCEPT",), "uncertain_concept")
+    # both strong (Dog by the member route, Bird by score): kept, nothing dropped
+    d = decide(
+        facts(_two_candidates(band, below, via_dog="member_folder")), policy(keyword_auto_accept=False)
+    )
+    assert d.outcome == "keep" and {"Dog", "Bird"} <= set(d.tags) and "RETAGGED" in d.reasons
+    # the cut decides the verdict: lowering it below Dog's score keeps both
+    d = decide(
+        facts(_two_candidates(band, 0.5)), policy(keyword_auto_accept=False, candidate_strong_p_min=0.4)
+    )
+    assert d.outcome == "keep" and {"Dog", "Bird"} <= set(d.tags)
+    d = decide(
+        facts(_two_candidates(band, 0.5)), policy(keyword_auto_accept=False, candidate_strong_p_min=cut)
+    )
+    assert d.outcome == "review"
 
 
 # ---- routing facts that send the item to review -----------------------------------------------------------------------------

@@ -42,7 +42,7 @@ def values() -> dict[str, Any]:
         },
         "router": {
             "absent_p_max": 0.1,
-            "present_p_min": 0.9,
+            "candidate_strong_p_min": 0.9,
             "keyword_auto_accept": True,
         },  # test-only values
         "filters": {

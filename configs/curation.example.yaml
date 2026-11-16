@@ -436,6 +436,8 @@ router:                                  # S6: calibrated p_present per (image, 
   absent_p_max: fit_from_gt
   absent_proto_cos_max: fit_from_gt     # the second signal of `absent`: own prototype cosine at or below it (a null cosine never gives absent)
   candidate_p_min: fit_from_gt
+  candidate_recall_target: 0.975         # T-CANDKEYS (decisions 244, 246, 254): the recall `candidate_p_min` is fitted against, 0.975 in every example profile; decision.recall_target stays the target of every other fit
+  candidate_strong_p_min: fit_from_gt    # T-CANDKEYS (decision 242): S8's retag evidence, a precision cut fitted on the candidate pairs at precision_target; while a sentinel, S8 sends every candidate that needs score evidence to review
   precision_target: fit_from_gt
   keyword_present_p_min: fit_from_gt    # decisions 79, 81: per-keyword p_present for a partial-match image (composite check not passed)
 

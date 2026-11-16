@@ -1,7 +1,7 @@
 """The S6 fit (T-022b): the `router_calibrator.v0` artifact (a ridge logistic regression per head) and the band limits.
 
-One shard, five results: `router.calibrator`, `router.present`, `router.absent`, `router.candidate`,
-`router.keyword_present`. The limits are probabilities of the fitted calibrator, so they are fitted only when it is.
+One shard, six results: `router.calibrator`, `router.present`, `router.absent`, `router.candidate`,
+`router.keyword_present`, `router.candidate_strong`. The limits are probabilities of the fitted calibrator, so they are fitted only when it is.
 
 Calibrator rule (decision 161: an experiment decides, not an assumption): fitted on `dev`; its calibration on `test` is
 checked by the expected calibration error (`fit.calibration.reliability_bins` equal-width bins, a seeded bootstrap
@@ -21,7 +21,8 @@ each role (the absent own-folder rows are the weak spot) and the report says so 
 Limits (R-001, R-004): `present_p_min` and `keyword_present_p_min` by the precision rule against
 `router.precision_target`; `absent_p_max` and `absent_proto_cos_max` by the recall rule (each signal alone loses at most
 `1 - decision.recall_target` of the present items, and so do the two together); `candidate_p_min` by the recall rule on
-candidate pairs. Labels are gold plus construction negatives (pairs.py); the reports say so.
+candidate pairs against `router.candidate_recall_target` (T-CANDKEYS, decisions 244, 246); `candidate_strong_p_min` by the
+precision rule on the candidate pairs (decision 242). Labels are gold plus construction negatives (pairs.py); the reports say so.
 T-ABSPOP: `absent_p_max` and its joint check are cut on the own pairs (`own`, `own_wrong_folder`) S6 applies them to, never
 on candidate rows, and capped below the own-population dev present cut (computed here, not written) and below an adopted
 `present_p_min`; `absent` no longer needs `present_p_min` to be fitted.
@@ -66,7 +67,20 @@ from .soft import cut_curve, loosest_cut
 
 LOGISTIC = "logistic"  # protocol-bound: the only calibrator family this fit builds (`router.calibrator.kind`)
 SCHEMA_ID = "router_calibrator.v0"  # protocol-bound: the artifact format id
-NAMES = ("router.calibrator", "router.present", "router.absent", "router.candidate", "router.keyword_present")
+NAMES = (
+    "router.calibrator",
+    "router.present",
+    "router.absent",
+    "router.candidate",
+    "router.keyword_present",
+    "router.candidate_strong",  # T-CANDKEYS: appended, so every index above is unchanged
+)
+CANDIDATE_STRONG_NOTE = (
+    "candidate_strong_p_min (T-CANDKEYS, decision 242): cut on the candidate pairs only (mostly absent: see the counts), the "
+    "population whose probability S8 compares to it, never on the own-concept pairs `present_p_min` is cut on; the "
+    "precision is `router.precision_target`, and when no cut reaches it the key stays a sentinel and S8 sends the "
+    "candidates that need score evidence to review"
+)
 NO_FAMILY_COMPARISON = (
     "only the logistic family is built (no tree trainer, no scikit-learn in the project environment): no calibrator-family "
     "comparison ran; a gradient-boosted comparison is a listed follow-up"
@@ -392,6 +406,7 @@ def _fit_router_split(
         _absent(s, concept, p, present),
         _candidate(s, concept, p),
         _keyword(s, keyword, k_fit),
+        _candidate_strong(s, concept, p),
     ]
 
 
@@ -578,12 +593,15 @@ def keep_bands_ordered(s: CalSettings, results: list[FitResult]) -> list[FitResu
 
 
 def _candidate(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray) -> FitResult:
+    """`candidate_p_min` by the recall rule on the candidate pairs, against `router.candidate_recall_target` (decisions 244,
+    246), not `decision.recall_target`."""
+    assert s.candidate_recall_target is not None, "the router fit reads router.candidate_recall_target"
     dev = _points(concept, p, DEV, KIND_CANDIDATE)
     test = _points(concept, p, TEST, KIND_CANDIDATE)
     small = small_reason(dev, test, s, "candidate_p_min")
     if small is not None:
         return not_run(NAMES[3], small)
-    cut = recall_cut(dev, test, below=False, s=s)
+    cut = recall_cut(dev, test, below=False, s=s, target=s.candidate_recall_target)
     return recall_result(
         NAMES[3],
         {"router.candidate_p_min": cut.value},
@@ -594,6 +612,25 @@ def _candidate(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray) -> Fit
         what="router_candidate_p_min",
         below=False,
         notes=(CONSTRUCTION_NOTE,),
+        recall=s.candidate_recall_target,
+        recall_key="router.candidate_recall_target",
+    )
+
+
+def _candidate_strong(s: CalSettings, concept: Sequence[PairRow], p: np.ndarray) -> FitResult:
+    """`candidate_strong_p_min` (T-CANDKEYS, decision 242): S8's evidence for a retag, a precision cut on the candidate
+    population (the roles `candidate`: what S8 compares), at `router.precision_target`, confirmed on `test`. The key stays a
+    sentinel when no cut reaches the target or the test split does not confirm it (R-004: no looser target)."""
+    assert s.precision_target is not None
+    return precision_cut(
+        NAMES[5],
+        "router.candidate_strong_p_min",
+        _points(concept, p, DEV, KIND_CANDIDATE),
+        _points(concept, p, TEST, KIND_CANDIDATE),
+        s.precision_target,
+        s,
+        what="router_candidate_strong",
+        notes=(CONSTRUCTION_NOTE, CANDIDATE_STRONG_NOTE),
     )
 
 
