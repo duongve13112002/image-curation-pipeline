@@ -75,6 +75,17 @@ def read_thumbnails(store: Storage, job: ShardJob) -> list[ThumbRef]:
     cids: list[str] = table["content_id"].to_pylist()
     shards: list[str] = table["thumb_shard"].to_pylist()
     offsets: list[int] = table["thumb_offset"].to_pylist()
+    if job.content_ids is not None:
+        # a reference job (T-REFINFO B3): only the selected contents of the reference shard, in row order
+        wanted = set(job.content_ids)
+        keep = [r for r, c in enumerate(cids) if c in wanted]
+        missing = wanted - {cids[r] for r in keep}
+        if missing:
+            raise StorageError(
+                f"reference job {job.shard_id}: {len(missing)} selected content(s) have no features row, "
+                f"e.g. {sorted(missing)[0]}"
+            )
+        cids, shards, offsets = [cids[r] for r in keep], [shards[r] for r in keep], [offsets[r] for r in keep]
     by_tar: dict[str, list[int]] = {}
     for row, (shard_ref, _) in enumerate(zip(shards, offsets, strict=True)):
         owner, _, tar_name = shard_ref.partition("/")

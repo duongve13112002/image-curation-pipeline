@@ -14,6 +14,7 @@ SENTINEL_NAMES: tuple[str, ...] = (
     "fit_from_bench",
     "fit_from_pilot",
     "fit_from_audit",
+    "fit_from_reference_outliers",
     "pin_required",
     "deploy_required",
     "design_required",
@@ -28,6 +29,8 @@ SENTINEL_HINTS: dict[str, str] = {
     "fit_from_bench": "produced by a benchmark run (T-002b) and committed with its evidence report",
     "fit_from_pilot": "produced by a pilot run and committed with its evidence report",
     "fit_from_audit": "produced by an audit experiment and committed with its evidence report",
+    "fit_from_reference_outliers": "produced by the reference-outlier experiment (T-REFINFO E1) and committed with its "
+    "evidence report; until then references are listed with their statistics and no `far` verdict",
     "pin_required": "set the exact model revision",
     "deploy_required": "set the value for this machine or deployment",
     "design_required": "decided by the implementing task with evidence",

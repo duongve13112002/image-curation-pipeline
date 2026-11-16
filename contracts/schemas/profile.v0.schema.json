@@ -818,7 +818,18 @@
     "concepts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["top_k", "text_model", "query_text", "stats", "run", "health", "tree", "max_tags", "add_parent_tag"],
+      "required": [
+        "top_k",
+        "text_model",
+        "query_text",
+        "stats",
+        "run",
+        "health",
+        "references",
+        "tree",
+        "max_tags",
+        "add_parent_tag"
+      ],
       "properties": {
         "top_k": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
         "text_model": {"type": "string", "minLength": 1},
@@ -861,6 +872,14 @@
           "properties": {
             "coherence_rank_fraction": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "min_coherence": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+          }
+        },
+        "references": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["outlier_z"],
+          "properties": {
+            "outlier_z": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["fit_from_reference_outliers"]}]}
           }
         },
         "tree": {
@@ -2724,6 +2743,7 @@
     "fit_from_bench",
     "fit_from_pilot",
     "fit_from_audit",
+    "fit_from_reference_outliers",
     "pin_required",
     "deploy_required",
     "design_required",

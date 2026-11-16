@@ -380,6 +380,7 @@ concepts:
   stats: {mad_scale: 1.4826, concept_block: auto, host_memory_gb: design_required}   # z = (s - median) / (mad_scale * MAD); 1.4826 makes MAD comparable to a standard deviation of a normal distribution; concept_block auto = as many concepts per pass as host_memory_gb holds (R-037: exact median and MAD, several passes when needed)
   run: {compute: gpu, cpu_processes: 1, score_block: 1024, shard_timeout_s: design_required, worker_stop_s: design_required}   # S3 workers: gpu uses runtime.gpus (never a CPU fallback), cpu is a profile choice for tests and small runs; score_block = images per matrix product (a resource bound)
   health: {coherence_rank_fraction: fit_from_gt, min_coherence: fit_from_gt}   # ranks as a fraction of the concept count
+  references: {outlier_z: fit_from_reference_outliers}   # T-REFINFO B3: a reference is `far` when its leave-one-out robust z is below -outlier_z; the sentinel = no `far` verdict yet (references are listed with their statistics, never dropped, R-004)
   tree:                                  # concept tree (T-010, docs/stages/S3-concept-scores.md); every value PM decision pending user review
     neighbors: design_required           # nearest concepts per concept by text embedding; every neighbour is labelled (no similarity floor: it would be a typed threshold, R-004)
     relations: [same, parent, child, sibling, related, unrelated]   # the allowed answers; must hold parent and child (a pair is asked once from the lower ordinal, the other direction is the inverse)

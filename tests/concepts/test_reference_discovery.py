@@ -210,14 +210,14 @@ def test_disabled_references_read_nothing_and_a_missing_index_is_refused(
         store.close()
 
 
-def test_diverse_order_is_refused_until_it_is_built() -> None:
-    with pytest.raises(ConceptsConfigError, match="diverse"):
-        FolderRules.from_values(s3_values(ROOT, **{"input.folder_mode.reference_folder.order": "diverse"}))
-    off = {
-        "input.folder_mode.reference_folder.order": "diverse",
-        "input.folder_mode.reference_folder.enabled": False,
-    }
-    FolderRules.from_values(s3_values(ROOT, **off))  # disabled: nothing reads the order
+def test_diverse_order_is_accepted_since_b3_and_other_orders_are_refused() -> None:
+    # T-REFINFO B3 built the diverse selection: the B1 refusal is gone; an unknown order is still refused
+    rules = FolderRules.from_values(
+        s3_values(ROOT, **{"input.folder_mode.reference_folder.order": "diverse"})
+    )
+    assert rules.folder_mode.reference.order == "diverse"
+    with pytest.raises(ConceptsConfigError, match="order"):
+        FolderRules.from_values(s3_values(ROOT, **{"input.folder_mode.reference_folder.order": "random"}))
 
 
 def test_the_content_digest_ignores_file_names_and_reference_rows_do_not_touch_it() -> None:

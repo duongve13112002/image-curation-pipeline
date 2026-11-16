@@ -46,9 +46,10 @@ def test_a_mode_word_as_an_option_value_is_data_not_the_mode(
     calls = Calls()
     code = main(["score", *opts(root, smoke, run_id=word)], runners=make_runners(calls))
     assert code in (0, 4) and calls.names()[0] == "decode"
-    assert calls.args_of("gpu_pass") and next(k for n, _, k in calls.log if n == "gpu_pass") == {
-        "run_id": word
-    }
+    gpu_kwargs = next(k for n, _, k in calls.log if n == "gpu_pass")
+    # T-REFINFO B3: S2 also gets the folder-mode rules for the reference jobs
+    assert calls.args_of("gpu_pass") and gpu_kwargs["run_id"] == word
+    assert set(gpu_kwargs) == {"run_id", "reference_rules"}
     capsys.readouterr()
 
 

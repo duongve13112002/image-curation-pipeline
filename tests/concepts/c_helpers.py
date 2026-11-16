@@ -25,6 +25,7 @@ from curation.gpu_pass import GpuPassSettings
 from curation.gpu_pass.adapters import AdapterFactory, ModelAdapter
 from curation.gpu_pass.launch import WorkerHandle
 from curation.gpu_pass.settings import ModelSpec
+from curation.profile.sentinels import Sentinel
 from curation.storage import Storage
 from gp_doubles import DoubleAdapter, FaultPlan
 from gp_helpers import IDLE_GPU, SIGLIP_DIM, FixedProbe, gp_values, run_pass
@@ -251,6 +252,7 @@ CONCEPTS: dict[str, Any] = {
         "worker_stop_s": 10,
     },
     "health": {"coherence_rank_fraction": 0.5, "min_coherence": 0.5},
+    "references": {"outlier_z": Sentinel("fit_from_reference_outliers")},  # T-REFINFO B3: unfitted, no `far`
 }
 
 
@@ -312,11 +314,20 @@ def build_project(
     root: Path,
     files: Mapping[str, bytes] | None = None,
     extra_sources: Mapping[str, Mapping[str, bytes]] | None = None,
+    **overrides: Any,
 ) -> Project:
-    """Decode a tree (S0/S1, the real pass) and embed it (S2, with the labelled doubles); returns the project.
-    `extra_sources` (id -> files) adds more folder-mode sources after `main`, each with its own input root."""
+    """Decode a tree (S0/S1, the real pass) and embed it (S2, with the labelled doubles, image and reference jobs);
+    returns the project. `extra_sources` (id -> files) adds more folder-mode sources after `main`, each with its own
+    input root; `overrides` (dotted S3 profile paths) set the folder-mode values S0 and S2 read."""
     write_tree(root / "in", dict(files if files is not None else tree_files()))
     decode_values = profile_values(root, root / "in")
+    for dotted, value in overrides.items():
+        if dotted.startswith("input.folder_mode."):
+            cur: Any = decode_values
+            parts = dotted.split(".")
+            for part in parts[:-1]:
+                cur = cur[part]
+            cur[parts[-1]] = value
     gpu_values = gp_values(root)
     sources = list(gpu_values["input"]["sources"])
     for source_id, tree in (extra_sources or {}).items():
@@ -341,8 +352,13 @@ def build_project(
     log_dir.mkdir()
     gpu = GpuPassSettings.from_values(gpu_values)
     plan = FaultPlan(str(log_dir))
-    run_pass(store, gpu, plan, factory=factory_for(plan))
-    return Project(root, store, gpu, log_dir, tuple(sources) if extra_sources else ())
+    project = Project(root, store, gpu, log_dir, tuple(sources) if extra_sources else ())
+    # S2 reads the same profile as S0 (the CLI): a decode pass made with the reference folder disabled plans no
+    # reference job (a split-profile test then meets S3's own refusal)
+    enabled = decode_values["input"]["folder_mode"]["reference_folder"]["enabled"]
+    rules = project.settings(**overrides).rules if enabled else None
+    run_pass(store, gpu, plan, factory=factory_for(plan), reference_rules=rules)
+    return project
 
 
 def idle_probe() -> FixedProbe:

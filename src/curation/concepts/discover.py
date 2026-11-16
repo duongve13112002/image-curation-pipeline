@@ -14,7 +14,7 @@ import hashlib
 import io
 import unicodedata
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
@@ -94,13 +94,6 @@ class FolderRules:
         trim = match.get("trim")
         if not isinstance(trim, bool):
             raise ConceptsConfigError("input.folder_mode.csv_match.trim must be true or false")
-        ref = folder_mode.reference
-        if ref.enabled and ref.order == "diverse":
-            # the diverse selection needs the S2 embedding of every reference: it is built with T-REFINFO B3; until
-            # then the value is refused, never silently read as `natural`
-            raise ConceptsConfigError(
-                "input.folder_mode.reference_folder.order 'diverse' is not built yet (T-REFINFO B3); set 'natural'"
-            )
         root_level = block.get("root_level_images")
         if root_level != ROOT_CONCEPT:
             raise ConceptsConfigError(
@@ -389,6 +382,9 @@ class InfoFindings:
     unreadable: list[str] = field(
         default_factory=list
     )  # info-tree text files that cannot be decoded (their keys)
+    no_keyword: list[str] = field(
+        default_factory=list
+    )  # info-tree text files that decode but give no keyword (their keys)
 
     def warning_lines(self, match: InfoMatch | None) -> tuple[str, ...]:
         ambiguous, info_only = ((), ()) if match is None else (match.ambiguous, match.info_only)
@@ -401,6 +397,8 @@ class InfoFindings:
             (self.reference_collisions, "reference folder(s) differ between the info tree and the dataset; the info "
             "tree's wins as a whole (no merge)"),
             (self.unreadable, "info tree text file(s) cannot be decoded and are skipped; the dataset's text file, "
+            "the CSV or the folder name is used instead"),
+            (self.no_keyword, "info tree text file(s) give no keyword and are skipped; the dataset's text file, "
             "the CSV or the folder name is used instead"),
         )  # fmt: skip
         return tuple(f"warning: {len(i)} {what} (e.g. {_examples(i)})" for i, what in groups if i)
@@ -446,7 +444,7 @@ def match_info(rules: FolderRules, folders: Sequence[str], info_folders: set[str
 
 def attach_references(
     rules: FolderRules,
-    concepts: Sequence[Concept],
+    known: Collection[str],
     rows: Sequence[ReferenceFile],
     match: InfoMatch | None = None,
     findings: InfoFindings | None = None,
@@ -461,7 +459,6 @@ def attach_references(
     for row in rows:
         (by_info if row.origin == ORIGIN_INFO_TREE else by_concept)[row.folder.rpartition("/")[0]].append(row)
     info_of = {} if match is None else match.by_concept
-    known = {c.folder for c in concepts}
     out: list[ConceptReferences] = []
     notes: list[str] = []
     for folder in sorted(set(by_concept) | {c for c, i in info_of.items() if i in by_info}, key=_utf8):
@@ -598,7 +595,7 @@ def discover(
                 folder_counts[folder],
             )
         )
-    refs, ref_notes = attach_references(rules, concepts, references, match, findings)
+    refs, ref_notes = attach_references(rules, {c.folder for c in concepts}, references, match, findings)
     return Discovery(
         tuple(concepts),
         tuple(notes),
@@ -664,16 +661,24 @@ def _read_text_of(
     if info_view is not None and info_folder is not None:
         info_found = _first_text(info_view, info_folder, fm)
         if info_found is not None:
+            info_key = f"{info_folder}/{info_found[0]}" if info_folder else info_found[0]
             try:
-                read_concept_text(info_found[1], fm.text_encoding)
+                info_text = read_concept_text(info_found[1], fm.text_encoding)
             except UnicodeDecodeError:
-                findings.unreadable.append(f"{info_folder}/{info_found[0]}" if info_folder else info_found[0])
+                findings.unreadable.append(info_key)
                 if found is None:
                     problems.append(f"text_file:unreadable:{info_found[0]}")
             else:
-                if found is not None and found[1] != info_found[1]:
-                    findings.text_collisions.append(folder)
-                found = info_found
+                # T-REFINFO B3 (R3, PM decision pending user review): an info file that decodes but gives no keyword
+                # never hides the dataset's keywords either (same rule as an unreadable one); warned and counted
+                if not split_keywords(info_text.first_line, fm.separator, fm.compare).keywords:
+                    findings.no_keyword.append(info_key)
+                    if found is None:  # nothing left in the dataset folder: its problems are the concept's
+                        found = info_found
+                else:
+                    if found is not None and found[1] != info_found[1]:
+                        findings.text_collisions.append(folder)
+                    found = info_found
     return None if found is None else _parse_text(found[0], found[1], fm, problems)
 
 
