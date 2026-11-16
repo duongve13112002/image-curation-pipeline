@@ -71,7 +71,7 @@ def test_a_row_policy_change_keeps_every_shard_and_a_new_file_makes_one_new_shar
     assert second.adopted == {"current": 0, "kept_stale": 2, "no_parts": 0, "redo": 1, "ran_new": 1}
     for sid, old in before.items():  # a kept shard is not rewritten: same attempt, same (old) stage hash
         assert store.read_state(STAGE, sid) == old
-        assert by_id[sid].attempt_id == old.attempt_id  # type: ignore[union-attr]
+        assert by_id[sid].attempt_id == old.attempt_id
     new = next(s for s in second.shards if not s.skipped)
     new_state = store.read_state(STAGE, new.shard_id)
     assert new_state is not None and new_state.stage_hash == second.stage_hash

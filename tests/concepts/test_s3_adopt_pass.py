@@ -20,7 +20,7 @@ from curation.storage.adopt import AdoptRefused
 from gp_doubles import FaultPlan
 
 ADOPT = "runtime.adopt_stale_config"
-LISTED = {ADOPT: ["concept_scores"]}
+LISTED: dict[str, Any] = {ADOPT: ["concept_scores"]}
 
 
 @pytest.fixture
@@ -76,7 +76,8 @@ def test_a_top_k_or_mad_scale_change_keeps_the_scoring_shards_and_the_readers_ac
 
 def test_an_unlisted_or_empty_list_redoes_the_scoring_shards_and_reports_no_adoption(proj: Project) -> None:
     run(proj)
-    for listing in (None, []):
+    listings: tuple[list[str] | None, ...] = (None, [])
+    for listing in listings:
         extra: dict[str, Any] = {"concepts.top_k": 2 if listing is None else 4}  # the profile base is 3
         if listing is not None:
             extra[ADOPT] = listing

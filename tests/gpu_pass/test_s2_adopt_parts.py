@@ -11,7 +11,7 @@ import pytest
 from curation.gpu_pass import GpuPassSettings, stagehash
 from curation.gpu_pass.adopt import STAGE, adoption_of, hash_parts
 from curation.gpu_pass.plan import STAGE as PLAN_STAGE
-from curation.gpu_pass.settings import DetectorHead, SlotSpec
+from curation.gpu_pass.settings import DetectorHead
 from curation.gpu_pass.stagehash import stage_hash_of
 from curation.profile.adopt import ADOPTABLE_STAGES
 from curation.storage.adopt import CONFIG, classify
@@ -165,4 +165,3 @@ def test_adoption_is_none_unless_listed_and_decides_by_component(tmp_path: Path)
     assert classify(state(old), now, "d", adoption).kind == "adopt"  # the gate moved
     renamed = _with_detector(_replace_slot(s, 0, positive_label="x"), HEAD)
     assert classify(state(renamed), now, "d", adoption).kind == "identity_changed"
-    assert SlotSpec  # the slot type is the one the parts read

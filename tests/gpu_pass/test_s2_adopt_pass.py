@@ -6,6 +6,7 @@ positive label), a library or code version, and an unlisted pass is unchanged. C
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -212,9 +213,17 @@ def test_the_parts_and_the_adoption_are_computed_once_per_worker_not_per_shard(
 ) -> None:
     store, _, before = first_run(root)
     calls: list[str] = []
-    real_parts, real_adopt = shard_mod.hash_parts, shard_mod.adoption_of
-    monkeypatch.setattr(shard_mod, "hash_parts", lambda s: calls.append("parts") or real_parts(s))
-    monkeypatch.setattr(shard_mod, "adoption_of", lambda s: calls.append("adopt") or real_adopt(s))
+    real_parts, real_adopt = getattr(shard_mod, "hash_parts"), getattr(shard_mod, "adoption_of")  # noqa: B009
+
+    def counted(tag: str, real: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        def wrapper(s: Any) -> Any:
+            calls.append(tag)
+            return real(s)
+
+        return wrapper
+
+    monkeypatch.setattr(shard_mod, "hash_parts", counted("parts", real_parts))
+    monkeypatch.setattr(shard_mod, "adoption_of", counted("adopt", real_adopt))
     redo = settings(root, **{"gpu_pass.heads.nudenet.run_on": GATE})  # not listed: every shard is recomputed
     launcher = ThreadLauncher()
     assert not second(root, store, redo, launcher).failed

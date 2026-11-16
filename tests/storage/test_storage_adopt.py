@@ -21,7 +21,7 @@ from curation.storage import (
     shard_id_for,
 )
 from curation.storage.adopt import CONFIG, classify, describe, identity_changes
-from curation.storage.state import MAX_HASH_PARTS, dumps
+from curation.storage.state import MAX_HASH_PARTS, ShardState, dumps
 from storage_helpers import files_v, settings_of
 
 STAGE = "adoptable"
@@ -40,7 +40,7 @@ def parts(config: str = "c1", **others: str) -> dict[str, str]:
 
 def commit(
     store: Storage, shard: str, stage_hash: str, hash_parts: dict[str, str] | None, digest: str = DIGEST
-):
+) -> ShardState:
     with store.shard_writer(STAGE, shard, stage_hash, digest, hash_parts) as w:
         for name, data in files_v("v1").items():
             w.write_bytes(name, data)
