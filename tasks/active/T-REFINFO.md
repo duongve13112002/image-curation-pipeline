@@ -522,3 +522,33 @@ Step 0 (fixed by the message): refuse any overlap of an `info_root` with any sou
 - **What was already done:** sweep (15 files), `info_root: null` hint (`Obj.added`), counted `warning:` lines (`InfoFindings`), unreadable-info fallback, F2 tests (3 reviewer mutants now killed), docs (run guide upgrade subsection, S0, S3, implementation notes), B3 notes.
 - **What the next agent must do:** review the delta (`git diff 8bc5d3a`); log F6 in STATUS; then B3 per the F3 note.
 - **What must not be repeated:** short test names for tests that build a project (Windows 259-character keys); `infor.txt` in S3 test doubles needs the `names` override (the default list is `info.txt` only); shell writes to tracked files are blocked (use Edit).
+
+## B2 re-review (Opus)
+
+### Step 0 (read-only reviewer)
+
+Scope `git diff 8bc5d3a HEAD` (`8348a2b`), delta only. Unknowns: whether any profile source still lacks `info_root`; whether the F6 fallback can hide a readable file; whether `info_root_conflicts` covers every pair after link resolution. Plan: grep sweep, read the delta, probes (F6 unreadable/absent cases, conflict pairs), 3 mutants, findings. Finish line: brief checks 1-7 answered with evidence.
+
+### Checks
+
+1. F1: a per-file grep comparing `mode: folder|free_style` with `info_root` over `tests configs docs tools src`. Every source entry that has a `root` carries `info_root` or comes from a helper that does (`test_apply_settings.py:58` copies `apply_helpers`; `test_reference_listing.py:110` uses `stage_helpers.profile_values`). The other matches are `source_mode` facts (S5/S8) or the 7 listed omissions. Those 7 go only to `RouterSettings`/`DecisionSettings`/`DecodeSettings`/S7 `from_values`, never to `load_profile` or the CLI, and the raw parser `info_root_of` accepts an absent key (source-verified). The configs without `info_root` (`dev.fitted`, `dev.qwen3vl`, `server.qwen8b`) are `extends:` overlays with no `sources`. `configs/overlays`, `docs`, `tools`: no source entry. Clean.
+2. F2: M1-M3 are reported KILLED by the implementer (X-list). No reviewer rerun, because their mutants are gone (no redundant verification).
+3. F4: `spec.py` `Obj.added` hint, `__post_init__` refuses a hint that names no field, and the message matches `docs/run-guide.md:49` word for word. "No stage reruns" agrees with the B2 hash check (`info_root` is in no stage hash).
+4. F5: `InfoFindings.warning_lines` gives one `warning: <count> ... (e.g. 3 examples)` line per kind (ambiguous, info-only, text, reference, unreadable). These go into `rep.notes` (`concepts/run.py:498`) and never into keyword problems.
+5. F6: probes in `.tmp/rv4/probes` (deleted). P1: info `info.txt` unreadable while info `infor.txt` is readable; the dataset `info.txt` wins (`Delta`) and an unreadable warning names `A/info.txt`. The info tree's readable second-name file goes unused: the same "first present name" rule as one origin alone, and warned. P2: an info file with an empty first line beats the dataset's keywords, so the folder name is used, with problems `empty_piece,no_keyword` and a text-collision warning that says "the info tree's wins". P3: both files unreadable gives the problem `text_file:unreadable:info.txt` plus the warning. Not silent in any case. Unreadability is tested with the same `read_concept_text(raw, fm.text_encoding)` and `UnicodeDecodeError` as `_parse_text`.
+6. `info_root_conflicts`: each info tree is compared with every root (its own and the others', free-style included), every later info tree (the relation is symmetric, so each pair is checked once) and the data root, all through `locations_overlap` (links resolved). It runs in the profile rule, in S0 over all `settings.sources` before any view, and in S3 over `settings.rules.sources` (free-style included) plus the prepared source. That S3 check runs even when the source has no info tree (`test_s3_other_tree`). The message names `input.sources[X].info_root (path)` and `input.sources[Y].root|info_root (path)`.
+7. Roots that overlap other roots: not compared before or after this change. The change only adds refusals and does not make that case worse.
+
+Commands (test_slot, `-n 1`, basetemp `.tmp/rv4/b*`): probes 3 passed. Mutants on a scratch copy of `src`, with the origin asserted inside pytest through `.tmp/rv4/probes/test_origin.py`. The ini option `pythonpath = ["src"]` overrides `PYTHONPATH`, so it needs `-o pythonpath=<copy>`; an earlier run without that is void. Results: Z1 (own root skipped) KILLED (4 tests), Z2 (S0 compares folder sources only) SURVIVED, Z3 (info text decoded as UTF-8, not `text_encoding`) SURVIVED. Changed test files `test_info_tree.py test_validation.py test_reference_discovery.py tests/apply/test_apply_cli.py`: **564 passed, 2 failed** with basetemp `.tmp/rv4/bt/base`. The 2 failures (`test_nested_info_ref`: `StorageKeyError` over the Windows path limit; `test_s3_other_tree`) came from the longer basetemp: rerun with `.tmp/rv4/c`, **2 passed**. Written: 0.24 GB under `.tmp/rv4`, deleted.
+
+### Findings index
+
+| ID | Sev | file:line | Observed vs expected | Reproduction | Minimal fix |
+|---|---|---|---|---|---|
+| R1 | P3 | `tests/concepts/test_info_tree.py:240` (`decode/run.py:162`) | Z2 survives. No S0 test has a free-style source whose root holds another source's info tree (only the profile rule test covers that). | Z2 mutant | add a free-style `other` case to `test_s0_refuses_another_sources_overlap` |
+| R2 | P3 | `concepts/discover.py:668` | Z3 survives. The unreadability check for the info tree has no test with a non-default `text_encoding`. | Z3 mutant | a test with `text_encoding` overridden and the info file in that encoding |
+| R3 | P3 (semantics, PM) | `concepts/discover.py:663-676` | P2: an info file that decodes but has no keyword still beats a dataset file with keywords, so the folder name is used. The warning says "the info tree's wins" (true), but the user's keywords are lost. P1: an unreadable first name hides a readable second name inside the info tree (same rule as one origin alone). Both are warned, never silent. | probes P1, P2 | PM: extend the F6 fallback to "no keyword", or document it |
+
+Noticed, not done: for a free-style source with `info_root` set, the profile rule also reports the overlap errors on top of the free-style error (extra lines only).
+
+**Verdict: PASS** (no P0-P2. F1, F4, F5, F6 and the new rule check out. R1-R3 are P3.)
