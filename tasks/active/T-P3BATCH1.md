@@ -114,3 +114,22 @@ None required: project-owned code, no external API.
 - **What was already done:** items 2 and 4 fixed with tests; items 1, 3, 5, 6 pinned or documented; class sweep with verdicts; suites, lint, mypy and 7 mutants green.
 - **What the next agent must do:** review the delta once (identity row nulls, `_cells`), then the PM commits and updates STATUS and DECISIONS_INDEX (decision 282 `applied:` marker for `fit/vlm.py`, `calibration.py`).
 - **What must not be repeated:** the 27-minute suite run (the delta test files were re-run on their final bytes); mutants without `-o pythonpath=`.
+
+## Review (Claude)
+
+**Step 0 (read-only):** unknowns: whether `_cells` keeps user words verbatim for every bar/backslash/space layout; whether any reader of the identity row or `numbers` breaks on null `brier_diff*`; whether the new tests kill plausible wrong changes. Plan: probe `_cells` (13 layouts), grep every `brier_diff`/`numbers` reader in `src/`, `tools/`, `scripts/`, probe the Parquet write, run 3 mutants of mine on a scratch `src` copy (`-o pythonpath=`, `-n 1`). Finish line: findings + verdict. No suite run, nothing committed, scratch `.tmp/rv` deleted.
+
+**Checked (evidence):**
+1. `_cells` probe (via test_slot, `-n 1`): escaped bar in first/middle/last cell -> `['|a','b','c']`, `['a','b | c','d']`, `['a','b','c|']`; last cell `c\|` with and without a closing bar (` |` or `|`) -> same `c|`; no closing bar at all -> last cell kept; spaces outside the row and around cells stripped, inner spaces kept (`x  \| y` -> `x  | y`); `|` alone -> `['']`; `| a | b |` -> `['a','b']`. Words stay verbatim except the documented outer strip and the `\|` -> `|` unescape (decisions 270, 282).
+2. Readers: `brier_diff*` occurs only in `src/curation/fit/vlm.py` and `calibration.py` (writers, no reader) and the new tests; nothing in `tools/`, `scripts/`, `configs/`; `numbers` is dumped as JSON (None is fine); the table goes to Parquet through `evidence.py:83`. No committed evidence or pinned hash holds the old columns.
+3. My mutants (scratch copy, the 3 changed test files, `-o pythonpath=`): B `_pessimistic` drops `not r.label_source` -> KILLED (`test_by_role_and_the_notes_count_a_confirmed_wrong_folder_row_apart`); C `not_worse` with tolerance `<= 1e-9` -> KILLED (edge test); A2 parity rule for the closing bar (an even run of backslashes before the bar closes the row) -> SURVIVED (33 passed): see F1. A whitespace-insensitive variant of the item-4 guard was an equivalent mutant (discarded).
+
+**Findings:**
+- **F1 (P3, test gap)** `tests/ground_truth/test_user_verdicts.py:299-308` vs `src/curation/ground_truth/user_verdicts.py:192`. Repro: `| a | b | c\\|` (two backslashes, then the bar) is read as an escaped bar (last cell `c\|`, row unclosed); a CommonMark-style parity rule (`\\` is an escaped backslash, the bar closes) passes all 33 tests. Observed: the rule "a bar preceded by a backslash is never the closing bar" is pinned only for one backslash. Expected: a test (or doc line) for the doubled backslash. Fix: add a parametrised case `c\\|` -> `c\|` (current behaviour) to the test.
+- **F2 (P3, pre-existing, not this diff)** `src/curation/fit/evidence.py:83`: `pa.Table.from_pylist` takes its columns from the FIRST row only (probe: a later row's extra key was dropped). `vlm_calibration_keys` rows differ by status (a `no_entry` first row has only the base keys), so later columns, `brier_diff*` included, can vanish from the Parquet. Item 2 helps only when an identity row is first. Fix (separate task): build the schema from the union of keys or give every row the same keys.
+- **F3 (P3, note)** `vlm.py:267-270` (`unconfirmed`, no entry) still carries the refused map's `brier_diff*` and `method=<map>`: consistent with "the row describes the map that was tried", unlike the identity row; a convention choice, no change needed.
+- Informational: for an identity row the refused map's Brier difference is now machine-readable nowhere, only as 4-decimal text in `reason` (the builder's Step 0 question 1).
+
+No P0-P2 finding. Not-reproduced items 1, 3, 6 agree with decisions 268 and 277; docs match the code.
+
+**Verdict: PASS**
