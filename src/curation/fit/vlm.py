@@ -5,8 +5,10 @@ runs listed in `fit.vlm_runs` (pairs.py `vlm_rows`, `merge_runs`).
 Calibration (R-006, VLM_VERIFIER_RULES 3, 6, 7): one entry per exact key (mode, provider, model id and revision, prompt, image
 size, image source, request kind group); the modes never mix, and the kinds mix only when `vlm.stage.calibration_kinds`
 gives them one group name. Per key the method (Platt or isotonic) is chosen on `dev` by the K-fold Brier score, and the map
-is confirmed on `test` when it does not score worse than the raw probability (Brier) and its test ECE is within
-`fit.calibration.ece_max` (the router head's `ece_confirms` rule, `fit.confirm`). A map that loses to the raw probability, or is over the bound, gives way to the identity (raw probability as is, an isotonic
+is confirmed on `test` when it does not score significantly worse than the raw probability (Brier: the paired bootstrap
+interval of map minus raw, `fit.calibration.bootstrap_resamples` resamples seeded by `ground_truth.seed` at
+`ground_truth.intervals.confidence`, contains 0 or lies below it; decision 268) and its test ECE is within
+`fit.calibration.ece_max` (the router head's `ece_confirms` rule, `fit.confirm`). A map clearly worse than the raw probability, or over the bound, gives way to the identity (raw probability as is, an isotonic
 entry with x = y = [0, 1], labelled `identity` in the fit's table) when the raw probability passes the same bound; when it
 does not either, or a key's classes are too small, the key has no entry: S7 then refuses to start and names the kind, and the
 fit result carries the reason.
@@ -34,6 +36,7 @@ from .cal_settings import CalSettings
 from .calibration import (
     ISOTONIC,
     PLATT,
+    BrierDifference,
     CalibrationRefused,
     IsotonicMap,
     PlattMap,
@@ -41,14 +44,23 @@ from .calibration import (
     apply_isotonic,
     apply_platt,
     brier,
+    brier_difference,
     choose_method,
     ece_confirms,
     reliability,
 )
 from .pairs import KEYWORD_SCORER, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN, SCORER, RoleIdentity, VlmRow
-from .result import DEV, EPS, FITTED, TEST, FitResult, not_run
+from .result import DEV, FITTED, TEST, FitResult, not_run
 
 PER_KEYWORD_CALLS = "per_keyword_calls"  # protocol-bound: `vlm.keyword_verification.form`
+# protocol-bound: the labels of the fit table's `rule` column (the rule that chose the key's entry, decision 268)
+RULE_MAP = "map"
+RULE_IDENTITY_BRIER = "identity_map_brier_worse"
+RULE_IDENTITY_ECE = "identity_map_ece_over"
+RULE_IDENTITY_NO_MAP = "identity_no_map"
+RULE_RAW_OVER = "no_entry_raw_ece_over"
+RULE_NO_RAW = "no_entry_raw_refused"
+RULE_SMALL = "no_entry_small"
 IDENTITY = "identity"  # protocol-bound: the fit's label of a raw-probability entry; the artifact carries an isotonic map
 IDENTITY_MAP = IsotonicMap(
     (0.0, 1.0), (0.0, 1.0)
@@ -137,9 +149,11 @@ def _fit_key(
 ) -> tuple[KeyFit | None, dict[str, Any], dict[str, Any]]:
     """(the fit or None, the group's table row, the group's numbers). The row says why a key has no entry.
 
-    One rule, the router head's (`router.py` `ece_confirms`), in this order (T-VLMFIT2): the fitted map, when its test Brier
-    is no worse than the raw probability's and its test ECE is within `fit.calibration.ece_max`; else the identity (raw
-    probability as is), when the raw test ECE is within the same bound; else no entry."""
+    The order of T-VLMFIT2 with the Brier test of decision 268: the fitted map, when its test Brier is not significantly
+    worse than the raw probability's (the paired bootstrap interval of map minus raw, `brier_difference`, contains 0 or
+    lies below it) and its test ECE is within `fit.calibration.ece_max` (the router head's `ece_confirms`); else the
+    identity (raw probability as is), when the raw test ECE is within the same bound; else no entry. The row records the
+    difference, its interval and the `rule` that chose the entry."""
     dev = [r for r in rows if r.split == DEV]
     test = [r for r in rows if r.split == TEST]
     row: dict[str, Any] = {
@@ -150,6 +164,7 @@ def _fit_key(
         "test_absent": sum(not r.label for r in test),
         "status": "no_entry",
         "reason": "",
+        "rule": RULE_SMALL,
     }
     role = KEYWORD_SCORER if any(r.role == KEYWORD_SCORER for r in rows) else SCORER
     kinds = ", ".join(sorted({r.kind for r in rows}))
@@ -169,6 +184,8 @@ def _fit_key(
     lost: list[str] = []  # why each candidate before the identity did not qualify
     map_fit: KeyFit | None = None
     shown: Reliability | None = None
+    gap: BrierDifference | None = None
+    fallback = RULE_IDENTITY_NO_MAP  # the rule of the identity entry: why the map did not qualify
     try:
         choice = choose_method(
             [r.raw for r in dev],
@@ -183,9 +200,12 @@ def _fit_key(
         map_fit = KeyFit(key, role, choice.method, chosen)
         p_test = map_fit.apply(raw_test)
         shown = _test_reliability(p_test, y_test, s)
+        gap = brier_difference(
+            p_test, raw_test, y_test, resamples=s.bootstrap_resamples, seed=s.seed, confidence=s.confidence
+        )
     except CalibrationRefused as exc:
         lost.append(f"no map: {exc}")
-    if map_fit is not None and shown is not None:
+    if map_fit is not None and shown is not None and gap is not None:
         cal_brier = brier(p_test, y_test)
         numbers.update(
             method=choice.method,
@@ -195,27 +215,42 @@ def _fit_key(
             test_brier_raw=raw_brier,
             test_ece=shown.ece,
             test_ece_interval=[shown.lower, shown.upper],
+            brier_diff=gap.diff,
+            brier_diff_interval=[gap.lower, gap.upper],
             reliability=[dict(r) for r in shown.rows],
         )
         row.update(
             method=choice.method,
+            brier_diff=gap.diff,
+            brier_diff_lower=gap.lower,
+            brier_diff_upper=gap.upper,
             test_brier_calibrated=cal_brier,
             test_brier_raw=raw_brier,
             test_ece=shown.ece,
             test_ece_lower=shown.lower,
             test_ece_upper=shown.upper,
         )
-        if cal_brier > raw_brier + EPS:
-            lost.append(f"test Brier {cal_brier:.4f} is worse than the raw probability's {raw_brier:.4f}")
+        compared = (
+            f"test Brier {cal_brier:.4f} against the raw probability's {raw_brier:.4f}: difference {gap.diff:+.4f}, "
+            f"{round(s.confidence * 100, 2):g}% paired bootstrap interval [{gap.lower:+.4f}, {gap.upper:+.4f}]"
+        )
+        if not gap.not_worse:
+            fallback = RULE_IDENTITY_BRIER
+            lost.append(f"{compared}, entirely above 0: the map is significantly worse")
         elif not ece_confirms(shown, s.ece_max, s.confirm):
+            fallback = RULE_IDENTITY_ECE
             lost.append(_ece_text(f"the {choice.method} map's", shown, s))
         else:
             row["status"] = "fitted"
+            row["rule"] = RULE_MAP
+            if gap.diff > 0:  # kept inside the noise: say so where a reader looks
+                row["reason"] = f"{compared}, contains 0: not significantly worse, the map is kept"
             return map_fit, row, numbers
     try:
         raw_rel = _test_reliability(raw_test, y_test, s)
     except CalibrationRefused as exc:
         row["reason"] = "; ".join([*lost, f"the raw probability: {exc}"])
+        row["rule"] = RULE_NO_RAW
         return None, row, numbers
     raw_numbers = {
         "raw_test_ece": raw_rel.ece,
@@ -228,6 +263,7 @@ def _fit_key(
         numbers["reliability"] = [dict(r) for r in raw_rel.rows]
     if not ece_confirms(raw_rel, s.ece_max, s.confirm):
         row["status"] = "unconfirmed"
+        row["rule"] = RULE_RAW_OVER
         row["reason"] = "; ".join([*lost, _ece_text("the raw probability's (identity)", raw_rel, s)])
         return None, row, numbers
     # the identity entry: the fitted map did not qualify, the raw probability is already calibrated within the bound
@@ -247,6 +283,7 @@ def _fit_key(
         test_ece_lower=raw_rel.lower,
         test_ece_upper=raw_rel.upper,
         status="fitted",
+        rule=fallback,
         reason="identity (raw probability as is); the fitted map did not qualify: " + "; ".join(lost),
     )
     return KeyFit(key, role, IDENTITY, IDENTITY_MAP), row, numbers
@@ -353,7 +390,7 @@ def fit_vlm(
         NAMES[0],
         FITTED,
         f"{len(fits)} key(s) with an entry, each within fit.calibration.ece_max {s.ece_max} on test (`{s.confirm}` rule) "
-        "and none worse than the raw probability"
+        "and none significantly worse than the raw probability (paired bootstrap interval of the Brier difference)"
         + (
             f"; {len(identity_keys)} of them use the raw probability as is (identity: no fitted map qualified): "
             + ", ".join(identity_keys)

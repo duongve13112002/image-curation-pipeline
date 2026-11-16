@@ -55,7 +55,7 @@ def test_a_map_that_loses_to_raw_gives_way_to_the_identity_when_raw_passes_the_b
         [0.0, 1.0],
     )
     assert row["status"] == "fitted" and row["method"] == IDENTITY
-    assert row["test_brier_calibrated"] == row["test_brier_raw"] and "worse than the raw" in row["reason"]
+    assert row["test_brier_calibrated"] == row["test_brier_raw"] and "significantly worse" in row["reason"]
     assert row["test_ece"] == pytest.approx(0.0) and numbers["method"] == IDENTITY
     assert list(fit.apply([0.0, 0.37, 1.0])) == pytest.approx([0.0, 0.37, 1.0])
 
