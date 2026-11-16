@@ -222,6 +222,7 @@ class ThreadLauncher:
 # ---- profile values -------------------------------------------------------------------------------------------
 FOLDER_MODE: dict[str, Any] = {
     "concept_text_file": {"enabled": True, "names": ["info.txt"], "encoding": "utf-8"},
+    "reference_folder": {"enabled": True, "name": "reference", "max_images": None, "order": "natural"},
     "concept_csv": {
         "auto_name": "mapping.csv",
         "encoding": "utf-8",

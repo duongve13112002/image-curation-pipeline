@@ -466,6 +466,14 @@ def build_profile_spec() -> Obj:
                     description_column=integer(min=1),
                     name_column_enabled=Bool(),
                 ),
+                # decisions 273, 274: a subfolder of a concept folder with this name (compared after `keyword_compare`)
+                # holds trusted reference images of the concept: not a concept, never curated, never in the manifest
+                reference_folder=obj(
+                    enabled=Bool(),
+                    name=Str(kind="filename"),
+                    max_images=integer(min=1, nullable=True),  # null: every reference is used
+                    order=enum("natural", "diverse"),
+                ),
                 keyword_separator=text(),
                 keyword_compare=obj(
                     unicode_normalization=enum("NFC", "NFD", "NFKC", "NFKD"),

@@ -14,18 +14,20 @@ import hashlib
 import io
 import unicodedata
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
 from curation.ground_truth.config import FolderModeSettings
 from curation.ground_truth.errors import GroundTruthConfigError
 from curation.ground_truth.keywords import BOM, Compare, read_concept_text, split_keywords
+from curation.naturalorder import natural_key
 from curation.profile.sentinels import Sentinel
 
 from .errors import ConceptsConfigError, ConceptsInputError
 
 ROOT_CONCEPT = "root_folder_concept"  # protocol-bound: contracts/README.md Identity: root files belong to the root folder
+OK = "ok"  # protocol-bound: `files.status` of a file that decoded as a still image (contracts/README.md)
 KEYWORD_SOURCES = ("text_file", "csv", "folder_name")
 
 
@@ -87,6 +89,13 @@ class FolderRules:
         trim = match.get("trim")
         if not isinstance(trim, bool):
             raise ConceptsConfigError("input.folder_mode.csv_match.trim must be true or false")
+        ref = folder_mode.reference
+        if ref.enabled and ref.order == "diverse":
+            # the diverse selection needs the S2 embedding of every reference: it is built with T-REFINFO B3; until
+            # then the value is refused, never silently read as `natural`
+            raise ConceptsConfigError(
+                "input.folder_mode.reference_folder.order 'diverse' is not built yet (T-REFINFO B3); set 'natural'"
+            )
         root_level = block.get("root_level_images")
         if root_level != ROOT_CONCEPT:
             raise ConceptsConfigError(
@@ -172,10 +181,57 @@ class Concept:
 
 
 @dataclass(frozen=True, slots=True)
+class ReferenceFile:
+    """One file of a reference folder, from the `files` table of the source's reference shards (decode)."""
+
+    relative_path: str
+    folder: str  # the reference folder itself (`<concept folder>/<reference name>`)
+    status: str
+    content_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ConceptReferences:
+    """The reference images of one concept (decisions 273, 274): trusted examples, never curated, never in the manifest.
+    `images` are in natural order (reference folder name, then file name; `curation.naturalorder`); the first `used`
+    are the ones later stages use (`input.folder_mode.reference_folder.max_images`, null: all)."""
+
+    folder: str  # the concept folder
+    images: tuple[ReferenceFile, ...]
+    used: int
+    unusable: tuple[
+        ReferenceFile, ...
+    ]  # listed by S0 but not decodable stills (non_image, corrupt, animated, ...)
+
+
+@dataclass(frozen=True, slots=True)
 class Discovery:
     concepts: tuple[Concept, ...]  # sorted by folder path (UTF-8 bytes): position = the concept ordinal
     notes: tuple[str, ...]  # source level problems (an unreadable CSV, a missing root name)
-    files_digest: str  # hash of the bytes of every concept file that was read: part of the stage input digest
+    # hash of what the concept files said (folder, keywords, their source, description, problems), never of a file
+    # name: renaming `info.txt` to `infor.txt` with the same content recomputes nothing (decision 274)
+    files_digest: str
+    references: tuple[ConceptReferences, ...] = ()  # concepts with a reference folder, in concept order
+    reference_notes: tuple[str, ...] = ()  # reference folders without a concept (warned, ignored)
+
+    def reference_report(self) -> dict[str, Any]:
+        """The reference section of the run report (rewritten every run, never part of a committed shard, so a change
+        of the references never recomputes S3's text, concept, statistics or score shards)."""
+        return {
+            "concepts_with_references": len(self.references),
+            "references": [
+                {
+                    "folder": r.folder,
+                    "n_images": len(r.images),
+                    "n_used": r.used,
+                    "n_unusable": len(r.unusable),
+                    "unusable": [{"path": f.relative_path, "status": f.status} for f in r.unusable],
+                    "images": [f.relative_path for f in r.images],
+                }
+                for r in self.references
+            ],
+            "notes": list(self.reference_notes),
+        }
 
     def report(self, compare: Compare) -> dict[str, Any]:
         """The concept report (JSON): same-named folders, folded keyword groups with their spellings, dropped pieces and
@@ -266,20 +322,68 @@ def _csv_key(source: SourceInput, fm: FolderModeSettings) -> str | None:
     return fm.csv_name if source.concept_csv == "auto" else source.concept_csv
 
 
+def content_digest(concepts: Sequence[Concept]) -> str:
+    """What the concept files and the CSV said, per concept: folder, keywords source, keywords, description and the
+    keyword problems, each length-prefixed. File names and bytes that change none of these change nothing."""
+    h = hashlib.sha256(b"concepts.content.v1")
+    for c in concepts:
+        parts = [c.folder, c.keywords_source, str(len(c.keywords)), *c.keywords, c.description]
+        parts += [str(len(c.keyword_problems)), *c.keyword_problems]
+        for part in parts:
+            raw = part.encode("utf-8", errors="surrogatepass")
+            h.update(len(raw).to_bytes(8, "big") + raw)
+    return "sha256:" + h.hexdigest()
+
+
+def attach_references(
+    rules: FolderRules, concepts: Sequence[Concept], rows: Sequence[ReferenceFile]
+) -> tuple[tuple[ConceptReferences, ...], tuple[str, ...]]:
+    """Group the reference shards' files by concept folder (the parent of their reference folder) in natural order.
+    A reference folder whose parent holds no image directly is not a concept: warned and ignored, never dropped
+    silently."""
+    ref = rules.folder_mode.reference
+    by_concept: dict[str, list[ReferenceFile]] = defaultdict(list)
+    for row in rows:
+        by_concept[row.folder.rpartition("/")[0]].append(row)
+    known = {c.folder for c in concepts}
+    out: list[ConceptReferences] = []
+    notes: list[str] = []
+    for folder in sorted(by_concept, key=lambda f: f.encode("utf-8", errors="surrogatepass")):
+        files = sorted(
+            by_concept[folder],
+            key=lambda f: (
+                natural_key(f.folder.rpartition("/")[2]),
+                natural_key(f.relative_path.rpartition("/")[2]),
+            ),
+        )
+        images = tuple(f for f in files if f.status == OK)
+        unusable = tuple(f for f in files if f.status != OK)
+        if folder not in known:
+            notes.append(
+                f"reference folder of {folder or '<root>'!r} ignored: that folder holds no image directly, so it is "
+                f"not a concept ({len(files)} files)"
+            )
+            continue
+        used = len(images) if ref.max_images is None else min(ref.max_images, len(images))
+        out.append(ConceptReferences(folder, images, used, unusable))
+    return tuple(out), tuple(notes)
+
+
 def discover(
     view: InputView,
     source: SourceInput,
     rules: FolderRules,
     folder_counts: Mapping[str, int],
+    references: Sequence[ReferenceFile] = (),
 ) -> Discovery:
-    """The concepts of one source from the folders S0 listed (`folder_counts`: relative folder -> image files) and the
-    concept files in the source. Raises `ConceptsInputError` for a configured CSV that is missing or cannot be decoded."""
+    """The concepts of one source from the folders S0 listed (`folder_counts`: relative folder -> image files), the
+    concept files in the source and the files of its reference shards (`references`, empty when the reference folder
+    is disabled). Raises `ConceptsInputError` for a configured CSV that is missing or cannot be decoded."""
     fm = rules.folder_mode
     notes: list[str] = []
     root_name, note = root_folder_name(source.root, source.id)
     if note:
         notes.append(note)
-    digest = hashlib.sha256()
 
     def leaf_of(folder: str) -> str:
         return root_name if folder == "" else folder.rpartition("/")[2]
@@ -299,7 +403,6 @@ def discover(
                 )
         else:
             raw = view.read(csv_key)
-            digest.update(b"csv\0" + hashlib.sha256(raw).digest())
             try:
                 csv_rows = parse_csv(raw, fm)
             except (UnicodeDecodeError, csv.Error) as exc:
@@ -324,7 +427,7 @@ def discover(
         description = ""
         for choice in fm.precedence:
             if choice == "text_file" and fm.text_enabled:
-                parsed = _read_text_file(view, folder, fm, digest, problems)
+                parsed = _read_text_file(view, folder, fm, problems)
                 if parsed is not None and parsed[0]:
                     keywords, chosen, description = parsed[0], "text_file", parsed[1]
                     break
@@ -362,7 +465,8 @@ def discover(
                 folder_counts[folder],
             )
         )
-    return Discovery(tuple(concepts), tuple(notes), "sha256:" + digest.hexdigest())
+    refs, ref_notes = attach_references(rules, concepts, references)
+    return Discovery(tuple(concepts), tuple(notes), content_digest(concepts), refs, ref_notes)
 
 
 def _match_row(
@@ -394,16 +498,14 @@ def _match_row(
 
 
 def _read_text_file(
-    view: InputView, folder: str, fm: FolderModeSettings, digest: Any, problems: list[str]
+    view: InputView, folder: str, fm: FolderModeSettings, problems: list[str]
 ) -> tuple[tuple[str, ...], str] | None:
+    """The first present name of `concept_text_file.names` (precedence order); any other text file is ignored."""
     for name in fm.text_names:
         key = f"{folder}/{name}" if folder else name
         if view.stat(key) is None:
             continue
         raw = view.read(key)
-        digest.update(
-            b"txt\0" + key.encode("utf-8", errors="surrogatepass") + b"\0" + hashlib.sha256(raw).digest()
-        )
         try:
             text = read_concept_text(raw, fm.text_encoding)
         except UnicodeDecodeError:

@@ -364,11 +364,11 @@ def test_a_sweep_that_keeps_failing_is_reported_and_never_fails_a_committed_shar
     monkeypatch.setattr(store, "sweep_orphans", flaky(store.sweep_orphans, 10**6, calls))
     report = h.run_inline(store, settings)
     assert report.statuses == Counter(ok=10)
-    assert (
-        len(calls) == len(report.shards) + 1
-    )  # one try per shard and one for the index shard: no retry of ours
+    # one try per shard and one per index shard (image and reference index, T-REFINFO B1): no retry of ours
+    assert len(calls) == len(report.shards) + 2
     assert all(s.sweep_note.startswith("sweep failed") for s in report.shards)
     assert report.index_notes["main"].startswith("sweep failed")  # reported, the finished pass is not failed
+    assert report.reference_index_notes["main"].startswith("sweep failed")
     monkeypatch.undo()
     assert h.run_inline(store, settings).skipped == len(
         report.shards

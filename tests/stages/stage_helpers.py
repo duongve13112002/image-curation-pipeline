@@ -20,6 +20,7 @@ from curation.storage import ShardState, Storage, StorageSettings
 
 # test-only: the default test profile's `integrity.max_image_pixels` (conftest preloads OpenCV with twice this)
 MAX_IMAGE_PIXELS = 200000
+REFERENCE_FOLDER = {"enabled": True, "name": "reference", "max_images": None, "order": "natural"}
 
 # the `configure_process` fixture of tests/stages/conftest.py: applies the settings for the rest of the test only
 ConfigureProcess = Callable[[DecodeSettings], None]
@@ -66,6 +67,8 @@ def profile_values(root: Path, input_root: Path, **sources_extra: Any) -> dict[s
             ],
             "folder_mode": {
                 "concept_text_file": {"enabled": True, "names": ["info.txt"], "encoding": "utf-8"},
+                "reference_folder": REFERENCE_FOLDER,
+                "keyword_compare": {"unicode_normalization": "NFC", "case_fold": True},
                 "concept_csv": {"auto_name": "mapping.csv"},
             },
             "listing": {"decode_to_detect": True, "exclude_concept_files": True},

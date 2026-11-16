@@ -17,12 +17,14 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
 import pyarrow as pa
 
+from curation.decode.index import read_current_rows
+from curation.decode.listing import REFERENCE_ENTRY
 from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory, default_adapter_factory
 from curation.gpu_pass.devices import VramReading
@@ -36,7 +38,7 @@ from curation.storage import ShardState, StageAdoption, Storage, adopt_preflight
 
 from .adopt import adoption_of
 from .compute import commit_shard
-from .discover import Discovery, SourceInput, discover
+from .discover import Discovery, ReferenceFile, SourceInput, discover
 from .errors import ConceptsError, ConceptsInputError, ConceptsMemoryError
 from .health import folder_counts_of, health_table
 from .inputs import ShardRef, committed, embedded_rows, folder_counts, plan_s2, read_listed_table, s2_digest
@@ -83,6 +85,8 @@ class SourceReport:
     ran: list[str] = field(default_factory=list)  # stage names this run executed
     notes: list[str] = field(default_factory=list)
     keyword_sources: dict[str, int] = field(default_factory=dict)  # `keywords_source` -> concepts
+    # the reference images per concept (decisions 273, 274; `Discovery.reference_report`); empty when disabled
+    references: dict[str, object] = field(default_factory=dict)
     # stage -> counts (`current`, `kept_stale`, `no_parts`, `redo`, `ran_new`); only for a stage listed in
     # `runtime.adopt_stale_config` (T-ADOPTSTALE)
     adopted: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -113,8 +117,9 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     counts = folder_counts(store, refs)
     if not counts:
         raise ConceptsInputError(f"source {source.id!r} has no folder that holds images")
+    refuse_reference_images(settings, source.id, counts)
     view = store.input_view(source.root, what=f"input.sources[{source.id}].root")
-    discovery = discover(view, source, settings.rules, counts)
+    discovery = discover(view, source, settings.rules, counts, reference_files(store, settings, source.id))
     queries = tuple(build_queries(discovery.concepts, settings.queries, settings.query_text))
     n_images = sum(store.map_reads(lambda r: embedded_rows(store, r), list(refs)))
     if n_images == 0:
@@ -142,6 +147,34 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
             )
         ),
     )
+
+
+def refuse_reference_images(settings: ConceptsSettings, source_id: str, counts: Mapping[str, int]) -> None:
+    """S3 reads `input.folder_mode.reference_folder` and `keyword_compare` itself, S0's stage hash does not hold them: a
+    decode pass made with other values lists a reference folder as an image folder, and it would become a concept here.
+    Such a folder (any segment of its path names the reference folder) is a refusal, never a silent concept."""
+    ref = settings.rules.folder_mode.reference
+    clash = [f for f in sorted(counts) if any(ref.is_reference(s) for s in f.split("/"))]
+    if clash:
+        shown = ", ".join(repr(f) for f in clash[:3])
+        raise ConceptsInputError(
+            f"source {source_id!r}: {len(clash)} folder(s) listed as image folders by the decode pass are reference "
+            f"folders under the current input.folder_mode.reference_folder / keyword_compare settings (e.g. {shown}); "
+            "run the decode pass again with these settings"
+        )
+
+
+def reference_files(store: Storage, settings: ConceptsSettings, source_id: str) -> tuple[ReferenceFile, ...]:
+    """The files of the source's reference shards (decode's reference index), empty when the reference folder is
+    disabled. A missing or unfinished reference index is a refusal: run the decode pass (it writes the index even when
+    the source has no reference folder)."""
+    if not settings.rules.folder_mode.reference.enabled:
+        return ()
+    try:
+        rows = list(read_current_rows(store, source_id, "files", REFERENCE_ENTRY))
+    except LookupError as exc:  # IndexStale is a LookupError
+        raise ConceptsInputError(f"source {source_id!r}: {exc}; run the decode pass first") from exc
+    return tuple(ReferenceFile(r["relative_path"], r["folder"], r["status"], r["content_id"]) for r in rows)
 
 
 def n_keywords_of(queries: tuple[QueryRow, ...]) -> int:
@@ -430,6 +463,9 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
     note = keyword_source_warning(settings.rules.folder_mode, rep.keyword_sources)
     if note is not None:
         rep.notes.append(note)
+    if settings.rules.folder_mode.reference.enabled:
+        rep.references = prep.discovery.reference_report()
+        rep.notes.extend(prep.discovery.reference_notes)
     h = prep.hashes
     # 2. text
     t_shard, t_digest = text_plan(prep)

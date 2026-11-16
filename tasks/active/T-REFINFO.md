@@ -1,0 +1,369 @@
+# Agent Task and Configuration Audit Template
+
+## Brief header
+
+- **Goal:** one result, finished in one run; a redo loop is the failure.
+- **Done check:** a runnable command or checkable item (a passing test, a rendered file, a size, hash or command output), never vague; the worker stops when it passes.
+- **Scope:** the files the task may change; one owner per file.
+- **Out of scope:** what the worker must not do (side refactors, audits, other stages, optional checks); found issues go under `Noticed, not done`.
+- **Output:** the report format and a size cap (for example "report under 15 lines; details in the task file").
+- **Step budget:** about how many tool calls the task should take; past it, stop and report (split larger work into phases).
+- **Run limit:** time, plus what is not allowed (GPU, network, paid calls).
+- **Trivial:** `yes` only for a wording or configuration-value edit; it skips Step 0.
+
+## Step 0 (before any edit)
+
+Unless the header says `Trivial: yes`, write into the task file first:
+
+1. **Unknowns and failure modes:** how this could fail (tools, data, formats, edge cases, rule conflicts, hooks or CI reading the files).
+2. **Questions:** at most 5, ranked by impact, each with a proposed answer.
+3. **Plan:** what exists, what is missing, the steps, and finish checks mapped to the done check.
+
+A file-changing task then replies with Step 0 and stops until the plan is approved (who reads it: [PM_POLICY](../../.agents/policy/PM_POLICY.md) section 4). Reviewers, scouts, checkers and researchers put Step 0 at the top of their report and continue. Step 0 reuses `Research required before code` and the hazard map; it adds no separate research step.
+
+After approval, build one step at a time inside scope, with a two-line summary per step under `## Steps` in the task file. Deliver the output, the plan, the check results and `not_run` (what was not done, with the reason).
+
+> [!IMPORTANT]
+> Runtime work cannot start until `Configuration impact` is complete and cannot be accepted until every changed operational value has a tested row in `Configuration audit`. Missing or ignored configuration is a failed task.
+
+## Task brief
+
+- **Task name:** T-REFINFO: folder-mode concept info file, reference images and info tree (decisions 273, 274)
+- **Responsible role:** dev (design first, Step 0 then STOP)
+- **Task difficulty and assigned model:** high (architecture across input, S3, S6, fit, contracts); Claude Code, Opus 5.5, `cli_worker.py` profile `dev-large`
+- **Reasoning effort and reason:** high: a new input contract and new evidence features across several stages
+- **Preloaded skills:** config-audit, handoff-report
+- **Current status:** Step 0 requested
+- **What was already done:** the user's requirements (decision 273) and approved defaults (decision 274) are in `tasks/DECISIONS_INDEX.md`
+- **Expected output:** see the brief `.tmp/pm-briefs/refinfo-go1.md`
+- **Constraints and security cautions:** no GPU, no model load, no provider call, no paid request; do not touch `.secrets/`
+- **What must not be repeated:** none yet
+- **Ignored evidence paths:** None: a design task over tracked code and docs.
+
+### Research required before code
+
+Listed in the brief. What was read for Step 0 is in `Research evidence` below; the rest of the build research is listed per build in Plan.
+
+## Step 0 (T-REFINFO, phase 1 of decision 274; R-011, R-013, R-001, R-004, R-005, R-007, R-029, R-031, R-032)
+
+Status: written 2026-11-16, waiting for PM and user approval. No code changed.
+
+### What exists today (source-verified, this worktree)
+
+- S0 `decode/listing.py:54` `list_source` lists every key of the root except concept files (`is_concept_file`: base name in `concept_text_names`, any depth; the CSV by path). Shards are cut from the listing order (`plan_shards`); `decode/tables.py:106` sets `folder = path.rpartition("/")[0]`. One pass index per source (`decode/index.py:137` `read_index(store, source_id)`).
+- S2 `gpu_pass/plan.py` `plan_jobs`: one job per entry of each source's pass index.
+- S3 `concepts/run.py:111` `prepare_source`: concepts = the folders of S0's `files` rows (`folder_counts`), so **any folder that directly holds an image is a concept**, including a `reference/` subfolder today. `concepts/discover.py:269` `discover`: per folder, `precedence` over `text_file` (first present name of `text_names`), `csv`, `folder_name`. `files_digest` hashes `txt\0<key>\0sha256(bytes)` (`discover.py:404`), so it binds the **file name**, and feeds `concepts_plan` (`run.py:183`); the `concepts` attempt feeds `concept_stats` and `concept_scores` digests, so a rename `info.txt` -> `infor.txt` today recomputes all of S3.
+- ANN pattern: `concepts/tree/neighbors.py` (exact blocked search below `search.exact_below_concepts`, FAISS `index_factory` + `nprobe` above, candidate scores recomputed exactly, deterministic ties); faiss-cpu 1.16.0 is installed in `.venv`. S4 `dedup/search.py` also uses FAISS.
+- S6 `router/run.py:351` `_feature_row(names, rank, n, z, margin, proto, own)`; features `FEATURES = (rank_fraction, z, margin, proto_cos, is_own)` (`router/settings.py:15`), chosen by `router.calibrator.features`; a missing value is NaN and the calibrator file holds the fitted fill per nullable feature (`router/calibrator.py:6,62`). Candidates: S3 top-K text concepts with `p >= router.candidate_p_min`, minus related pairs (`router/run.py:502`). `fit/pairs.py:37` imports the same `feature_row` (fit rows = S6 rows).
+- G: `ground_truth/gold.py:111` refuses any subfolder in a gold folder; `scenarios.py` plans `Entry(path, kind, ...)` with kinds image/side/orphan/concept; split `keyword_components` or `per_folder` (`split.py`).
+- Profile: `input.folder_mode.concept_text_file.names` is `ListOf(filename, min 1, unique)` (`profile/model.py:455`); examples hold `[info.txt]`; ReadRule `input.folder_mode.concept_text_file.** -> S0, S3, G, APPLY` (`profile/reads.py:117`).
+- No natural sort exists in `src/`. Python 3.12.10 in `.venv`: `sys.int_info.default_max_str_digits == 4300`, so `int()` of a longer digit run raises `ValueError`.
+
+### 1. Unknowns and failure modes
+
+1. **Reference images through S0-S2.** References need decode, thumbnails and the S2 main embedding, but must never reach S4-S9 or the manifest. If they stay in the image shards, every consumer must filter (a missed filter leaks them into curation). Design: S0 writes them to **separate reference shards with their own pass index**, so S4-S9, which read only the image index, cannot see them by construction (fail-closed), and S2 plans jobs from both indexes.
+2. **R-032 vs exact statistics.** References are images: an exact `max cos(image, every reference)` column per concept over all images is N x R image pairs, the brute force R-032 forbids. Only the per-concept **reference centroid** column (N x C, like text) can have exact all-image statistics (R-037). The max and top-m mean are computed per pair (own concepts, text candidates, ANN hits) and z-scored against the references' own leave-one-out distribution (question 1).
+3. **Content digest moves a pin once.** Replacing the name-bound `files_digest` with a digest of the parsed result changes the `concepts` input digest of every existing data root, so the whole S3 chain reruns once (it is GPU work). Changing the names default also changes S0's stage hash (S0 reads `concept_text_file.**`): every decode shard reruns unless adoption applies (question 5).
+4. **Listing membership.** With `infor.txt` newly excluded, a data root whose old listing held a file `infor.txt` as a `non_image` row has other shard cuts after the change; adoption must not keep such shards.
+5. **Natural order.** Locale-aware orders (Windows Explorer `StrCmpLogicalW`, ICU) differ by OS and locale, so they are not used; the order is a Python key over NFC text, ASCII digit runs compared by length after stripping zeros and then by digits (never `int()`: the 4300-digit limit), other runs by `casefold`, final tie by UTF-8 bytes. It can differ from what a user sees in Explorer: documented, and the concept report lists the chosen order.
+6. **Reference folder edge cases.** `reference/` at the source root (refs of the root concept); a `reference/` whose parent holds no image directly (no concept: warn, ignore); nested `x/reference/y/` or `x/reference/reference/` (warn, ignore files below the first level); a reference folder with no decodable image (concept without references, explicit missing); case variants on Windows (`Reference`); the same content as a reference and as a curated image (allowed: the image keeps its own row; G must avoid it, see 8); a dataset concept literally named `reference` today becomes reference images after the upgrade (behaviour change, named in the docs and the run report).
+7. **Info tree.** Path collisions after Unicode normalisation (two info-tree folders mapping to one dataset folder: warn, use none, fall back to the dataset folder, R-001); an info-tree folder that directly holds images outside a reference folder (warn, ignore); a folder only in the info tree (warn, ignore, decision 274); an `info_root` inside or equal to `root` or the data root (refused, overlapping views); object-store roots (same `input_view` containment).
+8. **Leakage in ground truth.** A reference held out from rows can still have a near-duplicate or an identical copy among the test rows (gold copies, scenario copies, transforms); its `ref_max` then measures identity, not concept fit. The builder excludes by content id within a scenario; near-duplicates are measured, not assumed (experiment section).
+9. **Cost.** `k = null` (all) with large reference folders makes the pair features k times the text work per pair and the ANN index large; the preflight prints a FLOP and memory estimate (an estimate, R-008) and refuses only by the existing `host_memory_gb` budget.
+10. **Rule conflicts.** `diverse` must exist as real code (a single implemented enum value would pin a choice, AGENTS.md section 5) but stays off by default; an outlier cut is a threshold (R-004), so only the threshold-free part is a verdict until fitted.
+
+### 2. Questions (ranked; proposed answers)
+
+1. **Normalisation of the image-to-reference evidence.** Proposed: three features per (image, concept) pair: `ref_centroid_z` (cosine to the normalised mean of the selected references, z by exact median/MAD over all images, computed like the text columns); `ref_max_z` and `ref_topm_z` (max and mean of top `m` cosines to the concept's references, z against the median/MAD of the same statistic computed leave-one-out among the concept's own references, k x k work); null when a concept has fewer than 2 (centroid: 1) references or MAD is 0. Rejected: exact all-image columns of `ref_max` (N x R pairs, R-032).
+2. **Reference folder name match.** Proposed: compare the folder leaf with `reference_folder.name` after `input.folder_mode.keyword_compare` (Unicode normalisation and case fold), so `Reference` and `reference` behave the same on Windows and Linux; two matching subfolders in one concept folder (possible on Linux) are both read, in natural order of folder name then file name.
+3. **Outlier verdict without a typed threshold.** Proposed: always report each reference's leave-one-out cosine and robust z; mark `misplaced` (threshold-free) when the reference's nearest reference centroid by the ANN is another concept's; mark `far` only when `concepts.references.outlier_z` is fitted (profile sentinel `fit_from_reference_outliers` until then; unfitted means "listed, no verdict"). Nothing is ever dropped.
+4. **S2 work on reference shards.** Proposed: the same GPU pass as images (one code path; NSFW and quality of references appear in the concept report), over the first `k` in natural order when `order: natural`, over all references when `order: diverse` (selection needs every embedding). Rejected: an embedding-only pass (second worker code path for a small saving).
+5. **One-time reruns from the pin moves.** Proposed: accept the one-time S3 rerun from the content digest; for S0, `runtime.adopt_stale_config` may keep a decode shard after a `concept_text_file.names` change only when none of its listed keys has a base name in the changed set (checked from the `files` table), else the shard is redone. Alternative: no adoption, full S0 rerun.
+
+### 3. Plan (each build fits one task; docs once, at acceptance of each build)
+
+Settled by decisions 273 and 274 (not re-asked): names default `[infor.txt, info.txt]`; references trusted, not curated, not in the manifest, listed with outliers; natural order plus optional `diverse` off until proven; info tree wins per item, then dataset folder, then CSV, then folder name; info-tree-only folders warned and ignored; phase 2 out of scope.
+
+**B1. Info file and reference recognition (S0, S3 discovery, G guard; no new evidence).**
+- Files: `src/curation/fspath.py` or a new `src/curation/naturalorder.py` (natural key); `decode/listing.py` (split keys into image entries and reference entries; nested and orphan reference folders counted and reported), `decode/index.py` (a second pass index per source, `reference_index.parquet`, same entry schema plus `concept_folder`, `natural_rank`), `decode/run.py` (reference shards: shard ids `shard_id_for(source_id, "reference", ...)`), `concepts/discover.py` (content digest; reference listing per concept in `Discovery`), `concepts/run.py` (report notes), `ground_truth/config.py` (`FolderModeSettings` gains `reference_*`), `ground_truth/gold.py` (accept a reference subfolder: its images become `GoldFolder.references`, never rows; other subfolders still refused), `profile/model.py`, `profile/reads.py`, `contracts/schemas/profile.v0.schema.json`, `configs/*.yaml` (names default, `reference_folder`), `ground_truth/voc_import.py` (writes `text_names[0]`, now `infor.txt`: note only).
+- Digest: `concepts` input digest = hash of `(folder, keywords_source, keywords, description, keyword_problems)` per concept plus the CSV bytes hash; the file name and origin go only to the run report (rewritten each run), never the committed shard.
+- Tables: `decode` reference shards reuse `files` and `features` schemas; new `reference_index`; concept report gains `references: [{folder, n_listed, n_used, order, origin}]` and `reference_problems`.
+- Pins moved: S0 stage hash (names default in examples), `concepts` digest definition, `profile.v0` schema, digest-pin suites, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth` (new nested keys).
+- Finish check: a tmp tree with `A/infor.txt`, `A/info.txt`, `A/notes.txt`, `A/reference/{img10,img2,img1}.png`, `reference/x.png` gives concepts `""` and `A` only, `infor.txt` wins, renaming it to `info.txt` keeps the `concepts` digest, references listed as `img1, img2, img10`, no reference path in `files` of any image shard; Hypothesis properties of the natural key (total order, OS-independent, no `ValueError` on 10 000-digit runs).
+
+**B2. Info tree.**
+- Files: `profile/model.py` (`input.sources[].info_root`: `location_input` or null), `concepts/discover.py` (`FolderRules.sources`), `decode/settings.py` + `decode/listing.py` (list the info tree: only concept files and reference folders; anything else counted and warned), `decode/run.py` (reference entries carry `origin: info_tree|dataset`), `profile/reads.py` (`info_root -> S0, S3`).
+- Behaviour: per item, info tree then dataset folder (text file: first present name within each origin; reference folder: the whole folder of the winning origin, no merge); then CSV, then folder name for text; paths matched after `csv_match.unicode_normalization` (+ `trim`); collision and info-only folders warned; `info_root` overlapping `root` or `data_root` refused; `info_root` on a `free_style` source refused (a set value must not be silently ignored).
+- Resume: info-tree listing digest joins the reference index digest; text from either origin enters the content digest unchanged, so moving an identical `infor.txt` from the dataset to the info tree reruns nothing.
+
+**B3. Reference selection (S2 jobs, new S3 stage `concept_references`).**
+- Files: `gpu_pass/plan.py` (jobs from the reference index; natural: first `k`; diverse: all), `concepts/references.py` (new: selection `natural` or `diverse` greedy k-center from the first natural reference, deterministic ties by natural rank; leave-one-out statistics; centroid), `concepts/run.py`, `concepts/plan.py`, `concepts/tables.py`, `concepts/settings.py`.
+- Tables: `concept_references` (one shard per source): `concept_ordinal`, `content_id`, `relative_path`, `origin`, `natural_rank`, `selected`, `loo_cos`, `loo_z`, `nearest_other_ordinal`, `misplaced`, `far` (null until fitted); `reference_vectors` (selected vectors, fixed-size list) and `reference_centroids`.
+- Stage hash: `concepts.references.*` + reference-folder keys; input digest: reference S2 attempts + `concepts` attempt. Adding or changing references never invalidates `concept_text`, `concepts`, `concept_stats`, `concept_scores`.
+
+**B4. Reference evidence and ANN candidates (new S3 stages `reference_stats`, `reference_scores`).**
+- `reference_stats`: the exact median/MAD of the centroid cosine over all images per concept with references, in column blocks under `concepts.stats.host_memory_gb` (reuses `compute.py` block code).
+- `reference_scores` (one shard per S2 shard): ANN over all selected reference vectors of the source (exact blocked below `concepts.references.ann.exact_below_references`, FAISS above, scores recomputed exactly, ties by ordinal); each image's top `ann.neighbors` references aggregate to concepts; columns `content_id`, `model_id`, `concept_ids[]` (own, text top-K, ANN hits; deduplicated, ordinal order), `found_by[]` (bitmask own/text/ann), `ref_max[]`, `ref_topm[]`, `ref_centroid[]`, their `_z[]`, and text `score/z/rank` recomputed exactly for ANN-only concepts. Null = no references, never 0.
+- Contracts: `contracts/README.md` S3 tables, `docs/stages/S3-concept-scores.md`.
+
+**B5. Router, fit and scenarios.**
+- `router/settings.py`: `FEATURES` gains `ref_centroid_z`, `ref_max_z`, `ref_topm_z`, `has_references` (allowed names; the example `router.calibrator.features` stays the old list until the experiment); `router.candidates.reference_ann` (bool) merges ANN candidates with text top-K and cluster folders (R-005).
+- `router/run.py` `_feature_row` and `_own_features` read `reference_scores`; `fit/pairs.py` builds the same rows; reference relative paths asserted absent from fit rows; `router_calibrator.v0` schema accepts the new names.
+- `ground_truth/scenarios.py` + `plan.py`: entry kind `reference`; scenario parameter `reference_images` (per folder count, profile value) samples gold images of a folder with a child stream `"reference"` into `<folder>/<reference name>/` and removes them from rows; their content ids are banned from every row of the scenario (all folders, copies, transforms); `ground_truth/config.py` validates the parameter.
+
+### 4. Class sweep: "a folder that directly holds images is a concept"
+
+| Place | Assumption | Change |
+|---|---|---|
+| `decode/listing.py` `list_source`, `is_concept_file` | every key is an image candidate | reference keys go to reference shards (B1) |
+| `decode/tables.py:106` `folder` | parent folder = concept | unchanged for image shards; reference shards carry `concept_folder` |
+| `decode/index.py` `read_index` | one index per source | add `read_reference_index`; `read_index` stays image-only |
+| `gpu_pass/plan.py` `plan_jobs` | jobs = image index | add reference jobs (B3) |
+| `concepts/inputs.py` `plan_s2`, `folder_counts` | S2 shards of the source | image shards only (by index) |
+| `concepts/discover.py` | concept per counted folder | references attached, info tree (B1, B2) |
+| `concepts/health.py`, `prototypes.py`, `compute.py`, `tree/*` | concept folders from `files` | unchanged (references absent by construction); test pins it |
+| `dedup/*` (S4), `flags/*` (S5), `router/*` (S6), `vlm/stage*.py` (S7), `decision/*` (S8), `review/*`, `export/*` (S9), `apply/*` | rows from the image index | unchanged; one end-to-end test: no reference path in any table or the manifest |
+| `fit/inputs.py`, `fit/pairs.py`, `fit/health.py`, `fit/cal_inputs.py` | rows per folder | assert no reference row (B5) |
+| `ground_truth/gold.py` `_scan_folder` | one level, subfolders refused | accept the reference subfolder (B1) |
+| `ground_truth/scenarios.py`, `plan.py` | folder entries are rows or concept files | `reference` entries (B5) |
+| `ground_truth/keyword_review.py`, `concept_review.py`, `silver_judge.py`, `keyword_judge.py`, `benchmarks.py` | read `folder` of rows | unchanged; covered by the end-to-end test |
+| `embedding_eval/compare.py`, `export.py` | folders of rows | unchanged; covered |
+
+### 5. Phase 2 hooks (named only)
+
+`concept_references` keeps the original key and origin of each selected reference (S7 needs the originals, decision 89); `contracts/vlm-request.md` gains an optional `reference_images[]`; ReadRule `input.sources[].info_root` adds S7; the VLM calibration key gains a `with_references` mode; `vlm.stage` call budget counts reference images.
+
+### 6. Experiment plan (E1; gated, separate from the builds)
+
+- Data: G scenarios `gold_baseline`, `wrong_folder`, `merged_folders`, `composite_receives_single`, `split_folder` with `reference_images` set; one materialisation serves both arms, so the rows are identical.
+- Arms: A = today's features and candidates; B = A plus reference features and `router.candidates.reference_ann`; C = B with `order: diverse` at the same `k`. Only the router feature list and the candidate toggle differ, so S2/S3 run once and the fits are CPU work.
+- Split: the existing dev/test split (`keyword_components`), fit on dev with `fit/cv.py` folds, report on test; references come from the same side as their folder, never from test rows of another folder.
+- Metrics: own-concept log-loss and Brier on test; recall of correct images at the fitted operating point (R-001) and the review load at that point; for wrong-folder rows, recall of the right concept among candidates and the rank of the right concept; paired bootstrap over folders (units) with 95% intervals. Gain = interval of the primary metric (recall at fixed review load) excludes 0 with no recall loss in any scenario; C replaces natural only if it beats B the same way.
+- Leakage diagnostic: S4 near-duplicate check (pHash and SSCD, existing stage) of references against test rows, run in the experiment; metrics reported with and without rows that have a near-duplicate reference.
+- Run limits: E1a (CPU, no approval needed beyond the build): materialise scenarios, dry-run plans. **E1b needs the user's approval: GPU S2 and S3 on the scenarios (embedding of rows and references), per the `gpu-live-run` skill, VRAM baseline before and after.** E1c (CPU): fits and the report under `runs/`, committed with the chosen feature list (R-004). No VLM, no paid call.
+
+### Configuration impact
+
+| Value | Path | Default / example | Validation and refusal | Readers (ReadRule) | Hash effect |
+|---|---|---|---|---|---|
+| Info file names | `input.folder_mode.concept_text_file.names` | `[infor.txt, info.txt]` | existing: non-empty unique file names | S0, S3, G, APPLY | S0 stage hash; S3 content digest unchanged by names |
+| Reference folder on/off | `input.folder_mode.reference_folder.enabled` | `true` | bool, required | S0, S3, G | S0, S3 `concept_references` |
+| Reference folder name | `input.folder_mode.reference_folder.name` | `reference` | file name, not equal to a concept text name or the CSV name | S0, S3, G | same |
+| References used (k) | `input.folder_mode.reference_folder.max_images` | `null` (all) | int >= 1 or null | S0, S2, S3 | reference shards, `concept_references` |
+| Selection | `input.folder_mode.reference_folder.order` | `natural` | enum `natural`, `diverse` | S2, S3 | `concept_references` |
+| Info tree root | `input.sources[].info_root` | `null` | `location_input` or null; overlap with `root`/`data_root` refused; refused on `free_style` | S0, S3 | reference index digest, content digest |
+| Top-m | `concepts.references.top_m` | example value, varied by E1 | int >= 1 | S3 | `reference_scores` |
+| ANN | `concepts.references.ann.{neighbors, exact_below_references, index.factory, index.nprobe, index.train_rows}` | example values like `concepts.tree.search` | ints >= 1, factory text checked by FAISS at build | S3 | `reference_scores` |
+| Outlier cut | `concepts.references.outlier_z` | `fit_from_reference_outliers` | float when fitted, sentinel accepted (unfitted = no `far` verdict) | S3 | `concept_references` |
+| Router features | `router.calibrator.features` | unchanged list | names in the extended `FEATURES`; must match the calibrator file | S6, FIT | S6 |
+| Reference candidates | `router.candidates.reference_ann` | `false` until E1 | bool, required | S6, FIT | S6 |
+| Scenario references | `ground_truth.scenarios[].params.reference_images` | absent = no reference folder | int >= 1 | G | G plan hash |
+
+Retained literals in the changed path: natural-order key rules (protocol-bound, documented order), the `"reference"` shard-id namespace (artifact-bound), `found_by` bit values (protocol-bound). The string `reference` appears only in profiles, never as a source default.
+
+## Steps
+
+- 2026-11-16 Step 0: read decisions 273/274, S0 listing and index, S2 plan, S3 discovery/run/plan/tables, tree ANN, router features and calibrator, fit pairs, G gold/scenarios/split, profile model and reads. Next: PM/user approval, then B1.
+- B1 step 1 (code): `naturalorder.py`; profile `input.folder_mode.reference_folder.*` (model, ReadRules S0/S3/G, `keyword_compare` now also S0); `ReferenceFolder` in `ground_truth/config.py`; S0 listing split (`reference_place`, reference shard ids, `places_of`, two pass indexes); S3 content digest + `attach_references` + run report; gold reference subfolder. Finding: S0's stage hash never held `concept_text_file.names` (`DecodeSettings.hash_view`), so a names change moves only the input digest of shards whose listing changed; no adoption code is needed (see audit). Next: helpers, schema, tests.
+- B1 step 2 (tests, docs): new tests `tests/stages/test_reference_listing.py`, `tests/concepts/test_reference_discovery.py`, `tests/concepts/test_natural_order.py`, `tests/ground_truth/test_gold_references.py` (15 + 6 pass); helpers gain `reference_folder`; `profile.v0.schema.json` equals the export (`cmp` SAME); docs S0, S3, G, contracts, implementation notes. Next: the suite run and mutants.
+- B1 step 3 (checks): the first suite run was stopped by its 10-minute cap; the second (PID 25532, log `.tmp/mt/run2.log`) outlived the CLI exit and kept its slot; a duplicate chunk was stopped while it waited for a slot. ruff check: "All checks passed!"; ruff format --check: "623 files already formatted". Next: suite result, mypy, mutants.
+- B1 step 4 (suite): `run2.log`: 18 failed, 5688 passed, 23 skipped, 1 error in 1568.93 s; 17 failures were existing pins on `PassReport.indexes == {"main": ...}` broken by the new `main/reference` key, 1 counted index sweeps. Fix: `indexes`/`index_notes` stay the image index; new `reference_indexes`/`reference_index_notes`; `test_pass.py` pin moved to `shards + 2` sweeps. The 1 error (`test_schema_export.py::...[runtime.vram_check.wait_timeout_s=negative]`) did not recur in the rerun of that file (unrelated to B1, under load; not investigated). Rerun of the failing files: 609 passed, then `test_pass.py` + listing 41 passed.
+- B1 step 5 (mypy, mutants): `python -m mypy`: "Success: no issues found in 542 source files". Mutants (`.tmp/mt/mutants.py`, scratch copy of `src/` 3.5 MB, import origin asserted): the first round was invalid (the ini `pythonpath = ["src"]` loaded the real src, so all "survived"); with `-o pythonpath=<scratch>` 7/8 killed, M2 (byte tie breaker) survived and was killed after an explicit case-collision test. Final: 8/8 killed.
+
+## Completion report
+
+- **Work completed:**
+- **Result and evidence:**
+- **Important changes and reasons:**
+- **Problems, risks and remaining work:**
+
+### Research evidence
+
+| Question | Source (URL or file plus version, commit or tag) | Read raw or summary | Finding | Class: documented / source-verified / experiment / assumption |
+|---|---|---|---|---|
+| Concept = folder with images | `src/curation/concepts/run.py:111-118`, `inputs.py:146` (worktree HEAD) | raw | concepts come from S0 `files` folders | source-verified |
+| Text file digest binds the name | `src/curation/concepts/discover.py:399-417`, `run.py:183-186` | raw | `txt\0<key>` in `files_digest`, feeds `concepts` digest | source-verified |
+| Listing exclusion by base name | `src/curation/decode/listing.py:37-61` | raw | any depth, `concept_text_names` | source-verified |
+| S2 jobs per pass index | `src/curation/gpu_pass/plan.py` `plan_jobs` | raw | one index per source | source-verified |
+| ANN engine and FAISS | `src/curation/concepts/tree/neighbors.py`; `.venv` faiss_cpu-1.16.0 dist-info | raw | exact below a size, FAISS above, exact rescoring | source-verified |
+| Router features, NaN fill | `src/curation/router/run.py:351-371`, `settings.py:15`, `calibrator.py:6,62` | raw | NaN + fitted fill | source-verified |
+| Gold refuses subfolders | `src/curation/ground_truth/gold.py:111-114` | raw | GoldError | source-verified |
+| `int()` digit limit | `.venv` Python 3.12.10, `sys.int_info.default_max_str_digits` = 4300 (printed) | raw | long digit runs raise in `int()` | experiment |
+| Explorer order is locale-dependent | general knowledge of `StrCmpLogicalW`, not re-read | n/a | not replicated | assumption |
+| Decode stage hash holds no concept file names | `src/curation/decode/settings.py` `hash_view` (worktree) | raw | names absent; listing changes reach S0 via input digest | source-verified |
+| Shard id and cut | `src/curation/decode/listing.py` `shard_id_of`, `plan_shards` | raw | (source, first path, count); count-based cut | source-verified |
+| Index report keys pinned by tests | `tests/stages/test_index_and_resume.py`, `test_adopt_decode_pass.py`, `test_pass.py` | raw | `indexes == {"main": ...}` | experiment (suite run) |
+| Profile schema equals export | `python -m curation.profile.export --dir <scratch> --write`, `cmp` | raw | identical bytes | experiment |
+| pytest ini `pythonpath` overrides `PYTHONPATH` order | `pyproject.toml:75`; mutant run 1 vs 2 | raw | real src imported until `-o pythonpath=` | experiment |
+
+## Completion report (B1)
+
+- **Work completed:** B1 of section 3: natural-order key, S0 listing split into image and reference shards with a second pass index, S3 content digest and reference listing (run report), G gold reference subfolder, profile keys `input.folder_mode.reference_folder.{enabled,name,max_images,order}`, names default `[infor.txt, info.txt]`, schema, example, ReadRules, docs.
+- **Result and evidence:** finish check `tests/concepts/test_reference_discovery.py::test_b1_finish` (concepts `""` and `A`; `infor.txt` wins; rename keeps the digest; `img1, img2, img10`) and `tests/stages/test_reference_listing.py::test_ref_shards` (no reference path in an image shard) pass; Hypothesis properties in `tests/concepts/test_natural_order.py` (ci profile) pass; suite as in Steps 4-5; ruff "All checks passed!", format "623 files already formatted", mypy success; mutants 8/8 killed.
+- **Important changes and reasons:** see `docs/implementation-notes.md` T-REFINFO B1 (1)-(9). Deviations from the Step 0 plan: no `concept_text_file.names` adoption code (the S0 stage hash never held the names; Q5's behaviour is what the input digest already gives, tested both ways in `test_names_change`); no `concept_folder`/`natural_rank` index columns (derived in S3); reference listing in the run report, not the committed concept report (keeps S3 shards reference-free); `order: diverse` refused by S3 until B3.
+- **Pins moved (bytes named):** `contracts/schemas/profile.v0.schema.json` (+`reference_folder` block); `concepts` input digest definition (`concepts.content.v1`, every S3 chain reruns once); S0/S3/G profile-level `stage_hash_input` (new `reference_folder` keys, `keyword_compare` now S0); gold fingerprint only when a gold folder holds references; `tests/stages/test_pass.py` sweep count `shards + 1` -> `shards + 2`. Unmoved: decode stage hash, image index shard id, G `_folder_mode_key`.
+- **Class test sets:** `test_evidence_hash_scopes` and `test_json_depth` do not exist in this worktree (`not_run`); `test_config_key_effect` ran in `tests/profile`; there is no `tests/decode/` (decode tests live in `tests/stages/`).
+- **not_run:** the full suite (worktree rule); fit tests except the six configs-sweep files; `tests/decision`, `tests/embedding_eval`, `tests/storage`, `tests/vlm` (except `test_vlm_secret.py`); GPU tests (`-m "not gpu"`).
+- **Problems, risks and remaining work:** pre-mortem above; B2-B5 and E1 open.
+
+### Noticed, not done
+
+- `test_schema_export.py::test_every_refusal_that_is_a_structure_error_is_also_a_schema_error[runtime.vram_check.wait_timeout_s=negative]` errored once under load and passed on rerun: possible flake, not investigated.
+- The first S0 run after the upgrade redoes every image shard after the first reference file of a source (count-based cut); a louder warning for a concept folder literally named `reference` may be wanted.
+
+### Configuration audit
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Info file names and precedence | `input.folder_mode.concept_text_file.names` | profile model (unique file names); `FolderModeSettings`, `DecodeSettings` | `configs/curation.example.yaml` `[infor.txt, info.txt]` | override: `test_reference_discovery.py::test_b1_finish` (`infor.txt` wins over `info.txt`), `test_reference_listing.py::test_names_change`; refusal: existing `tests/stages/test_settings.py` (`"info.txt"`, `[""]`) | configurable |
+| Reference folder on/off | `input.folder_mode.reference_folder.enabled` | `ReferenceFolder.from_values` (bool, required) | example `true` | override: `test_reference_listing.py::test_the_name_is_compared...` (`false` lists as images), `test_reference_discovery.py::test_disabled_references...`, `test_gold_references.py::test_another_subfolder_is_still_refused[enabled]`; refusal: `test_bad_reference_folder_values_are_refused[enabled-yes]`, missing block `test_a_missing_reference_folder_block_is_refused` | configurable |
+| Reference folder name | `input.folder_mode.reference_folder.name` | file name, no separator, not `.`/`..` | example `reference` | override: `refs` in `test_the_name_is_compared...` and gold `[name]`; refusal: `[name-a/b]`, `[name-]` | configurable |
+| References used (k) | `input.folder_mode.reference_folder.max_images` | int >= 1 or null | example `null` | override: `test_max_k` (2 of 3, natural order); refusal: `[max_images-0]` | configurable |
+| Selection order | `input.folder_mode.reference_folder.order` | enum `natural`, `diverse`; S3 refuses `diverse` while enabled (B3) | example `natural` | override/refusal: `test_diverse_order_is_refused_until_it_is_built` (refused enabled, accepted disabled); `[order-random]` | configurable (diverse: not built, refused) |
+| Name comparison | `input.folder_mode.keyword_compare.*` (now also read by S0) | existing enum/bool; `compare_of` | example NFC + case fold | override: `case_fold: false` keeps `Reference` an image folder (`test_the_name_is_compared...`); refusal: `[case_fold-no]` | configurable |
+| ReadRules | `profile/reads.py` `reference_folder.** -> S0, S3, G`; `keyword_compare.** + S0` | `test_config_key_effect.py` (every key has an owner) | n/a | covered by the profile suite run | protocol-bound |
+| Reference shard id namespace `"reference"`, index id `"decode-reference-index"` | none | n/a | n/a | `test_ref_shards` | artifact-bound |
+| `NON_IMAGE = "non_image"` (discover) | none | n/a | n/a | `test_ref_shards` (`notes.txt` row) | protocol-bound (contracts `files.status`) |
+| ASCII digit set, digit-before-text rank | none | n/a | n/a | `test_natural_order.py` | protocol-bound (documented order) |
+| `REFERENCE_FOLDER` dicts in test helpers | tests only | n/a | n/a | n/a | test-only |
+
+No hidden default: every new key is required (a missing `reference_folder` block is refused in S0, S3 and G alike, `need()`/`_get()`).
+
+### Pre-mortem of the B1 code (own review)
+
+1. **Old data roots:** after the upgrade an existing data root has no reference index; S3 refuses with "run the decode pass first" until S0 is rerun (cheap: identical shards resume). Intended (no silent "no references"), but it is a new refusal for every folder-mode root; named in the docs.
+2. **Shard cut shift:** removing a reference folder's files from the image listing shifts every later cut of that source, so the first S0 run after the upgrade redoes all image shards after the first reference file (existing limit of count-based cuts, docs/execution.md). Then S1/S2 of those shards recompute: GPU cost once per data root that holds reference folders.
+3. **A concept folder named `reference`:** it silently becomes references of its parent; mitigated only by docs and the run report notes (the count of references per concept). A PM may want a louder warning.
+4. **Two listings per source** read the root twice per pass (the image and the reference producer); bounded memory, double listing I/O on object stores.
+5. **`report.indexes` keys** gained `<source>/reference`; a caller that assumed one key per source would mis-read (none found in `src/`).
+6. **Name-free digest:** a `keyword_problems` entry such as `text_file:unreadable:<name>` still carries a name; only in the failure path.
+
+## Handoff
+
+- **Current status:** B1 built and checked in the worktree, not committed; waiting for review. B2 (info tree), B3, B4, B5 and E1 not started.
+- **What was already done:** Step 0 (approved, decisions 274-276); B1 code, tests, docs, schema; checks of Steps 3-5.
+- **What the next agent must do:** review B1 (reviewer: delta only); then B2 per section 3, reading `input.sources[].info_root` and extending `reference_place`/`list_source` with an info-tree origin; B3 replaces the `diverse` refusal and adds the committed `concept_references` shard.
+- **What must not be repeated:** mutants without `-o pythonpath=<scratch src>` (the ini loads the real src); long test names in tests that write a data root (Windows 259-character path limit under the worktree base temp); assuming the S0 stage hash holds the concept file names.
+
+## Review (Opus)
+
+### Step 0 (read-only reviewer)
+
+- Unknowns: whether any reader lists decode shards without the image index; whether nested/ignored files reach the user; whether the digest drops a field S3 commits. Questions: none (read-only). Plan: read the diff and every index/listing reader, run the 4 new test files plus the changed `test_pass.py`, 3 probes, 3 mutants on a scratch `src` copy. Finish: findings index + verdict below.
+
+### Pre-mortem (how B1 could fail)
+
+1. Leak: a reader that lists decode shards by stage directory, or re-lists the source root, sees reference shards and puts reference paths into S4-S9 or the manifest.
+2. Lost concept: a real dataset folder named `reference` (any case after `keyword_compare`) becomes references; files below `reference/<x>/` are listed nowhere, so whole concepts vanish without a row or reason code (R-001).
+3. Settings drift: the decode stage hash holds no `reference_folder.*` or `keyword_compare.*`, so S0 and S3 agree only because the listing change moves input digests; S3 never re-checks that its `files` folders are not reference folders.
+4. Digest: the content digest omits a field the `concepts` shard commits (silent skip of a needed rerun), or still binds a name (needless rerun).
+5. Resume: an empty or missing reference index on an old root stalls S3 silently, or an interrupted pass leaves a stale reference index readable.
+
+### Checks
+
+- Commands (through `test_slot.py`, `PYTHONPATH=<worktree>/src`, origin asserted, basetemp `.tmp/rv/bt`): the 4 new files + `tests/stages/test_pass.py`: **58 passed, 1 skipped in 14.44 s**. Probe `.tmp/rv/probe.py` (S0 inline on a tmp tree). Mutants `.tmp/rv/mutants.py` (scratch copy of `src`, 4.8 MB = 0.005 GB, `-o pythonpath=<scratch>`, origin asserted, deleted after). Scratch peak 1.3 MB plus the copy; deleted except the two scripts.
+- 1 Isolation, readers checked (all call the default `IMAGE_ENTRY` index): `gpu_pass/plan.py:48`, `decision/inputs.py:196`, `dedup/corpus.py:127,141`, `flags/inputs.py:135,153`, `export/adopted.py:61`, `router/inputs.py:218`, `embedding_eval/export.py:46`, `fit/inputs.py:336`, `concepts/inputs.py` (`plan_s2`, S2 shards of the image index); `list_source` is called only by `decode/run.py:135,178`; no other code re-lists a source root (`list_pages` callers are data-root or storage internals); no prune/GC of decode shards exists. Only `cli/rows.py:30` (`committed_rows`, a row count) sees reference shards: cosmetic. Pass.
+- 2 Concepts: reference files never reach `files` of image shards, so `A/reference` is never a concept (test + probe); root-level, parent-without-images, case variant and disabled behave as planned; free-style returns `IMAGE_ENTRY` and gets no reference listing. Nested files: see F1.
+- 3 Natural order: pure key, ASCII digit runs by (stripped length, digits, run length), no `int()`; byte tie breaker makes it total; Hypothesis tests use the `ci` profile (`tests/concepts/conftest.py`). Probe: lone surrogate and 10 000-digit runs order correctly. Pass.
+- 4 Digest and resume: `content_digest` holds every `Concept` field read from the files (`folder_name`, `n_files` come from root and counts digests); rename keeps it (test). Worker claim verified: `DecodeSettings.hash_view` (`decode/settings.py:215-238`) never held `concept_text_file.names`; listing changes move only shard input digests. Old folder-mode root: `reference_files` raises `ConceptsInputError` "... (reference shards); run the decode pass first" (`concepts/run.py:157-161`), a clear refusal, not a stall; `run` composes S0 before S3, and S0 resumes unchanged image shards and writes the (possibly empty) reference index. Interrupted pass: `mark_open` per place, `IndexStale` is a `LookupError`, refused with the same message. Pass.
+- 5 Configuration: four keys validated (`ReferenceFolder.from_values`, `only_keys`), example profile, schema, override and refusal tests per the audit; `diverse` refused by S3 with a clear message, accepted while disabled. Pass (test gaps F3, F4).
+- 6 Gold: references never in `images`/`sides`/`orphans`; digest list identical without references (code read; the test does not pin the old bytes, F5). Pass.
+- 7 Changed tests: only `tests/stages/test_pass.py` changed (sweep count `+2`, plus a new assertion on the reference index note): a real reason, strengthened. The other 17 failures were fixed by keeping `indexes` image-only. Pass.
+
+### Findings index
+
+| ID | Sev | File:line | Reproduction | Observed | Expected | Minimal fix |
+|---|---|---|---|---|---|---|
+| F1 | P2 | `src/curation/cli/outcome.py:57-63`; `src/curation/decode/run.py:188-190` | probe: tree `Reference/cats/c1.png`, `Reference/cats/c2.png`, `dogs/d.png`, `dogs/reference/reference/r.png`; S0 inline | `nested_references == {"main": 3}` lives only in the in-memory `PassReport`; `from_decode` prints `2 shard(s), 0 already committed`, `lines=()`; the 3 files have no row in any table, no reason code, no manifest row. A crawled category folder named `Reference` (case-folded) loses all its images silently (R-001; Step 0 item 6 promised "warn") | a visible warning per source with the count and the first paths; the files kept out of curation only with a recorded reason | `from_decode`: add `lines` from `report.nested_references` (count + a few example paths collected in `list_source`); optionally an S0 note in the run report |
+| F2 | P3 | `src/curation/concepts/discover.py:356` (`attach_references`) | reference folder with an undecodable or animated file | `used` counts every status except `non_image`, so the first k may be broken files | B3 selects only decodable stills; the report says how many are unusable | count `ok` files only in `used` (or defer to B3 and say so) |
+| F3 | P3 | `tests/concepts/test_reference_discovery.py:103-105` | mutant R1: drop `c.description` from `content_digest` | survived (20 passed) | a description-only edit changes the digest | add a description-only edit to `test_b1_finish` |
+| F4 | P3 | `tests/stages/test_reference_listing.py:63-77` | mutants R2 (configured name not folded) and R3 (last matching segment decides) | both survived | `name: Reference` matches `reference/`; `A/reference/reference/x.png` is nested | two asserts: an upper-case configured name; the doubled folder is `NESTED_REFERENCE` |
+| F5 | P3 | `tests/ground_truth/test_gold_references.py:34-42` | read | "a plain gold set keeps its digest" is asserted only as with != without | the pre-change fingerprint bytes of a plain set pinned | pin the fingerprint of a plain fixture |
+| F6 | P3 | `src/curation/concepts/run.py:111-121` | S0 run with `enabled: false`, then S3 alone with `enabled: true` | `A/reference` becomes a concept (the decode stage hash holds no `reference_folder.*`); `run` always reruns S0, so only a split-profile run hits it | S3 refuses a counted folder whose leaf `is_reference` | one check in `prepare_source` |
+
+Also noticed: a concept text file inside a reference folder (`dogs/reference/info.txt`) is dropped by `is_concept_file` without a count (harmless, unreported).
+
+Mutants: R1, R2, R3 all survived (test gaps F3, F4; the code under them is correct).
+
+**Verdict: FAIL** (F1, P2). F2-F6 do not block.
+
+## Fix round 1 (Opus findings F1-F6; PM approved, decisions 273-275)
+
+### Step 0 (fix per finding)
+
+- F1 (P2): `list_source` collects the nested-reference count and the first 3 paths (`NestedSkips`); `PassReport.nested_examples`; `cli/outcome.py::from_decode` prints one warning line per source (count + examples). Class sweep below.
+- F2: `attach_references` keeps in `images` only `status == ok` files; the rest is `unusable` (non-image, corrupt, truncated, animated, too_large) with status; `used` counts decodable stills only.
+- F3/F4/F5: tests (description-only edit; upper-case configured name; doubled `reference/reference`; fingerprint of a plain gold set pinned).
+- F6: S3 `prepare_source` refuses a counted folder with a segment matching the reference name (S0 ran with other `reference_folder`/`keyword_compare` settings): small, implemented.
+- Finish line: F1 printed and tested; F2-F5 tested; F6 refusal tested; 3 reviewer mutants killed; ruff/mypy clean.
+
+### Findings, fixes, tests, mutants
+
+| Finding | Fix | Test | Mutant (all KILLED) |
+|---|---|---|---|
+| F1 P2 nested files vanish | `decode/listing.py` `NestedSkips` (count + first 3 paths), `PassReport.nested_examples`, `cli/outcome.py::from_decode` warning line per source | `test_reference_listing.py::test_nested_shown` (4 nested files: count 4, 3 examples; again on a resumed pass; clean source: no line) | M1 (no lines), M2 (cap 4) |
+| F2 P3 `used` counts broken files | `discover.py::attach_references`: `images` = `status == ok`; `unusable` (path, status) in `ConceptReferences` and the report (`n_unusable`, `unusable`) | `test_reference_discovery.py::test_unusable_refs` (corrupt file `img0.png` sorts first, not used) | M3 (`!= non_image`) |
+| F3 P3 | test only | `test_b1_finish`: description-only edit changes the digest, keywords unchanged | R1 (digest ignores description) |
+| F4 P3 | tests only | `test_reference_listing.py::test_the_name_is_compared...`: configured `Reference`; `A/reference/reference/r.png` and `reference/b/reference/r.png` are nested | R2 (name not folded), R3 (last segment decides) |
+| F5 P3 | test only | `test_gold_references.py::test_the_fingerprint_of_a_set_without_references_is_the_pre_change_value`: fixed bytes, literal `sha256:893c85f9...5dd4` equal to the pre-change rule written out in the test | not mutated (a pin) |
+| F6 P3 split-profile concept | decision: S3 refuses (small): `concepts/run.py::refuse_reference_images` called by `prepare_source`; any path segment of a counted folder that `is_reference` | `test_reference_discovery.py::test_a_reference_folder_the_decode_pass_listed_as_images_is_refused_by_s3` (refused; other name, disabled, deep upper-case segment) | M4 (last segment only) |
+
+Extra mutants: M5 (every index note a problem) KILLED by `test_a_failed_index_sweep_is_shown_and_a_routine_one_is_not`; M6 (S3 unusable warning hidden) KILLED by `test_every_reference_count_and_note_reaches_the_s3_outcome`. 9/9 killed (M2 re-run alone after ruff wrapped its line; script `.tmp/fx/mutants.py`, `mut_m2.py`, scratch copy of `src` 4.8 MB, `-o pythonpath=<scratch>`, origin asserted, scratch deleted).
+
+### Class sweep: every B1 pass-report count or note and where the user sees it
+
+| Count or note | Source | Printed in | Test |
+|---|---|---|---|
+| `nested_references` (+ `nested_examples`) | S0 `PassReport` | `S0/S1 decode` line `<sid>: warning: N file(s) below a subfolder of a reference folder ...` with up to 3 paths | `test_nested_shown` |
+| `index_notes`, `reference_index_notes` | S0 `PassReport` | only a failed sweep (`PassReport.index_problems`), line `<sid>[/reference]: warning: pass index housekeeping failed`; routine `deleted=0 ...` notes are housekeeping, not shown | `test_a_failed_index_sweep_is_shown_and_a_routine_one_is_not` |
+| `indexes`, `reference_indexes` (written flags) | S0 `PassReport` | not printed: a bookkeeping flag with no data consequence (a missing index is refused by S3 with "run the decode pass first", tested in `test_disabled_references_read_nothing...`) | existing |
+| orphan reference folder (parent holds no image) | S3 `Discovery.reference_notes` | `S3 concepts` line `<sid>: reference folder of 'B' ignored ...` (already a note; now tested) | `test_every_reference_count_and_note_reaches_the_s3_outcome` |
+| root references (`reference/` at the source root) | S3 references | counted in the `reference images: N concept(s), U used of V usable` line (the root is a concept when it holds an image; else the orphan note names `<root>`) | same |
+| usable and used per source; unusable (non-image, corrupt, animated, ...) with status counts and 3 paths | S3 run report `references` | `S3 concepts` lines `<sid>: reference images: ...` and `<sid>: warning: N reference file(s) cannot be used (corrupt 4, non_image 1), e.g. ...` | same |
+| `orphan_references` / `root_references` as pass-report fields | do not exist in the code (the brief's names were a guess); the two cases above are S3 notes | n/a | n/a |
+
+### F6 decision
+
+S3 should refuse when the decode index was made with other `reference_folder`/`keyword_compare` settings: yes, the conservative form is small and implemented, not a hash move. It checks the symptom (a counted image folder that the current settings call a reference folder) instead of storing the old settings in the index: a stored settings fingerprint in the decode index would be the broader fix (also catches `name` changes that make no folder clash); listed under Noticed, not done.
+
+### Checks
+
+- Wide run (`test_slot.py`, `-n 2`, `PYTHONPATH=<worktree>/src`, origin asserted): `tests/stages tests/concepts tests/cli tests/ground_truth tests/profile tests/gpu_pass`, importers `tests/decision/test_s8_s5_store.py`, `tests/export/test_s9_adopt.py`, `tests/fit/test_fit_inputs.py`, `tests/vlm/test_s7s_resume.py`, the six configs-sweep fit files: **4356 passed, 18 skipped in 1125 s** (this covers `test_config_key_effect` in `tests/profile` and the digest pins). `test_evidence_hash_scopes` and `test_json_depth` do not exist in this worktree. The run started before `ruff format`; after it, the B1 files + `test_pass.py` + `tests/cli` were rerun: **152 passed, 1 skipped in 19.75 s**.
+- A first run of the new tests failed on two long test names (Windows 259-character path limit, the lesson of the B1 handoff): renamed `test_nested_shown`, `test_unusable_refs`.
+- `ruff check`: "All checks passed!"; `ruff format --check`: only `docs/dependencies-and-environments.md` (not touched, pre-existing); all `.py` files formatted. `python -m mypy`: "Success: no issues found in 542 source files".
+- `not_run`: full suite (worktree rule), GPU tests, `tests/embedding_eval`, `tests/storage`, other `tests/vlm`, `tests/review`, `tests/router`, other fit tests.
+- Configuration audit delta: no new user value; `NESTED_EXAMPLES = 3` and `EXAMPLE_PATHS = 3` are display-only caps (`protocol-bound`, counts stay exact); `OK = "ok"` is `protocol-bound` (`files.status`); `SWEEP_FAILED` is `protocol-bound` (note prefix); the F6 refusal reads the existing `reference_folder.*` and `keyword_compare.*` keys (their override and refusal tests are unchanged).
+- Handoff delta: **Current status:** fix round 1 built and checked, not committed; waits for the re-review (delta only: F1-F6). **What was already done:** F1-F6 fixed, 9 mutants killed, docs S0/S3/implementation notes (10). **What the next agent must do:** re-review the delta; then B2 as in the handoff above. **What must not be repeated:** shell `python -` heredocs (hook blocks them: use a script under `.tmp/`); long test names; a mutant whose pattern ruff has re-wrapped (M2 needed a second run).
+
+### Noticed, not done
+
+- A concept text file inside a reference folder (`dogs/reference/info.txt`) is dropped by `is_concept_file` without a count (harmless, reported by the reviewer).
+- Broader F6 fix: store a settings fingerprint (`reference_folder.*`, `keyword_compare.*`) in the decode pass index and compare it in S3 (needs an index schema change).
+- `ruff format --check` reports `docs/dependencies-and-environments.md` (untouched by this round, pre-existing).
+
+## Re-review (Opus)
+
+### Step 0 (read-only reviewer, delta `git diff 0d36043 HEAD`, commit `21bf75a`)
+
+- Unknowns: whether F1 lines also appear on a resumed pass and reach every decode route; whether the F6 refusal can fire on a valid folder-mode root; whether `n_non_images` has a reader left. Questions: none. Plan: read the src delta and its callers, run the changed test files + `tests/cli`, an F6 probe, the 3 earlier mutants and 2 new ones on a scratch copy. Finish: findings index + verdict below.
+
+### Checks
+
+- Commands (`test_slot.py`, `PYTHONPATH=<worktree>/src`, origin asserted, basetemp `.tmp/rv2/bt/*`): `tests/concepts/test_reference_discovery.py tests/stages/test_reference_listing.py tests/ground_truth/test_gold_references.py tests/cli`, `-n 2`: **114 passed in 13.01 s**. Two runs with a longer basetemp failed `test_names_change` / `test_unusable_refs` with the storage layer's own clear refusal `StorageKeyError: the path for key 'shards/.../decode_index/...' is 261 characters, over the Windows limit of 259` (environment: this worktree's depth + the basetemp; not a code defect, the passing run used a 2-character shorter basetemp).
+- F1: `list_source` runs on every pass (resumed shards are planned then skipped, `run.py:193-206`), so the count and the first 3 paths are set on a resumed pass too; `from_decode` is the only route (`cli/compose.py:305`). The line gives count, 3 examples and the remedy. Test `test_nested_shown` covers first and resumed pass and the clean case. Fixed as asked.
+- F2: `images` = `status == ok`, `unusable` with status, reported and printed with status counts and 3 paths (`outcome.py:100-119`). Fixed.
+- F3/F4/F5: R1, R2, R3 now KILLED (below); fingerprint pin present. Fixed.
+- F6: S0 (`decode/settings.py:136-137`) and S3 build `ReferenceFolder` from the same `input.folder_mode.reference_folder` and `keyword_compare` keys; `files.folder` is the source-root-relative parent (`decode/tables.py:106`), so the data root's own path never enters the check; `is_reference` is False when disabled (`ground_truth/config.py:459-461`); S3 takes folder-mode sources only (`concepts/settings.py:158`). Under one set of settings S0 puts any path with a matching folder segment into reference or nested, so no image folder can clash. Probe `.tmp/rv2/probe_f6.py` (all trees of depth 0-3 over 7 segments incl. `Reference`, `REFERENCE`, `reference_x`, `référence`; 2 names, enabled/disabled, case fold on/off, 3 normalizations, folder and free-style): **no false refusal over 4576 image folders**; the clash message ends "run the decode pass again with these settings". Fixed, safe.
+- Renamed key: `n_non_images` / `non_images` occur nowhere in `src`, `tests`, `contracts`, `docs` except the historical sentence in `docs/implementation-notes.md` (10) that records the rename. No stale reader.
+- Mutants (`.tmp/rv2/mutants.py`, scratch copy of `src` 4.8 MB = 0.005 GB per mutant, origin asserted, deleted after each): R1 KILLED, R2 KILLED, R3 KILLED; new A (`from_decode` drops the examples) KILLED; new B (the `refuse_reference_images` call deleted from `prepare_source`) **SURVIVED** (114 passed): see G1.
+
+### Findings index
+
+| ID | Sev | File:line | Reproduction | Observed | Expected | Minimal fix |
+|---|---|---|---|---|---|---|
+| G1 | P3 | `tests/concepts/test_reference_discovery.py:155-168`; `src/curation/concepts/run.py:120` | mutant B: delete `refuse_reference_images(settings, source.id, counts)` from `prepare_source` | survived: the test calls the helper directly; nothing checks that S3 calls it | a split-profile run (S0 with `enabled: false`, then S3 with `enabled: true`) is refused through `prepare_source` | one test: decode inline with references disabled, then `prepare_source` (or the S3 run) with them enabled raises `ConceptsInputError` "run the decode pass again" |
+| G2 | P3 | test fixtures under `<worktree>/.tmp/...` | basetemp 2 characters longer than `.tmp/rv2/bt/b3` with `-n 2` | `StorageKeyError` 260-261 characters in `test_names_change`, `test_unusable_refs` | (environment) | none in code; worktree test runs need a short basetemp (lesson already in the B1 handoff) |
+
+Noticed, not done: none beyond the fix round's own list.
+
+**Verdict: PASS** (F1-F6 fixed; G1, G2 are P3 and do not block).
