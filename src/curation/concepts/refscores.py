@@ -15,8 +15,10 @@ shard found by listing, so a source that lost its references never reads an old 
   and the text score, z and rank recomputed exactly. Null means "no reference", never 0.
 
 Exactness and order: every stored reference value is a row sum of float64 products (`pair_cosines`), which does not
-depend on how rows are blocked; the search ranks float64 products rounded to float32 with ties by the reference row (as
-`concepts/tree/neighbors.py`), and only proposes candidates, which are rescored by `pair_cosines`. A reference row is its
+depend on how rows are blocked; the search only proposes candidates: every row within `tie_band` of the k-th blocked
+score (exact) or of FAISS's k-th (asking for more rows while the band stays open), which `nearest` rescores by
+`pair_cosines`, rounds to float32 and cuts at k with ties by the reference row (as `concepts/tree/neighbors.py`), so the
+hits never depend on the block size or the engine's arithmetic. A reference row is its
 place in (concept ordinal, selection rank) order, so a tie goes to the lower concept ordinal.
 
 Own content: an image that is itself a reference (allowed since B1) is never its own evidence; its content is left out
@@ -31,7 +33,7 @@ from typing import Any
 import numpy as np
 
 from .errors import ConceptsConfigError
-from .references import EPS
+from .references import EPS, tie_band
 from .settings import ReferenceAnnSettings
 from .tables import FOUND_ANN, FOUND_OWN, FOUND_TEXT
 
@@ -155,11 +157,14 @@ def median_mad(values: Sequence[float]) -> tuple[float, float] | None:
     return med, float(np.median(np.abs(arr - med)))
 
 
-def leave_one_out_scales(refs: ReferenceSet, top_m: int) -> dict[int, tuple[tuple[float, float] | None, ...]]:
-    """Per concept: (median, MAD) of `ref_max` and of `ref_topm` of each selected reference against the concept's other
-    selected references (each without its own content); None below 2 measured references."""
+def leave_one_out_scales(
+    refs: ReferenceSet, top_m: int, ordinals: Sequence[int] | None = None
+) -> dict[int, tuple[tuple[float, float] | None, ...]]:
+    """Per concept (`ordinals`, else every concept with references): (median, MAD) of `ref_max` and of `ref_topm` of
+    each selected reference against the concept's other selected references (each without its own content); None below
+    2 measured references. Each concept depends only on its own rows, so a block of concepts gives the same values."""
     out: dict[int, tuple[tuple[float, float] | None, ...]] = {}
-    for o in refs.centroid_ordinals():
+    for o in refs.centroid_ordinals() if ordinals is None else ordinals:
         maxes: list[float] = []
         topms: list[float] = []
         for r in refs.rows_of[o].tolist():
@@ -189,6 +194,24 @@ def _import_faiss() -> Any:
             "comparing all pairs"
         ) from exc
     return faiss
+
+
+def within_band(scores: np.ndarray, rows: np.ndarray, k: int, band: float) -> tuple[np.ndarray, np.ndarray]:
+    """The rows whose score is at least the k-th largest minus `band` (all of them when there are at most k)."""
+    if len(scores) <= k:
+        return scores, rows
+    kth = float(np.partition(scores, len(scores) - k)[len(scores) - k])
+    keep = scores >= kth - band
+    return scores[keep], rows[keep]
+
+
+def band_open(kept: np.ndarray, returned: np.ndarray, k: int, band: float) -> bool:
+    """True when a full result could hide a row that belongs in the answer: fewer than k rows remain after dropping the
+    image's own content, or the lowest returned score is still inside the band of the k-th remaining one."""
+    if len(kept) < k:
+        return True
+    kth = float(np.partition(kept, len(kept) - k)[len(kept) - k])
+    return float(returned.min()) >= kth - band
 
 
 class ReferenceSearch:
@@ -227,28 +250,28 @@ class ReferenceSearch:
         return self.refs.rows_of_content.get(content_id, np.zeros(0, np.int64))
 
     def _exact(self, xs: np.ndarray, content_ids: Sequence[str], block: int) -> list[np.ndarray]:
+        """Every row whose blocked score is within `tie_band` of the k-th (never only the first k: a blocked product
+        may differ from the exact one in its last bits, which would decide a tie by block position)."""
         units = self.refs.units
         size = len(self.refs)
         k = min(self.k, size)
+        band = tie_band(units.shape[1])
         out: list[np.ndarray] = []
         for q0 in range(0, len(xs), block):
             q1 = min(q0 + block, len(xs))
-            best_s = np.zeros((q1 - q0, 0), F32)
-            best_i = np.zeros((q1 - q0, 0), np.int64)
+            kept_s = [np.zeros(0, F32) for _ in range(q1 - q0)]
+            kept_i = [np.zeros(0, np.int64) for _ in range(q1 - q0)]
             for r0 in range(0, size, block):
                 r1 = min(r0 + block, size)
                 s = (xs[q0:q1] @ units[r0:r1].T).astype(F32)
+                ids = np.arange(r0, r1, dtype=np.int64)
                 for i in range(q1 - q0):
                     own = self._own_rows(content_ids[q0 + i])
-                    own = own[(own >= r0) & (own < r1)]
-                    s[i, own - r0] = -np.inf
-                ids = np.broadcast_to(np.arange(r0, r1, dtype=np.int64), s.shape)
-                cat_s = np.concatenate([best_s, s], axis=1)
-                cat_i = np.concatenate([best_i, ids], axis=1)
-                order = np.lexsort((cat_i, -cat_s), axis=-1)[:, :k]
-                best_s = np.take_along_axis(cat_s, order, axis=1)
-                best_i = np.take_along_axis(cat_i, order, axis=1)
-            out += [best_i[i][np.isfinite(best_s[i])] for i in range(q1 - q0)]
+                    keep = ~np.isin(ids, own) if own.size else np.ones(len(ids), dtype=bool)
+                    cat_s = np.concatenate([kept_s[i], s[i][keep]])
+                    cat_i = np.concatenate([kept_i[i], ids[keep]])
+                    kept_s[i], kept_i[i] = within_band(cat_s, cat_i, k, band)
+            out += kept_i
         return out
 
     def _build(self) -> Any:
@@ -281,15 +304,28 @@ class ReferenceSearch:
             self._index = self._build()
         size = len(self.refs)
         copies = max((len(v) for v in self.refs.rows_of_content.values()), default=0)
-        ask = min(self.k + copies, size)  # room for the image's own content, which is dropped
+        first = min(self.k + copies, size)  # room for the image's own content, which is dropped
+        band = tie_band(self.refs.units.shape[1])
         out: list[np.ndarray] = []
         for q0 in range(0, len(xs), block):
             q1 = min(q0 + block, len(xs))
-            _, found = self._index.search(np.ascontiguousarray(xs[q0:q1], dtype=F32), ask)
+            dist, found = self._index.search(np.ascontiguousarray(xs[q0:q1], dtype=F32), first)
             for i in range(q1 - q0):
-                rows = np.unique(found[i][found[i] >= 0].astype(np.int64))
+                q, ask = xs[q0 + i : q0 + i + 1], first
+                d, f = dist[i], found[i]
                 own = self._own_rows(content_ids[q0 + i])
-                out.append(rows[~np.isin(rows, own)] if own.size else rows)
+                while True:
+                    valid = f >= 0
+                    rows, scores = f[valid].astype(np.int64), d[valid].astype(F32)
+                    keep = ~np.isin(rows, own) if own.size else np.ones(len(rows), dtype=bool)
+                    # more rows can only change the answer when the result is full and its last score is still
+                    # inside the band of the k-th (a tie that may go on past `ask`): ask again for twice as many
+                    if ask >= size or valid.sum() < ask or not band_open(scores[keep], scores, self.k, band):
+                        break
+                    ask = min(2 * ask, size)
+                    dd, ff = self._index.search(np.ascontiguousarray(q, dtype=F32), ask)
+                    d, f = dd[0], ff[0]
+                out.append(np.unique(rows[keep]))
         return out
 
 

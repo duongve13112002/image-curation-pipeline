@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -45,11 +46,20 @@ from .discover import (
     match_info,
 )
 from .errors import ConceptsInputError
+from .kernels import NumpyBackend
 
 NON_IMAGE = (
     "non_image"  # protocol-bound: `files.status` of a file no decoder identified (contracts/README.md)
 )
 EPS = 1e-12  # safety-bound: a centroid shorter than this has no direction (all its vectors cancel)
+
+
+def tie_band(dim: int) -> float:
+    """safety-bound: twice the worst-case error of a float32 dot product of two unit vectors of `dim` terms against
+    the rescored float32 value ((dim + 3) u with u = eps / 2: Higham's gamma_dim, the float32 casts of both vectors and
+    the rounding of the rescored value), rounded up to (dim + 4) eps. Any row whose rescored score ties or beats the
+    k-th lies inside this band of the k-th blocked score, whatever the block size, engine or device."""
+    return (dim + 4) * float(np.finfo(np.float32).eps)
 
 
 # ---- the plan shared by S2 and S3 ---------------------------------------------------------------------------------
@@ -174,6 +184,114 @@ def _robust_z(values: Sequence[float], mad_scale: float) -> tuple[float, float] 
     return med, mad_scale * mad
 
 
+def unit_map(vectors: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """content id -> float64 unit vector; a vector shorter than EPS has no direction and is left out."""
+    unit: dict[str, np.ndarray] = {}
+    for cid, v in vectors.items():
+        u = np.asarray(v, dtype=np.float64)
+        norm = float(np.linalg.norm(u))
+        if norm > EPS:
+            unit[cid] = u / norm
+    return unit
+
+
+@dataclass(frozen=True)
+class CentroidSet:
+    """The centroids of the selected references and who holds which content: all a `reference_nearest` task needs
+    besides its own rows (B4 fix round 1b). `members`: content id -> {concept ordinal: selected copies}."""
+
+    ords: tuple[int, ...]
+    sums: np.ndarray  # (C, d) float64 sums of the selected unit vectors
+    counts: tuple[int, ...]
+    members: Mapping[str, Mapping[int, int]]
+
+    @property
+    def pos(self) -> dict[int, int]:
+        return {o: p for p, o in enumerate(self.ords)}
+
+    def units(self) -> np.ndarray:
+        norms = np.linalg.norm(self.sums, axis=1) if self.ords else np.zeros(0)
+        return self.sums / np.where(norms > EPS, norms, 1.0)[:, None] if self.ords else self.sums
+
+    def leave_out(self, cid: str, ordinal: int, v: np.ndarray) -> float | None:
+        """Cosine of `v` to the centroid of `ordinal` without content `cid` (None: nothing left or no direction)."""
+        p = self.pos.get(ordinal)
+        if p is None:
+            return None
+        k = self.members.get(cid, {}).get(ordinal, 0)
+        if self.counts[p] - k <= 0:
+            return None
+        rest = self.sums[p] - k * v
+        n = float(np.linalg.norm(rest))
+        return None if n <= EPS else float(v @ rest / n)
+
+
+def nearest_others(
+    cset: CentroidSet,
+    rows: Sequence[tuple[int, str]],
+    unit: Mapping[str, np.ndarray],
+    backend: Any,
+    prepared: Any,
+) -> dict[tuple[int, str], tuple[int, float] | None]:
+    """(concept ordinal, content id) -> (nearest other centroid, its cosine) or None. The backend (the worker's device)
+    computes every row against every centroid; only the centroids within `tie_band` of the row's best are rescored on
+    the host as per-pair float64 row sums, and a centroid that holds the content is measured without it (exact), so the
+    answer never depends on the device, the worker count or how rows are grouped. Ties go to the lowest ordinal."""
+    out: dict[tuple[int, str], tuple[int, float] | None] = {}
+    if not rows:
+        return out
+    cids = sorted({c for _, c in rows})
+    at = {c: j for j, c in enumerate(cids)}
+    if not cset.ords:
+        return {r: None for r in rows}
+    mat = np.stack([unit[c] for c in cids])
+    products = backend.unit_cosines(mat, prepared)  # (n, C) float32: candidates only
+    units, pos = cset.units(), cset.pos
+    band = tie_band(mat.shape[1])
+    for o, cid in rows:
+        v = unit[cid]
+        line = products[at[cid]].astype(np.float64)
+        held = [pos[m] for m in cset.members.get(cid, {}) if m in pos]
+        line[held] = -np.inf  # measured exactly below, without this content
+        if o in pos:
+            line[pos[o]] = -np.inf
+        scored: dict[int, float] = {}
+        if np.isfinite(line).any():
+            cands = np.flatnonzero(line >= float(line.max()) - band)
+            exact = (units[cands] * v).sum(axis=1)
+            scored.update(zip(cands.tolist(), exact.tolist(), strict=True))
+        for m in cset.members.get(cid, {}):
+            if m != o and m in pos:
+                adjusted = cset.leave_out(cid, m, v)
+                if adjusted is not None:
+                    scored[pos[m]] = adjusted
+        if not scored:
+            out[(o, cid)] = None
+            continue
+        p = min(scored, key=lambda q: (-scored[q], q))  # the largest; a tie goes to the lowest ordinal
+        out[(o, cid)] = (cset.ords[p], float(scored[p]))
+    return out
+
+
+@dataclass(frozen=True)
+class Selection:
+    """The parent's part of `concept_references` (greedy selection is sequential per concept)."""
+
+    unit: dict[str, np.ndarray]
+    rank_of: dict[tuple[int, int], int]  # (concept ordinal, natural index) -> selection rank
+    centroids: CentroidSet
+    missing: int  # references S2 was asked for that have no vector (unreadable thumbnail)
+
+    def rows(self, plan: Sequence[tuple[int, ConceptReferences]]) -> list[tuple[int, str]]:
+        """Every embedded reference row (concept ordinal, content id), deduplicated, in plan order."""
+        seen: dict[tuple[int, str], None] = {}
+        for o, refs in plan:
+            for f in refs.images:
+                if f.content_id in self.unit:
+                    seen.setdefault((o, str(f.content_id)), None)
+        return list(seen)
+
+
 def compute_references(
     plan: Sequence[tuple[int, ConceptReferences]],
     vectors: Mapping[str, np.ndarray],
@@ -182,15 +300,24 @@ def compute_references(
     mad_scale: float,
     outlier_z: float | None,
     dim: int,
+    nearest: Mapping[tuple[int, str], tuple[int, float] | None] | None = None,
 ) -> ReferenceResult:
     """Select and measure the references of one source. `plan`: (concept ordinal, references) in ordinal order;
-    `vectors`: content id -> S2 main embedding (any norm). Pure: the same inputs give the same rows."""
-    unit: dict[str, np.ndarray] = {}
-    for cid, v in vectors.items():
-        u = np.asarray(v, dtype=np.float64)
-        norm = float(np.linalg.norm(u))
-        if norm > EPS:
-            unit[cid] = u / norm
+    `vectors`: content id -> S2 main embedding (any norm); `nearest`: the committed `reference_nearest` answers (the
+    stage), else computed here on the host (pure use and tests). Pure: the same inputs give the same rows."""
+    sel = select_references(plan, vectors, order=order, dim=dim)
+    if nearest is None:
+        host = NumpyBackend()
+        cset = sel.centroids
+        nearest = nearest_others(cset, sel.rows(plan), sel.unit, host, host.prepare_units(cset.units()))
+    return assemble_references(plan, sel, nearest, mad_scale=mad_scale, outlier_z=outlier_z)
+
+
+def select_references(
+    plan: Sequence[tuple[int, ConceptReferences]], vectors: Mapping[str, np.ndarray], *, order: str, dim: int
+) -> Selection:
+    """`natural` or `diverse` selection per concept and the centroids (parent: sequential per concept)."""
+    unit = unit_map(vectors)
     rank_of: dict[tuple[int, int], int] = {}  # (concept ordinal, natural index) -> selection rank
     sums: dict[int, np.ndarray] = {}
     count: dict[int, int] = {}
@@ -223,45 +350,31 @@ def compute_references(
             members[str(images[i].content_id)][ordinal] += 1
     cent_ords = tuple(sorted(sums))
     cent_sums = np.stack([sums[o] for o in cent_ords]) if cent_ords else np.zeros((0, dim))
-    cent_pos = {o: p for p, o in enumerate(cent_ords)}
-    norms = np.linalg.norm(cent_sums, axis=1) if cent_ords else np.zeros(0)
-    cent_units = cent_sums / np.where(norms > EPS, norms, 1.0)[:, None] if cent_ords else cent_sums
+    cset = CentroidSet(
+        cent_ords, cent_sums, tuple(count[o] for o in cent_ords), {c: dict(m) for c, m in members.items()}
+    )
+    return Selection(unit, rank_of, cset, missing)
 
-    # every embedded row: (ordinal, natural index, content id); scored against all centroids in blocks of rows
-    todo = [
-        (o, i, str(f.content_id))
-        for o, refs in plan
-        for i, f in enumerate(refs.images)
-        if f.content_id in unit
-    ]
+
+def assemble_references(
+    plan: Sequence[tuple[int, ConceptReferences]],
+    sel: Selection,
+    nearest: Mapping[tuple[int, str], tuple[int, float] | None],
+    *,
+    mad_scale: float,
+    outlier_z: float | None,
+) -> ReferenceResult:
+    """The rows of `concept_references` from the selection and the nearest other centroids (parent, O(d) per row)."""
+    unit, rank_of, cset = sel.unit, sel.rank_of, sel.centroids
+    counts = dict(zip(cset.ords, cset.counts, strict=True))
     own: dict[tuple[int, int], float | None] = {}
-    nearest: dict[tuple[int, int], tuple[int, float] | None] = {}
-
-    def leave_out(cid: str, ordinal: int, v: np.ndarray) -> float | None:
-        """Cosine of `v` to the centroid of `ordinal` without content `cid` (None: nothing left or no direction)."""
-        k = members[cid].get(ordinal, 0)
-        if count.get(ordinal, 0) - k <= 0:
-            return None
-        rest = sums[ordinal] - k * v
-        n = float(np.linalg.norm(rest))
-        return None if n <= EPS else float(v @ rest / n)
-
-    # one matrix-vector product per reference (never a blocked matrix product): a value never depends on how rows are
-    # grouped, so the shard is the same for any `concepts.run.score_block` (a resource bound outside the stage hash)
-    for o, i, cid in todo:
-        v = unit[cid]
-        line = cent_units @ v if cent_ords else np.zeros(0)
-        for member in members[cid]:  # the centroids that hold this content: exact, without it
-            adjusted = leave_out(cid, member, v)
-            line[cent_pos[member]] = -np.inf if adjusted is None else adjusted
-        own[(o, i)] = leave_out(cid, o, v) if count.get(o, 0) >= 2 else None
-        if o in cent_pos:
-            line[cent_pos[o]] = -np.inf
-        if line.size and np.isfinite(line).any():
-            p = int(np.argmax(line))  # first maximum: the lowest ordinal wins a tie
-            nearest[(o, i)] = (cent_ords[p], float(line[p]))
-        else:
-            nearest[(o, i)] = None
+    near_of: dict[tuple[int, int], tuple[int, float] | None] = {}
+    for o, refs in plan:
+        for i, f in enumerate(refs.images):
+            cid = str(f.content_id)
+            if cid in unit:
+                own[(o, i)] = cset.leave_out(cid, o, unit[cid]) if counts.get(o, 0) >= 2 else None
+                near_of[(o, i)] = nearest[(o, cid)]
     rows: list[ReferenceRow] = []
     for o, refs in plan:
         sel_values = [
@@ -271,7 +384,7 @@ def compute_references(
         for i, f in enumerate(refs.images):
             loo = own.get((o, i))
             z = None if loo is None or scale is None else (loo - scale[0]) / scale[1]
-            near = nearest.get((o, i))
+            near = near_of.get((o, i))
             rows.append(
                 ReferenceRow(
                     o,
@@ -288,4 +401,4 @@ def compute_references(
                     None if z is None or outlier_z is None else z < -outlier_z,
                 )
             )
-    return ReferenceResult(tuple(rows), cent_ords, tuple(count[o] for o in cent_ords), cent_sums, missing)
+    return ReferenceResult(tuple(rows), cset.ords, cset.counts, cset.sums, sel.missing)

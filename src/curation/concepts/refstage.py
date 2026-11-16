@@ -1,10 +1,11 @@
-"""The two reference-evidence stages of S3 (T-REFINFO B4): `reference_stats` (the parent, CPU, one shard per source)
-and `reference_scores` (the workers, one shard per S2 image shard). The arithmetic is in `refscores.py`; this module finds
-the committed inputs, checks each against the stage hash and input digest the current plan names, and commits."""
+"""The two reference-evidence stages of S3 (T-REFINFO B4): `reference_stats` (the workers, one shard per block of
+reference concepts, on the configured compute like `concept_stats`) and `reference_scores` (the workers, one shard per S2
+image shard). The arithmetic is in `refscores.py`; this module finds the committed inputs, checks each against the stage
+hash and input digest the current plan names, and commits."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,7 +18,7 @@ from .compute import TaskResult, _own_columns, commit_shard, fill_slab, own_ordi
 from .errors import ConceptsStale
 from .inputs import ShardRef, committed, read_embeddings, read_listed_table
 from .kernels import Backend, exact_median_mad, z_scores
-from .plan import SourceContext, digest_of
+from .plan import RefStatsBlock, SourceContext, digest_of, ref_stats_shard_id
 from .refscores import (
     ConceptScale,
     ReferenceSearch,
@@ -49,13 +50,13 @@ class ReferenceContext:
     """What a `reference_scores` task needs to find the source's committed reference inputs (sent with every task)."""
 
     references: tuple[str, str]  # (shard id, input digest) of `concept_references`
-    stats: tuple[str, str]  # of `reference_stats`
+    stats: tuple[tuple[str, str], ...]  # of every `reference_stats` block, in block order
     engine: str  # `ReferenceAnnSettings.engine_name` for the source's selected reference count
 
 
-def ref_stats_digest(references_attempt: str, s2: str, n_images: int) -> str:
-    """`reference_stats` reads the selected references and every image embedding of the source."""
-    return digest_of("reference-stats", references_attempt, s2, str(n_images))
+def ref_stats_digest(references_attempt: str, s2: str, n_images: int, lo: int, hi: int) -> str:
+    """A `reference_stats` block reads the selected references and every image embedding of the source."""
+    return digest_of("reference-stats", references_attempt, s2, str(n_images), str(lo), str(hi))
 
 
 def ref_scores_digest(
@@ -64,11 +65,11 @@ def ref_scores_digest(
     stats_attempts: Sequence[str],
     score_attempt: str,
     references_attempt: str,
-    ref_stats_attempt: str,
+    ref_stats_attempts: Sequence[str],
     engine: str,
 ) -> str:
     """One `reference_scores` shard reads its S2 shard, the concepts and their statistics, the `concept_scores` shard of
-    the same S2 shard (the text top-K), the selected references, their statistics, and the search engine in use."""
+    the same S2 shard (the text top-K), the selected references, every block of their statistics, and the engine."""
     return digest_of(
         "reference-scores",
         ref.job.input_digest,
@@ -78,7 +79,8 @@ def ref_scores_digest(
         *stats_attempts,
         score_attempt,
         references_attempt,
-        ref_stats_attempt,
+        str(len(ref_stats_attempts)),
+        *ref_stats_attempts,
         engine,
     )
 
@@ -95,8 +97,8 @@ def load_reference_set(store: Storage, state: ShardState, dim: int) -> Reference
     )
 
 
-def load_scales(store: Storage, state: ShardState) -> dict[int, ConceptScale]:
-    rows = read_listed_table(store, state, FILE_REF_STATS).to_pylist()
+def load_scales(store: Storage, states: Sequence[ShardState]) -> dict[int, ConceptScale]:
+    rows = [r for s in states for r in read_listed_table(store, s, FILE_REF_STATS).to_pylist()]
     return {
         int(r["concept_ordinal"]): ConceptScale(
             int(r["n_references"]),
@@ -111,39 +113,58 @@ def load_scales(store: Storage, state: ShardState) -> dict[int, ConceptScale]:
     }
 
 
-# ---- reference_stats (parent) ---------------------------------------------------------------------------------
-def write_reference_stats(
+# ---- reference_stats (workers, one task per block of reference concepts) ---------------------------------------
+def ref_stats_blocks(
+    source_id: str, n_ref_concepts: int, width: int, references_attempt: str, s2: str, n_images: int
+) -> tuple[RefStatsBlock, ...]:
+    """Cut the reference concepts (ascending ordinal) into blocks of at most `width` (the `concept_stats` column budget,
+    `block_width`); each digest binds the block to the references attempt, the image S2 shards and the image count."""
+    out: list[RefStatsBlock] = []
+    for lo in range(0, n_ref_concepts, width):
+        hi = min(lo + width, n_ref_concepts)
+        digest = ref_stats_digest(references_attempt, s2, n_images, lo, hi)
+        out.append(RefStatsBlock(lo, hi, ref_stats_shard_id(source_id, lo, hi), digest))
+    return tuple(out)
+
+
+def run_ref_stats_task(
     store: Storage,
     settings: ConceptsSettings,
-    refs_images: Sequence[ShardRef],
-    n_images: int,
-    width: int,
+    ctx: SourceContext,
+    block: RefStatsBlock,
     refs: ReferenceSet,
-    stage_hash: str,
-    shard: str,
-    digest: str,
-) -> None:
-    """Exact median/MAD of the centroid cosine over all `n_images` images, `width` centroid columns per slab (the
-    `concept_stats` budget), and the leave-one-out scales of `ref_max` / `ref_topm`; one committed shard."""
+    backend: Backend,
+) -> TaskResult:
+    """Exact median/MAD of the centroid cosine over all images for the block's reference concepts (on the worker's
+    backend and device, as `concept_stats`), and their leave-one-out scales of `ref_max` / `ref_topm`; one shard."""
+    result = TaskResult(block.shard_id, "reference_stats")
+    stage_hash = ctx.hashes.ref_stats
+    if store.resume_check(STAGE_REF_STATS, block.shard_id, stage_hash, block.input_digest).done:
+        result.skipped = True
+        return result
     dim = int(settings.main.output_dim or 0)
-    ordinals = refs.centroid_ordinals()
+    all_ordinals = refs.centroid_ordinals()
+    if block.hi > len(all_ordinals):
+        raise ConceptsStale("the selected references changed since the reference statistics were planned")
+    ordinals = all_ordinals[block.lo : block.hi]
     cents, ok = refs.centroid_units(ordinals)
     med = np.full(len(ordinals), np.nan)
     mad = np.full(len(ordinals), np.nan)
     live = np.flatnonzero(ok)  # a centroid whose vectors cancel has no direction: no column, null statistics
+    if live.size:
+        prepared = backend.prepare_units(cents[live])
 
-    def column_scores(block: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
-        # float64 products rounded to float32: the rounding hides the last-bit differences of another image block
-        # size (implementation notes, T-REFINFO B4 (2))
-        return lambda x: (unit64(x) @ block.T).astype(np.float32)
+        def column_scores(x: np.ndarray) -> np.ndarray:
+            # float64 products rounded to float32: the rounding hides the last-bit differences of another image block
+            # size or device (implementation notes, T-REFINFO B4 (2))
+            return backend.unit_cosines(unit64(x), prepared)
 
-    step = settings.run.score_block
-    for lo in range(0, len(live), width):
-        cols = live[lo : lo + width]
-        slab = fill_slab(store, refs_images, dim, step, n_images, len(cols), column_scores(cents[cols]))
-        med[cols], mad[cols] = exact_median_mad(slab)
-    loo = leave_one_out_scales(refs, settings.references.top_m)
+        step = settings.run.score_block
+        slab = fill_slab(store, ctx.refs, dim, step, ctx.n_images, len(live), column_scores)
+        med[live], mad[live] = exact_median_mad(slab)
+    loo = leave_one_out_scales(refs, settings.references.top_m, ordinals)
     n = len(ordinals)
+    n_images = ctx.n_images
 
     def part(i: int, which: int) -> float | None:
         mm = loo[ordinals[i]][which // 2]
@@ -165,7 +186,11 @@ def write_reference_stats(
         },
         schema=REF_STATS_SCHEMA,
     )
-    commit_shard(store, STAGE_REF_STATS, shard, stage_hash, digest, {FILE_REF_STATS: table})
+    result.attempt_id, result.sweep_note = commit_shard(
+        store, STAGE_REF_STATS, block.shard_id, stage_hash, block.input_digest, {FILE_REF_STATS: table}
+    )
+    result.statuses["concepts"] = n
+    return result
 
 
 # ---- reference_scores (workers) ---------------------------------------------------------------------------------
@@ -184,12 +209,20 @@ def load_reference_inputs(
     dim = int(settings.main.output_dim or 0)
     (r_shard, r_digest), h = rctx.references, ctx.hashes
     r_state = committed(store, STAGE_REFERENCES, r_shard, h.references, r_digest)
-    s_state = committed(store, STAGE_REF_STATS, rctx.stats[0], ctx.hashes.ref_stats, rctx.stats[1])
+    s_states = [committed(store, STAGE_REF_STATS, s, ctx.hashes.ref_stats, d) for s, d in rctx.stats]
     refs = load_reference_set(store, r_state, dim)
     search = ReferenceSearch(refs, settings.references.ann)
     if search.ann.engine_name(len(refs)) != rctx.engine:
         raise ConceptsStale("the selected references changed since the reference scores were planned")
-    return ReferenceInputs(refs, load_scales(store, s_state), search)
+    return ReferenceInputs(refs, load_scales(store, s_states), search)
+
+
+def load_references_of(
+    store: Storage, settings: ConceptsSettings, ctx: SourceContext, references: tuple[str, str]
+) -> ReferenceSet:
+    """The selected references of the committed `concept_references` shard (shard id, digest) the plan names."""
+    state = committed(store, STAGE_REFERENCES, references[0], ctx.hashes.references, references[1])
+    return load_reference_set(store, state, int(settings.main.output_dim or 0))
 
 
 def text_topk(

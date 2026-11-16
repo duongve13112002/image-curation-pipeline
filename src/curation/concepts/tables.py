@@ -34,7 +34,16 @@ STAGE_REFERENCES = "concept_references"  # T-REFINFO B3: one shard per source wi
 FILE_REFERENCES = "references.parquet"
 FILE_REFERENCE_VECTORS = "vectors.parquet"
 FILE_REFERENCE_CENTROIDS = "centroids.parquet"
-STAGE_REF_STATS = "reference_stats"  # T-REFINFO B4: one shard per source with references
+# artifact-bound: the file layout of a `concept_references` shard, in its stage hash only (`references_view`), so a shard
+# of an older layout (B3: long file names) reruns by itself; bump it when that layout changes. A shared `CODE_VERSION`
+# bump would rerun every S3 stage for a change only this stage and its B4 readers see.
+REFERENCES_LAYOUT = "concept_references.v2"
+# B4 fix round 1b: the inputs shard, then one shard per S2 reference shard
+STAGE_REF_NEAREST = "reference_nearest"
+FILE_NEAR_CENTS = "cents.parquet"  # inputs: the centroid sums of the selected references
+FILE_NEAR_ROWS = "rows.parquet"  # inputs: every embedded reference row with its selected copies
+FILE_NEAR = "near.parquet"  # one task: the nearest other centroid of each row of its S2 shard
+STAGE_REF_STATS = "reference_stats"  # T-REFINFO B4: one shard per block of reference concepts of a source
 STAGE_REF_SCORES = "reference_scores"  # T-REFINFO B4: one shard per S2 image shard of such a source
 FILE_REF_STATS = "ref_stats.parquet"
 FILE_REF_SCORES = "ref_scores.parquet"

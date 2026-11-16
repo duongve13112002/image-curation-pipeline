@@ -112,7 +112,8 @@ def test_nat(
         rules = project.settings(**K3).rules
         run_pass(project.store, project.gpu, plan, factory=factory_for(plan), reference_rules=rules)
         again = _s3(project, **K3).sources["main"]
-        assert again.ran == [STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES]  # B4 reads the references
+        # B4 reads the references; `reference_nearest` (fix round 1b) runs inside `concept_references`
+        assert again.ran == ["reference_nearest", STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES]
         assert set(again.done_before) == {STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, STAGE_HEALTH}
         assert [r["natural_rank"] for r in _rows_of(project) if r["concept_ordinal"] == 0] == [
             1,

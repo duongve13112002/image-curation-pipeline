@@ -6,6 +6,7 @@ references. Test names stay short: the store keys must stay under the Windows pa
 from __future__ import annotations
 
 import importlib.util
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -16,15 +17,21 @@ from hypothesis import strategies as st
 from test_refsel import _no_reference_in_image_tables
 
 from c_helpers import ThreadLauncher, build_project, factory_for, idle_probe, s3_values, tinted_jpeg
+from curation.concepts import run as run_mod
+from curation.concepts import settings as settings_mod
+from curation.concepts import worker as worker_mod
 from curation.concepts.errors import ConceptsConfigError
 from curation.concepts.inputs import read_listed_table
+from curation.concepts.kernels import NumpyBackend
 from curation.concepts.plan import ref_stats_shard_id, references_shard_id, stage_hash
 from curation.concepts.refscores import (
+    ConceptScale,
     ReferenceSearch,
     ReferenceSet,
     candidate_concepts,
     concept_features,
     leave_one_out_scales,
+    reference_row,
     unit64,
 )
 from curation.concepts.run import current_chain, prepare_source, run_concepts
@@ -38,6 +45,7 @@ from curation.concepts.tables import (
     FOUND_TEXT,
     STAGE_CONCEPTS,
     STAGE_HEALTH,
+    STAGE_REF_NEAREST,
     STAGE_REF_SCORES,
     STAGE_REF_STATS,
     STAGE_REFERENCES,
@@ -76,14 +84,14 @@ def _tree() -> dict[str, bytes]:
     }
 
 
-def _s3(project: Any, **overrides: Any) -> Any:
+def _s3(project: Any, launcher: ThreadLauncher | None = None, **overrides: Any) -> Any:
     return run_concepts(
         project.store,
         project.settings(**overrides),
         run_id="run-b4",
         adapter_factory=factory_for(FaultPlan(str(project.log_dir))),
         backend_name="numpy",
-        launcher=ThreadLauncher(),
+        launcher=launcher or ThreadLauncher(),
         probe=idle_probe(),
         sleep=lambda s: None,
     )
@@ -94,6 +102,12 @@ def _redo_s0_s2(project: Any, tmp_path: Path) -> None:
     plan = FaultPlan(str(project.log_dir))
     rules = project.settings().rules
     run_pass(project.store, project.gpu, plan, factory=factory_for(plan), reference_rules=rules)
+
+
+def _chain(project: Any, settings: ConceptsSettings) -> Any:
+    return current_chain(
+        project.store, settings, prepare_source(project.store, settings, settings.sources[0])
+    )
 
 
 def _rows(project: Any, states: Any, name: str) -> list[dict[str, Any]]:
@@ -111,7 +125,7 @@ def test_e2e(tmp_path: Path) -> None:
         chain = current_chain(store, settings, prep)
         assert chain.references is not None and chain.references.context.engine == "exact"
         folders = {f: i for i, f in enumerate(["A", "B", "C", "D"])}
-        stats = read_listed_table(store, chain.references.stats, FILE_REF_STATS).to_pylist()
+        stats = _rows(project, chain.references.stats, FILE_REF_STATS)
         assert [s["concept_ordinal"] for s in stats] == [folders[f] for f in "ABC"]  # D has no reference
         assert all(s["n_images"] == prep.n_images and s["centroid_mad"] is not None for s in stats)
         rows = {r["content_id"]: r for r in _rows(project, chain.references.scores, FILE_REF_SCORES)}
@@ -151,7 +165,7 @@ def test_e2e(tmp_path: Path) -> None:
         write_tree(tmp_path / "in", {"B/reference/r3.jpg": tinted_jpeg(GREEN, 23)})
         _redo_s0_s2(project, tmp_path)
         again = _s3(project, **TOP1).sources["main"]
-        assert again.ran == [STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES]
+        assert again.ran == [STAGE_REF_NEAREST, STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES]
         assert set(again.done_before) == {STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, STAGE_HEALTH}
         # every reference removed: the old shards stay committed but the current plan never reads them
         for p in (tmp_path / "in").glob("*/reference/*.jpg"):
@@ -160,11 +174,81 @@ def test_e2e(tmp_path: Path) -> None:
         last = _s3(project, **TOP1).sources["main"]
         assert not {STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES} & set(last.ran + last.done_before)
         assert store.read_state(STAGE_REFERENCES, references_shard_id("main")) is not None
-        assert store.read_state(STAGE_REF_STATS, ref_stats_shard_id("main")) is not None
+        one_block = ref_stats_shard_id("main", 0, 3)  # A, B, C
+        assert store.read_state(STAGE_REF_STATS, one_block) is not None
         prep = prepare_source(store, settings, settings.sources[0])
         assert prep.reference_refs is None and current_chain(store, settings, prep).references is None
     finally:
         store.close()
+
+
+def test_rstat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B4 review F1: `reference_stats` runs as worker tasks (one shard per block of reference concepts) on the backend
+    of the configured compute, in the pool of `concept_stats`; its values do not depend on the device (cpu against the
+    labelled gpu double: `idle_probe`, thread launcher, numpy backend), the worker count or the block width."""
+    project = build_project(tmp_path, _tree())
+    calls: list[tuple[int, int, bool]] = []
+    real = worker_mod.run_ref_stats_task
+
+    def spy(store: Any, settings_: Any, ctx: Any, block: Any, refs: Any, backend: Any) -> Any:
+        calls.append((block.lo, block.hi, threading.current_thread() is threading.main_thread()))
+        return real(store, settings_, ctx, block, refs, backend)
+
+    cosines: list[int] = []
+    real_cos = NumpyBackend.unit_cosines
+
+    def cos(self: Any, units: Any, prepared: Any) -> Any:
+        cosines.append(len(units))
+        return real_cos(self, units, prepared)
+
+    monkeypatch.setattr(worker_mod, "run_ref_stats_task", spy)
+    monkeypatch.setattr(NumpyBackend, "unit_cosines", cos)
+    variants = [
+        ({"concepts.run.compute": "cpu", "concepts.run.cpu_processes": 1}, [(0, 3)]),
+        ({"concepts.run.compute": "gpu", "concepts.stats.concept_block": 1}, [(0, 1), (1, 2), (2, 3)]),
+        # block [2, 3) has the digest of the gpu run's last block: committed already, so only [0, 2) runs (R-031)
+        ({"concepts.run.cpu_processes": 2, "concepts.stats.concept_block": 2}, [(0, 2)]),
+    ]
+    tables = []
+    try:
+        for over, blocks in variants:
+            calls.clear()
+            cosines.clear()
+            launcher = ThreadLauncher()
+            rep = _s3(project, launcher, **TOP1, **over).sources["main"]
+            assert STAGE_REF_STATS in rep.ran and sorted(c[:2] for c in calls) == blocks
+            assert not any(c[2] for c in calls) and cosines  # in a worker, through the backend
+            assert {a.compute for a in launcher.started} == {over.get("concepts.run.compute", "cpu")}
+            chain = _chain(project, project.settings(**TOP1, **over))
+            width = over.get("concepts.stats.concept_block", 3)
+            assert chain.references is not None and len(chain.references.stats) == -(-3 // width)
+            rows = _rows(project, chain.references.stats, FILE_REF_STATS)
+            tables.append(sorted(rows, key=lambda r: r["concept_ordinal"]))
+        assert tables[0] == tables[1] == tables[2] and len(tables[0]) == 3
+    finally:
+        project.store.close()
+
+
+def test_b3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B4 review F3: a data root whose `concept_references` shard has the B3 layout (long file names, no B4 stage)
+    reruns `concept_references` by itself (`REFERENCES_LAYOUT` is in its stage hash) and never refuses."""
+    project = build_project(tmp_path, _tree())
+    try:
+        monkeypatch.setattr(settings_mod, "REFERENCES_LAYOUT", "concept_references.v1")
+        monkeypatch.setattr(run_mod, "FILE_REFERENCES", "concept_references.parquet")
+        monkeypatch.setattr(run_mod, "FILE_REFERENCE_VECTORS", "reference_vectors.parquet")
+        monkeypatch.setattr(run_mod, "FILE_REFERENCE_CENTROIDS", "reference_centroids.parquet")
+        monkeypatch.setattr(run_mod, "ref_stats_plan", lambda *a, **k: ())  # B3 had no B4 stage
+        monkeypatch.setattr(run_mod, "_run_reference_evidence", lambda *a, **k: None)
+        monkeypatch.setattr(run_mod, "reference_context", lambda *a, **k: None)
+        assert STAGE_REFERENCES in _s3(project, **TOP1).sources["main"].ran
+        monkeypatch.undo()
+        rep = _s3(project, **TOP1).sources["main"]
+        assert rep.ran == [STAGE_REF_NEAREST, STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES]
+        chain = _chain(project, project.settings(**TOP1))
+        assert chain.references is not None and chain.references.scores
+    finally:
+        project.store.close()
 
 
 # ---- pure: search, aggregation, features -----------------------------------------------------------------------
@@ -244,6 +328,8 @@ def test_own_content() -> None:
     v = unit64(np.asarray([[0, 1, 0, 0]]))[0]
     f = concept_features(v, "img", refs, 1, 2)
     assert f.ref_max == pytest.approx(1 / np.sqrt(1.04)) and f.ref_topm == f.ref_max
+    # B's centroid without "img" is "b" alone (B4 review F4, X3)
+    assert f.ref_centroid == pytest.approx(1 / np.sqrt(1.04))
     alone = _set([1], [[0, 1, 0, 0]], ["img"])
     assert concept_features(v, "img", alone, 1, 2).ref_max is None  # nothing left: null, never 0
     assert concept_features(v, "other", alone, 0, 2).ref_centroid is None  # no reference at all
@@ -259,6 +345,83 @@ def test_topm() -> None:
     assert concept_features(v, "x", refs, 0, 99).ref_topm == pytest.approx((1 + 0 + h) / 3)
     one = leave_one_out_scales(_set([0, 1, 1], [[1, 0, 0, 0], [0, 1, 0, 0], [0, 1, 1, 0]]), 2)
     assert one[0] == (None, None) and one[1][0] is not None  # one reference: no spread
+    # each z uses its own scale (B4 review F4, X1): three different medians and MADs, z checked by hand
+    scale = ConceptScale(3, 0.1, 0.2, 0.3, 0.05, 0.6, 0.4)
+    row = reference_row("x", v, [(0, FOUND_OWN)], refs, {0: scale}, 2, 1.5)
+    assert row["ref_max_z"] == [pytest.approx((1.0 - 0.3) / (1.5 * 0.05))]
+    assert row["ref_topm_z"] == [pytest.approx(((1 + h) / 2 - 0.6) / (1.5 * 0.4))]
+    assert row["ref_centroid_z"] == [pytest.approx((f.ref_centroid - 0.1) / (1.5 * 0.2))]
+
+
+# the probe `tie.py` of the B4 review (F2); image 1 has cosine 0 to rows 2 and 3, the blocked product gives row 2
+# -2.2e-17; ORTHO: one hit and six rows at cosine 0
+TIE_REFS = [[0, 0, 0, -1], [0, 0, 0, -1], [0, 1, 0, 1], [0, 0, 1, 0]]
+TIE_X = [[0, 0, 0, 1], [0, 1, 0, -1]]
+ORTHO = [[1.0, 0, 0, 0], *([[0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]] * 2)]
+
+
+def _tie_cases() -> list[tuple[ReferenceSet, list[list[float]], list[str]]]:
+    return [
+        (_set([0, 0, 0, 0], TIE_REFS, ["r0", "r0", "r0", "r2"]), TIE_X, ["r0", "r1"]),
+        (_set([6, 5, 4, 3, 2, 1, 0], ORTHO), [[1, 0, 0, 0]], ["i"]),
+        (_set([3, 1, 2, 0, 5, 4], [[1.0, 0, 0, 0]] * 6), [[1, 0, 0, 0]], ["i"]),  # six identical rows
+    ]
+
+
+def test_tie0() -> None:
+    """B4 review F2: a tie at the k-th hit goes to the lowest reference row whatever the block size, also at cosine 0
+    where the blocked float64 product leaves a residual of the wrong sign."""
+    hits = [_near(r, ANN, x, c, b) for r, x, c in _tie_cases() for b in (1, 2, 3)]
+    tie, ortho, same = hits[0:3], hits[3:6], hits[6:9]
+    assert all(h == [[(0, "r2")], [(0, "r0"), (0, "r0"), (0, "r0")]] for h in tie)  # rows 0, 1, 2
+    assert all(h == [[(6, "r0"), (0, "r6"), (1, "r5")]] for h in ortho)
+    assert all(h == [[(0, "r3"), (1, "r1"), (2, "r2")]] for h in same)
+
+
+@pytest.mark.skipif(NO_FAISS, reason=WHY)
+def test_tie0f() -> None:
+    """The same ties through FAISS (IVF2 probed fully): it asks for more rows while the tie band stays open."""
+    faiss = ReferenceAnnSettings(3, 0, "IVF2,Flat", 2, 1000)
+    for refs, x, cids in _tie_cases():
+        assert _near(refs, faiss, x, cids, 2) == _near(refs, ANN, x, cids, 1)
+
+
+@pytest.mark.skipif(NO_FAISS, reason=WHY)
+def test_ownf() -> None:
+    """B4 review F4, X2: through FAISS an image that is itself a reference still gets k hits, never itself."""
+    refs = _set(
+        [0, 1, 1, 2, 3],
+        [[1, 0, 0, 0], [0, 1, 0, 0], [0, 1, 0.2, 0], [0, 1, 0.5, 0], [0, 1, 1, 0]],
+        ["a", "img", "b", "c", "d"],
+    )
+    faiss = ReferenceAnnSettings(3, 0, "IVF2,Flat", 2, 1000)
+    (hit,) = _near(refs, faiss, [[0, 1, 0, 0]], ["img"], 4)
+    assert [c for _, c in hit] == ["b", "c", "d"]
+    assert _near(refs, faiss, [[0, 1, 0, 0]], ["img"], 4) == _near(refs, ANN, [[0, 1, 0, 0]], ["img"], 1)
+
+
+@pytest.mark.skipif(NO_FAISS, reason=WHY)
+@given(
+    st.lists(st.tuples(st.integers(0, 3), VEC, st.integers(0, 5)), min_size=4, max_size=14),
+    st.lists(st.tuples(VEC, st.integers(0, 8)), min_size=1, max_size=6),
+    st.integers(1, 5),
+)
+def test_engines(
+    refs_in: list[tuple[int, list[int], int]], images: list[tuple[list[int], int]], b: int
+) -> None:
+    """B4 review F2 (`test_pa`): exact and fully probed FAISS give the same hits with ties (small integer vectors,
+    many at cosine 0) and own content (image ids r0..r5 collide with reference contents), for any block size."""
+    refs = ReferenceSet.build(
+        [c for c, _, _ in refs_in],
+        list(range(len(refs_in))),
+        [f"r{k}" for _, _, k in refs_in],
+        np.asarray([v for _, v, _ in refs_in], np.float64),
+        4,
+    )
+    x = [[float(a) for a in v] for v, _ in images]
+    cids = [f"r{k}" for _, k in images]
+    faiss = ReferenceAnnSettings(3, 0, "IVF2,Flat", 2, 1000)
+    assert _near(refs, faiss, x, cids, 3) == _near(refs, ANN, x, cids, b)
 
 
 @given(st.lists(st.integers(0, 9)), st.lists(st.integers(0, 9)), st.lists(st.integers(0, 9)))
@@ -346,6 +509,7 @@ HASHED = (
     STAGE_REFERENCES,
     STAGE_REF_STATS,
     STAGE_REF_SCORES,
+    STAGE_REF_NEAREST,
 )
 REF_ALL = {STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES}
 
@@ -358,7 +522,9 @@ REF_ALL = {STAGE_REFERENCES, STAGE_REF_STATS, STAGE_REF_SCORES}
         ("concepts.references.ann.index.nprobe", 9, set()),  # engine name in the input digest instead
         ("concepts.references.outlier_z", 3.0, {STAGE_REFERENCES}),
         ("concepts.top_k", 2, {STAGE_SCORES, STAGE_HEALTH, STAGE_REF_SCORES}),
-        ("input.folder_mode.reference_folder.max_images", 2, REF_ALL),
+        # `reference_nearest` moves with what selects the references, never with `outlier_z` or `mad_scale`
+        ("input.folder_mode.reference_folder.max_images", 2, {*REF_ALL, STAGE_REF_NEAREST}),
+        ("input.folder_mode.reference_folder.order", "diverse", {*REF_ALL, STAGE_REF_NEAREST}),
         # Q3 of the B3 review: `mad_scale` reruns `loo_z` (it is not in `concepts_view`)
         ("concepts.stats.mad_scale", 1.0, {STAGE_SCORES, STAGE_HEALTH, *REF_ALL}),
     ],

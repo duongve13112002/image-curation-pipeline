@@ -148,3 +148,20 @@ def test_torch_backend_agrees_with_numpy_on_the_cpu() -> None:
     assert np.allclose(f_np.col_val, f_t.col_val, atol=1e-6, equal_nan=True)
     assert np.allclose(f_np.col_next, f_t.col_next, atol=1e-6, equal_nan=True)
     assert np.allclose(np_b.scores(x, np_b.prepare([a, b])), t_b.scores(x, t_b.prepare([a, b])), atol=1e-6)
+
+
+def test_unit_cosines() -> None:
+    """`reference_stats` (T-REFINFO B4 fix round 1): float64 products rounded to float32, on numpy and on torch (cpu
+    here; the device path is the same call); both equal the float64 host product rounded once."""
+    rng = np.random.default_rng(5)
+    u = rng.normal(size=(9, 16))
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    c = rng.normal(size=(4, 16))
+    c /= np.linalg.norm(c, axis=1, keepdims=True)
+    want = (u @ c.T).astype(np.float32)
+    np_b = NumpyBackend()
+    got = np_b.unit_cosines(u, np_b.prepare_units(c))
+    assert got.dtype == np.float32 and np.array_equal(got, want)
+    pytest.importorskip("torch")
+    t_b = make_backend("torch", "cpu")
+    assert np.allclose(t_b.unit_cosines(u, t_b.prepare_units(c)), want, atol=float(np.finfo(np.float32).eps))

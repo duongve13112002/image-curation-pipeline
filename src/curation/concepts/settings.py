@@ -22,6 +22,7 @@ from curation.profile.sentinels import Sentinel
 
 from .discover import FolderRules, SourceInput
 from .errors import ConceptsConfigError
+from .tables import REFERENCES_LAYOUT
 
 POOLINGS = ("max", "mean")  # protocol-bound: how a concept's queries combine (`embedding.query_pooling`)
 # artifact-bound: the text adapter that shares the embedding space of each main-embedding adapter (enums.EMBEDDING_TEXT_PAIRS);
@@ -257,6 +258,7 @@ class ConceptsSettings:
         recomputes the text, concepts, statistics, scores or health shards."""
         ref = self.rules.folder_mode.reference
         return {
+            "layout": REFERENCES_LAYOUT,
             "main": self.main.identity(),
             "reference_folder": [ref.enabled, ref.name, ref.max_images, ref.order],
             "mad_scale": self.mad_scale,

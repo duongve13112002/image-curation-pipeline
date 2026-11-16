@@ -1,6 +1,7 @@
 """The worker of S3: one process per configured GPU (or per `concepts.run.cpu_processes` on the CPU). Same shape as the
 S2 worker (`curation.gpu_pass.worker`): it opens its own `Storage`, takes tasks from its queue one at a time, and on
-`stop` (or any failure) unloads and exits. A task is a text encoding, one statistics block or one scoring shard; the
+`stop` (or any failure) unloads and exits. A task is a text encoding, one statistics block (of concepts or of reference
+centroids) or one scoring shard; the
 loaded source data is only a cache keyed by the attempt ids of the shards it came from.
 
 Messages to the parent (tuples), as in S2: ("ready", worker), ("done", worker, TaskResult),
@@ -30,13 +31,23 @@ from .compute import (
     run_text_task,
     score_shard,
 )
-from .inputs import ShardRef
+from .inputs import ShardRef, committed
 from .kernels import Backend, make_backend
 from .loader import TextData, load_text
-from .plan import SourceContext, StatsBlock
+from .plan import RefStatsBlock, SourceContext, StatsBlock
 from .queries import QueryRow
-from .refstage import ReferenceContext, ReferenceInputs, load_reference_inputs, score_reference_shard
+from .refnear import NearInputs, load_inputs, run_near_task
+from .refscores import ReferenceSet
+from .refstage import (
+    ReferenceContext,
+    ReferenceInputs,
+    load_reference_inputs,
+    load_references_of,
+    run_ref_stats_task,
+    score_reference_shard,
+)
 from .settings import ConceptsSettings
+from .tables import STAGE_REF_NEAREST
 
 # errors that every later task would hit again: the worker reports them as fatal and exits
 FATAL_ERRORS = (ModelLoadError, ArtifactError, VramBudgetExceeded, ModelContractError, MemoryError)
@@ -87,7 +98,37 @@ class RefScoreTask:
         return self.ref.job.shard_id
 
 
-Task = TextTask | StatsTask | ScoreTask | RefScoreTask
+@dataclass(frozen=True)
+class RefStatsTask:
+    """One `reference_stats` block (T-REFINFO B4 fix round 1): the source context, the (shard id, digest) of the
+    `concept_references` shard of the current plan, and the block of reference concepts."""
+
+    ctx: SourceContext
+    references: tuple[str, str]
+    block: RefStatsBlock
+
+    @property
+    def shard_id(self) -> str:
+        return self.block.shard_id
+
+
+@dataclass(frozen=True)
+class RefNearTask:
+    """One `reference_nearest` shard (B4 fix round 1b): the (shard id, digest) of the inputs shard and one S2 reference
+    shard whose rows it measures against every reference centroid."""
+
+    ctx: SourceContext
+    inputs: tuple[str, str]
+    ref: ShardRef
+    shard: str
+    digest: str
+
+    @property
+    def shard_id(self) -> str:
+        return self.shard
+
+
+Task = TextTask | StatsTask | ScoreTask | RefScoreTask | RefStatsTask | RefNearTask
 
 
 @dataclass(frozen=True)
@@ -123,7 +164,9 @@ class _Cache:
     def __init__(self) -> None:
         self.text: dict[tuple[str, str], TextData] = {}
         self.inputs: dict[tuple[str, str, str], ScoringInputs] = {}
-        self.references: dict[tuple[str, str, str, str], ReferenceInputs] = {}
+        self.references: dict[tuple[Any, ...], ReferenceInputs] = {}
+        self.ref_sets: dict[tuple[str, str, str], ReferenceSet] = {}
+        self.near: dict[tuple[str, str, str], NearInputs] = {}
 
 
 def _handle(
@@ -159,13 +202,29 @@ def _handle(
         if text is None:
             text = cache.text[key] = load_text(store, settings, ctx)
         return run_stats_task(store, settings, ctx, task.block, text, backend)
+    if isinstance(task, RefStatsTask):
+        skey = (ctx.source_id, task.references[1], ctx.hashes.references)
+        refs = cache.ref_sets.get(skey)
+        if refs is None:
+            cache.ref_sets.clear()  # one source at a time
+            refs = cache.ref_sets[skey] = load_references_of(store, settings, ctx, task.references)
+        return run_ref_stats_task(store, settings, ctx, task.block, refs, backend)
+    if isinstance(task, RefNearTask):
+        nkey = (ctx.source_id, task.inputs[1], ctx.hashes.ref_nearest)
+        near = cache.near.get(nkey)
+        if near is None:
+            cache.near.clear()  # one source at a time
+            i_shard, i_digest = task.inputs
+            state = committed(store, STAGE_REF_NEAREST, i_shard, ctx.hashes.ref_nearest, i_digest)
+            near = cache.near[nkey] = load_inputs(store, state, int(settings.main.output_dim or 0), backend)
+        return run_near_task(store, settings, ctx, task.ref, task.shard, task.digest, near, backend)
     ikey = (ctx.source_id, ctx.concepts[1], ctx.hashes.scores)
     inputs = cache.inputs.get(ikey)
     if inputs is None:
         cache.inputs.clear()  # one source at a time: the cache never holds two
         inputs = cache.inputs[ikey] = build_inputs(store, settings, ctx, backend)
     if isinstance(task, RefScoreTask):
-        rkey = (ctx.source_id, task.rctx.references[1], task.rctx.stats[1], ctx.hashes.ref_scores)
+        rkey = (ctx.source_id, task.rctx.references[1], task.rctx.stats, ctx.hashes.ref_scores)
         rin = cache.references.get(rkey)
         if rin is None:
             cache.references.clear()  # one source at a time, as the scoring inputs
