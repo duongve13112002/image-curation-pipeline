@@ -21,3 +21,5 @@ b95c9c16becd8a3e0e4b2a473480a6fd1058ef1f:tools/ci/gitleaks/.gitleaksignore:gener
 1b400dc70f46db48dc7e5881fb863cfb5e888f6b:tasks/active/T-GITLEAKS.md:aws-access-token:156
 # SHA-256 pin of a parquet fixture whose file name contains "key" (T-VLMKINDS re-pin)
 c2fcdd214bbf0e2c9dd58db0215b30d14ba223a8:tests/fit/test_noise_other_pins.py:generic-api-key:82
+# SHA-256 pin of a parquet fixture whose file name contains "key" (T-VLMMAPTIE re-pin)
+d063caab365fa743ad8e7288f7a0531e75bd596c:tests/fit/test_noise_other_pins.py:generic-api-key:84
