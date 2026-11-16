@@ -210,4 +210,43 @@ An unclassified runtime literal, ignored configured field, hidden material defau
 - A refit that swaps map for identity changes the artifact sha and so the S7 stage hash (stored chunks are re-viewed, as for any refit).
 - S7 still cannot name the reason (artifact has no member): the operator reads the fit's `kinds_without_entry`.
 
-**Noticed, not done:** (a) the S7 refusal text (`vlm/stage.py:767-773`) could point at the fit's `vlm_calibration_keys` table (PM answer 3: T-VLMFITP3's area); (b) `ruff format --check` flags the pre-existing `docs/dependencies-and-environments.md` (not mine, untouched); (c) `CONSTRUCTION_NOTE`/`KIND_NOTE` do not mention the identity.
+**Noticed, not done (implementer):** (a) the S7 refusal text (`vlm/stage.py:767-773`) could point at the fit's `vlm_calibration_keys` table (PM answer 3: T-VLMFITP3's area); (b) `ruff format --check` flags the pre-existing `docs/dependencies-and-environments.md` (not mine, untouched); (c) `CONSTRUCTION_NOTE`/`KIND_NOTE` do not mention the identity.
+
+## Review (Opus)
+
+Reviewer: Claude Opus 5.5 (independent; did not write the change). Diff `1a6bfdc..0187826`. Read-only; no commit; no GPU, provider or refit.
+
+**Step 0.** Unknowns: whether the old-code spot check really imports the old module (pyproject `pythonpath = ["src"]` overrides `PYTHONPATH`: handled with `-o pythonpath=<scratch src>`, origin confirmed by the ImportError path); whether the pin digests moved for more than text; whether an identity own cut on raw p could pass the test confirm. Questions: none (settled by decisions 264, 266 and the PM answers). Plan: read `_fit_key`/`_limits`/`recall_cut`/S7 reader; run the 3 touched test files; old-vs-new pin report diff; 2+ old-code failures; 3 mutants; findings; clean scratch.
+
+**Pre-mortem (how this change could go wrong).** (a) Adopt a miscalibrated map: a second or typed ECE rule, or ECE read from the wrong reliability (map vs raw). (b) Cut on the wrong scale: an identity row whose artifact carries the losing map while cuts are fitted on raw (or the reverse). (c) Lose own present images: an identity own entry whose raw-scale absent cut is adopted although raw p separates present and absent worse than the map did.
+
+**Checks**
+| # | Item | Result | Evidence |
+|---|---|---|---|
+| 1 | One rule | pass | `fit/vlm.py` `_fit_key` calls `ece_confirms(shown, s.ece_max, s.confirm)` and `ece_confirms(raw_rel, ...)`; `_test_reliability` passes the same 6 settings as `router.py:221-229`; no other bound or literal. |
+| 2 | Order per kind, isolation | pass | map (Brier <= raw + EPS, then ECE) -> identity (raw ECE) -> none; each key is fitted alone in `fit_vlm`'s loop; `_group_reasons` only appends text to `blocked`. |
+| 3 | Identity form, scale | pass | `IDENTITY_MAP` serialises through `KeyFit.entry` as `isotonic` x=y=[0,1] (accepted by `stage_calibration.py:154-172`; `np.interp` returns raw); no schema change; `_calibrated` applies the same map, so cuts are fitted and applied on raw. Old entries read unchanged (`test_s7s_the_fits_identity_entry...`). |
+| 4 | R-001 on the live numbers | pass (no adopted demotion), see F1 | Own identity: the absent cut needs (i) the present cut fitted (`_limits`: else `not_run`, capped below it) and (ii) `recall_cut`'s test confirm (`cal_cuts.py:179`). Record: raw-scale recall cut 0.87 loses 38 of 437 own present test rows = 0.913 < `recall_target` 0.98, so it is `unconfirmed` and the sentinel stays; the present cut is also likely unconfirmed (the 5 own_wrong_folder absents sit at raw 0.95, offline map precision 400/405 = 0.988 < 0.99). No own present row is demoted by an adopted cut; the guard is the existing test confirm, not this change. |
+| 5 | Pin digests | pass | Scratch run of `test_soft_and_vlm_fit_report_match_prechange_bytes` on old and new code (`.tmp/rv/diffrep.py`): only `fit_evidence.md` line 129 and `fit_result.json` `/results[5]/reason` differ (the calibration summary sentence); every parquet byte-identical; no JSON key added or removed. |
+| 6 | Tests fail on old code | pass | Old `fit/vlm.py` + `IDENTITY`/`IDENTITY_MAP` names: all 7 behaviour tests of `test_vlmfit2_identity.py` fail (6 refusal parameters pass, as expected), and the pin test fails. The implementer's 11 mutants: M0 reproduced (7 failed); M1-M10 not rerun (no redundant verification; their script `.tmp/f2/mutants.py` is not in the tree). |
+| - | Touched test files on HEAD | pass | `test_vlmfit2_identity.py`, `test_s7s_calibration_and_prompts.py`, `test_noise_other_pins.py`: 55 passed in 1.94 s (`test_slot.py`, basetemp `.tmp/rv/bt/new`). |
+
+**Reviewer mutants** (scratch copy `.tmp/rv/old/src`, sets: the 3 touched files + `test_fit_cal_fits.py` + `test_fit_vlm_kind_identity.py`; `.tmp/rv/mut.py`)
+| # | Mutant | Result |
+|---|---|---|
+| R1 | identity judged by the map's reliability instead of raw (`ece_confirms(shown or raw_rel, ...)`) | killed (4 failed) |
+| R2 | identity row reports the map's ECE | killed (1 failed) |
+| R3 | a map over the bound ends the key (no identity fallback) | killed (4 failed) |
+
+**Findings index** (no P0-P2)
+| ID | Sev | file:line | Finding | Reproduction | Observed vs expected | Minimal fix |
+|---|---|---|---|---|---|---|
+| F1 | P3 (design note, PM) | `src/curation/fit/vlm.py` `_fit_key` Brier check (`cal_brier > raw_brier + EPS`) | On the live own key the map loses to raw by Brier 0.0004 and gives way to identity; on raw the own absent cut by the recall rule loses 38 of 437 present test rows, while the offline own map lost 1 of 437. The identity unblocks S7 for own but makes own's absent cut unconfirmable on this data (R-001 holds through the test confirm, but the useful own band is forfeited). | Record `.tmp-fit-run.md` "R-001 check" | identity chosen by the decided rule; the cost (no confirmable own absent cut) is not stated in the handoff | State the cost in the handoff/implementation notes; a rule change (e.g. a Brier tolerance or comparing the cuts' recall) is a PM/user decision, not this task. |
+| F2 | P3 | `src/curation/fit/vlm.py` `_group_reasons` | The group is recovered by `rsplit(" | ", 1)` of the display key, and every left-out key of the group (any mode, model or prompt) is appended, so a blocked kind can list reasons of keys of another mode; a group name containing `" | "` would match nothing. Message only; no entry or cut changes. | Read the function | reasons filtered by text parsing | Carry the group (and mode) in the table row, filter on fields. |
+| F3 | P3 | `src/curation/fit/vlm.py` `_fit_key` first `try` | If `reliability` of the map's test p raises `CalibrationRefused` after `choose_method` succeeded, the reason says "no map: ..." though a map was fitted. Message only. | Read the code path | "no map" | "the map's test reliability: ..." for that case. |
+
+**Scratch:** `.tmp/rv/` 6.7 MB (0.0067 GB: a 3.5 MB copy of `src` plus basetemps), no links; deleted after this report. No process left running.
+
+**Noticed, not done:** the S7 start-refusal clause pointing at the fit table (implementer's (a)) stays a follow-up.
+
+**Verdict: PASS** (no proven P0-P2).
