@@ -247,3 +247,21 @@ Method: `rg` over `src/curation` for `.input_digest`, `.stage_hash`, `stage_hash
 - **What the next agent must do:** re-review the delta (F1 `input_digest` signature, the new apply test, F2 identity change, F3); the PM integrates and then re-runs `python -m curation.profile.export --dir contracts/schemas --write` after T-VLMKINDS. When the apply command gets a composition root, pass `collect(...)` as `S8Check.adopted` for a non-empty `adopt_stale_config`.
 - **What must not be repeated:** mutant runs without `-o pythonpath=<copy>` (they test the unmutated worktree); relative `rm` globs in Bash (blocked by the guard); the class sweep (done above).
 - **Noticed, not done:** (1) `apply/__main__.py` has no `S8Check`, so `remove_mode: delete` always refuses there; unchanged and by design until the composition root exists. (2) The existing `tests/export` tests call `input_digest(shards, {})`; the new signature accepts an empty mapping (same bytes), so no change was needed.
+
+## Re-review 1 (Opus)
+
+Scope: `git diff 9a7f485 HEAD` (`11ae303`). Step 0 (read-only): check F1-F3 and the sweep against the delta, run `tests/apply tests/export` + changed files + my probe; finish line: the four brief checks answered.
+
+| # | Check | Evidence | Result |
+|---|---|---|---|
+| 1 | F1: one S9 digest formula | `input_digest` (`export/run.py:65-81`) is the only definition; callers `export/run.py:279` and `apply/currency.py:127` only (grep over `src`, `tests`). `adopted` falsy -> parts identical to 473e319 (`if adopted:` unchanged; `test_the_counts_enter_the_digest...` asserts `()`, `None`, `{}` equal). The digest binds `provenance(adopted)`, the same counts the report writes (`run.py:280`). | holds |
+| 1 | `delete` with `["decode"]` passes after S9, refuses otherwise | `tests/apply/test_apply_adopt.py` (4) pass; my probe `.tmp/rv/probe/test_probe_apply_currency.py::test_d` on the real path (decode adoption 2 stale + 1 new, real `collect`, S9, then `check_current` with `S8Check(..., collect(...))` re-collected from the store) -> (d) passes; with `adopted=None` -> `ApplyRefused "not the ones S9 published"`. 1 passed. | holds |
+| 2 | F2 | `decode_fallbacks` out of `CONFIG_KEYS` (`decode/adopt.py:22-30`), so `hash_parts` files it under `format.` (the `k not in CONFIG_KEYS` branch); new toggle test asserts `{"format.integrity.decode_fallbacks", "libraries"}` and the named detail; the integrity-set test now pins the 7 keys = 6 config + the fallback key; the per-key partition tests are unchanged and pass. | holds |
+| 3 | F3 | `_adopt`/`_parts` built in `ShardProcessor.__init__` from the same `settings` as before (pure of settings + installed versions); `run` uses them unchanged. Mixed-corpus test: the foreign `model.nudenet` part is now forged at `Storage.shard_writer` on the 2nd parts-bearing commit; the test still asserts `AdoptRefused "1 committed shard(s)"`, no worker started and attempts unchanged, so it proves the same property (if the forge did not happen the `raises` would fail). Once-per-worker test guards `shards > workers`. | holds |
+| 4 | Sweep and CRLF | Sweep rows match what I read in round 1 (S4/S5 bind the kept hash; readers via `gpu_pass/reader.py` and `committed(adopt)`; `compose.py` is the only `run_export` caller). The two CRLF-normalised files do not appear in `git diff --stat 9a7f485 HEAD`; `git ls-files --eol` shows `i/lf w/lf` for both: no content change. | holds |
+
+Runs (through `test_slot.py`, base temp `.tmp/rv/bt`, 17 MB (0.02 GB), deleted): `tests/apply tests/export tests/stages/test_adopt_decode_parts.py tests/gpu_pass/test_s2_adopt_pass.py` -n 2: **272 passed, 1 skipped** (22.3 s); probe 1 passed. No new mutants (the worker's M1-M5 cover the delta's lines and they were run with `-o pythonpath=`). `not_run`: the decode, S2, S3 pass suites beyond the two changed files (unchanged by the delta); ruff/mypy (the worker's output is quoted above, not re-run).
+
+Findings: none P0-P3 in the delta. Noticed, not done: `test_apply_adopt.py` builds `StageStates` from decisions states, not a decode pass; the real `collect` + apply path is covered only by my probe (a small permanent test combining them would close it).
+
+**Verdict: PASS.**
