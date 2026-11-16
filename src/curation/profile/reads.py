@@ -189,6 +189,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("concepts.stats.**", ("S3",)),
     ReadRule("concepts.run.**", ("S3",)),
     ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score",), pending=_PEND_S3),
+    ReadRule("concepts.references.**", ("S3",), tolerant_in=("score",)),
     ReadRule("concepts.tree.**", ("S3",)),
     ReadRule("concepts.max_tags", ("S8",)),
     ReadRule("concepts.add_parent_tag", ("S8",)),

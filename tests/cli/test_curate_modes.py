@@ -61,7 +61,10 @@ def test_score_passes_each_stage_its_own_settings_and_the_run_id(
     assert (
         settings.shard_size == 200 and settings.cpu_workers >= 1
     )  # the dev example's value, read by the stage's own loader
-    assert next(k for n, _, k in calls.log if n == "gpu_pass") == {"run_id": "my-run"}
+    gpu_kwargs = next(k for n, _, k in calls.log if n == "gpu_pass")
+    # T-REFINFO B3: S2 gets the profile's folder-mode rules (the reference jobs) next to the run id
+    assert gpu_kwargs["run_id"] == "my-run"
+    assert gpu_kwargs["reference_rules"].folder_mode.reference.enabled is True
     assert next(k for n, _, k in calls.log if n == "concepts") == {"run_id": "my-run"}
     assert store.project_root == root.resolve()
 

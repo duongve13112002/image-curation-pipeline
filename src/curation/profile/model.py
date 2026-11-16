@@ -729,6 +729,9 @@ def build_profile_spec() -> Obj:
                 ),  # a worker alive this long after stop is killed
             ),
             health=obj(coherence_rank_fraction=fraction(FG, lo_open=True), min_coherence=fraction(FG)),
+            # T-REFINFO B3: a reference is `far` when its leave-one-out robust z is below -outlier_z; until fitted no
+            # reference gets a `far` verdict (listed with its statistics, never dropped)
+            references=obj(outlier_z=number("fit_from_reference_outliers", min=0, min_open=True)),
             tree=obj(
                 neighbors=integer(DES, min=1),
                 relations=names(enum(*RELATIONS)),

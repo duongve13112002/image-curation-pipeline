@@ -23,26 +23,39 @@ from dataclasses import dataclass, field
 import numpy as np
 import pyarrow as pa
 
-from curation.decode.index import read_current_rows
-from curation.decode.listing import INFO_REFERENCE_ENTRY, ORIGIN_DATASET, ORIGIN_INFO_TREE, REFERENCE_ENTRY
+from curation.decode.index import index_digest, read_index
+from curation.decode.listing import INFO_REFERENCE_ENTRY, REFERENCE_ENTRY
 from curation.decode.settings import DecodeConfigError, check_info_roots
 from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory, default_adapter_factory
+from curation.gpu_pass.adopt import adoption_of as gpu_adoption_of
 from curation.gpu_pass.devices import VramReading
 from curation.gpu_pass.environment import check_cache_dir
-from curation.gpu_pass.errors import GpuPassError
+from curation.gpu_pass.errors import GpuPassError, GpuPassInputError
 from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
 from curation.gpu_pass.modelstore import ensure_models
+from curation.gpu_pass.plan import STAGE as GPU_STAGE
+from curation.gpu_pass.plan import plan_reference_jobs
 from curation.gpu_pass.run import PassReport, Worker, drive, teardown
+from curation.gpu_pass.stagehash import stage_hash_of
 from curation.ground_truth.config import FolderModeSettings
 from curation.storage import ShardState, StageAdoption, Storage, adopt_preflight
 
 from .adopt import adoption_of
 from .compute import commit_shard
 from .discover import Discovery, ReferenceFile, SourceInput, discover
-from .errors import ConceptsError, ConceptsInputError, ConceptsMemoryError
+from .errors import ConceptsError, ConceptsInputError, ConceptsMemoryError, ConceptsStale
 from .health import folder_counts_of, health_table
-from .inputs import ShardRef, committed, embedded_rows, folder_counts, plan_s2, read_listed_table, s2_digest
+from .inputs import (
+    ShardRef,
+    committed,
+    embedded_rows,
+    folder_counts,
+    plan_s2,
+    read_embeddings,
+    read_listed_table,
+    s2_digest,
+)
 from .plan import (
     Hashes,
     SourceContext,
@@ -50,6 +63,7 @@ from .plan import (
     digest_of,
     health_shard_id,
     queries_digest,
+    references_shard_id,
     scores_digest,
     stage_hash,
     stats_blocks,
@@ -57,20 +71,29 @@ from .plan import (
 )
 from .prototypes import build_prototypes
 from .queries import KIND_KEYWORD, QueryRow, build_queries, concept_text_hashes
+from .references import compute_references, embedding_wanted, reference_rows, unit_rows
 from .settings import ConceptsSettings
 from .tables import (
     CONCEPTS_SCHEMA,
     FILE_CONCEPTS,
     FILE_HEALTH,
     FILE_PROTOTYPES,
+    FILE_REFERENCE_CENTROIDS,
+    FILE_REFERENCE_VECTORS,
+    FILE_REFERENCES,
     FILE_REPORT,
     FILE_TEXT,
+    REFERENCES_SCHEMA,
     STAGE_CONCEPTS,
     STAGE_HEALTH,
+    STAGE_REFERENCES,
     STAGE_SCORES,
     STAGE_STATS,
     STAGE_TEXT,
+    fixed_list,
     prototype_table,
+    reference_centroids_schema,
+    reference_vectors_schema,
 )
 from .worker import ConceptsWorkerArgs, ScoreTask, StatsTask, Task, TextTask, process_entry
 
@@ -111,6 +134,10 @@ class Prepared:
     s2: str
     hashes: Hashes
     counts_digest: str
+    # T-REFINFO B3: the reference jobs' S2 shards; None when the stage does not run (disabled, or no concept of the
+    # source has a reference folder)
+    reference_refs: tuple[ShardRef, ...] | None = None
+    reference_basis: str = ""
 
 
 def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInput) -> Prepared:
@@ -145,9 +172,14 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     hashes = Hashes(
         *(
             stage_hash(settings, s)
-            for s in (STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, STAGE_HEALTH)
+            for s in (STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, STAGE_HEALTH, STAGE_REFERENCES)
         )
     )
+    reference_refs: tuple[ShardRef, ...] | None = None
+    basis = ""
+    if settings.rules.folder_mode.reference.enabled and discovery.references:
+        reference_refs = plan_reference_s2(store, settings, source, discovery)
+        basis = reference_basis(store, settings, source, discovery)
     return Prepared(
         source,
         tuple(refs),
@@ -164,6 +196,8 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
                 )
             )
         ),
+        reference_refs,
+        basis,
     )
 
 
@@ -185,25 +219,52 @@ def refuse_reference_images(settings: ConceptsSettings, source_id: str, counts: 
 def reference_files(
     store: Storage, settings: ConceptsSettings, source: SourceInput
 ) -> tuple[ReferenceFile, ...]:
-    """The files of the source's reference shards (decode's reference index, origin `dataset`) and, with an info tree,
-    of its info-tree reference shards (origin `info_tree`); empty when the reference folder is disabled. A missing or
-    unfinished index is a refusal: run the decode pass (it writes each index even when it lists nothing), so a decode
-    pass made without the info tree is never read as "the info tree has no reference"."""
-    if not settings.rules.folder_mode.reference.enabled:
-        return ()
-    places = [(REFERENCE_ENTRY, ORIGIN_DATASET)]
-    if source.info_root is not None:
-        places.append((INFO_REFERENCE_ENTRY, ORIGIN_INFO_TREE))
-    out: list[ReferenceFile] = []
-    for place, origin in places:
+    """The files of the source's reference shards (`references.reference_rows`): a decode pass made without the info
+    tree is refused, never read as "the info tree has no reference"."""
+    return reference_rows(store, settings.rules, source)
+
+
+def reference_basis(
+    store: Storage, settings: ConceptsSettings, prep_source: SourceInput, disc: Discovery
+) -> str:
+    """What the `concept_references` shard is computed from besides the S2 attempts and the concepts attempt (F3 of
+    the B2 fix round): the plan (per concept its origin, `used` and every decodable reference by path, content and
+    natural rank), both reference index digests and the info tree in use."""
+    parts = ["references.basis.v1", prep_source.info_root or "<no info tree>"]
+    places = [REFERENCE_ENTRY] + ([INFO_REFERENCE_ENTRY] if prep_source.info_root is not None else [])
+    for place in places:
         try:
-            rows = list(read_current_rows(store, source.id, "files", place))
-        except LookupError as exc:  # IndexStale is a LookupError
-            raise ConceptsInputError(f"source {source.id!r}: {exc}; run the decode pass first") from exc
-        out += [
-            ReferenceFile(r["relative_path"], r["folder"], r["status"], r["content_id"], origin) for r in rows
-        ]
-    return tuple(out)
+            parts += [place, index_digest(read_index(store, prep_source.id, place))]
+        except LookupError as exc:
+            raise ConceptsInputError(f"source {prep_source.id!r}: {exc}; run the decode pass first") from exc
+    for c in disc.references:
+        parts += [c.folder, c.origin, str(c.used), str(len(c.images))]
+        for f in c.images:
+            parts += [f.relative_path, str(f.content_id)]
+    return digest_of(*parts)
+
+
+def plan_reference_s2(
+    store: Storage, settings: ConceptsSettings, source: SourceInput, disc: Discovery
+) -> tuple[ShardRef, ...]:
+    """The S2 shards of the source's reference jobs (`gpu_pass.plan.plan_reference_jobs` over the winning origin of
+    each concept), each committed under the current S2 stage hash; anything else is a refusal before any work."""
+    expected = stage_hash_of(settings.gpu)
+    adopt = gpu_adoption_of(settings.gpu)
+    try:
+        jobs = plan_reference_jobs(store, source.id, embedding_wanted(settings.rules, disc.references))
+    except (GpuPassInputError, LookupError) as exc:
+        raise ConceptsInputError(f"source {source.id!r}: {exc}") from exc
+    refs: list[ShardRef] = []
+    for job in jobs:
+        try:
+            state = committed(store, GPU_STAGE, job.shard_id, expected, job.input_digest, adopt)
+        except ConceptsStale as exc:
+            raise ConceptsInputError(
+                f"S2 is not current for the reference images of source {source.id!r} ({exc}); run the GPU pass first"
+            ) from exc
+        refs.append(ShardRef(job, state.attempt_id, job.decode_input_digest))
+    return tuple(refs)
 
 
 def n_keywords_of(queries: tuple[QueryRow, ...]) -> int:
@@ -245,6 +306,18 @@ def text_plan(prep: Prepared) -> tuple[str, str]:
 def concepts_plan(prep: Prepared, text_attempt: str) -> tuple[str, str]:
     return concepts_shard_id(prep.source.id), digest_of(
         "concepts", prep.s2, prep.discovery.files_digest, prep.counts_digest, text_attempt
+    )
+
+
+def references_plan(prep: Prepared, concepts_attempt: str) -> tuple[str, str]:
+    """(shard id, input digest) of `concept_references`: the concepts attempt (ordinals), the reference basis and the
+    reference S2 attempts; never the image S2 shards, so an image change alone redoes it only through `concepts`."""
+    refs = prep.reference_refs or ()
+    return references_shard_id(prep.source.id), digest_of(
+        "references",
+        concepts_attempt,
+        prep.reference_basis,
+        *(p for r in refs for p in (r.job.shard_id, r.job.input_digest, r.gpu_attempt_id)),
     )
 
 
@@ -513,6 +586,19 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
         _write_concepts(store, settings, prep, text_attempt, c_shard, c_digest)
         rep.ran.append(STAGE_CONCEPTS)
     concepts_attempt = attempt(store, STAGE_CONCEPTS, c_shard, h.concepts, c_digest)
+    # 3b. reference selection and statistics (parent, CPU; T-REFINFO B3): read by no other S3 stage
+    if prep.reference_refs is not None:
+        r_shard, r_digest = references_plan(prep, concepts_attempt)
+        if store.resume_check(STAGE_REFERENCES, r_shard, h.references, r_digest).done:
+            rep.done_before.append(STAGE_REFERENCES)
+        else:
+            missing = _write_references(store, settings, prep, r_shard, r_digest)
+            rep.ran.append(STAGE_REFERENCES)
+            if missing:
+                rep.notes.append(
+                    f"warning: {missing} reference image(s) have no S2 embedding (unreadable thumbnail) and are "
+                    "not selected"
+                )
     # 4. statistics blocks
     ctx = make_context(settings, prep, text_attempt, concepts_attempt)
     blocks = ctx.stats
@@ -553,6 +639,91 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
     table = health_table(scored, coherent, settings.health, settings.main.model_ref, h.health)
     commit_shard(store, STAGE_HEALTH, hl_shard, h.health, hl_digest, {FILE_HEALTH: table})
     rep.ran.append(STAGE_HEALTH)
+
+
+def _write_references(
+    store: Storage, settings: ConceptsSettings, prep: Prepared, shard: str, digest: str
+) -> int:
+    """The `concept_references` shard: one row per decodable reference of the winning origin, the selected unit vectors
+    and the centroids. Returns how many asked-for references had no S2 embedding."""
+    dim = int(settings.main.output_dim or 0)
+    vectors: dict[str, np.ndarray] = {}
+    for cids, mat in store.map_reads(
+        lambda r: read_embeddings(store, r, dim), list(prep.reference_refs or ())
+    ):
+        for cid, v in zip(cids, mat, strict=True):
+            vectors.setdefault(cid, v)  # one content has one vector; the first shard in plan order is kept
+    ordinal_of = {c.folder: i for i, c in enumerate(prep.discovery.concepts)}
+    plan = [(ordinal_of[c.folder], c) for c in prep.discovery.references]
+    result = compute_references(
+        plan,
+        vectors,
+        order=settings.rules.folder_mode.reference.order,
+        mad_scale=settings.mad_scale,
+        outlier_z=settings.references.outlier_z,
+        dim=dim,
+    )
+    model_id, hash_ = settings.main.model_ref, prep.hashes.references
+    rows = result.rows
+    n = len(rows)
+    refs_table = pa.table(
+        {
+            "concept_ordinal": pa.array([r.concept_ordinal for r in rows], pa.int32()),
+            "content_id": [r.content_id for r in rows],
+            "relative_path": [r.relative_path for r in rows],
+            "origin": [r.origin for r in rows],
+            "natural_rank": pa.array([r.natural_rank for r in rows], pa.int32()),
+            "selected": [r.selected for r in rows],
+            "loo_cos": pa.array([r.loo_cos for r in rows], pa.float64()),
+            "loo_z": pa.array([r.loo_z for r in rows], pa.float64()),
+            "nearest_other_ordinal": pa.array([r.nearest_other_ordinal for r in rows], pa.int32()),
+            "misplaced": pa.array([r.misplaced for r in rows], pa.bool_()),
+            "far": pa.array([r.far for r in rows], pa.bool_()),
+            "model_id": [model_id] * n,
+            "stage_hash": [hash_] * n,
+        },
+        schema=REFERENCES_SCHEMA,
+    )
+    chosen = sorted((r for r in rows if r.selected), key=lambda r: (r.concept_ordinal, r.selection_rank or 0))
+    units = unit_rows(np.stack([vectors[r.content_id] for r in chosen])) if chosen else np.zeros((0, dim))
+    m = len(chosen)
+    vec_schema = reference_vectors_schema(dim)
+    vec_table = pa.table(
+        {
+            "concept_ordinal": pa.array([r.concept_ordinal for r in chosen], pa.int32()),
+            "content_id": [r.content_id for r in chosen],
+            "natural_rank": pa.array([r.natural_rank for r in chosen], pa.int32()),
+            "selection_rank": pa.array([r.selection_rank for r in chosen], pa.int32()),
+            "vector": fixed_list(units, np.float32, dim, m),
+            "model_id": [model_id] * m,
+            "stage_hash": [hash_] * m,
+        },
+        schema=vec_schema,
+    )
+    k = len(result.centroid_ordinals)
+    cent_table = pa.table(
+        {
+            "concept_ordinal": pa.array(list(result.centroid_ordinals), pa.int32()),
+            "n_references": pa.array(list(result.centroid_counts), pa.int64()),
+            "vector_sum": fixed_list(result.centroid_sums, np.float64, dim, k),
+            "model_id": [model_id] * k,
+            "stage_hash": [hash_] * k,
+        },
+        schema=reference_centroids_schema(dim),
+    )
+    commit_shard(
+        store,
+        STAGE_REFERENCES,
+        shard,
+        hash_,
+        digest,
+        {
+            FILE_REFERENCES: refs_table,
+            FILE_REFERENCE_VECTORS: vec_table,
+            FILE_REFERENCE_CENTROIDS: cent_table,
+        },
+    )
+    return result.missing_embeddings
 
 
 def _write_concepts(

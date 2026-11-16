@@ -51,6 +51,13 @@ class HealthSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ReferenceSettings:
+    outlier_z: (
+        float | None
+    )  # None while `concepts.references.outlier_z` is the fit_from_reference_outliers sentinel
+
+
+@dataclass(frozen=True, slots=True)
 class ConceptsSettings:
     gpu: GpuPassSettings  # models directory and cache, downloads, devices, VRAM, retries, the S2 slots
     main: ModelSpec  # the image side of the embedding space (`embedding.main_model.chosen`)
@@ -67,6 +74,7 @@ class ConceptsSettings:
     run: RunSettings
     health: HealthSettings
     resume: bool
+    references: ReferenceSettings
 
     @property
     def adopt_stale_config(self) -> tuple[str, ...]:
@@ -187,6 +195,7 @@ class ConceptsSettings:
                 min_coherence=_fitted_fraction(health, "concepts.health", "min_coherence", open_low=False),
             ),
             resume=resume,
+            references=ReferenceSettings(_outlier_z(_block(concepts, "concepts", name="references"))),
         )
 
     @classmethod
@@ -217,6 +226,18 @@ class ConceptsSettings:
 
     def scores_view(self) -> dict[str, Any]:
         return {**self.concepts_view(), "top_k": self.top_k, "mad_scale": self.mad_scale}
+
+    def references_view(self) -> dict[str, Any]:
+        """What changes the `concept_references` shard (T-REFINFO B3): the image model, the reference folder keys, the
+        z scale and the fitted outlier cut. No reference value enters the other views, so a reference change never
+        recomputes the text, concepts, statistics, scores or health shards."""
+        ref = self.rules.folder_mode.reference
+        return {
+            "main": self.main.identity(),
+            "reference_folder": [ref.enabled, ref.name, ref.max_images, ref.order],
+            "mad_scale": self.mad_scale,
+            "outlier_z": self.references.outlier_z,
+        }
 
     def health_view(self) -> dict[str, Any]:
         return {
@@ -288,6 +309,16 @@ def _enum(block: Mapping[str, Any], where: str, key: str, allowed: tuple[str, ..
     if not isinstance(value, str) or value not in allowed:
         raise _fail(where, key, value, f"one of {list(allowed)}")
     return value
+
+
+def _outlier_z(block: Mapping[str, Any]) -> float | None:
+    """`concepts.references.outlier_z`: a number > 0, or the `fit_from_reference_outliers` sentinel (None: no `far`
+    verdict yet, R-004); any other sentinel is refused."""
+    where, key = "concepts.references", "outlier_z"
+    value = _get(block, where, key)
+    if isinstance(value, Sentinel) and value.name == "fit_from_reference_outliers":
+        return None
+    return _number(block, where, key)
 
 
 def _fitted_fraction(block: Mapping[str, Any], where: str, key: str, *, open_low: bool) -> float | None:

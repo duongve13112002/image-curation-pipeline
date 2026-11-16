@@ -305,7 +305,9 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
             Step("S0/S1 decode", lambda: [oc.from_decode(r.decode(store, decode))], stages=(DECODE,)),
             Step(
                 "S2 gpu_pass",
-                lambda: [oc.from_gpu_pass(r.gpu_pass(store, gpu, run_id=run_id))],
+                lambda: [
+                    oc.from_gpu_pass(r.gpu_pass(store, gpu, run_id=run_id, reference_rules=concepts.rules))
+                ],
                 ("S0/S1 decode",),
                 (GPU_PASS,),
             ),

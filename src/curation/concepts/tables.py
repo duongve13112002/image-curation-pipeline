@@ -27,6 +27,10 @@ FILE_KEYWORD_STATS = "keyword_stats.parquet"
 FILE_SCORES = "concept_scores.parquet"
 FILE_KEYWORD_SCORES = "keyword_scores.parquet"
 FILE_HEALTH = "folder_health.parquet"
+STAGE_REFERENCES = "concept_references"  # T-REFINFO B3: one shard per source with reference images
+FILE_REFERENCES = "concept_references.parquet"
+FILE_REFERENCE_VECTORS = "reference_vectors.parquet"
+FILE_REFERENCE_CENTROIDS = "reference_centroids.parquet"
 SPACE_CONCEPT = "concept"  # statistics block spaces: composite concept scores, or distinct keyword texts
 SPACE_KEYWORD = "keyword"
 
@@ -145,6 +149,53 @@ HEALTH_SCHEMA = pa.schema(
 )
 
 
+REFERENCES_SCHEMA = pa.schema(
+    [
+        pa.field("concept_ordinal", pa.int32(), nullable=False),
+        pa.field("content_id", S, nullable=False),
+        pa.field("relative_path", S, nullable=False),  # relative to the root of `origin`
+        pa.field("origin", S, nullable=False),  # dataset or info_tree: the one origin the concept uses
+        pa.field(
+            "natural_rank", pa.int32(), nullable=False
+        ),  # 1-based among the concept's decodable references
+        pa.field("selected", pa.bool_(), nullable=False),
+        pa.field("loo_cos", pa.float64()),  # null below 2 selected references, or without an embedding
+        pa.field("loo_z", pa.float64()),  # null when loo_cos is null or the concept's MAD is 0
+        pa.field("nearest_other_ordinal", pa.int32()),  # null when no other concept has a reference centroid
+        pa.field("misplaced", pa.bool_()),  # null when loo_cos or nearest_other_ordinal is null
+        pa.field("far", pa.bool_()),  # null while concepts.references.outlier_z is the sentinel
+        pa.field("model_id", S, nullable=False),
+        pa.field("stage_hash", S, nullable=False),
+    ]
+)
+
+
+def reference_vectors_schema(dim: int) -> pa.Schema:
+    return pa.schema(
+        [
+            pa.field("concept_ordinal", pa.int32(), nullable=False),
+            pa.field("content_id", S, nullable=False),
+            pa.field("natural_rank", pa.int32(), nullable=False),
+            pa.field("selection_rank", pa.int32(), nullable=False),  # 1-based order of the selection
+            pa.field("vector", pa.list_(pa.float32(), dim), nullable=False),  # unit length
+            pa.field("model_id", S, nullable=False),
+            pa.field("stage_hash", S, nullable=False),
+        ]
+    )
+
+
+def reference_centroids_schema(dim: int) -> pa.Schema:
+    return pa.schema(
+        [
+            pa.field("concept_ordinal", pa.int32(), nullable=False),
+            pa.field("n_references", pa.int64(), nullable=False),  # selected references with an embedding
+            pa.field("vector_sum", pa.list_(pa.float64(), dim), nullable=False),  # sum of their unit vectors
+            pa.field("model_id", S, nullable=False),
+            pa.field("stage_hash", S, nullable=False),
+        ]
+    )
+
+
 def nullable_floats(values: np.ndarray) -> list[float | None]:
     """A float row as a list with None for NaN (the null rule)."""
     return [None if v != v else float(v) for v in values]
@@ -153,6 +204,11 @@ def nullable_floats(values: np.ndarray) -> list[float | None]:
 def _fixed(values: np.ndarray, dtype: Any, dim: int) -> pa.Array:
     flat = pa.array(np.ascontiguousarray(values, dtype=dtype).reshape(-1))
     return pa.FixedSizeListArray.from_arrays(flat, dim)
+
+
+def fixed_list(values: np.ndarray, dtype: Any, dim: int, n: int) -> pa.Array:
+    """`n` rows of a fixed-size list column of `dim` values (an empty column of that type when `n` is 0)."""
+    return _fixed(values, dtype, dim) if n else pa.array([], pa.list_(pa.from_numpy_dtype(dtype), dim))
 
 
 def text_table(rows: Sequence[dict[str, Any]], vectors: np.ndarray, dim: int) -> pa.Table:

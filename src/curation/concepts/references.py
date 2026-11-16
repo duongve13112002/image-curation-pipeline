@@ -1,0 +1,291 @@
+"""Reference images of the concepts (T-REFINFO B3; decisions 273-276; R-011, R-013, R-001, R-005, R-031, R-032).
+
+One plan serves S2 and S3: per concept, the reference folder of the winning origin (the info tree's whole folder, else
+the dataset's; never a merge), its decodable stills in natural order. S2 embeds the first `max_images` of them
+(`order: natural`) or all of them (`order: diverse`, the selection needs every embedding); S3 selects, then measures
+each reference against the others without any typed threshold:
+
+- `natural`: the first `k` embedded references in natural order;
+- `diverse`: greedy k-center over cosine distance, started at the first natural reference; a tie goes to the lowest
+  natural rank, so the result depends only on the references and their vectors, never on the order they were read;
+- leave-one-out cosine of each reference to the centroid of the concept's other selected references, by content (every
+  copy of the same content is left out, so a duplicate is never its own evidence), and its robust z
+  ((x - median) / (mad_scale x MAD) over the concept's selected references); null below 2 selected references or when
+  the MAD is 0;
+- `nearest_other_ordinal`: the other concept whose reference centroid (without this content) is nearest; `misplaced`:
+  that centroid is nearer than the concept's own leave-one-out centroid (a comparison, no threshold);
+- `far`: only with a fitted `concepts.references.outlier_z` (`loo_z < -outlier_z`); null while it is the sentinel.
+
+Nothing is dropped: every decodable reference keeps its row, selected or not."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+from curation.decode.index import read_current_rows
+from curation.decode.listing import (
+    INFO_REFERENCE_ENTRY,
+    ORIGIN_DATASET,
+    ORIGIN_INFO_TREE,
+    REFERENCE_ENTRY,
+)
+from curation.storage import Storage
+
+from .discover import (
+    ConceptReferences,
+    FolderRules,
+    ReferenceFile,
+    SourceInput,
+    attach_references,
+    info_text_folders,
+    match_info,
+)
+from .errors import ConceptsInputError
+
+NON_IMAGE = (
+    "non_image"  # protocol-bound: `files.status` of a file no decoder identified (contracts/README.md)
+)
+EPS = 1e-12  # safety-bound: a centroid shorter than this has no direction (all its vectors cancel)
+
+
+# ---- the plan shared by S2 and S3 ---------------------------------------------------------------------------------
+def reference_rows(store: Storage, rules: FolderRules, source: SourceInput) -> tuple[ReferenceFile, ...]:
+    """The files of the source's reference shards (origin `dataset`) and, with an info tree, of its info-tree reference
+    shards (origin `info_tree`); empty when the reference folder is disabled. A missing or unfinished index is a refusal:
+    run the decode pass (it writes each index even when it lists nothing)."""
+    if not rules.folder_mode.reference.enabled:
+        return ()
+    places = [(REFERENCE_ENTRY, ORIGIN_DATASET)]
+    if source.info_root is not None:
+        places.append((INFO_REFERENCE_ENTRY, ORIGIN_INFO_TREE))
+    out: list[ReferenceFile] = []
+    for place, origin in places:
+        try:
+            rows = list(read_current_rows(store, source.id, "files", place))
+        except LookupError as exc:  # IndexStale is a LookupError
+            raise ConceptsInputError(f"source {source.id!r}: {exc}; run the decode pass first") from exc
+        out += [
+            ReferenceFile(r["relative_path"], r["folder"], r["status"], r["content_id"], origin) for r in rows
+        ]
+    return tuple(out)
+
+
+def reference_plan(store: Storage, rules: FolderRules, source: SourceInput) -> tuple[ConceptReferences, ...]:
+    """The references of every concept of a folder-mode source, from what S0 committed (the image shards' folders, both
+    reference indexes) and the info tree's listing: the same inputs and the same functions as S3's `discover`, so S2
+    plans exactly the references S3 uses (a difference moves the S2 input digest and S3 refuses)."""
+    refs = reference_rows(store, rules, source)
+    if not refs:
+        return ()
+    try:
+        folders = {r["folder"] for r in read_current_rows(store, source.id) if r["status"] != NON_IMAGE}
+    except LookupError as exc:
+        raise ConceptsInputError(f"source {source.id!r}: {exc}; run the decode pass first") from exc
+    ordered = sorted(folders, key=lambda f: f.encode("utf-8", errors="surrogatepass"))
+    match = None
+    if source.info_root is not None:
+        view = store.input_view(source.info_root, what=f"input.sources[{source.id}].info_root")
+        info_folders = info_text_folders(view, rules.folder_mode)
+        info_folders |= {r.folder.rpartition("/")[0] for r in refs if r.origin == ORIGIN_INFO_TREE}
+        match = match_info(rules, ordered, info_folders)
+    plan, _ = attach_references(rules, folders, refs, match)
+    return plan
+
+
+def embedding_wanted(rules: FolderRules, plan: Sequence[ConceptReferences]) -> dict[str, set[str]]:
+    """origin -> relative paths S2 must embed: the first `used` per concept (`natural`) or every usable one
+    (`diverse`)."""
+    diverse = rules.folder_mode.reference.order == "diverse"
+    out: dict[str, set[str]] = defaultdict(set)
+    for c in plan:
+        for f in c.images if diverse else c.images[: c.used]:
+            out[c.origin].add(f.relative_path)
+    return dict(out)
+
+
+# ---- selection ------------------------------------------------------------------------------------------------------
+def unit_rows(vectors: np.ndarray) -> np.ndarray:
+    v = np.asarray(vectors, dtype=np.float64)
+    norms = np.linalg.norm(v, axis=1, keepdims=True)
+    return v / np.where(norms > EPS, norms, 1.0)
+
+
+def select_natural(n: int, k: int | None) -> list[int]:
+    """Indexes `0 .. min(k, n) - 1` (natural order); k None: all."""
+    return list(range(n if k is None else min(k, n)))
+
+
+def select_diverse(units: np.ndarray, k: int | None) -> list[int]:
+    """Greedy k-center over cosine distance of unit rows given in natural order: the first row, then repeatedly the row
+    farthest from everything selected (ties: the lowest index, i.e. natural rank). Returns indexes in selection order."""
+    n = int(units.shape[0])
+    want = n if k is None else min(k, n)
+    if want <= 0:
+        return []
+    chosen = [0]
+    far = 1.0 - units @ units[0]
+    far[0] = -np.inf
+    while len(chosen) < want:
+        i = int(np.argmax(far))  # numpy returns the first maximum: the lowest natural rank wins a tie
+        chosen.append(i)
+        far = np.minimum(far, 1.0 - units @ units[i])
+        far[chosen] = -np.inf
+    return chosen
+
+
+# ---- statistics -----------------------------------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class ReferenceRow:
+    concept_ordinal: int
+    content_id: str
+    relative_path: str
+    origin: str
+    natural_rank: int  # 1-based among the concept's decodable references
+    selected: bool
+    selection_rank: int | None  # 1-based order of selection; None when not selected
+    loo_cos: float | None
+    loo_z: float | None
+    nearest_other_ordinal: int | None
+    misplaced: bool | None
+    far: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceResult:
+    rows: tuple[ReferenceRow, ...]
+    centroid_ordinals: tuple[int, ...]  # concepts with at least one selected reference, ascending
+    centroid_counts: tuple[int, ...]
+    centroid_sums: np.ndarray  # (len(centroid_ordinals), dim) float64 sums of the selected unit vectors
+    missing_embeddings: int  # references S2 was asked for that have no vector (unreadable thumbnail)
+
+
+def _robust_z(values: Sequence[float], mad_scale: float) -> tuple[float, float] | None:
+    if len(values) < 2:
+        return None
+    arr = np.asarray(values, dtype=np.float64)
+    med = float(np.median(arr))
+    mad = float(np.median(np.abs(arr - med)))
+    if mad <= 0.0:
+        return None
+    return med, mad_scale * mad
+
+
+def compute_references(
+    plan: Sequence[tuple[int, ConceptReferences]],
+    vectors: Mapping[str, np.ndarray],
+    *,
+    order: str,
+    mad_scale: float,
+    outlier_z: float | None,
+    dim: int,
+) -> ReferenceResult:
+    """Select and measure the references of one source. `plan`: (concept ordinal, references) in ordinal order;
+    `vectors`: content id -> S2 main embedding (any norm). Pure: the same inputs give the same rows."""
+    unit: dict[str, np.ndarray] = {}
+    for cid, v in vectors.items():
+        u = np.asarray(v, dtype=np.float64)
+        norm = float(np.linalg.norm(u))
+        if norm > EPS:
+            unit[cid] = u / norm
+    rank_of: dict[tuple[int, int], int] = {}  # (concept ordinal, natural index) -> selection rank
+    sums: dict[int, np.ndarray] = {}
+    count: dict[int, int] = {}
+    members: dict[str, Counter[int]] = defaultdict(
+        Counter
+    )  # content id -> concept ordinal -> selected copies
+    missing = 0
+    for ordinal, refs in plan:
+        images = refs.images
+        if order == "diverse":
+            asked = list(range(len(images)))
+            embedded = [i for i in asked if images[i].content_id in unit]
+            picked_local = select_diverse(
+                np.stack([unit[str(images[i].content_id)] for i in embedded])
+                if embedded
+                else np.zeros((0, dim)),
+                refs.used,
+            )
+            picked = [embedded[j] for j in picked_local]
+        else:
+            asked = select_natural(len(images), refs.used)
+            picked = [i for i in asked if images[i].content_id in unit]
+        missing += sum(1 for i in asked if images[i].content_id not in unit)
+        if not picked:
+            continue
+        sums[ordinal] = np.sum([unit[str(images[i].content_id)] for i in picked], axis=0)
+        count[ordinal] = len(picked)
+        for s_rank, i in enumerate(picked, start=1):
+            rank_of[(ordinal, i)] = s_rank
+            members[str(images[i].content_id)][ordinal] += 1
+    cent_ords = tuple(sorted(sums))
+    cent_sums = np.stack([sums[o] for o in cent_ords]) if cent_ords else np.zeros((0, dim))
+    cent_pos = {o: p for p, o in enumerate(cent_ords)}
+    norms = np.linalg.norm(cent_sums, axis=1) if cent_ords else np.zeros(0)
+    cent_units = cent_sums / np.where(norms > EPS, norms, 1.0)[:, None] if cent_ords else cent_sums
+
+    # every embedded row: (ordinal, natural index, content id); scored against all centroids in blocks of rows
+    todo = [
+        (o, i, str(f.content_id))
+        for o, refs in plan
+        for i, f in enumerate(refs.images)
+        if f.content_id in unit
+    ]
+    own: dict[tuple[int, int], float | None] = {}
+    nearest: dict[tuple[int, int], tuple[int, float] | None] = {}
+
+    def leave_out(cid: str, ordinal: int, v: np.ndarray) -> float | None:
+        """Cosine of `v` to the centroid of `ordinal` without content `cid` (None: nothing left or no direction)."""
+        k = members[cid].get(ordinal, 0)
+        if count.get(ordinal, 0) - k <= 0:
+            return None
+        rest = sums[ordinal] - k * v
+        n = float(np.linalg.norm(rest))
+        return None if n <= EPS else float(v @ rest / n)
+
+    # one matrix-vector product per reference (never a blocked matrix product): a value never depends on how rows are
+    # grouped, so the shard is the same for any `concepts.run.score_block` (a resource bound outside the stage hash)
+    for o, i, cid in todo:
+        v = unit[cid]
+        line = cent_units @ v if cent_ords else np.zeros(0)
+        for member in members[cid]:  # the centroids that hold this content: exact, without it
+            adjusted = leave_out(cid, member, v)
+            line[cent_pos[member]] = -np.inf if adjusted is None else adjusted
+        own[(o, i)] = leave_out(cid, o, v) if count.get(o, 0) >= 2 else None
+        if o in cent_pos:
+            line[cent_pos[o]] = -np.inf
+        if line.size and np.isfinite(line).any():
+            p = int(np.argmax(line))  # first maximum: the lowest ordinal wins a tie
+            nearest[(o, i)] = (cent_ords[p], float(line[p]))
+        else:
+            nearest[(o, i)] = None
+    rows: list[ReferenceRow] = []
+    for o, refs in plan:
+        sel_values = [
+            own[(o, i)] for i in range(len(refs.images)) if (o, i) in rank_of and own.get((o, i)) is not None
+        ]
+        scale = _robust_z([float(x) for x in sel_values if x is not None], mad_scale)
+        for i, f in enumerate(refs.images):
+            loo = own.get((o, i))
+            z = None if loo is None or scale is None else (loo - scale[0]) / scale[1]
+            near = nearest.get((o, i))
+            rows.append(
+                ReferenceRow(
+                    o,
+                    str(f.content_id),
+                    f.relative_path,
+                    refs.origin,
+                    i + 1,
+                    (o, i) in rank_of,
+                    rank_of.get((o, i)),
+                    loo,
+                    z,
+                    None if near is None else near[0],
+                    None if near is None or loo is None else near[1] > loo,
+                    None if z is None or outlier_z is None else z < -outlier_z,
+                )
+            )
+    return ReferenceResult(tuple(rows), cent_ords, tuple(count[o] for o in cent_ords), cent_sums, missing)

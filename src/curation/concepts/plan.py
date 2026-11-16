@@ -25,6 +25,7 @@ from .tables import (
     SPACE_KEYWORD,
     STAGE_CONCEPTS,
     STAGE_HEALTH,
+    STAGE_REFERENCES,
     STAGE_SCORES,
     STAGE_STATS,
     STAGE_TEXT,
@@ -69,6 +70,8 @@ def stage_hash(settings: ConceptsSettings, stage: str, versions: dict[str, str] 
         view = settings.scores_view()
     elif stage == STAGE_HEALTH:
         view = settings.health_view()
+    elif stage == STAGE_REFERENCES:
+        view = settings.references_view()
     else:
         raise ValueError(f"unknown S3 stage {stage!r}")
     body = canonical(
@@ -92,6 +95,10 @@ def concepts_shard_id(source_id: str) -> str:
 
 def health_shard_id(source_id: str) -> str:
     return shard_id_for(source_id, "folder-health")
+
+
+def references_shard_id(source_id: str) -> str:
+    return shard_id_for(source_id, "concept-references")
 
 
 def stats_shard_id(source_id: str, space: str, lo: int, hi: int) -> str:
@@ -124,6 +131,7 @@ class Hashes:
     stats: str
     scores: str
     health: str
+    references: str  # `concept_references` (T-REFINFO B3)
 
 
 @dataclass(frozen=True, slots=True)

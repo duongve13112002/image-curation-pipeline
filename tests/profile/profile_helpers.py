@@ -35,6 +35,7 @@ SENTINELS = (
     "fit_from_bench",
     "fit_from_pilot",
     "fit_from_audit",
+    "fit_from_reference_outliers",  # T-REFINFO B3: concepts.references.outlier_z only
     "pin_required",
     "deploy_required",
     "design_required",
@@ -88,6 +89,7 @@ READY_VALUES: dict[str, Any] = {
     "concepts.top_k": 5,
     "concepts.health.coherence_rank_fraction": 0.2,
     "concepts.health.min_coherence": 0.3,
+    "concepts.references.outlier_z": 2.0,
     "concepts.tree.neighbors": 8,
     "dedup.candidate_search.k": 10,
     "dedup.candidate_search.hash_k": 10,

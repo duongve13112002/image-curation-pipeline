@@ -552,3 +552,58 @@ Commands (test_slot, `-n 1`, basetemp `.tmp/rv4/b*`): probes 3 passed. Mutants o
 Noticed, not done: for a free-style source with `info_root` set, the profile rule also reports the overlap errors on top of the free-style error (extra lines only).
 
 **Verdict: PASS** (no P0-P2. F1, F4, F5, F6 and the new rule check out. R1-R3 are P3.)
+
+## B3 (reference selection; decisions 273-276; R-011, R-013, R-001, R-005, R-031, R-032)
+
+### Steps (Step 0 approved by the PM; PM answers 3 and 4 of section 2)
+
+1. Profile and settings: `concepts.references.outlier_z` (number > 0 or the new sentinel `fit_from_reference_outliers`; ReadRule S3, tolerated in `score`); `ConceptsSettings.references`; the B1 refusal of `order: diverse` removed.
+2. S2: `ShardJob.content_ids` (None: every row; a reference job: the selected contents only), `read_thumbnails` filters by it; `plan_reference_jobs` from the winning origin per concept (natural: first `k` usable; diverse: all usable), keyed by `(origin, relative_path)`; `run_gpu_pass(..., reference_rules=)` from the CLI. `plan_jobs` stays image-only (every S4-S9 reader uses it).
+3. S3: `concepts/references.py` (winning-origin plan shared by S2 and S3, natural and greedy k-center selection, leave-one-out by content, centroids, nearest other centroid); stage `concept_references` (parent, CPU) after `concepts`; stage hash `references_view`; digest = concepts attempt + reference plan + reference S2 attempts + both reference index digests + info root.
+4. R1-R3 of the B2 re-review; tests (finish check, Hypothesis selection properties, overrides and refusals); docs; checks; mutants.
+
+### Pre-mortem (how B3 could fail)
+
+- S2 and S3 compute different winners (S2 has no text file reads; S3 does): both call one function over the same inputs (image `files` folders, both reference indexes, the info tree listing); a mismatch moves the reference job's input digest and S3 refuses ("run the GPU pass"), never reads another selection.
+- A reference job reaches an image reader: `plan_jobs` is unchanged and image-only; reference S2 shards are found only through `plan_reference_jobs`.
+- A reference change moves `concepts`/stats/scores: no reference value enters `concepts_view`, `scores_view` or their digests; tested by a rerun that adds one reference.
+- A content shared by two concepts makes `misplaced` an identity test: every centroid the content belongs to is taken without that content.
+- Non-determinism of the greedy selection under float ties: ties go to the lowest natural rank through `argmax` over rank order; Hypothesis checks order invariance.
+
+### Progress
+
+- Steps 1-3 built: sentinel `fit_from_reference_outliers`, `concepts.references.outlier_z` (model, ReadRule, example, schema regenerated), `ConceptsSettings.references`; S2 `ShardJob.content_ids`, `plan_reference_jobs`, `reference_jobs`, `run_gpu_pass(reference_rules=)`, CLI; `concepts/references.py`; stage `concept_references`; R1-R3. New tests 17 passed. Next: wide run, mutants.
+- Step 4: the Hypothesis order property found a real defect (an exact tie flipped `misplaced` with the row-block size, `score_block` is outside the stage hash): fixed with one matrix-vector product per reference, `block` parameter removed. Mutants M1-M10 10/10 KILLED (baseline of the same command 40 passed). Docs S2, S3, contracts, implementation notes.
+
+### Configuration audit (B3)
+
+| Value | Key | Validated in | Example | Override test | Refusal test | Class |
+|---|---|---|---|---|---|---|
+| Outlier cut | `concepts.references.outlier_z` | `profile/model.py` (number > 0 or sentinel `fit_from_reference_outliers`), ReadRule S3 tolerated in `score`; `concepts/settings.py::_outlier_z` | `configs/curation.example.yaml` `fit_from_reference_outliers` | `test_refsel.py::test_outlier_z_override_and_sentinel` (2.5), `test_misplaced_and_far_need_no_typed_threshold` (1.0 gives `far`) | `test_bad_outlier_z_is_refused` (0, -1.0, True, "2", `fit_from_gt`, nan), `test_a_missing_references_block_is_refused` | configurable (fitted, R-004) |
+| References used (k) | `input.folder_mode.reference_folder.max_images` (B1 key, now read by S2 and S3) | as B1 | `null` | `test_nat` (3 of 5), `test_reference_values_move_only_the_references_hash[max_images]` | as B1 (`[max_images-0]`) | configurable |
+| Selection | `input.folder_mode.reference_folder.order` (B1 key; `diverse` built) | enum `natural`, `diverse` | `natural` | `test_div`, `test_diverse_order_is_accepted_since_b3_and_other_orders_are_refused`, hash test `[order]` | `random` refused (same test), `[order-random]` (B1) | configurable |
+| z scale of `loo_z` | `concepts.stats.mad_scale` (existing) | existing | 1.4826 | `test_misplaced_and_far...` | existing | configurable |
+| Reference rules to S2 | `run_gpu_pass(reference_rules=)` (API, from the profile's folder-mode rules in `cli/compose.py`) | n/a | n/a | `test_nat` (S2 with rules) | M7 (no reference job) makes S3 refuse | protocol-bound |
+
+### Checks (B3)
+
+- Finish check (`tests/concepts/test_refsel.py`, `test_info_tree.py::test_losing_origin`): `test_nat` (5 references, `max_images: 3`: ranks 1-3 selected, ranks 4-5 not embedded, C's single reference has null `loo_*`/`misplaced`, the shared content has `nearest_other_ordinal` and `misplaced` with no threshold, `far` null, no reference path or reference-only content in image `files`, image S2 `embedding` or `concept_scores`; after adding one reference and rerunning S0, S2, S3: `ran == [concept_references]`, the other five S3 stages `done_before`); `test_div` (3 selected, rank 1 first, all 5 measured); `test_losing_origin` (dataset reference of A in no S2 job). Hypothesis (`ci` profile): `test_diverse_selection_properties` (k bounds, starts at rank 1, unique, deterministic), `test_statistics_do_not_depend_on_the_read_order`.
+- Wide run (`test_slot.py`, `-n 1`, basetemp `.tmp/b3/bw`, `PYTHONPATH=<worktree>/src`, origin printed `src/curation`): `tests/concepts tests/gpu_pass tests/stages tests/profile tests/cli tests/apply`, configs sweep (`test_s9_settings`, `test_fit_{intervals,profile,region_ownership,round1,run,header}`, `test_refitfix_overlay`, `test_gt_profile`, `test_s6_settings`, `test_vlm_secret`), digest pins (`test_t020b_pins`, `test_crop_off_path_pins`), importers of changed modules (`test_s9_adopt`, `test_fit_inputs`, `test_s7s_resume`, `test_s5_rep`, `test_s8_s5_store`): **13 failed, 4133 passed, 19 skipped in 2464 s**. Causes: (a) the order property on the pre-fix code (the defect above); (b) 8 profile tests pin the sentinel list and the `ready` fill (`tests/profile/profile_helpers.py`: `SENTINELS` + `fit_from_reference_outliers`, `concepts.references.outlier_z: 2.0`); (c) 4 CLI tests asserted the S2 kwargs were exactly `{run_id}` (now also `reference_rules`). Rerun of the B3/B1/B2 concept files, `test_s3_stage.py`, `test_examples_and_modes`, `test_roles`, `test_validation`, `test_schema_export`, `test_config_key_effect`, the two CLI files: **1355 passed in 853 s**.
+- Pins moved (bytes named): `contracts/schemas/profile.v0.schema.json` (+`concepts.references.outlier_z`, `x-sentinels` + `fit_from_reference_outliers`; `export --check` exit 0); `tests/profile/profile_helpers.py` `SENTINELS`. Unmoved: image S2 input digest (`input_digest_of` bytes unchanged without `content_ids`), every S3 stage hash except the new one (`test_reference_values_move_only_the_references_hash`), `concepts` digest, decode hash, `test_t020b_pins`, `test_crop_off_path_pins`. `test_evidence_hash_scopes` and `test_json_depth` do not exist in this worktree.
+- `ruff check .`: "All checks passed!"; `ruff format --check .`: "1 file would be reformatted, 1150 files already formatted" (`docs/dependencies-and-environments.md`, pre-existing); `mypy`: "Success: no issues found in 547 source files".
+- Mutants (`.tmp/b3/mutants.py`, scratch copy of `src` 0.005 GB, `-o pythonpath=<copy>`, same command on the unmutated copy: 40 passed incl. an origin probe): M1 diverse starts at the last row, M2 natural ignores k, M3 leave-out keeps the content, M4 LOO with one reference, M5 `far` sign, M6 diverse embeds only k, M7 no reference jobs, M8 hash ignores `max_images`, M9 R3 warning dropped, M10 S2 content filter off: **10/10 KILLED**.
+- `not_run`: full suite (worktree rule); GPU tests (`-m "not gpu"`); other `tests/export|fit|router|vlm|decision|dedup|review|storage|embedding_eval|flags` files (no profile source or changed import beyond those run); E1b (GPU) is later.
+
+### Handoff (B3)
+
+- **Current status:** B3 built and checked, not committed; waits for review.
+- **What was already done:** reference jobs in S2 (winning origin, `content_ids`), `concepts/references.py`, stage `concept_references` (3 tables), `concepts.references.outlier_z` + sentinel, `diverse` built, R1-R3, docs, 10/10 mutants.
+- **What the next agent must do:** review the delta; log R3 (info file without keyword falls through) in STATUS as "PM decision pending user review"; then B4 (`reference_stats`, `reference_scores`, ANN over `reference_vectors`).
+- **What must not be repeated:** blocked matrix products where a value must not depend on `score_block`; test names longer than ~8 characters for tests that write a data root (Windows 259-character keys); shell writes to tracked files (use Edit).
+
+### Noticed, not done
+
+- `curation.cli` `rows.py` counts reference S2 shards like any `gpu_pass` shard (cosmetic, as B1).
+- An exact tie between the own leave-one-out centroid and another concept's centroid (same direction, different contents) is decided by float rounding; deterministic for the same inputs, but not stable under a different summation order.
+
+Retained literals: `"fit_from_reference_outliers"` (protocol-bound: sentinel name, contracts profile list); `PLACE_OF_ORIGIN` (protocol-bound); `"gpu_pass.reference.v1"`, `"references.basis.v1"`, `"concept-references"`, `STAGE_REFERENCES` and the three file names (artifact-bound); `EPS = 1e-12` (safety-bound: a zero-length centroid has no direction); `NON_IMAGE` (protocol-bound, `files.status`). No new threshold, no default for a missing key (a missing `concepts.references` block or key is refused).

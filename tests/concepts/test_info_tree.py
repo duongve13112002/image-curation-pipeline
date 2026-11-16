@@ -237,7 +237,12 @@ def test_info_root_through_a_link(tmp_path: Path) -> None:
         check_info_roots(tmp_path, "data", [("m", "in", "view"), ("o", "in2", None)])
 
 
-def test_s0_refuses_another_sources_overlap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "other_mode", ["folder", "free_style"]
+)  # B2 re-review R1: a free-style root counts too
+def test_s0_refuses_another_sources_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_mode: str
+) -> None:
     monkeypatch.chdir(tmp_path)
     write_tree(tmp_path / "in", DATASET)
     values = override(
@@ -245,7 +250,7 @@ def test_s0_refuses_another_sources_overlap(tmp_path: Path, monkeypatch: pytest.
         "input.sources",
         [
             {"id": "main", "root": "in", "mode": "folder", "concept_csv": None, "info_root": "info"},
-            {"id": "other", "root": "info/sub", "mode": "folder", "concept_csv": None, "info_root": None},
+            {"id": "other", "root": "info/sub", "mode": other_mode, "concept_csv": None, "info_root": None},
         ],
     )
     store = open_store(tmp_path)
@@ -420,3 +425,67 @@ class _View:
 
     def list_pages(self, prefix: str) -> list[Any]:
         return [SimpleNamespace(items=[SimpleNamespace(key=k) for k in sorted(self._files)])]
+
+
+def test_an_info_file_in_another_encoding_is_read_with_the_configured_encoding() -> None:
+    """B2 re-review R2: the info tree's readability check uses `concept_text_file.encoding`, not UTF-8."""
+    rules = FolderRules.from_values(
+        s3_values(ROOT, **{"input.folder_mode.concept_text_file.encoding": "latin-1"})
+    )
+    latin = "Café | Crème\nFrom the tree.".encode("latin-1")  # 0xE9 is not valid UTF-8
+    found = discover(
+        _View({"A/info.txt": b"Dataset\n"}), INFO, rules, {"A": 1}, (), _View({"A/info.txt": latin})
+    )
+    (concept,) = found.concepts
+    assert concept.keywords == ("Café", "Crème") and concept.description == "From the tree."
+    assert not any("cannot be decoded" in n for n in found.info_notes)
+
+
+@pytest.mark.parametrize("with_dataset", [True, False])
+def test_an_info_file_without_a_keyword_never_hides_the_users_keywords(with_dataset: bool) -> None:
+    """B2 re-review R3 (PM decision pending user review): an info file that decodes but gives no keyword falls through
+    to the dataset file, then the CSV, then the folder name, with a counted warning."""
+    rules = FolderRules.from_values(s3_values(ROOT))
+    dataset = {"A/info.txt": b"Alpha | First\nFrom the dataset."} if with_dataset else {}
+    info = _View({"A/info.txt": b"\nOnly a description."})
+    found = discover(_View(dataset), INFO, rules, {"A": 1}, (), info)
+    (concept,) = found.concepts
+    if with_dataset:
+        assert (concept.keywords, concept.keywords_source) == (("Alpha", "First"), "text_file")
+        assert concept.keyword_problems == ()
+    else:
+        assert (concept.keywords, concept.keywords_source) == (("A",), "folder_name")
+        assert "text_file:no_keyword" in concept.keyword_problems
+    (line,) = found.info_notes
+    assert line.startswith("warning: 1 info tree text file(s) give no keyword") and "'A/info.txt'" in line
+
+
+def test_losing_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B3: S2 plans reference jobs from the winning origin only (F3 of the B2 fix round): the info tree's whole
+    reference folder of A wins, so the dataset's reference of A is in no job; B (dataset only) keeps its own."""
+    from curation.concepts.references import embedding_wanted, reference_plan
+    from curation.gpu_pass.plan import plan_reference_jobs
+
+    monkeypatch.chdir(tmp_path)
+    dataset = {**DATASET, "A/reference/d1.png": png(7), "B/reference/b1.png": png(8)}
+    _decode(tmp_path, dataset, TREE)
+    store = open_store(tmp_path)
+    try:
+        rules = _settings().rules
+        plan = reference_plan(store, rules, INFO)
+        assert {(c.folder, c.origin) for c in plan} == {("A", "info_tree"), ("B", "dataset")}
+        wanted = embedding_wanted(rules, plan)
+        assert wanted == {"info_tree": {"A/reference/r1.png"}, "dataset": {"B/reference/b1.png"}}
+        cids = {c for j in plan_reference_jobs(store, "main", wanted) for c in j.content_ids or ()}
+        data = {
+            r["relative_path"]: r["content_id"]
+            for r in read_current_rows(store, "main", "files", "reference")
+        }
+        info = {
+            r["relative_path"]: r["content_id"]
+            for r in read_current_rows(store, "main", "files", INFO_REFERENCE_ENTRY)
+        }
+        assert data["A/reference/d1.png"] not in cids
+        assert cids == {info["A/reference/r1.png"], data["B/reference/b1.png"]}
+    finally:
+        store.close()

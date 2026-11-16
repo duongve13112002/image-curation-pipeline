@@ -324,8 +324,10 @@ def run_pass(
     launcher: Any = None,
     probe: Any = None,
     factory: AdapterFactory | None = None,
+    reference_rules: Any = None,
 ) -> GpuReport:
-    """The real parent logic with thread workers and a scripted probe, unless the test passes its own."""
+    """The real parent logic with thread workers and a scripted probe, unless the test passes its own.
+    `reference_rules` (folder-mode rules) adds the reference jobs, as the CLI does."""
     return run_gpu_pass(
         store,
         settings,
@@ -334,4 +336,5 @@ def run_pass(
         launcher=launcher if launcher is not None else ThreadLauncher(),
         probe=probe if probe is not None else FixedProbe(IDLE_GPU),
         sleep=lambda s: None,
+        reference_rules=reference_rules,
     )

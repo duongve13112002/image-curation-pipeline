@@ -13,9 +13,12 @@ import time
 from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from curation.storage import Storage, adopt_preflight
+
+if TYPE_CHECKING:
+    from curation.concepts.discover import FolderRules
 
 from . import devices
 from .adapters import AdapterFactory, default_adapter_factory
@@ -25,7 +28,7 @@ from .environment import check_cache_dir
 from .errors import GpuPassError
 from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
 from .modelstore import ensure_models
-from .plan import STAGE, ShardJob, plan_jobs
+from .plan import STAGE, ShardJob, plan_jobs, reference_jobs
 from .settings import GpuPassSettings
 from .shard import ShardResult
 from .stagehash import stage_hash_of
@@ -78,12 +81,17 @@ def run_gpu_pass(
     probe: devices.VramProbe | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    reference_rules: FolderRules | None = None,
 ) -> PassReport:
     """Run S2 over every source. `launcher`, `probe`, `sleep` and `clock` are for tests (labelled doubles); by default
-    workers are spawned processes and the GPUs are read with `nvidia-smi`."""
+    workers are spawned processes and the GPUs are read with `nvidia-smi`. `reference_rules` (the profile's folder-mode
+    rules, passed by the CLI) adds the reference shards' jobs (T-REFINFO B3); without it only image shards run and S3
+    refuses a source whose references have no current S2 shard."""
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
     jobs = plan_jobs(store, settings)
+    if reference_rules is not None:
+        jobs += reference_jobs(store, reference_rules, settings.source_ids)
     adopt = adoption_of(settings)  # None unless `gpu_pass` is listed in `runtime.adopt_stale_config`
     # a committed shard of another identity refuses the whole stage before any model, GPU or write (T-ADOPTSTALE)
     summary = adopt_preflight(store, STAGE, [(j.shard_id, j.input_digest) for j in jobs], stage_hash, adopt)
