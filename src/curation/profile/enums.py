@@ -7,6 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+# protocol-bound (T-VLMFITID): a `vlm.stage.chunk_set` name is a short shard-id-safe token (letters, digits, `_`, `-`; a letter
+# or digit first; not only digits). `vlm/chunk_sets.py` checks hand-built settings against the same pattern.
+CHUNK_SET_MAX_LEN = 64
+CHUNK_SET_PATTERN = r"(?!\d+$)[A-Za-z0-9][A-Za-z0-9_-]{0," + str(CHUNK_SET_MAX_LEN - 1) + "}"
+
 OUTCOMES: tuple[str, ...] = ("keep", "no_match", "review", "reject", "duplicate", "non_image", "invalid")
 
 # Protocol-bound S1 metadata mark names.

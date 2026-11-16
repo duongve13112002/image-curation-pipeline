@@ -518,9 +518,13 @@ vlm:
   # `vlm_calibration.v1` file S7 READS, a plain name directly under the data root (a collection run's identity map; after a fit the
   # overlay points it at `fit.vlm_artifact`); `calibration_kinds` names each request kind's calibration group (one group per kind =
   # one map per kind, the T-VLMKINDS design; one name for two kinds pools them); `calibration_probes` adds keyword requests to a
-  # CALIBRATION COLLECTION only (decision 260): both fractions 0 = off, the production value
+  # CALIBRATION COLLECTION only (decision 260): both fractions 0 = off, the production value; `chunk_set` (T-VLMFITID, required):
+  # null writes the chunks as `vlm/N` (every existing data root), a name (1-64 letters, digits, `_`, `-`, not only digits) writes
+  # them as `vlm/<name>/N`, so the runs of several sources share one data root and one answer store; S8 reads the same set, and
+  # `fit.vlm_runs[].chunk_set` names the set of each run the fit reads. It decides where a view sits, not what it holds
   stage:
     chunk_requests: 64
+    chunk_set: null
     calibration_artifact: vlm_calibration.json
     calibration_kinds: {own: design_required, candidate: design_required, keyword: design_required}
     calibration_probes: {seed: 0, other_keyword_fraction: 0, own_keyword_fraction: 0, other_keyword_source: top_candidate}
@@ -665,8 +669,10 @@ fit:                                     # `fit` mode (docs/execution.md, T-022a
   vlm_artifact: vlm_calibration_fitted.json
   # T-VLMKINDS: the collection runs the VLM fit reads, one entry per run: a distinct `id` and its `data_root` (null = this
   # profile's own). A run that left chunks of an earlier run behind it is refused; the labelled rows of all runs are pooled
-  # per request kind, and a question that two runs hold counts once
-  vlm_runs: [{id: main, data_root: null}]
+  # per request kind, and a question that two runs hold counts once per kind. `chunk_set` (required, null allowed) names the S7 chunk
+  # set of the run (`vlm.stage.chunk_set` when it was collected; null = the unnamed `vlm/N` layout); two entries may share a data
+  # root when their sets differ, and may not name one (data_root, chunk_set) pair
+  vlm_runs: [{id: main, data_root: null, chunk_set: null}]
   # which teacher levels of `blur` and `compression` count as the defect when a share is fitted (example values, user review pending: only the strongest level counts, which flags fewer images, the recall-first direction)
   # T-022d (decision 182, PM decision pending user review): when the router fit joins agent keyword labels, `keep` the keyword rows of other concepts as construction negatives (the only negatives of single-keyword folders; they model an image in the wrong folder) or `drop` them; the evidence reports own-agent and cross rows apart either way
   keyword_labels: {cross_concept_rows: keep}

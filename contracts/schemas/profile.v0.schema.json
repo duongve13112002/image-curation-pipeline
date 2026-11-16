@@ -1498,9 +1498,15 @@
         "stage": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["chunk_requests", "calibration_artifact", "calibration_kinds", "calibration_probes"],
+          "required": ["chunk_requests", "chunk_set", "calibration_artifact", "calibration_kinds", "calibration_probes"],
           "properties": {
             "chunk_requests": {"type": "integer", "minimum": 1},
+            "chunk_set": {
+              "anyOf": [
+                {"type": "string", "minLength": 1, "pattern": "(?!\\d+$)[A-Za-z0-9][A-Za-z0-9_-]{0,63}"},
+                {"type": "null"}
+              ]
+            },
             "calibration_artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
             "calibration_kinds": {
               "type": "object",
@@ -1801,11 +1807,17 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["id", "data_root"],
+            "required": ["id", "data_root", "chunk_set"],
             "properties": {
               "id": {"type": "string", "minLength": 1},
               "data_root": {
                 "anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "location_data"}, {"type": "null"}]
+              },
+              "chunk_set": {
+                "anyOf": [
+                  {"type": "string", "minLength": 1, "pattern": "(?!\\d+$)[A-Za-z0-9][A-Za-z0-9_-]{0,63}"},
+                  {"type": "null"}
+                ]
               }
             }
           },

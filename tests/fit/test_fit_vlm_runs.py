@@ -19,11 +19,19 @@ from curation.vlm.stage_tables import STAGE
 class ChunkStore:
     """TEST DOUBLE: `read_state(STAGE, shard)` for chunks 0..n-1, each with a stage hash and its call rows."""
 
-    def __init__(self, chunks: list[tuple[str, list[str]]]) -> None:
+    def __init__(
+        self, chunks: list[tuple[str, list[str]]], sets: dict[str, list[tuple[str, list[str]]]] | None = None
+    ) -> None:
+        """`chunks` are the unnamed `vlm/N` layout; `sets` maps a chunk set name to its `vlm/<name>/N` chunks."""
         self.states = {
             shard_id_for("vlm", str(i)): SimpleNamespace(stage_hash=h, calls=[{"call_id": c} for c in ids])
             for i, (h, ids) in enumerate(chunks)
         }
+        for name, named in (sets or {}).items():
+            for i, (h, ids) in enumerate(named):
+                self.states[shard_id_for("vlm", name, str(i))] = SimpleNamespace(
+                    stage_hash=h, calls=[{"call_id": c} for c in ids]
+                )
 
     def read_state(self, stage: str, shard: str) -> Any:
         assert stage == STAGE
@@ -48,6 +56,38 @@ def _tables(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_one_run_is_read_in_chunk_order() -> None:
     store = ChunkStore([("sha256:aa", ["c0", "c1"]), ("sha256:aa", ["c2"])])
     assert [r["call_id"] for r in _vlm_calls(store, "main")] == ["c0", "c1", "c2"]
+
+
+def test_each_chunk_set_of_one_data_root_is_read_apart_and_never_mixed() -> None:
+    """T-VLMFITID: three source runs in one data root, one set each; the unnamed layout is a run of its own. The ids are
+    written out here (`shard_id_for("vlm", name, i)`), not taken from the reader's helper."""
+    store = ChunkStore(
+        [("sha256:u", ["u0"])],
+        {
+            "sc-a": [("sha256:aa", ["a0", "a1"]), ("sha256:aa", ["a2"])],
+            "sc-b": [("sha256:bb", ["b0"])],  # another stage hash than set a: fine, they are two runs
+        },
+    )
+    assert [r["call_id"] for r in _vlm_calls(store, "a", "sc-a")] == ["a0", "a1", "a2"]
+    assert [r["call_id"] for r in _vlm_calls(store, "b", "sc-b")] == ["b0"]
+    assert [r["call_id"] for r in _vlm_calls(store, "u", None)] == ["u0"]
+    assert [r["call_id"] for r in _vlm_calls(store, "default")] == ["u0"]  # no set given: the unnamed layout
+
+
+def test_a_set_without_chunks_is_refused_naming_the_run_even_when_another_set_has_some() -> None:
+    store = ChunkStore([("sha256:u", ["u0"])], {"sc-a": [("sha256:aa", ["a0"])]})
+    with pytest.raises(FitInputError, match=r"run 'c'.*no committed chunk"):
+        _vlm_calls(store, "c", "sc-c")
+
+
+def test_one_sets_stage_hash_and_call_id_checks_ignore_the_other_sets() -> None:
+    store = ChunkStore(
+        [("sha256:u", ["x"])],
+        {"sc-a": [("sha256:aa", ["x"])], "sc-b": [("sha256:bb", ["x"]), ("sha256:bb", ["x"])]},
+    )
+    assert len(_vlm_calls(store, "a", "sc-a")) == 1  # the same call id in another set is not a repeat
+    with pytest.raises(FitInputError, match=r"1 call id\(s\) appear in more than one chunk"):
+        _vlm_calls(store, "b", "sc-b")  # a repeat inside one set still is
 
 
 def test_no_chunk_is_refused_naming_the_run() -> None:

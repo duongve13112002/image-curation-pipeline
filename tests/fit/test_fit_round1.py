@@ -41,7 +41,7 @@ def _other(dotted: str, value: Any) -> Any:
     if dotted == "fit.keyword_labels.cross_concept_rows":  # an enum: any other text is refused
         return "drop" if value == "keep" else "keep"
     if dotted == "fit.vlm_runs":  # a list that may not be empty: add a second run instead of removing one
-        return [*value, {"id": "extra", "data_root": "data/other"}]
+        return [*value, {"id": "extra", "data_root": "data/other", "chunk_set": None}]
     if isinstance(value, list):
         return value[:-1]
     if isinstance(value, str):

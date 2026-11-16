@@ -11,6 +11,7 @@ from .enums import (
     ACTIONS,
     AI_MARKS,
     CHANNEL_ORDERS,
+    CHUNK_SET_PATTERN,
     CONCEPT_QUERY_KINDS,
     DEDUP_GPU_LAYOUTS,
     DEDUP_INDEX_METHODS,
@@ -922,8 +923,11 @@ def build_profile_spec() -> Obj:
             # fit's overlay points at; the fit never writes it, `fit.vlm_artifact` is its output). `calibration_kinds` maps each
             # request kind to its calibration group (the key's `request_kind`; one name for two kinds pools them). `calibration_probes`
             # are the extra keyword requests of a calibration collection (both fractions 0 = off, the production setting)
+            # T-VLMFITID: `chunk_set` names the shard ids the chunks of one run are written under (`vlm/<name>/N`), so several
+            # runs share one data root; null keeps the unnamed `vlm/N` layout. The key is required in every profile
             stage=obj(
                 chunk_requests=integer(min=1),
+                chunk_set=Str(pattern=CHUNK_SET_PATTERN, nullable=True),
                 calibration_artifact=Str(kind="filename"),
                 calibration_kinds=obj(
                     own=text(DES),
@@ -1079,11 +1083,16 @@ def build_profile_spec() -> Obj:
             ),
             # T-VLMKINDS: the fitted VLM calibration is written HERE (a plain file name under the data root), never to the
             # collection file S7 reads (`vlm.stage.calibration_artifact`); the two must differ. `vlm_runs` are the collection
-            # runs the VLM fit reads: one entry per run, a distinct id and its data root (null = the profile's own); the labelled
-            # rows of all listed runs are pooled per request kind, a question held by two runs counting once
+            # runs the VLM fit reads: one entry per run, a distinct id, its data root (null = the profile's own) and its S7
+            # chunk set (null = the unnamed `vlm/N` layout; T-VLMFITID); the labelled rows of all listed runs are pooled per
+            # request kind, a question held by two runs counting once per kind
             vlm_artifact=Str(kind="filename"),
             vlm_runs=ListOf(
-                item=obj(id=text(), data_root=Str(kind="location_data", nullable=True)),
+                item=obj(
+                    id=text(),
+                    data_root=Str(kind="location_data", nullable=True),
+                    chunk_set=Str(pattern=CHUNK_SET_PATTERN, nullable=True),
+                ),
                 min_items=1,
             ),
             # T-022d: how the router fit treats the keyword rows of other concepts when agent keyword labels are joined

@@ -379,7 +379,7 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
         from curation.decision import StorageDecisionInputs
         from curation.decision.tables import STAGE as DECISIONS
 
-        inputs = StorageDecisionInputs(store, [s.id for s in ds.sources], concepts)
+        inputs = StorageDecisionInputs(store, [s.id for s in ds.sources], concepts, chunk_set=ds.chunk_set)
 
         def export_step() -> list[Any]:
             extra: dict[str, Any] = {}
@@ -418,7 +418,9 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
         def steps(store: Any) -> list[Step]:
             from curation.decision import DecisionNotRun, StorageDecisionInputs
 
-            inputs = StorageDecisionInputs(store, [s.id for s in ds.sources], concepts)
+            inputs = StorageDecisionInputs(
+                store, [s.id for s in ds.sources], concepts, chunk_set=ds.chunk_set
+            )
 
             def run() -> list[Outcome]:
                 try:

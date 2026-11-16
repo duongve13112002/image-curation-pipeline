@@ -626,7 +626,12 @@ def test_a_gold_image_copied_into_two_scenarios_counts_once_and_runs_agree_or_ar
     )
     merged, stats = merge_runs([("main", here + other), ("extra", copy + other)])
     assert [r.content_id for r in merged] == ["c1", "c2"]
-    assert stats["runs"]["extra"] == {"rows": 2, "kept": 0, "duplicate_of_an_earlier_run": 2}
+    assert stats["runs"]["extra"] == {
+        "rows": 2,
+        "kept": 0,
+        "kept_as_another_kind": 0,
+        "duplicate_of_an_earlier_run": 2,
+    }
     # inside one run a copy counts once too
     assert len(merge_runs([("main", here + copy)])[0]) == 1
     # the same question with another kind, keyword or key is another row
@@ -665,7 +670,12 @@ def test_two_prompts_for_one_image_and_keywords_are_two_questions_not_a_refusal(
     )
     merged, stats = merge_runs([("main", first), ("extra", other)])
     assert [r.raw for r in merged] == [0.1, 0.35]
-    assert stats["runs"]["extra"] == {"rows": 1, "kept": 1, "duplicate_of_an_earlier_run": 0}
+    assert stats["runs"]["extra"] == {
+        "rows": 1,
+        "kept": 1,
+        "kept_as_another_kind": 0,
+        "duplicate_of_an_earlier_run": 0,
+    }
     # the same ask_key (the same question) counts once, whatever the occurrence
     first, same = _two_runs(relative_path="copy/a.png")
     assert len(merge_runs([("main", first), ("extra", same)])[0]) == 1
@@ -868,14 +878,36 @@ def test_a_bad_artifact_is_refused_by_the_reader_before_anything_is_written(proj
         ("vlm.stage.calibration_kinds", {"own": "o", "candidate": "", "keyword": "k"}),
         ("vlm.stage.calibration_kinds", {"own": "o", "candidate": 3, "keyword": "k"}),
         ("fit.vlm_runs", []),
-        ("fit.vlm_runs", [{"id": "a", "data_root": None}, {"id": "a", "data_root": "x"}]),  # ids not distinct
         (
             "fit.vlm_runs",
-            [{"id": "a", "data_root": "x"}, {"id": "b", "data_root": "x"}],
-        ),  # one root read twice
-        ("fit.vlm_runs", [{"id": "a", "data_root": None, "extra": 1}]),
-        ("fit.vlm_runs", [{"id": " ", "data_root": None}]),
-        ("fit.vlm_runs", [{"id": "a", "data_root": ""}]),
+            [
+                {"id": "a", "data_root": None, "chunk_set": None},
+                {"id": "a", "data_root": "x", "chunk_set": None},
+            ],
+        ),  # ids not distinct
+        (
+            "fit.vlm_runs",
+            [
+                {"id": "a", "data_root": "x", "chunk_set": "s1"},
+                {"id": "b", "data_root": "x", "chunk_set": "s1"},
+            ],
+        ),  # one (root, set) pair read twice
+        (
+            "fit.vlm_runs",
+            [
+                {"id": "a", "data_root": "x", "chunk_set": None},
+                {"id": "b", "data_root": "x", "chunk_set": None},
+            ],
+        ),  # the unnamed layout of one root read twice
+        ("fit.vlm_runs", [{"id": "a", "data_root": None, "chunk_set": None, "extra": 1}]),
+        ("fit.vlm_runs", [{"id": "a", "data_root": None}]),  # chunk_set is required in every entry
+        ("fit.vlm_runs", [{"id": " ", "data_root": None, "chunk_set": None}]),
+        ("fit.vlm_runs", [{"id": "a", "data_root": "", "chunk_set": None}]),
+        ("fit.vlm_runs", [{"id": "a", "data_root": None, "chunk_set": "12345"}]),  # only digits
+        ("fit.vlm_runs", [{"id": "a", "data_root": None, "chunk_set": "a/b"}]),
+        ("fit.vlm_runs", [{"id": "a", "data_root": None, "chunk_set": ""}]),
+        ("fit.vlm_runs", [{"id": "a", "data_root": None, "chunk_set": "x" * 65}]),
+        ("fit.vlm_runs", [{"id": "a", "data_root": None, "chunk_set": 3}]),
     ],
 )
 def test_a_bad_calibration_setting_is_refused_with_its_key(dotted: str, value: Any) -> None:
@@ -888,29 +920,50 @@ def test_a_non_default_vlm_kind_run_and_artifact_setting_is_taken() -> None:
         **{
             "fit.vlm_artifact": "other_fit.json",
             "vlm.stage.calibration_kinds": {"own": "a", "candidate": "a", "keyword": "b"},
-            "fit.vlm_runs": [{"id": "r1", "data_root": None}, {"id": "r2", "data_root": "data/other"}],
+            "fit.vlm_runs": [
+                {"id": "r1", "data_root": None, "chunk_set": "sc-a"},
+                {
+                    "id": "r2",
+                    "data_root": None,
+                    "chunk_set": "sc-b",
+                },  # one data root, two sets: distinct (T-VLMFITID)
+                {"id": "r3", "data_root": "data/other", "chunk_set": None},
+            ],
             "fit.vlm_precision_min.candidate": 0.75,
         }
     )
     assert s.vlm_artifact == "other_fit.json" and s.vlm_collection_artifact == "vlm_cal.json"
     assert s.vlm_kind_groups == {"own": "a", "candidate": "a", "keyword": "b"}
-    assert s.vlm_runs == (("r1", None), ("r2", "data/other")) and s.vlm_precision_candidate == 0.75
+    assert (
+        s.vlm_runs
+        == (
+            ("r1", None, "sc-a"),
+            ("r2", None, "sc-b"),
+            ("r3", "data/other", None),
+        )
+        and s.vlm_precision_candidate == 0.75
+    )
+    assert [(e.id, e.data_root, e.chunk_set) for e in s.vlm_runs][1] == ("r2", None, "sc-b")
 
 
 @given(
     st.lists(
-        st.tuples(st.text(min_size=1, max_size=4), st.one_of(st.none(), st.text(min_size=1, max_size=4))),
+        st.tuples(
+            st.text(min_size=1, max_size=4),
+            st.one_of(st.none(), st.text(min_size=1, max_size=4)),
+            st.sampled_from([None, "sc-a", "sc-b"]),
+        ),
         min_size=1,
         max_size=5,
     )
 )
-def test_property_fit_vlm_runs_accepts_exactly_distinct_ids_and_distinct_roots(
-    entries: list[tuple[str, str | None]],
+def test_property_fit_vlm_runs_accepts_exactly_distinct_ids_and_distinct_root_set_pairs(
+    entries: list[tuple[str, str | None, str | None]],
 ) -> None:
-    runs = [{"id": i, "data_root": r} for i, r in entries]
-    blank = any(not i.strip() or (r is not None and not r.strip()) for i, r in entries)
-    ids, roots = [i for i, _ in entries], [r for _, r in entries]
-    distinct = len(set(ids)) == len(ids) and len(set(roots)) == len(roots)
+    runs = [{"id": i, "data_root": r, "chunk_set": c} for i, r, c in entries]
+    blank = any(not i.strip() or (r is not None and not r.strip()) for i, r, _ in entries)
+    ids, places = [i for i, _, _ in entries], [(r, c) for _, r, c in entries]
+    distinct = len(set(ids)) == len(ids) and len(set(places)) == len(places)
     try:
         s = CalSettings.from_values(cal_values(**{"fit.vlm_runs": runs}), router=False, vlm=True)
     except FitConfigError:

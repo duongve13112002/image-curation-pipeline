@@ -217,10 +217,17 @@ def settings_for(
     return s
 
 
-def calls(store: Storage) -> list[dict[str, Any]]:
+def calls(store: Storage, chunk_set: str | None = None) -> list[dict[str, Any]]:
+    """Every `vlm_calls` row of one chunk set (`None`: the unnamed `vlm/N` layout), written out here on purpose (the ids
+    are not taken from `chunk_sets.py`, so a change of the layout shows)."""
     out: list[dict[str, Any]] = []
     i = 0
-    while (state := store.read_state(STAGE, shard_id_for("vlm", str(i)))) is not None:
+    while (
+        state := store.read_state(
+            STAGE,
+            shard_id_for("vlm", str(i)) if chunk_set is None else shard_id_for("vlm", chunk_set, str(i)),
+        )
+    ) is not None:
         key = next(f.key for f in state.files if f.key.endswith("vlm_calls.parquet"))
         out += store.read_table(state, key).to_pylist()
         i += 1

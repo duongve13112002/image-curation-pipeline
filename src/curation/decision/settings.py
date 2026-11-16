@@ -50,6 +50,7 @@ class DecisionSettings:
     max_calls_per_cluster: int  # of the S7 queue S8 rebuilds, to tell "not asked" from "unadjudicated"
     scorer_prompt_id: str
     keyword_prompt_id: str
+    chunk_set: str | None  # vlm.stage.chunk_set: the S7 chunk set S8 reads (None: the unnamed `vlm/N` layout)
     verdict_schema: str
     config_hash: str  # of the whole profile (written to every decision)
     stage_hash: str  # of the keys S8 reads and of the policy version
@@ -128,6 +129,7 @@ class DecisionSettings:
             max_calls_per_cluster=_int(vlm, "vlm", "max_calls_per_cluster", 0),
             scorer_prompt_id=_prompt(roles, "scorer"),
             keyword_prompt_id=_prompt(roles, "keyword_scorer"),
+            chunk_set=_chunk_set(_block(vlm, "vlm.stage", name="stage")),
             verdict_schema=_text(_block(values, "review"), "review", "verdict_schema"),
             config_hash=config_hash,
             stage_hash=stage_hash,
@@ -282,3 +284,16 @@ def _text(block: Mapping[str, Any], where: str, key: str) -> str:
 
 
 text_at = _text
+
+
+def _chunk_set(stage: Mapping[str, Any]) -> str | None:
+    """`vlm.stage.chunk_set`, the key S7 writes its chunks under: required (a missing key is refused), null or a name."""
+    from curation.vlm.chunk_sets import chunk_set_problem
+
+    if "chunk_set" not in stage:
+        raise DecisionConfigError("vlm.stage.chunk_set is missing")
+    value = stage["chunk_set"]  # null is a value here (the unnamed layout), so the shared `_get` is not used
+    problem = chunk_set_problem(value)
+    if problem is not None:
+        raise DecisionConfigError(f"vlm.stage.chunk_set: {problem}")
+    return None if value is None else str(value)

@@ -27,9 +27,9 @@ import pyarrow as pa
 from curation.router.artifact import canonical
 from curation.router.inputs import digest_parts
 from curation.storage import ShardState, Storage
-from curation.storage.keys import shard_id_for
 
 from .answer_modes import expected_modes_of
+from .chunk_sets import chunk_shard_id
 from .client import BACKEND_STOP_STATUSES, VlmClient
 from .errors import (
     BudgetExhausted,
@@ -791,7 +791,7 @@ def run_adjudication(
     unreadable: dict[str, int] = defaultdict(int)
     try:
         for index, items in enumerate(chunks):
-            shard = shard_id_for("vlm", str(index))
+            shard = chunk_shard_id(settings.chunk_set, index)
             for i in items:
                 if (i.concept_source_id, i.concept_ordinal) not in infos:
                     infos[(i.concept_source_id, i.concept_ordinal)] = inputs.concept(

@@ -37,11 +37,11 @@ def committed_store(root: Path) -> Storage:
     return open_store(root)
 
 
-def reader(store: Storage, root: Path) -> StorageDecisionInputs:
+def reader(store: Storage, root: Path, chunk_set: str | None = None) -> StorageDecisionInputs:
     free = {"input.sources": [{"id": "main", "root": str(root / "in"), "mode": "free_style"}]}
     return StorageDecisionInputs(
-        store, [], s3_settings(root, **free)
-    )  # no folder source: no S3 chain is read
+        store, [], s3_settings(root, **free), chunk_set=chunk_set
+    )  # no folder source: no S3 chain is read; the default is the unnamed chunk layout
 
 
 def test_s8_reads_the_flags_and_the_representatives_the_s5_writer_committed(root: Path) -> None:
@@ -95,6 +95,28 @@ def test_s8_the_global_digest_binds_the_verdicts_and_every_vlm_chunk(
     digests.append(reader(store, root).global_digest())
     assert len(set(digests)) == 5
     assert reader(store, root).global_digest() == digests[-1]  # and it is stable while nothing is committed
+
+
+def test_s8_reads_the_chunks_of_the_configured_set_only(root: Path) -> None:
+    """T-VLMFITID: the unnamed layout `vlm/N` and each set `vlm/<name>/N` are separate runs of one data root; S8 follows
+    `vlm.stage.chunk_set` and never reads the chunks of another set, in the rows or in the digest (labelled real store)."""
+    from curation.vlm.chunk_sets import chunk_shard_id
+    from curation.vlm.stage_tables import STAGE as VLM_STAGE
+
+    store = open_store(root)
+    layout = {None: 1, "sc-a": 2, "sc-b": 1}  # set -> number of committed chunks
+    for chunk_set, n in layout.items():
+        for index in range(n):
+            commit(store, VLM_STAGE, chunk_shard_id(chunk_set, index))
+    for chunk_set, n in layout.items():
+        states = reader(store, root, chunk_set)._chunk_states()
+        wanted = [store.read_state(VLM_STAGE, chunk_shard_id(chunk_set, i)) for i in range(n)]
+        assert [s.attempt_id for s in states] == [w.attempt_id for w in wanted if w is not None]
+    assert reader(store, root, "unwritten")._chunk_states() == []
+    # a later chunk written under another set leaves this set's reading alone
+    before = [s.attempt_id for s in reader(store, root, "sc-b")._chunk_states()]
+    commit(store, VLM_STAGE, chunk_shard_id("sc-a", 2))
+    assert [s.attempt_id for s in reader(store, root, "sc-b")._chunk_states()] == before
 
 
 def test_s8_an_agent_reviews_table_without_content_ids_is_refused_with_the_way_out(root: Path) -> None:

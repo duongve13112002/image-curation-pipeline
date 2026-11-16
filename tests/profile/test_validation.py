@@ -192,6 +192,16 @@ OVERRIDES = [
     case("router.calibrator.artifact", "other_calibrator.json", "other file"),
     case("router.calibrator.keyword_features", ["z"], "one feature"),
     case("vlm.stage.chunk_requests", 7, "7"),
+    case("vlm.stage.chunk_set", "sc-6333676d054a2b1b", "named chunk set"),  # T-VLMFITID
+    case("vlm.stage.chunk_set", "a" * 64, "longest chunk set name"),
+    case(
+        "fit.vlm_runs",
+        [
+            {"id": "a", "data_root": None, "chunk_set": "sc-a"},
+            {"id": "b", "data_root": None, "chunk_set": "sc-b"},
+        ],
+        "two chunk sets of one data root",
+    ),
     case("vlm.stage.calibration_artifact", "other_vlm_calibration.json", "other file"),
     case("vlm.image_max_side", None, "null"),
     case("vlm.image_max_side", 2048, "2048"),
@@ -487,6 +497,18 @@ REFUSALS = [
     case("router.calibrator.keyword_features", ["color"], "unknown keyword feature"),
     case("vlm.stage.chunk_requests", 0, "zero chunk"),
     case("vlm.stage.chunk_requests", 2.5, "float chunk"),
+    case("vlm.stage.chunk_set", DELETE, "missing chunk set (never read as null)"),  # T-VLMFITID
+    case("vlm.stage.chunk_set", "12345", "chunk set of digits only"),
+    case("vlm.stage.chunk_set", "a/b", "chunk set with a separator"),
+    case("vlm.stage.chunk_set", "", "empty chunk set"),
+    case("vlm.stage.chunk_set", "a" * 65, "chunk set over 64 characters"),
+    case("vlm.stage.chunk_set", 7, "chunk set that is a number"),
+    case("fit.vlm_runs", [{"id": "main", "data_root": None}], "run entry without chunk_set"),
+    case(
+        "fit.vlm_runs",
+        [{"id": "main", "data_root": None, "chunk_set": "a/b"}],
+        "run chunk set with a separator",
+    ),
     case("vlm.stage.calibration_artifact", "a/b.json", "calibration with a separator"),
     case("vlm.stage.calibration_artifact", "", "empty calibration"),
     case("router.absent_p_max", 0.95, "not below present_p_min"),

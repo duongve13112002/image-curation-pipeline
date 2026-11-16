@@ -48,6 +48,7 @@ def test_values_are_read_from_the_profile() -> None:
     assert (s.scorer_prompt_id, s.keyword_prompt_id, s.max_calls_per_cluster) == ("score_v1", "kw_v1", 4)
     assert s.source_mode("a") == "folder" and s.source_mode("f") == "free_style"
     assert s.verdict_schema == "agent_review.v0" and s.config_hash == CONFIG_HASH
+    assert s.chunk_set is None  # the test profile names no chunk set: the unnamed layout
 
 
 @pytest.mark.parametrize(
@@ -65,6 +66,7 @@ def test_values_are_read_from_the_profile() -> None:
         ("concepts.max_tags", 3, lambda s: s.max_tags == 3),
         ("concepts.add_parent_tag", True, lambda s: s.add_parent_tag is True),
         ("vlm.max_calls_per_cluster", 9, lambda s: s.max_calls_per_cluster == 9),
+        ("vlm.stage.chunk_set", "sc-a5b96892", lambda s: s.chunk_set == "sc-a5b96892"),  # T-VLMFITID
         ("vlm.roles.scorer.prompt_id", "other_prompt", lambda s: s.scorer_prompt_id == "other_prompt"),
         ("review.verdict_schema", "agent_review.v1", lambda s: s.verdict_schema == "agent_review.v1"),
         ("input.folder_mode.keyword_compare.case_fold", False, lambda s: not s.compare.case_fold),
@@ -109,6 +111,12 @@ def test_a_non_default_value_is_taken(path: str, value: Any, check: Any) -> None
         ("concepts.max_tags", 0, "null or an integer >= 1"),
         ("concepts.add_parent_tag", "yes", "true or false"),
         ("vlm.max_calls_per_cluster", -1, ">= 0"),
+        ("vlm.stage.chunk_set", "12345", "vlm.stage.chunk_set"),  # only digits: read as a chunk index
+        ("vlm.stage.chunk_set", "a/b", "vlm.stage.chunk_set"),
+        ("vlm.stage.chunk_set", "", "vlm.stage.chunk_set"),
+        ("vlm.stage.chunk_set", "a" * 65, "vlm.stage.chunk_set"),
+        ("vlm.stage.chunk_set", 7, "vlm.stage.chunk_set"),
+        ("vlm.stage.chunk_set", Sentinel("fit_from_gt"), "vlm.stage.chunk_set"),
         ("vlm.roles.scorer.prompt_id", "  ", "non-empty text"),
         ("input.sources", [], "non-empty list"),
         ("input.sources", [{"id": "a", "mode": "wild"}], "folder or free_style"),
@@ -237,6 +245,7 @@ def test_a_missing_block_is_refused(missing: str) -> None:
         "concepts.max_tags",
         "concepts.add_parent_tag",
         "vlm.max_calls_per_cluster",
+        "vlm.stage.chunk_set",  # T-VLMFITID: required, never read as null
         "review.verdict_schema",
     ],
 )

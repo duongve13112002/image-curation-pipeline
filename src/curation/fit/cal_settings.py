@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from curation.profile.sentinels import Sentinel
 
@@ -59,7 +59,7 @@ class CalSettings:
     # profile's own) and the profile's collection artifact name (`vlm.stage.calibration_artifact`, never the fit's output)
     vlm_precision_candidate: float | None
     vlm_kind_groups: Mapping[str, str]
-    vlm_runs: tuple[tuple[str, str | None], ...]
+    vlm_runs: tuple[VlmRunEntry, ...]
     vlm_collection_artifact: str | None
     # T-ABSPOP fix round 1: the band keys the profile already holds (an earlier fit's overlay), read only for the router fit.
     # They are never fitted values of this run: they bound this run's other band cut so the merged profile keeps
@@ -223,20 +223,35 @@ def _kind_groups(stage: Mapping[str, Any]) -> dict[str, str]:
     return out
 
 
-def _vlm_runs(fit: Mapping[str, Any]) -> tuple[tuple[str, str | None], ...]:
-    """`fit.vlm_runs`: the collection runs the VLM fit reads, one entry per run: a distinct id and a data root (None: the
-    profile's own). Two entries may not name one data root (the same chunks would be read twice)."""
+class VlmRunEntry(NamedTuple):
+    """One `fit.vlm_runs` entry: the run's id, its data root (None: the profile's own) and its S7 chunk set (None: the
+    unnamed `vlm/N` layout; a name: the chunks `vlm.stage.chunk_set` wrote under `vlm/<name>/N`)."""
+
+    id: str
+    data_root: str | None
+    chunk_set: str | None
+
+
+def _vlm_runs(fit: Mapping[str, Any]) -> tuple[VlmRunEntry, ...]:
+    """`fit.vlm_runs`: the collection runs the VLM fit reads, one entry per run: a distinct id, a data root (None: the
+    profile's own) and a chunk set (required, None allowed). Two entries may not name one (data root, chunk set) pair (the
+    same chunks would be read twice); one data root may hold several runs under different sets (T-VLMFITID)."""
+    from curation.vlm.chunk_sets import chunk_set_problem
+
     from .settings import _bad
 
     raw = _get(fit, "fit", "vlm_runs")
     if not isinstance(raw, list | tuple) or not raw:
-        raise _bad("fit.vlm_runs", "must be a non-empty list of {id, data_root} entries")
-    out: list[tuple[str, str | None]] = []
+        raise _bad("fit.vlm_runs", "must be a non-empty list of {id, data_root, chunk_set} entries")
+    out: list[VlmRunEntry] = []
     for i, item in enumerate(raw):
         where = f"fit.vlm_runs[{i}]"
-        if not isinstance(item, Mapping) or set(item) != {"id", "data_root"}:
-            raise _bad(where, f"must hold exactly id and data_root, got {item!r}")
-        run_id, root = item["id"], item["data_root"]
+        if not isinstance(item, Mapping) or set(item) != {"id", "data_root", "chunk_set"}:
+            raise _bad(where, f"must hold exactly id, data_root and chunk_set, got {item!r}")
+        run_id, root, chunk_set = item["id"], item["data_root"], item["chunk_set"]
+        problem = chunk_set_problem(chunk_set)
+        if problem is not None:
+            raise _bad(f"{where}.chunk_set", problem)
         if not isinstance(run_id, str) or not run_id.strip():
             raise _bad(f"{where}.id", f"must be a non-empty text, got {run_id!r}")
         if root is not None and (not isinstance(root, str) or not root.strip()):
@@ -244,12 +259,15 @@ def _vlm_runs(fit: Mapping[str, Any]) -> tuple[tuple[str, str | None], ...]:
                 f"{where}.data_root",
                 f"must be null (the profile's data root) or a non-empty location, got {root!r}",
             )
-        out.append((run_id, root))
-    if len({r for r, _ in out}) != len(out):
-        raise _bad("fit.vlm_runs", f"run ids must be distinct, got {[r for r, _ in out]!r}")
-    roots = [r for _, r in out]
-    if len(set(roots)) != len(roots):
-        raise _bad("fit.vlm_runs", "two entries name one data root: the same chunks would be read twice")
+        out.append(VlmRunEntry(run_id, root, chunk_set))
+    if len({e.id for e in out}) != len(out):
+        raise _bad("fit.vlm_runs", f"run ids must be distinct, got {[e.id for e in out]!r}")
+    places = [(e.data_root, e.chunk_set) for e in out]
+    if len(set(places)) != len(places):
+        raise _bad(
+            "fit.vlm_runs",
+            "two entries name one data root and chunk set: the same chunks would be read twice",
+        )
     return tuple(out)
 
 

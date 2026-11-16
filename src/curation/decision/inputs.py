@@ -30,6 +30,7 @@ from curation.flags.tables import REP_STAGE as S5_REP_STAGE
 from curation.flags.tables import rep_shard_id
 from curation.router import RouterInputError, read_routing
 from curation.storage import ShardState, Storage, shard_id_for
+from curation.vlm.chunk_sets import chunk_shard_id
 from curation.vlm.stage import build_queue
 from curation.vlm.stage_settings import TOP_CANDIDATE, CalibrationProbes
 from curation.vlm.stage_tables import CALLS_FILE
@@ -173,8 +174,11 @@ class StorageDecisionInputs:
         source_ids: Sequence[str],
         concepts: ConceptsSettings,
         relations: Callable[[str], SourceRelations] | None = None,
+        *,
+        chunk_set: str | None,
     ) -> None:
         self.store, self.source_ids, self.concepts = store, tuple(source_ids), concepts
+        self.chunk_set = chunk_set  # `vlm.stage.chunk_set`: required (no default), None is the unnamed layout
         self._relations = relations
         self._chains: dict[str, Any] = {}
         self._index: dict[str, list[Any]] = {}
@@ -213,10 +217,11 @@ class StorageDecisionInputs:
         return [s.id for s in self.concepts.sources]
 
     def _chunk_states(self) -> list[ShardState]:
-        """`vlm/0`, `vlm/1`, ... until a state is missing: a budget stop leaves the later chunks absent."""
+        """Chunk 0, 1, ... of the configured chunk set until a state is missing (a budget stop leaves the later chunks
+        absent). Another set's chunks are never read."""
         out: list[ShardState] = []
         while True:
-            state = self.store.read_state(VLM_STAGE, shard_id_for("vlm", str(len(out))))
+            state = self.store.read_state(VLM_STAGE, chunk_shard_id(self.chunk_set, len(out)))
             if state is None:
                 return out
             out.append(state)
