@@ -37,7 +37,21 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
   - F1: a repeat within one kind keeps the first run's `population` (affects report counts only, `fit/pairs.py:673`).
   - F2: an S8 `chunk_set` typo reads no chunks and sends every request to review without a refusal. Fix: a set-marker guard (`decision/inputs.py:219`).
   - F3: there is no loader test for a named set in another data root (`fit/cal_inputs.py:348`).
-  - F4: the exported schema patterns are unanchored. Then a free S7 rerun per source with its own chunk set, then the per-kind fit.
+  - F1-F3 are being fixed in T-VLMFITP3 (worktree `tvlmfitp3`, build approved; PM decision pending user review: S8 refuses a named set only with no marker AND no chunk 0).
+  - **Fit run done** (2026-11-16, run `vlmkinds-fit1`; record `.tmp/vkfit/fit-run.md`, to be moved into T-VLMKINDS.md).
+    - Free S7 reruns into named chunk sets sent 0 requests for sources a and b.
+    - Source c asked the 396th request, answered ok. **Haiku answered: 2247 of 3000.**
+    - **No cut adopted:**
+      - Own map left out: its test Brier 0.0193 is worse than the raw answer's 0.0189, so the artifact has no own entry and S7 would refuse it.
+      - Candidate present unconfirmed: test 26/27 = 0.963 < 0.99.
+      - Keyword unconfirmed: test 26/29 = 0.897.
+      - Test ECE: candidate 0.077, keyword 0.155.
+    - The VLM fit ignores `fit.calibration.ece_max` (`fit/vlm.py`): an ignored setting, a defect.
+    - R-001 offline check: an own-only map would demote 1 of 437 own present test rows.
+    - Wrong-side test negatives: 9 (own 5, candidate 1, keyword 3). 5 opened: 4 are constructed-negative label errors (lotus in `Sen` and `yem`, army uniforms across the two `Luc_quan_*` folders), 1 is a model error. So the false-accept rates are upper bounds.
+    - **Question to the user (pending):** who confirms those labels.
+    - PM decision pending user review: a code task T-VLMFIT2 applies `ece_max` in the VLM fit and lets a kind whose map does not beat the raw answer use an identity entry (raw, ECE checked). Then a free refit.
+  - F4: the exported schema patterns were unanchored; fixed (`profile/spec.py` `json_pattern`, after 3 `test_schema_export` failures in the main suite). Then a free S7 rerun per source with its own chunk set, then the per-kind fit.
   - **T-CANDEXT merged (6446f0f):** after two fix rounds, Opus re-review 2 PASS (Gemini PASS earlier). What landed:
     - the VOC importer with a label sidecar;
     - the frozen-head external fit;

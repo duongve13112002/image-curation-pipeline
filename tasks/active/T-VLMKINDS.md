@@ -562,3 +562,39 @@ Reading: present labels are answered high with no exception (79 of 79); the "wro
 - **What was already done:** three sources routed and paid in turn within the cap, free reruns, sample with an image check.
 - **What the next agent must do:** the Issue A code fix (kind identity in `merge_runs`), then the per-kind fit with a free S7 rerun per source (and the PM's decision on the last request of c); decide how to handle construction-negative label noise before trusting false-accept rates.
 - **What must not be repeated:** do not raise the cap beyond ledger objects + the decided count; do not rerun S4-S6 for a source unless its chunks are needed; do not treat the 1870 figure as the store's answered count.
+
+## Fit run (worker Sonnet 5.5, run `vlmkinds-fit1`, 2026-11-16; full record `runs/vlmkinds-fit1/fit-run.md`, SHA-256 `7c1b597f5bb4976b6d9cdda3fb3b4b1ce0202d94fe1d6c4f51496f9c1a26b525`, Git-ignored; summary by the PM)
+
+- **S7 reruns into named chunk sets (T-VLMFITID `vlm.stage.chunk_set` = scenario id):**
+  - Source a: 0 requests (1535 stored answers reused).
+  - Source b: 0 requests (1758 reused).
+  - Source c: 1 request, the 396th of decision 266, answered ok, no retry.
+  - Ledger 2265 -> 2266; **the store holds 2247 answered Haiku requests of 3000.**
+  - The run gate printed only the known missing-manifest refusal.
+- **Per-kind fit** (`fit.vlm_runs` = the three sets in one data root). `kept_as_another_kind` = 98 (a 0, b 58, c 40).
+
+  | kind | rows dev / test (present, absent) | map | test ECE | cuts |
+  |---|---|---|---|---|
+  | own | 357, 65 / 437, 88 | isotonic, left out: test Brier 0.0193 vs raw 0.0189 | 0.024 (unadopted map) | not_run: no own entry; S7 would refuse the artifact |
+  | candidate | 46, 342 / 60, 404 | Platt | 0.077 | present unconfirmed: test 26/27 = 0.963 (Wilson [0.817, 0.993]) < 0.99; absent not_run |
+  | keyword | 229, 73 / 40, 44 | isotonic | 0.155 | unconfirmed: test 26/29 = 0.897 |
+
+- **Defect found:** `fit/vlm.py` never applies `fit.calibration.ece_max` (0.05). Only `fit/router.py` and `fit/cv.py` read it. Fixed in T-VLMFIT2.
+- **R-001 offline check:** an own-only map would put its absent cut at 0.05. It would demote 1 of 437 own present test rows, and 80 of 88 own absent test rows would fall at or below the cut.
+- **Label noise:** the 9 wrong-side test negatives are own 5, candidate 1, keyword 3. 5 were opened:
+  - 4 are construction-negative label errors: lotus images in `Sen` and `yem`, and army uniforms across the two `Luc_quan_*` folders.
+  - 1 is a model error: a hủ tiếu bowl answered as "Phở bò".
+  - So the false-accept rates (own 5/88, candidate 1/404, keyword 3/44) are upper bounds.
+- **Evidence (data root `data/t022b-cal`):**
+  - `vlm_fitted_kinds.json` SHA-256 `7a9b2ec8…ddbd41`.
+  - Fit report and result hashes are in the full record.
+  - `configs/` is untouched, and nothing is adopted.
+- **Written:** 0.036 GB in total (0.0063 GB to the data root; the 0.029 GB scratch is deleted).
+
+### Handoff labels (fit run)
+- **Current status:** fit done; no cut adopted; 2247 of 3000 Haiku answered.
+- **What was already done:** named-set reruns, the last paid request, the per-kind fit, an image check of 5 wrong-side negatives.
+- **What the next agent must do:**
+  - After T-VLMFIT2 (`ece_max` in the VLM fit; identity entry when a map does not beat raw) and T-VLMFITP3 merge, run a free refit.
+  - Settle the construction-negative labels (user question pending) before trusting false-accept rates.
+- **What must not be repeated:** the paid collection of decision 266 is complete (396 of 396); do not send more requests for this fit.
