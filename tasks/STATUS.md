@@ -25,6 +25,15 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     - While it is a sentinel, S8 sends candidate retags to review with a reason code, or refuses in decide mode.
     - User answers (decisions 252-255): items 1-2 confirmed; `candidate_recall_target` is 0.975 in every example; `candidate_strong_p_min` becomes final only after validation on a non-gold labelled set (a later task); t022d stays.
     - Delta 1 (`8c5a4b7`) applied decisions 253, 254 and 256. Opus review FAIL F1 (P2, operating-point back door); fix round 1 is running. F4 is closed by decision 257 (a VLM-uncertain candidate stays ignored).
+  - **Fit-4** (`04d47e0`): `candidate_p_min` adopted; health operating point effective (534/595 folders healthy); `candidate_strong_p_min` unconfirmed (dev 0.9909, test 0.5646). The cause is confusable sibling concepts only in test (`tasks/active/T-STRONG-RCA.md`). PM decision pending user review: the missing-manifest gate refusal was accepted for fit-4 and T-VLMCAL.
+  - **T-VLMCAL running:** Haiku collection, about 931 requests, cap 1038, concurrency 4; then the VLM fit into a scratch overlay. PM decisions pending user review: concurrency 4 for the full run, and the PM merges the scratch overlay.
+  - **T-CANDEXT building** (worktree `tcandext`). PM decisions pending user review (Step 0 answers):
+    - The VOC cut is only reported while the gold cut is a sentinel.
+    - The gold head is frozen.
+    - The subset size is configurable (run: 20 × 150).
+    - The archive is deleted after the subset copy.
+    - VOC class names are used verbatim as keywords.
+  - **Asked in chat (default B):** if the external cut also fails, should a retag need the VLM verifier as a second signal (A), or keep going to review (B)?
   - **Plan with target times (PM estimates, not commitments):**
 
     | # | Task | Target |
