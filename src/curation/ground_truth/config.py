@@ -80,6 +80,14 @@ def v_fraction_open(value: Any, path: str) -> float:
     return num
 
 
+def v_relative(value: Any, path: str) -> str:
+    """A project-relative path with forward slashes (checked as `split.pinned` is)."""
+    text = v_text(value, path)
+    if "\\" in text or text.startswith("/") or ".." in text.split("/") or ":" in text:
+        raise _bad(path, f"must be a project-relative path with forward slashes, got {text!r}")
+    return text
+
+
 def v_bool(value: Any, path: str) -> bool:
     if not isinstance(value, bool):
         raise _bad(path, f"must be true or false, got {value!r}")
@@ -429,6 +437,9 @@ class GroundTruthSettings:
     min_items_per_class: int | str
     folder_mode: FolderModeSettings
     raw: Mapping[str, Any]  # the validated block as given, for hashing
+    gold_labels_file: str | None = (
+        None  # T-CANDEXT: project-relative Parquet sidecar of extra per-image tags, or None
+    )
 
     @classmethod
     def from_values(cls, block: Mapping[str, Any], folder_mode: Mapping[str, Any]) -> GroundTruthSettings:
@@ -446,8 +457,21 @@ class GroundTruthSettings:
         # builder neither reads nor hashes it, so editing it never rebuilds a scenario or changes a `config_hash`
         # `keyword_judging` (T-022d) likewise belongs to the keyword-judging step (`keyword_review.py`)
         # `benchmarks` (T-SYNTH) belongs to `benchmark-import` (`benchmarks.py`), the same way
-        block = {k: v for k, v in block.items() if k not in ("silver", "keyword_judging", "benchmarks")}
+        # `voc_import` (T-CANDEXT) belongs to the importer (`voc_import.py`), likewise neither read nor hashed here
+        block = {
+            k: v
+            for k, v in block.items()
+            if k not in ("silver", "keyword_judging", "benchmarks", "voc_import")
+        }
+        # `gold_labels` (T-CANDEXT) may be left out: the builder then reads no sidecar and every hash is as before
+        labels_block = block.pop("gold_labels", None)
         only_keys(block, p, top)
+        labels_file: str | None = None
+        if labels_block is not None:
+            labels_file = v_relative(
+                only_keys(labels_block, f"{p}.gold_labels", ("file",))["file"], f"{p}.gold_labels.file"
+            )
+        block_for_hash = block if labels_block is None else {**block, "gold_labels": labels_block}
         gold = only_keys(block["gold_source"], f"{p}.gold_source", ("root", "layout", "exclude"))
         exclude = gold["exclude"]
         if not isinstance(exclude, list) or not all(isinstance(x, str) and x for x in exclude):
@@ -498,7 +522,8 @@ class GroundTruthSettings:
             confidence=v_fraction_open(intervals["confidence"], f"{p}.intervals.confidence"),
             min_items_per_class=min_items,
             folder_mode=FolderModeSettings.from_values(folder_mode),
-            raw=block,
+            raw=block_for_hash,
+            gold_labels_file=labels_file,
         )
 
     @classmethod
@@ -512,7 +537,7 @@ class GroundTruthSettings:
         """Hash of the whole `ground_truth` block (the `config_hash` column of `ground_truth_scenarios`)."""
         return "sha256:" + hashlib.sha256(canonical(self.raw)).hexdigest()
 
-    def stage_hash(self, kind: str, pin_digest: str | None = None) -> str:
+    def stage_hash(self, kind: str, pin_digest: str | None = None, labels_digest: str | None = None) -> str:
         """Hash of what decides one scenario's output: its block, the seed, the split, the layout choices, the
         concept-file rules and the builder's format version. Editing another scenario does not change it.
         `pin_digest` is the SHA-256 of the pinned-split file's bytes (its content, not only its name, decides the
@@ -523,7 +548,7 @@ class GroundTruthSettings:
             split.pop("pinned", None)
         else:
             split["pinned_sha256"] = pin_digest
-        parts = {
+        parts: dict[str, Any] = {
             "kind": kind,
             "scenario": scenario,
             "seed": self.seed,
@@ -534,6 +559,10 @@ class GroundTruthSettings:
             "folder_mode": _folder_mode_key(self.folder_mode),
             "format": FORMAT_VERSION,
         }
+        if (
+            labels_digest is not None
+        ):  # the sidecar's bytes decide the answer key; unset: the hash is as before
+            parts["gold_labels_sha256"] = labels_digest
         return "sha256:" + hashlib.sha256(canonical(parts)).hexdigest()
 
 

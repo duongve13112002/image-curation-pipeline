@@ -63,5 +63,56 @@ New operational values (all validated, example profile, override test, refusal t
 | Main label codes 1/-1/0 | parser | closed set | - | any other value refused | protocol-bound (devkit 10.1.2) |
 | stricter cut | `combine_cuts` | decision 256 | - | covered by unit test | protocol-bound (decision 256, not a deployment choice) |
 
+## PM answers (PM decisions pending user review)
+Q1 the VOC cut is only reported while the gold cut is a sentinel; `combine_cuts` writes the overlay only when both cuts are fitted and confirmed, else evidence with `not_run`. Q2 frozen gold head, never refitted, scale shift reported (ECE on external rows). Q3 bounded subset, profile counts (run: 20 x 150, >= half multi-label, one folder per image by seeded hash). Q4 the run deletes archive and extraction (run-task step, not code). Q5 class names verbatim as keywords.
+
+## Build plan (build, T-CANDEXT)
+1. Sidecar `ground_truth.gold_labels.file` (`ground_truth/gold_labels.py`, builder wiring: `Ctx.labels`, `_label_rows`, stage hash only when set). 2. Importer `ground_truth/voc_import.py` + `import-voc` CLI + `ground_truth.voc_import` block (parsers, seeded selection, copy, sidecar last). 3. `fit/external.py` (frozen head, folds, per-pair table), `fit/external_run.py` (resumable shard `external`, evidence only), `fit/combine.py` (decision 256, overlay writer), CLI `python -m curation.fit external|combine`, `fit.external_validation.calibrator`. 4. Profile model + schema regenerated + example comments; tests; docs (S6, G-ground-truth, contracts, implementation-notes, run guide, note for VOC devkit).
+Design choices: archive/tar handling is NOT in the importer (the run-task step downloads, hashes and extracts; so no tar code and no `archive.sha256` key: dropped); fold confirmation reuses `cv._outcome/_row`; the combined cut is read from evidence records of two run ids, never typed; the external value key `external.candidate_strong_p_min` is not a profile key, so only `combine` can reach the overlay; `fit.external_validation.scenarios` dropped (scenarios come on `--scenario` like the gold fit); `multi_label_fraction` accepts [0, 1] (0 = no multi-label requirement), not (0, 1].
+
 ## Steps
-(none yet)
+- S1 (done) sidecar + builder wiring + config + tests `tests/ground_truth/test_gold_labels_sidecar.py` (green). S2 (done) importer + CLI + tests `test_voc_import.py` (48 green). S3 (code done) `fit/external*.py`, `fit/combine.py`, CLI; tests `tests/fit/test_external_cut.py` 16/21 pass, fixing test-data expectations (precision rule allows 10% contamination: use `router.precision_target` 0.99 in the clean-world tests; keyword head fill `{z}`). Profile model + `contracts/schemas/profile.v0.schema.json` regenerated, example comments added.
+## Configuration audit (final; replaces the planned rows above)
+Tests: PS = `tests/ground_truth/test_gold_labels_sidecar.py`, VI = `tests/ground_truth/test_voc_import.py`, EC = `tests/fit/test_external_cut.py`, PR = `tests/profile/test_t_candext_profile.py`. Config sweeps: `test_config_key_effect` (the new keys sit under `ground_truth.**` and `fit.**`, already owned by G/FIT).
+| Value | Config path | Validation | Example profile | Override test | Refusal test | Class |
+|---|---|---|---|---|---|---|
+| sidecar file | `ground_truth.gold_labels.file` | profile `relative`; `v_relative`; file exists, Parquet, columns, labels in {1,-1,0}, paths = gold images, tags = gold keywords | comment in `curation.example.yaml` | PS `test_the_sidecar_reaches_the_answer_key_and_another_file_changes_it`, PR non-default | PS bad block/file/row/tag tests, PR bad value | configurable |
+| import source, target, sidecar out | `ground_truth.voc_import.{source_root,target_root,labels_file}` | `project_dir`/`relative`; inside project after links; source and target not nested; sidecar outside target | comment | VI import tests (other roots), PR | VI `test_a_bad_layout_is_refused_before_anything_is_written`, PR | configurable |
+| layout names | `voc_import.{images_dir,annotations_dir,image_sets_dir,image_set,image_suffix}` | safe relative / component; suffix starts with `.` | comment | PR non-default, VI uses non-VOC-shaped names via `block()` | VI bad layout, bad suffix/set tests | configurable |
+| label source | `voc_import.label_source` | enum `class_files`/`xml` | comment | VI `test_the_other_label_layout_imports_the_same_subset` | VI + PR `json` refused | configurable |
+| counts and share | `voc_import.{classes,images_per_class,multi_label_fraction}` | ints >= 1; fraction in [0,1] (deviation from (0,1], see notes) | comment | VI selection tests (3 vs 4 classes, 5 vs 6 images) | VI/PR zero, 1.5, bool, infeasible with the numbers | configurable |
+| seed, workers | `voc_import.{seed,workers}` | int >= 0 / >= 1 | comment | VI seed changes selection | VI/PR `-1`, `0` | configurable |
+| concept file name, encoding, separator | `input.folder_mode.*` (existing keys, read) | existing validation | existing | VI `test_the_importer_settings_take_the_concept_file_name_...` | VI separator-in-class refusal | configurable |
+| frozen head | `fit.external_validation.calibrator` | profile `filename`; loaded by the S6 reader (schema, sha256, features, embedding model) | comment | EC `test_the_frozen_head_is_never_refitted` (other head, other cut), PR | EC missing/hash/model refusals, PR bad name | configurable |
+| precision, confirm, folds, rows | `router.precision_target`, `fit.confirm`, `fit.confirm_scope: folds`, `fit.folds.*`, `fit.replicated_rows: once` (existing) | existing + external refuses `test_split`/`every` | existing | EC `test_the_precision_target_is_the_profile_value` | EC `test_the_scope_and_the_replicated_row_rule_are_required` | configurable |
+| label codes 1/-1/0, DTD refusal, XML 4 MiB, list 256 MiB, sidecar 256 MiB | constants in `voc_import.py`, `gold_labels.py` | closed set / bounded parser limits | - | - | VI parser tests (Hypothesis) | protocol-bound |
+| result names, `external.candidate_strong_p_min`, table names, `PAIR_EXAMPLES` | `external.py`, `combine.py` | - | - | EC | EC | protocol-bound |
+| stricter cut | `combine_cuts` | decision 256 | - | EC property test | EC missing/unconfirmed/other-scale | protocol-bound (decision 256) |
+| `external` rule revision 1 | `fit/run.py` `RULE_REVISIONS` | - | - | - | - | artifact-bound |
+Hidden defaults: none (every new key is required inside its block; a block is optional as a whole). Unclassified literals: none found in the changed paths (`defect`: none).
+
+- Progress (late): all code, docs (S6, G, contracts, run guide, implementation-notes, N187), tests written; ruff, `ruff format --check`, mypy clean (mypy last line before the `folders` fix: "Success: no issues found in 515 source files"; re-run once at the end). `tests/fit`: first full run 879 passed, 2 failed (both mine): `PairRow.folder` moved the committed pair-bytes pin (`test_noise_concept_pairs`) -> removed the field, the folder now travels in `CalData.folders` ((scenario, content) -> folder) into `fit_external(..., folders)`; `test_fit_soft_run` experiment-set test now lists `external`. Re-run of the pin suites + external + soft_run: 78 passed. `tests/profile tests/router tests/ground_truth` run in progress (background). Still to do: mutants (`.tmp/ce/run_mutants.py`, plugin `.tmp/ce/mutplug.py`), final mypy, delete `.tmp/ce`, report. `test_json_depth` and `test_evidence_hash_scopes`: absent in this tree -> not_run.
+- Results (final): `tests/profile tests/router tests/ground_truth` 2765 passed, 3 skipped; `tests/fit` 879 passed before the two fixes, then the pin suites + external + soft_run 70 passed after the last test edit; mutants 11/11 killed (m3 `and`->`or` and m4 `>=`->`>` first survived; killed by exact status/`confirming_folds`/pooled `49/61` assertions and a pair-table boundary test); ruff check clean, `ruff format --check` 591 files formatted, mypy "Success: no issues found in 515 source files", eol_check clean. `not_run`: `test_json_depth`, `test_evidence_hash_scopes` (absent in this tree); the live run (download, GPU score, external fit, combine); full `tests/fit` not re-run after the last test-only edit. Disk: scratch `.tmp/ce` (pytest base temp + mutant scratch) measured 1.53 GB in 174,476 files before deletion; deleted. Noticed, not done: the per-fold external fit runs sequentially (no pool); `multi_label_fraction` accepts [0,1]; N187 devkit claims are the planner's reading, not re-verified (no network in the build).
+- (older) Next: finish test_external_cut, `tests/profile/test_t_candext_profile.py`, docs + note, ruff/format/mypy, test sets (fit, profile, router, ground_truth via test_slot), 5-10 mutants, delete `.tmp/ce`, report.
+
+## AUTO PROGRESS [candext-b] 2026-11-16T12:17:17+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (.):
+  - `## tcandext`
+  - `M configs/curation.example.yaml`
+  - `M contracts/README.md`
+  - `M contracts/schemas/profile.v0.schema.json`
+  - `M docs/implementation-notes.md`
+  - `M docs/note/README.md`
+  - `M docs/run-guide.md`
+  - `M docs/stages/G-ground-truth.md`
+  - `M docs/stages/S6-router.md`
+  - `M src/curation/fit/__main__.py`
+  - `M src/curation/fit/cal_inputs.py`
+  - `M src/curation/fit/run.py`
+  - `M src/curation/ground_truth/__main__.py`
+  - `M src/curation/ground_truth/build.py`
+  - `M src/curation/ground_truth/config.py`
+  - `... 14 more lines`
+- last changed files: `.tmp/ce/probe.py`; `tasks/active/T-CANDEXT.md`; `tests/fit/test_external_cut.py`; `src/curation/fit/cal_inputs.py`; `src/curation/fit/run.py`; `src/curation/fit/pairs.py`; `.tmp/ce/run_mutants.py`; `docs/implementation-notes.md`; `docs/run-guide.md`; `contracts/README.md`
+- last assistant text: Two mutants survived (m3: 'and'→'or' in the confirmation; m4: '>='→'>' at the cut in the pair table). I'll probe what the sibling world actually returns so I can write tests that pin both.

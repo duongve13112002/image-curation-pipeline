@@ -9,12 +9,13 @@ stem or the label (answer 3 of T-003b); the mapping lives only in the key (`sour
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from .config import GroundTruthSettings
 from .gold import GoldFile, GoldFolder, GoldSet
+from .gold_labels import ImageLabels
 from .rng import NameSource, Stream
 from .split import SplitResult
 
@@ -84,6 +85,8 @@ class Ctx:
     settings: GroundTruthSettings
     gold: GoldSet
     split: SplitResult
+    labels: Mapping[str, ImageLabels] = field(default_factory=dict)  # T-CANDEXT: sidecar tags by gold `rel`
+    labels_digest: str | None = None  # SHA-256 of the sidecar file, None without one
 
     @property
     def folders(self) -> tuple[GoldFolder, ...]:

@@ -84,6 +84,7 @@ RULE_REVISIONS: dict[str, int] = {
     # router 4 = T-ABSPOP: absent_p_max and its joint check are cut on the own pairs, capped by the own-population present cut
     # router 5 = T-CANDKEYS: `candidate_p_min` against `router.candidate_recall_target`, and the new `candidate_strong_p_min` result
     "router": 5,
+    "external": 1,  # T-CANDEXT: the frozen-head external fit of the candidate-strong cut (external.py)
     "vlm": 1,
 }
 RESULTS_FILE = "results.json"

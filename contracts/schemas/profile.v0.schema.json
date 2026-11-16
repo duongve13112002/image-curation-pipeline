@@ -1651,6 +1651,12 @@
         "nsfw"
       ],
       "properties": {
+        "external_validation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["calibrator"],
+          "properties": {"calibrator": {"type": "string", "minLength": 1, "x-curation-kind": "filename"}}
+        },
         "operating_points": {
           "type": "array",
           "items": {
@@ -1976,6 +1982,48 @@
         "keyword_judging"
       ],
       "properties": {
+        "gold_labels": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file"],
+          "properties": {"file": {"type": "string", "minLength": 1, "x-curation-kind": "relative"}}
+        },
+        "voc_import": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source_root",
+            "target_root",
+            "labels_file",
+            "images_dir",
+            "annotations_dir",
+            "image_sets_dir",
+            "image_set",
+            "image_suffix",
+            "label_source",
+            "classes",
+            "images_per_class",
+            "multi_label_fraction",
+            "seed",
+            "workers"
+          ],
+          "properties": {
+            "source_root": {"type": "string", "minLength": 1, "x-curation-kind": "project_dir"},
+            "target_root": {"type": "string", "minLength": 1, "x-curation-kind": "project_dir"},
+            "labels_file": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+            "images_dir": {"type": "string", "minLength": 1},
+            "annotations_dir": {"type": "string", "minLength": 1},
+            "image_sets_dir": {"type": "string", "minLength": 1},
+            "image_set": {"type": "string", "minLength": 1},
+            "image_suffix": {"type": "string", "minLength": 1},
+            "label_source": {"enum": ["class_files", "xml"]},
+            "classes": {"type": "integer", "minimum": 1},
+            "images_per_class": {"type": "integer", "minimum": 1},
+            "multi_label_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+            "seed": {"type": "integer", "minimum": 0},
+            "workers": {"type": "integer", "minimum": 1}
+          }
+        },
         "gold_source": {
           "type": "object",
           "additionalProperties": false,
