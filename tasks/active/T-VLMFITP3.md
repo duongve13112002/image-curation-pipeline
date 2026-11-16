@@ -116,6 +116,35 @@ No new setting, no default, no hidden constant; no profile key added, so the exp
 - **What the next agent must do:** review (fresh agent; the S8 guard and the file-less state are lifecycle-adjacent), then the PM's live S7 rerun under the named sets on `data/t022b-cal` (it writes the markers) and a live S8; the separate `ece_max` / identity-map task.
 - **What must not be repeated:** do not run the mutant copy without `-o pythonpath=<scratch>` (the `pyproject.toml` `pythonpath = ["src"]` wins and every mutant "survives"); do not make `_chunk_states` refuse (the currency check and the export read through it); do not put the marker in the S8 digest; do not require the marker alone (it would break T-VLMFITID sets).
 
+## Review (Opus)
+
+**Step 0 (read-only).** Unknowns: does any S7 state reader enumerate `registry/state/vlm/` (and so see the marker); can the guard fire on an empty queue or be skipped on a typo; is the F1 order the profile's. Plan: read the diff and every reader, spot-check 2 old-code reverts, 3 own mutants, one targeted run. Finish line: findings + verdict.
+
+**Pre-mortem.** (a) Hide answers: the marker counted as chunk 0 would let `_chunk_states` stop early or a reader read a file-less state as `vlm_calls`; (b) refuse a valid run: a legacy set (chunks, no marker), the `null` layout, or an empty queue refused; (c) read as a chunk: an id collision, or a lister of the stage directory parsing it.
+
+**Checks.**
+1. Unchanged: `ask_key_of`, S7 `stage_hash`, chunk digest (`vlm/stage.py:811-818`), S8 `global_digest` (`decision/inputs.py:234-255`, chunk attempt ids only) — diff touches none. `null` layout: no marker written (`stage.py:793`), guard returns at `inputs.py:299`.
+2. Marker id = `shard_id_for("vlm", name, "set")` (sha256, length-prefixed, `storage/keys.py:137`): never equal to a chunk id. Readers walk chunk ids by index (`_chunk_states` :224, `_vlm_calls` :137), never list. Only lister of `registry/state/<stage>`: `cli/rows.py:25 committed_rows` (run summary) — sees the marker as one 0-file shard (F-R4). Sweep works per shard id; `resume_check`/`verify_shard` iterate `state.files` (empty is fine); `commit` with no files is fine; adopt is not used by S7; object store uses the same `open_writer` path (not exercised, as the handoff says).
+3. Guard: `run.py:364` inside `if todo`, after `bind_routes` (`queued` always present, `bind.py:110`), returns `not_run` before any write. `vlm.stage.chunk_set` is in the S8 stage hash (`profile/reads.py:250`), so a renamed set always forces `todo` (the pre-mortem item 5 reason is the stage hash, not the digest). Legacy chunk-0 set accepted (test).
+4. Crash during chunk 0 leaves the marker (test). A rerun: `resume_check` on the marker is done, chunk 0 built, S8 reads via `_chunk_states` — by reading, not by a test (F-R3 is close to this).
+5. F1: `cal_inputs.py:346` iterates `s.vlm_runs` in profile order; kept row is `seen[identity]`; both orders tested; report keys `runs.*.population_differs`, `population_differs_pairs` reach `info["calibration"]["vlm_rows"]` (:366).
+6. Old code (one-file overlay `.tmp/rv/overlay.py`, meta-path finder, single process): O1 old `vlm/stage.py` -> `3 failed, 28 passed` (test_s7s_chunk_sets); O2 old `fit/pairs.py` -> `4 failed, 8 passed` (kind_identity). The 10 implementer mutants were not rerun (the claim is backed by O1/O2 and R2 below); `not_run`.
+
+**Reviewer mutants.** R1 marker attempt id added to S8 `global_digest`: **survived** (`39 passed`, s8_s5_store + s8_stage). R2 marker committed after the chunk loop: killed (`1 failed, 30 passed`). R3 F1 population compared with the first answer of the ask_key (any kind) instead of the kept row of its kind: **survived** (`93 passed`, kind_identity + vlm_runs + cal_fits). Baseline of the 7 test files: `196 passed in 12.20s` (`-n 2`).
+
+**Findings (none blocks).**
+| id | sev | file:line | observed | expected | minimal fix |
+|---|---|---|---|---|---|
+| F-R1 | P3 | `tests/decision/test_s8_s5_store.py` `test_s8_the_marker_is_not_in_the_digest` | asserts `_chunk_states() == []` twice; never computes `global_digest`, so R1 (marker in the digest) survives | the test pins "a marker write does not change the digest", a rule the handoff says must not be broken | compute `global_digest()` (world with flags/rep/routing, as the other S8 store tests build) before and after the marker commit and assert equal |
+| F-R2 | P3 | `tests/fit/test_fit_vlm_kind_identity.py` `test_equal_populations_and_other_kinds_...` | the other-kind row comes after the repeat; R3 survives | a cross-kind first answer with another population must not count | add a case: run a = [candidate(own_wrong_folder), own(construction)], run b = [own(construction)] -> `population_differs_pairs == {}` |
+| F-R3 | P3 | `tests/vlm/test_s7s_chunk_sets.py` `test_a_run_that_dies_before_chunk_0_...` | stops at "marker present"; the brief's "rerun resumes in the same set and S8 reads it" is not tested | crash, rerun, then `chunk_set_status == (True, True)` and `StorageDecisionInputs(..., chunk_set).require_chunk_set()` passes | extend the test: undo the monkeypatch, rerun, assert both |
+| F-R4 | P3 | `src/curation/cli/rows.py:30-37` | run summary counts the marker as a committed shard of `vlm_calls` (`of S shard(s)` is chunks + 1 per named set); `shards.committed` counter also +1 | cosmetic: chunk count, or the marker documented as a shard | none needed, or skip states with no files in the shard count; a docs line suffices |
+| F-R5 | P3 | `tests/decision/s8_helpers.py` (new `require_chunk_set`) | comment cites `tests/decision/test_s8_chunk_set_guard.py`, which does not exist | `tests/decision/test_s8_s5_store.py` | fix the path |
+
+**not_run:** the implementer's 10 mutants (not repeated); object-store backend; live S7/S8; the wider suites (handoff ran them). Scratch `.tmp/rv` (15 MB, no links) deleted after this section.
+
+**Verdict: PASS** (5 x P3, no P0-P2).
+
 **Noticed, not done:** (1) a budget stop writes its chunk before stopping, so "S7 stopped at chunk 0 by budget" yields chunk 0 (and the marker is then redundant); the marker matters for a crash during chunk 0. (2) `fit/vlm.py` `ece_max` and the identity map: the PM's separate task. (3) A real S7/S8 on `data/t022b-cal` stays the PM's live check.
 
 ---
