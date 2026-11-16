@@ -106,7 +106,7 @@ def build(truth: dict[str, ImageTruth], keyword_rows: list[dict[str, Any]], **kw
         [score_row(c) for c in truth],
         keyword_rows,
         features=FEATURES,
-        keyword_features=("rank_fraction", "z"),
+        keyword_features=kw.pop("keyword_features", ("rank_fraction", "z")),
         top_k=3,
         n_keyword_texts=10,
         **kw,
@@ -191,6 +191,27 @@ def test_keyword_rows_follow_the_verdict_and_cross_rows_stay_cross() -> None:
     assert counts["user_verdict_unsure"] == 1 and counts["user_verdict_present_over_construction"] >= 1
 
 
+def test_a_cross_keyword_row_a_verdict_relabels_is_not_an_own_row_under_agent_labels() -> None:
+    """T-LABELP3 F2: with agent labels the `is_own` feature is the row's own-folder fact, whoever set its label."""
+    rows = [kw_row("m", 0, 0), kw_row("m", 2, 0)]  # `dog` of the image's own folder, `car` of another concept
+    user = scoped([vrow("m", ["car"], "present"), vrow("m", ["dog"], "present")])
+    pairs, _ = build(
+        {"m": MISPLACED},
+        rows,
+        user=user,
+        verdicts=KeywordVerdicts({}, "keep"),
+        keyword_features=("is_own",),
+    )
+    own = {p.ordinal: (p.role, p.features, p.label_source) for p in pairs if p.head == KEYWORD_HEAD}
+    assert own == {
+        0: (KIND_KEYWORD, (1.0,), LABEL_SOURCE),
+        2: (KIND_KEYWORD_CROSS, (0.0,), LABEL_SOURCE),
+    }
+    # no agent labels: every keyword row keeps its S6-time `is_own` of 1 (the pre-existing rule)
+    plain, _ = build({"m": MISPLACED}, rows, user=user, keyword_features=("is_own",))
+    assert {p.ordinal: p.features for p in plain if p.head == KEYWORD_HEAD} == {0: (1.0,), 2: (1.0,)}
+
+
 def test_a_named_concept_counts_only_when_exactly_one_concept_has_its_text() -> None:
     named = vrow("m", ["CAR"], "present", ORIGIN_NAMED)  # case differs: the profile's comparison folds it
     user = scoped([named])
@@ -242,20 +263,56 @@ def test_a_verdict_nobody_used_is_reported_with_its_reason() -> None:
             vrow("m", ["car"], "present"),
             vrow("zz", ["car"], "present"),  # an image of no scenario of this fit
             vrow("cx", ["car"], "present"),  # a copy with other pixels exists: not inherited
-            vrow("m", ["bus"], "absent"),  # no pair about it is built
+            vrow("m", ["bus"], "absent"),  # no concept or keyword of the scenario has this text
+            vrow("m", ["dog", "puppy", "cat"], "absent"),  # a list that is no concept's (T-LABELP3 F3)
+            vrow(
+                "n", ["car"], "absent"
+            ),  # the text exists and the image is here, but no pair of it was built
         ],
         "sha256:t",
         COMPARE,
     )
-    user = table.for_scenario("s", [c["keywords"] for c in concepts()], {"m"}, gold)
+    user = table.for_scenario("s", [c["keywords"] for c in concepts()], {"m", "n"}, gold)
     build({"m": MISPLACED}, [], user=user)
     report = table.report([user])
-    assert report["used"] == 1 and report["rows"] == 4 and report["digest"] == "sha256:t"
+    assert report["used"] == 1 and report["rows"] == 6 and report["digest"] == "sha256:t"
     reasons = Counter(u["reason"] for u in report["unused"])
     assert reasons == Counter(
-        {"content_not_in_these_scenarios": 1, "content_changed_copy_not_inherited": 1, "pair_not_built": 1}
+        {
+            "content_not_in_these_scenarios": 1,
+            "content_changed_copy_not_inherited": 1,
+            "asked_text_matches_no_concept_or_keyword": 2,
+            "pair_not_built": 1,
+        }
     )
     json.dumps(report)  # the evidence digest needs plain values
+
+
+def test_a_text_no_scenario_has_is_told_apart_from_a_pair_one_scenario_did_not_build() -> None:
+    """T-LABELP3 F3: `pair_not_built` is for a pair that could exist; a text the scenario never asks gets its own reason."""
+    table = UserVerdicts(
+        "uv", [vrow("m", ["bus"], "present"), vrow("m", ["car"], "present")], "sha256:t", COMPARE
+    )
+    with_car = table.for_scenario("a", [c["keywords"] for c in concepts()], {"m"}, {})
+    no_car = table.for_scenario("b", [["dog"]], {"m"}, {})
+    only_b = {u["source_row"]: u["reason"] for u in table.report([no_car])["unused"]}
+    assert set(only_b.values()) == {"asked_text_matches_no_concept_or_keyword"}
+    both = table.report([with_car, no_car])["unused"]
+    # `bus` is in neither scenario's texts; `car` is in A (its pair was not built there) and not in B
+    assert Counter(u["keywords"][0] + ":" + u["reason"] for u in both) == Counter(
+        {"bus:asked_text_matches_no_concept_or_keyword": 1, "car:pair_not_built": 1}
+    )
+
+
+def test_a_multi_keyword_verdict_matches_the_concept_row_whatever_the_order_and_a_keyword_row_not() -> None:
+    """T-LABELP3 F3: the import splits an asked list; the join finds the concept rows of that set and no keyword row."""
+    user = scoped([vrow("m", ["PUPPY", "dog"], "present")])
+    pairs, counts = build({"m": MISPLACED}, [kw_row("m", 0, 0)], user=user)
+    own = concept_rows(pairs)[0]
+    assert (own.role, own.label, own.label_source) == (KIND_OWN, True, LABEL_SOURCE)
+    kw = next(p for p in pairs if p.head == KEYWORD_HEAD)
+    assert kw.label_source == "" and counts["user_verdict_present_over_own_wrong_folder"] == 1
+    assert user.parent.report([user])["unused"] == []
 
 
 def test_gold_copies_lists_every_content_of_a_gold_source() -> None:
@@ -520,3 +577,107 @@ def test_the_load_path_reads_the_table_and_reports_it(monkeypatch: pytest.Monkey
     )
     plain = _install_load_doubles(monkeypatch)(cal_settings(vlm=False))
     assert "user_verdicts" not in plain.info and all(p.label_source == "" for p in plain.pairs)
+
+
+# ---- T-LABELP3 F1: the digest of the router job (`run.py`) ------------------------------------------------------------------
+def test_the_label_source_and_the_table_report_enter_the_router_digest_only_when_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cv_helpers import INFO, grouped_world
+
+    from curation.fit import run as fit_run
+    from curation.fit.cal_inputs import CalData
+    from curation.fit.inputs import FitInputs
+    from curation.fit.run import run_experiments
+
+    seen: list[tuple[str, Any]] = []
+
+    def fake(
+        store: Any, view: Any, name: str, digest: Any, compute: Any, info: Any
+    ) -> tuple[list[Any], bool]:
+        seen.append((name, digest))
+        return [], False
+
+    monkeypatch.setattr(fit_run, "_experiment", fake)
+    s, pairs = cal_settings(vlm=False), grouped_world()
+
+    def digests(rows: list[PairRow], extra: dict[str, Any]) -> dict[str, Any]:
+        seen.clear()
+        inputs = FitInputs(None, None, None, {**INFO, **extra}, cal=CalData(pairs=rows, info={}))
+        run_experiments(None, fit_settings(), inputs, cal_settings=s)
+        return dict(seen)
+
+    base = digests(pairs, {})
+    assert (
+        all("label_source" not in r for r in base["router"]["pairs"])
+        and "user_verdicts" not in base["router"]
+    )
+    # one verdict-set label puts the field into every pair row of the router digest, and no other job's digest moves
+    flipped = [dataclasses.replace(pairs[0], label_source=LABEL_SOURCE), *pairs[1:]]
+    got = digests(flipped, {})
+    assert all("label_source" in r for r in got["router"]["pairs"])
+    assert got["router"]["pairs"][0]["label_source"] == LABEL_SOURCE
+    assert {k: v for k, v in got.items() if k != "router"} == {k: v for k, v in base.items() if k != "router"}
+    # the table's report enters the router digest only
+    table = {"file": "uv", "digest": "sha256:1", "rows": 1}
+    with_table = digests(pairs, {"user_verdicts": table})
+    assert with_table["router"]["user_verdicts"] == table
+    assert with_table["router"]["pairs"] == base["router"]["pairs"]
+    assert {k: v for k, v in with_table.items() if k != "router"} == {
+        k: v for k, v in base.items() if k != "router"
+    }
+
+
+# ---- T-LABELP3 F4: a verdict-confirmed wrong-folder row is counted apart, and no cut moves --------------------------------
+def _kw_pair(i: int, role: str, label: bool, source: str = "") -> PairRow:
+    return PairRow(
+        "s", f"c{i}", "test", KEYWORD_HEAD, role, 0, 0, (0.1 * i,), None, label, label_source=source
+    )
+
+
+def test_by_role_and_the_notes_count_a_confirmed_wrong_folder_row_apart() -> None:
+    from curation.fit.router import USER_VERDICT_NOTE, WRONG_FOLDER_NOTE, _by_role, role_notes
+
+    s = cal_settings(vlm=False)
+    pessimistic = [_kw_pair(i, KIND_KEYWORD_OWN_WRONG_FOLDER, False) for i in range(2)]
+    confirmed = [_kw_pair(5, KIND_KEYWORD_OWN_WRONG_FOLDER, False, LABEL_SOURCE)]
+    plain = [_kw_pair(8, KIND_KEYWORD, True), _kw_pair(9, KIND_KEYWORD, False, LABEL_SOURCE)]
+    rows = [*pessimistic, *confirmed, *plain]
+    import numpy as np
+
+    roles = _by_role(rows, np.full(len(rows), 0.5), s)
+    wrong = roles[KIND_KEYWORD_OWN_WRONG_FOLDER]
+    apart = roles[f"{KIND_KEYWORD_OWN_WRONG_FOLDER}:{LABEL_SOURCE}"]
+    assert (wrong["test_absent"], wrong["test_present"]) == (2, 0)  # only the pessimistic rows
+    assert (apart["test_absent"], apart["test_present"]) == (1, 0)
+    assert roles[KIND_KEYWORD]["test_absent"] == 1  # a verdict row of another role keeps its role
+    both = role_notes([], rows, roles)
+    assert WRONG_FOLDER_NOTE in both and USER_VERDICT_NOTE in both
+    only_confirmed = role_notes([], confirmed, {})
+    assert WRONG_FOLDER_NOTE not in only_confirmed and USER_VERDICT_NOTE in only_confirmed
+    assert USER_VERDICT_NOTE not in role_notes([], pessimistic, {}) and WRONG_FOLDER_NOTE in role_notes(
+        [], pessimistic, {}
+    )
+    assert _by_role(plain[:1], np.full(1, 0.5), s) == {}  # the plain-keyword shortcut is unchanged
+
+
+def test_marking_wrong_folder_rows_as_verdict_confirmed_moves_no_cut() -> None:
+    from cal_helpers import router_world
+    from cv_helpers import INFO
+
+    from curation.fit.router import fit_router
+
+    rows = router_world()
+    marked = [
+        dataclasses.replace(r, label_source=LABEL_SOURCE) if "wrong_folder" in r.role else r for r in rows
+    ]
+    assert marked != rows and sum(1 for r in marked if r.label_source) > 0
+    s = cal_settings(vlm=False)
+    before, after = fit_router(s, rows, INFO), fit_router(s, marked, INFO)
+
+    def cuts(rs: list[FitResult]) -> list[Any]:
+        return [(r.name, r.status, r.reason, dict(r.values), r.metrics, r.curve) for r in rs]
+
+    assert cuts(before) == cuts(after) and cuts(
+        before
+    )  # counts and notes differ, no cut, metric or curve does

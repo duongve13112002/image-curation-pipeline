@@ -58,6 +58,7 @@ from .pairs import (
     KEYWORD_OWN_ROLES,
     KIND_CANDIDATE,
     KIND_KEYWORD,
+    KIND_KEYWORD_OWN_WRONG_FOLDER,
     KIND_OWN,
     KIND_OWN_WRONG_FOLDER,
     PairRow,
@@ -96,6 +97,15 @@ WRONG_FOLDER_NOTE = (
     "absent under a pessimistic assumption: the key lists the sitting folder's other keywords as unknown, not absent, so an "
     "unknown tag counts as not visible here. A sibling topic that is in fact visible is counted wrong, so a false-accept rate "
     "measured on these rows is an upper bound"
+)
+_WRONG_FOLDER_ROLES = (
+    KIND_OWN_WRONG_FOLDER,
+    KIND_KEYWORD_OWN_WRONG_FOLDER,
+)  # protocol-bound: the pessimistic roles
+USER_VERDICT_NOTE = (
+    "T-LABELFIX: some own-folder rows of an image the key places in another folder were judged by the user (`label_source` "
+    "`user_verdict`); their label is gold, not the pessimistic assumption of the wrong-folder note, so they are counted apart in "
+    "`counts.keyword.by_role` (`<role>:user_verdict`) and the upper-bound statement does not cover them"
 )
 NO_OWN_NEGATIVES = (
     "no_own_population_negatives"  # protocol-bound: the refusal code of a head with no S6-time negatives
@@ -243,18 +253,30 @@ def _head_doc(h: HeadFit) -> dict[str, Any]:
     }
 
 
+def _pessimistic(r: PairRow) -> bool:
+    """A row whose label is the pessimistic negative of `WRONG_FOLDER_NOTE` (a role of the sitting-folder family whose label no
+    user verdict set); a verdict-confirmed one is gold (T-LABELFIX)."""
+    return r.role in _WRONG_FOLDER_ROLES and not r.label_source
+
+
+def _role_key(r: PairRow) -> str:
+    """The role a row is counted under in `by_role`: a wrong-folder role a user verdict confirmed is counted apart
+    (`<role>:user_verdict`), as the VLM side counts population `user_verdict`; every other row keeps its role. Counting only."""
+    return f"{r.role}:{r.label_source}" if r.role in _WRONG_FOLDER_ROLES and r.label_source else r.role
+
+
 def _by_role(
     rows: Sequence[PairRow], p: np.ndarray, s: CalSettings, splits: tuple[str, ...] = (DEV, TEST)
 ) -> dict[str, Any]:
     """The keyword head's class counts and test-split calibration per row role (T-022d), so an ECE carried by the cross rows is
     visible next to the own-folder rows the agents labelled. Only built when the rows have more than the plain `keyword` role.
     A role whose test rows cannot give an ECE says why instead of a number."""
-    roles = sorted({r.role for r in rows})
+    roles = sorted({_role_key(r) for r in rows})
     if roles == [KIND_KEYWORD]:
         return {}
     out: dict[str, Any] = {}
     for role in roles:
-        part = [(r, float(v)) for r, v in zip(rows, p, strict=True) if r.role == role]
+        part = [(r, float(v)) for r, v in zip(rows, p, strict=True) if _role_key(r) == role]
         entry: dict[str, Any] = {
             f"{split}_{kind}": sum(1 for r, _ in part if r.split == split and r.label is flag)
             for split in splits
@@ -664,7 +686,9 @@ def role_notes(
         out.append(OWN_IMBALANCE_NOTE)
     if any(r in roles for r in KEYWORD_AGENT_ROLES):
         out.append(KEYWORD_AGENT_NOTE)
-    held = {r.role for r in (*concept, *keyword)}
-    if held & {KIND_OWN_WRONG_FOLDER, KEYWORD_OWN_ROLES[-1]}:
+    everyone = (*concept, *keyword)
+    if any(_pessimistic(r) for r in everyone):
         out.append(WRONG_FOLDER_NOTE)
+    if any(r.role in _WRONG_FOLDER_ROLES and r.label_source for r in everyone):
+        out.append(USER_VERDICT_NOTE)
     return tuple(out)

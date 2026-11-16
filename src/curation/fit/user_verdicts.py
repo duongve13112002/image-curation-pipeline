@@ -38,6 +38,9 @@ REASON_NOT_INHERITED = "content_changed_copy_not_inherited"
 REASON_NOT_BUILT = "pair_not_built"
 REASON_UNMATCHED = "named_concept_unmatched"
 REASON_AMBIGUOUS = "named_concept_ambiguous"
+REASON_NO_TEXT = (
+    "asked_text_matches_no_concept_or_keyword"  # the scenario has no concept or keyword with this text
+)
 
 
 @dataclass(frozen=True)
@@ -66,14 +69,21 @@ class UserVerdicts:
     ) -> ScenarioVerdicts:
         """`concepts`: the keyword lists of the scenario's S3 concepts; `contents`: its labelled decoded contents;
         `gold_copies`: gold source path -> every decoded content the scenario holds of it (copies included)."""
-        counts = Counter(fold_key(words, self.compare) for words in concepts)
+        concept_lists = [list(words) for words in concepts]
+        counts = Counter(fold_key(words, self.compare) for words in concept_lists)
+        # every text a pair of this scenario can ask: a concept's keyword set (concept rows) or one keyword (keyword rows)
+        askable = set(counts) | {fold_key([w], self.compare) for words in concept_lists for w in words}
         blocked: dict[int, str] = {}
         for i, r in enumerate(self.rows):
-            if r["origin"] != ORIGIN_NAMED or r["content_id"] not in contents:
+            if r["content_id"] not in contents:
                 continue
-            n = counts[fold_key(r["keywords"], self.compare)]
-            if n != 1:
-                blocked[i] = REASON_UNMATCHED if n == 0 else REASON_AMBIGUOUS
+            key = fold_key(r["keywords"], self.compare)
+            if r["origin"] == ORIGIN_NAMED:
+                n = counts[key]
+                if n != 1:
+                    blocked[i] = REASON_UNMATCHED if n == 0 else REASON_AMBIGUOUS
+            elif key not in askable:
+                blocked[i] = REASON_NO_TEXT
         return ScenarioVerdicts(self, scenario_id, frozenset(contents), blocked, gold_copies)
 
     def report(self, scoped: Sequence[ScenarioVerdicts]) -> dict[str, Any]:
@@ -90,8 +100,10 @@ class UserVerdicts:
                     for s in scoped
                 )
                 reason = REASON_NOT_INHERITED if moved else REASON_NO_CONTENT
-            elif reasons:
-                reason = sorted(reasons)[0]
+            elif reasons - {REASON_NO_TEXT}:
+                reason = sorted(reasons - {REASON_NO_TEXT})[0]
+            elif reasons and all(i in s.blocked for s in scoped if r["content_id"] in s.contents):
+                reason = REASON_NO_TEXT  # no scenario holding the image has the text; otherwise its pair was not built
             else:
                 reason = REASON_NOT_BUILT
             unused.append(
