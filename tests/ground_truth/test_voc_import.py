@@ -413,6 +413,32 @@ def test_the_multi_label_quota_counts_only_the_classes_chosen_as_concepts() -> N
     assert sel.feasible == 2 and sel.discovered == 3
 
 
+def test_a_subset_reachable_only_after_a_class_leaves_is_not_refused() -> None:
+    """Fix round 2, RR3: over all three classes only `gamma` can fill a folder (it owns the shared images), so the old
+    selection refused `classes: 2`; once `gamma` leaves, `alpha` and `beta` own their shared images and both fill."""
+    spec = {
+        "a1": {"alpha": 1, "beta": -1, "gamma": -1},
+        "a2": {"alpha": 1, "beta": -1, "gamma": 1},  # shared with gamma
+        "b1": {"alpha": -1, "beta": 1, "gamma": -1},
+        "b2": {"alpha": -1, "beta": 1, "gamma": 1},  # shared with gamma
+        "g1": {"alpha": -1, "beta": -1, "gamma": 1},
+    }
+    stuck = 0
+    for seed in range(64):
+        s = settings(classes=2, images_per_class=2, multi_label_fraction=0, seed=seed)
+        sel = select_subset(spec, s)  # no seed may refuse: the subset {alpha, beta} always exists
+        assert len(sel.folders) == 2 and all(len(v) == 2 for v in sel.folders.values())
+        if sel.feasible < 2:  # the seeds where the old first pass refused
+            stuck += 1
+            assert set(sel.folders) == {"alpha", "beta"}
+            assert sel.folders["alpha"] == ("a1", "a2") and sel.folders["beta"] == ("b1", "b2")
+    assert stuck >= 1
+    with pytest.raises(GroundTruthConfigError, match="can fill a folder"):
+        select_subset(
+            spec, settings(classes=3, images_per_class=2, multi_label_fraction=0)
+        )  # nothing is left to remove: still a refusal
+
+
 def test_a_class_name_that_would_split_into_two_keywords_is_refused(project: Path) -> None:
     spec = {k: {("a|b" if c == "alpha" else c): v for c, v in per.items()} for k, per in make_spec().items()}
     make_voc(project, spec, classes=())  # the XML layout: a class name is free text, a file name is not

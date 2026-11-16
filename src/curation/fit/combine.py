@@ -108,15 +108,21 @@ BASIS_HASH = "run id and calibrator sha256"  # protocol-bound: what the same-sca
 BASIS_RUN = "run id only: the gold record carries no calibrator sha256 (written before fix round 1)"
 
 
+def frozen_calibrator(external: Cut) -> Any:
+    """The `frozen_calibrator` identity the external run recorded, or None."""
+    frozen: Any = None
+    for item in (external.record or {}).get("results") or []:
+        if isinstance(item, dict) and item.get("name") == EXTERNAL_NAME:
+            frozen = ((item.get("counts") or {}).get("external") or {}).get("frozen_calibrator")
+    return frozen
+
+
 def same_scale_problem(gold_run: str, external: Cut, gold: Cut | None = None) -> tuple[str | None, str]:
     """(why the two cuts are not on one probability scale or None, what was compared). The frozen calibrator of the external run
     must be the artifact the gold run wrote: its identity names the run that fitted it, and when the gold record carries the
     SHA-256 of the artifact it wrote (`info.calibrator_artifacts`), the frozen one must have the same hash, so a gold run id
     reused after a refit is caught."""
-    frozen: Any = None
-    for item in (external.record or {}).get("results") or []:
-        if isinstance(item, dict) and item.get("name") == EXTERNAL_NAME:
-            frozen = ((item.get("counts") or {}).get("external") or {}).get("frozen_calibrator")
+    frozen = frozen_calibrator(external)
     if not isinstance(frozen, dict) or "fit_id" not in frozen:
         return f"{external.evidence} records no frozen calibrator identity", BASIS_RUN
     if frozen["fit_id"] != gold_run:
@@ -218,6 +224,15 @@ def run_combine(
     if model is not None:
         info["embedding_model"] = model
     adopted = any(r.adopted for r in results)
+    frozen = frozen_calibrator(external)
+    if (
+        adopted
+        and isinstance(frozen, dict)
+        and isinstance(frozen.get("artifact"), str)
+        and isinstance(frozen.get("sha256"), str)
+    ):
+        # RR1: the cut is on the scale of this exact artifact; the overlay releases it when a later run writes another one
+        info[CALIBRATOR_ARTIFACTS] = {frozen["artifact"]: frozen["sha256"]}
     previous = None
     operating = {key: point.why() for key, point in settings.operating_points.items()}
     if adopted:

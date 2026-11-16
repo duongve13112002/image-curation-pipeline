@@ -18,6 +18,25 @@ COMBINE_NAME = "combine.candidate_strong"
 OWNED_KEYS: dict[str, str] = {"router.candidate_strong_p_min": COMBINE_NAME}
 
 
+# Overlay keys whose value is a cut on the probability scale of a fitted artifact (T-CANDEXT fix round 2, RR1, R-004):
+# {key: the profile key that names the artifact}. Such a cut means nothing against another file written under the same
+# name, so the overlay merge releases it (the key returns to its sentinel, S8 sends the item to review) when a run writes
+# a different artifact than the one its record says the cut was fitted against. `router.absent_proto_cos_max` is a cosine
+# of the prototype, not a probability of the head, so it is not listed.
+ROUTER_ARTIFACT_KEY = "router.calibrator.artifact"  # protocol-bound: names the router head file
+VLM_ARTIFACT_KEY = "vlm.stage.calibration_artifact"  # protocol-bound: names the VLM calibration file
+SCALE_BOUND: dict[str, str] = {  # protocol-bound: profile key -> key of the artifact it is on the scale of
+    "router.present_p_min": ROUTER_ARTIFACT_KEY,
+    "router.keyword_present_p_min": ROUTER_ARTIFACT_KEY,
+    "router.absent_p_max": ROUTER_ARTIFACT_KEY,
+    "router.candidate_p_min": ROUTER_ARTIFACT_KEY,
+    "router.candidate_strong_p_min": ROUTER_ARTIFACT_KEY,
+    "decision.vlm_present_p_min": VLM_ARTIFACT_KEY,
+    "decision.vlm_absent_p_max": VLM_ARTIFACT_KEY,
+    "vlm.keyword_verification.p_min": VLM_ARTIFACT_KEY,
+}
+
+
 def release_to_owner(results: Sequence[FitResult]) -> list[FitResult]:
     """Every value for an owned key that a result of another name carries moves to `data["evidence_values"]`; a result left
     with no value becomes `evidence_only`. Run when a router fit ends and again when `run_fit` takes the results (a shard

@@ -27,7 +27,7 @@ from curation.ground_truth.silver_agent_labels import read_agent_labels
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
-from .artifacts import info_with_hashes, write_artifacts
+from .artifacts import info_with_hashes, planned_artifact_hashes, write_artifacts
 from .cal_inputs import load_cal_inputs
 from .cal_settings import CalSettings, overlay_view
 from .cv_settings import CvSettings
@@ -492,7 +492,9 @@ def run_fit(
     # (the merge reads the old overlay's records now: the report below rewrites the one of a rerun of the same run id)
     # the scope is what the record will say (`info.scenarios`), so a later run compares like with like
     scope = sorted(inputs.info.get("scenarios") or scenario_ids)
-    previous, merged = check_overlay(overlay, root, results, [md_rel], scope, operating)
+    # RR1: a cut on the scale of an artifact this run replaces is released, so the hash it will write is needed now
+    replaced = planned_artifact_hashes(results, run_id, md_rel)  # empty unless a result carries an artifact
+    previous, merged = check_overlay(overlay, root, results, [md_rel], scope, operating, replaced)
     # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
     old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}
     # the artifacts go first and are put back with the record: a calibrator must not outlive the report and overlay that cite
@@ -516,7 +518,14 @@ def run_fit(
             bulk=bulk.relative_to(root).as_posix(),
         )
         values = write_overlay(
-            overlay, root, results, [md_rel], scenarios=scope, previous=previous, operating=operating
+            overlay,
+            root,
+            results,
+            [md_rel],
+            scenarios=scope,
+            previous=previous,
+            operating=operating,
+            calibrators=replaced,
         )
     except BaseException:
         if written is not None:

@@ -20,6 +20,7 @@ from curation.fit.artifacts import (
     Written,
     collect_document,
     info_with_hashes,
+    planned_artifact_hashes,
     write_artifacts,
 )
 from curation.fit.cal_cuts import recall_cut
@@ -214,6 +215,14 @@ def test_the_router_fit_writes_a_calibrator_the_reader_loads_and_limits_inside_t
         assert written.sha256 == {
             "router_cal.json": on_disk["sha256"]
         }  # the hash the record will cite (T-CANDEXT F6)
+        # RR1: the overlay is planned before the file is written, so the hash must be known beforehand and be the same
+        planned = planned_artifact_hashes(
+            list(results.values()), "run-7", "evidence/fit/run-7/fit_evidence.md"
+        )
+        assert planned == written.sha256
+        assert planned != planned_artifact_hashes(
+            list(results.values()), "run-8", "evidence/fit/run-8/fit_evidence.md"
+        )  # another run id writes another hash, so a refit always replaces the scale
         assert info_with_hashes({"a": 1}, written) == {"a": 1, CALIBRATOR_ARTIFACTS: written.sha256}
         assert info_with_hashes({"a": 1}, None) == {"a": 1} == info_with_hashes({"a": 1}, Written([], []))
         shape = type(

@@ -49,7 +49,7 @@ from curation.fit.external import (
     pair_table,
 )
 from curation.fit.overlay import check_overlay, read_previous, write_overlay
-from curation.fit.owned import OWNED_KEYS, release_to_owner
+from curation.fit.owned import OWNED_KEYS, SCALE_BOUND, release_to_owner
 from curation.fit.pairs import CONCEPT_HEAD, PairRow, concept_key_of
 from curation.fit.result import (
     EVIDENCE_ONLY,
@@ -679,3 +679,148 @@ def test_a_gold_record_without_a_hash_is_compared_by_run_id_only_and_says_so(
 ) -> None:
     result, facts, untouched = combine_with(project, unfitted, None, "sha256:anything")
     assert result.status == FITTED and facts["scale_check"] == BASIS_RUN and not untouched
+
+
+# ---- fix round 2, RR1: a cut never outlives the artifact whose scale it is on ---------------------------------------------
+KIND_KEY, POINTER_KEY = "router.calibrator.kind", "router.calibrator.artifact"
+
+
+def refit_with_head(
+    project: Path, overlay: Path, sha: str, run: str = "g-2", scenarios: tuple[str, ...] = ("sc-a",)
+) -> fit_overlay.Merged:
+    """A gold router refit that adopts the head `ARTIFACT` (written with `sha`) and keeps its own strong cut as evidence."""
+    head = FitResult(
+        "router.calibrator",
+        FITTED,
+        "labelled double",
+        values={KIND_KEY: "logistic", POINTER_KEY: ARTIFACT},
+    )
+    results = [head, *gold_fit_results(0.65)]
+    rel = _write_record(project, run, results, list(scenarios))
+    planned = {ARTIFACT: sha}
+    previous, merged = check_overlay(overlay, project, results, [rel], list(scenarios), None, planned)
+    write_overlay(
+        overlay, project, results, [rel], scenarios=list(scenarios), previous=previous, calibrators=planned
+    )
+    return merged
+
+
+def test_a_gold_refit_that_changes_the_head_releases_the_combined_cut(project: Path, unfitted: Path) -> None:
+    """Opus's probe, inverted: combine, then a gold refit that writes a different head under the same name."""
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    assert run_a_combine(project, overlay, 0.6, 0.8).values == {GOLD_KEY: 0.8}
+    merged = refit_with_head(project, overlay, "sha256:refit")
+    assert "sha256:refit" in merged.released[GOLD_KEY] and "sha256:good" in merged.released[GOLD_KEY]
+    assert GOLD_KEY not in read_previous(overlay, project).values  # back to the sentinel
+    assert not isinstance(_loaded(overlay, project)["router"]["candidate_strong_p_min"], float)
+    assert set(_bound(overlay)["g-2"]) == {KIND_KEY, POINTER_KEY}  # the new head itself stands
+
+
+def test_a_gold_refit_that_writes_the_same_head_keeps_the_combined_cut(project: Path, unfitted: Path) -> None:
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    run_a_combine(project, overlay, 0.6, 0.8)
+    merged = refit_with_head(project, overlay, "sha256:good")  # the hash the combine record cites
+    assert GOLD_KEY not in merged.released
+    assert _loaded(overlay, project)["router"]["candidate_strong_p_min"] == 0.8
+    assert GOLD_KEY in _bound(overlay)["comb"]
+
+
+def test_the_combine_record_cites_the_frozen_calibrator_the_cut_stands_on(
+    project: Path, unfitted: Path
+) -> None:
+    run_a_combine(project, unfitted / "curation.dev.fitted.yaml", 0.6, 0.8)
+    saved = json.loads((project / "evidence" / "fit" / "comb" / REPORT_JSON).read_text(encoding="utf-8"))
+    assert saved["info"]["calibrator_artifacts"] == {ARTIFACT: "sha256:good"}
+
+
+def test_run_fit_hands_the_hash_of_the_head_it_writes_to_the_overlay_merge(
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wiring of `run_fit`: the planned hash of the artifact reaches both the check and the write of the overlay."""
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    run_a_combine(project, overlay, 0.6, 0.8)
+    monkeypatch.setattr(
+        fit_run, "load_inputs", lambda store, config, ids: fit_world()
+    )  # labelled double of S0-S4
+    doc = {"schema": "router_calibrator.v0", "identity": {"fit_id": "", "evidence_report": ""}}
+    head = FitResult(
+        "router.calibrator",
+        FITTED,
+        "labelled double",
+        values={KIND_KEY: "logistic", POINTER_KEY: ARTIFACT},
+        artifacts={ARTIFACT: doc},
+    )
+    monkeypatch.setattr(
+        fit_run,
+        "run_experiments",
+        lambda store, settings, inputs, soft=None, cal_settings=None: ([head, *gold_fit_results(0.65)], []),
+    )
+    store = fit_open_store(project)
+    try:
+        report = run_fit(
+            store, StubConfig(), fit_settings(), ["sc-b"], project_root=project, run_id="r1", overlay=overlay
+        )
+    finally:
+        store.close("run-1")
+    assert GOLD_KEY in report.overlay_released and GOLD_KEY not in read_previous(overlay, project).values
+    assert POINTER_KEY in report.overlay_values
+
+
+OLD_REPORT, NEW_REPORT = "evidence/fit/old/fit_evidence.md", "evidence/fit/new/fit_evidence.md"
+
+
+def held(key: str, hashes: dict[str, str]) -> fit_overlay.Previous:
+    owner = COMBINED_NAME if key in OWNED_KEYS else "some.experiment"
+    return fit_overlay.Previous(
+        {key: 0.5}, {key: OLD_REPORT}, {key: owner}, {OLD_REPORT: frozenset({"sc-a"})}, {OLD_REPORT: hashes}
+    )
+
+
+@pytest.mark.parametrize("key", sorted(SCALE_BOUND))
+def test_every_scale_bound_key_goes_when_its_artifact_is_replaced_and_stays_otherwise(key: str) -> None:
+    results = [FitResult("other.head", FITTED, "labelled double", values={SCALE_BOUND[key]: "a.json"})]
+
+    def run(hashes: dict[str, str], written: dict[str, str] | None) -> fit_overlay.Merged:
+        return fit_overlay.merge(held(key, hashes), results, [NEW_REPORT], ["sc-b"], None, written)
+
+    assert key in run({"a.json": "sha256:old"}, {"a.json": "sha256:new"}).released  # another head
+    assert (
+        key in run({}, {"a.json": "sha256:new"}).released
+    )  # the record names no hash: it cannot show the cut fits
+    assert (
+        key in run({"b.json": "sha256:x"}, {"a.json": "sha256:new"}).released
+    )  # no hash for this head either
+    same = run({"a.json": "sha256:old"}, {"a.json": "sha256:old"})
+    assert key in same.values and key not in same.released  # the same head
+    other = run({"a.json": "sha256:old"}, {"b.json": "sha256:new"})
+    assert key in other.values  # another artifact is replaced, not this one
+    assert key in run({}, None).values  # no artifact written by this run
+
+
+def test_the_owned_key_is_scale_bound_and_the_table_names_only_pointer_keys() -> None:
+    assert set(OWNED_KEYS) <= set(SCALE_BOUND) and SCALE_BOUND[GOLD_KEY] == POINTER_KEY
+    assert set(
+        SCALE_BOUND
+    ) == {  # the sweep of fix round 2: every cut on the probability scale of a fitted artifact
+        "router.present_p_min",
+        "router.keyword_present_p_min",
+        "router.absent_p_max",
+        "router.candidate_p_min",
+        "router.candidate_strong_p_min",
+        "decision.vlm_present_p_min",
+        "decision.vlm_absent_p_max",
+        "vlm.keyword_verification.p_min",
+    }
+    assert set(SCALE_BOUND.values()) == {POINTER_KEY, "vlm.stage.calibration_artifact"}
+
+
+# ---- fix round 2, RR2: one key, one adopting result per run -------------------------------------------------------------------
+def test_two_results_adopting_one_key_in_one_run_are_refused() -> None:
+    a = FitResult("exp.one", FITTED, "labelled double", values={"filters.x.y": 1.0})
+    b = FitResult("exp.two", FITTED, "labelled double", values={"filters.x.y": 2.0, "filters.z": 3})
+    with pytest.raises(FitError, match=r"filters\.x\.y is adopted by both `exp\.one` and `exp\.two`"):
+        fit_overlay.merge(fit_overlay.Previous(), [a, b], [NEW_REPORT], None)
+    c = FitResult("exp.two", UNCONFIRMED, "labelled double")  # a result that adopts nothing never clashes
+    assert fit_overlay.merge(fit_overlay.Previous(), [a, c], [NEW_REPORT], None).adopted == {
+        "filters.x.y": 1.0
+    }

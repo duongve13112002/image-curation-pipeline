@@ -271,9 +271,11 @@ def select_subset(labels: Mapping[str, Mapping[str, int]], s: VocImportSettings)
 
     Only the chosen classes become concepts (folders), so ownership and the multi-label quota count positives over those classes
     alone: a class that is not a concept never makes an image multi-label or owns it (T-CANDEXT fix round 1, F4). The chosen
-    set is found by shrinking the discovered classes: every class that cannot fill a folder over the classes still standing
-    leaves at once, and when all stand able but more than `classes` remain, the one whose leaving keeps the most classes able
-    leaves (ties: the last in the seeded class order). An image keeps its owner when other classes leave (the owner is the
+    set is found by shrinking the discovered classes: when at least `classes` stand able, every class that cannot fill a folder
+    over the classes still standing leaves at once; when fewer stand able (an unable class may become able once another
+    leaves, because its images move to their next owner) or all stand able but more than `classes` remain, the one whose
+    leaving keeps the most classes able leaves (ties: the last in the seeded class order). It refuses only when `classes` or
+    fewer stand and some cannot fill a folder (T-CANDEXT fix round 2, RR3). An image keeps its owner when other classes leave (the owner is the
     minimum of a fixed ranking) but its positive count can only fall, so every step re-checks."""
     discovered = sorted({c for per in labels.values() for c in per})
     positives = {i: sorted(c for c, v in per.items() if v == LABEL_PRESENT) for i, per in labels.items()}
@@ -302,16 +304,19 @@ def select_subset(labels: Mapping[str, Mapping[str, int]], s: VocImportSettings)
         able, owned, held = analyse(live)
         if first_able is None:
             first_able = len(able)
-        if len(able) < s.classes:
+        if len(able) < s.classes and len(live) <= s.classes:
+            # no class is left to remove: the standing set is the only one this path can reach
             detail = {c: (len(owned[c]), sum(1 for i in owned[c] if len(held[i]) >= 2)) for c in live}
             raise GroundTruthConfigError(
                 f"ground_truth.voc_import: {len(able)} of {len(live)} classes can fill a folder (images_per_class "
                 f"{s.images_per_class}, at least {need_multi} with two or more positive classes among the chosen classes) "
                 f"but classes is {s.classes}; (images owned, multi-label) per class: {detail}"
             )
-        if len(able) < len(live):
+        if s.classes <= len(able) < len(live):
             live = able
         elif len(live) > s.classes:
+            # also reached when fewer than `classes` stand able: a class that is unable over all of them can become able
+            # once another leaves (its images move to their next owner), so one class leaves at a time (RR3)
             best, best_able = None, -1
             for c in reversed(live):
                 kept = len(analyse([x for x in live if x != c])[0])
