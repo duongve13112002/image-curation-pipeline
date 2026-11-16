@@ -55,7 +55,11 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
     - R-001 offline check: an own-only map would demote 1 of 437 own present test rows.
     - Wrong-side test negatives: 9 (own 5, candidate 1, keyword 3). 5 opened: 4 are constructed-negative label errors (lotus in `Sen` and `yem`, army uniforms across the two `Luc_quan_*` folders), 1 is a model error. So the false-accept rates are upper bounds.
     - **Question to the user (pending):** who confirms those labels.
-    - PM decision pending user review: a code task T-VLMFIT2 applies `ece_max` in the VLM fit and lets a kind whose map does not beat the raw answer use an identity entry (raw, ECE checked). Then a free refit.
+    - PM decision pending user review: T-VLMFIT2 applies `ece_max` in the VLM fit and lets a kind whose map does not beat the raw answer use an identity entry (raw answer used as is, ECE checked). Gemini Flash and Opus both PASS. **Merged** (`12db34e`); the main suite is running.
+      - Raw test ECE: own 0.0345, which gives an identity entry; candidate 0.342 and keyword 0.169, which give no entry.
+      - Opus P3 F1, a user question: own's map loses to raw by only 0.0004 Brier, yet on raw the own absent cut drops 38 of 437 present test rows (unconfirmed, so it is not adopted), against 1 of 437 with the map.
+      - Opus P3 F2 and F3: messages only (`_group_reasons` splits the key string).
+      - Next: a free refit.
   - F4: the exported schema patterns were unanchored; fixed (`profile/spec.py` `json_pattern`, after 3 `test_schema_export` failures in the main suite). Then a free S7 rerun per source with its own chunk set, then the per-kind fit.
   - **T-CANDEXT merged (6446f0f):** after two fix rounds, Opus re-review 2 PASS (Gemini PASS earlier). What landed:
     - the VOC importer with a label sidecar;
