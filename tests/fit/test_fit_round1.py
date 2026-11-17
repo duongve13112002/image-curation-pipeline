@@ -76,12 +76,15 @@ def test_the_view_holds_every_field_and_nothing_else() -> None:
     # without verdicts keeps its stage hashes (test_labelfix_verdicts pins both cases)
     # T-REFINFO B5: `reference_ann` enters only when true (a profile with it off keeps its fit stage hashes)
     # T-REFFALLBACK: the two `router.reference` fields enter (as `reference`) only with the block, for the same reason
+    # T-VLMHELD: the two held VLM band fields enter only when a band key is held (test_fit_vlmheld pins both cases)
     optional = {
         "user_verdicts_file",
         "keyword_compare",
         "reference_ann",
         "reference_features",
         "reference_artifact",
+        "held_vlm",
+        "held_vlm_problems",
     }
     assert set(s.view()) == {f.name for f in dataclasses.fields(CalSettings)} - optional
     assert {"router_artifact", "vlm_artifact"} <= set(s.view())
