@@ -1398,6 +1398,7 @@
         "backends",
         "image_max_side",
         "image_resample",
+        "image_memo_bytes",
         "max_calls_per_cluster",
         "keyword_verification",
         "budget_calls",
@@ -1539,10 +1540,11 @@
               "admission": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["max_tries", "pause_s"],
+                "required": ["max_tries", "pause_s", "block_calls"],
                 "properties": {
                   "max_tries": {"type": "integer", "minimum": 1},
-                  "pause_s": {"type": "number", "exclusiveMinimum": 0}
+                  "pause_s": {"type": "number", "exclusiveMinimum": 0},
+                  "block_calls": {"type": "integer", "minimum": 1, "maximum": 999999999999999999}
                 }
               },
               "thinking_off_wire": {
@@ -1568,6 +1570,7 @@
         },
         "image_max_side": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
         "image_resample": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
+        "image_memo_bytes": {"type": "integer", "minimum": 0},
         "max_calls_per_cluster": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_pilot"]}]},
         "keyword_verification": {
           "type": "object",
@@ -1588,9 +1591,19 @@
         "stage": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["chunk_requests", "chunk_set", "calibration_artifact", "calibration_kinds", "calibration_probes"],
+          "required": [
+            "chunk_requests",
+            "prefetch_requests",
+            "commit_answers",
+            "chunk_set",
+            "calibration_artifact",
+            "calibration_kinds",
+            "calibration_probes"
+          ],
           "properties": {
             "chunk_requests": {"type": "integer", "minimum": 1},
+            "prefetch_requests": {"type": "integer", "minimum": 1},
+            "commit_answers": {"type": "integer", "minimum": 1},
             "chunk_set": {
               "anyOf": [
                 {"type": "string", "minLength": 1, "pattern": "^(?:(?!\\d+$)[A-Za-z0-9][A-Za-z0-9_-]{0,63})$"},

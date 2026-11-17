@@ -76,11 +76,18 @@ def test_s7s_a_kill_after_the_answers_arrive_and_before_the_chunk_commits_pays_n
 def test_s7s_a_kill_between_waves_loses_at_most_the_wave_in_flight(
     root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
-    """The answers of every wave stored before the kill are kept; the wave being stored is the bound (the pool width)."""
+    """The answers of every commit stored before the kill are kept; the commit being stored is the bound.
+    T-RESOPT-VLM: no waves any more; `vlm.stage.commit_answers: 2` makes the same two-answer commits the old
+    two-wide waves made, and the kill hits the second commit (its retry in the exit path is killed too)."""
     d = make_double(OK)
-    s = settings_for(root, posix_store, d, over={"vlm.stage.chunk_requests": 4, **TWO_PER_WAVE})
+    s = settings_for(
+        root,
+        posix_store,
+        d,
+        over={"vlm.stage.chunk_requests": 4, "vlm.stage.commit_answers": 2, **TWO_PER_WAVE},
+    )
     inputs = S7Inputs(uncertain(4))
-    with kill_on_commit("vlm_answers", after=1), pytest.raises(Killed):  # wave 1 stored, wave 2 killed
+    with kill_on_commit("vlm_answers", after=1), pytest.raises(Killed):  # commit 1 stored, commit 2 killed
         run_adjudication(posix_store, s, inputs)
     assert d.count == 4
     run_adjudication(posix_store, s, inputs)

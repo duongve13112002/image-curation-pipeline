@@ -13,8 +13,10 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
@@ -37,8 +39,8 @@ from .errors import (
     VlmConfigError,
     VlmError,
 )
-from .images import MIME_BY_NAME, PreparedImage, prepare_image
-from .ledger import CallLedger, LedgerStore, ProbeRecord, StorageLedgerStore
+from .images import MIME_BY_NAME, PreparedImage, PreparedMemo, prepare_image
+from .ledger import CallLedger, Lease, LedgerStore, ProbeRecord, StorageLedgerStore
 from .secret import Secret, read_key_file, redact_cut, scrub
 from .settings import BackendSettings, RoleSettings, VlmSettings
 from .transport import HttpResponse, Transport
@@ -160,6 +162,16 @@ class VlmClient:
         self._stopped: dict[str, VlmError] = {}
         self._warned: set[tuple[str, str, str]] = set()
         self._run_warnings: list[tuple[str, ClientWarning]] = []
+        # T-RESOPT-VLM: block leases (admission.block_calls > 1), the prepared-image memo, one long-lived pool per
+        # backend of `max_concurrency` workers (made on first use, shut down by `close`), and the count of runs and
+        # calls in progress: the leases return their unused units when the last one ends
+        self._leases = {
+            b.name: Lease(self._ledger, b) for b in settings.backends.values() if b.admission_block_calls > 1
+        }
+        self.memo = PreparedMemo(settings.image_memo_bytes)
+        self._pools: dict[str, ThreadPoolExecutor] = {}
+        self._users = 0
+        self._closed = False
 
     # ---- construction checks --------------------------------------------------------------------------------
     def _check_role(self, role: RoleSettings) -> None:
@@ -230,8 +242,55 @@ class VlmClient:
 
     # ---- public ---------------------------------------------------------------------------------------------
     def close(self) -> None:
+        """Return the leases' unused units, stop the pools (waiting for any task still running) and the transport."""
+        with self._lock:
+            self._closed = True
+            pools, self._pools = dict(self._pools), {}
+        for pool in pools.values():
+            pool.shutdown(wait=True, cancel_futures=True)
+        self._release_leases()
         if self._owns_transport:
             self._transport.close()
+
+    def _release_leases(self) -> None:
+        for lease in self._leases.values():
+            lease.release("release")
+
+    @contextmanager
+    def _using(self) -> Iterator[None]:
+        """One run or call in progress; the leases return their unused units when the last one ends."""
+        with self._lock:
+            self._users += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._users -= 1
+                last = self._users == 0
+            if last:
+                self._release_leases()
+
+    def _pool(self, backend_name: str) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._closed:
+                raise VlmConfigError("the VLM client is closed")
+            pool = self._pools.get(backend_name)
+            if pool is None:
+                pool = ThreadPoolExecutor(
+                    max_workers=self.settings.backends[backend_name].max_concurrency,
+                    thread_name_prefix=f"vlm-client-{backend_name}",
+                )
+                self._pools[backend_name] = pool
+            return pool
+
+    def _draw(self, backend: BackendSettings, request_id: str, kind: str) -> int:
+        """Count one attempt in the ledger (a block lease, or one object), before the send slot is taken."""
+        lease = self._leases.get(backend.name)
+        if lease is None:
+            return self._ledger.admit(backend, request_id, kind).count
+        if backend.budget is None or backend.budget == 0:
+            return self._ledger.admit(backend, request_id, kind).count  # raises the named budget error
+        return lease.draw(request_id, kind)
 
     def __enter__(self) -> VlmClient:
         return self
@@ -248,12 +307,13 @@ class VlmClient:
         """One request; every error is raised as its named exception."""
         role = self._role(request.role)
         tally = _Tally()
-        try:
-            if self._needs_probe(role.name):
-                return self._probe(request, tally)[1]
-            return self._execute(request, self._plan_for(role.name), tally)
-        except _Stopped as stopped:
-            raise stopped.error from None
+        with self._using():
+            try:
+                if self._needs_probe(role.name):
+                    return self._probe(request, tally)[1]
+                return self._execute(request, self._plan_for(role.name), tally)
+            except _Stopped as stopped:
+                raise stopped.error from None
 
     def run(self, requests: Sequence[VlmRequest]) -> list[Outcome]:
         """All requests, concurrently, in input order. A named error stops only its request.
@@ -261,49 +321,33 @@ class VlmClient:
         **Circuit breaker.** A spent budget, a final rate-limit (429) answer or a refused key (401, 402, 403) stops
         the backend for the client's life: its remaining requests are not sent and come back with that error and
         `attempts_sent` 0 (P2-1); every counted call is paid with budget, so none is spent on what cannot succeed.
-        The breaker is read before every send, after admission too: a request that was admitted when another one
+        The breaker is read right before every count (so a request that starts after a trip is neither counted nor
+        sent) and again before the send, after admission: a request that was admitted when another one
         tripped it for a *provider* reason (429, 401, 402, 403) stays counted (no refunds, decision 121) but is not
         sent (N-4). A trip by the *budget* does not withhold it: an admitted attempt is inside the budget, so it is
         sent (R-C). Only an attempt that has already passed that last check before the trip can still leave: at
         most one per backend slot.
         A role whose probe failed does not send its other requests: they come back with the probe's error.
-        An exception nobody planned for is that request's `UnexpectedFailure`, never an abort of the run."""
+        An exception nobody planned for is that request's `UnexpectedFailure`, never an abort of the run.
+
+        It is `dispatch` over the whole list: an interrupt drains what is in flight (paid) and sends nothing else."""
         outcomes: list[Outcome | None] = [None] * len(requests)
-        first: dict[str, int] = {}
-        for i, r in enumerate(requests):
-            first.setdefault(r.role, i)
-        probe_failed: dict[str, Exception] = {}
-        for role, i in first.items():  # the probe is the first real request of a role; it runs alone, first
-            if role in self.settings.roles:
-                try:
-                    needs = self._needs_probe(role)
-                except Exception as exc:  # a stored probe record that cannot be used, or a bug
-                    err = exc if isinstance(exc, VlmError) else self._unexpected(exc, None)
-                    outcomes[i] = Outcome(requests[i].request_id, None, err, attempts_sent=0)
-                    probe_failed[role] = err
-                    continue
-                if needs:
-                    probe_out = self._guard(requests[i], probe=True)
-                    outcomes[i] = probe_out
-                    if probe_out.error is not None:
-                        probe_failed[role] = probe_out.error
-        pending = [i for i in range(len(requests)) if outcomes[i] is None]
-        for i in list(pending):
-            if requests[i].role in probe_failed:
-                outcomes[i] = Outcome(requests[i].request_id, None, probe_failed[requests[i].role], 0)
-                pending.remove(i)
-        if pending:
-            workers = sum(b.max_concurrency for b in self.settings.backends.values())
-            pool = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="vlm-client")
-            try:
-                futures = [(i, pool.submit(self._guard, requests[i], probe=False)) for i in pending]
-                for i, future in futures:
-                    outcomes[i] = future.result()
-            except BaseException:  # an interrupt: what is still queued is never sent
-                pool.shutdown(wait=True, cancel_futures=True)
-                raise
-            pool.shutdown(wait=True)
+        with self.dispatch(requests, buffer=max(1, len(requests))) as d:
+            for pos, out in d:
+                outcomes[pos] = out
         return [o for o in outcomes if o is not None]
+
+    @contextmanager
+    def dispatch(self, requests: Iterable[VlmRequest], *, buffer: int) -> Iterator[Dispatch]:
+        """A sliding window over `requests` (T-RESOPT-VLM, decision 296): see `Dispatch`. On leaving the block, by
+        any path, nothing more is sent and every request in flight is waited for (`Dispatch.drain`; a caller that
+        must keep those outcomes calls `drain` itself first)."""
+        d = Dispatch(self, requests, buffer)
+        with self._using():
+            try:
+                yield d
+            finally:
+                d.drain()
 
     # ---- one request, errors caught ----------------------------------------------------------------------------
     def _guard(self, request: VlmRequest, *, probe: bool) -> Outcome:
@@ -522,14 +566,29 @@ class VlmClient:
             return None
         if request.image is None:
             raise VlmConfigError(f"role {role.name!r} sends an image; the request carries none")
-        prepared = prepare_image(
-            request.image,
-            max_side=self.settings.image_max_side,
-            resample=self.settings.image_resample,
-            max_image_pixels=self.settings.max_image_pixels,
-            fmt=role.image.format,
-            jpeg_quality=role.image.jpeg_quality,
-            accepted=frozenset(self.settings.backends[role.backend].accepted_image_formats),
+        data, image = request.image, role.image
+        accepted = tuple(sorted(self.settings.backends[role.backend].accepted_image_formats))
+        s = self.settings
+        # the memo key holds every argument below, so a hit is what this call would build (T-RESOPT-VLM)
+        prepared = self.memo.get(
+            data,
+            (
+                s.image_max_side,
+                s.image_resample,
+                s.max_image_pixels,
+                image.format,
+                image.jpeg_quality,
+                accepted,
+            ),
+            lambda: prepare_image(
+                data,
+                max_side=s.image_max_side,
+                resample=s.image_resample,
+                max_image_pixels=s.max_image_pixels,
+                fmt=image.format,
+                jpeg_quality=image.jpeg_quality,
+                accepted=frozenset(accepted),
+            ),
         )
         if adapter.media_types is not None and prepared.mime not in adapter.media_types:
             raise ImageError(f"{prepared.mime} is not an image type the {adapter.provider} API accepts")
@@ -593,16 +652,19 @@ class VlmClient:
             index, base = self._next_base(backend)
             url = adapter.endpoint(backend, base)
             kind = "probe" if probe else ("retry" if attempts else "request")
+            # T-RESOPT-VLM: the ledger counts the attempt BEFORE the send slot is taken, so its storage I/O never holds
+            # a slot (a block lease draws with no I/O at all; `admission.block_calls`). The breaker is read right before
+            # the count (PM 2026-11-17): a request that reached this point after a provider or budget trip, e.g. one
+            # that waited for a pool worker behind the tripping request, is neither counted nor sent.
+            self._raise_if_stopped(backend.name)
+            budget_used = self._draw(backend, request.request_id, kind)
+            attempts += 1
             with self._slots[backend.name]:
-                # checked again here: a request that waited for a slot while another one tripped the breaker must
-                # not send (the check above ran before the wait)
-                self._raise_if_stopped(backend.name)
-                admission = self._ledger.admit(backend, request.request_id, kind)
-                attempts += 1
                 payload = json.dumps(built.body, ensure_ascii=False, allow_nan=False).encode("utf-8")
-                # Admission takes time (storage I/O) and a request in another slot may have tripped the breaker in
-                # the meantime. After a provider trip the attempt is counted (no refunds, decision 121) but not sent: it
-                # comes back unsent with the breaker's error (N-4). After a budget trip it is sent (R-C).
+                # Admission takes time (storage I/O), and a request may wait for the slot: a request in another slot
+                # may have tripped the breaker in the meantime. After a provider trip the attempt is counted (no
+                # refunds, decision 121) but not sent: it comes back unsent with the breaker's error (N-4). After a
+                # budget trip it is sent (R-C).
                 self._raise_if_stopped(backend.name, admitted=True)
                 tally.sent += 1  # counted by the ledger above; from here the attempt leaves the client
                 try:
@@ -680,7 +742,7 @@ class VlmClient:
             built,
             resp,
             image,
-            admission.count,
+            budget_used,
             attempts,
             index,
             latency_ms,
@@ -943,3 +1005,181 @@ def error_text(doc: Any, resp: HttpResponse) -> str:
         if isinstance(err, str):
             return err
     return resp.body.decode("utf-8", errors="replace")
+
+
+_PROBE_RUNNING, _PROBE_DONE = "running", "done"
+
+
+class Dispatch:
+    """A sliding window over a lazy iterable of requests (T-RESOPT-VLM, decision 296).
+
+    Iterating yields `(position, Outcome)` in completion order, position = the request's index in the iterable. Each
+    backend runs its requests on the client's long-lived pool of `max_concurrency` workers: the moment one finishes,
+    the next buffered request of that backend starts (no wave, no barrier; one backend's full slots never hold up
+    another's). At most `buffer` requests are pulled ahead of those in flight (a profile bound, `vlm.stage.
+    prefetch_requests` for S7). The first request of a role that needs a probe runs alone for that role (the role's
+    other requests wait in the buffer, the other roles go on); a failed probe ends its role's requests unsent with
+    the probe's error, as `run` always did.
+
+    `stop()` pulls nothing more and drops the buffered requests (never admitted, never sent: `dropped` lists their
+    positions); `drain()` also waits for every request in flight and returns the outcomes not yet yielded, so a
+    caller can store every paid answer on any exit path. `peak` (per backend) and `idle_waits` (waits with a free slot
+    while the iterable still had requests and no probe gated them) are the in-flight log of decision 296."""
+
+    def __init__(self, client: VlmClient, requests: Iterable[VlmRequest], buffer: int) -> None:
+        if isinstance(buffer, bool) or not isinstance(buffer, int) or buffer < 1:
+            raise VlmConfigError(f"the dispatch buffer must be an integer >= 1, got {buffer!r}")
+        self._c = client
+        self._src = iter(requests)
+        self._buffer = buffer
+        self._next_pos = 0
+        self._exhausted = False
+        self._stopped = False
+        self._pending: dict[str, deque[tuple[int, VlmRequest, bool]]] = {
+            name: deque() for name in client.settings.backends
+        }
+        self._buffered = 0
+        self._ready: deque[tuple[int, Outcome]] = deque()
+        self._inflight: dict[Future[Outcome], tuple[int, str, str, bool]] = {}
+        self._count = dict.fromkeys(client.settings.backends, 0)
+        self._probe: dict[str, str] = {}
+        self._probe_error: dict[str, Exception] = {}
+        self.peak = dict.fromkeys(client.settings.backends, 0)
+        self._seen: set[str] = set()  # the backends this iterable has sent work to so far
+        self.idle_waits = 0
+        self.dropped: list[int] = []
+
+    @property
+    def buffered(self) -> int:
+        """Requests pulled from the iterable and not started yet (a caller's read-ahead shares the buffer bound)."""
+        return self._buffered
+
+    @property
+    def in_flight(self) -> int:
+        """Requests started and not finished yet."""
+        return len(self._inflight)
+
+    def __iter__(self) -> Dispatch:
+        return self
+
+    def __next__(self) -> tuple[int, Outcome]:
+        while True:
+            if self._ready:
+                return self._ready.popleft()
+            self._fill()
+            if self._ready:
+                return self._ready.popleft()
+            if not self._inflight:
+                if self._exhausted or self._stopped:
+                    raise StopIteration
+                continue
+            if self._idle():
+                self.idle_waits += 1
+            done, _ = wait(list(self._inflight), return_when=FIRST_COMPLETED)
+            for future in done:
+                self._finish(future)
+
+    def stop(self) -> None:
+        self._stopped = True
+        for q in self._pending.values():
+            self.dropped.extend(pos for pos, _, _ in q)
+            q.clear()
+        self._buffered = 0
+
+    def drain(self) -> list[tuple[int, Outcome]]:
+        self.stop()
+        if self._inflight:
+            wait(list(self._inflight))
+            for future in list(self._inflight):
+                self._finish(future)
+        out = list(self._ready)
+        self._ready.clear()
+        return out
+
+    # ---- internals ----------------------------------------------------------------------------------------------
+    def _fill(self) -> None:
+        self._submit()
+        while not self._stopped and not self._exhausted and self._buffered < self._buffer:
+            try:
+                request = next(self._src)
+            except StopIteration:
+                self._exhausted = True
+                break
+            pos, self._next_pos = self._next_pos, self._next_pos + 1
+            self._take(pos, request)
+            self._submit()
+
+    def _take(self, pos: int, request: VlmRequest) -> None:
+        c = self._c
+        role = c.settings.roles.get(request.role)
+        if role is None:  # `_guard` names the error; nothing is sent
+            self._ready.append((pos, c._guard(request, probe=False)))
+            return
+        failed = self._probe_error.get(role.name)
+        if failed is not None:
+            self._ready.append((pos, Outcome(request.request_id, None, failed, 0)))
+            return
+        probe = False
+        if role.name not in self._probe:
+            try:
+                probe = c._needs_probe(role.name)
+            except Exception as exc:  # a stored probe record that cannot be used, or a bug
+                err = exc if isinstance(exc, VlmError) else c._unexpected(exc, None)
+                self._probe_error[role.name] = err
+                self._ready.append((pos, Outcome(request.request_id, None, err, attempts_sent=0)))
+                return
+            self._probe[role.name] = _PROBE_RUNNING if probe else _PROBE_DONE
+        self._seen.add(role.backend)
+        q = self._pending[role.backend]
+        if probe:
+            q.appendleft((pos, request, True))
+        else:
+            q.append((pos, request, False))
+        self._buffered += 1
+
+    def _submit(self) -> None:
+        for name, q in self._pending.items():
+            width = self._c.settings.backends[name].max_concurrency
+            while self._count[name] < width and q:
+                k = next(
+                    (
+                        k
+                        for k, (_, r, probe) in enumerate(q)
+                        if probe or self._probe.get(r.role) == _PROBE_DONE
+                    ),
+                    None,
+                )
+                if k is None:  # every buffered request of this backend waits for its role's probe
+                    break
+                pos, request, probe = q[k]
+                del q[k]
+                self._buffered -= 1
+                future = self._c._pool(name).submit(self._c._guard, request, probe=probe)
+                self._inflight[future] = (pos, name, request.role, probe)
+                self._count[name] += 1
+                self.peak[name] = max(self.peak[name], self._count[name])
+
+    def _idle(self) -> bool:
+        if self._stopped or self._exhausted or _PROBE_RUNNING in self._probe.values():
+            return False
+        settings = self._c.settings.backends
+        return any(self._count[n] < settings[n].max_concurrency for n in self._seen)
+
+    def _finish(self, future: Future[Outcome]) -> None:
+        pos, name, role, probe = self._inflight.pop(future)
+        self._count[name] -= 1
+        out = future.result()  # `_guard` turns every Exception into the request's outcome
+        # the request's own outcome comes first: a failed probe is yielded before the unsent outcomes it causes, so a
+        # caller that stops on it (S7) can tell what was sent from what never was
+        self._ready.append((pos, out))
+        if probe:
+            if out.error is None:
+                self._probe[role] = _PROBE_DONE
+            else:
+                self._probe[role] = "failed"
+                self._probe_error[role] = out.error
+                for q in self._pending.values():
+                    for item in [it for it in q if it[1].role == role]:
+                        q.remove(item)
+                        self._buffered -= 1
+                        self._ready.append((item[0], Outcome(item[1].request_id, None, out.error, 0)))

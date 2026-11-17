@@ -468,8 +468,8 @@ vlm:
       timeout_s: design_required
       # retry_429_without_retry_after: retry a rate-limit answer that has no Retry-After; max_retry_after_s: the longest Retry-After waited for, a longer one gives up without a send; jitter: fraction 0..1 added to each wait (T-012a)
       retries: {max: design_required, backoff_s: design_required, retry_429_without_retry_after: true, max_retry_after_s: design_required, jitter: design_required, backoff_shape: linear}
-      # admission: the ledger's own retry when contenders refuse each other (contention, not a provider error); pause_s is the upper bound of a random pause (full jitter) times the try number. EXAMPLE values, not measured: 4 tries and 0.05 s, about the time of one ledger write, list and delete (T-012b)
-      admission: {max_tries: 4, pause_s: 0.05}
+      # admission: the ledger's own retry when contenders refuse each other (contention, not a provider error); pause_s is the upper bound of a random pause (full jitter) times the try number. EXAMPLE values, not measured: 4 tries and 0.05 s, about the time of one ledger write, list and delete (T-012b). block_calls (T-RESOPT-VLM): ledger units reserved per admission, drawn locally before the send slot; 1 = one ledger object per attempt (the original protocol), k > 1 = one weighted object per k attempts, so the listing grows with calls / k; a killed client leaves up to k - 1 reserved units counted. Every process sharing the ledger must run a version that counts weighted objects. EXAMPLE value 16, not measured
+      admission: {max_tries: 4, pause_s: 0.05, block_calls: 16}
       thinking_off_wire: null            # null for the llama_server and vllm dialects (the switch is reasoning.template_kwargs_key); the openai_generic dialect needs the request-body fragment that turns thinking off for the model, e.g. {reasoning_effort: none}
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
@@ -490,7 +490,7 @@ vlm:
       # false: an Anthropic spend-cap 429 has no Retry-After and keeps failing (N127), so it is not retried
       retries: {max: design_required, backoff_s: design_required, retry_429_without_retry_after: false, max_retry_after_s: design_required, jitter: design_required, backoff_shape: linear}
       # admission: as for main (example values, not measured)
-      admission: {max_tries: 4, pause_s: 0.05}
+      admission: {max_tries: 4, pause_s: 0.05, block_calls: 16}
       # the request-body fragment merged when reasoning.mode is off; it depends on the model (N127: Haiku 5.5 takes {thinking: {type: disabled}}, Sonnet 5.5 {thinking: {type: between_tools}}, others cannot turn thinking off); the repository never names the value for a model
       thinking_off_wire: deploy_required
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
@@ -511,7 +511,7 @@ vlm:
       timeout_s: design_required
       retries: {max: design_required, backoff_s: design_required, retry_429_without_retry_after: true, max_retry_after_s: design_required, jitter: design_required, backoff_shape: linear}
       # admission: as for main (example values, not measured)
-      admission: {max_tries: 4, pause_s: 0.05}
+      admission: {max_tries: 4, pause_s: 0.05, block_calls: 16}
       # the request-body fragment merged when reasoning.mode is off; the field that turns thinking off depends on the model (N128 does not document it per model), e.g. {generationConfig: {thinkingConfig: {thinkingBudget: 0}}}
       thinking_off_wire: deploy_required
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
@@ -521,6 +521,7 @@ vlm:
       unsupported_param_policy: warn
   image_max_side: null                   # decision 89: null sends the original image untouched; N sends it unchanged when its longest side is at most N, else a copy downscaled to longest side N, aspect kept, never upscaled; every provider and request form; null or a positive integer; part of the S7 config hash
   image_resample: design_required        # PM proposal pending review: resampling filter of the downscaled copy (a profile value, never a source constant)
+  image_memo_bytes: 268435456            # T-RESOPT-VLM: bound (bytes of prepared images) of the client's memo, so a cluster's several calls on one image decode and encode it once; 0 = off; EXAMPLE value (256 MiB), not measured
   max_calls_per_cluster: fit_from_pilot
   keyword_verification: {form: fit_from_gt, p_min: fit_from_gt}   # partial band only, inside the call budget; form: subset_call | per_keyword_calls, chosen by experiment (S7)
   budget_calls: {main: fit_from_pilot, cloud_claude: ask_user, cloud_gemini: ask_user}
@@ -531,9 +532,14 @@ vlm:
   # CALIBRATION COLLECTION only (decision 260): both fractions 0 = off, the production value; `chunk_set` (T-VLMFITID, required):
   # null writes the chunks as `vlm/N` (every existing data root), a name (1-64 letters, digits, `_`, `-`, not only digits) writes
   # them as `vlm/<name>/N`, so the runs of several sources share one data root and one answer store; S8 reads the same set, and
-  # `fit.vlm_runs[].chunk_set` names the set of each run the fit reads. It decides where a view sits, not what it holds
+  # `fit.vlm_runs[].chunk_set` names the set of each run the fit reads. It decides where a view sits, not what it holds.
+  # T-RESOPT-VLM (EXAMPLE values, not measured): `prefetch_requests` requests are read and buffered ahead of those in flight
+  # (one sliding window over every chunk, no wave or chunk barrier); `commit_answers` final answers make one answer shard (a hard
+  # kill loses at most that many minus one besides the calls in flight; every other exit commits all answers first)
   stage:
     chunk_requests: 64
+    prefetch_requests: 64
+    commit_answers: 16
     chunk_set: null
     calibration_artifact: vlm_calibration.json
     calibration_kinds: {own: design_required, candidate: design_required, keyword: design_required}

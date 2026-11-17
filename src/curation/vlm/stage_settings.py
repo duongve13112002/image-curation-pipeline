@@ -69,6 +69,8 @@ class StageSettings:
     vlm: VlmSettings
     chunk_requests: int
     chunk_set: str | None  # T-VLMFITID: None = the `vlm/N` layout, a name = `vlm/<name>/N` (`chunk_sets.py`)
+    prefetch_requests: int  # T-RESOPT-VLM: requests read and buffered ahead of those in flight
+    commit_answers: int  # T-RESOPT-VLM: final answers per answer shard
     calibration_artifact: str
     max_calls_per_cluster: int
     keyword_form: str
@@ -104,6 +106,8 @@ class StageSettings:
             vlm=vlm,
             chunk_requests=_int(config, "vlm.stage.chunk_requests", 1),
             chunk_set=chunk_set_of(config),
+            prefetch_requests=_int(config, "vlm.stage.prefetch_requests", 1),
+            commit_answers=_int(config, "vlm.stage.commit_answers", 1),
             calibration_artifact=_plain_name(config, "vlm.stage.calibration_artifact"),
             max_calls_per_cluster=_int(config, "vlm.max_calls_per_cluster", 1),
             keyword_form=form,

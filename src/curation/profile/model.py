@@ -180,7 +180,14 @@ def _backend() -> Obj:
         # provider error: it is separate from `retries` so that a fast local server with `retries.max: 0` or
         # `backoff_s: 0` cannot turn contention handling off. Example values, not measured (PM decision pending user
         # review).
-        admission=obj(max_tries=integer(min=1), pause_s=number(min=0, min_open=True)),
+        # T-RESOPT-VLM: `block_calls` ledger units reserved per admission (1 = one object per attempt, the original
+        # protocol; k > 1 = one weighted object per k attempts, unused units returned when the client is done). The
+        # maximum is protocol-bound: the 18-digit weight field of a ledger object name (`vlm.settings.MAX_BLOCK_CALLS`).
+        admission=obj(
+            max_tries=integer(min=1),
+            pause_s=number(min=0, min_open=True),
+            block_calls=integer(min=1, max=10**18 - 1),
+        ),
         # T-012a fix rounds 1 and 2: the request-body fragment merged when reasoning.mode is off (Anthropic
         # `{thinking: {...}}`, Gemini `{generationConfig: {thinkingConfig: {...}}}`, an openai_generic top-level field).
         # Its value depends on the model (N127, N128, N129), so it is a profile value; null for the dialects whose
@@ -981,6 +988,7 @@ def build_profile_spec() -> Obj:
             backends=MapOf(value=_backend(), min_items=1),
             image_max_side=integer(min=1, nullable=True),  # decision 89: null or a positive integer
             image_resample=text(DES),
+            image_memo_bytes=integer(min=0),  # T-RESOPT-VLM: bound of the prepared-image memo; 0 = off
             max_calls_per_cluster=integer(FP, min=1),
             keyword_verification=obj(
                 form=enum("subset_call", "per_keyword_calls", sentinels=(FG,)),
@@ -997,8 +1005,12 @@ def build_profile_spec() -> Obj:
             # are the extra keyword requests of a calibration collection (both fractions 0 = off, the production setting)
             # T-VLMFITID: `chunk_set` names the shard ids the chunks of one run are written under (`vlm/<name>/N`), so several
             # runs share one data root; null keeps the unnamed `vlm/N` layout. The key is required in every profile
+            # T-RESOPT-VLM: `prefetch_requests` requests read and buffered ahead of the ones in flight (memory bound),
+            # `commit_answers` final answers per answer shard (what a hard kill can lose besides the calls in flight)
             stage=obj(
                 chunk_requests=integer(min=1),
+                prefetch_requests=integer(min=1),
+                commit_answers=integer(min=1),
                 chunk_set=Str(pattern=CHUNK_SET_PATTERN, nullable=True),
                 calibration_artifact=Str(kind="filename"),
                 calibration_kinds=obj(
