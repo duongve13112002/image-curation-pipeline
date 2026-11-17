@@ -1,4 +1,4 @@
-# T-RESOPT-GPU: prepared-input ownership and accounting
+# N188: prepared-input ownership and accounting (T-RESOPT-GPU)
 
 Class: source-verified (installed implementations) and documented (installed numpy API).
 

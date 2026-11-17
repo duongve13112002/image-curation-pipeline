@@ -113,6 +113,59 @@ def test_group_counts_preserve_bytes_and_decode_prepare_once(
         assert not any(t.name.startswith("gpu-pass-") for t in threading.enumerate())
 
 
+def _expected_cuts(groups: Any, count: int) -> dict[str, list[int]]:
+    """Per model, the batch sizes one group's streaming path hands the host: chunks of the group's largest batch size
+    over the readable rows, each cut again at the model's own batch size (derived here, not read from the code)."""
+    cuts: dict[str, list[int]] = {}
+    for group in groups:
+        chunk = max(m.batch_size for m in group)
+        for model in group:
+            sizes: list[int] = []
+            for start in range(0, count, chunk):
+                rows = min(chunk, count - start)
+                sizes += [min(model.batch_size, rows - i) for i in range(0, rows, model.batch_size)]
+            cuts[model.model_id] = sizes
+    return cuts
+
+
+def _host_cuts(
+    arm: Path, count: int, budget: float, monkeypatch: Any, streaming: bool
+) -> dict[str, list[int]]:
+    arm.mkdir()
+    store, _, _ = build_decoded(arm, count)
+    settings = _settings(arm, budget)
+    groups = pack_groups(settings.models(), budget)
+    host = _host(arm, settings)
+    job = plan_jobs(store, settings)[0]
+    try:
+        with monkeypatch.context() as patch:
+            if streaming:  # reference arm: every group keeps the per-group Prefetcher (the pre-change path)
+                patch.setattr(ShardProcessor, "_shared_inputs", lambda *args: None)
+            ShardProcessor(store, settings, stage_hash_of(settings), host, groups, "cpu").run(job)
+    finally:
+        host.close()
+    cuts: dict[str, list[int]] = {}
+    for event in read_events(arm / "events"):
+        if event.startswith("run "):
+            _, model_id, _, rows = event.split()
+            cuts.setdefault(model_id, []).append(int(rows.removeprefix("n=")))
+    assert cuts == _expected_cuts(groups, count)
+    return cuts
+
+
+@pytest.mark.parametrize("count", [3, 4])
+@pytest.mark.parametrize("budget", [3, 2])
+def test_shared_path_keeps_the_group_batch_cuts(
+    root: Path, monkeypatch: Any, budget: int, count: int
+) -> None:
+    shared = _host_cuts(root / "shared", count, budget, monkeypatch, streaming=False)
+    streamed = _host_cuts(root / "streamed", count, budget, monkeypatch, streaming=True)
+    assert shared == streamed
+    assert any(
+        len(sizes) > 1 and sizes[-1] < sizes[0] for sizes in shared.values()
+    )  # an uneven tail is covered
+
+
 def test_one_group_never_uses_the_shared_buffer(root: Path, monkeypatch: Any) -> None:
     store, _, _ = build_decoded(root, 4)
     settings = dataclasses.replace(_settings(root, 8), prepared_buffer_mb=1)
@@ -249,6 +302,66 @@ def test_geometry_estimate_covers_prepared_payload(mode: str, width: int, height
     assert prepared_buffer_bytes([], [model], 2) == 0
     assert prepared_buffer_bytes([("bad", b"damaged")], [model], 2) == 0
     assert needed < MIB
+
+
+def test_prepared_buffer_bytes_exact_value() -> None:
+    """Hand-derived sizes: every term (rows x per-model maximum, threads x workspace) moves the total."""
+    from curation.gpu_pass.settings import InputSpec, ModelSpec
+
+    def model(model_id: str, spec: InputSpec) -> ModelSpec:
+        return ModelSpec(model_id, "test", "test", None, "test", "v1", (), "fp32", 1, 1, spec, None, None)
+
+    def png(width: int, height: int) -> bytes:
+        data = io.BytesIO()
+        Image.new("RGB", (width, height)).save(data, "PNG")
+        return data.getvalue()
+
+    multiple_of = InputSpec(
+        "multiple_of",
+        None,
+        "BILINEAR",
+        None,
+        None,
+        multiple_of=4,
+        limit_side_len=16,
+        limit_type="min",
+        max_side_limit=32,
+    )
+    specs = {
+        "squash": InputSpec("squash", 12, "BILINEAR", None, None),
+        "short": InputSpec("short_side", 8, "BILINEAR", None, None),
+        "none": InputSpec("none", None, "BILINEAR", None, None),
+        "mult": multiple_of,
+    }
+    sources = {"a": (30, 20), "b": (10, 40), "c": (24, 24)}
+    # prepared (width, height) per model and image, worked out by hand from the resize rules
+    prepared = {
+        "squash": {"a": (12, 12), "b": (12, 12), "c": (12, 12)},
+        "short": {"a": (12, 8), "b": (8, 32), "c": (8, 8)},
+        "none": {"a": (30, 20), "b": (10, 40), "c": (24, 24)},
+        "mult": {"a": (32, 20), "b": (8, 32), "c": (24, 24)},  # a: 30/4 = 7.5 rounds to 8 (ties to even)
+    }
+    for name, spec in specs.items():  # the hand table agrees with the real preparation
+        for key, (w, h) in sources.items():
+            pw, ph = prepared[name][key]
+            assert prepare(Image.new("RGB", (w, h)), spec).shape == (3, ph, pw)
+    float_bytes = 4
+    largest = {n: max(3 * w * h * float_bytes for w, h in dims.values()) for n, dims in prepared.items()}
+    assert largest == {"squash": 1728, "short": 3072, "none": 7200, "mult": 7680}
+    models = [model(name, spec) for name, spec in specs.items()]
+    items = [(key, png(*size)) for key, size in sources.items()]
+    per_row = sum(largest.values())
+    assert per_row == 19680
+    # workspace: two source-sized float arrays plus four prepared-sized ones, worst image and model (mult on "a")
+    workspace = 2 * (3 * 30 * 20 * float_bytes) + 4 * 7680
+    assert workspace == 45120
+    assert prepared_buffer_bytes(items, models, 2) == 3 * per_row + 2 * workspace == 149280
+    assert prepared_buffer_bytes(items, models, 1) == 3 * per_row + workspace
+    assert (
+        prepared_buffer_bytes(items, models, 9) == 3 * per_row + 3 * workspace
+    )  # threads cap at the row count
+    # a damaged row adds no geometry but is still a row of the retained term
+    assert prepared_buffer_bytes([*items, ("bad", b"damaged")], models, 2) == 4 * per_row + 2 * workspace
 
 
 @pytest.mark.parametrize("fail", [False, True])
