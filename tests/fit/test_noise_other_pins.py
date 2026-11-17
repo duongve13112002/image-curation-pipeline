@@ -34,6 +34,8 @@ def test_default_other_fit_report_matches_prechange_bytes(project):
         overlay="overlay",
         bulk="bulk",
     )
+    # re-pinned by T-FFBUDGET (decision 298): the header names both false-flag budgets and the doubt rate, the health and
+    # band `target` say `false_flag_budget`, the band reason names its key; every table and curve is byte-equal
     assert {p.name: report_hash(p) for p in written} == {
         "curve_concepts.health.parquet": "50fa0a4533f27edcb8339a15cc507051e1c8549a2b8014fbd980667953472f53",
         "curve_dedup.near_dup.parquet": "62e1ddc546efbb8ef83cc44921bc5585ebc1fcf0296765b8164d2eee0671cde9",
@@ -41,8 +43,8 @@ def test_default_other_fit_report_matches_prechange_bytes(project):
         "curve_technical.file_bytes.parquet": "369cf662e62a63fe8997dcfcd0f2eddf12b2e392ea77566610fc217976a57a8d",
         "curve_technical.min_side.parquet": "e1b8888944b9a2b8a076fec6b7e20c3fa699f39bbf4450a65a9b7e5a17f2226a",
         "dedup_unlabelled_pairs.parquet": "46ec8844093c388ffeb8b1c00c3ab223f510f957f29017175b2a2b5d3e7dbdfe",
-        "fit_evidence.md": "e1f907f325f16f4b1fb5868e4b71ec62eeacccb9ca95395e47f5598521269294",
-        "fit_result.json": "be39ece9c9035d1bbd4b4813f06d9aa3759e42874fae724eb4eefeb089ae6eb3",
+        "fit_evidence.md": "8a6bc000967218524a871c1d6daf37ccf9e6a78da830d0699ccf699a764a397a",
+        "fit_result.json": "e89b149bc0017c6adfea9df007c4d03ee4a1bb0ff7d50bba6af30655902771db",
     }
 
 
@@ -69,6 +71,7 @@ def test_soft_and_vlm_fit_report_match_prechange_bytes(project):
     # byte-identical.
     # re-pinned by T-VLMKINDS: the soft curves are unchanged; the VLM part is now per request kind (new candidate curves and the
     # `vlm_kind_balance` table, a calibration key with its request kind); T-VLMMAPTIE re-pinned the three files below that moved
+    # re-pinned by T-FFBUDGET: only the `fit_evidence.md` header line (the budgets it names); every other file is byte-equal
     assert {p.name: report_hash(p) for p in written} == {
         "curve_soft.blur.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
         "curve_soft.compression.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
@@ -78,7 +81,7 @@ def test_soft_and_vlm_fit_report_match_prechange_bytes(project):
         "curve_vlm.candidate_present.parquet": "234a3fc4c1ef12fe4914cf5da99766013a7478970058f66c4da874376bdba974",
         "curve_vlm.keyword.parquet": "bae0a9b5d709c5de9fd6fd72ecf9a4c9913cf0603dcc702321ac07741843f5b3",
         "curve_vlm.present.parquet": "ebb6f48cb2f4458d775fe53da84e01ecdcb026862616eb49423ccbfd9bfeb190",
-        "fit_evidence.md": "5c3f6d9381170e53b44b7cde4e953939d0b86bb1ca09782406d535b45717d368",
+        "fit_evidence.md": "bb6d546e64614ec4cf60c8f150a046d4a4acaeb8a81a00689f045cdc82a68cee",
         "fit_result.json": "659582e09e76a4b643e523ca60a457c2267332100b8c9b5de10ba971e6d68981",
         "reliability_vlm_test.parquet": "743e63af42d58db050aa51b67fd68d59126fa4892ada987142a1c2e0987e46c3",
         "vlm_calibration_keys.parquet": "94822f0b2359b1b9c7dbaa260cdce5f2a55ab2f839b9794fb9281117a2f4374f",

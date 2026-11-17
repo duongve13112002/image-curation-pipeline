@@ -249,14 +249,14 @@ def _near_world() -> list[FolderItem]:
     return out
 
 
-def test_fit_health_respects_review_budget_fraction() -> None:
+def test_fit_health_respects_its_own_false_flag_budget() -> None:
     items = _near_world()
-    loose = {"decision.recall_target": 0.7, "decision.review_budget_fraction": 0.2}
+    loose = {"decision.recall_target": 0.7, "fit.false_flag_budget.folder_health": 0.2}
     at_top = fit_health(
         items, fit_settings(**loose), DATA
     )  # the budget admits 1.0: the top candidate, refused
     assert at_top.status == UNCONFIRMED and at_top.reason.startswith(EDGE_VALUE)
-    tight = fit_settings(**{**loose, "decision.review_budget_fraction": 0.05})  # non-default override
+    tight = fit_settings(**{**loose, "fit.false_flag_budget.folder_health": 0.05})  # non-default override
     r = fit_health(items, tight, DATA)
     assert r.status == FITTED and 0 <= r.values[KEY_MIN] < 1
     dev_clean = next(x for x in r.metrics if x.name == "clean_folders_healthy" and x.split == "dev")
@@ -266,11 +266,20 @@ def test_fit_health_respects_review_budget_fraction() -> None:
     assert got == brute_best_flagged(dev, 0.7, 0.05) == 4  # the two near folders stay unflagged
 
 
+def test_the_doubt_rate_and_the_band_budget_do_not_move_the_health_fit() -> None:
+    # decision 298: only `fit.false_flag_budget.folder_health` binds this fit; the same tight case as above
+    items, base = _near_world(), {"decision.recall_target": 0.7, "fit.false_flag_budget.folder_health": 0.05}
+    want = fit_health(items, fit_settings(**base), DATA)
+    for other in ({"decision.review_budget_fraction": 1.0}, {"fit.false_flag_budget.possible_dup_band": 1.0}):
+        got = fit_health(items, fit_settings(**{**base, **other}), DATA)
+        assert (got.status, got.values, got.curve) == (want.status, want.values, want.curve)
+
+
 def test_no_setting_within_the_review_budget_is_unconfirmed_with_the_curve() -> None:
     items = [
         i for i in _near_world() if not i.folder.startswith("m")
     ]  # the only mixed folders look like clean strays
-    zero = fit_settings(**{"decision.recall_target": 0.7, "decision.review_budget_fraction": 0.0})
+    zero = fit_settings(**{"decision.recall_target": 0.7, "fit.false_flag_budget.folder_health": 0.0})
     r = fit_health(items, zero, DATA)
     assert r.status == UNCONFIRMED and not r.values and r.reason.startswith(REVIEW_BUDGET) and r.curve
     assert fit_health(items, fit_settings(**{"decision.recall_target": 0.7}), DATA).reason.startswith(
@@ -348,7 +357,7 @@ def _worlds(draw: st.DrawFn) -> list[FolderItem]:
 def test_for_any_ranks_the_chosen_setting_never_exceeds_the_review_budget(
     items: list[FolderItem], budget: float, recall: float
 ) -> None:
-    s = fit_settings(**{"decision.review_budget_fraction": budget, "decision.recall_target": recall})
+    s = fit_settings(**{"fit.false_flag_budget.folder_health": budget, "decision.recall_target": recall})
     r = fit_health(items, s, DATA)
     for row in r.curve:
         assert row["within_review_budget"] == (row["dev_clean_false_flag_share"] <= budget + 1e-9)
@@ -369,16 +378,18 @@ def test_the_test_split_confirms_the_review_budget_too() -> None:
     )  # two images ranked last: share 0.8 inside any fraction below 0.95
     test_clean = [item("test", f"c{i}", False, stray2 if i < 3 else CLEAN) for i in range(10)]
     items = folders("dev", 10, 4, strays=1) + test_clean + [i for i in folders("test", 0, 4)]
-    probe = {"decision.recall_target": 0.5, "decision.review_budget_fraction": 0.05}
+    probe = {"decision.recall_target": 0.5, "fit.false_flag_budget.folder_health": 0.05}
     r = fit_health(items, fit_settings(**probe), DATA)
     assert (
         r.status == UNCONFIRMED and not r.values
     )  # dev is within the budget, test sends 3 of 10 clean folders
-    assert "does not confirm" in r.reason and "0.3 against decision.review_budget_fraction 0.05" in r.reason
+    assert (
+        "does not confirm" in r.reason and "0.3 against fit.false_flag_budget.folder_health 0.05" in r.reason
+    )
     test = next(x for x in r.metrics if x.name == "clean_folders_healthy" and x.split == "test")
     assert (test.n - test.k) / test.n == pytest.approx(0.3)
     # the same data under a budget that admits 0.3 is confirmed: the budget is what refuses it
-    loose = {"decision.recall_target": 0.5, "decision.review_budget_fraction": 0.3}
+    loose = {"decision.recall_target": 0.5, "fit.false_flag_budget.folder_health": 0.3}
     assert fit_health(items, fit_settings(**loose), DATA).status == FITTED
 
 

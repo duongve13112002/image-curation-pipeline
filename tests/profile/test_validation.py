@@ -266,6 +266,8 @@ OVERRIDES = [
     case("ground_truth.scenarios.wrong_folder.instances", 5, "5"),
     case("ground_truth.split.strategy", "per_folder", "per_folder"),
     case("fit.dup_merge_precision_min", 0.95, "0.95"),
+    case("fit.false_flag_budget.possible_dup_band", 0.0, "0"),  # T-FFBUDGET (decision 298)
+    case("fit.false_flag_budget.folder_health", 1.0, "1"),
     case("fit.min_folders_per_class", 4, "4"),
     case("fit.confirm", "ci_lower", "ci_lower"),
     case("fit.report_root", "runs/other", "other root"),
@@ -622,6 +624,11 @@ REFUSALS = [
     case("ground_truth.scenarios.invented", {"enabled": True}, "unknown scenario"),
     case("ground_truth.split.dev_fraction", 1, "one"),
     case("fit.dup_merge_precision_min", 0, "zero"),
+    case("fit.false_flag_budget.possible_dup_band", 1.1, "above one"),  # T-FFBUDGET (decision 298)
+    case("fit.false_flag_budget.possible_dup_band", "fit_from_gt", "sentinel not listed"),
+    case("fit.false_flag_budget.folder_health", -0.1, "negative"),
+    case("fit.false_flag_budget.folder_health", True, "boolean"),
+    case("fit.false_flag_budget.folder_health", "0.05", "quoted text"),
     case("fit.min_folders_per_class", 0, "zero"),
     case("fit.confirm", "always", "unknown rule"),
     case("fit.report_root", "../outside", "dotdot"),

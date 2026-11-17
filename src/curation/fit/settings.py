@@ -108,7 +108,11 @@ class CutSettings:
 @dataclass(frozen=True)
 class FitSettings:
     recall_target: float
+    # decision 291's doubt rate (S8, S9): read only for the evidence header text, never by a fit and not in `view()`
     review_budget_fraction: float
+    # decision 298: each fit's own budget (`fit.false_flag_budget.*`), never the doubt rate above
+    band_false_flag_budget: float
+    health_false_flag_budget: float
     interval_method: str
     confidence: float
     min_items_per_class: int
@@ -139,6 +143,12 @@ class FitSettings:
         filters = _block(values, "", "filters")
         dedup = _block(values, "", "dedup")
         near_start = _block(_block(dedup, "dedup", "near_dup"), "dedup.near_dup", "start")
+        false_flag = _block(fit, "fit", "false_flag_budget")
+
+        def budget(key: str) -> float:
+            return _number(
+                false_flag, "fit.false_flag_budget", key, lambda v: 0 <= v <= 1, "a number in [0, 1]"
+            )
 
         def cut(name: str, lo: float) -> CutSettings:
             block = _block(filters, "filters", name)
@@ -157,6 +167,8 @@ class FitSettings:
             review_budget_fraction=_number(
                 decision, "decision", "review_budget_fraction", lambda v: 0 <= v <= 1, "a number in [0, 1]"
             ),
+            band_false_flag_budget=budget("possible_dup_band"),
+            health_false_flag_budget=budget("folder_health"),
             interval_method=_text_in(intervals, "ground_truth.intervals", "method", METHODS),
             confidence=_number(
                 intervals, "ground_truth.intervals", "confidence", lambda v: 0 < v < 1, "a number in (0, 1)"
@@ -195,7 +207,10 @@ class FitSettings:
         """Every value that changes a fit result (hashed into the stage hash of each fit shard)."""
         return {
             "recall_target": self.recall_target,
-            "review_budget_fraction": self.review_budget_fraction,
+            "false_flag_budget": {
+                "possible_dup_band": self.band_false_flag_budget,
+                "folder_health": self.health_false_flag_budget,
+            },
             "interval": [self.interval_method, self.confidence],
             "min_items_per_class": self.min_items_per_class,
             "min_folders_per_class": self.min_folders_per_class,

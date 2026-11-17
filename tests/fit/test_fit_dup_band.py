@@ -132,7 +132,7 @@ def test_the_scan_agrees_with_a_brute_force_over_every_candidate_band() -> None:
             )
             tp = int(((near_mask | flagged) & dev.pos).sum())
             review = len(_contents(dev, flagged))
-            if review / 300 <= s.review_budget_fraction and tp / 30 >= s.recall_target:
+            if review / 300 <= s.band_false_flag_budget and tp / 30 >= s.recall_target:
                 key = (-tp, review, h_b, -c_b)
                 best = key if best is None or key < best else best
     assert best == (-28, 16, 11, -0.70)
@@ -158,8 +158,13 @@ def test_the_review_budget_boundary_is_inclusive_and_comes_from_the_profile() ->
     assert fit_band(data(contents=80), s, NEAR_FIT, INFO).status == FITTED  # 16 / 80 = 0.2 exactly
     over = fit_band(data(contents=79), s, NEAR_FIT, INFO)
     assert over.status == NOT_RUN and "best coverage within the budget: 24/30" in over.reason
-    roomy = fit_settings(**{"decision.review_budget_fraction": 0.21})
+    roomy = fit_settings(**{"fit.false_flag_budget.possible_dup_band": 0.21})  # non-default override
     assert fit_band(data(contents=79), roomy, NEAR_FIT, INFO).status == FITTED
+    # decision 298: the doubt rate is not this fit's budget, so moving it alone changes nothing
+    doubt = fit_settings(**{"decision.review_budget_fraction": 0.9})
+    assert fit_band(data(contents=79), doubt, NEAR_FIT, INFO).status == NOT_RUN
+    health_only = fit_settings(**{"fit.false_flag_budget.folder_health": 0.9})
+    assert fit_band(data(contents=79), health_only, NEAR_FIT, INFO).status == NOT_RUN
 
 
 def test_the_recall_target_comes_from_the_profile_and_unreachable_pairs_are_named() -> None:

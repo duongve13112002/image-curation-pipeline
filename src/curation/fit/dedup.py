@@ -13,8 +13,9 @@ content no key row names, is excluded and counted.
   rule S5 applies (decision 191): a `possible` edge (one near signal passes) is flagged when the failing signal is also
   close, its hash distance within the band's hamming bound AND its cosine at least the band's cosine bound, over every
   stored pair of the split. The near edges plus the flagged `possible` edges cover at least `decision.recall_target` of
-  the true pairs on dev while the contents of the flagged edges stay within `decision.review_budget_fraction` of the
-  dev contents; among those, the most true pairs covered, then fewest contents to review, then the tightest.
+  the true pairs on dev while the contents of the flagged edges stay within `fit.false_flag_budget.possible_dup_band`
+  of the dev contents (decision 298: its own budget, not the doubt rate `decision.review_budget_fraction`); among
+  those, the most true pairs covered, then fewest contents to review, then the tightest.
 - `dedup.crop_copies.band` (T-CROP, decision 213; only when the audit carries the semantic cosine, i.e. the option was on
   when S4 searched): a pair that fails `near_dup` merges when its SSCD cosine AND its main-model embedding cosine reach the
   band. Among cuts drawn from the observed true pairs (SSCD cut at most the near cut), the one that adds the most true
@@ -328,7 +329,7 @@ def _scan_band(
     bound costs one pass."""
     h_n, c_n = near
     h0, c0 = start
-    budget = settings.review_budget_fraction
+    budget = settings.band_false_flag_budget
     near_mask, possible = _edges(x, near)
     base_tp = int(np.count_nonzero(near_mask & x.pos))
     best: tuple[int, int, int, float] | None = None
@@ -364,7 +365,7 @@ def _scan_band(
 def fit_band(data: DupData, settings: FitSettings, near: FitResult, info: Mapping[str, Any]) -> FitResult:
     target = {
         "recall_target": settings.recall_target,
-        "review_budget_fraction": settings.review_budget_fraction,
+        "false_flag_budget": settings.band_false_flag_budget,
         "confirm": settings.confirm,
     }
     base = {**_base(data, settings), "target": target, "data": info}
@@ -386,8 +387,9 @@ def fit_band(data: DupData, settings: FitSettings, near: FitResult, info: Mappin
         no_edge = int(np.count_nonzero(~(d_near | d_possible) & dev.pos))
         return not_run(
             BAND,
-            f"no bounds inside the envelope cover {settings.recall_target} of the {p_dev} true dev pairs within the "
-            f"review budget {settings.review_budget_fraction} of {data.contents.get(DEV, 0)} dev contents "
+            f"no bounds inside the envelope cover {settings.recall_target} of the {p_dev} true dev pairs within "
+            f"fit.false_flag_budget.possible_dup_band {settings.band_false_flag_budget} of "
+            f"{data.contents.get(DEV, 0)} dev contents "
             f"(best coverage within the budget: {under_budget}/{p_dev}; {scanned} candidates; {no_edge} true dev pairs "
             "pass neither near signal, so they are no edge and no band can flag them)",
             notes=(BAND_NOTE,),
@@ -410,7 +412,7 @@ def fit_band(data: DupData, settings: FitSettings, near: FitResult, info: Mappin
     )
     confirmed = (
         meets(t_tp, p_test, settings.recall_target, settings.confirm, method, conf)
-        and t_share <= settings.review_budget_fraction + EPS
+        and t_share <= settings.band_false_flag_budget + EPS
     )
     detail = (
         f"phash_hamming_max {h_b}, sscd_cosine_min {c_b:.9g} (near: {h_n}, {c_n:.9g}; S5 flags a possible edge inside "
@@ -433,7 +435,8 @@ def fit_band(data: DupData, settings: FitSettings, near: FitResult, info: Mappin
             BAND,
             UNCONFIRMED,
             f"the test split does not confirm the dev bounds (rule {settings.confirm}, recall target "
-            f"{settings.recall_target}, review share {t_share:.4g} against {settings.review_budget_fraction}); {detail}",
+            f"{settings.recall_target}, review share {t_share:.4g} against fit.false_flag_budget.possible_dup_band "
+            f"{settings.band_false_flag_budget}); {detail}",
             **shared,
         )
     return FitResult(
