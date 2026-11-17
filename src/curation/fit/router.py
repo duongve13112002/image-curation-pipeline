@@ -49,6 +49,7 @@ from .calibration import (
     reliability,
 )
 from .cv_settings import REPLICATED_ONCE, CvSettings
+from .errors import FitError
 from .owned import release_to_owner
 from .pairs import (
     CONCEPT_HEAD,
@@ -61,6 +62,7 @@ from .pairs import (
     KIND_KEYWORD_OWN_WRONG_FOLDER,
     KIND_OWN,
     KIND_OWN_WRONG_FOLDER,
+    REFERENCE_HEAD,
     PairRow,
 )
 from .replicas import collapse
@@ -76,6 +78,26 @@ NAMES = (
     "router.candidate",
     "router.keyword_present",
     "router.candidate_strong",  # T-CANDKEYS: appended, so every index above is unchanged
+)
+# T-REFFALLBACK (decision 292): the reference branch's results, artifact format and cut keys (`router.reference.*`)
+REFERENCE_NAMES = (
+    "router.reference.calibrator",
+    "router.reference.present",
+    "router.reference.absent",
+    "router.reference.candidate",
+)
+# protocol-bound: `router/calibrator.py` REFERENCE_SCHEMA_ID
+REFERENCE_SCHEMA_ID = "router_reference_calibrator.v0"
+REFERENCE_CUT_KEYS = ("present_p_min", "absent_p_max", "absent_proto_cos_max", "candidate_p_min")
+REFERENCE_NOTE = (
+    "reference branch (decision 292): head and cuts fitted only on the pairs whose concept has references; every other pair "
+    "keeps router.calibrator and its cuts, fitted as without references. S8 still applies the one router.candidate_strong_p_min "
+    "and router.absent_p_max to every pair (known limit until T-REFFALLBACK-2)"
+)
+# the folds scope, external fits and `combine` with router.reference are not built yet (PM answer 2 of T-REFFALLBACK)
+REFERENCE_PHASE2 = (
+    "router.reference (decision 292) is fitted in the split scope only: {what} with the reference branch is T-REFFALLBACK-2; "
+    "remove router.reference or use fit.cv.confirm_scope `test_split`"
 )
 CANDIDATE_STRONG_NOTE = (
     "candidate_strong_p_min (T-CANDKEYS, decision 242): cut on the candidate pairs only (mostly absent: see the counts), the "
@@ -321,12 +343,16 @@ def fit_router(
     if cv is not None and cv.replicated_rows == REPLICATED_ONCE:
         pairs, replicated = collapse(pairs)
     if cv is not None and cv.by_folds:
+        if s.reference_features is not None:
+            raise FitError(REFERENCE_PHASE2.format(what="fit.cv.confirm_scope `folds`"))
         from .cv import fit_router_folds  # imported here: cv.py builds on this module's helpers
 
         results = fit_router_folds(s, pairs, info, cv)
     else:
-        results = _fit_router_split(s, pairs, info)
+        results = _fit_router_split(s, [r for r in pairs if r.head != REFERENCE_HEAD], info)
     results = keep_bands_ordered(s, results)
+    if s.reference_features is not None:
+        results = [*results, *_fit_reference(s, [r for r in pairs if r.head == REFERENCE_HEAD], info)]
     # decisions 253 and 256: `combine` alone adopts candidate_strong_p_min; the gold cut stays in the record as evidence
     results = release_to_owner(results)
     if replicated is None:
@@ -392,8 +418,8 @@ def _fit_router_split(
             "embedding_model_id": str(info["embedding_model_id"]),
             "fit_id": "",
             "evidence_report": "",
-            # only when on, so an artifact fitted with the toggle off keeps its bytes (and hash)
-            **({"reference_ann": True} if s.reference_ann else {}),
+            # decision 292: never `reference_ann` here; the no-reference head is fitted on the rows of a run without
+            # references, so its bytes (and hash) are that run's; the reference artifact carries the toggle
         },
         "heads": {"concept": _head_doc(c_fit), "keyword": _head_doc(k_fit)},
     }
@@ -434,6 +460,100 @@ def _fit_router_split(
         _candidate(s, concept, p),
         _keyword(s, keyword, k_fit),
         _candidate_strong(s, concept, p),
+    ]
+
+
+def _as_reference(r: FitResult, name: str) -> FitResult:
+    """A cut result of the shared cut code renamed to the reference branch: its name and its `router.<key>` values."""
+    values = {
+        f"router.reference.{k.removeprefix('router.')}"
+        if k.removeprefix("router.") in REFERENCE_CUT_KEYS
+        else k: v
+        for k, v in r.values.items()
+    }
+    return replace(r, name=name, values=values)
+
+
+def _fit_reference(s: CalSettings, rows: Sequence[PairRow], info: Mapping[str, Any]) -> list[FitResult]:
+    """Decision 292 (T-REFFALLBACK): the reference head and its cuts (present, absent, candidate), fitted on `rows`, the
+    pairs whose concept has references only (`REFERENCE_HEAD`), with the same head and cut code as the no-reference branch.
+    The cuts are bounded by this branch alone: the held no-reference cuts bound the other branch (`keep_bands_ordered`)."""
+    assert s.reference_features is not None and s.reference_artifact is not None
+    assert s.precision_target is not None, "the router fit reads router.precision_target"
+    # the absent cap reads the held present cut; the held keys are the no-reference branch's, so this view drops them
+    rs = replace(
+        s,
+        held_present_p_min=None,
+        held_present_problem=None,
+        held_absent_p_max=None,
+        held_absent_problem=None,
+    )
+    fit, why, counts = _fit_head(CONCEPT_HEAD, s.reference_features, rows, rs)
+    target = {
+        "ece_max": s.ece_max,
+        "confirm": s.confirm,
+        "reliability_bins": s.reliability_bins,
+        "bootstrap_resamples": s.bootstrap_resamples,
+        "min_items_per_class": s.min_items_per_class,
+    }
+    tables = {} if fit is None else {"reliability_router_reference_test": tuple(fit.rel.rows)}
+    notes = (NO_FAMILY_COMPARISON, CONSTRUCTION_NOTE, REFERENCE_NOTE)
+    if fit is not None and not fit.ok:
+        why = (
+            f"test-split ECE {fit.rel.ece:.4f} (interval [{fit.rel.lower:.4f}, {fit.rel.upper:.4f}]) fails "
+            f"fit.calibration.ece_max {s.ece_max} by the `{s.confirm}` rule"
+        )
+    if fit is None or why:
+        reason = f"reference head (pairs whose concept has references): {why}"
+        return [
+            not_run(REFERENCE_NAMES[0], reason, target=target, counts=counts, notes=notes, tables=tables),
+            *(not_run(n, "the reference calibrator was not fitted: " + reason) for n in REFERENCE_NAMES[1:]),
+        ]
+    doc = {
+        "schema": REFERENCE_SCHEMA_ID,
+        "kind": LOGISTIC,
+        "identity": {
+            "embedding_model_id": str(info["embedding_model_id"]),
+            "fit_id": "",
+            "evidence_report": "",
+            "reference_ann": bool(s.reference_ann),
+        },
+        "heads": {"concept": _head_doc(fit)},
+    }
+    calibrator = FitResult(
+        REFERENCE_NAMES[0],
+        "fitted",
+        "ridge logistic regression fitted on dev pairs whose concept has references; calibration on test within the ECE bound",
+        values={"router.reference.artifact": s.reference_artifact},
+        target=target,
+        counts=counts,
+        notes=(
+            *notes,
+            f"test ECE {fit.rel.ece:.4f} [{fit.rel.lower:.4f}, {fit.rel.upper:.4f}]; bound {s.ece_max} is a design value",
+        ),
+        tables=tables,
+        artifacts={s.reference_artifact: doc},
+    )
+    p = fit.predict(rows)
+    both = [(float(v), r) for r, v in zip(rows, p, strict=True)]
+    dev: list[Point] = [(v, r.label) for v, r in both if r.split == DEV]
+    test: list[Point] = [(v, r.label) for v, r in both if r.split == TEST]
+    # under the shared key first: `absent_cuts` caps the absent cut below this run's `router.present_p_min` value
+    present = precision_cut(
+        NAMES[1],
+        "router.present_p_min",
+        dev,
+        test,
+        s.precision_target,
+        rs,
+        what="router_reference_present",
+        notes=(CONSTRUCTION_NOTE, REFERENCE_NOTE),
+    )
+    return [
+        calibrator,
+        _as_reference(present, REFERENCE_NAMES[1]),
+        _as_reference(_absent(rs, rows, p, present), REFERENCE_NAMES[2]),
+        _as_reference(_candidate(rs, rows, p), REFERENCE_NAMES[3]),
     ]
 
 

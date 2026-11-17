@@ -61,8 +61,13 @@ def test_every_value_the_settings_read_changes_the_hashed_view(dotted: str) -> N
     current: Any = cal_values()
     for part in dotted.split("."):
         current = current[part]
-    changed = cal_settings(**{dotted: _other(dotted, current)})
-    assert changed.view() != cal_settings().view(), f"{dotted} is read but not hashed"
+    # decision 292: the ANN toggle is read only with `router.reference` (true without it is refused), so both sides
+    # hold a labelled test block for that key
+    block: dict[str, Any] = {}
+    if dotted == "router.candidates.reference_ann":
+        block = {"router.reference": {"features": ["z", "ref_max_z"], "artifact": "router_ref.json"}}
+    changed = cal_settings(**{dotted: _other(dotted, current)}, **block)
+    assert changed.view() != cal_settings(**block).view(), f"{dotted} is read but not hashed"
 
 
 def test_the_view_holds_every_field_and_nothing_else() -> None:
@@ -70,7 +75,14 @@ def test_the_view_holds_every_field_and_nothing_else() -> None:
     # T-LABELFIX: the two user-verdict fields enter the view (as `user_verdicts`) only when a table is named, so a profile
     # without verdicts keeps its stage hashes (test_labelfix_verdicts pins both cases)
     # T-REFINFO B5: `reference_ann` enters only when true (a profile with it off keeps its fit stage hashes)
-    optional = {"user_verdicts_file", "keyword_compare", "reference_ann"}
+    # T-REFFALLBACK: the two `router.reference` fields enter (as `reference`) only with the block, for the same reason
+    optional = {
+        "user_verdicts_file",
+        "keyword_compare",
+        "reference_ann",
+        "reference_features",
+        "reference_artifact",
+    }
     assert set(s.view()) == {f.name for f in dataclasses.fields(CalSettings)} - optional
     assert {"router_artifact", "vlm_artifact"} <= set(s.view())
     for f in dataclasses.fields(CalSettings):  # a view that skipped one field would leave its change unhashed

@@ -28,7 +28,7 @@ from curation.storage.keys import shard_id_for
 
 from .artifact import canonical
 from .bands import GENERAL_ONLY, PARTIAL, UNCERTAIN, Evidence, assign_band, present_by_score, priority
-from .calibrator import Calibrator, load_calibrator
+from .calibrator import Calibrator, ReferenceCalibrator, load_calibrator, load_reference_calibrator
 from .errors import RouterInputError
 from .inputs import RouterInputs, check_health, digest_parts, free_shard_id, route_shard_id
 from .settings import FOLDER, RouterSettings
@@ -99,7 +99,8 @@ class RouterSummary:
         return dict(out)
 
 
-def stage_hash(s: RouterSettings, cal: Calibrator | None) -> str:
+def stage_hash(s: RouterSettings, cal: Calibrator | None, refcal: ReferenceCalibrator | None = None) -> str:
+    ref = s.reference
     body = {
         "stage": STAGE,
         "code_version": CODE_VERSION,
@@ -120,8 +121,29 @@ def stage_hash(s: RouterSettings, cal: Calibrator | None) -> str:
             "sources": [(x.id, x.mode) for x in s.sources],
             # T-REFINFO B5: only when on, so a profile with the toggle off hashes exactly as before
             **({"reference_ann": True} if s.reference_ann else {}),
+            # T-REFFALLBACK (decision 292): only when the reference branch is on, so a run without it hashes as before
+            **(
+                {}
+                if ref is None
+                else {
+                    "reference": {
+                        "features": ref.features,
+                        "artifact": ref.artifact,
+                        "present_p_min": ref.present_p_min,
+                        "absent_p_max": ref.absent_p_max,
+                        "absent_proto_cos_max": ref.absent_proto_cos_max,
+                        "candidate_p_min": ref.candidate_p_min,
+                    }
+                }
+            ),
         },
-        "calibrator": None if cal is None else {"sha256": cal.sha256, "model_id": cal.model_id},
+        "calibrator": None
+        if cal is None
+        else {
+            "sha256": cal.sha256,
+            "model_id": cal.model_id,
+            **({} if refcal is None else {"reference_sha256": refcal.sha256}),
+        },
         "libraries": library_versions("numpy", "pyarrow"),
     }
     import hashlib
@@ -174,9 +196,12 @@ def run_router(
     # decision 307: a folder-mode source without a concept (all its images in its root) is routed like a free-style one
     folder_sources = [sid for sid, ctx in ctxs.items() if ctx.n_concepts > 0]
     cal: Calibrator | None = None
+    refcal: ReferenceCalibrator | None = None
     if folder_sources:
         cal = load_calibrator(store, settings, model_id=inputs.model_id())
-    shash = stage_hash(settings, cal)
+        if settings.reference is not None:
+            refcal = load_reference_calibrator(store, settings, model_id=inputs.model_id())
+    shash = stage_hash(settings, cal, refcal)
     base_digest = inputs.digest()
     reps = inputs.representatives()
     reps_by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -220,7 +245,15 @@ def run_router(
         else:
             assert cal is not None
             rows = route_shard(
-                settings, cal, inputs, ctxs, related, reps_by_source.get(sid, []), sid, s3_shard
+                settings,
+                cal,
+                inputs,
+                ctxs,
+                related,
+                reps_by_source.get(sid, []),
+                sid,
+                s3_shard,
+                refcal=refcal,
             )
         counts: dict[str, int] = defaultdict(int)
         for r in rows:
@@ -361,8 +394,8 @@ def _nan(v: float | None) -> float:
 class RefValues:
     """The reference evidence of one (image, concept) pair from S3 `reference_scores` (T-REFINFO B5). `present` is
     False when the concept has no selected reference other than the image's own content (`ref_centroid` null): then
-    every z is null too. A null z reaches the calibrator as NaN and takes the head's fitted fill; `has_references`
-    carries `present` as 1/0, so the fill is never read as a measured value."""
+    every z is null too. Decision 292: `present` chooses the branch (the reference head and cuts, or the no-reference
+    ones); a z still null on a present pair (no scale) takes the reference head's fitted fill."""
 
     present: bool
     centroid_z: float | None
@@ -393,7 +426,6 @@ def _feature_row(
         "ref_centroid_z": _nan(ref.centroid_z),
         "ref_max_z": _nan(ref.max_z),
         "ref_topm_z": _nan(ref.topm_z),
-        "has_references": 1.0 if ref.present else 0.0,
     }
     return [values[name] for name in names]
 
@@ -410,6 +442,10 @@ class ConceptPairs:
     own: tuple[list[float], float | None] | None
     candidates: list[tuple[int, list[float], float]]
     ann_only: frozenset[int] = frozenset()  # the candidates only the reference ANN found
+    # decision 292: the pairs whose concept has references while `ref_features` is given: their features are the
+    # reference head's (`ref_features`), every other pair's are `features`, exactly as without references
+    own_ref: bool = False
+    ref_candidates: frozenset[int] = frozenset()
 
 
 def _ref_index(ref_row: Mapping[str, Any] | None) -> dict[int, int]:
@@ -439,54 +475,72 @@ def concept_pairs(
     n: int,
     top_k: int,
     reference_ann: bool,
+    ref_features: tuple[str, ...] | None = None,
 ) -> ConceptPairs:
     """The one code path of S6 (`_own_features`) and the fit rows (`fit/pairs.py::router_pairs`): `row` is the image's
     `concept_scores` row, `ref_row` its `reference_scores` row (None: the source has no references, or S6 does not read
     them), `own` the ordinal of its folder's concept (None: no concept). An ANN-only candidate takes its exact text
-    rank and z from `reference_scores`; its margin is null (it has no top-K neighbour), filled by the head's fill."""
+    rank and z from `reference_scores`; its margin is null (it has no top-K neighbour), filled by the head's fill.
+    `ref_features` (decision 292, None: references off): a pair whose concept has references gets these features and
+    is marked in `own_ref` / `ref_candidates`; every other pair keeps `features`, so its row is that of a run without
+    references."""
     index = _ref_index(ref_row)
+
+    def feats_of(ref: RefValues, **kw: Any) -> tuple[list[float], bool]:
+        on = ref_features is not None and ref.present
+        return _feature_row(ref_features if on and ref_features else features, ref=ref, **kw), on
+
     own_pair: tuple[list[float], float | None] | None = None
+    own_ref = False
     if own is not None and own in row["own_concept_ids"]:
         i = row["own_concept_ids"].index(own)
         proto = row["proto_cos_own"][i]
-        own_pair = (
-            _feature_row(
-                features,
-                rank=row["own_rank"][i],
-                n=n,
-                z=row["own_z"][i],
-                margin=row["own_margin"][i],
-                proto=proto,
-                own=True,
-                ref=_ref_values(ref_row, index, own),
-            ),
-            None if proto is None else float(proto),
+        own_feats, own_ref = feats_of(
+            _ref_values(ref_row, index, own),
+            rank=row["own_rank"][i],
+            n=n,
+            z=row["own_z"][i],
+            margin=row["own_margin"][i],
+            proto=proto,
+            own=True,
         )
+        own_pair = (own_feats, None if proto is None else float(proto))
     cands: list[tuple[int, list[float], float]] = []
     ann_only: set[int] = set()
+    ref_cands: set[int] = set()
     ids, sc, zz = row["topk_concept_ids"][:top_k], row["topk_scores"], row["topk_z"]
     for j, cid in enumerate(ids):
         if cid == own:
             continue
         nxt = sc[j + 1] if j + 1 < len(sc) and j + 1 < len(ids) else None
         margin = None if nxt is None else float(sc[j]) - float(nxt)
-        ref = _ref_values(ref_row, index, int(cid))
-        feats = _feature_row(
-            features, rank=j + 1, n=n, z=zz[j], margin=margin, proto=None, own=False, ref=ref
+        feats, on = feats_of(
+            _ref_values(ref_row, index, int(cid)),
+            rank=j + 1,
+            n=n,
+            z=zz[j],
+            margin=margin,
+            proto=None,
+            own=False,
         )
         cands.append((int(cid), feats, float(sc[j])))
+        if on:
+            ref_cands.add(int(cid))
     if reference_ann and ref_row is not None:
         taken = {int(c) for c in ids} | ({own} if own is not None else set())
         for i, (cid, bits) in enumerate(zip(ref_row["concept_ids"], ref_row["found_by"], strict=True)):
             o = int(cid)
             if not bits & FOUND_ANN or o in taken:
                 continue
-            ref = _ref_values(ref_row, index, o)
             rank, z = ref_row["text_rank"][i], ref_row["text_z"][i]
-            feats = _feature_row(features, rank=rank, n=n, z=z, margin=None, proto=None, own=False, ref=ref)
+            feats, on = feats_of(
+                _ref_values(ref_row, index, o), rank=rank, n=n, z=z, margin=None, proto=None, own=False
+            )
             cands.append((o, feats, float(ref_row["text_score"][i])))
             ann_only.add(o)
-    return ConceptPairs(own_pair, cands, frozenset(ann_only))
+            if on:
+                ref_cands.add(o)
+    return ConceptPairs(own_pair, cands, frozenset(ann_only), own_ref, frozenset(ref_cands))
 
 
 @dataclass(slots=True)
@@ -498,6 +552,8 @@ class _Pending:
     n_keywords: int | None = None
     own_feat: list[float] | None = None
     ann_only: frozenset[int] = frozenset()
+    own_ref: bool = False  # decision 292: the own pair takes the reference head and cuts
+    ref_candidates: frozenset[int] = frozenset()
     cand_feats: list[tuple[int, list[float], float]] = field(
         default_factory=list
     )  # (ordinal, features, score)
@@ -515,7 +571,13 @@ def route_shard(
     reps: list[dict[str, Any]],
     source_id: str,
     s3_shard: str,
+    *,
+    refcal: ReferenceCalibrator | None = None,
 ) -> list[RoutingRow]:
+    if (refcal is None) != (s.reference is None):
+        raise RouterInputError(
+            "router.reference and the reference calibrator must come together (decision 292)"
+        )
     ctx = ctxs[source_id]
     held = set(inputs.shard_files(source_id, s3_shard)["relative_path"].to_pylist())
     claimed = [r for r in reps if r["relative_path"] in held]
@@ -545,16 +607,23 @@ def route_shard(
                 f"reference_scores of shard {s3_shard} has no row for content {cid}, which concept_scores holds: rerun S3"
             )
         _own_features(s, ctx, p, row, ref_row)
-    own_rows = [p for p in pend if p.own_feat is not None]
-    if own_rows:
-        probs = cal.concept.predict(np.asarray([p.own_feat for p in own_rows], dtype=np.float64))
-        for p, v in zip(own_rows, probs, strict=True):
-            p.p_own = float(v)
-    flat = [(p, o, f) for p in pend for o, f, _ in p.cand_feats]
-    if flat:
-        probs = cal.concept.predict(np.asarray([f for _, _, f in flat], dtype=np.float64))
-        for (p, o, _), v in zip(flat, probs, strict=True):
-            p.cand_p[o] = float(v)
+    # decision 292: each head predicts only its own branch's pairs (the no-reference ones as without references)
+    for head, on in ((cal.concept, False), (None if refcal is None else refcal.concept, True)):
+        if head is None:
+            continue
+        own_rows = [p for p in pend if p.own_feat is not None and p.own_ref == on]
+        if own_rows:
+            probs = head.predict(np.asarray([p.own_feat for p in own_rows], dtype=np.float64))
+            for p, v in zip(own_rows, probs, strict=True):
+                p.p_own = float(v)
+        flat = [(p, o, f) for p in pend for o, f, _ in p.cand_feats if (o in p.ref_candidates) == on]
+        if flat:
+            probs = head.predict(np.asarray([f for _, _, f in flat], dtype=np.float64))
+            for (p, o, _), v in zip(flat, probs, strict=True):
+                p.cand_p[o] = float(v)
+    if refcal is not None:
+        for p in pend:  # the candidate order of `concept_pairs`, whichever head scored each
+            p.cand_p = {o: p.cand_p[o] for o, _, _ in p.cand_feats}
     # bands
     rows: list[RoutingRow] = []
     partial: list[tuple[_Pending, RoutingRow]] = []
@@ -568,7 +637,7 @@ def route_shard(
             n_kw = None
         else:
             n_kw = p.n_keywords
-            band = assign_band(s, Evidence(n_kw, p.p_own, p.proto_cos))
+            band = assign_band(s.branch(p.own_ref), Evidence(n_kw, p.p_own, p.proto_cos))
             folder_review = not ctx.healthy.get(p.ordinal, True)
         row = RoutingRow(
             cluster_id=rep["cluster_id"],
@@ -576,7 +645,7 @@ def route_shard(
             source_id=rep["source_id"],
             relative_path=rep["relative_path"],
             band=band,
-            priority=priority(s, p.p_own),
+            priority=priority(s.branch(p.own_ref), p.p_own),
             concept_ordinal=p.ordinal,
             n_keywords=n_kw,
             p_present=p.p_own,
@@ -622,12 +691,21 @@ def _own_features(
     if row is None:
         return
     pairs = concept_pairs(
-        s.features, row, ref_row, p.ordinal, n=ctx.n_concepts, top_k=s.top_k, reference_ann=s.reference_ann
+        s.features,
+        row,
+        ref_row,
+        p.ordinal,
+        n=ctx.n_concepts,
+        top_k=s.top_k,
+        reference_ann=s.reference_ann,
+        ref_features=None if s.reference is None else s.reference.features,
     )
     if pairs.own is not None:
         p.own_feat, p.proto_cos = pairs.own
     p.cand_feats.extend(pairs.candidates)
     p.ann_only = pairs.ann_only
+    p.own_ref = pairs.own_ref
+    p.ref_candidates = pairs.ref_candidates
 
 
 def _candidates(
@@ -645,7 +723,7 @@ def _candidates(
 
     found: dict[tuple[str, int], dict[str, Any]] = {}
     for ordinal, pv in p.cand_p.items():
-        if pv >= s.candidate_p_min and not dropped(ordinal):
+        if pv >= s.branch(ordinal in p.ref_candidates).candidate_p_min and not dropped(ordinal):
             found[(source_id, ordinal)] = {
                 "source_id": source_id,
                 "concept_ordinal": ordinal,

@@ -60,6 +60,9 @@ KIND_OWN, KIND_CANDIDATE, KIND_KEYWORD = (
     "keyword",
 )  # protocol-bound: `vlm_calls.request_kind`
 CONCEPT_HEAD, KEYWORD_HEAD = "concept", "keyword"  # protocol-bound: the heads of router_calibrator.v0
+# protocol-bound (T-REFFALLBACK, decision 292): the rows of the reference head (`router_reference_calibrator.v0`), the
+# pairs whose concept has references, in `router.reference.features` order
+REFERENCE_HEAD = "reference_concept"
 KIND_KEYWORD_OWN_AGENT, KIND_KEYWORD_OWN_GOLD, KIND_KEYWORD_CROSS = (
     "keyword_own_agent",
     "keyword_own_gold",
@@ -278,12 +281,15 @@ def router_pairs(
     reference_rows: Iterable[Row] | None = None,
     reference_ann: bool = False,
     reference_contents: Collection[str] = frozenset(),
+    reference_features: Sequence[str] | None = None,
 ) -> tuple[list[PairRow], dict[str, int]]:
     """The own pair and the top-K candidate pairs of every labelled image, and its keyword pairs, with the features S6 would
     hand its calibrator (the same `feature_row`, the same index rules as `router/run.py` `_own_features`). `verdicts` are the
     agent keyword labels of T-022d (module docstring); `None` builds the keyword rows from gold and construction alone. `user`
     (T-LABELFIX) holds the user's sight verdicts of this scenario: they come first, over gold, construction and agent labels
-    (a present verdict gives a present row, an absent one a gold-absent row, `unsure` leaves the row out; all counted)."""
+    (a present verdict gives a present row, an absent one a gold-absent row, `unsure` leaves the row out; all counted).
+    `reference_features` (decision 292): a concept pair whose concept has references becomes a `REFERENCE_HEAD` row with
+    these features (the caller keeps only those rows from such a call; the no-reference rows come from a call without)."""
     by_ordinal = {int(c["concept_ordinal"]): c for c in concepts}
     ordinal_of = {c["folder"]: int(c["concept_ordinal"]) for c in concepts}
     n_concepts = len(by_ordinal)
@@ -304,6 +310,7 @@ def router_pairs(
         ordinal: int,
         feats: list[float],
         proto: float | None,
+        head: str = CONCEPT_HEAD,
     ) -> None:
         words = by_ordinal[ordinal]["keywords"]
         label = label_concept(words, item)
@@ -358,7 +365,7 @@ def router_pairs(
                 scenario_id,
                 content,
                 item.split,
-                CONCEPT_HEAD,
+                head,
                 role,
                 ordinal,
                 None,
@@ -399,15 +406,24 @@ def router_pairs(
         own = ordinal_of.get(item.folder)
         # the one code path of S6 (`router/run.py::concept_pairs`): own pair, text top-K and reference ANN candidates
         pairs = concept_pairs(
-            tuple(features), row, ref_row, own, n=n_concepts, top_k=top_k, reference_ann=reference_ann
+            tuple(features),
+            row,
+            ref_row,
+            own,
+            n=n_concepts,
+            top_k=top_k,
+            reference_ann=reference_ann,
+            ref_features=None if reference_features is None else tuple(reference_features),
         )
         if pairs.own is not None:
             assert own is not None
-            add(content, item, KIND_OWN, own, pairs.own[0], pairs.own[1])
+            head = REFERENCE_HEAD if pairs.own_ref else CONCEPT_HEAD
+            add(content, item, KIND_OWN, own, pairs.own[0], pairs.own[1], head)
         elif own is None:
             counts["folder_without_concept"] += 1
         for cid, feats, _score in pairs.candidates:
-            add(content, item, KIND_CANDIDATE, cid, feats, None)
+            head = REFERENCE_HEAD if cid in pairs.ref_candidates else CONCEPT_HEAD
+            add(content, item, KIND_CANDIDATE, cid, feats, None, head)
     seen_kw: set[tuple[str, int, int]] = set()
     for r in keyword_rows:
         content, ordinal, k = r["content_id"], int(r["concept_ordinal"]), int(r["keyword_index"])

@@ -200,10 +200,18 @@ OVERRIDES = [
     case("router.calibrator.artifact", "other_calibrator.json", "other file"),
     case("router.calibrator.keyword_features", ["z"], "one feature"),
     case("router.candidates.reference_ann", True, "reference ANN candidates (T-REFINFO B5)"),
+    # decision 292 (T-REFFALLBACK) replaces B5's indicator list: the reference features sit in their own block
     case(
-        "router.calibrator.features",
-        ["z", "ref_max_z", "has_references"],
-        "reference features with the indicator (T-REFINFO B5)",
+        "router.reference",
+        {
+            "features": ["z", "ref_max_z"],
+            "artifact": "router_reference_calibrator.json",
+            "present_p_min": 0.95,
+            "absent_p_max": 0.05,
+            "absent_proto_cos_max": 0.1,
+            "candidate_p_min": 0.3,
+        },
+        "reference branch block (decision 292)",
     ),
     case("ground_truth.scenarios.wrong_folder.reference_images", 2, "2 reference images (T-REFINFO B5)"),
     case("vlm.stage.chunk_requests", 7, "7"),
@@ -521,6 +529,9 @@ REFUSALS = [
     case("router.calibrator.artifact", "", "empty artifact"),
     case("router.calibrator.keyword_features", [], "no keyword feature"),
     case("router.candidates.reference_ann", "yes", "text reference_ann"),
+    # T-REFFALLBACK (decision 292): the retired indicator and an incomplete reference block
+    case("router.calibrator.features", ["z", "has_references"], "retired has_references"),
+    case("router.reference", {"features": ["z", "ref_max_z"]}, "reference block without its other keys"),
     case("router.candidates.reference_ann", None, "null reference_ann"),
     case("router.calibrator.features", ["z", "ref_mean_z"], "unknown reference feature"),
     case("ground_truth.scenarios.wrong_folder.reference_images", 0, "0 reference images"),
@@ -715,6 +726,15 @@ def test_a_non_default_value_is_accepted_and_reaches_the_config(
     config = load_data(root, ready)
     got = get_path(thaw(config.values), path)
     assert (got.name if isinstance(got, Sentinel) else got) == value
+
+
+def test_the_retired_indicator_is_refused_with_the_decision_292_reason(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """T-REFFALLBACK: a B5 profile that lists `has_references` is told why, not only that the name is unknown."""
+    _apply(ready, "router.calibrator.features", ["z", "has_references"])
+    text = text_of(problems_of(root, ready))
+    assert "'has_references' is retired" in text and "decision 292" in text
 
 
 @pytest.mark.parametrize(("path", "value"), REFUSALS)

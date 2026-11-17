@@ -17,7 +17,13 @@ from curation.ground_truth.keywords import Compare
 from curation.ground_truth.user_verdicts import UserVerdictError, compare_of
 from curation.profile.sentinels import Sentinel
 from curation.router.calibrator import NULLABLE as NULLABLE  # one list with S6 (router_calibrator.v0)
-from curation.router.settings import FEATURES, KEYWORD_FEATURES, check_reference_features
+from curation.router.settings import (
+    FEATURES,
+    KEYWORD_FEATURES,
+    REFERENCE_ANN_NEEDS_BLOCK,
+    check_calibrator_features,
+    check_reference_head_features,
+)
 
 from .intervals import METHODS
 from .pairs import CROSS_RULES, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN
@@ -74,6 +80,10 @@ class CalSettings:
     # joined through (`input.folder_mode.keyword_compare`, read only when a file is named)
     user_verdicts_file: str | None = None
     keyword_compare: Compare | None = None
+    # T-REFFALLBACK (decision 292): `router.reference.features` and `.artifact`, read only for the router fit; None: the
+    # block is absent (references off), and the view keeps the stage hashes of a profile without it
+    reference_features: tuple[str, ...] | None = None
+    reference_artifact: str | None = None
 
     @classmethod
     def from_values(
@@ -131,14 +141,41 @@ class CalSettings:
         features: tuple[str, ...] = ()
         if router:
             features = names("features", FEATURES)
-            check_reference_features(features, lambda msg: _bad("router.calibrator.features", msg))
+            check_calibrator_features(features, lambda msg: _bad("router.calibrator.features", msg))
         # T-REFINFO B5: the router fit's rows hold the candidates S6 would score, so they read the same toggle (read only
         # for the router fit, like the other router targets)
         reference_ann: bool | None = None
+        reference_features: tuple[str, ...] | None = None
+        reference_artifact: str | None = None
         if router:
             reference_ann = _get(_block(rtr, "router", "candidates"), "router.candidates", "reference_ann")
             if not isinstance(reference_ann, bool):
                 raise _bad("router.candidates.reference_ann", f"must be a boolean, got {reference_ann!r}")
+            if "reference" in rtr:
+                rb = _block(rtr, "router", "reference")
+                raw = _get(rb, "router.reference", "features")
+                if (
+                    not isinstance(raw, list | tuple)
+                    or not raw
+                    or len(set(raw)) != len(raw)
+                    or any(n not in FEATURES for n in raw)
+                ):
+                    raise _bad(
+                        "router.reference.features",
+                        f"must be distinct names of {list(FEATURES)}, got {raw!r}",
+                    )
+                reference_features = tuple(raw)
+                check_reference_head_features(
+                    reference_features, lambda msg: _bad("router.reference.features", msg)
+                )
+                reference_artifact = _plain_name(rb, "router.reference", "artifact")
+                if reference_artifact == _plain_name(calibrator, "router.calibrator", "artifact"):
+                    raise _bad(
+                        "router.reference.artifact",
+                        "must differ from router.calibrator.artifact (decision 292)",
+                    )
+            elif reference_ann:
+                raise _bad("router.candidates.reference_ann", REFERENCE_ANN_NEEDS_BLOCK)
         held_rtr = rtr if held is None else {} if isinstance(held, str) else _block(held, "", "router")
         held_present, present_problem = _held_cut(held_rtr, "present_p_min") if router else (None, None)
         held_absent, absent_problem = _held_cut(held_rtr, "absent_p_max") if router else (None, None)
@@ -187,6 +224,8 @@ class CalSettings:
             vlm_kind_groups=_kind_groups(stage) if vlm else {},
             vlm_runs=_vlm_runs(fit) if vlm else (),
             vlm_collection_artifact=collection_artifact,
+            reference_features=reference_features,
+            reference_artifact=reference_artifact,
         )
 
     @classmethod
@@ -208,11 +247,24 @@ class CalSettings:
         out = {
             f.name: list(v) if isinstance(v := getattr(self, f.name), tuple) else v
             for f in fields(self)
-            if f.name not in ("user_verdicts_file", "keyword_compare", "reference_ann")
+            if f.name
+            not in (
+                "user_verdicts_file",
+                "keyword_compare",
+                "reference_ann",
+                "reference_features",
+                "reference_artifact",
+            )
         }
         # T-REFINFO B5: only when on, so a profile with it off keeps its fit stage hashes
         if self.reference_ann:
             out["reference_ann"] = True
+        # T-REFFALLBACK: only with the block, for the same reason
+        if self.reference_features is not None:
+            out["reference"] = {
+                "features": list(self.reference_features),
+                "artifact": self.reference_artifact,
+            }
         if self.user_verdicts_file is not None and self.keyword_compare is not None:
             out["user_verdicts"] = {
                 "file": self.user_verdicts_file,

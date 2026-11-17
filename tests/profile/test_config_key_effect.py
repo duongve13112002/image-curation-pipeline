@@ -40,6 +40,16 @@ def variant(root: Path, ready: dict[str, Any]) -> Config:
     set_path(ready, "vlm.roles.relation_labeler.backend", "cloud_gemini")
     set_path(ready, "filters.nsfw.safe_labels", ["neutral"])  # T-NSFWFIT2: the optional pair, given whole
     set_path(ready, "filters.nsfw.safe_probability_max", 0.0002)
+    # T-REFFALLBACK (decision 292): the optional reference block, given whole so every check here sees its keys; its cuts
+    # are the profile's own router cuts (the example profiles leave the block out: references stay off)
+    router = ready["router"]
+    set_path(
+        ready,
+        "router.reference",
+        {"features": ["z", "ref_max_z"], "artifact": "router_reference_calibrator.json"},
+    )
+    for cut in ("present_p_min", "absent_p_max", "absent_proto_cos_max", "candidate_p_min"):
+        set_path(ready, f"router.reference.{cut}", copy.deepcopy(router[cut]))
     evidence = root / "evidence" / "fit" / "r1" / "fit_evidence.md"  # the `fitted` block cites a report
     evidence.parent.mkdir(parents=True)
     evidence.write_text("# evidence", encoding="utf-8")
@@ -177,6 +187,18 @@ def test_reference_ann_moves_s6_and_fit_only(variant: Config) -> None:
     moved = {stage for stage in baseline if after[stage] != baseline[stage]}
     assert moved == {"S6", "FIT"}
     assert reads.readers("router.candidates.reference_ann", variant.values) == {"S6", "FIT"}
+
+
+def test_reference_block_moves_s6_and_fit_only(variant: Config) -> None:
+    """T-REFFALLBACK (decision 292): the `router.reference` block reruns S6 and the fit, never S2 or S3. The variant holds
+    the block, so the baseline is the variant without it (references off)."""
+    data = thaw(variant.values)
+    del data["router"]["reference"]
+    off = Config(values=FrozenDict(data), origins=variant.origins, files=variant.files)
+    baseline = off.stage_hash_inputs()
+    after = variant.stage_hash_inputs()
+    assert {stage for stage in baseline if after[stage] != baseline[stage]} == {"S6", "FIT"}
+    assert reads.readers("router.reference.candidate_p_min", variant.values) == {"S6", "FIT"}
 
 
 def _rebinds(path: str) -> bool:

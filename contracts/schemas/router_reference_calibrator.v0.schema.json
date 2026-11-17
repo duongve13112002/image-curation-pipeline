@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "router_reference_calibrator.v0",
+  "title": "Fitted reference head of the S6 router (p_present of a pair whose concept has references)",
+  "$comment": "Decision 292 (T-REFFALLBACK): written by the router fit when router.reference is present, read by S6 (src/curation/router/calibrator.py `parse_reference_calibrator`). Fitted only on the pairs whose concept has references; every other pair is scored by router_calibrator.v0, unchanged. `sha256` as in router_calibrator.v0 (canonical body without `sha256`). `kind` must equal router.calibrator.kind; `heads.concept.features` must equal router.reference.features.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kind", "identity", "heads", "sha256"],
+  "properties": {
+    "schema": {"const": "router_reference_calibrator.v0"},
+    "kind": {"enum": ["logistic", "gbm"]},
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["embedding_model_id", "fit_id", "evidence_report", "reference_ann"],
+      "properties": {
+        "embedding_model_id": {"type": "string", "minLength": 1},
+        "fit_id": {"type": "string", "minLength": 1},
+        "evidence_report": {"type": "string", "minLength": 1},
+        "reference_ann": {"type": "boolean", "$comment": "router.candidates.reference_ann of the fit; S6 refuses a file whose value differs from the profile's toggle"}
+      }
+    },
+    "heads": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["concept"],
+      "properties": {
+        "concept": {"$ref": "#/$defs/head"}
+      }
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  },
+  "$defs": {
+    "head": {
+      "$comment": "`fill` holds exactly the head's features that can be null (z, margin, proto_cos, ref_centroid_z, ref_max_z, ref_topm_z: a reference z is null on a pair with references only when it has no scale).",
+      "type": "object",
+      "required": ["features", "fill"],
+      "properties": {
+        "features": {"type": "array", "minItems": 1, "items": {"enum": ["z", "margin", "proto_cos", "rank_fraction", "is_own", "ref_centroid_z", "ref_max_z", "ref_topm_z"]}},
+        "fill": {
+          "type": "object",
+          "propertyNames": {"enum": ["z", "margin", "proto_cos", "ref_centroid_z", "ref_max_z", "ref_topm_z"]},
+          "additionalProperties": {"type": "number"}
+        },
+        "coef": {"type": "array", "items": {"type": "number"}},
+        "intercept": {"type": "number"},
+        "init": {"type": "number"},
+        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
+        "trees": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/tree"}}
+      },
+      "oneOf": [
+        {
+          "required": ["coef", "intercept"],
+          "additionalProperties": false,
+          "properties": {
+            "features": {}, "fill": {}, "coef": {}, "intercept": {}
+          }
+        },
+        {
+          "required": ["init", "learning_rate", "trees"],
+          "additionalProperties": false,
+          "properties": {
+            "features": {}, "fill": {}, "init": {}, "learning_rate": {}, "trees": {}
+          }
+        }
+      ]
+    },
+    "tree": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["feature", "threshold", "left", "right", "value"],
+      "properties": {
+        "feature": {"type": "array", "minItems": 1, "items": {"type": "integer"}},
+        "threshold": {"type": "array", "minItems": 1, "items": {"type": "number"}},
+        "left": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": -1}},
+        "right": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": -1}},
+        "value": {"type": "array", "minItems": 1, "items": {"type": "number"}}
+      }
+    }
+  }
+}

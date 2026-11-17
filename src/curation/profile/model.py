@@ -48,8 +48,9 @@ from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec,
 FG, FB, FP, FA = "fit_from_gt", "fit_from_bench", "fit_from_pilot", "fit_from_audit"
 PIN, DEP, DES, ASK = "pin_required", "deploy_required", "design_required", "ask_user"
 # protocol-bound: the evidence features of the S6 calibrator (docs/stages/S6-router.md); the one list S6 and the fit
-# read (`curation.router.settings.FEATURES`). T-REFINFO B5: the reference features of S3 `reference_scores` and the
-# `has_references` indicator (1 when the pair has reference evidence, else 0)
+# read (`curation.router.settings.FEATURES`). T-REFINFO B5: the reference features of S3 `reference_scores`; decision 292
+# (T-REFFALLBACK) lets only `router.reference.features` hold them, and the pair's branch (not a feature) says whether
+# its concept has references
 ROUTER_FEATURES = (
     "rank_fraction",
     "z",
@@ -59,8 +60,19 @@ ROUTER_FEATURES = (
     "ref_centroid_z",
     "ref_max_z",
     "ref_topm_z",
-    "has_references",
 )
+# T-REFFALLBACK: the B5 indicator a profile may no longer name (a concept's references choose the branch instead)
+RETIRED_ROUTER_FEATURES = (
+    (
+        "has_references",
+        "decision 292 scores a pair whose concept has references with router.reference (its own head and cuts) and "
+        "every other pair with router.calibrator, so no feature marks it; remove it from the list",
+    ),
+)
+
+
+def _router_feature() -> Enum:
+    return Enum(values=ROUTER_FEATURES, retired=RETIRED_ROUTER_FEATURES)
 
 
 def obj(
@@ -961,15 +973,28 @@ def build_profile_spec() -> Obj:
         router=obj(
             calibrator=obj(
                 kind=text(FG),
-                features=names(enum(*ROUTER_FEATURES)),
+                features=names(_router_feature()),
                 # T-012 piece 2: the fitted file (`router_calibrator.v0`), a plain name directly under the data root;
                 # the keyword head of a partial-match image has its own feature list (S3 gives no margin per keyword)
                 artifact=Str(kind="filename"),
-                keyword_features=names(enum(*ROUTER_FEATURES)),
+                keyword_features=names(_router_feature()),
             ),
             # T-REFINFO B5 (decisions 273-276): true merges the concepts S3 `reference_scores` found by reference ANN
             # into the candidates (with the text top-K and the cluster folders, R-005); false until E1 proves it
             candidates=obj(reference_ann=Bool()),
+            # T-REFFALLBACK (decision 292): optional; absent = references off. A pair whose concept has references is
+            # scored by this head (fitted on such pairs only) and cut by these cuts; every other pair keeps
+            # `calibrator` and the cuts below, byte-identical to a run without the block
+            reference=obj(
+                features=names(_router_feature()),
+                # `router_reference_calibrator.v0`, a plain name under the data root
+                artifact=Str(kind="filename"),
+                present_p_min=fraction(FG),
+                absent_p_max=fraction(FG),
+                absent_proto_cos_max=number(FG, min=-1, max=1),
+                candidate_p_min=fraction(FG),
+            ),
+            _optional=("reference",),
             present_auto_accept=Bool(),
             # T-KWLEAK (decision 210 for keywords): false = every keyword goes to S7 and a tag is kept only on a
             # calibrated VLM yes; true = a keyword at or above `keyword_present_p_min` is kept by score alone

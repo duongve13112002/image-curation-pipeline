@@ -17,8 +17,14 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from curation.router.artifact import body_sha256, canonical
+from curation.router.calibrator import (
+    REFERENCE_SCHEMA_ID,
+    load_calibrator,
+    load_reference_calibrator,
+    parse_calibrator,
+    parse_reference_calibrator,
+)
 from curation.router.calibrator import SCHEMA_ID as ROUTER_SCHEMA
-from curation.router.calibrator import load_calibrator, parse_calibrator
 from curation.router.settings import RouterSettings
 from curation.storage import ObjectNotFound, Storage
 from curation.storage.base import write_bytes
@@ -45,7 +51,23 @@ class _Shape:
     features: tuple[str, ...]
     keyword_features: tuple[str, ...]
     artifact: str
+
+
+@dataclass(frozen=True)
+class _RefBlock:
+    """The two members of `ReferenceSettings` the reference reader looks at (the cuts are still sentinels in the fit)."""
+
+    features: tuple[str, ...]
+    artifact: str
+
+
+@dataclass(frozen=True)
+class _RefShape:
+    """The members of `RouterSettings` `parse_reference_calibrator` reads."""
+
+    kind: str
     reference_ann: bool
+    reference: _RefBlock
 
 
 CALIBRATOR_ARTIFACTS = "calibrator_artifacts"  # protocol-bound: the record's `info` field: {artifact name: sha256 it was written with}
@@ -109,12 +131,30 @@ def write_artifacts(
                 if final["schema"] == ROUTER_SCHEMA:
                     shape = cast(
                         RouterSettings,
-                        _Shape(final["kind"], s.features, s.keyword_features, name, bool(s.reference_ann)),
+                        _Shape(final["kind"], s.features, s.keyword_features, name),
                     )
                     model = final["identity"]["embedding_model_id"]
                     parse_calibrator(final, shape, model_id=model)
                     written._undo.append(_put(store, name, data))
                     load_calibrator(store, shape, model_id=model)
+                elif final["schema"] == REFERENCE_SCHEMA_ID:
+                    # decision 292: the reference head, read back by the reader S6 uses
+                    if s.reference_features is None or name != s.reference_artifact:
+                        raise FitError(
+                            f"artifact {name!r} is a reference calibrator but router.reference does not name it"
+                        )
+                    ref_shape = cast(
+                        RouterSettings,
+                        _RefShape(
+                            final["kind"],
+                            bool(s.reference_ann),
+                            _RefBlock(s.reference_features, name),
+                        ),
+                    )
+                    model = final["identity"]["embedding_model_id"]
+                    parse_reference_calibrator(final, ref_shape, model_id=model)
+                    written._undo.append(_put(store, name, data))
+                    load_reference_calibrator(store, ref_shape, model_id=model)
                 elif final["schema"] == VLM_SCHEMA:
                     parse_calibration(final)
                     written._undo.append(_put(store, name, data))

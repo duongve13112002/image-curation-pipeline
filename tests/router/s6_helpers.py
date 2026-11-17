@@ -121,10 +121,50 @@ def s6_calibrator_doc(
             "embedding_model_id": model_id,
             "fit_id": "fit-test",
             "evidence_report": "reports/test.md",
-            # the candidate set the double was "fitted" on: the settings' own toggle (recorded only when on, as the fit does)
-            **({"reference_ann": True} if s.reference_ann else {}),
+            # decision 292: the no-reference artifact never records `reference_ann` (the reference artifact does)
         },
         "heads": {"concept": head(s.features), "keyword": head(s.keyword_features)},
+    }
+    doc["sha256"] = body_sha256(doc)
+    return doc
+
+
+# T-REFFALLBACK (decision 292): a labelled test `router.reference` block (cuts are test values, never fitted ones)
+S6_REFERENCE = {
+    "features": ["z", "ref_max_z"],
+    "artifact": "router_reference_calibrator.json",
+    "present_p_min": 0.95,
+    "absent_p_max": 0.05,
+    "absent_proto_cos_max": 0.1,
+    "candidate_p_min": 0.3,
+}
+
+
+def s6_reference_doc(
+    settings: RouterSettings, *, coef: dict[str, float] | None = None, model_id: str = MODEL
+) -> dict[str, Any]:
+    """A reference-calibrator DOUBLE (decision 292, not a fit): logistic over `router.reference.features` with `coef`
+    (default p = sigmoid(z)); fill 0 for every nullable feature; `reference_ann` the settings' toggle."""
+    assert settings.reference is not None
+    feats = settings.reference.features
+    weights = coef or {"z": 1.0}
+    doc: dict[str, Any] = {
+        "schema": "router_reference_calibrator.v0",
+        "kind": "logistic",
+        "identity": {
+            "embedding_model_id": model_id,
+            "fit_id": "fit-test",
+            "evidence_report": "reports/test.md",
+            "reference_ann": settings.reference_ann,
+        },
+        "heads": {
+            "concept": {
+                "features": list(feats),
+                "fill": {f: 0.0 for f in feats if f in NULLABLE},
+                "coef": [weights.get(f, 0.0) for f in feats],
+                "intercept": 0.0,
+            }
+        },
     }
     doc["sha256"] = body_sha256(doc)
     return doc

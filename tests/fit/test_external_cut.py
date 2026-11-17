@@ -444,6 +444,10 @@ def test_a_missing_record_or_the_same_run_id_is_refused(project: Path, unfitted:
 
 
 class _Config:
+    # labelled double of `Config`: a profile without `router.reference` (decision 292: `combine` reads the block to refuse it)
+    def __init__(self) -> None:
+        self.values: dict[str, Any] = {}
+
     def config_hash(self) -> str:
         return "sha256:combine-test"
 
@@ -807,6 +811,9 @@ def test_the_owned_key_is_scale_bound_and_the_table_names_only_pointer_keys() ->
             "router.absent_p_max",
             "router.candidate_p_min",
             "router.candidate_strong_p_min",
+            "router.reference.present_p_min",  # T-REFFALLBACK (decision 292): the reference head's own scale
+            "router.reference.absent_p_max",
+            "router.reference.candidate_p_min",
             "decision.vlm_present_p_min",
             "decision.vlm_absent_p_max",
             "decision.vlm_candidate_present_p_min",  # T-VLMKINDS: the candidate kind's cuts are on the same file's scale
@@ -814,7 +821,11 @@ def test_the_owned_key_is_scale_bound_and_the_table_names_only_pointer_keys() ->
             "vlm.keyword_verification.p_min",
         }
     )
-    assert set(SCALE_BOUND.values()) == {POINTER_KEY, "vlm.stage.calibration_artifact"}
+    assert set(SCALE_BOUND.values()) == {
+        POINTER_KEY,
+        "router.reference.artifact",
+        "vlm.stage.calibration_artifact",
+    }
 
 
 # ---- fix round 2, RR2: one key, one adopting result per run -------------------------------------------------------------------

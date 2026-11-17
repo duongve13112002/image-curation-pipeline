@@ -72,20 +72,39 @@ def test_s6_a_router_calibrator_the_loader_accepts_validates_against_its_schema(
 
 @pytest.mark.parametrize("on", [True, False])
 def test_s6_a_calibrator_with_either_candidate_set_toggle_validates_against_its_schema(on: bool) -> None:
-    """T-P3BATCH2 F2: `identity.reference_ann` is written only when on, so both artifacts conform to the contract."""
-    s = s6_settings(**{"router.candidates.reference_ann": on})
+    """Decision 292 (was T-P3BATCH2 F2): the no-reference artifact never holds `reference_ann`; the reference artifact
+    always does, and both conform to their contracts."""
+    from s6_helpers import S6_REFERENCE, s6_reference_doc
+
+    from curation.router.calibrator import parse_reference_calibrator
+
+    s = s6_settings(**{"router.reference": dict(S6_REFERENCE), "router.candidates.reference_ann": on})
     doc = s6_calibrator_doc(s)
-    assert ("reference_ann" in doc["identity"]) is on
+    assert "reference_ann" not in doc["identity"]
     parse_calibrator(doc, s, model_id=MODEL)
     assert list(schema("router_calibrator.v0").iter_errors(doc)) == []
+    ref = s6_reference_doc(s)
+    assert ref["identity"]["reference_ann"] is on
+    parse_reference_calibrator(ref, s, model_id=MODEL)
+    assert list(schema("router_reference_calibrator.v0").iter_errors(ref)) == []
 
 
 def test_s6_the_schema_refuses_a_reference_ann_member_that_is_not_true() -> None:
-    s = s6_settings(**{"router.candidates.reference_ann": True})
-    for bad in (False, "true", 1):
+    # decision 292 (CD1): the no-reference schema refuses the member in any form; the reference schema a non-boolean
+    from s6_helpers import S6_REFERENCE, s6_reference_doc
+
+    s = s6_settings(**{"router.reference": dict(S6_REFERENCE), "router.candidates.reference_ann": True})
+    for bad in (True, False, "true", 1):
         doc = s6_calibrator_doc(s)
         doc["identity"]["reference_ann"] = bad
         assert list(schema("router_calibrator.v0").iter_errors(resign(doc))) != []
+    for wrong in ("true", 1, None):  # a second name: its item type differs from the loop above (mypy)
+        ref = s6_reference_doc(s)
+        ref["identity"]["reference_ann"] = wrong
+        assert list(schema("router_reference_calibrator.v0").iter_errors(resign(ref))) != []
+    ref = s6_reference_doc(s)
+    del ref["identity"]["reference_ann"]
+    assert list(schema("router_reference_calibrator.v0").iter_errors(resign(ref))) != []
 
 
 @pytest.mark.parametrize(

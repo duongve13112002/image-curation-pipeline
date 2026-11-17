@@ -228,6 +228,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("router.calibrator.**", ("S6", "FIT")),
     # T-REFINFO B5: the candidate set of S6 and the fit rows; never S2 or S3 (S3 writes every ANN hit regardless)
     ReadRule("router.candidates.**", ("S6", "FIT")),
+    # T-REFFALLBACK (decision 292): the reference branch's head and cuts
+    ReadRule("router.reference.**", ("S6", "FIT")),
     ReadRule("router.present_auto_accept", ("S6",)),
     ReadRule("router.keyword_auto_accept", ("S6", "S7", "S8")),
     ReadRule(
@@ -442,6 +444,21 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
                     continue
                 if mode == "route" and path in ("router.absent_p_max", "router.absent_proto_cos_max"):
                     continue
+            ref = router.get("reference")
+            ref_present = ref.get("present_p_min") if isinstance(ref, Mapping) else None
+            if (
+                mode == "route"
+                and isinstance(ref_present, Sentinel)
+                and ref_present.name == "fit_from_gt"
+                and leaf.name == "fit_from_gt"
+                and path
+                in (
+                    "router.reference.present_p_min",
+                    "router.reference.absent_p_max",
+                    "router.reference.absent_proto_cos_max",
+                )
+            ):
+                continue  # decision 223 for the reference branch (T-REFFALLBACK): unfitted while auto-accept is off
         if (
             isinstance(router, Mapping)
             and router.get("keyword_auto_accept") is False

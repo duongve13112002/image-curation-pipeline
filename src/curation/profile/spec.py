@@ -315,6 +315,8 @@ class Bool(Spec):
 @dataclass(frozen=True, kw_only=True)
 class Enum(Spec):
     values: tuple[str, ...]
+    # (value, reason) pairs of values a decision removed: refused with the reason, never in the JSON Schema
+    retired: tuple[tuple[str, str], ...] = ()
 
     def describe(self) -> str:
         return "one of " + ", ".join(self.values)
@@ -322,6 +324,10 @@ class Enum(Spec):
     def _check(self, node: Node, path: str, ctx: Ctx) -> Any:
         if isinstance(node, Scalar) and node.text in self.values:
             return node.text
+        for value, reason in self.retired:
+            if isinstance(node, Scalar) and node.text == value:
+                ctx.error("type", path, node.mark, f"{value!r} is retired: {reason}")
+                return INVALID
         return self.type_error(node, path, ctx)
 
     def _json(self) -> dict[str, Any]:
