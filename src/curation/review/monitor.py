@@ -7,15 +7,18 @@ most `review.monitor_sample_max` items per run, so the judges watch the quality 
 - **deterministic:** an item's key is SHA-256 of the profile's `review.monitor_sample_seed`, the run id and the item
   (occurrence and content id); no random state, so the same pool, seed and run give the same sample;
 - **stratified:** an item belongs to one stratum per reason code it carries and to `queue:<queue_reason>`; the strata
-  take turns (those no earlier batch of the run covered first, then the others, each in sorted order), each taking its
-  smallest-key item not yet chosen, so every stratum is seen as soon as the cap allows;
-- **bounded:** the items already sent as monitoring items in the run's batches count against the cap, so a rerun never
-  sends more than the cap in total and, once it is reached, nothing new;
+  take turns in sorted order (`choose(covered)` can serve uncovered strata first; the export does not use it), each
+  taking its smallest-key item not yet chosen, so every stratum is seen as soon as the cap allows;
+- **bounded and resumable:** the export puts the items already sent as monitoring items in the run's batches back as
+  candidates, chooses with the whole cap and sends only the chosen ones not yet sent, so an export resumed after a
+  partial write chooses the same sample as one uninterrupted export, never sends more than the cap in total and, once
+  it is reached, nothing new;
 - **streaming:** each stratum keeps only its `budget` smallest keys (an item past them can never be chosen: a stratum
   skips only items that are already chosen, which count against the same budget), so memory is bounded by the budget
   times the strata, never the pool.
 
-The judge is not told that an item is a monitoring item (the batch row carries `monitor_sample`, the prompt does not).
+The judge is not told that an item is a monitoring item (the batch row carries `monitor_sample`, the prompt does not);
+it may still infer it from the queue reason or reason codes the prompt shows (review F4, backlog).
 The quality summary counts the effective verdicts of the sent monitoring items by stratum."""
 
 from __future__ import annotations

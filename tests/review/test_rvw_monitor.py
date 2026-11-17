@@ -107,6 +107,73 @@ def test_keep_flagged_sends_only_the_capped_sample_and_a_rerun_sends_nothing(roo
     assert more.monitor_items == 1
 
 
+def _bulk_world(n: int) -> Any:
+    """world() plus `n` free-style files with a `review`-action filter flag of four kinds (test-only values)."""
+    from s8_helpers import cluster_row, feature_row, file_row, flag_row
+
+    w = world()
+    paths = [(f"bulk/{i}.jpg", f"b{i}") for i in range(n)]
+    w.add_shard(
+        "f",
+        "s3",
+        [file_row("f", p, c) for p, c in paths],
+        [feature_row(c, offset=200 + i) for i, (_, c) in enumerate(paths)],
+    )
+    kinds = ("text_heavy", "watermark_slight", "low_quality", "nsfw_suggestive")
+    for i, (p, c) in enumerate(paths):
+        w.cluster_rows.append(cluster_row("f", p, c, f"B{i}", ("f", p), True))
+        w.flag_rows.append(flag_row(c, kinds[i % len(kinds)], "review"))
+    return w
+
+
+def _monitor_items(store: Any, run: str) -> set[Any]:
+    from curation.review.export import BATCH_FILE, numbered
+
+    out = set()
+    for key in numbered(store, f"review/{run}", BATCH_FILE).values():
+        for r in read_parquet(store, key).to_pylist():
+            if r["monitor_sample"]:
+                out.add((r["occurrence_id"]["relative_path"], r["content_id"]))
+    return out
+
+
+@pytest.mark.parametrize(("cap", "seed"), [(3, 0), (5, 9), (6, 4)])
+def test_an_interrupted_then_resumed_export_sends_the_uninterrupted_sample(
+    root: Path, monkeypatch: pytest.MonkeyPatch, cap: int, seed: int
+) -> None:
+    """Fix round 1 F2 (R-031): whatever batch the export dies after, the resumed export completes the same sample."""
+    import curation.review.export as rx
+
+    tmp_path = root  # the suite's short root: object keys stay under the Windows path limit
+    vals = set_in(set_in(_vals(cap), "review.monitor_sample_seed", seed), "review.batch_size", 1)
+    d, rs_ = settings(vals), ReviewSettings.from_values(vals)
+    whole = open_store(tmp_path / "w")
+    w = _bulk_world(12)
+    run_decisions(whole, d, w, run_id="r1")
+    export_review(whole, d, rs_, w, "run-a")
+    expected = _monitor_items(whole, "run-a")
+    assert len(expected) == cap
+    real = rx._put_table
+    for k in range(1, cap):
+        store = open_store(tmp_path / f"c{k}")
+        run_decisions(store, d, w, run_id="r1")
+        written: list[str] = []
+
+        def dying(store_: Any, key: str, table: Any, written: list[str] = written, k: int = k) -> None:
+            if len(written) == k:
+                raise RuntimeError("test double: the export dies here")
+            real(store_, key, table)
+            written.append(key)
+
+        monkeypatch.setattr(rx, "_put_table", dying)
+        with pytest.raises(RuntimeError):
+            export_review(store, d, rs_, w, "run-a")
+        monkeypatch.setattr(rx, "_put_table", real)
+        resumed = export_review(store, d, rs_, w, "run-a")
+        assert resumed.monitor_sent_before == k
+        assert _monitor_items(store, "run-a") == expected, k
+
+
 def test_review_mode_sends_the_queue_as_before_with_no_monitoring_item(root: Path) -> None:
     store, w = open_store(root), world()
     run_decisions(store, settings(), w, run_id="r1")

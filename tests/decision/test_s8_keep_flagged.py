@@ -85,6 +85,32 @@ def test_tags_of_kept_doubt_rest_on_their_old_evidence() -> None:
         assert by[name].tags == decide(facts(route("present")), policy()).tags
 
 
+def test_a_partial_own_concept_with_no_verified_keyword_keeps_the_folder_tags_when_kept() -> None:
+    """Fix round 1 F1 (R-001): like an uncertain own concept; `review` mode is unchanged."""
+    f = facts(route("partial", keywords=(KeywordFact(0, True), KeywordFact(1, False))))
+    p = {"keyword_auto_accept": False}  # no keyword is present by score alone, and no VLM verified one
+    old = decide(f, policy(**p))
+    assert (old.outcome, old.reasons, old.queue_reason) == (
+        "review",
+        ("UNCERTAIN_CONCEPT",),
+        "uncertain_concept",
+    )
+    assert decide(f, policy(uncertain_action=REVIEW, **p)) == old
+    kept = decide(f, policy(uncertain_action=FLAGGED, **p))
+    assert (kept.outcome, kept.tags, kept.reasons) == ("keep", ("Cat", "Feline"), ("UNCERTAIN_CONCEPT",))
+    assert "uncertain" in kept.flags
+    # an own concept found absent (two signals) keeps no folder tag, as `no_match` does
+    absent = facts(
+        route(
+            "absent",
+            candidates=(WEAK_DOG,),
+            asked=frozenset({ask("candidate", DOG)}),
+            answers={ask("candidate", DOG): ok(0.95)},
+        )
+    )
+    assert decide(absent, policy(uncertain_action=FLAGGED)).tags == ()
+
+
 def test_a_strong_candidate_still_joins_and_a_weak_one_is_dropped_when_kept_in_doubt() -> None:
     f = facts(
         route(

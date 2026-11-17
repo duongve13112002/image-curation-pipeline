@@ -175,3 +175,75 @@ PM approval 2026-11-17 (QA FEEDBACK): answers 1-5 adopted (single_signal_reject 
 - **What was already done:** Step 0 sweep and design; code, configs, schemas, docs; new tests; byte-identity probe; 9 mutants killed.
 - **What the next agent must do:** review (fresh reviewer): policy rules P2-P9, the sample's bounded bottom-k, the S9 reader refusal of old manifests; PM: commit, and record answers 1-5 as decisions if the user confirms them.
 - **What must not be repeated:** the class sweep, the byte-identity probe on the same bytes, the mutant run.
+
+## Review (Opus)
+
+**Step 0 (read-only role):** unknowns: whether the partial-band own concept counts as "uncertain own concept" (PM answer 2); whether a resumed export must equal an uninterrupted one. Plan: read the `61ce655..f214e70` diff (policy, S8 run, review export, monitor, S9, profile); probe the sample (cap edges, big stratum, empty pool, resume after a partial export); run the four named test files; 3 mutants on a scratch copy; findings below. Finish line: every brief check 1-6 answered with evidence.
+
+**Checks run:** `test_slot.py -- python -m pytest -q -n 1 --basetemp=<wt>/.tmp/rr/bt tests/decision/test_s8_keep_flagged.py tests/review/test_rvw_monitor.py tests/export/test_s9_manifest.py tests/export/test_s9_stage.py`: 101 passed. Probe `.tmp/rr/probe_monitor.py` (200 items, 9 strata): cap 0/1/8/9/10/199/200/201/null -> sizes 0/1/8/9/10/199/200/200/200, all 9 strata covered from cap 8 (items carry 2-3 strata); a 32-item stratum at cap 5 -> 5; empty pool -> []; rerun at the cap -> 0. Mutants (`.tmp/rr/mut.py`, scratch copy of `src`, 3.7 MB each, sequential): M1 cap ignores earlier monitoring items, M2 uncertain own concept drops folder tags, M3 a `keep` verdict leaves `uncertain`: 3/3 killed. Disk written: under 0.02 GB; `bt/` had no links and was deleted. `not_run`: apply tests, byte-identity probe (the builder's `.tmp/nr/probe_identity.py` already sets all five kinds to `review` and compares decisions, review_queue and counts with hash columns dropped; same bytes, not repeated).
+
+**Brief checks:** (1) R-001 holds: two-signal reject unchanged (`policy.py:265`), a lone signal follows `single_signal_reject`; `unprocessed`/`too_large` return before any doubt rule (`:244`); every kept doubt carries its reason codes; only a verdict gives `REVIEW_REJECT` (`:491`); an uncertain own concept keeps the folder tags (`:469`), a weak candidate is dropped with `UNCERTAIN_CONCEPT` while the verified own subset stays (`:448-450`). Exception: F1. (2) R-002: `decide` is pure; `review` mode returns the old `Decision` unchanged on every branch (read), and the builder's probe gave IDENTICAL digests. (3) Sample: deterministic key (`monitor.py:37`), bottom-k per stratum is exact (an item at position >= budget can never be reached, since every skipped item is picked and counts against the budget), never over the cap, previous batches counted (`export.py:337-338`), the judge's prompt gets S5 flags only (`run.py:688-700`, no `uncertain`, no `monitor_sample`), verdicts bound by (source, path, content) and applied by S8 like any verdict. Exceptions: F2, F4. (4) `uncertain` always written (`manifest.py:55`), the reader refuses a manifest without it with the rebuild message (`:255`), `export.remove.flags: [uncertain]` sets `remove` (`_remove_column`), apply reads only `relative_path`/`remove`/`tags`/`content_id` (builder's evidence; apply tests not_run here). (5) Audit rows complete; missing kind, unknown kind, wrong value, missing/negative/bool cap and negative seed refused (`settings.py:202-220`, `review/settings.py:97-103`, `_int`). Budget as doubt rate is consistent with R-036's decision-291 sentence and keeps the fit modes' meaning; the docs lag (F3). (6) `to_pylist()` per `review_queue` shard is not a defect: memory is one shard's queue rows (at most the shard's rows), and only the bottom-k candidates survive across shards (O(cap x strata)); with `monitor_sample_max: null` the whole pool is held, which is the documented old load.
+
+| # | Sev | File:line | Finding | Reproduction | Observed vs expected | Minimal fix |
+|---|---|---|---|---|---|---|
+| F1 | P3 | `src/curation/decision/policy.py:469` | Under `keep_flagged`, an own concept in band `partial` with no verified keyword gets `tags = []`, while a weaker `general_only`/unrouted route keeps the full folder tags (`:403-405`) | folder-mode rep, `route.band = partial`, `keyword_auto_accept: false`, no verified keyword answer, no candidates, `uncertain_concept: keep_flagged` -> `:438` skipped, `:456-462` no branch, `:469` `keep_own = None` | observed `KEEP`, `()`, `UNCERTAIN_CONCEPT`; expected (brief check 1, PM answer 2 "uncertain own concept keeps the folder tags") the folder tags, or a PM rule that says partial-unverified adds nothing. Documented in `S8-policy.md:27` ("a keyword subset needs its verification"), so not blocking | PM decides; if folder tags: `keep_own = own if state in (UNCERTAIN, PARTIAL) else None` plus a test |
+| F2 | P3 | `src/curation/review/export.py:337-340`, `monitor.py:83` | A resumed export after a partial write chooses a different sample than an uninterrupted one (cap still holds) | probe: cap 20, first k sampled items already in a batch, rerun -> symmetric difference with the uninterrupted sample 2-4 items for 18 of 19 k | observed: final sample depends on the crash point; expected: equal to the uninterrupted sample (R-031, "deterministic per seed, run and image") | feed the earlier monitoring items back as candidates (strata from their batch rows), choose with budget = cap and `covered = ()`, send chosen minus already sent |
+| F3 | P3 | `docs/stages/S8-policy.md:42`, `:61` | Report text still says `REVIEW_BUDGET_EXCEEDED` "when the review share passes" the budget; code compares review plus kept `uncertain` (`run.py:420`, `report.py:136`) | read | stale wording vs line 27 | say "the doubt share (review plus kept `uncertain`)"; PM records the doubt-rate meaning of R-036 in DECISIONS_INDEX |
+| F4 | P3 | `src/curation/review/run.py:694-695` | The judge is not told, but can infer, that an item is a monitoring item: with the example profile only `unprocessed`/`too_large`/`single_signal_reject` stay `pending`, so any other `queue_reason`, or a reason mix such as `KEYWORD_SUBSET` + `UNCERTAIN_CONCEPT`, marks a kept item | read with `configs/curation.example.yaml:654` | "blind" holds only as "not told" | document the limit in `S8-policy.md`/`monitor.py`; optional: show kept items the doubt's queue reason and doubt reasons only |
+
+Noticed, not done: none.
+
+Verdict: PASS (no P0-P2; F1-F4 are P3).
+
+## Fix round 1
+
+1. F1 `policy.py` fallthrough: `keep_own = own if state in (UNCERTAIN, PARTIAL) else None`. F2 `review/export.py`: earlier monitoring items re-added as candidates, `SampleBuilder(cap)`, send chosen minus sent, capped at `cap - sent`. F3: `S8-policy.md` (report, failure modes, item 6), `S9-export.md`, `contracts/README.md` warnings, `implementation-notes.md` (7)-(8); `monitor.py` docstring (resume rule, F4 limit).
+2. Tests: `test_a_partial_own_concept_with_no_verified_keyword_keeps_the_folder_tags_when_kept`, `test_an_interrupted_then_resumed_export_sends_the_uninterrupted_sample[3-0,5-9,6-4]` (export killed after k = 1..cap-1 batch writes, then resumed); the two files: 31 passed. Next: fails-before and mutants (`.tmp/tnorev/fix1_checks.py`), lint, class sets.
+3. Fails before (pre-fix `policy.py` and `review/export.py` from `git show f214e70`, scratch copy of `src`): `2 failed, 2 passed` (the F1 test, and 1 of the 3 F2 (cap, seed) cases; for the other two the old code happened to choose the same sample). Mutants (scratch copy, about 2 MB each): `partial_drops_folder_tags` killed (6 failed), `absent_keeps_folder_tags` killed (5), `resume_budget_minus_sent` killed (3), `resume_ignores_cap_left` killed (3): 4/4.
+
+**Sweep F1** (every `keep_flagged` branch of `decision/policy.py`, its outcome and whether the own folder tags survive):
+
+| Branch | Outcome under `keep_flagged` | Own folder tags |
+|---|---|---|
+| filter / single-signal doubt (`_flagged(doubt, rest)`) | the concept rules' outcome + `uncertain` | as the rules give them (kept doubt in `rest` uses the rows below) |
+| unrouted, no route | `keep`, `()` | none: S8 has no own concept for the file (no route names it) |
+| `general_only` naming its concept | `keep`, folder tags | kept |
+| `folder_review` (`_flagged(unhealthy, _route_rules)`) | the rules' outcome + `FOLDER_UNHEALTHY` | as the rules give them |
+| partial with a verified subset + weak candidate | `keep`, verified subset + strong retags | the verified subset (the old evidence rule) |
+| fallthrough, own `uncertain` | `keep`, folder tags + strong retags | kept |
+| fallthrough, own `partial`, no verified keyword | `keep`, folder tags + strong retags | kept (F1 fix) |
+| fallthrough, own `absent` with weak/unadjudicated candidates | `keep`, strong retags only | none: two signals said absent (as `no_match`) |
+| fallthrough, no own concept | `keep`, strong retags only | none to keep |
+
+**Sweep F2** (selections that depend on how many runs an export took): the monitoring choice (fixed); stratum order (`choose(covered)` no longer used by the export, so the order is fixed); batch numbering and composition (`number = max(held) + 1`, items cut by `review.batch_size`), and through it `cross_family_sampled(seed, run, number)`: an interrupted export numbers and cuts the remaining items differently, so which items share a batch and which batches get the cross-family check depend on the crash point. That is the pre-T-NOREVIEW behaviour for `pending` items too; not changed here (Noticed, not done).
+
+**Noticed, not done:** F4 (the judge can infer a monitoring item from the queue reason or reason mix; documented in `monitor.py`); batch numbering and cross-family selection depend on the crash point (above).
+
+4. Class sets (`test_slot.py`, `-n 2`, base temp under `.tmp/tnorev/`): tests/decision, tests/review, tests/export, `test_s5_filters`, `test_keyword_review`, `test_silver`, `test_curate_fup3`, `test_curate_modes`: `999 passed, 3 skipped in 484.91s` (the skips are platform guards: POSIX-only process tests and symlink creation). tests/apply + the 6 profile importer files: `370 passed, 1 skipped in 681.68s`. Format-only edits followed (two test files, plus one `list[str]` annotation and a docstring placement), so the two files ran again: `31 passed in 316.92s`.
+5. Lint, final bytes: `ruff check src tests` -> `All checks passed!`; `ruff format --check src tests` -> `644 files already formatted`; `mypy` -> `Success: no issues found in 556 source files`; `mypy --platform linux` -> `Success: no issues found in 556 source files`. (The first pass found 2 unformatted test files and `Need type annotation for "written"`; both fixed. The first rerun was stopped at its background time limit inside `mypy --platform linux` and run again on its own.)
+
+**not_run:** configs sweep, key-effect and digest pins (no config key, salt, layout or hash moved in this round); `test_evidence_hash_scopes`, `test_json_depth` (absent from the repository); full suite (forbidden in worktrees).
+
+**Configuration audit delta:** no new key; F1 reads `decision.uncertain_action.uncertain_concept` (existing row; the new test covers `review` and `keep_flagged`); F2 reads `review.monitor_sample_max` and `review.monitor_sample_seed` (existing rows; the new test overrides them to (3,0), (5,9), (6,4)). No retained literal added.
+
+- **Current status:** F1-F3 fixed with tests; class sets, ruff, format and both mypy passes are clean; not committed.
+- **What was already done:** the fixes, fails-before (2 failed before the fix), 4/4 mutants killed, the F1 and F2 sweeps, the docs for F3.
+- **What the next agent must do:** re-review the delta only (`policy.py` fallthrough, the `review/export.py` monitor block, the `monitor.py` docstring, the two test files, S8/S9/contracts/implementation-notes wording); the PM commits; F4 and the batch-numbering crash-point dependence go to the backlog.
+- **What must not be repeated:** the class sets and lint on these bytes; the mutants (`.tmp/tnorev/fix1_checks.py`).
+
+## AUTO PROGRESS [tnorev] 2026-11-17T15:32:21+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (.):
+  - `## tnorev`
+  - `M contracts/README.md`
+  - `M docs/implementation-notes.md`
+  - `M docs/stages/S8-policy.md`
+  - `M docs/stages/S9-export.md`
+  - `M src/curation/decision/policy.py`
+  - `M src/curation/review/export.py`
+  - `M src/curation/review/monitor.py`
+  - `M tasks/active/T-NOREVIEW.md`
+  - `M tests/decision/test_s8_keep_flagged.py`
+  - `M tests/review/test_rvw_monitor.py`
+- last changed files: `tasks/active/T-NOREVIEW.md`; `tests/review/test_rvw_monitor.py`; `.tmp/tnorev/fix1_checks.py`; `tests/decision/test_s8_keep_flagged.py`; `docs/stages/S8-policy.md`; `docs/implementation-notes.md`; `contracts/README.md`; `docs/stages/S9-export.md`; `src/curation/review/monitor.py`; `src/curation/review/export.py`
+- last assistant text: Writing the sweep results and the remaining fix-round notes into the task file while these run.

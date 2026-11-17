@@ -335,14 +335,22 @@ def export_review(
                 monitored.append((item, list(strata_of(r["queue_reason"], r["reasons"]))))
         (sent if n in answered else outstanding).update(keys)
     cap = rs.monitor_sample_max
-    report.monitor_sent_before = len(monitored)
-    monitor = SampleBuilder(None if cap is None else max(0, cap - len(monitored)))
+    earlier = dict(monitored)  # item -> strata of the monitoring items already in a batch of the run
+    report.monitor_sent_before = len(earlier)
+    # fix round 1 F2: the earlier monitoring items go back in as candidates and the sample is chosen with the whole cap,
+    # so an export resumed after a partial write chooses what one uninterrupted export chooses (R-031); only the chosen
+    # items not yet sent go out, and never more than the cap leaves (a pool that changed between the runs may leave an
+    # earlier item unchosen: it still counts)
+    monitor = SampleBuilder(cap)
+    for item, strata in earlier.items():
+        monitor.add(Candidate(item_key(rs.monitor_sample_seed, run_id, item), item, tuple(strata)))
     pending = _pending(store, dsettings, inputs, report, monitor, sent | outstanding, rs, run_id)
-    sample = monitor.choose(s for _, strata in monitored for s in strata)
-    report.monitor_pool = monitor.pool
-    if monitored:
+    fresh = [c for c in monitor.choose() if c.item not in earlier]
+    sample = fresh if cap is None else fresh[: max(0, cap - len(earlier))]
+    report.monitor_pool = monitor.pool - len(earlier)
+    if earlier:
         mine = [v for v in inputs.verdicts() if v.get("run_id") == run_id]
-        report.monitor_quality = quality_summary(monitored, effective(mine, key=bound_key))
+        report.monitor_quality = quality_summary(list(earlier.items()), effective(mine, key=bound_key))
     todo: list[dict[str, Any]] = []
     for r in pending:
         k = _item(r)

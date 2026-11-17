@@ -174,7 +174,7 @@ Written by `src/curation/decision/` and `src/curation/review/` (T-012 piece 3; [
 
 New silver batches include `sheet_sha256`; the answer includes `binding`, and verdicts and label judges include the stored `family`. Each verdict has a `.seal.json` sidecar checked on import and resume; unsealed judgments and batches without sheet hashes are refused.
 
-**Warnings** of S8 (run report and `review_queue.warnings`): `RELATIONS_ABSENT`, `ORPHAN_VERDICT`, `STALE_VERDICT`, `PROVIDER_REFUSED`, `REVIEW_BUDGET_EXCEEDED`, `CANDIDATE_STRONG_UNFITTED` (`router.candidate_strong_p_min` is still `fit_from_gt`: the candidates that need score evidence go to review, T-CANDKEYS; only `python -m curation.fit combine` adopts the key, the stricter of the gold and the external cut (decisions 253, 256), so a gold router fit alone leaves it a sentinel and keeps its cut in `fit_result.json` as status `evidence_only`, `data.evidence_values`).
+**Warnings** of S8 (run report and `review_queue.warnings`): `RELATIONS_ABSENT`, `ORPHAN_VERDICT`, `STALE_VERDICT`, `PROVIDER_REFUSED`, `REVIEW_BUDGET_EXCEEDED` (the doubt share, review plus kept `uncertain` over all occurrences, passes `decision.review_budget_fraction`), `CANDIDATE_STRONG_UNFITTED` (`router.candidate_strong_p_min` is still `fit_from_gt`: the candidates that need score evidence go to review, T-CANDKEYS; only `python -m curation.fit combine` adopts the key, the stricter of the gold and the external cut (decisions 253, 256), so a gold router fit alone leaves it a sentinel and keeps its cut in `fit_result.json` as status `evidence_only`, `data.evidence_values`).
 
 ## Enums
 

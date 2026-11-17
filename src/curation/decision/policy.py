@@ -463,10 +463,11 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
     # uncertain own concept, an unverified partial match, an unadjudicated candidate or no own concept: review
     if not _keeps(p, Q_UNCERTAIN):
         return _review(UNCERTAIN_CONCEPT, Q_UNCERTAIN)
-    # kept in doubt (PM answer 2 of T-NOREVIEW): an own concept that is itself uncertain keeps the folder's tags (the
-    # user's label, R-001); a keyword subset needs its verification and a candidate its strong evidence, as above, so
-    # an unverified partial own set and every weak or unadjudicated candidate add nothing
-    keep_own = own if state == UNCERTAIN else None
+    # kept in doubt (PM answer 2 and fix round 1 F1 of T-NOREVIEW): an own concept that is itself uncertain, or partial
+    # with no verified keyword, keeps the folder's tags (the user's label: a lost label is worse than a kept doubtful
+    # one, R-001); a candidate still needs its strong evidence, so a weak or unadjudicated one adds nothing. An own
+    # concept found absent (two signals) keeps none, as `no_match` does
+    keep_own = own if state in (UNCERTAIN, PARTIAL) else None
     tags, added = _compose(p, keep_own, None, retag)
     extra = () if not added else ("MULTI_CONCEPT",) if keep_own is not None else ("RETAGGED",)
     return Decision(KEEP, tags, reasons=(UNCERTAIN_CONCEPT, *extra), queue_reason=Q_UNCERTAIN, uncertain=True)
