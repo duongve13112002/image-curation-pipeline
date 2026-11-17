@@ -98,4 +98,35 @@ No new literal, threshold, path, model or hard-wired route was added; the check 
 - **Current status:** done and checked as listed; nothing committed (the PM commits). Changed: `src/curation/router/{errors,inputs,__init__}.py`, `src/curation/cli/compose.py`, `src/curation/fit/cal_inputs.py`; tests `tests/router/test_s6_population.py` (8), `tests/cli/test_route_population.py` (3), `tests/router/test_s6_rep_store.py`, `tests/concepts/test_rootfree_chain.py`, `tests/fit/test_s3_references_linear.py`; docs `docs/stages/S6-router.md`, `docs/execution.md`; this file. Scratch in this worktree: `.tmp/s6pp/` (logs, `mutants.py`, `probe/`); processes started: none left.
 - **What was already done:** RCA table with severities; probe of the base behaviour for both the T-014 sequence and the new subset case; the check, wiring, tests, docs; 6/6 mutants killed; class sets green.
 - **What the next agent must do:** the PM purges `<root>/.tmp/s6pp/bt*` (about 0.56 GB), reviews and commits; decides whether to open tasks for the three `Noticed, not done` readers (S7/S8 routing index, S8 rep table, S4 population record).
-- **What must not be repeated:** do not run two pytest commands on one base temp (the mutant run deleted the class run's directories and the first results were discarded); do not use `ConceptsSettings.sources` as "the profile's sources" (folder-mode only; use `gpu.source_ids`); do not add the sources to the S5 report (forces a code-version bump).
+## Fix round 1 (F1, Codex P2: `_rep_checked` was one boolean, bound to no state identity)
+
+**RCA (cause class: a validation result cached apart from the identity of what it validated; a stage reading the same input state twice in one run).** Readers that read a state more than once per run:
+
+| Reader | file:line | Two reads can see different attempts? | Mismatch caught? |
+|---|---|---|---|
+| S6 representative state (`digest()` then `representatives()`) | `router/inputs.py:158` and `:290` via `_rep_state` (build `d39e981`) | Yes: S5 can commit between them | **No**: the first read set `_rep_checked`, the second skipped the hash comparison and any attempt comparison (F1, reproduced by Codex: 2 shards of source b, `REPRESENTATIVE_UNROUTED`) |
+| S6 S3 chain per source | `router/inputs.py:141-147` (`_chains` cache) | No: the chain is opened once and cached, every table is read from it | n/a (pinned already) |
+| S6 decode states in `shard_files` | `router/inputs.py:227` | Yes in principle | Yes: compared with `ref.job.decode_attempt_id` (`:228` area) |
+| S6 routing shards (`read_routing`) | `router/run.py:344-356` | Index read once, each shard state compared with the index attempt | Yes |
+| S5 `dedup_rep` reads the S4 clusters state twice (`clusters_attempt()` for the digest, then `load()` to `_clusters`) | `flags/run.py:219,231`; `flags/inputs.py:117-125,293-296` | Yes if S4 commits between | **No** (the content-set equality at `flags/inputs.py:303` catches a different population only): Low, other stage, noticed |
+| S8 `_rep_state()` in `global_digest` and in `clusters()` | `decision/inputs.py:239,282` | Yes | **No**: Medium, other stage, noticed (same pin as below) |
+
+**Fix:** `_rep_pinned: ShardState | None` replaces `_rep_checked`. The first `_rep_state()` call reads, hash-checks (when a hash is given) and pins the state; every later call re-reads the committed state and returns the pinned one only if the attempt id is the same; otherwise a different hash raises `RouterPopulationError`, the same hash raises `RouterInputError` ("changed during this run"). The data and the digest therefore come from the one attempt that was checked. Nothing weakened: first-read refusals, the orphan path and the `None` mode are unchanged (the `None` mode also pins now).
+
+**Tests of the fix** (`tests/router/test_s6_population.py`, 11 now; `build_s5` got a `digest` argument so S5 commits a new attempt for the same sources):
+- `test_f1_a_state_for_other_sources_committed_after_the_digest_is_refused` (the Codex probe idea: swap after `digest()`, then `run_router`; expects `RouterPopulationError`, nothing routed);
+- `test_f1_a_new_attempt_for_the_same_sources_committed_after_the_digest_is_refused` (same sources, new attempt: `RouterInputError` "changed during this run", nothing routed);
+- `test_the_pinned_attempt_is_read_again_without_refusal_when_nothing_changed`.
+- On the base build `d39e981` (scratch copy of `src` with that `inputs.py`, `.tmp/s6pp/fixmut.py`): the two F1 tests FAIL (`2 failed, 1 passed`, the passing one is the no-change test); after the fix all 11 pass (`11 passed in 4.46s`).
+- Mutants on the changed lines (scratch copies, new files plus `test_s6_rep_store.py` and `test_route_population.py`), 4/4 killed: FM1 pin dropped (1 failed); FM2 attempt comparison inverted (5 failed); FM3 cache restored, i.e. return the pinned state without comparing (2 failed); FM4 hash check skipped after the pin (1 failed).
+- Class set, one run, `-n 2`, via `test_slot.py`, base temp `<root>/.tmp/s6pp/bt-cls`: `tests/router tests/cli/test_route_population.py tests/concepts/test_rootfree_chain.py tests/fit/test_s3_references_linear.py`: `283 passed in 20.74s` (these are all the test files importing `router.inputs`/`StorageInputs` apart from the dedup `StorageInputs`, a different class).
+- `ruff check src tests`: `All checks passed!`; `ruff format --check src tests`: `668 files already formatted`; `mypy` Windows: `Success: no issues found in 574 source files`; `mypy --platform linux`: the same line.
+- Docs: `docs/stages/S6-router.md` (the pin sentence in "Representative table population"); `docs/execution.md` needs no change.
+- `not_run`: configs sweep and `test_config_key_effect` (no key change); digest pins (none moved); `test_evidence_hash_scopes`, `test_json_depth` (do not exist); the rest of `tests/cli`, `tests/vlm`, `tests/decision`, `tests/fit` (do not import the changed module; the 2642-test class run of round 0 covered them before this delta, which touches only `_rep_state` and its field).
+- Noticed, not done (added): the S5 double read of the S4 clusters state and the S8 double read of the rep state (rows in the RCA table above), Low and Medium.
+
+**Handoff (fix round 1):**
+- **Current status:** F1 fixed and checked as listed; nothing committed. Changed in this round: `src/curation/router/inputs.py` (`_rep_pinned`, `_rep_state`), `tests/router/test_s6_population.py`, `docs/stages/S6-router.md`, this file. Scratch left: `.tmp/s6pp/` in this worktree (logs, `mutants.py`, `fixmut.py`); no process running.
+- **What was already done:** round 0 (check, RCA, 8 tests, 6 mutants) and the Codex F1 reproduction reviewed; the pin, 3 tests, 4 mutants, class set.
+- **What the next agent must do:** the PM purges the children of `<root>/.tmp/s6pp`: `bt`, `bt-cls`, `bt-fx` (`purge-children` refuses that path from this worktree); review the delta (`_rep_state` only) and commits; decides on the S8 and S5 double-read tasks.
+- **What must not be repeated:** one base temp per concurrent pytest run; do not cache a validation result without the identity (attempt id) of what it validated; do not use `ConceptsSettings.sources` as the profile's sources (folder-mode only; use `gpu.source_ids`); do not add the sources to the S5 report (forces a code-version bump).

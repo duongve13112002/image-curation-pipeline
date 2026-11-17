@@ -135,7 +135,7 @@ class StorageInputs:
         self.store, self.settings, self.rep_stage_hash = store, settings, rep_stage_hash
         self._chains: dict[str, Any] = {}
         self._reps: pa.Table | None = None
-        self._rep_checked = False
+        self._rep_pinned: ShardState | None = None
 
     # ---- the S3 chain -----------------------------------------------------------------------------------
     def _chain(self, source_id: str) -> Any:
@@ -159,17 +159,24 @@ class StorageInputs:
         return digest_parts(*parts)
 
     def _rep_state(self) -> ShardState:
-        """The committed representative state, refused unless it was built for this profile (checked once)."""
+        """The representative state of this run. The first call reads the committed state, refuses it unless it was built
+        for this profile and PINS it: the digest and the rows S6 routes then come from that one attempt. Every later call
+        reads the committed state again and refuses (never trusts) one that is not the pinned attempt, so a state S5
+        commits between the digest and the data read cannot be routed unchecked."""
         state = self.store.read_state(REP_STAGE, REP_SHARD)
         if state is None:
             raise RouterInputError(f"stage {REP_STAGE!r} (the representatives) has no committed shard")
-        if (
-            not self._rep_checked
-            and self.rep_stage_hash is not None
-            and state.stage_hash != self.rep_stage_hash
-        ):
+        pinned = self._rep_pinned
+        if pinned is not None and state.attempt_id == pinned.attempt_id:
+            return pinned
+        if self.rep_stage_hash is not None and state.stage_hash != self.rep_stage_hash:
             raise RouterPopulationError(self._population_message(state))
-        self._rep_checked = True
+        if pinned is not None:
+            raise RouterInputError(
+                f"the representative table changed during this run (attempt {pinned.attempt_id} was read first, "
+                f"{state.attempt_id} is committed now); run S6 again"
+            )
+        self._rep_pinned = state
         return state
 
     def _population_message(self, state: ShardState) -> str:

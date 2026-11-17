@@ -16,7 +16,13 @@ from s6_helpers import s6_settings
 from c_helpers import s3_settings
 from curation.decode import DecodeSettings
 from curation.flags import rep_hash, run_s5
-from curation.router import RouterPopulationError, StorageInputs, read_routing, run_router
+from curation.router import (
+    RouterInputError,
+    RouterPopulationError,
+    StorageInputs,
+    read_routing,
+    run_router,
+)
 from curation.router.tables import INDEX_SHARD, INDEX_STAGE
 from curation.storage import Storage
 from s5_helpers import S5Image, S5Memory, s5_inputs, s5_settings
@@ -54,8 +60,11 @@ def s5_for(root: Path, ids: list[str], order: list[str]) -> Any:
     return s5_settings(root, **sources(root, ids), **{"dedup.representative_order": order})
 
 
-def build_s5(root: Path, ids: list[str], order: list[str] = ORDER) -> None:
-    """The real S5 stages over the images of `ids`, every image its own cluster (the S4 double of `S5Memory`)."""
+def build_s5(
+    root: Path, ids: list[str], order: list[str] = ORDER, digest: str = "sha256:test-inputs-1"
+) -> None:
+    """The real S5 stages over the images of `ids`, every image its own cluster (the S4 double of `S5Memory`). Another
+    `digest` is another S5 input state: the representative table is committed again as a new attempt."""
     images = [
         S5Image(n, width=900 - i, height=900, files=((sid, f"{n}.jpg", "ok"),))
         for sid in ids
@@ -63,7 +72,9 @@ def build_s5(root: Path, ids: list[str], order: list[str] = ORDER) -> None:
     ]
     clusters = {img.name: img.name for img in images}
     summary = run_s5(
-        open_store(root), s5_for(root, ids, order), provider=S5Memory(s5_inputs(images, clusters=clusters))
+        open_store(root),
+        s5_for(root, ids, order),
+        provider=S5Memory(s5_inputs(images, clusters=clusters), digest=digest),
     )
     assert [p.status for p in summary.phases][1] in ("done", "resumed")
 
@@ -159,6 +170,57 @@ def test_the_reader_refuses_on_every_entry_point_not_only_the_digest(root: Path,
     with pytest.raises(RouterPopulationError):
         inputs.digest()
     store.close()
+
+
+def swapped_after_digest(root: Path, ids: list[str], swap: Any) -> tuple[StorageInputs, Any]:
+    """A reader for the profile `ids` whose `digest()` is followed by `swap()` (S5 commits a state in between), and the
+    router settings; the stage then reads the representative data after the swap (the Codex probe of F1)."""
+    store = open_store(root)
+    inputs = StorageInputs(store, s3_settings(root, **sources(root, ids)), rep_hash(s5_for(root, ids, ORDER)))
+    digest = inputs.digest
+
+    def digest_then_swap() -> str:
+        value = digest()
+        swap()
+        return value
+
+    inputs.digest = digest_then_swap  # type: ignore[method-assign]  # test hook: the replacement point
+    return inputs, s6_settings(**{"input.sources": [{"id": s, "mode": "free_style"} for s in ids]})
+
+
+def test_f1_a_state_for_other_sources_committed_after_the_digest_is_refused(
+    root: Path, world: Storage
+) -> None:
+    build_s5(root, ["a"])
+    inputs, rs = swapped_after_digest(root, ["a"], lambda: build_s5(root, ["b"]))
+    with pytest.raises(RouterPopulationError, match="sources in the table: b"):
+        run_router(inputs.store, rs, inputs, relations=None)
+    inputs.store.close()
+    assert nothing_routed(root)  # no shard was written from the replaced table
+
+
+def test_f1_a_new_attempt_for_the_same_sources_committed_after_the_digest_is_refused(
+    root: Path, world: Storage
+) -> None:
+    """The hash still matches, but the rows would not be those of the attempt in the S6 input digest."""
+    build_s5(root, ["a"])
+    inputs, rs = swapped_after_digest(
+        root, ["a"], lambda: build_s5(root, ["a"], digest="sha256:test-inputs-2")
+    )
+    with pytest.raises(RouterInputError, match="changed during this run"):
+        run_router(inputs.store, rs, inputs, relations=None)
+    inputs.store.close()
+    assert nothing_routed(root)
+
+
+def test_the_pinned_attempt_is_read_again_without_refusal_when_nothing_changed(
+    root: Path, world: Storage
+) -> None:
+    build_s5(root, ["a"])
+    inputs, _ = swapped_after_digest(root, ["a"], lambda: None)
+    inputs.digest()
+    assert inputs.representatives().num_rows == 2 and inputs.representatives().num_rows == 2
+    inputs.store.close()
 
 
 def test_none_reads_the_table_unchecked_for_the_read_only_collectors(root: Path, world: Storage) -> None:
