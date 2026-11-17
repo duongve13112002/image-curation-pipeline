@@ -26,6 +26,8 @@
 
 **Process settings.** `configure_process` writes process globals (Pillow's pixel limit and truncation switch, the warning filter, the HEIF opener, OpenCV's thread count) and is called only inside a spawned decode worker, which keeps them for its life. A caller that shares its process with other code (the `InlinePool` test double, tests) uses `scoped_process`, which puts all of them back when the last open scope closes (scopes may overlap and close in any order); `InlinePool.close()` does. Exempt: the `cv2` import and `OPENCV_IO_MAX_IMAGE_PIXELS`, which OpenCV reads once at import and nothing can undo ([N125](../note/N125-opencv-pixel-guard-env.md)). `tests/conftest.py` fails any test that leaves the Pillow settings changed (T-PIL).
 
+**Source roots.** No two `input.sources[]` may have equal or nested `root`s (decision 284): files under both would be listed once per source. Compared after resolving links, case-normalized where the file system folds case, URIs by scheme and whole path segments; one function (`profile/paths.py::source_root_conflicts`) serves the profile rule `source_roots_disjoint`, this stage's start and S3.
+
 **Compute.** CPU, `runtime.cpu_workers` worker processes over shards in parallel. The sibling estimate of 15 ms per image for this half (about 4.2 CPU-hours per million images) is an assumption [A]; the pass records no timing claim.
 
 **Depends on.** Nothing.

@@ -14,7 +14,7 @@ from typing import Any
 from curation.ground_truth.config import ReferenceFolder, compare_of
 from curation.ground_truth.errors import GroundTruthConfigError
 from curation.profile.adopt import parse_adopt_list
-from curation.profile.paths import info_root_conflicts
+from curation.profile.paths import info_root_conflicts, source_root_conflicts
 from curation.profile.sentinels import Sentinel
 
 from .opencv_guard import load_opencv, opencv_pixel_limit
@@ -73,6 +73,14 @@ def info_root_of(item: Mapping[str, Any], where: str, mode: Any, root: Any) -> s
     if value == root:
         raise DecodeConfigError(f"{where}.info_root equals its root: the info tree must be a separate folder")
     return value
+
+
+def check_source_roots(project_root: Path, sources: Iterable[tuple[str, str]]) -> None:
+    """Refuse two sources whose roots are equal or nested, compared after resolving links now (decision 284). The same
+    function as the profile rule `source_roots_disjoint` (`source_root_conflicts`), so the two cannot disagree.
+    `sources` are (source id, root)."""
+    for _, message in source_root_conflicts(project_root, list(sources)):
+        raise DecodeConfigError(message)
 
 
 def check_info_roots(

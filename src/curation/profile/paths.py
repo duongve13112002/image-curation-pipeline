@@ -88,6 +88,33 @@ def locations_overlap(root: Path, a: str, b: str) -> bool:
     return sa[:n] == sb[:n]
 
 
+def source_root_conflicts(root: Path, sources: Sequence[tuple[object, object]]) -> list[tuple[int, str]]:
+    """Every pair of input sources whose `root`s overlap (T-ROOTOVERLAP, decision 284): equal, or one inside the other,
+    compared after resolving links (`locations_overlap`: case-normalized where the file system folds case; URIs by scheme
+    and whole path segments). Files under both roots would be listed once per source. `sources` are (id, root) in profile
+    order, folder-mode and free-style alike; an entry whose id or root is not a non-empty text (a sentinel, a failed
+    value) is skipped. Returns (index of the later source of the pair, message naming both ids and both roots as
+    configured), each pair once. The profile rule `source_roots_disjoint` and the S0 check both call this function."""
+    named = [
+        (n, sid, r)
+        for n, (sid, r) in enumerate(sources)
+        if isinstance(sid, str) and sid and isinstance(r, str) and r
+    ]
+    out: list[tuple[int, str]] = []
+    for i, (_, first_id, first_root) in enumerate(named):
+        for n, second_id, second_root in named[i + 1 :]:
+            if locations_overlap(root, first_root, second_root):
+                out.append(
+                    (
+                        n,
+                        f"input.sources[{second_id}].root ({second_root}) overlaps input.sources[{first_id}].root "
+                        f"({first_root}): the roots are equal or one lies inside the other, so the same files would be "
+                        "listed once per source; give each source its own folder",
+                    )
+                )
+    return out
+
+
 def info_root_conflicts(
     root: Path,
     sources: Sequence[tuple[str, object, object]],

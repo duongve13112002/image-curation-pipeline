@@ -28,7 +28,7 @@ from .listing import (
 )
 from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool
-from .settings import DecodeSettings, check_info_roots, ensure_decoders_available
+from .settings import DecodeSettings, check_info_roots, check_source_roots, ensure_decoders_available
 from .shard import STAGE, ShardReport, ShardRunner
 
 CODE_VERSION = (
@@ -156,6 +156,8 @@ def run_decode_pass(
     ensure_decoders_available(settings)
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
+    # T-ROOTOVERLAP (decision 284): no two sources may share files; the same function as the profile rule
+    check_source_roots(store.project_root, [(s.id, s.root) for s in settings.sources])
     # T-REFINFO B2: no info tree may overlap any source root, another info tree or the data root (links resolved now),
     # checked before any view is built
     check_info_roots(

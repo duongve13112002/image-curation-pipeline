@@ -27,7 +27,7 @@ import pyarrow as pa
 
 from curation.decode.index import index_digest, read_index
 from curation.decode.listing import INFO_REFERENCE_ENTRY, REFERENCE_ENTRY
-from curation.decode.settings import DecodeConfigError, check_info_roots
+from curation.decode.settings import DecodeConfigError, check_info_roots, check_source_roots
 from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory, default_adapter_factory
 from curation.gpu_pass.adopt import adoption_of as gpu_adoption_of
@@ -175,6 +175,8 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     # before any view is built. `source` stands for its own entry of the profile's list.
     everyone = [(s.id, s.root, s.info_root) for s in settings.rules.sources if s.id != source.id]
     try:
+        # T-ROOTOVERLAP: the sources' roots are disjoint (the same function as S0 and the profile rule)
+        check_source_roots(store.project_root, [*((i, r) for i, r, _ in everyone), (source.id, source.root)])
         check_info_roots(
             store.project_root,
             store.settings.data_root,

@@ -2978,6 +2978,10 @@
       "rule": "configured paths resolve (links included) inside the project unless the key may point anywhere; credentials only under .secrets/"
     },
     {
+      "id": "source_roots_disjoint",
+      "rule": "no two input.sources[] have the same root or one root inside another, after resolving links (decision 284)"
+    },
+    {
       "id": "info_root_disjoint",
       "rule": "input.sources[].info_root is null on a free_style source and never overlaps any source's root, another info_root or storage.data_root"
     },
