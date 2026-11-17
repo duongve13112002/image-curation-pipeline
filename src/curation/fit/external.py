@@ -98,7 +98,10 @@ def load_frozen(store: Any, s: CalSettings, artifact: str, model_id: str) -> Cal
     """The frozen calibrator, checked by the reader the S6 stage uses (schema, hash, features, embedding model)."""
     try:
         doc = load_json(store, artifact, "fit.external_validation.calibrator", CalibratorError)
-        shape = cast(RouterSettings, _Shape(str(doc.get("kind")), s.features, s.keyword_features, artifact))
+        shape = cast(
+            RouterSettings,
+            _Shape(str(doc.get("kind")), s.features, s.keyword_features, artifact, bool(s.reference_ann)),
+        )
         return parse_calibrator(doc, shape, model_id=model_id)
     except CalibratorError as exc:
         raise FitInputError(f"fit.external_validation.calibrator {artifact!r}: {exc}") from exc

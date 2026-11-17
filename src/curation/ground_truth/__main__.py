@@ -144,6 +144,10 @@ def main(argv: list[str] | None = None) -> int:
         "--from", dest="source", required=True, type=Path, help="the user's verdict file (Markdown tables)"
     )
     args = parser.parse_args(argv)
+    # a relative profile path is read against the current directory, as `python -m curation` and `curation.profile` do
+    # (`load_profile` alone would read it against the project root)
+    if not args.profile.is_absolute():
+        args.profile = Path.cwd() / args.profile
     if args.command == "user-verdicts-import":
         from .user_verdicts_cli import run_import_command as import_verdicts
 

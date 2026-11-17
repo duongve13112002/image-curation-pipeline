@@ -40,12 +40,14 @@ class CalSettings:
     reliability_bins: int
     bootstrap_resamples: int
     ece_max: float
+    # the four router keys below are read only for the router fit (T-P3BATCH2 item 5): a VLM-only fit holds the empty
+    # values, so a router-only change cannot move its stage hash and a profile without them loads there
     features: tuple[str, ...]  # router.calibrator.features
     keyword_features: tuple[str, ...]  # router.calibrator.keyword_features
-    top_k: int
+    top_k: int | None  # concepts.top_k
     reference_ann: bool | None  # router.candidates.reference_ann (T-REFINFO B5); read only for the router fit
     keyword_cross_rows: str | None  # fit.keyword_labels.cross_concept_rows; read only for the router fit
-    router_artifact: str
+    router_artifact: str  # router.calibrator.artifact; "" when the router is not fitted
     vlm_artifact: str
     precision_target: float | None  # router.precision_target; read only for the router fit
     # router.candidate_recall_target (T-CANDKEYS, decisions 244, 246): the recall `candidate_p_min` is fitted against, so
@@ -89,10 +91,10 @@ class CalSettings:
         intervals = _block(truth, "ground_truth", "intervals")
         fit = _block(values, "", "fit")
         cal = _block(fit, "fit", "calibration")
-        rtr = _block(values, "", "router")
-        calibrator = _block(rtr, "router", "calibrator")
+        rtr = _block(values, "", "router") if router else {}
+        calibrator = _block(rtr, "router", "calibrator") if router else {}
         stage = _block(_block(values, "", "vlm"), "vlm", "stage")
-        concepts = _block(values, "", "concepts")
+        concepts = _block(values, "", "concepts") if router else {}
         where = "fit.calibration"
 
         def names(key: str, allowed: tuple[str, ...]) -> tuple[str, ...]:
@@ -126,8 +128,10 @@ class CalSettings:
             )
         from .settings import _bad
 
-        features = names("features", FEATURES)
-        check_reference_features(features, lambda msg: _bad("router.calibrator.features", msg))
+        features: tuple[str, ...] = ()
+        if router:
+            features = names("features", FEATURES)
+            check_reference_features(features, lambda msg: _bad("router.calibrator.features", msg))
         # T-REFINFO B5: the router fit's rows hold the candidates S6 would score, so they read the same toggle (read only
         # for the router fit, like the other router targets)
         reference_ann: bool | None = None
@@ -165,15 +169,15 @@ class CalSettings:
             bootstrap_resamples=_int(cal, where, "bootstrap_resamples", 1),
             ece_max=fraction(cal, where, "ece_max"),
             features=features,
-            keyword_features=names("keyword_features", KEYWORD_FEATURES),
-            top_k=_int(concepts, "concepts", "top_k", 1),
+            keyword_features=names("keyword_features", KEYWORD_FEATURES) if router else (),
+            top_k=_int(concepts, "concepts", "top_k", 1) if router else None,
             reference_ann=reference_ann,
             keyword_cross_rows=_text_in(
                 _block(fit, "fit", "keyword_labels"), "fit.keyword_labels", "cross_concept_rows", CROSS_RULES
             )
             if router
             else None,
-            router_artifact=_plain_name(calibrator, "router.calibrator", "artifact"),
+            router_artifact=_plain_name(calibrator, "router.calibrator", "artifact") if router else "",
             vlm_artifact=vlm_artifact,
             precision_target=fraction(rtr, "router", "precision_target") if router else None,
             candidate_recall_target=fraction(rtr, "router", "candidate_recall_target") if router else None,

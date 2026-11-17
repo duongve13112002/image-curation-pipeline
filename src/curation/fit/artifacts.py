@@ -45,6 +45,7 @@ class _Shape:
     features: tuple[str, ...]
     keyword_features: tuple[str, ...]
     artifact: str
+    reference_ann: bool
 
 
 CALIBRATOR_ARTIFACTS = "calibrator_artifacts"  # protocol-bound: the record's `info` field: {artifact name: sha256 it was written with}
@@ -106,7 +107,10 @@ def write_artifacts(
                 final = finalize(dict(doc), run_id, evidence_report)
                 data = canonical(final)
                 if final["schema"] == ROUTER_SCHEMA:
-                    shape = cast(RouterSettings, _Shape(final["kind"], s.features, s.keyword_features, name))
+                    shape = cast(
+                        RouterSettings,
+                        _Shape(final["kind"], s.features, s.keyword_features, name, bool(s.reference_ann)),
+                    )
                     model = final["identity"]["embedding_model_id"]
                     parse_calibrator(final, shape, model_id=model)
                     written._undo.append(_put(store, name, data))

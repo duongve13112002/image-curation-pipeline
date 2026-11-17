@@ -102,7 +102,10 @@ def s3_references(store: Any, config: Any, sid: str) -> S3References:
         rows: list[dict[str, Any]] | None = None
         for shard in reader.score_shards(sid):
             if reader.reference_attempt(sid, shard) is not None:
-                rows = (rows or []) + reader.reference_scores(sid, shard).to_pylist()
+                # one shard's rows at a time, appended in place (a concatenation per shard copied every row so far)
+                if rows is None:
+                    rows = []
+                rows.extend(reader.reference_scores(sid, shard).to_pylist())
     except (ConceptsStale, ConceptsError, RouterInputError, ValueError) as exc:
         raise FitInputError(
             f"stage S3 (reference scores): no current tables for source {sid!r}: {exc}"
@@ -364,6 +367,8 @@ def load_cal_inputs(
             # leak guard always
             if s.reference_ann is None:
                 raise FitInputError("the router fit needs router.candidates.reference_ann")
+            if s.top_k is None:
+                raise FitInputError("the router fit needs concepts.top_k")
             reads = s.reference_ann or any(f in REFERENCE_FEATURES or f == HAS_REFERENCES for f in s.features)
             refs = s3_references(store, config, sid)
             got, counts = router_pairs(

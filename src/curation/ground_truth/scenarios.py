@@ -575,8 +575,21 @@ def with_references(ctx: Ctx, plan: Plan, count: int, stream: Stream) -> Plan:
             by_folder.setdefault(entry.dest.rpartition("/")[0], []).append(i)
     chosen: dict[int, str] = {}  # entry index -> reference destination
     short: list[str] = []
+    # byte-identical gold images are one candidate (the first in folder and name order): S2 embeds one vector per content
+    # id, so two chosen copies would list one reference more than is embedded (T-P3BATCH2 item 9). The other copies keep
+    # their rows unless their content is chosen (the ban below)
+    seen_content: set[str] = set()
+    duplicates = 0
     for folder in sorted(by_folder):
-        idx = sorted(by_folder[folder], key=lambda i: plan.entries[i].dest)
+        idx = []
+        for i in sorted(by_folder[folder], key=lambda i: plan.entries[i].dest):
+            source = plan.entries[i].source
+            assert source is not None  # `_eligible_reference`
+            if source.sha256 in seen_content:
+                duplicates += 1
+                continue
+            seen_content.add(source.sha256)
+            idx.append(i)
         if len(idx) <= count:
             short.append(folder)
             continue
@@ -601,6 +614,16 @@ def with_references(ctx: Ctx, plan: Plan, count: int, stream: Stream) -> Plan:
         "images": len(chosen),
         "rows_removed": removed,
         "reference_short_folders": short,
+        "reference_duplicates_dropped": duplicates,
+        # decision 290: a scenario that asked for references and got none is reported, never refused
+        **(
+            {
+                "warning": f"reference_images={count} selected no reference: no folder has more than {count} "
+                "eligible images, so this scenario measures no reference behaviour"
+            }
+            if not chosen
+            else {}
+        ),
     }
     return out
 

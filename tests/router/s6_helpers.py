@@ -121,6 +121,8 @@ def s6_calibrator_doc(
             "embedding_model_id": model_id,
             "fit_id": "fit-test",
             "evidence_report": "reports/test.md",
+            # the candidate set the double was "fitted" on: the settings' own toggle (recorded only when on, as the fit does)
+            **({"reference_ann": True} if s.reference_ann else {}),
         },
         "heads": {"concept": head(s.features), "keyword": head(s.keyword_features)},
     }

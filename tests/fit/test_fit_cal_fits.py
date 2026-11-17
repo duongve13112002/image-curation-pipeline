@@ -238,6 +238,7 @@ def test_the_router_fit_writes_a_calibrator_the_reader_loads_and_limits_inside_t
                 "features": tuple(s.features),
                 "keyword_features": tuple(s.keyword_features),
                 "artifact": "router_cal.json",
+                "reference_ann": False,
             },
         )()
         loaded = load_calibrator(store, shape, model_id="emb-1")
@@ -250,6 +251,39 @@ def test_the_router_fit_writes_a_calibrator_the_reader_loads_and_limits_inside_t
         )  # the fit's probabilities are the reader's
         with pytest.raises(CalibratorError, match="embedding"):
             load_calibrator(store, shape, model_id="other-model")
+    finally:
+        store.close("run-1")
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_router_artifact_records_reference_ann_only_when_on_and_s6_refuses_the_other_toggle(
+    project: Path, on: bool
+) -> None:
+    """T-P3BATCH2 item 6: the artifact names the candidate set it was fitted on (absent = off, so the toggle-off bytes
+    are unchanged); the reader refuses the other toggle."""
+    s = cal_settings(vlm=False, **{"router.candidates.reference_ann": on})
+    results = by_name(fit_router(s, router_world(), INFO))
+    assert ("reference_ann" in results["router.calibrator"].artifacts["router_cal.json"]["identity"]) is on
+    store = fit_open_store(project)
+    try:
+        write_artifacts(store, list(results.values()), s, "run-7", "evidence/fit/run-7/fit_evidence.md")
+        same, other = (
+            type(
+                "S",
+                (),
+                {
+                    "kind": "logistic",
+                    "features": tuple(s.features),
+                    "keyword_features": tuple(s.keyword_features),
+                    "artifact": "router_cal.json",
+                    "reference_ann": toggle,
+                },
+            )()
+            for toggle in (on, not on)
+        )
+        assert load_calibrator(store, same, model_id="emb-1").fit_id == "run-7"
+        with pytest.raises(CalibratorError, match="reference_ann"):
+            load_calibrator(store, other, model_id="emb-1")
     finally:
         store.close("run-1")
 

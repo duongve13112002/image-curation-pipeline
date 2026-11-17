@@ -176,7 +176,11 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     everyone = [(s.id, s.root, s.info_root) for s in settings.rules.sources if s.id != source.id]
     try:
         # T-ROOTOVERLAP: the sources' roots are disjoint (the same function as S0 and the profile rule)
-        check_source_roots(store.project_root, [*((i, r) for i, r, _ in everyone), (source.id, source.root)])
+        # in profile order, so the error names the two sources in the order S0 and the profile rule name them
+        listed = [(s.id, source.root if s.id == source.id else s.root) for s in settings.rules.sources]
+        if all(i != source.id for i, _ in listed):
+            listed.append((source.id, source.root))  # a source the profile does not list: last
+        check_source_roots(store.project_root, listed)
         check_info_roots(
             store.project_root,
             store.settings.data_root,
