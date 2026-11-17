@@ -1321,6 +1321,21 @@ def _paths(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "source_roots_disjoint",
+    "no two input.sources[] have the same root or one root inside another, after resolving links (decision 284)",
+)
+def _source_roots(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    sources = g(v, "input.sources")
+    if not isinstance(sources, list):
+        return
+    pairs = [
+        (item.get("id"), item.get("root")) if isinstance(item, dict) else (None, None) for item in sources
+    ]
+    for n, message in P.source_root_conflicts(root, pairs):
+        _err(ctx, "cross", f"input.sources[{n}].root", message)
+
+
+@rule(
     "info_root_disjoint",
     "input.sources[].info_root is null on a free_style source and never overlaps any source's root, another "
     "info_root or storage.data_root",
