@@ -15,7 +15,7 @@ import pytest
 from c_helpers import s3_settings
 from curation.concepts import ConceptsSettings
 from curation.decode import DecodeSettings
-from curation.flags import run_s5
+from curation.flags import rep_hash, run_s5
 from curation.flags.tables import ALL_SHARD, REP_FILE, REP_STAGE, rep_shard_id
 from curation.router.errors import RouterInputError
 from curation.router.inputs import REP_SHARD, StorageInputs, digest_parts
@@ -55,7 +55,7 @@ def reader(store: Storage, root: Path) -> StorageInputs:
             ]
         },
     )
-    return StorageInputs(store, settings)
+    return StorageInputs(store, settings, rep_hash(s5_settings(root)))
 
 
 def test_s6_the_representative_state_is_found_under_the_id_the_writer_commits(root: Path) -> None:

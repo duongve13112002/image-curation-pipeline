@@ -97,7 +97,8 @@ def s3_references(store: Any, config: Any, sid: str) -> S3References:
     from curation.router.inputs import StorageInputs
 
     try:
-        reader = StorageInputs(store, ConceptsSettings.from_config(config))
+        # `None`: unchecked representative population; this reader never touches the representative table
+        reader = StorageInputs(store, ConceptsSettings.from_config(config), None)
         contents = reader.reference_contents(sid)
         rows: list[dict[str, Any]] | None = None
         for shard in reader.score_shards(sid):
@@ -123,7 +124,8 @@ def _s3_tables(
     from curation.router.inputs import StorageInputs
 
     try:
-        reader = StorageInputs(store, ConceptsSettings.from_config(config))
+        # `None`: unchecked representative population; this reader never touches the representative table
+        reader = StorageInputs(store, ConceptsSettings.from_config(config), None)
         concepts = reader.concepts(sid).to_pylist()
         scores: list[dict[str, Any]] = []
         keywords: list[dict[str, Any]] = []

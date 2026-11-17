@@ -17,3 +17,8 @@ class CalibratorError(RouterError):
 
 class RouterInputError(RouterError):
     """An input table is stale, missing or holds a value S6 may not guess (R-001: never a placeholder)."""
+
+
+class RouterPopulationError(RouterInputError):
+    """The committed representative table was built for other sources or another S5 profile than this run's (R-031): routing
+    it would send every unmatched representative to the orphan shard, or drop the clusters of a source it never saw."""

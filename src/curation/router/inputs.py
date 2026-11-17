@@ -27,10 +27,10 @@ from curation.decode import read_current_rows
 from curation.flags.tables import REP_FILE as REP_FILE  # re-exported by `curation.router`
 from curation.flags.tables import REP_STAGE as REP_STAGE
 from curation.flags.tables import rep_shard_id
-from curation.storage import Storage
+from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
 
-from .errors import RouterInputError
+from .errors import RouterInputError, RouterPopulationError
 
 # protocol-bound: the representative table of piece 1. The stage, the file and the shard name are the writer's own
 # constants (`flags/tables.py`); the shard id is the one the writer commits under (`shard_id_for(stage, "all")`,
@@ -127,10 +127,15 @@ class StorageInputs:
     """The real reader. `settings` is the S3 settings built from the same profile (the S3 chain is found again from them:
     a shard written under another stage hash or for other inputs raises `ConceptsStale`, never a mixed read)."""
 
-    def __init__(self, store: Storage, settings: ConceptsSettings) -> None:
-        self.store, self.settings = store, settings
+    def __init__(self, store: Storage, settings: ConceptsSettings, rep_stage_hash: str | None) -> None:
+        """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
+        `flags/run.py`): the table is read only when its state carries that hash, since the table is data-root wide and
+        another run's sources or S5 profile would otherwise be trusted after the digest check alone. `None` = unchecked,
+        for the read-only fit collectors that route nothing."""
+        self.store, self.settings, self.rep_stage_hash = store, settings, rep_stage_hash
         self._chains: dict[str, Any] = {}
         self._reps: pa.Table | None = None
+        self._rep_pinned: ShardState | None = None
 
     # ---- the S3 chain -----------------------------------------------------------------------------------
     def _chain(self, source_id: str) -> Any:
@@ -150,11 +155,52 @@ class StorageInputs:
             chain = self._chain(sid)
             parts += [sid, chain.concepts.attempt_id, chain.health.attempt_id]
             parts += [s.attempt_id for s in chain.scores]
-        rep = self.store.read_state(REP_STAGE, REP_SHARD)
-        if rep is None:
-            raise RouterInputError(f"stage {REP_STAGE!r} (the representatives) has no committed shard")
-        parts.append(rep.attempt_id)
+        parts.append(self._rep_state().attempt_id)
         return digest_parts(*parts)
+
+    def _rep_state(self) -> ShardState:
+        """The representative state of this run. The first call reads the committed state, refuses it unless it was built
+        for this profile and PINS it: the digest and the rows S6 routes then come from that one attempt. Every later call
+        reads the committed state again and refuses (never trusts) one that is not the pinned attempt, so a state S5
+        commits between the digest and the data read cannot be routed unchecked."""
+        state = self.store.read_state(REP_STAGE, REP_SHARD)
+        if state is None:
+            raise RouterInputError(f"stage {REP_STAGE!r} (the representatives) has no committed shard")
+        pinned = self._rep_pinned
+        if pinned is not None and state.attempt_id == pinned.attempt_id:
+            return pinned
+        if self.rep_stage_hash is not None and state.stage_hash != self.rep_stage_hash:
+            raise RouterPopulationError(self._population_message(state))
+        if pinned is not None:
+            raise RouterInputError(
+                f"the representative table changed during this run (attempt {pinned.attempt_id} was read first, "
+                f"{state.attempt_id} is committed now); run S6 again"
+            )
+        self._rep_pinned = state
+        return state
+
+    def _population_message(self, state: ShardState) -> str:
+        """Names the profile's sources and the table's (clusters per source) so the operator sees which side differs.
+        The counts only explain; the refusal itself rests on the recorded stage hash."""
+        table = read_listed_table(self.store, state, REP_FILE, ["occurrence_id", "cluster_id"])
+        clusters: dict[str, set[str]] = defaultdict(set)
+        for occ, cid in zip(table["occurrence_id"].to_pylist(), table["cluster_id"].to_pylist(), strict=True):
+            clusters[occ["source_id"]].add(cid)
+        found = ", ".join(f"{sid} ({len(c)} clusters)" for sid, c in sorted(clusters.items())) or "none"
+        profile = sorted(
+            self.settings.gpu.source_ids
+        )  # every configured source (`settings.sources` is folder-mode only)
+        same = sorted(clusters) == profile
+        cause = (
+            "the sources match, so the S5 representative order, library versions or code version differ"
+            if same
+            else "it was written for other sources"
+        )
+        return (
+            f"the representative table (stage {REP_STAGE!r}) was not built for this profile: {cause}; "
+            f"profile sources: {', '.join(profile)}; sources in the table: {found}. "
+            "Run S5 again for this profile (`python -m curation score`, which resumes finished stages), then route again"
+        )
 
     def model_id(self) -> str:
         ids: set[str] = set()
@@ -248,9 +294,7 @@ class StorageInputs:
     def representatives(self) -> pa.Table:
         if self._reps is not None:
             return self._reps
-        state = self.store.read_state(REP_STAGE, REP_SHARD)
-        if state is None:
-            raise RouterInputError(f"stage {REP_STAGE!r} (the representatives) has no committed shard")
+        state = self._rep_state()
         table = read_listed_table(self.store, state, REP_FILE)
         for col in ("occurrence_id", "content_id", "cluster_id", "is_rep", "rep_occurrence_id"):
             if col not in table.column_names:

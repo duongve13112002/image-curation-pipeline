@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from .bands import ABSENT, GENERAL_ONLY, PARTIAL, PRESENT, UNCERTAIN, Evidence, assign_band, priority
 from .calibrator import Calibrator, load_calibrator, parse_calibrator
-from .errors import CalibratorError, RouterConfigError, RouterError, RouterInputError
+from .errors import CalibratorError, RouterConfigError, RouterError, RouterInputError, RouterPopulationError
 from .inputs import REP_FILE, REP_SHARD, REP_STAGE, RouterInputs, StorageInputs, reps_from_rows
 from .run import (
     RELATIONS_ABSENT,
@@ -40,6 +40,7 @@ __all__ = [
     "RouterConfigError",
     "RouterError",
     "RouterInputError",
+    "RouterPopulationError",
     "RouterInputs",
     "RouterSettings",
     "RouterSummary",
