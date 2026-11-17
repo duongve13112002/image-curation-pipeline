@@ -178,6 +178,97 @@ Shared rule: one pure helper `effective_mode(source_mode, folder) -> "folder" | 
 - **What the next agent must do:** review (fresh agent) the delta; the PM commits and records decisions 307/309 applied plus the option 2 and empty-chain deviation as PM decisions pending user review.
 - **What must not be repeated:** the consumer trace (Step 0 table), the mutant runs, class sets A and B, the pin recomputation (values come from the test output).
 
+## Review (Gemini Flash)
+
+Reviewer: Gemini 3.8 Flash (high), read-only workspace on `54fec58..25a2dbe`. Verdict: **PASS**, no P0-P3. Checked S3 discovery and population, S5 rep election, S6 `route_shard` and member candidates, S7 queue (no own request without an ordinal), S8 `Facts.source_mode`, S9 report and manifest, review export, apply untagged fallback, the four differential tests, the empty-root chain, the five version bumps with `adopt_stale_config` refusal, R-001, schema, READ_RULES, example profile and docs. It judged the full empty S3 chain correct. Full report: PM state `rootfree-gem1-review.md`.
+
+## Review (Codex)
+
+Reviewer: Codex (codex-review profile), branch `rootfree` HEAD `25a2dbe`. Verdict: **FAIL, review incomplete**; 0 proven P0-P2. The 50 assigned tests passed.
+- RF-C1 / P3 / `tests/concepts/test_s3_rootfree.py:117`: the root-only regression stops at S3; S6 and S8 coverage uses doubles, so no committed test runs real readers through S3 -> S5 -> S6 -> S8 -> S9 for a root-only source, nor the layout nested `outer/inner` concepts plus root files, root `info.txt`, a CSV row and `reference/` directly under the root.
+- Two reviewer probes stopped on setup (missing `tests/` on `sys.path`; Windows path over 259 characters from a long base temp), not on product behaviour.
+- PM action: fix round 1 adds the real-reader regressions with short paths (RF-C1).
+
+## Fix round 1
+
+Brief: PM `[NEW TASK] T-ROOTFREE fix round 1` (RF-C1, P3). Fresh worker; build `25a2dbe`. Tests first; product code only if a new test exposes a defect (then stop and report with the RCA).
+
+### Step 0
+
+**RCA (S31).** RF-C1 cause class: an end-to-end behaviour proven only stage by stage, with doubles at the stage boundaries (S6 `NoConceptInputs`, S8 `MemInputs`), so no committed test joins the real S3 chain to the real S5/S6/S8/S9 readers.
+
+**Sweep: readers of the S3 chain, and which committed test reads an empty or root-only chain with the real reader**
+
+| # | Reader | file:line | Committed real-reader test on an empty/root-only S3 chain | New test |
+|---|---|---|---|---|
+| 1 | S3 readers (`open_chain`, `read_concepts`, scores, stats, health, report) | `concepts/reader.py:38` | `tests/concepts/test_s3_rootfree.py:117` | (a), (b) |
+| 2 | S3 resume (`current_chain`, `ran`) | `concepts/run.py:473`, `:138` | `test_s3_rootfree.py:131-132` (`ran == []`) | (c) |
+| 3 | S6 router inputs `StorageInputs` (`_chain`, concepts, health, keyword stats, score shards) | `router/inputs.py:139-241` | none (`test_s6_rootfree.py:93,109` is the `NoConceptInputs` double) | (a), (b), (c) |
+| 4 | S6 zero-concept free job / root rep branch in `route_shard` | `router/run.py:195-205, 503-584` | none on real inputs (double only) | (a), (b) |
+| 5 | S7 queue from real routing rows (`rebuild_queue` -> `vlm/stage.py:317 build_queue`) | `decision/inputs.py:159` | none | (a) asserts the empty queue |
+| 6 | S8 `StorageDecisionInputs` (`_chain`, `concept_keywords`, `concept_folders`) | `decision/inputs.py:216, 247, 316` | none (`test_s8_rootfree.py:66` is `MemInputs`) | (a), (b), (c) |
+| 7 | S9 `run_export` / manifest / report over `DecisionInputs` | `export/run.py:263` | none | (a), (b), (c) |
+| 8 | S9 adopted S3 states | `export/adopted.py:70` | none | not covered -> Noticed |
+| 9 | Review export (`concept_folders`, `concept_keywords`) | `review/export.py:368` | none (`test_s8_rootfree.py:80` calls `_own_folder_concept` only) | not covered -> Noticed |
+| 10 | Review import / review run `TagBook(concept_keywords)` | `review/import_.py:126`, `review/run.py:666` | none | not covered -> Noticed |
+| 11 | Fit inputs over the S3 chain | `fit/inputs.py:364-370` | none | not covered -> Noticed |
+| 12 | Concept tree S3t over S3 concepts | `concepts/tree/reader.py:107` | `test_s3t_stage.py:796` (free-style source only; root-only folder source: none) | not covered -> Noticed |
+| 13 | Embedding-eval export | `embedding_eval/export.py:54` | none | not covered -> Noticed |
+| 14 | CLI compose committed-row counts | `cli/compose.py:300` | none | not covered -> Noticed |
+
+**Helpers reused (research, source-verified):** `c_helpers.build_project` (`tests/concepts/c_helpers.py:320`: real S0/S1 decode + S2 `run_pass` with the labelled tower doubles, including `scores.parquet`, `gpu_pass/shard.py:461`), `test_s3_rootfree.run` (`:33`, real `run_concepts`), `concepts/conftest.py:50` short `root` fixture; S5 `run_s5(store, settings)` with the real `StorageFlagInputs` (`flags/run.py:255-258`, `flags/inputs.py:110`), `s5_values` (`tests/flags/s5_helpers.py:94`); labelled S4 singleton double written through `store.shard_writer(CLUSTERS_STAGE, ...)` (as the Codex probe); S6 `run_router(store, settings, StorageInputs(...))` (`router/run.py:161`, `router/inputs.py`), `s6_settings` / `s6_calibrator_doc` / `s6_write_json` (`tests/router/s6_helpers.py:71, 85, 133`); S7 `rebuild_queue` (`decision/inputs.py:159`); S8 `run_decisions(store, settings, StorageDecisionInputs(...), run_id=)` (`decision/run.py:338`), `s8_helpers.values/settings` (`:35, :88`); S9 `run_export(...)` (`export/run.py:263`), `s9_helpers.export_settings` (`:42`). Resume fields: S3 `ran`, S5 `PhaseResult.status` (`flags/run.py:52`), S6/S8 `ShardResult.status` (`router/run.py:81`, `decision/run.py:74`), S9 `ExportSummary.status` (`export/run.py:50`).
+
+**Test plan** (one new file `tests/concepts/test_rootfree_chain.py`; it adds `tests/flags`, `router`, `decision`, `export` to `sys.path` as the sibling conftests do; short fixture names, the `root` fixture, base temp `.tmp/rf1/bt`):
+- Shared `_chain(project, sources)` helper: S3 (real) -> labelled S4 singletons -> S5 real readers (general filters: test-only typed blur threshold so every image carries a general-filter flag, as the Codex probe) -> S6 real `StorageInputs` (labelled calibrator doc only when the source has concepts) -> S7 `rebuild_queue` -> S8 real -> S9 real; returns the summaries, routing rows and manifest rows.
+- (a) root-only folder source (`r1.jpg`, `r2.jpg`, root `info.txt`): every image in the manifest, `remove` false, `tags == []`, general-filter reason present, routing `general_only` with `concept_ordinal` null, S7 queue `[]`, S8 and S9 `done`.
+- (b) layout `outer/{a,b}.jpg`, `outer/inner/{a,b}.jpg` (+ its `info.txt`), root `r1.jpg`, root `info.txt`, `mapping.csv` with a row for the root, `reference/` directly under the root. Asserts: concept folders `["outer", "outer/inner"]`, no keyword/tag from the root text file or CSV row anywhere (concepts, routing, manifest); S3 concepts/stats/scores equal to the same tree without the root files (as `test_s3_rootfree.py:76`); the root file's S6 routing row and S8/S9 manifest row equal to the same file in a free-style source, apart from source, path, occurrence and shard/digest/attempt/run columns. If subfolder images make the S7 queue non-empty, the profile sets no VLM call (`vlm.max_calls_per_cluster` budget 0 -> empty queue; R-001 keeps them `uncertain`), checked at build time.
+- (c) rerun (a) and (b) on the same stores: S3 `ran == []` per source; S5 phases, S6 and S8 shards `resumed`; S9 `resumed`.
+- Test-only helper change if needed: an optional `mode` for the main source in `c_helpers.build_project` (default unchanged) to build the free-style twin.
+- Mutants (scratch copy of the one changed file, `-o pythonpath=<copy>`): m1 `router/run.py route_shard` sends a root rep down the concept path; m2 `discover.py` keeps the root as a concept; m3 `decision/run.py` uses the source mode instead of `occurrence_mode`; (m4 optional) `router/run.py` zero-concept source keeps its score job. (a) must kill m1 and m2.
+- Class set (test_slot, `-n 2`): the new file, `tests/concepts/test_s3_rootfree.py`, `tests/router/test_s6_rootfree.py`, `tests/decision/test_s8_rootfree.py`, `tests/export`. Configs sweep, `test_config_key_effect`, digest pins: `not_run` (no config, no pin change).
+
+**Unknowns:** whether a folder source with concepts needs the S6 calibrator file through `StorageInputs` (expected yes: labelled doc); whether the subfolder images of (b) leave a non-empty S7 queue (handled by the zero-call budget above); the exact CSV row format of `mapping.csv` (`stage_helpers.py:75`). Questions: none.
+
+### Steps (fix round 1)
+
+- Step 0 approved (QA FEEDBACK). Step 1: `c_helpers.build_project(mode=...)` (test-only, default unchanged); `tests/concepts/test_rootfree_chain.py` (a), (b), (c x2): 4 passed. S7 in (b): the labelled calibrator double (`p = sigmoid(20 is_own - 10)`) leaves the queue empty (asserted `queue == []`), so neither the S7 double nor a zero budget was needed. Next: mutants.
+
+- Step 2: mutants via `.tmp/rf1/mutants.py` (overlay of ONE mutated module plus `__init__` shims that put the overlay first on the package `__path__`; the rest of `curation` read in place; `-o pythonpath=<overlay>`). m0 (unmutated overlay): 4 passed. Then ruff, format, mypy; class set.
+
+### Results (fix round 1)
+
+- **Changed files:** `tests/concepts/test_rootfree_chain.py` (new), `tests/concepts/c_helpers.py` (`build_project(..., *, mode="folder")`: `main`'s mode in the decode and S2 values, and `Project.sources` set for a non-folder main so S3 settings see it). No product code, config, doc or pin changed.
+- **What the tests prove (real S3 -> S5 -> S6 -> S7 queue -> S8 -> S9 readers/writers, one store per tree):** (a) root-only folder source (2 root images + root `info.txt`): 0 concepts, S5 phases `done`, S7 queue `[]`, S8/S9 `done`, both images in the manifest, `remove` false, `tags == []`, general-filter reasons present, routing `general_only` with `concept_ordinal` null; routing and manifest rows equal to the same bytes in a free-style source apart from `WHERE` columns (source, path, occurrence ids, run id, config hash, S6 stage hash, which binds the profile's source modes). (b) nested `outer`, `outer/inner` + root image, root `info.txt`, CSV rows for `""` and the root leaf `in`, `reference/` under the root: concept folders exactly `["outer", "outer/inner"]`; concepts, concept stats, concept and keyword scores equal to the tree without the root files; every manifest tag is a subfolder-concept keyword; the root row equals its free-style twin; every subfolder routing and manifest row equals the stripped tree's; `outer/inner` images carry that concept's keywords. (c) both layouts rerun on the same store: S3 `ran == []`, S5 phases, S6 and S8 shards `resumed`, S9 `resumed`, manifest unchanged.
+- **Labelled doubles:** S0-S2 tower doubles (`c_helpers`), S4 singletons written through `store.shard_writer` (pattern of `tests/flags/test_s5_storage_inputs.py:80`), S6 calibrator file `p = sigmoid(20 is_own - 10)` built from `s6_calibrator_doc` (only for a folder source with a concept). No S7 double: the queue is empty in every case (asserted), so no zero-budget key either.
+- **Mutants** (`.tmp/rf1/mutants.py`, one file each, overlay; each run of the new file, `-n 0`): m0 unmutated overlay `4 passed`; m1 `router/run.py:524-525` root reps down the concept path: KILLED by (b) only (`1 failed, 3 passed`); m2 `discover.py:282` root concept restored: KILLED by (a), (b), (c x2) (`4 failed`); m3 `decision/run.py:207` S8 decides a root file in folder mode: SURVIVED (`4 passed`); m4 `router/run.py:175` zero-concept source keeps its score jobs: KILLED by (a), (c root_only) (`2 failed, 2 passed`).
+  - Brief deviation: (a) cannot kill m1 by construction: a source with no concept gets the free job (`router/run.py:175, 202-211`) and never reaches `route_shard`; m1 is killed by (b), the layout where root reps share an S3 shard with concept reps.
+  - m3 survival: on these layouts the S6 `general_only` row (null ordinal, no candidates) already fixes the S8 outcome, so the S8 occurrence mode is behaviour-equivalent end to end here; it stays pinned by the unit test `tests/decision/test_s8_rootfree.py:73` (killed m5 in the build round). A root copy of a subfolder image (mixed cluster) is the input that could separate it: not built (semantics of the root occurrence's tags in a mixed cluster not settled here; see Noticed).
+- **Lint and types:** `ruff check tests/concepts/test_rootfree_chain.py tests/concepts/c_helpers.py`: `All checks passed!`; `ruff format --check` (same files): `2 files already formatted`; `mypy` (configured files): `Success: no issues found in 568 source files`; `mypy --platform linux`: `Success: no issues found in 568 source files`. The new file is not in the configured mypy `files` (only `tests/concepts/test_s3_*.py` matches); `mypy tests/concepts/test_rootfree_chain.py` alone: `error: Cannot find implementation or library stub for module named "s9_helpers"  [import-not-found]` (`tests/export` is not on `mypy_path`; config change out of scope).
+- **Class set** (`.tmp/rf1/t.sh cs -n 2`, through `test_slot.py`, base temp `.tmp/rf1/bt/cs`): the new file, every test file importing `c_helpers` or `s3t_helpers` (20 files in `tests/concepts`, `tests/decision/test_s8_s5_store.py`, `tests/router/test_s6_rep_store.py`), `tests/router/test_s6_rootfree.py`, `tests/decision/test_s8_rootfree.py`, `tests/export`: `552 passed in 413.58s (0:06:53)`, on the final bytes.
+- **Cleanup:** `purge_tmp.py purge-children .tmp/rf1 bt mut mypy mypyl tmp`: `freed ~0.37 GB` (bt 0.20, mypy caches 0.13 + 0.13; about 0.4 GB written in total, the reused `a1` base temps included). Kept small: `.tmp/rf1/mutants.py`, `t.sh`, `cs.log`. No process left (every pytest returned).
+- `not_run`: configs sweep and `test_config_key_effect` (no config changed); digest-pin suites (no pin changed); `test_evidence_hash_scopes`, `test_json_depth` (do not exist); full suite (brief: never).
+
+### Pre-mortem of the new test code
+
+1. The calibrator double makes the queue empty by construction; a future S6 change that needs S7 for own concepts would fail (b) loudly (`queue == []`), not silently pass.
+2. `WHERE` could hide a real difference in `stage_hash`/`config_hash`; every other column (outcome, reasons, flags, tags, band, ordinals, candidates) is compared exactly.
+3. The S4 singleton double writes the S4 shard once; if S5 one day binds S4 by stage hash, (c) would still pass because the attempt is unchanged (intended: S4 is not under test).
+4. Importing helpers from `test_s3_rootfree` couples the files; a rename there breaks this file at import (loud).
+5. `outer` images go to review on the S2 score doubles' colour-driven NSFW/WATERMARK flags; (b) therefore asserts tags only on `outer/inner`, and the stripped-tree equality covers `outer` rows.
+
+### Noticed, not done (fix round 1)
+
+- Sweep rows 8-14 have no real-reader test on a root-only/empty S3 chain: S9 adopted states (`export/adopted.py:70`), review export (`review/export.py:368`), review import/run `TagBook` (`review/import_.py:126`, `review/run.py:666`), fit inputs (`fit/inputs.py:364`), concept tree on a root-only folder source (`concepts/tree/reader.py:107`), embedding-eval export (`embedding_eval/export.py:54`), CLI compose row counts (`cli/compose.py:300`).
+- Mixed cluster (a root file that is an exact copy of a subfolder image): end-to-end behaviour of the root occurrence not tested; would separate mutant m3.
+- `tests/export` is not on mypy `mypy_path` and the new file is outside the mypy `files` list.
+
+### Handoff (fix round 1)
+
+- **Current status:** RF-C1 addressed by tests only; new tests green; mutants m1, m2, m4 killed, m3 survived (explained); ruff, format, mypy (both platforms, configured set) clean; uncommitted.
+- **What was already done:** Step 0 sweep table; `test_rootfree_chain.py` (a), (b), (c x2); `build_project(mode=)`; mutants m0-m4; class set (below).
+- **What the next agent must do:** PM: review the delta (2 test files) and commit; decide whether the `Noticed` rows (review export, fit, tree on root-only chains; mixed root/subfolder cluster) become a task.
+- **What must not be repeated:** the sweep, the mutant runs, the class set on these bytes; long base temps (use `.tmp/rf1/bt/<2 chars>`).
+
 ## AUTO PROGRESS [rootfree] 2026-11-17T23:52:48+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (.):
