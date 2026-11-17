@@ -7,7 +7,9 @@
 # - embedding.main_model.chosen and concepts.text_model: one embedding space, checked at load (rules.py `main_text_pair`);
 # - embedding.query_instruction: null = the model card's default system prompt (the A4 arm `qwen-instr` did not help);
 # - concepts.query_text.lowercase: false = the A4 arm `qwen-cased`, the best Qwen arm on dev in run 1 (evidence/a4/report.md).
-# embedding.concept_queries and query_pooling stay the dev example's (PROVISIONAL for both models, PM decision pending).
+# - embedding.concept_queries [name_and_description] with query_pooling max (decision 304): the best Qwen concept-retrieval
+#   form on dev in A4 run 1 (qwen-cased: @1 71.4, @5 92.6, against 65.7 and 90.7 for the dev example's mean of both forms;
+#   evidence/a4/a4_numbers.md); 19 dev groups, so the gap between forms is a lead, not a separated result.
 #
 # What a switch costs: every S2 slot reruns (S2 has one stage hash, follow-up recorded in T-020b) and so do S3 and the
 # stages after it; values fitted on SigLIP 2 scores (concepts.health.*, router.*) are refused under this profile until
@@ -19,6 +21,8 @@ purpose: smoke
 
 embedding:
   main_model: {chosen: qwen3-vl-embedding-2b}
+  concept_queries: [name_and_description]
+  query_pooling: max
   query_instruction: null
 
 concepts:
