@@ -59,6 +59,7 @@ T-020 to T-024 are started by the user's command (decision 211, 2026-11-15) and 
 | T-034 | Captioning (optional, outside current scope) | feature |
 | T-035 | Ray and Lance only when more than one machine is needed | feature |
 | T-RESOPT | Resource use to capacity (decision 296, S43; R-030, R-031): scout every stage and the VLM client for serial requests, stage-wide barriers, repeated decode or encoder passes and "safe" low concurrency; then build concurrent in-flight requests up to the profile's parallelism, per-item flow, decode-once reuse and backoff only on real overload signals, each proven equal to the serial path by a differential test (results, failure and stop cases) with in-flight and idle-gap logs | feature |
+| T-AESTHETIC | Aesthetic scoring (decision 301; R-001, R-004, R-008): research notes for each candidate (LAION improved predictor, aesthetic-predictor-v2.5, a VLM judge such as Q-Judger `Qwen/Qwen-Image-Bench` or the configured VLM with an aesthetic prompt), then an experiment on a public set with per-image human aesthetic scores: per-image rank correlation, cost per image, bias audit; ranking or flag only | run |
 | T-FFBUDGET | `fit/dedup.py` and `fit/health.py` read their own validated `false_flag_budget`; `review_budget_fraction` keeps only the doubt-rate meaning (decision 298) | code |
 
 **Gate 3:** a full pass over the user's real data, timed and reported (no fixed GPU-hour cap), with no regression against Phase 2, and the export profile approved.
