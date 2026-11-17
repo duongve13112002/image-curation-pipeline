@@ -279,6 +279,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("review.monitor_sample_max", ("RX",)),  # T-NOREVIEW: drawn at export, so S8 never reruns for it
     ReadRule("review.monitor_sample_seed", ("RX",)),
     ReadRule("review.run.workers", ("RX",)),
+    ReadRule("review.run.read_ahead_batches", ("RX",)),  # T-RESOPT-CONCEPTS: export thumbnail read-ahead
     ReadRule("review.agents.prompt_id", ("RV",)),  # the S8 prompt; the silver judge has its own
     ReadRule("review.agents.work_dir", ("RV", "SJ", "KJ")),
     ReadRule("review.agents.max_capture_bytes", ("RV", "SJ", "KJ")),

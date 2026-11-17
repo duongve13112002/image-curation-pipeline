@@ -41,6 +41,8 @@ def test_values_are_read_from_the_profile() -> None:
         ("review.cross_family_check_fraction", 0.25, lambda s: s.cross_family_fraction == 0.25),
         ("review.cross_family_seed", 99, lambda s: s.cross_family_seed == 99),
         ("review.run.workers", 6, lambda s: s.workers == 6),
+        ("review.run.read_ahead_batches", 0, lambda s: s.read_ahead_batches == 0),  # s8_helpers: 1
+        ("review.run.read_ahead_batches", 4, lambda s: s.read_ahead_batches == 4),
     ],
 )
 def test_a_non_default_value_is_taken(path: str, value: Any, check: Any) -> None:
@@ -89,6 +91,9 @@ def test_the_jpeg_quality_is_read_only_while_the_format_is_jpeg() -> None:
         ("review.cross_family_seed", -1, ">= 0"),
         ("review.cross_family_seed", 1.5, ">= 0"),
         ("review.run.workers", 0, ">= 1"),
+        ("review.run.read_ahead_batches", -1, ">= 0"),
+        ("review.run.read_ahead_batches", True, ">= 0"),
+        ("review.run.read_ahead_batches", 1.5, ">= 0"),
         ("review.verdict_schema", "", "non-empty text"),
     ],
 )
@@ -102,6 +107,7 @@ def test_a_bad_value_is_refused_with_its_key(path: str, value: Any, message: str
     [
         "review.contact_sheet",
         "review.run",
+        "review.run.read_ahead_batches",
         "review.batch_size",
         "review.cross_family_seed",
         "review.contact_sheet.format",

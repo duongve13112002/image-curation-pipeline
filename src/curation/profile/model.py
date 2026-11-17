@@ -773,6 +773,10 @@ def build_profile_spec() -> Obj:
                 worker_stop_s=number(
                     DES, min=0, min_open=True
                 ),  # a worker alive this long after stop is killed
+                overlap=Bool(),  # true: every S3 node starts when what it reads is done; false: one node at a time
+                parent_threads=integer(
+                    min=1
+                ),  # threads of the parent-side S3 steps (resume checks, parent shards)
             ),
             health=obj(coherence_rank_fraction=fraction(FG, lo_open=True), min_coherence=fraction(FG)),
             # T-REFINFO B3: a reference is `far` when its leave-one-out robust z is below -outlier_z; until fitted no
@@ -1082,7 +1086,8 @@ def build_profile_spec() -> Obj:
             # at most this many per run (null: no cap, every kept-in-doubt image goes out), chosen by this seed
             monitor_sample_max=integer(min=0, nullable=True),
             monitor_sample_seed=integer(min=0),
-            run=obj(workers=integer(min=1)),  # threads that read thumbnails for one batch
+            # threads that read the thumbnails; batches whose reads start while the current one renders (0: none)
+            run=obj(workers=integer(min=1), read_ahead_batches=integer(min=0)),
             # T-013c (agent review runner): the CLI jobs that judge the exported batches. The profile order of
             # `providers` is the dispatch priority. Every value is a deployment choice (AGENTS.md section 5).
             agents=obj(

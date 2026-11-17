@@ -856,13 +856,23 @@
         "run": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["compute", "cpu_processes", "score_block", "shard_timeout_s", "worker_stop_s"],
+          "required": [
+            "compute",
+            "cpu_processes",
+            "score_block",
+            "shard_timeout_s",
+            "worker_stop_s",
+            "overlap",
+            "parent_threads"
+          ],
           "properties": {
             "compute": {"enum": ["gpu", "cpu"]},
             "cpu_processes": {"type": "integer", "minimum": 1},
             "score_block": {"type": "integer", "minimum": 1},
             "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
-            "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]}
+            "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+            "overlap": {"type": "boolean"},
+            "parent_threads": {"type": "integer", "minimum": 1}
           }
         },
         "health": {
@@ -1711,8 +1721,11 @@
         "run": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["workers"],
-          "properties": {"workers": {"type": "integer", "minimum": 1}}
+          "required": ["workers", "read_ahead_batches"],
+          "properties": {
+            "workers": {"type": "integer", "minimum": 1},
+            "read_ahead_batches": {"type": "integer", "minimum": 0}
+          }
         },
         "agents": {
           "type": "object",

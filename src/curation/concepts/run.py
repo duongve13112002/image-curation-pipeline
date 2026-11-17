@@ -1,26 +1,31 @@
 """Stage S3 over every folder-mode source: discover the concepts, encode their texts, build the prototypes, measure the
 exact statistics, score every S2 shard, and compute folder health. Free-style sources skip the stage.
 
-Order per source (each step commits its own shards, so a killed run resumes at the first unfinished one, R-031):
+The steps of a source (each commits its own shards, so a killed run resumes at the first unfinished one, R-031):
 1. discovery of the concepts and their keywords, before any model or GPU work (a keyword may hold any character:
    decision 152);
 2. `concept_text`: the queries and keyword texts encoded by a worker (stage hash: the text tower only, so adding images
    never re-encodes text);
 3. `concepts`: the concepts table, the prototypes and the concept report (written by the parent: no GPU);
-4. `concept_stats`: one shard per block of columns, blocks in parallel over the devices, in the same worker pool as the
-   `reference_stats` blocks of the reference centroids (T-REFINFO B4; after `concept_references`, parent);
-5. `concept_scores`: one shard per S2 shard, in parallel, reading the statistics read-only (decision 92);
-6. `concept_health`: counts over the score shards (parent).
+4. `concept_stats`: one shard per block of columns, on the workers; at the same time, with references, the reference
+   selection (parent), `reference_nearest` (workers), `concept_references` (parent), then `reference_stats` (workers);
+5. `concept_scores`: one shard per S2 shard, on the workers, reading the statistics read-only (decision 92);
+6. `reference_scores` (workers, after `concept_scores` and `reference_stats`) and `concept_health` (parent, after the
+   scores).
+Steps 2-6 of every source are nodes of one graph run by `schedule.run_nodes` on one worker pool (T-RESOPT-CONCEPTS): a
+node starts when the nodes it reads are done, so independent steps and sources overlap (`concepts.run.overlap`).
 The parent owns no result: every result is a committed shard, found again from storage by `current_chain`."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -31,14 +36,11 @@ from curation.decode.settings import DecodeConfigError, check_info_roots, check_
 from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory, default_adapter_factory
 from curation.gpu_pass.adopt import adoption_of as gpu_adoption_of
-from curation.gpu_pass.devices import VramReading
-from curation.gpu_pass.environment import check_cache_dir
-from curation.gpu_pass.errors import GpuPassError, GpuPassInputError
-from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
-from curation.gpu_pass.modelstore import ensure_models
+from curation.gpu_pass.errors import GpuPassInputError
+from curation.gpu_pass.launch import WorkerLauncher
 from curation.gpu_pass.plan import STAGE as GPU_STAGE
 from curation.gpu_pass.plan import plan_reference_jobs
-from curation.gpu_pass.run import PassReport, Worker, drive, teardown
+from curation.gpu_pass.run import PassReport
 from curation.gpu_pass.stagehash import stage_hash_of
 from curation.ground_truth.config import FolderModeSettings
 from curation.storage import ShardState, StageAdoption, Storage, adopt_preflight
@@ -46,7 +48,7 @@ from curation.storage import ShardState, StageAdoption, Storage, adopt_preflight
 from .adopt import adoption_of
 from .compute import NO_TEXT_ENCODER, commit_empty_scores, commit_shard, run_text_task
 from .discover import Discovery, ReferenceFile, SourceInput, discover
-from .errors import ConceptsConfigError, ConceptsError, ConceptsInputError, ConceptsMemoryError, ConceptsStale
+from .errors import ConceptsConfigError, ConceptsInputError, ConceptsMemoryError, ConceptsStale
 from .health import folder_counts_of, health_table
 from .inputs import (
     ShardRef,
@@ -88,6 +90,7 @@ from .refnear import read_nearest
 from .refnear import task_digest as near_task_digest
 from .refnear import write_inputs as write_near_inputs
 from .refstage import ReferenceContext, ref_scores_digest, ref_stats_blocks
+from .schedule import Execution, Node, Snapshot, run_nodes
 from .settings import ConceptsSettings
 from .tables import (
     CONCEPTS_SCHEMA,
@@ -115,7 +118,6 @@ from .tables import (
     reference_vectors_schema,
 )
 from .worker import (
-    ConceptsWorkerArgs,
     RefNearTask,
     RefScoreTask,
     RefStatsTask,
@@ -123,7 +125,6 @@ from .worker import (
     StatsTask,
     Task,
     TextTask,
-    process_entry,
 )
 
 
@@ -148,7 +149,8 @@ class SourceReport:
 @dataclass
 class ConceptsReport:
     sources: dict[str, SourceReport] = field(default_factory=dict)
-    executions: list[PassReport] = field(default_factory=list)  # one per executor run (text, stats, scores)
+    # the one worker pool of the stage (T-RESOPT-CONCEPTS); empty when no task ran on a worker
+    executions: list[PassReport] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -514,109 +516,6 @@ def current_chain(store: Storage, settings: ConceptsSettings, prep: Prepared) ->
     return Chain(ctx, text, concepts, stats, scores, health, found_chain)
 
 
-@dataclass
-class Execution:
-    """The pieces `_execute` needs, kept together so the calls read as one line."""
-
-    store: Storage
-    settings: ConceptsSettings
-    run_id: str
-    adapter_factory: AdapterFactory
-    backend_name: str
-    launcher: WorkerLauncher | None
-    probe: devices.VramProbe | None
-    sleep: Callable[[float], None]
-    clock: Callable[[], float]
-    report: ConceptsReport
-    n_workers_hint: int = 1
-
-
-def _execute(ex: Execution, tasks: list[Task], *, needs_models: bool) -> None:
-    """Run `tasks` on workers (one per GPU, or `concepts.run.cpu_processes` on the CPU) with bounded retries; every
-    process this call starts is stopped before it returns, and on a GPU the VRAM is compared with the baseline."""
-    if not tasks:
-        return
-    settings, store = ex.settings, ex.store
-    gpu = settings.gpu
-    run = settings.run
-    report = PassReport("concepts")
-    ex.report.executions.append(report)
-    check_cache_dir(store.project_root, gpu.cache_dir)
-    if (
-        needs_models
-    ):  # decision 122: found or downloaded here, once, before any GPU is read or process started
-        ensure_models(store.project_root, gpu, settings.models(), sleep=ex.sleep, clock=ex.clock)
-    chosen: list[int | None]
-    baseline: dict[int, VramReading] = {}
-    check = gpu.vram_check
-    the_probe = ex.probe
-    if run.compute == "gpu":
-        the_probe = the_probe or devices.NvidiaSmiProbe(check.query_timeout_s)
-        if gpu.gpus is None or check.before:
-            configured = devices.resolve_devices(gpu, the_probe.read())
-        else:
-            configured = gpu.gpus
-        if check.before:
-            baseline = devices.wait_for_free(
-                the_probe,
-                configured,
-                gpu.vram_budget_gb,
-                check.wait_timeout_s,
-                check.poll_s,
-                sleep=ex.sleep,
-                clock=ex.clock,
-            )
-        used = configured[: len(tasks)]
-        report.devices = list(used)
-        report.idle_devices = list(configured[len(tasks) :])
-        chosen = list(used)
-        report.baseline = baseline
-    else:
-        chosen = [None] * min(run.cpu_processes, len(tasks))
-    launcher = ex.launcher or ProcessLauncher(entry=process_entry)
-    results = launcher.new_queue()
-    workers: dict[int, Worker] = {}
-    primary: BaseException | None = None
-    try:
-        for wid, device in enumerate(chosen):
-            jobs_q = launcher.new_queue()
-            args = ConceptsWorkerArgs(
-                wid,
-                run.compute,
-                device,
-                str(store.project_root),
-                ex.run_id,
-                store.settings,
-                settings,
-                ex.backend_name,
-                ex.adapter_factory,
-            )
-            handle = launcher.start(args, jobs_q, results)
-            workers[wid] = Worker(handle, jobs_q)
-            if handle.pid is not None:
-                report.pids.append(handle.pid)
-        drive(tasks, gpu.retry_limit, run.shard_timeout_s, workers, results, report, ex.clock)  # type: ignore[arg-type]
-    except BaseException as exc:
-        primary = exc
-        raise
-    finally:
-        teardown(workers, results, launcher, run.worker_stop_s, report)
-        if run.compute == "gpu" and check.after_must_match_baseline and baseline and the_probe is not None:
-            try:
-                report.after = devices.check_returned(the_probe, baseline, check.tolerance_mb)
-            except GpuPassError as problem:
-                report.vram_error = str(problem)
-                if primary is None:
-                    raise
-    if report.failed or report.unfinished:
-        err = ConceptsError(
-            f"{len(report.failed)} task(s) failed and {len(report.unfinished)} were not taken; committed shards stay "
-            f"and a rerun resumes: {next(iter(report.failed.items()), ('', ''))}"
-        )
-        err.report = report  # type: ignore[attr-defined]
-        raise err
-
-
 def _pending(
     store: Storage,
     stage: str,
@@ -645,17 +544,24 @@ def run_concepts(
     probe: devices.VramProbe | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    observe: Callable[[Snapshot], None] | None = None,
 ) -> ConceptsReport:
     """Run S3 over every folder-mode source. `backend_name` defaults to `torch` on a GPU and `numpy` on the CPU;
-    `launcher`, `probe`, `sleep`, `clock` and `adapter_factory` are for tests (labelled doubles)."""
+    `launcher`, `probe`, `sleep`, `clock`, `adapter_factory` and `observe` are for tests (labelled doubles)."""
     report = ConceptsReport()
     backend = backend_name or ("torch" if settings.run.compute == "gpu" else "numpy")
-    ex = Execution(store, settings, run_id, adapter_factory, backend, launcher, probe, sleep, clock, report)
+    ex = Execution(
+        store, settings, run_id, adapter_factory, backend, launcher, probe, sleep, clock, report, observe
+    )
     prepared = [
         prepare_source(store, settings, s) for s in settings.sources
     ]  # refusals come before any GPU work
-    for prep in prepared:
-        _run_source(ex, prep)
+    nodes: list[Node] = []
+    for index, prep in enumerate(prepared):
+        nodes += _source_nodes(ex, index, prep)
+    # decision 122: the text tower is checked once, before the first worker, when any source still has text to encode
+    needs_models = any(prep.queries and not _text_done(store, prep) for prep in prepared)
+    run_nodes(ex, nodes, needs_models=needs_models)
     return report
 
 
@@ -676,116 +582,256 @@ def keyword_source_warning(fm: FolderModeSettings, keyword_sources: dict[str, in
     return None
 
 
-def _run_source(ex: Execution, prep: Prepared) -> None:
-    store, settings = ex.store, ex.settings
+_CANONICAL = (
+    STAGE_TEXT,
+    STAGE_CONCEPTS,
+    STAGE_REF_NEAREST,
+    STAGE_REFERENCES,
+    STAGE_STATS,
+    STAGE_REF_STATS,
+    STAGE_SCORES,
+    STAGE_REF_SCORES,
+    STAGE_HEALTH,
+)  # the report order of a source's stages, whatever finished first
+# the node order inside a source: canonical and topological (every dependency has a lower phase)
+P_TEXT, P_CONCEPTS, P_REFS, P_STATS, P_REF_STATS, P_SCORES, P_REF_SCORES, P_HEALTH = range(8)
+
+
+@dataclass
+class _RefWork:
+    """The reference selection the parent holds between the `reference_nearest` tasks and `concept_references`."""
+
+    vectors: dict[str, np.ndarray]
+    plan: list[tuple[int, Any]]
+    sel: Selection
+    rows: list[tuple[int, str]]
+    items: list[tuple[str, str]]  # (shard, digest) of every `reference_nearest` shard
+    ran: bool  # the inputs shard or a nearest shard was written in this run
+
+
+@dataclass
+class _Flow:
+    """What the nodes of one source hand each other; a node sets its fields before its dependents start."""
+
+    prep: Prepared
+    rep: SourceReport
+    marks: dict[str, bool] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)  # report bookkeeping only, never storage
+    text_attempt: str = ""
+    concepts_attempt: str = ""
+    ctx: SourceContext | None = None
+    stats_attempts: list[str] = field(default_factory=list)
+    score_digests: list[str] = field(default_factory=list)
+    score_states: list[ShardState] = field(default_factory=list)
+    refs: _RefWork | None = None
+
+    def mark(self, stage: str, ran: bool) -> None:
+        """`stage` ran in this run (True) or was found committed (False); the lists keep the canonical order."""
+        with self.lock:
+            self.marks[stage] = ran
+            self.rep.ran = [s for s in _CANONICAL if self.marks.get(s) is True]
+            self.rep.done_before = [s for s in _CANONICAL if self.marks.get(s) is False]
+
+    @property
+    def context(self) -> SourceContext:
+        assert self.ctx is not None  # set by the concepts node, which every other node depends on
+        return self.ctx
+
+
+def _text_done(store: Storage, prep: Prepared) -> bool:
+    t_shard, t_digest = text_plan(prep)
+    return store.resume_check(STAGE_TEXT, t_shard, prep.hashes.text, t_digest).done
+
+
+def _init_report(ex: Execution, prep: Prepared) -> SourceReport:
     sid = prep.source.id
     rep = ex.report.sources[sid] = SourceReport(sid)
     rep.n_concepts = len(prep.discovery.concepts)
     rep.n_keywords = n_keywords_of(prep.queries)
     rep.n_images = prep.n_images
     rep.keyword_sources = dict(sorted(Counter(c.keywords_source for c in prep.discovery.concepts).items()))
-    note = keyword_source_warning(settings.rules.folder_mode, rep.keyword_sources)
+    note = keyword_source_warning(ex.settings.rules.folder_mode, rep.keyword_sources)
     if note is not None:
         rep.notes.append(note)
-    if settings.rules.folder_mode.reference.enabled:
+    if ex.settings.rules.folder_mode.reference.enabled:
         rep.references = prep.discovery.reference_report()
         rep.notes.extend(prep.discovery.reference_notes)
     rep.notes.extend(prep.discovery.info_notes)  # info tree collisions and info-only folders (T-REFINFO B2)
+    return rep
+
+
+def _source_nodes(ex: Execution, index: int, prep: Prepared) -> list[Node]:
+    """The nodes of one source (phases `P_*`). A `make` returns its pending worker tasks, `[]` when all are committed
+    (the stage is then reported as done before), or None when it wrote the stage itself and reported it."""
+    store, settings = ex.store, ex.settings
+    sid = prep.source.id
+    rep = _init_report(ex, prep)
+    flow = _Flow(prep, rep)
     h = prep.hashes
-    # 2. text
-    t_shard, t_digest = text_plan(prep)
-    if store.resume_check(STAGE_TEXT, t_shard, h.text, t_digest).done:
-        rep.done_before.append(STAGE_TEXT)
-    else:
+
+    def node(
+        phase: int,
+        stage: str,
+        make: Callable[[], list[Task] | None],
+        deps: tuple[int, ...] = (),
+        after: Callable[[], None] | None = None,
+    ) -> Node:
+        count = [0]
+
+        def start() -> list[Task]:
+            tasks = make()
+            count[0] = -1 if tasks is None else len(tasks)
+            if count[0] == 0:
+                flow.mark(stage, False)
+            return list(tasks or [])
+
+        def finish() -> None:
+            if count[0] > 0:
+                flow.mark(stage, True)
+            if after is not None:
+                after()
+
+        return Node((index, phase), f"{sid}/{stage}", start, finish, tuple((index, d) for d in deps))
+
+    # 2. text (workers; decision 307: no concept, so no text to encode and no model to load: an empty shard, parent)
+    def text_make() -> list[Task] | None:
+        t_shard, t_digest = text_plan(prep)
+        if _text_done(store, prep):
+            return []
         if prep.queries:
-            _execute(ex, [TextTask(t_shard, t_digest, h.text, prep.queries)], needs_models=True)
-        else:  # decision 307: no concept, so no text to encode and no model to load; an empty shard, committed here
-            run_text_task(
-                store, settings, t_shard, t_digest, h.text, (), NO_TEXT_ENCODER, settings.run.compute
-            )
-        rep.ran.append(STAGE_TEXT)
-    text_attempt = attempt(store, STAGE_TEXT, t_shard, h.text, t_digest)
+            return [TextTask(t_shard, t_digest, h.text, prep.queries)]
+        run_text_task(store, settings, t_shard, t_digest, h.text, (), NO_TEXT_ENCODER, settings.run.compute)
+        flow.mark(STAGE_TEXT, True)
+        return None
+
+    def text_after() -> None:
+        t_shard, t_digest = text_plan(prep)
+        flow.text_attempt = attempt(store, STAGE_TEXT, t_shard, h.text, t_digest)
+
     # 3. concepts (parent)
-    c_shard, c_digest = concepts_plan(prep, text_attempt)
-    if store.resume_check(STAGE_CONCEPTS, c_shard, h.concepts, c_digest).done:
-        rep.done_before.append(STAGE_CONCEPTS)
-    else:
-        _write_concepts(store, settings, prep, text_attempt, c_shard, c_digest)
-        rep.ran.append(STAGE_CONCEPTS)
-    concepts_attempt = attempt(store, STAGE_CONCEPTS, c_shard, h.concepts, c_digest)
-    ctx = make_context(settings, prep, text_attempt, concepts_attempt)
+    def concepts_make() -> list[Task] | None:
+        c_shard, c_digest = concepts_plan(prep, flow.text_attempt)
+        done = store.resume_check(STAGE_CONCEPTS, c_shard, h.concepts, c_digest).done
+        if not done:
+            _write_concepts(store, settings, prep, flow.text_attempt, c_shard, c_digest)
+        flow.mark(STAGE_CONCEPTS, not done)
+        flow.concepts_attempt = attempt(store, STAGE_CONCEPTS, c_shard, h.concepts, c_digest)
+        flow.ctx = make_context(settings, prep, flow.text_attempt, flow.concepts_attempt)
+        return None
+
     # 3b. reference selection (parent, sequential per concept; T-REFINFO B3), the nearest other centroid of every
-    # reference row (workers, `reference_nearest`, B4 fix round 1b), then the `concept_references` shard (parent)
-    if prep.reference_refs is not None:
-        r_shard, r_digest = references_plan(prep, concepts_attempt)
+    # reference row (workers, `reference_nearest`), then the `concept_references` shard (parent)
+    def refs_start() -> list[Task]:
+        r_shard, r_digest = references_plan(prep, flow.concepts_attempt)
         if store.resume_check(STAGE_REFERENCES, r_shard, h.references, r_digest).done:
-            rep.done_before.append(STAGE_REFERENCES)
-        else:
-            missing = _write_references(ex, ctx, prep, r_shard, r_digest, rep)
-            rep.ran.append(STAGE_REFERENCES)
-            if missing:
-                rep.notes.append(
-                    f"warning: {missing} reference image(s) have no S2 embedding (unreadable thumbnail) and are "
-                    "not selected"
-                )
-    # 4. statistics blocks of the concepts and (T-REFINFO B4) of the reference centroids: independent stages, one pool
-    blocks = ctx.stats
-    rep.stats_block_width = block_width(settings, prep.n_images)
-    todo = _pending(store, STAGE_STATS, [(b.shard_id, b.input_digest) for b in blocks], h.stats)
-    stat_tasks: list[Task] = [StatsTask(ctx, blocks[i]) for i in todo]
-    ref_todo: list[int] = []
-    if prep.reference_refs is not None:
-        r_plan = references_plan(prep, concepts_attempt)
+            flow.mark(STAGE_REFERENCES, False)
+            return []
+        flow.refs, tasks = _select_references(ex, flow.context, prep, r_digest)
+        return tasks
+
+    def refs_finish() -> None:
+        work = flow.refs
+        if work is None:  # found committed
+            return
+        flow.mark(STAGE_REF_NEAREST, work.ran)
+        states = [committed(store, STAGE_REF_NEAREST, s, h.ref_nearest, d) for s, d in work.items]
+        nearest = read_nearest(store, states, work.rows)
+        r_shard, r_digest = references_plan(prep, flow.concepts_attempt)
+        missing = _write_references(ex, prep, work, nearest, r_shard, r_digest)
+        flow.refs = None  # the vectors are not needed again
+        flow.mark(STAGE_REFERENCES, True)
+        if missing:
+            rep.notes.append(
+                f"warning: {missing} reference image(s) have no S2 embedding (unreadable thumbnail) and are "
+                "not selected"
+            )
+
+    # 4. statistics blocks of the concepts (workers)
+    def stats_make() -> list[Task]:
+        blocks = flow.context.stats
+        rep.stats_block_width = block_width(settings, prep.n_images)
+        todo = _pending(store, STAGE_STATS, [(b.shard_id, b.input_digest) for b in blocks], h.stats)
+        return [StatsTask(flow.context, blocks[i]) for i in todo]
+
+    def stats_after() -> None:
+        flow.stats_attempts = [
+            attempt(store, STAGE_STATS, b.shard_id, h.stats, b.input_digest) for b in flow.context.stats
+        ]
+
+    # 4b. statistics blocks of the reference centroids (workers, T-REFINFO B4): they read `concept_references` only
+    def ref_stats_make() -> list[Task]:
+        r_plan = references_plan(prep, flow.concepts_attempt)
         r_state = committed(store, STAGE_REFERENCES, r_plan[0], h.references, r_plan[1])
         r_blocks = ref_stats_plan(settings, prep, r_state, reference_counts(store, r_state)[1])
-        ref_todo = _pending(
-            store, STAGE_REF_STATS, [(b.shard_id, b.input_digest) for b in r_blocks], h.ref_stats
+        todo = _pending(store, STAGE_REF_STATS, [(b.shard_id, b.input_digest) for b in r_blocks], h.ref_stats)
+        return [RefStatsTask(flow.context, r_plan, r_blocks[i]) for i in todo]
+
+    # 5. scores (workers)
+    def scores_make() -> list[Task] | None:
+        digests = flow.score_digests = [
+            scores_digest(r, flow.concepts_attempt, flow.stats_attempts) for r in prep.refs
+        ]
+        adopt = adoption_of(settings)
+        items = [(r.job.shard_id, d) for r, d in zip(prep.refs, digests, strict=True)]
+        summary = adopt_preflight(
+            store, STAGE_SCORES, items, h.scores, adopt
+        )  # refuses before any scoring write
+        todo = _pending(store, STAGE_SCORES, items, h.scores, adopt)
+        if adopt is not None:
+            rep.adopted[STAGE_SCORES] = {**summary.as_dict(), "ran_new": len(todo)}
+        if todo and not prep.discovery.concepts:
+            # decision 307: a source whose images all sit in its root has no concept and no S3 image, so every shard
+            # is committed empty here (no worker, no model): its files are free-style, as a free-style source's
+            for i in todo:
+                commit_empty_scores(store, settings, h.scores, prep.refs[i].job.shard_id, digests[i])
+            flow.mark(STAGE_SCORES, True)
+            return None
+        return [ScoreTask(flow.context, prep.refs[i], digests[i]) for i in todo]
+
+    def scores_after() -> None:
+        adopt = adoption_of(settings)
+        flow.score_states = [
+            committed(store, STAGE_SCORES, r.job.shard_id, h.scores, d, adopt)
+            for r, d in zip(prep.refs, flow.score_digests, strict=True)
+        ]
+
+    # 5b. reference evidence (workers, T-REFINFO B4): only when the CURRENT plan has references
+    def ref_scores_make() -> list[Task] | None:
+        return _run_reference_evidence(
+            ex, prep, flow.context, flow.concepts_attempt, flow.stats_attempts, flow.score_states, rep
         )
-        stat_tasks += [RefStatsTask(ctx, r_plan, r_blocks[i]) for i in ref_todo]
-    if stat_tasks:
-        _execute(ex, stat_tasks, needs_models=False)
-    (rep.ran if todo else rep.done_before).append(STAGE_STATS)
-    if prep.reference_refs is not None:
-        (rep.ran if ref_todo else rep.done_before).append(STAGE_REF_STATS)
-    stats_attempts = [attempt(store, STAGE_STATS, b.shard_id, h.stats, b.input_digest) for b in blocks]
-    # 5. scores
-    digests = [scores_digest(r, concepts_attempt, stats_attempts) for r in prep.refs]
-    adopt = adoption_of(settings)
-    items = [(r.job.shard_id, d) for r, d in zip(prep.refs, digests, strict=True)]
-    summary = adopt_preflight(store, STAGE_SCORES, items, h.scores, adopt)  # refuses before any scoring write
-    todo = _pending(store, STAGE_SCORES, items, h.scores, adopt)
-    if adopt is not None:
-        rep.adopted[STAGE_SCORES] = {**summary.as_dict(), "ran_new": len(todo)}
-    if todo and not prep.discovery.concepts:
-        # decision 307: a source whose images all sit in its root has no concept and no S3 image, so every shard is
-        # committed empty here (no worker, no model): its files are free-style, as a free-style source's
-        for i in todo:
-            commit_empty_scores(store, settings, h.scores, prep.refs[i].job.shard_id, digests[i])
-        rep.ran.append(STAGE_SCORES)
-    elif todo:
-        _execute(ex, [ScoreTask(ctx, prep.refs[i], digests[i]) for i in todo], needs_models=False)
-        rep.ran.append(STAGE_SCORES)
-    else:
-        rep.done_before.append(STAGE_SCORES)
-    score_states = [
-        committed(store, STAGE_SCORES, r.job.shard_id, h.scores, d, adopt)
-        for r, d in zip(prep.refs, digests, strict=True)
-    ]
-    # 5b. reference evidence (T-REFINFO B4): only when the CURRENT plan has references
-    if prep.reference_refs is not None:
-        _run_reference_evidence(ex, prep, ctx, concepts_attempt, stats_attempts, score_states, rep)
+
     # 6. folder health (parent)
-    hl_shard = health_shard_id(sid)
-    hl_digest = digest_of("health", concepts_attempt, *(s.attempt_id for s in score_states))
-    if store.resume_check(STAGE_HEALTH, hl_shard, h.health, hl_digest).done:
-        rep.done_before.append(STAGE_HEALTH)
-        return
-    scored, coherent = folder_counts_of(
-        store, score_states, rep.n_concepts, settings.health.coherence_rank_fraction
-    )
-    table = health_table(scored, coherent, settings.health, settings.main.model_ref, h.health)
-    commit_shard(store, STAGE_HEALTH, hl_shard, h.health, hl_digest, {FILE_HEALTH: table})
-    rep.ran.append(STAGE_HEALTH)
+    def health_make() -> list[Task] | None:
+        hl_shard = health_shard_id(sid)
+        hl_digest = digest_of("health", flow.concepts_attempt, *(s.attempt_id for s in flow.score_states))
+        if store.resume_check(STAGE_HEALTH, hl_shard, h.health, hl_digest).done:
+            flow.mark(STAGE_HEALTH, False)
+            return None
+        scored, coherent = folder_counts_of(
+            store, flow.score_states, rep.n_concepts, settings.health.coherence_rank_fraction
+        )
+        table = health_table(scored, coherent, settings.health, settings.main.model_ref, h.health)
+        commit_shard(store, STAGE_HEALTH, hl_shard, h.health, hl_digest, {FILE_HEALTH: table})
+        flow.mark(STAGE_HEALTH, True)
+        return None
+
+    nodes = [
+        node(P_TEXT, STAGE_TEXT, text_make, after=text_after),
+        node(P_CONCEPTS, STAGE_CONCEPTS, concepts_make, (P_TEXT,)),
+        node(P_STATS, STAGE_STATS, stats_make, (P_CONCEPTS,), stats_after),
+        node(P_SCORES, STAGE_SCORES, scores_make, (P_STATS,), scores_after),
+        node(P_HEALTH, STAGE_HEALTH, health_make, (P_SCORES,)),
+    ]
+    if prep.reference_refs is not None:
+        nodes += [
+            Node(
+                (index, P_REFS), f"{sid}/{STAGE_REFERENCES}", refs_start, refs_finish, ((index, P_CONCEPTS),)
+            ),
+            node(P_REF_STATS, STAGE_REF_STATS, ref_stats_make, (P_REFS,)),
+            node(P_REF_SCORES, STAGE_REF_SCORES, ref_scores_make, (P_SCORES, P_REF_STATS)),
+        ]
+    return nodes
 
 
 def _run_reference_evidence(
@@ -796,8 +842,8 @@ def _run_reference_evidence(
     stats_attempts: list[str],
     score_states: list[ShardState],
     rep: SourceReport,
-) -> None:
-    """`reference_scores` (workers, one task per pending S2 image shard); `reference_stats` ran in step 4."""
+) -> list[Task]:
+    """The `reference_scores` tasks (one per pending S2 image shard); `reference_stats` is its own node."""
     store, settings = ex.store, ex.settings
     h = prep.hashes
     found = reference_context(store, settings, prep, concepts_attempt)
@@ -808,8 +854,7 @@ def _run_reference_evidence(
     items = [(r.job.shard_id, d) for r, d in zip(prep.refs, digests, strict=True)]
     todo = _pending(store, STAGE_REF_SCORES, items, h.ref_scores)
     if not todo:
-        rep.done_before.append(STAGE_REF_SCORES)
-        return
+        return []
     if settings.references.ann.approximate(n_refs) and importlib.util.find_spec("faiss") is None:
         raise ConceptsConfigError(
             f"source {prep.source.id!r} has {n_refs} selected reference vectors, at least "
@@ -817,23 +862,26 @@ def _run_reference_evidence(
             "package `faiss` is not installed; the stage refuses instead of comparing all pairs (R-032)"
         )
     text_digests = [scores_digest(r, concepts_attempt, stats_attempts) for r in prep.refs]
-    tasks: list[Task] = [RefScoreTask(ctx, rctx, prep.refs[i], text_digests[i], digests[i]) for i in todo]
-    _execute(ex, tasks, needs_models=False)
-    rep.ran.append(STAGE_REF_SCORES)
+    return [RefScoreTask(ctx, rctx, prep.refs[i], text_digests[i], digests[i]) for i in todo]
 
 
-def _nearest_of(
-    ex: Execution,
-    ctx: SourceContext,
-    prep: Prepared,
-    sel: Selection,
-    rows: list[tuple[int, str]],
-    digest: str,
-    rep: SourceReport,
-) -> Mapping[tuple[int, str], tuple[int, float] | None]:
-    """`reference_nearest`: the parent commits the inputs shard, the workers one shard per S2 reference shard."""
+def _select_references(
+    ex: Execution, ctx: SourceContext, prep: Prepared, digest: str
+) -> tuple[_RefWork, list[Task]]:
+    """The reference selection (parent) and the `reference_nearest` inputs shard; returns the selection and the pending
+    nearest tasks (the workers write one shard per S2 reference shard)."""
     store, settings, h = ex.store, ex.settings, prep.hashes
     dim = int(settings.main.output_dim or 0)
+    vectors: dict[str, np.ndarray] = {}
+    for cids, mat in store.map_reads(
+        lambda r: read_embeddings(store, r, dim), list(prep.reference_refs or ())
+    ):
+        for cid, v in zip(cids, mat, strict=True):
+            vectors.setdefault(cid, v)  # one content has one vector; the first shard in plan order is kept
+    ordinal_of = {c.folder: i for i, c in enumerate(prep.discovery.concepts)}
+    plan = [(ordinal_of[c.folder], c) for c in prep.discovery.references]
+    sel = select_references(plan, vectors, order=settings.rules.folder_mode.reference.order, dim=dim)
+    rows = sel.rows(plan)
     i_shard, i_digest = ref_nearest_shard_id(prep.source.id, "inputs"), near_inputs_digest(digest)
     ran = False
     if not store.resume_check(STAGE_REF_NEAREST, i_shard, h.ref_nearest, i_digest).done:
@@ -845,33 +893,24 @@ def _nearest_of(
         (ref_nearest_shard_id(prep.source.id, r.job.shard_id), near_task_digest(i_attempt, r)) for r in refs
     ]
     todo = _pending(store, STAGE_REF_NEAREST, items, h.ref_nearest)
-    if todo:
-        tasks: list[Task] = [RefNearTask(ctx, (i_shard, i_digest), refs[i], *items[i]) for i in todo]
-        _execute(ex, tasks, needs_models=False)
-        ran = True
-    (rep.ran if ran else rep.done_before).append(STAGE_REF_NEAREST)
-    states = [committed(store, STAGE_REF_NEAREST, s, h.ref_nearest, d) for s, d in items]
-    return read_nearest(store, states, rows)
+    tasks: list[Task] = [RefNearTask(ctx, (i_shard, i_digest), refs[i], *items[i]) for i in todo]
+    work = _RefWork(vectors, list(plan), sel, rows, items, ran or bool(todo))
+    return work, tasks
 
 
 def _write_references(
-    ex: Execution, ctx: SourceContext, prep: Prepared, shard: str, digest: str, rep: SourceReport
+    ex: Execution,
+    prep: Prepared,
+    work: _RefWork,
+    nearest: Mapping[tuple[int, str], tuple[int, float] | None],
+    shard: str,
+    digest: str,
 ) -> int:
     """The `concept_references` shard: one row per decodable reference of the winning origin, the selected unit vectors
     and the centroids. Returns how many asked-for references had no S2 embedding."""
     store, settings = ex.store, ex.settings
     dim = int(settings.main.output_dim or 0)
-    vectors: dict[str, np.ndarray] = {}
-    for cids, mat in store.map_reads(
-        lambda r: read_embeddings(store, r, dim), list(prep.reference_refs or ())
-    ):
-        for cid, v in zip(cids, mat, strict=True):
-            vectors.setdefault(cid, v)  # one content has one vector; the first shard in plan order is kept
-    ordinal_of = {c.folder: i for i, c in enumerate(prep.discovery.concepts)}
-    plan = [(ordinal_of[c.folder], c) for c in prep.discovery.references]
-    sel = select_references(plan, vectors, order=settings.rules.folder_mode.reference.order, dim=dim)
-    rows_ = sel.rows(plan)
-    nearest = _nearest_of(ex, ctx, prep, sel, rows_, digest, rep)
+    plan, sel, vectors = work.plan, work.sel, work.vectors
     result = assemble_references(
         plan, sel, nearest, mad_scale=settings.mad_scale, outlier_z=settings.references.outlier_z
     )

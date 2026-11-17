@@ -1,0 +1,478 @@
+"""The S3 scheduler (T-RESOPT-CONCEPTS, decision 296, standing rule S43): every phase of every source is a node of one
+dependency graph, run on ONE worker pool kept for the whole stage.
+
+Why not one `_execute` per phase (the earlier shape): each phase started its own workers, ran the model check and the
+free-VRAM wait again, used only as many devices as that phase had tasks, and waited for the slowest task before the next
+phase could start, even where the graph had no edge (stats waited for the reference chain, source 2 for source 1).
+
+Here a node starts as soon as the nodes it reads are done (`concepts.run.overlap: true`), or one node at a time in the
+canonical (source, phase) order (`overlap: false`, the serial reference the differential tests compare with). A node's
+`start` and `finish` run on the parent pool (`concepts.run.parent_threads`): resume checks, the parent-written shards
+(concepts, the reference selection and assembly, health) and the task lists. Its worker tasks go to one priority queue,
+ordered by (source, phase, shard): earlier sources first, so a worker's one-source caches (`worker._Cache`) stay warm.
+
+Workers start lazily: one more each time a task waits, no worker is free and a configured device (or a CPU slot of
+`concepts.run.cpu_processes`) is still unused, so no device idles while tasks wait and no worker starts without work. The
+model check (decision 122), the device resolution and the free-VRAM wait run once, before the first worker; the VRAM
+return check once, after the last one stopped.
+
+Timeouts, dead workers and retries mirror `gpu_pass.run.drive` (which S2 shares, so it is not changed here): a task held
+longer than `concepts.run.shard_timeout_s` kills its worker; a task is retried `gpu_pass.retry_limit` times; a fatal error
+removes the worker. After a task fails for good, or a parent step raises, no new node starts; what is queued or running
+finishes (as `drive` finished a phase), the workers stop, then the error is raised. When the loop itself raises (an
+exception, KeyboardInterrupt, a cancellation), parent steps not started are cancelled, the workers stop within
+`concepts.run.worker_stop_s` and the VRAM check runs before the scheduler waits for a parent step still running, so a
+blocked storage call never holds a worker or a device. Committed shards stay and a rerun
+resumes (R-031): every shard has one writer (one task or one parent step), and its state lives on the store (decision 92);
+the only lock here guards the in-memory bookkeeping of the parent threads' outcomes, never storage."""
+
+from __future__ import annotations
+
+import heapq
+import itertools
+import queue
+import threading
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
+
+from curation.gpu_pass import devices
+from curation.gpu_pass.adapters import AdapterFactory
+from curation.gpu_pass.devices import VramReading
+from curation.gpu_pass.environment import check_cache_dir
+from curation.gpu_pass.errors import GpuPassError
+from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
+from curation.gpu_pass.modelstore import ensure_models
+from curation.gpu_pass.run import QUEUE_POLL_S, PassReport, Worker, teardown
+from curation.storage import Storage
+
+from .errors import ConceptsError
+from .settings import ConceptsSettings
+from .worker import ConceptsWorkerArgs, Task, process_entry
+
+Order = tuple[int, int]  # (source index, phase index): the canonical order, a topological order of the graph
+
+
+@dataclass(frozen=True)
+class Node:
+    """One phase of one source. `start` (a parent thread) returns its worker tasks, possibly none; `finish` (a parent
+    thread) runs after the last of them is done. `deps` name the nodes whose shards this one reads."""
+
+    order: Order
+    name: str
+    start: Callable[[], list[Task]]
+    finish: Callable[[], None] | None = None
+    deps: tuple[Order, ...] = ()
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """The pool after a hand-out round (for the labelled idle-device tests): tasks waiting, free workers, workers
+    started but not yet ready, unused devices or CPU slots, tasks running."""
+
+    queued: int
+    idle: int
+    starting: int
+    slots_left: int
+    in_flight: int
+
+
+@dataclass
+class Execution:
+    """What the scheduler needs, kept together. `launcher`, `probe`, `sleep`, `clock`, `adapter_factory` and `observe`
+    are test seams (labelled doubles)."""
+
+    store: Storage
+    settings: ConceptsSettings
+    run_id: str
+    adapter_factory: AdapterFactory
+    backend_name: str
+    launcher: WorkerLauncher | None
+    probe: devices.VramProbe | None
+    sleep: Callable[[float], None]
+    clock: Callable[[], float]
+    report: Any  # `run.ConceptsReport` (its `executions` gets the one `PassReport` of the stage)
+    observe: Callable[[Snapshot], None] | None = None
+
+
+_WAITING, _PARENT, _TASKS, _DONE, _FAILED = range(5)
+
+
+@dataclass
+class _Queued:
+    order: Order
+    seq: int
+    task: Task = field(compare=False)
+
+    def __lt__(self, other: _Queued) -> bool:
+        return (self.order, self.seq) < (other.order, other.seq)
+
+
+class _Scheduler:
+    def __init__(self, ex: Execution, nodes: list[Node], *, needs_models: bool) -> None:
+        self.ex = ex
+        self.nodes = {n.order: n for n in nodes}
+        if len(self.nodes) != len(nodes):
+            raise ValueError("two S3 nodes share one (source, phase) order")
+        self.needs_models = needs_models
+        run = ex.settings.run
+        self.overlap = run.overlap
+        self.state = dict.fromkeys(self.nodes, _WAITING)
+        self.outstanding: Counter[Order] = Counter()
+        self.heap: list[_Queued] = []
+        self.seq = itertools.count()
+        self.attempts: Counter[tuple[Order, str]] = Counter()
+        self.parent_errors: list[BaseException] = []
+        self.outcomes: dict[int, tuple[Order, str, list[Task] | None, BaseException | None]] = {}
+        self.lock = threading.Lock()  # the parent threads' outcome table (memory only, never storage)
+        self.event_ids = itertools.count()
+        self.closed = False  # set under `lock` before teardown closes `results` (no late parent post)
+        self.stop = False
+        self.report = PassReport("concepts")
+        self.launcher = ex.launcher or ProcessLauncher(entry=process_entry)
+        self.results = self.launcher.new_queue()
+        self.workers: dict[int, Worker] = {}
+        self.alive: set[int] = set()
+        self.idle: set[int] = set()
+        self.in_flight: dict[int, _Queued] = {}
+        self.since: dict[int, float] = {}
+        self.timed_out: set[int] = set()
+        self.last_error: list[str] = []
+        self.prepared = False
+        self.slots: list[int | None] = []
+        self.configured: list[int] = []
+        self.baseline: dict[int, VramReading] = {}
+        self.the_probe = ex.probe
+
+    # ---- the parent pool ----------------------------------------------------------------------------------------
+    def _call(self, order: Order, kind: str) -> None:
+        node = self.nodes[order]
+        tasks: list[Task] | None = None
+        error: BaseException | None = None
+        try:
+            if kind == "start":
+                tasks = list(node.start())
+            elif node.finish is not None:
+                node.finish()
+        except BaseException as exc:  # noqa: BLE001 - handed to the scheduler, which stops and re-raises it
+            error = exc
+        event = next(self.event_ids)
+        with self.lock:
+            if self.closed:
+                return  # an exceptional exit closed the results queue: nobody reads this outcome
+            self.outcomes[event] = (order, kind, tasks, error)
+            self.results.put(("parent", event))
+
+    def _submit(self, pool: ThreadPoolExecutor, order: Order, kind: str) -> None:
+        self.state[order] = _PARENT
+        pool.submit(self._call, order, kind)
+
+    def _finish_phase(self, pool: ThreadPoolExecutor, order: Order) -> None:
+        if self.nodes[order].finish is None:
+            self.state[order] = _DONE
+        else:
+            self._submit(pool, order, "finish")
+
+    def _active(self) -> bool:
+        return any(s in (_PARENT, _TASKS) for s in self.state.values())
+
+    def _start_ready(self, pool: ThreadPoolExecutor) -> None:
+        if self.stop:
+            return
+        for order in sorted(o for o, s in self.state.items() if s == _WAITING):
+            if not self.overlap and self._active():
+                return
+            node = self.nodes[order]
+            if all(self.state.get(d, _DONE) == _DONE for d in node.deps):
+                self._submit(pool, order, "start")
+            elif not self.overlap:
+                return  # serial: the canonical order is topological, so the first waiting node is the next
+
+    # ---- the worker pool ----------------------------------------------------------------------------------------
+    def _prepare(self) -> None:
+        """Once, before the first worker: the model check, the devices and the free-VRAM baseline."""
+        ex, settings = self.ex, self.ex.settings
+        gpu, run = settings.gpu, settings.run
+        ex.report.executions.append(self.report)
+        if (
+            self.needs_models
+        ):  # decision 122: found or downloaded once, before any GPU is read or process started
+            ensure_models(ex.store.project_root, gpu, settings.models(), sleep=ex.sleep, clock=ex.clock)
+        check = gpu.vram_check
+        if run.compute == "gpu":
+            self.the_probe = self.the_probe or devices.NvidiaSmiProbe(check.query_timeout_s)
+            if gpu.gpus is None or check.before:
+                self.configured = list(devices.resolve_devices(gpu, self.the_probe.read()))
+            else:
+                self.configured = list(gpu.gpus)
+            if check.before:
+                self.baseline = devices.wait_for_free(
+                    self.the_probe,
+                    tuple(self.configured),
+                    gpu.vram_budget_gb,
+                    check.wait_timeout_s,
+                    check.poll_s,
+                    sleep=ex.sleep,
+                    clock=ex.clock,
+                )
+            self.report.baseline = self.baseline
+            self.slots = list(self.configured)
+        else:
+            self.slots = [None] * run.cpu_processes
+        self.prepared = True
+
+    def _start_worker(self) -> None:
+        ex, run = self.ex, self.ex.settings.run
+        device = self.slots.pop(0)
+        wid = len(self.workers)
+        jobs_q = self.launcher.new_queue()
+        args = ConceptsWorkerArgs(
+            wid,
+            run.compute,
+            device,
+            str(ex.store.project_root),
+            ex.run_id,
+            ex.store.settings,
+            ex.settings,
+            ex.backend_name,
+            ex.adapter_factory,
+        )
+        handle = self.launcher.start(args, jobs_q, self.results)
+        self.workers[wid] = Worker(handle, jobs_q)
+        self.alive.add(wid)
+        if device is not None:
+            self.report.devices.append(device)
+        if handle.pid is not None:
+            self.report.pids.append(handle.pid)
+
+    def _grow(self) -> None:
+        """One more worker for each waiting task that no free or starting worker will take, while slots remain."""
+        if not self.heap:
+            return
+        if not self.prepared:
+            self._prepare()
+        starting = len(self.alive) - len(self.idle) - len(self.in_flight)
+        for _ in range(min(len(self.heap) - len(self.idle) - starting, len(self.slots))):
+            self._start_worker()
+
+    def _hand_out(self) -> None:
+        for wid in sorted(self.idle):
+            if not self.heap:
+                break
+            item = heapq.heappop(self.heap)
+            self.in_flight[wid] = item
+            self.since[wid] = self.ex.clock()
+            self.idle.discard(wid)
+            self.workers[wid].jobs.put(("job", item.task))
+
+    def _label(self, item: _Queued) -> str:
+        return f"{self.nodes[item.order].name}/{item.task.shard_id}"
+
+    def _task_ended(self, pool: ThreadPoolExecutor, item: _Queued) -> None:
+        self.outstanding[item.order] -= 1
+        if self.outstanding[item.order] == 0 and self.state[item.order] == _TASKS:
+            self._finish_phase(pool, item.order)
+
+    def _attempt_failed(self, pool: ThreadPoolExecutor, item: _Queued, text: str) -> None:
+        key = (item.order, item.task.shard_id)
+        self.attempts[key] += 1
+        self.last_error.append(text)
+        if self.attempts[key] <= self.ex.settings.gpu.retry_limit:
+            heapq.heappush(self.heap, item)
+            return
+        self.report.failed[self._label(item)] = text
+        self.state[item.order] = _FAILED
+        self.stop = True
+        self._task_ended(pool, item)
+
+    # ---- messages -----------------------------------------------------------------------------------------------
+    def _handle(self, pool: ThreadPoolExecutor, message: tuple[Any, ...]) -> None:
+        kind = message[0]
+        if kind == "parent":
+            with self.lock:
+                order, step, tasks, error = self.outcomes.pop(message[1])
+            if error is not None:
+                self.parent_errors.append(error)
+                self.state[order] = _FAILED
+                self.stop = True
+            elif step == "start" and tasks:
+                self.state[order] = _TASKS
+                self.outstanding[order] = len(tasks)
+                for task in tasks:
+                    heapq.heappush(self.heap, _Queued(order, next(self.seq), task))
+            elif step == "start":
+                self._finish_phase(pool, order)
+            else:
+                self.state[order] = _DONE
+            return
+        wid = message[1]
+        if kind == "ready":
+            if wid in self.alive:
+                self.idle.add(wid)
+        elif kind == "done":
+            item = self.in_flight.pop(wid, None)
+            self.report.shards.append(message[2])
+            if item is not None:
+                self._task_ended(pool, item)
+            if wid in self.alive:
+                self.idle.add(wid)
+        elif kind == "error":
+            _, _, _shard, text, fatal = message
+            item = self.in_flight.pop(wid, None)
+            if item is not None:
+                self._attempt_failed(pool, item, f"worker {wid}: {text}")
+            else:
+                self.last_error.append(f"worker {wid}: {text}")
+            if fatal:
+                self.alive.discard(wid)
+                self.idle.discard(wid)
+            elif wid in self.alive:
+                self.idle.add(wid)
+        elif kind == "exit":
+            self.alive.discard(wid)
+            self.idle.discard(wid)
+            if message[2]:
+                self.report.worker_close_errors.append(f"worker {wid}: {message[2]}")
+            lost = self.in_flight.pop(wid, None)
+            if lost is not None:
+                self._attempt_failed(pool, lost, f"worker {wid} left with the shard in progress")
+
+    def _drain(self, pool: ThreadPoolExecutor) -> None:
+        while True:
+            try:
+                self._handle(pool, self.results.get_nowait())
+            except queue.Empty:
+                return
+
+    def _check_workers(self, pool: ThreadPoolExecutor) -> None:
+        run = self.ex.settings.run
+        for wid in list(self.in_flight):
+            if (
+                wid in self.alive
+                and wid not in self.timed_out
+                and self.ex.clock() - self.since[wid] > run.shard_timeout_s
+            ):
+                self.timed_out.add(wid)
+                self.workers[
+                    wid
+                ].handle.terminate()  # a hung kernel never answers; the dead-worker path takes over
+                self.workers[wid].handle.kill()
+        dead = [w for w in sorted(self.alive) if not self.workers[w].handle.is_alive()]
+        if dead:
+            self._drain(pool)  # a final message may still be in the pipe
+            for wid in dead:
+                if wid not in self.alive:
+                    continue
+                self.alive.discard(wid)  # no "exit" message came: the process died (crash, kill)
+                self.idle.discard(wid)
+                died = self.in_flight.pop(wid, None)
+                if died is None:
+                    continue
+                if wid in self.timed_out:
+                    reason = (
+                        f"worker {wid} was killed: shard {died.task.shard_id} ran longer than "
+                        f"concepts.run.shard_timeout_s ({run.shard_timeout_s:g} s, model loading included)"
+                    )
+                else:
+                    reason = f"worker {wid} died with the shard in progress"
+                self._attempt_failed(pool, died, reason)
+        if self.prepared and not self.alive and not self.slots and self.heap:
+            # every worker is gone and no device is left to start one: the waiting tasks cannot be taken
+            self.report.unfinished = sorted(self._label(i) for i in self.heap)
+            if not self.report.failed and self.last_error:
+                self.report.failed[self.report.unfinished[0]] = self.last_error[-1]
+            for item in self.heap:
+                self.state[item.order] = _FAILED
+            self.heap.clear()
+            self.stop = True
+
+    def _observe(self) -> None:
+        if self.ex.observe is not None:
+            starting = len(self.alive) - len(self.idle) - len(self.in_flight)
+            free = len(self.slots) if self.prepared else -1  # -1: not prepared yet (no device read)
+            self.ex.observe(Snapshot(len(self.heap), len(self.idle), starting, free, len(self.in_flight)))
+
+    # ---- the loop -----------------------------------------------------------------------------------------------
+    def run(self) -> None:
+        settings = self.ex.settings
+        run, gpu = settings.run, settings.gpu
+        check_cache_dir(self.ex.store.project_root, gpu.cache_dir)
+        primary: BaseException | None = None
+        pool = ThreadPoolExecutor(max_workers=run.parent_threads, thread_name_prefix="concepts-parent")
+        try:
+            while True:
+                self._start_ready(pool)
+                self._grow()
+                self._hand_out()
+                self._observe()
+                if not self._active() and not self.in_flight and not self.heap:
+                    waiting = [o for o, s in self.state.items() if s == _WAITING]
+                    if self.stop or not waiting:
+                        break
+                    raise ConceptsError(
+                        f"S3 nodes {waiting} wait for a node that never runs"
+                    )  # a graph defect
+                try:
+                    self._handle(pool, self.results.get(timeout=QUEUE_POLL_S))
+                    continue
+                except queue.Empty:
+                    pass
+                self._check_workers(pool)
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            self.stop = True
+            if primary is None:
+                # the loop ended on an idle graph: no parent step runs, so this returns at once
+                pool.shutdown(wait=True)
+            else:
+                # Fix round 1 (RC1): a parent step can block (storage I/O), so on an exception, KeyboardInterrupt or
+                # cancellation the workers stop first, within `worker_stop_s`, never behind that wait. Parent steps
+                # not started are cancelled; a running one cannot be killed and is waited for last (below).
+                pool.shutdown(wait=False, cancel_futures=True)
+            with self.lock:
+                self.closed = True
+            try:
+                teardown(self.workers, self.results, self.launcher, run.worker_stop_s, self.report)
+                self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
+                check = gpu.vram_check
+                if (
+                    run.compute == "gpu"
+                    and check.after_must_match_baseline
+                    and self.baseline
+                    and self.the_probe is not None
+                ):
+                    try:
+                        self.report.after = devices.check_returned(
+                            self.the_probe, self.baseline, check.tolerance_mb
+                        )
+                    except GpuPassError as problem:
+                        self.report.vram_error = str(problem)
+                        if primary is None and not self.parent_errors:
+                            raise
+            finally:
+                # A running parent step's shard commit lands or never does (one writer per shard, decision 92); the
+                # caller closes the store only after this returns. Unbounded by design: per request only by
+                # `storage.object.timeouts` and `request_retries` on an object store; by nothing on a local filesystem.
+                pool.shutdown(wait=True)
+        if self.parent_errors:
+            raise self.parent_errors[0]
+        if self.report.failed or self.report.unfinished:
+            err = ConceptsError(
+                f"{len(self.report.failed)} task(s) failed and {len(self.report.unfinished)} were not taken; "
+                f"committed shards stay and a rerun resumes: {next(iter(self.report.failed.items()), ('', ''))}"
+            )
+            err.report = self.report  # type: ignore[attr-defined]
+            raise err
+
+
+def run_nodes(ex: Execution, nodes: list[Node], *, needs_models: bool) -> None:
+    """Run the S3 graph `nodes` (see the module docstring). `needs_models`: a text task is pending, so the model check
+    runs before the first worker starts."""
+    _Scheduler(ex, nodes, needs_models=needs_models).run()
+
+
+__all__ = ["Execution", "Node", "Order", "Snapshot", "run_nodes"]

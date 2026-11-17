@@ -249,6 +249,8 @@ CONCEPTS: dict[str, Any] = {
         "score_block": 4,
         "shard_timeout_s": 60,
         "worker_stop_s": 10,
+        "overlap": True,
+        "parent_threads": 2,
     },
     "health": {"coherence_rank_fraction": 0.5, "min_coherence": 0.5},
     "references": {
