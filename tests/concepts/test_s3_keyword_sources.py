@@ -99,16 +99,18 @@ def _plans(tmp_path: Path, root: str, files: dict[str, bytes], folders: dict[str
 
 def test_a_changed_input_root_makes_s3_recompute_when_it_changes_what_s3_reads(tmp_path: Path) -> None:
     """T-FUP3 (the `reads.py` question): S3's stage hashes do not list `input.sources[].root`, so the root must reach its
-    input digests through what it reads. A root whose concept files, keywords or root-level concept name differ changes
-    them (recompute); a root that yields the same inputs changes nothing (nothing to recompute: the outputs are equal)."""
+    input digests through what it reads. A root whose concept files or keywords differ changes them (recompute); a root
+    that yields the same inputs changes nothing (nothing to recompute: the outputs are equal). The root's own name is
+    never read: the root is never a concept (decision 307)."""
     cats = {"cats/info.txt": b"Cats | Kittens", "cats/a.jpg": b"x", "a.jpg": b"r"}
     base = _plans(tmp_path, "one/in", cats, {"": 1, "cats": 1})
     assert (
         _plans(tmp_path, "two/in", cats, {"": 1, "cats": 1}) == base
     )  # same leaf name and files: same digests
-    # a root-level image names its concept after the root folder: another leaf name changes the keywords
+    # a root-level image is free-style and the root never names a concept (decision 307): another root leaf name
+    # changes nothing S3 reads, so both digests stay
     renamed = _plans(tmp_path, "one/other", cats, {"": 1, "cats": 1})
-    assert renamed[0] != base[0] and renamed[1] != base[1]
+    assert renamed == base
     # another concept file in the new root changes the bytes S3 read
     edited = _plans(
         tmp_path, "three/in", {**cats, "cats/info.txt": b"Cats | Kittens | Tabby"}, {"": 1, "cats": 1}

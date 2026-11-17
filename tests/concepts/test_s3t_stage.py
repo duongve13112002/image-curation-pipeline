@@ -83,7 +83,7 @@ def test_the_tree_labels_every_neighbour_pair_once_and_writes_the_documented_tab
     pairs = read_pairs(rig.p.store, chain)
     keys = list(zip(pairs["a"].to_pylist(), pairs["b"].to_pylist(), strict=True))
     n = len(rig.infos(inputs))
-    assert n == 8 and rep.n_concepts == 8
+    assert n == 7 and rep.n_concepts == 7  # the source root is never a concept (decision 307)
     assert keys == sorted(set(keys)) and all(a < b for a, b in keys)  # canonical, unique, ordered
     assert all(1 <= len(v) for v in (keys,)) and rep.n_pairs == len(keys)
     assert (

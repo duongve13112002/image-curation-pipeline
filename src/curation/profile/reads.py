@@ -124,7 +124,6 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("input.folder_mode.keyword_compare.**", ("S0", "S3", "S8", "G")),
     ReadRule("input.folder_mode.csv_match.**", ("S3",)),
     ReadRule("input.folder_mode.precedence", ("S3", "G")),
-    ReadRule("input.folder_mode.root_level_images", ("S3",)),
     ReadRule("input.listing.**", ("S0",)),
     # paths, runtime
     ReadRule("paths.models_dir", ("S2", "S3")),

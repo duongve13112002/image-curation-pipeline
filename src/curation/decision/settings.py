@@ -13,8 +13,13 @@ from typing import Any
 from curation.ground_truth.keywords import Compare
 from curation.profile.enums import DOUBT_KINDS, UNCERTAIN_ACTIONS
 from curation.profile.sentinels import Sentinel
+from curation.source_mode import effective_mode, folder_of
 
 from .errors import DecisionConfigError
+
+POLICY_SALT = (
+    b"decisions.policy.v7"  # protocol-bound: the policy version in the S8 stage hash (see `from_values`)
+)
 
 FOLDER, FREE_STYLE = "folder", "free_style"  # protocol-bound: `input.sources[].mode`
 NORMALIZATIONS = ("NFC", "NFD", "NFKC", "NFKD")  # protocol-bound: `unicodedata.normalize` forms
@@ -113,8 +118,9 @@ class DecisionSettings:
         # a candidate that needs it goes to review (T-CANDKEYS). A rule change in code leaves the profile keys alone, so
         # only a new salt makes a resumed run recompute the cached decisions.
         # v5 = the candidate kind has its own VLM cuts (T-VLMKINDS); v6 = doubt may be kept with the `uncertain` flag
-        # (`decision.uncertain_action`, T-NOREVIEW) and a verdict also resolves such an occurrence
-        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v6\0" + stage_input).hexdigest()
+        # (`decision.uncertain_action`, T-NOREVIEW) and a verdict also resolves such an occurrence; v7 = a file directly
+        # in a folder-mode root is decided as free-style (decision 307, T-ROOTFREE)
+        stage_hash = "sha256:" + hashlib.sha256(POLICY_SALT + b"\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
@@ -153,6 +159,10 @@ class DecisionSettings:
             if s.id == source_id:
                 return s.mode
         raise DecisionConfigError(f"source {source_id!r} is not in input.sources")
+
+    def occurrence_mode(self, source_id: str, relative_path: str) -> str:
+        """The mode that decides one occurrence: a file directly in a folder-mode root is free-style (decision 307)."""
+        return effective_mode(self.source_mode(source_id), folder_of(relative_path))
 
 
 _MISSING = object()

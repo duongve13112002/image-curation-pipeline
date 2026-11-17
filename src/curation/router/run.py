@@ -22,6 +22,7 @@ import pyarrow.compute as pc
 
 from curation.concepts.tables import FOUND_ANN
 from curation.dedup.stagehash import library_versions
+from curation.source_mode import is_concept_folder
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
@@ -48,7 +49,10 @@ from .tables import (
     routing_table,
 )
 
-CODE_VERSION = "router.v2"  # bump when a table layout or a rule changes: it enters every stage hash
+# bump when a table layout or a rule changes: it enters every stage hash. v3 (T-ROOTFREE, decision 307): a representative
+# directly in a folder-mode root, and every representative of a folder-mode source without a concept, takes the
+# free-style row
+CODE_VERSION = "router.v3"
 RELATIONS_ABSENT = "RELATIONS_ABSENT"  # protocol-bound: stage warning code (contracts/README.md, Warnings)
 REPRESENTATIVE_UNROUTED = "REPRESENTATIVE_UNROUTED"  # protocol-bound: a representative no score shard claimed
 ORPHAN_SOURCE = "*"  # protocol-bound: the index `source_id` of the shard of unrouted representatives
@@ -164,12 +168,14 @@ def run_router(
     """Route every cluster. `relations(source_id)` returns the concept-ordinal pairs whose relation drops a candidate
     (the concept tree, T-010); `None` means no relations exist yet: candidates stay unfiltered (more calls, never a lost
     concept) and the summary carries the `RELATIONS_ABSENT` warning."""
-    folder_sources = [s.id for s in settings.sources if s.mode == FOLDER]
+    ctxs: dict[str, SourceCtx] = {
+        s.id: source_ctx(inputs, s.id) for s in settings.sources if s.mode == FOLDER
+    }
+    # decision 307: a folder-mode source without a concept (all its images in its root) is routed like a free-style one
+    folder_sources = [sid for sid, ctx in ctxs.items() if ctx.n_concepts > 0]
     cal: Calibrator | None = None
-    ctxs: dict[str, SourceCtx] = {}
     if folder_sources:
         cal = load_calibrator(store, settings, model_id=inputs.model_id())
-        ctxs = {sid: source_ctx(inputs, sid) for sid in folder_sources}
     shash = stage_hash(settings, cal)
     base_digest = inputs.digest()
     reps = inputs.representatives()
@@ -193,7 +199,7 @@ def run_router(
         tuple[str, str | None, str, str]
     ] = []  # (source, S3 shard or None, route shard id, input digest)
     for src in settings.sources:
-        if src.mode == FOLDER:
+        if src.id in folder_sources:
             for shard in inputs.score_shards(src.id):
                 parts = [base_digest, src.id, shard, rel_digest[src.id]]
                 if settings.reads_references:
@@ -513,8 +519,12 @@ def route_shard(
     ctx = ctxs[source_id]
     held = set(inputs.shard_files(source_id, s3_shard)["relative_path"].to_pylist())
     claimed = [r for r in reps if r["relative_path"] in held]
+    # decision 307: a representative directly in the root is free-style: the free-style row (member folders only, R-005),
+    # never an own concept or a text top-K candidate (S3 holds no row for it)
+    free = [free_row(s, ctxs, r) for r in claimed if not is_concept_folder(FOLDER, r["folder"])]
+    claimed = [r for r in claimed if is_concept_folder(FOLDER, r["folder"])]
     if not claimed:
-        return []
+        return free
     scores = inputs.concept_scores(source_id, s3_shard)
     wanted = pa.array(sorted({r["content_id"] for r in claimed}))
     scores = scores.filter(pc.is_in(scores["content_id"], value_set=wanted))
@@ -581,7 +591,7 @@ def route_shard(
     # phase B: per-keyword probabilities of the partial band (same calibrator, keyword head)
     if partial:
         _keyword_p(s, cal, inputs, ctx, partial, source_id, s3_shard)
-    return rows
+    return rows + free
 
 
 def _reference_rows(

@@ -237,7 +237,6 @@ FOLDER_MODE: dict[str, Any] = {
     "keyword_compare": {"unicode_normalization": "NFC", "case_fold": True},
     "csv_match": {"by": ["relative_folder_path", "leaf_name"], "unicode_normalization": "NFC", "trim": True},
     "precedence": ["text_file", "csv", "folder_name"],
-    "root_level_images": "root_folder_concept",
 }
 CONCEPTS: dict[str, Any] = {
     "top_k": 3,
@@ -322,11 +321,14 @@ def build_project(
     root: Path,
     files: Mapping[str, bytes] | None = None,
     extra_sources: Mapping[str, Mapping[str, bytes]] | None = None,
+    *,
+    mode: str = "folder",
     **overrides: Any,
 ) -> Project:
     """Decode a tree (S0/S1, the real pass) and embed it (S2, with the labelled doubles, image and reference jobs);
     returns the project. `extra_sources` (id -> files) adds more folder-mode sources after `main`, each with its own
-    input root; `overrides` (dotted S3 profile paths) set the folder-mode values S0 and S2 read."""
+    input root; `mode` is the mode of `main` (`free_style` builds the free-style twin of a tree); `overrides` (dotted S3
+    profile paths) set the folder-mode values S0 and S2 read."""
     write_tree(root / "in", dict(files if files is not None else tree_files()))
     decode_values = profile_values(root, root / "in")
     for dotted, value in overrides.items():
@@ -337,6 +339,8 @@ def build_project(
                 cur = cur[part]
             cur[parts[-1]] = value
     gpu_values = gp_values(root)
+    for values in (decode_values, gpu_values):
+        values["input"]["sources"][0]["mode"] = mode
     sources = list(gpu_values["input"]["sources"])
     for source_id, tree in (extra_sources or {}).items():
         write_tree(root / f"in-{source_id}", dict(tree))
@@ -360,7 +364,7 @@ def build_project(
     log_dir.mkdir()
     gpu = GpuPassSettings.from_values(gpu_values)
     plan = FaultPlan(str(log_dir))
-    project = Project(root, store, gpu, log_dir, tuple(sources) if extra_sources else ())
+    project = Project(root, store, gpu, log_dir, tuple(sources) if extra_sources or mode != "folder" else ())
     # S2 reads the same profile as S0 (the CLI): a decode pass made with the reference folder disabled plans no
     # reference job (a split-profile test then meets S3's own refusal)
     enabled = decode_values["input"]["folder_mode"]["reference_folder"]["enabled"]

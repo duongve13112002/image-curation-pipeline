@@ -18,7 +18,7 @@ from curation.storage import Storage, StorageError
 
 from .adopt import adoption_of, hash_parts
 from .errors import ConceptsStale
-from .inputs import ShardRef, read_embeddings, read_files_rows
+from .inputs import ShardRef, read_files_rows, read_population
 from .kernels import Backend, exact_median_mad, leave_one_out_cosine, z_scores
 from .loader import ConceptData, StatsData, TextData, keyword_index_of
 from .plan import SourceContext, StatsBlock
@@ -131,6 +131,19 @@ def text_shard_tables(
     return text_table(data, vectors, dim)
 
 
+class _NoTextEncoder:
+    """The encoder of an empty text shard (a source without a concept, decision 307): `encode_rows` never calls it for
+    zero rows; a call is a defect, never a silent vector."""
+
+    def encode(self, texts: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+        raise ModelContractError(
+            f"no text encoder is loaded for a source without a concept ({len(texts)} texts)"
+        )
+
+
+NO_TEXT_ENCODER: Any = _NoTextEncoder()
+
+
 def run_text_task(
     store: Storage,
     settings: ConceptsSettings,
@@ -187,7 +200,7 @@ def fill_slab(
     `reference_stats` (T-REFINFO B4); a row count other than `n_images` is `ConceptsStale`."""
     slab = np.empty((width, n_images), np.float32)
     offset = 0
-    for _cids, x in store.prefetch(list(refs), lambda ref: read_embeddings(store, ref, dim)):
+    for _cids, x in store.prefetch(list(refs), lambda ref: read_population(store, ref, dim)):
         for start in range(0, len(x), step):
             part = score(x[start : start + step])  # (m, width)
             end = offset + start + len(part)
@@ -316,7 +329,7 @@ def score_shard(
         result.adopted = verdict.adopted
         return result
     dim = int(settings.main.output_dim or 0)
-    cids, x = read_embeddings(store, ref, dim)
+    cids, x = read_population(store, ref, dim)
     own = own_ordinals(store, ref, inputs.concepts.folder_to_ordinal, cids)
     scores_rows: list[dict[str, Any]] = []
     keyword_rows: list[dict[str, Any]] = []
@@ -384,6 +397,21 @@ def score_shard(
     )
     result.statuses["scored"] = len(cids)
     return result
+
+
+def commit_empty_scores(
+    store: Storage, settings: ConceptsSettings, stage_hash: str, shard: str, digest: str
+) -> str:
+    """Commit the scoring shard of a source without a concept (decision 307: all its images in the root): both tables
+    empty, the same files and hash parts as `score_shard`, so readers and resume treat it like any scoring shard."""
+    tables = {
+        FILE_SCORES: SCORES_SCHEMA.empty_table(),
+        FILE_KEYWORD_SCORES: KEYWORD_SCORES_SCHEMA.empty_table(),
+    }
+    attempt_id, _note = commit_shard(
+        store, STAGE_SCORES, shard, stage_hash, digest, tables, hash_parts=hash_parts(settings)
+    )
+    return attempt_id
 
 
 def _wanted_concepts(own: Sequence[int], topk: np.ndarray, inputs: ScoringInputs) -> list[int]:

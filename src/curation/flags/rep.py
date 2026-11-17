@@ -16,6 +16,8 @@ from dataclasses import dataclass
 import numpy as np
 import pyarrow as pa
 
+from curation.source_mode import FOLDER, effective_mode, folder_of
+
 from .filters import dense
 from .inputs import Inputs
 from .settings import FlagsSettings
@@ -47,7 +49,9 @@ def elect(settings: FlagsSettings, x: Inputs, flag_rejected: np.ndarray) -> RepR
         parts: list[object] = []
         for criterion in settings.representative_order:
             if criterion == "folder_mode_first":
-                parts.append(0 if modes[x.occ_source[i]] == "folder" else 1)
+                # decision 307: a file directly in a folder-mode source root is free-style, so it ranks as one
+                mode = effective_mode(modes[x.occ_source[i]], folder_of(x.occ_path[i]))
+                parts.append(0 if mode == FOLDER else 1)
             elif criterion == "not_rejected":
                 parts.append(1 if node_rejected[node] or x.occ_status[i] != STATUS_OK else 0)
             elif criterion == "resolution":  # larger first; an unknown size ranks last

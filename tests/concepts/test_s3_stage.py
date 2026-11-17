@@ -70,6 +70,16 @@ def proj(root: Path) -> Project:
     return build_project(root)
 
 
+def concept_embeddings(store: Any, ref: Any) -> tuple[list[str], np.ndarray]:
+    """The S2 rows of `ref` whose content has an `ok` file in a subfolder, recomputed here from the stored tables: the
+    files directly in the root are free-style (decision 307) and never enter S3."""
+    cids, x = read_embeddings(store, ref, DIM)
+    files = read_files_rows(store, ref).to_pylist()
+    wanted = {f["content_id"] for f in files if f["status"] == "ok" and f["folder"] != ""}
+    keep = [i for i, c in enumerate(cids) if c in wanted]
+    return [cids[i] for i in keep], x[keep]
+
+
 def run(p: Project, **overrides: Any) -> Any:
     """Run S3 with thread workers; the key `launcher` (not dotted) passes a launcher, every other key is a profile value."""
     launcher = overrides.pop("launcher", None)
@@ -129,9 +139,8 @@ def test_the_stage_runs_every_step_and_writes_the_documented_tables(proj: Projec
     report = run(proj)
     rep = report.sources["main"]
     assert rep.ran == [STAGE_TEXT, STAGE_CONCEPTS, STAGE_STATS, STAGE_SCORES, "concept_health"]
-    assert (
-        rep.n_concepts == 8 and rep.n_images == 29
-    )  # 28 distinct images + 1 identical copy: one embedded row per decoded file
+    # 26 distinct images + 1 identical copy in the concept folders; the 2 root files are free-style (decision 307)
+    assert rep.n_concepts == 7 and rep.n_images == 27
     chain = open_chain(proj.store, proj.settings(), "main")
     concepts = read_concepts(proj.store, chain)
     assert concepts.schema.equals(CONCEPTS_SCHEMA)
@@ -156,14 +165,13 @@ def test_the_stage_runs_every_step_and_writes_the_documented_tables(proj: Projec
         by_folder["dogs"]["keywords"] == ["Dogs", "Puppies"] and by_folder["dogs"]["keywords_source"] == "csv"
     )
     assert by_folder["single"]["keywords"] == ["single"] and by_folder["single"]["description"] is None
-    assert (
-        by_folder[""]["keywords"] == ["in"] and by_folder[""]["folder_name"] == "in"
-    )  # the root folder names its concept
+    assert "" not in by_folder  # decision 307: the root is never a concept, its name never a keyword
     assert {r["model_id"] for r in concepts.to_pylist()} == {proj.settings().main.model_ref}
     assert {r["text_model_id"] for r in concepts.to_pylist()} == {proj.settings().text.model_ref}
     rep_json = read_report(proj.store, chain)
     assert rep_json["same_named_folders"] == [["a/owl", "b/owl"]]
-    assert rep_json["n_concepts"] == 8
+    assert rep_json["n_concepts"] == 7
+    assert any("directly in the source root are free-style (decision 307)" in n for n in rep_json["notes"])
 
 
 def test_prototypes_count_distinct_contents_and_sum_their_vectors(proj: Project) -> None:
@@ -197,22 +205,25 @@ def test_prototypes_count_distinct_contents_and_sum_their_vectors(proj: Project)
     assert protos[folders.index("single")]["n_images"] == 1
 
 
-def test_statistics_are_the_exact_median_and_mad_over_all_images(proj: Project) -> None:
+def test_statistics_are_the_exact_median_and_mad_over_all_concept_folder_images(proj: Project) -> None:
     run(proj)
     settings = proj.settings()
     chain = open_chain(proj.store, settings, "main")
     text = load_text(proj.store, settings, chain.ctx)
     refs = plan_s2(proj.store, settings, "main")
-    x = np.concatenate([read_embeddings(proj.store, r, DIM)[1] for r in refs])
-    assert len(x) == 29
+    assert (
+        sum(len(read_embeddings(proj.store, r, DIM)[0]) for r in refs) == 29
+    )  # S2 embeds the root files too
+    x = np.concatenate([concept_embeddings(proj.store, r)[1] for r in refs])
+    assert len(x) == 27  # decision 307: the 2 root files never enter the statistics
     scores = x @ text.concept_mats[0].T  # mean pooling: one matrix
     stats = read_concept_stats(proj.store, chain).to_pylist()
     med = np.median(scores, axis=0)
     mad = np.median(np.abs(scores - med), axis=0)
-    assert [r["concept_ordinal"] for r in stats] == list(range(8))
+    assert [r["concept_ordinal"] for r in stats] == list(range(7))
     assert np.allclose([r["median"] for r in stats], med, rtol=1e-5, atol=1e-6)
     assert np.allclose([r["mad"] for r in stats], mad, rtol=1e-4, atol=1e-6)
-    assert {r["n_images"] for r in stats} == {29}
+    assert {r["n_images"] for r in stats} == {27}
     kw = read_keyword_stats(proj.store, chain).to_pylist()
     kscores = x @ text.keyword_mat.T
     assert len(kw) == len(text.keyword_hashes) and [r["text_hash"] for r in kw] == list(text.keyword_hashes)
@@ -221,7 +232,7 @@ def test_statistics_are_the_exact_median_and_mad_over_all_images(proj: Project) 
     assert np.allclose(
         [r["mad"] for r in kw], np.median(np.abs(kscores - kmed), axis=0), rtol=1e-4, atol=1e-6
     )
-    assert {r["n_images"] for r in kw} == {29}
+    assert {r["n_images"] for r in kw} == {27}
 
 
 def test_concept_scores_match_a_numpy_recomputation(proj: Project) -> None:
@@ -239,7 +250,7 @@ def test_concept_scores_match_a_numpy_recomputation(proj: Project) -> None:
     assert len(shards) == len(chain.scores)
     for ref, table in shards:
         assert table.schema.equals(SCORES_SCHEMA)
-        cids, x = read_embeddings(proj.store, ref, DIM)
+        cids, x = concept_embeddings(proj.store, ref)
         assert table["content_id"].to_pylist() == cids
         folder_of = dict(
             zip(
@@ -249,7 +260,7 @@ def test_concept_scores_match_a_numpy_recomputation(proj: Project) -> None:
         )
         s = x @ text.concept_mats[0].T
         for i, row in enumerate(table.to_pylist()):
-            order = sorted(range(8), key=lambda j: (-s[i, j], j))
+            order = sorted(range(7), key=lambda j: (-s[i, j], j))
             assert row["topk_concept_ids"] == order[:3]
             assert np.allclose(row["topk_scores"], s[i, order[:3]], atol=1e-5)
             z = (s[i, order[:3]] - [stats[j]["median"] for j in order[:3]]) / (
@@ -261,13 +272,13 @@ def test_concept_scores_match_a_numpy_recomputation(proj: Project) -> None:
             assert row["own_rank"] == [order.index(own) + 1]
             assert np.isclose(row["own_scores"][0], s[i, own], atol=1e-5)
             pos = order.index(own)
-            expect_margin = s[i, own] - s[i, order[pos + 1]] if pos + 1 < 8 else None
+            expect_margin = s[i, own] - s[i, order[pos + 1]] if pos + 1 < 7 else None
             if expect_margin is None:
                 assert row["own_margin"] == [None]
             else:
                 assert np.isclose(row["own_margin"][0], expect_margin, atol=1e-5)
             rows += 1
-    assert rows == 29 and len(refs) == len(chain.scores)
+    assert rows == 27 and len(refs) == len(chain.scores)
 
 
 def test_a_one_image_folder_has_a_null_prototype_cosine_and_others_have_a_value(proj: Project) -> None:
@@ -285,7 +296,7 @@ def test_a_one_image_folder_has_a_null_prototype_cosine_and_others_have_a_value(
             else:
                 assert row["proto_cos_own"][0] is not None and -1.0 <= row["proto_cos_own"][0] <= 1.0
                 seen_other += 1
-    assert (seen_single, seen_other) == (1, 28)
+    assert (seen_single, seen_other) == (1, 26)
 
 
 def test_keyword_scores_cover_own_and_multi_keyword_top_k_concepts_with_their_own_statistics(
@@ -330,14 +341,14 @@ def test_folder_health_counts_the_coherent_share_and_is_null_under_a_sentinel(pr
     health = read_folder_health(proj.store, chain)
     assert health.schema.equals(HEALTH_SCHEMA)
     rows = health.to_pylist()
-    assert sum(r["n_scored"] for r in rows) == 29
+    assert sum(r["n_scored"] for r in rows) == 27
     own_ranks: dict[int, list[int]] = {}
     for _ref, table in read_concept_scores(proj.store, chain):
         for r in table.to_pylist():
             own_ranks.setdefault(r["own_concept_ids"][0], []).append(r["own_rank"][0])
     for r in rows:
         ranks = own_ranks[r["concept_ordinal"]]
-        near = sum(1 for k in ranks if k <= 0.5 * 8)
+        near = sum(1 for k in ranks if k <= 0.5 * 7)  # 7 concepts: the root is none (decision 307)
         assert (r["n_scored"], r["n_coherent"]) == (len(ranks), near)
         assert r["coherence"] == pytest.approx(near / len(ranks)) and r["healthy"] == (
             near / len(ranks) >= 0.5
@@ -395,7 +406,7 @@ def test_top_k_is_a_stage_hash_input_that_redoes_scores_but_not_the_statistics_o
 
 def test_top_k_larger_than_the_concept_count_shrinks_to_it(proj: Project) -> None:
     run(proj, **{"concepts.top_k": 50})
-    assert {len(r["topk_concept_ids"]) for r in _scores(proj, **{"concepts.top_k": 50}).values()} == {8}
+    assert {len(r["topk_concept_ids"]) for r in _scores(proj, **{"concepts.top_k": 50}).values()} == {7}
 
 
 def test_resource_bounds_do_not_change_a_result(proj: Project) -> None:
@@ -663,7 +674,7 @@ def test_every_table_is_parquet_and_the_state_files_list_them(proj: Project) -> 
         assert state.files and all(f.key.endswith((".parquet", ".json")) for f in state.files)
     names = {f.key.rpartition("/")[2] for f in chain.concepts.files}
     assert names == {"concepts.parquet", "concept_prototypes.parquet", "concept_report.json"}
-    assert json.loads(json.dumps(read_report(proj.store, chain)))["n_images"] == 29
+    assert json.loads(json.dumps(read_report(proj.store, chain)))["n_images"] == 27
     assert isinstance(read_concepts(proj.store, chain), pa.Table)
 
 
@@ -724,7 +735,7 @@ def check_against_numpy(p: Project) -> Recomputed:
     members: dict[int, set[str]] = {}
     per_shard = []
     for ref in plan_s2(p.store, settings, "main"):
-        cids, x = read_embeddings(p.store, ref, DIM)
+        cids, x = concept_embeddings(p.store, ref)
         vec.update(zip(cids, x, strict=True))
         files = read_files_rows(p.store, ref)
         homes: dict[str, set[int]] = {}
@@ -734,7 +745,7 @@ def check_against_numpy(p: Project) -> Recomputed:
             files["status"].to_pylist(),
             strict=True,
         ):
-            if cid is not None and status == "ok":
+            if cid is not None and status == "ok" and folder != "":  # decision 307: the root owns nothing
                 homes.setdefault(cid, set()).add(folder_ord[folder])
                 members.setdefault(folder_ord[folder], set()).add(cid)
         per_shard.append((cids, x, homes))
@@ -802,7 +813,7 @@ def check_against_numpy(p: Project) -> Recomputed:
 def test_every_per_image_row_of_the_main_tree_matches_a_numpy_recomputation(proj: Project) -> None:
     run(proj)
     seen = check_against_numpy(proj)
-    assert seen.images == 29 and seen.keyword_rows
+    assert seen.images == 27 and seen.keyword_rows
 
 
 @pytest.fixture

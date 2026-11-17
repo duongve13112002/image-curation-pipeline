@@ -34,7 +34,9 @@ from .tables import (
     STAGE_TEXT,
 )
 
-CODE_VERSION = "concepts.v1"  # bump when a table layout, a score formula or a row rule changes: it enters every stage hash
+# bump when a table layout, a score formula or a row rule changes: it enters every stage hash. v2 (T-ROOTFREE, decision
+# 307): no root concept, and the files directly in a source root leave the image population of every S3 table
+CODE_VERSION = "concepts.v2"
 
 
 def canonical(value: Any) -> bytes:

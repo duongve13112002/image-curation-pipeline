@@ -21,7 +21,6 @@ from curation.concepts.discover import (
     SourceInput,
     discover,
     parse_csv,
-    root_folder_name,
 )
 from curation.concepts.errors import ConceptsConfigError, ConceptsInputError
 from curation.ground_truth.keywords import Compare, split_keywords
@@ -142,18 +141,68 @@ def test_name_column_disabled_uses_the_csv_for_the_description_only() -> None:
     assert (c.keywords, c.keywords_source, c.description) == (("cats",), "folder_name", "Cats are small")
 
 
-def test_root_level_images_belong_to_the_root_folder_concept() -> None:
-    (c,) = _discover({}, {"": 2}).concepts
-    assert (c.folder, c.folder_name, c.keywords) == ("", "photos", ("photos",))
-    assert root_folder_name("s3://bucket/data/set", "x") == ("set", None)
-    assert root_folder_name("C:\\data\\set\\", "x") == ("set", None)
-    name, note = root_folder_name("/", "src")
-    assert name == "src" and note is not None
+def test_root_level_images_are_free_style_and_never_a_concept() -> None:
+    """Decision 307: the root folder's name never becomes a keyword; the count is reported, never dropped silently."""
+    disc = _discover({}, {"": 2})
+    assert disc.concepts == ()
+    assert any(
+        "2 image file(s) directly in the source root are free-style (decision 307)" in n for n in disc.notes
+    )
 
 
-def test_a_root_text_file_names_the_root_concept() -> None:
-    (c,) = _discover({"info.txt": b"Photos | Pictures"}, {"": 1}).concepts
-    assert c.keywords == ("Photos", "Pictures")
+def test_a_root_text_file_or_a_csv_row_for_the_root_gives_no_keyword() -> None:
+    files = {
+        "info.txt": b"Photos | Pictures",
+        "mapping.csv": b"folder,name,description\n,Root by path,d\nphotos,Root by leaf,d\ncats,Cats,c\n",
+    }
+    disc = _discover(files, {"": 3, "cats": 1})
+    assert [(c.folder, c.keywords) for c in disc.concepts] == [("cats", ("Cats",))]
+    words = {k for c in disc.concepts for k in c.keywords}
+    assert not words & {"Photos", "Pictures", "Root by path", "Root by leaf", "photos"}
+    assert any("concept text file(s) in the source root ignored (info.txt)" in n for n in disc.notes)
+
+
+def test_a_subfolder_named_like_the_root_keeps_its_unique_csv_leaf_match() -> None:
+    """The root (`/data/photos`) is no longer a folder of the leaf-name count, so `x/photos` is unique."""
+    csv_bytes = b"folder,name,description\nphotos,Shots,d\n"
+    got = {c.folder: c for c in _discover({"mapping.csv": csv_bytes}, {"": 1, "x/photos": 1}).concepts}
+    assert set(got) == {"x/photos"}
+    assert got["x/photos"].keywords == ("Shots",) and got["x/photos"].keywords_source == "csv"
+
+
+def test_subfolder_concepts_are_unchanged_by_root_files() -> None:
+    """Regression: the same subfolders with and without root files give equal concepts (and equal content digests)."""
+    files = {
+        "cats/info.txt": b"Cats | Kittens\nSmall cats.",
+        "mapping.csv": b"folder,name,description\ndogs,Dogs,d\n",
+    }
+    subfolders = {"cats": 3, "dogs": 2, "a/owl": 1}
+    plain = _discover(files, subfolders)
+    with_root = _discover({**files, "info.txt": b"Root words"}, {**subfolders, "": 4})
+    assert with_root.concepts == plain.concepts
+    assert with_root.files_digest == plain.files_digest
+    assert [c.folder for c in plain.concepts] == ["a/owl", "cats", "dogs"]
+
+
+_SEGMENT = st.sampled_from(["a", "b", "Áo", "猫", "x y"])
+
+
+@given(
+    st.dictionaries(
+        st.lists(_SEGMENT, min_size=0, max_size=3).map("/".join),
+        st.integers(min_value=1, max_value=4),
+        max_size=8,
+    )
+)
+def test_discovery_partitions_every_image_into_one_concept_or_the_free_set(folders: dict[str, int]) -> None:
+    """Property (decision 307): every image file belongs to exactly one of its subfolder's concept or the free-style
+    set; the root's files are always free-style; no concept is the root."""
+    disc = _discover({}, folders)
+    concept_files = {c.folder: c.n_files for c in disc.concepts}
+    assert "" not in concept_files
+    free = folders.get("", 0)
+    assert sum(concept_files.values()) + free == sum(folders.values())
+    assert concept_files == {f: n for f, n in folders.items() if f != ""}
 
 
 def test_a_configured_csv_that_is_missing_is_refused_but_the_auto_csv_may_be_absent() -> None:
@@ -199,7 +248,12 @@ def test_the_csv_parser_reads_quotes_headers_and_short_rows() -> None:
 
 def test_configuration_refusals() -> None:
     for dotted, value, message in (
-        ("input.folder_mode.root_level_images", "somewhere", "root_level_images"),
+        (
+            "input.folder_mode.root_level_images",
+            "root_folder_concept",
+            "removed .*decision 307.*delete this line",
+        ),
+        ("input.folder_mode.root_level_images", "free_style", "removed .*decision 307"),
         ("input.folder_mode.csv_match.by", [], "csv_match.by"),
         ("input.folder_mode.csv_match.by", ["leaf_name", "leaf_name"], "csv_match.by"),
         ("input.folder_mode.csv_match.trim", "yes", "trim"),
