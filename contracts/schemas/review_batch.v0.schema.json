@@ -19,6 +19,7 @@
     "concepts",
     "exclude_agents",
     "cross_family_check",
+    "monitor_sample",
     "sheet_file",
     "inputs_digest"
   ],
@@ -142,6 +143,9 @@
       }
     },
     "cross_family_check": {
+      "type": "boolean"
+    },
+    "monitor_sample": {
       "type": "boolean"
     },
     "sheet_file": {

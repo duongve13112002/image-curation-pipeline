@@ -96,6 +96,7 @@ dedup:
 review:
   contact_sheet: {format: png, background_rgb: [255, 255, 255], label_px: 16}   # dev-machine example: lossless sheets for the agent CLIs (T-012 piece 3, PM decision pending user review)
   run: {workers: 2}                      # dev machine: two reader threads
+  monitor_sample_max: 20                 # T-NOREVIEW: dev-machine monitoring sample per run (example value, PM decision pending user review)
 
 decision:
   run: {workers: 2}                      # dev machine: two shard workers

@@ -29,6 +29,9 @@ class ReviewSettings:
     cross_family_seed: int
     workers: int
     verdict_schema: str
+    # T-NOREVIEW (decision 291): the monitoring sample of the occurrences S8 kept in doubt, per run (None: no cap)
+    monitor_sample_max: int | None
+    monitor_sample_seed: int
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> ReviewSettings:
@@ -80,6 +83,8 @@ class ReviewSettings:
             cross_family_seed=seed,
             workers=int_at(run, "review.run", "workers", 1),
             verdict_schema=text_at(review, "review", "verdict_schema"),
+            monitor_sample_max=_cap(review),
+            monitor_sample_seed=int_at(review, "review", "monitor_sample_seed", 0),
         )
 
     @classmethod
@@ -87,3 +92,12 @@ class ReviewSettings:
         from curation.profile import thaw
 
         return cls.from_values(thaw(config.values))
+
+
+def _cap(review: Mapping[str, Any]) -> int | None:
+    """`review.monitor_sample_max`: required; null (no cap) or an integer >= 0 (0 sends no monitoring item)."""
+    if "monitor_sample_max" not in review:
+        raise DecisionConfigError("review.monitor_sample_max is missing")
+    if review["monitor_sample_max"] is None:
+        return None
+    return int_at(review, "review", "monitor_sample_max", 0)

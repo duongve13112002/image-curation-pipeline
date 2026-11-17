@@ -40,7 +40,19 @@ FLAGS: tuple[str, ...] = (
     "too_large",
     "multi_frame",
     "possible_dup",
+    # T-NOREVIEW (decision 291): not a filter flag; S8 writes it on an occurrence it kept in doubt
+    "uncertain",
 )
+# T-NOREVIEW: the doubt kinds of `decision.uncertain_action` (the `review_queue.queue_reason` values a doubt produces) and
+# what each may do. `unprocessed` and `too_large` are not listed: an image never examined always goes to review.
+DOUBT_KINDS: tuple[str, ...] = (
+    "filter",
+    "single_signal_reject",
+    "uncertain_concept",
+    "unrouted",
+    "folder_unhealthy",
+)
+UNCERTAIN_ACTIONS: tuple[str, ...] = ("review", "keep_flagged")
 
 REASON_CODES: tuple[str, ...] = (
     "NON_IMAGE",

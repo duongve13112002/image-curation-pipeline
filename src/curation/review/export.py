@@ -10,7 +10,11 @@ null thumbnail columns and an outlined, labelled cell, and never blocks the othe
 (the bytes at a path can change between crawls); an item already in a batch that has no verdict yet is not sent twice; one in an answered batch is sent
 again only when its verdict was unusable (`STALE_VERDICT`). `unresolved` items (`unsure`, `refused`) are never re-sent, so a
 batch with verdicts is never re-sent (R-034). Each batch carries `exclude_agents[]`: the verbatim `annotator` of the silver
-labels of its items, so the dispatcher never gives a scenario item to the agent that wrote its answer key (R-007)."""
+labels of its items, so the dispatcher never gives a scenario item to the agent that wrote its answer key (R-007).
+
+T-NOREVIEW (decision 291): the `flagged` rows (kept in doubt by S8) are never sent as a whole; after the `pending` items
+the export adds the run's monitoring sample of them (`monitor.py`, at most `review.monitor_sample_max` per run, counted
+over the run's batches), marked `monitor_sample` in the batch rows, and reports the agreement of their verdicts."""
 
 from __future__ import annotations
 
@@ -32,10 +36,12 @@ from curation.decision.inputs import DecisionInputs, digest_parts
 from curation.decision.run import STALE_VERDICT, committed_shards
 from curation.decision.settings import DecisionSettings
 from curation.decision.tables import OCCURRENCE, QUEUE_FILE, STR_LIST
+from curation.decision.verdicts import bound_key, effective
 from curation.profile.paths import run_id_problem
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
 
+from .monitor import Candidate, SampleBuilder, item_key, quality_summary, strata_of
 from .settings import ReviewSettings
 
 S = pa.string()
@@ -67,13 +73,16 @@ BATCH_SCHEMA = pa.schema(
         pa.field("concepts", pa.list_(CONCEPT), nullable=False),
         pa.field("exclude_agents", STR_LIST, nullable=False),
         pa.field("cross_family_check", pa.bool_(), nullable=False),
+        # T-NOREVIEW: the item is a monitoring item drawn from the occurrences S8 kept in doubt (never shown to the judge)
+        pa.field("monitor_sample", pa.bool_(), nullable=False),
         pa.field("sheet_file", S, nullable=False),  # the key of the contact sheet, relative to the data root
         pa.field(
             "inputs_digest", S, nullable=False
         ),  # of every table S8 read (the decisions the batch was made from)
     ]
 )
-PENDING = "pending"  # protocol-bound: `review_queue.status`
+PENDING, FLAGGED = "pending", "flagged"  # protocol-bound: `review_queue.status`
+MONITOR_COLUMN = "monitor_sample"
 BATCH_FILE = re.compile(r"batch-([0-9]+)\.parquet")
 VERDICT_FILE = re.compile(r"verdicts-([0-9]+)\.parquet")
 _EXT = {"png": "png", "jpeg": "jpg"}  # protocol-bound: file extension of a contact sheet by format
@@ -171,6 +180,12 @@ class ExportReport:
         0  # folder-mode items with no route and no concept row for their folder (sent with none)
     )
     warnings: list[str] = field(default_factory=list)
+    # T-NOREVIEW: the occurrences kept in doubt not yet in a batch, the monitoring items sent now and before, and the
+    # agreement of their verdicts by stratum (monitor.quality_summary)
+    monitor_pool: int = 0
+    monitor_items: int = 0
+    monitor_sent_before: int = 0
+    monitor_quality: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _put(store: Storage, key: str, data: bytes) -> None:
@@ -193,15 +208,32 @@ def _put_table(store: Storage, key: str, table: pa.Table) -> None:
         raise
 
 
+def _item(r: dict[str, Any]) -> tuple[str, str, str | None]:
+    return (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"], r["content_id"])
+
+
 def _pending(
-    store: Storage, dsettings: DecisionSettings, inputs: DecisionInputs, report: ExportReport
+    store: Storage,
+    dsettings: DecisionSettings,
+    inputs: DecisionInputs,
+    report: ExportReport,
+    monitor: SampleBuilder,
+    in_batch: set[tuple[str, str, str | None]],
+    rs: ReviewSettings,
+    run_id: str,
 ) -> list[dict[str, Any]]:
+    """The `pending` rows, sorted; every `flagged` row not yet in a batch goes to the monitoring pool instead."""
     rows: list[dict[str, Any]] = []
     for _ref, state in committed_shards(store, dsettings, inputs):
         key = next(f.key for f in state.files if f.key.rpartition("/")[2] == QUEUE_FILE)
         for r in store.read_table(state, key).to_pylist():
             if r["status"] == PENDING:
                 rows.append(r)
+            elif r["status"] == FLAGGED:
+                item = _item(r)
+                if item not in in_batch:
+                    key_ = item_key(rs.monitor_sample_seed, run_id, item)
+                    monitor.add(Candidate(key_, item, strata_of(r["queue_reason"], r["reasons"]), r))
             else:
                 report.skipped_unresolved += 1
     rows.sort(key=lambda r: (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]))
@@ -281,29 +313,57 @@ def export_review(
 
     prefix = review_prefix(run_id)
     report = ExportReport()
-    pending = _pending(store, dsettings, inputs, report)
     held = numbered(store, prefix, BATCH_FILE)
     answered = set(numbered(store, prefix, VERDICT_FILE))
     # an item is (occurrence, content): the bytes at a path can change, and the new image was never in those batches
     outstanding: set[tuple[str, str, str | None]] = set()
     sent: set[tuple[str, str, str | None]] = set()
+    monitored: list[tuple[tuple[str, str, str | None], list[str]]] = []  # monitoring items of earlier batches
     for n, key in held.items():
-        table = read_parquet(store, key).select(["occurrence_id", "content_id"])
-        keys = {
-            (o["source_id"], o["relative_path"], c)
-            for o, c in zip(table["occurrence_id"].to_pylist(), table["content_id"].to_pylist(), strict=True)
-        }
+        table = read_parquet(store, key)
+        cols = ["occurrence_id", "content_id", "queue_reason", "reasons"]
+        flags = (
+            table[MONITOR_COLUMN].to_pylist()
+            if MONITOR_COLUMN in table.column_names
+            else [False] * len(table)  # a batch written before T-NOREVIEW holds no monitoring item
+        )
+        keys = set()
+        for r, is_monitor in zip(table.select(cols).to_pylist(), flags, strict=True):
+            item = _item(r)
+            keys.add(item)
+            if is_monitor:
+                monitored.append((item, list(strata_of(r["queue_reason"], r["reasons"]))))
         (sent if n in answered else outstanding).update(keys)
+    cap = rs.monitor_sample_max
+    earlier = dict(monitored)  # item -> strata of the monitoring items already in a batch of the run
+    report.monitor_sent_before = len(earlier)
+    # fix round 1 F2: the earlier monitoring items go back in as candidates and the sample is chosen with the whole cap,
+    # so an export resumed after a partial write chooses what one uninterrupted export chooses (R-031); only the chosen
+    # items not yet sent go out, and never more than the cap leaves (a pool that changed between the runs may leave an
+    # earlier item unchosen: it still counts)
+    monitor = SampleBuilder(cap)
+    for item, strata in earlier.items():
+        monitor.add(Candidate(item_key(rs.monitor_sample_seed, run_id, item), item, tuple(strata)))
+    pending = _pending(store, dsettings, inputs, report, monitor, sent | outstanding, rs, run_id)
+    fresh = [c for c in monitor.choose() if c.item not in earlier]
+    sample = fresh if cap is None else fresh[: max(0, cap - len(earlier))]
+    report.monitor_pool = monitor.pool - len(earlier)
+    if earlier:
+        mine = [v for v in inputs.verdicts() if v.get("run_id") == run_id]
+        report.monitor_quality = quality_summary(list(earlier.items()), effective(mine, key=bound_key))
     todo: list[dict[str, Any]] = []
     for r in pending:
-        k = (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"], r["content_id"])
+        k = _item(r)
         if k in outstanding or (k in sent and STALE_VERDICT not in r["warnings"]):
             report.skipped_in_batch += 1
         else:
             todo.append(r)
+    monitor_items = {c.item for c in sample}
+    todo += [c.row for c in sample]
     if not todo:
         return report
-    digest = digest_parts("review.export.v1", inputs.global_digest(), dsettings.stage_hash)
+    # v2 (T-NOREVIEW): the batches also carry the monitoring sample of the occurrences kept in doubt
+    digest = digest_parts("review.export.v2", inputs.global_digest(), dsettings.stage_hash)
     thumbs = _thumb_refs(inputs, todo)
     folders, keywords = inputs.concept_folders(), inputs.concept_keywords()
     by_folder = {(src, folder): ordinal for (src, ordinal), (folder, _) in folders.items()}
@@ -378,6 +438,7 @@ def export_review(
                     "concepts": concepts,
                     "exclude_agents": excluded,
                     "cross_family_check": cross,
+                    MONITOR_COLUMN: _item(r) in monitor_items,
                     "sheet_file": sheet_key,
                     "inputs_digest": digest,
                 }
@@ -387,6 +448,7 @@ def export_review(
         _put_table(store, key, pa.Table.from_pylist(rows, schema=BATCH_SCHEMA))
         report.written.append(key)
         report.items += len(chunk)
+        report.monitor_items += sum(1 for r in chunk if _item(r) in monitor_items)
     if report.no_folder_concept:
         report.warnings.append(
             f"{report.no_folder_concept} folder-mode item(s) without a route have no concept row for their folder: "

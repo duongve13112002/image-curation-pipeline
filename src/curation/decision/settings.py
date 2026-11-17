@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.ground_truth.keywords import Compare
+from curation.profile.enums import DOUBT_KINDS, UNCERTAIN_ACTIONS
 from curation.profile.sentinels import Sentinel
 
 from .errors import DecisionConfigError
@@ -41,6 +42,8 @@ class DecisionSettings:
         bool  # router.keyword_auto_accept: false = a keyword is kept on a calibrated VLM yes only
     )
     review_budget_fraction: float
+    # decision.uncertain_action (T-NOREVIEW, decision 291): doubt kind -> `review` or `keep_flagged`, every kind listed
+    uncertain_action: Mapping[str, str]
     workers: int
     max_tags: int | None
     add_parent_tag: bool
@@ -109,8 +112,9 @@ class DecisionSettings:
         # evidence is a score at `router.candidate_strong_p_min` (its own cut, decision 242), and while that cut is unfitted
         # a candidate that needs it goes to review (T-CANDKEYS). A rule change in code leaves the profile keys alone, so
         # only a new salt makes a resumed run recompute the cached decisions.
-        # v5 = the candidate kind has its own VLM cuts (T-VLMKINDS)
-        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v5\0" + stage_input).hexdigest()
+        # v5 = the candidate kind has its own VLM cuts (T-VLMKINDS); v6 = doubt may be kept with the `uncertain` flag
+        # (`decision.uncertain_action`, T-NOREVIEW) and a verdict also resolves such an occurrence
+        stage_hash = "sha256:" + hashlib.sha256(b"decisions.policy.v6\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
@@ -120,6 +124,7 @@ class DecisionSettings:
             candidate_strong_p_min=candidate_strong,
             keyword_auto_accept=keyword_auto_accept,
             review_budget_fraction=_fraction(decision, "decision", "review_budget_fraction"),
+            uncertain_action=_uncertain_action(decision),
             workers=_int(run, "decision.run", "workers", 1),
             max_tags=None if max_tags is None else int(max_tags),
             add_parent_tag=parent,
@@ -192,6 +197,27 @@ def _signal_weights(values: Mapping[str, Any]) -> dict[str, int]:
             f"filters.blur.signals must be a non-empty list of distinct names, got {listed!r}"
         )
     return {"nsfw_explicit": 2 if both else 1, "blur": len(listed)}
+
+
+def _uncertain_action(decision: Mapping[str, Any]) -> dict[str, str]:
+    """`decision.uncertain_action`: every doubt kind of `DOUBT_KINDS` named once, each `review` or `keep_flagged`; a
+    missing or unknown kind is refused (no kind falls back to a default)."""
+    where = "decision.uncertain_action"
+    block = _block(decision, where, name="uncertain_action")
+    unknown = sorted(set(block) - set(DOUBT_KINDS))
+    if unknown:
+        raise DecisionConfigError(
+            f"{where} names unknown doubt kinds {unknown}; the kinds are {', '.join(DOUBT_KINDS)}"
+        )
+    out: dict[str, str] = {}
+    for kind in DOUBT_KINDS:
+        value = _get(block, where, kind)
+        if value not in UNCERTAIN_ACTIONS:
+            raise DecisionConfigError(
+                f"{where}.{kind} must be one of {', '.join(UNCERTAIN_ACTIONS)}, got {value!r}"
+            )
+        out[kind] = str(value)
+    return out
 
 
 def _prompt(roles: Mapping[str, Any], name: str) -> str:

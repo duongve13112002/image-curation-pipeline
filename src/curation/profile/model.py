@@ -7,7 +7,7 @@ task file; no range is invented. A key's owner stages are in `reads.py`, cross-f
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from .enums import (
     ACTIONS,
@@ -18,6 +18,7 @@ from .enums import (
     DEDUP_GPU_LAYOUTS,
     DEDUP_INDEX_METHODS,
     DETECTOR_LEVELS,
+    DOUBT_KINDS,
     FLAGS,
     GPU_ADAPTERS,
     GPU_COMPUTE,
@@ -37,6 +38,7 @@ from .enums import (
     TEXT_AREA_MODES,
     TEXT_HEAVY_SIGNALS,
     TEXT_LIMIT_TYPES,
+    UNCERTAIN_ACTIONS,
 )
 from .roles import RoleSpec
 from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec, Str, Tagged, Union
@@ -1034,6 +1036,10 @@ def build_profile_spec() -> Obj:
             cross_family_seed=integer(
                 min=0
             ),  # which batches the cross-family check samples (never a hidden seed)
+            # T-NOREVIEW (decision 291): the monitoring sample of the images S8 kept in doubt, drawn at `review-export`:
+            # at most this many per run (null: no cap, every kept-in-doubt image goes out), chosen by this seed
+            monitor_sample_max=integer(min=0, nullable=True),
+            monitor_sample_seed=integer(min=0),
             run=obj(workers=integer(min=1)),  # threads that read thumbnails for one batch
             # T-013c (agent review runner): the CLI jobs that judge the exported batches. The profile order of
             # `providers` is the dispatch priority. Every value is a deployment choice (AGENTS.md section 5).
@@ -1065,6 +1071,10 @@ def build_profile_spec() -> Obj:
         decision=obj(
             recall_target=fraction(lo_open=True),
             review_budget_fraction=fraction(),
+            # T-NOREVIEW (decision 291): per doubt kind, send the image to review or keep it with the `uncertain` flag
+            uncertain_action=obj(
+                **cast(dict[str, Any], {kind: enum(*UNCERTAIN_ACTIONS) for kind in DOUBT_KINDS})
+            ),
             # T-012 piece 3 (S8): the calibrated VLM probability of an own or candidate request is `present` at or above
             # the first and `absent` at or below the second (R-006: fitted per mode and model, never 0.5)
             vlm_present_p_min=fraction(FG),

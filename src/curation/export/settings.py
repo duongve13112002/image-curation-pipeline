@@ -28,7 +28,7 @@ _NOT_IN_OUTCOMES: dict[str, str] = {
     "keep": "export.remove.flags (removing every kept row is never a recall-first choice, R-001)",
 }
 # artifact-bound: bumped when the manifest layout or the remove rule changes, so every committed S9 shard is rebuilt
-CODE_VERSION = b"export.v1"
+CODE_VERSION = b"export.v2"  # v2 (T-NOREVIEW): the `uncertain` column and report counts
 _KEYS = frozenset({"format", "untagged_folder", "extra_columns", "remove"})
 _REMOVE_KEYS = frozenset({"outcomes", "no_match", "unresolved_review", "flags"})
 

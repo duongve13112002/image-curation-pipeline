@@ -5,7 +5,9 @@ Order of the rules (docs/stages/S8-policy.md): hard technical facts (R-003), dup
 mode. `reject` is reached only through a hard technical reason, at least two independent filter signals whose profile
 action is `reject` (the levels come from fitted cut points, R-003 and R-004; decision 214) or a reviewed `reject`. One
 signal alone goes to `review` with its reason code and the queue reason `single_signal_reject` (R-001). Doubt goes to
-`review` with a reason code. Nothing here writes `remove` (S9 does)."""
+`review` with a reason code, or, when `Policy.uncertain_action` says `keep_flagged` for its kind (T-NOREVIEW, decision
+291), the later rules still run and the occurrence keeps their outcome and tags with the doubt's reason codes and the
+`uncertain` flag. Nothing here writes `remove` (S9 does)."""
 
 from __future__ import annotations
 
@@ -89,6 +91,11 @@ PRESENT, ABSENT, UNCERTAIN, PARTIAL, GENERAL_ONLY = (
     "general_only",
 )
 OWN, CANDIDATE, KEYWORD = "own", "candidate", "keyword"
+# protocol-bound: queue reasons of the doubt kinds (`decision.uncertain_action` keys, contracts `review_queue`)
+Q_FILTER, Q_UNCERTAIN, Q_UNROUTED, Q_FOLDER = "filter", "uncertain_concept", "unrouted", "folder_unhealthy"
+KEEP_FLAGGED = "keep_flagged"  # protocol-bound: the `decision.uncertain_action` value that keeps doubt
+# protocol-bound: the decision flag of an occurrence kept in doubt (contracts Enums)
+UNCERTAIN_FLAG = "uncertain"
 # protocol-bound: a candidate reached through a near-duplicate cluster member (pHash and SSCD agree, R-005) is the
 # structural evidence a retag may rest on, besides a fitted S6 probability (`Policy.router_present_p_min`)
 RETAG_VIA = (VIA_MEMBER, VIA_BOTH, VIA_REFERENCE_MEMBER)
@@ -186,6 +193,9 @@ class Policy:
     # flag -> how many models or signals S5 required to agree before it wrote the flag with action `reject` (a flag
     # not listed stands for one signal): `nsfw_explicit` with `reject_requires_two_models`, `blur` with its signals
     signal_weights: Mapping[str, int] = field(default_factory=dict)
+    # doubt kind -> `review` | `keep_flagged` (`decision.uncertain_action`; the settings always name every kind). test-only:
+    # a kind absent here goes to review, the rule before T-NOREVIEW, so a test may build a Policy without it
+    uncertain_action: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,7 +204,9 @@ class Decision:
     tags: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
-    queue_reason: str | None = None  # set exactly when the outcome is `review`
+    # set exactly when the outcome is `review` or the occurrence is kept in doubt (`uncertain`)
+    queue_reason: str | None = None
+    uncertain: bool = False  # kept in doubt: `decide` adds the flag `uncertain`
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,8 +216,24 @@ class Verdict:
 
 
 def decide(f: Facts, p: Policy) -> Decision:
-    flags = tuple(sorted({x.flag for x in f.flags} | set(f.file_flags)))
-    return replace(_decide(f, p), flags=flags)
+    d = _decide(f, p)
+    flags = {x.flag for x in f.flags} | set(f.file_flags)
+    if d.uncertain:
+        flags.add(UNCERTAIN_FLAG)
+    return replace(d, flags=tuple(sorted(flags)))
+
+
+def _keeps(p: Policy, kind: str) -> bool:
+    return p.uncertain_action.get(kind) == KEEP_FLAGGED
+
+
+def _flagged(doubt: Decision, rest: Decision) -> Decision:
+    """Doubt kept (`keep_flagged`): the outcome and tags of the later rules, the doubt's reason codes first, the flag
+    `uncertain`. A later doubt whose kind still goes to review keeps the occurrence in review with every reason."""
+    reasons = tuple(dict.fromkeys((*doubt.reasons, *rest.reasons)))
+    if rest.outcome == REVIEW:
+        return Decision(REVIEW, reasons=reasons, queue_reason=rest.queue_reason)
+    return Decision(rest.outcome, rest.tags, reasons=reasons, queue_reason=doubt.queue_reason, uncertain=True)
 
 
 def _decide(f: Facts, p: Policy) -> Decision:
@@ -232,15 +260,22 @@ def _decide(f: Facts, p: Policy) -> Decision:
             raise DecisionInputError(f"flags.flag {x.flag!r} is not a documented flag")
     rejects = sorted({FLAG_REASON[x.flag] for x in f.flags if x.action == "reject"})
     reviews = sorted({FLAG_REASON[x.flag] for x in f.flags if x.action == "review"})
+    doubt: Decision | None = None
     if rejects:
         if _reject_signals(f.flags, p.signal_weights) >= REJECT_MIN_SIGNALS:
             return Decision(REJECT, reasons=tuple(rejects))
         # one signal alone never rejects (R-001, decision 214): review, keeping its reason code
-        return Decision(
+        doubt = Decision(
             REVIEW, reasons=tuple(sorted({*rejects, *reviews})), queue_reason=SINGLE_SIGNAL_REJECT
         )
-    if reviews:
-        return Decision(REVIEW, reasons=tuple(reviews), queue_reason="filter")
+    elif reviews:
+        doubt = Decision(REVIEW, reasons=tuple(reviews), queue_reason=Q_FILTER)
+    if doubt is not None:
+        assert doubt.queue_reason is not None
+        if not _keeps(p, doubt.queue_reason):
+            return doubt
+        # kept in doubt: the concept rules still decide the outcome and the tags (free-style: a plain keep)
+        return _flagged(doubt, Decision(KEEP) if f.source_mode != "folder" else _concept(f, p))
     # 5. free-style: no concepts, no tags
     if f.source_mode != "folder":
         return Decision(KEEP)
@@ -361,11 +396,22 @@ def _compose(
 def _concept(f: Facts, p: Policy) -> Decision:
     r = f.route
     if r is None or r.band == GENERAL_ONLY:
-        return _review(
-            UNCERTAIN_CONCEPT, "unrouted"
-        )  # a folder-mode representative always has concept evidence
+        # a folder-mode representative always has concept evidence
+        if not _keeps(p, Q_UNROUTED):
+            return _review(UNCERTAIN_CONCEPT, Q_UNROUTED)
+        # kept in doubt with the folder's own tags when the route names its concept (the user's label, R-001)
+        known: Concept | None = None if r is None or r.ordinal is None else (r.source_id, r.ordinal)
+        tags = () if known is None or not p.book.has(known) else _compose(p, known, None, ())[0]
+        return Decision(KEEP, tags, reasons=(UNCERTAIN_CONCEPT,), queue_reason=Q_UNROUTED, uncertain=True)
     if r.folder_review:
-        return _review(FOLDER_UNHEALTHY, "folder_unhealthy")
+        unhealthy = _review(FOLDER_UNHEALTHY, Q_FOLDER)
+        if not _keeps(p, Q_FOLDER):
+            return unhealthy
+        return _flagged(unhealthy, _route_rules(r, p))  # the per-image evidence still decides the tags
+    return _route_rules(r, p)
+
+
+def _route_rules(r: RouteFact, p: Policy) -> Decision:
     own: Concept | None = None if r.ordinal is None else (r.source_id, r.ordinal)
     if own is not None and not p.book.has(own):
         raise DecisionInputError(f"routing names concept {own}, which the S3 concepts of the run do not have")
@@ -393,12 +439,15 @@ def _concept(f: Facts, p: Policy) -> Decision:
         assert own is not None
         reasons: list[str] = []
         if len(idx) < p.book.n_keywords(own):
-            if weak:
-                return _review(UNCERTAIN_CONCEPT, "uncertain_concept")
+            if weak and not _keeps(p, Q_UNCERTAIN):
+                return _review(UNCERTAIN_CONCEPT, Q_UNCERTAIN)
             tags, added = _compose(p, own, idx, retag)  # a retag needs strong evidence besides the VLM yes
             reasons.append("KEYWORD_SUBSET")
             if added:
                 reasons.append("RETAGGED")
+            if weak:  # kept in doubt: the weak candidate is left out with its reason code
+                reasons.append(UNCERTAIN_CONCEPT)
+                return Decision(KEEP, tags, reasons=tuple(reasons), queue_reason=Q_UNCERTAIN, uncertain=True)
         else:
             tags, added = _compose(p, own, idx, present)
             if added:
@@ -412,23 +461,37 @@ def _concept(f: Facts, p: Policy) -> Decision:
         if state == ABSENT and own is not None and not doubtful and not present:
             return Decision(NO_MATCH, reasons=("NO_MATCH",))
     # uncertain own concept, an unverified partial match, an unadjudicated candidate or no own concept: review
-    return _review(UNCERTAIN_CONCEPT, "uncertain_concept")
+    if not _keeps(p, Q_UNCERTAIN):
+        return _review(UNCERTAIN_CONCEPT, Q_UNCERTAIN)
+    # kept in doubt (PM answer 2 and fix round 1 F1 of T-NOREVIEW): an own concept that is itself uncertain, or partial
+    # with no verified keyword, keeps the folder's tags (the user's label: a lost label is worse than a kept doubtful
+    # one, R-001); a candidate still needs its strong evidence, so a weak or unadjudicated one adds nothing. An own
+    # concept found absent (two signals) keeps none, as `no_match` does
+    keep_own = own if state in (UNCERTAIN, PARTIAL) else None
+    tags, added = _compose(p, keep_own, None, retag)
+    extra = () if not added else ("MULTI_CONCEPT",) if keep_own is not None else ("RETAGGED",)
+    return Decision(KEEP, tags, reasons=(UNCERTAIN_CONCEPT, *extra), queue_reason=Q_UNCERTAIN, uncertain=True)
 
 
 def apply_verdict(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, str]:
     """Apply the effective review verdict to a decision the policy sent to review. Status: `none` (no verdict or not a
     review decision), `applied` (final evidence: the strong-evidence rule does not apply), `unresolved` (`unsure` or
-    `refused`: stays review), `stale` (a `keep` whose tags are not keywords of this run: ignored, the item stays queued)."""
-    if d.outcome != REVIEW or v is None:
+    `refused`: stays review), `stale` (a `keep` whose tags are not keywords of this run: ignored, the item stays queued).
+    A decision kept in doubt (`uncertain`, a sampled monitoring item) is resolved the same way: `keep` and `reject` clear
+    the flag; `unsure` and `refused` leave it kept in doubt with `UNRESOLVED_REVIEW` added (T-NOREVIEW)."""
+    if v is None or not (d.outcome == REVIEW or d.uncertain):
         return d, "none"
+    resolved = tuple(x for x in d.flags if x != UNCERTAIN_FLAG)
     if v.verdict == "keep":
         mapped = [p.book.spelling(t) for t in v.tags]
         if any(m is None for m in mapped):
             return d, "stale"
         tags = p.book.distinct([m for m in mapped if m is not None])
-        return Decision(KEEP, tuple(tags), d.flags, ()), "applied"
+        return Decision(KEEP, tuple(tags), resolved, ()), "applied"
     if v.verdict == "reject":
-        return Decision(REJECT, (), d.flags, ("REVIEW_REJECT",)), "applied"
+        return Decision(REJECT, (), resolved, ("REVIEW_REJECT",)), "applied"
     if v.verdict in ("unsure", "refused"):
+        if d.uncertain:
+            return replace(d, reasons=tuple(dict.fromkeys((*d.reasons, UNRESOLVED_REVIEW)))), "unresolved"
         return Decision(REVIEW, (), d.flags, (UNRESOLVED_REVIEW,), d.queue_reason), "unresolved"
     raise DecisionInputError(f"verdict {v.verdict!r} is not one of keep, reject, unsure, refused")

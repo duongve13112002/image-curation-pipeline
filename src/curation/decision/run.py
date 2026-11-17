@@ -62,7 +62,10 @@ CANDIDATE_STRONG_UNFITTED = (
 )
 CANDIDATE_VLM_UNFITTED = "CANDIDATE_VLM_UNFITTED"  # decision.vlm_candidate_present_p_min or vlm_candidate_absent_p_max is still `fit_from_gt`
 REVIEW_BUDGET_EXCEEDED = "REVIEW_BUDGET_EXCEEDED"
-PENDING, UNRESOLVED = "pending", "unresolved"  # protocol-bound: `review_queue.status`
+# protocol-bound: `review_queue.status`; `flagged` = kept in doubt, no verdict yet (the monitoring sample's pool, T-NOREVIEW)
+PENDING, UNRESOLVED, FLAGGED = "pending", "unresolved", "flagged"
+# protocol-bound: count key of the occurrences kept in doubt (`decide_counts.json`)
+UNCERTAIN_COUNT = "doubt:uncertain"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +85,7 @@ class DecideSummary:
     )  # `outcome:<name>`, `queue:<status>`, binding and verdict counts
     warnings: dict[str, int] = field(default_factory=dict)
     review_fraction: float | None = None
+    uncertain_fraction: float | None = None  # kept in doubt with the `uncertain` flag, over every occurrence
 
     def text(self) -> str:
         head = f"S8 decisions: {self.status}" + (f" ({self.detail})" if self.detail else "")
@@ -126,6 +130,7 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         book=TagBook(inputs.concept_keywords(), settings.compare),
         relations=relations,
         signal_weights=settings.signal_weights,
+        uncertain_action=settings.uncertain_action,
     )
     return policy, warnings
 
@@ -252,10 +257,12 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
         # a verdict names this path but judged other bytes: it says nothing about these pixels, so it is reported and the
         # item stays queued (a re-crawl must never turn an old `reject` into a removal of a new image)
         other_content = v_row is None and path_key in ctx.verdict_paths
-        warnings: list[str] = [ORPHAN_VERDICT] if other_content and d.outcome == REVIEW else []
+        # a verdict may resolve it (kept in doubt: a sampled monitoring item)
+        queued = d.outcome == REVIEW or d.uncertain
+        warnings: list[str] = [ORPHAN_VERDICT] if other_content and queued else []
         if other_content:
             counts[f"warning:{ORPHAN_VERDICT}"] += 1
-        if d.outcome == REVIEW:
+        if queued:
             verdict = None if v_row is None else Verdict(v_row["verdict"], tuple(v_row["tags"]))
             final, state = apply_verdict(d, verdict, ctx.policy)
             if v_row is not None:
@@ -265,13 +272,14 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
             if verdict is not None and verdict.verdict == REFUSED:
                 warnings.append(PROVIDER_REFUSED)
             if state in ("none", "unresolved", "stale"):
+                waiting = FLAGGED if d.uncertain else PENDING
                 queue.append(
                     _queue_row(
                         occ,
                         cluster,
                         row["content_id"],
                         d,
-                        UNRESOLVED if state == "unresolved" else PENDING,
+                        UNRESOLVED if state == "unresolved" else waiting,
                         None if verdict is None else verdict.verdict,
                         warnings,
                         ctx,
@@ -283,6 +291,8 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
                 1  # the verdict names an occurrence that is no longer the representative
             )
         counts[f"outcome:{d.outcome}"] += 1
+        if d.uncertain:
+            counts[UNCERTAIN_COUNT] += 1
         decisions.append(
             {
                 "occurrence_id": occ,
@@ -403,11 +413,19 @@ def run_decisions(
         warnings[k.removeprefix("warning:")] += counts.pop(k)
     total = sum(v for k, v in counts.items() if k.startswith("outcome:"))
     queued = sum(v for k, v in counts.items() if k == f"outcome:{REVIEW}")
+    kept = counts.get(UNCERTAIN_COUNT, 0)
     fraction = None if total == 0 else queued / total
-    if fraction is not None and fraction > settings.review_budget_fraction:
+    uncertain = None if total == 0 else kept / total
+    # the budget bounds the doubt (R-036): what goes to review plus what is kept in doubt (T-NOREVIEW)
+    if total and (queued + kept) / total > settings.review_budget_fraction:
         warnings[REVIEW_BUDGET_EXCEEDED] += 1
     return DecideSummary(
-        "done", shards=ordered, counts=dict(counts), warnings=dict(warnings), review_fraction=fraction
+        "done",
+        shards=ordered,
+        counts=dict(counts),
+        warnings=dict(warnings),
+        review_fraction=fraction,
+        uncertain_fraction=uncertain,
     )
 
 
