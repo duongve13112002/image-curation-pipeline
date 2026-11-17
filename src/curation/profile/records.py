@@ -33,6 +33,8 @@ def _manifest() -> Obj:
         remove=Bool(),
         # decision 152: one keyword per element, verbatim; `[]` is the only untagged value (never null)
         tags=ListOf(item=text(), unique=True),
+        # T-NOREVIEW (decision 291): always written; true when S8 kept the image in doubt (filterable at training time)
+        uncertain=Bool(),
         outcome=enum(*OUTCOMES),
         reasons=ListOf(item=enum(*REASON_CODES)),
         # T-013: null for a file that was never decoded (`non_image`, `unprocessed`), as in `decisions.content_id`

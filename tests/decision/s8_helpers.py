@@ -14,6 +14,7 @@ from PIL import Image
 
 from curation.decision import DecisionSettings, ShardData, ShardRef
 from curation.decision.inputs import SourceRelations
+from curation.profile.enums import DOUBT_KINDS
 from curation.router.tables import ROUTING_SCHEMA
 from curation.vlm.stage import call_id_of
 
@@ -40,6 +41,9 @@ def values() -> dict[str, Any]:
             "vlm_candidate_present_p_min": 0.7,  # T-VLMKINDS: the candidate kind's own pair (test-only values)
             "vlm_candidate_absent_p_max": 0.3,
             "review_budget_fraction": 0.5,
+            # T-NOREVIEW: every doubt kind goes to review here (the rule before it), so the older tests keep their
+            # meaning; the keep_flagged tests override it
+            "uncertain_action": {k: "review" for k in DOUBT_KINDS},
             "run": {"workers": 2},
         },
         "router": {
@@ -73,6 +77,8 @@ def values() -> dict[str, Any]:
             },
             "cross_family_check_fraction": 0.5,
             "cross_family_seed": 7,
+            "monitor_sample_max": 3,  # test-only values
+            "monitor_sample_seed": 11,
             "run": {"workers": 2},
             "verdict_schema": "agent_review.v0",
         },

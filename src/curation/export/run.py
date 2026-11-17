@@ -126,7 +126,9 @@ def _build(
             else pa.table({c: pa.array([], t) for c, t in _empty_types().items()})
         )
         manifests[s.id] = manifest
-        sources[s.id] = source_report(s.mode, decisions, manifest["remove"].combine_chunks())
+        sources[s.id] = source_report(
+            s.mode, decisions, manifest["remove"].combine_chunks(), manifest["uncertain"].combine_chunks()
+        )
     warnings = warnings_of(inputs.vlm_rows(), [c for _, c, _ in loaded], [q for _, _, q in loaded])
     report = build_report(
         run_id=run_id,

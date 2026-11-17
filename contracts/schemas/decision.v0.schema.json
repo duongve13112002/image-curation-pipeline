@@ -35,7 +35,8 @@
           "over_compressed",
           "too_large",
           "multi_frame",
-          "possible_dup"
+          "possible_dup",
+          "uncertain"
         ]
       },
       "uniqueItems": true

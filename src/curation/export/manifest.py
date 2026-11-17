@@ -34,6 +34,8 @@ S = pa.string()
 TAGS_TYPE = pa.list_(S)
 # protocol-bound: the outcomes that have their own remove key (contracts/README.md, Enums)
 NO_MATCH, REVIEW = "no_match", "review"
+# protocol-bound: the decision flag and the manifest column of an occurrence kept in doubt
+UNCERTAIN = "uncertain"
 _REBUILD = "rebuild it with S9 (`curation.export.run_export`) from the stored decisions"
 
 # the column types of the manifest (contracts/README.md#manifest-s9); `content_id` is null for a file never decoded
@@ -48,6 +50,9 @@ _REQUIRED_FIELDS = (
     pa.field("relative_path", S, nullable=False),
     pa.field("remove", pa.bool_(), nullable=False),
     pa.field("tags", TAGS_TYPE, nullable=False),
+    # T-NOREVIEW (decision 291, PM answer 3): always written, so a reader never meets a missing column; true when S8
+    # kept the occurrence in doubt (its decision flag `uncertain`), filterable at training time
+    pa.field(UNCERTAIN, pa.bool_(), nullable=False),
 )
 
 
@@ -88,6 +93,17 @@ def _remove_column(outcome: pa.ChunkedArray, flags: pa.ChunkedArray, settings: E
         parents = pc.list_parent_indices(combined).to_numpy(zero_copy_only=False)
         listed = pa.array(sorted(settings.remove_flags), S)
         hit = pc.is_in(flat, value_set=listed).to_numpy(zero_copy_only=False).astype(bool)
+        mask[np.unique(parents[hit])] = True
+    return pa.array(mask, pa.bool_())
+
+
+def _has_flag(flags: pa.ChunkedArray, name: str) -> pa.Array:
+    """Per row: does its `flags` list hold `name` (vectorised)."""
+    mask = np.zeros(len(flags), dtype=bool)
+    if len(flags):
+        combined = flags.combine_chunks()
+        parents = pc.list_parent_indices(combined).to_numpy(zero_copy_only=False)
+        hit = pc.equal(pc.list_flatten(combined), name).to_numpy(zero_copy_only=False).astype(bool)
         mask[np.unique(parents[hit])] = True
     return pa.array(mask, pa.bool_())
 
@@ -158,6 +174,7 @@ def _manifest_part(
         "relative_path": paths,
         "remove": _remove_column(outcome, table["flags"], settings),
         "tags": table["tags"].cast(TAGS_TYPE),
+        UNCERTAIN: _has_flag(table["flags"], UNCERTAIN),
     }
     for col in settings.extra_columns:
         field = _EXTRA_FIELDS[col]
@@ -215,6 +232,7 @@ _READ_TYPES: Mapping[str, Any] = {
     "relative_path": pa.types.is_string,
     "remove": pa.types.is_boolean,
     "tags": _is_string_list,
+    UNCERTAIN: pa.types.is_boolean,
     "outcome": pa.types.is_string,
     "reasons": _is_string_list,
     "content_id": pa.types.is_string,
@@ -225,13 +243,14 @@ _EXPECTED = {
     "relative_path": "string",
     "remove": "bool",
     "tags": "list<string>",
+    UNCERTAIN: "bool",
     "reasons": "list<string>",
 }
 
 
 def check_manifest(table: pa.Table, *, name: str) -> pa.Table:
     """Validate a manifest table read from `name`; returns it unchanged or raises `ManifestError`."""
-    for col in ("relative_path", "remove", "tags"):
+    for col in ("relative_path", "remove", "tags", UNCERTAIN):
         if col not in table.column_names:
             raise ManifestError(f"{name}: the manifest has no column {col!r}; {_REBUILD}")
     for col in table.column_names:

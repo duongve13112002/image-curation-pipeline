@@ -594,6 +594,9 @@ review:                                  # R-034, decision 72: batches reviewed 
   verdict_schema: agent_review.v0
   cross_family_check_fraction: fit_from_pilot
   cross_family_seed: 0                   # decides which batches the cross-family check samples (example value; recorded in the batch index)
+  # T-NOREVIEW (decision 291): of the images S8 kept in doubt (`decision.uncertain_action: keep_flagged`), at most this many per run go to review to watch quality, stratified by reason code (null: no cap). A review budget, not a fitted threshold (PM decision pending user review)
+  monitor_sample_max: 500
+  monitor_sample_seed: 0                 # decides which kept-in-doubt images the monitoring sample takes (example value)
   run: {workers: 4}                      # threads that read the thumbnails of one batch (resource bound, example value)
   agents:                                # T-013c, `review-run` mode: agent CLI jobs on the exported batches. EXAMPLE VALUES, live behaviour of the commands not_run (PM decision pending user review); no account, key or secret path belongs here
     prompt_id: review_batch_v0           # prompts/review_batch_v0.md; recorded in every verdict
@@ -646,7 +649,9 @@ review:                                  # R-034, decision 72: batches reviewed 
 
 decision:
   recall_target: 0.98                    # R-036 (user decision)
-  review_budget_fraction: 0.05           # R-036; above it the run reports and the operating point is refitted
+  review_budget_fraction: 0.05           # R-036; the share of occurrences in doubt (review plus kept `uncertain`); above it the run reports and the operating point is refitted
+  # T-NOREVIEW (decision 291): per doubt kind, `review` (the old rule) or `keep_flagged` (kept with the `uncertain` flag and its reason codes; only the monitoring sample `review.monitor_sample_max` goes to review). `unprocessed` and `too_large` always go to review. `single_signal_reject` stays `review`: a lone reject signal such as explicit NSFW is a safety path (R-009, R-035, decision 214; PM decision pending user review)
+  uncertain_action: {filter: keep_flagged, single_signal_reject: review, uncertain_concept: keep_flagged, unrouted: keep_flagged, folder_unhealthy: keep_flagged}
   vlm_present_p_min: fit_from_gt         # T-012 piece 3: the calibrated VLM probability of an own or candidate request at or above it is `present` (never 0.5, R-006)
   vlm_absent_p_max: fit_from_gt          # at or below it a confident `no`; below vlm_present_p_min (checked at load)
   # T-VLMKINDS: the two cuts above are the OWN kind's; the candidate kind has its own pair on its own calibration's scale (a sentinel leaves every asked candidate `UNCERTAIN`, so review)

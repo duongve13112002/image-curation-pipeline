@@ -121,12 +121,14 @@ def test_manifest_columns_types_and_verbatim_tags() -> None:
     rows = [
         decision_row("cats/1.jpg", "keep", tags, flags=["blur"]),
         decision_row("notes.txt", "non_image", reasons=["NON_IMAGE"], content=None),
-        decision_row("cats/2.jpg", "no_match", reasons=["NO_MATCH"]),
+        decision_row("cats/2.jpg", "no_match", reasons=["NO_MATCH"], flags=["text_heavy", "uncertain"]),
     ]
     m = build_manifest("a", [decisions_table(rows)], export_settings())
     assert m.schema == manifest_schema(EXTRAS)
-    assert m.column_names == ["relative_path", "remove", "tags", *EXTRAS]
+    assert m.column_names == ["relative_path", "remove", "tags", "uncertain", *EXTRAS]
     assert m["tags"].to_pylist() == [tags, [], []]
+    # T-NOREVIEW: the decision flag, always a column
+    assert m["uncertain"].to_pylist() == [False, False, True]
     assert m["remove"].to_pylist() == [False, True, False]
     assert m["content_id"].to_pylist()[1] is None
     check_manifest(m, name="m")
@@ -136,9 +138,17 @@ def test_extra_columns_follow_contract_order_and_none_gives_three_columns() -> N
     rows = [decision_row("1.jpg", "keep")]
     s = export_settings(extra_columns=["config_hash", "outcome"])
     m = build_manifest("a", [decisions_table(rows)], s)
-    assert m.column_names == ["relative_path", "remove", "tags", "outcome", "config_hash"]
+    assert m.column_names == ["relative_path", "remove", "tags", "uncertain", "outcome", "config_hash"]
     m = build_manifest("a", [decisions_table(rows)], export_settings(extra_columns=[]))
-    assert m.column_names == ["relative_path", "remove", "tags"]
+    assert m.column_names == ["relative_path", "remove", "tags", "uncertain"]
+
+
+def test_an_uncertain_row_is_kept_unless_the_flag_is_listed_for_removal() -> None:
+    rows = [decision_row("1.jpg", "keep", ["x"], flags=["uncertain"]), decision_row("2.jpg", "keep", ["x"])]
+    kept = build_manifest("a", [decisions_table(rows)], export_settings())
+    assert kept["remove"].to_pylist() == [False, False]
+    quarantine = export_settings(remove__flags=["uncertain"])  # non-default override: quarantine kept doubt
+    assert build_manifest("a", [decisions_table(rows)], quarantine)["remove"].to_pylist() == [True, False]
 
 
 def test_rows_keep_the_listing_order_of_the_shards() -> None:
@@ -202,7 +212,14 @@ def _parquet(table: pa.Table) -> bytes:
 
 def _with_tags(tags: pa.Array) -> pa.Table:
     n = len(tags)
-    return pa.table({"relative_path": pa.array(["1.jpg"] * n), "remove": [False] * n, "tags": tags})
+    return pa.table(
+        {
+            "relative_path": pa.array(["1.jpg"] * n),
+            "remove": [False] * n,
+            "tags": tags,
+            "uncertain": [False] * n,
+        }
+    )
 
 
 @pytest.mark.parametrize(
@@ -239,6 +256,11 @@ def test_reader_refuses_missing_unknown_and_mistyped_columns_and_non_tables(tmp_
     good = _with_tags(pa.array([["x"]], TAGS_TYPE))
     with pytest.raises(ManifestError, match="no column 'remove'"):
         check_manifest(good.drop_columns(["remove"]), name="m")
+    # a manifest written before T-NOREVIEW
+    with pytest.raises(ManifestError, match="no column 'uncertain'; rebuild it with S9"):
+        check_manifest(good.drop_columns(["uncertain"]), name="m")
+    with pytest.raises(ManifestError, match="column 'uncertain' has type string"):
+        check_manifest(good.set_column(3, "uncertain", pa.array(["no"])), name="m")
     with pytest.raises(ManifestError, match="unknown manifest column 'tag_text'"):
         check_manifest(good.append_column("tag_text", pa.array(["x"])), name="m")
     with pytest.raises(ManifestError, match="column 'remove' has type string"):
@@ -257,7 +279,13 @@ _tag = st.text(min_size=1, max_size=6)
 def _table(rows: list[Any], schema: pa.Schema) -> pa.Table:
     n = len(rows)
     return pa.Table.from_pydict(
-        {"relative_path": [f"{i}.jpg" for i in range(n)], "remove": [False] * n, "tags": rows}, schema=schema
+        {
+            "relative_path": [f"{i}.jpg" for i in range(n)],
+            "remove": [False] * n,
+            "tags": rows,
+            "uncertain": [False] * n,
+        },
+        schema=schema,
     )
 
 
@@ -277,7 +305,12 @@ def test_reader_round_trips_every_valid_tags_column(rows: list[list[str]], fmt: 
 )
 def test_reader_refuses_every_column_that_holds_a_null_row(rows: list[list[str] | None], fmt: str) -> None:
     # a foreign writer that declared `tags` nullable: the null survives both formats and the reader must refuse it
-    fields = [("relative_path", pa.string()), ("remove", pa.bool_()), ("tags", TAGS_TYPE)]
+    fields = [
+        ("relative_path", pa.string()),
+        ("remove", pa.bool_()),
+        ("tags", TAGS_TYPE),
+        ("uncertain", pa.bool_()),
+    ]
     table = _table(rows, pa.schema([pa.field(n, t) for n, t in fields]))
     if any(r is None for r in rows):
         with pytest.raises(ManifestError, match="null rows"):

@@ -277,7 +277,12 @@ DECISION = {
     "reasons": ["LOW_QUALITY"],
     "config_hash": "sha256:" + "a" * 64,
 }
-MANIFEST = {"relative_path": "Áo bà ba/1.jpg", "remove": False, "tags": ["Áo bà ba", "Nón lá"]}
+MANIFEST = {
+    "relative_path": "Áo bà ba/1.jpg",
+    "remove": False,
+    "tags": ["Áo bà ba", "Nón lá"],
+    "uncertain": False,  # T-NOREVIEW: always written
+}
 
 
 def test_decision_rows_validate() -> None:
@@ -311,9 +316,11 @@ def test_manifest_rows_validate_with_the_three_required_columns_and_the_optional
             "config_hash": "sha256:" + "f" * 64,
         }
     )
-    for key, bad in [("remove", "false"), ("outcome", "gone"), ("content_id", "abc")]:
+    for key, bad in [("remove", "false"), ("outcome", "gone"), ("content_id", "abc"), ("uncertain", "no")]:
         assert not check.is_valid({**MANIFEST, key: bad}), key
-    assert not check.is_valid({"relative_path": "a.jpg", "remove": False})  # tags is required
+    # tags is required
+    assert not check.is_valid({"relative_path": "a.jpg", "remove": False, "uncertain": False})
+    assert not check.is_valid({k: v for k, v in MANIFEST.items() if k != "uncertain"})  # so is `uncertain`
     assert not check.is_valid({**MANIFEST, "stray_column": 1})
 
 

@@ -274,6 +274,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("review.contact_sheet.label_px", ("RX",)),
     ReadRule("review.cross_family_check_fraction", ("RX",)),
     ReadRule("review.cross_family_seed", ("RX",)),
+    ReadRule("review.monitor_sample_max", ("RX",)),  # T-NOREVIEW: drawn at export, so S8 never reruns for it
+    ReadRule("review.monitor_sample_seed", ("RX",)),
     ReadRule("review.run.workers", ("RX",)),
     ReadRule("review.agents.prompt_id", ("RV",)),  # the S8 prompt; the silver judge has its own
     ReadRule("review.agents.work_dir", ("RV", "SJ", "KJ")),
@@ -291,6 +293,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("decision.vlm_candidate_present_p_min", ("S8",)),  # T-VLMKINDS: the candidate kind's cuts
     ReadRule("decision.vlm_candidate_absent_p_max", ("S8",)),
     ReadRule("decision.run.workers", ("S8",)),
+    ReadRule("decision.uncertain_action.**", ("S8",)),  # T-NOREVIEW (decision 291)
     ReadRule("export.untagged_folder", ("S9", "APPLY")),
     # APPLY compares the S9 stage hash (the whole export block) with `exports/latest.json` (T-013b check b)
     ReadRule("export.format", ("S9", "APPLY")),

@@ -270,7 +270,8 @@ def test_the_stage_hash_follows_the_stage_view_only() -> None:
 def test_numeric_stage_hash_matches_94a11e0() -> None:
     # re-pinned by T-CANDKEYS: the policy salt is v4 (the retag evidence is the candidate-population cut; was v3, T-KWLEAK)
     # re-pinned by T-VLMKINDS: the policy salt is v5 (the candidate kind has its own present and absent cuts; was v4)
-    assert settings().stage_hash == "sha256:f74dec991a89fecd8d5f5859d60a263d006b289fac427509c276bb3f47cb50f1"
+    # re-pinned by T-NOREVIEW: the policy salt is v6 (doubt may be kept with the `uncertain` flag; was v5)
+    assert settings().stage_hash == "sha256:c1ba6843fe2f1a814227e1a5b1f8924d0c3f1543329ea5b4af979b31840ca81a"
 
 
 def test_unfitted_router_absent_cut_loads() -> None:

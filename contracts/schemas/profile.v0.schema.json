@@ -1641,6 +1641,8 @@
         "verdict_schema",
         "cross_family_check_fraction",
         "cross_family_seed",
+        "monitor_sample_max",
+        "monitor_sample_seed",
         "run",
         "agents",
         "silver_judge",
@@ -1664,6 +1666,8 @@
         "verdict_schema": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
         "cross_family_check_fraction": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_pilot"]}]},
         "cross_family_seed": {"type": "integer", "minimum": 0},
+        "monitor_sample_max": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "monitor_sample_seed": {"type": "integer", "minimum": 0},
         "run": {
           "type": "object",
           "additionalProperties": false,
@@ -1739,6 +1743,7 @@
       "required": [
         "recall_target",
         "review_budget_fraction",
+        "uncertain_action",
         "vlm_present_p_min",
         "vlm_absent_p_max",
         "vlm_candidate_present_p_min",
@@ -1748,6 +1753,18 @@
       "properties": {
         "recall_target": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "review_budget_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+        "uncertain_action": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["filter", "single_signal_reject", "uncertain_concept", "unrouted", "folder_unhealthy"],
+          "properties": {
+            "filter": {"enum": ["review", "keep_flagged"]},
+            "single_signal_reject": {"enum": ["review", "keep_flagged"]},
+            "uncertain_concept": {"enum": ["review", "keep_flagged"]},
+            "unrouted": {"enum": ["review", "keep_flagged"]},
+            "folder_unhealthy": {"enum": ["review", "keep_flagged"]}
+          }
+        },
         "vlm_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_candidate_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
@@ -2093,7 +2110,8 @@
                   "over_compressed",
                   "too_large",
                   "multi_frame",
-                  "possible_dup"
+                  "possible_dup",
+                  "uncertain"
                 ]
               },
               "uniqueItems": true

@@ -19,7 +19,7 @@ import pyarrow.compute as pc
 from .adopted import REPORT_KEY
 
 # protocol-bound: layout name of the report document (bumped on any change of its keys)
-LAYOUT = "export_report.v1"
+LAYOUT = "export_report.v2"  # v2 (T-NOREVIEW): the `uncertain` counts and fractions
 FOLDER_MODE = "folder"  # protocol-bound: `input.sources[].mode`
 FOLDER_UNHEALTHY = "FOLDER_UNHEALTHY"  # protocol-bound: reason code (contracts/README.md, Enums)
 REVIEW = "review"
@@ -48,8 +48,9 @@ def _flat(arr: pa.ChunkedArray) -> pa.Array:
     return pc.list_flatten(arr.combine_chunks())
 
 
-def source_report(mode: str, decisions: pa.Table, remove: pa.Array) -> dict[str, Any]:
-    """Counts of one source: `decisions` holds the source's rows in manifest order, `remove` the manifest column."""
+def source_report(mode: str, decisions: pa.Table, remove: pa.Array, uncertain: pa.Array) -> dict[str, Any]:
+    """Counts of one source: `decisions` holds the source's rows in manifest order, `remove` and `uncertain` the manifest
+    columns."""
     kept_mask = pc.invert(remove)
     kept = decisions.filter(kept_mask)
     tag_len = pc.list_value_length(kept["tags"])
@@ -63,6 +64,8 @@ def source_report(mode: str, decisions: pa.Table, remove: pa.Array) -> dict[str,
         "kept_rows_per_tag": _counts(_flat(kept["tags"])),
         "kept_rows_with_several_tags": int(pc.sum(pc.greater(tag_len, 1)).as_py() or 0),
         "kept_untagged_rows": int(pc.sum(pc.equal(tag_len, 0)).as_py() or 0),
+        # T-NOREVIEW: rows S8 kept in doubt (the manifest column `uncertain`), whatever `remove` says
+        "uncertain": int(pc.sum(uncertain).as_py() or 0),
         "folder_health": None,
         "recrawl": None,
     }
@@ -126,8 +129,11 @@ def build_report(
 ) -> dict[str, Any]:
     rows = sum(s["rows"] for s in sources.values())
     queued = sum(s["outcomes"].get(REVIEW, 0) for s in sources.values())
+    kept_doubt = sum(s["uncertain"] for s in sources.values())
     fraction = None if rows == 0 else queued / rows
-    exceeded = fraction is not None and fraction > review_budget_fraction
+    uncertain = None if rows == 0 else kept_doubt / rows
+    # the budget bounds the doubt (R-036, T-NOREVIEW): review plus kept in doubt
+    exceeded = rows > 0 and (queued + kept_doubt) / rows > review_budget_fraction
     warnings = {k: dict(v) for k, v in warnings.items()}
     warnings["decisions"][REVIEW_BUDGET_EXCEEDED] = 1 if exceeded else 0
     report: dict[str, Any] = {
@@ -142,6 +148,8 @@ def build_report(
         "review": {
             "rows": queued,
             "fraction": fraction,
+            "uncertain_rows": kept_doubt,
+            "uncertain_fraction": uncertain,
             "budget_fraction": review_budget_fraction,
             "exceeded": exceeded,
         },
@@ -172,7 +180,10 @@ def report_text(report: Mapping[str, Any], sources: Sequence[str] | None = None)
         )
     rv = report["review"]
     if rv["fraction"] is not None:
-        lines.append(f"  review rate {rv['fraction']:.4f} (budget {rv['budget_fraction']})")
+        lines.append(
+            f"  review rate {rv['fraction']:.4f}, kept uncertain {rv['uncertain_fraction']:.4f} "
+            f"(budget {rv['budget_fraction']} for both)"
+        )
     for group, codes in sorted(report["warnings"].items()):
         lines += [f"  warning {group}:{c}: {n}" for c, n in sorted(codes.items()) if n]
     for stage, a in sorted(report.get(REPORT_KEY, {}).items()):

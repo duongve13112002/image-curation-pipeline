@@ -563,6 +563,8 @@ REVIEW_VALUES = {
         },
         "cross_family_check_fraction": 0.5,
         "cross_family_seed": 7,
+        "monitor_sample_max": 3,  # T-NOREVIEW: required by ReviewSettings (test-only values)
+        "monitor_sample_seed": 0,
         "run": {"workers": 2},
         "verdict_schema": "agent_review.v0",
     }

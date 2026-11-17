@@ -81,7 +81,8 @@ def test_manifests_report_and_latest_for_folder_and_free_style_sources(root: Pat
     for key, entry in latest["files"].items():
         assert (_data(root) / key).stat().st_size == entry["size"]
     report = json.loads((_data(root) / "exports/r1/report.json").read_bytes())
-    assert report["layout"] == "export_report.v1" and report["safety"] == SAFETY_STATEMENT
+    # re-pinned by T-NOREVIEW: layout v2 adds the `uncertain` counts and fractions
+    assert report["layout"] == "export_report.v2" and report["safety"] == SAFETY_STATEMENT
     ra = report["sources"]["a"]
     once = ("no_match", "duplicate", "review", "non_image", "reject")
     assert ra["outcomes"] == {"keep": 2, **dict.fromkeys(once, 1)}
@@ -123,7 +124,7 @@ def test_an_export_only_change_rebuilds_without_touching_s8_state(root: Path) ->
     assert summary.status == "done"
     assert _state_bytes(root, "decisions") == s8_state and w.shard_reads == reads  # no stage before S9 ran
     a = read_manifest(_data(root) / "exports/r2/a/manifest.parquet")
-    assert a.column_names == ["relative_path", "remove", "tags"]
+    assert a.column_names == ["relative_path", "remove", "tags", "uncertain"]
     assert a["remove"].to_pylist()[got_index(a, "cats/2.jpg")] is True  # no_match now removed
     assert _latest(root)["run_id"] == "r2"
 
@@ -210,11 +211,11 @@ def test_folder_health_and_recrawl_list_come_from_folder_unhealthy_reasons() -> 
     ]
     table = decisions_table(rows)
     remove = pa.array([False, False, False, False])
-    rep = source_report("folder", table, remove)
-    assert rep["recrawl"] == ["bad"]
+    rep = source_report("folder", table, remove, pa.array([False, True, False, False]))
+    assert rep["recrawl"] == ["bad"] and rep["uncertain"] == 1  # T-NOREVIEW: the manifest column, counted
     assert rep["folder_health"] == [
         {"folder": "", "rows": 1, "kept": 1, "unhealthy_rows": 0, "outcomes": {"no_match": 1}},
         {"folder": "bad", "rows": 2, "kept": 2, "unhealthy_rows": 1, "outcomes": {"keep": 1, "review": 1}},
         {"folder": "good", "rows": 1, "kept": 1, "unhealthy_rows": 0, "outcomes": {"keep": 1}},
     ]
-    assert source_report("free_style", table, remove)["recrawl"] is None
+    assert source_report("free_style", table, remove, remove)["recrawl"] is None
