@@ -169,7 +169,7 @@ Codex review FAIL on `94d26b7`: RC1, RC2 (both P2), from `.tmp/pm-state/rcon-cdx
 
 ### Step 0
 
-**Research (stdlib, Python 3.12.10, `C:/Users/ADMIN/AppData/Local/Programs/Python/Python312/Lib/concurrent/futures/`, the `.venv` base):** `thread.py:220-239` `shutdown(wait, cancel_futures)`. It sets `_shutdown`. With `cancel_futures` it drains every queued work item and calls `future.cancel()` on each. It then puts the wake-up `None`. It joins every thread only when `wait`, with no timeout. A second call is harmless: the queue is already empty, so it only joins. `thread.py:54-56`: a work item whose future was cancelled never calls `fn`. `_base.py:364-381` `Future.cancel()` returns False for a RUNNING or FINISHED future, so a running callable cannot be stopped. `thread.py:95` `del work_item` drops the item after it runs, so the pool keeps no result alive. Class: source-verified.
+**Research (stdlib, Python 3.12.10, `<Python 3.12 install>/Lib/concurrent/futures/`, the `.venv` base):** `thread.py:220-239` `shutdown(wait, cancel_futures)`. It sets `_shutdown`. With `cancel_futures` it drains every queued work item and calls `future.cancel()` on each. It then puts the wake-up `None`. It joins every thread only when `wait`, with no timeout. A second call is harmless: the queue is already empty, so it only joins. `thread.py:54-56`: a work item whose future was cancelled never calls `fn`. `_base.py:364-381` `Future.cancel()` returns False for a RUNNING or FINISHED future, so a running callable cannot be stopped. `thread.py:95` `del work_item` drops the item after it runs, so the pool keeps no result alive. Class: source-verified.
 
 **RC1 class sweep: a blocking wait guards the release of another resource.**
 
