@@ -30,14 +30,14 @@ from curation.storage.errors import StorageError
 from curation.storage.keys import OWNED_ROOTS, check_case_collisions, is_owned_key, validate_key
 from curation.storage.state import ShardState, state_key
 
-from .config import BASELINE, GroundTruthSettings, ScenarioSettings
+from .config import BASELINE, REFERENCE_IMAGES, GroundTruthSettings, ScenarioSettings
 from .errors import BuildError, GoldChangedError, GroundTruthConfigError
 from .gold import GoldSet, listing_signature, read_verified, scan_gold
 from .gold_labels import ImageLabels, check_against_gold, merge_tags, read_gold_labels
 from .pins import read_pins
 from .plan import GOLD_SOURCE_ID, KEEP, TASK_CONCEPT, Ctx, Plan
 from .rng import Stream, derive_seed, digest_hex
-from .scenarios import SCENARIO_FUNCS, units_of
+from .scenarios import SCENARIO_FUNCS, units_of, with_references
 from .split import PinError, assign_split
 from .tables import DEFECT_SCHEMA, FILES_SCHEMA, LABELS_SCHEMA, SCENARIOS_SCHEMA, make_table
 from .transforms import validate_format, validate_resample, validate_watermark_font
@@ -385,6 +385,9 @@ def build_instance(
 
     seed = derive_seed(settings.seed, kind, str(index))
     plan = SCENARIO_FUNCS[kind](ctx, scenario, Stream(seed, "plan"))
+    n_refs = scenario.params.get(REFERENCE_IMAGES)
+    if n_refs is not None:  # T-REFINFO B5: after every row stream is planned, so the ban covers all of them
+        plan = with_references(ctx, plan, n_refs, Stream(seed, "plan"))
     copies = settings.materialise == "copies" and plan.skipped_reason is None
     crawl = f"{prefix}/{scenario_id}/{CRAWL_PREFIX}{uuid.uuid4().hex[:16]}" if copies else None
     if crawl is not None:  # refuse a bad destination before the first file is written

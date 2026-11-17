@@ -541,6 +541,10 @@ def _install_load_doubles(monkeypatch: pytest.MonkeyPatch) -> Any:
         lambda store, config, sid: ([*concepts()], [score_row("m")], [kw_row("m", 0, 0)], 5, "emb"),
     )
     monkeypatch.setattr(cal_inputs, "embedding_identity", lambda config: {"model": "m"})
+    # T-REFINFO B5: the S3 double has no references (no `reference_scores`, no reference content)
+    monkeypatch.setattr(
+        cal_inputs, "s3_references", lambda store, config, sid: cal_inputs.S3References(None, frozenset())
+    )
 
     def load(settings: CalSettings) -> Any:
         return cal_inputs.load_cal_inputs(

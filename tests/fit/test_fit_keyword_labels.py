@@ -408,6 +408,10 @@ def _loaded(monkeypatch: pytest.MonkeyPatch) -> None:
         ),
     )
     monkeypatch.setattr(cal_inputs, "embedding_identity", lambda config: {"model": "m"})
+    # T-REFINFO B5: the S3 double has no references (no `reference_scores`, no reference content)
+    monkeypatch.setattr(
+        cal_inputs, "s3_references", lambda store, config, sid: cal_inputs.S3References(None, frozenset())
+    )
 
 
 def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:

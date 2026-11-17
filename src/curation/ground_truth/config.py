@@ -334,11 +334,26 @@ class ScenarioSettings:
     params: Mapping[str, Any]
 
 
+# T-REFINFO B5 (decisions 273-276): an optional parameter of every scenario: how many gold images of each crawl folder
+# become its reference images (`<folder>/<reference_folder.name>/`), never rows. Absent = no reference folder, and the
+# scenario's stage hash stays as it was (the hash reads the block).
+REFERENCE_IMAGES = "reference_images"
+OPTIONAL_PARAMS: dict[str, Callable[[Any, str], Any]] = {REFERENCE_IMAGES: v_int(1)}
+
+
 def _scenario(kind: str, block: Any, path: str) -> ScenarioSettings:
     spec = SCENARIO_PARAMS[kind]
     keys = ("enabled", "instances", *spec)
-    only_keys(block, path, keys)
+    # every required key present, no unknown key; the optional ones are checked when present
+    only_keys(
+        {k: v for k, v in block.items() if k not in OPTIONAL_PARAMS} if isinstance(block, Mapping) else block,
+        path,
+        keys,
+    )
     params = {name: check(block[name], f"{path}.{name}") for name, check in spec.items()}
+    params |= {
+        name: check(block[name], f"{path}.{name}") for name, check in OPTIONAL_PARAMS.items() if name in block
+    }
     return ScenarioSettings(
         kind,
         v_bool(block["enabled"], f"{path}.enabled"),
@@ -546,6 +561,15 @@ class GroundTruthSettings:
             min_items = SENTINEL_DESIGN
         else:
             min_items = v_int(1)(min_items, f"{p}.min_items_per_class")
+        folder = FolderModeSettings.from_values(folder_mode)
+        for name in SCENARIO_PARAMS:
+            if name in scen_block and isinstance(scen_block[name], Mapping):
+                if REFERENCE_IMAGES in scen_block[name] and not folder.reference.enabled:
+                    # a set value must not be silently ignored: S0 would list the reference folder as a concept
+                    raise _bad(
+                        f"{p}.scenarios.{name}.{REFERENCE_IMAGES}",
+                        "is set while input.folder_mode.reference_folder.enabled is false",
+                    )
         return cls(
             gold_root=v_text(gold["root"], f"{p}.gold_source.root"),
             layout=v_enum("folder")(gold["layout"], f"{p}.gold_source.layout"),
@@ -566,7 +590,7 @@ class GroundTruthSettings:
             interval_method=v_enum("wilson", "normal")(intervals["method"], f"{p}.intervals.method"),
             confidence=v_fraction_open(intervals["confidence"], f"{p}.intervals.confidence"),
             min_items_per_class=min_items,
-            folder_mode=FolderModeSettings.from_values(folder_mode),
+            folder_mode=folder,
             raw=block_for_hash,
             gold_labels_file=labels_file,
         )

@@ -170,6 +170,15 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
     assert not failures, "\n".join(failures[:40])
 
 
+def test_reference_ann_moves_s6_and_fit_only(variant: Config) -> None:
+    """T-REFINFO B5 finish check: `router.candidates.reference_ann` reruns S6 and later readers, never S2 or S3."""
+    baseline = variant.stage_hash_inputs()
+    after = _with_leaf(variant, "router.candidates.reference_ann", True).stage_hash_inputs()
+    moved = {stage for stage in baseline if after[stage] != baseline[stage]}
+    assert moved == {"S6", "FIT"}
+    assert reads.readers("router.candidates.reference_ann", variant.values) == {"S6", "FIT"}
+
+
 def _rebinds(path: str) -> bool:
     """Changing which backend a role uses (or the storage backend) legitimately moves other keys between stages."""
     return path.endswith(".backend") or path == "storage.backend"

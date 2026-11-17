@@ -59,6 +59,7 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
                 "keyword_features": KEYWORD_FEATURES,
                 "artifact": "router_cal.json",
             },
+            "candidates": {"reference_ann": False},  # T-REFINFO B5: the examples' value
             "precision_target": 0.9,
             "candidate_recall_target": 0.85,  # T-CANDKEYS: differs from decision.recall_target (0.9) on purpose
         },

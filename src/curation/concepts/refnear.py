@@ -148,7 +148,8 @@ def run_near_task(
     cids, x = read_embeddings(store, ref, int(settings.main.output_dim or 0))
     unit = unit_map(dict(zip(cids, x, strict=True)))
     rows = [(o, c) for c in sorted(unit) for o in inputs.rows_of.get(c, [])]
-    found = nearest_others(inputs.centroids, rows, unit, backend, inputs.prepared)
+    # T-REFINFO B5 (G2): the device product in blocks of `concepts.run.score_block` contents (the output is per row)
+    found = nearest_others(inputs.centroids, rows, unit, backend, inputs.prepared, settings.run.score_block)
     near = [found[r] for r in rows]
     table = pa.table(
         {

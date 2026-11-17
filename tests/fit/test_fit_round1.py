@@ -42,6 +42,8 @@ def _other(dotted: str, value: Any) -> Any:
         return "drop" if value == "keep" else "keep"
     if dotted == "fit.vlm_runs":  # a list that may not be empty: add a second run instead of removing one
         return [*value, {"id": "extra", "data_root": "data/other", "chunk_set": None}]
+    if isinstance(value, bool):  # T-REFINFO B5: `router.candidates.reference_ann`
+        return not value
     if isinstance(value, list):
         return value[:-1]
     if isinstance(value, str):
@@ -67,7 +69,8 @@ def test_the_view_holds_every_field_and_nothing_else() -> None:
     s = cal_settings()
     # T-LABELFIX: the two user-verdict fields enter the view (as `user_verdicts`) only when a table is named, so a profile
     # without verdicts keeps its stage hashes (test_labelfix_verdicts pins both cases)
-    optional = {"user_verdicts_file", "keyword_compare"}
+    # T-REFINFO B5: `reference_ann` enters only when true (a profile with it off keeps its fit stage hashes)
+    optional = {"user_verdicts_file", "keyword_compare", "reference_ann"}
     assert set(s.view()) == {f.name for f in dataclasses.fields(CalSettings)} - optional
     assert {"router_artifact", "vlm_artifact"} <= set(s.view())
     for f in dataclasses.fields(CalSettings):  # a view that skipped one field would leave its change unhashed

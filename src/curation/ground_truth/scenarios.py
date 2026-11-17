@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import hashlib
 import io
 import json
 from collections.abc import Callable, Collection, Sequence
@@ -20,8 +21,10 @@ from .gold import GoldFile, GoldFolder, read_verified
 from .keywords import render_concept_text
 from .plan import (
     CONSTRUCTION_ONLY,
+    GOLD_EXACT,
     GOLD_PARTIAL,
     OPAQUE_HEX_DIGITS,
+    REFERENCE,
     Ctx,
     DefectLabel,
     Entry,
@@ -525,6 +528,81 @@ def composite_split_by_keyword(ctx: Ctx, s: ScenarioSettings, stream: Stream) ->
         ops=[{"op": "split_by_keyword", "folder": f.name, "keywords": len(f.keywords)} for f in picked],
         report={"composites": [f.name for f in picked]},
     )
+
+
+# ---- T-REFINFO B5: reference images of a scenario (decisions 273-276; R-007, R-011, R-013) -------------------------
+def _eligible_reference(entry: Entry) -> bool:
+    """An untouched gold image that is a known member of its crawl folder (an own row, certainty `gold_exact`; a
+    near-duplicate original keeps it): only such an image may become a trusted reference of that folder. Moved,
+    foreign, free-style, transformed and defect files never do."""
+    return (
+        entry.role == "image"
+        and entry.source is not None
+        and entry.data is None
+        and not entry.defects
+        and entry.row is not None
+        and entry.row.certainty == GOLD_EXACT
+        and "/" in entry.dest  # a root image of a flat crawl has no concept folder to hold references
+    )
+
+
+def _derived_from(entry: Entry, gold_sha: dict[str, str]) -> set[str]:
+    """Every content id (gold SHA-256) an entry's bytes are or derive from: its own bytes, the gold image of its row
+    (copies and transforms) and of its defect labels."""
+    out: set[str] = set()
+    if entry.source is not None:
+        out.add(entry.source.sha256)
+    if entry.data is not None:
+        out.add(hashlib.sha256(entry.data).hexdigest())
+    rels = ([entry.row.source_rel] if entry.row is not None else []) + [d.source_rel for d in entry.defects]
+    out.update(gold_sha[r] for r in rels if r in gold_sha)
+    return out
+
+
+def with_references(ctx: Ctx, plan: Plan, count: int, stream: Stream) -> Plan:
+    """Move `count` eligible images of every crawl folder into `<folder>/<reference_folder.name>/` (seeded per folder by
+    `stream`), as entries of role `reference` with no row, then drop every other entry whose content is, or derives
+    from, a chosen reference: all folders, copies, transforms and defect files of the scenario (no row may score a
+    reference against itself). A folder with no more than `count` eligible images gets no reference folder (it keeps
+    its rows; R-001) and is listed in the report under `reference_short_folders`."""
+    if plan.skipped_reason is not None:
+        return plan
+    name = ctx.settings.folder_mode.reference.name
+    gold_sha = {img.rel: img.sha256 for f in ctx.folders for img in f.images}
+    by_folder: dict[str, list[int]] = {}
+    for i, entry in enumerate(plan.entries):
+        if _eligible_reference(entry):
+            by_folder.setdefault(entry.dest.rpartition("/")[0], []).append(i)
+    chosen: dict[int, str] = {}  # entry index -> reference destination
+    short: list[str] = []
+    for folder in sorted(by_folder):
+        idx = sorted(by_folder[folder], key=lambda i: plan.entries[i].dest)
+        if len(idx) <= count:
+            short.append(folder)
+            continue
+        for i in stream.child(REFERENCE, folder).sample(idx, count):
+            chosen[i] = f"{folder}/{name}/{plan.entries[i].dest.rpartition('/')[2]}"
+    banned = {sha for i in chosen for sha in _derived_from(plan.entries[i], gold_sha)}
+    out = Plan(ops=list(plan.ops), report=dict(plan.report), skipped_reason=plan.skipped_reason)
+    removed = 0
+    for i, entry in enumerate(plan.entries):
+        if i in chosen:
+            assert entry.source is not None
+            out.entries.append(Entry(chosen[i], REFERENCE, entry.source))
+            out.ops.append({"op": "reference", "source": entry.source.rel, "dest": chosen[i]})
+        elif (entry.row is not None or entry.defects) and _derived_from(entry, gold_sha) & banned:
+            removed += 1
+            out.ops.append({"op": "omit_reference_content", "dest": entry.dest})
+        else:
+            out.entries.append(entry)
+    out.report["references"] = {
+        "per_folder": count,
+        "folders": len({d.rpartition("/")[0].rpartition("/")[0] for d in chosen.values()}),
+        "images": len(chosen),
+        "rows_removed": removed,
+        "reference_short_folders": short,
+    }
+    return out
 
 
 def _composed(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
