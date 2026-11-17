@@ -153,3 +153,24 @@ No new key, default or literal. `not_run`: whole suite (PM, decision 288); the n
 - **What was already done:** `source_root_conflicts` (one function) behind rule `source_roots_disjoint`, `check_source_roots` at S0 and S3; finish check covered by tests (equal, nested both ways, sibling prefix accepted, link/junction, case follows the OS, URI segments and schemes, runtime parity, 3 Hypothesis properties); 8 of 8 mutants killed; no example profile or fixture needed a change; no stage hash or digest pin moved.
 - **What the next agent must do:** PM runs the whole suite after the group merge; decide on the three "noticed" items; look at the one unreproduced S3 adopt failure if it recurs.
 - **What must not be repeated:** do not share one pytest basetemp between concurrent runs (it is wiped at start); do not run an `-n 1` profile group together with other jobs under a 2-slot limit (it took about 2 hours).
+
+## Review (Opus)
+
+**Step 0 (read-only, continued).** (1) Unknowns: link/junction behaviour on this Windows host, `Path.resolve` on an unreadable root, S3 caller order vs profile order, whether the rule index feeds a hash. (2) Questions: none. (3) Plan: read `git diff 658449f HEAD`; run the two new files once; one probe script (`.tmp/rr/probe.py`) for semantics, late link and failure paths; 3 runtime-patch mutants (`.tmp/rr/mutplug.py`, no source copy); findings here. Finish = verdict line.
+
+**Checks run** (all via `test_slot.py`, base temps under `.tmp/rr/`): new files `-n 1`: 29 passed (handoff says 28; count only). Probe (Windows 11, Python 3.12.10): equal, nested both ways, `a/` vs `a`, `./a` vs `a`, absolute vs relative, `A/sub` vs `a` (Windows folds) and a missing root `nope/deep` vs `nope` all refused; `a` vs `ab`, `s3://b/a` vs `s3://b/ab` accepted; `s3://b` vs `s3://b/a` refused; three-way gives 3 problems, each pair once. Message: `input.sources[web].root (a/sub) overlaps input.sources[crawl].root (a): ...`, so both ids and both roots appear as configured. **Late link:** profile function before the link `[]`; after a junction `lnk -> a/sub` was made, `check_source_roots` raised `DecodeConfigError` (S0 raises before any view; S3 wraps it as `ConceptsInputError`). Link removed without recursion, target kept.
+**Failure paths:** missing root: `resolve(strict=False)` keeps the tail and is compared lexically (probe). Unreadable root: source-verified, not run. Python 3.12 `ntpath._getfinalpathname_nonstrict` treats winerror 5 (access denied) as "stop resolving" (`ntpath.py:674`), and posix `realpath` non-strict ignores `lstat` errors, so the check falls back to the lexical path and never crashes. A link inside an unreadable root cannot be followed, and the listing could not read it either. Relative root: joined to `project_root` (`paths.py:73`).
+**Hashes:** `check_source_roots` is not in `stage_hash_of` or any input digest; `RULE_INDEX` is used only by `profile/export.py:71` (the schema rule list). The schema diff is the one new entry.
+**Mutants (mine, runtime patches):** R1 S3 drops its own source from the list: KILLED (`test_s3_refuses_overlap`); R2 only the first conflict reported: KILLED; R3 links not resolved (lexical abspath): KILLED.
+
+| # | Sev | file:line | Finding | Reproduction | Observed vs expected | Minimal fix |
+|---|---|---|---|---|---|---|
+| 1 | P3 | `src/curation/concepts/run.py:179` | S3 moves the current source to the end of the list, so its message can name the pair in the opposite order to S0 and the profile. The verdict is the same; only the text differs. | profile `[x: a, y: a/sub]`, `prepare_source(x)` lists `[y, x]` | S3: "sources[x].root (a) overlaps sources[y].root (a/sub)"; S0/profile: "sources[y] ... overlaps sources[x]". Expected the same text everywhere | pass `[(s.id, source.root if s.id == source.id else s.root) for s in settings.rules.sources]` (profile order) |
+| 2 | P3 (not proven) | `src/curation/profile/rules.py:1312` | Noted gap 1: a source root inside `data_root` is accepted. Harm needs a source root at a key prefix the pipeline writes or deletes under; I found no shipped profile or layout that does this. | none built | not a proven defect | follow-up rule `is_nested(iloc, data_root)` if the PM wants it |
+| 3 | P3 (not proven) | `src/curation/ground_truth/benchmarks.py:188` | Noted gap 2: gold and benchmark roots are not related to `input.sources[]`. Curating a folder that also holds gold images is not refused by any requirement (R-007 only forbids scoring a verifier on its own family's labels), so this is a policy question, not a defect. | n/a | not a proven defect | PM/user decision |
+
+Probe note: `s3://b/a/./x` vs `s3://b/a/x` is accepted. That is correct for object keys, where `.` is a literal segment. `S3://` vs `s3://` is accepted (builder: unreachable, not re-verified).
+
+Scratch: `.tmp/rr/` about 0.02 GB written, removed with `purge_tmp.py` (link-safe). Nothing left running.
+
+**Verdict: PASS** (no P0-P2; 3 P3).
