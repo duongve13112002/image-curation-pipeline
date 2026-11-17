@@ -16,7 +16,8 @@
       "properties": {
         "embedding_model_id": {"type": "string", "minLength": 1},
         "fit_id": {"type": "string", "minLength": 1},
-        "evidence_report": {"type": "string", "minLength": 1}
+        "evidence_report": {"type": "string", "minLength": 1},
+        "reference_ann": {"const": true, "$comment": "Present only when the head was fitted with router.candidates.reference_ann on; absent means false. S6 refuses a file whose value differs from the profile's toggle."}
       }
     },
     "heads": {

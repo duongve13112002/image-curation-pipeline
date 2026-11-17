@@ -709,15 +709,16 @@ def local_profile(configs: Path, name: str, *, purpose: str | None = None) -> st
 
 
 def args(project: Path, profile: str, overlay: str = "configs/curation.dev.fitted.yaml") -> list[str]:
+    # T-P3BATCH2 F4: a relative path is read against the current directory, so the files are named in full
     return [
         "--profile",
-        profile,
+        str(project / profile),
         "--project-root",
         str(project),
         "--run-id",
         "r1",
         "--overlay",
-        overlay,
+        str(project / overlay),
         "--scenario",
         "sc-b",
     ]

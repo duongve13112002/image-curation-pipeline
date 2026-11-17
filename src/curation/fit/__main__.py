@@ -16,6 +16,7 @@ from pathlib import Path
 
 from curation.ground_truth.errors import GroundTruthError
 from curation.profile import ProfileError, load_profile
+from curation.profile.paths import against_cwd
 from curation.storage import Storage, StorageError, StorageSettings
 
 from .errors import FitError
@@ -101,8 +102,9 @@ def main(argv: list[str] | None = None) -> int:
         help="an imported benchmark source (`python -m curation.ground_truth benchmark-import`); needs fit.label_sources",
     )
     args = parser.parse_args(args_in)
+    args.profile = against_cwd(args.profile)
     root = args.project_root.resolve()
-    overlay = args.overlay if args.overlay.is_absolute() else root / args.overlay
+    overlay = against_cwd(args.overlay)
     try:
         config = load_profile(args.profile, project_root=root, mode="fit")
         _smoke(config, f"profile {args.profile}")
@@ -165,6 +167,7 @@ def _external_main(command: str, argv: list[str]) -> int:
         )
         parser.add_argument("--external-run", required=True, help="run id of the external fit")
     args = parser.parse_args(argv)
+    args.profile = against_cwd(args.profile)
     root = args.project_root.resolve()
     try:
         config = load_profile(args.profile, project_root=root, mode="fit")
@@ -173,7 +176,7 @@ def _external_main(command: str, argv: list[str]) -> int:
         if command == "combine":
             from .combine import run_combine
 
-            overlay = args.overlay if args.overlay.is_absolute() else root / args.overlay
+            overlay = against_cwd(args.overlay)
             _smoke(load_profile(overlay, project_root=root), f"overlay {args.overlay}")
             result, record, _ = run_combine(
                 config,

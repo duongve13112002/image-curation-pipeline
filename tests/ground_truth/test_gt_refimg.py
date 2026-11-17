@@ -97,7 +97,8 @@ def test_ban(case: tuple[Any, Plan, int]) -> None:
     by_folder: dict[str, int] = {}
     for e in refs:
         by_folder[e.dest.split("/")[0]] = by_folder.get(e.dest.split("/")[0], 0) + 1
-    eligible: dict[str, int] = {}
+    # the oracle: eligible entries, byte-identical copies counted once (the first in folder and name order)
+    candidates: dict[str, list[Entry]] = {}
     for e in plan.entries:
         if (
             e.role == "image"
@@ -105,7 +106,19 @@ def test_ban(case: tuple[Any, Plan, int]) -> None:
             and e.row is not None
             and e.row.certainty == "gold_exact"
         ):
-            eligible[e.dest.split("/")[0]] = eligible.get(e.dest.split("/")[0], 0) + 1
+            candidates.setdefault(e.dest.split("/")[0], []).append(e)
+    eligible: dict[str, int] = {}
+    seen: set[str] = set()
+    dropped = 0
+    for folder in sorted(candidates):
+        for e in sorted(candidates[folder], key=lambda x: x.dest):
+            assert e.source is not None
+            if e.source.sha256 in seen:
+                dropped += 1
+            else:
+                seen.add(e.source.sha256)
+                eligible[folder] = eligible.get(folder, 0) + 1
+    assert out.report["references"]["reference_duplicates_dropped"] == dropped
     for folder, n in eligible.items():
         assert by_folder.get(folder, 0) == (count if n > count else 0)
         assert (folder in out.report["references"]["reference_short_folders"]) == (n <= count)
@@ -126,6 +139,28 @@ def test_short() -> None:
     out = with_references(ctx, plan, 1, Stream(1, "plan"))
     assert [e.dest for e in out.entries] == ["f0/a.png"]
     assert out.report["references"]["reference_short_folders"] == ["f0"]
+    assert (
+        "selected no reference" in out.report["references"]["warning"]
+    )  # reported, not refused (decision 290)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_byte_identical_gold_images_are_one_reference_candidate(seed: int) -> None:
+    """T-P3BATCH2 item 9: two copies of one image never both become references (S2 embeds one vector per content id)."""
+    shas = ["1" * 64, "1" * 64, "2" * 64, "3" * 64]
+    imgs = [gold_file("f0", f"{n}.png", sha) for n, sha in zip("abcd", shas, strict=True)]
+    plan = Plan(entries=[Entry(f"f0/{g.rel.rpartition('/')[2]}", "image", g, None, row(g.rel)) for g in imgs])
+    out = with_references(fake_ctx(imgs), plan, 2, Stream(seed, "plan"))
+    chosen = [e.source.sha256 for e in out.entries if e.role == REF and e.source is not None]
+    assert len(chosen) == 2 and len(set(chosen)) == 2
+    assert out.report["references"]["reference_duplicates_dropped"] == 1
+
+
+def test_a_scenario_with_references_has_no_warning() -> None:
+    imgs = [gold_file("f0", f"{i}.png", f"{i:064x}") for i in range(3)]
+    plan = Plan(entries=[Entry(f"f0/{i}.png", "image", g, None, row(g.rel)) for i, g in enumerate(imgs)])
+    out = with_references(fake_ctx(imgs), plan, 1, Stream(1, "plan"))
+    assert out.report["references"]["images"] == 1 and "warning" not in out.report["references"]
 
 
 # ---- config: override and refusal -------------------------------------------------------------------------------

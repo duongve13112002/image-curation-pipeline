@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from curation.profile import load_profile
+from curation.profile.paths import against_cwd
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,6 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--arm", action="append", required=True, type=Path)
     cp.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
+    args.profile = against_cwd(args.profile)
     root = args.project_root.resolve()
     config = load_profile(
         args.profile, project_root=root, mode="score" if args.command == "export-arm" else None

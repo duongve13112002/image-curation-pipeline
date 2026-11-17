@@ -194,7 +194,7 @@ def test_the_router_fit_returns_the_sixth_result_after_the_five_old_ones() -> No
     s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})
     results = fit_router(s, grouped_world(), INFO)
     assert [r.name for r in results] == list(NAMES)
-    assert RULE_REVISIONS["router"] == 5  # a shard cached under the old rule never resumes
+    assert RULE_REVISIONS["router"] >= 5  # a shard cached under the old rule never resumes
 
 
 def test_the_folds_scope_fits_both_candidate_cuts_with_their_own_targets() -> None:

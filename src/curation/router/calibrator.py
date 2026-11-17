@@ -125,11 +125,24 @@ def parse_calibrator(doc: dict[str, Any], settings: RouterSettings, *, model_id:
     if kind != settings.kind:
         raise CalibratorError(f"{where}: kind {kind!r} differs from router.calibrator.kind {settings.kind!r}")
     ident = doc["identity"]
-    if not isinstance(ident, dict) or set(ident) != {"embedding_model_id", "fit_id", "evidence_report"}:
-        raise CalibratorError(f"{where}: identity must hold embedding_model_id, fit_id and evidence_report")
-    for key in ident:
+    required = {"embedding_model_id", "fit_id", "evidence_report"}
+    # `reference_ann` (T-REFINFO B5 F5): written only when the fit's candidate set held the reference-ANN concepts; an
+    # artifact without it was fitted on the top-K candidates alone (its pre-B5 meaning)
+    if not isinstance(ident, dict) or not required <= set(ident) <= {*required, "reference_ann"}:
+        raise CalibratorError(
+            f"{where}: identity must hold embedding_model_id, fit_id and evidence_report (and may hold reference_ann)"
+        )
+    for key in required:
         if not isinstance(ident[key], str) or not ident[key]:
             raise CalibratorError(f"{where}: identity.{key} must be a non-empty text")
+    fitted_ann = ident.get("reference_ann", False)
+    if not isinstance(fitted_ann, bool):
+        raise CalibratorError(f"{where}: identity.reference_ann must be a boolean, got {fitted_ann!r}")
+    if fitted_ann != settings.reference_ann:
+        raise CalibratorError(
+            f"{where}: fitted with reference_ann={fitted_ann}, but router.candidates.reference_ann is "
+            f"{settings.reference_ann}: the head was fitted on another candidate set; refit or change the toggle"
+        )
     if ident["embedding_model_id"] != model_id:
         raise CalibratorError(
             f"{where}: fitted on embedding model {ident['embedding_model_id']!r}, S3 scored with {model_id!r}"

@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from s6_helpers import S6Inputs, s6_calibrator_doc, s6_rep, s6_score_row, s6_settings, s6_store, s6_write_json
 from s6_pin_case import pin_case
@@ -276,6 +276,9 @@ def test_fit_leak() -> None:
 
 
 # ---- Hypothesis: the candidate merge ----------------------------------------------------------------------------
+@example(
+    topk=[1], found={0: FOUND_ANN}, own=0, top_k=1, on=True
+)  # the own concept outside the top-K with the ANN bit
 @given(
     topk=st.lists(st.integers(0, 9), max_size=5, unique=True),
     found=st.dictionaries(st.integers(0, 9), st.integers(1, 7), max_size=10),

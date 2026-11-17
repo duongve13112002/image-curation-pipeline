@@ -90,6 +90,29 @@ def test_a_link_made_after_loading_is_seen_by_the_runtime_check(tmp_path: Path) 
         check_source_roots(tmp_path, [("one", "in/first"), ("two", "view")])
 
 
+@pytest.mark.parametrize("current_first", [True, False])
+def test_s3_names_the_overlapping_sources_in_profile_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current_first: bool
+) -> None:
+    """The later source in the profile is the one whose root is named first, as in S0 (T-ROOTOVERLAP P3)."""
+    monkeypatch.chdir(tmp_path)
+    store = open_store(tmp_path)
+    try:
+        main = SimpleNamespace(id="main", root="in", info_root=None)
+        other = SimpleNamespace(id="other", root="in/x", info_root=None)
+        listed = (main, other) if current_first else (other, main)
+        crowded = SimpleNamespace(rules=SimpleNamespace(sources=listed))
+        source = SourceInput("main", "in", "folder", "auto")
+        later, earlier = ("other", "main") if current_first else ("main", "other")
+        with pytest.raises(
+            ConceptsInputError,
+            match=f"input.sources\\[{later}\\].root .*overlaps input.sources\\[{earlier}\\]",
+        ):
+            prepare_source(store, cast(Any, crowded), source)
+    finally:
+        store.close()
+
+
 def test_s3_refuses_overlap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`prepare_source` checks the roots first: it reads only `settings.rules.sources` before the refusal."""
     monkeypatch.chdir(tmp_path)

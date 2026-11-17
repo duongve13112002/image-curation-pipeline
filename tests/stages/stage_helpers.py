@@ -31,7 +31,9 @@ def storage_block(root: Path) -> dict[str, Any]:
         "data_root": str(root / "data"),
         "backend": "posix",
         "capabilities": "probed_at_start",
-        "posix": {"replace_retries": {"max": 3, "backoff_s": 0.0}},
+        # a real wait between retries (T-P3BATCH2 item 8): Windows refuses a replace while another process holds the
+        # file, and 3 retries with no wait all fall inside one such moment under load (smoke profile: 5 / 0.05)
+        "posix": {"replace_retries": {"max": 6, "backoff_s": 0.02}},
         "scratch": {
             "tier": "node_local",
             "path": str(root / "scratch"),
@@ -117,9 +119,8 @@ def settings_of(values: dict[str, Any]) -> DecodeSettings:
 
 
 def open_store(root: Path, *, resume: bool = True, run_id: str = "run-1") -> Storage:
-    return Storage.open(
-        StorageSettings.from_values(storage_block(root), resume=resume), root, run_id, sleep=lambda s: None
-    )
+    # the layer's real sleep: a no-op sleep made the backoff above void (every retry ran at once)
+    return Storage.open(StorageSettings.from_values(storage_block(root), resume=resume), root, run_id)
 
 
 def write_tree(base: Path, files: dict[str, bytes]) -> None:

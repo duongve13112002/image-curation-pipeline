@@ -70,6 +70,24 @@ def test_s6_a_router_calibrator_the_loader_accepts_validates_against_its_schema(
     assert list(schema("router_calibrator.v0").iter_errors(doc)) == []
 
 
+@pytest.mark.parametrize("on", [True, False])
+def test_s6_a_calibrator_with_either_candidate_set_toggle_validates_against_its_schema(on: bool) -> None:
+    """T-P3BATCH2 F2: `identity.reference_ann` is written only when on, so both artifacts conform to the contract."""
+    s = s6_settings(**{"router.candidates.reference_ann": on})
+    doc = s6_calibrator_doc(s)
+    assert ("reference_ann" in doc["identity"]) is on
+    parse_calibrator(doc, s, model_id=MODEL)
+    assert list(schema("router_calibrator.v0").iter_errors(doc)) == []
+
+
+def test_s6_the_schema_refuses_a_reference_ann_member_that_is_not_true() -> None:
+    s = s6_settings(**{"router.candidates.reference_ann": True})
+    for bad in (False, "true", 1):
+        doc = s6_calibrator_doc(s)
+        doc["identity"]["reference_ann"] = bad
+        assert list(schema("router_calibrator.v0").iter_errors(resign(doc))) != []
+
+
 @pytest.mark.parametrize(
     "edit",
     [

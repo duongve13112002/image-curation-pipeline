@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from curation.profile import ProfileError, load_profile, thaw
+from curation.profile.paths import against_cwd
 from curation.router.artifact import canonical
 from curation.storage import Storage, StorageError, StorageSettings
 from curation.storage.base import write_bytes
@@ -74,6 +75,7 @@ def main(argv: list[str]) -> int:
         "--name", required=True, help="plain file name of the collection file under the data root"
     )
     args = parser.parse_args(argv)
+    args.profile = against_cwd(args.profile)
     root = args.project_root.resolve()
     try:
         config = load_profile(args.profile, project_root=root, mode="fit")

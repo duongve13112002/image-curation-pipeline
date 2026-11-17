@@ -392,6 +392,8 @@ def _fit_router_split(
             "embedding_model_id": str(info["embedding_model_id"]),
             "fit_id": "",
             "evidence_report": "",
+            # only when on, so an artifact fitted with the toggle off keeps its bytes (and hash)
+            **({"reference_ann": True} if s.reference_ann else {}),
         },
         "heads": {"concept": _head_doc(c_fit), "keyword": _head_doc(k_fit)},
     }

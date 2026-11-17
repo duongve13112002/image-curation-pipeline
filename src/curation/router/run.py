@@ -674,7 +674,13 @@ def _add_member_candidates(
         if same and dropped(m_ord):
             continue
         if key in found:
-            found[key]["via"] = VIA_REFERENCE_MEMBER if found[key]["via"] == VIA_REFERENCE else VIA_BOTH
+            # the union of the provenances: a concept already reached through a member folder keeps its label when a
+            # second member of the same concept arrives
+            via = found[key]["via"]
+            if via == VIA_REFERENCE:
+                found[key]["via"] = VIA_REFERENCE_MEMBER
+            elif via == VIA_TOPK:
+                found[key]["via"] = VIA_BOTH
         else:
             found[key] = {
                 "source_id": member["source_id"],
