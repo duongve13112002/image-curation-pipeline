@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+from curation.source_mode import ROOT_LEVEL_IMAGES_RETIRED
+
 from .enums import (
     ACTIONS,
     AI_MARKS,
@@ -524,7 +526,9 @@ def build_profile_spec() -> Obj:
                     trim=Bool(),
                 ),
                 precedence=names(enum("text_file", "csv", "folder_name")),
-                root_level_images=text(),
+                _retired={
+                    "root_level_images": ROOT_LEVEL_IMAGES_RETIRED,
+                },
             ),
             listing=obj(decode_to_detect=Bool(), exclude_concept_files=Bool()),
         ),

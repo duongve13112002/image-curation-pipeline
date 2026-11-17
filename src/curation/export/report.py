@@ -16,6 +16,8 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from curation.source_mode import folder_of, is_concept_folder
+
 from .adopted import REPORT_KEY
 
 # protocol-bound: layout name of the report document (bumped on any change of its keys)
@@ -81,7 +83,9 @@ def _folders(decisions: pa.Table, remove: pa.Array) -> tuple[list[dict[str, Any]
     removed = remove.to_pylist()
     rows: dict[str, dict[str, Any]] = {}
     for path, outcome, why, gone in zip(paths, outcomes, reasons, removed, strict=True):
-        folder = path.rpartition("/")[0]  # "" for a file directly in the source root
+        folder = folder_of(path)
+        if not is_concept_folder(FOLDER_MODE, folder):
+            continue  # decision 307: a file directly in the root is free-style, the root is no concept folder
         r = rows.setdefault(
             folder, {"folder": folder, "rows": 0, "kept": 0, "unhealthy_rows": 0, "outcomes": Counter()}
         )

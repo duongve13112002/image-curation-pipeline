@@ -282,8 +282,8 @@ def _own_folder_concept(
     items have none. With no concept row for the folder the item goes out with none (counted by the caller). No concept is
     chosen or ranked here: `p_present` is null, the judge decides (R-001, R-002)."""
     source = occurrence["source_id"]
-    if dsettings.source_mode(source) != "folder":
-        return None
+    if dsettings.occurrence_mode(source, occurrence["relative_path"]) != "folder":
+        return None  # a free-style item, or a file directly in a folder-mode root (decision 307)
     ordinal = by_folder.get((source, occurrence["relative_path"].rpartition("/")[0]))
     if ordinal is None:
         return None
@@ -398,7 +398,12 @@ def export_review(
                 own = _own_folder_concept(r["occurrence_id"], dsettings, by_folder, folders, keywords)
                 if own is not None:
                     concepts.append(own)
-                elif dsettings.source_mode(r["occurrence_id"]["source_id"]) == "folder":
+                elif (
+                    dsettings.occurrence_mode(
+                        r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]
+                    )
+                    == "folder"
+                ):
                     report.no_folder_concept += 1
             else:
                 found = []

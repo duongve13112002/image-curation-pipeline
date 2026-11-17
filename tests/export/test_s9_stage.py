@@ -88,7 +88,8 @@ def test_manifests_report_and_latest_for_folder_and_free_style_sources(root: Pat
     assert ra["outcomes"] == {"keep": 2, **dict.fromkeys(once, 1)}
     assert ra["kept_rows_per_tag"] == {"Cat": 1, "Feline": 1, "Dog": 1}
     assert ra["kept_rows_with_several_tags"] == 1 and ra["kept_untagged_rows"] == 2
-    assert [h["folder"] for h in ra["folder_health"]] == ["", "cats", "dogs"] and ra["recrawl"] == []
+    # T-ROOTFREE: the root's files are free-style (decision 307), the root is no folder of the health list
+    assert [h["folder"] for h in ra["folder_health"]] == ["cats", "dogs"] and ra["recrawl"] == []
     rf = report["sources"]["f"]
     assert rf["folder_health"] is None and rf["kept_untagged_rows"] == 2
     assert report["review"]["rows"] == 2 and report["review"]["fraction"] == 2 / 9
@@ -213,9 +214,18 @@ def test_folder_health_and_recrawl_list_come_from_folder_unhealthy_reasons() -> 
     remove = pa.array([False, False, False, False])
     rep = source_report("folder", table, remove, pa.array([False, True, False, False]))
     assert rep["recrawl"] == ["bad"] and rep["uncertain"] == 1  # T-NOREVIEW: the manifest column, counted
-    assert rep["folder_health"] == [
-        {"folder": "", "rows": 1, "kept": 1, "unhealthy_rows": 0, "outcomes": {"no_match": 1}},
+    assert rep["folder_health"] == [  # `top.jpg` sits in the root: free-style, no folder row (decision 307)
         {"folder": "bad", "rows": 2, "kept": 2, "unhealthy_rows": 1, "outcomes": {"keep": 1, "review": 1}},
         {"folder": "good", "rows": 1, "kept": 1, "unhealthy_rows": 0, "outcomes": {"keep": 1}},
     ]
     assert source_report("free_style", table, remove, remove)["recrawl"] is None
+
+
+def test_the_decision_307_export_code_version_changes_the_stage_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T-ROOTFREE: an `export.v2` shard (the root listed as a folder in the report) never resumes under `export.v3`."""
+    from curation.export import settings as export_settings_module
+
+    assert export_settings_module.CODE_VERSION == b"export.v3"
+    now = export_settings().stage_hash
+    monkeypatch.setattr(export_settings_module, "CODE_VERSION", b"export.v2")
+    assert export_settings().stage_hash != now

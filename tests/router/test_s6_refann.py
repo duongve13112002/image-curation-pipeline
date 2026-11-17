@@ -40,8 +40,9 @@ FULL = [
 # the bytes of `s6_pin_case.pin_case` under main d0f78ca/4cbaef2 (`.tmp/b5/pin_probe.py` with PYTHONPATH = main's src)
 MAIN_PIN = {
     "features": "6c0a8e15acd7716bac008414d5827548ccf726869f3f4d19425d48ac3b13923a",
-    "routing": "c31e5a7da80cbf1461da72e5d7e055c9f8e05b3c345e39739126a8c22aeda5a8",
-    "stage_hash": "sha256:1aca6c58a48957d9d16457009724ded9294ea6f865b31464ed41d98b05227ec7",
+    # T-ROOTFREE: `router.v3` changes the stage hash, which the routing rows carry; features and states are unchanged
+    "routing": "1c22bce551cc606a9b90f737115b93415e46c32cfcf583c4857bc79f5733b9ed",
+    "stage_hash": "sha256:da04a43d93dc07cb6ab24a8f40bfc57e94124d213c5932e32481e57c1d0b5179",
     "states": "02483c22bac386ebfa6bbe7760d326ed35f1d58c26692ba2bbf60f609f8dd67a",
 }
 

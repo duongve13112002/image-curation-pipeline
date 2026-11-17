@@ -1,5 +1,5 @@
-"""Concept discovery for folder-mode sources (R-011, R-013, decisions 79, 81, 83, 84): one concept per folder that
-directly holds images, with its ordered keywords and its description from the concept text file, else the mapping CSV,
+"""Concept discovery for folder-mode sources (R-011, R-013, decisions 79, 81, 83, 84, 307): one concept per folder that
+directly holds images, except the source root (its files are free-style, decision 307), with its ordered keywords and its description from the concept text file, else the mapping CSV,
 else the folder name. This module is the one reader of those rules for the stages after S0 (the ground-truth builder
 keeps its own scanner of local gold folders); it owns no list of words or per-language rule: pieces are split on the
 configured separator and compared after the configured Unicode normalisation and case folding.
@@ -25,10 +25,10 @@ from curation.ground_truth.errors import GroundTruthConfigError
 from curation.ground_truth.keywords import BOM, Compare, read_concept_text, split_keywords
 from curation.naturalorder import natural_key
 from curation.profile.sentinels import Sentinel
+from curation.source_mode import ROOT_FOLDER, ROOT_LEVEL_IMAGES_RETIRED
 
 from .errors import ConceptsConfigError, ConceptsInputError
 
-ROOT_CONCEPT = "root_folder_concept"  # protocol-bound: contracts/README.md Identity: root files belong to the root folder
 OK = "ok"  # protocol-bound: `files.status` of a file that decoded as a still image (contracts/README.md)
 KEYWORD_SOURCES = ("text_file", "csv", "folder_name")
 
@@ -57,7 +57,6 @@ class CsvMatch:
 class FolderRules:
     folder_mode: FolderModeSettings
     csv_match: CsvMatch
-    root_level_images: str
     sources: tuple[SourceInput, ...]
 
     @classmethod
@@ -94,10 +93,9 @@ class FolderRules:
         trim = match.get("trim")
         if not isinstance(trim, bool):
             raise ConceptsConfigError("input.folder_mode.csv_match.trim must be true or false")
-        root_level = block.get("root_level_images")
-        if root_level != ROOT_CONCEPT:
+        if "root_level_images" in block:
             raise ConceptsConfigError(
-                f"input.folder_mode.root_level_images must be {ROOT_CONCEPT!r} (contracts/README.md Identity), got {root_level!r}"
+                f"input.folder_mode.root_level_images is removed ({ROOT_LEVEL_IMAGES_RETIRED})"
             )
         raw_sources = inp.get("sources")
         if not isinstance(raw_sources, list | tuple) or not raw_sources:
@@ -135,7 +133,6 @@ class FolderRules:
         return cls(
             folder_mode,
             CsvMatch(tuple(by), norm, trim),
-            root_level,
             tuple(sources),
         )
 
@@ -158,7 +155,6 @@ class FolderRules:
             "compare": [fm.compare.normalization, fm.compare.case_fold],
             "precedence": list(fm.precedence),
             "csv_match": [list(self.csv_match.by), self.csv_match.normalization, self.csv_match.trim],
-            "root_level_images": self.root_level_images,
         }
 
 
@@ -173,8 +169,8 @@ class InputView(Protocol):
 @dataclass(frozen=True, slots=True)
 class Concept:
     source_id: str
-    folder: str  # relative folder path ("" for the source root)
-    folder_name: str  # the leaf name; for the root, the root folder's name
+    folder: str  # relative folder path (never the source root: decision 307)
+    folder_name: str  # the leaf name
     keywords: tuple[str, ...]
     keywords_source: str  # text_file, csv or folder_name
     keyword_problems: tuple[str, ...]
@@ -279,19 +275,13 @@ class Discovery:
         }
 
 
-def root_folder_name(root: str, source_id: str) -> tuple[str, str | None]:
-    """The name of the source root folder (last path segment of a path or `s3://bucket/prefix` location), else the
-    source id with a note: a root folder without a name cannot name a concept."""
-    parts = [p for p in root.replace("\\", "/").rstrip("/").split("/") if p]
-    if root.startswith(("s3://",)) and len(parts) >= 2:
-        name = parts[-1]
-    elif parts and not (len(parts) == 1 and parts[0].endswith(":")):
-        name = parts[-1]
-    else:
-        name = ""
-    if not name or name.endswith(":"):
-        return source_id, f"root {root!r} has no folder name; the source id names the root concept"
-    return name, None
+def concept_folders(folder_counts: Collection[str]) -> list[str]:
+    """The concept folders of a folder-mode source in concept order (UTF-8 bytes of the path): every listed folder that
+    directly holds images except the source root, whose files are free-style (decision 307)."""
+    return sorted(
+        (f for f in folder_counts if f != ROOT_FOLDER),
+        key=lambda f: f.encode("utf-8", errors="surrogatepass"),
+    )
 
 
 def _norm(rules: CsvMatch, text: str) -> str:
@@ -452,7 +442,8 @@ def attach_references(
     """Group the reference shards' files by concept folder (the parent of their reference folder) in natural order.
     Per concept, the whole reference folder of the info tree wins over the dataset's (no merge; `match` maps the info
     folders; a differing pair is recorded in `findings.reference_collisions`). A dataset reference folder whose parent
-    holds no image directly is not a concept: warned and ignored, never dropped silently. Returns (references, notes)."""
+    is not a concept (it holds no image directly, or it is the source root, decision 307) is warned and ignored, never
+    dropped silently. Returns (references, notes)."""
     ref = rules.folder_mode.reference
     by_concept: dict[str, list[ReferenceFile]] = defaultdict(list)
     by_info: dict[str, list[ReferenceFile]] = defaultdict(list)
@@ -479,10 +470,13 @@ def attach_references(
         images = tuple(f for f in files if f.status == OK)
         unusable = tuple(f for f in files if f.status != OK)
         if folder not in known:
-            notes.append(
-                f"reference folder of {folder or '<root>'!r} ignored: that folder holds no image directly, so it is "
-                f"not a concept ({len(files)} files)"
+            # the root may hold images and still is never a concept (decision 307): say why it is not
+            why = (
+                "the source root is never a concept (decision 307)"
+                if folder == ROOT_FOLDER
+                else "that folder holds no image directly, so it is not a concept"
             )
+            notes.append(f"reference folder of {folder or '<root>'!r} ignored: {why} ({len(files)} files)")
             continue
         used = len(images) if ref.max_images is None else min(ref.max_images, len(images))
         out.append(ConceptReferences(folder, images, used, unusable, origin))
@@ -504,14 +498,23 @@ def discover(
     for a configured CSV that is missing or cannot be decoded."""
     fm = rules.folder_mode
     notes: list[str] = []
-    root_name, note = root_folder_name(source.root, source.id)
-    if note:
-        notes.append(note)
 
     def leaf_of(folder: str) -> str:
-        return root_name if folder == "" else folder.rpartition("/")[2]
+        return folder.rpartition("/")[2]
 
-    folders = sorted(folder_counts, key=lambda f: f.encode("utf-8", errors="surrogatepass"))
+    folders = concept_folders(folder_counts)
+    if ROOT_FOLDER in folder_counts:
+        notes.append(
+            f"{folder_counts[ROOT_FOLDER]} image file(s) directly in the source root are free-style (decision 307): the "
+            "root is never a concept"
+        )
+    if fm.text_enabled:
+        ignored = [name for name in fm.text_names if view.stat(name) is not None]
+        if ignored:
+            notes.append(
+                f"concept text file(s) in the source root ignored ({', '.join(ignored)}): the root is never a concept "
+                "(decision 307)"
+            )
     leaf_counts: dict[str, int] = defaultdict(int)
     for f in folders:
         leaf_counts[_norm(rules.csv_match, leaf_of(f))] += 1

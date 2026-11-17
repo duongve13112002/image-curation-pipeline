@@ -204,7 +204,7 @@ def _facts(
         route = ctx.routes.get(cluster["cluster_id"])
     facts = Facts(
         status=status,
-        source_mode=ctx.settings.source_mode(row["source_id"]),
+        source_mode=ctx.settings.occurrence_mode(row["source_id"], row["relative_path"]),
         zero_variance=zero,
         below_min_side=below,
         file_flags=tuple(row.get("flags") or ()),

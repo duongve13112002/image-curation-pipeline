@@ -88,11 +88,57 @@ def test_s5_rep_folder_mode_comes_first_and_free_style_last(root: Path) -> None:
     ]
     images = [
         S5Image("hi", width=900, height=900, files=(("free", "hi.jpg", "ok"),)),
-        S5Image("lo", width=100, height=100, files=(("main", "lo.jpg", "ok"),)),
+        S5Image("lo", width=100, height=100, files=(("main", "c/lo.jpg", "ok"),)),
     ]
     extra: dict[str, Any] = {"input.sources": sources}
-    assert pick(root, images, ["folder_mode_first", "resolution"], **extra) == "lo.jpg"
+    assert pick(root, images, ["folder_mode_first", "resolution"], **extra) == "c/lo.jpg"
     assert pick(root, images, ["resolution"], **extra) == "hi.jpg"
+
+
+def test_s5_rep_a_root_file_of_a_folder_source_ranks_as_free_style(root: Path) -> None:
+    """Decision 307: under `folder_mode_first` a file directly in a folder-mode root ranks with the free-style files,
+    so the election over (root file, free-style file, subfolder file) equals the one where the root file sits in a
+    free-style source."""
+    sources = [
+        {"id": "main", "root": str(root / "in"), "mode": "folder", "concept_csv": "auto", "info_root": None},
+        {
+            "id": "free",
+            "root": str(root / "in2"),
+            "mode": "free_style",
+            "concept_csv": None,
+            "info_root": None,
+        },
+    ]
+    extra: dict[str, Any] = {"input.sources": sources}
+    order = ["folder_mode_first", "resolution"]
+    root_file = [
+        S5Image("big", width=900, height=900, files=(("main", "big.jpg", "ok"),)),
+        S5Image("mid", width=500, height=500, files=(("free", "mid.jpg", "ok"),)),
+    ]
+    as_free = [
+        S5Image("big", width=900, height=900, files=(("free", "big.jpg", "ok"),)),
+        S5Image("mid", width=500, height=500, files=(("free", "mid.jpg", "ok"),)),
+    ]
+    assert pick(root, root_file, order, **extra) == pick(root, as_free, order, **extra) == "big.jpg"
+    sub = S5Image("small", width=100, height=100, files=(("main", "cats/small.jpg", "ok"),))
+    assert (
+        pick(root, [*root_file, sub], order, **extra) == "cats/small.jpg"
+    )  # a concept folder still comes first
+    assert pick(root, [*as_free, sub], order, **extra) == "cats/small.jpg"
+
+
+def test_s5_rep_the_decision_307_code_version_changes_both_stage_hashes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An S5 shard of the `flags.v3` code (root files ranked as folder mode) never resumes under `flags.v4`."""
+    from curation.flags import run as flags_run
+
+    s = s5_settings(root)
+    assert flags_run.CODE_VERSION == "flags.v4"
+    now = (flags_run.rep_hash(s), flags_run.flags_hash(s))
+    monkeypatch.setattr(flags_run, "CODE_VERSION", "flags.v3")
+    old = (flags_run.rep_hash(s), flags_run.flags_hash(s))
+    assert now[0] != old[0] and now[1] != old[1]
 
 
 def test_s5_rep_an_exact_duplicate_keeps_every_occurrence_and_one_representative(root: Path) -> None:

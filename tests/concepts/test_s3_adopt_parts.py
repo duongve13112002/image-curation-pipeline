@@ -60,8 +60,38 @@ def test_query_text_and_rules_are_config_only(tmp_path: Path) -> None:
     base = s3_settings(tmp_path)
     qt = dataclasses.replace(base.query_text, lowercase=not base.query_text.lowercase)
     assert changed(base, dataclasses.replace(base, query_text=qt)) == {CONFIG}
-    rules = dataclasses.replace(base.rules, root_level_images=base.rules.root_level_images + "_x")
+    rules = dataclasses.replace(base.rules, csv_match=dataclasses.replace(base.rules.csv_match, trim=False))
     assert changed(base, dataclasses.replace(base, rules=rules)) == {CONFIG}
+
+
+def test_a_concepts_v1_shard_is_refused_never_adopted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-ROOTFREE (decision 307, R-031): `concepts.v2` drops the root concept and the root files from S3. A shard of the
+    v1 code differs only in the `code` component, which is identity: listed for adoption, it is still recomputed."""
+    assert plan.CODE_VERSION == "concepts.v2"
+    base = s3_settings(tmp_path)
+    listed = dataclasses.replace(
+        base, gpu=dataclasses.replace(base.gpu, adopt_stale_config=("concept_scores",))
+    )
+    adoption = adoption_of(listed, VERSIONS)
+    assert adoption is not None
+    now = stage_hash(listed, STAGE_SCORES, VERSIONS)
+    monkeypatch.setattr(plan, "CODE_VERSION", "concepts.v1")
+    old = ShardState(
+        STAGE,
+        "x",
+        stage_hash(listed, STAGE_SCORES, VERSIONS),
+        "d",
+        "a" * 32,
+        "2026-01-01T00:00:00+00:00",
+        (),
+        hash_parts=tuple(sorted(_parts(listed).items())),
+    )
+    monkeypatch.undo()
+    assert old.stage_hash != now
+    result = classify(old, now, "d", adoption)
+    assert result.kind == "identity_changed" and "stage code version changed" in result.detail
 
 
 @pytest.mark.parametrize("which", ["main", "text"])

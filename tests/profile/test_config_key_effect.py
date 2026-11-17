@@ -200,7 +200,6 @@ def test_stage_inputs_are_independent_of_unrelated_keys(variant: Config) -> None
         ("input.folder_mode.concept_csv.folder_column", True),
         ("input.folder_mode.precedence[0]", True),
         ("input.folder_mode.csv_match.trim", False),  # the builder never matches folder names to CSV rows
-        ("input.folder_mode.root_level_images", False),
     ],
 )
 def test_the_ground_truth_stage_reads_the_folder_mode_keys_the_builder_uses(

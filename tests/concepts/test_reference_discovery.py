@@ -88,8 +88,9 @@ def test_b1_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(project)
     settings = _settings()
     found, images = _discover(project, settings)
-    assert [c.folder for c in found.concepts] == ["", "A"]
-    a = found.concepts[1]
+    # the root holds top.png and still is no concept (decision 307)
+    assert [c.folder for c in found.concepts] == ["A"]
+    a = found.concepts[0]
     assert (a.keywords, a.keywords_source, a.description) == (("Alpha", "First"), "text_file", "From infor.")
     assert not any("reference" in r["relative_path"] for r in images)
     by_folder = {r.folder: r for r in found.references}
@@ -98,8 +99,11 @@ def test_b1_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "A/reference/img2.png",
         "A/reference/img10.png",
     ]
-    assert [f.relative_path for f in by_folder[""].images] == ["reference/x.png"]
-    assert by_folder["A"].used == 3 and found.reference_notes == ()
+    # the root's reference folder belongs to no concept: warned with the decision-307 reason, never dropped silently
+    assert "" not in by_folder and by_folder["A"].used == 3
+    assert found.reference_notes == (
+        "reference folder of '<root>' ignored: the source root is never a concept (decision 307) (1 files)",
+    )
     before = _concepts_digest(settings, found)
     # rename infor.txt -> info.txt with the same content: same parsed result, same digest (decision 274)
     (project / "in/A/info.txt").unlink()
@@ -114,7 +118,7 @@ def test_b1_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # a description-only edit changes it too (F3: the description is read from the file and is part of the digest)
     (project / "in/A/info.txt").write_bytes(b"Alpha | First\nAnother description.")
     described, _ = _discover(project, settings)
-    assert described.concepts[1].keywords == a.keywords
+    assert described.concepts[0].keywords == a.keywords
     assert _concepts_digest(settings, described) != before
 
 
@@ -127,9 +131,11 @@ def test_max_k(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     by_folder = {r.folder: r for r in found.references}
     assert by_folder["A"].used == 2 and len(by_folder["A"].images) == 3
     assert "B" not in by_folder  # B holds no image directly: not a concept
-    assert len(found.reference_notes) == 1 and "'B'" in found.reference_notes[0]
+    # two orphans: the source root (decision 307) and B
+    assert len(found.reference_notes) == 2 and "'<root>'" in found.reference_notes[0]
+    assert "'B'" in found.reference_notes[1]
     report = found.reference_report()
-    assert report["references"][1]["images"][:2] == ["A/reference/img1.png", "A/reference/img2.png"]
+    assert report["references"][0]["images"][:2] == ["A/reference/img1.png", "A/reference/img2.png"]
 
 
 def test_unusable_refs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -148,7 +154,7 @@ def test_unusable_refs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     assert a.used == 3  # the broken file would have been the first of the natural order
     assert sorted(f.relative_path for f in a.unusable) == ["A/reference/img0.png", "A/reference/note.md"]
-    section = found.reference_report()["references"][1]
+    section = found.reference_report()["references"][0]  # A: the root is no concept (decision 307)
     assert section["n_unusable"] == 2 and {u["status"] for u in section["unusable"]} >= {"non_image"}
 
 
@@ -175,7 +181,7 @@ def test_every_reference_count_and_note_reaches_the_s3_outcome() -> None:
     refs = (
         _ref("A/reference/1.png"),
         _ref("A/reference/2.png"),
-        _ref("reference/r.png"),  # root references: the root holds an image, so "" is a concept
+        _ref("reference/r.png"),  # the root holds an image yet is never a concept (decision 307)
         _ref("B/reference/o.png"),  # B holds no image directly: an orphan reference folder
         ReferenceFile("A/reference/z.txt", "A/reference", "non_image", None),
         *(ReferenceFile(f"A/reference/bad{i}.png", "A/reference", "corrupt", None) for i in range(1, 5)),
@@ -184,7 +190,9 @@ def test_every_reference_count_and_note_reaches_the_s3_outcome() -> None:
     rep = SourceReport("main", notes=list(found.reference_notes), references=found.reference_report())
     lines = oc.from_concepts(ConceptsReport(sources={"main": rep})).lines
     assert any("reference folder of 'B' ignored" in line for line in lines)  # orphan
-    assert "main: reference images: 2 concept(s), 2 used of 3 usable" in lines  # root + A, k = 1 each
+    root_note = "reference folder of '<root>' ignored: the source root is never a concept"
+    assert any(root_note in line for line in lines)
+    assert "main: reference images: 1 concept(s), 1 used of 2 usable" in lines  # A only, k = 1
     (warn,) = [line for line in lines if "cannot be used" in line]
     assert "5 reference file(s)" in warn and "corrupt 4, non_image 1" in warn
     assert warn.count("bad") == 3  # three example paths, not all five files

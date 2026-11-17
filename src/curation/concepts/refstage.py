@@ -16,7 +16,7 @@ from curation.storage import ShardState, Storage
 
 from .compute import TaskResult, _own_columns, commit_shard, fill_slab, own_ordinals
 from .errors import ConceptsStale
-from .inputs import ShardRef, committed, read_embeddings, read_listed_table
+from .inputs import ShardRef, committed, read_listed_table, read_population
 from .kernels import Backend, exact_median_mad, z_scores
 from .plan import RefStatsBlock, SourceContext, digest_of, ref_stats_shard_id
 from .refscores import (
@@ -253,7 +253,7 @@ def score_reference_shard(
         result.skipped = True
         return result
     dim = int(settings.main.output_dim or 0)
-    cids, x = read_embeddings(store, ref, dim)
+    cids, x = read_population(store, ref, dim)
     own = own_ordinals(store, ref, inputs.concepts.folder_to_ordinal, cids)
     topk = text_topk(store, ctx, ref, score_digest, adopt)
     missing = [c for c in cids if c not in topk]

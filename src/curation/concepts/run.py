@@ -44,16 +44,16 @@ from curation.ground_truth.config import FolderModeSettings
 from curation.storage import ShardState, StageAdoption, Storage, adopt_preflight
 
 from .adopt import adoption_of
-from .compute import commit_shard
+from .compute import NO_TEXT_ENCODER, commit_empty_scores, commit_shard, run_text_task
 from .discover import Discovery, ReferenceFile, SourceInput, discover
 from .errors import ConceptsConfigError, ConceptsError, ConceptsInputError, ConceptsMemoryError, ConceptsStale
 from .health import folder_counts_of, health_table
 from .inputs import (
     ShardRef,
     committed,
-    embedded_rows,
     folder_counts,
     plan_s2,
+    population_rows,
     read_embeddings,
     read_listed_table,
     s2_digest,
@@ -201,9 +201,10 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
         view, source, settings.rules, counts, reference_files(store, settings, source), info_view
     )
     queries = tuple(build_queries(discovery.concepts, settings.queries, settings.query_text))
-    n_images = sum(store.map_reads(lambda r: embedded_rows(store, r), list(refs)))
-    if n_images == 0:
-        raise ConceptsInputError(f"source {source.id!r}: S2 holds no embedding")
+    # S3's image population: the embedded contents of the concept folders (decision 307: root files are free-style)
+    n_images = sum(store.map_reads(lambda r: population_rows(store, r), list(refs)))
+    if n_images == 0 and discovery.concepts:
+        raise ConceptsInputError(f"source {source.id!r}: S2 holds no embedding of a concept folder's image")
     hashes = Hashes(
         *(
             stage_hash(settings, s)
@@ -322,7 +323,9 @@ def block_width(settings: ConceptsSettings, n_images: int) -> int:
     all images is `4 x n_images` bytes; a column that does not fit is refused, never approximated (R-037). The width
     depends only on the profile and the image count, so a reader finds the same blocks as the run."""
     budget = settings.host_memory_gb * 1024**3
-    per_column = 4 * n_images
+    # a source without a concept (decision 307: all its images in the root) has no column; one image keeps the width
+    # defined, and no statistics block is planned for zero concepts
+    per_column = 4 * max(n_images, 1)
     fit = int(budget // per_column)
     if fit < 1:
         raise ConceptsMemoryError(
@@ -694,7 +697,12 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
     if store.resume_check(STAGE_TEXT, t_shard, h.text, t_digest).done:
         rep.done_before.append(STAGE_TEXT)
     else:
-        _execute(ex, [TextTask(t_shard, t_digest, h.text, prep.queries)], needs_models=True)
+        if prep.queries:
+            _execute(ex, [TextTask(t_shard, t_digest, h.text, prep.queries)], needs_models=True)
+        else:  # decision 307: no concept, so no text to encode and no model to load; an empty shard, committed here
+            run_text_task(
+                store, settings, t_shard, t_digest, h.text, (), NO_TEXT_ENCODER, settings.run.compute
+            )
         rep.ran.append(STAGE_TEXT)
     text_attempt = attempt(store, STAGE_TEXT, t_shard, h.text, t_digest)
     # 3. concepts (parent)
@@ -748,7 +756,13 @@ def _run_source(ex: Execution, prep: Prepared) -> None:
     todo = _pending(store, STAGE_SCORES, items, h.scores, adopt)
     if adopt is not None:
         rep.adopted[STAGE_SCORES] = {**summary.as_dict(), "ran_new": len(todo)}
-    if todo:
+    if todo and not prep.discovery.concepts:
+        # decision 307: a source whose images all sit in its root has no concept and no S3 image, so every shard is
+        # committed empty here (no worker, no model): its files are free-style, as a free-style source's
+        for i in todo:
+            commit_empty_scores(store, settings, h.scores, prep.refs[i].job.shard_id, digests[i])
+        rep.ran.append(STAGE_SCORES)
+    elif todo:
         _execute(ex, [ScoreTask(ctx, prep.refs[i], digests[i]) for i in todo], needs_models=False)
         rep.ran.append(STAGE_SCORES)
     else:

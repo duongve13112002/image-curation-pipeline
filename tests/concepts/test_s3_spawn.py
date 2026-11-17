@@ -63,7 +63,8 @@ def test_spawned_workers_end_cleanly_and_write_what_thread_workers_write(root: P
     assert launcher.handles and all(not h.is_alive() and h.exitcode == 0 for h in launcher.handles)
     assert report.executions and all(not e.devices for e in report.executions)  # CPU: no GPU is named
     stats, scores = _snapshot(p)
-    assert stats and len(scores) == 29
+    # the two root images are free-style, outside the population (decision 307)
+    assert stats and len(scores) == 27
     # a second project, run with thread workers (the double of the launcher), must hold the same numbers
     (root.parent / "q").mkdir()
     other = build_project(root.parent / "q")

@@ -20,6 +20,7 @@ from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.hooks import concept_reference_rows
+from curation.source_mode import ROOT_FOLDER
 
 from .dedup import DupData, DupGroup, DupPair
 from .errors import FitInputError
@@ -118,6 +119,8 @@ def folder_items(
         if f is None or f.get("content_id") is None or f["status"] != STATUS_OK:
             continue  # side files, orphans and hard technical reasons say nothing about a folder's images
         folder = f["folder"]
+        if folder == ROOT_FOLDER:
+            continue  # decision 307: the root's files are free-style; the root is no folder S3 scores
         group = row.get("split_group")
         if not group:
             raise FitInputError(

@@ -21,6 +21,7 @@ from curation.gpu_pass.errors import GpuPassInputError
 from curation.gpu_pass.plan import STAGE as GPU_STAGE
 from curation.gpu_pass.plan import ShardJob, plan_jobs
 from curation.gpu_pass.stagehash import stage_hash_of
+from curation.source_mode import ROOT_FOLDER
 from curation.storage import ShardState, StageAdoption, Storage, StorageError, is_current
 
 from .errors import ConceptsInputError, ConceptsStale
@@ -29,6 +30,9 @@ from .tables import vectors_of
 
 NON_IMAGE = (
     "non_image"  # protocol-bound: `files.status` of a file no decoder identified (contracts/README.md)
+)
+OK_STATUS = (
+    "ok"  # protocol-bound: `files.status` of a file that decoded as a still image (contracts/README.md)
 )
 
 
@@ -135,17 +139,47 @@ def read_embeddings(store: Storage, ref: ShardRef, dim: int) -> tuple[list[str],
     return cids, vectors_of(table["vector"], dim)
 
 
-def embedded_rows(store: Storage, ref: ShardRef) -> int:
+def concept_contents(store: Storage, ref: ShardRef) -> set[str]:
+    """The contents of the decode shard behind `ref` with an `ok` occurrence in a concept folder: every folder that
+    holds images except the source root, whose files are free-style (decision 307) and never enter S3."""
+    table = read_files_rows(store, ref)
+    return {
+        cid
+        for cid, folder, status in zip(
+            table["content_id"].to_pylist(),
+            table["folder"].to_pylist(),
+            table["status"].to_pylist(),
+            strict=True,
+        )
+        if cid is not None and status == OK_STATUS and folder != ROOT_FOLDER
+    }
+
+
+def read_population(store: Storage, ref: ShardRef, dim: int) -> tuple[list[str], np.ndarray]:
+    """`read_embeddings` restricted to S3's image population (`concept_contents`), in S2 row order: what the statistics,
+    the scores and the reference scores run over. A root-only content has no S3 row, exactly like a free-style one."""
+    cids, x = read_embeddings(store, ref, dim)
+    wanted = concept_contents(store, ref)
+    keep = [i for i, c in enumerate(cids) if c in wanted]
+    if len(keep) == len(cids):
+        return cids, x
+    return [cids[i] for i in keep], x[np.asarray(keep, dtype=np.int64)].reshape(len(keep), x.shape[1])
+
+
+def population_rows(store: Storage, ref: ShardRef) -> int:
+    """The number of S2 rows of `ref` in S3's image population (`read_population`)."""
     state = store.read_state(GPU_STAGE, ref.job.shard_id)
     if state is None or state.attempt_id != ref.gpu_attempt_id:
         raise ConceptsStale(f"S2 shard {ref.job.shard_id} changed while S3 ran")
-    with store.open_parquet(state, file_key(state, "embedding.parquet")) as pf:
-        return int(pf.metadata.num_rows)
+    table = read_listed_table(store, state, "embedding.parquet", ["content_id"])
+    wanted = concept_contents(store, ref)
+    return sum(1 for c in table["content_id"].to_pylist() if c in wanted)
 
 
 def folder_counts(store: Storage, refs: Sequence[ShardRef]) -> dict[str, int]:
     """Files per folder that are images (every status except `non_image`: an image that did not decode still sits in
-    its folder), over the current decode shards of the source."""
+    its folder), over the current decode shards of the source. The root (`""`) is listed too: discovery reports its
+    count and never makes it a concept (decision 307)."""
     counts: dict[str, int] = defaultdict(int)
     for table in store.map_reads(lambda r: read_files_rows(store, r), list(refs)):
         folders = table["folder"].to_pylist()
