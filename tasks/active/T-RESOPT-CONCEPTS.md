@@ -331,3 +331,8 @@ No key was added or changed.
 - **Noticed, not done:**
   - P3: `storage/layer.py:362-384` `prefetch` holds up to depth + 2 results; its docstring bounds only loads in flight.
   - P3, plausible, source read only: `vlm/stage.py:933-960` `_Feeder`. The previous `data` survives the next `_top_up` (+1 request).
+
+## Follow-up: mypy test typing
+
+T-MYPYS3 plan: (1) type `TOP1` as `dict[str, Any]` so `**TOP1` matches `**overrides: Any` (`c_helpers.py:328`); (2) `cast(Storage, NS(...))` for the labelled store double (`schedule.py:87`); (3) drop the unused `type: ignore`.
+Result: `mypy` and `mypy --platform linux` on the whole repository: `Success: no issues found in 572 source files`; `ruff check`: `All checks passed!`; `ruff format --check`: `1 file already formatted`. No errors elsewhere in `tests`. `not_run`: configs sweep, config-key-effect, digest-pin suites, tests outside `tests/concepts`.

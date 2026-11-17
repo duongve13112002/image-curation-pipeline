@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace as NS
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -25,6 +25,7 @@ from curation.concepts.run import ConceptsReport, run_concepts
 from curation.concepts.schedule import Snapshot
 from curation.concepts.tables import STAGE_HEALTH, STAGE_REF_SCORES
 from curation.gpu_pass.launch import WorkerHandle
+from curation.storage import Storage
 from gp_doubles import FaultPlan
 from gp_helpers import FixedProbe
 
@@ -40,7 +41,7 @@ S3 = (
     "reference_stats",
     "reference_scores",
 )
-TOP1 = {"concepts.top_k": 1}
+TOP1: dict[str, Any] = {"concepts.top_k": 1}
 RED, GREEN, BLUE, GREY = (220, 40, 40), (40, 200, 60), (40, 60, 220), (128, 128, 128)
 
 
@@ -343,12 +344,12 @@ def test_cancel_stops_workers_before_the_parent_settles(
     gpu = NS(cache_dir=".cache", retry_limit=0, vram_check=NS(after_must_match_baseline=False))
     launcher = _HoldingLauncher()
     ex = sched_mod.Execution(
-        NS(project_root=tmp_path, settings=None),
+        cast(Storage, NS(project_root=tmp_path, settings=None)),  # labelled double standing in for the store
         NS(run=run, gpu=gpu),  # type: ignore[arg-type]
         "rc1",
         None,  # type: ignore[arg-type]
         "numpy",
-        launcher,  # type: ignore[arg-type]
+        launcher,
         None,
         time.sleep,
         time.monotonic,
