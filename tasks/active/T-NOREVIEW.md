@@ -231,6 +231,21 @@ Verdict: PASS (no P0-P2; F1-F4 are P3).
 - **What the next agent must do:** re-review the delta only (`policy.py` fallthrough, the `review/export.py` monitor block, the `monitor.py` docstring, the two test files, S8/S9/contracts/implementation-notes wording); the PM commits; F4 and the batch-numbering crash-point dependence go to the backlog.
 - **What must not be repeated:** the class sets and lint on these bytes; the mutants (`.tmp/tnorev/fix1_checks.py`).
 
+## Review 2 (delta)
+
+**Step 0 (read-only role):** unknowns: whether F1 leaves `absent` untouched; whether resume equals one uninterrupted export for other caps, batch sizes and several crashes. Plan: read `git diff f214e70 5fc8379`, check the builder's F1 sweep against `_route_rules`/`_concept`, probe F2 with my own harness, 2 mutants, docs against `decision/run.py` and `export/report.py`. Finish line: brief checks 1-4 answered with evidence.
+
+**Checks run** (`test_slot.py -n 1`, base temp `.tmp/rr2/bt`): `tests/decision/test_s8_keep_flagged.py` + `tests/review/test_rvw_monitor.py`: 33 passed together with my probe (first run; the probe's batch size 3 exceeded the contact-sheet grid, fixed to 2 and rerun alone: 3 passed). Probe `.tmp/rr2/probe_rr2.py` (14 bulk files, (cap, seed, batch_size) = (4,3,2), (7,1,2), (5,11,1); the export killed in `_put_table` after 1, 2 | 1,1 | 1,2 | 2,1,1 | 0,3 writes, then finished): each run's monitoring set equals the uninterrupted set, no (occurrence, content) item appears in two batches, size <= cap; a rerun at the cap sends 0; a lowered cap (cap-2, earlier items above it) sends 0 and the sample is unchanged.
+**Mutants** (scratch `src` copies, `-o pythonpath=<copy>`): M1 `keep_own = own` for every state: killed (2 failed: the F1 test and the sweep test). M2 the earlier monitoring items not re-added to the pool: killed (`[5-9]`, `[6-4]` failed; `[3-0]` passes, as the builder noted; `test_review_mode_sends_the_queue_as_before...` also failed in the copy, which I did not diagnose: a copy artifact or a coupling, not a verdict on the delta). My first run of M1 lacked the pytest `pythonpath` option, so it ran the real `src` and "survived": my harness error, rerun fixed. Disk written: about 0.01 GB; `bt` and the scratch copies deleted (`mut.py` and `probe_rr2.py` kept).
+
+**Findings**
+- F1: no defect. `keep_own = own if state in (UNCERTAIN, PARTIAL)`: the fallthrough is reached with own `ABSENT`, `PARTIAL` with no verified keyword, `UNCERTAIN` or no own concept; `absent` and `own is None` still give no folder tags. The other branches match the builder's sweep (re-read `_concept`/`_route_rules`). P3 (not a defect of this task): the `state in (ABSENT, PARTIAL)` strong-retag branch above it drops the partial own tags in both modes (a retag replaces a partial concept: old behaviour).
+- F2: no defect. After a crash the pool equals the whole pool (only chosen items were written), so the same candidates and keys give the same `choose()`; `fresh[:cap - len(earlier)]` keeps the cap (0 when earlier >= cap).
+- F3: no defect. `decision/run.py:420` and `export/report.py:136` use (review + kept `uncertain`) / all occurrences; S8, S9, contracts and the example profile say the same. P3 (pre-existing, out of scope): `docs/implementation-notes.md:582` and `fit/dedup.py` use `review_budget_fraction` as a clean false-flag share for a fit rule.
+- Builder's note (batch numbering and the cross-family check depend on the crash point): not a defect of this task (P3, backlog). It predates T-NOREVIEW for `pending` items, and no sample item is lost or duplicated by it; R-031's equal-sample guarantee needs only the set of monitoring items.
+
+**Verdict: PASS** (no P0-P2).
+
 ## AUTO PROGRESS [tnorev] 2026-11-17T15:32:21+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (.):
