@@ -37,3 +37,5 @@ S38 | Never idle at a red or exhausted Claude 5-hour limit: arm a wake just afte
 S39 | Public research datasets are pipeline test data only: never hold one back over licence, privacy or source; record those as facts | decision 228 | remembered only
 S40 | Stop and retire every finished agent at once (`retire --purge-transcript`); keep a worker only while its task still needs it (RAM, page file) | decision 248 | remembered only
 S41 | Spare the SSD: read data, models and worktrees in place; scratch copies hold only the files a change needs; no repeated full rewrites or re-reads; bounded tests; report the GB a heavy run wrote | decision 250 | remembered only
+S42 | Shared machine: at most 5 busy workers and 2 concurrent test runs; one heavy model on the GPU | decision 297 | `test_slot.py` (limit file `.tmp/pm-state/test-slots/max` = 2)
+S43 | Use the server to capacity: concurrent requests up to the profile's parallelism, no stage-wide barrier, decode once and reuse, back off only on real overload signals, never trade accuracy for speed; prove equality with the serial path by a differential test | decision 296 | remembered only
