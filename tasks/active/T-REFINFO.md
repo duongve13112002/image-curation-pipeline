@@ -1036,3 +1036,49 @@ Written by the worker's PreCompact hook (mechanical); the sections above stay au
   - `... 25 more lines`
 - last changed files: `src/curation/fit/cal_settings.py`; `tasks/active/T-REFINFO.md`; `tests/fit/test_labelfix_verdicts.py`; `tests/fit/test_fit_keyword_labels.py`; `tests/fit/test_fit_round1.py`; `tests/fit/test_fit_refann.py`; `tests/fit/cal_helpers.py`; `src/curation/fit/cal_inputs.py`; `.tmp/b5/fails.py`; `tests/profile/test_config_key_effect.py`
 - last assistant text: The wide run hit the 2-hour background limit (the maximum), so I won't restart it. I'm also well past the ~100-call step budget, so I'll record what it covered and stop.
+
+## B5 review (Opus)
+
+### Step 0 (read-only reviewer)
+
+Scope `git diff 4cbaef2 HEAD` (`658449f`); unknowns: whether the off path is byte-identical with references present (the builder's pin has none), whether a reference-only candidate can retag without strong evidence, the fit's reference read cost. Plan: pre-mortem, read the diff by area, 2 probes, 3 mutants, the new and changed small test files once, fixture grep; finish line: the 8 brief checks answered, findings indexed, verdict. No questions.
+
+### Pre-mortem (how B5 could fail)
+
+- S6 moves with `reference_ann: false`: a digest part or a feature column added unconditionally; a source that HAS `reference_scores` changes the bytes although nothing reads them.
+- Null as 0: `has_references` derived from a z, or a null z replaced by 0 before the fill.
+- Leak: a reference's copy, transform or defect file keeps a row; the fit learns a reference scored against itself.
+- Router and fit rows differ: two loops, or a different first-row-per-content rule for reference rows across shards.
+- S2/S3 rerun on an S6-only key: a ReadRule wider than S6 + FIT.
+
+### Checks
+
+1. Off: probe `.tmp/r7/test_r7_probes.py::test_p1` (my own): `pin_inputs` with `reference_scores` rows present for c1, c2, c9 (ANN hits on concepts outside the top-K), old features, toggle off: `pin_case == MAIN_PIN` (features, routing, stage hash, states). PASS. Code: digest part and stage-hash key only under `reads_references` / `reference_ann`; `ref_row` None gives `NO_REFERENCES`.
+2. On: ANN-only concepts appended after the text top-K in ascending ordinal, never one already own or top-K (`concept_pairs` `taken`); probe `test_p2` (own and top-K concepts with the ANN bit stay single, with text features; ANN-only `{2, 6}`). PASS. Retag: `VIA_REFERENCE` is not in `RETAG_VIA`, so an ANN-only candidate retags only through `_strong`'s fitted `candidate_strong_p_min` (unfitted: never), as a text top-K candidate does; `reference_ann+member_folder` retags because the member folder (R-005, pHash and SSCD) is the strong evidence, the same as `member_folder` alone. No path weakens decisions 254-257.
+3. One code path: `concept_pairs` used by `_own_features` and `router_pairs`; null z -> NaN -> head fill, `has_references` from `ref_centroid` non-null (never from a z); `check_reference_features` in S6, fit and the profile; fit leak guard on `concept_references` content ids (selected or not). PASS.
+4. Same class as the `CalSettings` defect: `router.calibrator.features`, `keyword_features`, `artifact` and `concepts.top_k` are still read for a VLM-only fit (pre-existing, before B5; F4). No B5 router key is read by another mode: `router.candidates` only in `RouterSettings` (S6, and `cli/compose.py`, which already builds the whole `RouterSettings`) and the router fit.
+5. Scenarios: child stream `"reference"` per folder from the plan seed, applied after every row stream, ban by SHA-256 over own bytes, row source and defect sources; eligibility only untouched `gold_exact` images of a nested folder. Short folder (eligible <= `reference_images`): reported, rows kept. Judgement: correct under R-001 (no gold row is dropped to satisfy a parameter) and R-007 (gold stays whole; a mix of folders with and without references is a valid case); only an all-short scenario is silent (F3).
+6. G2: `nearest_others` blocks by `score_block`, output per row, `test_kern` blocks 1-8 equal, `test_blocks` [3, 3, 1]. G3 doc accurate (exact only for Flat and full probe). G4: `test_digest` compares two inputs attempts, so a digest without it fails. PASS.
+7. Configuration: rows of the builder's audit checked against the code (validation, example `false`, override and refusal tests exist); `reference_ann` enters `CalSettings.view()` and the S6 stage hash only when true, so old fit and S6 hashes are unchanged; ReadRule `router.candidates.**` -> S6, FIT. Fixture grep of `tests/stages`, `tests/profile`, `tests/cli`: no inline `router` block; they load the examples (which hold `candidates: {reference_ann: false}`; the dev example merges by key), so no fixture lacks the new required key.
+8. `tests/stages/test_index_and_resume.py` imports only `curation.decode`, `curation.storage` and `stage_helpers`; B5 changed none of them (nor `stage_helpers`). Unrelated to B5 by the import graph; the cause under load stays unidentified (assumption: timing or load in the 2-hour wide run).
+
+Mutants (`.tmp/r7/mutants.py`, scratch copy of `src` 4.1 MB per mutant, deleted after each, import origin asserted): R1 defect files of a reference survive the ban: KILLED (`test_gt_refimg`); R2 non-`gold_exact` rows eligible as references: KILLED; R3 own concept not excluded from the ANN-only candidates: SURVIVED (`test_s6_refann` 17 passed) -> F1.
+
+### Findings index
+
+| ID | Sev | File:line | Observed | Expected | Minimal fix |
+|---|---|---|---|---|---|
+| F1 | P3 | `tests/router/test_s6_refann.py:279` (code `src/curation/router/run.py:473`) | Mutant R3 (drop `{own}` from `taken`) survives: the own concept, which S3 marks with the ANN bit whenever the image's references match its own folder (common), would become a candidate of its own image via `reference_ann` when it is outside the text top-K. The code is correct; `test_merge` asserts `own not in got`, but its 60 derandomized `ci` examples never draw own outside the top-K with the ANN bit. | A test that fails on R3 | `@example(topk=[1], found={0: FOUND_ANN}, own=0, top_k=1, on=True)` on `test_merge`, or one unit case |
+| F2 | P3 | `src/curation/fit/cal_inputs.py:105, 367-368` | `s3_references` reads every `reference_scores` shard of a source with references into Python dicts even when the head does not read them (`reads` false: toggle off, old features), and concatenates with `rows = (rows or []) + ...` per shard (quadratic copying over shards); a missing or stale reference shard also fails a fit that does not use it. | Read rows only when `reads`; the leak guard needs only `reference_contents` | pass `reads` into `s3_references`; `rows.extend(...)` |
+| F3 | P3 | `src/curation/ground_truth/scenarios.py:598-604` | A scenario with `reference_images` set where every folder is short builds with zero references; only `report.references.images == 0` says so. E1 would measure a reference scenario that has none. | A warning (or refusal) when the parameter is set and no folder got references | warn in the build report when `images == 0` |
+| F4 | P3 | `src/curation/fit/cal_settings.py:129-130, 168-176` | Pre-existing (not B5): a VLM-only fit still reads `router.calibrator.features`, `keyword_features`, `artifact` and `concepts.top_k` into its view, so a router-only change moves the VLM fit's stage hash. | Read only for the router fit, as B5 now does for `router.candidates` | Noticed, not done (out of scope) |
+| F5 | P3 | `src/curation/router/calibrator.py:112-161` | Same class as the pre-existing `top_k` gap: the calibrator artifact does not record `reference_ann`, so S6 with the toggle on accepts a head (and `candidate_strong_p_min`) fitted on the top-K population only. | The artifact names the candidate set it was fitted on; S6 refuses a mismatch | Record `reference_ann` (and `top_k`) in the fit artifact, check in `parse_calibrator`; for E1 |
+
+No P0-P2 finding.
+
+### Handoff (B5 review)
+
+- Tests (test_slot, `-n 1`, basetemp `.tmp/r7/bt`): probes 2 passed; `tests/concepts/test_refnear.py tests/router/test_s6_refann.py tests/fit/test_fit_refann.py tests/ground_truth/test_gt_refimg.py`: 39 passed in 52.69 s. A first run that also held `tests/profile/test_validation.py` was stopped by the 20-minute background limit with no output read (the four files above take 53 s, so `test_validation.py` took the rest; slow or hung, not identified).
+- `not_run`: `tests/profile/test_validation.py` (above; neither the builder's nor this run finished it on the final bytes: the PM's post-merge suite must cover it), `tests/profile/test_config_key_effect.py` (623 s, run by the builder on the final bytes), the rest of `tests/fit` (1053 passed by the builder on the final bytes), `tests/stages`, `tests/profile` and `tests/cli` whole (PM runs them after the merge, decision 288).
+- Scratch: 0.0018 GB written under `.tmp/r7/` (plus 4.1 MB per mutant copy, deleted); `bt/` and `t/` deleted (no links found); kept `.tmp/r7/{test_r7_probes.py, mutants.py, mutants.log, run2.log}` as cited evidence. Nothing committed; no process left running.
+- **Verdict: PASS** (only P3 findings).
