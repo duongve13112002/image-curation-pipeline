@@ -227,6 +227,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),
     # router
     ReadRule("router.calibrator.**", ("S6", "FIT")),
+    # T-REFINFO B5: the candidate set of S6 and the fit rows; never S2 or S3 (S3 writes every ANN hit regardless)
+    ReadRule("router.candidates.**", ("S6", "FIT")),
     ReadRule("router.present_auto_accept", ("S6",)),
     ReadRule("router.keyword_auto_accept", ("S6", "S7", "S8")),
     ReadRule(

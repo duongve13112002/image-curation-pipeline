@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "router_calibrator.v0",
   "title": "Fitted calibrator of the S6 router (p_present of a concept and of one keyword)",
-  "$comment": "Written by the fit mode (T-022b), read by S6 (src/curation/router/calibrator.py). JSON with plain arrays, no pickle. `sha256` is `sha256:` plus the hex digest of the canonical body (every member except `sha256`, keys sorted, separators ',' and ':', UTF-8, no NaN). S6 refuses the file on any mismatch: schema, members, hash, kind against router.calibrator.kind, the embedding model against the one S3 scored with, a head's feature list against the profile's (same names, same order), a missing or extra fill, a malformed tree. A feature that can be null in the S3 tables (z, margin, proto_cos) carries its fitted fill value; nothing is imputed at run time. A tree node is a leaf when left is -1 (then right is -1 and value is the leaf's log-odds step); an internal node sends a row left when x[feature] <= threshold, and both children have a larger index than the node.",
+  "$comment": "Written by the fit mode (T-022b), read by S6 (src/curation/router/calibrator.py). JSON with plain arrays, no pickle. `sha256` is `sha256:` plus the hex digest of the canonical body (every member except `sha256`, keys sorted, separators ',' and ':', UTF-8, no NaN). S6 refuses the file on any mismatch: schema, members, hash, kind against router.calibrator.kind, the embedding model against the one S3 scored with, a head's feature list against the profile's (same names, same order), a missing or extra fill, a malformed tree. A feature that can be null in the S3 tables (z, margin, proto_cos, ref_centroid_z, ref_max_z, ref_topm_z) carries its fitted fill value (the fit's dev median); nothing is imputed at run time. A tree node is a leaf when left is -1 (then right is -1 and value is the leaf's log-odds step); an internal node sends a row left when x[feature] <= threshold, and both children have a larger index than the node.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "kind", "identity", "heads", "sha256"],
@@ -32,14 +32,14 @@
   },
   "$defs": {
     "head": {
-      "$comment": "`features` must equal router.calibrator.features (concept head) or router.calibrator.keyword_features (keyword head). `fill` holds exactly the head's features that can be null (z, margin, proto_cos). The member set depends on the file's kind: a logistic file's heads hold coef and intercept, a gbm file's heads hold init, learning_rate and trees.",
+      "$comment": "`features` must equal router.calibrator.features (concept head) or router.calibrator.keyword_features (keyword head). `fill` holds exactly the head's features that can be null (z, margin, proto_cos, and the T-REFINFO B5 reference features ref_centroid_z, ref_max_z, ref_topm_z: null when the pair has no reference evidence or no scale; `has_references` is the 0/1 indicator of that evidence and is never null). The member set depends on the file's kind: a logistic file's heads hold coef and intercept, a gbm file's heads hold init, learning_rate and trees.",
       "type": "object",
       "required": ["features", "fill"],
       "properties": {
-        "features": {"type": "array", "items": {"enum": ["z", "margin", "proto_cos", "rank_fraction", "is_own"]}},
+        "features": {"type": "array", "items": {"enum": ["z", "margin", "proto_cos", "rank_fraction", "is_own", "ref_centroid_z", "ref_max_z", "ref_topm_z", "has_references"]}},
         "fill": {
           "type": "object",
-          "propertyNames": {"enum": ["z", "margin", "proto_cos"]},
+          "propertyNames": {"enum": ["z", "margin", "proto_cos", "ref_centroid_z", "ref_max_z", "ref_topm_z"]},
           "additionalProperties": {"type": "number"}
         },
         "coef": {"type": "array", "items": {"type": "number"}},

@@ -1313,6 +1313,7 @@
       "additionalProperties": false,
       "required": [
         "calibrator",
+        "candidates",
         "present_auto_accept",
         "keyword_auto_accept",
         "present_p_min",
@@ -1333,18 +1334,48 @@
             "kind": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["fit_from_gt"]}]},
             "features": {
               "type": "array",
-              "items": {"enum": ["rank_fraction", "z", "margin", "proto_cos", "is_own"]},
+              "items": {
+                "enum": [
+                  "rank_fraction",
+                  "z",
+                  "margin",
+                  "proto_cos",
+                  "is_own",
+                  "ref_centroid_z",
+                  "ref_max_z",
+                  "ref_topm_z",
+                  "has_references"
+                ]
+              },
               "minItems": 1,
               "uniqueItems": true
             },
             "artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
             "keyword_features": {
               "type": "array",
-              "items": {"enum": ["rank_fraction", "z", "margin", "proto_cos", "is_own"]},
+              "items": {
+                "enum": [
+                  "rank_fraction",
+                  "z",
+                  "margin",
+                  "proto_cos",
+                  "is_own",
+                  "ref_centroid_z",
+                  "ref_max_z",
+                  "ref_topm_z",
+                  "has_references"
+                ]
+              },
               "minItems": 1,
               "uniqueItems": true
             }
           }
+        },
+        "candidates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reference_ann"],
+          "properties": {"reference_ann": {"type": "boolean"}}
         },
         "present_auto_accept": {"type": "boolean"},
         "keyword_auto_accept": {"type": "boolean"},
@@ -2200,6 +2231,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "folders_per_merge": {"type": "integer", "minimum": 2}
               }
             },
@@ -2210,6 +2242,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "images_moved_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
               }
             },
@@ -2220,6 +2253,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "parts": {"type": "integer", "minimum": 2}
               }
             },
@@ -2230,6 +2264,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "copies_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
                 "copies_per_image": {"type": "integer", "minimum": 1},
                 "transforms": {
@@ -2278,6 +2313,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "folders_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
               }
             },
@@ -2288,6 +2324,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "folders_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
                 "write_text_files": {"type": "boolean"}
               }
@@ -2299,6 +2336,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "folders_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
               }
             },
@@ -2309,6 +2347,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "images_moved_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
               }
             },
@@ -2316,13 +2355,21 @@
               "type": "object",
               "additionalProperties": false,
               "required": ["enabled", "instances"],
-              "properties": {"enabled": {"type": "boolean"}, "instances": {"type": "integer", "minimum": 1}}
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1}
+              }
             },
             "shared_keyword_folders": {
               "type": "object",
               "additionalProperties": false,
               "required": ["enabled", "instances"],
-              "properties": {"enabled": {"type": "boolean"}, "instances": {"type": "integer", "minimum": 1}}
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1}
+              }
             },
             "defect_positives": {
               "type": "object",
@@ -2331,6 +2378,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "images_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
                 "defects": {
                   "type": "array",
@@ -2416,6 +2464,7 @@
               "properties": {
                 "enabled": {"type": "boolean"},
                 "instances": {"type": "integer", "minimum": 1},
+                "reference_images": {"type": "integer", "minimum": 1},
                 "steps": {
                   "type": "array",
                   "items": {

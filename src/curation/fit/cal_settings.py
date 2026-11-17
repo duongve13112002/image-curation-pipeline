@@ -16,16 +16,12 @@ from typing import Any, NamedTuple
 from curation.ground_truth.keywords import Compare
 from curation.ground_truth.user_verdicts import UserVerdictError, compare_of
 from curation.profile.sentinels import Sentinel
+from curation.router.calibrator import NULLABLE as NULLABLE  # one list with S6 (router_calibrator.v0)
+from curation.router.settings import FEATURES, KEYWORD_FEATURES, check_reference_features
 
 from .intervals import METHODS
 from .pairs import CROSS_RULES, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN
 from .settings import CONFIRM_RULES, _block, _get, _int, _number, _text_in
-
-NULLABLE = (
-    "z",
-    "margin",
-    "proto_cos",
-)  # protocol-bound: features the S3 tables can leave null (router_calibrator.v0)
 
 
 @dataclass(frozen=True)
@@ -47,6 +43,7 @@ class CalSettings:
     features: tuple[str, ...]  # router.calibrator.features
     keyword_features: tuple[str, ...]  # router.calibrator.keyword_features
     top_k: int
+    reference_ann: bool | None  # router.candidates.reference_ann (T-REFINFO B5); read only for the router fit
     keyword_cross_rows: str | None  # fit.keyword_labels.cross_concept_rows; read only for the router fit
     router_artifact: str
     vlm_artifact: str
@@ -127,6 +124,17 @@ class CalSettings:
                 f"{vlm_artifact!r} is the profile's vlm.stage.calibration_artifact: the fit would overwrite the collection "
                 "file S7 reads (the identity map of the collection run); name another file for the fitted map",
             )
+        from .settings import _bad
+
+        features = names("features", FEATURES)
+        check_reference_features(features, lambda msg: _bad("router.calibrator.features", msg))
+        # T-REFINFO B5: the router fit's rows hold the candidates S6 would score, so they read the same toggle (read only
+        # for the router fit, like the other router targets)
+        reference_ann: bool | None = None
+        if router:
+            reference_ann = _get(_block(rtr, "router", "candidates"), "router.candidates", "reference_ann")
+            if not isinstance(reference_ann, bool):
+                raise _bad("router.candidates.reference_ann", f"must be a boolean, got {reference_ann!r}")
         held_rtr = rtr if held is None else {} if isinstance(held, str) else _block(held, "", "router")
         held_present, present_problem = _held_cut(held_rtr, "present_p_min") if router else (None, None)
         held_absent, absent_problem = _held_cut(held_rtr, "absent_p_max") if router else (None, None)
@@ -156,9 +164,10 @@ class CalSettings:
             reliability_bins=_int(cal, where, "reliability_bins", 2),
             bootstrap_resamples=_int(cal, where, "bootstrap_resamples", 1),
             ece_max=fraction(cal, where, "ece_max"),
-            features=names("features", ("rank_fraction", "z", "margin", "proto_cos", "is_own")),
-            keyword_features=names("keyword_features", ("rank_fraction", "z", "is_own")),
+            features=features,
+            keyword_features=names("keyword_features", KEYWORD_FEATURES),
             top_k=_int(concepts, "concepts", "top_k", 1),
+            reference_ann=reference_ann,
             keyword_cross_rows=_text_in(
                 _block(fit, "fit", "keyword_labels"), "fit.keyword_labels", "cross_concept_rows", CROSS_RULES
             )
@@ -195,8 +204,11 @@ class CalSettings:
         out = {
             f.name: list(v) if isinstance(v := getattr(self, f.name), tuple) else v
             for f in fields(self)
-            if f.name not in ("user_verdicts_file", "keyword_compare")
+            if f.name not in ("user_verdicts_file", "keyword_compare", "reference_ann")
         }
+        # T-REFINFO B5: only when on, so a profile with it off keeps its fit stage hashes
+        if self.reference_ann:
+            out["reference_ann"] = True
         if self.user_verdicts_file is not None and self.keyword_compare is not None:
             out["user_verdicts"] = {
                 "file": self.user_verdicts_file,

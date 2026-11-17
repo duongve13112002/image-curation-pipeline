@@ -60,10 +60,12 @@ VEC = st.lists(st.integers(-2, 2), min_size=4, max_size=4).filter(any)
 @given(
     st.lists(st.tuples(st.integers(0, 4), st.integers(0, 6), VEC), min_size=2, max_size=12),
     st.integers(0, 2**16),
+    st.integers(1, 8),
 )
-def test_kern(refs: list[tuple[int, int, list[int]]], seed: int) -> None:
+def test_kern(refs: list[tuple[int, int, list[int]]], seed: int, block: int) -> None:
     """Ties (small integer vectors), shared content in two concepts, a device with last-bit noise: the answer equals the
-    exact brute force, and a held centroid is measured without the content."""
+    exact brute force, and a held centroid is measured without the content. G2 (T-REFINFO B5): the output is the same
+    for every row block (`concepts.run.score_block`) and without blocking."""
     vectors = {f"c{k}": np.asarray(v, np.float64) for _, k, v in refs}  # one vector per content
     unit = unit_map(vectors)
     members: dict[str, dict[int, int]] = {}
@@ -86,6 +88,35 @@ def test_kern(refs: list[tuple[int, int, list[int]]], seed: int) -> None:
         for r, g in got.items():
             w = want[r]
             assert (g is None) == (w is None) and (g is None or g[1] == pytest.approx(w[1], abs=1e-12))
+        blocked = nearest_others(cset, rows, unit, backend, backend.prepare_units(cset.units()), block)
+        assert blocked == got and list(blocked) == rows
+
+
+def test_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """G2: the device product never holds more than `block` contents at once."""
+    unit = unit_map({f"c{i}": np.asarray([1.0, i, 0.0, 1.0]) for i in range(7)})
+    cset = CentroidSet((0, 1), np.stack([unit["c0"], unit["c1"]]), (1, 1), {"c0": {0: 1}, "c1": {1: 1}})
+    rows = [(0, "c0"), (1, "c1")] + [(0, f"c{i}") for i in range(2, 7)]
+    seen: list[int] = []
+    real = NumpyBackend.unit_cosines
+    monkeypatch.setattr(NumpyBackend, "unit_cosines", lambda s, u, p: seen.append(len(u)) or real(s, u, p))
+    b = NumpyBackend()
+    whole = nearest_others(cset, rows, unit, b, b.prepare_units(cset.units()))
+    assert seen == [7]
+    seen.clear()
+    assert nearest_others(cset, rows, unit, b, b.prepare_units(cset.units()), 3) == whole
+    assert seen == [3, 3, 1]
+
+
+def test_digest() -> None:
+    """G4 (T-REFINFO B5): a task digest binds the inputs attempt, so a rewritten inputs shard reruns every task."""
+    from types import SimpleNamespace
+
+    from curation.concepts.refnear import task_digest
+
+    ref: Any = SimpleNamespace(job=SimpleNamespace(input_digest="d"), gpu_attempt_id="g", files_digest="f")
+    assert task_digest("inputs-1", ref) != task_digest("inputs-2", ref)
+    assert task_digest("inputs-1", ref) == task_digest("inputs-1", ref)
 
 
 def _tables(project: Any, **over: Any) -> list[dict[str, Any]]:

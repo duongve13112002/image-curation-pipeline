@@ -13,6 +13,7 @@ from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.keyword_agent_labels import KeywordLabels, keyword_for_scorer
+from curation.router.settings import HAS_REFERENCES, REFERENCE_FEATURES
 from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
 
 from .cal_settings import CalSettings
@@ -77,6 +78,36 @@ def _scenarios(store: Any, scenario_ids: Sequence[str]) -> dict[str, LoadedScena
             )
         out[sid] = sc
     return out
+
+
+@dataclass(frozen=True)
+class S3References:
+    """T-REFINFO B5: the `reference_scores` rows of a source (None: the source has no references) and the content ids
+    of every reference (the leak guard of `router_pairs`)."""
+
+    rows: list[dict[str, Any]] | None
+    contents: frozenset[str]
+
+
+def s3_references(store: Any, config: Any, sid: str) -> S3References:
+    """Read as S6 reads them (`StorageInputs` over `Chain.references`, the current plan only)."""
+    from curation.concepts import ConceptsSettings
+    from curation.concepts.errors import ConceptsError, ConceptsStale
+    from curation.router.errors import RouterInputError
+    from curation.router.inputs import StorageInputs
+
+    try:
+        reader = StorageInputs(store, ConceptsSettings.from_config(config))
+        contents = reader.reference_contents(sid)
+        rows: list[dict[str, Any]] | None = None
+        for shard in reader.score_shards(sid):
+            if reader.reference_attempt(sid, shard) is not None:
+                rows = (rows or []) + reader.reference_scores(sid, shard).to_pylist()
+    except (ConceptsStale, ConceptsError, RouterInputError, ValueError) as exc:
+        raise FitInputError(
+            f"stage S3 (reference scores): no current tables for source {sid!r}: {exc}"
+        ) from exc
+    return S3References(rows, contents)
 
 
 def _s3_tables(
@@ -329,6 +360,12 @@ def load_cal_inputs(
                     sid, agent_rows, keyword_labels.excluded, files[sid], truth[sid]
                 )
                 verdicts = KeywordVerdicts(by_content, s.keyword_cross_rows)
+            # T-REFINFO B5: the reference rows only when the head reads them or ANN candidates are merged (as S6); the
+            # leak guard always
+            if s.reference_ann is None:
+                raise FitInputError("the router fit needs router.candidates.reference_ann")
+            reads = s.reference_ann or any(f in REFERENCE_FEATURES or f == HAS_REFERENCES for f in s.features)
+            refs = s3_references(store, config, sid)
             got, counts = router_pairs(
                 sid,
                 truth[sid],
@@ -341,6 +378,9 @@ def load_cal_inputs(
                 n_keyword_texts=n_texts,
                 verdicts=verdicts,
                 user=scoped.get(sid),
+                reference_rows=refs.rows if reads else None,
+                reference_ann=bool(s.reference_ann),
+                reference_contents=refs.contents,
                 **({"concept_verdicts": concept_map} if concept_map is not None else {}),
             )
             data.pairs += got

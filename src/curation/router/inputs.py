@@ -97,6 +97,14 @@ class RouterInputs(Protocol):
 
     def keyword_scores(self, source_id: str, shard: str) -> pa.Table: ...
 
+    def reference_attempt(self, source_id: str, shard: str) -> str | None:
+        """The attempt of the S3 `reference_scores` shard of an S2 shard, None when the source has no references."""
+        ...
+
+    def reference_scores(self, source_id: str, shard: str) -> pa.Table:
+        """S3 `reference_scores` of the shard (read only when `reference_attempt` is not None)."""
+        ...
+
 
 def free_shard_id(source_id: str) -> str:
     return shard_id_for("route-free", source_id)
@@ -201,6 +209,40 @@ class StorageInputs:
         from curation.concepts.tables import FILE_KEYWORD_SCORES
 
         return read_listed_table(self.store, self._score_state(source_id, shard), FILE_KEYWORD_SCORES)
+
+    def _reference_state(self, source_id: str, shard: str) -> Any:
+        """The `reference_scores` state of the S2 shard from `Chain.references` (the current plan only, T-REFINFO B4),
+        or None when the source has no references."""
+        chain = self._chain(source_id)
+        if chain.references is None:
+            return None
+        for ref, state in zip(chain.ctx.refs, chain.references.scores, strict=True):
+            if ref.job.shard_id == shard:
+                return state
+        raise RouterInputError(f"source {source_id!r} has no S3 reference_scores shard {shard!r}")
+
+    def reference_attempt(self, source_id: str, shard: str) -> str | None:
+        state = self._reference_state(source_id, shard)
+        return None if state is None else str(state.attempt_id)
+
+    def reference_scores(self, source_id: str, shard: str) -> pa.Table:
+        from curation.concepts.tables import FILE_REF_SCORES
+
+        state = self._reference_state(source_id, shard)
+        if state is None:
+            raise RouterInputError(f"source {source_id!r} has no references: reference_scores is not read")
+        return read_listed_table(self.store, state, FILE_REF_SCORES)
+
+    def reference_contents(self, source_id: str) -> frozenset[str]:
+        """The content ids of every reference of the source's current `concept_references` (empty without one): the
+        fit's leak guard (T-REFINFO B5)."""
+        from curation.concepts.tables import FILE_REFERENCES
+
+        chain = self._chain(source_id)
+        if chain.references is None:
+            return frozenset()
+        table = read_listed_table(self.store, chain.references.references, FILE_REFERENCES, ["content_id"])
+        return frozenset(c for c in table["content_id"].to_pylist() if c is not None)
 
     # ---- the representatives ---------------------------------------------------------------------------
     def representatives(self) -> pa.Table:

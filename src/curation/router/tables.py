@@ -16,6 +16,8 @@ REPORT_FILE = "route_report.json"
 INDEX_STAGE, INDEX_SHARD, INDEX_FILE = "router_index", "all", "routing_index.parquet"
 # protocol-bound: how a candidate concept was found
 VIA_TOPK, VIA_MEMBER, VIA_BOTH = "topk", "member_folder", "topk+member_folder"
+# T-REFINFO B5 (`router.candidates.reference_ann`): a concept only the S3 reference ANN found, alone or also a member folder
+VIA_REFERENCE, VIA_REFERENCE_MEMBER = "reference_ann", "reference_ann+member_folder"
 
 S = pa.string()
 CANDIDATE = pa.struct(

@@ -30,11 +30,11 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from curation.router.run import feature_row
+from curation.router.run import concept_pairs, feature_row
 from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL, Key
 
 from .errors import FitInputError
@@ -275,6 +275,9 @@ def router_pairs(
     verdicts: KeywordVerdicts | None = None,
     concept_verdicts: Mapping[tuple[str, str], bool | None] | None = None,
     user: ScenarioVerdicts | None = None,
+    reference_rows: Iterable[Row] | None = None,
+    reference_ann: bool = False,
+    reference_contents: Collection[str] = frozenset(),
 ) -> tuple[list[PairRow], dict[str, int]]:
     """The own pair and the top-K candidate pairs of every labelled image, and its keyword pairs, with the features S6 would
     hand its calibrator (the same `feature_row`, the same index rules as `router/run.py` `_own_features`). `verdicts` are the
@@ -368,6 +371,11 @@ def router_pairs(
             )
         )
 
+    refs: dict[str, Row] | None = None
+    if reference_rows is not None:
+        refs = {}
+        for r in reference_rows:
+            refs.setdefault(r["content_id"], r)  # the first per content, as S6 does
     for row in score_rows:
         content = row["content_id"]
         item = truth.get(content)
@@ -377,44 +385,29 @@ def router_pairs(
         if content in seen:  # one row per S2 shard that holds the content: the first is used (as S6 does)
             continue
         seen.add(content)
-        own = ordinal_of.get(item.folder)
-        if own is not None and own in row["own_concept_ids"]:
-            i = row["own_concept_ids"].index(own)
-            proto = row["proto_cos_own"][i]
-            add(
-                content,
-                item,
-                KIND_OWN,
-                own,
-                feature_row(
-                    tuple(features),
-                    rank=row["own_rank"][i],
-                    n=n_concepts,
-                    z=row["own_z"][i],
-                    margin=row["own_margin"][i],
-                    proto=proto,
-                    own=True,
-                ),
-                None if proto is None else float(proto),
+        if content in reference_contents:
+            # T-REFINFO B5: G bans every reference content from the scenario's rows; one here would score a reference
+            # against itself, so the fit refuses instead of learning from a leak
+            raise FitInputError(
+                f"scenario {scenario_id!r}: labelled content {content} is a reference image of the source (leak)"
             )
+        ref_row = None if refs is None else refs.get(content)
+        if refs is not None and ref_row is None:
+            raise FitInputError(
+                f"scenario {scenario_id!r}: reference_scores has no row for content {content}"
+            )
+        own = ordinal_of.get(item.folder)
+        # the one code path of S6 (`router/run.py::concept_pairs`): own pair, text top-K and reference ANN candidates
+        pairs = concept_pairs(
+            tuple(features), row, ref_row, own, n=n_concepts, top_k=top_k, reference_ann=reference_ann
+        )
+        if pairs.own is not None:
+            assert own is not None
+            add(content, item, KIND_OWN, own, pairs.own[0], pairs.own[1])
         elif own is None:
             counts["folder_without_concept"] += 1
-        ids, sc, zz = row["topk_concept_ids"][:top_k], row["topk_scores"], row["topk_z"]
-        for j, cid in enumerate(ids):
-            if cid == own:
-                continue
-            nxt = sc[j + 1] if j + 1 < len(sc) and j + 1 < len(ids) else None
-            margin = None if nxt is None else float(sc[j]) - float(nxt)
-            add(
-                content,
-                item,
-                KIND_CANDIDATE,
-                int(cid),
-                feature_row(
-                    tuple(features), rank=j + 1, n=n_concepts, z=zz[j], margin=margin, proto=None, own=False
-                ),
-                None,
-            )
+        for cid, feats, _score in pairs.candidates:
+            add(content, item, KIND_CANDIDATE, cid, feats, None)
     seen_kw: set[tuple[str, int, int]] = set()
     for r in keyword_rows:
         content, ordinal, k = r["content_id"], int(r["concept_ordinal"]), int(r["keyword_index"])

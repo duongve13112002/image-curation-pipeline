@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from curation.profile.model import ROUTER_FEATURES
 from curation.profile.sentinels import Sentinel
 
 from .errors import RouterConfigError
 
-# protocol-bound: the evidence features a calibrator may use (contracts/schemas/router_calibrator.v0.schema.json)
-FEATURES = ("rank_fraction", "z", "margin", "proto_cos", "is_own")
+# protocol-bound: the evidence features a calibrator may use (contracts/schemas/router_calibrator.v0.schema.json); one
+# list with the profile's enum
+FEATURES = ROUTER_FEATURES
+# protocol-bound (T-REFINFO B5): the reference features of S3 `reference_scores`; null (no reference evidence for the
+# pair) reaches the calibrator as NaN and takes the head's fitted fill, so a list that holds one of them must also hold
+# `has_references`, the 0/1 indicator that tells a filled null from a measured value
+REFERENCE_FEATURES = ("ref_centroid_z", "ref_max_z", "ref_topm_z")
+HAS_REFERENCES = "has_references"
 # protocol-bound: S3 gives a keyword only its score, z and rank (contracts/README.md `keyword_scores`), so the keyword
 # head can use these and no other feature
 KEYWORD_FEATURES = ("rank_fraction", "z", "is_own")
@@ -45,6 +52,15 @@ class RouterSettings:
     top_k: int
     sources: tuple[SourceMode, ...]
     workers: int
+    # router.candidates.reference_ann (T-REFINFO B5): the concepts S3 found by reference ANN join the candidates
+    reference_ann: bool
+
+    @property
+    def reads_references(self) -> bool:
+        """True when S6 reads S3 `reference_scores`: a reference feature is used or ANN candidates are merged."""
+        return self.reference_ann or any(
+            n in REFERENCE_FEATURES or n == HAS_REFERENCES for n in self.features
+        )
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> RouterSettings:
@@ -57,7 +73,14 @@ class RouterSettings:
                 "(the fitted artifact format carries these model families only)"
             )
         features = _names(cal, "router.calibrator", "features", FEATURES)
+        check_reference_features(features, RouterConfigError)
         keyword_features = _names(cal, "router.calibrator", "keyword_features", KEYWORD_FEATURES)
+        candidates = _block(router, "router.candidates", name="candidates")
+        reference_ann = _get(candidates, "router.candidates", "reference_ann")
+        if not isinstance(reference_ann, bool):
+            raise RouterConfigError(
+                f"router.candidates.reference_ann must be a boolean, got {reference_ann!r}"
+            )
         present_auto_accept = _get(router, "router", "present_auto_accept")
         if not isinstance(present_auto_accept, bool):
             raise RouterConfigError("router.present_auto_accept must be a boolean")
@@ -133,6 +156,7 @@ class RouterSettings:
             top_k=_int(concepts, "concepts", "top_k", 1),
             sources=sources,
             workers=workers,
+            reference_ann=reference_ann,
         )
 
     @classmethod
@@ -153,6 +177,16 @@ class RouterSettings:
         if self.absent_p_max is None or self.present_p_min is None:
             return None
         return (self.absent_p_max + self.present_p_min) / 2
+
+
+def check_reference_features(features: tuple[str, ...], error: Callable[[str], Exception]) -> None:
+    """Refuse a concept feature list with a reference feature but no `has_references` (S6 and the fit share it)."""
+    used = [n for n in features if n in REFERENCE_FEATURES]
+    if used and HAS_REFERENCES not in features:
+        raise error(
+            f"router.calibrator.features holds {used} without {HAS_REFERENCES!r}: a null reference feature takes the "
+            "head's fitted fill, and only the indicator tells that fill from a measured value (T-REFINFO B5)"
+        )
 
 
 def _sources(values: Mapping[str, Any]) -> tuple[SourceMode, ...]:

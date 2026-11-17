@@ -18,14 +18,12 @@ from curation.storage import Storage
 
 from .artifact import body_sha256, is_number, load_json
 from .errors import CalibratorError
-from .settings import FEATURES, KEYWORD_FEATURES, RouterSettings
+from .settings import FEATURES, KEYWORD_FEATURES, REFERENCE_FEATURES, RouterSettings
 
 SCHEMA_ID = "router_calibrator.v0"  # protocol-bound: the artifact format id
-NULLABLE = (
-    "z",
-    "margin",
-    "proto_cos",
-)  # features that can be null in the S3 tables; each needs a fitted fill
+# protocol-bound: features that can be null in the S3 tables; each needs a fitted fill (the fit's dev median). The
+# reference z values are null for a pair without reference evidence (`has_references` 0) or without a scale
+NULLABLE = ("z", "margin", "proto_cos", *REFERENCE_FEATURES)
 
 F64 = NDArray[np.float64]
 

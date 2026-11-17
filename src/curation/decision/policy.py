@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from curation.profile.enums import AI_MARKS
-from curation.router.tables import VIA_BOTH, VIA_MEMBER
+from curation.router.tables import VIA_BOTH, VIA_MEMBER, VIA_REFERENCE_MEMBER
 
 from .errors import DecisionInputError
 from .tags import Concept, TagBook
@@ -91,7 +91,7 @@ PRESENT, ABSENT, UNCERTAIN, PARTIAL, GENERAL_ONLY = (
 OWN, CANDIDATE, KEYWORD = "own", "candidate", "keyword"
 # protocol-bound: a candidate reached through a near-duplicate cluster member (pHash and SSCD agree, R-005) is the
 # structural evidence a retag may rest on, besides a fitted S6 probability (`Policy.router_present_p_min`)
-RETAG_VIA = (VIA_MEMBER, VIA_BOTH)
+RETAG_VIA = (VIA_MEMBER, VIA_BOTH, VIA_REFERENCE_MEMBER)
 
 RequestKey = tuple[str, str, int, int | None]  # kind, concept source, concept ordinal, keyword index
 

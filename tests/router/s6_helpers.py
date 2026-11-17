@@ -14,8 +14,10 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation.concepts.tables import REF_SCORES_SCHEMA
 from curation.router import RouterSettings
 from curation.router.artifact import body_sha256
+from curation.router.calibrator import NULLABLE
 from curation.router.inputs import FILES_SCHEMA, REPS_SCHEMA
 from curation.storage import Storage
 from curation.storage.base import write_bytes
@@ -43,6 +45,7 @@ def s6_values(**overrides: Any) -> dict[str, Any]:
                 "keyword_features": ["z", "is_own"],
                 "artifact": "router_calibrator.json",
             },
+            "candidates": {"reference_ann": False},  # T-REFINFO B5: the examples' value
             "present_auto_accept": True,
             "keyword_auto_accept": True,  # labelled test value: today's behaviour; the examples ship false
             "present_p_min": 0.9,
@@ -86,7 +89,7 @@ def s6_calibrator_doc(
     s = settings or s6_settings()
 
     def head(features: tuple[str, ...]) -> dict[str, Any]:
-        fill = {f: 0.0 for f in features if f in ("z", "margin", "proto_cos")}
+        fill = {f: 0.0 for f in features if f in NULLABLE}
         if kind == "logistic":
             return {
                 "features": list(features),
@@ -212,6 +215,17 @@ class S6Inputs:
         self.n_shards = shards
         self._digest = digest
         self.reads = 0
+        # T-REFINFO B5: `reference_scores` rows (None: the source has no references) and the attempt id they stand for
+        self.ref_rows: list[dict[str, Any]] | None = None
+        self.ref_attempt = "ref-attempt-1"
+
+    def reference_attempt(self, source_id: str, shard: str) -> str | None:
+        return None if self.ref_rows is None else f"{self.ref_attempt}/{shard}"
+
+    def reference_scores(self, source_id: str, shard: str) -> pa.Table:
+        assert self.ref_rows is not None
+        rows = [r for r in self.ref_rows if self._in_shard(shard, r["content_id"])]
+        return pa.Table.from_pylist(rows, schema=REF_SCORES_SCHEMA)
 
     def set_digest(self, digest: str) -> None:
         self._digest = digest

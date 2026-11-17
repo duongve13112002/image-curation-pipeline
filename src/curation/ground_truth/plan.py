@@ -25,6 +25,9 @@ OPAQUE_HEX_DIGITS = (
 GOLD_SOURCE_ID = "gold"  # protocol-bound: `source_id` of gold occurrences in `source_occurrence_id`
 TASK_CONCEPT = "concept"  # protocol-bound: `task` of the builder's rows
 NON_IMAGE, KEEP = "non_image", "keep"
+# protocol-bound (T-REFINFO B5): the entry role of a scenario's reference image (no row) and the label of the seeded
+# child stream that picks them
+REFERENCE = "reference"
 REJECT_NO_MATCH = ("reject", "no_match")
 GOLD_EXACT, GOLD_PARTIAL, CONSTRUCTION_ONLY = "gold_exact", "gold_partial", "construction_only"
 
@@ -63,7 +66,7 @@ class DefectLabel:
 @dataclass
 class Entry:
     dest: str  # relative path inside the crawl, forward slashes
-    role: str  # image | side | orphan | concept | csv
+    role: str  # image | side | orphan | concept | csv | reference (T-REFINFO B5: no row)
     source: GoldFile | None = None
     data: bytes | None = (
         None  # bytes given by the plan (rewritten concept file, mapping CSV, transformed image)

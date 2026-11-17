@@ -18,7 +18,9 @@ Exactness and order: every stored reference value is a row sum of float64 produc
 depend on how rows are blocked; the search only proposes candidates: every row within `tie_band` of the k-th blocked
 score (exact) or of FAISS's k-th (asking for more rows while the band stays open), which `nearest` rescores by
 `pair_cosines`, rounds to float32 and cuts at k with ties by the reference row (as `concepts/tree/neighbors.py`), so the
-hits never depend on the block size or the engine's arithmetic. A reference row is its
+hits never depend on the block size. They equal the exact search's hits only for an uncompressed (`Flat`) FAISS code
+probed in full (`nprobe` = nlist): a partial probe or a lossy code (PQ, SQ) can miss a true neighbour, whose error lies
+far outside the band, so FAISS's recall there is measured (E1), never assumed (T-REFINFO B5, G3). A reference row is its
 place in (concept ordinal, selection rank) order, so a tie goes to the lower concept ordinal.
 
 Own content: an image that is itself a reference (allowed since B1) is never its own evidence; its content is left out

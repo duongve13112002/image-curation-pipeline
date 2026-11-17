@@ -232,45 +232,58 @@ def nearest_others(
     unit: Mapping[str, np.ndarray],
     backend: Any,
     prepared: Any,
+    block: int | None = None,
 ) -> dict[tuple[int, str], tuple[int, float] | None]:
     """(concept ordinal, content id) -> (nearest other centroid, its cosine) or None. The backend (the worker's device)
-    computes every row against every centroid; only the centroids within `tie_band` of the row's best are rescored on
+    computes every row against every centroid, `block` contents at a time (`concepts.run.score_block`, the memory bound
+    of the exact products; None: all at once); only the centroids within `tie_band` of the row's best are rescored on
     the host as per-pair float64 row sums, and a centroid that holds the content is measured without it (exact), so the
-    answer never depends on the device, the worker count or how rows are grouped. Ties go to the lowest ordinal."""
+    answer never depends on the device, the worker count, the block size or how rows are grouped. Ties go to the lowest
+    ordinal."""
     out: dict[tuple[int, str], tuple[int, float] | None] = {}
     if not rows:
         return out
-    cids = sorted({c for _, c in rows})
-    at = {c: j for j, c in enumerate(cids)}
     if not cset.ords:
         return {r: None for r in rows}
-    mat = np.stack([unit[c] for c in cids])
-    products = backend.unit_cosines(mat, prepared)  # (n, C) float32: candidates only
-    units, pos = cset.units(), cset.pos
-    band = tie_band(mat.shape[1])
+    cids = sorted({c for _, c in rows})
+    rows_of: dict[str, list[int]] = {}
     for o, cid in rows:
-        v = unit[cid]
-        line = products[at[cid]].astype(np.float64)
-        held = [pos[m] for m in cset.members.get(cid, {}) if m in pos]
-        line[held] = -np.inf  # measured exactly below, without this content
-        if o in pos:
-            line[pos[o]] = -np.inf
-        scored: dict[int, float] = {}
-        if np.isfinite(line).any():
-            cands = np.flatnonzero(line >= float(line.max()) - band)
-            exact = (units[cands] * v).sum(axis=1)
-            scored.update(zip(cands.tolist(), exact.tolist(), strict=True))
-        for m in cset.members.get(cid, {}):
-            if m != o and m in pos:
-                adjusted = cset.leave_out(cid, m, v)
-                if adjusted is not None:
-                    scored[pos[m]] = adjusted
-        if not scored:
-            out[(o, cid)] = None
-            continue
-        p = min(scored, key=lambda q: (-scored[q], q))  # the largest; a tie goes to the lowest ordinal
-        out[(o, cid)] = (cset.ords[p], float(scored[p]))
-    return out
+        rows_of.setdefault(cid, []).append(o)
+    step = len(cids) if block is None else max(1, int(block))
+    units = cset.units()
+    for start in range(0, len(cids), step):
+        chunk = cids[start : start + step]
+        products = backend.unit_cosines(np.stack([unit[c] for c in chunk]), prepared)  # (b, C) float32
+        for j, cid in enumerate(chunk):
+            for o in rows_of[cid]:
+                out[(o, cid)] = _nearest_row(cset, units, o, cid, unit[cid], products[j])
+    return {r: out[r] for r in rows}
+
+
+def _nearest_row(
+    cset: CentroidSet, units: np.ndarray, o: int, cid: str, v: np.ndarray, products: np.ndarray
+) -> tuple[int, float] | None:
+    """One row of `nearest_others`: device candidates within the band, exact host rescoring, lowest ordinal on ties."""
+    pos = cset.pos
+    line = products.astype(np.float64)
+    held = [pos[m] for m in cset.members.get(cid, {}) if m in pos]
+    line[held] = -np.inf  # measured exactly below, without this content
+    if o in pos:
+        line[pos[o]] = -np.inf
+    scored: dict[int, float] = {}
+    if np.isfinite(line).any():
+        cands = np.flatnonzero(line >= float(line.max()) - tie_band(v.shape[0]))
+        exact = (units[cands] * v).sum(axis=1)
+        scored.update(zip(cands.tolist(), exact.tolist(), strict=True))
+    for m in cset.members.get(cid, {}):
+        if m != o and m in pos:
+            adjusted = cset.leave_out(cid, m, v)
+            if adjusted is not None:
+                scored[pos[m]] = adjusted
+    if not scored:
+        return None
+    p = min(scored, key=lambda q: (-scored[q], q))  # the largest; a tie goes to the lowest ordinal
+    return (cset.ords[p], float(scored[p]))
 
 
 @dataclass(frozen=True)

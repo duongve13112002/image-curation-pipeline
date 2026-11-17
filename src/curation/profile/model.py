@@ -7,6 +7,8 @@ task file; no range is invented. A key's owner stages are in `reads.py`, cross-f
 
 from __future__ import annotations
 
+from typing import Any
+
 from .enums import (
     ACTIONS,
     AI_MARKS,
@@ -41,8 +43,20 @@ from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec,
 
 FG, FB, FP, FA = "fit_from_gt", "fit_from_bench", "fit_from_pilot", "fit_from_audit"
 PIN, DEP, DES, ASK = "pin_required", "deploy_required", "design_required", "ask_user"
-# protocol-bound: the evidence features of the S6 calibrator (docs/stages/S6-router.md)
-ROUTER_FEATURES = ("rank_fraction", "z", "margin", "proto_cos", "is_own")
+# protocol-bound: the evidence features of the S6 calibrator (docs/stages/S6-router.md); the one list S6 and the fit
+# read (`curation.router.settings.FEATURES`). T-REFINFO B5: the reference features of S3 `reference_scores` and the
+# `has_references` indicator (1 when the pair has reference evidence, else 0)
+ROUTER_FEATURES = (
+    "rank_fraction",
+    "z",
+    "margin",
+    "proto_cos",
+    "is_own",
+    "ref_centroid_z",
+    "ref_max_z",
+    "ref_topm_z",
+    "has_references",
+)
 
 
 def obj(
@@ -388,36 +402,42 @@ def _review_provider() -> Obj:
 def _scenarios() -> Obj:
     inst = integer(min=1)
     frac = fraction(lo_open=True)
+
+    def scenario(**params: Spec) -> Obj:
+        # T-REFINFO B5: `reference_images` (optional, int >= 1) on every scenario: gold images per crawl folder moved
+        # into its reference folder and banned from every row of the scenario (docs/stages/G-ground-truth.md)
+        fields: dict[str, Any] = {  # Any: the field specs only, never a meta parameter of `obj`
+            "enabled": Bool(),
+            "instances": inst,
+            "reference_images": integer(min=1),
+            **params,
+        }
+        return obj(_optional=("reference_images",), **fields)
+
     return obj(
         _optional=("defect_positives",),
-        merged_folders=obj(enabled=Bool(), instances=inst, folders_per_merge=integer(min=2)),
-        wrong_folder=obj(enabled=Bool(), instances=inst, images_moved_fraction=frac),
-        split_folder=obj(enabled=Bool(), instances=inst, parts=integer(min=2)),
-        near_duplicates=obj(
-            enabled=Bool(),
-            instances=inst,
+        merged_folders=scenario(folders_per_merge=integer(min=2)),
+        wrong_folder=scenario(images_moved_fraction=frac),
+        split_folder=scenario(parts=integer(min=2)),
+        near_duplicates=scenario(
             copies_fraction=frac,
             copies_per_image=integer(min=1),
             transforms=ListOf(item=Tagged(tag="op", variants=_near_dup_transform_variants()), min_items=1),
         ),
-        no_text_file=obj(enabled=Bool(), instances=inst, folders_fraction=frac),
-        csv_mapping=obj(enabled=Bool(), instances=inst, folders_fraction=frac, write_text_files=Bool()),
-        free_style_mix=obj(enabled=Bool(), instances=inst, folders_fraction=frac),
-        composite_receives_single=obj(enabled=Bool(), instances=inst, images_moved_fraction=frac),
-        composite_split_by_keyword=obj(enabled=Bool(), instances=inst),
-        shared_keyword_folders=obj(enabled=Bool(), instances=inst),
+        no_text_file=scenario(folders_fraction=frac),
+        csv_mapping=scenario(folders_fraction=frac, write_text_files=Bool()),
+        free_style_mix=scenario(folders_fraction=frac),
+        composite_receives_single=scenario(images_moved_fraction=frac),
+        composite_split_by_keyword=scenario(),
+        shared_keyword_folders=scenario(),
         # T-SYNTH (decision 221): labelled defect copies of gold images (blur, compression, watermark); may be left out
-        defect_positives=obj(
-            enabled=Bool(),
-            instances=inst,
+        defect_positives=scenario(
             images_fraction=frac,
             defects=ListOf(item=Tagged(tag="op", variants=_defect_variants()), min_items=1),
         ),
         # decision 86: one simulated crawl, the steps chained on one working copy in the listed order; parameter
         # names are those of the single scenarios
-        composed_crawl=obj(
-            enabled=Bool(),
-            instances=inst,
+        composed_crawl=scenario(
             steps=ListOf(
                 item=enum(
                     "merged_folders", "wrong_folder", "split_folder", "near_duplicates", "free_style_mix"
@@ -933,6 +953,9 @@ def build_profile_spec() -> Obj:
                 artifact=Str(kind="filename"),
                 keyword_features=names(enum(*ROUTER_FEATURES)),
             ),
+            # T-REFINFO B5 (decisions 273-276): true merges the concepts S3 `reference_scores` found by reference ANN
+            # into the candidates (with the text top-K and the cluster folders, R-005); false until E1 proves it
+            candidates=obj(reference_ann=Bool()),
             present_auto_accept=Bool(),
             # T-KWLEAK (decision 210 for keywords): false = every keyword goes to S7 and a tag is kept only on a
             # calibrated VLM yes; true = a keyword at or above `keyword_present_p_min` is kept by score alone
