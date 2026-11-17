@@ -10,6 +10,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | --- | --- | --- | --- |
 | N185 | [OpenAI-style chat completion `usage` (OpenAI, llama-server, vLLM)](N185-openai-style-usage.md) | documented (OpenAI, llama-server), assumption (vLLM) | `src/curation/vlm/adapters/openai_compatible.py`, answer store usage columns |
 | N184 | [Gitleaks 8.30.1 release](N184-gitleaks-8-30-1.md) | source-verified (PM) | CI visibility window |
+| T-RESOPT-GPU | [Prepared-input ownership and accounting](T-RESOPT-GPU-prepared-buffer.md) | source-verified / documented | S2 buffer |
 | N000 | [Origin of this repository's pipeline design](N000-proposal-provenance.md) | assumption | all stages |
 | N001 | [Institutional Books: Visual Elements (arXiv 2608.18957)](N001-institutional-books-ve.md) | source-verified | S1, S2b, S4 |
 | N002 | [SSCD: self-supervised descriptor for copy detection (CVPR 2022)](N002-sscd.md) | documented (crops: see N179) | S2b, S4 |

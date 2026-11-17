@@ -699,6 +699,7 @@ def build_profile_spec() -> Obj:
             cpu_processes=integer(min=1),  # worker processes when compute is cpu
             decode_threads=integer(min=1),  # thumbnail decode threads inside one worker
             prefetch_batches=integer(min=1),  # decoded batches queued ahead of the model
+            prepared_buffer_mb=integer(min=1),  # per-worker MiB for the multi-group shared prepared shard
             shard_timeout_s=number(DES, min=0, min_open=True),  # one shard held longer kills its worker
             worker_stop_s=number(
                 DES, min=0, min_open=True

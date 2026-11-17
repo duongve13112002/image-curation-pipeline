@@ -2,11 +2,12 @@
 
 Decision 92: one writer per shard through the storage layer, the state file written last, nothing process-local that
 decides a result. The thumbnails of the decode shard are read from each tar through ONE seekable handle (members in
-offset order) and kept as JPEG bytes; each model group then decodes and preprocesses chunks of them on a small thread
-pool that runs ahead of the model. Scores only (R-002): no decision is taken here."""
+offset order) and kept as JPEG bytes. One group streams prepared chunks; multiple groups share a bounded prepared
+shard, admitted before loading models. Scores only (R-002): no decision is taken here."""
 
 from __future__ import annotations
 
+import io
 import json
 import queue
 import tarfile
@@ -14,10 +15,12 @@ import threading
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from PIL import Image
 
 from curation.decode import STAGE as DECODE_STAGE
 from curation.decode import IndexStale
@@ -27,14 +30,17 @@ from curation.storage import ShardState, Storage, StorageError
 from . import tables
 from .adapters import ModelAdapter
 from .adopt import adoption_of, hash_parts
-from .errors import ModelContractError, VramBudgetExceeded
+from .errors import GpuPassError, ModelContractError, VramBudgetExceeded
 from .host import ModelHost
 from .plan import STAGE, ShardJob
-from .preprocess import decode_thumbnail, prepare
+from .preprocess import decode_thumbnail, multiple_of_size, prepare
 from .settings import DETECTOR_SIGNALS, EMBEDDING_ADAPTERS, GpuPassSettings, ModelSpec, SlotSpec
 from .stagehash import CODE_VERSION
 
 QUEUE_POLL_S = 0.2  # safety-bound: how often a waiting thread rechecks the stop flag
+MIB = 1024**2  # protocol-bound: MiB to bytes
+RGB_CHANNELS = 3  # protocol-bound: decoded RGB thumbnails
+PREP_FLOAT_WORKSPACE = 4  # safety-bound: simultaneous conversion/normalisation/layout temporaries
 
 
 @dataclass
@@ -127,6 +133,52 @@ class Chunk:
     inputs: dict[
         str, list[np.ndarray | None]
     ]  # model id -> one array per image (None: the thumbnail did not decode)
+
+
+def prepared_buffer_bytes(
+    items: Sequence[tuple[str, bytes]], models: Sequence[ModelSpec], threads: int
+) -> int:
+    """Header-only upper bound of retained float32 inputs plus concurrent preparation workspace.
+
+    Python/allocator metadata, compressed bytes, model batches and output tables are outside this buffer budget.
+    Use the largest geometry per model times row count, including rows whose payload later fails to decode.
+    """
+    largest = {m.model_id: 0 for m in models}
+    workspace = 0
+    for _, data in items:
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                width, height = image.size
+        except (OSError, ValueError):
+            continue  # the ordinary prefetcher records this row as unreadable
+        for model in models:
+            spec = model.input
+            if spec.resize in ("squash", "pad"):
+                assert spec.size is not None
+                w = h = spec.size
+            elif spec.resize == "short_side":
+                assert spec.size is not None
+                scale = spec.size / min(width, height)
+                w, h = max(1, round(width * scale)), max(1, round(height * scale))
+            elif spec.resize == "multiple_of":
+                w, h = multiple_of_size(width, height, spec)
+            else:
+                w, h = width, height
+            size = RGB_CHANNELS * w * h * np.dtype(np.float32).itemsize
+            largest[model.model_id] = max(largest[model.model_id], size)
+            # RGB decode/convert may coexist; pad/resize and float temporaries fit within the float allowance.
+            source_float_bytes = RGB_CHANNELS * width * height * np.dtype(np.float32).itemsize
+            workspace = max(workspace, 2 * source_float_bytes + PREP_FLOAT_WORKSPACE * size)
+    return len(items) * sum(largest.values()) + min(threads, len(items)) * workspace
+
+
+def cached_chunks(prepared: Chunk, group: Sequence[ModelSpec], size: int) -> Iterator[Chunk]:
+    """Recreate each group's original chunk cuts without copying array payloads."""
+    for start in range(0, len(prepared.ids), size):
+        yield Chunk(
+            prepared.ids[start : start + size],
+            {m.model_id: prepared.inputs[m.model_id][start : start + size] for m in group},
+        )
 
 
 class Prefetcher:
@@ -248,9 +300,11 @@ class ShardProcessor:
                 readable.append((ref.content_id, ref.data))
         outputs: dict[str, dict[str, np.ndarray]] = {s.slot: {} for s in self._settings.slots}
         labels: dict[str, tuple[str, ...]] = {}
+        prepared = self._shared_inputs(job, readable) if len(self._groups) > 1 else None
         for group in self._groups:
             adapters = self._host.use(group)
-            self._run_group(group, adapters, readable, status, outputs, labels)
+            self._run_group(group, adapters, readable, status, outputs, labels, prepared)
+        del prepared
         peak = self._host.peak_vram_mb()
         if self._settings.compute == "gpu" and peak is not None:
             budget_mb = self._settings.vram_budget_gb * 1024
@@ -279,6 +333,30 @@ class ShardProcessor:
             result.sweep_note = f"sweep failed: {exc!r}"
         return result
 
+    def _shared_inputs(self, job: ShardJob, readable: list[tuple[str, bytes]]) -> Chunk:
+        models = self._settings.models()
+        needed = prepared_buffer_bytes(readable, models, self._settings.decode_threads)
+        budget = self._settings.prepared_buffer_mb * MIB
+        if needed > budget:
+            raise GpuPassError(
+                f"shard {job.shard_id}: prepared buffer needs {needed / MIB:.6f} MiB; "
+                f"gpu_pass.prepared_buffer_mb configured {self._settings.prepared_buffer_mb} MiB; "
+                "reduce the decode shard size or increase the buffer before running"
+            )
+        prepared = Chunk([], {m.model_id: [] for m in models})
+        with Prefetcher(
+            readable,
+            models,
+            max(m.batch_size for m in models),
+            self._settings.decode_threads,
+            self._settings.prefetch_batches,
+        ) as chunks:
+            for chunk in chunks:
+                prepared.ids.extend(chunk.ids)
+                for model in models:
+                    prepared.inputs[model.model_id].extend(chunk.inputs[model.model_id])
+        return prepared
+
     # ---- one model group over the shard ---------------------------------------------------------------
     def _run_group(
         self,
@@ -288,6 +366,7 @@ class ShardProcessor:
         status: dict[str, tuple[str, str | None]],
         outputs: dict[str, dict[str, np.ndarray]],
         labels: dict[str, tuple[str, ...]],
+        prepared: Chunk | None = None,
     ) -> None:
         if not readable:
             return
@@ -304,8 +383,12 @@ class ShardProcessor:
                     _check_detector_classes(slot, adapters[spec.model_id])
                     if slot.detector.min_nsfw_level is not None:
                         gates[spec.model_id] = slot.detector.min_nsfw_level
-        with Prefetcher(
-            readable, group, chunk_size, self._settings.decode_threads, self._settings.prefetch_batches
+        with (
+            Prefetcher(
+                readable, group, chunk_size, self._settings.decode_threads, self._settings.prefetch_batches
+            )
+            if prepared is None
+            else nullcontext(cached_chunks(prepared, group, chunk_size))
         ) as chunks:
             for chunk in chunks:
                 for spec in group:
