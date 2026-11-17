@@ -5,13 +5,26 @@ from __future__ import annotations
 
 import io
 import threading
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
 import pytest
 from PIL import Image
-from s8_helpers import MemInputs, jpeg, set_in, settings, values, world
+from s8_helpers import (
+    MemInputs,
+    cluster_row,
+    feature_row,
+    file_row,
+    jpeg,
+    route_row,
+    routing_table,
+    set_in,
+    settings,
+    values,
+    world,
+)
 
 import curation.decode
 from curation.decision import DecisionInputError, DecisionNotRun, run_decisions
@@ -401,3 +414,108 @@ def test_read_ahead_overlaps_the_render(root: Path, monkeypatch: pytest.MonkeyPa
     store, w = ready(root)
     export_review(store, D, rs(review__batch_size=1, review__run__read_ahead_batches=depth), w, "run-a")
     assert seen == [bool(depth)] and len(reads) == 2
+
+
+# ---- fix round 1, RC2: at most 1 + read_ahead_batches batches of thumbnail bytes are alive at any time ---------------
+class _Live:
+    """Counts the thumbnail payloads alive (TEST DOUBLE bytes, one per item; batch_size 1, so one per batch)."""
+
+    def __init__(self) -> None:
+        self.now = self.peak = 0
+        self.lock = threading.Lock()
+
+    def make(self, value: bytes) -> bytes:
+        live = self
+
+        class Tracked(bytes):
+            def __del__(self) -> None:
+                with live.lock:
+                    live.now -= 1
+
+        with self.lock:
+            self.now += 1
+            self.peak = max(self.peak, self.now)
+        return Tracked(value)
+
+
+class _InlinePool:
+    """LABELLED DOUBLE of the reader pool: each read runs at submit, so what is alive depends only on the references
+    the export keeps, never on thread timing."""
+
+    def __init__(self, max_workers: int, thread_name_prefix: str = "") -> None:
+        del max_workers, thread_name_prefix
+
+    def submit(self, fn: Any, *args: Any) -> Future[Any]:
+        done: Future[Any] = Future()
+        try:
+            done.set_result(fn(*args))
+        except BaseException as exc:  # noqa: BLE001 - kept in the future, as the real pool does
+            done.set_exception(exc)
+        return done
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        del wait, cancel_futures
+
+
+def _four_batches(
+    root: Path, monkeypatch: pytest.MonkeyPatch, inline: bool
+) -> tuple[Storage, MemInputs, _Live]:
+    """The `world()` queue (dogs/2, free/2) plus two more uncertain dogs with no VLM row: four review items."""
+    import curation.review.export as export_mod
+
+    live = _Live()
+    monkeypatch.setattr(
+        curation.decode,
+        "read_thumbnail",
+        lambda store, shard, offset: ("m.jpg", live.make(jpeg((offset, 40, 90)))),
+    )
+    if inline:
+        monkeypatch.setattr(export_mod, "ThreadPoolExecutor", _InlinePool)
+    store, w = open_store(root), world()
+    more = [("dogs/4.jpg", "c8", "C8", 120), ("dogs/5.jpg", "c9", "C9", 130)]
+    w.add_shard(
+        "a",
+        "s3",
+        [file_row("a", p, c) for p, c, _, _ in more],
+        [feature_row(c, offset=o) for _, c, _, o in more],
+    )
+    for p, c, cl, _ in more:
+        w.cluster_rows.append(cluster_row("a", p, c, cl, ("a", p), True))
+    w.routing_tables.append(
+        routing_table([route_row(cl, c, "a", p, "uncertain", 1, p=0.5) for p, c, cl, _ in more])
+    )
+    run_decisions(store, D, w, run_id="r1")
+    return store, w, live
+
+
+@pytest.mark.parametrize(("depth", "inline"), [(0, False), (0, True), (1, True), (2, True)])
+def test_read_ahead_holds_at_most_one_plus_depth_batches(
+    root: Path, monkeypatch: pytest.MonkeyPatch, depth: int, inline: bool
+) -> None:
+    store, w, live = _four_batches(root, monkeypatch, inline)
+    report = export_review(
+        store, D, rs(review__batch_size=1, review__run__read_ahead_batches=depth), w, "run-a"
+    )
+    assert report.items == 4 and len(report.written) == 4
+    assert live.peak == 1 + depth and live.now == 0
+
+
+def test_a_failed_render_holds_no_thumbnail_once_the_export_raised(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import curation.review.export as export_mod
+
+    store, w, live = _four_batches(root, monkeypatch, inline=True)
+    real_sheet, calls = export_mod.contact_sheet, []
+
+    def sheet(images: Any, settings_: Any) -> bytes:
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("labelled render failure")
+        return real_sheet(images, settings_)
+
+    monkeypatch.setattr(export_mod, "contact_sheet", sheet)
+    with pytest.raises(RuntimeError, match="labelled render failure") as failure:
+        export_review(store, D, rs(review__batch_size=1, review__run__read_ahead_batches=1), w, "run-a")
+    # the traceback (its frames, the batch list the render got) is still alive here
+    assert failure.traceback and live.peak == 2 and live.now == 0

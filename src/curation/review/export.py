@@ -461,6 +461,7 @@ def export_review(
     # batches of thumbnail bytes are held. The batches, their order and their bytes do not change.
     starts = list(range(0, len(todo), rs.batch_size))
     reads: deque[list[Future[bytes | None]]] = deque()
+    images: list[bytes | None] = []
     pool = ThreadPoolExecutor(max_workers=rs.workers, thread_name_prefix="review-read")
     try:
         for index, start in enumerate(starts):
@@ -469,8 +470,12 @@ def export_review(
             images = [f.result() for f in reads.popleft()]
             number += 1
             emit(number, todo[start : start + rs.batch_size], thumbs[start : start + rs.batch_size], images)
+            images.clear()  # fix round 1 (RC2): this batch is gone before the next window is read
     finally:
+        # A failed export: the traceback's frames still name this list (emit, the render), so empty it in place.
+        images.clear()
         pool.shutdown(wait=True, cancel_futures=True)  # a failed export drops the reads not started yet
+        reads.clear()  # and the reads already done, so no payload outlives the export
     if report.no_folder_concept:
         report.warnings.append(
             f"{report.no_folder_concept} folder-mode item(s) without a route have no concept row for their folder: "

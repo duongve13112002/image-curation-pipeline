@@ -19,7 +19,10 @@ return check once, after the last one stopped.
 Timeouts, dead workers and retries mirror `gpu_pass.run.drive` (which S2 shares, so it is not changed here): a task held
 longer than `concepts.run.shard_timeout_s` kills its worker; a task is retried `gpu_pass.retry_limit` times; a fatal error
 removes the worker. After a task fails for good, or a parent step raises, no new node starts; what is queued or running
-finishes (as `drive` finished a phase), the workers stop, then the error is raised. Committed shards stay and a rerun
+finishes (as `drive` finished a phase), the workers stop, then the error is raised. When the loop itself raises (an
+exception, KeyboardInterrupt, a cancellation), parent steps not started are cancelled, the workers stop within
+`concepts.run.worker_stop_s` and the VRAM check runs before the scheduler waits for a parent step still running, so a
+blocked storage call never holds a worker or a device. Committed shards stay and a rerun
 resumes (R-031): every shard has one writer (one task or one parent step), and its state lives on the store (decision 92);
 the only lock here guards the in-memory bookkeeping of the parent threads' outcomes, never storage."""
 
@@ -125,6 +128,7 @@ class _Scheduler:
         self.outcomes: dict[int, tuple[Order, str, list[Task] | None, BaseException | None]] = {}
         self.lock = threading.Lock()  # the parent threads' outcome table (memory only, never storage)
         self.event_ids = itertools.count()
+        self.closed = False  # set under `lock` before teardown closes `results` (no late parent post)
         self.stop = False
         self.report = PassReport("concepts")
         self.launcher = ex.launcher or ProcessLauncher(entry=process_entry)
@@ -156,8 +160,10 @@ class _Scheduler:
             error = exc
         event = next(self.event_ids)
         with self.lock:
+            if self.closed:
+                return  # an exceptional exit closed the results queue: nobody reads this outcome
             self.outcomes[event] = (order, kind, tasks, error)
-        self.results.put(("parent", event))
+            self.results.put(("parent", event))
 
     def _submit(self, pool: ThreadPoolExecutor, order: Order, kind: str) -> None:
         self.state[order] = _PARENT
@@ -419,26 +425,39 @@ class _Scheduler:
             raise
         finally:
             self.stop = True
-            pool.shutdown(
-                wait=True
-            )  # a parent step cannot be killed: its shard commit finishes or never lands
-            teardown(self.workers, self.results, self.launcher, run.worker_stop_s, self.report)
-            self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
-            check = gpu.vram_check
-            if (
-                run.compute == "gpu"
-                and check.after_must_match_baseline
-                and self.baseline
-                and self.the_probe is not None
-            ):
-                try:
-                    self.report.after = devices.check_returned(
-                        self.the_probe, self.baseline, check.tolerance_mb
-                    )
-                except GpuPassError as problem:
-                    self.report.vram_error = str(problem)
-                    if primary is None and not self.parent_errors:
-                        raise
+            if primary is None:
+                # the loop ended on an idle graph: no parent step runs, so this returns at once
+                pool.shutdown(wait=True)
+            else:
+                # Fix round 1 (RC1): a parent step can block (storage I/O), so on an exception, KeyboardInterrupt or
+                # cancellation the workers stop first, within `worker_stop_s`, never behind that wait. Parent steps
+                # not started are cancelled; a running one cannot be killed and is waited for last (below).
+                pool.shutdown(wait=False, cancel_futures=True)
+            with self.lock:
+                self.closed = True
+            try:
+                teardown(self.workers, self.results, self.launcher, run.worker_stop_s, self.report)
+                self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
+                check = gpu.vram_check
+                if (
+                    run.compute == "gpu"
+                    and check.after_must_match_baseline
+                    and self.baseline
+                    and self.the_probe is not None
+                ):
+                    try:
+                        self.report.after = devices.check_returned(
+                            self.the_probe, self.baseline, check.tolerance_mb
+                        )
+                    except GpuPassError as problem:
+                        self.report.vram_error = str(problem)
+                        if primary is None and not self.parent_errors:
+                            raise
+            finally:
+                # A running parent step's shard commit lands or never does (one writer per shard, decision 92); the
+                # caller closes the store only after this returns. Unbounded by design: per request only by
+                # `storage.object.timeouts` and `request_retries` on an object store; by nothing on a local filesystem.
+                pool.shutdown(wait=True)
         if self.parent_errors:
             raise self.parent_errors[0]
         if self.report.failed or self.report.unfinished:

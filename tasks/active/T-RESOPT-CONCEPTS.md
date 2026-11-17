@@ -162,3 +162,172 @@ Step 0 approved by the PM (answers 1-5 as proposed, PM decisions pending user re
 - **What must not be repeated:** the HEAD baseline (`headA.json`, `headB.json`) and the HEAD-vs-change probe (`compare.py`: all equal); the phase graph analysis.
 
 **Noticed, not done:** `dedup/run.py:387` runs pair blocks on one worker when `compute` is gpu (possible idle GPUs on a multi-GPU machine); `gpu_pass.run.drive` and the S3 driver now hold the same timeout/dead-worker logic twice (a shared helper would need a change to S2's file).
+
+## Fix round 1
+
+Codex review FAIL on `94d26b7`: RC1, RC2 (both P2), from `.tmp/pm-state/rcon-cdx-review.md`. R-031, R-040; decisions 92, 296, 297. Recall: `recall.py build` gave indexed=0 unchanged=195. Searches "parent pool teardown cancel worker stop" and "read ahead window bound batches" found nothing.
+
+### Step 0
+
+**Research (stdlib, Python 3.12.10, `C:/Users/ADMIN/AppData/Local/Programs/Python/Python312/Lib/concurrent/futures/`, the `.venv` base):** `thread.py:220-239` `shutdown(wait, cancel_futures)`. It sets `_shutdown`. With `cancel_futures` it drains every queued work item and calls `future.cancel()` on each. It then puts the wake-up `None`. It joins every thread only when `wait`, with no timeout. A second call is harmless: the queue is already empty, so it only joins. `thread.py:54-56`: a work item whose future was cancelled never calls `fn`. `_base.py:364-381` `Future.cancel()` returns False for a RUNNING or FINISHED future, so a running callable cannot be stopped. `thread.py:95` `del work_item` drops the item after it runs, so the pool keeps no result alive. Class: source-verified.
+
+**RC1 class sweep: a blocking wait guards the release of another resource.**
+
+| Site | Wait | Released behind it | Deadline | Verdict |
+|---|---|---|---|---|
+| `concepts/schedule.py:422-425` | `pool.shutdown(wait=True)` (parent threads) | worker teardown (processes, GPUs) at :425, then the VRAM return check | none (a parent step's storage I/O) | **defect RC1, fix** |
+| `concepts/schedule.py:412` | `results.get(timeout=QUEUE_POLL_S)` | none | 0.2 s | keep |
+| `concepts/run.py:564` | `run_nodes(...)` returns only after the scheduler's `finally` | the caller then closes the store | n/a | keep (intended: storage stays open until running parent commits settle) |
+| `gpu_pass/run.py:322`, `:326`, `:329` (`teardown`) | `handle.join(deadline)`, `join(stop_s)` after terminate, `join(stop_s)` after kill | the worker processes themselves; `close_queue` after (`launch.py:61-63`, `cancel_join_thread`, never blocks) | yes, `worker_stop_s`: at most stop_s in total for the asks, then 2 x stop_s per worker still alive | keep |
+| `gpu_pass/run.py:167-172` (`drive` inside `try`, `teardown` in `finally`) | `results.get(timeout=QUEUE_POLL_S)` (:271) | teardown, with no other wait before it | 0.2 s per poll; tasks bounded by `shard_timeout_s` | keep |
+| `gpu_pass/run.py:129` | `wait_for_free` | runs before any worker starts | `vram_check.wait_timeout_s` | keep |
+| `review/export.py:469` | `f.result()` (thumbnail read) | none (reader threads only) | storage-layer timeouts | keep |
+| `review/export.py:473` | `shutdown(wait=True, cancel_futures=True)` | none (reader threads only) | running reads only | keep |
+| `dedup/run.py:391`, `:393-394`, `:397` | `future.result()`; `shutdown(wait=True[, cancel_futures=True])` | none besides the blocks; the `searcher` (`:331`) is the running blocks' own resource | running blocks only | keep |
+
+**RC2 class sweep: a bounded window whose previous element stays referenced.**
+
+| Site | Stated bound | Real peak | Verdict |
+|---|---|---|---|
+| `review/export.py:466-471` | at most 1 + `read_ahead_batches` batches of thumbnails held (comment :459-461, `docs/execution.md`) | depth + 2. The previous `images` is still bound while the next window is submitted at :467-468 and filled at :469. Depth 0 gives 2 (Codex probe) | **defect RC2, fix** |
+| `storage/layer.py:362-384` `prefetch` | `prefetch_shards` loads *in flight* | in flight: depth, correct. Results held: depth + 2, because the generator local `result` and the consumer's previous item are alive while `top_up` submits. The docstring promises no bound on held results | Noticed (P3, doc precision), not in the changed files |
+| `gpu_pass/shard.py:200-238` `Prefetcher` | `prefetch_batches` chunks queued ahead (`profile/model.py:712`) | queue: depth, correct. The producer's chunk under construction (+1) and the consumer's current chunk (+1) are inherent pipeline stages, not stale references | keep |
+| `vlm/stage.py:933-960` `_Feeder` | read window + dispatcher buffer at most `prefetch_requests` | the window is correct. The `data` local of the previous request survives the next `_top_up`. That is +1 request only when its request already left the dispatcher (source read; not probed) | Noticed (P3, plausible), not in the changed files |
+| `decode/run.py:214-215` | `plans` queue `maxsize=prefetch_shards` | holds shard plans (metadata), no payloads | keep |
+
+**Fix plan.**
+1. **RC1, `schedule.py` `run()` `finally`:**
+   - Normal exit (`primary is None`): no change. The loop ends with no parent step active, so `shutdown(wait=True)` returns at once, and teardown follows.
+   - Exceptional exit, in this order:
+     1. `pool.shutdown(wait=False, cancel_futures=True)`: unstarted parent callbacks never run.
+     2. Mark the results queue closed under `self.lock`.
+     3. `teardown(...)`, bounded by `worker_stop_s`.
+     4. `idle_devices` and the VRAM return check.
+     5. In an inner `finally`, `pool.shutdown(wait=True)`: running parent commits settle while the store is still open, because the caller closes it only after `run_nodes` returns.
+   - `_call` posts its outcome only while the queue is open, holding the same lock, so it never `put`s on the queue teardown closed (`mp.Queue.put` after close raises).
+   - Task-file note: a running parent step is not killed. Its `shard_writer` commit either lands, which is a valid commit because every dependency was committed before the step started, or it never lands, leaving no committed state. A rerun takes the committed shard (stage hash and input digest match) or redoes the pending one, so R-031 holds. Decision 92 holds too: one writer per shard, and state lives on storage.
+   - Docstring updated.
+2. **RC2, `export.py`:** release `images` right after `emit` (`images = None`) before the next window is submitted. In the `finally`, also drop `images` and `reads`, so an exception's traceback frame keeps no payloads. The bound is then 1 + depth on every path.
+
+**Tests, written first, each shown failing on `94d26b7`:**
+- `tests/concepts/test_s3_overlap.py::test_cancel_stops_workers_before_the_parent_settles`:
+  - Setup: `parent_threads=1`; nodes (0,0) worker, (0,1) a parent blocked on an event, (0,2) a parent that records it ran. The observer raises `KeyboardInterrupt` once the blocked parent has entered and a task is in flight.
+  - Asserts, bounded waits only, Codex-probe style: the worker handle is joined and dead while the parent is still blocked; the scheduler thread is still alive, so the store stays usable; after release the thread ends with `KeyboardInterrupt`; (0,2) never ran (`cancel_futures`); no `put` on a closed results queue.
+- `tests/review/test_rvw_export.py::test_read_ahead_holds_at_most_one_plus_depth_batches`:
+  - Setup: a tracked-bytes thumbnail double; the world extended to 4 queued items, `batch_size=1`.
+  - Cases: depth 0 with the real reader pool. Depths 0, 1 and 2 with a labelled synchronous reader-pool double, which makes the timing deterministic: the bound is about references, not threads.
+  - Asserts: peak live payloads ≤ 1 + depth (today 2 + depth); 0 live after the export.
+  - Exception case: `contact_sheet` raises on batch 2. Assert the peak ≤ 1 + depth, and 0 live while `excinfo` still holds the traceback.
+- Mutants (scratch copy of only the changed file, `-o pythonpath=`): M1 teardown back behind the parent wait; M2 `cancel_futures` dropped; M3 the `images` reference kept; M4 window `1 + depth` → `2 + depth`; M5 the closed-queue guard removed.
+- Class sets through `test_slot.py`, `-n 2`, `--basetemp .tmp/rcfx/bt`:
+  - `tests/concepts` and `tests/review`, plus the importers of the changed modules (`rg -l`).
+  - `not_run`, with reasons: `tests/gpu_pass` (no `gpu_pass` change); the configs sweep and `test_config_key_effect` (no key change); the digest pins (no pin change); `test_evidence_hash_scopes` and `test_json_depth` (do not exist); the full suite.
+- Gates: ruff check, `ruff format --check`, mypy (Windows and `--platform linux`).
+- Docs: `docs/stages/S3-concept-scores.md`, `docs/execution.md`, `docs/implementation-notes.md`.
+
+**Questions:** none. The brief settles the semantics.
+
+**Finish line:** both tables written (done); both regressions red on `94d26b7` and green after the fix; 5 mutants killed; class sets green on one run; gates clean, with quoted output; docs updated; `## Fix round 1` handoff with the four labels.
+
+Status: Step 0 approved by the PM, as written. The two P3 items stay under `Noticed, not done`; the PM will file them.
+
+### Steps
+
+1. **Regressions first.**
+   - Added `test_s3_overlap.py::test_cancel_stops_workers_before_the_parent_settles` and `test_rvw_export.py::test_read_ahead_holds_at_most_one_plus_depth_batches` (4 cases), plus `::test_a_failed_render_holds_no_thumbnail_once_the_export_raised`.
+   - On unchanged `94d26b7` source: **6 failed** (`.tmp/rcfx/red.log`). Peaks were 2, 3 and 4 against bounds of 1, 2 and 3 (that is, depth + 2). The exception case peaked at 3. "the worker was not stopped while the parent step ran" after a 10 s wait.
+2. **Fixes.**
+   - `schedule.py`: exceptional-exit order as approved, plus the `closed` guard in `_call`.
+   - `export.py`: `images.clear()` after `emit`, and in `finally` with `reads.clear()`.
+   - The same 6 tests: **6 passed** in 3.08 s (`.tmp/rcfx/green.log`).
+3. **Mutants** (`.tmp/rcfx/mut/run_mutants.py`). Each is a copy of one changed file. A scratch `-p mutload` plugin on `-o pythonpath=.tmp/rcfx/mut` maps only that module to the copy; a per-mutant `loaded.txt` marker shows the copy was imported. Identity copies M0 (schedule, export) passed.
+
+   | Mutant | Result | Failing assert |
+   |---|---|---|
+   | M1 teardown back behind the parent wait | KILLED | "the worker was not stopped while the parent step ran" |
+   | M2 `cancel_futures` dropped | KILLED | `['blocked', 'late'] == ['blocked']` |
+   | M3 batch reference kept | KILLED | 5 failed (peaks) |
+   | M4 window `+2` | KILLED | 5 failed |
+   | M5 closed-queue guard removed | KILLED | `late`: `1 == 0` |
+   | M6 exception-path clear removed | KILLED | `live.now`: `1 == 0` |
+
+   Afterwards `ruff format` moved one comment in `schedule.py` to its own line (no logic change); the mutant anchors are unchanged.
+4. **Gates and docs.** On the final bytes of the 4 changed code and test files:
+   - `ruff check`: `All checks passed!`
+   - `ruff format --check`: `4 files already formatted`. The first check reported 3 files to reformat; I fixed them with Edit.
+   - mypy `src/curation`, Windows: `Success: no issues found in 310 source files`. The same with `--platform linux`.
+   - Docs: `docs/stages/S3-concept-scores.md` (the run paragraph), `docs/execution.md` (the review export), `docs/implementation-notes.md` (T-RESOPT-CONCEPTS items 4 and 6). None of the three has a budget in `doc_budgets.json`.
+
+### RC1: what happens to a running parent step
+
+- **It is not killed.** A thread cannot be stopped, and `Future.cancel` refuses a RUNNING future (`_base.py:371-372`).
+- **Its outcome is never posted** on the closed results queue (the `closed` guard under `self.lock`).
+- **Its `shard_writer` commit lands or never does.**
+  - If it lands, the commit is valid: every node it reads was DONE before it started, and its stage hash and input digest are the expected ones.
+  - If it never lands, no committed state exists, and a rerun redoes the shard.
+  - Either way resume stays correct (R-031). There is one writer per shard, and state lives on the store (decision 92).
+- **The final wait is unbounded by design.**
+  - On an object store it is bounded per request by `storage.object.timeouts.connect_s`, `read_s` and `request_retries` (`storage/settings.py:236`, `:256-257`). On a local filesystem nothing bounds it.
+  - It holds no worker or device: workers are stopped and the VRAM check is done before it starts.
+  - At interpreter exit, the stdlib also joins such a thread (`thread.py:23-37`, `_python_exit`, registered with `threading._register_atexit`).
+
+### Class sets (one run, on the final bytes)
+
+- Run with `.tmp/rcfx/class_run.sh` through `test_slot.py`, `-n 2`, `--basetemp=<root>/.tmp/rcfx/bt`.
+- Covered: `tests/concepts`, `tests/review`, and the importers of the changed modules: `ground_truth/test_silver.py`, `test_keyword_review.py`, `profile/test_t012p3_profile.py`, `test_examples_and_modes.py`, `test_family_modes.py`, `decision/test_s8_rootfree.py`, `cli/test_curate_mode_position.py`, `test_curate_modes.py`, `test_curate_units.py`, `test_curate_fup3.py`.
+- Result: **1243 passed, 3 skipped in 432.72 s** (`.tmp/rcfx/class.log`).
+- `not_run`:
+  - `tests/gpu_pass`: no `gpu_pass` change.
+  - The configs sweep and `test_config_key_effect.py`: no key changed.
+  - The digest-pin suites: no digest changed.
+  - `test_evidence_hash_scopes`, `test_json_depth`: they do not exist.
+  - The full suite: the PM runs it.
+  - Linux execution: only mypy `--platform linux` ran.
+  - Any live GPU or process run: not authorized. The thread and queue doubles are not live evidence.
+
+### Configuration audit (delta)
+
+No key was added or changed.
+
+| Operational value or behavior | Configuration path | Override and refusal evidence | Retained-literal class |
+|---|---|---|---|
+| Worker stop on an exceptional exit | `concepts.run.worker_stop_s` (existing, required) | `test_cancel_stops_workers_before_the_parent_settles` (0.01 s); existing refusal tests in `test_s3_settings.py` | configurable |
+| Parent pool width | `concepts.run.parent_threads` (existing) | the same test (1); existing refusals | configurable |
+| Read-ahead window bound | `review.run.read_ahead_batches` (existing) | `test_read_ahead_holds_at_most_one_plus_depth_batches` (0, 1, 2); existing refusals in `test_rvw_settings.py` | configurable |
+| `cancel_futures=True`, `wait=False` on an exception; final `wait=True` | code | M1, M2 | safety-bound (worker and device release before a blocking wait; no deployment choice) |
+| `closed` flag | code | M5 | protocol-bound (no post on a closed queue) |
+| Test event bounds (`release.wait(20)`, `stopped.wait(10)`, `join(20)`), tracked bytes, inline pool | tests | n/a | test-only |
+
+### Pre-mortem (own new code)
+
+1. A parent step blocked forever still blocks `run_nodes` from returning (by design), but it no longer holds a worker or device. A second Ctrl-C interrupts that join.
+2. `images.clear()` empties the list `emit` passed to `contact_sheet`. If a future `contact_sheet` kept the list after it returns, it would see an empty list. Today it returns PNG bytes and keeps nothing.
+3. A parent step that finishes after `closed` drops its outcome. That is correct only because the loop has already exited. `closed` is set only in `finally`.
+4. On a normal exit `closed` is also set before teardown, but no parent step is running then, so nothing is dropped.
+5. The VRAM check on an exceptional exit now runs before running parent steps settle. Parent steps are CPU-side (tables, selection), so the reading is not affected. That is an assumption based on the node table in Step 0.
+
+### Scratch
+
+- Written: `bt` ~0.182 GB, mutant copies 0.0002 GB, logs about 15 KB; about **0.18 GB** in total.
+- `purge_tmp.py purge-children .tmp/rcfx bt mut tmp` removed `mut` and `tmp`. It **refused `bt`**: protected `models` folders of the test fixtures, the same as the earlier round. Left for the PM.
+- Kept: `red.log`, `green.log`, `class.log`, `run.sh`, `class_run.sh`.
+- No process left running: the background pytest and the monitor both ended.
+
+### Handoff (fix round 1)
+
+- **Current status:** RC1 and RC2 fixed and tested; gates clean; not committed.
+- **What was already done:**
+  - Both RCA tables.
+  - Regressions red on `94d26b7` (6 failed) and green after the fix.
+  - 6 of 6 mutants killed; both identity mutants pass.
+  - Class sets 1243 passed and 3 skipped in one run.
+  - ruff, format and mypy (Windows and linux) clean.
+  - Docs: S3 stage doc, `execution.md`, implementation notes.
+  - Changed files: `src/curation/concepts/schedule.py`, `src/curation/review/export.py`, `tests/concepts/test_s3_overlap.py`, `tests/review/test_rvw_export.py`, and the three docs.
+- **What the next agent must do:**
+  - Review only the delta: the `run()` `finally` and `_call` in `schedule.py`; the batch loop in `export.py`.
+  - The PM purges `.tmp/rcfx/bt`, runs the full suite and the GPU smoke after merge, and files the two P3 items.
+- **What must not be repeated:** the RCA sweeps, the red/green runs, the mutants (`.tmp/rcfx` logs), the class-set run.
+- **Noticed, not done:**
+  - P3: `storage/layer.py:362-384` `prefetch` holds up to depth + 2 results; its docstring bounds only loads in flight.
+  - P3, plausible, source read only: `vlm/stage.py:933-960` `_Feeder`. The previous `data` survives the next `_top_up` (+1 request).

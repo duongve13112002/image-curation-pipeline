@@ -7,14 +7,18 @@ limit of the store keys)."""
 from __future__ import annotations
 
 import json
+import queue
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace as NS
 from typing import Any
 
 import pytest
 
 from c_helpers import ThreadLauncher, build_project, factory_for, idle_probe, tinted_jpeg
 from curation.concepts import run as run_mod
+from curation.concepts import schedule as sched_mod
 from curation.concepts import worker as worker_mod
 from curation.concepts.errors import ConceptsError
 from curation.concepts.run import ConceptsReport, run_concepts
@@ -255,3 +259,124 @@ def test_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for rep in last.sources.values():
         assert STAGE_REF_SCORES in rep.ran and STAGE_HEALTH in rep.ran + rep.done_before
     assert _digest(cut.root) == _digest(whole.root)
+
+
+# ---- fix round 1, RC1: a cancelled run stops its workers before it waits for a running parent step ---------------
+class _ClosableQueue(queue.Queue[Any]):
+    """LABELLED DOUBLE of a launcher queue: counts puts after `close_queue` (a closed `multiprocessing.Queue` raises)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed = False
+        self.late = 0
+
+    def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+        if self.closed:
+            self.late += 1
+            return
+        super().put(item, block, timeout)
+
+
+class _StopHandle:
+    """LABELLED DOUBLE of a worker process that holds its job until it is stopped (teardown's join)."""
+
+    pid = None
+
+    def __init__(self) -> None:
+        self.stopped = threading.Event()
+
+    def is_alive(self) -> bool:
+        return not self.stopped.is_set()
+
+    def join(self, timeout: float | None = None) -> None:
+        self.stopped.set()
+
+    terminate = kill = join
+
+
+class _HoldingLauncher:
+    """LABELLED DOUBLE launcher: one worker that reports ready and never answers its job."""
+
+    def __init__(self) -> None:
+        self.handle = _StopHandle()
+        self.queues: list[_ClosableQueue] = []
+
+    def new_queue(self) -> _ClosableQueue:
+        self.queues.append(_ClosableQueue())
+        return self.queues[-1]
+
+    def start(self, args: Any, jobs: Any, results: Any) -> _StopHandle:
+        results.put(("ready", args.worker_id))
+        return self.handle
+
+    def close_queue(self, q: _ClosableQueue) -> None:
+        q.closed = True
+
+
+def test_cancel_stops_workers_before_the_parent_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A KeyboardInterrupt while a parent step blocks and a task is in flight: the worker stops at once, the scheduler
+    still waits for the running parent step (the store stays usable), the unstarted parent step never runs, and the
+    late parent outcome is never posted on the closed results queue."""
+    monkeypatch.setattr(sched_mod, "check_cache_dir", lambda *a: None)
+    entered, release = threading.Event(), threading.Event()
+    ran: list[str] = []
+
+    def blocked() -> list[Any]:
+        entered.set()
+        release.wait(20)
+        ran.append("blocked")
+        return []
+
+    def late() -> list[Any]:
+        ran.append("late")
+        return []
+
+    def observe(s: Snapshot) -> None:
+        if entered.is_set() and s.in_flight:
+            raise KeyboardInterrupt("labelled cancellation")
+
+    run = NS(
+        overlap=True, parent_threads=1, compute="cpu", cpu_processes=1, worker_stop_s=0.01, shard_timeout_s=60
+    )
+    gpu = NS(cache_dir=".cache", retry_limit=0, vram_check=NS(after_must_match_baseline=False))
+    launcher = _HoldingLauncher()
+    ex = sched_mod.Execution(
+        NS(project_root=tmp_path, settings=None),
+        NS(run=run, gpu=gpu),  # type: ignore[arg-type]
+        "rc1",
+        None,  # type: ignore[arg-type]
+        "numpy",
+        launcher,  # type: ignore[arg-type]
+        None,
+        time.sleep,
+        time.monotonic,
+        NS(executions=[]),
+        observe,
+    )
+    nodes = [
+        sched_mod.Node((0, 0), "work", lambda: [NS(shard_id="s")]),  # type: ignore[list-item]
+        sched_mod.Node((0, 1), "blocked", blocked),
+        sched_mod.Node((0, 2), "late", late),  # waits behind `blocked` on the one parent thread
+    ]
+    errors: list[BaseException] = []
+
+    def drive() -> None:
+        try:
+            sched_mod.run_nodes(ex, nodes, needs_models=False)
+        except BaseException as exc:  # noqa: BLE001 - the test reads it
+            errors.append(exc)
+
+    thread = threading.Thread(target=drive, daemon=True)
+    thread.start()
+    try:
+        assert launcher.handle.stopped.wait(10), "the worker was not stopped while the parent step ran"
+        assert thread.is_alive() and ran == []  # the running parent step still owns the store
+    finally:
+        release.set()
+        thread.join(20)
+    assert not thread.is_alive()
+    assert [type(e) for e in errors] == [KeyboardInterrupt]
+    assert ran == ["blocked"]  # `late` was cancelled before it started
+    assert launcher.queues[0].late == 0
