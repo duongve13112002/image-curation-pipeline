@@ -6,7 +6,7 @@ Active requirements; cite R-IDs in every brief, plan and report. Class: **user**
 
 | ID | Requirement | Class |
 | --- | --- | --- |
-| R-001 | Recall first: losing a correct image is worse than keeping a wrong one; doubtful images go to review; nothing is deleted by the pipeline | user |
+| R-001 | Recall first: losing a correct image is worse than keeping a wrong one; nothing is deleted by the pipeline. Doubt that remains after calibration is kept with an `uncertain` flag and a reason code in the manifest (filterable at training time), not sent to review; only a bounded monitoring sample (a profile value, a count per run) goes to review (decision 291) | user |
 | R-002 | The pipeline decides; a separate script acts. The pipeline's output is a manifest; the label manifest is the truth, folders are views | user |
 | R-003 | Hard reasons only for technical facts (undecodable, corrupt or truncated file; animated GIF, APNG or WebP; zero-variance image; side below the fitted minimum; duplicate non-representatives); everything else is a soft filter whose levels map to `flag`, `review` or `reject` per configuration | user |
 | R-004 | Thresholds are configuration, never hard-coded and never guessed: every threshold is produced by an agent-run experiment on ground truth or a benchmark (the `fit` mode), with an evidence report; until then it holds a `fit_from_*` sentinel; published values are only experiment starting points | user (decision 71) |
@@ -22,7 +22,7 @@ Active requirements; cite R-IDs in every brief, plan and report. Class: **user**
 | R-019 | Non-image files are found by decoding, not by extension | user |
 | R-020 | Every occurrence ends with one outcome (`keep`, `no_match`, `review`, `reject`, `duplicate`, `non_image`, `invalid`), tags, flags and reason codes ([contracts](../contracts/README.md#enums)) | user |
 | R-035 | Policy defaults: NSFW `explicit` excluded, `suggestive` kept with a flag, uncertain to review; watermark obvious excluded, medium to review, slight flagged; text-heavy kept (excluding screenshots and documents is optional, default off); AI-generated excluded when metadata proves it, a model detector flags (its action configurable); animated files excluded; NSFW, watermark, text and AI signals come from models | user |
-| R-036 | Operating point: recall retained of at least 0.98 with a review rate of at most 5%, confirmed after the bake-off | user |
+| R-036 | Operating point: recall retained of at least 0.98 with a review rate of at most 5%, confirmed after the bake-off. The review load must stay usable at a billion images: beyond the bounded monitoring sample, doubt is kept flagged instead of reviewed (decision 291) | user |
 
 ## Input, output and data
 
