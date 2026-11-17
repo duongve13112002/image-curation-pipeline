@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 from curation.profile import ProfileError, load_profile
+from curation.profile.paths import against_cwd
 from curation.storage import StorageError, StorageSettings
 
 from .errors import ApplyError
@@ -43,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             p.add_argument("--plan", required=True, help="the plan id printed by `run` (sha256:<64 hex>)")
     args = parser.parse_args(argv)
+    args.profile = against_cwd(args.profile)
     root = args.project_root.resolve()
     try:
         config = load_profile(args.profile, project_root=root, mode="apply")

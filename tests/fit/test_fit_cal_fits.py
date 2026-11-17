@@ -839,6 +839,23 @@ def test_a_rerun_resumes_and_a_new_rule_revision_or_setting_recomputes(
         store.close("run-1")
 
 
+def test_a_router_shard_stored_before_the_identity_reference_ann_member_is_recomputed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-P3BATCH2 F1: revision 6 added `identity.reference_ann` to the artifact, so a shard of revision 5 (whose stored
+    artifact has no such member) must not resume: S6 and the fit's write check would refuse it, and a refit would resume it."""
+    store = fit_open_store(project)
+    s = cal_settings()
+    try:
+        assert fit_run.RULE_REVISIONS["router"] >= 6
+        with monkeypatch.context() as old:
+            old.setitem(fit_run.RULE_REVISIONS, "router", 5)
+            assert run_experiments(store, fit_settings(), world_inputs(), cal_settings=s)[1] == []
+        assert run_experiments(store, fit_settings(), world_inputs(), cal_settings=s)[1] == ["vlm"]
+    finally:
+        store.close("run-1")
+
+
 def test_an_artifact_is_put_back_when_the_run_fails_after_writing_it(project: Path) -> None:
     store = fit_open_store(project)
     s = cal_settings(router=False)

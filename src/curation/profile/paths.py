@@ -64,6 +64,12 @@ def uri_parts(text: str) -> tuple[str, str] | None:
     return (m.group(1), m.group(2)) if m else None
 
 
+def against_cwd(path: Path) -> Path:
+    """A command-line path argument as the user typed it: a relative path is read against the current directory (as
+    docs/run-guide.md says), never against `--project-root` (which `load_profile` would otherwise do)."""
+    return path if path.is_absolute() else Path.cwd() / path
+
+
 def is_under(child: Path, parent: Path) -> bool:
     return fspath.is_under(child, parent)  # one plain form on both sides, see curation.fspath
 

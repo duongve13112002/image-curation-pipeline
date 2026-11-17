@@ -84,7 +84,8 @@ RULE_REVISIONS: dict[str, int] = {
     # router 3 = T-REFITFIX: the keyword head is trained, calibrated and gated on the own-concept keywords only
     # router 4 = T-ABSPOP: absent_p_max and its joint check are cut on the own pairs, capped by the own-population present cut
     # router 5 = T-CANDKEYS: `candidate_p_min` against `router.candidate_recall_target`, and the new `candidate_strong_p_min` result
-    "router": 5,
+    # router 6 = T-P3BATCH2 item 6: the artifact `identity.reference_ann` is recorded when the toggle is on
+    "router": 6,
     "external": 1,  # T-CANDEXT: the frozen-head external fit of the candidate-strong cut (external.py)
     "vlm": 1,
 }
