@@ -269,3 +269,9 @@ Pre-mortem (new code): (1) a refund written twice with different units under-cou
 ## Delta review (Codex, round 2; inserted by the PM)
 
 Delta `2278fc8..dc26b46`. **Verdict: PASS.** F1 (P1), F2 (P2), F3 (P2) closed; no new P0-P3 finding. 76 assigned tests and 28 reviewer probes passed (paged listings reordered or repeated, a refund listed before its block, a refund stored but reported failed, multi-process contention at `block_calls` 1 and 16, the connection-streak reset); 3 of 3 reviewer mutants killed, M7 included. The builder's deviations (scratch-script edit of `tests/vlm/ledger_child.py`, `rm -rf` of a base temp with fixture links) left no unintended tracked change (diff and status); their effect on ignored files cannot be proven from Git. `not_run`: Linux, live object-store pagination. Process writes 0.198 GB. Full report kept at `.tmp/pm-state/rvrv2-review.md`.
+
+## Follow-up: mypy test typing (T-MYPYVLM)
+
+Plan: (1) narrow/cast/monkeypatch the 8 errors in the two test files; (2) mypy both platforms + ruff; (3) run `tests/vlm`.
+Fixed: `test_resopt_vlm.py:405` and `test_resopt_fix1.py:286-295` use `monkeypatch.setattr` for methods and `cast` for labelled doubles (`QueueItem`, `StageSettings`, `Dispatch`; `stage.py:190`, `stage_settings`, `client.py`); `:98` assert `b.budget is not None`; `:114` `str(...)`. Sweep: mypy covers all 570 files, no other errors in `tests/vlm`.
+Checks: `mypy` and `mypy --platform linux`: Success (570 files); `ruff check`: All checks passed!; `ruff format --check`: 2 files already formatted; `tests/vlm`: 874 passed, 1 skipped. `not_run`: configs sweep, test_config_key_effect, digest pins, `test_evidence_hash_scopes` and `test_json_depth` (absent).

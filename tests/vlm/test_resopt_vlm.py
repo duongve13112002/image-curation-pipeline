@@ -383,7 +383,7 @@ def test_resopt_block_calls_override_sets_the_units_per_ledger_admission(
 
 
 def test_resopt_prefetch_requests_override_bounds_the_reads_ahead(
-    root: Path, posix_store: Storage, make_double: Callable[..., Double]
+    root: Path, posix_store: Storage, make_double: Callable[..., Double], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     held, first = threading.Event(), threading.Event()
 
@@ -402,7 +402,7 @@ def test_resopt_prefetch_requests_override_bounds_the_reads_ahead(
         reads.append(path)
         return real_read(source, path)
 
-    inputs.read_image = read_image  # type: ignore[method-assign]
+    monkeypatch.setattr(inputs, "read_image", read_image)
     c = _client(s, posix_store)
     t = threading.Thread(target=lambda: run_adjudication(posix_store, s, inputs, client=c))
     t.start()

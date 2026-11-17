@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from hypothesis import given
@@ -21,7 +21,7 @@ from test_vlm_ledger import _FlakyStore, backend_of
 
 import curation.vlm.stage as stage
 from curation.storage import Storage
-from curation.vlm.client import VlmClient
+from curation.vlm.client import Dispatch, VlmClient
 from curation.vlm.errors import BudgetExhausted, LedgerError, TransportError, VlmConfigError
 from curation.vlm.ledger import CallLedger, Lease, StorageLedgerStore, count_names
 from curation.vlm.settings import MAX_BLOCK_CALLS, BackendSettings
@@ -95,6 +95,7 @@ def test_fix1_a_refund_during_a_paged_listing_never_admits_more_than_the_budget(
     while store.hooks:  # a position no listing reached: the refund lands after the rival
         _, hook = store.hooks.pop(0)
         hook()
+    assert b.budget is not None
     assert 2 + granted <= b.budget
     assert owner.count(b) == 2 + granted  # nothing under-counted once the listing is quiet
 
@@ -111,7 +112,7 @@ def test_fix1_refunds_and_refused_tries_during_a_paged_listing_never_overspend(r
     serial = iter(range(1, 10**6))
 
     def token() -> str:
-        return data.draw(st.sampled_from(HEX), label="first hex") + f"{next(serial):031x}"
+        return str(data.draw(st.sampled_from(HEX), label="first hex")) + f"{next(serial):031x}"
 
     owner, rival, contender = _ledger(store, token), _ledger(store, token), _ledger(store, token)
     block = owner.reserve(b, "owner", "request", data.draw(st.integers(1, budget), label="owner units"))
@@ -279,17 +280,19 @@ def test_fix1_backend_down_counts_failures_since_the_last_other_outcome(
     assert watch.down(in_flight) is down
 
 
-def test_fix1_backend_down_after_an_answer_then_a_connection_failure_stops_the_run() -> None:
+def test_fix1_backend_down_after_an_answer_then_a_connection_failure_stops_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """F3 through `_Run._outcome` (the reviewer's probe; surrounding bookkeeping replaced by labelled no-op doubles)."""
     run = object.__new__(stage._Run)
     run.stop = None
-    run._leaders = [("k", None)]
+    run._leaders = [("k", cast(stage.QueueItem, None))]  # labelled double: `_outcome` reads only the key
     run.n_asked = run.n_sent = 0
     run._pending = []
-    run._settings = SimpleNamespace(commit_answers=16)
-    run._result = lambda *args: None
-    run._write_ready = lambda: None
-    d = SimpleNamespace(in_flight=0, stop=lambda: None)
+    run._settings = cast(StageSettings, SimpleNamespace(commit_answers=16))  # labelled double
+    monkeypatch.setattr(stage._Run, "_result", lambda *args: None)  # noqa: SLF001
+    monkeypatch.setattr(stage._Run, "_write_ready", lambda *args: None)  # noqa: SLF001
+    d = cast(Dispatch, SimpleNamespace(in_flight=0, stop=lambda: None))  # labelled double
     watch = stage._DownWatch(4)
     watch.sent(False)  # an answer came back earlier
     run._outcome(0, Outcome("r", None, TransportError("main", "connection failed"), 1), watch, d)
