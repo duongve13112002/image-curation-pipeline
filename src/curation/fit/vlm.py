@@ -32,7 +32,7 @@ import numpy as np
 from curation.vlm.stage_calibration import KEY_FIELDS, SCHEMA_ID, Key
 
 from .cal_cuts import Point, precision_cut, recall_cut, recall_result, small_reason
-from .cal_settings import CalSettings
+from .cal_settings import VLM_BAND_KEYS, CalSettings
 from .calibration import (
     ISOTONIC,
     PLATT,
@@ -435,30 +435,33 @@ def fit_vlm(
         artifacts={s.vlm_artifact: doc},
     )
     by_kind = {kind: [r for r in rows if r.kind == kind] for kind in ROLE_OF}
-    return [
-        calibration,
-        _keyword(s, fits, by_kind[KIND_KEYWORD], roles[KEYWORD_SCORER]),
-        *_limits(
-            s,
-            fits,
-            by_kind[KIND_OWN],
-            roles[SCORER],
-            kind=KIND_OWN,
-            names=(NAMES[2], NAMES[3]),
-            keys=("decision.vlm_present_p_min", "decision.vlm_absent_p_max"),
-            precision=s.vlm_precision_present,
-        ),
-        *_limits(
-            s,
-            fits,
-            by_kind[KIND_CANDIDATE],
-            roles[SCORER],
-            kind=KIND_CANDIDATE,
-            names=(NAMES[4], NAMES[5]),
-            keys=("decision.vlm_candidate_present_p_min", "decision.vlm_candidate_absent_p_max"),
-            precision=s.vlm_precision_candidate,
-        ),
-    ]
+    return keep_vlm_bands_ordered(
+        s,
+        [
+            calibration,
+            _keyword(s, fits, by_kind[KIND_KEYWORD], roles[KEYWORD_SCORER]),
+            *_limits(
+                s,
+                fits,
+                by_kind[KIND_OWN],
+                roles[SCORER],
+                kind=KIND_OWN,
+                names=(NAMES[2], NAMES[3]),
+                keys=VLM_BAND_KEYS[KIND_OWN],
+                precision=s.vlm_precision_present,
+            ),
+            *_limits(
+                s,
+                fits,
+                by_kind[KIND_CANDIDATE],
+                roles[SCORER],
+                kind=KIND_CANDIDATE,
+                names=(NAMES[4], NAMES[5]),
+                keys=VLM_BAND_KEYS[KIND_CANDIDATE],
+                precision=s.vlm_precision_candidate,
+            ),
+        ],
+    )
 
 
 def _keyword(
@@ -494,7 +497,8 @@ def _limits(
     precision: float,
 ) -> list[FitResult]:
     """The present (precision) and absent (recall) cuts of ONE request kind, on that kind's rows only, through the map of the
-    kind's calibration group."""
+    kind's calibration group. The absent cut stays strictly below the stricter of this run's present cut and the present cut
+    the profile holds (T-VLMHELD)."""
     present_name, absent_name = names
     fit, why = _kind_fit(fits, kind, SCORER, identity, s.vlm_kind_groups[kind])
     if fit is None:
@@ -514,16 +518,38 @@ def _limits(
     small = small_reason(dev, test, s, f"vlm_{kind}_absent")
     if small is not None:
         return [present, not_run(absent_name, small)]
-    present_cut = present.values.get(keys[0])
-    if present_cut is None:
+    if (problem := s.held_vlm_problem(keys[0])) is not None:
+        return [present, not_run(absent_name, f"{problem}: {keys[1]} has no present bound to stay below")]
+    # two bounds, the stricter wins (T-VLMHELD): the present cut adopted in this run, and the present cut the profile already
+    # holds from an earlier fit (the merge keeps it when this run does not adopt a new one; `profile/rules.py` then
+    # refuses an absent cut at or above it). A sentinel or absent key is not held.
+    caps: list[tuple[float, str]] = []
+    adopted = present.values.get(keys[0])
+    if adopted is not None:
+        caps.append((adopted, f"{keys[0]} adopted in this run"))
+    held = s.held_vlm_cut(keys[0])
+    if held is not None:
+        caps.append((held, f"{keys[0]} held by the overlay"))
+    if not caps:
         return [
             present,
             not_run(
                 absent_name,
-                f"{keys[0]} is not fitted ({present.status}): {keys[1]} is capped below it",
+                f"{keys[0]} is not fitted in this run ({present.status}) and not held by the profile: "
+                f"{keys[1]} has no present bound to stay below",
             ),
         ]
-    cut = recall_cut(dev, test, below=True, s=s, limit=present_cut)  # strictly below `present` (S8 load rule)
+    limit, source = min(caps)
+    cut = recall_cut(dev, test, below=True, s=s, limit=limit)  # strictly below the bound (S8 load rule)
+    if cut.reason:
+        return [
+            present,
+            not_run(
+                absent_name,
+                f"{keys[1]}: {cut.reason} (strictly below {limit:.6g}, {source}; {keys[0]})",
+                notes=(CONSTRUCTION_NOTE, KIND_NOTE),
+            ),
+        ]
     absent = recall_result(
         absent_name,
         {keys[1]: cut.value},
@@ -537,6 +563,56 @@ def _limits(
             CONSTRUCTION_NOTE,
             KIND_NOTE,
             "S8 calls a pair absent only when the router's second signal agrees (decision.policy); this limit is the VLM's half",
+            # only when the profile holds the present key, so a run with nothing held keeps its report bytes
+            *(
+                (
+                    f"{keys[1]} is cut strictly below {limit:.6g} ({source}); the profile holds {keys[0]} {held:.6g}, "
+                    f"this run adopted {'none' if adopted is None else format(adopted, '.6g')}",
+                )
+                if held is not None
+                else ()
+            ),
         ),
     )
     return [present, absent]
+
+
+def keep_vlm_bands_ordered(s: CalSettings, results: list[FitResult]) -> list[FitResult]:
+    """The VLM band pairs the profile orders (`vlm_decision_bands`, `vlm_candidate_bands`, `profile/rules.py`): the absent
+    cut below the present cut. The merged profile holds a key this run does not adopt (an earlier fit's value), so a value
+    adopted here must sit on the right side of the held one, or the reload refuses the overlay and restores it. `_limits`
+    already caps an absent cut by the held present cut; this pass covers the other direction (a new present cut at or
+    below a held absent cut) and re-checks the first. The side that breaks the order becomes `not_run` with a reason
+    naming both keys; nothing is moved or loosened. When this run adopts both keys of a pair the held values are gone, so
+    the pair is left alone. Like the router's pass it errs toward not adopting: a held key the merge would release anyway
+    still counts, and the next run is free of it (T-ABSPOP, `router.keep_bands_ordered`). The keyword kind has no pair."""
+    by_name = {r.name: r for r in results}
+    refused: dict[str, str] = {}
+    for kind, (present_name, absent_name), (present_key, absent_key) in (
+        (KIND_OWN, (NAMES[2], NAMES[3]), VLM_BAND_KEYS[KIND_OWN]),
+        (KIND_CANDIDATE, (NAMES[4], NAMES[5]), VLM_BAND_KEYS[KIND_CANDIDATE]),
+    ):
+        present, absent = by_name.get(present_name), by_name.get(absent_name)
+        if present is None or absent is None:
+            continue
+        new_present = present.values.get(present_key) if present.adopted else None
+        new_absent = absent.values.get(absent_key) if absent.adopted else None
+        if new_present is not None and new_absent is None:
+            held_absent = s.held_vlm_cut(absent_key)
+            if (problem := s.held_vlm_problem(absent_key)) is not None:
+                refused[present_name] = f"{problem}: {present_key} cannot be kept above it"
+            elif held_absent is not None and held_absent >= new_present:
+                refused[present_name] = (
+                    f"{present_key} {new_present:.6g} is not above {absent_key} {held_absent:.6g} that the overlay holds "
+                    f"from an earlier fit and this run does not replace ({kind} band rule)"
+                )
+        if new_absent is not None and new_present is None:
+            held_present = s.held_vlm_cut(present_key)
+            if (problem := s.held_vlm_problem(present_key)) is not None:
+                refused[absent_name] = f"{problem}: {absent_key} cannot be kept below it"
+            elif held_present is not None and new_absent >= held_present:
+                refused[absent_name] = (
+                    f"{absent_key} {new_absent:.6g} is not below {present_key} {held_present:.6g} that the overlay holds "
+                    f"from an earlier fit and this run does not replace ({kind} band rule)"
+                )
+    return [not_run(r.name, refused[r.name]) if r.name in refused else r for r in results]

@@ -1,0 +1,374 @@
+"""T-VLMHELD: a band cut the profile (its overlay) already holds bounds the VLM fit's other cut of the pair, as the held router
+cuts bound the router fit (T-ABSPOP). Pairs: own `decision.vlm_present_p_min` / `vlm_absent_p_max` and candidate
+`decision.vlm_candidate_present_p_min` / `vlm_candidate_absent_p_max`; the keyword kind has one key and no pair. The real
+fit runs on the seeded VLM world; the held values are what the overlay reload checks (`overlay_view`), never the `--profile`
+file. Labelled doubles: `precision_cut` replaced to leave a present cut unadopted, crafted `FitResult`s for the ordering pass,
+and the `run_fit` loaders (as in test_abspop_fit)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from cal_helpers import ROLES, cal_values, vlm_world
+from test_fit_merge import _fit, _loaded
+
+from curation.fit import run as run_module
+from curation.fit import vlm as vlm_module
+from curation.fit.cal_cuts import RecallCut
+from curation.fit.cal_settings import CalSettings, overlay_view
+from curation.fit.result import FITTED, NOT_RUN, UNCONFIRMED, FitResult, not_run
+from curation.fit.vlm import NAMES, fit_vlm
+from curation.profile.sentinels import Sentinel
+
+OWN = ("own", NAMES[2], NAMES[3], "decision.vlm_present_p_min", "decision.vlm_absent_p_max")
+CANDIDATE = (
+    "candidate",
+    NAMES[4],
+    NAMES[5],
+    "decision.vlm_candidate_present_p_min",
+    "decision.vlm_candidate_absent_p_max",
+)
+KINDS = pytest.mark.parametrize("kind", [OWN, CANDIDATE], ids=["own", "candidate"])
+
+
+def holding(**held: Any) -> dict[str, Any]:
+    """What the overlay reload checks, as far as the VLM fit reads it: the `decision` block with the held keys."""
+    return {
+        "router": cal_values()[
+            "router"
+        ],  # the held view is a whole profile: its router block is there, unread by a VLM fit
+        "decision": {k.removeprefix("decision."): v for k, v in held.items()},
+    }
+
+
+def settings(held: Mapping[str, Any] | str | None = None, **overrides: Any) -> CalSettings:
+    return CalSettings.from_values(cal_values(**overrides), router=False, vlm=True, held=held)
+
+
+def fit(held: Mapping[str, Any] | str | None = None, **overrides: Any) -> dict[str, FitResult]:
+    return {r.name: r for r in fit_vlm(settings(held, **overrides), vlm_world(), ROLES, {})}
+
+
+def result(name: str, adopted: bool, **values: float) -> FitResult:
+    return FitResult(name, FITTED, "crafted", values=values) if adopted else not_run(name, "crafted")
+
+
+def overlay_holding(configs: Path, name: str, key: str, value: float) -> tuple[Path, Path]:
+    """The dev overlay of a temporary project after an earlier fit adopted `key` (the real merge, reload and loader rule);
+    the profile of the tests below does not extend it."""
+    project = configs.parent
+    overlay = configs / "curation.dev.fitted.yaml"
+    _fit(overlay, project, "r-1", [result(name, True, **{key: value})], ["sc-a"])
+    return project, overlay
+
+
+BASE = fit()  # nothing held: this run's own present cut is the only bound
+
+
+def unadopt_present(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    """Labelled double: this run's present cuts are not adopted (`not_run` or `unconfirmed`); the absent cuts stay real."""
+
+    def double(name: str, *args: Any, **kwargs: Any) -> FitResult:
+        return not_run(name, "crafted") if status == NOT_RUN else FitResult(name, UNCONFIRMED, "crafted")
+
+    monkeypatch.setattr(vlm_module, "precision_cut", double)
+
+
+def no_cut_below_the_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Labelled double: the recall cut finds no observed dev value below its limit (the seeded world always has one)."""
+
+    def double(*args: Any, **kwargs: Any) -> RecallCut:
+        return RecallCut(math.nan, (0, 0), (0, 0), False, (), "no dev value below the limit")
+
+    monkeypatch.setattr(vlm_module, "recall_cut", double)
+
+
+# ---- the cap -------------------------------------------------------------------------------------------------------------
+def test_a_held_present_cut_below_the_unbounded_absent_cut_lowers_it_strictly_and_says_which_bound() -> None:
+    _, present_name, absent_name, present_key, absent_key = CANDIDATE
+    unbounded = BASE[absent_name].values[absent_key]
+    held = 0.1
+    assert (
+        unbounded > held
+    )  # the world discriminates: this run's own present cut (0.67) would let the old code write it
+    got = fit(holding(**{present_key: held}))[absent_name]
+    assert got.adopted and got.values[absent_key] < held
+    assert any(f"{present_key} held by the overlay" in n and "0.1" in n for n in got.notes), got.notes
+
+
+def test_a_held_present_cut_equal_to_the_absent_cut_is_an_overlap_and_a_looser_one_changes_nothing() -> None:
+    _, _, absent_name, present_key, absent_key = CANDIDATE
+    unbounded = BASE[absent_name].values[absent_key]
+    equal = fit(holding(**{present_key: unbounded}))[absent_name]  # `absent < present` is strict
+    assert not equal.adopted or equal.values[absent_key] < unbounded
+    above = fit(holding(**{present_key: unbounded + 1e-9}))[absent_name]
+    assert (
+        above.values == BASE[absent_name].values
+    )  # the unbounded cut already sits strictly below the held one
+    far = fit(holding(**{present_key: 0.99}))[absent_name]
+    assert far.values == BASE[absent_name].values  # this run's own, tighter present cut stays the bound
+    assert any("adopted in this run" in n for n in far.notes), far.notes
+
+
+@KINDS
+@pytest.mark.parametrize("status", [NOT_RUN, UNCONFIRMED])
+def test_a_held_present_cut_bounds_absent_when_this_run_does_not_adopt_present(
+    kind: tuple[str, ...], status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, present_name, absent_name, present_key, absent_key = kind
+    unadopt_present(monkeypatch, status)
+    held = 0.3
+    got = fit(holding(**{present_key: held}))
+    assert not got[present_name].adopted
+    absent = got[absent_name]
+    assert absent.adopted, absent.reason  # the old code: not_run, "is not fitted"
+    assert absent.values[absent_key] < held
+    assert any(f"{present_key} held by the overlay" in n for n in absent.notes)
+
+
+@KINDS
+@pytest.mark.parametrize("status", [NOT_RUN, UNCONFIRMED])
+def test_no_present_bound_at_all_leaves_absent_not_run_and_the_reason_names_both_keys(
+    kind: tuple[str, ...], status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, absent_name, present_key, absent_key = kind
+    unadopt_present(monkeypatch, status)
+    for held in (
+        None,
+        holding(),
+        holding(**{present_key: Sentinel("fit_from_gt")}),
+    ):  # a sentinel is not held
+        absent = fit(held)[absent_name]
+        assert absent.status == NOT_RUN
+        assert present_key in absent.reason and absent_key in absent.reason
+        assert "not fitted in this run" in absent.reason and "not held" in absent.reason
+
+
+@KINDS
+def test_an_absent_cut_that_cannot_sit_below_the_held_present_cut_is_not_run_naming_both_keys(
+    kind: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, absent_name, present_key, absent_key = kind
+    no_cut_below_the_bound(monkeypatch)
+    got = fit(holding(**{present_key: 0.3}))[absent_name]
+    assert got.status == NOT_RUN and not got.values and "no dev value below" in got.reason
+    assert absent_key in got.reason and present_key in got.reason and "held by the overlay" in got.reason
+    assert "0.3" in got.reason
+
+
+@KINDS
+@pytest.mark.parametrize("bad", ["oops", 1.5, 0, -0.1, True, [0.5]])
+def test_a_held_present_cut_that_is_not_a_number_in_0_1_refuses_absent_with_the_full_key(
+    kind: tuple[str, ...], bad: Any
+) -> None:
+    _, present_name, absent_name, present_key, _ = kind
+    got = fit(holding(**{present_key: bad}))
+    assert got[absent_name].status == NOT_RUN
+    assert (
+        f"{present_key} is held as" in got[absent_name].reason
+        and "no present bound" in got[absent_name].reason
+    )
+    assert got[present_name].adopted  # the present cut itself does not depend on the held absent side here
+
+
+def test_an_overlay_that_does_not_load_refuses_every_vlm_absent_cut_with_its_reason() -> None:
+    got = fit("the overlay x.yaml does not load, so the held router cuts cannot be read: boom")
+    for kind in (OWN, CANDIDATE):
+        assert got[kind[2]].status == NOT_RUN and "does not load" in got[kind[2]].reason
+
+
+def test_nothing_held_leaves_the_absent_result_notes_as_they_were() -> None:
+    """The report bytes of a run with no held band are pinned (test_noise_other_pins): no bound note is added."""
+    for kind in (OWN, CANDIDATE):
+        assert not any("strictly below" in n for n in BASE[kind[2]].notes)
+    for held in (holding(), holding(**{OWN[3]: Sentinel("fit_from_gt")})):
+        assert fit(held)[OWN[2]].notes == BASE[OWN[2]].notes
+
+
+def test_the_keyword_kind_has_no_band_pair_and_ignores_held_decision_keys() -> None:
+    held = holding(**{OWN[3]: 0.1, CANDIDATE[3]: 0.1, OWN[4]: 0.05, CANDIDATE[4]: 0.05})
+    got = fit(held)[NAMES[1]]
+    assert set(got.values) == {"vlm.keyword_verification.p_min", "vlm.keyword_verification.form"}
+    assert got.values == BASE[NAMES[1]].values and got.status == FITTED
+
+
+# ---- the opposite direction: a new present cut against a held absent cut ----------------------------------------------------
+def ordered(
+    kind: tuple[str, ...], present: FitResult, absent: FitResult, held: Mapping[str, Any] | str
+) -> dict[str, FitResult]:
+    s = settings(held)
+    others = [r for n, r in BASE.items() if n not in (kind[1], kind[2])]
+    return {r.name: r for r in vlm_module.keep_vlm_bands_ordered(s, [*others, present, absent])}
+
+
+@KINDS
+def test_a_new_present_cut_at_or_below_a_held_absent_cut_is_not_adopted(kind: tuple[str, ...]) -> None:
+    _, present_name, absent_name, present_key, absent_key = kind
+    new = result(present_name, True, **{present_key: 0.5})
+    none = result(absent_name, False)
+    for held, ok in ((0.6, False), (0.5, False), (0.4, True), (Sentinel("fit_from_gt"), True)):
+        got = ordered(kind, new, none, holding(**{absent_key: held}))[present_name]
+        assert got.adopted is ok, (held, got)
+    refused = ordered(kind, new, none, holding(**{absent_key: 0.5}))[present_name]
+    assert refused.status == NOT_RUN and present_key in refused.reason and absent_key in refused.reason
+    unreadable = ordered(kind, new, none, holding(**{absent_key: "oops"}))[present_name]
+    assert unreadable.status == NOT_RUN and f"{absent_key} is held as" in unreadable.reason
+
+
+@KINDS
+def test_an_absent_cut_not_below_a_held_present_cut_is_not_adopted_and_a_replaced_pair_is_left_alone(
+    kind: tuple[str, ...],
+) -> None:
+    _, present_name, absent_name, present_key, absent_key = kind
+    new = result(absent_name, True, **{absent_key: 0.3})
+    none = result(present_name, False)
+    assert ordered(kind, none, new, holding(**{present_key: 0.3}))[absent_name].status == NOT_RUN
+    assert ordered(kind, none, new, holding(**{present_key: 0.31}))[absent_name].adopted
+    both = ordered(
+        kind,
+        result(present_name, True, **{present_key: 0.5}),
+        new,
+        holding(**{present_key: 0.1, absent_key: 0.9}),
+    )
+    assert (
+        both[present_name].adopted and both[absent_name].adopted
+    )  # this run replaces both: the held ones are gone
+    nothing = ordered(kind, none, result(absent_name, False), holding(**{present_key: 0.1, absent_key: 0.9}))
+    assert nothing[present_name].status == nothing[absent_name].status == NOT_RUN
+
+
+def test_the_own_pair_does_not_check_the_candidate_pair_and_the_other_way() -> None:
+    new = result(OWN[1], True, **{OWN[3]: 0.5})
+    none = result(OWN[2], False)
+    assert ordered(OWN, new, none, holding(**{CANDIDATE[4]: 0.9}))[OWN[1]].adopted
+    new_c = result(CANDIDATE[1], True, **{CANDIDATE[3]: 0.5})
+    none_c = result(CANDIDATE[2], False)
+    assert ordered(CANDIDATE, new_c, none_c, holding(**{OWN[4]: 0.9}))[CANDIDATE[1]].adopted
+
+
+@KINDS
+def test_fit_vlm_applies_the_ordering_pass_to_its_own_results(
+    kind: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Labelled double: no absent cut fits (absent is not adopted this run), and the profile holds an absent cut above this
+    run's new present cut. The pass must refuse the new present cut."""
+    _, present_name, absent_name, present_key, absent_key = kind
+    mine = BASE[present_name].values[present_key]
+    no_cut_below_the_bound(monkeypatch)
+    got = fit(holding(**{present_key: 0.3, absent_key: min(1.0, mine + 0.2)}))
+    assert got[absent_name].status == NOT_RUN
+    assert got[present_name].status == NOT_RUN and absent_key in got[present_name].reason
+    kept = fit(
+        holding(**{present_key: 0.3, absent_key: mine / 2})
+    )  # a held absent cut below the new present cut
+    assert kept[present_name].adopted
+
+
+# ---- the held value is what the overlay reload checks (T-ABSPOP re-review R1), through the real merge and reload ------------
+def test_a_present_cut_held_only_in_the_overlay_bounds_absent_and_the_reload_accepts(configs: Path) -> None:
+    _, _, absent_name, present_key, absent_key = CANDIDATE
+    project, overlay = overlay_holding(configs, NAMES[4], present_key, 0.1)
+    profile = cal_values()  # a `--profile` that does not hold the key and does not extend the overlay
+    assert settings(None).held_vlm_cut(present_key) is None
+    s = CalSettings.from_values(profile, router=False, vlm=True, held=overlay_view(overlay, project))
+    assert s.held_vlm_cut(present_key) == 0.1
+    absent = {r.name: r for r in fit_vlm(s, vlm_world(), ROLES, {})}[absent_name]
+    assert absent.adopted and absent.values[absent_key] < 0.1
+    _fit(
+        overlay, project, "r-2", [absent], ["sc-a"]
+    )  # `vlm_candidate_bands` runs on this reload: equal or above is refused
+    decision = _loaded(overlay, project)["decision"]
+    assert decision["vlm_candidate_absent_p_max"] < decision["vlm_candidate_present_p_min"] == 0.1
+
+
+def test_the_unbounded_absent_cut_is_what_the_profile_rule_refuses_after_the_overlay_write(
+    configs: Path,
+) -> None:
+    """The defect itself, on the old fit's value: the reload refuses it, so the fit must not adopt it."""
+    _, _, absent_name, present_key, absent_key = CANDIDATE
+    project, overlay = overlay_holding(configs, NAMES[4], present_key, 0.1)
+    unbounded = BASE[absent_name]
+    assert unbounded.values[absent_key] >= 0.1
+    with pytest.raises(Exception, match="not below"):
+        _fit(overlay, project, "r-2", [unbounded], ["sc-a"])
+
+
+def test_run_fit_hands_the_vlm_fit_the_overlay_view_not_the_profile_file(
+    configs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A VLM-only run (`vlm_calls`, no `--router`) gets the held values too; the loaders are labelled doubles that stop the
+    run once the settings are built."""
+    _, _, _, present_key, _ = CANDIDATE
+    project, overlay = overlay_holding(configs, NAMES[4], present_key, 0.1)
+    profile = SimpleNamespace(values=cal_values())  # labelled double: the profile file holds no band key
+    seen: list[CalSettings] = []
+
+    class Stop(Exception):
+        pass
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        seen.append(args[4])
+        raise Stop
+
+    monkeypatch.setattr(run_module, "load_inputs", lambda *a, **k: SimpleNamespace(info={}, cal=None))
+    monkeypatch.setattr(run_module, "load_cal_inputs", stop)
+    with pytest.raises(Stop):
+        run_module.run_fit(
+            None,  # type: ignore[arg-type]
+            profile,
+            SimpleNamespace(confirm_scope="test_split"),  # type: ignore[arg-type]
+            ["sc-a"],
+            project_root=project,
+            run_id="r-2",
+            overlay=overlay,
+            vlm_calls=True,
+        )
+    assert seen[0].held_vlm_cut(present_key) == 0.1
+
+
+# ---- the stage hash --------------------------------------------------------------------------------------------------------
+# Digests of `CalSettings.view()` on the base commit d7f93c5 for the default `cal_values()`: an unheld VLM band leaves them.
+VIEW_DIGEST = {
+    "vlm_only": "4b0d51fa8e60f5ccd1939094206d7809565672e7d39a7ce589d882c5696cfeb6",
+    "router_only": "e5eb58b923b1e5ef372ab33035d6126e42e0cff6b48340008e34f819f39a4132",
+    "both": "cf07f4bb2d6bec6867972718ba6c5a2f86bb375fd9133c7c3394dbf6b5593200",
+}
+
+
+def digest(s: CalSettings) -> str:
+    return hashlib.sha256(json.dumps(s.view(), sort_keys=True).encode()).hexdigest()
+
+
+def test_an_unheld_vlm_band_leaves_every_stage_view_byte_equal_to_the_base_commit() -> None:
+    v = cal_values()
+    assert digest(CalSettings.from_values(v, router=False, vlm=True)) == VIEW_DIGEST["vlm_only"]
+    assert digest(CalSettings.from_values(v, router=True, vlm=False)) == VIEW_DIGEST["router_only"]
+    assert digest(CalSettings.from_values(v, router=True, vlm=True)) == VIEW_DIGEST["both"]
+    sentinel = holding(**{k: Sentinel("fit_from_gt") for k in (OWN[3], OWN[4], CANDIDATE[3], CANDIDATE[4])})
+    assert (
+        digest(CalSettings.from_values(v, router=False, vlm=True, held=sentinel)) == VIEW_DIGEST["vlm_only"]
+    )
+    assert not {"held_vlm", "held_vlm_problems"} & set(settings(sentinel).view())
+
+
+@pytest.mark.parametrize("held", [holding(**{OWN[3]: 0.5}), holding(**{CANDIDATE[4]: 0.2}), "does not load"])
+def test_a_held_vlm_band_value_or_problem_enters_the_view_and_moves_the_hash(
+    held: Mapping[str, Any] | str,
+) -> None:
+    assert digest(settings(held)) != VIEW_DIGEST["vlm_only"]
+
+
+def test_two_different_held_values_give_two_stage_hashes() -> None:
+    assert digest(settings(holding(**{OWN[3]: 0.5}))) != digest(settings(holding(**{OWN[3]: 0.6})))
+
+
+def test_a_router_fit_does_not_read_the_vlm_band_keys() -> None:
+    got = CalSettings.from_values(cal_values(), router=True, vlm=False, held=holding(**{OWN[3]: 0.5}))
+    assert digest(got) == VIEW_DIGEST["router_only"]

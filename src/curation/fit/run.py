@@ -403,12 +403,13 @@ def run_fit(
         }
     cal_settings: CalSettings | None = None
     if router or vlm_calls:
-        # the held router cuts are the values the overlay reload checks, not the `--profile` chain's (it need not extend it)
+        # the held router and VLM band cuts are the values the overlay reload checks, not the `--profile` chain's (it need
+        # not extend it): both fits read them from the overlay view (T-VLMHELD)
         cal_settings = CalSettings.from_config(
             config,
             router=router,
             vlm=vlm_calls,
-            held=overlay_view(overlay, project_root) if router else None,
+            held=overlay_view(overlay, project_root),
         )
         inputs.cal = load_cal_inputs(
             store,

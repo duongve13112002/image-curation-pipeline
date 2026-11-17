@@ -29,6 +29,14 @@ from .intervals import METHODS
 from .pairs import CROSS_RULES, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN
 from .settings import CONFIRM_RULES, _block, _get, _int, _number, _text_in
 
+# protocol-bound (profile key names; profile rules `vlm_decision_bands`, `vlm_candidate_bands`): request kind ->
+# (present key, absent key). The keyword kind has one key and no pair.
+VLM_BAND_KEYS: dict[str, tuple[str, str]] = {
+    KIND_OWN: ("decision.vlm_present_p_min", "decision.vlm_absent_p_max"),
+    KIND_CANDIDATE: ("decision.vlm_candidate_present_p_min", "decision.vlm_candidate_absent_p_max"),
+}
+VLM_BAND_KEYS_FLAT = tuple(key for pair in VLM_BAND_KEYS.values() for key in pair)
+
 
 @dataclass(frozen=True)
 class CalSettings:
@@ -76,6 +84,12 @@ class CalSettings:
     held_present_problem: str | None = None
     held_absent_p_max: float | None = None
     held_absent_problem: str | None = None
+    # T-VLMHELD: the same for the VLM band pairs (`VLM_BAND_KEYS`, profile rules `vlm_decision_bands` and
+    # `vlm_candidate_bands`), read only for the VLM fit. `held_vlm`: (key, value) of each key held as a number in (0, 1];
+    # `held_vlm_problems`: (key, reason) of each key held as anything else, or of all four when the overlay does not load.
+    # A sentinel or absent key is in neither. Both enter `view()` only when non-empty, so an unheld profile keeps its hashes.
+    held_vlm: tuple[tuple[str, float], ...] = ()
+    held_vlm_problems: tuple[tuple[str, str], ...] = ()
     # T-LABELFIX: `fit.user_verdicts.file` (null or absent = no user verdicts) and the keyword comparison the verdicts are
     # joined through (`input.folder_mode.keyword_compare`, read only when a file is named)
     user_verdicts_file: str | None = None
@@ -176,11 +190,38 @@ class CalSettings:
                     )
             elif reference_ann:
                 raise _bad("router.candidates.reference_ann", REFERENCE_ANN_NEEDS_BLOCK)
-        held_rtr = rtr if held is None else {} if isinstance(held, str) else _block(held, "", "router")
-        held_present, present_problem = _held_cut(held_rtr, "present_p_min") if router else (None, None)
-        held_absent, absent_problem = _held_cut(held_rtr, "absent_p_max") if router else (None, None)
+        held_rtr = (
+            {}
+            if not router
+            else rtr
+            if held is None
+            else {}
+            if isinstance(held, str)
+            else _block(held, "", "router")
+        )
+        held_present, present_problem = (
+            _held_cut(held_rtr, "router", "present_p_min") if router else (None, None)
+        )
+        held_absent, absent_problem = (
+            _held_cut(held_rtr, "router", "absent_p_max") if router else (None, None)
+        )
         if router and isinstance(held, str):
             present_problem = absent_problem = held
+        held_vlm: list[tuple[str, float]] = []
+        held_vlm_problems: list[tuple[str, str]] = []
+        if vlm:
+            held_decision = (
+                decision if held is None else {} if isinstance(held, str) else _block(held, "", "decision")
+            )
+            for key in VLM_BAND_KEYS_FLAT:
+                if isinstance(held, str):
+                    held_vlm_problems.append((key, held))
+                    continue
+                value, problem = _held_cut(held_decision, "decision", key.removeprefix("decision."))
+                if value is not None:
+                    held_vlm.append((key, value))
+                if problem is not None:
+                    held_vlm_problems.append((key, problem))
         user_file = _user_verdicts_file(fit)
         return cls(
             user_verdicts_file=user_file,
@@ -189,6 +230,8 @@ class CalSettings:
             held_present_problem=present_problem,
             held_absent_p_max=held_absent,
             held_absent_problem=absent_problem,
+            held_vlm=tuple(held_vlm),
+            held_vlm_problems=tuple(held_vlm_problems),
             recall_target=fraction(decision, "decision", "recall_target"),
             interval_method=_text_in(intervals, "ground_truth.intervals", "method", METHODS),
             confidence=_number(
@@ -236,6 +279,15 @@ class CalSettings:
 
         return cls.from_values(thaw(config.values), router=router, vlm=vlm, held=held)
 
+    def held_vlm_cut(self, key: str) -> float | None:
+        """The value the profile holds for the VLM band `key` (a `VLM_BAND_KEYS` entry), or None (a sentinel, an absent key
+        or an unreadable value: `held_vlm_problem` tells the last)."""
+        return dict(self.held_vlm).get(key)
+
+    def held_vlm_problem(self, key: str) -> str | None:
+        """Why the VLM band `key` is held as something that is not a number in (0, 1], or None."""
+        return dict(self.held_vlm_problems).get(key)
+
     def view(self) -> dict[str, Any]:
         """Every value that changes a calibration fit result (hashed into the stage hash of each fit shard).
 
@@ -254,8 +306,16 @@ class CalSettings:
                 "reference_ann",
                 "reference_features",
                 "reference_artifact",
+                "held_vlm",
+                "held_vlm_problems",
             )
         }
+        # T-VLMHELD: a held VLM band value changes what the VLM fit adopts, so it is part of the stage hash, but only when
+        # held (a profile without held VLM bands keeps the stage hashes it had)
+        if self.held_vlm:
+            out["held_vlm"] = dict(self.held_vlm)
+        if self.held_vlm_problems:
+            out["held_vlm_problems"] = dict(self.held_vlm_problems)
         # T-REFINFO B5: only when on, so a profile with it off keeps its fit stage hashes
         if self.reference_ann:
             out["reference_ann"] = True
@@ -282,17 +342,18 @@ def overlay_view(overlay: Path, project_root: Path) -> Mapping[str, Any] | str:
     try:
         return dict(thaw(load_profile(overlay, project_root=project_root).values))
     except ProfileError as exc:
-        return f"the overlay {overlay.name} does not load, so the held router cuts cannot be read: {exc}"
+        return f"the overlay {overlay.name} does not load, so the held band cuts cannot be read: {exc}"
 
 
-def _held_cut(router: Mapping[str, Any], key: str) -> tuple[float | None, str | None]:
-    """(value, problem) of a band cut the profile holds. A sentinel or an absent key is not held; a number in (0, 1] is the
-    bound; anything else cannot be read, and the caller refuses the cut that needs the bound instead of guessing one."""
-    raw = router.get(key)
+def _held_cut(block: Mapping[str, Any], path: str, key: str) -> tuple[float | None, str | None]:
+    """(value, problem) of a band cut the profile holds, `block` being the mapping at `path` (`router`, `decision`). A
+    sentinel or an absent key is not held; a number in (0, 1] is the bound; anything else cannot be read, and the caller
+    refuses the cut that needs the bound instead of guessing one. The problem names the full key (`path.key`)."""
+    raw = block.get(key)
     if raw is None or isinstance(raw, Sentinel):
         return None, None
     if isinstance(raw, bool) or not isinstance(raw, int | float) or not 0 < raw <= 1:
-        return None, f"router.{key} is held as {raw!r}, which is not a number in (0, 1]"
+        return None, f"{path}.{key} is held as {raw!r}, which is not a number in (0, 1]"
     return float(raw), None
 
 
