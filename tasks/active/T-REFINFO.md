@@ -1082,3 +1082,374 @@ No P0-P2 finding.
 - `not_run`: `tests/profile/test_validation.py` (above; neither the builder's nor this run finished it on the final bytes: the PM's post-merge suite must cover it), `tests/profile/test_config_key_effect.py` (623 s, run by the builder on the final bytes), the rest of `tests/fit` (1053 passed by the builder on the final bytes), `tests/stages`, `tests/profile` and `tests/cli` whole (PM runs them after the merge, decision 288).
 - Scratch: 0.0018 GB written under `.tmp/r7/` (plus 4.1 MB per mutant copy, deleted); `bt/` and `t/` deleted (no links found); kept `.tmp/r7/{test_r7_probes.py, mutants.py, mutants.log, run2.log}` as cited evidence. Nothing committed; no process left running.
 - **Verdict: PASS** (only P3 findings).
+
+## E1 (reference-feature experiment; run; decisions 273-276, 283, 285; R-004, R-001, R-005, R-007, R-008, R-011, R-013, R-031)
+
+### Step 0 (written 2026-11-17; STOP for PM approval; nothing run, nothing written outside this file)
+
+**What exists (source-verified, this worktree at `1e0567d`).**
+- Gold `dataset/real_dataset` (main checkout): 43 folders, 936 images, 0.181 GB, 4 to 69 images per folder (median 22; 4 folders hold at most 5, 10 at most 10), no subfolder, so no user reference folder. The worktree's `dataset/` and `models/` are empty (README only).
+- CLIs (read from `--help`): `python -m curation.ground_truth build --profile --project-root --run-id`; `python -m curation score|fit ...` (score = S0/S1, S2, S3, S4, S5; no dry-run flag); `python -m curation.fit --profile --project-root --run-id --overlay --scenario ... [--router] [--router-only]`; `run_approval_gate.py [--project-root] check --run --profile`. Step names of the composed plan (`cli/compose.py`): `S0/S1 decode`, `S2 gpu_pass`, `S3 concepts`, `S4 dedup`, `S5 flags`.
+- Router fit (`fit/router.py`): one ridge logistic head per population, fitted on `dev`, ECE-checked on `test`; cuts by `cal_cuts.precision_cut`/`recall_cut`. A head failing `fit.calibration.ece_max` writes no artifact. The fit writes curves and reliability tables, **not per-pair probabilities**, and has no log-loss and no folder-level bootstrap (only `calibration._bootstrap_interval` over rows and `brier`).
+- `fit/cv.py` (`confirm_scope: folds`) pools `dev` and `test` into folds and refits the shipped head on all rows, so it leaves no untouched test side.
+- `fit/cal_inputs.CAL_KINDS` = gold_baseline, merged_folders, wrong_folder, split_folder, composite_split_by_keyword, composite_receives_single (so `csv_mapping` cannot stand in for the baseline).
+- `gpu_pass/plan.py:147` `reference_jobs`: `order: natural` embeds the first `max_images` references, `diverse` embeds all of them (other job digests), so C needs its own S2 reference jobs as well as its own S3 reference stages.
+- Prior dev measurement: S0-S4 on 1124 images, peak 2976 MiB, VRAM back to 0 (`tasks/archive/status-2026-11-15-fourth-wave.md:54`). Now: GPU 0 MiB used of 8151, no compute process; free commit memory 15.8 GB of 39.6 GB.
+
+**1. Unknowns and failure modes.**
+1. `gold_baseline` has no profile block, so it cannot take `reference_images` (B5 "Noticed, not done"). The brief's data line cannot be met as written (question 1).
+2. Flip-flop: B and C share one data root. C's S2 reference jobs and S3 `concept_references`/`reference_stats`/`reference_scores` then replace B's committed shards, the same way two profiles flipped `concept_health` in T-LABELFIX. Order: B score, fits A and B with their per-pair tables saved, then C score and fit C. After C, B's tables are no longer current (an assumption, checked by stage hash after C's run).
+3. ECE gate: an arm whose head misses `ece_max` gets no artifact. The probe then fits the head with the fit's own function (`fit/router.py::_fill_and_fit`, same `CalSettings`) and says so. When an artifact exists, the probe checks that its probabilities equal the artifact's.
+4. Memory: `cpu_workers: auto` failed with "paging file is too small" in T-LABELFIX. Use `runtime.cpu_workers: 2`, check free commit memory before each heavy phase, and wait while it is below 6 GB.
+5. Power: 6 references per folder take about 230 gold rows per whole-folder scenario out of the rows. A short folder keeps its rows and gets no references. C differs from B only where a folder has more references than `k`.
+
+**2. Questions (ranked; proposed answers).**
+1. **`gold_baseline` without references?** Proposed: build it unchanged as the no-reference control, so `has_references` is 0 and B and C add only the ANN toggle there. The other four scenarios carry `reference_images`. A code change that gives the baseline a block is out of scope (reported, not patched).
+2. **Project root = the main checkout.** Gold and models exist only there; a worktree project root would refuse `dataset/real_dataset` as outside it. Proposed:
+   - `--project-root D:/Project_github/image-curation-pipeline`, with `PYTHONPATH` = this worktree's `src` (import origin asserted; main is at the same commit `1e0567d`);
+   - `data_root: .tmp/worktrees/trefinfo/data/e1` and overlays in `.tmp/worktrees/trefinfo/runs/e1/`, both Git-ignored in this worktree;
+   - scratch in `.tmp/worktrees/trefinfo/.tmp/e1/`.
+3. **Folds vs test.** Proposed: arms fitted by the production `fit --router --router-only` with `fit.confirm_scope: split` (head and cuts on dev, test untouched). The dev folds are `fit/folds.build_folds` over dev `split_group`s (k = 5, seed `ground_truth.seed`), used only for out-of-fold dev numbers as a stability check, never for the verdict.
+4. **Metric definitions.** Proposed:
+   - **Fixed review load:** L = `decision.review_budget_fraction` (0.05, R-036) of own-concept test pairs. The lowest-p share L goes to review, and recall = the share of correct own images kept without review.
+   - **No recall loss:** the B−A point difference is at least 0 in every scenario, for this recall and for the R-001 recall at the fitted cuts.
+   - **Bootstrap unit:** the image's gold folder of origin (content id to the `gold_baseline` folder), pooled over scenarios, so copies of one gold folder in 9 sources form one unit.
+5. **Counts and order.** Proposed:
+   - `reference_images: 6` for every reference scenario;
+   - `input.folder_mode.reference_folder.max_images: 4` (k) and `concepts.references.top_m: 3` (example, decision 285; with k = 4 `ref_topm` is not the mean of all selected);
+   - scenario instances and parameters as in the example (2 instances each, seed 0, split `keyword_components` 0.5);
+   - one "go E1b" covers both GPU sessions (B, then C after the A/B fits).
+
+**3. Plan.**
+
+*Scratch overlays (`runs/e1/`; `configs/` untouched; SHA-256 of each in the report):*
+- `fitted-scratch.yaml`: byte copy of `configs/curation.dev.fitted.yaml`, the base of every overlay.
+- `base.yaml` extends it with:
+  - the resource, path and runtime fills of `configs/curation.dev.smoke.yaml`;
+  - `storage.data_root` and `storage.scratch.path` (question 2), `runtime.cpu_workers: 2`;
+  - `input.folder_mode.reference_folder: {enabled: true, name: reference, max_images: 4, order: natural}`;
+  - `ground_truth.scenarios`: merged_folders `{instances: 2, folders_per_merge: 2}`, wrong_folder `{2, images_moved_fraction: 0.1}`, split_folder `{2, parts: 2}`, composite_receives_single `{2, images_moved_fraction: 0.2}`, each with `reference_images: 6`, every other scenario `enabled: false`;
+  - `fit.confirm_scope: split`, with `fit.evidence_root` and `report_root` under `runs/e1/`.
+- `score-B.yaml` (base + the 9 crawl sources from the build report), `score-C.yaml` (score-B + `order: diverse`) and `smoke.yaml` (base + one wrong_folder source).
+- `fit-A.yaml` (score-B; features `[rank_fraction, z, margin, proto_cos, is_own]`, `reference_ann: false`, artifact `e1_router_A.json`).
+- `fit-B.yaml` (score-B; features + `ref_centroid_z, ref_max_z, ref_topm_z, has_references`, `reference_ann: true`, `e1_router_B.json`) and `fit-C.yaml` (as fit-B over score-C, `e1_router_C.json`).
+- `overlay-{A,B,C}.yaml`: byte copies of the fitted file for `--overlay`.
+
+*Commands:* env `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH=<worktree>/src`, TEMP/TMP/HF_HOME under `.tmp/e1/`; `R=D:/Project_github/image-curation-pipeline`; logs in `runs/e1/*.out`.
+- **E1a (CPU, `CUDA_VISIBLE_DEVICES=-1`):**
+  1. `python -m curation.ground_truth build --profile runs/e1/base.yaml --project-root $R --run-id e1-gt`
+  2. Write `score-B`, `score-C` and `smoke` from the build report's crawl roots.
+  3. `.tmp/e1/runsteps.py runs/e1/score-B.yaml score e1-dec "S0/S1 decode"` (production `compose` plan, that step only; T-LABELFIX pattern).
+  4. Through test_slot: `.tmp/e1/plan.py runs/e1/score-B.yaml runs/e1/score-C.yaml` prints per scenario the rows (`labels_gt` by split and role), the folders, the references per folder (selected for B and C) and the S2 jobs (`plan_jobs` + `reference_jobs`, count and items), without running them.
+- **E1b-1 (dev GPU, after "go E1b"):**
+  1. `run_approval_gate.py --project-root $R check --run e1-score-b --profile runs/e1/score-B.yaml`, quoted.
+  2. `nvidia-smi` baseline (used memory and processes).
+  3. `.tmp/e1/verify_models.py` (`gpu_pass/artifacts.verify_files`: size and SHA-256 against the profile registry for every model the plan loads; no download).
+  4. Smoke: `.tmp/e1/runsteps.py runs/e1/smoke.yaml score e1-smoke "S2 gpu_pass"`, then open the record and sample outputs. **STOP and report.**
+  5. Rest: `python -m curation score --profile runs/e1/score-B.yaml --project-root $R --run-id e1-score-b`; `nvidia-smi` after.
+- **E1c-1 (CPU):**
+  1. `python -m curation.fit --profile runs/e1/fit-A.yaml --project-root $R --run-id e1-fit-a --overlay runs/e1/overlay-A.yaml --router --router-only --scenario <9 ids>`, then the same for B.
+  2. `.tmp/e1/pairs.py` saves `runs/e1/pairs-{A,B}.parquet` (scenario, content id, origin folder, split, role, ordinal, label, p, proto, candidate order).
+- **E1b-2 (GPU):** gate, baseline, then `python -m curation score --profile runs/e1/score-C.yaml --project-root $R --run-id e1-score-c` (new: S2 reference jobs for all references; S3 C stages); after.
+- **E1c-2 (CPU):**
+  1. Fit C, then `pairs-C`.
+  2. `.tmp/e1/leak.py`: S4's pair rule (`dedup/clusters.edge_masks`, pHash `dedup/mih.hamming`, SSCD centred cosine with the profile's dedup cuts; neighbours by `dedup/search.make_searcher`, never all pairs) of each scenario's references against its test rows.
+  3. `.tmp/e1/metrics.py` writes `runs/e1/report.md`.
+
+*GPU job list (E1b):*
+- **Models:** S2 runs `siglip2-so400m` (main embedding), `sscd-disc-mixup`, `topiq-nr`, `freepik-nsfw` and `watermark-siglip2` on the GPU (declared 2.0 / 0.5 / 1.0 / 1.0 / 0.5 GB), and `nudenet-320n` and `ppocrv6-small-det` on CPU providers (0 VRAM). S3 runs the text tower `siglip2-so400m-text` (2.0 GB).
+- **VRAM:** one heavy model at a time, expected peak about 3 GB (prior 2976 MiB), under `runtime.vram_budget_gb: 7`.
+- **Artifacts:** each model is verified before its load, as above.
+- **Preflight:** `scripts/gpu_preflight.py` does not exist, so the preflight is the skill's list (artifacts, `nvidia-smi` baseline, caches under the project).
+- **Busy GPU:** wait and report; never CPU for model work.
+
+*Metrics (from the pair tables; existing code reused for rows, head and Brier):*
+- Rows: `fit/cal_inputs.load_cal_inputs` builds the same rows as the fit, and `_fill_and_fit` + `calibration.predict_logistic` give p.
+- Own pairs (roles `own`, `own_wrong_folder`) on test: log-loss (probe; p clipped at `fit.result.EPS`) and Brier (`calibration.brier`).
+- R-001 recall: the share of present own pairs not in the absent band at the arm's fitted `absent_p_max` and `absent_proto_cos_max` (both signals), with the review load at that point (the share in neither band). Recall at fixed L is defined in question 4.
+- Wrong-folder rows (role `own_wrong_folder`): the share whose true concept is among the candidates (A: text top-K; B/C: plus ANN), the share at the fitted `candidate_p_min`, and the rank of the true concept by p (median and mean reciprocal rank).
+- Paired bootstrap: units resampled with replacement, `fit.calibration.bootstrap_resamples` (1000) draws, seed `ground_truth.seed`, percentile 95% interval of each B−A, C−A and C−B difference, pooled and per scenario.
+- Leakage: every metric is repeated without the test rows that have a near-duplicate reference.
+- Gain verdict per arm by the brief's rule.
+
+*Expected size:* 9 sources at about 0.22 GB each (copies, thumbnails, features, S3; `data/t022b-cal` measured 3.07 GB for 14 sources), plus C's reference jobs and stages and the fits, under 0.1 GB. About 2.1 GB in total; the run stops and reports if it passes 3 GB.
+
+*Peak RAM:* `.tmp/e1/launch.py` samples the working sets of the command and its child processes every 2 s, using `psutil` if it is in `.venv`; otherwise it records the main process's peak working set and says so.
+
+### E1a progress (PM approved Step 0 with answers 1-7, 2026-11-17)
+
+- Overlays `runs/e1/{fitted-scratch,base,score-B,score-C,smoke}.yaml` written. `fitted-scratch` holds the keys of `configs/curation.dev.fitted.yaml` (SHA-256 `1B74E251…91E5`) with `extends: ../../configs/curation.dev.example.yaml`. `fit.confirm_scope` is `test_split` (the validated name of "split").
+  - `python -m curation.profile runs/e1/base.yaml --project-root <main> --mode score`: "accepted at score level", exit 0. So `storage.data_root: .tmp/worktrees/trefinfo/data/e1` passed `profile/paths.py:180 check_data_path` (relative, no `..`, resolved with links under the project root; called from `profile/rules.py:1272-1296`).
+- G build `e1-gt` (launcher, CPU): exit 0, 77 s, peak committed 0.58 GB, free commit before 17.1 GB. 9 scenarios built.
+  - Counts (`runs/e1/scripts/gt_counts.py`, self-test 4 passed): no ban problem in any scenario. Table in the E1a report below. Next: decode, then the S2 plan dry-run.
+- Decode `e1-dec` (S0/S1 only, `runs/e1/scripts/runsteps.py`): my own slip. A `TaskStop` meant for nothing killed the running decode after about 10 minutes (log: only `STEP S0/S1 decode (run)`; child PID 7748 gone, checked). Rerun as `e1-dec2` in the background; the pass resumes per shard. `plan.py` written, self-tests 5 passed.
+- `e1-dec2`: exit 0, 41 s, `S0/S1 decode -> done`, peak committed 1.79 GB, free commit before 9.1 GB. The step prints no shard counts. S2 dry-run (`plan.py`, below) is clean.
+
+### E1a report
+
+**Commands.** All runs went through `runs/e1/scripts/launch.py`, with `--cpu`, the project `.venv`, `PYTHONPATH=<worktree>/src` and `--project-root D:/Project_github/image-curation-pipeline`. `ground_truth` reads `--profile` against the project root, so it gets absolute paths. Logs are in `runs/e1/`.
+1. `python -m curation.ground_truth build --profile <w>/runs/e1/base.yaml --project-root <main> --run-id e1-gt` (`gt-build.out`)
+2. `runsteps.py <w>/runs/e1/score-B.yaml <main> score e1-dec2 "S0/S1 decode"` (`decode2.out`)
+3. Through test_slot:
+   - `gt_counts.py <w>/runs/e1/base.yaml <main> runs/e1/gt-counts.json <9 ids>` (`gt-counts.out`)
+   - `plan.py <main> runs/e1/plan.json score-B.yaml score-C.yaml` (`plan.out`)
+   - the self-tests `test_gt_counts.py` and `test_plan.py`: 5 passed.
+
+**Counts per scenario.** References are 6 per folder; "short" means the folder has rows but no reference folder. Each ban check covers:
+- no labels row on a reference path;
+- no non-reference file with a reference's SHA-256;
+- each reference folder sits in a folder with rows and is named `reference`;
+- each reference folder holds exactly 6 files;
+- the bytes on disk match the listed SHA-256.
+
+| Scenario | id | image rows (dev/test) | folders | ref folders / short | ref files | dup bytes | S2 refs B (k=4) / C (all) | bans |
+|---|---|---|---|---|---|---|---|---|
+| gold_baseline[0] | sc-d0bc086ce2646b01 | 936 (472/464) + 438 side-file rows | 43 | 0 (control) | 0 | 0 | 0 / 0 | ok |
+| merged_folders[0] | sc-9c6d1c82c4549097 | 724 (346/378) | 41 | 35 / 6 | 210 | 0 | 140 / 210 | ok |
+| merged_folders[1] | sc-c8f43171d7d7688b | 718 (340/378) | 41 | 36 / 5 | 216 | 1 | 144 / 215 | ok |
+| wrong_folder[0] | sc-9915e4ddefdfa4da | 718 (345/373) | 43 | 36 / 7 | 216 | 0 | 144 / 216 | ok |
+| wrong_folder[1] | sc-640e47d3d3744bee | 724 (344/380) | 43 | 35 / 8 | 210 | 0 | 140 / 210 | ok |
+| split_folder[0] | sc-ecfe7ff9aab100fb | 700 (332/368) | 45 | 39 / 6 | 234 | 0 | 156 / 234 | ok |
+| split_folder[1] | sc-c78c1e5e937c1e87 | 700 (333/367) | 45 | 39 / 6 | 234 | 1 | 155 / 233 | ok |
+| composite_receives_single[0] | sc-b1665be689982cf0 | 711 (340/371) | 43 | 37 / 6 | 222 | 1 | 148 / 221 | ok |
+| composite_receives_single[1] | sc-e7c102b2e78b8b79 | 710 (339/371) | 43 | 37 / 6 | 222 | 0 | 148 / 222 | ok |
+
+**S2 dry-run.** Each profile plans 55 jobs (45 image, 16 reference) and none is done yet. Stage hash: `plan.json`.
+- Image jobs: 7 for gold_baseline (1374 listed files, `shard_size` 200) and 4 for each other source.
+- Reference jobs: 2 per reference source.
+- B embeds 4 x folders references. C embeds every distinct reference, so C's reference jobs are new jobs; this confirms the B-then-C order.
+
+**The three one-short cells are explained by bytes.** In each of them, two references hold the same bytes (two SHA-equal gold images, the gold `dup_group` case), so S0 gives them one content id and S2 embeds one vector.
+- In split_folder[1] the pair falls among the first 4 in natural order, so B embeds 155 = 4 x 39 − 1.
+- In the other two, B is unaffected.
+
+**Resources.**
+- Data written: `data/e1` 1.655 GB (9596 files: scenario copies plus decode), `runs/e1` under 0.001 GB, `.tmp/e1` 0.004 GB, deleted. About 1.66 GB in total, under the 3 GB cap.
+- Peak committed memory (Job Object, whole tree): G build 0.58 GB, decode 1.79 GB, probes up to 0.64 GB. Free commit memory before each heavy phase: 17.1, 9.1 and 9.7 GB, all at least 6 GB.
+- No GPU (`CUDA_VISIBLE_DEVICES=-1`), no model, no network, nothing left running.
+
+**SHA-256 (first 16 hex digits)**
+- Scripts: `gt_counts.py` 66b71d28b2c55247, `launch.py` da4eeb451e01ce01, `plan.py` 057e53f1a20beb2f, `runsteps.py` 60683815cd11dd63, `test_gt_counts.py` 0223af2e62f0cfd3, `test_plan.py` ccb3b918315e3e19.
+- Overlays: `base.yaml` 9227270fed8524d7, `fitted-scratch.yaml` 0d0b8d468c36d058, `score-B.yaml` eb323be3d22cd437, `score-C.yaml` a52c3e7538c86876, `smoke.yaml` 7269c088695b896e.
+
+**Noticed, not done**
+1. `gold_baseline` has no per-scenario profile block, so it cannot take `reference_images` (PM answer 1). Not patched.
+2. The scenario reference sampler does not de-duplicate by bytes. Two SHA-equal gold images can both become references of one folder, which leaves one fewer effective reference (3 cases here).
+3. The `ground_truth` CLI reads `--profile` against `--project-root`, while `curation.profile` reads it against the current directory (as its help says). This is not consistent.
+4. The decode step prints no shard counts (as in T-LABELFIX).
+5. The G report of a built scenario has no top-level `references` key (`LoadedScenario.report`). The counts above come from the file list.
+
+**Handoff labels**
+- **Current status:** E1a done. Nine scenarios are materialised and decoded, the bans are verified, and both S2 plans are clean (55 jobs each, none run). E1b is waiting for the PM's "go E1b".
+- **What was already done:** the overlays, the G build `e1-gt`, the decode `e1-dec2`, the counts and the dry-run with self-tests.
+- **What the next agent must do:** on "go E1b":
+  1. Gate check, `nvidia-smi` baseline, artifact verification.
+  2. The smoke `runsteps.py <w>/runs/e1/smoke.yaml <main> score e1-smoke "S2 gpu_pass"`, then stop and report.
+  3. Score B, fits A and B with their pair tables, score C, fit C.
+- **What must not be repeated:** the G build and decode (both current; reruns resume); relative `--profile` paths for `ground_truth` (they resolve against the project root); a `TaskStop` on a running job.
+
+### E1b progress ("go E1b" received 2026-11-17)
+
+- Gates before the GPU work:
+  - `run_approval_gate.py --project-root <main> check --run e1-<p> --profile <w>/runs/e1/<p>.yaml` for smoke, score-B and score-C printed only `REFUSED: no approval manifest e1-<p>.json: record it after the user approved the profile` (exit 1), the accepted case.
+  - `nvidia-smi` baseline: 0 MiB of 8151, no compute process. Free commit memory 12.7 GB.
+  - `verify_models.py` (`gpu_pass/artifacts.resolve_files` + `verify_files`): 8 of 8 OK (repository and revision in `runs/e1/verify-models.out`).
+  - Caches: TEMP, TMP and HF_HOME are under `<w>/.tmp/e1/tmp` (launcher).
+- The fit profiles `fit-{A,B,C}.yaml` load at fit level. The artifact name stays `router_calibrator.json`, because the fitted record pins it (`fitted.records[1]`); a per-arm name was refused. Each arm's artifact is copied to `runs/e1/` after its fit. Self-tests `test_e1lib.py` and `test_s2_check.py`: 7 passed. The smoke is running (sampled VRAM about 2972 MiB).
+- Scripts ready in `runs/e1/scripts/`:
+  - `launch.py` (env and Job-Object peak RAM), `vram_sample.py` (polls `nvidia-smi` until a PID exits), `runsteps.py`;
+  - `s2_check.py` (S2 shard check), `arm_pairs.py` (pairs and p by `_fit_head`, cuts by `_fit_router_split`), `e1lib.py` (metrics) with tests;
+  - still to write: `metrics.py` (report) and `leak.py`.
+- Next, in order:
+  1. Smoke result: `s2_check.py <w>/runs/e1/smoke.yaml <main> runs/e1/s2-smoke.json`.
+  2. `python -m curation score --profile <w>/runs/e1/score-B.yaml --project-root <main> --run-id e1-score-b` (GPU, with the sampler on the launcher's child PID).
+  3. Fits A and B: `python -m curation.fit --profile <w>/runs/e1/fit-X.yaml --project-root <main> --run-id e1-fit-x --overlay <w>/runs/e1/overlay-X.yaml --router --router-only --scenario <9 ids>`; copy `data/e1/router_calibrator.json` to `runs/e1/router_calibrator-X.json`; `arm_pairs.py fit-X.yaml <main> X runs/e1 <9 ids>`.
+  4. Score C (`e1-score-c`), fit C, pairs C.
+  5. `leak.py`, `metrics.py`, `report.md`.
+- **Smoke `e1-smoke` (S2 only, sc-9915e4ddefdfa4da wrong_folder[0]): meets target.**
+  - Run: exit 0, `S2 gpu_pass -> done`. Sampled VRAM peak 2974 MiB; `gpu_meta.peak_vram_mb` 2816-2818. One compute process (PID 29584) was seen, and the reading after the run is 0 MiB.
+  - `s2_check.py` (runs/e1/s2-smoke.json): 4 image shards (200+200+198+118 = 716 contents for 718 rows; 2 rows share bytes) and 2 reference shards (134+10 = 144 = 4 x 36, content ids equal to the job's).
+  - Vectors: main embedding 1152-d with norms 0.9998-1.0002, SSCD 512-d with norms 1.0000-1.0001, all finite. Statuses are all `ok`, `device gpu:0`, and every slot names the verified model reference. `scores` have no null value except the optional `extra` column.
+- Score B `e1-score-b` started in the background (launcher child PID 31236, VRAM sampler on it, `runs/e1/vram-score-b.csv`). `leak.py` (self-test 1 passed) and `metrics.py` are written; ruff (F, E9) found an unused import in `gt_counts.py`, which is now removed.
+- **Score B `e1-score-b`:** exit 4 ("no failure, at least one stage or filter is not_run": the unfitted S5 filters blur, compression, watermark, text_heavy, ai_detected and possible_dup). 5058 s, peak committed memory 8.00 GB, free commit 12.3 GB before.
+  - Stages: S0/S1 resumed 55 of 55; S2 done (49 written, 6 from the smoke); S3 done on 9 sources (concept_text, concepts, reference_nearest, concept_references, concept_stats, reference_stats, concept_scores, reference_scores, concept_health); S4 and S5 done.
+  - VRAM: sampled peak 2976 MiB, 0 MiB after, no compute process left (each shard ran in its own worker PID).
+  - Free commit memory dropped to 4.4 GB once during the job; nothing was started then, and it was 11.9 GB before the fits.
+- **Fit A `e1-fit-a`:** exit 0, 1149 s, peak committed 0.92 GB. Artifact copy `runs/e1/router_calibrator-A.json` (SHA-256 ADD2A39939E80007…).
+  - Cuts: calibrator fitted; candidate fitted (test 207/209); present unconfirmed (0.451712, test 3305/3459); absent not_run (proto 0.777551 not confirmed on test); keyword_present and candidate_strong unconfirmed.
+  - Results that are not adopted carry no values. `arm_pairs.py` therefore also records the dev cuts by the same functions (`loosest_cut(cut_curve(dev))` and `absent_cuts`), and the R-001 metrics use those dev cuts, labelled unconfirmed where so.
+  - The first pairs-A run was stopped (my own PID 20372, confirmed gone) and restarted with that change. Fit B runs in parallel.
+- **pairs-A:** exit 0, 1089 s, peak committed 0.95 GB. 64908 concept pairs; head ok, test ECE 0.0180; cut statuses as in fit A. Files: `runs/e1/pairs-A.{parquet,json}`.
+- **Fit B `e1-fit-b`:** exit 0, 1342 s, peak committed 0.97 GB, free commit 16.1 GB before. Artifact copy `runs/e1/router_calibrator-B.json` (SHA-256 AA022369CFD5CE7C…).
+  - Cuts: calibrator fitted; present unconfirmed (0.628037, test 3293/3351); absent not_run (proto 0.777551 not confirmed); candidate unconfirmed (0.00711259, test 203/209); keyword_present unconfirmed 0.722068; candidate_strong unconfirmed (dev 4/4, test 0/0). The overlay released `router.candidate_p_min`.
+  - Since B's candidate cut is unconfirmed, `arm_pairs.py` now also records the dev candidate cut (`recall_cut` on the `KIND_CANDIDATE` points with `candidate_recall_target`, as `_candidate` does). pairs-A predates this field. That is harmless, because A's candidate cut was fitted and sits in `cuts`.
+- NEXT (state at this point):
+  1. Done: fit B and its artifact copy.
+  - **pairs-B:** exit 0, 2139 s, peak committed 0.95 GB, free commit 14.9 GB before. 72433 concept pairs; head ok, test ECE 0.0164. Dev cuts: present 0.628037, candidate 0.00711259 (unconfirmed), absent p 0.368837 (confirmed) and proto 0.777551 (not confirmed).
+  - Score C `e1-score-c` started (launcher child PID 28696, sampler `runs/e1/vram-score-c.csv`). Baseline before it: 0 MiB of 8151, no compute process; the launcher's free-commit gate is 6 GB.
+  - **Score C `e1-score-c`:** exit 4 (only the unfitted S5 filters are not_run). 1075 s, peak committed 7.70 GB, free commit 15.4 GB before.
+    - S2 wrote 16 reference shards (39 already committed). S3 reran the reference steps (reference_nearest, concept_references, reference_stats, reference_scores) on the 8 sources with references. S4 and S5 resumed.
+    - VRAM: sampled peak 2774 MiB; every compute PID seen was a worker of this job. After the job: 0 MiB of 8151, no compute process.
+  - **leak.py:** exit 0, 4 s, peak committed 0.93 GB. Over all 6 references per folder (C embeds every one; B's k = 4 is a subset), 0 test rows are near (pHash and SSCD agree) in any scenario. 5 rows match on one signal only: c8f4 1, 9915 1, ecfe 1, e7c1 2. `runs/e1/leak.json`. Self-tests: 14 passed.
+  - **Fit C `e1-fit-c`:** exit 0, 1507 s, peak committed 0.96 GB, free commit 17.9 GB before. Artifact copy `runs/e1/router_calibrator-C.json` (SHA-256 1CF2331D2C03F3F6…).
+    - Cuts: calibrator fitted; present unconfirmed (0.526145, test 3310/3454); absent not_run (proto 0.777551); candidate fitted (test 209/209); keyword_present unconfirmed 0.722068; candidate_strong unconfirmed (0.836168, test 13/17).
+    - 3 values written to overlay-C.
+  - **pairs-C:** exit 0, 2558 s, peak committed 0.96 GB, free commit 11.0 GB before. 72896 concept pairs; head ok, test ECE 0.0166. `metrics.py` is running (`runs/e1/metrics.out`).
+  2. Done: `arm_pairs.py` for B: `<venv> -B tools/agent-workflow/test_slot.py -- <venv> -B runs/e1/scripts/launch.py --log runs/e1/pairs-b.out --cpu -- <venv> -B <w>/runs/e1/scripts/arm_pairs.py <w>/runs/e1/fit-B.yaml <main> B <w>/runs/e1 <9 ids>`.
+  3. GPU session C: gate check (already quoted for score-C), `nvidia-smi` baseline, `launch.py --log runs/e1/score-c.out -- <venv> -m curation score --profile <w>/runs/e1/score-C.yaml --project-root <main> --run-id e1-score-c`, VRAM sampler on the child PID, `nvidia-smi` after.
+  4. Fit C (`--run-id e1-fit-c --overlay <w>/runs/e1/overlay-C.yaml`), artifact copy, pairs C.
+  5. `leak.py <w>/runs/e1/score-C.yaml <main> <w>/runs/e1/pairs-A.parquet <w>/runs/e1/leak.json`.
+  6. `metrics.py <w>/runs/e1/fit-A.yaml <main> <w>/runs/e1 <w>/runs/e1/leak.json sc-d0bc086ce2646b01` writes `runs/e1/report.md` and `metrics.json`. Then the GB written, scratch cleanup and the handoff.
+- Scenario ids, in score-B order: sc-d0bc086ce2646b01 sc-9c6d1c82c4549097 sc-c8f43171d7d7688b sc-9915e4ddefdfa4da sc-640e47d3d3744bee sc-ecfe7ff9aab100fb sc-c78c1e5e937c1e87 sc-b1665be689982cf0 sc-e7c102b2e78b8b79.
+
+- **metrics.py:** exit 0, 722 s, peak committed 0.98 GB. Wrote `runs/e1/report.md` and `metrics.json`, then I appended a hand-written reading section to `report.md`. Scratch `.tmp/e1` is removed (no link inside; checked by os.walk).
+
+### E1b/E1c report
+
+- **Result.** `runs/e1/report.md` holds every metric, interval, verdict and the leakage table.
+  - Parameters: L = 0.05 (`decision.review_budget_fraction`), 1000 paired draws over gold folders, seed 0, 95%. Test split only.
+  - **B (reference features + ANN, natural order): gain rule not met.**
+    - Recall-at-L B − A is +0.0025 [+0.0000, +0.0039]: the lower bound is not > 0. No loss holds in every scenario.
+    - Secondary gains: log-loss −0.0174 [−0.0333, −0.0036], Brier −0.0048 [−0.0098, −0.0007], candidate MRR +0.0343 [+0.0021, +0.1212]. The median rank of the right concept goes from 8 to 5.5.
+    - Cost: the R-001 review share rises by +0.0082 [+0.0016, +0.0155].
+  - **C (diverse order): does not beat B.** Recall-at-L C − B is −0.0049 [−0.0075, +0.0000]. No loss fails in split_folder sc-ecfe7ff9aab100fb (R-001 recall −0.0027 [−0.0100, +0.0000]). Natural order stays.
+  - **Leakage:** 0 test rows are near-duplicates of a reference (pHash and SSCD agree). 5 rows match on one signal only. So `no_leak` equals `all`.
+- **Checks.**
+  - Self-tests: 14 passed (test_slot). ruff (F, E9) clean.
+  - Gates quoted (only the missing run manifest was refused). verify_models 8/8 OK. The smoke met target.
+  - GPU sessions B and C: 0 MiB of 8151 before and after, no compute process left. All my background jobs ended.
+  - `git status`: only this task file is modified. No `configs/` change.
+- **Resources.**
+  - Peak VRAM: 2976 MiB (score B), 2774 MiB (score C), 2974 MiB (smoke).
+  - Peak committed RAM: 8.00 GB (score B), 7.70 GB (score C), at most 0.98 GB for the fits and tables.
+  - Free commit was ≥ 6 GB before every heavy phase. It dropped to 4.4 GB once inside score B; nothing was started then.
+  - GB written: `data/e1` 1.906 GB, `runs/e1` 0.009 GB, and `.tmp/e1` 0.216 GB, now removed.
+- **SHA-256 (runs/e1/scripts):**
+  - arm_pairs 916b3f90…e795, e1lib 00e160a6…762c, gt_counts c7868dd5…1e41, launch da4eeb45…d6b
+  - leak 68194e3b…90f5, metrics c0666f03…131b, plan 057e53f1…89f2, runsteps 60683815…bdda
+  - s2_check c27441fd…3bb1, verify_models 561c6168…57a1, vram_sample 6679d3a0…d347a
+  - Calibrator copies: A ADD2A399…, B AA022369…, C 1CF2331D…
+- **not_run.** The metric scripts are not yet read by a reviewer (PM answer 6). launch, runsteps, verify_models, vram_sample and arm_pairs have no synthetic self-test: they are thin wrappers over production code or the OS.
+- **Noticed, not done (no patch):**
+  1. `gold_baseline` has no reference block; this is the control.
+  2. `router.absent` is not_run in all arms, because the proto cut 0.777551 is not confirmed on test. `router.present` is unconfirmed in all arms. So the R-001 metrics use the non-adopted dev cuts, as a diagnostic.
+  3. A's absent p cut equals its present cut (0.451712), as returned by `fit/router.py::absent_cuts`. Not investigated.
+  4. The recall-at-L definition is capped per scenario near 1 − L·n/present (≈ 0.948), so the per-scenario diff is insensitive. A recall at the fitted auto-reject point would be more telling once `router.absent` fits.
+  5. In every arm, the right concept is among the candidates for only 0.5165 of the 182 test wrong-folder images. The reference ANN does not raise this coverage.
+  6. C's run replaced B's reference S2/S3 shards in `data/e1` (the resume flip-flop). Re-scoring B would recompute them.
+- **Current status:** E1 is done; B and C both fail the gain rule; nothing is committed.
+- **What was already done:** E1a build and decode; smoke; score B and C; fits and pair tables A, B and C; leakage; metrics; report.
+- **What the next agent must do:** review `runs/e1/scripts` (e1lib, metrics, leak, arm_pairs) against the hashes above. Decide whether to keep `concepts.references` features off by default, or to test them again once `router.absent` is confirmed.
+- **What must not be repeated:** do not rerun score B or C to "recheck"; the shards are committed and resumable. Do not run C before the B tables are taken (C overwrites B's reference shards).
+
+## E1d (decision 292 fallback arm): Step 0 and blocker
+
+- Received 2026-11-17 ([QA FEEDBACK] E1d, CPU only). No job started, no file written in `data/e1`.
+- **Blocker: B-292 needs arm B's reference tables, and they are gone.**
+  - The fit rows' reference features come from S3 `reference_scores`, through `router/run.py::concept_pairs` and `_ref_values`.
+  - Score C replaced B's reference S2/S3 shards in `data/e1`: the resume rule redoes a shard whose input digest changed. This is Noticed item 6 of E1b/E1c.
+  - `pairs-B.parquet` keeps only p, not the features. The fit must re-read S3, so rebuilding the natural-order reference rows needs score-B's S2 reference jobs on the GPU (16 shards; C's comparable run took 1075 s, peak 2774 MiB). Then the S3 reference steps run on the CPU.
+  - Per the brief ("any step would need S2 ... STOP and report"), I stopped.
+- **Facts for the plan (source-verified):**
+  - Routing unit: per pair. A pair "has references" when `reference_scores.ref_centroid` of its concept is not null; `has_references` = 1 (`run.py:413-424`).
+  - ANN-only candidates come only from `found_by & FOUND_ANN` (`run.py:472-482`). For a pair without references, the A-feature columns are the same functions with the same inputs, so its p can be compared with pairs-A byte for byte.
+  - The reference z scales are per concept (`refscores.py:351-372`). Dropping one concept's references leaves the other concepts' z unchanged.
+  - The fallback is already exercised in the original scenarios. `gold_baseline` has 0 references (43 concepts). The other scenarios each have 4-6 folders without a reference folder: merged 41 folders with 35/36 reference folders, wrong 43 with 36/35, split 45 with 39, composite 43 with 37.
+  - Limit of the mixed condition from stored tables: I can null a dropped concept's `ref_*` and remove its ANN-only candidates in memory. I cannot add the concepts that its removal would let into another image's ANN top-`neighbors`; that needs S3 `reference_nearest` again, a CPU step that reads S2.
+- **Options (PM to choose):**
+  1. Recommended: one GPU session `e1-score-b2` with `score-B.yaml` (S2 reference jobs, then S3), then B-292 and the mixed condition on the CPU. C's tables are already saved in `pairs-C.*`, so nothing of C is lost.
+  2. No GPU: build the 292 arm on the current tables, which hold the diverse order. It would be labelled `C-292`, which is not the arm asked for.
+- **Plan after the choice:**
+  1. Write `runs/e1/scripts/arm292.py` and a routing self-test (rows with `has_references` 0 take arm A's head; the reference head is fit on `has_references` 1 rows with A's 5 features plus the 3 `ref_*` z values).
+  2. One-job smoke on one scenario with the byte-equality check against pairs-A.
+  3. All scenarios, then the mixed condition (fraction 0.5 of concepts per scenario, seed `ground_truth.seed` = 0).
+  4. Extend `metrics.py` and the report.
+
+### E1d progress (option 1 approved)
+
+- **Gates:**
+  - `run_approval_gate.py --project-root <main> check --run e1-score-b2 --profile <w>/runs/e1/score-B.yaml` printed only `REFUSED: no approval manifest e1-score-b2.json: record it after the user approved the profile` (exit 1), the accepted case.
+  - `nvidia-smi` baseline: 0 MiB of 8151, no compute process. FreeVirtualMemory 12071220 KB (12.1 GB).
+  - `verify_models.py` against score-B: 8 of 8 OK, 0 FAIL (`runs/e1/verify-models-b2.out`). Caches go under `<w>/.tmp/e1/tmp` (launcher).
+- **Smoke (meets target):** `runsteps.py smoke.yaml ... score e1-score-b2 "S2 gpu_pass"` (sc-9915e4ddefdfa4da, the CLI's smallest unit: one source's 2 reference shards).
+  - Exit 0, 203 s, peak committed 7.44 GB. Sampled VRAM peak 2772 MiB (one compute PID, of this job); 0 MiB after, no compute process.
+  - `s2_check` (`runs/e1/s2-smoke-b2.json`): reference shards 134 + 10 = 144 contents equal to the natural job's ids (match True). Vectors 1152-d with norms 0.9999-1.0002. The 4 image shards resumed.
+- `arm292.py` and `test_arm292.py` are written. Self-tests: 17 passed; ruff (F, E9): "All checks passed!".
+- **`e1-score-b2` (S2 + S3, score-B.yaml):** exit 0, 1479 s, peak committed 7.59 GB, free commit 10.0 GB before.
+  - S2 done (the remaining reference shards); S3 done. Reference images used are natural k = 4 (for example sc-640e 140 of 210, sc-9915 144 of 216, as in E1b).
+  - VRAM: sampled peak 2774 MiB. After the job: 0 MiB of 8151, no compute process. `pairs-C.*` untouched.
+- `metrics.py` takes optional arms, comparisons and an output stem; with no extra arguments it behaves as before. 
+- **B-292 smoke (sc-9915 alone): meets target.** Exit 0, 123 s, peak committed 0.88 GB.
+  - All 1319 rows without references equal arm A's p byte for byte (`float.hex`); so do all 7059 keys shared with pairs-A. No row without references lacks an A key.
+  - B292mix was refused on this one scenario (reference head: 14 dev own negatives, below `min_items_per_class` 30). That is expected for one scenario.
+  - The full run on all 9 scenarios is running (`runs/e1/b292.out`).
+- **Full B-292 run (9 scenarios): stopped by the tool's 2 h background limit (7200 s, the maximum).**
+  - The launcher (PID 17524) is gone, and `runs/e1/b292.out` is empty: it never reached the first arm. No pair table was written.
+  - It is not a code failure. The one-scenario smoke took 123 s; the E1b pair tables took 1089 s (pairs-A), 2139 s (pairs-B) and 2558 s (pairs-C) and grew with machine load.
+  - Another session's pytest run (PID 29016, parent 20820, started 15:54; not mine, left alone) ran alongside. FreeVirtualMemory is 10.7 GB now.
+  - Not restarted: the limit was already the longest allowed.
+- **Blocked; PM to choose:**
+  1. Split the work so each job fits the limit. Job 1 loads once and writes the concept rows with their features to `runs/e1/rows-B2.parquet`, about 73k rows. Job 2 fits Bs, B292 and the mixed arms from that file.
+  2. Rerun the same job when the machine is quiet.
+  - Recommendation: option 1, because it does not depend on the machine load. The state is otherwise complete: `e1-score-b2` S2 and S3 are committed, the smoke passed, and the self-tests pass.
+- **Option 1 approved.**
+  - Job 1 is `rows_dump.py`: one part per scenario under `runs/e1/rows-B2/`, written to a temporary name and then renamed; a rerun skips finished parts.
+  - Job 2 is `arm292.py`, now reading those parts. It runs one condition per job (`original`, `mixed`).
+  - Self-tests: 18 passed, including the round trip of the row parts (feature bytes kept). ruff: "All checks passed!".
+  - Gate `e1-rows-b2`: only the missing-manifest refusal. FreeVirtualMemory 11.8 GB.
+- **Job-1 smoke (sc-9915): meets target.** Exit 0, 73 s, peak committed 0.67 GB.
+  - 8084 rows, the same key set as the E1b pairs-B rows of that scenario; all 7059 of A's keys are inside. 6765 rows have references.
+  - One own row (ordinal 0) has rank_fraction 0.2558, z 1.0326, margin 0.0019, proto_cos 0.8517, is_own 1, `ref_*` NaN and has_references 0: a concept without a reference folder.
+  - Job 1 on all 9 scenarios is running (`runs/e1/rows.out`).
+- **Job 1 (all scenarios):** exit 0, 276 s, peak committed 0.79 GB.
+  - 9 parts with 9106 / 8080 / 8017 / 8084 / 8011 / 7713 / 7715 / 7863 / 7844 rows = 72433, the E1b pairs-B count. Each scenario took 30-38 s.
+  - Job 2 runs as two parallel CPU jobs: `original` (`runs/e1/b292-orig.out`) and `mixed` (`runs/e1/b292-mix.out`).
+- **Job 2 original:** exit 0, 4963 s, peak committed 1.10 GB. Arms Bs and B292, 72433 pairs each.
+  - A-equality: all 19076 rows without references equal arm A's p byte for byte; so do all 64908 shared keys.
+  - Bs equals the E1b pairs-B p byte for byte (72433 of 72433, max abs diff 0.0): `e1-score-b2` reproduced arm B exactly.
+  - Cut statuses: present unconfirmed, absent not_run, candidate unconfirmed, candidate_strong unconfirmed (both arms).
+- **Job 2 mixed** (fraction 0.5, seed 0): exit 0, 4847 s, peak committed 1.05 GB.
+  - Of the 35-39 concepts with references per scenario, half were dropped (round half up). Rows went from 72433 to 68709 (3724 ANN-only candidate rows removed).
+  - Arms Bsmix and B292mix, with the same statuses. That job's equality check ran on the unmixed rows (19076 of 19076). In B292mix, the rows of dropped concepts take A's head on unchanged A features; I check this below against pairs-A.
+- Metrics run for both conditions (stems `e1d-orig`, `e1d-mix`).
+- Routed rows without references against pairs-A (`.tmp/e1d/mix_check.py`, since removed): B292 19076 of 19076 and B292mix 43685 of 43685 equal byte for byte, with no row lacking an A key.
+
+### E1d report
+
+- **Result.** `runs/e1/report.md`, section "E1d", plus the generated `report-e1d-orig.md` and `report-e1d-mix.md`.
+  - **B-292 fails the gain rule on both conditions.**
+    - Original: recall@L B292 − A is +0.0025 [+0.0000, +0.0039]; no loss holds.
+    - Mixed (fraction 0.5, seed 0): −0.0006 [−0.0040, +0.0031]; no loss fails on R-001 recall in sc-640e, sc-9c6d and sc-c78c.
+  - B292 − Bs is about 0 on every metric in both conditions.
+  - Original secondary metrics against A: log-loss −0.0175 [−0.0351, −0.0028], Brier −0.0050 [−0.0104, −0.0005], candidate MRR +0.0386 [−0.0020, +0.1438], review share +0.0082 [+0.0015, +0.0159].
+- **A-equality (step 4).** Rows without references equal arm A byte for byte: the smoke 1319 of 1319; the full original 19076 of 19076; the mixed 43685 of 43685.
+- **Bs reproduction.** Bs equals the E1b pairs-B byte for byte (72433 of 72433).
+- **Checks.**
+  - Self-tests: 18 passed (test_slot); ruff (F, E9) "All checks passed!".
+  - Gates quoted: only missing-manifest refusals. verify_models 8 of 8 OK.
+  - GPU at 0 MiB before and after, no compute process. No process of mine is left. `git status`: only this task file is modified. No `configs/` change.
+- **Resources.**
+  - Peak VRAM 2774 MiB.
+  - Peak committed RAM: 7.59 GB (GPU session); CPU jobs at most 1.10 GB.
+  - FreeVirtualMemory was ≥ 8.3 GB before every job.
+  - Written in E1d: `data/e1` from 1.906 to 1.931 GB (+0.025 GB), `runs/e1` from 0.009 to 0.018 GB (rows-B2 0.003 GB). `.tmp/e1d` is removed (no link inside).
+- **SHA-256:** arm292 e2a3255f…61cf, rows_dump 94dff137…fe1b, metrics 501f7465…31a5, test_arm292 8016fd24…53e.
+- **not_run.** No reviewer has read the E1d scripts yet. The mixed condition cannot add new ANN entrants (stated limit).
+- **Noticed, not done:**
+  1. `router.absent` is not_run and `router.present` unconfirmed in every arm, so the R-001 numbers use dev cuts that are not adopted.
+  2. The first one-job version took over 2 h while the split jobs took 276 + about 4900 s. The heavy part is the cut and bootstrap work after the load, not the load (30-38 s per scenario).
+  3. `data/e1` now holds B's natural reference shards again; C's are replaced. C's tables are saved in `pairs-C.*`.
+- **Current status:** E1d is done; B-292 fails the gain rule on both conditions. Nothing is committed.
+- **What was already done:** E1a to E1c; E1d gates, GPU session `e1-score-b2`, job 1 and job 2 for both conditions, the checks and the report.
+- **What the next agent must do:** review `arm292.py`, `rows_dump.py` and the `metrics.py` arguments against the hashes. The PM records the E1 outcome for decision 292 (references not adopted on this evidence).
+- **What must not be repeated:** do not rerun `e1-score-b2` or job 1; the shards and `rows-B2` are committed. Do not run job 2 as one job (2 h limit).
+
+*Finish line (E1, from Step 0):* `runs/e1/report.md` holds every metric, interval and the verdict per arm, plus the leakage tables; VRAM is back at baseline after each GPU session; `git status` shows no `configs/` change; scratch is cleaned except `runs/e1/` and `data/e1`; the report gives the GB written and the peak RAM.
+
+## AUTO PROGRESS [refinfo-e1] 2026-11-17T12:58:46+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (.):
+  - `## trefinfo`
+  - `M tasks/active/T-REFINFO.md`
+- last changed files: `runs/e1/scripts/arm_pairs.py`; `tasks/active/T-REFINFO.md`; `runs/e1/scripts/metrics.py`; `runs/e1/scripts/test_metrics.py`; `runs/e1/scripts/gt_counts.py`; `runs/e1/scripts/test_leak.py`; `runs/e1/scripts/leak.py`; `runs/e1/scripts/test_e1lib.py`; `runs/e1/scripts/e1lib.py`; `runs/e1/scripts/test_s2_check.py`
+- last assistant text: Cut candidate của B chưa được xác nhận. Trước khi chạy bảng cặp B, tôi thêm cut candidate trên dev vào 'arm_pairs.py'.
