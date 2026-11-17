@@ -265,3 +265,7 @@ Third worker (fresh), build `2278fc8`. R-001, R-006, R-031 (decisions 88, 121, 2
 No new key. No example profile changed (configs sweep not required by the brief's rule; the schema changed, so `test_schema_export.py` runs).
 
 Pre-mortem (new code): (1) a refund written twice with different units under-counts -> deterministic key + one write per block + min per block; (2) a refund counted without its block -> ignored unless the block is listed; (3) a refund for a drawn unit -> written only from `release` after draws end, `u = weight - used`; (4) the 18-digit max not mirrored in the schema -> schema regeneration + refusal row; (5) the streak not reset by an unsent outcome -> only sent outcomes move it, as before.
+
+## Delta review (Codex, round 2; inserted by the PM)
+
+Delta `2278fc8..dc26b46`. **Verdict: PASS.** F1 (P1), F2 (P2), F3 (P2) closed; no new P0-P3 finding. 76 assigned tests and 28 reviewer probes passed (paged listings reordered or repeated, a refund listed before its block, a refund stored but reported failed, multi-process contention at `block_calls` 1 and 16, the connection-streak reset); 3 of 3 reviewer mutants killed, M7 included. The builder's deviations (scratch-script edit of `tests/vlm/ledger_child.py`, `rm -rf` of a base temp with fixture links) left no unintended tracked change (diff and status); their effect on ignored files cannot be proven from Git. `not_run`: Linux, live object-store pagination. Process writes 0.198 GB. Full report kept at `.tmp/pm-state/rvrv2-review.md`.
