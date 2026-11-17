@@ -130,7 +130,8 @@ def test_default_router_report_bytes_match_prechange_evidence(project: Path) -> 
         # candidate result names its recall key (`router.candidate_recall_target`, 0.85 in this world); the other seven
         # table files are byte-equal to before
         "curve_router.candidate_strong.parquet": "d08bc347fbfda2db0b30d8164c3c0d565a0b919342dc9333f75d8030cdcd5ce8",
-        "fit_evidence.md": "91954a9dffa7e248671ac4988cba1a89677f64b304ea2cfee02ef4517bbda783",
+        # re-pinned by T-FFBUDGET (decision 298): only the header line naming the budgets; every other file is byte-equal
+        "fit_evidence.md": "b05a28187e6b9067519445806e4be33a25342af02e6f287a54cc823d62dbc197",
         "fit_result.json": "91109417287929ce99f215aac2245b08027d734e53c93e711db1334ed3c78e0a",
         "reliability_router_concept_test.parquet": "5642eff09ebea2082a6363a1281e766ed5e9afb32fe6d5a030f6231de17e820c",
         "reliability_router_keyword_test.parquet": "d2e04a81e92330588f53b68e479d975c2b1b0b6b059492e061afeb44b67d3e96",

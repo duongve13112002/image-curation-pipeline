@@ -21,6 +21,8 @@ def fit_values(**overrides: Any) -> dict[str, Any]:
         "ground_truth": {"intervals": {"method": "wilson", "confidence": 0.95}, "min_items_per_class": 5},
         "fit": {
             "dup_merge_precision_min": 0.9,
+            # T-FFBUDGET: the fits' own budgets, at the value the old shared `review_budget_fraction` had here
+            "false_flag_budget": {"possible_dup_band": 0.2, "folder_health": 0.2},
             "min_folders_per_class": 2,
             "confirm": "point_estimate",
             "report_root": "runs/fit",

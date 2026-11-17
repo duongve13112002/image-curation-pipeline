@@ -8,7 +8,8 @@ scenario (the untouched ones and the folders a scenario left whole), mixed folde
 
 Rule (R-001: a clean folder wrongly sent to review costs more than a mixed one kept): among the settings on `dev` that
 keep at least `decision.recall_target` of the clean folders healthy and whose clean false-flag share (budget A, the
-review a setting adds on clean data) stays within `decision.review_budget_fraction`, take the one that flags the most
+review a setting adds on clean data) stays within `fit.false_flag_budget.folder_health` (decision 298: its own budget,
+not the doubt rate `decision.review_budget_fraction`), take the one that flags the most
 mixed folders; ties go to the higher clean share, then an interior setting over a boundary one (below), then the smaller
 fraction, then the smaller `min_coherence` (the more permissive gate). Budget A is vacuous while `1 - recall_target` is below the budget. The share of all folders flagged
 (B) is printed beside it on every candidate but binds nothing: it prices a correct flag of a mixed folder as cost and
@@ -171,7 +172,7 @@ def fit_health(items: Sequence[FolderItem], settings: FitSettings, data: Mapping
     }
     target = {
         "recall_target": settings.recall_target,
-        "review_budget_fraction": settings.review_budget_fraction,
+        "false_flag_budget": settings.health_false_flag_budget,
         "confirm": settings.confirm,
         "unit": "folder of one scenario; the interval sample size is the number of split-group components",
     }
@@ -187,7 +188,7 @@ def fit_health(items: Sequence[FolderItem], settings: FitSettings, data: Mapping
     dev_rf = _fractions(split[DEV])
     dev_mixed = np.asarray([i.mixed for i in split[DEV]], dtype=bool)
     n_clean, n_mixed = n[DEV]
-    budget = settings.review_budget_fraction
+    budget = settings.health_false_flag_budget
     # candidate fractions: every distinct rank fraction seen on dev (the share only changes there)
     fractions = sorted({float(x) / n_c for r, n_c in dev_rf for x in r})
     rows: list[dict[str, Any]] = []
@@ -241,7 +242,7 @@ def fit_health(items: Sequence[FolderItem], settings: FitSettings, data: Mapping
                 NAME,
                 UNCONFIRMED,
                 f"{REVIEW_BUDGET}: every setting that keeps at least {settings.recall_target} of the {n_clean} "
-                f"clean dev folders healthy and flags a mixed one sends more than decision.review_budget_fraction "
+                f"clean dev folders healthy and flags a mixed one sends more than fit.false_flag_budget.folder_health "
                 f"{budget} of the clean folders to review; the curve is in the evidence for the user to choose",
                 curve=tuple(rows),
                 **common,
@@ -304,7 +305,7 @@ def fit_health(items: Sequence[FolderItem], settings: FitSettings, data: Mapping
             UNCONFIRMED,
             f"the test split does not confirm the dev setting (rule {settings.confirm}, target "
             f"{settings.recall_target}, at least one mixed folder flagged, test clean false-flag share "
-            f"{t_false_flag:.4g} against decision.review_budget_fraction {budget}); {detail}",
+            f"{t_false_flag:.4g} against fit.false_flag_budget.folder_health {budget}); {detail}",
             **shared,
         )
     return FitResult(

@@ -145,7 +145,9 @@ def render_markdown(
         "",
         f"- Profile hash: `{config_hash}`; overlay target: `{overlay}`; bulky tables: `{bulk}/` (Git-ignored)",
         f"- Interval: {settings.interval_method}, confidence {settings.confidence}; confirmation rule `{settings.confirm}`; "
-        f"recall target {settings.recall_target}, review budget {settings.review_budget_fraction}",
+        f"recall target {settings.recall_target}; false-flag budgets (fit.false_flag_budget): possible_dup_band "
+        f"{settings.band_false_flag_budget}, folder_health {settings.health_false_flag_budget}; S8/S9 doubt-rate "
+        f"budget (decision.review_budget_fraction) {settings.review_budget_fraction}",
         f"- Gold fingerprint(s): {', '.join(f'`{f}`' for f in info.get('gold_fingerprints', [])) or 'none'}; "
         f"split strategy: {', '.join(info.get('split_strategies', [])) or 'none'}",
         "- Scenarios: " + (", ".join(f"`{s}` ({k})" for s, k in info.get("scenarios", {}).items()) or "none"),
