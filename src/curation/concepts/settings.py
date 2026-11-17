@@ -43,6 +43,10 @@ class RunSettings:
     score_block: int
     shard_timeout_s: float
     worker_stop_s: float
+    # T-RESOPT-CONCEPTS (decision 296): true runs every S3 node as soon as the nodes it reads are done; false runs one
+    # node at a time in the canonical (source, phase) order on the same pool (the serial reference)
+    overlap: bool
+    parent_threads: int  # threads of the parent-side steps (resume checks, concepts, references, health)
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +216,8 @@ class ConceptsSettings:
                 score_block=_int(run, "concepts.run", "score_block", 1),
                 shard_timeout_s=_number(run, "concepts.run", "shard_timeout_s"),
                 worker_stop_s=_number(run, "concepts.run", "worker_stop_s"),
+                overlap=_bool(run, "concepts.run", "overlap"),
+                parent_threads=_int(run, "concepts.run", "parent_threads", 1),
             ),
             health=HealthSettings(
                 coherence_rank_fraction=_fitted_fraction(

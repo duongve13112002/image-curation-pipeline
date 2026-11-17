@@ -4,6 +4,7 @@ that decide what is sent (never twice, never a stale decision, never an item a v
 from __future__ import annotations
 
 import io
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -349,3 +350,54 @@ def test_an_ok_file_whose_thumbnail_is_missing_is_still_a_stale_decode_table(roo
     del w.data["s1"].features["c4"]  # `dogs/2.jpg` is `ok`: its features row must exist
     with pytest.raises(DecisionInputError, match="no `features` row with a thumbnail"):
         export_review(store, D, rs(), w, "run-a")
+
+
+# ---- T-RESOPT-CONCEPTS (decision 296): thumbnail read-ahead -------------------------------------------------------
+def _exported(base: Path, depth: int) -> dict[str, bytes]:
+    root = base / f"d{depth}"
+    root.mkdir()
+    store, w = ready(root)
+    report = export_review(
+        store, D, rs(review__batch_size=1, review__run__read_ahead_batches=depth), w, "run-a"
+    )
+    assert len(report.written) == 2
+    files = {
+        k: store.backend.read(k) for k in ("review/run-a/batch-1.parquet", "review/run-a/batch-2.parquet")
+    }
+    files.update({k: store.backend.read(k) for k in ("review/run-a/batch-1.png", "review/run-a/batch-2.png")})
+    return files
+
+
+def test_read_ahead_keeps_every_byte(tmp_path_factory: pytest.TempPathFactory) -> None:
+    base = tmp_path_factory.mktemp("ra")
+    plain = _exported(base, 0)
+    assert _exported(base, 1) == plain and _exported(base, 3) == plain
+
+
+@pytest.mark.parametrize("depth", [0, 1])
+def test_read_ahead_overlaps_the_render(root: Path, monkeypatch: pytest.MonkeyPatch, depth: int) -> None:
+    """With read-ahead the next batch's thumbnail is read while the first batch renders; without, never before it."""
+    import curation.review.export as export_mod
+
+    reads: list[int] = []
+    second_read = threading.Event()
+
+    def read(store: Any, shard: str, offset: int) -> tuple[str, bytes]:
+        reads.append(offset)
+        if len(reads) == 2:
+            second_read.set()
+        return "m.jpg", jpeg((offset % 250, 40, 90))
+
+    real_sheet = export_mod.contact_sheet
+    seen: list[bool] = []
+
+    def sheet(images: Any, settings_: Any) -> bytes:
+        if not seen:  # the first batch: did the second batch's read start? (bounded wait with read-ahead)
+            seen.append(second_read.wait(10) if depth else second_read.is_set())
+        return real_sheet(images, settings_)
+
+    monkeypatch.setattr(curation.decode, "read_thumbnail", read)
+    monkeypatch.setattr(export_mod, "contact_sheet", sheet)
+    store, w = ready(root)
+    export_review(store, D, rs(review__batch_size=1, review__run__read_ahead_batches=depth), w, "run-a")
+    assert seen == [bool(depth)] and len(reads) == 2

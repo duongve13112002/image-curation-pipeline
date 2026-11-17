@@ -28,6 +28,8 @@ class ReviewSettings:
     cross_family_fraction: float
     cross_family_seed: int
     workers: int
+    # T-RESOPT-CONCEPTS (decision 296): batches whose thumbnail reads start while the current batch renders (0: none)
+    read_ahead_batches: int
     verdict_schema: str
     # T-NOREVIEW (decision 291): the monitoring sample of the occurrences S8 kept in doubt, per run (None: no cap)
     monitor_sample_max: int | None
@@ -82,6 +84,7 @@ class ReviewSettings:
             cross_family_fraction=fraction_at(review, "review", "cross_family_check_fraction"),
             cross_family_seed=seed,
             workers=int_at(run, "review.run", "workers", 1),
+            read_ahead_batches=int_at(run, "review.run", "read_ahead_batches", 0),
             verdict_schema=text_at(review, "review", "verdict_schema"),
             monitor_sample_max=_cap(review),
             monitor_sample_seed=int_at(review, "review", "monitor_sample_seed", 0),

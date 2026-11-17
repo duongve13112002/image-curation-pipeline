@@ -66,6 +66,8 @@ def test_nested_non_default_values_reach_their_groups() -> None:
             "concepts.run.score_block": 99,
             "concepts.run.shard_timeout_s": 7.5,
             "concepts.run.worker_stop_s": 3,
+            "concepts.run.overlap": False,  # c_helpers: true
+            "concepts.run.parent_threads": 7,  # c_helpers: 2
             "concepts.health.coherence_rank_fraction": 0.25,
             "concepts.health.min_coherence": 1.0,
         }
@@ -81,6 +83,7 @@ def test_nested_non_default_values_reach_their_groups() -> None:
         7.5,
         3.0,
     )
+    assert (s.run.overlap, s.run.parent_threads) == (False, 7)
     assert (s.health.coherence_rank_fraction, s.health.min_coherence) == (0.25, 1.0)
 
 
@@ -112,6 +115,11 @@ def test_the_gpu_compute_choice_is_a_profile_value() -> None:
         ("concepts.run.score_block", 0, "score_block"),
         ("concepts.run.shard_timeout_s", 0, "shard_timeout_s"),
         ("concepts.run.worker_stop_s", "soon", "worker_stop_s"),
+        ("concepts.run.overlap", "yes", "concepts.run.overlap"),
+        ("concepts.run.overlap", 1, "concepts.run.overlap"),
+        ("concepts.run.parent_threads", 0, "concepts.run.parent_threads"),
+        ("concepts.run.parent_threads", True, "concepts.run.parent_threads"),
+        ("concepts.run.parent_threads", 1.5, "concepts.run.parent_threads"),
         ("concepts.health.coherence_rank_fraction", 0, "coherence_rank_fraction"),
         ("concepts.health.coherence_rank_fraction", 1.5, "coherence_rank_fraction"),
         ("concepts.health.min_coherence", -0.1, "min_coherence"),
@@ -151,6 +159,8 @@ def test_a_missing_block_is_refused_not_defaulted(block: str) -> None:
         ("concepts.stats", "host_memory_gb"),
         ("concepts.run", "cpu_processes"),
         ("concepts.run", "score_block"),
+        ("concepts.run", "overlap"),  # T-RESOPT-CONCEPTS: never defaulted
+        ("concepts.run", "parent_threads"),
         ("concepts.health", "min_coherence"),
         ("concepts.query_text", "lowercase"),
         ("embedding", "query_pooling"),

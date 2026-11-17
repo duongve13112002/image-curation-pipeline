@@ -21,9 +21,9 @@ from __future__ import annotations
 import hashlib
 import io
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -376,16 +376,17 @@ def export_review(
     for cid, flag in zip(flags["content_id"].to_pylist(), flags["flag"].to_pylist(), strict=True):
         flag_names[cid].append(flag)
     number = max(held, default=0)
-    for start in range(0, len(todo), rs.batch_size):
-        number += 1
-        chunk = todo[start : start + rs.batch_size]
-        refs = thumbs[start : start + rs.batch_size]
 
-        def read(ref: tuple[str, int] | None) -> bytes | None:
-            return None if ref is None else read_thumbnail(store, ref[0], ref[1])[1]
+    def read(ref: tuple[str, int] | None) -> bytes | None:
+        return None if ref is None else read_thumbnail(store, ref[0], ref[1])[1]
 
-        with ThreadPoolExecutor(max_workers=max(1, min(rs.workers, len(refs)))) as pool:
-            images = list(pool.map(read, refs))
+    def emit(
+        number: int,
+        chunk: list[dict[str, Any]],
+        refs: list[tuple[str, int] | None],
+        images: list[bytes | None],
+    ) -> None:
+        """Render and write batch `number` (its sheet, then its table: the table's existence makes the batch)."""
         sheet_key = f"{prefix}/batch-{number}.{_EXT[rs.format]}"
         occs = [(r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]) for r in chunk]
         excluded = exclude_agents(labels_gt, occs)
@@ -454,6 +455,22 @@ def export_review(
         report.written.append(key)
         report.items += len(chunk)
         report.monitor_items += sum(1 for r in chunk if _item(r) in monitor_items)
+
+    # T-RESOPT-CONCEPTS (decision 296): one reader pool for the whole export; the thumbnails of the next
+    # `review.run.read_ahead_batches` batches are read while the current batch renders, so at most 1 + that many
+    # batches of thumbnail bytes are held. The batches, their order and their bytes do not change.
+    starts = list(range(0, len(todo), rs.batch_size))
+    reads: deque[list[Future[bytes | None]]] = deque()
+    pool = ThreadPoolExecutor(max_workers=rs.workers, thread_name_prefix="review-read")
+    try:
+        for index, start in enumerate(starts):
+            for ahead in starts[index + len(reads) : index + 1 + rs.read_ahead_batches]:
+                reads.append([pool.submit(read, r) for r in thumbs[ahead : ahead + rs.batch_size]])
+            images = [f.result() for f in reads.popleft()]
+            number += 1
+            emit(number, todo[start : start + rs.batch_size], thumbs[start : start + rs.batch_size], images)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)  # a failed export drops the reads not started yet
     if report.no_folder_concept:
         report.warnings.append(
             f"{report.no_folder_concept} folder-mode item(s) without a route have no concept row for their folder: "
