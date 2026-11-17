@@ -1106,7 +1106,7 @@ No P0-P2 finding.
 **2. Questions (ranked; proposed answers).**
 1. **`gold_baseline` without references?** Proposed: build it unchanged as the no-reference control, so `has_references` is 0 and B and C add only the ANN toggle there. The other four scenarios carry `reference_images`. A code change that gives the baseline a block is out of scope (reported, not patched).
 2. **Project root = the main checkout.** Gold and models exist only there; a worktree project root would refuse `dataset/real_dataset` as outside it. Proposed:
-   - `--project-root D:/Project_github/image-curation-pipeline`, with `PYTHONPATH` = this worktree's `src` (import origin asserted; main is at the same commit `1e0567d`);
+   - `--project-root <project root>`, with `PYTHONPATH` = this worktree's `src` (import origin asserted; main is at the same commit `1e0567d`);
    - `data_root: .tmp/worktrees/trefinfo/data/e1` and overlays in `.tmp/worktrees/trefinfo/runs/e1/`, both Git-ignored in this worktree;
    - scratch in `.tmp/worktrees/trefinfo/.tmp/e1/`.
 3. **Folds vs test.** Proposed: arms fitted by the production `fit --router --router-only` with `fit.confirm_scope: split` (head and cuts on dev, test untouched). The dev folds are `fit/folds.build_folds` over dev `split_group`s (k = 5, seed `ground_truth.seed`), used only for out-of-fold dev numbers as a stability check, never for the verdict.
@@ -1135,7 +1135,7 @@ No P0-P2 finding.
 - `fit-B.yaml` (score-B; features + `ref_centroid_z, ref_max_z, ref_topm_z, has_references`, `reference_ann: true`, `e1_router_B.json`) and `fit-C.yaml` (as fit-B over score-C, `e1_router_C.json`).
 - `overlay-{A,B,C}.yaml`: byte copies of the fitted file for `--overlay`.
 
-*Commands:* env `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH=<worktree>/src`, TEMP/TMP/HF_HOME under `.tmp/e1/`; `R=D:/Project_github/image-curation-pipeline`; logs in `runs/e1/*.out`.
+*Commands:* env `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH=<worktree>/src`, TEMP/TMP/HF_HOME under `.tmp/e1/`; `R=<project root>`; logs in `runs/e1/*.out`.
 - **E1a (CPU, `CUDA_VISIBLE_DEVICES=-1`):**
   1. `python -m curation.ground_truth build --profile runs/e1/base.yaml --project-root $R --run-id e1-gt`
   2. Write `score-B`, `score-C` and `smoke` from the build report's crawl roots.
@@ -1187,7 +1187,7 @@ No P0-P2 finding.
 
 ### E1a report
 
-**Commands.** All runs went through `runs/e1/scripts/launch.py`, with `--cpu`, the project `.venv`, `PYTHONPATH=<worktree>/src` and `--project-root D:/Project_github/image-curation-pipeline`. `ground_truth` reads `--profile` against the project root, so it gets absolute paths. Logs are in `runs/e1/`.
+**Commands.** All runs went through `runs/e1/scripts/launch.py`, with `--cpu`, the project `.venv`, `PYTHONPATH=<worktree>/src` and `--project-root <project root>`. `ground_truth` reads `--profile` against the project root, so it gets absolute paths. Logs are in `runs/e1/`.
 1. `python -m curation.ground_truth build --profile <w>/runs/e1/base.yaml --project-root <main> --run-id e1-gt` (`gt-build.out`)
 2. `runsteps.py <w>/runs/e1/score-B.yaml <main> score e1-dec2 "S0/S1 decode"` (`decode2.out`)
 3. Through test_slot:
