@@ -174,10 +174,16 @@ vlm:
       api_key_file: .secrets/gemini.api-key   # the user's key file name (decision 236); overrides the base example's name
       logprobs: unsupported              # experiment (N128): gemini-3.1-flash-lite answered 400 "Logprobs is not enabled for this model" in T-ROW8B row8g-route-1 (one request); a first-token role goes straight to the structured answer, no call spent to find out
   image_max_side: 1024                  # decision 89: the dev machine currently sends images no larger than 1024 on the longest side
+  image_memo_bytes: 268435456           # T-RESOPT-VLM: prepared-image memo bound; EXAMPLE value (256 MiB), not measured on the dev machine
   max_calls_per_cluster: 1
   # T-VLMKINDS (PM decision pending user review): one calibration group per request kind, so own, candidate and keyword
-  # requests each get their own map and cuts; the probes stay off (they belong to a calibration collection profile only)
-  stage: {calibration_kinds: {own: own, candidate: candidate, keyword: keyword}}
+  # requests each get their own map and cuts; the probes stay off (they belong to a calibration collection profile only).
+  # T-RESOPT-VLM: read-ahead and answer-commit unit, EXAMPLE values, not measured on the dev machine; every backend inherits
+  # `admission.block_calls: 16` (example) from the base profile
+  stage:
+    calibration_kinds: {own: own, candidate: candidate, keyword: keyword}
+    prefetch_requests: 64
+    commit_answers: 16
   budget_calls: {main: 200, cloud_claude: 5000, cloud_gemini: 5}   # decision 188: 5000 Claude calls in total (replaces decision 88's 2000); decision 88 keeps the Gemini total of 5
   roles:
     scorer:

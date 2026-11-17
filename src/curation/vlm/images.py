@@ -20,7 +20,9 @@ from __future__ import annotations
 import hashlib
 import io
 import threading
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -181,3 +183,63 @@ def _encode(
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+class PreparedMemo:
+    """A bounded memo of prepared images (T-RESOPT-VLM), so the several calls of one cluster on one image decode and
+    encode it once. The key is the sha256 of the ORIGINAL bytes plus every value `prepare_image` reads (the caller
+    passes them as `settings`), so a changed setting is a miss, and a hit returns the object a fresh preparation of
+    the same bytes builds (the function is deterministic). The bound is the sum of the prepared byte lengths, least
+    recently used out first; an entry larger than the bound is not kept; 0 keeps nothing. Concurrent misses on one key
+    prepare once: the others wait for that result, or get its exception (an exception is never kept)."""
+
+    def __init__(self, max_bytes: int) -> None:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ImageError(f"the image memo bound must be an integer >= 0, got {max_bytes!r}")
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[object, ...], PreparedImage] = OrderedDict()
+        self._pending: dict[tuple[object, ...], Future[PreparedImage]] = {}
+        self.size = 0  # the sum of the kept prepared byte lengths, never above `max_bytes`
+        self.hits = 0
+        self.misses = 0
+
+    def get(
+        self, data: bytes, settings: tuple[object, ...], prepare: Callable[[], PreparedImage]
+    ) -> PreparedImage:
+        if self.max_bytes == 0:
+            return prepare()
+        key = (_sha(data), *settings)
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None:
+                self._entries.move_to_end(key)
+                self.hits += 1
+                return hit
+            waiting = self._pending.get(key)
+            mine: Future[PreparedImage] | None = None
+            if waiting is None:
+                mine = Future()
+                self._pending[key] = mine
+                self.misses += 1
+        if waiting is not None:
+            return waiting.result()
+        assert mine is not None
+        try:
+            prepared = prepare()
+        except BaseException as exc:
+            with self._lock:
+                del self._pending[key]
+            mine.set_exception(exc)
+            raise
+        with self._lock:
+            del self._pending[key]
+            n = len(prepared.data)
+            if n <= self.max_bytes:
+                self._entries[key] = prepared
+                self.size += n
+                while self.size > self.max_bytes:
+                    _, old = self._entries.popitem(last=False)
+                    self.size -= len(old.data)
+        mine.set_result(prepared)
+        return prepared

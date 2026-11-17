@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-from collections import defaultdict
-from collections.abc import Callable, Mapping
+import logging
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import Future
+from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -30,7 +33,7 @@ from curation.storage import ShardState, Storage
 
 from .answer_modes import expected_modes_of
 from .chunk_sets import chunk_marker_shard, chunk_shard_id
-from .client import BACKEND_STOP_STATUSES, VlmClient
+from .client import BACKEND_STOP_STATUSES, Dispatch, VlmClient
 from .errors import (
     BudgetExhausted,
     BudgetNotSet,
@@ -101,6 +104,8 @@ from .types import (
     Outcome,
     VlmRequest,
 )
+
+_log = logging.getLogger(__name__)
 
 CODE_VERSION = "vlm_stage.v5"  # bump when a table layout or a rule changes: it enters every stage hash (v5: `vlm_calls.ask_key`)
 BACKEND_DOWN = (
@@ -729,6 +734,10 @@ class StageSummary:
     n_rejected: int = (
         0  # rows written in this run that a provider rejected for good (`vlm_calls.reason_detail`)
     )
+    # the in-flight log of decision 296: most requests in flight at once per backend, and dispatcher waits with a free
+    # slot while requests were still to come (`Dispatch.peak`, `Dispatch.idle_waits`)
+    peak_in_flight: dict[str, int] = field(default_factory=dict)
+    idle_waits: int = 0
 
     def status_counts(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
@@ -778,17 +787,10 @@ def run_adjudication(
     )
     chunks = [queue[i : i + settings.chunk_requests] for i in range(0, len(queue), settings.chunk_requests)]
     answers = AnswerStore(store)
-    wave_size = max(
-        1, sum(b.max_concurrency for b in settings.vlm.backends.values())
-    )  # the client's pool width
     own_client = client is None
     active = client if client is not None else VlmClient(settings.vlm, store)
-    results: list[ChunkResult] = []
-    warnings: dict[str, int] = defaultdict(int)
     infos: dict[tuple[str, int], ConceptInfo] = {}
-    stopped: str | None = None
-    n_asked = n_sent = n_rejected = 0
-    unreadable: dict[str, int] = defaultdict(int)
+    run = _Run(store, settings, calibration, inputs, answers, infos, shash)
     try:
         if settings.chunk_set is not None:
             # T-VLMFITP3: the marker is committed before chunk 0, so a budget stop at chunk 0 still leaves a readable set
@@ -821,70 +823,37 @@ def run_adjudication(
             if verdict.done and verdict.state is not None:
                 kept = [row_of(r) for r in _read_rows(store, verdict.state)]
                 if not any(r.retryable for r in kept):
-                    results.append(ChunkResult(shard, "resumed", len(items), _count(kept)))
+                    run.results[index] = ChunkResult(shard, "resumed", len(items), _count(kept))
                     continue
                 status = "retried"
             answers.load()
-            rows: dict[str, CallRow] = {}
-            todo: list[QueueItem] = []
-            for i in items:
-                stored = answers.get(keys[i.call_id])
-                if stored is None:
-                    todo.append(i)
-                else:
-                    rows[i.call_id] = row_from_answer(
-                        i,
-                        infos[(i.concept_source_id, i.concept_ordinal)].folder,
-                        stored,
-                        settings,
-                        calibration,
-                    )
-            asked, stop, n, sent = _ask_in_waves(
-                store, settings, inputs, active, answers, todo, keys, infos, wave_size
-            )
-            n_asked += n
-            n_sent += sent
-            for i in todo:
-                row = asked[i.call_id]
-                rows[i.call_id] = (
-                    row_from_answer(
-                        i, infos[(i.concept_source_id, i.concept_ordinal)].folder, row, settings, calibration
-                    )
-                    if isinstance(row, Answer)
-                    else row
-                )
-            final = [rows[i.call_id] for i in items]
-            for i, final_row in zip(items, final, strict=True):
-                # the key the answer store was keyed with (`ask_key_of`), never a copy of that function
-                final_row.ask_key = keys[i.call_id]
-            for final_row in final:
-                for w in final_row.warnings:
-                    warnings[w] += 1  # every warning of a row is counted in the stage report
-                if final_row.reason == IMAGE_READ_FAILED:
-                    unreadable[final_row.source_id] += 1
-                if final_row.reason == REQUEST_REJECTED and final_row.reason_detail is not None:
-                    n_rejected += 1
-            with store.shard_writer(STAGE, shard, shash, digest) as writer:
-                writer.write_parquet(CALLS_FILE, calls_table(final, shash))
-            results.append(ChunkResult(shard, status, len(items), _count(final)))
-            if stop is not None:
-                stopped = stop
-                break
+            run.plan(_Chunk(index, shard, items, keys, digest, status))
+        run.ask(active)
     finally:
         if own_client:
             active.close()
+    results = [run.results[k] for k in sorted(run.results)]
+    _log.info(
+        "S7 dispatch: %d request(s) asked, %d attempt(s) sent, peak in flight %s, idle waits %d",
+        run.n_asked,
+        run.n_sent,
+        run.peak,
+        run.idle_waits,
+    )
     return StageSummary(
         shash,
         results,
         len(queue),
-        stopped,
+        run.stop,
         len(chunks) - len(results),
-        dict(warnings),
-        n_asked,
-        n_sent,
-        sum(unreadable.values()),
-        tuple(sorted(unreadable)),
-        n_rejected,
+        dict(run.warnings),
+        run.n_asked,
+        run.n_sent,
+        sum(run.unreadable.values()),
+        tuple(sorted(run.unreadable)),
+        run.n_rejected,
+        dict(run.peak),
+        run.idle_waits,
     )
 
 
@@ -895,114 +864,308 @@ def _count(rows: list[CallRow]) -> dict[str, int]:
     return dict(out)
 
 
-def _ask_in_waves(
-    store: Storage,
-    settings: StageSettings,
-    inputs: StageInputs,
-    client: VlmClient,
-    answers: AnswerStore,
-    todo: list[QueueItem],
-    keys: dict[str, str],
-    infos: dict[tuple[str, int], ConceptInfo],
-    wave_size: int,
-) -> tuple[dict[str, Any], str | None, int, int]:
-    """Ask `todo` in waves of the client's pool width, storing each wave's final answers before the next wave starts.
-    Returns, per call id, either the stored `Answer` or a retryable row; the stop reason; the number of requests
-    handed to the client; the number of attempts that left it. A request whose ask key repeats inside `todo` is
-    asked once."""
-    leaders: dict[str, QueueItem] = {}
-    for i in todo:
-        leaders.setdefault(keys[i.call_id], i)
-    order = list(leaders.items())
-    by_key: dict[str, Result] = {}
-    stop: str | None = None
-    n_asked = n_sent = 0
-    for start in range(0, len(order), wave_size):
-        if stop is not None:
-            break
-        wave = order[start : start + wave_size]
-        wave_results, stop, handed, sent = _run_wave(store, settings, inputs, client, wave, infos)
-        n_asked += handed
-        n_sent += sent
-        answers.put([r.answer for r in wave_results.values() if r.answer is not None])
-        by_key.update(wave_results)
-    out: dict[str, Any] = {}
-    reason = None if stop is None else (PROVIDER_UNAVAILABLE if stop == BACKEND_DOWN else stop)
-    for i in todo:
-        folder = infos[(i.concept_source_id, i.concept_ordinal)].folder
-        res = by_key.get(keys[i.call_id])
-        if (
-            res is None
-        ):  # not asked: the stage stopped before this wave (or a duplicate of a request that was not asked)
-            assert reason is not None
-            out[i.call_id] = row_from_error(i, folder, Verdict(ST_UNADJUDICATED, reason, True), 0)
-        elif res.answer is not None:
-            stored = answers.get(keys[i.call_id])
-            out[i.call_id] = stored if stored is not None else res.answer
-        else:
-            assert res.verdict is not None
-            out[i.call_id] = row_from_error(i, folder, res.verdict, res.attempts_sent)
-    return out, stop, n_asked, n_sent
+@dataclass(slots=True)
+class _Chunk:
+    """One chunk that is asked in this run (not resumed): its calls table is written once every row is final."""
+
+    index: int
+    shard: str
+    items: list[QueueItem]
+    keys: dict[str, str]  # call id -> ask key
+    digest: str
+    status: str  # "done" or "retried"
+    waiting: set[str] = field(default_factory=set)  # ask keys of this chunk with no final result yet
+    touched: bool = False  # some ask key of this chunk got a result in this run
 
 
-def _run_wave(
-    store: Storage,
-    settings: StageSettings,
-    inputs: StageInputs,
-    client: VlmClient,
-    wave: list[tuple[str, QueueItem]],
-    infos: dict[tuple[str, int], ConceptInfo],
-) -> tuple[dict[str, Result], str | None, int, int]:
-    """Build the requests of one wave (the originals are read through the storage layer, read only, and only for this
-    wave), run them concurrently and map every outcome. The stop reason is the first one met, or `BACKEND_DOWN` when
-    nothing reached the backend successfully and everything sent failed on the connection. The counts are the requests
-    handed to the client and the attempts that left it (the ledger refuses some handed requests, so they differ)."""
-    paths = sorted({(i.source_id, i.relative_path) for _, i in wave})
+@dataclass(slots=True)
+class _Read:
+    future: Future[tuple[bytes | None, str | None]]
+    refs: int
 
-    def fetch(p: tuple[str, str]) -> tuple[bytes | None, str | None]:
+
+class _Feeder:
+    """The lazy request iterable of one stage run: the leaders in queue order, their originals read ahead on the
+    storage read pool. The read window and the dispatcher's buffer together hold at most `vlm.stage.prefetch_requests`
+    requests (at least one read is always allowed, so the stream can move), and a path that several leaders share
+    inside the window is read once. A failed read is that request's retryable result (`failed`), never a stop."""
+
+    def __init__(
+        self,
+        store: Storage,
+        settings: StageSettings,
+        inputs: StageInputs,
+        infos: dict[tuple[str, int], ConceptInfo],
+        leaders: list[tuple[str, QueueItem]],
+    ) -> None:
+        self._store, self._settings, self._inputs, self._infos = store, settings, inputs, infos
+        self._leaders = leaders
+        self._next = 0
+        self._window: deque[tuple[int, tuple[str, str]]] = deque()
+        self._reads: dict[tuple[str, str], _Read] = {}
+        self.buffered: Callable[[], int] = lambda: 0  # the dispatcher's buffered count, bound by `_Run.ask`
+        self.yielded: list[int] = []  # dispatch position -> leader index
+        self.failed: deque[tuple[int, Result]] = deque()
+
+    def _fetch(self, path: tuple[str, str]) -> tuple[bytes | None, str | None]:
         try:
-            return inputs.read_image(*p), None
+            return self._inputs.read_image(*path), None
         except Exception as exc:  # a failed read is that request's retryable failure, never a stage stop
             return None, type(exc).__name__
 
-    images = dict(zip(paths, store.map_reads(fetch, paths), strict=True))
-    out: dict[str, Result] = {}
-    requests: list[VlmRequest] = []
-    sendable: list[tuple[str, QueueItem]] = []
-    for key, i in wave:
-        data, _problem = images[(i.source_id, i.relative_path)]
-        if data is None:
-            out[key] = Result(None, Verdict(ST_UNADJUDICATED, IMAGE_READ_FAILED, True), 0)
-            continue
-        prompt, fallback = prompts_of(settings, i, infos[(i.concept_source_id, i.concept_ordinal)])
-        requests.append(
-            VlmRequest(
-                request_id=i.call_id,
-                role=i.role,
+    def _top_up(self) -> None:
+        target = max(1, self._settings.prefetch_requests - self.buffered())
+        while len(self._window) < target and self._next < len(self._leaders):
+            item = self._leaders[self._next][1]
+            path = (item.source_id, item.relative_path)
+            read = self._reads.get(path)
+            if read is None:
+                self._reads[path] = _Read(self._store.read_pool.submit(self._fetch, path), 1)
+            else:
+                read.refs += 1
+            self._window.append((self._next, path))
+            self._next += 1
+
+    def __iter__(self) -> Iterator[VlmRequest]:
+        while True:
+            self._top_up()
+            if not self._window:
+                return
+            index, path = self._window.popleft()
+            read = self._reads[path]
+            data, _problem = read.future.result()
+            read.refs -= 1
+            if read.refs == 0:
+                del self._reads[path]
+            item = self._leaders[index][1]
+            if data is None:
+                self.failed.append(
+                    (index, Result(None, Verdict(ST_UNADJUDICATED, IMAGE_READ_FAILED, True), 0))
+                )
+                continue
+            prompt, fallback = prompts_of(
+                self._settings, item, self._infos[(item.concept_source_id, item.concept_ordinal)]
+            )
+            self.yielded.append(index)
+            yield VlmRequest(
+                request_id=item.call_id,
+                role=item.role,
                 prompt_text=prompt,
                 image=data,
                 answer_letters=LETTERS,
                 fallback_prompt_text=fallback,
             )
+
+    def close(self) -> None:
+        """Cancel the reads not started and wait for the running ones: nothing of this run is left on the pool."""
+        futures = [r.future for r in self._reads.values()]
+        self._reads.clear()
+        self._window.clear()
+        running = [f for f in futures if not f.cancel()]
+        if running:
+            futures_wait(running)
+
+
+class _Run:
+    """The state of one stage run (T-RESOPT-VLM, decision 296): ONE stream over every chunk that is not resumed, with
+    no chunk or wave barrier. The leaders (the first item of each ask key not in the answer store, in queue order) go
+    to `VlmClient.dispatch`; every `vlm.stage.commit_answers` final answers (completion order, rows sorted by leader
+    position) become one answer shard; a chunk's calls table is written once all its rows are final and their answers
+    committed, so a calls table never names an answer that is not in the answer store. Every exit path first waits for
+    the requests in flight (they are paid) and commits their answers."""
+
+    def __init__(
+        self,
+        store: Storage,
+        settings: StageSettings,
+        calibration: Calibration,
+        inputs: StageInputs,
+        answers: AnswerStore,
+        infos: dict[tuple[str, int], ConceptInfo],
+        shash: str,
+    ) -> None:
+        self._store, self._settings, self._calibration, self._inputs = store, settings, calibration, inputs
+        self._answers, self._infos, self._shash = answers, infos, shash
+        self.results: dict[int, ChunkResult] = {}
+        self.warnings: dict[str, int] = defaultdict(int)
+        self.unreadable: dict[str, int] = defaultdict(int)
+        self.n_asked = self.n_sent = self.n_rejected = 0
+        self.stop: str | None = None
+        self.peak: dict[str, int] = {}
+        self.idle_waits = 0
+        self._chunks: list[_Chunk] = []
+        self._leaders: list[tuple[str, QueueItem]] = []
+        self._lead: set[str] = set()
+        self._needers: dict[str, list[_Chunk]] = defaultdict(list)
+        self._by_key: dict[str, Result] = {}
+        self._pending: list[tuple[int, Answer]] = []
+        self._uncommitted: set[str] = set()
+        self._ready: list[_Chunk] = []
+
+    def plan(self, chunk: _Chunk) -> None:
+        for i in chunk.items:
+            key = chunk.keys[i.call_id]
+            if self._answers.get(key) is not None or key in chunk.waiting:
+                continue
+            chunk.waiting.add(key)
+            self._needers[key].append(chunk)
+            if (
+                key not in self._lead
+            ):  # a key asked by an earlier chunk (or earlier in this one) is asked once
+                self._lead.add(key)
+                self._leaders.append((key, i))
+        self._chunks.append(chunk)
+        if not chunk.waiting:
+            self._ready.append(chunk)
+
+    def ask(self, client: VlmClient) -> None:
+        self._write_ready()  # chunks whose every answer is already stored
+        if not self._leaders:
+            return
+        feeder = _Feeder(self._store, self._settings, self._inputs, self._infos, self._leaders)
+        width = max(1, sum(b.max_concurrency for b in self._settings.vlm.backends.values()))
+        recent: deque[bool] = deque(
+            maxlen=width
+        )  # sent outcomes, completion order: True = connection failure
+        try:
+            with client.dispatch(feeder, buffer=self._settings.prefetch_requests) as d:
+                feeder.buffered = lambda: d.buffered
+                try:
+                    for pos, out in d:
+                        self._failed_reads(feeder)
+                        self._outcome(feeder.yielded[pos], out, recent, d)
+                    self._failed_reads(feeder)
+                except BaseException as exc:
+                    self._salvage(feeder, d, exc)
+                    raise
+                finally:
+                    self.peak, self.idle_waits = dict(d.peak), d.idle_waits
+        finally:
+            feeder.close()
+        self._commit()
+        self._write_ready()
+        reason = (
+            None if self.stop is None else (PROVIDER_UNAVAILABLE if self.stop == BACKEND_DOWN else self.stop)
         )
-        sendable.append((key, i))
-    outcomes = client.run(requests) if requests else []
-    stop: str | None = None
-    sent = answered = connection_failures = attempts = 0
-    for (key, _i), out_i in zip(sendable, outcomes, strict=True):
-        result = result_of(key, out_i)
-        out[key] = result
-        if result.verdict is not None and result.verdict.stop is not None and stop is None:
-            stop = result.verdict.stop
-        attempts += out_i.attempts_sent
-        if out_i.sent:
-            sent += 1
-            if out_i.result is not None:
-                answered += 1
-            elif isinstance(out_i.error, ProviderUnavailable | TransportError) and not isinstance(
-                out_i.error, QuotaExhausted
-            ):
-                connection_failures += 1
-    if stop is None and sent > 0 and answered == 0 and connection_failures == sent:
-        stop = BACKEND_DOWN
-    return out, stop, len(requests), attempts
+        for chunk in self._chunks:
+            if chunk.index in self.results:
+                continue
+            if reason is None:
+                raise AssertionError(
+                    f"chunk {chunk.index} has rows with no result and the stage did not stop"
+                )
+            if chunk.touched:  # reached: its unasked rows are retryable, a resume asks only those
+                self._write(chunk, reason)
+
+    def _outcome(self, index: int, out: Outcome, recent: deque[bool], d: Dispatch) -> None:
+        if self.stop is not None and out.attempts_sent == 0:
+            # after the stop, a request that sent nothing (withheld by the breaker, or ended by a failed probe) was
+            # not asked: its row is the stop's retryable `unadjudicated` row, and a chunk it alone touches stays
+            # "not reached", whatever the timing (the stop is the first one in completion order)
+            return
+        key = self._leaders[index][0]
+        result = result_of(key, out)
+        self.n_asked += 1
+        self.n_sent += out.attempts_sent
+        trigger = out.attempts_sent == 0 and result.verdict is not None and result.verdict.stop is not None
+        if not trigger:
+            # an unsent request that stops the stage (no budget left, a provider already stopped) is not recorded
+            # either: several of them may race to be first, and which one wins must not decide which chunk is
+            # written (its row is the same retryable row of the stop reason)
+            self._result(index, key, result)
+        if out.sent:
+            recent.append(
+                out.result is None
+                and isinstance(out.error, ProviderUnavailable | TransportError)
+                and not isinstance(out.error, QuotaExhausted)
+            )
+        if self.stop is None and result.verdict is not None and result.verdict.stop is not None:
+            self.stop = result.verdict.stop
+        if (
+            self.stop is None
+            and recent
+            and all(recent)
+            and (len(recent) == recent.maxlen or d.in_flight == 0)
+        ):
+            # the last `width` sent requests all failed on the connection with no answer among them, or every sent
+            # request since the last answer did and nothing else is in flight that could answer (width 1: the
+            # first connection failure, as before)
+            self.stop = BACKEND_DOWN
+        if self.stop is not None:
+            d.stop()  # nothing more is pulled or sent; the ones in flight still come back and are stored
+        if len(self._pending) >= self._settings.commit_answers:
+            self._commit()
+        self._write_ready()
+
+    def _failed_reads(self, feeder: _Feeder) -> None:
+        while feeder.failed:
+            index, result = feeder.failed.popleft()
+            self._result(index, self._leaders[index][0], result)
+
+    def _result(self, index: int, key: str, result: Result) -> None:
+        self._by_key[key] = result
+        if result.answer is not None:
+            self._pending.append((index, result.answer))
+            self._uncommitted.add(key)
+        for chunk in self._needers[key]:
+            chunk.touched = True
+            chunk.waiting.discard(key)
+            if not chunk.waiting:
+                self._ready.append(chunk)
+
+    def _commit(self) -> None:
+        if not self._pending:
+            return
+        batch = [a for _, a in sorted(self._pending, key=lambda p: p[0])]
+        self._answers.put(batch)
+        self._pending.clear()
+        self._uncommitted.difference_update(a.ask_key for a in batch)
+
+    def _write_ready(self) -> None:
+        still: list[_Chunk] = []
+        for chunk in self._ready:
+            if any(k in self._uncommitted for k in chunk.keys.values()):
+                still.append(chunk)
+            else:
+                self._write(chunk, None)
+        self._ready = still
+
+    def _salvage(self, feeder: _Feeder, d: Dispatch, exc: BaseException) -> None:
+        """A fatal error or an interrupt: wait for the paid requests in flight and store every final answer."""
+        try:
+            for pos, out in d.drain():
+                index = feeder.yielded[pos]
+                key = self._leaders[index][0]
+                self.n_asked += 1
+                self.n_sent += out.attempts_sent
+                self._result(index, key, result_of(key, out))
+            self._commit()
+        except Exception as again:  # the first error is the one raised; this one is named on it
+            exc.add_note(f"S7: storing the answers in flight failed too: {type(again).__name__}: {again}")
+
+    def _write(self, chunk: _Chunk, reason: str | None) -> None:
+        rows: list[CallRow] = []
+        for i in chunk.items:
+            key = chunk.keys[i.call_id]
+            folder = self._infos[(i.concept_source_id, i.concept_ordinal)].folder
+            stored = self._answers.get(key)
+            res = self._by_key.get(key)
+            if stored is not None:
+                row = row_from_answer(i, folder, stored, self._settings, self._calibration)
+            elif res is not None:
+                assert res.verdict is not None  # an answer is committed before its chunk is written
+                row = row_from_error(i, folder, res.verdict, res.attempts_sent)
+            else:  # not asked: the stage stopped first
+                assert reason is not None
+                row = row_from_error(i, folder, Verdict(ST_UNADJUDICATED, reason, True), 0)
+            row.ask_key = key  # the key the answer store was keyed with (`ask_key_of`), never a copy of it
+            rows.append(row)
+            for w in row.warnings:
+                self.warnings[w] += 1  # every warning of a row is counted in the stage report
+            if row.reason == IMAGE_READ_FAILED:
+                self.unreadable[row.source_id] += 1
+            if row.reason == REQUEST_REJECTED and row.reason_detail is not None:
+                self.n_rejected += 1
+        with self._store.shard_writer(STAGE, chunk.shard, self._shash, chunk.digest) as writer:
+            writer.write_parquet(CALLS_FILE, calls_table(rows, self._shash))
+        self.results[chunk.index] = ChunkResult(chunk.shard, chunk.status, len(chunk.items), _count(rows))

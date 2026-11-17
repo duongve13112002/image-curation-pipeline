@@ -15,7 +15,6 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -43,6 +42,7 @@ from curation.vlm import (
     VlmSettings,
 )
 from curation.vlm.adapters.anthropic import AnthropicAdapter
+from curation.vlm.client import Dispatch
 from curation.vlm.ledger import CallLedger, ProbeRecord, StorageLedgerStore
 from curation.vlm.types import (
     MODE_FIRST_TOKEN,
@@ -146,8 +146,8 @@ def tweak_backend(backend: str, **values: Any) -> Callable[[dict[str, Any]], Non
     def apply(data: dict[str, Any]) -> None:
         target = data["vlm"]["backends"][backend]
         for key, value in values.items():
-            # `retries` is a block: a test names the keys it changes and keeps the helper's other values
-            target[key] = {**target[key], **value} if key == "retries" else value
+            # `retries` and `admission` are blocks: a test names the keys it changes and keeps the helper's other values
+            target[key] = {**target[key], **value} if key in ("retries", "admission") else value
 
     return apply
 
@@ -669,7 +669,10 @@ def test_vlm_client_two_clients_on_one_storage_share_one_budget_while_running_to
         d,
         budget=9,
         tweak=tweak_backend(
-            "main", capability_probe=False, logprobs="supported", admission={"max_tries": 6, "pause_s": 0.02}
+            "main",
+            capability_probe=False,
+            logprobs="supported",
+            admission={"max_tries": 6, "pause_s": 0.02, "block_calls": 1},
         ),
     )
     clients = [VlmClient(rig.settings, posix_store, sleep=time.sleep) for _ in range(2)]  # real pauses (R-A)
@@ -1102,10 +1105,13 @@ def test_vlm_client_an_interrupt_stops_what_is_still_queued_and_leaves_no_thread
     make_double: Callable[..., Double],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A BaseException (KeyboardInterrupt) is not an outcome: it propagates, and queued requests are never sent.
+    """A BaseException (KeyboardInterrupt) is not an outcome: it propagates, and buffered requests are never sent.
 
-    The probe is off so that r0 runs in the worker pool; with a probe the first request would run alone, outside the
-    pool, and the interrupt would never meet a queue (the test would pass without testing anything)."""
+    The probe is off so that r0 runs at once in the pool; with a probe the first request would run alone and the
+    interrupt would never meet a buffer (the test would pass without testing anything). T-RESOPT-VLM: the pools are
+    long-lived, so the hook is `Dispatch.stop` (it drops the buffer) instead of the per-run pool's `shutdown`; the
+    running workers are let go only after the buffer was dropped, so no timer decides how many requests were running.
+    The pool threads end at `close()`, not at the end of the run."""
     d = make_double(lambda r: Reply(200, anthropic_reply(STRUCTURED_OK)))
     rig = claude_rig(rigs, root, posix_store, d, tweak=tweak_backend("cloud_claude", capability_probe=False))
     real = rig.client._prepare  # noqa: SLF001
@@ -1114,32 +1120,31 @@ def test_vlm_client_an_interrupt_stops_what_is_still_queued_and_leaves_no_thread
     def prepare(request: VlmRequest, role: Any, adapter: Any) -> Any:
         if request.request_id == "r0":
             raise KeyboardInterrupt
-        gate.wait(timeout=20)  # the other workers wait here until the interrupt has reached the caller
+        gate.wait(timeout=20)  # the other workers wait here until the buffer was dropped
         return real(request, role, adapter)
 
-    cancelled_first: list[bool] = []
+    dropped: list[list[int]] = []
+    real_stop = Dispatch.stop
 
-    class ReleasingPool(ThreadPoolExecutor):
-        """TEST DOUBLE: the workers are released only after the queue was cancelled, so no timer decides how many
-        requests were already running when the interrupt reached the caller (the earlier 0.5 s timer could release
-        them first on a slow machine)."""
+    def stop(self: Dispatch) -> None:
+        real_stop(self)  # the buffered requests are dropped first ...
+        dropped.append(list(self.dropped))
+        gate.set()  # ... only then are the running workers let go
 
-        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-            super().shutdown(wait=False, cancel_futures=cancel_futures)  # queued work is cancelled first ...
-            cancelled_first.append(cancel_futures)
-            gate.set()  # ... only then are the running workers let go
-            super().shutdown(wait=wait, cancel_futures=cancel_futures)
-
-    monkeypatch.setattr("curation.vlm.client.ThreadPoolExecutor", ReleasingPool)
+    monkeypatch.setattr(Dispatch, "stop", stop)
     monkeypatch.setattr(rig.client, "_prepare", prepare)
     try:
         with pytest.raises(KeyboardInterrupt):
             rig.client.run([req(i) for i in range(40)])
     finally:
         gate.set()
-    assert cancelled_first == [True]  # the interrupt took the pool path: queued futures were cancelled
-    workers = sum(b.max_concurrency for b in rig.settings.backends.values())
-    assert d.count <= workers  # the requests that were already running; the other ones were cancelled
+    width = rig.settings.backends["cloud_claude"].max_concurrency
+    assert (
+        dropped and len(dropped[0]) >= 40 - width
+    )  # the interrupt took the stop path: the buffer was dropped
+    assert d.count <= width - 1  # only the requests already running beside r0 were sent
+    assert rig.spent() == d.count  # nothing dropped was counted
+    rig.client.close()
     assert not [t for t in threading.enumerate() if t.name.startswith("vlm-client")]
 
 
@@ -1177,17 +1182,14 @@ def test_vlm_client_requests_queued_behind_a_final_429_are_not_sent_in_the_same_
     root: Path,
     posix_store: Storage,
     make_double: Callable[..., Double],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """N-6: the breaker trips while the failing request still holds the backend's slot, so the next one sees it.
+    """N-6: a request queued behind a final 429 is neither sent nor counted.
 
-    Deterministic (events, no sleeps): a gating slot holds the failing request inside its release until a waiting
-    request has run its checks after the release. If the breaker were tripped only after the release (in `_guard`),
-    the waiter would pass its checks and send; the test then sees a second send and a second counted call."""
-    release = SlotGate(workers=5)
-    d = make_double(
-        lambda r: (release.all_arrived.wait(30), Reply(429, {"error": {"message": "spend cap"}}))[1]
-    )
+    T-RESOPT-VLM: each backend has its own pool of `max_concurrency` workers and the dispatcher hands a backend its
+    next request only when one of its requests has finished, so the four queued Claude requests start after the 429
+    tripped the breaker; the other backend's workers never take them (the old test made five workers race for one
+    slot; that race no longer exists). The breaker read before the count withholds them uncounted."""
+    d = make_double(lambda r: Reply(429, {"error": {"message": "spend cap"}}))
     write_key(root, DUMMY_KEYS["cloud_claude"], KEY)
 
     def tweak(data: dict[str, Any]) -> None:
@@ -1209,67 +1211,66 @@ def test_vlm_client_requests_queued_behind_a_final_429_are_not_sent_in_the_same_
         budgets={"cloud_claude": 100},
         tweak=tweak,
     )
-    release.install(rig.client, "cloud_claude", monkeypatch)
-    out = rig.client.run([req(i) for i in range(5)])
-    assert all(isinstance(o.error, QuotaExhausted) for o in out)
+    peaks: list[dict[str, int]] = []
+    with rig.client.dispatch([req(i) for i in range(5)], buffer=5) as dsp:
+        out = [o for _, o in dsp]
+        peaks.append(dict(dsp.peak))
+    assert len(out) == 5 and all(isinstance(o.error, QuotaExhausted) for o in out)
     assert d.count == 1 and rig.spent() == 1 and sum(o.attempts_sent for o in out) == 1
+    assert peaks == [{"cloud_claude": 1, "main": 0}]  # the 429's backend never had two in flight
 
 
-class SlotGate:
-    """TEST DOUBLE of a backend slot that makes the window between "the failing request leaves the slot" and "its
-    outcome is returned" as wide as needed, without a clock.
+@pytest.mark.parametrize("block_calls", [1, 16])
+def test_vlm_client_a_request_that_reaches_the_count_after_a_provider_trip_is_neither_counted_nor_sent(
+    rigs: Callable[..., Rig],
+    root: Path,
+    posix_store: Storage,
+    make_double: Callable[..., Double],
+    monkeypatch: pytest.MonkeyPatch,
+    block_calls: int,
+) -> None:
+    """PM 2026-11-17 (R-001, decision 88): the breaker is read right before the ledger count. Two workers: r0 is sent
+    and refused (401); r1 has passed every earlier check and is held in its request build until the breaker holds
+    the 401. It must come back unsent and uncounted (ledger 1, not 2), with a per-attempt admission and a lease.
+    Without the check before the count, r1 is counted and then withheld by the post-admission check (ledger 2)."""
+    r1_building, tripped = threading.Event(), threading.Event()
+    d = make_double(lambda r: (r1_building.wait(30), Reply(401, {"error": {"message": "key refused"}}))[1])
+    rig = claude_rig(
+        rigs,
+        root,
+        posix_store,
+        d,
+        tweak=tweak_backend(
+            "cloud_claude", max_concurrency=2, capability_probe=False, admission={"block_calls": block_calls}
+        ),
+    )
+    adapter = rig.client._adapters["cloud_claude"]  # noqa: SLF001
+    real_build, real_stop, real_prepare = adapter.build, rig.client._maybe_stop, rig.client._prepare  # noqa: SLF001
+    r1_thread: list[int] = []
 
-    `all_arrived` is set when `workers` threads have reached the slot. The first thread to hold the slot waits, as it
-    leaves it, until another thread has run the breaker check after the release: until its first check raised, or
-    its second check (the one after admission) passed."""
+    def prepare(request: VlmRequest, role: Any, adapter: Any) -> Any:
+        if request.request_id == "r1":  # the build has no request id: the worker thread names r1
+            r1_thread.append(threading.get_ident())
+        return real_prepare(request, role, adapter)
 
-    def __init__(self, *, workers: int) -> None:
-        self.workers = workers
-        self.all_arrived = threading.Event()
-        self.released = threading.Event()
-        self.checked = threading.Event()
-        self.holder: int | None = None
-        self.arrived = 0
-        self.passed_after_release = 0
-        self.lock = threading.Lock()
+    def build(inp: Any) -> Any:
+        if threading.get_ident() in r1_thread:
+            r1_building.set()
+            tripped.wait(timeout=30)
+        return real_build(inp)
 
-    def install(self, client: VlmClient, backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        gate, inner = self, client._slots[backend]  # noqa: SLF001
-        real_check = client._raise_if_stopped  # noqa: SLF001
+    def maybe_stop(backend_name: str, exc: VlmError) -> None:
+        real_stop(backend_name, exc)
+        if backend_name in rig.client._stopped:  # noqa: SLF001
+            tripped.set()
 
-        class Slot:
-            def __enter__(self) -> None:
-                with gate.lock:
-                    gate.arrived += 1
-                    if gate.arrived == gate.workers:
-                        gate.all_arrived.set()
-                inner.acquire()
-                with gate.lock:
-                    if gate.holder is None:
-                        gate.holder = threading.get_ident()
-
-            def __exit__(self, *exc: object) -> None:
-                inner.release()
-                if threading.get_ident() == gate.holder and not gate.released.is_set():
-                    gate.released.set()
-                    gate.checked.wait(timeout=30)  # the fail-safe only: a green run never waits for it
-
-        def check(name: str, *, admitted: bool = False) -> None:
-            after = gate.released.is_set() and threading.get_ident() != gate.holder
-            try:
-                real_check(name, admitted=admitted)
-            except BaseException:
-                if after:
-                    gate.checked.set()
-                raise
-            if after:
-                with gate.lock:
-                    gate.passed_after_release += 1
-                    if gate.passed_after_release == 2:
-                        gate.checked.set()
-
-        monkeypatch.setitem(client._slots, backend, Slot())  # noqa: SLF001
-        monkeypatch.setattr(client, "_raise_if_stopped", check)
+    monkeypatch.setattr(adapter, "build", build)
+    monkeypatch.setattr(rig.client, "_prepare", prepare)
+    monkeypatch.setattr(rig.client, "_maybe_stop", maybe_stop)
+    first, second = rig.client.run([req(0), req(1)])
+    assert isinstance(first.error, ProviderRejected) and first.attempts_sent == 1
+    assert second.error is first.error and second.attempts_sent == 0 and not second.sent
+    assert d.count == 1 and rig.spent() == 1  # r1 was neither sent nor counted
 
 
 def test_vlm_client_an_admitted_request_is_not_sent_when_another_slot_tripped_the_breaker_meanwhile(
@@ -1290,7 +1291,11 @@ def test_vlm_client_an_admitted_request_is_not_sent_when_another_slot_tripped_th
         root,
         posix_store,
         d,
-        tweak=tweak_backend("cloud_claude", max_concurrency=2, capability_probe=False),
+        # one ledger object per attempt (`block_calls: 1`), so `admit` is where the attempt is counted; the lease
+        # path of the same guarantee: `tests/vlm/test_resopt_vlm.py` P10
+        tweak=tweak_backend(
+            "cloud_claude", max_concurrency=2, capability_probe=False, admission={"block_calls": 1}
+        ),
     )
     real_admit, real_stop = rig.client._ledger.admit, rig.client._maybe_stop  # noqa: SLF001
 
@@ -1333,7 +1338,13 @@ def test_vlm_client_an_admitted_request_is_sent_when_the_budget_itself_tripped_t
         posix_store,
         d,
         budget=1,
-        tweak=tweak_backend("main", max_concurrency=2, capability_probe=False, logprobs="supported"),
+        tweak=tweak_backend(  # one ledger object per attempt: `admit` is the count (the lease: P1, P10)
+            "main",
+            max_concurrency=2,
+            capability_probe=False,
+            logprobs="supported",
+            admission={"block_calls": 1},
+        ),
     )
     real_admit = rig.client._ledger.admit  # noqa: SLF001
     first_done = threading.Event()
@@ -1376,7 +1387,13 @@ def test_vlm_client_a_provider_stop_after_a_budget_trip_still_withholds_an_admit
         posix_store,
         d,
         budget=2,
-        tweak=tweak_backend("main", max_concurrency=3, capability_probe=False, logprobs="supported"),
+        tweak=tweak_backend(  # one ledger object per attempt: `admit` is the count (the lease: P10)
+            "main",
+            max_concurrency=3,
+            capability_probe=False,
+            logprobs="supported",
+            admission={"block_calls": 1},
+        ),
     )
     real_admit, real_stop = rig.client._ledger.admit, rig.client._maybe_stop  # noqa: SLF001
     turns: list[str] = []

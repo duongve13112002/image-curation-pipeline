@@ -249,6 +249,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.budget_ledger", ("S3", "S7", "G")),
     ReadRule("vlm.image_max_side", ("S7", "G")),
     ReadRule("vlm.image_resample", ("S7", "G")),
+    ReadRule("vlm.image_memo_bytes", ("S7", "G")),  # T-RESOPT-VLM: prepared-image memo
     ReadRule(
         "vlm.max_calls_per_cluster", ("S7", "S8")
     ),  # S8 rebuilds the S7 queue: "not asked" vs "unadjudicated"

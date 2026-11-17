@@ -89,6 +89,9 @@ class BackendSettings:
     admission_pause_s: (
         float  # upper bound of the random pause between two admission tries, times the try number
     )
+    admission_block_calls: (
+        int  # ledger units reserved per admission; 1 = one object per attempt (T-RESOPT-VLM)
+    )
     thinking_off_wire: (
         Mapping[str, Any] | None
     )  # the body fragment that turns thinking off (anthropic, gemini, openai_generic); None for the template dialects
@@ -124,6 +127,9 @@ class VlmSettings:
     max_image_pixels: int  # `integrity.max_image_pixels`, applied per call
     ledger_folder: str
     project_root: Path
+    image_memo_bytes: (
+        int  # bound of the prepared-image memo (sum of prepared byte lengths); 0 = off (T-RESOPT-VLM)
+    )
 
     @classmethod
     def from_config(cls, config: Any, project_root: Path, roles: Sequence[str]) -> VlmSettings:
@@ -155,6 +161,7 @@ class VlmSettings:
             max_image_pixels=max_pixels,
             ledger_folder=folder,
             project_root=Path(project_root),
+            image_memo_bytes=_int(config, "vlm.image_memo_bytes", 0),
         )
 
 
@@ -417,6 +424,7 @@ def _backend(config: Any, name: str) -> BackendSettings:
         backoff_shape=_choice(config, f"{base}.retries.backoff_shape", BACKOFF_SHAPES),
         admission_max_tries=_int(config, f"{base}.admission.max_tries", 1),
         admission_pause_s=_number(config, f"{base}.admission.pause_s", 0, open_low=True),
+        admission_block_calls=_int(config, f"{base}.admission.block_calls", 1),
         thinking_off_wire=_thinking_off_wire(config, base, provider, dialect),
         structured_max_tokens=_int(config, f"{base}.structured_max_tokens", 1),
         sampling_fields=_sampling_fields(config, f"{base}.sampling_fields"),

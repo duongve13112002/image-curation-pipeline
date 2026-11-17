@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -383,22 +383,26 @@ def test_s7s_nothing_is_asked_again_on_a_finished_run(
 # ---- ledger contention -----------------------------------------------------------------------------------------------------------
 class ContendedClient:
     """TEST DOUBLE: the real client for every request except the named ones, which come back as the ledger's contention
-    error with no attempt sent, exactly the outcome `VlmClient.run` gives (client.py `_guard`)."""
+    error with no attempt sent, exactly the outcome `VlmClient._guard` gives. T-RESOPT-VLM: the stage streams through
+    `dispatch`, so the double replaces the real client's `_guard` for the named requests and passes `dispatch` on."""
 
     def __init__(self, real: VlmClient, contended: set[str]) -> None:
         self.real, self.contended = real, contended
+        guard = real._guard  # noqa: SLF001
 
-    def run(self, requests: Sequence[VlmRequest]) -> list[Outcome]:
-        ok = {
-            o.request_id: o
-            for o in self.real.run([r for r in requests if r.request_id not in self.contended])
-        }
-        return [
-            ok[r.request_id]
-            if r.request_id in ok
-            else Outcome(r.request_id, None, LedgerError("contention"), 0)
-            for r in requests
-        ]
+        def contended_guard(request: VlmRequest, *, probe: bool) -> Outcome:
+            if request.request_id in contended:
+                return Outcome(request.request_id, None, LedgerError("contention"), 0)
+            return guard(request, probe=probe)
+
+        real._guard = contended_guard  # type: ignore[method-assign]  # noqa: SLF001
+
+    def dispatch(self, requests: Iterable[VlmRequest], *, buffer: int) -> Any:
+        return self.real.dispatch(requests, buffer=buffer)
+
+    def undo(self) -> None:
+        """The contention is gone: the real client's own `_guard` again."""
+        del self.real._guard  # noqa: SLF001
 
 
 def test_s7s_a_request_stopped_by_ledger_contention_is_unadjudicated_not_a_stage_stop_and_is_asked_again(
@@ -413,7 +417,8 @@ def test_s7s_a_request_stopped_by_ledger_contention_is_unadjudicated_not_a_stage
     contended = {queue[1].call_id, queue[2].call_id}
     real = VlmClient(s.vlm, posix_store)
     try:
-        summary = run_adjudication(posix_store, s, inputs, client=ContendedClient(real, contended))  # type: ignore[arg-type]
+        double = ContendedClient(real, contended)
+        summary = run_adjudication(posix_store, s, inputs, client=double)  # type: ignore[arg-type]
         assert summary.stopped is None and summary.warnings == {"LEDGER_CONTENTION": 2}
         rows = {r["call_id"]: r for r in calls(posix_store)}
         for cid in contended:
@@ -426,6 +431,7 @@ def test_s7s_a_request_stopped_by_ledger_contention_is_unadjudicated_not_a_stage
             )
             assert r["warnings"] == ["LEDGER_CONTENTION"] and r["p_present"] is None
         assert d.count == 2
+        double.undo()
         again = run_adjudication(posix_store, s, inputs, client=real)  # the contention is gone
         assert [c.status for c in again.chunks] == ["retried"] and d.count == 4
         assert {r["status"] for r in calls(posix_store)} == {"ok"}

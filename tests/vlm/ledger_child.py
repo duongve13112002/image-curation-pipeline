@@ -38,6 +38,7 @@ def main() -> None:
         backoff_shape="linear",
         admission_max_tries=3,  # a real pause between tries (the child sleeps for real), short for the test
         admission_pause_s=0.01,
+        admission_block_calls=1,
         thinking_off_wire=None,
         structured_max_tokens=1,
         sampling_fields=(),

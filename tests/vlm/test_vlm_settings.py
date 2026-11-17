@@ -73,6 +73,12 @@ REFUSALS: list[tuple[str, Any]] = [
     ("vlm.backends.main.admission.pause_s", float("nan")),
     ("vlm.backends.main.admission.pause_s", float("inf")),
     ("vlm.backends.main.admission.pause_s", True),
+    ("vlm.backends.main.admission.block_calls", 0),  # T-RESOPT-VLM refusal cases
+    ("vlm.backends.main.admission.block_calls", 1.5),
+    ("vlm.backends.main.admission.block_calls", True),
+    ("vlm.backends.main.admission.block_calls", Sentinel("design_required")),
+    ("vlm.image_memo_bytes", -1),
+    ("vlm.image_memo_bytes", True),
     ("vlm.backends.main.admission.pause_s", "fast"),
     ("vlm.backends.main.admission.pause_s", Sentinel("design_required")),
     (
@@ -203,7 +209,7 @@ def test_vlm_settings_non_default_values_reach_the_settings(root: Path) -> None:
             "backoff_shape": "exponential",
         },
     )
-    cfg.set("vlm.backends.main.admission", {"max_tries": 7, "pause_s": 0.125})
+    cfg.set("vlm.backends.main.admission", {"max_tries": 7, "pause_s": 0.125, "block_calls": 3})
     cfg.set("vlm.backends.main.structured_max_tokens", 77)
     cfg.set("vlm.backends.main.dialect", "vllm")
     cfg.set("vlm.backends.main.capability_probe", False)
@@ -351,14 +357,18 @@ def test_vlm_settings_a_sleep_between_the_linux_sleep_limit_and_the_thread_limit
     labelled double of the Linux limits (thread limit and clock) makes the Windows run exercise it too."""
     patch_linux_sleep_limits(monkeypatch)
     big = 0.75 * LINUX_TIMEOUT_MAX  # above half the room, below the thread limit
-    settle = dict_config(root).set("vlm.backends.main.admission", {"max_tries": 4, "pause_s": big / 5})
+    settle = dict_config(root).set(
+        "vlm.backends.main.admission", {"max_tries": 4, "pause_s": big / 5, "block_calls": 1}
+    )
     with pytest.raises(VlmConfigError, match=r"admission: pause_s .*settle wait no sleep can take"):
         build(settle, root)
     floor = dict_config(root).set("vlm.backends.main.retries.max_retry_after_s", big / 2)
     with pytest.raises(VlmConfigError, match=r"retries: backoff_s .*max_retry_after_s .*no sleep can take"):
         build(floor, root)
     fine = sleep_limit_s() * 0.9
-    ok = dict_config(root).set("vlm.backends.main.admission", {"max_tries": 4, "pause_s": fine / 5})
+    ok = dict_config(root).set(
+        "vlm.backends.main.admission", {"max_tries": 4, "pause_s": fine / 5, "block_calls": 1}
+    )
     assert build(ok, root).backends["main"].admission_pause_s == fine / 5
 
 
