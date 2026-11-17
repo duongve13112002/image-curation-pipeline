@@ -349,15 +349,19 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
 
 def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.concepts import ConceptsSettings
+    from curation.flags import FlagsSettings, rep_hash
     from curation.router import RouterSettings, StorageInputs, read_routing
     from curation.vlm.stage import StorageStageInputs
     from curation.vlm.stage_settings import StageSettings
 
     router, stage = RouterSettings.from_config(config), StageSettings.from_config(config, root)
     concepts = ConceptsSettings.from_config(config)
+    # the hash S5 commits the representative table under for this profile: S6 refuses a table written for other sources
+    rep_stage_hash = rep_hash(FlagsSettings.from_config(config))
 
     def steps(store: Any) -> list[Step]:
-        inputs = StorageInputs(store, concepts)  # `relations` stays None: the concept tree has no mode yet
+        # `relations` stays None: the concept tree has no mode yet
+        inputs = StorageInputs(store, concepts, rep_stage_hash)
         s7_inputs = StorageStageInputs(store, stage, lambda: read_routing(store), inputs.concepts)
         from curation.router.tables import STAGE as ROUTER
         from curation.vlm.stage_answers import STAGE as VLM_ANSWERS

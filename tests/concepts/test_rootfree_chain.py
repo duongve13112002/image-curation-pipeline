@@ -38,7 +38,7 @@ from curation.decision import run_decisions  # noqa: E402
 from curation.decision.inputs import StorageDecisionInputs, rebuild_queue  # noqa: E402
 from curation.dedup.tables import CLUSTERS_FILE, CLUSTERS_SCHEMA, CLUSTERS_STAGE, EDGES_FILE, EDGES_SCHEMA  # noqa: E402
 from curation.export import read_manifest, run_export  # noqa: E402
-from curation.flags import FlagsSettings, run_s5  # noqa: E402
+from curation.flags import FlagsSettings, rep_hash, run_s5  # noqa: E402
 from curation.flags.inputs import StorageFlagInputs  # noqa: E402
 from curation.router import run_router  # noqa: E402
 from curation.router.artifact import body_sha256  # noqa: E402
@@ -113,7 +113,9 @@ def _calibrator(p: Project, rs: Any) -> None:
     for both heads, so the own concept is present and every other concept absent."""
     if _mode(p) != "folder" or read_concepts(p.store, open_chain(p.store, p.settings(), SRC)).num_rows == 0:
         return
-    doc = s6_calibrator_doc(rs, model_id=StorageInputs(p.store, p.settings()).model_id())
+    doc = s6_calibrator_doc(
+        rs, model_id=StorageInputs(p.store, p.settings(), None).model_id()
+    )  # no rep table read
     for head in doc["heads"].values():
         head["coef"] = [20.0 if f == "is_own" else 0.0 for f in head["features"]]
         head["intercept"] = -10.0
@@ -131,7 +133,7 @@ def _chain(p: Project) -> Chain:
     s5 = run_s5(p.store, fs)
     rs = s6_settings(**{"input.sources": [{"id": SRC, "mode": mode}]})
     _calibrator(p, rs)
-    s6 = run_router(p.store, rs, StorageInputs(p.store, p.settings()), relations=None)
+    s6 = run_router(p.store, rs, StorageInputs(p.store, p.settings(), rep_hash(fs)), relations=None)
     tables = read_routing(p.store)[0]
     queue = rebuild_queue(4, SCORER, KEYWORD, True, tables)
     dv = values()

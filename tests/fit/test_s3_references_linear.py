@@ -30,8 +30,8 @@ class _Table:
 
 def _reader(shards: dict[str, list[dict[str, Any]] | None]) -> Any:
     class Reader:
-        def __init__(self, store: Any, settings: Any) -> None:
-            pass
+        def __init__(self, store: Any, settings: Any, rep_stage_hash: str | None) -> None:
+            assert rep_stage_hash is None  # the collector never reads the representative table: unchecked
 
         def reference_contents(self, sid: str) -> frozenset[str]:
             return frozenset({"c"})
