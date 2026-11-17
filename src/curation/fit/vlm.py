@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -530,26 +530,22 @@ def _limits(
     held = s.held_vlm_cut(keys[0])
     if held is not None:
         caps.append((held, f"{keys[0]} held by the overlay"))
-    if not caps:
+    if (
+        not caps
+    ):  # no held key reaches this branch, so its text is the base's (R-031: same stage hash, same bytes)
         return [
             present,
             not_run(
                 absent_name,
-                f"{keys[0]} is not fitted in this run ({present.status}) and not held by the profile: "
-                f"{keys[1]} has no present bound to stay below",
+                f"{keys[0]} is not fitted ({present.status}): {keys[1]} is capped below it",
             ),
         ]
     limit, source = min(caps)
     cut = recall_cut(dev, test, below=True, s=s, limit=limit)  # strictly below the bound (S8 load rule)
-    if cut.reason:
-        return [
-            present,
-            not_run(
-                absent_name,
-                f"{keys[1]}: {cut.reason} (strictly below {limit:.6g}, {source}; {keys[0]})",
-                notes=(CONSTRUCTION_NOTE, KIND_NOTE),
-            ),
-        ]
+    if cut.reason and held is not None:
+        # held diagnostics only with a held present value (it is in the stage hash through `view()`); with nothing held the
+        # result below is the base's, serialized by the same `recall_result` path (target and notes included)
+        cut = replace(cut, reason=f"{cut.reason} (strictly below {limit:.6g}, {source}; {keys[0]})")
     absent = recall_result(
         absent_name,
         {keys[1]: cut.value},
@@ -566,7 +562,7 @@ def _limits(
             # only when the profile holds the present key, so a run with nothing held keeps its report bytes
             *(
                 (
-                    f"{keys[1]} is cut strictly below {limit:.6g} ({source}); the profile holds {keys[0]} {held:.6g}, "
+                    f"{keys[1]} is bounded strictly below {limit:.6g} ({source}); the profile holds {keys[0]} {held:.6g}, "
                     f"this run adopted {'none' if adopted is None else format(adopted, '.6g')}",
                 )
                 if held is not None

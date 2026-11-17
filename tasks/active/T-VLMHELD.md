@@ -140,3 +140,72 @@ None: no new key, no changed default. The four band keys are existing validated 
 - **What was already done:** RCA of 11 pairs; the VLM rows (own and candidate, both directions) bounded by the held value read from the overlay view; refusals with reasons that name the full keys; the stage hash carries held values only when held; 43 regression tests, 9 killed mutants, class sets green, lint and types clean on both platforms.
 - **What the next agent must do:** the PM decides on the `Noticed, not done` items (NSFW cuts P2, near vs held band P2, crop band P3, release-aware bound P3) and may rename the test file to `test_fit_vlmheld.py` so mypy's configured `files` covers it; clear `.tmp/vhld/bt` through the PM's `base-temp` commands; commit.
 - **What must not be repeated:** do not re-pin the VLM report bytes or the view digests (they are unchanged); do not read the held value from the `--profile` file (mutant M3 and the run-level test catch it); do not edit paths of the main checkout from the worktree (one slip, reverted, reported above); do not add a clamp: an absent cut that cannot sit strictly below its bound is `not_run`.
+
+## Fix round 1 (CDX-01, P2; QA feedback)
+
+### RCA (written before the fix)
+Cause class: an output that changes on a code path whose stage identity does not change. `view()` gains entries only when a VLM band key is held (or has a held-value problem), so with nothing held the stage hash is the base's; any branch whose serialized result still differs then lets a resumed shard keep evidence the current code would not write (R-031). Reproduced in `.tmp/vlmheld-cdx-review.md` (first byte difference at 7503 of the rendered report).
+
+Sweep of every branch I touched (line numbers of build `57e5164`; "unheld" = no held VLM band key and no held-value problem for that pair):
+
+| # | Branch | File:line | Unheld result byte-equal to `d7f93c5`? (status, reason, values, target, notes, order) | Does a held input change the stage hash? |
+|---|---|---|---|---|
+| 1 | kind has no calibration entry | `vlm.py:504-505` | Yes, untouched | n/a (no held read) |
+| 2 | present cut (`precision_cut`) | `vlm.py:508-517` | Yes, untouched | n/a |
+| 3 | too few items for the absent cut | `vlm.py:518-520` | Yes, untouched | n/a |
+| 4 | held present value is unreadable | `vlm.py:521-522` | Reached only with a held-value problem (no unheld case) | Yes: `held_vlm_problems` in `view()` |
+| 5 | **no present bound: nothing adopted, nothing held** | `vlm.py:533-541` | **No.** Reason text is new (`... not fitted in this run (...) and not held by the profile: ... has no present bound to stay below`); base: `... is not fitted (<status>): ... is capped below it` | The branch is reached only with the present key unheld, so no held input of this pair reaches it: a text change here is unheld output under an unchanged hash. **Defect** |
+| 6 | **no observed dev value below the bound / recall cut has a reason** | `vlm.py:544-552` | **No.** Early return skips `recall_result`: `target` is `{}` (base: `recall_target`, `confirm`, `min_items_per_class`), the S8 two-signal note is dropped, and the reason text is new | Reachable unheld: the bound is this run's adopted present cut. **Defect** |
+| 7 | success | `vlm.py:553-577` | Yes: the bound note is added only `if held is not None`; verified by the successful-report byte equality (Codex check, this task's `test_nothing_held_...`) | Held present: yes (`held_vlm`) |
+| 8 | ordering pass | `vlm.py:580-618` | Yes: it changes a result only through a held key or a held-value problem; with none the input list is returned in the same order | Yes (`held_vlm`, `held_vlm_problems`) |
+| 9 | result order and names in `fit_vlm` | `vlm.py:438-461` | Yes: same list order, wrapped by the pass of row 8 | n/a |
+| 10 | `CalSettings.view()` | `cal_settings.py` | Yes (digests pinned on base for the three settings kinds) | n/a |
+| 11 | `run_fit` hands the overlay view to a VLM-only run | `run.py:406-413` | A held key in the overlay changes `view()`; a sentinel or absent key does not | Yes |
+
+Fix: rows 5 and 6 only. Row 5 returns the base text; row 6 goes through `recall_result` again (so `target` and all notes are the base's), and the held-bound diagnostics (bound, source, both keys) are added only when the present key is held, through the reason of the `RecallCut` and one extra note, never otherwise.
+
+### Change (`src/curation/fit/vlm.py` `_limits`, `from dataclasses import replace`)
+- `if not caps:` returns `not_run(absent_name, f"{keys[0]} is not fitted ({present.status}): {keys[1]} is capped below it")`, the base text (a held key never reaches it: a held value is a cap, an unreadable one returns earlier).
+- The early return on `cut.reason` is gone. `recall_cut(..., limit=)` runs as before; `if cut.reason and held is not None` extends its reason with `(strictly below <limit>, <source>; <present key>)`; the result always goes through `recall_result`, so `target` (`recall_target`, `confirm`, `min_items_per_class`) and the S8 two-signal note are the base's.
+- The "bounded strictly below ..." note is appended only `if held is not None` (unchanged from round 0).
+
+### Tests (`tests/fit/test_fit_vlmheld.py`, 53 tests; round 1 added 10 cases, changed 1)
+- `test_with_nothing_held_every_result_and_the_report_are_byte_equal_to_the_base_commit[success|unconfirmed|no_cut]`: sha256 of every `FitResult.to_json(full=True)` and of the rendered report, pinned from the `d7f93c5` sources (`.tmp/vhld/scratch/pins_base.py` builds a copy of `src` with `git show d7f93c5:` files); run for `held` = None, an empty held view and sentinel-held keys.
+- `test_the_unconfirmed_and_no_cut_branches_keep_the_base_text_target_and_notes`: the readable facts behind the digests (reason, target, three notes with the S8 note last).
+- Held cases: `test_a_held_value_problem_adds_its_diagnostic_and_moves_the_hash` (branch 4), `test_a_held_present_value_with_no_cut_keeps_the_result_shape_and_adds_the_bound_diagnostic` (branch 6: both keys, bound, "held by the overlay", target and base notes kept, extra note, hash moves), `test_a_held_present_value_adds_the_bound_note_to_a_successful_absent_cut_and_moves_the_hash` (success), each for own and candidate.
+- Changed: `test_no_present_bound_at_all_...` asserts the exact base reason.
+- On the round-0 sources (`git show 57e5164:src/curation/fit/vlm.py` in a copy, `-o pythonpath=`; `.tmp/vhld/scratch/r0_run.py`): **11 failed, 42 passed** (unconfirmed and no_cut byte tests, the readable-facts test, the no-bound test, the held no-cut and success tests). On the fix: 53 passed.
+
+### Mutants (scratch copy, `.tmp/vhld/scratch/mutants2.py`): 5 of 5 killed
+| Mutant | First failing test |
+|---|---|
+| N1 held diagnostics always on (`if cut.reason:`) | byte test `[no_cut]` |
+| N2 early return restored | `test_an_absent_cut_that_cannot_sit_below_the_held_present_cut_is_not_run_naming_both_keys[own]` (and the held-no-cut shape test) |
+| N3 `target` dropped | byte test `[success]` |
+| N4 no-bound text changed | `test_no_present_bound_at_all_...[not_run-own]` |
+| N5 S8 note dropped | byte test `[success]` |
+
+### Checks run (actual)
+- Digests: the three unheld scenarios are byte-equal per result and per report to `d7f93c5` (scratch `cmp.py`); no pin re-pinned or bumped (`test_noise_other_pins` and the view-digest pins untouched).
+- `ruff check src tests`: `All checks passed!`; `ruff format --check src tests`: `667 files already formatted`.
+- `mypy` (configured `files`): Windows `Success: no issues found in 573 source files`; `--platform linux` `Success: no issues found in 573 source files`; `tests/fit/test_fit_vlmheld.py` explicitly, both platforms: `Success: no issues found in 1 source file`. (`mypy src tests` as one command stops on a duplicate `conftest` module name in `tests/concepts`, not touched here; the configured run is the gate.)
+- Docs: `docs/stages/S7-vlm.md` line 47 describes the no-bound case generically ("none adopted, none held; a sentinel is not held") and quotes no reason text: no change needed.
+- Class sets, one run through `test_slot.py -n 2`, base temp `<project root>/.tmp/vhld/bt/cdx1set`: `tests/fit tests/profile tests/cli/test_curate_modes.py tests/vlm/test_s7s_calibration_and_prompts.py tests/decision tests/ground_truth/test_noise_cli_audit.py` → `3668 passed, 2 skipped in 675.08s (0:11:15)`. After it started, one typing-only edit (`s: Any` for the report double) was made to the new test file; the file alone was re-run afterwards: `53 passed`.
+- Disk: the main base temp `.tmp/vhld/bt` is about 1.1 GB in total; round 1 wrote the children `cdx1b`, `cdx1c`, `cdx1r0`, `cdx1set` (about 0.4 GB, the class set being almost all of it; the rest of the 1.1 GB is round 0's children). Scratch copies of `src` were deleted.
+- `not_run`: `configs` sweep and `test_config_key_effect` (no key added or changed).
+
+### Handoff (fix round 1)
+- **Current status:** CDX-01 fixed in the worktree, nothing committed. With nothing held every VLM-fit branch serializes as on `d7f93c5` (per-result and report digests pinned); held diagnostics appear only with a held value or a held-value problem, and those already move the stage hash. Gates: lint, mypy (both platforms) and class sets green; 5 of 5 mutants killed; new byte tests fail on `57e5164` (11 failed) and pass now.
+- **What was already done:** round 0 (feature, committed by the PM as `57e5164`) and this round (`vlm.py` rows 5 and 6, `tests/fit/test_fit_vlmheld.py`, this file). No pin re-pinned, no key added, no doc change needed.
+- **What the next agent must do:** review the delta only (`vlm.py` `_limits`, the 10 new tests); the PM commits. Purge `.tmp/vhld/bt/cdx1b`, `cdx1c`, `cdx1r0`, `cdx1set` and round 0's children through the PM's base-temp commands (`purge_tmp.py purge-children` refused `bt/set1` and `bt/set2` in the worktree: protected fixture dirs, the worktree `bt` is not a PM-verified base temp).
+- **What must not be repeated:** a held-only diagnostic must not leak into an unheld branch (same stage hash, same bytes); an early return that skips `recall_result` drops `target` and notes; do not use `mypy src tests` as one command (duplicate `conftest` name in `tests/concepts`), use the configured `files` run; use worktree paths only for edits.
+
+## AUTO PROGRESS [vlmheld] 2026-11-18T06:05:42+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (.):
+  - `## vlmheld`
+  - `M src/curation/fit/vlm.py`
+  - `M tasks/active/T-VLMHELD.md`
+  - `M tests/fit/test_fit_vlmheld.py`
+- last changed files: `tests/fit/test_fit_vlmheld.py`; `src/curation/fit/vlm.py`; `.tmp/vhld/scratch/pins_base.py`; `.tmp/vhld/scratch/pins.py`; `tasks/active/T-VLMHELD.md`; `.tmp/vhld/scratch/base_run.py`; `.tmp/vhld/scratch/mutants.py`; `tests/fit/test_vlmheld_fit.py`; `tests/fit/test_fit_round1.py`; `<outside-root>/test_fit_round1.py`
+- last assistant text: Updating the no-bound test to the base text, then appending the byte tests.

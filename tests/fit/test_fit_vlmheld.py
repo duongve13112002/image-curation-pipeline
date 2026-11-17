@@ -147,8 +147,8 @@ def test_no_present_bound_at_all_leaves_absent_not_run_and_the_reason_names_both
     ):  # a sentinel is not held
         absent = fit(held)[absent_name]
         assert absent.status == NOT_RUN
-        assert present_key in absent.reason and absent_key in absent.reason
-        assert "not fitted in this run" in absent.reason and "not held" in absent.reason
+        # no held key reaches this branch, so the text is the base's (CDX-01: same stage hash, same bytes)
+        assert absent.reason == f"{present_key} is not fitted ({status}): {absent_key} is capped below it"
 
 
 @KINDS
@@ -372,3 +372,162 @@ def test_two_different_held_values_give_two_stage_hashes() -> None:
 def test_a_router_fit_does_not_read_the_vlm_band_keys() -> None:
     got = CalSettings.from_values(cal_values(), router=True, vlm=False, held=holding(**{OWN[3]: 0.5}))
     assert digest(got) == VIEW_DIGEST["router_only"]
+
+
+# ---- CDX-01: with nothing held every branch serializes exactly as the base commit (R-031: the stage hash is unchanged) --------
+# Serialized results (`FitResult.to_json(full=True)`, sha256 of the canonical JSON) and the rendered report of three unheld
+# scenarios, computed once on the sources of `d7f93c5` (`git show d7f93c5:src/curation/fit/{cal_settings,vlm,run}.py`).
+# `unconfirmed`: confirm `ci_lower` and both precision targets 1.0, so every present cut is unconfirmed and every absent cut has
+# no present bound; `no_cut`: a labelled `recall_cut` double that finds no value below its limit (no live model).
+BASE_SERIAL: dict[str, dict[str, Any]] = {
+    "success": {
+        "report": "5e471297c372e05980a5643d82797190951c23608953a57cb767a22d72b146a9",
+        "results": {
+            "vlm.absent": "ce60b02545c4eada3224bacd0489b16b060cf4ef3b5ae0e557314a0f453ae879",
+            "vlm.calibration": "f360f7d954216413d95e6387d82cfac4bb38b2c1b3e3de8733baad90cdd74697",
+            "vlm.candidate_absent": "add1374676977f7ffe8ba2d5d0be3af1f2b2d9c142a343a9f3a8415c5631d7c4",
+            "vlm.candidate_present": "aa625cb6e9466d9268ba42d812adf9f0fed412610cfa78fd140f699189ff5fb1",
+            "vlm.keyword": "c3d23770d7fe8bbae9c16d3fcf10b2a80ab8303e8fc7b92ea6d8e60402681659",
+            "vlm.present": "c10e8a719933597b87cd968fe487e33c95c7cfad71fed6fbe4f7310238413feb",
+        },
+    },
+    "unconfirmed": {
+        "report": "ca11ef3081ec562ba80d80a41104b424d008490abac9059a380f624186d20194",
+        "results": {
+            "vlm.absent": "3aa01111f448ef0cc4c0d2cbc672abc0f6f6b1dbf47d1e6cf784d49eb42df1ac",
+            "vlm.calibration": "139674f010d27b87fcc28430759d31eaa0b56b65a11e15ea76133cfdec4a1e4d",
+            "vlm.candidate_absent": "183a4c7b3a95d1f7550b8b80d137931213db329328fbb36e85e5254557857190",
+            "vlm.candidate_present": "992325efc14a743a4b09aeefdb666cef5ece355d621a45ae654de0412cacd142",
+            "vlm.keyword": "3830c7c992d2f53d369e418cda1369423695560232c4f20ec49d97e5c47a4dbe",
+            "vlm.present": "075dee833870a54f95027b89af22834d10bfb3c4d63edde2ba4bf5b9dd5a1b72",
+        },
+    },
+    "no_cut": {
+        "report": "78aeb20fe3dabf5cb324ef71c3a15580c61130d4fffe19e52a286aa8462ef090",
+        "results": {
+            "vlm.absent": "dff72a07ce323d889ca0a0d8c155ddc56c3b7de1b9aee42fce1fe21f947cb5da",
+            "vlm.calibration": "f360f7d954216413d95e6387d82cfac4bb38b2c1b3e3de8733baad90cdd74697",
+            "vlm.candidate_absent": "521de3ac1b739d22631f93ed86f6d8b5d27ca6857e625457c0a5b9691c956ba0",
+            "vlm.candidate_present": "aa625cb6e9466d9268ba42d812adf9f0fed412610cfa78fd140f699189ff5fb1",
+            "vlm.keyword": "c3d23770d7fe8bbae9c16d3fcf10b2a80ab8303e8fc7b92ea6d8e60402681659",
+            "vlm.present": "c10e8a719933597b87cd968fe487e33c95c7cfad71fed6fbe4f7310238413feb",
+        },
+    },
+}
+UNCONFIRMING = {
+    "fit.confirm": "ci_lower",
+    "fit.vlm_precision_min.present": 1.0,
+    "fit.vlm_precision_min.candidate": 1.0,
+}
+
+
+def serial_digest(obj: object) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def report_digest(results: list[FitResult]) -> str:
+    from curation.fit.evidence import render_markdown
+
+    # labelled double: the header reads only these seven fields (the pinned bytes were made with the same namespace)
+    s: Any = SimpleNamespace(
+        interval_method="wilson",
+        confidence=0.95,
+        confirm="point_estimate",
+        recall_target=0.9,
+        band_false_flag_budget=0.1,
+        health_false_flag_budget=0.1,
+        review_budget_fraction=0.2,
+    )
+    text = render_markdown(
+        results, run_id="pin", config_hash="owned-dummy", settings=s, info={}, overlay="o.yaml", bulk="b"
+    )
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def serialized(
+    scenario: str, monkeypatch: pytest.MonkeyPatch, held: Mapping[str, Any] | str | None = None
+) -> list[FitResult]:
+    if scenario == "no_cut":
+        no_cut_below_the_bound(monkeypatch)
+    overrides = UNCONFIRMING if scenario == "unconfirmed" else {}
+    return fit_vlm(settings(held, **overrides), vlm_world(), ROLES, {})
+
+
+@pytest.mark.parametrize("scenario", ["success", "unconfirmed", "no_cut"])
+def test_with_nothing_held_every_result_and_the_report_are_byte_equal_to_the_base_commit(
+    scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for held in (
+        None,
+        holding(),
+        holding(**{OWN[3]: Sentinel("fit_from_gt"), CANDIDATE[4]: Sentinel("fit_from_gt")}),
+    ):
+        results = serialized(scenario, monkeypatch, held)
+        got = {r.name: serial_digest(r.to_json(full=True)) for r in results}
+        assert got == BASE_SERIAL[scenario]["results"]
+        assert report_digest(results) == BASE_SERIAL[scenario]["report"]
+
+
+def test_the_unconfirmed_and_no_cut_branches_keep_the_base_text_target_and_notes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same facts as the digests, readable: what the two defective branches wrote on the base commit."""
+    for kind in (OWN, CANDIDATE):
+        _, _, absent_name, present_key, absent_key = kind
+        got = {r.name: r for r in serialized("unconfirmed", monkeypatch)}[absent_name]
+        assert got.reason == f"{present_key} is not fitted (unconfirmed): {absent_key} is capped below it"
+        assert not got.target and not got.notes
+    no_cut = {r.name: r for r in serialized("no_cut", monkeypatch)}
+    for kind in (OWN, CANDIDATE):
+        absent = no_cut[kind[2]]
+        assert absent.reason == f"{kind[4]}: no dev value below the limit"
+        assert absent.target == {"recall_target": 0.9, "confirm": "point_estimate", "min_items_per_class": 5}
+        assert absent.notes[-1].startswith(
+            "S8 calls a pair absent only when the router's second signal agrees"
+        )
+        assert len(absent.notes) == 3
+
+
+# ---- the held diagnostics appear only with a held input, and that input moves the stage hash ---------------------------------
+@KINDS
+def test_a_held_value_problem_adds_its_diagnostic_and_moves_the_hash(
+    kind: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, absent_name, present_key, absent_key = kind
+    unadopt_present(monkeypatch, NOT_RUN)
+    held = holding(**{present_key: "oops"})  # branch: held present value unreadable (no present bound)
+    got = fit(held)[absent_name]
+    assert f"{present_key} is held as 'oops'" in got.reason and absent_key in got.reason
+    assert got.reason != fit()[absent_name].reason  # the unheld text of the same branch is the base's
+    assert digest(settings(held)) != digest(settings())
+
+
+@KINDS
+def test_a_held_present_value_with_no_cut_keeps_the_result_shape_and_adds_the_bound_diagnostic(
+    kind: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, absent_name, present_key, absent_key = kind
+    no_cut_below_the_bound(monkeypatch)
+    unheld = fit()[absent_name]
+    held = holding(**{present_key: 0.3})
+    got = fit(held)[absent_name]
+    assert got.status == NOT_RUN
+    assert present_key in got.reason and absent_key in got.reason and "held by the overlay" in got.reason
+    assert "strictly below 0.3" in got.reason and got.reason.startswith(unheld.reason)
+    assert got.target == unheld.target and got.target  # still the `recall_result` serialization
+    assert got.notes[: len(unheld.notes)] == unheld.notes  # the base notes first, the S8 note included
+    assert any("bounded strictly below 0.3" in n for n in got.notes[len(unheld.notes) :])
+    assert digest(settings(held)) != digest(settings())
+
+
+@KINDS
+def test_a_held_present_value_adds_the_bound_note_to_a_successful_absent_cut_and_moves_the_hash(
+    kind: tuple[str, ...],
+) -> None:
+    _, _, absent_name, present_key, _ = kind
+    unheld = fit()[absent_name]
+    held = holding(**{present_key: 0.99})
+    got = fit(held)[absent_name]
+    assert got.values == unheld.values and got.notes[: len(unheld.notes)] == unheld.notes
+    assert any("bounded strictly below" in n for n in got.notes[len(unheld.notes) :])
+    assert digest(settings(held)) != digest(settings())
