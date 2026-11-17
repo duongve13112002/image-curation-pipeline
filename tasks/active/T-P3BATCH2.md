@@ -169,3 +169,20 @@ Step 0 omitted: the PM's brief fixed the approach and the finish line (fix round
 **Configuration audit (delta).** No new key, default or literal in runtime code. `identity.reference_ann`: configurable (follows `router.candidates.reference_ann`), rows above. `against_cwd`: no value. Test fixture 6 / 0.02: `test-only`.
 
 **Noticed, not done.** F3 stays as built (PM decision pending user review: decision 293 item 6 says drop before selection; no image is lost). S6 `CODE_VERSION` not bumped for item 7 (above). `top_k` is still not recorded in the artifact. `fit external` and `embedding_eval` read no overlay.
+
+## Delta review (Codex)
+
+Inserted by the PM (the review role may not write tracked files). Reviewer: Codex `codex-review`, fresh, did not write the change; scope `git diff 2eb8d55 885fb33`.
+
+- **F1:** `fit/run.py:88` revision 6 enters the stage hash before `resume_check`; a stored revision-5 router shard recomputes (independent probe), the VLM fit resumes; the `>= 5` pin still rejects 4. Correct.
+- **F2:** toggle-on and absent-member artifacts validate; the schema refuses false, string and integer.
+- **F4:** all eight entry and subcommand combinations read `--profile` and `--overlay` against the cwd; an absolute path is unchanged; missing files exit 2 with a clear name; `docs/run-guide.md:11` agrees; no OS separator or shell syntax. The `test_fit_run.py` `args` change hides no regression (a separate cwd test covers it).
+- **F5:** real `time.sleep`, 6 retries, 0.02 s backoff (binding probe).
+
+| ID | Severity | file:line | Observed vs expected | Minimal fix |
+|---|---|---|---|---|
+| CD1 | P3 | `contracts/schemas/router_calibrator.v0.schema.json:20`; `src/curation/router/calibrator.py:138` | An artifact with an explicit `identity.reference_ann: false` (re-hashed) is accepted by `parse_calibrator` and refused by the schema; the fit never writes `false`, so no scoring change | `parse_calibrator` refuses the member when present and not `True`; add an explicit-false refusal test |
+
+Checks: the four assigned test files 67 passed; 6 own probes passed, 10 failed on the reviewer's own Windows path-string assertions (diagnostics named the right files; not product failures); 1 own mutant on `profile/paths.py` killed. Not run: ruff, mypy, full suite (outside the delta). Scratch 0.028 GB, removed.
+
+**Verdict: PASS** (no proven P0-P2). CD1 is filed as a follow-up for T-RESOPT-CONCEPTS (same area), PM decision pending user review.
