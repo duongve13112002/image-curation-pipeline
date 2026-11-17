@@ -128,3 +128,11 @@ No external API.
 - **What was already done:** Step 0 (approved 1-5); `fit.false_flag_budget.{possible_dup_band, folder_health}` = 0.05 each (copied from `decision.review_budget_fraction`, PM decision pending user review); both fits read only their own leaf; doubt rate out of the fit hash; schema regenerated; READ_RULES unchanged (`fit.**` covers the new keys; `decision.review_budget_fraction` still read by S8, S9, FIT via silver and the header); tests, mutants, pins, docs.
 - **What the next agent must do:** review the delta; PM records decision 298 `applied:` and asks the user about `ground_truth/silver.py` (still uses the doubt rate as its disagreement budget). No refit needed: no adopted value depends on either budget; committed evidence keeps the old key name with the equal value 0.05.
 - **What must not be repeated:** the Step 0 research and stale-evidence survey; the pin before/after probe (bytes unchanged since); the targeted and class runs on the same bytes.
+
+## Review (Gemini Flash)
+
+Reviewer: Gemini 3.8 Flash (high), read-only workspace on `e436acd..9a32c73`. Verdict: **PASS**, no P0-P2. Only observation: `ground_truth/silver.py` still reads `decision.review_budget_fraction` as its disagreement budget, the point deferred in Step 0 and put to the user. Full report: PM state `ffbudget-gem1-review.md`.
+
+## Review (Codex)
+
+Reviewer: Codex (codex-review profile), branch `ffbudget` HEAD `9a32c73`. Verdict: **PASS**, no P0-P3. 674 assigned tests passed; probes confirmed loader and `FitSettings` refusal, that each budget changes the fit hash and recomputes while the doubt rate alone resumes, and that the old and new evidence digests re-derive with byte-identical tables and curves (one string-compare assertion in its own probe failed on JSON key order; reviewer setup, not product). Full report: PM state `ffbudget-cdx-review.md`.
