@@ -181,9 +181,12 @@ def _backend() -> Obj:
         # `backoff_s: 0` cannot turn contention handling off. Example values, not measured (PM decision pending user
         # review).
         # T-RESOPT-VLM: `block_calls` ledger units reserved per admission (1 = one object per attempt, the original
-        # protocol; k > 1 = one weighted object per k attempts, unused units returned when the client is done)
+        # protocol; k > 1 = one weighted object per k attempts, unused units returned when the client is done). The
+        # maximum is protocol-bound: the 18-digit weight field of a ledger object name (`vlm.settings.MAX_BLOCK_CALLS`).
         admission=obj(
-            max_tries=integer(min=1), pause_s=number(min=0, min_open=True), block_calls=integer(min=1)
+            max_tries=integer(min=1),
+            pause_s=number(min=0, min_open=True),
+            block_calls=integer(min=1, max=10**18 - 1),
         ),
         # T-012a fix rounds 1 and 2: the request-body fragment merged when reasoning.mode is off (Anthropic
         # `{thinking: {...}}`, Gemini `{generationConfig: {thinkingConfig: {...}}}`, an openai_generic top-level field).

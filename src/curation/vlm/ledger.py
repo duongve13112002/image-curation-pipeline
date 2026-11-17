@@ -51,14 +51,28 @@ the original protocol, which `block_calls: 1` writes unchanged) and the count is
 listing grows with calls / k. The proof above holds with weights: the last admitted write's listing sees every other
 admitted object with its weight, so the units ever granted are at most the budget. A refused try of weight w is retried
 with `max(1, min(w, budget - what the others hold))`, so the last free units are still granted (never less evidence).
-`Lease` draws the units of its blocks one per attempt with no I/O; when the client is done it returns the unused units
-by `shrink`: it writes an object of the USED weight first and only then removes the block, so a listing in between
-counts both (over-count) and never less than was granted; a failed write keeps the whole block, a failed removal keeps
-both (over-count). A killed process leaves its blocks counted in full: up to k - 1 units per backend are lost for all
-runs (over-count, never under-count). **Every process that shares a ledger must run a version that counts weights:**
-an older one skips `<32 hex>-<k>` (its name pattern ends at the hex) and would under-count. No marker can stop that
-older process: its code reads nothing but the hex objects, so the rule is documented (docs/stages/S7-vlm.md), not
-checked.
+The weight field holds at most 18 digits, so `admission.block_calls` is refused above `MAX_BLOCK_CALLS` (settings,
+schema and `reserve`): no self-written object can fall outside the name pattern.
+
+**Refunds are append-only (fix round 1, F1).** A listing is not a snapshot (`Storage.list_pages`): on posix the names
+of a folder are read once and each is then stat-ed, so an object removed in between is skipped; on an object store a
+key removed or added behind the page cursor is missed. Both list exactly once every object that exists for the WHOLE
+listing; nothing else is promised. So an admitted block is never removed or replaced: `Lease` draws the units of its
+blocks one per attempt with no I/O and, when the client is done, `refund` writes ONE object `<block name>-r<u>` for
+the `u` units no attempt ever drew (the key derives from the block, so a repeated write lands on the same key). The
+count is the sum, over the blocks listed, of `weight - min(weight, refund of that block if it is listed too)`; a
+refund whose block is not in the same listing is ignored, a block is counted once. Proof: take the admitted block
+whose write returned last; every admitted block existed for its whole listing, so that listing counts every admitted
+weight minus a SUBSET of the refunds ever written, and a refund only returns units never drawn; hence the units ever
+drawn are at most that count, which is at most the budget. A listing that misses a refund over-counts (safe), one
+that sees it counts exactly; this holds for every interleaving of writes and pages. A refused try still removes its
+own object: it was never admitted, holds no drawn unit and is outside the proof. A failed refund write returns
+nothing (over-count). A killed process leaves its blocks counted in full: up to k - 1 units per lease are lost for
+all runs (over-count, never under-count). Decision 121 ("every request counts, no refunds") holds: a unit that a
+request drew is never returned. **Every process that shares a ledger must run a version that counts weights:** an
+older one skips `<32 hex>-<k>` (its name pattern ends at the hex) and would under-count (it also skips a refund,
+which only over-counts). No marker can stop that older process: its code reads nothing but the hex objects, so the
+rule is documented (docs/stages/S7-vlm.md), not checked.
 
 `serialize_local` only keeps this process's threads from refusing each other at the limit; correctness never
 depends on it."""
@@ -71,16 +85,17 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .errors import BudgetExhausted, BudgetNotSet, LedgerError
-from .settings import BackendSettings
+from .settings import MAX_BLOCK_CALLS, BackendSettings
 
-# An admission object, `<32 hex>` (weight 1) or `<32 hex>-<weight>` (a block); a partial write has an extra suffix
-# (posix `<name>.<32 hex>.tmp`) and is skipped. Protocol-bound: at most 18 digits, so a weight always fits an int64.
-_OBJECT_NAME = re.compile(r"[0-9a-f]{32}(?:-([1-9][0-9]{0,17}))?")
+# An admission object, `<32 hex>` (weight 1) or `<32 hex>-<weight>` (a block), optionally followed by `-r<units>` (the
+# refund of that block); a partial write has an extra suffix (posix `<name>.<32 hex>.tmp`) and is skipped.
+# Protocol-bound: at most 18 digits per field (`MAX_BLOCK_CALLS`), so every weight the settings accept is listed.
+_OBJECT_NAME = re.compile(r"([0-9a-f]{32}(?:-([1-9][0-9]{0,17}))?)(?:-r([1-9][0-9]{0,17}))?")
 PROBE_RECORD_VERSION = 1  # artifact-bound: the schema of the stored probe record
 
 
@@ -139,12 +154,31 @@ class Admission:
     weight: int = 1  # the units this object holds
 
 
-def object_weight(name: str) -> int | None:
-    """The weight of an admission object's last key segment, or None when the name is not one."""
+def parse_object(name: str) -> tuple[str, int, int] | None:
+    """(block name, block weight, refunded units; 0 for the block itself) of an admission object's last key segment,
+    or None when the name is not one."""
     m = _OBJECT_NAME.fullmatch(name)
     if m is None:
         return None
-    return 1 if m.group(1) is None else int(m.group(1))
+    weight = 1 if m.group(2) is None else int(m.group(2))
+    return m.group(1), weight, 0 if m.group(3) is None else int(m.group(3))
+
+
+def count_names(names: Iterable[str]) -> int:
+    """The units the listed names hold: every block listed (once) minus the refund of that block when it is listed
+    too (the smallest one, should several exist); a refund without its block in the listing counts nothing."""
+    blocks: dict[str, int] = {}
+    refunds: dict[str, int] = {}
+    for name in names:
+        parsed = parse_object(name)
+        if parsed is None:
+            continue
+        block, weight, refund = parsed
+        if refund == 0:
+            blocks[block] = weight
+        else:
+            refunds[block] = min(refund, refunds.get(block, refund))
+    return sum(w - min(w, refunds.get(b, 0)) for b, w in blocks.items())
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,9 +265,7 @@ class CallLedger:
     def count(self, backend: BackendSettings) -> int:
         prefix = self.calls_prefix(backend)
         try:
-            return sum(
-                w for key in self._store.list_keys(prefix) if (w := object_weight(key.rsplit("/", 1)[-1]))
-            )
+            return count_names(key.rsplit("/", 1)[-1] for key in self._store.list_keys(prefix))
         except LedgerError:
             raise
         except Exception as exc:
@@ -246,8 +278,11 @@ class CallLedger:
     def reserve(self, backend: BackendSettings, request_id: str, kind: str, units: int) -> Admission:
         """Count up to `units` attempts in one object (fewer when only fewer are free; `Admission.weight` says how
         many), or raise as `admit`. `units` 1 is exactly `admit`."""
-        if isinstance(units, bool) or not isinstance(units, int) or units < 1:
-            raise LedgerError(f"a reservation needs at least one unit, got {units!r}")
+        if isinstance(units, bool) or not isinstance(units, int) or not 1 <= units <= MAX_BLOCK_CALLS:
+            raise LedgerError(
+                f"a reservation needs between 1 and {MAX_BLOCK_CALLS} units (the weight field of a ledger object "
+                f"name), got {units!r}"
+            )
         if backend.budget is None:
             raise BudgetNotSet(
                 f"vlm.budget_calls.{backend.name} holds the sentinel {backend.budget_sentinel!r}: no request is sent "
@@ -342,19 +377,19 @@ class CallLedger:
             return False
         return True
 
-    def shrink(self, backend: BackendSettings, admission: Admission, used: int, request_id: str) -> None:
-        """Return the unused units of a block: write an object of weight `used` (none when 0), THEN remove the block,
-        so no listing ever counts less than `used`. A failed write keeps the block, a failed removal keeps both: an
-        over-count, never an under-count. Never raises for a storage problem (the units are then simply not returned)."""
-        if used >= admission.weight:
+    def refund(self, backend: BackendSettings, admission: Admission, used: int, request_id: str) -> None:
+        """Return the `weight - used` units of an admitted block that no attempt drew, by writing ONE refund object
+        `<block name>-r<units>` beside it; the block itself is never removed (see the module docstring). Call it only
+        when no unit of the block will be drawn any more. Never raises for a storage problem: a failed write returns
+        nothing (over-count); a write that failed after landing leaves the same key, never a second refund."""
+        unused = admission.weight - used
+        if unused <= 0:
             return
-        if used > 0:
-            key = self._key(backend, used)
-            try:
-                self._store.write_new(key, self._payload(backend, request_id, "shrink", used))
-            except Exception:
-                return
-        self._remove(admission.key)
+        doc = {"request_id": request_id, "kind": "refund", "backend": backend.name, "units": unused}
+        try:
+            self._store.write_new(f"{admission.key}-r{unused}", json.dumps(doc).encode("utf-8"))
+        except Exception:
+            return
 
     # ---- probe records -------------------------------------------------------------------------------------
     def load_probe(self, backend: BackendSettings, shape: str) -> ProbeRecord | None:
@@ -458,7 +493,7 @@ class Lease:
         with self._cond:
             blocks, self._blocks = self._blocks, []
         for b in blocks:
-            self._ledger.shrink(self._backend, b.admission, b.used, request_id)
+            self._ledger.refund(self._backend, b.admission, b.used, request_id)
 
     def held(self) -> list[tuple[int, int]]:
         """(weight, used) of every block held (tests and the stage log)."""

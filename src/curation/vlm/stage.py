@@ -884,6 +884,23 @@ class _Read:
     refs: int
 
 
+@dataclass(slots=True)
+class _DownWatch:
+    """`BACKEND_DOWN` over the SENT outcomes in completion order (fix round 1, F3): a count since an event, not a
+    rolling window, so an answer before the failures can never hide them once nothing is in flight."""
+
+    width: int  # sum of `max_concurrency` (the old wave width)
+    streak: int = 0  # connection failures in a row since the last sent outcome that was not one
+
+    def sent(self, connection_failure: bool) -> None:
+        self.streak = self.streak + 1 if connection_failure else 0
+
+    def down(self, in_flight: int) -> bool:
+        """The last `width` sent requests all failed on the connection, or every one sent since the last other
+        outcome did and nothing that could still answer is in flight (width 1: the first connection failure)."""
+        return self.streak >= self.width or (self.streak > 0 and in_flight == 0)
+
+
 class _Feeder:
     """The lazy request iterable of one stage run: the leaders in queue order, their originals read ahead on the
     storage read pool. The read window and the dispatcher's buffer together hold at most `vlm.stage.prefetch_requests`
@@ -1024,9 +1041,7 @@ class _Run:
             return
         feeder = _Feeder(self._store, self._settings, self._inputs, self._infos, self._leaders)
         width = max(1, sum(b.max_concurrency for b in self._settings.vlm.backends.values()))
-        recent: deque[bool] = deque(
-            maxlen=width
-        )  # sent outcomes, completion order: True = connection failure
+        recent = _DownWatch(width)
         try:
             with client.dispatch(feeder, buffer=self._settings.prefetch_requests) as d:
                 feeder.buffered = lambda: d.buffered
@@ -1057,7 +1072,7 @@ class _Run:
             if chunk.touched:  # reached: its unasked rows are retryable, a resume asks only those
                 self._write(chunk, reason)
 
-    def _outcome(self, index: int, out: Outcome, recent: deque[bool], d: Dispatch) -> None:
+    def _outcome(self, index: int, out: Outcome, recent: _DownWatch, d: Dispatch) -> None:
         if self.stop is not None and out.attempts_sent == 0:
             # after the stop, a request that sent nothing (withheld by the breaker, or ended by a failed probe) was
             # not asked: its row is the stop's retryable `unadjudicated` row, and a chunk it alone touches stays
@@ -1074,22 +1089,14 @@ class _Run:
             # written (its row is the same retryable row of the stop reason)
             self._result(index, key, result)
         if out.sent:
-            recent.append(
+            recent.sent(
                 out.result is None
                 and isinstance(out.error, ProviderUnavailable | TransportError)
                 and not isinstance(out.error, QuotaExhausted)
             )
         if self.stop is None and result.verdict is not None and result.verdict.stop is not None:
             self.stop = result.verdict.stop
-        if (
-            self.stop is None
-            and recent
-            and all(recent)
-            and (len(recent) == recent.maxlen or d.in_flight == 0)
-        ):
-            # the last `width` sent requests all failed on the connection with no answer among them, or every sent
-            # request since the last answer did and nothing else is in flight that could answer (width 1: the
-            # first connection failure, as before)
+        if self.stop is None and recent.down(d.in_flight):
             self.stop = BACKEND_DOWN
         if self.stop is not None:
             d.stop()  # nothing more is pulled or sent; the ones in flight still come back and are stored

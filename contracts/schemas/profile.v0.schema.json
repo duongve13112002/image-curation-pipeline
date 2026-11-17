@@ -1542,7 +1542,7 @@
                 "properties": {
                   "max_tries": {"type": "integer", "minimum": 1},
                   "pause_s": {"type": "number", "exclusiveMinimum": 0},
-                  "block_calls": {"type": "integer", "minimum": 1}
+                  "block_calls": {"type": "integer", "minimum": 1, "maximum": 999999999999999999}
                 }
               },
               "thinking_off_wire": {

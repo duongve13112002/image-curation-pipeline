@@ -141,3 +141,127 @@ Retained literals in the changed path: `_PROBE_RUNNING/_PROBE_DONE/"failed"` pro
 - **What must not be repeated:** Step 0 design and questions (approved); the `Lease` misplacement (it was inserted inside `CallLedger` once and cut off the probe-record methods; fixed).
 - **Noticed, not done:** adaptive width (step down on 429 or overload, back up when it clears): PM files it as a follow-up task (Q4).
 - **not_run:** stage tests, the configs sweep, `test_config_key_effect`, digest-pin suites, ruff, mypy, mutants, Hypothesis property test: not reached within the step budget. `test_evidence_hash_scopes`, `test_json_depth`: not in this repository.
+
+## Review (Gemini Flash)
+
+Inserted by the PM. Gemini 3.8 Flash high on `21cb8ed..2278fc8`: **PASS**, no P0-P2. Decisions (a), (b), (c) judged sound; M7 matters (an unsent stop trigger would mark a chunk touched and write it); killing test: `_guard` returns `Outcome(id, None, BudgetExhausted("budget 0"), 0)`, assert `chunks_not_run == len(chunks)` and no shard written.
+
+## Review (Codex)
+
+Inserted by the PM from the reviewer's report (its role may not write this file). Codex `codex-review`, fresh, on `21cb8ed..2278fc8`: 213 assigned tests passed; M7 killed by a probe; **Verdict: FAIL**.
+
+| ID | Severity | file:line | Reproduction; observed vs expected | Minimal fix |
+|---|---|---|---|---|
+| F1 | P1 | `src/curation/vlm/ledger.py:345-357` | `shrink` writes a used-weight replacement under a new random name and then deletes the old lease. A concurrent paginated listing (object store `list_pages`; `posix.list_pages` disclaims snapshots) whose cursor has passed the replacement's position and not yet reached the old lease counts neither. Budget 3, two units paid, one as a weight-2 lease with one unused unit: a competing weight-2 reservation is admitted with count 3, so 4 units are paid at budget 3 (labelled ordered paginated-store double; no native Windows overspend observed) | Accounting that any concurrent listing sees monotonically: never delete or replace a counted object; return unused units only by an append-only record whose absence makes a listing over-count, never under-count; or refuse refunds. Add the paginated regression and a process-contention probe |
+| F2 | P2 | `src/curation/vlm/ledger.py:83`; `src/curation/vlm/settings.py:427` | `budget_calls` and `admission.block_calls` of 10^18 are accepted; `Lease.draw` writes a 19-digit weight suffix; `object_weight` accepts at most 18 digits, so `count == 0` after a successful draw | Either count the whole accepted integer domain or refuse unrepresentable weights consistently in settings, the exported schema and `reserve`, with a documented protocol-bound limit and refusal tests; never skip a self-written object |
+| F3 | P2 | `src/curation/vlm/stage.py:1077-1088` | Width 4: one answer (`recent=[False]`), then a connection failure with `in_flight == 0`: `recent=[False, True]`, stop stays None; builder decision (c) says BACKEND_DOWN must fire when every request since the last answer failed on the connection and none is in flight | Track the connection-failure streak since the last non-connection outcome for the idle arm, keep the last-W arm; tests success -> failure -> idle and failed probe |
+
+Builder decisions: (a) PASS with a behaviour change (a retryable failed ask is attempted once per run; a rerun retries it; rows stay retryable or unadjudicated, never absent or reject; quality equivalence not measured); (b) PASS; (c) FAIL (F3). Note: decision 121 already accepts that a request admitted before another slot's trip is counted and not sent (no refunds); this exception must not be described as exact counting. Not run by the reviewer: Linux, live S3 pagination, OS hard kill, ruff/mypy (no delta).
+
+## Fix round 1
+
+Third worker (fresh), build `2278fc8`. R-001, R-006, R-031 (decisions 88, 121, 296, 297). Fix F1-F3 + M7 test in one attempt.
+
+### Step 0
+
+**Research (installed source, `2278fc8`).** Listing contract `storage/layer.py:460-465`: "not a snapshot: an entry created after its folder was read is missed, a removed one is skipped, none repeats". Posix `posix.py:222-267`: `_level` reads a directory's names once (`list(os.scandir)`), then `_info` stats each entry and drops one removed meanwhile (`:264-266`, FileNotFoundError; on Windows `DirEntry.stat` is cached from the directory read, on Linux it is an `lstat`: this is why the reviewer saw no native Windows overspend). Object store `object_store.py:296-330`: `list_objects_v2` pages joined by `ContinuationToken`, each page fetched when the previous is consumed; key order UTF-8 binary. Writes: posix temp `<name>.<32hex>.tmp` + `os.replace` (`posix.py:49,83-87`), object `put_object`; no create-exclusive. Common guarantee both give (the premise of decision 92 plus "removed is skipped"): **an object that exists for the whole listing is listed exactly once**; an object created or removed during it may or may not be. `shrink` breaks the proof because it removes an ADMITTED object (F1).
+
+**F1 choice: the PM's append-only refund design (not the fallback).** Proof sketch: blocks are never removed once admitted (only a refused try removes its own, never-admitted object). A refund object `<block name>-r<u>` (deterministic from the block, so a retried or repeated write overwrites the same key) is written once, only after the lease stops drawing from that block, for exactly the `u = weight - used` units no attempt ever drew; never removed. Count = sum over listed blocks of `weight - min(weight, refund of that block if listed)`; a refund whose block is not in the same listing is ignored (so no listing counts a block below its used units), names are de-duplicated. Take the admitted block L whose write returned last: every admitted block existed for L's whole listing, so L counts all of them in full minus a SUBSET of the refunds ever written; refunds only remove never-drawn units, so units ever drawn = sum(admitted weights) - sum(all refunds) <= L's count <= budget. A listing that misses a refund over-counts (safe); one that sees it counts exactly. Holds for every interleaving of writes and pages, any `block_calls`, and needs no snapshot. Consistent with decision 121 ("every request counts, no refunds"): a refund returns only units no request ever drew; a drawn unit is never returned. Fallback (no refunds) rejected: with `block_calls: 1` the early refill pre-reserves one unit per lease, so each client end would burn a unit of a small budget; the refund design is proven and costs one write per returned block.
+
+**F2 choice: refuse.** `block_calls` gets a protocol-bound maximum `10**18 - 1` (the 18-digit field of the object name; a weight is `min(block_calls, budget)` so the budget stays unbounded), enforced in `settings.py`, the exported schema (`integer(min=1, max=...)` in `profile/model.py`, schema regenerated with `export --write` on a scratch copy and applied) and `reserve` (a `LedgerError` before any write). Refunds are <= the block weight, same field width. Tests: settings refusal at `10**18`, acceptance at `10**18 - 1` with a draw counted, `reserve(10**18)` refused, schema refusal row.
+
+**F3 fix.** Replace the `deque(maxlen=width)` with a streak counter of connection failures among SENT outcomes since the last sent non-connection outcome. Stop when `streak >= width` (the old last-W arm, identical predicate) or `streak > 0 and in_flight == 0` (the idle arm, now "since the last answer"). Tests: success -> failure -> idle (width 4), failed probe, width 1.
+
+**M7.** `_guard` returns `Outcome(id, None, BudgetExhausted(...), 0)` for every request: `chunks_not_run == len(chunks)`, no chunk table, no send.
+
+#### Sweep F1 (accounting that relies on a snapshot while objects are replaced or deleted)
+
+| Site | Op | Safe? | Why |
+|---|---|---|---|
+| `ledger.py:231` `count` | list | safe after fix | sums blocks never removed once admitted; refunds append-only |
+| `ledger.py:283` `_admit` write | write | safe | unique uuid key, then a full listing |
+| `ledger.py:293` `_remove` (refused try) | delete | safe | removes a never-admitted object (holds no drawn unit); a listing that misses it over-counts or under-counts only a transient, and every try is a complete admission |
+| `ledger.py:294,305` `remaining` recount | list | safe | only sizes the next try's weight and decides `BudgetExhausted` (stop early, never send); the next try is a complete admission |
+| `ledger.py:345-357` `shrink` | write + delete of an ADMITTED object | **unsafe (F1)** | a page or a stat after the delete misses both objects; replaced by the refund record |
+| `ledger.py:360,379` probe records | read / overwrite one fixed key | safe | no listing or count; an overwrite is an atomic replace of one key |
+| `storage/shards.py:355-399` sweep | list + delete | safe | deletes only aged superseded attempt files and temps no state names; no count derived |
+| `storage/shards.py:176` `abort` | delete own files | safe | uncommitted attempt, no reader counts it |
+| `storage/probe.py:193,255` | list + delete | safe | storage self-test under its own probe prefix |
+| `fit/artifacts.py:89` undo | delete own write | safe | single writer rollback, no listing |
+| `decode/listing.py`, `concepts/discover.py`, `concepts/tree/review.py` | list only | safe | no delete in the listed prefix by the same protocol |
+
+#### Sweep F2 (a protocol limit narrower than the validated config domain; object-name encodings in changed files)
+
+| Encoding | Domain | Limit | Safe? |
+|---|---|---|---|
+| ledger block `<32hex>-<w>` | `w = min(block_calls, budget)` | 18 digits | **unsafe (F2)**: `block_calls` unbounded; fixed by the refusal above |
+| ledger refund `<block>-r<u>` (new) | `u < w` | 18 digits | safe: bounded by `w` |
+| probe key `<shape>.json` (`client.py:510`) | sha256[:32] | fixed width | safe |
+| answer shards `shard_id_for("vlm_answers", n)` (`stage_answers.py:114`) | hashed | fixed 32 hex | safe |
+| posix temp `<name>.<32hex>.tmp` | longest ledger name 32+1+18+2+18 = 71 + 38 | 255-byte file name | safe |
+
+#### Sweep F3 (a rolling-window predicate used for a "since event X" rule)
+
+| Site | Use | Safe? |
+|---|---|---|
+| `stage.py:1027` `recent` deque(maxlen=width) | BACKEND_DOWN idle arm | **unsafe (F3)** |
+| `stage.py:904` `_window` | FIFO of reads ahead, no predicate | safe |
+| `stage.py:908` `failed` | FIFO of failed reads | safe |
+| `client.py:1039,1042` per-backend buffers, `_ready` | FIFO queues, no maxlen | safe |
+
+#### Plan (finish line: done check of the brief)
+
+1. (next) ledger refunds + count + docstring; F2 limit in settings/model/schema/reserve.
+2. F3 streak in `stage.py`.
+3. Tests: regressions (paginated double, posix stat-race, multi-process lease children block 1/16, F2 domain, F3 three cases, M7); mutants 3-6.
+4. Class sets via test_slot, docs (`docs/stages/S7-vlm.md`), ruff, format, mypy x2, handoff.
+
+### Steps (fix round 1; PM approved Step 0 as written, QA FEEDBACK)
+
+1. Ledger: `parse_object`, `count_names` (blocks minus refunds of listed blocks), `refund` replaces `shrink` (no delete), `reserve` refuses units outside [1, `MAX_BLOCK_CALLS`]; docstring proof rewritten. F2: `settings.MAX_BLOCK_CALLS`, `_int(high=)`, `profile/model.py` `max`, schema hunk from `export --write` on a scratch copy (`export --check` exit 0).
+2. F3: `stage._DownWatch` (streak since the last other sent outcome; `streak >= width` or `streak > 0 and in_flight == 0`). Tests `tests/vlm/test_resopt_fix1.py`; `ledger_child.py` gets an optional `<block_calls>` (Lease mode). ruff check/format clean. Next: run tests.
+
+3. Docs: `docs/stages/S7-vlm.md` (refund protocol, block_calls maximum, BACKEND_DOWN count rule, "no refunds of a counted attempt"). mypy win32 and `--platform linux`: "Success: no issues found in 42 source files" (both). Test run queued behind the PM suite (both slots held). Next: tests, mutants, class sets.
+
+4. Tests: two of my own test bugs fixed. (a) An unbounded token source; at position 4 a refusal is the correct result. (b) A cleanup loop that left a hook in the list, so the contender re-entered its own non-reentrant local lock: a deadlock in the test, not the product; found with a random-draw scratch probe, which then ran 400 interleavings clean. `test_resopt_fix1.py`: **19 passed** (26.5 s, `-n 2`). Two earlier runs were killed by time limits while that deadlock hung (no process left; checked by listing). Next: mutants (first attempt invalid: basetemp parent missing; rerun), class sets.
+
+5. Mutants (scratch copy of `src/`, 3.8 MB, `-o pythonpath=<copy>`, import origin asserted by a scratch test; `.tmp/rvfix/mutants.txt` under the project root): **6/6 killed**. M1 refund counted without its block and M2 largest refund wins (both by `count_names_rules`); M3 refund key not derived from the block (`paged_listing[1,2]`); M4 streak never reset (`[4-sent3-0-False]`); M5 idle arm dropped (`[4-sent0-0-True]`); M6 no maximum in settings (`block_calls_above_the_name_field`). The first two attempts were invalid (basetemp parent missing; `-x` under xdist exits 2) and were rerun.
+6. Class sets (75 files: all of `tests/vlm`, every test importing `curation.vlm.{ledger,settings,stage}`, `curation.vlm` or `curation.profile(.model)`, `ledger_child` users, the `*pin*` suites, `test_config_key_effect.py`, `test_schema_export.py`; list `.tmp/rvfix/classset.txt` in the worktree), run through test_slot with `-n 2`, basetemp `D:/Project_github/image-curation-pipeline/.tmp/rvfix/bt`: **3759 passed, 15 skipped, 0 failed** in 1012 s; 1.03 GB written to the basetemp, which was then deleted. Log: `.tmp/rvfix/classsets.txt` under the project root.
+
+### Handoff (fix round 1)
+
+**Result.** F1: unused lease units come back by an append-only refund `<block name>-r<u>`. An admitted block is never removed. The count is the blocks listed minus the refunds of blocks in the same listing (proof in the `ledger.py` docstring). F2: `block_calls` has the protocol-bound maximum `10**18 - 1`, refused by settings, the schema and `reserve`. F3: `_DownWatch` streak. M7 test added. Docs: `docs/stages/S7-vlm.md`.
+
+**Checks (quoted).** `ruff check`: "All checks passed!". `ruff format --check`: "44 files already formatted". mypy win32 and `--platform linux`: "Success: no issues found in 42 source files" (both). `git diff --check`: exit 0. `export --dir contracts/schemas --check`: exit 0. `test_resopt_fix1.py`: 19 passed. Class sets: 3759 passed, 15 skipped. Mutants: 6/6 killed. Random-draw scratch probe of the F1 property: 400 interleavings with no overspend and an exact count afterwards (probe evidence, deleted).
+
+**Regressions vs `2278fc8`.** At `2278fc8` the new test module cannot be imported (`refund`, `count_names`, `MAX_BLOCK_CALLS` and `_DownWatch` do not exist), so every new test fails there. The behaviour failures themselves were shown by the reviewer's probes (F1 4 > 3 units, F2 count 0, F3 stop None), which these tests carry over. The behaviour was not re-run against `2278fc8` code.
+
+**Tests added** (`tests/vlm/test_resopt_fix1.py`):
+- F1: the reviewer's paged case at 4 refund positions; a Hypothesis property in which, during paged listings, a refund lands and a contender's try is refused and DELETED, at drawn positions and in drawn key orders (`ci` profile); a client that dies before its refund (over-count 16 vs 2 drawn); `count_names` rules; 3 real processes with a `Lease` at `block_calls` 1 and 16 (`ledger_child.py` takes an optional `<block_calls>`).
+- F2: the domain test (settings, schema, `reserve`, a draw at the maximum counted).
+- F3: 7 cases (success then failure then idle, a failed probe, width 1, the last-W arm), plus `_Run._outcome`.
+- M7.
+
+**Rule deviations (truthful).** (1) `tests/vlm/ledger_child.py` was edited by a scratch Python script, not the Edit tool (footer rule 15); the diff was checked (`git diff --stat`, 12+/4-). (2) Cleanup: the test basetemp held 3 links made by test fixtures (`.../r289/project/.secrets/d`, two `elsewhere/view`). They were listed, but the same command then ran `rm -rf` on the basetemp without checking their targets. MSYS `rm` removes a link without descending (assumption, not verified afterwards). The project `.secrets/` was not opened or listed.
+
+**not_run.** `test_evidence_hash_scopes` and `test_json_depth` (not in this repository). The configs sweep (no config or example changed). Full suite (forbidden by the brief). Linux and live S3 pagination (an F1 double only). Posix `_info` stat-race regression on Linux (the race only shows where `DirEntry.stat` is a syscall; the paged double covers the same class).
+
+- **Current status:** F1, F2 and F3 fixed and the M7 test added, all green. Not committed. Ready for a delta re-review.
+- **What was already done:** Step 0 with the three sweep tables; steps 1-6 above; scratch cleaned (kept `classsets.txt`, `mutants.txt` and `classset.txt`).
+- **What the next agent must do:** review only the delta `2278fc8..` working tree: the `ledger.py` refund, `count_names` and `reserve` bound; `settings.py` and `model.py` max plus the schema hunk; `stage.py` `_DownWatch`; the new tests; the S7 doc paragraph. Probes are optional: Linux posix contention, a real S3 listing.
+- **What must not be repeated:** the shrink/delete design (rejected by proof); the no-refund fallback (rejected: `block_calls: 1` early refill burns a unit per lease); the class-set run on the same bytes; the hook-cleanup deadlock in a test double (pop a hook before running it).
+
+**Noticed, not done.** The CLI does not print `peak_in_flight`/`idle_waits` (known). With refunds the listing grows by at most one object per returned block (not measured).
+
+#### Configuration audit (delta of fix round 1)
+
+| Key / literal | Validated in | Example profiles | Non-default override test | Refusal test | Class |
+|---|---|---|---|---|---|
+| `vlm.backends.<n>.admission.block_calls` (now with a maximum) | `settings.py` `_int(..., 1, high=MAX_BLOCK_CALLS)`; schema `maximum` (`profile/model.py`, `profile.v0.schema.json`) | unchanged (16) | `test_fix1_block_calls_above_the_name_field_is_refused_everywhere` (`MAX_BLOCK_CALLS` accepted, drawn and counted) | same test (`10**18` refused by settings; `reserve(10**18)` refused) | configurable |
+| `MAX_BLOCK_CALLS = 10**18 - 1` | `settings.py` | n/a | n/a | above | protocol-bound (18-digit weight field of `ledger._OBJECT_NAME`) |
+| refund suffix `-r<u>` | `ledger._OBJECT_NAME` | n/a | n/a | `test_fix1_count_names_rules` | protocol-bound |
+| `_DownWatch` thresholds (`width` = sum of `max_concurrency`, `streak > 0`) | derived from profile | n/a | F3 parametrized test (widths 1, 2, 4) | n/a | derived / protocol-bound |
+
+No new key. No example profile changed (configs sweep not required by the brief's rule; the schema changed, so `test_schema_export.py` runs).
+
+Pre-mortem (new code): (1) a refund written twice with different units under-counts -> deterministic key + one write per block + min per block; (2) a refund counted without its block -> ignored unless the block is listed; (3) a refund for a drawn unit -> written only from `release` after draws end, `u = weight - used`; (4) the 18-digit max not mirrored in the schema -> schema regeneration + refusal row; (5) the streak not reset by an unsent outcome -> only sent outcomes move it, as before.
