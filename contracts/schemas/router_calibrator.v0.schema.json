@@ -16,9 +16,9 @@
       "properties": {
         "embedding_model_id": {"type": "string", "minLength": 1},
         "fit_id": {"type": "string", "minLength": 1},
-        "evidence_report": {"type": "string", "minLength": 1},
-        "reference_ann": {"const": true, "$comment": "Present only when the head was fitted with router.candidates.reference_ann on; absent means false. S6 refuses a file whose value differs from the profile's toggle."}
-      }
+        "evidence_report": {"type": "string", "minLength": 1}
+      },
+      "$comment": "Decision 292 (T-REFFALLBACK): no `reference_ann` member in any form; the no-reference head is fitted on the rows of a run without references, and the reference head (router_reference_calibrator.v0) carries the toggle"
     },
     "heads": {
       "type": "object",
@@ -33,14 +33,14 @@
   },
   "$defs": {
     "head": {
-      "$comment": "`features` must equal router.calibrator.features (concept head) or router.calibrator.keyword_features (keyword head). `fill` holds exactly the head's features that can be null (z, margin, proto_cos, and the T-REFINFO B5 reference features ref_centroid_z, ref_max_z, ref_topm_z: null when the pair has no reference evidence or no scale; `has_references` is the 0/1 indicator of that evidence and is never null). The member set depends on the file's kind: a logistic file's heads hold coef and intercept, a gbm file's heads hold init, learning_rate and trees.",
+      "$comment": "`features` must equal router.calibrator.features (concept head) or router.calibrator.keyword_features (keyword head). `fill` holds exactly the head's features that can be null (z, margin, proto_cos). Decision 292: the reference features belong to router_reference_calibrator.v0 only. The member set depends on the file's kind: a logistic file's heads hold coef and intercept, a gbm file's heads hold init, learning_rate and trees.",
       "type": "object",
       "required": ["features", "fill"],
       "properties": {
-        "features": {"type": "array", "items": {"enum": ["z", "margin", "proto_cos", "rank_fraction", "is_own", "ref_centroid_z", "ref_max_z", "ref_topm_z", "has_references"]}},
+        "features": {"type": "array", "items": {"enum": ["z", "margin", "proto_cos", "rank_fraction", "is_own"]}},
         "fill": {
           "type": "object",
-          "propertyNames": {"enum": ["z", "margin", "proto_cos", "ref_centroid_z", "ref_max_z", "ref_topm_z"]},
+          "propertyNames": {"enum": ["z", "margin", "proto_cos"]},
           "additionalProperties": {"type": "number"}
         },
         "coef": {"type": "array", "items": {"type": "number"}},

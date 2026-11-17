@@ -211,6 +211,13 @@ def run_combine(
         raise FitError(
             "the combine run id must differ from the two runs it reads (their records are evidence)"
         )
+    from curation.profile import thaw
+
+    router = thaw(config.values).get("router")
+    if isinstance(router, Mapping) and "reference" in router:
+        from .router import REFERENCE_PHASE2
+
+        raise FitError(REFERENCE_PHASE2.format(what="the `combine` mode"))
     root = project_root.resolve()
     gold, external = read_cuts(root, settings.evidence_root, gold_run, external_run)
     result, facts = combined_result(gold, external, gold_run, external_run)

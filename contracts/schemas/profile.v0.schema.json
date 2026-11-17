@@ -1343,8 +1343,7 @@
                   "is_own",
                   "ref_centroid_z",
                   "ref_max_z",
-                  "ref_topm_z",
-                  "has_references"
+                  "ref_topm_z"
                 ]
               },
               "minItems": 1,
@@ -1362,8 +1361,7 @@
                   "is_own",
                   "ref_centroid_z",
                   "ref_max_z",
-                  "ref_topm_z",
-                  "has_references"
+                  "ref_topm_z"
                 ]
               },
               "minItems": 1,
@@ -1376,6 +1374,35 @@
           "additionalProperties": false,
           "required": ["reference_ann"],
           "properties": {"reference_ann": {"type": "boolean"}}
+        },
+        "reference": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["features", "artifact", "present_p_min", "absent_p_max", "absent_proto_cos_max", "candidate_p_min"],
+          "properties": {
+            "features": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "rank_fraction",
+                  "z",
+                  "margin",
+                  "proto_cos",
+                  "is_own",
+                  "ref_centroid_z",
+                  "ref_max_z",
+                  "ref_topm_z"
+                ]
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+            "present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "absent_proto_cos_max": {"anyOf": [{"type": "number", "minimum": -1, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+            "candidate_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+          }
         },
         "present_auto_accept": {"type": "boolean"},
         "keyword_auto_accept": {"type": "boolean"},

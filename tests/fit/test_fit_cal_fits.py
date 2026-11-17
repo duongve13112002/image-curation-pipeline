@@ -259,31 +259,34 @@ def test_the_router_fit_writes_a_calibrator_the_reader_loads_and_limits_inside_t
 def test_the_router_artifact_records_reference_ann_only_when_on_and_s6_refuses_the_other_toggle(
     project: Path, on: bool
 ) -> None:
-    """T-P3BATCH2 item 6: the artifact names the candidate set it was fitted on (absent = off, so the toggle-off bytes
-    are unchanged); the reader refuses the other toggle."""
-    s = cal_settings(vlm=False, **{"router.candidates.reference_ann": on})
+    """Decision 292 (was T-P3BATCH2 item 6): the no-reference artifact never records `reference_ann`; with the reference
+    block and the toggle on it is the very document of a run with references off, and its reader accepts either toggle
+    (the reference artifact carries the mark: tests/router/test_s6_calibrator_ann.py)."""
+    block = {"features": ["z", "ref_max_z"], "artifact": "router_ref.json"}  # labelled test block
+    over = {"router.candidates.reference_ann": True, "router.reference": block} if on else {}
+    s = cal_settings(vlm=False, **over)
     results = by_name(fit_router(s, router_world(), INFO))
-    assert ("reference_ann" in results["router.calibrator"].artifacts["router_cal.json"]["identity"]) is on
+    off = by_name(fit_router(cal_settings(vlm=False), router_world(), INFO))
+    doc = results["router.calibrator"].artifacts["router_cal.json"]
+    assert "reference_ann" not in doc["identity"]
+    assert doc == off["router.calibrator"].artifacts["router_cal.json"]
     store = fit_open_store(project)
     try:
         write_artifacts(store, list(results.values()), s, "run-7", "evidence/fit/run-7/fit_evidence.md")
-        same, other = (
-            type(
-                "S",
-                (),
-                {
-                    "kind": "logistic",
-                    "features": tuple(s.features),
-                    "keyword_features": tuple(s.keyword_features),
-                    "artifact": "router_cal.json",
-                    "reference_ann": toggle,
-                },
-            )()
-            for toggle in (on, not on)
-        )
-        assert load_calibrator(store, same, model_id="emb-1").fit_id == "run-7"
-        with pytest.raises(CalibratorError, match="reference_ann"):
-            load_calibrator(store, other, model_id="emb-1")
+        shape = type(
+            "S",
+            (),
+            {
+                "kind": "logistic",
+                "features": tuple(s.features),
+                "keyword_features": tuple(s.keyword_features),
+                "artifact": "router_cal.json",
+                "reference_ann": on,
+            },
+        )()
+        assert load_calibrator(store, shape, model_id="emb-1").fit_id == "run-7"
+        with pytest.raises(CalibratorError, match="embedding"):
+            load_calibrator(store, shape, model_id="other-model")
     finally:
         store.close("run-1")
 

@@ -21,6 +21,8 @@ from .errors import CalibratorError
 from .settings import FEATURES, KEYWORD_FEATURES, REFERENCE_FEATURES, RouterSettings
 
 SCHEMA_ID = "router_calibrator.v0"  # protocol-bound: the artifact format id
+# protocol-bound: the reference branch's format id (decision 292)
+REFERENCE_SCHEMA_ID = "router_reference_calibrator.v0"
 # protocol-bound: features that can be null in the S3 tables; each needs a fitted fill (the fit's dev median). The
 # reference z values are null for a pair without reference evidence (`has_references` 0) or without a scale
 NULLABLE = ("z", "margin", "proto_cos", *REFERENCE_FEATURES)
@@ -125,28 +127,14 @@ def parse_calibrator(doc: dict[str, Any], settings: RouterSettings, *, model_id:
     if kind != settings.kind:
         raise CalibratorError(f"{where}: kind {kind!r} differs from router.calibrator.kind {settings.kind!r}")
     ident = doc["identity"]
-    required = {"embedding_model_id", "fit_id", "evidence_report"}
-    # `reference_ann` (T-REFINFO B5 F5): written only when the fit's candidate set held the reference-ANN concepts; an
-    # artifact without it was fitted on the top-K candidates alone (its pre-B5 meaning)
-    if not isinstance(ident, dict) or not required <= set(ident) <= {*required, "reference_ann"}:
+    if isinstance(ident, dict) and "reference_ann" in ident:
+        # decision 292 (T-REFFALLBACK, CD1): the no-reference head never sees a reference-ANN candidate, so the mark of
+        # a T-REFINFO B5 single model is refused in any form (an explicit false too, as the schema)
         raise CalibratorError(
-            f"{where}: identity must hold embedding_model_id, fit_id and evidence_report (and may hold reference_ann)"
+            f"{where}: identity.reference_ann is the mark of a T-REFINFO B5 single model; decision 292 keeps it on the "
+            "reference artifact (router.reference.artifact) only: refit"
         )
-    for key in required:
-        if not isinstance(ident[key], str) or not ident[key]:
-            raise CalibratorError(f"{where}: identity.{key} must be a non-empty text")
-    fitted_ann = ident.get("reference_ann", False)
-    if not isinstance(fitted_ann, bool):
-        raise CalibratorError(f"{where}: identity.reference_ann must be a boolean, got {fitted_ann!r}")
-    if fitted_ann != settings.reference_ann:
-        raise CalibratorError(
-            f"{where}: fitted with reference_ann={fitted_ann}, but router.candidates.reference_ann is "
-            f"{settings.reference_ann}: the head was fitted on another candidate set; refit or change the toggle"
-        )
-    if ident["embedding_model_id"] != model_id:
-        raise CalibratorError(
-            f"{where}: fitted on embedding model {ident['embedding_model_id']!r}, S3 scored with {model_id!r}"
-        )
+    _identity(ident, where, {"embedding_model_id", "fit_id", "evidence_report"}, model_id)
     heads = doc["heads"]
     if not isinstance(heads, dict) or set(heads) != {"concept", "keyword"}:
         raise CalibratorError(f"{where}: heads must be exactly concept and keyword")
@@ -158,6 +146,74 @@ def parse_calibrator(doc: dict[str, Any], settings: RouterSettings, *, model_id:
         sha256=digest,
         concept=_head(heads["concept"], "concept", kind, settings.features, FEATURES),
         keyword=_head(heads["keyword"], "keyword", kind, settings.keyword_features, KEYWORD_FEATURES),
+    )
+
+
+def _identity(ident: Any, where: str, keys: set[str], model_id: str) -> None:
+    if not isinstance(ident, dict) or set(ident) != keys:
+        raise CalibratorError(f"{where}: identity must hold exactly {sorted(keys)}")
+    for key in sorted(keys - {"reference_ann"}):
+        if not isinstance(ident[key], str) or not ident[key]:
+            raise CalibratorError(f"{where}: identity.{key} must be a non-empty text")
+    if ident["embedding_model_id"] != model_id:
+        raise CalibratorError(
+            f"{where}: fitted on embedding model {ident['embedding_model_id']!r}, S3 scored with {model_id!r}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceCalibrator:
+    """The head of the pairs whose concept has references (`router_reference_calibrator.v0`, decision 292)."""
+
+    sha256: str
+    concept: Head
+
+
+def load_reference_calibrator(
+    store: Storage, settings: RouterSettings, *, model_id: str
+) -> ReferenceCalibrator:
+    """The file named by `router.reference.artifact` (only called when the block is present)."""
+    assert settings.reference is not None, "the reference branch is off"
+    doc = load_json(store, settings.reference.artifact, "router.reference.artifact", CalibratorError)
+    return parse_reference_calibrator(doc, settings, model_id=model_id)
+
+
+def parse_reference_calibrator(
+    doc: dict[str, Any], settings: RouterSettings, *, model_id: str
+) -> ReferenceCalibrator:
+    where = "router reference calibrator"
+    ref = settings.reference
+    if ref is None:
+        raise CalibratorError(f"{where}: router.reference is absent, so no reference artifact is read")
+    if doc.get("schema") != REFERENCE_SCHEMA_ID:
+        raise CalibratorError(f"{where}: schema must be {REFERENCE_SCHEMA_ID!r}, got {doc.get('schema')!r}")
+    expected = {"schema", "kind", "identity", "heads", "sha256"}
+    if set(doc) != expected:
+        raise CalibratorError(f"{where}: members must be exactly {sorted(expected)}, got {sorted(doc)}")
+    digest = doc["sha256"]
+    if not isinstance(digest, str) or digest != body_sha256(doc):
+        raise CalibratorError(
+            f"{where}: sha256 does not match the body (the file was changed or is incomplete)"
+        )
+    if doc["kind"] != settings.kind:
+        raise CalibratorError(
+            f"{where}: kind {doc['kind']!r} differs from router.calibrator.kind {settings.kind!r}"
+        )
+    ident = doc["identity"]
+    _identity(ident, where, {"embedding_model_id", "fit_id", "evidence_report", "reference_ann"}, model_id)
+    fitted_ann = ident["reference_ann"]
+    if not isinstance(fitted_ann, bool):  # the schema's boolean: never a string or an integer
+        raise CalibratorError(f"{where}: identity.reference_ann must be a boolean, got {fitted_ann!r}")
+    if fitted_ann != settings.reference_ann:
+        raise CalibratorError(
+            f"{where}: fitted with reference_ann={fitted_ann}, but router.candidates.reference_ann is "
+            f"{settings.reference_ann}: the head was fitted on another candidate set; refit or change the toggle"
+        )
+    heads = doc["heads"]
+    if not isinstance(heads, dict) or set(heads) != {"concept"}:
+        raise CalibratorError(f"{where}: heads must be exactly concept")
+    return ReferenceCalibrator(
+        digest, _head(heads["concept"], "reference concept", doc["kind"], ref.features, FEATURES)
     )
 
 

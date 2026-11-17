@@ -96,11 +96,15 @@ class ExternalSettings:
 
 def load_frozen(store: Any, s: CalSettings, artifact: str, model_id: str) -> Calibrator:
     """The frozen calibrator, checked by the reader the S6 stage uses (schema, hash, features, embedding model)."""
+    if s.reference_features is not None:
+        from .router import REFERENCE_PHASE2
+
+        raise FitInputError(REFERENCE_PHASE2.format(what="an external fit (fit.external_validation)"))
     try:
         doc = load_json(store, artifact, "fit.external_validation.calibrator", CalibratorError)
         shape = cast(
             RouterSettings,
-            _Shape(str(doc.get("kind")), s.features, s.keyword_features, artifact, bool(s.reference_ann)),
+            _Shape(str(doc.get("kind")), s.features, s.keyword_features, artifact),
         )
         return parse_calibrator(doc, shape, model_id=model_id)
     except CalibratorError as exc:

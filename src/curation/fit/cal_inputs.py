@@ -13,7 +13,6 @@ from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.keyword_agent_labels import KeywordLabels, keyword_for_scorer
-from curation.router.settings import HAS_REFERENCES, REFERENCE_FEATURES
 from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
 
 from .cal_settings import CalSettings
@@ -28,6 +27,7 @@ from .inputs import (
 )
 from .pairs import (
     KEYWORD_SCORER,
+    REFERENCE_HEAD,
     SCORER,
     ImageTruth,
     KeywordVerdicts,
@@ -369,27 +369,41 @@ def load_cal_inputs(
                 raise FitInputError("the router fit needs router.candidates.reference_ann")
             if s.top_k is None:
                 raise FitInputError("the router fit needs concepts.top_k")
-            reads = s.reference_ann or any(f in REFERENCE_FEATURES or f == HAS_REFERENCES for f in s.features)
             refs = s3_references(store, config, sid)
-            got, counts = router_pairs(
-                sid,
-                truth[sid],
-                concepts,
-                scores,
-                keywords,
-                features=s.features,
-                keyword_features=s.keyword_features,
-                top_k=s.top_k,
-                n_keyword_texts=n_texts,
-                verdicts=verdicts,
-                user=scoped.get(sid),
-                reference_rows=refs.rows if reads else None,
-                reference_ann=bool(s.reference_ann),
-                reference_contents=refs.contents,
+            common: dict[str, Any] = {
+                "features": s.features,
+                "keyword_features": s.keyword_features,
+                "top_k": s.top_k,
+                "n_keyword_texts": n_texts,
+                "verdicts": verdicts,
+                "user": scoped.get(sid),
+                "reference_contents": refs.contents,
                 **({"concept_verdicts": concept_map} if concept_map is not None else {}),
-            )
+            }
+            # decision 292: the no-reference head's rows are those of a run without references (no reference rows, no
+            # ANN candidates), so its artifact and cuts stay byte-identical to that run
+            got, counts = router_pairs(sid, truth[sid], concepts, scores, keywords, **common)
             data.pairs += got
             counts_by[sid] = {**counts, **vcounts}
+            if s.reference_features is not None:
+                # the reference head's rows: only the pairs whose concept has references (REFERENCE_HEAD), with the
+                # candidate set S6 scores (`reference_ann`)
+                ref_got, ref_counts = router_pairs(
+                    sid,
+                    truth[sid],
+                    concepts,
+                    scores,
+                    keywords,
+                    **common,
+                    reference_rows=refs.rows,
+                    reference_ann=s.reference_ann,
+                    reference_features=s.reference_features,
+                )
+                ref_rows = [r for r in ref_got if r.head == REFERENCE_HEAD]
+                data.pairs += ref_rows
+                counts_by[sid]["reference_pairs"] = len(ref_rows)
+                counts_by[sid]["reference_pairs_ann_merged"] = int(s.reference_ann)
+                del ref_counts  # the reference call's other counts repeat the no-reference call's
         info["calibration"]["router_pairs"] = counts_by
     if vlm:
         from curation.vlm.settings import VlmSettings
