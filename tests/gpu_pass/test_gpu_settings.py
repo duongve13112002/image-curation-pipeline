@@ -51,6 +51,7 @@ OVERRIDES: list[Any] = [
     ("gpu_pass.cpu_processes", 3, lambda s: s.cpu_processes, 3),
     ("gpu_pass.decode_threads", 8, lambda s: s.decode_threads, 8),
     ("gpu_pass.prefetch_batches", 5, lambda s: s.prefetch_batches, 5),
+    ("gpu_pass.prepared_buffer_mb", 17, lambda s: s.prepared_buffer_mb, 17),
     ("gpu_pass.shard_timeout_s", 7, lambda s: s.shard_timeout_s, 7.0),
     ("gpu_pass.worker_stop_s", 3, lambda s: s.worker_stop_s, 3.0),
     (
@@ -257,6 +258,10 @@ def _with(root: Path, path: str, value: Any) -> dict[str, Any]:
 
 
 REFUSALS: list[Any] = [
+    ("gpu_pass.prepared_buffer_mb", 0, "prepared_buffer_mb"),
+    ("gpu_pass.prepared_buffer_mb", -1, "prepared_buffer_mb"),
+    ("gpu_pass.prepared_buffer_mb", True, "prepared_buffer_mb"),
+    ("gpu_pass.prepared_buffer_mb", 1.5, "prepared_buffer_mb"),
     ("paths.models_dir", None, "paths.models_dir"),
     ("paths.models_dir", "", "paths.models_dir"),
     ("runtime.gpus", [], "runtime.gpus"),
@@ -347,6 +352,7 @@ def test_an_invalid_value_is_refused_naming_the_key(root: Path, path: str, value
 
 
 MISSING = [
+    "gpu_pass.prepared_buffer_mb",
     "paths.models_dir",
     "runtime.gpus",
     "runtime.vram_budget_gb",
@@ -510,6 +516,7 @@ def test_the_stage_hash_follows_what_changes_a_result_and_nothing_else(root: Pat
         ("runtime.retry_limit", 5),
         ("gpu_pass.decode_threads", 9),
         ("gpu_pass.prefetch_batches", 9),
+        ("gpu_pass.prepared_buffer_mb", 9),
         ("gpu_pass.shard_timeout_s", 9),
         ("gpu_pass.worker_stop_s", 9),
         ("gpu_pass.compute", "cpu"),

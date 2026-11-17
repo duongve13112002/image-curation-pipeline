@@ -255,6 +255,7 @@ class GpuPassSettings:
     retry_limit: int
     decode_threads: int
     prefetch_batches: int
+    prepared_buffer_mb: int
     worker_stop_s: float
     shard_timeout_s: float
     slots: tuple[SlotSpec, ...]
@@ -335,6 +336,7 @@ class GpuPassSettings:
             retry_limit=_int(runtime, "runtime", "retry_limit", 0),
             decode_threads=_int(gp, "gpu_pass", "decode_threads", 1),
             prefetch_batches=_int(gp, "gpu_pass", "prefetch_batches", 1),
+            prepared_buffer_mb=_int(gp, "gpu_pass", "prepared_buffer_mb", 1),
             worker_stop_s=_number(gp, "gpu_pass", "worker_stop_s"),
             shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
             slots=slots,

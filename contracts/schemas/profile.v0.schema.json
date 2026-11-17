@@ -743,6 +743,7 @@
         "cpu_processes",
         "decode_threads",
         "prefetch_batches",
+        "prepared_buffer_mb",
         "shard_timeout_s",
         "worker_stop_s",
         "heads"
@@ -752,6 +753,7 @@
         "cpu_processes": {"type": "integer", "minimum": 1},
         "decode_threads": {"type": "integer", "minimum": 1},
         "prefetch_batches": {"type": "integer", "minimum": 1},
+        "prepared_buffer_mb": {"type": "integer", "minimum": 1},
         "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
         "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
         "heads": {

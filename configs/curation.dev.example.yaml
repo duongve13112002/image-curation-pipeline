@@ -53,6 +53,7 @@ model_store:
     claim: {stale_s: 120, poll_s: 2, wait_timeout_s: 3600}   # smoke-run resource bounds; wait_timeout_s covers the 4.5 GB checkpoint on a slow link
 
 gpu_pass:
+  prepared_buffer_mb: 4096               # per-worker MiB for multi-group prepared inputs, refused before load if insufficient
   shard_timeout_s: 900                 # smoke-run resource bound
   worker_stop_s: 30                      # smoke-run resource bound
   heads:

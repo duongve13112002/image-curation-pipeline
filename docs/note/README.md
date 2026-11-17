@@ -8,6 +8,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N188 | [Prepared-input ownership and accounting (T-RESOPT-GPU)](N188-prepared-input-buffer.md) | source-verified, documented | S2 shared prepared buffer (`gpu_pass.prepared_buffer_mb`) |
 | N185 | [OpenAI-style chat completion `usage` (OpenAI, llama-server, vLLM)](N185-openai-style-usage.md) | documented (OpenAI, llama-server), assumption (vLLM) | `src/curation/vlm/adapters/openai_compatible.py`, answer store usage columns |
 | N184 | [Gitleaks 8.30.1 release](N184-gitleaks-8-30-1.md) | source-verified (PM) | CI visibility window |
 | N000 | [Origin of this repository's pipeline design](N000-proposal-provenance.md) | assumption | all stages |

@@ -339,6 +339,7 @@ gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and ret
   cpu_processes: 1                       # worker processes when compute is cpu
   decode_threads: 4                      # thumbnail decode threads inside one worker (resource bound)
   prefetch_batches: 2                    # decoded batches queued ahead of the model (resource bound)
+  prepared_buffer_mb: 4096               # per-worker MiB; multiple VRAM groups only, checked before model load
   shard_timeout_s: design_required       # a worker that holds one shard longer than this is killed; the shard counts as a failed attempt
   worker_stop_s: design_required         # a worker still alive this long after the stop signal is killed
   heads:                                 # scores only (R-002); text_area_ratio is T-008b, image_type and aigc_p are phase 2
