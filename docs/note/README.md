@@ -8,6 +8,15 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N197 | [OS file locks: Win32 LockFileEx and _locking, flock(2), Python msvcrt and fcntl](N197-os-file-lock-semantics.md) | source-verified, experiment | T-AESTHETIC run and ledger locks |
+| N196 | [Qwen-Image-Bench judge script contract](N196-qwen-image-bench-judge-contract.md) | documented | T-AESTHETIC candidate 5 (Q-Judger client) |
+| N195 | [Public aesthetic heads on SigLIP and SigLIP 2](N195-siglip-aesthetic-heads.md) | documented | T-AESTHETIC candidate 1 |
+| N194 | [Q-Align / OneAlign aesthetic scorer](N194-q-align-one-align.md) | documented | T-AESTHETIC leak reference |
+| N193 | [Q-Judger (Qwen/Qwen-Image-Bench) 27B T2I judge](N193-q-judger-qwen-image-bench.md) | documented | T-AESTHETIC candidate 5 |
+| N192 | [AADB aesthetics and attributes database](N192-aadb-dataset.md) | documented | T-AESTHETIC small set |
+| N191 | [AVA aesthetic dataset: routes, sizes, hash, split](N191-ava-dataset.md) | documented | T-AESTHETIC anchor |
+| N190 | [PARA personalized aesthetics dataset](N190-para-dataset.md) | documented | T-AESTHETIC audit set |
+| N189 | [TAD66K aesthetic dataset: routes, sizes, hashes, terms](N189-tad66k-dataset.md) | documented | T-AESTHETIC test set |
 | N188 | [Prepared-input ownership and accounting (T-RESOPT-GPU)](N188-prepared-input-buffer.md) | source-verified, documented | S2 shared prepared buffer (`gpu_pass.prepared_buffer_mb`) |
 | N185 | [OpenAI-style chat completion `usage` (OpenAI, llama-server, vLLM)](N185-openai-style-usage.md) | documented (OpenAI, llama-server), assumption (vLLM) | `src/curation/vlm/adapters/openai_compatible.py`, answer store usage columns |
 | N184 | [Gitleaks 8.30.1 release](N184-gitleaks-8-30-1.md) | source-verified (PM) | CI visibility window |

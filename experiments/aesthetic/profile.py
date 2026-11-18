@@ -1,0 +1,377 @@
+"""Validated experiment configuration; no deployment values are defaulted."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from .dataset_profile import _unique_object
+from .manifest import Artifact
+from .qjudger import QJudgerSettings
+
+
+def _object(value: Any, keys: set[str], where: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != keys:
+        raise ValueError(f"{where} must contain exactly {sorted(keys)}")
+    return value
+
+
+def _text(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value in {"pin_required", "deploy_required"}:
+        raise ValueError(f"{where} is required")
+    return value
+
+
+def _int(value: Any, where: str, *, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{where} must be an integer >= {minimum}")
+    return value
+
+
+def _number(value: Any, where: str, *, positive: bool) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or (value <= 0 if positive else value < 0):
+        raise ValueError(f"{where} must be finite and {'positive' if positive else 'nonnegative'}")
+    return float(value)
+
+
+def _path(root: Path, value: Any, where: str) -> Path:
+    text = _text(value, where)
+    if "\\" in text or ":" in text or Path(text).is_absolute():
+        raise ValueError(f"{where} must be project-relative")
+    path = (root / text).resolve()
+    if path == root or not path.is_relative_to(root):
+        raise ValueError(f"{where} escapes the project")
+    return path
+
+
+def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
+    """Validate a complete declarative profile before a run; return resolved paths."""
+    root = project_root.resolve(strict=True)
+    profile_path = path.resolve(strict=True)
+    if not profile_path.is_relative_to(root):
+        raise ValueError("profile escapes project root")
+    with profile_path.open(encoding="utf-8") as stream:
+        data = json.load(stream, object_pairs_hook=_unique_object)
+    data = _object(
+        data,
+        {
+            "paths",
+            "download",
+            "head",
+            "runtime",
+            "embedding",
+            "scoring",
+            "vlm",
+            "qjudger",
+            "metrics",
+            "artifacts",
+            "models",
+        },
+        "profile",
+    )
+    paths = _object(
+        data["paths"],
+        {
+            "images",
+            "models",
+            "cache",
+            "state",
+            "download_ledger",
+            "embedding_table",
+            "head_artifact",
+            "score_table",
+            "evidence_report",
+            "dataset_table",
+            "embedding_shards",
+            "score_shards",
+        },
+        "paths",
+    )
+    for key in paths:
+        paths[key] = _path(root, paths[key], f"paths.{key}")
+    if not all(
+        paths[key].is_relative_to(paths["state"])
+        for key in (
+            "embedding_table",
+            "head_artifact",
+            "score_table",
+            "dataset_table",
+            "embedding_shards",
+            "score_shards",
+        )
+    ):
+        raise ValueError("embedding and head paths must be under paths.state")
+    if paths["evidence_report"].parent != root / "evidence" / "aesthetic":
+        raise ValueError("evidence report must be directly under evidence/aesthetic")
+    stage_paths = [
+        paths[key]
+        for key in (
+            "dataset_table",
+            "embedding_table",
+            "head_artifact",
+            "score_table",
+            "embedding_shards",
+            "score_shards",
+        )
+    ]
+    if len(set(stage_paths)) != len(stage_paths):
+        raise ValueError("experiment stage paths must be distinct")
+    for shard_dir in (paths["embedding_shards"], paths["score_shards"]):
+        if any(path != shard_dir and path.is_relative_to(shard_dir) for path in stage_paths):
+            raise ValueError("stage paths must not be nested inside shard directories")
+    download = _object(
+        data["download"],
+        {"budget_bytes", "extract_budget_bytes", "workers", "timeout_seconds", "chunk_bytes", "retries"},
+        "download",
+    )
+    for key in ("budget_bytes", "extract_budget_bytes", "workers", "chunk_bytes"):
+        _int(download[key], f"download.{key}", minimum=1)
+    _int(download["retries"], "download.retries", minimum=0)
+    _number(download["timeout_seconds"], "download.timeout_seconds", positive=True)
+    if download["budget_bytes"] > 20_000_000_000:
+        raise ValueError("download budget exceeds the authorized 20 GB")
+    head = _object(data["head"], {"seed", "epochs", "learning_rate", "batch_size"}, "head")
+    for key in ("epochs", "batch_size"):
+        _int(head[key], f"head.{key}", minimum=1)
+    _int(head["seed"], "head.seed", minimum=0)
+    _number(head["learning_rate"], "head.learning_rate", positive=True)
+    runtime = _object(
+        data["runtime"],
+        {
+            "device",
+            "precision",
+            "batch_size",
+            "decode_workers",
+            "shard_size",
+            "vram_budget_bytes",
+            "max_image_pixels",
+        },
+        "runtime",
+    )
+    device = _text(runtime["device"], "runtime.device")
+    if not re.fullmatch(r"(?:cpu|cuda(?::[0-9]+)?)", device):
+        raise ValueError("runtime.device is unsupported")
+    if not isinstance(runtime["precision"], str) or runtime["precision"] not in {
+        "float32",
+        "float16",
+        "bfloat16",
+    }:
+        raise ValueError("runtime.precision is unsupported")
+    for key in ("batch_size", "decode_workers", "shard_size", "vram_budget_bytes", "max_image_pixels"):
+        _int(runtime[key], f"runtime.{key}", minimum=1)
+    embedding = _object(data["embedding"], {"tower_kind", "artifact_ids"}, "embedding")
+    if embedding["tower_kind"] not in {"clip", "siglip"}:
+        raise ValueError("embedding.tower_kind must be clip or siglip")
+    scoring = _object(
+        data["scoring"],
+        {
+            "candidate",
+            "head_artifact_id",
+            "leak",
+            "leak_source",
+            "pipeline_profile",
+            "pipeline_role",
+            "run_id",
+        },
+        "scoring",
+    )
+    if type(scoring["candidate"]) is not int or scoring["candidate"] not in {1, 2, 3, 4, 5}:
+        raise ValueError("scoring.candidate must be one of the five candidates")
+    if scoring["leak"] not in {"yes", "no", "unknown"}:
+        raise ValueError("scoring.leak is invalid")
+    for key in ("leak_source", "pipeline_role", "run_id"):
+        _text(scoring[key], f"scoring.{key}")
+    scoring["pipeline_profile"] = _path(root, scoring["pipeline_profile"], "scoring.pipeline_profile")
+    common = {
+        "endpoint",
+        "model",
+        "timeout_seconds",
+        "concurrency",
+        "retries",
+        "call_budget",
+        "max_tokens",
+        "temperature",
+        "top_k",
+        "seed",
+        "thinking",
+    }
+    for name in ("vlm", "qjudger"):
+        extra = (
+            {"prompt", "score_key", "fallback_prompt", "choice_scores"}
+            if name == "vlm"
+            else {
+                "provider",
+                "pilot_items",
+                "pilot_repeats",
+                "prompt_source",
+                "fixed_prompt",
+                "score_fail",
+                "score_pass",
+                "score_excel",
+                "top_p",
+                "repetition_penalty",
+                "image_mode",
+                "image_max_side",
+                "image_format",
+                "jpeg_quality",
+                "prompt_data",
+                "prompt_sha256",
+                "key_file",
+                "backoff_seconds",
+                "ledger",
+            }
+        )
+        section = _object(data[name], common | extra, name)
+        endpoint = urlsplit(_text(section["endpoint"], f"{name}.endpoint"))
+        if (
+            endpoint.scheme not in {"http", "https"}
+            or not endpoint.netloc
+            or endpoint.username
+            or endpoint.password
+        ):
+            raise ValueError(f"{name}.endpoint is invalid")
+        if endpoint.scheme == "http":
+            host = endpoint.hostname or ""
+            try:
+                loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                loopback = host.lower() == "localhost"
+            if not loopback:
+                raise ValueError(f"{name}.endpoint requires HTTPS outside loopback")
+        for key in ("model", "prompt") if name == "vlm" else ("model",):
+            _text(section[key], f"{name}.{key}")
+        for key in ("concurrency", "call_budget", "max_tokens", "top_k"):
+            _int(section[key], f"{name}.{key}", minimum=1)
+        for key in ("retries", "seed"):
+            _int(section[key], f"{name}.{key}", minimum=0)
+        _number(section["timeout_seconds"], f"{name}.timeout_seconds", positive=True)
+        _number(section["temperature"], f"{name}.temperature", positive=False)
+        if type(section["thinking"]) is not bool:
+            raise ValueError(f"{name}.thinking must be boolean")
+        if section["thinking"]:
+            raise ValueError(f"{name}.thinking must be disabled for judge scoring")
+        if name == "qjudger":
+            if section["provider"] not in {"openai_chat", "anthropic", "gemini"}:
+                raise ValueError("qjudger.provider is unsupported")
+            for key in ("pilot_items", "pilot_repeats"):
+                _int(section[key], f"qjudger.{key}", minimum=2)
+            if section["pilot_items"] * section["pilot_repeats"] > section["call_budget"]:
+                raise ValueError("judge pilot exceeds call budget")
+            key_file = _text(section["key_file"], "qjudger.key_file")
+            if (
+                not key_file.startswith(".secrets/")
+                or any(part in {"", ".", ".."} for part in key_file.split("/"))
+                or "\\" in key_file
+                or ":" in key_file
+            ):
+                raise ValueError("qjudger.key_file must be under .secrets/")
+            _number(section["backoff_seconds"], "qjudger.backoff_seconds", positive=True)
+            section["ledger"] = _path(root, section["ledger"], "qjudger.ledger")
+            if not section["ledger"].is_relative_to(paths["state"]):
+                raise ValueError("qjudger.ledger must be under paths.state")
+            _number(section["top_p"], "qjudger.top_p", positive=True)
+            if section["top_p"] > 1:
+                raise ValueError("qjudger.top_p must be at most one")
+            _number(section["repetition_penalty"], "qjudger.repetition_penalty", positive=True)
+            if section["image_mode"] not in {"upstream_square_1024", "keep_ratio_max_side"}:
+                raise ValueError("unsupported Q-Judger image mode")
+            _int(section["image_max_side"], "qjudger.image_max_side", minimum=1)
+            if section["image_format"] not in {"png", "jpeg"}:
+                raise ValueError("unsupported Q-Judger image format")
+            quality = _int(section["jpeg_quality"], "qjudger.jpeg_quality", minimum=1)
+            if quality > 100:
+                raise ValueError("qjudger.jpeg_quality must not exceed 100")
+            section["prompt_data"] = _path(root, section["prompt_data"], "qjudger.prompt_data")
+            digest = section["prompt_sha256"]
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("qjudger.prompt_sha256 must be a lowercase SHA-256")
+            QJudgerSettings(
+                *(
+                    section[key]
+                    for key in ("prompt_source", "fixed_prompt", "score_fail", "score_pass", "score_excel")
+                )
+            )
+        else:
+            _text(section["score_key"], "vlm.score_key")
+            _text(section["fallback_prompt"], "vlm.fallback_prompt")
+            choices = section["choice_scores"]
+            if not isinstance(choices, dict) or not choices:
+                raise ValueError("vlm.choice_scores must be nonempty")
+            for key, value in choices.items():
+                _text(key, "vlm.choice_scores key")
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise ValueError("vlm.choice_scores values must be finite")
+    metrics = _object(data["metrics"], {"human_low_cut", "flag_cut"}, "metrics")
+    for key, value in metrics.items():
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"metrics.{key} must be fitted and finite")
+    artifacts = data["artifacts"]
+    if not isinstance(artifacts, list) or not artifacts:
+        raise ValueError("artifact manifest is required")
+    names: set[tuple[str, str]] = set()
+    destinations: set[Path] = set()
+    for item in artifacts:
+        item = _object(
+            item,
+            {"id", "revision", "filename", "size", "sha256", "url", "category", "path"},
+            "artifact",
+        )
+        _text(item["id"], "artifact.id")
+        if item["category"] not in {"dataset", "model"}:
+            raise ValueError("artifact category must be dataset or model")
+        Artifact(item["url"], item["revision"], item["filename"], item["size"], item["sha256"])
+        destination = _path(root, item["path"], "artifact.path")
+        allowed = paths["models"] if item["category"] == "model" else (root / "data" / "datasets").resolve()
+        if not destination.is_relative_to(allowed):
+            raise ValueError("artifact path is outside its configured storage root")
+        if destination.name != item["filename"] or destination in destinations:
+            raise ValueError("artifact path must have its filename and a unique destination")
+        item["path"] = destination
+        destinations.add(destination)
+        identity = (item["category"], item["id"])
+        if identity in names:
+            raise ValueError("duplicate artifact destination")
+        names.add(identity)
+    models = _object(data["models"], {"siglip2", "laion", "v25"}, "models")
+    ids = embedding["artifact_ids"]
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or any(not isinstance(item, str) or ("model", item) not in names for item in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("embedding.artifact_ids must identify unique pinned model files")
+    head_id = scoring["head_artifact_id"]
+    if scoring["candidate"] in {2, 3}:
+        if not isinstance(head_id, str) or ("model", head_id) not in names:
+            raise ValueError("scoring.head_artifact_id must identify a pinned head")
+        if head_id in ids:
+            raise ValueError("the head artifact must be distinct from tower artifacts")
+    elif head_id is not None:
+        raise ValueError("scoring.head_artifact_id must be null for this candidate")
+    for name, artifact_ids in models.items():
+        if (
+            not isinstance(artifact_ids, list)
+            or not artifact_ids
+            or any(
+                not isinstance(artifact_id, str) or ("model", artifact_id) not in names
+                for artifact_id in artifact_ids
+            )
+        ):
+            raise ValueError(f"models.{name} needs pinned model artifact IDs")
+        if len(set(artifact_ids)) != len(artifact_ids):
+            raise ValueError(f"models.{name} has duplicate artifacts")
+    candidate = scoring["candidate"]
+    if candidate in {1, 2, 3}:
+        model_key = {1: "siglip2", 2: "laion", 3: "v25"}[candidate]
+        expected_ids = set(ids) | ({head_id} if head_id is not None else set())
+        if expected_ids != set(models[model_key]):
+            raise ValueError("candidate tower and head bindings must match its model artifact list")
+        if embedding["tower_kind"] != ("clip" if candidate == 2 else "siglip"):
+            raise ValueError("candidate and tower kind are incompatible")
+    return data

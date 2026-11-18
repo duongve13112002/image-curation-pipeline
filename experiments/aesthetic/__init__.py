@@ -1,0 +1,1 @@
+"""Isolated aesthetic experiment components."""

@@ -1,0 +1,5 @@
+{
+  "labels": "data/datasets/TAD66K/labels",
+  "seed": 42,
+  "tune_count": 1000
+}
