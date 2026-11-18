@@ -93,7 +93,7 @@ def route(
     if s.reference is not None:
         s6_write_json(store, s.reference.artifact, s6_reference_doc(s, coef=ref_coef))
     run_router(store, s, inputs, relations=None)
-    tables, _ = read_routing(store)
+    tables, _ = read_routing(store, [src.id for src in s.sources])
     return {r["cluster_id"]: r for t in tables for r in t.to_pylist()}
 
 

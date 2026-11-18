@@ -10,7 +10,14 @@ import pytest
 from hypothesis import HealthCheck, settings
 
 _TESTS = Path(__file__).resolve().parents[1]
-for sub in ("stages", "gpu_pass", "concepts", "flags", "decision"):
+for sub in (
+    "stages",
+    "gpu_pass",
+    "concepts",
+    "flags",
+    "decision",
+    "router",
+):  # router: T-POPCHECK2 population helpers
     sys.path.insert(0, str(_TESTS / sub))
 
 settings.register_profile(

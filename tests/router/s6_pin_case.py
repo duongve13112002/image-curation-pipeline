@@ -71,7 +71,7 @@ def pin_case(root: Any) -> dict[str, str]:
     try:
         s6_write_json(store, s.artifact, s6_calibrator_doc(s, kind=s.kind))
         summary = run_router(store, s, inputs, relations=None)
-        tables, _ = read_routing(store)
+        tables, _ = read_routing(store, [src.id for src in s.sources])
         rows = sorted((r for t in tables for r in t.to_pylist()), key=lambda r: r["cluster_id"])
         states = []
         for res in sorted(summary.shards, key=lambda r: r.shard):

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,7 +29,7 @@ from curation.storage.keys import shard_id_for
 from .artifact import canonical
 from .bands import GENERAL_ONLY, PARTIAL, UNCERTAIN, Evidence, assign_band, present_by_score, priority
 from .calibrator import Calibrator, ReferenceCalibrator, load_calibrator, load_reference_calibrator
-from .errors import RouterInputError
+from .errors import RouterInputError, RouterPopulationError
 from .inputs import RouterInputs, check_health, digest_parts, free_shard_id, route_shard_id
 from .settings import FOLDER, RouterSettings
 from .tables import (
@@ -336,24 +336,95 @@ def write_index(store: Storage, shash: str, jobs: list[tuple[str, str | None, st
         writer.write_parquet(INDEX_FILE, table)
 
 
-def read_routing(store: Storage) -> tuple[list[pa.Table], str]:
-    """The current `routing` tables (one per committed shard, in index order) and a digest of the attempts they come
-    from. A shard replaced after the index was written, or a missing index, raises `RouterInputError`."""
-    from curation.concepts.inputs import read_listed_table
+class RoutingReader:
+    """The current `routing` tables of the S6 index for THIS profile, read for one run of S7 or S8 (R-031).
 
-    index_state = store.read_state(INDEX_STAGE, INDEX_SHARD)
-    if index_state is None:
-        raise RouterInputError("the router has no committed index: run stage S6 first")
-    entries = read_listed_table(store, index_state, INDEX_FILE).to_pylist()
-    tables: list[pa.Table] = []
-    for e in entries:
-        state = store.read_state(STAGE, e["shard_id"])
-        if state is None or state.attempt_id != e["attempt_id"] or state.stage_hash != index_state.stage_hash:
-            raise RouterInputError(
-                f"routing shard {e['shard_id']} is not the attempt the index lists (rerun S6)"
+    The index is data-root wide: S6 run for other sources leaves one that is not the profile's. The first call reads the
+    index, refuses it unless its non-orphan sources are the profile's `source_ids` (`RouterPopulationError`, naming both
+    sets) and PINS that attempt. Every later call reads the committed index again and refuses one that is not the pinned
+    attempt (`RouterPopulationError` when it is for other sources, else `RouterInputError`), so the digest and the tables
+    of one run come from the one attempt that was checked. A profile source with no entry is accepted only when its decode
+    index is committed and lists no shard (an empty source has no cluster to lose, R-001; S3 and S6 take their shards from
+    that index); when that cannot be read the source is refused by name."""
+
+    def __init__(self, store: Storage, source_ids: Sequence[str]) -> None:
+        self.store, self.source_ids = store, tuple(source_ids)
+        self._pinned: str | None = None
+
+    def __call__(self) -> tuple[list[pa.Table], str]:
+        from curation.concepts.inputs import read_listed_table
+
+        store = self.store
+        index_state = store.read_state(INDEX_STAGE, INDEX_SHARD)
+        if index_state is None:
+            raise RouterInputError("the router has no committed index: run stage S6 first")
+        entries = read_listed_table(store, index_state, INDEX_FILE).to_pylist()
+        if index_state.attempt_id != self._pinned:
+            self._check_population(entries)
+            if self._pinned is not None:
+                raise RouterInputError(
+                    f"the router index changed during this run (attempt {self._pinned} was read first, "
+                    f"{index_state.attempt_id} is committed now); run the stage again"
+                )
+            self._pinned = index_state.attempt_id
+        tables: list[pa.Table] = []
+        for e in entries:
+            state = store.read_state(STAGE, e["shard_id"])
+            if (
+                state is None
+                or state.attempt_id != e["attempt_id"]
+                or state.stage_hash != index_state.stage_hash
+            ):
+                raise RouterInputError(
+                    f"routing shard {e['shard_id']} is not the attempt the index lists (rerun S6)"
+                )
+            tables.append(read_listed_table(store, state, ROUTING_FILE))
+        return tables, digest_parts(index_state.stage_hash, index_state.attempt_id)
+
+    def _check_population(self, entries: list[dict[str, Any]]) -> None:
+        found = {e["source_id"] for e in entries} - {ORPHAN_SOURCE}
+        wanted = set(self.source_ids)
+        foreign = sorted(found - wanted)
+        absent = {sid: self._not_empty(sid) for sid in sorted(wanted - found)}
+        unexplained = {sid: why for sid, why in absent.items() if why is not None}
+        if not foreign and not unexplained:
+            return
+        parts = [
+            f"profile sources: {', '.join(sorted(wanted)) or 'none'}",
+            f"sources in the index: {', '.join(sorted(found)) or 'none'}",
+        ]
+        if foreign:
+            parts.append(f"not in the profile: {', '.join(foreign)}")
+        for sid, why in unexplained.items():
+            parts.append(f"source {sid!r} has no routing shard and {why}")
+        raise RouterPopulationError(
+            "the router index was not built for this profile's sources ("
+            + "; ".join(parts)
+            + "); run `python -m curation route` for this profile, then this stage again"
+        )
+
+    def _not_empty(self, source_id: str) -> str | None:
+        """None when the source holds no image (its decode index is committed and lists no shard), else why it is not
+        shown to be empty."""
+        from curation.decode import IndexStale
+        from curation.decode.index import read_index
+
+        try:
+            shards = read_index(self.store, source_id)
+        except (LookupError, IndexStale) as exc:
+            return f"its decode index cannot be read ({exc}), so it is not shown to hold no image"
+        if shards:
+            return (
+                f"its decode index lists {len(shards)} shard(s), so the index lacks a source that has images"
             )
-        tables.append(read_listed_table(store, state, ROUTING_FILE))
-    return tables, digest_parts(index_state.stage_hash, index_state.attempt_id)
+        return None
+
+
+def read_routing(store: Storage, source_ids: Sequence[str]) -> tuple[list[pa.Table], str]:
+    """One checked read of the current `routing` tables (one per committed shard, in index order) and a digest of the
+    attempts they come from; see `RoutingReader` (a run that reads more than once uses one reader, which pins the
+    attempt). A shard replaced after the index was written, a missing index or an index for other sources raises."""
+    return RoutingReader(store, source_ids)()
 
 
 def free_row(settings: RouterSettings, ctxs: dict[str, SourceCtx], rep: dict[str, Any]) -> RoutingRow:
