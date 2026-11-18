@@ -8,12 +8,12 @@ from typing import Any
 import pytest
 
 from curation.ground_truth.config import (
-    GroundTruthConfigError,
     v_finite,
     v_fraction_closed,
     v_fraction_open,
     v_positive,
 )
+from curation.ground_truth.errors import GroundTruthConfigError
 
 VALIDATORS = [v_fraction_closed, v_fraction_open, v_positive, v_finite]
 
