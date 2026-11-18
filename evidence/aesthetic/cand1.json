@@ -1,0 +1,514 @@
+{
+  "candidate": "1",
+  "leak": "unknown",
+  "leak_source": "N195: head fitted on TAD66K train; SigLIP 2 pretraining data undisclosed, so overlap is unknown",
+  "image_count": 14079,
+  "scored_count": 14079,
+  "unscored_count": 0,
+  "wall_seconds_per_image": 0.0002919951701123446,
+  "peak_vram_bytes": 33633280,
+  "metrics": {
+    "pearson": 0.5038054890776451,
+    "spearman": 0.4736330090007153,
+    "pairwise_agreement": 0.6641674884099813,
+    "comparable_pairs": 98895440,
+    "low_flag_precision": 0.6104477611940299,
+    "low_flag_recall": 0.13878520529351884,
+    "flagged": 670,
+    "human_low": 2947
+  },
+  "group_metrics": {
+    "food": {
+      "pearson": 0.4599894190326541,
+      "spearman": 0.40644135487026456,
+      "pairwise_agreement": 0.6385046817814535,
+      "comparable_pairs": 42078,
+      "low_flag_precision": 0.5777777777777777,
+      "low_flag_recall": 0.40625,
+      "flagged": 45,
+      "human_low": 64
+    },
+    "river": {
+      "pearson": 0.4244578637414947,
+      "spearman": 0.40591133284128583,
+      "pairwise_agreement": 0.6383106531432664,
+      "comparable_pairs": 43283,
+      "low_flag_precision": 0.6666666666666666,
+      "low_flag_recall": 0.06666666666666667,
+      "flagged": 6,
+      "human_low": 60
+    },
+    "music": {
+      "pearson": 0.598679665310296,
+      "spearman": 0.584476431869538,
+      "pairwise_agreement": 0.7101626478616925,
+      "comparable_pairs": 35168,
+      "low_flag_precision": 0.631578947368421,
+      "low_flag_recall": 0.2033898305084746,
+      "flagged": 19,
+      "human_low": 59
+    },
+    "bird": {
+      "pearson": 0.44455852729554285,
+      "spearman": 0.42374291278128307,
+      "pairwise_agreement": 0.6462297716056468,
+      "comparable_pairs": 43565,
+      "low_flag_precision": 0.6,
+      "low_flag_recall": 0.041666666666666664,
+      "flagged": 5,
+      "human_low": 72
+    },
+    "cat": {
+      "pearson": 0.4988305748205579,
+      "spearman": 0.4833524129933692,
+      "pairwise_agreement": 0.6710138730520715,
+      "comparable_pairs": 42096,
+      "low_flag_precision": 0.7333333333333333,
+      "low_flag_recall": 0.15492957746478872,
+      "flagged": 15,
+      "human_low": 71
+    },
+    "house": {
+      "pearson": 0.5535199680959308,
+      "spearman": 0.5186999809433711,
+      "pairwise_agreement": 0.6811520502981832,
+      "comparable_pairs": 43262,
+      "low_flag_precision": 0.6666666666666666,
+      "low_flag_recall": 0.2,
+      "flagged": 15,
+      "human_low": 50
+    },
+    "car": {
+      "pearson": 0.5651958445077605,
+      "spearman": 0.5048070507650405,
+      "pairwise_agreement": 0.6787571953672238,
+      "comparable_pairs": 43257,
+      "low_flag_precision": 0.6428571428571429,
+      "low_flag_recall": 0.33962264150943394,
+      "flagged": 28,
+      "human_low": 53
+    },
+    "black": {
+      "pearson": 0.47630376591976054,
+      "spearman": 0.4519777580360691,
+      "pairwise_agreement": 0.6560584142729214,
+      "comparable_pairs": 43551,
+      "low_flag_precision": 0.6923076923076923,
+      "low_flag_recall": 0.140625,
+      "flagged": 13,
+      "human_low": 64
+    },
+    "scene": {
+      "pearson": 0.3636205966478982,
+      "spearman": 0.34955152739176,
+      "pairwise_agreement": 0.6196137738483015,
+      "comparable_pairs": 42980,
+      "low_flag_precision": 0.5,
+      "low_flag_recall": 0.02040816326530612,
+      "flagged": 2,
+      "human_low": 49
+    },
+    "light": {
+      "pearson": 0.6401141801133232,
+      "spearman": 0.6051526010975844,
+      "pairwise_agreement": 0.7138605741066198,
+      "comparable_pairs": 42675,
+      "low_flag_precision": 0.7,
+      "low_flag_recall": 0.3387096774193548,
+      "flagged": 30,
+      "human_low": 62
+    },
+    "water": {
+      "pearson": 0.4327271276656623,
+      "spearman": 0.4204671965225093,
+      "pairwise_agreement": 0.6447778092272856,
+      "comparable_pairs": 42396,
+      "low_flag_precision": 0.25,
+      "low_flag_recall": 0.015873015873015872,
+      "flagged": 4,
+      "human_low": 63
+    },
+    "nature": {
+      "pearson": 0.5573990162476833,
+      "spearman": 0.5255949962890639,
+      "pairwise_agreement": 0.685125265785338,
+      "comparable_pairs": 43268,
+      "low_flag_precision": 0.8571428571428571,
+      "low_flag_recall": 0.08823529411764706,
+      "flagged": 7,
+      "human_low": 68
+    },
+    "snow": {
+      "pearson": 0.553212488207057,
+      "spearman": 0.5168922209895849,
+      "pairwise_agreement": 0.6805548957195117,
+      "comparable_pairs": 42098,
+      "low_flag_precision": 0.6666666666666666,
+      "low_flag_recall": 0.17857142857142858,
+      "flagged": 15,
+      "human_low": 56
+    },
+    "bridge": {
+      "pearson": 0.5092392543330181,
+      "spearman": 0.46424427558361986,
+      "pairwise_agreement": 0.6618156945066868,
+      "comparable_pairs": 42397,
+      "low_flag_precision": 0.8333333333333334,
+      "low_flag_recall": 0.16129032258064516,
+      "flagged": 6,
+      "human_low": 31
+    },
+    "grey": {
+      "pearson": 0.4433858003605354,
+      "spearman": 0.4219753463067982,
+      "pairwise_agreement": 0.6441445604954247,
+      "comparable_pairs": 43276,
+      "low_flag_precision": 0.5555555555555556,
+      "low_flag_recall": 0.09259259259259259,
+      "flagged": 9,
+      "human_low": 54
+    },
+    "blue": {
+      "pearson": 0.5796820646029311,
+      "spearman": 0.5257066715991404,
+      "pairwise_agreement": 0.6854783531909874,
+      "comparable_pairs": 42385,
+      "low_flag_precision": 0.6875,
+      "low_flag_recall": 0.21153846153846154,
+      "flagged": 16,
+      "human_low": 52
+    },
+    "beach": {
+      "pearson": 0.625317697382162,
+      "spearman": 0.5973360842367318,
+      "pairwise_agreement": 0.7124383663596614,
+      "comparable_pairs": 42996,
+      "low_flag_precision": 1.0,
+      "low_flag_recall": 0.15555555555555556,
+      "flagged": 7,
+      "human_low": 45
+    },
+    "yellow": {
+      "pearson": 0.5106431361251109,
+      "spearman": 0.4880409973829138,
+      "pairwise_agreement": 0.6689548532202516,
+      "comparable_pairs": 42683,
+      "low_flag_precision": 0.6875,
+      "low_flag_recall": 0.1527777777777778,
+      "flagged": 16,
+      "human_low": 72
+    },
+    "old": {
+      "pearson": 0.46504755115646745,
+      "spearman": 0.42022738056960934,
+      "pairwise_agreement": 0.6446559682395427,
+      "comparable_pairs": 41813,
+      "low_flag_precision": 0.8333333333333334,
+      "low_flag_recall": 0.07352941176470588,
+      "flagged": 6,
+      "human_low": 68
+    },
+    "orange": {
+      "pearson": 0.43564354292882534,
+      "spearman": 0.39467687796486345,
+      "pairwise_agreement": 0.6356731767147844,
+      "comparable_pairs": 42396,
+      "low_flag_precision": 0.5333333333333333,
+      "low_flag_recall": 0.11594202898550725,
+      "flagged": 15,
+      "human_low": 69
+    },
+    "park": {
+      "pearson": 0.21892772252478823,
+      "spearman": 0.22504106479636882,
+      "pairwise_agreement": 0.5752285951787198,
+      "comparable_pairs": 42105,
+      "low_flag_precision": 0.0,
+      "low_flag_recall": 0.0,
+      "flagged": 8,
+      "human_low": 67
+    },
+    "white": {
+      "pearson": 0.548490660220924,
+      "spearman": 0.5099609643554183,
+      "pairwise_agreement": 0.6780343842226074,
+      "comparable_pairs": 42694,
+      "low_flag_precision": 0.875,
+      "low_flag_recall": 0.09859154929577464,
+      "flagged": 8,
+      "human_low": 71
+    },
+    "people": {
+      "pearson": 0.4844681533715084,
+      "spearman": 0.4799238035976606,
+      "pairwise_agreement": 0.6652013318073041,
+      "comparable_pairs": 38444,
+      "low_flag_precision": 0.4444444444444444,
+      "low_flag_recall": 0.05970149253731343,
+      "flagged": 9,
+      "human_low": 67
+    },
+    "winter": {
+      "pearson": 0.473527560824711,
+      "spearman": 0.44844582786269965,
+      "pairwise_agreement": 0.655754840242309,
+      "comparable_pairs": 42095,
+      "low_flag_precision": 0.4,
+      "low_flag_recall": 0.03278688524590164,
+      "flagged": 5,
+      "human_low": 61
+    },
+    "flower": {
+      "pearson": 0.3392612132706462,
+      "spearman": 0.32381051333857314,
+      "pairwise_agreement": 0.6092713337908945,
+      "comparable_pairs": 139872,
+      "low_flag_precision": 0.75,
+      "low_flag_recall": 0.02097902097902098,
+      "flagged": 4,
+      "human_low": 143
+    },
+    "sky": {
+      "pearson": 0.6206865364929842,
+      "spearman": 0.6056994202869386,
+      "pairwise_agreement": 0.7140109237710758,
+      "comparable_pairs": 42110,
+      "low_flag_precision": 1.0,
+      "low_flag_recall": 0.11320754716981132,
+      "flagged": 6,
+      "human_low": 53
+    },
+    "tree": {
+      "pearson": 0.5194845104297694,
+      "spearman": 0.5022839720264974,
+      "pairwise_agreement": 0.6740529548646779,
+      "comparable_pairs": 143103,
+      "low_flag_precision": 0.5625,
+      "low_flag_recall": 0.0782608695652174,
+      "flagged": 16,
+      "human_low": 115
+    },
+    "garden": {
+      "pearson": 0.37286749914513423,
+      "spearman": 0.3415023997093805,
+      "pairwise_agreement": 0.6155906905542134,
+      "comparable_pairs": 41807,
+      "low_flag_precision": 0.6,
+      "low_flag_recall": 0.225,
+      "flagged": 30,
+      "human_low": 80
+    },
+    "sea": {
+      "pearson": 0.5213385969763267,
+      "spearman": 0.4915997696505692,
+      "pairwise_agreement": 0.6714942799858474,
+      "comparable_pairs": 42395,
+      "low_flag_precision": 0.0,
+      "low_flag_recall": 0.0,
+      "flagged": 1,
+      "human_low": 58
+    },
+    "holiday": {
+      "pearson": 0.5326340192540614,
+      "spearman": 0.47823991978121233,
+      "pairwise_agreement": 0.6673189823874756,
+      "comparable_pairs": 40369,
+      "low_flag_precision": 0.625,
+      "low_flag_recall": 0.25862068965517243,
+      "flagged": 24,
+      "human_low": 58
+    },
+    "night": {
+      "pearson": 0.43029800447826194,
+      "spearman": 0.3907208423594159,
+      "pairwise_agreement": 0.6349602185013656,
+      "comparable_pairs": 42105,
+      "low_flag_precision": 0.6666666666666666,
+      "low_flag_recall": 0.046511627906976744,
+      "flagged": 3,
+      "human_low": 43
+    },
+    "summer": {
+      "pearson": 0.39082152233030215,
+      "spearman": 0.3449126973643088,
+      "pairwise_agreement": 0.6190789473684211,
+      "comparable_pairs": 36480,
+      "low_flag_precision": 0.5555555555555556,
+      "low_flag_recall": 0.07692307692307693,
+      "flagged": 9,
+      "human_low": 65
+    },
+    "clouds": {
+      "pearson": 0.6729824529748132,
+      "spearman": 0.6599550948001232,
+      "pairwise_agreement": 0.7379621110246066,
+      "comparable_pairs": 42387,
+      "low_flag_precision": 0.6153846153846154,
+      "low_flag_recall": 0.16,
+      "flagged": 13,
+      "human_low": 50
+    },
+    "sunset": {
+      "pearson": 0.5381701259707571,
+      "spearman": 0.5115723175348763,
+      "pairwise_agreement": 0.6771849846855189,
+      "comparable_pairs": 42117,
+      "low_flag_precision": 1.0,
+      "low_flag_recall": 0.0196078431372549,
+      "flagged": 1,
+      "human_low": 51
+    },
+    "dog": {
+      "pearson": 0.500187238946328,
+      "spearman": 0.47115364185709946,
+      "pairwise_agreement": 0.6630379157943708,
+      "comparable_pairs": 42990,
+      "low_flag_precision": 0.75,
+      "low_flag_recall": 0.1935483870967742,
+      "flagged": 16,
+      "human_low": 62
+    },
+    "citysky": {
+      "pearson": 0.371907161508182,
+      "spearman": 0.2726122261786721,
+      "pairwise_agreement": 0.5926200212512477,
+      "comparable_pairs": 31057,
+      "low_flag_precision": 0.5,
+      "low_flag_recall": 0.07272727272727272,
+      "flagged": 8,
+      "human_low": 55
+    },
+    "lake": {
+      "pearson": 0.4763843477922995,
+      "spearman": 0.466970931200896,
+      "pairwise_agreement": 0.6615907227363242,
+      "comparable_pairs": 42685,
+      "low_flag_precision": 0.5,
+      "low_flag_recall": 0.04,
+      "flagged": 4,
+      "human_low": 50
+    },
+    "street": {
+      "pearson": 0.4359526779546671,
+      "spearman": 0.42862091945021036,
+      "pairwise_agreement": 0.6481276103730621,
+      "comparable_pairs": 42379,
+      "low_flag_precision": 0.8,
+      "low_flag_recall": 0.0625,
+      "flagged": 5,
+      "human_low": 64
+    },
+    "city": {
+      "pearson": 0.569992333551564,
+      "spearman": 0.5290652271164527,
+      "pairwise_agreement": 0.686746707617851,
+      "comparable_pairs": 42978,
+      "low_flag_precision": 1.0,
+      "low_flag_recall": 0.09090909090909091,
+      "flagged": 3,
+      "human_low": 33
+    },
+    "moon": {
+      "pearson": 0.5397225857576762,
+      "spearman": 0.5286827028240716,
+      "pairwise_agreement": 0.6856265934011534,
+      "comparable_pairs": 40401,
+      "low_flag_precision": 0.675,
+      "low_flag_recall": 0.27,
+      "flagged": 40,
+      "human_low": 100
+    },
+    "portrait": {
+      "pearson": 0.6578723934563243,
+      "spearman": 0.6594244231724482,
+      "pairwise_agreement": 0.734180918690321,
+      "comparable_pairs": 37597,
+      "low_flag_precision": 0.3,
+      "low_flag_recall": 0.07692307692307693,
+      "flagged": 10,
+      "human_low": 39
+    },
+    "pink": {
+      "pearson": 0.4595717969733672,
+      "spearman": 0.43331940459804846,
+      "pairwise_agreement": 0.6496149614961496,
+      "comparable_pairs": 41814,
+      "low_flag_precision": 0.5263157894736842,
+      "low_flag_recall": 0.17543859649122806,
+      "flagged": 19,
+      "human_low": 57
+    },
+    "macro": {
+      "pearson": 0.39995191382931994,
+      "spearman": 0.3828467283337203,
+      "pairwise_agreement": 0.6309619285747983,
+      "comparable_pairs": 42394,
+      "low_flag_precision": 0.5454545454545454,
+      "low_flag_recall": 0.08955223880597014,
+      "flagged": 11,
+      "human_low": 67
+    },
+    "sun": {
+      "pearson": 0.6676853999648389,
+      "spearman": 0.6598195693013623,
+      "pairwise_agreement": 0.7371860944527736,
+      "comparable_pairs": 42688,
+      "low_flag_precision": 0.7692307692307693,
+      "low_flag_recall": 0.25316455696202533,
+      "flagged": 26,
+      "human_low": 79
+    },
+    "art": {
+      "pearson": 0.44964768823773354,
+      "spearman": 0.39506170391325207,
+      "pairwise_agreement": 0.6360920371039633,
+      "comparable_pairs": 41505,
+      "low_flag_precision": 0.45098039215686275,
+      "low_flag_recall": 0.32857142857142857,
+      "flagged": 51,
+      "human_low": 70
+    },
+    "green": {
+      "pearson": 0.4782362073024788,
+      "spearman": 0.46736551241917584,
+      "pairwise_agreement": 0.6593442622950819,
+      "comparable_pairs": 42700,
+      "low_flag_precision": 0.4117647058823529,
+      "low_flag_recall": 0.12962962962962962,
+      "flagged": 17,
+      "human_low": 54
+    },
+    "family": {
+      "pearson": 0.6105890978926043,
+      "spearman": 0.5914098751755102,
+      "pairwise_agreement": 0.7124802935931563,
+      "comparable_pairs": 38693,
+      "low_flag_precision": 0.5454545454545454,
+      "low_flag_recall": 0.4528301886792453,
+      "flagged": 44,
+      "human_low": 53
+    }
+  },
+  "group_audit_method": "per supplied attribute or theme; descriptive, not a demographic inference",
+  "score_table_sha256": "b317b6a6b3b5b1d9d753d710b731ffff9e23130b5764e4b4d3452656738aa1e7",
+  "score_input_sha256": "8eb6aed28e08a3a0ba427f360aa92593408ee8263982ffd50f99dd8f5c8410c4",
+  "parse_failures": 0,
+  "reported_unscored_images": 0,
+  "warnings": [],
+  "artifact_hash_scope": "declared manifest pins; artifact files not verified by evaluation",
+  "profile_sha256": "6d5d7943bc955b17bf65d7335fd9de96db9f98018b2c5b1a2e731f60ec3914e9",
+  "artifact_sha256": {
+    "dataset:tad66k-images": "fb1b3eb3304f80aec5a18313b05611c3cd6a0adb83ea4a6eceecb91646894895",
+    "model:siglip2-config": "73477b47ae9a395f008f993ebd8fb5c16ce0b5e8419ffdf2f5b2183b260f9cff",
+    "model:siglip2-preprocessor": "fb2817d3523ca3b666c859f15320c7138416bc38ffc515e2963f78c868c51c90",
+    "model:siglip2-model": "9f4f4a49f908ef0c979bce8ff5a5c0e88882dc6c5dc4304387cbbd152558e2c2",
+    "model:siglip1-config": "adc04928d8fd19a61822584fe0cf2e813e5ebac17f3e49fb1ea096860ae6457b",
+    "model:siglip1-preprocessor": "f59da2f87c3cd079bd4f8f3037e81b277c60c498e279a8020331f67a5a3157e8",
+    "model:siglip1-model": "ea2abad2b7f8a9c1aa5e49a244d5d57ffa71c56f720c94bc5d240ef4d6e1d94a",
+    "model:clip-config": "8a09b467700c58138c29d53c605b34ebc69beaadd13274a8a2af8ad2c2f4032a",
+    "model:clip-preprocessor": "910e70b3956ac9879ebc90b22fb3bc8a75b6a0677814500101a4c072bd7857bd",
+    "model:clip-model": "a2bf730a0c7debf160f7a6b50b3aaf3703e7e88ac73de7a314903141db026dcb",
+    "model:laion-head": "21dd590f3ccdc646f0d53120778b296013b096a035a2718c9cb0d511bff0f1e0",
+    "model:v25-head": "a6caf256b3dc434273c98dcb12f6bf17c5d4fc647d8df11f038386923dd06220"
+  }
+}
