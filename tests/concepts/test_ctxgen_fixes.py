@@ -226,9 +226,156 @@ def test_a_filesystem_without_hard_links_is_reported_as_refused(
     monkeypatch.setattr(ctxmod.os, "link", no_link)
     rep = ctxmod.export_concept_context(rig.p.store, s, s.create_context)
     assert sorted(rep.refused) == ["main/x/info.txt", "main/zz/info.txt"] and rep.written == []
-    assert (
-        "no hard link" in rep.reasons["main/x/info.txt"] and "test double" in rep.reasons["main/x/info.txt"]
-    )
+    reason = rep.reasons["main/x/info.txt"]
+    assert "hard link refused" in reason and "EPERM" in reason and "test double" in reason
     assert _temps(rig) == [] and not (rig.p.root / "in/x/info.txt").exists()
     out = from_context_export(rep)
-    assert out.sub_not_run == 2 and any("no hard link" in ln for ln in out.lines)
+    assert out.sub_not_run == 2 and any("EPERM" in ln for ln in out.lines)
+
+
+# ---- fix round 2 (re-review RR1-RR3) ----------------------------------------------------------------------------------
+def _oversized_rig(
+    root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Rig, Any, Any, int]:
+    """A rig whose second run asks x (over the byte cap, refused client-side, free) and zz (fits, paid)."""
+    d = make_double(writer())
+    rig = Rig(build_project(root, files()), d, tmp_path_factory.mktemp("v"))
+    rig.run()
+    sizes = _sizes(d.received)
+    tpl = rig.p.root / "prompts" / "concept_context_v0.md"
+    tpl.write_bytes(tpl.read_bytes() + b"\n")  # a new stage hash: both folders are asked again
+
+    def cap(data: dict[str, Any]) -> None:
+        data["vlm"]["backends"]["main"]["max_request_image_bytes"] = sizes["zz"]
+
+    return rig, d, cap, d.count
+
+
+def test_max_calls_counts_only_requests_that_reached_the_provider_across_blocks(
+    root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """RR2: x is refused by the byte cap (no request), zz is paid: one call of `max_calls` 1 covers the stage."""
+    rig, d, cap, before = _oversized_rig(root, make_double, tmp_path_factory)
+    rep = rig.run(tweak=cap, max_calls=1, block_folders=1)
+    src = rep.sources["main"]
+    assert not rep.stopped and src.blocks_ran == 2 and src.n_generated == 1 and src.n_failed == 1
+    assert [folder_of(r) for r in d.received[before:]] == ["zz"]
+
+
+def test_the_room_check_reserves_no_slot_for_a_refusal_the_client_makes_for_free(
+    root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """RR2: one block holding x (refused, free) and zz (paid) needs room for one request, not two."""
+    rig, d, cap, before = _oversized_rig(root, make_double, tmp_path_factory)
+    rep = rig.run(tweak=cap, max_calls=1)
+    src = rep.sources["main"]
+    assert not rep.stopped and src.blocks_ran == 1 and (src.n_generated, src.n_failed) == (1, 1)
+    assert [folder_of(r) for r in d.received[before:]] == ["zz"]
+
+
+def test_a_block_with_more_requests_than_room_sends_the_room_and_keeps_the_rest_for_the_next_run(
+    rig: Rig,
+) -> None:
+    """The wave never sends more than `max_calls` leaves: one folder is paid and committed, the other waits."""
+    rep = rig.run(max_calls=1)
+    src = rep.sources["main"]
+    assert rig.double.count == 1 and "max_calls 1" in str(src.stopped)
+    assert (src.blocks_ran, src.n_generated, src.n_waiting) == (1, 1, 1)
+    rig.run(max_calls=1)
+    assert rig.double.count == 2 and len({folder_of(r) for r in rig.double.received}) == 2
+
+
+# ---- RR1: the export step removes the mirror file of a folder that is superseded now ---------------------------------
+def _supersede_x(rig: Rig) -> Any:
+    csv = rig.p.root / "in" / "mapping.csv"
+    csv.write_bytes(csv.read_bytes() + b"x,Ex,User description\n")
+    return csv
+
+
+def test_a_superseded_folders_mirror_file_from_an_earlier_export_is_removed_never_an_input(rig: Rig) -> None:
+    rig.run()
+    s, _ = rig.parts(output="export")
+    rep1 = ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    data = rig.p.store.local_root()
+    assert data is not None and "main/x/info.txt" in rep1.written
+    stale, kept = data / "context-export/main/x/info.txt", data / "context-export/main/zz/info.txt"
+    assert stale.is_file()
+    csv = _supersede_x(rig)
+    csv_before, tree_before = csv.read_bytes(), sorted(p.name for p in (rig.p.root / "in").rglob("*"))
+    rep2 = ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    assert rep2.superseded == ["main/x/info.txt"] and rep2.removed == ["main/x/info.txt"]
+    assert not stale.exists() and kept.is_file()  # only the superseded folder's file goes
+    assert (
+        csv.read_bytes() == csv_before
+        and sorted(p.name for p in (rig.p.root / "in").rglob("*")) == tree_before
+    )
+    index = json.loads((data / "context-export/context_export.json").read_text("utf-8"))
+    assert {f["folder"] for f in index["files"]} == {"zz"}
+    assert any("removed" in ln and "main/x/info.txt" in ln for ln in from_context_export(rep2).lines)
+    rep3 = ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    assert rep3.removed == [] and rep3.superseded == ["main/x/info.txt"]  # nothing left to remove: idempotent
+
+
+def test_a_superseded_mirror_file_that_is_a_link_is_refused_and_its_target_kept(
+    rig: Rig, tmp_path: Path
+) -> None:
+    rig.run()
+    s, _ = rig.parts(output="export")
+    ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    data = rig.p.store.local_root()
+    assert data is not None
+    folder = data / "context-export/main/x"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "info.txt").write_bytes(b"not ours")
+    (folder / "info.txt").unlink()
+    folder.rmdir()
+    if os.name == "nt":  # a junction needs no privilege (a symbolic link does)
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(folder))
+    else:
+        folder.symlink_to(outside, target_is_directory=True)
+    _supersede_x(rig)
+    rep = ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    assert rep.removed == [] and rep.refused == ["main/x/info.txt"]
+    assert (outside / "info.txt").read_bytes() == b"not ours"  # the file behind the link is never touched
+
+
+# ---- RR3: the real reason of a refused write --------------------------------------------------------------------------
+def test_a_link_error_other_than_no_hard_links_is_reported_with_its_real_reason(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.run()
+    s, _ = rig.parts(output="in_place")
+
+    def denied(src: Any, dst: Any) -> None:
+        raise PermissionError(13, "Permission denied (test double)")
+
+    monkeypatch.setattr(ctxmod.os, "link", denied)
+    rep = ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    reason = rep.reasons["main/x/info.txt"]
+    assert "EACCES" in reason and "Permission denied" in reason and "PermissionError" in reason
+    assert "no hard link here" not in reason
+    assert _temps(rig) == [] and not (rig.p.root / "in/x/info.txt").exists()
+
+
+def test_a_temporary_file_that_cannot_be_created_is_refused_with_its_reason_and_leaves_no_file(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.run()
+    s, _ = rig.parts(output="in_place")
+    real_open = open
+
+    def read_only(path: Any, mode: str = "r", *a: Any, **k: Any) -> Any:
+        if str(path).endswith(".ctxgen.tmp"):
+            raise PermissionError(13, "Permission denied (test double)")
+        return real_open(path, mode, *a, **k)
+
+    monkeypatch.setattr(ctxmod, "open", read_only, raising=False)
+    rep = ctxmod.export_concept_context(rig.p.store, s, s.create_context)  # no raw exception
+    assert sorted(rep.refused) == ["main/x/info.txt", "main/zz/info.txt"] and rep.written == []
+    reason = rep.reasons["main/x/info.txt"]
+    assert "EACCES" in reason and "cannot be created" in reason
+    assert _temps(rig) == [] and not (rig.p.root / "in/x/info.txt").exists()
+    assert from_context_export(rep).sub_not_run == 2

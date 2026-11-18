@@ -26,6 +26,7 @@ dataset folder), never overwriting a file and never through a link or junction."
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -670,10 +671,14 @@ def _block_rows(
     stopped: str | None = None
     while ask:
         room = budget.room()
-        if room < len(ask):
+        if room == 0:
             stopped = f"input.folder_mode.create_context.max_calls {budget.cap} reached"
             break
+        # at most `room` requests per wave: a client-side refusal reaches no provider and costs no call, so it leaves
+        # its slot to the next wave (fix round 2, RR2); a block that fits sends in one wave, as before
         order = sorted(ask)
+        waiting = {i: ask[i] for i in order[room:]}
+        order = order[:room]
         got = client.run([ask[i] for i in order])
         sent = sum(1 for o in got if o.attempts_sent >= 1)
         budget.sent += sent  # `max_calls` counts requests that reached the provider, not transport attempts
@@ -698,7 +703,7 @@ def _block_rows(
             }
             if status != STATUS_OK and status not in CLIENT_SIDE and reasks[i] < ctx.failed_reasks:
                 again[i] = ask[i]
-        ask = {} if stopped else again
+        ask = {} if stopped else {**waiting, **again}
     if stopped is not None and not paid:
         raise _Stop(stopped)
     out = [rows[i] for i in range(len(block))]
@@ -820,6 +825,9 @@ class ExportReport:
         default_factory=list
     )  # in place: a link or junction on the path, or no hard links
     reasons: dict[str, str] = field(default_factory=dict)  # refused target -> why
+    removed: list[str] = field(
+        default_factory=list
+    )  # export: a mirror file an earlier run wrote, now superseded
 
 
 def export_concept_context(
@@ -845,6 +853,8 @@ def export_concept_context(
             where = f"{source.id}/{folder}/{name}"
             if folder not in read_as_generated:
                 rep.superseded.append(where)  # never written nor indexed
+                if mode == "export":
+                    _remove_stale_mirror(store, f"{ctx.export_dir}/{source.id}/{folder}/{name}", rep, where)
                 continue
             if mode == "export":
                 key = f"{ctx.export_dir}/{source.id}/{folder}/{name}"
@@ -881,6 +891,27 @@ def export_concept_context(
             writer.abort()
             raise
     return rep
+
+
+def _remove_stale_mirror(store: Storage, key: str, rep: ExportReport, where: str) -> None:
+    """Remove the mirror file an earlier export wrote for a folder that is superseded now, so a user who copies the tree
+    in never brings the superseded text back (fix round 2, RR1). The mirror tree is pipeline-owned under the data root
+    (never an input root). On a filesystem root the resolved path must be exactly the expected one: a link or junction
+    on the way, or a link as the file, is refused and reported, never followed."""
+    local = store.local_root()
+    if local is not None:
+        path = local.joinpath(*key.split("/"))
+        if not os.path.lexists(path):
+            return
+        expected = Path(os.path.realpath(local)).joinpath(*key.split("/"))
+        if os.path.normcase(os.path.realpath(path)) != os.path.normcase(str(expected)) or path.is_symlink():
+            rep.refused.append(where)
+            rep.reasons[where] = "a link or junction on the path of the superseded mirror file; not removed"
+            return
+    elif store.stat(key) is None:
+        return
+    store.delete(key)
+    rep.removed.append(where)
 
 
 def _local_root(store: Storage, location: str, what: str) -> Path:
@@ -925,24 +956,31 @@ def _write_in_place(
     final = target_dir / fm.text_names[0]
     # pid and a random token: a stale temporary file of an earlier run never collides (fix round 1, F4)
     temp = target_dir / f".{fm.text_names[0]}.{os.getpid()}.{uuid.uuid4().hex}.ctxgen.tmp"
-    created = False
     try:
-        with open(temp, "xb") as fh:
-            created = True  # from here the file is ours to remove, whatever happens
+        fh = open(temp, "xb")
+    except OSError as exc:  # a read-only folder or share: nothing was created
+        _refuse(rep, where, "the temporary file cannot be created", exc)
+        return
+    try:  # from here the file is ours to remove, whatever happens
+        with fh:
             fh.write(raw)
         try:
             os.link(temp, final)
         except FileExistsError:
             rep.skipped.append(where)
             return
-        except OSError as exc:
-            # no hard links on this filesystem (exFAT, FAT, some SMB shares): nothing written
-            rep.refused.append(where)
-            rep.reasons[where] = (
-                f"no hard link here, so no write that cannot overwrite ({type(exc).__name__}: {exc})"
-            )
+        except (
+            OSError
+        ) as exc:  # no hard links here (exFAT, FAT, some SMB shares), or no right to link: nothing written
+            _refuse(rep, where, "hard link refused, so no write that cannot overwrite", exc)
             return
         rep.written.append(where)
     finally:
-        if created:
-            temp.unlink(missing_ok=True)
+        temp.unlink(missing_ok=True)
+
+
+def _refuse(rep: ExportReport, where: str, what: str, exc: OSError) -> None:
+    """Report a refused target with the real reason: the errno name and the system's message (fix round 2, RR3)."""
+    code = errno.errorcode.get(exc.errno, "no errno") if exc.errno is not None else "no errno"
+    rep.refused.append(where)
+    rep.reasons[where] = f"{what}: {code}, {exc.strerror or exc} ({type(exc).__name__})"

@@ -339,7 +339,47 @@ No hash, salt or code version moved (S8 stays `decisions.policy.v8`, unmerged), 
 | m9 | precedence rule inverted | `test_ctxgen_folder_name_must_be_last_in_precedence_while_enabled` |
 | m10 | S7 too-large stored as `CLIENT_ERROR` | `test_s7s_every_error_class_has_one_recorded_verdict` |
 
+### Fix round 2 (delta re-review of `f600a28`, findings RR1-RR3, all P3; approved scope, decision 330)
+
+**Plan (Step 0, 3 lines).** (1) RR1 remove a superseded folder's mirror file in `export` mode (contained, link-refusing), RR2 waves of at most the remaining room, RR3 real errno reasons and `open` failure as `refused`. (2) Regression tests in `test_ctxgen_fixes.py`, notes, 3+ mutants. (3) Test sets one at a time, lint, mypy, Handoff.
+
+**RCA (S31).**
+- RR1: the F1 fix made the export step decide by "what S3 reads as `generated`" for what it writes and indexes, but only for new writes; nothing reconciled files an earlier run had already written. Other writers with the same gap: the in-place writer (never removes, by design: it wrote into an input root, the user owns the file; a superseded folder is never written, so no new file appears); **the same gap remains for a mirror file whose stored text is no longer `ok` or no longer current (stage hash change)**: the index drops it, the file stays. Not fixed (the brief names superseded folders only; it needs a mirror-tree sweep): `Noticed, not done`.
+- RR2: `max_calls` was reserved per planned request, not per request that reaches the provider; the F6 counting change fixed `budget.sent` but the room check still used `len(ask)` and no test fixed either. Fix without a second image preparation: send at most `room` requests per wave, so a free refusal leaves its slot to the next wave. Other counters: the `rep.calls_sent` report counter counts attempts by design (documented); the S7 ledger draws only after the client-side checks (read in round 1); no other counter in this task's changes.
+- RR3: one handler per exception class was written for the case the test double covered (`os.link` without hard links), not for the set of `OSError` the two calls can raise. Same gap elsewhere: the export-mode `open_writer` path uses the storage layer's own errors (raised, under the data root, not a user-share case); the `mkdir` of the info tree in `_write_in_place` (a read-only info root) still raises raw: `Noticed, not done`.
+
+**Checks (fix round 2; `.tmp/cf2/run.sh`: `test_slot.py`, `-n 2`, `-rs`, basetemp `.tmp/cf2/bt`; import origin: worktree `src`).**
+
+| Command (test paths) | Result |
+| --- | --- |
+| `tests/concepts tests/cli` (import `context.py` / `outcome.py`) | 637 passed |
+| `tests/fit tests/router tests/stages tests/vlm tests/decision tests/export` | 3203 passed, 2 skipped (`test_pass.py:666` Windows file-name characters; `test_vlm_secret.py:79` no symlink privilege): both `not_run` |
+| final bytes (after `ruff format` and the notes edit): the four ctxgen files | 43 passed, 0 skipped |
+| `ruff check` / `ruff format --check` (3 changed py files) | `All checks passed!` / `3 files already formatted` |
+| `mypy` / `mypy --platform linux` | `Success: no issues found in 583 source files` (both) |
+
+No profile key, comment, hash input or digest moved: `test_config_key_effect.py`, the configs sweep and the digest pins were not rerun (`not_run`, not needed). The link test uses a junction on Windows (no privilege), a symlink elsewhere; the POSIX branch is `not_run` here.
+
+**Mutants** (`.tmp/cf2/mut.py`, scratch copy of `src`, `-o pythonpath=<scratch src>`): 4/4 killed.
+
+| # | Mutation | Killed by |
+| --- | --- | --- |
+| M1 | no removal of the superseded mirror file (`if False`) | `test_a_superseded_folders_mirror_file_from_an_earlier_export_is_removed_never_an_input`, `test_a_superseded_mirror_file_that_is_a_link_is_refused_and_its_target_kept` |
+| M2 | `budget.sent += len(order)` (RR2 counting reverted) | `test_max_calls_counts_only_requests_that_reached_the_provider_across_blocks` (+ the room test) |
+| M3 | `open` failure not caught | `test_a_temporary_file_that_cannot_be_created_is_refused_with_its_reason_and_leaves_no_file` |
+| M4 | no wave limit (`order = order`) | `test_the_room_check_reserves_no_slot_for_a_refusal_the_client_makes_for_free`, `test_a_block_with_more_requests_than_room_sends_the_room_and_keeps_the_rest_for_the_next_run` |
+
+**Configuration audit (fix round 2, rows touched).** `create_context.max_calls`: validated and example rows unchanged; override test now also `test_max_calls_counts_only_requests_that_reached_the_provider_across_blocks` (cap 1 covers one paid request next to a free refusal); refusal tests unchanged (`ask_user`, -1); class `configurable`. `create_context.export_dir` (removal path): same key, override test `test_a_superseded_folders_mirror_file...` (default dir; the existing export test covers an override). New `ExportReport.removed` and the `refused` reasons: protocol-bound. No retained literal is a `defect`.
+
 ## Handoff
+
+**Fix round 2 (re-review findings RR1-RR3, all P3). Uncommitted.** RR1: `_remove_stale_mirror` (export mode, contained, link-refusing, listed `removed`); RR2: waves of at most the room left (new tests kill the `len(order)` mutant); RR3: `_refuse` with errno name and message, `open` failure is `refused`. Tests in `tests/concepts/test_ctxgen_fixes.py`; notes 4 and 5 updated; counts and mutants in `Fix round 2` above.
+
+- **Current status:** all three fixed with regression tests; 0 failures; lint, format, mypy clean; 4/4 mutants killed.
+- **What was already done:** see `Fix round 2` RCA, checks and mutants.
+- **What the next agent must do:** commit with the round 1 changes; run the PM group suite and one CI run; STATUS notes of round 1 still stand.
+- **What must not be repeated:** do not delete files in an input root; do not remove a mirror file without the contained-path and link check; do not reserve `max_calls` room for a request the client refuses for free.
+- **Noticed, not done:** a mirror file whose stored text is no longer `ok` or current stays in the tree (index drops it); `_write_in_place` `mkdir` of a read-only info root raises raw; `from_context_export` detail line does not count `superseded`/`removed`.
 
 **Fix round 1 (fresh worker; findings of review snapshot `63fb767`). Uncommitted.**
 

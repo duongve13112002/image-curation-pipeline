@@ -205,6 +205,10 @@ def from_context_export(report: Any) -> Outcome:
         f"superseded (a text file or mapping-CSV row gives this concept now; not written): {w}"
         for w in getattr(report, "superseded", ())
     ]
+    lines += [
+        f"removed (a superseded mirror file of an earlier export): {w}"
+        for w in getattr(report, "removed", ())
+    ]
     reasons = getattr(report, "reasons", {})
     lines += [f"refused ({reasons.get(w, 'a link or junction on the path')}): {w}" for w in report.refused]
     detail = (
