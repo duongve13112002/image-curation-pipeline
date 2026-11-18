@@ -18,6 +18,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
+LAUNCH_WAIT_S = (
+    2.0  # test-only: how long `close` waits for a launched serving thread to start before it gives up on it
+)
+
 
 @dataclass(frozen=True)
 class Seen:
@@ -66,11 +70,32 @@ class FakeHub:
         self._lock = threading.Lock()
         self._active = 0
         self.max_active = 0
-        self._servers = [self._make("hub"), self._make("cdn")]
-        self.hub_port = self._servers[0].server_address[1]
-        self.cdn_port = self._servers[1].server_address[1]
-        for server in self._servers:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+        self._servers: list[ThreadingHTTPServer] = []
+        # one event per launched serving thread, set by the thread as its first action: `close` tells a thread that
+        # runs (it must be shut down) from one that never ran (`shutdown()` would wait for ever)
+        self._serving: list[threading.Event] = []
+        try:  # a failure while binding or launching (T-P3BATCH3 item 4) must leave no socket and no thread behind
+            for name in ("hub", "cdn"):
+                self._servers.append(self._make(name))
+            self.hub_port = self._servers[0].server_address[1]
+            self.cdn_port = self._servers[1].server_address[1]
+            for server in self._servers:
+                self._launch(server)
+        except BaseException:
+            self.close()
+            raise
+
+    def _launch(self, server: ThreadingHTTPServer) -> None:
+        serving = threading.Event()
+        self._serving.append(
+            serving
+        )  # recorded before `start`: an interruption inside it is still seen by `close`
+
+        def serve() -> None:
+            serving.set()
+            server.serve_forever()
+
+        threading.Thread(target=serve, daemon=True).start()
 
     @property
     def endpoint(self) -> str:
@@ -85,8 +110,10 @@ class FakeHub:
             return [s for s in self.seen if s.server == server]
 
     def close(self) -> None:
-        for server in self._servers:
-            server.shutdown()
+        for i, server in enumerate(self._servers):
+            # a server whose thread never ran (launch failed) is only closed; `shutdown()` would wait for ever
+            if i < len(self._serving) and self._serving[i].wait(LAUNCH_WAIT_S):
+                server.shutdown()
             server.server_close()
 
     def __enter__(self) -> FakeHub:

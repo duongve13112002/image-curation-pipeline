@@ -12,8 +12,8 @@ Flow (R-007, R-006, R-031):
 4. Gold check (pure function of the committed answers): among the images whose two `concept` answers agree, the share
    that says `yes` meets `decision.recall_target` by the `fit.confirm` rule (a gold image the teacher cannot see is a
    correct image it would lose, R-001), with at least `ground_truth.min_items_per_class` such images; and the share of
-   valid pairs whose `concept` answers differ is at most `fit.false_flag_budget.silver` (every difference costs
-   agent review, which is what that budget bounds; decision 313). Either failing raises `TeacherRejected`: the check is written, no
+   valid pairs whose `concept` answers differ is at most `fit.false_flag_budget.silver` (a concept disagreement only
+   counts against the teacher's acceptance, it makes no review item; decision 313). Either failing raises `TeacherRejected`: the check is written, no
    silver label is.
 5. A fit never scores a scorer on silver labels of its own family (`silver_for_scorer`).
 
@@ -97,7 +97,11 @@ def _get(block: Any, path: str, key: str) -> Any:
 
 
 def _is_number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
+    # an int is always finite; `math.isfinite` converts to float and raises OverflowError on one beyond float range, so
+    # an extreme integer reaches the keyed range check of its caller instead
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
 @dataclass(frozen=True)
@@ -496,8 +500,8 @@ def gold_check(pairs: Sequence[Pair], settings: SilverSettings) -> CheckResult:
         f"(target {settings.recall_target} from decision.recall_target, rule {settings.confirm}: losing a correct "
         "gold image is the worse error, R-001)",
         f"order disagreement on gold: {disagree} of {len(valid)} valid pairs differ on the concept "
-        f"(at most {settings.false_flag_budget} from fit.false_flag_budget.silver: each difference costs "
-        "agent review, which that budget bounds)",
+        f"(at most {settings.false_flag_budget} from fit.false_flag_budget.silver: a concept "
+        "disagreement only counts against the teacher's acceptance, it makes no review item)",
         f"rows needed: at least {settings.min_items_per_class} agreed images (ground_truth.min_items_per_class), "
         f"have {len(agreed)}",
     ]
