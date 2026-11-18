@@ -241,3 +241,49 @@ No runtime setting affected. `WAKE_TIMEOUT_S`, `POLL_S`, `STOP_WAIT_S` and the 0
 ### Noticed, not done
 
 - `tests/concepts/conftest.py:80` (listed in rounds 1 and 2). The F4 regression keeps a 0.05 s timing budget with a running peer, so it stays sensitive to a heavily loaded machine; the F6 test is the deterministic one.
+
+## Acceptance fix
+
+### Step 0
+
+- RCA known and approved: mypy `arg-type` at `doubles.py:167` (`server_address[:2]` is `tuple[str | bytes | bytearray, int]`); F8 (`stop_all` interleaves signalling with blocking wake connects that are not bounded by the shared deadline).
+- Plan: one typed `_address()` used by `url` and the wake; split `begin_stop` into `signal_stop()` (event only, says whether a wake is due) and `wake(deadline)` (connect timeout `min(WAKE_TIMEOUT_S, remaining)`, skipped when none remains); `stop_all` signals all, then wakes; `stop()` uses its own deadline. F9 recorded only.
+- Finish line: mypy clean on both platforms; one F8 test failing before and passing after; 2-3 mutants; ruff clean; suites on the final bytes.
+
+### Steps
+
+1. `tests/vlm/doubles.py`: `_address()` returns `(str(host), int(port))` (used by `url` and the wake; no `type: ignore`). `begin_stop` is replaced by `signal_stop()` (sets the event, no I/O, returns whether a wake is due) and `wake(deadline)` (connect timeout `min(WAKE_TIMEOUT_S, remaining)`, skipped when `remaining <= 0`). `stop_all` sets every event first, then wakes each running double; `finish_stop` (so `stop()`) signals and wakes with its own deadline. No other caller of `begin_stop` existed (grep).
+2. `tests/vlm/test_vlm_double_lifecycle.py`: new F8 test `..._the_wakes_of_many_non_accepting_doubles_share_the_end_to_end_budget` (5 doubles, `WAKE_TIMEOUT_S` 0.4, budget 0.7 s; a labelled `doubles.socket` stand-in blocks for the timeout it is given, like a saturated accept queue; ~0.7 s runtime). It asserts every event is set at the first wake, every connect timeout is positive and within the time left, fewer wakes than doubles, elapsed < budget + 0.3, nothing named as leaked. A real backlog saturation was not used (platform-dependent queue sizes); the stand-in is a test double, not live evidence.
+
+### Evidence (before and after)
+
+| Item | Old `doubles.py` (HEAD) | New |
+| --- | --- | --- |
+| mypy | `arg-type` at `doubles.py:167` (as briefed) | `python -m mypy` and `--platform linux`: `Success: no issues found in 576 source files` |
+| F8 | FAILED: wakes at 0.0, 0.39, ... 1.59 s with the first call seeing events `[True, False, False, False, False]` (later doubles not yet signalled; five 0.4 s waits, 2.0 s total against a 0.7 s budget) | passed; stable, 5 of 5 runs of the module `13 passed` (2.1 s each) |
+
+Mutants (scratch copies `.tmp/fr4/{m1,m2,m3}`, mini conftest): M1 wake timeout ignores the remaining time: KILLED. M2 `stop_all` wakes inside the signalling loop (interleaved): KILLED. M3 no skip when no time remains: KILLED (`sleep length must be non-negative`, a negative timeout reached the connect). Note: a first M3 run survived at budget 1.0 s because the sums were borderline; the budget was lowered to 0.7 s and the test now also asserts `0 < timeout` and `len(calls) < len(many)`.
+
+F9 (P3, `doubles.py` start path: an interruption after a successful native launch closes the listener early): recorded as noticed, NOT fixed (out of scope).
+
+### Checks
+
+- `ruff check tests/vlm tests/fit/test_fit_vlmheld.py`: `All checks passed!`; `ruff format --check`: `28 files already formatted`; `eol_check.py`: clean. `python -m mypy` and `python -m mypy --platform linux`: `Success: no issues found in 576 source files` each (re-run after the last edit).
+- Suite on the FINAL bytes (`tests/vlm`, `tests/concepts/test_s3t_review.py`, `tests/concepts/test_s3t_stage.py`, `tests/fit/test_fit_vlmheld.py`, `-n 2`, `test_slot.py`): **1020 passed, 1 skipped in 405.57 s** (1019 before plus the new F8 test).
+- Not applicable (no source or config change): configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest-pin suites. `not_run`: Ubuntu and remote CI, live models.
+
+### Configuration audit
+
+No runtime setting affected. `WAKE_TIMEOUT_S`, `POLL_S`, `STOP_WAIT_S` and the test budgets (0.4 / 0.7 s) = `test-only`; `LOOPBACK` = `safety-bound`. No `defect`.
+
+### Handoff
+
+- **Current status:** mypy gate fixed and F8 fixed with before and after evidence; nothing committed. Changed: `tests/vlm/doubles.py`, `tests/vlm/test_vlm_double_lifecycle.py`, this file. Scratch left: `.tmp/fr4/{scratch.py,suite.txt}` (small) and `.tmp/fr4/bt` (369 MB): `purge_tmp.py purge-children` refused it (a test creates a `models` directory inside), for the PM to remove. Written: about 0.37 GB logical (nearly all in `bt`); physical SSD writes unmeasured. Mutant scratch dirs deleted.
+- **What was already done:** F1 to F8 fixed; F9 noticed only.
+- **What the next agent must do:** the PM decides acceptance (the three counted rounds are used); CI on both platforms is `not_run`.
+- **What must not be repeated:** do not put blocking I/O between stop signals; bound every wake by the shared deadline; keep wake timing assertions off borderline sums.
+
+### Noticed, not done
+
+- F9 (P3): an injected interruption after a successful thread launch closes the listener early.
+- `tests/concepts/conftest.py:80`: unchanged, out of scope.

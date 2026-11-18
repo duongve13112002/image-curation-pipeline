@@ -9,6 +9,8 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
+from types import SimpleNamespace
+from typing import NoReturn
 
 import pytest
 
@@ -251,3 +253,38 @@ def test_vlm_double_a_second_start_fails_and_leaves_the_running_double_alone() -
     finally:
         d.stop()
     assert not d.thread.is_alive()
+
+
+def test_vlm_double_the_wakes_of_many_non_accepting_doubles_share_the_end_to_end_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F8: a saturated accept queue makes a wake connection block until its timeout. Every stop event must be set before
+    the first (possibly blocking) wake, and the wakes together must stay inside the budget. A labelled double stands in
+    for the saturated queue: it blocks for the timeout it was given, like a connect that never completes."""
+    monkeypatch.setattr(doubles, "WAKE_TIMEOUT_S", 0.4)
+    many = [Double().start() for _ in range(5)]
+    budget_s = 0.7  # two 0.4 s connects cannot both fit: the third wake must be skipped, never given a negative timeout
+    # one entry per wake: (timeout, seconds since the start, was every stop event set so far)
+    calls: list[tuple[float, float, list[bool]]] = []
+
+    def blocked_connect(address: tuple[str, int], timeout: float) -> NoReturn:
+        calls.append((timeout, time.monotonic() - started, [d.stop_event.is_set() for d in many]))
+        time.sleep(timeout)
+        raise TimeoutError("timed out")  # an OSError: `wake` ignores it
+
+    monkeypatch.setattr(doubles, "socket", SimpleNamespace(create_connection=blocked_connect))
+    started = time.monotonic()
+    try:
+        leaked = stop_all(many, budget_s)
+        elapsed = time.monotonic() - started
+    finally:
+        monkeypatch.undo()
+        for d in many:
+            d.stop()
+    assert calls, "no wake was attempted"
+    assert all(all(events) for _, _, events in calls), calls  # signalling is finished before the first wake
+    # each connect is bounded by the time left, never by the fixed timeout alone
+    assert all(0 < timeout <= budget_s - since + 0.05 for timeout, since, _ in calls), calls
+    assert len(calls) < len(many), calls  # the wakes after the deadline were skipped
+    assert elapsed < budget_s + 0.3, elapsed
+    assert leaked == [], leaked
