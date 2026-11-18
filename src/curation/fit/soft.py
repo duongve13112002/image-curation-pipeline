@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass
 from fractions import Fraction
 from typing import Any
 
+from .held_pairs import HeldCuts, nudenet_refusal
 from .result import DEV, EPS, FITTED, TEST, UNCONFIRMED, FitResult, Metric, meets, metric, not_run
 from .soft_settings import SoftSettings
 
@@ -718,7 +719,10 @@ def fit_nsfw_level_map(settings: SoftSettings, data: SoftData, info: Mapping[str
     )
 
 
-def fit_nsfw_nudenet(settings: SoftSettings, data: SoftData, info: Mapping[str, Any]) -> FitResult:
+def fit_nsfw_nudenet(
+    settings: SoftSettings, data: SoftData, info: Mapping[str, Any], held: HeldCuts | None = None
+) -> FitResult:
+    """`held`: the NudeNet cuts the overlay holds (`held_pairs.held_nudenet`); `None` holds nothing."""
     name = "soft.nsfw_nudenet"
     flags = (SUGGESTIVE, EXPLICIT)
     common: dict[str, Any] = {"target": _target_dict(settings, flags), "data": info}
@@ -793,11 +797,17 @@ def fit_nsfw_nudenet(settings: SoftSettings, data: SoftData, info: Mapping[str, 
         if not all_confirmed:
             return FitResult(name, UNCONFIRMED, status_reason, **shared)
         return not_run(name, status_reason, **shared)
+    # T-HELDPAIRS: a lone cut sits next to the partner the overlay keeps, which the reload checks (rule `nudenet_cuts`)
+    refusal, held_note = nudenet_refusal(adopted, held)
+    if refusal is not None:
+        return not_run(name, refusal + ("; not fitted: " + "; ".join(reasons) if reasons else ""), **shared)
     if reasons:
         notes.append("not fitted: " + "; ".join(reasons))
     notes.append(
         "S5 does not read these cuts yet (T-008c): `score >= cut` is assumed, like the watermark cuts; decision 143's two-model agreement stays S5's logic"
     )
+    if held_note is not None:
+        notes.append(held_note)
     return FitResult(
         name,
         FITTED,
