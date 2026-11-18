@@ -28,6 +28,7 @@ from curation.concepts.settings import ConceptsSettings  # noqa: E402
 from curation.gpu_pass import ModelContractError, ModelLoadError  # noqa: E402
 from curation.gpu_pass.adapters import default_adapter_factory  # noqa: E402
 from curation.gpu_pass.host import ModelHost  # noqa: E402
+from gp_helpers import MODELS_DIR  # noqa: E402
 
 WIDTH = 16  # test-only text width
 MAX_LEN = 8  # test-only max_position_embeddings of the tiny text config
@@ -74,10 +75,10 @@ def write_tiny_text_checkpoint(folder: Path) -> list[str]:
 
 def text_values(root: Path) -> tuple[dict[str, Any], str]:
     values = s3_values(root)
-    names = write_tiny_text_checkpoint(root / "models" / "siglip2-so400m")
+    names = write_tiny_text_checkpoint(root / MODELS_DIR / "siglip2-so400m")
     files = []
     for name in names:
-        data = (root / "models" / "siglip2-so400m" / name).read_bytes()
+        data = (root / MODELS_DIR / "siglip2-so400m" / name).read_bytes()
         files.append({"path": name, "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
     entry = values["models"]["siglip2-so400m-text"]
     entry.update(
@@ -147,7 +148,7 @@ def test_an_unknown_word_still_encodes(adapter: Any) -> None:
 def test_a_tampered_file_is_refused_before_anything_loads(root: Path) -> None:
     values, _ = text_values(root)
     settings = ConceptsSettings.from_values(values)
-    (root / "models" / "siglip2-so400m" / "tokenizer.json").write_bytes(b"{}")
+    (root / MODELS_DIR / "siglip2-so400m" / "tokenizer.json").write_bytes(b"{}")
     host = ModelHost(default_adapter_factory, root, settings.gpu.models_dir, "cpu")
     try:
         with pytest.raises(Exception, match="tokenizer.json"):

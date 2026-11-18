@@ -33,7 +33,7 @@ from curation.gpu_pass.adapters.pyiqa_metric import PyiqaMetricAdapter  # noqa: 
 from curation.gpu_pass.environment import cache_environment  # noqa: E402
 from curation.gpu_pass.host import ModelHost  # noqa: E402
 from curation.gpu_pass.settings import ModelSpec  # noqa: E402
-from gp_helpers import gp_values, write_model_files  # noqa: E402
+from gp_helpers import MODELS_DIR, gp_values, write_model_files  # noqa: E402
 
 
 class _TinyQuality(torch.nn.Module):  # type: ignore[misc,unused-ignore]  # Any base where torch is not installed (CI)
@@ -60,7 +60,7 @@ class _Boom:
 def _checkpoint(root: Path, payload: Any, name: str = "tiny.pth") -> tuple[Path, dict[str, Any]]:
     """Save `payload` as the topiq-nr file of the registry and return (path, registry with its size and SHA-256)."""
     registry = write_model_files(root)
-    path = root / "models" / "topiq-nr" / name
+    path = root / MODELS_DIR / "topiq-nr" / name
     torch.save(payload, path)
     data = path.read_bytes()
     registry["topiq-nr"]["precision"] = (
@@ -173,7 +173,7 @@ def test_a_state_dict_that_does_not_fit_the_network_is_refused_by_the_host_not_l
     monkeypatch.setattr(pyiqa_metric, "build_network", lambda metric: _TinyQuality())
     spec = _spec(root, registry)
     host = ModelHost(
-        lambda s: PyiqaMetricAdapter(s), root, "models", "cpu"
+        lambda s: PyiqaMetricAdapter(s), root, MODELS_DIR, "cpu"
     )  # the real host: size and SHA-256 first, load errors wrapped
     with pytest.raises(ModelLoadError, match="load failed"):
         host.use([spec])

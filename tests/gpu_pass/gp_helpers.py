@@ -59,6 +59,9 @@ def rewrite_decode_column(store: Storage, filename: str, column: str, value: Any
     write_index(store, index.stage_hash, "main", entries)
 
 
+# test-only: the model folder of a temporary project root. Not `models`: `purge_tmp.py` refuses a tree that holds a
+# directory of that name (AGENTS.md section 6), and `paths.models_dir` is any validated project directory.
+MODELS_DIR = "model-store"
 MODEL_IDS = ("siglip2-so400m", "sscd-disc-mixup", "topiq-nr", "freepik-nsfw", "watermark-siglip2")
 SIGLIP_DIM = 16  # test-only widths of the double's vectors
 SSCD_DIM = 8
@@ -77,7 +80,7 @@ def write_model_files(root: Path) -> dict[str, dict[str, Any]]:
     registry: dict[str, dict[str, Any]] = {}
     for n, model_id in enumerate(MODEL_IDS):
         data = f"weights of {model_id}".encode() * (n + 1)
-        path = root / "models" / model_id / "weights.bin"
+        path = root / MODELS_DIR / model_id / "weights.bin"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         adapter = _ADAPTER[model_id]
@@ -178,7 +181,7 @@ def gp_values(root: Path, **overrides: Any) -> dict[str, Any]:
                 }
             ]
         },
-        "paths": {"models_dir": "models", "cache_dir": ".cache"},
+        "paths": {"models_dir": MODELS_DIR, "cache_dir": ".cache"},
         "model_store": {"download": download_values()},
         "runtime": {
             "gpus": [0],

@@ -30,7 +30,7 @@ from curation.gpu_pass import tables as T  # noqa: E402
 from curation.gpu_pass.adapters import default_adapter_factory  # noqa: E402
 from curation.gpu_pass.host import ModelHost  # noqa: E402
 from curation.gpu_pass.preprocess import prepare  # noqa: E402
-from gp_helpers import build_decoded, gp_values  # noqa: E402
+from gp_helpers import MODELS_DIR, build_decoded, gp_values  # noqa: E402
 
 SIZE = 32  # test-only input side
 VEC_DIM = 16
@@ -67,7 +67,7 @@ class _TinyDescriptor(torch.nn.Module):  # type: ignore[misc,unused-ignore]  # A
 def _entry(root: Path, model_id: str, adapter: str, names: list[str], **extra: Any) -> dict[str, Any]:
     files = []
     for name in names:
-        data = (root / "models" / model_id / name).read_bytes()
+        data = (root / MODELS_DIR / model_id / name).read_bytes()
         files.append(
             {
                 "path": name,
@@ -99,7 +99,7 @@ def _entry(root: Path, model_id: str, adapter: str, names: list[str], **extra: A
 
 def tiny_registry(root: Path) -> dict[str, dict[str, Any]]:
     """Write the five tiny checkpoints and return the registry that describes them."""
-    base = root / "models"
+    base = root / MODELS_DIR
     siglip = base / "siglip2-so400m"
     transformers.SiglipModel(
         transformers.SiglipConfig(text_config=TINY_TEXT, vision_config=TINY_VISION)
@@ -220,7 +220,7 @@ def test_a_siglip_load_prints_no_load_report_and_a_checkpoint_that_misses_weight
     assert "UNEXPECTED" not in seen.out + seen.err and "LOAD REPORT" not in seen.out + seen.err
     assert not [line for line in collector.lines if line.startswith(("WARNING", "ERROR"))], collector.lines
     assert hf_logging.get_verbosity() == verbosity  # the library's setting is put back
-    folder = root / "models" / "siglip2-so400m"
+    folder = root / MODELS_DIR / "siglip2-so400m"
     config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
     config["vision_config"]["num_hidden_layers"] += 1  # one layer the checkpoint does not hold
     (folder / "config.json").write_text(json.dumps(config), encoding="utf-8")

@@ -7,11 +7,14 @@ under the project-local `.tmp` (as tests/conftest.py).
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import hypothesis
 import pytest
@@ -118,6 +121,26 @@ def copy_tracked(root: Path, target: Path) -> list[str]:
             continue
         copied.append(rel)
     return copied
+
+
+def _load_protected_names() -> Any:
+    """`tests/protected_names.py` by path: this tree has no `tests/` on `sys.path`."""
+    path = Path(__file__).resolve().parents[3] / "tests" / "protected_names.py"
+    spec = importlib.util.spec_from_file_location("protected_names", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _base_temp_holds_no_protected_name(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """The fake checkouts of these tests hold `.venv`, `.secrets`, `runs`, `pm-state`, `cli-jobs` on purpose; remove
+    them from this session's own base temp at the end so the finished base temp can be purged (T-PURGEMODELS).
+    Refuses, deleting nothing, when the base temp is not below the project's `.tmp/`."""
+    base = tmp_path_factory.getbasetemp()
+    yield
+    _load_protected_names().sweep_protected(base)
 
 
 @pytest.fixture(scope="session")

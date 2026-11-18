@@ -21,12 +21,12 @@ from curation.gpu_pass.host import ModelHost, pack_groups
 from curation.gpu_pass.modelstore import ensure_models
 from curation.gpu_pass.settings import ArtifactFile, ModelSpec
 from gp_doubles import FaultPlan, factory_for, read_events
-from gp_helpers import ThreadLauncher, build_decoded, run_pass, settings_of
+from gp_helpers import MODELS_DIR, ThreadLauncher, build_decoded, run_pass, settings_of
 
 
 def _file(root: Path, spec: ModelSpec) -> Path:
     """The default place of a model's first file: `models/<model id>/<registry path>`."""
-    return root / "models" / spec.model_id / spec.files[0].path
+    return root / MODELS_DIR / spec.model_id / spec.files[0].path
 
 
 def test_a_verified_file_passes_and_returns_its_absolute_path(root: Path) -> None:
@@ -80,7 +80,7 @@ def test_a_registry_path_outside_the_models_directory_is_refused(root: Path, pat
 def test_a_link_that_leaves_the_models_directory_is_refused(root: Path) -> None:
     outside = root / "elsewhere.bin"
     outside.write_bytes(b"x")
-    link = root / "models" / "siglip2-so400m" / "linked.bin"
+    link = root / MODELS_DIR / "siglip2-so400m" / "linked.bin"
     try:
         os.symlink(outside, link)
     except (OSError, NotImplementedError):

@@ -7,10 +7,21 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+import protected_names
 import pytest
 from PIL import Image, ImageFile
 
 import checkout_guard
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _base_temp_holds_no_protected_name(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """At the end of the session remove the directories `purge_tmp.py` protects (`.secrets`, `runs`, `models`, ...) from
+    this session's own base temp, so the finished base temp can be purged (T-PURGEMODELS). Refuses, deleting nothing,
+    when the base temp is not below the project's `.tmp/` (`protected_names.SweepRefused`)."""
+    base = tmp_path_factory.getbasetemp()
+    yield
+    protected_names.sweep_protected(base, checkout_guard.REPO)
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -29,6 +29,7 @@ from fake_hub import FakeHub, Plan
 from gp_doubles import FaultPlan
 from gp_helpers import (
     IDLE_GPU,
+    MODELS_DIR,
     FixedProbe,
     ThreadLauncher,
     build_decoded,
@@ -53,8 +54,8 @@ class Setup:
     def __init__(self, root: Path, **plan: Any) -> None:
         self.root = root
         registry = write_model_files(root)
-        self.data = {mid: (root / "models" / mid / "weights.bin").read_bytes() for mid in registry}
-        shutil.rmtree(root / "models")
+        self.data = {mid: (root / MODELS_DIR / mid / "weights.bin").read_bytes() for mid in registry}
+        shutil.rmtree(root / MODELS_DIR)
         for mid, entry in registry.items():
             entry["repository"], entry["revision"] = f"acme/{mid}", REV
         self.registry = registry
@@ -66,7 +67,7 @@ class Setup:
         return settings_of(self.root, models=self.registry, **base)
 
     def path(self, model_id: str) -> Path:
-        return self.root / "models" / model_id / "weights.bin"
+        return self.root / MODELS_DIR / model_id / "weights.bin"
 
 
 @pytest.fixture
@@ -127,7 +128,7 @@ def test_a_given_folder_is_used_as_is_and_never_downloaded_into(setup: Any) -> N
     (given / "weights.bin").unlink()  # now the given folder lacks the file
     with pytest.raises(ArtifactError, match=r"models\.siglip2-so400m\.path is given") as caught:
         ensure_models(s.root, settings, settings.models())
-    assert "weights.bin" in str(caught.value) and not (s.root / "models" / mid).exists()
+    assert "weights.bin" in str(caught.value) and not (s.root / MODELS_DIR / mid).exists()
     assert s.hub.count() == 0  # nothing was asked of the hub, for any model
 
 
@@ -972,7 +973,7 @@ def test_files_of_one_run_are_fetched_concurrently_up_to_the_profile_value(setup
     wide = setup(delay_s=0.25)
     _ensure(wide, **{"model_store.download.parallel_files": 5})
     assert wide.hub.max_active > 1
-    shutil.rmtree(wide.root / "models")
+    shutil.rmtree(wide.root / MODELS_DIR)
     one = setup(delay_s=0.05)
     _ensure(one, **{"model_store.download.parallel_files": 1})
     assert (

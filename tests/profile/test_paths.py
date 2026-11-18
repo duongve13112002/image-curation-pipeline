@@ -75,10 +75,11 @@ def test_dots_inside_a_name_are_not_parent_segments(text: str) -> None:
 
 def test_project_dir_stays_inside_the_project(tmp_path: Path) -> None:
     root = tmp_path / "project"
-    (root / "models").mkdir(parents=True)
-    assert P.check_project_dir(root, "models") is None
-    assert P.check_project_dir(root, "models/sub") is None  # need not exist
-    assert P.check_project_dir(root, str(root / "models")) is None
+    # not `models`: the purge guard refuses a tree holding that name, and the rule is the same for any project directory
+    (root / "store").mkdir(parents=True)
+    assert P.check_project_dir(root, "store") is None
+    assert P.check_project_dir(root, "store/sub") is None  # need not exist
+    assert P.check_project_dir(root, str(root / "store")) is None
     assert P.check_project_dir(root, "../models")
     assert P.check_project_dir(root, "models\\..\\..\\x")
     assert P.check_project_dir(root, str(tmp_path / "outside"))

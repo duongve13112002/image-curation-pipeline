@@ -27,7 +27,7 @@ from curation.gpu_pass.settings import InputSpec, OnnxOptions, PostprocessSpec, 
 from curation.gpu_pass.shard import _score_rows  # noqa: PLC2701 - the pure helper is unit-tested
 from curation.profile.sentinels import Sentinel
 from gp_doubles import FaultPlan, reset_counters
-from gp_helpers import build_decoded, deleted, gp_values, run_pass, write_model_files
+from gp_helpers import MODELS_DIR, build_decoded, deleted, gp_values, run_pass, write_model_files
 
 TXT = "textdet-test"
 HEAD = "gpu_pass.heads.text_area_ratio"
@@ -50,7 +50,7 @@ INPUT: dict[str, Any] = {
 def _entry(root: Path) -> dict[str, Any]:
     data = b"text detector weights"
     refuse_checkout_target(root)  # T-012e: never the repository's own `models/`
-    path = root / "models" / TXT / "weights.bin"
+    path = root / MODELS_DIR / TXT / "weights.bin"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return {

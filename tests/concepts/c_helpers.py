@@ -28,7 +28,7 @@ from curation.gpu_pass.settings import ModelSpec
 from curation.profile.sentinels import Sentinel
 from curation.storage import Storage
 from gp_doubles import DoubleAdapter, FaultPlan
-from gp_helpers import IDLE_GPU, SIGLIP_DIM, FixedProbe, gp_values, run_pass
+from gp_helpers import IDLE_GPU, MODELS_DIR, SIGLIP_DIM, FixedProbe, gp_values, run_pass
 from stage_helpers import open_store, profile_values, run_inline, write_tree
 
 DIM = SIGLIP_DIM  # test-only width of the image and text vectors (16)
@@ -273,7 +273,7 @@ def s3_values(root: Path, **overrides: Any) -> dict[str, Any]:
     registry["siglip2-so400m-text"] = {
         **copy.deepcopy(main),
         "adapter": "siglip2_text",
-        "path": "models/siglip2-so400m",
+        "path": f"{MODELS_DIR}/siglip2-so400m",
         "input": {"resize": "none", "size": None, "resample": "BILINEAR", "mean": None, "std": None},
     }
     values["input"]["folder_mode"] = copy.deepcopy(FOLDER_MODE)

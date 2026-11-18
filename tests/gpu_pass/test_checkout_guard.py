@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import checkout_guard as guard
-from gp_helpers import MODEL_IDS, write_model_files
+from gp_helpers import MODEL_IDS, MODELS_DIR, write_model_files
 
 
 def _fake_repo(base: Path) -> Path:
@@ -67,7 +67,7 @@ def test_the_helper_that_writes_tiny_weights_refuses_the_checkout_and_writes_not
 def test_the_helper_still_writes_under_a_temporary_root(root: Path) -> None:
     registry = write_model_files(root)
     assert set(registry) == set(MODEL_IDS)
-    assert all((root / "models" / model_id / "weights.bin").is_file() for model_id in MODEL_IDS)
+    assert all((root / MODELS_DIR / model_id / "weights.bin").is_file() for model_id in MODEL_IDS)
 
 
 def test_the_session_check_reports_an_added_a_removed_and_a_changed_file(tmp_path: Path) -> None:
