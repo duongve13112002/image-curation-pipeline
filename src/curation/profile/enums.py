@@ -12,6 +12,14 @@ from collections.abc import Mapping
 CHUNK_SET_MAX_LEN = 64
 CHUNK_SET_PATTERN = r"(?!\d+$)[A-Za-z0-9][A-Za-z0-9_-]{0," + str(CHUNK_SET_MAX_LEN - 1) + "}"
 
+# artifact-bound (T-CTXGEN, decision 326): the prompt and the answer schema the `concept_context` step implements
+# (prompts/concept_context_v0.md, contracts/schemas/concept_context.v0.schema.json); a new wording or shape is a new id
+CONTEXT_PROMPT_ID = "concept_context_v0"
+CONTEXT_SCHEMA_ID = "concept_context.v0"
+# protocol-bound: where a generated concept text goes (decision 326 point 5): a mirrored tree under the data root, or
+# the info tree / dataset folder itself (never overwriting a file)
+CONTEXT_OUTPUTS: tuple[str, ...] = ("export", "in_place")
+
 OUTCOMES: tuple[str, ...] = ("keep", "no_match", "review", "reject", "duplicate", "non_image", "invalid")
 
 # Protocol-bound S1 metadata mark names.

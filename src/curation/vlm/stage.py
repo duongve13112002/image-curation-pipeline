@@ -739,6 +739,8 @@ class StageSummary:
     # slot while requests were still to come (`Dispatch.peak`, `Dispatch.idle_waits`)
     peak_in_flight: dict[str, int] = field(default_factory=dict)
     idle_waits: int = 0
+    # decision 327: the backend each role of this run used, and whether it was the `vlm.backends.main` default
+    role_backends: list[dict[str, Any]] = field(default_factory=list)
 
     def status_counts(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
@@ -855,6 +857,7 @@ def run_adjudication(
         run.n_rejected,
         dict(run.peak),
         run.idle_waits,
+        settings.vlm.role_backends(),
     )
 
 

@@ -25,6 +25,8 @@ input:                                   # R-011, R-013, docs/execution.md
     keyword_compare: {unicode_normalization: NFC, case_fold: true}   # decision 83: keywords equal after NFC and case folding are one tag (accents still distinguish); normalization NFC | NFD | NFKC | NFKD
     csv_match: {by: [relative_folder_path, leaf_name], unicode_normalization: NFC, trim: true}   # leaf name only when unique
     precedence: [text_file, csv, folder_name]   # decision 307: images directly in a folder-mode source root are always free-style (no key: never a concept, never a tag)
+    # T-CTXGEN (decisions 326, 330): with enabled true, a folder-mode concept folder that has no concept text file and no mapping-CSV row gets a text written by vlm.roles.context_writer (the CSV wins over it); the VLM sees the first reference_images references (with a reference folder) or the first folder_images images (natural name order, decodable stills) and the folder name; output export writes a mirrored infor.txt tree under <data_root>/<export_dir> for the user to copy, in_place writes into the info tree (or the folder) and never overwrites a file; block_folders folders per resumable block (EXAMPLE value, not measured); max_calls is this step's own call cap besides vlm.budget_calls; failed_reasks re-asks of a folder whose answer was unusable (EXAMPLE value)
+    create_context: {enabled: false, reference_images: 3, folder_images: 3, output: export, export_dir: context-export, block_folders: 8, max_calls: ask_user, failed_reasks: 1}
   listing: {decode_to_detect: true, exclude_concept_files: true}     # R-019; the concept text files and the CSV are never listed; reference folders go to their own shards
 
 paths:
@@ -473,6 +475,7 @@ vlm:
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
       logprobs: probe                    # supported | unsupported | probe: does the model behind this backend return token logprobs (T-LOGPROBFB). The user's own model is not known here, so the first request finds out and the finding is stored; set unsupported to skip that request, supported to refuse a response without logprobs
+      max_request_image_bytes: deploy_required   # T-CTXGEN: the largest sum of prepared image bytes (before base64) one request may carry; a larger request is refused before it is counted. llama-server states no byte limit, its context size binds first (N189)
       scoring_fallback: structured_answer   # decision 53
       unsupported_param_policy: warn     # decision 54
     cloud_claude:
@@ -495,6 +498,7 @@ vlm:
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
       logprobs: unsupported              # documented (N127): the Messages API has no token logprobs field, so a first-token role goes straight to the structured answer; the loader refuses any other value for an anthropic backend
+      max_request_image_bytes: 90000000  # EXAMPLE derived from the documented 128 MB request limit (N189): base64 sends 4 bytes per 3, so at most 96 000 000 image bytes, less a margin for the text
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
     cloud_gemini:
@@ -516,6 +520,7 @@ vlm:
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
       logprobs: probe                    # N128: the API has the fields but names no model that returns logprobs, and one model answered 400 "Logprobs is not enabled for this model" (experiment, T-ROW8B row8g-route-1); the dev example sets unsupported for this model. Here the first request finds out
+      max_request_image_bytes: 14000000  # EXAMPLE derived from the 20 MB inline-data figure (N189; that it applies to generateContent is an assumption): base64 sends 4 bytes per 3, so at most 15 000 000 image bytes, less a margin
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
   image_max_side: null                   # decision 89: null sends the original image untouched; N sends it unchanged when its longest side is at most N, else a copy downscaled to longest side N, aspect kept, never upscaled; every provider and request form; null or a positive integer; part of the S7 config hash
@@ -587,6 +592,16 @@ vlm:
       logprobs: {enabled: false, top_n: 0, mode: raw, answer_tokens_only: false}
       reasoning: {mode: design_required, effort: design_required, budget_tokens: design_required, template_kwargs_key: enable_thinking}
       output: {format: json_schema, schema_id: concept_relation.v0, strict: true, transport: response_format, validate_response: true}
+    context_writer:                      # T-CTXGEN (decision 326): the concept text of a folder-mode folder that has none; read only while input.folder_mode.create_context.enabled
+      backend: null                      # decision 327: null (or no key) binds vlm.backends.main, and every run report names the default
+      mode: generate
+      prompt_id: concept_context_v0      # prompts/concept_context_v0.md; the only id the step implements
+      image: {format: jpeg, jpeg_quality: 90, transport: data_uri}   # format and quality apply only to a downscaled copy (vlm.image_max_side)
+      max_tokens: design_required
+      sampling: {temperature: design_required, top_p: design_required, top_k: design_required, min_p: design_required, presence_penalty: design_required, frequency_penalty: design_required, repetition_penalty: design_required, seed: design_required, stop: []}
+      logprobs: {enabled: false, top_n: 0, mode: raw, answer_tokens_only: false}
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}   # thinking off (decision 326 point 7)
+      output: {format: json_schema, schema_id: concept_context.v0, strict: true, transport: response_format, validate_response: true}
 
 review:                                  # R-034, decision 72: batches reviewed by agent CLIs on the dev machine
   batch_size: fit_from_pilot

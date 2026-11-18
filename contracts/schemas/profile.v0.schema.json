@@ -91,7 +91,8 @@
             "keyword_separator",
             "keyword_compare",
             "csv_match",
-            "precedence"
+            "precedence",
+            "create_context"
           ],
           "properties": {
             "concept_text_file": {
@@ -172,6 +173,30 @@
               "items": {"enum": ["text_file", "csv", "folder_name"]},
               "minItems": 1,
               "uniqueItems": true
+            },
+            "create_context": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled",
+                "reference_images",
+                "folder_images",
+                "output",
+                "export_dir",
+                "block_folders",
+                "max_calls",
+                "failed_reasks"
+              ],
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "reference_images": {"type": "integer", "minimum": 1},
+                "folder_images": {"type": "integer", "minimum": 1},
+                "output": {"enum": ["export", "in_place"]},
+                "export_dir": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+                "block_folders": {"type": "integer", "minimum": 1},
+                "max_calls": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["ask_user"]}]},
+                "failed_reasks": {"type": "integer", "minimum": 0}
+              }
             }
           }
         },
@@ -1465,6 +1490,7 @@
               "structured_max_tokens",
               "capability_probe",
               "logprobs",
+              "max_request_image_bytes",
               "scoring_fallback",
               "unsupported_param_policy"
             ],
@@ -1597,6 +1623,7 @@
               "structured_max_tokens": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
               "capability_probe": {"type": "boolean"},
               "logprobs": {"enum": ["supported", "unsupported", "probe"]},
+              "max_request_image_bytes": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["deploy_required"]}]},
               "scoring_fallback": {"type": "string", "minLength": 1},
               "unsupported_param_policy": {"type": "string", "minLength": 1}
             }
@@ -1672,12 +1699,13 @@
         "roles": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["scorer", "keyword_scorer", "teacher", "relation_labeler"],
+          "required": ["scorer", "keyword_scorer", "teacher", "relation_labeler", "context_writer"],
           "properties": {
             "scorer": {"$ref": "#/$defs/role_template"},
             "keyword_scorer": {"$ref": "#/$defs/role_template"},
             "teacher": {"$ref": "#/$defs/role_template"},
-            "relation_labeler": {"$ref": "#/$defs/role_template"}
+            "relation_labeler": {"$ref": "#/$defs/role_template"},
+            "context_writer": {"$ref": "#/$defs/role_template"}
           }
         }
       }
@@ -2761,9 +2789,9 @@
       "title": "vlm_role.v0 in template form (derived: sentinels allowed where the role schema lists them)",
       "type": "object",
       "additionalProperties": false,
-      "required": ["backend", "mode", "prompt_id", "image", "max_tokens", "sampling", "logprobs", "reasoning", "output"],
+      "required": ["mode", "prompt_id", "image", "max_tokens", "sampling", "logprobs", "reasoning", "output"],
       "properties": {
-        "backend": {"type": "string", "minLength": 1},
+        "backend": {"type": ["string", "null"], "minLength": 1},
         "mode": {"enum": ["score_first_token", "structured_answer", "generate"]},
         "prompt_id": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
         "image": {
@@ -2905,7 +2933,15 @@
     {"id": "pvc_matches_tier", "rule": "the pvc block exists exactly when storage.scratch.tier is pvc_rwx"},
     {
       "id": "roles_bound_to_backends",
-      "rule": "every vlm.roles.<role>.backend and concepts.tree.role names an existing entry"
+      "rule": "every vlm.roles.<role>.backend and concepts.tree.role names an existing entry; a role backend absent or null binds vlm.backends.main, which must then exist (decision 327)"
+    },
+    {
+      "id": "context_writer_role",
+      "rule": "while input.folder_mode.create_context.enabled is true, vlm.roles.context_writer is a generate role that sends images, with reasoning off, output json_schema, schema concept_context.v0 and prompt concept_context_v0 (decision 326, T-CTXGEN)"
+    },
+    {
+      "id": "context_in_place_on_paths",
+      "rule": "input.folder_mode.create_context.output in_place (with enabled true) needs every folder-mode source root and info_root to be a filesystem path: an object store has no exclusive create, so a file could be overwritten (decision 326)"
     },
     {
       "id": "budget_matches_backends",

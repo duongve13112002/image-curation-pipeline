@@ -172,6 +172,15 @@ def from_router(summary: Any) -> Outcome:
     )
 
 
+def role_backend_lines(summary: Any) -> tuple[str, ...]:
+    """Decision 327: one line per role naming the backend it used, marked when it was the `vlm.backends.main` default."""
+    return tuple(
+        f"role {r['role']}: backend {r['backend']}"
+        + (" (default: no backend named, decision 327)" if r["backend_defaulted"] else "")
+        for r in getattr(summary, "role_backends", ())
+    )
+
+
 def from_adjudication(summary: Any) -> Outcome:
     unreadable = (
         f"; {summary.n_unreadable} original(s) unreadable (retryable; check input.sources: "
@@ -191,20 +200,23 @@ def from_adjudication(summary: Any) -> Outcome:
             f"stopped: {summary.stopped}; {summary.chunks_not_run} chunk(s) not run, {summary.n_sent} request(s) sent"
             + unreadable
             + rejected,
+            role_backend_lines(summary),
         )
     if summary.n_unreadable:  # finished, but rows remain that a resume must ask: never reported as done
         return Outcome(
             "S7 vlm",
             NOT_RUN,
             f"{summary.n_queued} queued, {summary.n_sent} request(s) sent" + unreadable + rejected,
-            tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
+            role_backend_lines(summary)
+            + tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
         )
     resumed = sum(1 for c in summary.chunks if c.status == RESUMED)
     return Outcome(
         "S7 vlm",
         _done_or_resumed(len(summary.chunks), resumed),
         f"{summary.n_queued} queued, {summary.n_sent} request(s) sent" + rejected,
-        tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
+        role_backend_lines(summary)
+        + tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
     )
 
 

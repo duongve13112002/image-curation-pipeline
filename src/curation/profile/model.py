@@ -17,6 +17,7 @@ from .enums import (
     CHANNEL_ORDERS,
     CHUNK_SET_PATTERN,
     CONCEPT_QUERY_KINDS,
+    CONTEXT_OUTPUTS,
     DEDUP_GPU_LAYOUTS,
     DEDUP_INDEX_METHODS,
     DETECTOR_LEVELS,
@@ -215,8 +216,15 @@ def _backend() -> Obj:
         # `score_first_token` role goes straight to the structured answer on `unsupported`, finds out at its first
         # request on `probe`, and refuses a response without logprobs on `supported`
         logprobs=enum("supported", "unsupported", "probe"),
+        # T-CTXGEN: the largest sum of prepared image bytes (before base64) one request may carry; the client refuses a
+        # larger request before it is counted. The providers state request-size limits (N189), so a deployment value
+        max_request_image_bytes=integer(DEP, min=1),
         scoring_fallback=text(),
         unsupported_param_policy=text(),
+        _added={
+            "max_request_image_bytes": "add the largest sum of image bytes one request to this backend may carry "
+            "(T-CTXGEN, N189)"
+        },
     )
 
 
@@ -545,6 +553,26 @@ def build_profile_spec() -> Obj:
                     trim=Bool(),
                 ),
                 precedence=names(enum("text_file", "csv", "folder_name")),
+                # T-CTXGEN (decisions 326, 330): a folder-mode concept folder with no concept text file and no mapping-CSV
+                # row gets a text written by `vlm.roles.context_writer` from its first `reference_images` references
+                # (with a reference folder) or its first `folder_images` images; `output` export (a mirrored tree
+                # under the data root, `export_dir`) or in_place (never overwriting); `block_folders` folders per
+                # resumable block; `max_calls` this step's own call cap (besides vlm.budget_calls); `failed_reasks`
+                # re-asks of a folder whose answer was unusable
+                create_context=obj(
+                    enabled=Bool(),
+                    reference_images=integer(min=1),
+                    folder_images=integer(min=1),
+                    output=enum(*CONTEXT_OUTPUTS),
+                    export_dir=Str(kind="filename"),
+                    block_folders=integer(min=1),
+                    max_calls=integer(ASK, min=0),
+                    failed_reasks=integer(min=0),
+                ),
+                _added={
+                    "create_context": "add `create_context` (decision 326; `enabled: false` keeps every concept text "
+                    "as it is)"
+                },
                 _retired={
                     "root_level_images": ROOT_LEVEL_IMAGES_RETIRED,
                 },
@@ -1063,6 +1091,7 @@ def build_profile_spec() -> Obj:
                 keyword_scorer=RoleSpec(),
                 teacher=RoleSpec(),
                 relation_labeler=RoleSpec(),
+                context_writer=RoleSpec(),  # T-CTXGEN: the concept text of folders without one (decision 326)
             ),
         ),
         review=obj(

@@ -143,6 +143,7 @@ READY_VALUES: dict[str, Any] = {
     "vlm.backends.main.timeout_s": 60,
     "vlm.backends.main.retries.max": 2,
     "vlm.backends.main.retries.backoff_s": 1.0,
+    "vlm.backends.main.max_request_image_bytes": 50_000_000,  # T-CTXGEN: test-only value, far above every fixture
     "vlm.image_resample": "lanczos",
     "vlm.keyword_verification.form": "per_keyword_calls",
     "vlm.keyword_verification.p_min": 0.8,
@@ -156,6 +157,8 @@ READY_VALUES: dict[str, Any] = {
     "vlm.roles.relation_labeler.reasoning.mode": "off",
     "vlm.roles.relation_labeler.reasoning.effort": "backend_default",
     "vlm.roles.relation_labeler.reasoning.budget_tokens": None,
+    "vlm.roles.context_writer.max_tokens": 256,  # T-CTXGEN: test-only values for the new role
+    "input.folder_mode.create_context.max_calls": 10,
     "review.batch_size": 12,  # not above the 4 x 4 cells below: one batch is one sheet (checked by the review export)
     "review.contact_sheet.grid": [4, 4],
     "review.contact_sheet.thumb_long_side": 256,
@@ -205,7 +208,7 @@ for _model in (
     READY_VALUES[f"models.{_model}.vram_gb"] = 1.0
 READY_VALUES["filters.nsfw.nudenet_cuts.suggestive"] = 0.3
 READY_VALUES["filters.nsfw.nudenet_cuts.explicit"] = 0.7
-for _role in ("teacher", "relation_labeler"):
+for _role in ("teacher", "relation_labeler", "context_writer"):
     for _key, _val in _SAMPLING.items():
         READY_VALUES[f"vlm.roles.{_role}.sampling.{_key}"] = _val
 for _backend in ("cloud_claude", "cloud_gemini"):

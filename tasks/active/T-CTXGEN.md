@@ -126,4 +126,94 @@ Implementation command given; Q1 to Q5 approved as proposed in Step 0 (role back
 - Build step 1 (research): N198 written and indexed (6 public pages, llama.cpp source at tag `b12329`); S8 tag composition read. Both open rows answered; design changes a-c recorded; no source, config or test edit.
 - Next: wait for `BẮT ĐẦU IMPLEMENTATION T-CTXGEN`, then plan step 2 (decision 327). `not_run`: live multi-image smoke on llama-server (no GPU authorized); line-by-line re-read of the llama.cpp source and the Gemini limits for `generateContent`.
 
+### Build turn 1 (plan steps 2-4)
+
+**Pre-mortem (high-risk: architecture, request hashing).**
+1. A new `RoleSettings` field leaks into the S7 stage hash and answer key (`stage._plain(role)` walks every dataclass field; `fit/run.py` `asdict(role)`), so every stored answer is re-asked: the defaulted flag lives on `VlmSettings`, never on `RoleSettings`.
+2. The multi-image branch changes the single-image wire body or the request hash of S7: the one-image path keeps its own code and the hash doc gains a key only for the `images` form.
+3. `request_hash` is a calibration binding (contracts/vlm-request.md rule 5); per-image digests in it would make every scoring request unique: the `images` form is refused outside mode `generate`, so no calibrated request ever carries digests.
+4. The byte cap is checked after the ledger draw, so a refused request still spends a call: it is checked right after image preparation, before any build or draw.
+5. A role with no backend silently binds `main` where `main` does not exist, or a report hides the default: both the loader rule and `VlmSettings` refuse naming `vlm.roles.<r>.backend` and `vlm.backends.main`; `VlmSettings.role_backends()` gives the report lines.
+
+**Research evidence (turn 1, re-read in this worktree).**
+
+| Question | Answer | Source | Class |
+| --- | --- | --- | --- |
+| Request hash content | `_hash_doc` (role, prompt id, mode, max_tokens, image settings, sampling, logprobs, reasoning, output, backend identity, extra_body, header names, dropped); no image bytes and no prompt text; computed in `_result` | `vlm/client.py:516-559,842-844` | source-verified |
+| Image preparation and memo | `_prepare` runs `prepare_image` through `PreparedMemo.get(data, key, ...)` per request, before the build loop and before the ledger draw (`_draw` at line 660) | `vlm/client.py:562-595,605,660` | source-verified |
+| Image part builders | openai_compatible `_message`: one `image_url` part (data URI or `file_url` path) then one text part; anthropic: one `image` block (base64) then text; gemini: one `inlineData` part then text | `adapters/openai_compatible.py:121-136`, `adapters/anthropic.py:76-88`, `adapters/gemini.py:67-77` | source-verified |
+| Role and backend settings | `RoleSettings.backend` from `_text(vlm.roles.<r>.backend)` (required); backends built only for the roles asked; every runtime reader uses `RoleSettings.backend` (`stage.py`, `tree/plan.py`, `fit/collect.py`, `fit/cal_inputs.py`, `silver.py`) | `vlm/settings.py:138-168,589-644`, grep | source-verified |
+| What S7 hashes of a role | `stage_hash` `_plain(dict(v.roles))` and `ask_key_of` `_plain(role)` walk every `RoleSettings` field; `backend_identity` lists backend fields explicitly | `vlm/stage.py:387-434,489-497` | source-verified |
+| Profile schema of a role | `contracts/schemas/vlm_role.v0.schema.json` requires `backend` (string, minLength 1); `RoleSpec` validates against it; `profile.v0` is generated from it (`curation.profile.export`, drift test) | schema file lines 8-23, `profile/roles.py:173-221`, `tests/profile/test_schema_export.py:57` | source-verified |
+| Cross rules reading a role's backend | `roles_bound_to_backends`, `role_sampling_allowed`, `generate_role_logprobs` (`role.get("backend")`); `reads.py:359` (key-effect read rules) | `profile/rules.py:89-251`, `profile/reads.py:359` | source-verified |
+| Backend schema | `_backend()` obj in `profile/model.py:145-220`; settings `_backend()` in `vlm/settings.py:344-449` | source | source-verified |
+| Roles in schema | `scorer`, `keyword_scorer`, `teacher`, `relation_labeler` | `profile/model.py:1061-1066` | source-verified |
+| S7 summary and its CLI line | `StageSummary` built at the end of `run_adjudication`; rendered by `cli/outcome.py` `from_adjudication` (`Outcome.lines`) | `vlm/stage.py:724-858`, `cli/outcome.py:175-208` | source-verified |
+| Tree report | `concepts/tree/run.py` `TreeReport` (out of this turn's scope: `src/curation/concepts/**`) | `tree/run.py:102-178` | source-verified |
+
+**Steps (turn 1).**
+- Step 2 (decision 327): `vlm/settings.py` `_role_backend` (absent or null -> `DEFAULT_BACKEND` = `profile.reads.DEFAULT_ROLE_BACKEND` `main`), `VlmSettings.defaulted_roles` + `role_backends()` (not a `RoleSettings` field: pre-mortem 1); refusal names `vlm.roles.<r>.backend` and `vlm.backends.main`. Profile: `vlm_role.v0` `backend` optional and nullable, `profile.v0` regenerated (`python -m curation.profile.export --dir contracts/schemas --write`); rules `roles_bound_to_backends`, `role_sampling_allowed`, `generate_role_logprobs` and `reads._bound_stages` resolve through `role_backend_name`. S7: `StageSummary.role_backends`, `cli/outcome.py` `role_backend_lines` on every S7 outcome. Tree and context reports: turn 2 (concepts scope).
+- Step 3 (multi-image): `VlmRequest.images`/`image_paths`/`image_labels`, `BuildInput.images` of `LabelledImage`; each adapter emits label text part then image part per image, prompt last; the one-image code path is unchanged. `_check_images` refuses the form outside mode `generate`, with `image`, with a missing or blank label, or a wrong `image_paths` length. `_check_size` (every request, before build and ledger draw) raises `RequestTooLarge`. Request hash: `images: [{label, sha256}]` added only for the ordered form. `VlmResult.images_sent`. Final key name: **`vlm.backends.<n>.max_request_image_bytes`** (sum of prepared bytes before base64).
+- Step 4 (schema and profiles): `input.folder_mode.create_context` {enabled, reference_images, folder_images, output, export_dir, block_folders, max_calls, failed_reasks} with an upgrade hint; role `context_writer` (`ROLE_STAGE` S3); rules `context_writer_role` and `context_in_place_on_paths` (only while enabled); `CONTEXT_PROMPT_ID`, `CONTEXT_SCHEMA_ID`, `CONTEXT_OUTPUTS` in `profile/enums.py`; `contracts/schemas/concept_context.v0.schema.json`; `prompts/concept_context_v0.md` + README entry (label `Image <n>:`, placeholder `folder_json`). Example: block with `enabled: false`, `context_writer` with `backend: null` (the one defaulted role shown), cap `deploy_required` on main and EXAMPLE values on the cloud backends; dev: cap 16 MiB EXAMPLE, `max_calls: 20` EXAMPLE, role sampling and `max_tokens`.
+- Lint, format, mypy (Windows and `--platform linux`): clean. Next: suite counts, mutants.
+
+**Checks (turn 1).** All pytest through `tools/agent-workflow/test_slot.py`, `-n 2`, basetemp `.tmp/cg1/bt`.
+
+| Command (test paths) | Result |
+| --- | --- |
+| `tests/vlm tests/profile` (run 1) | 2 failed, 3092 passed, 3 skipped (869 s): `test_roles.py::...missing_is_refused[backend]` (backend is optional now, decision 327) and `test_schema_export.py::...one_derived_role_definition` (count 4 -> 5 roles); both tests updated |
+| the two fixed files + `test_ctxgen_profile.py`, `test_ctxgen_client.py`, `test_config_key_effect.py` | 732 passed |
+| `tests/cli tests/decision tests/fit tests/ground_truth tests/concepts`, router `test_refitfix_sentinel.py` `test_s6_schemas.py`, `tests/export/test_s9_stage.py`, dedup/fit/embedding_eval/gpu_pass pin suites (run 2) | 2910 passed, 1 skipped: digest pins unchanged |
+| client and adapter tests after the last `client.py` edit (a comment moved above `if many:`) | 271 passed |
+| `ruff check src tests tools` / `ruff format --check src tests tools` | `All checks passed!` / `788 files already formatted` (`experiments/` does not exist) |
+| `mypy` / `mypy --platform linux` | `Success: no issues found in 582 source files` (both) |
+
+Runs 1 and 2 ran on bytes that differ from the final ones only by that comment move.
+
+**Mutants** (`.tmp/cg1/mutrun.py`: the mutated module is loaded from scratch by an import hook, no tree copy; in-process, no xdist):
+
+| # | Mutation | Killed by |
+| --- | --- | --- |
+| m1 | cap `>` -> `>=` | `byte_cap_refuses_before_any_count_and_admits_the_exact_limit` |
+| m2 | label dropped from the hash entries | `request_hash_follows_every_image_its_order_and_its_label` |
+| m3 | `if many:` -> `if False:` (no image digests) | same hash test |
+| m4 | openai label part removed | `images_go_in_one_request_as_label_then_image_in_order` |
+| m5 | null backend no longer defaulted | `role_without_a_backend_binds_main_and_is_reported[null-scorer]` |
+| m6 | rule reads `role.get("backend")` | `role_backend_absent_or_null_needs_vlm_backends_main[scorer-null]` |
+| m7 | context rule runs while disabled | `context_writer_shape_is_refused_while_enabled[reasoning.mode-on]` |
+| m8 | cap ignores the one-image form | `byte_cap_...` |
+
+8/8 killed (m3 first errored on a fragment ruff had rewrapped; re-run on the new fragment, killed). `not_run`: live multi-image request on llama-server or a cloud API (no GPU or paid call authorized); effect tests of the `create_context` values (turn 2, the step does not exist yet).
+
+**Configuration audit (turn 1 keys; tests in `tests/profile/test_ctxgen_profile.py` = P, `tests/vlm/test_ctxgen_client.py` = V).** Override tests here prove the value loads and reaches settings; the effect of each `create_context` value on the step is turn 2 (marked).
+
+| Key | Validated config | Example / dev | Override test | Refusal test | Class |
+| --- | --- | --- | --- | --- | --- |
+| `input.folder_mode.create_context.enabled` | `Bool` | `false` / inherited | P `overrides_load[enabled]`; rule tests enable it | P `bad_values[enabled]` ("yes"), `missing_key[enabled]` | configurable |
+| `...reference_images` | `integer(min=1)` | 3 / inherited | P `overrides_load[reference_images]` (1); effect: turn 2 | P 0, missing | configurable |
+| `...folder_images` | `integer(min=1)` | 3 / inherited | P (2); effect: turn 2 | P 0, missing | configurable |
+| `...output` | `enum(export, in_place)` | `export` / inherited | P (`in_place`); effect: turn 2 | P `overwrite`, missing; P `in_place_is_refused_on_an_object_store_input` | configurable |
+| `...export_dir` | `Str(kind=filename)` | `context-export` / inherited | P (`my-context`); effect: turn 2 | P `a/b`, `..` | configurable |
+| `...block_folders` | `integer(min=1)` | 8 EXAMPLE / inherited | P (1); effect: turn 2 | P 0 | configurable (resume grain) |
+| `...max_calls` | `integer(ASK, min=0)` | `ask_user` / 20 EXAMPLE | P (0), `ask_user` accepted in a template; effect: turn 2 | P -1, missing | configurable |
+| `...failed_reasks` | `integer(min=0)` | 1 EXAMPLE / inherited | P (0); effect: turn 2 | P -1 | configurable |
+| `create_context` block | `obj` with `_added` hint | both | n/a | P `missing_create_context_block_names_the_upgrade` | configurable |
+| `vlm.roles.context_writer` | `RoleSpec` + rule `context_writer_role` while enabled | full role, `backend: null` / `max_tokens` 256, sampling | P `shipped_context_writer_loads_enabled`; V adapter and client tests run the role | P reasoning on, other prompt id, other schema id, `json_object`, image null, `structured_answer`; off: not refused | configurable |
+| `vlm.roles.<r>.backend` absent or null (decision 327) | schema optional+nullable; `_role_backend`; rule `roles_bound_to_backends` | example `context_writer: null` | V `binds_main_and_is_reported` x5 roles x2 forms; P `absent_or_null_needs_main` first half | V `without_a_main_backend_is_refused` x5; P same x5 x2; V/P unknown name and `""` | configurable (user default) |
+| `vlm.backends.<n>.max_request_image_bytes` | `integer(DEP, min=1)` + `_int(..., 1)`, upgrade hint | main `deploy_required`, Claude 90000000, Gemini 14000000 EXAMPLE / main 16777216 EXAMPLE | P loads 1234; V cap = total admits, one-image form capped | P 0, missing (hint); V over cap: `RequestTooLarge`, 0 sent, 0 counted | configurable |
+| `DEFAULT_ROLE_BACKEND = "main"` | `profile/reads.py`, used by `vlm/settings.py` | | | | protocol-bound (decision 327) |
+| `CONTEXT_PROMPT_ID`, `CONTEXT_SCHEMA_ID`, `CONTEXT_OUTPUTS`, `ROLE_STAGE["context_writer"]` | `profile/enums.py`, `reads.py` | | | | artifact-bound / protocol-bound |
+| Label `Image <n>:` | the prompt contract (`prompts/README.md`), passed by the caller; the client holds no label text | | | | protocol-bound (prompt contract) |
+
 ## Handoff
+
+**Turn 1 (plan steps 2-4), worker build 1.**
+
+- **Current status:** steps 2-4 built in the worktree, uncommitted; counts and mutants below. Steps 5-6 not started.
+- **What was already done:** decision 327 (settings, schema, rules, S7 report lines); ordered multi-image `generate` requests in the client and all three adapters, request hash over every image (label and sha256) for that form only, per-backend byte cap `max_request_image_bytes` checked before the ledger draw; `create_context` block, `context_writer` role, rules, prompt and schema files, example and dev profiles.
+- **What the next agent must do (turn 2 starts from here):** plan step 5, the `concept_context` stage (`src/curation/concepts/`): build `VlmRequest(images=..., image_labels=("Image 1:", ...))` from the prompt contract, render `folder_json`, read `create_context.*` (effect tests for each key, listed as "turn 2" in the audit), use `VlmSettings.role_backends()` in the context report AND add it to the tree report (`concepts/tree/run.py` `TreeReport`, out of turn-1 scope); discovery source `generated`; S3 refusal while unfinished; step 6 export/in-place, S8 and S9 `generated_tags`; docs at acceptance (S3, S7 report line, contracts `vlm-request.md` rule 5 note on the images form, execution, implementation-notes).
+- **What must not be repeated:** do not put a flag on `RoleSettings` (it enters the S7 stage hash and answer key, pre-mortem 1); do not add image digests to the one-image request hash; the byte-cap name is final.
+
+**Deviations from the Step 0 plan (PM review).** (1) `RoleSettings.backend_defaulted` became `VlmSettings.defaulted_roles` (digest reason above). (2) The byte cap applies to every request, the one-image S7 form too (a provider's size limit is per request); an S7 image above it is a `RequestTooLarge` row (`client_error`, not retried) instead of a provider 4xx. (3) `request_hash` gains per-image digests only for the ordered form, and that form is refused outside mode `generate`, so contracts/vlm-request.md rule 5 (calibration bound to the hash) holds. (4) The tree report line is turn 2 (scope). (5) `cli/outcome.py` changed (S7 lines), outside the listed scope but the only place the S7 report is rendered.
+
+**Noticed, not done:** none beyond the tree report line above.

@@ -45,8 +45,21 @@ EFFORT_DEFAULT = "backend_default"  # protocol-bound: the profile word for "send
 
 
 @dataclass(frozen=True, slots=True)
+class LabelledImage:
+    """One image of the ordered `images` form (T-CTXGEN): the text part sent right before it, the prepared bytes and,
+    for `file_url`, the absolute path on the server's disk."""
+
+    label: str
+    image: PreparedImage
+    path: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class BuildInput:
-    """One request to build. The `effective_*` values are decided by the client's plan (probe, fallback)."""
+    """One request to build. The `effective_*` values are decided by the client's plan (probe, fallback).
+
+    `image` is the one-image form (image part, then the prompt text); `images` the ordered form (label text part and
+    image part for each, then the prompt text). The client never sets both."""
 
     backend: BackendSettings
     role: RoleSettings
@@ -60,6 +73,7 @@ class BuildInput:
     schema: Mapping[str, Any] | None
     schema_name: str | None
     dropped: Mapping[str, str]  # fields dropped before (static table of an earlier probe, or a rejected 400)
+    images: tuple[LabelledImage, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

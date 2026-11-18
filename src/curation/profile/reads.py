@@ -53,12 +53,16 @@ MODES: dict[str, tuple[str, ...]] = {
     "apply": ("CORE", "APPLY"),
 }
 
-# The three documented VLM role identities and the stage that calls each (docs/stages/S3, S7, G).
+# protocol-bound (user decision 327): the backend of a role whose `backend` key is absent or null
+DEFAULT_ROLE_BACKEND = "main"
+# The documented VLM role identities and the stage that calls each (docs/stages/S3, S7, G).
 ROLE_STAGE: dict[str, str] = {
     "scorer": "S7",
     "keyword_scorer": "S7",  # T-012 piece 2: per-keyword requests of the partial band carry their own prompt id
     "teacher": "G",
     "relation_labeler": "S3",
+    # T-CTXGEN: the `concept_context` step writes the concept text of folders without one, before S3 reads the texts
+    "context_writer": "S3",
 }
 
 
@@ -124,6 +128,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("input.folder_mode.keyword_compare.**", ("S0", "S3", "S8", "G")),
     ReadRule("input.folder_mode.csv_match.**", ("S3",)),
     ReadRule("input.folder_mode.precedence", ("S3", "G")),
+    ReadRule("input.folder_mode.create_context.**", ("S3",)),  # T-CTXGEN, decision 326
     ReadRule("input.listing.**", ("S0",)),
     # paths, runtime
     ReadRule("paths.models_dir", ("S2", "S3")),
@@ -263,6 +268,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.roles.keyword_scorer.prompt_id", ("S8",)),
     ReadRule("vlm.roles.teacher.**", (ROLE_STAGE["teacher"],)),
     ReadRule("vlm.roles.relation_labeler.**", (ROLE_STAGE["relation_labeler"],)),
+    ReadRule("vlm.roles.context_writer.**", (ROLE_STAGE["context_writer"],)),
     # review, decision, export, apply, ground truth
     ReadRule(
         "review.verdict_schema", ("RX", "RV", "S8")
@@ -356,8 +362,15 @@ def _bound_stages(norm_path: str, values: Mapping[str, Any]) -> set[str]:
     return {
         ROLE_STAGE[r]
         for r, body in roles.items()
-        if r in ROLE_STAGE and isinstance(body, Mapping) and body.get("backend") == name
+        if r in ROLE_STAGE and isinstance(body, Mapping) and role_backend_name(body) == name
     }
+
+
+def role_backend_name(role: Mapping[str, Any]) -> Any:
+    """The backend a role binds: its `backend` value, or `vlm.backends.main` when the key is absent or null (decision
+    327; the same default as `curation.vlm.settings.DEFAULT_BACKEND`)."""
+    name = role.get("backend")
+    return DEFAULT_ROLE_BACKEND if name is None else name
 
 
 def matching_rules(path: str, values: Mapping[str, Any]) -> list[ReadRule]:

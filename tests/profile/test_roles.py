@@ -32,7 +32,8 @@ def test_the_role_schema_is_a_valid_draft_2020_12_schema_with_one_definition_of_
 def test_the_example_roles_are_valid_in_their_final_form(root: Path, ready: dict[str, Any]) -> None:
     config = load_data(root, ready)
     roles = config["vlm"]["roles"]
-    assert set(roles) == {"scorer", "keyword_scorer", "teacher", "relation_labeler"}
+    assert set(roles) == {"scorer", "keyword_scorer", "teacher", "relation_labeler", "context_writer"}
+    assert roles["context_writer"]["backend"] is None  # decision 327: the example shows the defaulted form
     assert roles["relation_labeler"]["image"] is None  # text only: absent image is null, not a missing key
     assert roles["scorer"]["image"]["format"] == "jpeg"
 
@@ -106,8 +107,8 @@ def test_role_values_outside_the_schema_are_refused_naming_the_key(
 
 @pytest.mark.parametrize(
     "key",
-    ["backend", "mode", "prompt_id", "image", "max_tokens", "sampling", "logprobs", "reasoning", "output"],
-)
+    ["mode", "prompt_id", "image", "max_tokens", "sampling", "logprobs", "reasoning", "output"],
+)  # `backend` may be absent (decision 327: it binds vlm.backends.main; tests/profile/test_ctxgen_profile.py)
 def test_a_required_role_key_that_is_missing_is_refused(root: Path, ready: dict[str, Any], key: str) -> None:
     del_path(ready, f"vlm.roles.teacher.{key}")
     assert any(p.path.startswith("vlm.roles.teacher") for p in problems_of(root, ready))

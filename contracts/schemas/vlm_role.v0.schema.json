@@ -2,11 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "vlm_role.v0",
   "title": "VLM role in a non-template profile",
-  "$comment": "Describes the final form of vlm.roles.<name> (contracts/vlm-request.md). The loader (curation.profile) validates every role against this file and nothing else: template sentinels such as design_required are taken out of the role before this schema applies and the keys they stand for are exempt from `required`. `backend` names an entry of vlm.backends (checked by the loader, a cross-field rule). `image` is null for a text-only role; `x-curation-sentinels` on a property lists the sentinels that key may carry in a template (the one place both the loader and the generated profile.v0 read; a key without it takes none, and `mode`, `backend` and `output.format` select branches of this schema, so they never carry one); the size of the sent image is vlm.image_max_side (decision 89), so there is no per-role long side. Ranges are the schema's own bounds, not engine limits.",
+  "$comment": "Describes the final form of vlm.roles.<name> (contracts/vlm-request.md). The loader (curation.profile) validates every role against this file and nothing else: template sentinels such as design_required are taken out of the role before this schema applies and the keys they stand for are exempt from `required`. `backend` names an entry of vlm.backends (checked by the loader, a cross-field rule); absent or null binds vlm.backends.main, reported in every run report that builds a client (decision 327). `image` is null for a text-only role; `x-curation-sentinels` on a property lists the sentinels that key may carry in a template (the one place both the loader and the generated profile.v0 read; a key without it takes none, and `mode`, `backend` and `output.format` select branches of this schema, so they never carry one); the size of the sent image is vlm.image_max_side (decision 89), so there is no per-role long side. Ranges are the schema's own bounds, not engine limits.",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "backend",
     "mode",
     "prompt_id",
     "image",
@@ -18,7 +17,7 @@
   ],
   "properties": {
     "backend": {
-      "type": "string",
+      "type": ["string", "null"],
       "minLength": 1
     },
     "mode": {

@@ -41,7 +41,12 @@ class VlmRequest:
 
     `image` holds the bytes of the image file (a thumbnail from a shard or the original); `image_path` is needed
     only for the `file_url` transport, a path on the server's own disk. `answer_letters` are the options of the
-    prompt, in the caller's hands (the prompt contract fixes them, not the client)."""
+    prompt, in the caller's hands (the prompt contract fixes them, not the client).
+
+    `images` (T-CTXGEN) is the ordered form of a `generate` request on several images: each entry is sent as the text
+    part `image_labels[i]` (the prompt contract's label, for example `Image 1:`) followed by the image, all before the
+    prompt text; `image_paths[i]` is its server path for `file_url` (empty: none). A request uses `image` or `images`,
+    never both; a scoring request (first-token or structured) keeps the one-image form its calibration is bound to."""
 
     request_id: str
     role: str
@@ -50,6 +55,9 @@ class VlmRequest:
     image_path: str | None = None
     answer_letters: tuple[str, ...] = ()
     fallback_prompt_text: str | None = None
+    images: tuple[bytes, ...] = ()
+    image_paths: tuple[str | None, ...] = ()
+    image_labels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +133,8 @@ class VlmResult:
     budget_used: int
     probe: bool
     raw: dict[str, Any] = field(default_factory=dict)  # the scrubbed response body, for audit and replay
-    image_sent: SentImage | None = None  # None: the request carried no image
+    image_sent: SentImage | None = None  # None: the request carried no image (or used the `images` form)
+    images_sent: tuple[SentImage, ...] = ()  # the `images` form: what was sent for each image, in order
     tokens: TokenUsage = field(default_factory=TokenUsage)  # the provider's documented usage counts
 
 
