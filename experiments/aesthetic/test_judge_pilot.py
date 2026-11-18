@@ -313,7 +313,10 @@ def test_memory_and_decode_concurrency_follow_the_profile(tmp_path: Path, monkey
     [
         ("big_image", "pixel limit"),
         ("escape", "escapes"),
-        ("linked_report", "outputs"),
+        # A link that resolves outside evidence/aesthetic fails profile validation (paths are
+        # resolved there); a link that stays inside reaches the pilot's own link refusal.
+        ("linked_report_outside", "evidence report must be directly under"),
+        ("linked_report_inside", "outputs must not exist or be links"),
     ],
 )
 def test_pilot_refusals(tmp_path: Path, change: str, message: str) -> None:
@@ -329,8 +332,13 @@ def test_pilot_refusals(tmp_path: Path, change: str, message: str) -> None:
         pq.write_table(pa.Table.from_pylist(rows), dataset)
         Image.new("RGB", (2, 2)).save(tmp_path / "data/datasets/TAD66K/x.png")
     else:
+        if change == "linked_report_outside":
+            target = tmp_path / "profile.json"
+        else:
+            target = output.with_name("other-report.json")
+            target.write_text("{}", encoding="utf-8")
         try:
-            output.symlink_to(tmp_path / "profile.json")
+            output.symlink_to(target)
         except OSError:
             pytest.skip("symbolic links are unavailable")
     with pytest.raises(ValueError, match=message):
