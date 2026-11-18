@@ -1,0 +1,129 @@
+# T-CTXGEN: VLM-written concept text for folder-mode concepts without one (`create_context`)
+
+## Task brief
+
+- **Task name:** T-CTXGEN (R-011, R-013, R-006, R-001, R-031, R-008; decisions 326, 327, 328)
+- **Responsible role:** developer (design and build)
+- **Task difficulty and assigned model:** hard (new S3-adjacent stage, VLM role, provenance, resume); Claude Code, Opus 5.5 via `cli_worker.py`
+- **Reasoning effort and reason:** high: new feature touching config, the VLM client, concept discovery and the manifest provenance
+- **Preloaded skills:** `config-audit`, `handoff-report`
+- **Current status:** Step 0 (plan only; stop after it)
+- **What was already done:** nothing; decisions 326 and 327 hold the agreed specification.
+- **Expected output:** first turn: Step 0 in this file (unknowns, at most 5 questions with proposed answers, plan with a checkable finish line). Later turns: the build, after the PM forwards the approval.
+- **Constraints and security cautions:** no `.secrets/`; no GPU, model download, network or paid call; CPU tests with labelled VLM doubles only; input roots are read only except the opt-in in-place mode of decision 326, which never overwrites an existing file.
+- **What must not be repeated:** none yet.
+- **Ignored evidence paths:** None (no review or audit brief).
+
+### Agreed specification (decisions 326 and 327, user-approved)
+
+1. Config `create_context`, default false. Free-style sources are not affected.
+2. When true, a folder-mode concept folder that has neither a concept text file (`input.folder_mode.concept_text_file.names`, in the info tree when `info_root` is set, else in the folder) nor a mapping-CSV row gets a text written by the VLM. The mapping CSV wins over generation.
+3. Inputs to the VLM: with a reference folder, the first k reference images (natural order, decodable stills); without one, the first m folder images in natural name order (decodable stills). k and m are two own keys under `create_context`, both default 3; `reference.max_images` is unchanged. The folder name is also sent and may be junk or wrong.
+4. Output: the concept text-file format (line 1 keywords split by `keyword_separator`, the rest the description), in the folder name's language when the name is meaningful, else English. No per-language rule in source: the language choice is the model's, driven by the prompt.
+5. Where it goes, two options: default writes nothing into input roots, stores the text under the data root and exports a mirrored `infor.txt` tree for the user to copy; opt-in writes the file in place (the info tree when `info_root` is set, else the dataset folder), never overwriting an existing file (skip and report).
+6. A generated text is used like a real text file for embedding and scoring, marked `generated` in the concept report and the manifest provenance; reused on rerun unless the images, folder name, model or prompt change (stage idempotency, R-031).
+7. The call goes through the existing VLM path (`vlm.backends`, `vlm.roles`) with its own role (for example `context_writer`), its own prompt, thinking off, its own call budget. Every VLM role binds its own backend; a role with no backend falls back to `vlm.backends.main`, an explicit user default reported in the run report (decision 327, applies to every role, also the existing `scorer` and `keyword_scorer`).
+
+### Research required before code
+
+- How S3 currently resolves concept text (text file, CSV, folder name) and where `info_root` is read: `src/curation/concepts/discover.py`, `src/curation/concepts/references.py`, `src/curation/concepts/run.py`, `docs/stages/S3-concept-scores.md`.
+- How the VLM client and roles are configured and validated (`vlm.backends`, `vlm.roles`, prompt ids, call budget, structured-answer fallback): `src/curation/profile/model.py`, the VLM client package, `docs/rules/VLM_VERIFIER_RULES.md`, `docs/gpu-execution.md`.
+- Where a free-text generation fits a client built for scoring (first-token logprobs versus a text completion); verify request parameters against the providers' documented API in the installed SDK versions and existing `docs/note/` entries.
+- Stage state and resume conventions: `docs/execution.md`, contracts in `contracts/README.md`, how the manifest records concept provenance.
+
+### Research evidence (Step 0, read this turn)
+
+| Question | Answer | Source | Class |
+| --- | --- | --- | --- |
+| How S3 resolves concept text | `discover()` walks `input.folder_mode.precedence` (`text_file`, `csv`, `folder_name`); info tree first for the text file; `keywords_source` is one of `KEYWORD_SOURCES`; `content_digest` hashes folder, source, keywords, description | `src/curation/concepts/discover.py:33,486-609`, `docs/stages/S3-concept-scores.md:7` | source-verified |
+| Where discovery runs | in the parent, `prepare_source()` before any S3 stage; no client there | `src/curation/concepts/run.py:174-225` | source-verified |
+| `info_root`, reference selection | `input.sources[].info_root` (schema `profile/model.py:508`); references from the decode reference shards, natural order, `status ok` only, info tree's folder wins (`attach_references`) | `profile/model.py:495-551`, `discover.py:435` | source-verified |
+| Text generation in the client | already exists: mode `generate` (`MODE_GENERATE`), output `json_schema` with `validate_response` gives `SCHEMA_INVALID` on a bad body; used by `relation_labeler` (S3 tree). No first-token or structured fallback applies to `generate` | `vlm/types.py:26-28`, `vlm/client.py:432-441,830-838`, S3 doc line 25 | source-verified |
+| Images per request | ONE: `VlmRequest.image: bytes | None`, `BuildInput.image: PreparedImage | None`; k/m images need a client extension | `vlm/types.py:39-52`, `vlm/adapters/base.py:47-62`, `vlm/client.py:562-569` | source-verified |
+| Role backend today | `vlm.roles.<r>.backend` is required (`_text`); roles in schema: `scorer`, `keyword_scorer`, `teacher`, `relation_labeler` | `vlm/settings.py:589-644`, `profile/model.py:1061-1066` | source-verified |
+| Call budget | per backend, `vlm.budget_calls.<backend>` (decision 88), shared ledger; no per-role budget exists | `vlm/settings.py:404-415`, `configs/curation.example.yaml:526` | source-verified |
+| Manifest provenance | the manifest has no provenance column today (`relative_path`, `remove`, `tags`, `uncertain`, optional extras) | `contracts/README.md:215-225` | source-verified |
+| Multi-image request on OpenAI-style chat, Anthropic Messages, Gemini, `llama-server` | All four take several image parts in one user message, in order. Stated counts: Anthropic 600 / 128 MB / 8000x8000 px; OpenAI 1,500 / 512 MB; Gemini 3,600 / 20 MB inline (figures from a page using another request form: assumption for `generateContent`); llama-server `b12329` loops over every `image_url` part, one media marker each, no count limit, needs `--mmproj`. No SDK installed: adapters build JSON over urllib3 and send one image, image first then text. Anthropic advises an `Image N:` text label before each image | [N198](../../docs/note/N198-multi-image-requests.md) | source-verified (Anthropic, adapters), documented (OpenAI, Gemini, llama-server), assumption (Gemini limits) |
+| How S8 `decisions.tags` maps a tag back to its concepts | It does not after the fact: `_compose` (`decision/policy.py:365-393`) adds `book.tags_of(concept)` for the own concept, the kept candidate concepts and (with `add_parent_tag`) parents, then `book.distinct` folds them to canonical text; `decisions` stores only `tags` (`decision/tables.py:30`). `TagBook` maps a folded keyword to a spelling, not to the concepts that gave it to one occurrence. S8 reads the S3 concept rows (`decision/inputs.py:321`), so `keywords_source` is at hand there | `src/curation/decision/policy.py`, `tags.py`, `inputs.py`, `tables.py` | source-verified |
+
+**Design changes from build step 1.** (a) `generated_tags` is computed in S8, inside `_compose`, where the giving concepts are known: a tag is generated when every concept that gave it to this occurrence has `keywords_source: generated`; `decisions` gains a `generated_tags` column (S8 contract and digest pins too, not only S9), propagated to cluster members like `tags`, and S9 copies it. (b) The bounding limit of a multi-image request is bytes (and the llama-server context), not image count: the client checks the summed prepared image bytes against a per-backend profile value before sending (new key in Configuration impact, name fixed in the build). (c) The prompt contract places an `Image N:` text part before each image (Anthropic advice), so `BuildInput` carries ordered parts, not one image plus one text.
+
+### User approval (decision 330, 2026-11-19)
+
+Implementation command given; Q1 to Q5 approved as proposed in Step 0 (role backend absent or null -> `main`, reported; S3 refuses while generation is unfinished; always-written `generated_tags`; a file byte-equal to the stored text stays `generated`; `input.folder_mode.create_context` with one multi-image `generate` request). Design changes (a)-(c) above stand.
+| Decisions 326-328 | absent from this worktree's `tasks/DECISIONS_INDEX.md` (base `e32b843`); the spec above is the source; `recall.py search` found nothing | grep, recall | source-verified |
+| `test_evidence_hash_scopes`, `test_json_depth` | do not exist in this repository (glob `tests/**`); `tests/profile/test_config_key_effect.py` exists | Glob | source-verified |
+
+## Step 0
+
+### Unknowns and failure modes
+
+- Provider behaviour for several images in one request (count limit, ordering, `file_url` with N paths, `llama-server` mtmd support): unresearched; a backend that drops or rejects extra images must fail visibly, never silently describe one image.
+- Junk or wrong folder names: the prompt tells the model the name may be junk and to trust the images; the language choice is the model's (no detector in source). A wrong-language or off-topic text is a model error only a live gold check can measure (`not_run` until the user authorizes a dev-machine run).
+- Malformed answer: non-JSON, schema mismatch, empty keyword after trim/NFC/case-fold dedup, a keyword holding `keyword_separator` or a line break (would not round-trip to the text-file format). All structural checks, no content rule; recorded per folder with a status, never repaired.
+- Refusal, 4xx, budget stop, outage: per-folder audit row; budget/outage leaves the block uncommitted and the stage reports `stopped` (tree-stage pattern).
+- Folder with 0 usable images (all corrupt or animated): no call, problem `generated:no_usable_image`, folder name applies.
+- Race in in-place mode: a text file appears between plan and write; a link or junction in the target path; object-store input (no exclusive create): each is a skip-and-report or a refusal, never an overwrite.
+- Provenance loss: after an in-place write or a user copy of the export, the folder has a real file; without a rule it reads as `text_file`.
+
+### Questions (ranked, each with a proposed answer)
+
+1. **Decision 327 form.** Proposal: `vlm.roles.<r>.backend` may be absent or `null`; both mean `vlm.backends.main`; every run report that builds a client (S7, tree, context) lists each defaulted role; refused naming both keys when `vlm.backends.main` does not exist. The schema keeps refusing an unknown backend name.
+2. **S3 with generation unfinished** (budget stop, pending folders). Proposal: S3 refuses, naming the pending count and `run concept_context`; never a silent fall-back to the folder name. A folder whose answer failed for good (`schema_invalid`, `refused`, re-asks spent) takes the folder name with problem `generated:<status>` and a counted warning.
+3. **Manifest provenance shape.** Proposal: a new always-written column `generated_tags` (`list<string>`, subset of `tags` that no non-generated concept gave to that occurrence; `[]` otherwise) plus counts in `export_report`; contract and digest-pin change. Alternative dropped: an optional `export.extra_columns` entry (easy to miss).
+4. **A real file equal to a generated text.** Proposal: when a folder's text file has exactly the bytes the stage stored for that folder (sha256), the concept stays `keywords_source: generated` (so copying the export in or an in-place write recomputes nothing and keeps provenance); a user-edited file becomes `text_file`.
+5. **Key location and request shape.** Proposal: `input.folder_mode.create_context` (folder mode only), and k/m images in ONE multi-image `generate` request (client gains `images`), after provider notes. Dropped: a contact-sheet mosaic in one image (smaller pixels per image, a layout the model was not asked about).
+
+### Design proposed (and the narrower one dropped)
+
+**Proposed: own resumable stage `concept_context` before S3, multi-image JSON-schema generation, discovery reads its table.**
+- **Stage.** Entry `curation.concepts.context.run_concept_context(store, settings, client, run_id=...)`, run after S0/S2-independent decode (needs only the decode index and reference shards) and before S3. Targets = folders `discover()` would give `folder_name` with no CSV row and no text file present (reuses `discover`, so the CSV-wins rule has one implementation). Shards: per source, blocks of `create_context.block_folders` targets in natural folder order; state per (stage, shard, stage hash, input digest). **Per-folder key** = sha256(folder path, folder name, image origin, ordered `content_id`s of the chosen images); **stage hash** = role values (prompt id and template hash, schema hash, max_tokens, sampling, reasoning, image settings), `vlm.image_max_side/resample`, k, m, backend `model_id` + `model_revision` (never base URL), code version. A rerun reuses any committed row with the same key and stage hash, so adding a folder never repays others (R-031).
+- **Request.** Role `context_writer`: mode `generate`, reasoning `off` (refused otherwise), output `json_schema` schema `concept_context.v0`: `{"keywords": [string, minItems 1], "description": string, "language": string}` (`language` is evidence for the report only). Prompt `prompts/concept_context_v0.md`: folder name verbatim, "may be junk or wrong", write in the folder name's language when it is a meaningful name, else English. Client: `VlmRequest.images: tuple[bytes, ...]` (and `image_paths`), adapters emit N image parts in order, request hash covers every image digest, one ledger call per request. Without logprobs nothing changes: `generate` uses no first-token score and no structured fallback; a backend that drops `output.format` (PARAM_UNSUPPORTED warning) still has its text parsed and schema-checked.
+- **Parse and refusal.** JSON schema, then `split_keywords`-style trim/NFC/fold dedup; a keyword with the separator or a line break, or none left: status `unserializable`/`no_keyword`, re-asked up to `create_context.failed_reasks`, then folder name with the problem. Serialized text = keywords joined by `keyword_separator`, newline, description: the concept text-file format, stored as bytes with its sha256.
+- **Discovery.** `discover(..., generated=Mapping[folder, GeneratedText])`: at the `folder_name` slot of `precedence` a generated text applies first; `KEYWORD_SOURCES` gains `generated`; text-file bytes equal to the stored text keep `generated` (Q4). Concept report lists `generated` concepts with images used, language field, model and prompt id.
+- **Export and in-place (separate idempotent step `export_concept_context`).** Default `export`: `<data_root>/<create_context.export_dir>/<source_id>/<concept folder>/<concept_text_file.names[0]>` plus `context_export.json` (folder, file, sha256); byte-equal files skipped; only files listed in its own JSON are ever removed. `in_place`: target folder = info tree folder when `info_root` is set, else the dataset folder; resolved path contained in that root (existing `paths.py` containment), refused when any segment is a link or junction; any `names` file present -> skip and report; write a temp file in the same folder, `os.link` it to the final name (fails if it exists, never overwrites), unlink temp; object-store input refused for `in_place`.
+- **Manifest.** S9 writes `generated_tags` (Q3); `export_report` counts generated concepts and tags.
+
+**Dropped (narrow):** generation inside S3 `prepare_source` with one contact-sheet image per folder and a line-format free-text answer parsed by line splitting: no resume per folder, mixes an HTTP client into the GPU scheduler, and a weaker parse.
+
+### Plan (build turns, after approval)
+
+1. Research notes: multi-image requests for the three adapters and `llama-server` (installed versions, primary docs), S8 tag-to-concept mapping; record in `docs/note/`.
+2. Decision 327: optional role backend -> `main`, `RoleSettings.backend_defaulted`, report lines in S7, tree and context reports; tests for every role.
+3. Client multi-image (`images`, adapters, hash, memo) with doubles; S7 single-image path unchanged byte for byte (digest-pin suites).
+4. Schema, example profile, dev profile: `create_context` block, `context_writer` role, prompt and schema files.
+5. `concept_context` stage + discovery `generated` source + concept report; S3 refusal when unfinished.
+6. Export / in-place step; S9 `generated_tags`; docs (S3, contracts, execution, implementation-notes).
+
+**Finish line (checkable):** with `create_context.enabled: false` every existing digest-pin test passes unchanged; with it true, a labelled VLM double run on a tiny fixture produces a `generated` concept, a mirrored `infor.txt` export, an in-place write that refuses an existing file and a link, a rerun with zero calls, a recompute after one image or the prompt id changes, `generated_tags` in the manifest, the decision-327 report line for each of the 5 roles; every Configuration-impact row has an override and a refusal test; ruff and the test sets below are green.
+
+**Test sets for the build:** every test importing a changed module (`tests/vlm/`, `tests/concepts/`, `tests/profile/`, `tests/export/`, `tests/decision/` as touched); the configs sweep; `tests/profile/test_config_key_effect.py`; the digest-pin suites (contract and manifest change). `test_evidence_hash_scopes` and `test_json_depth` do not exist here (confirmed).
+
+### Configuration impact
+
+| Key | Type, default | Classification | Example and dev profile | Override test | Refusal test |
+| --- | --- | --- | --- | --- | --- |
+| `input.folder_mode.create_context.enabled` | bool, `false` | configurable | both | true generates | missing key, non-bool |
+| `...create_context.reference_images` (k) | int >= 1, 3 | configurable | both | k=1 sends 1 reference | 0, missing |
+| `...create_context.folder_images` (m) | int >= 1, 3 | configurable | both | m=2 sends 2 images | 0, missing |
+| `...create_context.output` | `export` or `in_place`, `export` | configurable | both | `in_place` writes, never overwrites | other value; `in_place` on object store |
+| `...create_context.export_dir` | filename under data root, `context-export` | configurable | both | other name used | path, `..`, link outside |
+| `...create_context.block_folders` | int >= 1, example value | configurable (resume grain) | both | 1 vs 4 same rows | 0 |
+| `...create_context.max_calls` | int >= 0 or `ask_user` | configurable (own budget, besides `vlm.budget_calls`) | both (`ask_user` in example) | cap 1 stops cleanly | sentinel refuses every call |
+| `...create_context.failed_reasks` | int >= 0, example value | configurable | both | 0 never re-asks; 1 re-asks once | negative |
+| `vlm.roles.context_writer.*` (full role block; mode `generate`, reasoning `off`, output `json_schema`, schema `concept_context.v0`, prompt `concept_context_v0`, `max_tokens` and sampling `design_required`) | RoleSpec | configurable | both | non-default sampling and prompt id change the stage hash | reasoning on, mode not `generate`, image null, unknown prompt or schema id |
+| `vlm.roles.<every role>.backend` absent or null -> `vlm.backends.main` (decision 327) | optional str | configurable (user default) | example shows one defaulted role | absent uses `main`, reported | no `main` backend; unknown name |
+| `vlm.backends.<n>.max_request_image_bytes` (name provisional, build step 1 change b) | int >= 1, per backend | configurable | both (example values from N198, labelled) | a smaller cap refuses a 3-image request before any call | 0, missing |
+| `decisions.generated_tags` / manifest `generated_tags` | `list<string>`, always written | protocol-bound (contract) | | `generated` concept gives a listed tag; a tag also given by a `text_file` concept is not listed | null row refused by the reader |
+| `vlm.budget_calls.<backend>` | existing | configurable | unchanged | shared ledger counts context calls | sentinel refuses |
+| `input.folder_mode.concept_text_file.names[0]`, `keyword_separator` | existing, read | configurable | unchanged | other name/separator in export and serialization | (existing) |
+| Retained literals | `generated` (keywords source), stage names, role name `context_writer`, schema id `concept_context.v0` | protocol-bound / artifact-bound | | | |
+| `main` as fallback backend name | decision 327 | protocol-bound (user decision) | | | |
+
+## Steps
+
+- Step 0 written (research table, questions, design, plan, Configuration impact). Next: stop for PM approval.
+- Build step 1 (research): N198 written and indexed (6 public pages, llama.cpp source at tag `b12329`); S8 tag composition read. Both open rows answered; design changes a-c recorded; no source, config or test edit.
+- Next: wait for `BẮT ĐẦU IMPLEMENTATION T-CTXGEN`, then plan step 2 (decision 327). `not_run`: live multi-image smoke on llama-server (no GPU authorized); line-by-line re-read of the llama.cpp source and the Gemini limits for `generateContent`.
+
+## Handoff
