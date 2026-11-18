@@ -217,7 +217,10 @@ def test_generate_rerun_recompute_export_and_in_place_through_the_command(
     out = capsys.readouterr().out
     assert f"refused (a link or junction on the path): crawl/qx7/{NAME}" in out
     assert not (moved / NAME).exists()
-    os.rmdir(link)
+    if sys.platform == "win32":
+        os.rmdir(link)  # a junction: removes the reparse point only
+    else:
+        os.unlink(link)  # a symbolic link to a directory is not a directory for rmdir
     shutil.move(str(moved), str(link))
 
     # 6. in place: an existing file is never overwritten, the other folder is written; the user's file gives qz9's
