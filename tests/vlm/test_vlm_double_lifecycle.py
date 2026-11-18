@@ -75,16 +75,18 @@ def test_vlm_double_stop_reports_its_own_thread_when_it_does_not_end(monkeypatch
 def test_vlm_double_a_stalled_serving_loop_is_bounded_end_to_end_and_never_delays_another_double(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The REAL `server.shutdown()` of a loop that stalls (CPython waits for it without a timeout): the teardown of two
-    doubles stays inside one budget, names only the stalled double and still stops the other one."""
+    """A serving loop that stalls: the teardown of two doubles stays inside one budget, names only the stalled double
+    and still stops the other one."""
     stalled, other = Double().start(), Double().start()
     entered, release = threading.Event(), threading.Event()
 
-    def stall() -> None:  # runs inside the stalled double's serving loop, once per loop pass
+    def stall() -> (
+        None
+    ):  # runs inside the stalled double's serving loop, in place of one `handle_request` pass
         entered.set()
         release.wait(30)  # test-only ceiling: the `finally` below always releases it
 
-    monkeypatch.setattr(stalled.server, "service_actions", stall)
+    monkeypatch.setattr(stalled.server, "handle_request", stall)
     try:
         assert entered.wait(10), "the stalled loop never ran"
         budget = 0.5
@@ -118,7 +120,7 @@ def test_vlm_double_the_fixture_teardown_reports_every_double_that_outlives_the_
         return stall
 
     for d in (first, second):
-        monkeypatch.setattr(d.server, "service_actions", stall_in(d))
+        monkeypatch.setattr(d.server, "handle_request", stall_in(d))
     try:
         assert all(e.wait(10) for e in entered.values()), "a stalled loop never ran"
         leaked = stop_all([first, second], 0.3)
@@ -128,6 +130,70 @@ def test_vlm_double_the_fixture_teardown_reports_every_double_that_outlives_the_
         first.thread.join(timeout=10)
         second.thread.join(timeout=10)
     assert not first.thread.is_alive() and not second.thread.is_alive()
+
+
+def test_vlm_double_a_stalled_loop_leaves_no_helper_thread_behind_and_ends_cleanly_after_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F4: with a stalled loop, a healthy peer and a 0.05 s budget the only thread of the stalled double that is alive
+    after the teardown is its serving thread (no helper blocked on the stalled loop); once released, none is alive."""
+    before = set(threading.enumerate())
+    stalled, other = Double().start(), Double().start()
+    entered, release = threading.Event(), threading.Event()
+
+    def stall() -> None:
+        entered.set()
+        release.wait(30)  # test-only ceiling: the `finally` below always releases it
+
+    monkeypatch.setattr(stalled.server, "handle_request", stall)
+    try:
+        assert entered.wait(10), "the stalled loop never ran"
+        other.stop()  # the healthy peer is already down, so a 0.05 s budget cannot misname it on a loaded machine
+        leaked = stop_all([stalled, other], 0.05)
+        assert len(leaked) == 1 and stalled.url in leaked[0], leaked
+        alive = {t for t in threading.enumerate() if t.is_alive()} - before
+        assert alive == {stalled.thread}, sorted(t.name for t in alive)
+    finally:
+        release.set()
+        stalled.thread.join(timeout=10)
+        other.thread.join(timeout=10)
+    assert not ({t for t in threading.enumerate() if t.is_alive()} - before)
+    assert stalled.server.socket.fileno() == -1  # closed by the serving thread on its way out
+
+
+def test_vlm_double_a_serving_thread_released_after_the_teardown_ends_quietly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F5: the serving thread is held back before its first instruction, the teardown gives up on it, and the thread is
+    released afterwards: it raises nothing (an exception of a late thread would surface in a later test) and the
+    socket ends closed."""
+    gate = threading.Event()
+    real_run = threading.Thread.run
+    raised: list[BaseException] = []
+
+    def gated_run(self: threading.Thread) -> None:
+        if self.name == "vlm-test-double":
+            gate.wait(30)  # test-only ceiling: the `finally` below always opens the gate
+        real_run(self)
+
+    monkeypatch.setattr(threading.Thread, "run", gated_run)
+    monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args.exc_value))
+    d = Double().start()
+    try:
+        leaked = stop_all([d], 0.05)
+        assert len(leaked) == 1 and d.url in leaked[0], leaked
+    finally:
+        gate.set()
+        d.thread.join(timeout=10)
+    assert not d.thread.is_alive()
+    assert raised == [], raised
+    assert d.server.socket.fileno() == -1
+
+
+def test_vlm_double_a_double_that_never_started_is_closed_by_its_stop() -> None:
+    d = Double()
+    d.stop()
+    assert d.server.socket.fileno() == -1
 
 
 def test_vlm_double_stop_ends_the_thread_and_a_second_stop_does_not_raise(double: Double) -> None:

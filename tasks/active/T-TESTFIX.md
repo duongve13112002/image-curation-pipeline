@@ -146,3 +146,51 @@ No runtime setting is affected. Literals in the changed path: `STOP_WAIT_S`, `PO
 ### Noticed, not done
 
 - `tests/concepts/conftest.py:80` still calls `d.stop()` per double in turn (out of scope); it works with the new `stop(timeout)` default but keeps a per-double 10 s budget.
+
+## Fix round 2
+
+### Step 0
+
+- RCA known and approved (F4 unbounded `server.shutdown()` helper thread, F5 two owners of the listening-socket close); confirmed in installed CPython 3.12.10 `socketserver` (`handle_request` registers the socket with its selector on the calling thread; `shutdown()` waits on an `Event` without timeout; `ThreadingMixIn.server_close` joins nothing for daemon handlers).
+- Plan: the double's own loop `while not stop_event.is_set(): server.handle_request()` with `server.timeout = POLL_S`, the serving thread owns `server_close()` in its `finally`; teardown only sets the event and joins against the shared deadline, closing the socket itself only for a never-started double.
+- Finish line: both reviewer reproductions are tests that fail on the old `doubles.py` and pass on the new; 3 to 5 mutants; ruff clean; suites green. Test-only.
+
+### Steps
+
+1. `tests/vlm/doubles.py`: `Double._serve` (the loop above), `server.timeout = POLL_S`, `_started` flag, `begin_stop()` = `stop_event.set()` (no helper thread, no `_stopper`), `finish_stop(deadline)` joins the serving thread and raises naming the double if it lives; it closes the socket itself only when `_started` is false. `stop_all` and `stop` unchanged.
+2. `tests/vlm/test_vlm_double_lifecycle.py`: the two F1 tests now stall the loop through the instance attribute `handle_request` (was `service_actions`, which the new loop does not call). New tests: F4 `..._leaves_no_helper_thread_behind_and_ends_cleanly_after_release`, F5 `..._released_after_the_teardown_ends_quietly` (gates `Thread.run` of the thread named `vlm-test-double`, so it holds on the old and the new code), `..._a_double_that_never_started_is_closed_by_its_stop`.
+3. Bug-class audit of `doubles.py` and `conftest.py`: the threads are the serving thread (now the sole closer), the per-request handler threads (daemon, started by `ThreadingMixIn`; they wait on `stop_event`, which teardown sets first, so `hang` and `delay_s` end at once; they are not joined: they act only on the double's own `received` under its lock and on their own connection) and the `make_double` fixture (one call, `stop_all`). `conftest.py` starts no thread itself; the session `moto_endpoint` fixture lives in `tests/storage/storage_fixtures.py` (out of scope). No further defect.
+4. F4 test flake found and fixed in the round: with a 0.05 s budget the healthy peer, still inside its 0.05 s poll, was also named (2 leaks). The test now stops the healthy peer first, then runs `stop_all([stalled, other], 0.05)`. The F1 tests (0.5 s and 0.3 s budgets) are unchanged in budget.
+
+### Evidence (before and after)
+
+| Finding | Old `doubles.py` (HEAD copy in `.tmp/fr2/old`, stall hook `service_actions`) | New |
+| --- | --- | --- |
+| F4 | FAILED: `AssertionError: ['vlm-test-double', 'vlm-test-double-stop']` (helper thread alive after the teardown) | passed |
+| F5 | FAILED: `[ValueError('Invalid file descriptor: -1')]` raised by the late serving thread | passed |
+| never started | FAILED (`RuntimeError ... did not stop`: the old `begin_stop` runs a `shutdown()` that never returns) | passed |
+
+Note: the "before" run used the F4 test as first written (it still had the healthy-peer race of step 4; it failed on the helper thread assertion, line 152, after the leak check passed).
+
+Mutants on a scratch copy (`.tmp/fr2/mutants_fr2.py`: `test_vlm_double_lifecycle.py` plus a two-fixture mini conftest copied from the real one): M0 unmutated: 9 passed. M1 serving thread no longer closes: KILLED. M2 never-started double not closed: KILLED. M3 a live thread is not reported: KILLED. M5 no poll timeout: KILLED (error after the 10 s wait). M6 teardown closes the socket AND the loop has no stop check before its first pass (the F5 shape): KILLED. **M4 teardown closes the socket itself, alone: SURVIVED**, an equivalent mutant: the stop check before the first pass already makes the early close harmless (the late thread never reaches the selector); the single-owner rule and the check are two defences and M6 removes both.
+
+### Checks
+
+- `ruff check` on `tests/vlm/doubles.py`, `tests/vlm/test_vlm_double_lifecycle.py`, `tests/vlm/conftest.py`, `tests/fit/test_fit_vlmheld.py`: `All checks passed!`; `ruff format --check`: `4 files already formatted` (final bytes).
+- Suite (`tests/vlm`, `tests/concepts/test_s3t_review.py`, `tests/concepts/test_s3t_stage.py`, `tests/fit/test_fit_vlmheld.py`, `-n 2`, `test_slot.py`): **1016 passed, 1 skipped in 404.64 s**. It ran before the last edit (the F4 test's `other.stop()` line and a comment move in `doubles.py`). On the final bytes I re-ran `test_vlm_double_lifecycle.py`, `test_vlm_client.py` and `test_s3t_review.py` three times: **148 passed** each (93.2, 87.5, 88.5 s). The full set was not re-run on the final bytes (`not_run`).
+- Not applicable (no source or config change): configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest-pin suites. `not_run`: Ubuntu and remote CI, live models.
+
+### Configuration audit
+
+No runtime setting affected. `STOP_WAIT_S`, `POLL_S`, the 0.05/0.3/0.5 s budgets and the 30 s gate and stall ceilings = `test-only`; `LOOPBACK` = `safety-bound` (the double never binds elsewhere). No `defect`.
+
+### Handoff
+
+- **Current status:** F4 and F5 fixed with before and after reproductions; nothing committed. Changed: `tests/vlm/doubles.py`, `tests/vlm/test_vlm_double_lifecycle.py`, this file (`tests/vlm/conftest.py` unchanged: it still calls `stop_all`). No source change. Scratch left: `.tmp/fr2/{mutants_fr2.py,src_show.py,suite.txt}` (small) and `.tmp/fr2/bt` (the scratch tree was 65.4 MB logical in total, 0.065 GB; `purge_tmp.py` refuses `bt` because a test creates a `models` directory inside it; for the PM to remove). Other scratch removed.
+- **What was already done:** F1 to F3 (round 1) kept; F4 and F5 fixed; the stop path has no helper thread and the serving thread alone closes the socket.
+- **What the next agent must do:** delta re-review of `doubles.py` and the lifecycle test file only; CI on both platforms is still `not_run`.
+- **What must not be repeated:** do not close the listening socket from the teardown thread while the serving thread is alive; do not use `serve_forever` plus `shutdown()` for a bounded stop; do not use a budget below the poll interval with a healthy peer that is not yet stopped.
+
+### Noticed, not done
+
+- `tests/concepts/conftest.py:80` (already listed in round 1).

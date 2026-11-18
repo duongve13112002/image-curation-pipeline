@@ -110,47 +110,50 @@ class Double:
 
         self.server = ThreadingHTTPServer((LOOPBACK, 0), Handler)
         self.server.daemon_threads = True
-        self._stopper: threading.Thread | None = None
-        self.thread = threading.Thread(
-            target=self.server.serve_forever,
-            kwargs={"poll_interval": POLL_S},
-            name="vlm-test-double",
-            daemon=True,
-        )
+        # `handle_request` returns after this long, so the serving loop sees the stop request
+        self.server.timeout = POLL_S
+        self._started = False
+        self.thread = threading.Thread(target=self._serve, name="vlm-test-double", daemon=True)
 
     @property
     def url(self) -> str:
         host, port = self.server.server_address[:2]
         return f"http://{host!s}:{port}"
 
+    def _serve(self) -> None:
+        """The serving thread: one request at a time until the stop request, then it closes the listening socket itself.
+        The loop is the double's own (not `serve_forever` and `shutdown()`: CPython's `shutdown()` waits without a timeout
+        for the loop to leave, so no wait on it can be bounded), and this thread is the ONLY owner of the close: the
+        socket is registered with the selector inside `handle_request`, so a close from another thread could land
+        before that registration and fail it. A thread released late (after the wait gave up) sees the stop request
+        before its first pass, closes and ends without raising."""
+        try:
+            while not self.stop_event.is_set():
+                self.server.handle_request()
+        finally:
+            self.server.server_close()
+
     def start(self) -> Double:
+        self._started = True
         self.thread.start()
         return self
 
     def begin_stop(self) -> None:
-        """Signals the stop without waiting. `server.shutdown()` blocks (an `Event.wait()` without a timeout, CPython
-        `socketserver`) until the serving loop leaves, so it runs on a helper thread that the later wait can bound."""
+        """Signals the stop without waiting and without any helper thread."""
         self.stop_event.set()
-        if self._stopper is None:
-            self._stopper = threading.Thread(
-                target=self.server.shutdown, name="vlm-test-double-stop", daemon=True
-            )
-            self._stopper.start()
 
     def finish_stop(self, deadline: float) -> None:
-        """Waits, until the monotonic `deadline`, for the serving loop and its own thread; a loop that outlives it is an
-        error of THIS double and names it (the fixture used to scan every thread of the process by name, which made one
-        test fail for another test's leftovers). The listening socket is closed in every case."""
+        """Waits, until the monotonic `deadline`, for the serving thread; one that outlives it is an error of THIS double
+        and names it (the fixture used to scan every thread of the process by name, which made one test fail for
+        another test's leftovers). That thread closes the listening socket in its own `finally`, now or later; this
+        method closes it only for a double whose thread never started (nobody else would)."""
         self.begin_stop()  # no-op when already signalled
-        assert self._stopper is not None
-        try:
-            self._stopper.join(timeout=max(0.0, deadline - time.monotonic()))
-            if not self._stopper.is_alive():  # the loop left, so the serving thread ends at once
-                self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
-            if self._stopper.is_alive() or self.thread.is_alive():
-                raise RuntimeError(f"the double on {self.url} did not stop within its wait budget")
-        finally:
+        if not self._started:
             self.server.server_close()
+            return
+        self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self.thread.is_alive():
+            raise RuntimeError(f"the double on {self.url} did not stop within its wait budget")
 
     def stop(self, timeout: float | None = None) -> None:
         """Stops this double within `timeout` seconds (default `STOP_WAIT_S`)."""
