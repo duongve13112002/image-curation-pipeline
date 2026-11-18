@@ -30,7 +30,8 @@ from curation.source_mode import ROOT_FOLDER, ROOT_LEVEL_IMAGES_RETIRED
 from .errors import ConceptsConfigError, ConceptsInputError
 
 OK = "ok"  # protocol-bound: `files.status` of a file that decoded as a still image (contracts/README.md)
-KEYWORD_SOURCES = ("text_file", "csv", "folder_name")
+GENERATED = "generated"  # T-CTXGEN: a concept text written by vlm.roles.context_writer (decision 326)
+KEYWORD_SOURCES = ("text_file", "csv", "folder_name", GENERATED)
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,6 +491,7 @@ def discover(
     folder_counts: Mapping[str, int],
     references: Sequence[ReferenceFile] = (),
     info_view: InfoView | None = None,
+    generated: Mapping[str, Any] | None = None,
 ) -> Discovery:
     """The concepts of one source from the folders S0 listed (`folder_counts`: relative folder -> image files), the
     concept files in the source and the files of its reference shards (`references`, empty when the reference folder
@@ -557,13 +559,27 @@ def discover(
         keywords: tuple[str, ...] = ()
         chosen = "folder_name"
         description = ""
+        gen = None if generated is None else generated.get(folder)
         for choice in fm.precedence:
             if choice == "text_file" and fm.text_enabled:
                 info_folder = None if match is None else match.by_concept.get(folder)
                 parsed = _read_text_of(view, info_view, folder, info_folder, fm, problems, findings)
                 if parsed is not None and parsed[0]:
                     keywords, chosen, description = parsed[0], "text_file", parsed[1]
+                    # decision 330 Q4: a file with exactly the bytes the stage stored (an in-place write or a copied
+                    # export) keeps its provenance; an edited file is the user's own text
+                    if gen is not None and gen.raw is not None and gen.raw == parsed[2]:
+                        chosen = GENERATED
                     break
+            elif choice == "folder_name" and gen is not None:
+                if gen.status == "ok" and gen.keywords:
+                    keywords, chosen, description = tuple(gen.keywords), GENERATED, gen.description
+                    break
+                problems.append(
+                    f"generated:{gen.status}"
+                )  # a failed answer: the folder name, with its reason
+                keywords, chosen = (leaf_of(folder),), "folder_name"
+                break
             elif choice == "csv" and row is not None and fm.csv_name_column_enabled:
                 split = split_keywords(row.name, fm.separator, fm.compare)
                 problems += [f"csv:{p}" for p in split.problems]
@@ -654,8 +670,8 @@ def _read_text_of(
     fm: FolderModeSettings,
     problems: list[str],
     findings: InfoFindings,
-) -> tuple[tuple[str, ...], str] | None:
-    """The concept text file of one concept: the info tree's (first present name) wins over the dataset folder's, no
+) -> tuple[tuple[str, ...], str, bytes] | None:
+    """(keywords, description, raw bytes of the winning file). The concept text file of one concept: the info tree's (first present name) wins over the dataset folder's, no
     merge (decision 274). Both present with other bytes: a finding (never a keyword problem, so the content digest
     stays what the winning file says and a file moved between origins recomputes nothing). An info-tree file that
     cannot be decoded never hides the dataset's: it is a finding with its path and the dataset's file, then the CSV and
@@ -682,7 +698,10 @@ def _read_text_of(
                     if found is not None and found[1] != info_found[1]:
                         findings.text_collisions.append(folder)
                     found = info_found
-    return None if found is None else _parse_text(found[0], found[1], fm, problems)
+    if found is None:
+        return None
+    parsed = _parse_text(found[0], found[1], fm, problems)
+    return None if parsed is None else (parsed[0], parsed[1], found[1])
 
 
 def _parse_text(

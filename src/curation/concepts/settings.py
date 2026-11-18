@@ -104,6 +104,10 @@ class ConceptsSettings:
     health: HealthSettings
     resume: bool
     references: ReferenceSettings
+    # T-CTXGEN: `input.folder_mode.create_context`; None when the mapping has no such block (the profile schema refuses
+    # that at load, so only a library caller's own mapping lacks it). Never part of an S3 stage hash: a generated text
+    # reaches S3 through the concepts' content digest only, so `enabled: false` changes no S3 digest.
+    create_context: Any = None
 
     @property
     def adopt_stale_config(self) -> tuple[str, ...]:
@@ -227,6 +231,7 @@ class ConceptsSettings:
             ),
             resume=resume,
             references=_references(_block(concepts, "concepts", name="references")),
+            create_context=_context(values),
         )
 
     @classmethod
@@ -293,6 +298,12 @@ class ConceptsSettings:
             "coherence_rank_fraction": self.health.coherence_rank_fraction,
             "min_coherence": self.health.min_coherence,
         }
+
+
+def _context(values: Mapping[str, Any]) -> Any:
+    from .context import ContextSettings  # the context module imports this one
+
+    return ContextSettings.from_values(values)
 
 
 def gpu_compute(concepts: Mapping[str, Any]) -> str:

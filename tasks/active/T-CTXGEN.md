@@ -205,7 +205,41 @@ Runs 1 and 2 ran on bytes that differ from the final ones only by that comment m
 | `CONTEXT_PROMPT_ID`, `CONTEXT_SCHEMA_ID`, `CONTEXT_OUTPUTS`, `ROLE_STAGE["context_writer"]` | `profile/enums.py`, `reads.py` | | | | artifact-bound / protocol-bound |
 | Label `Image <n>:` | the prompt contract (`prompts/README.md`), passed by the caller; the client holds no label text | | | | protocol-bound (prompt contract) |
 
+### Build turn 2 (plan step 5, export half of step 6)
+
+**Pre-mortem (write into input roots, contract).** 1. In-place write overwrites a user file in a race: temp file then `os.link` (fails on an existing name), any `names` file present is a skip. 2. A link or junction redirects the write: the folder's `realpath` must equal root realpath + folder, and no segment may be a symlink. 3. Enabling changes S3 digests while disabled: `create_context` is never in an S3 stage hash; a generated text reaches S3 only through the content digest. 4. A changed k or m repays every folder: k, m are not in the stage hash; the per-folder key holds the chosen images. 5. S3 silently uses the folder name while generation is unfinished: `generated_texts` refuses with the pending count.
+
+**Research evidence (turn 2, re-read).**
+
+| Question | Answer | Source | Class |
+| --- | --- | --- | --- |
+| Discovery loop, text-file reader | `discover` precedence loop, `_read_text_of` returned (keywords, description) only; now also the winning raw bytes | `concepts/discover.py:486-700` | source-verified |
+| S3 entry | `prepare_source` calls `discover` once, before any model work | `concepts/run.py:174-249` | source-verified |
+| Block resume pattern | `store.resume_check(stage, shard, hash, digest)`, `commit_shard`, `_Stop` leaves the block uncommitted | `concepts/tree/run.py:181-260`, `compute.py:66` | source-verified |
+| Decodable stills | decode `files.parquet` `relative_path, content_id, folder, status` (`ok`) | `decode/tables.py:23`, `concepts/inputs.py:122` | source-verified |
+| References | `ConceptReferences.images` natural order, `origin` dataset/info tree | `discover.py:199,435-483` | source-verified |
+| Input view and links | the view refuses a key resolving outside its root (links included) | `storage/keys.py:205` (seen in a test run) | experiment |
+| S8 tag composition | `_compose` (7 callers), `TagBook`, `DECISIONS_SCHEMA`; not changed this turn | `decision/policy.py:365-473`, `tables.py` | source-verified |
+
+**Steps (turn 2).**
+- New `src/curation/concepts/context.py`: `ContextSettings` (strict; `hash_view` from raw profile values so S3 computes the same stage hash without a client), `check_role`, `plan_source` (targets from `discover`: `folder_name`, no description, no `text_file:`/`csv:` problem), per-folder key, `committed_rows` pool (block indices form a prefix), `run_concept_context` (blocks of `block_folders`, `max_calls` own cap, `failed_reasks` in-run re-asks, statuses `schema_invalid`/`refused`/`provider_rejected`/`unserializable`/`no_keyword`/`no_usable_image`), `ContextReport.lines()` (decision 327 line per role, per generated folder: images used, origin, language, model, prompt id), `generated_texts` (S3 refusal), `export_concept_context` (`export` mirror + `context_export.json`, `in_place` temp + hard link).
+- `discover(..., generated=)`: `GENERATED` in `KEYWORD_SOURCES`; at the `folder_name` slot an `ok` text applies, a failed one gives the folder name with `generated:<status>`; a text file byte-equal to the stored text stays `generated`. `ConceptsSettings.create_context` (None when the mapping has no block). `prepare_source` reads `generated_texts` when enabled.
+- Design change (d): k and m left the stage hash (the per-folder key holds the chosen images), so a changed k or m recomputes only the folders whose images change.
+
+**Checks (turn 2).** `tests/concepts/test_ctxgen_stage.py` 23 passed; `tests/concepts tests/profile/test_config_key_effect.py tests/cli/test_decide_population.py` on the final bytes: **542 passed** (393 s). `ruff check src tests tools`: clean after `--fix` on the two new files (3 fixes: import order, 2 x UP012); `ruff format`: 3 files reformatted, then clean. `mypy` / `mypy --platform linux`: `Success: no issues found in 583 source files`. Mutants: `not_run` (step budget spent).
+
 ## Handoff
+
+**Turn 2 (plan step 5, export half of step 6), worker build 2.**
+
+- **Current status:** step 5 built and tested; step 6 export/in-place built and tested; S8/S9 `generated_tags`, contracts, docs, note renumber, mutants NOT done (step budget). Uncommitted.
+- **What was already done:** see Build turn 2 above; tests in `tests/concepts/test_ctxgen_stage.py` cover: generated concept read by S3, rerun zero calls, S3 refusal, disabled path unchanged, k/m effect per folder, sampling and template bytes recompute, `block_folders` 1 vs 8 reuse, `max_calls` cap stop and `ask_user` refusal, `failed_reasks` 0/1, export mirror idempotent with `export_dir` override, in-place no-overwrite + Q4 provenance, junction refusal, object-store refusal, bad and missing values.
+- **What the next agent must do:** (1) S8: `TagBook` learns generated concepts (`keywords_source == "generated"` from `inputs._concept_rows`), `_compose` returns the generated subset (a tag is generated only when every concept that gave it is generated), `Decision.generated_tags`, `DECISIONS_SCHEMA` column, `run.py` writer; verdict tags (`apply_verdict`) need a rule (proposal: generated when every book concept with that fold is generated). (2) S9 manifest `generated_tags` + reader check + `export_report` counts; digest pins updated deliberately. (3) CLI wiring of `concept_context` / `export_concept_context` if the PM wants it (the tree stage has none either). (4) Docs: S3 doc, `contracts/README.md` (`concept_context` table, `keywords_source` `generated`), `docs/execution.md`, `docs/implementation-notes.md` (deviations below), profiles comment; `vlm-request.md` rule 5 note. (5) Rename `docs/note/N189-multi-image-requests.md` to N197 after T-AESTHETIC merges, fix links and the index row. (6) 3-10 mutants on `context.py` and the `discover` edits. (7) Tree report `role_backends` line (turn-1 item, still open).
+- **What must not be repeated:** do not put k or m back into the stage hash; do not test the link refusal with a link leaving the root (the input view refuses it earlier); no flag on `RoleSettings`.
+
+**Deviations (turn 2, PM review).** (a) k, m out of the stage hash (design said in). (b) `ConceptsSettings.create_context` is None when a library mapping lacks the block (the profile schema refuses it at load). (c) No proof-before-trust probe like the tree: a 4xx or malformed body counts as the folder's own failure. (d) `generated` applies only at the `folder_name` slot of `precedence`.
+
+**Noticed, not done:** the tree report line (turn 1); CLI wiring.
 
 **Turn 1 (plan steps 2-4), worker build 1.**
 
