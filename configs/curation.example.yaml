@@ -628,7 +628,7 @@ review:                                  # R-034, decision 72: batches reviewed 
         command: [codex, exec, --image, "{sheet}", --model, "{model}", -c, "model_reasoning_effort=\"{effort}\"", --sandbox, read-only, --skip-git-repo-check, --ephemeral]
         stdin: prompt
         answer_key: null
-        model: gpt-6.1-sol               # the Codex review row of .agents/policy/PM_POLICY.md section 2 (an example; confirm it with `codex` /model before a run)
+        model: gpt-6.2-sol               # the Codex review row of .agents/policy/PM_POLICY.md section 2 (an example; confirm it with `codex` /model before a run)
         effort: medium
         timeout_s: 600
         concurrency: 1
