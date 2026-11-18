@@ -64,7 +64,7 @@ def test_pinned_prompt_data_matches_upstream() -> None:
     assert system == prompts["SYSTEM_PROMPT"] and "theme" in before and "Aesthetics" in after
     with pytest.raises(ValueError, match="SHA-256"):
         load_prompt_data(path, "0" * 64)
-    source = Path("D:/Project_github/image-curation-pipeline/.tmp/qib-src/checklists.py")
+    source = Path(__file__).resolve().parents[2] / ".tmp/qib-src/checklists.py"
     if not source.is_file():
         pytest.skip("PM-supplied upstream source is absent")
     upstream = runpy.run_path(str(source))

@@ -30,7 +30,7 @@ def test_v25_synthetic_mapping_and_normalization(tmp_path: Path) -> None:
 
 
 def test_v25_pm_checkpoint_strictly_loads() -> None:
-    path = Path("D:/Project_github/image-curation-pipeline/.tmp/v25-head/aesthetic_predictor_v2_5.pth")
+    path = Path(__file__).resolve().parents[2] / ".tmp/v25-head/aesthetic_predictor_v2_5.pth"
     if not path.is_file():
         pytest.skip("PM-supplied checkpoint is absent")
     assert path.stat().st_size == 2644834
