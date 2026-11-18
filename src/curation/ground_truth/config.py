@@ -59,9 +59,16 @@ def v_int(lo: int) -> Callable[[Any, str], int]:
 
 
 def _number(value: Any, path: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _bad(path, f"must be a finite number, got {value!r}")
-    return float(value)
+    try:
+        # an int beyond float range makes `float()` (and `math.isfinite`) raise OverflowError: refuse it with the key
+        num = float(value)
+    except OverflowError:
+        raise _bad(path, "must be a finite number, got an integer outside the float range") from None
+    if not math.isfinite(num):
+        raise _bad(path, f"must be a finite number, got {value!r}")
+    return num
 
 
 def v_fraction_closed(value: Any, path: str) -> float:

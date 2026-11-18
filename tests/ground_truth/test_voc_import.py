@@ -110,6 +110,12 @@ def settings(**over: Any) -> VocImportSettings:
     )
 
 
+@pytest.mark.parametrize("huge", [10**400, -(10**400)])
+def test_voc_multi_label_fraction_huge_int_is_refused_with_the_key(huge: int) -> None:
+    with pytest.raises(GroundTruthConfigError, match="multi_label_fraction"):
+        settings(multi_label_fraction=huge)
+
+
 @pytest.fixture
 def voc(project: Path) -> Path:
     return make_voc(project, make_spec())
