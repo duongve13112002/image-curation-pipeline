@@ -164,6 +164,12 @@ jobs:
         shell: bash
         run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/embedding_eval tests/embedding_eval
 
+      # T-AESTHETIC: the experiment's OS lock has a POSIX `flock` branch that only this Linux job runs.
+      - name: Tests of experiments/aesthetic
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/aesthetic experiments/aesthetic
+
       - name: ruff check src tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
