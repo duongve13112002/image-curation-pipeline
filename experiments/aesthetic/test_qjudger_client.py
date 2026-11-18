@@ -1,0 +1,175 @@
+"""Labelled loopback HTTP double; never contacts a live model."""
+
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
+
+from curation.vlm.errors import TransportError
+from curation.vlm.secret import Secret
+from experiments.aesthetic.qjudger_client import QJudgerClient, count_results
+
+
+def test_http_double_body_retry_budget_and_parse_failure(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(body)
+            payload: Any
+            if len(calls) == 1:
+                status, payload = 400, {"error": {"param": "top_k"}}
+            elif len(calls) == 2:
+                status, payload = 503, {}
+            elif len(calls) == 3:
+                status, payload = (
+                    200,
+                    {"choices": [{"message": {"content": '{"Composition": {"score": 2}}'}}]},
+                )
+            else:
+                status, payload = 200, {"choices": [{"message": {"content": "invalid"}}]}
+            encoded = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    profile = json.loads(Path(__file__).with_name("profile.example.json").read_text(encoding="utf-8"))[
+        "qjudger"
+    ]
+    profile.update(
+        endpoint=f"http://127.0.0.1:{server.server_port}/v1",
+        model="double",
+        concurrency=1,
+        call_budget=4,
+        prompt_data=Path(__file__).with_name("qjudger_prompts.json"),
+        ledger=tmp_path / "calls.json",
+    )
+    dummy = tmp_path / "dummy.key"
+    dummy.write_text("owned-test-key", encoding="utf-8")
+    client = QJudgerClient(
+        profile, tmp_path, secret=Secret(dummy.read_text(encoding="utf-8")), sleep=lambda _: None
+    )
+    try:
+        image = Image.new("RGB", (3, 2))
+        first = client.score({"a": (image, "theme")})["a"]
+        assert (first.score, first.parse_failed, first.attempts) == (100, False, 3)
+        assert first.warnings == ("PARAM_UNSUPPORTED: top_k",)
+        assert "top_k" not in calls[1]
+        assert calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+        messages = calls[0]["messages"]
+        assert messages[0]["role"] == "system"
+        parts = messages[1]["content"]
+        assert [part["type"] for part in parts] == ["text", "image_url", "text"]
+        assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+        profile["image_format"] = "jpeg"
+        second = client.score({"b": (image, "theme")})
+        assert calls[3]["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+        assert second["b"].parse_failed
+        assert count_results(second) == {"parse_failures": 1, "unscored_images": 1}
+        with pytest.raises(ValueError, match="budget"):
+            client.score({"c": (image, "theme")})
+        replacement = QJudgerClient(profile, tmp_path, secret=Secret(dummy.read_text(encoding="utf-8")))
+        try:
+            with pytest.raises(ValueError, match="budget"):
+                replacement.score({"d": (image, "theme")})
+        finally:
+            replacement.close()
+    finally:
+        client.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_timeout_stops_the_batch_and_keeps_finished_results(tmp_path: Path) -> None:
+    calls = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal calls
+            self.rfile.read(int(self.headers["Content-Length"]))
+            calls += 1
+            if calls > 1:
+                time.sleep(1.5)  # outlast the 0.3 s request deadline
+            encoded = json.dumps({"choices": [{"message": {"content": '{"Composition": {"score": 2}}'}}]})
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            try:
+                self.wfile.write(encoded.encode())
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    profile = json.loads(Path(__file__).with_name("profile.example.json").read_text(encoding="utf-8"))[
+        "qjudger"
+    ]
+    profile.update(
+        endpoint=f"http://127.0.0.1:{server.server_port}/v1",
+        model="double",
+        concurrency=1,
+        timeout_seconds=0.3,
+        retries=0,
+        call_budget=10,
+        prompt_data=Path(__file__).with_name("qjudger_prompts.json"),
+        ledger=tmp_path / "calls.json",
+    )
+    client = QJudgerClient(profile, tmp_path, secret=Secret("owned-test-key"), sleep=lambda _: None)
+    delivered: list[str] = []
+    try:
+        image = Image.new("RGB", (3, 2))
+        images = {key: (image, "theme") for key in ("a", "b", "c")}
+        with pytest.raises(TransportError):
+            client.score(images, on_result=lambda key, _result: delivered.append(key))
+        # "a" finished and was delivered; "b" timed out; "c" never started, so no budget was spent on it.
+        assert delivered == ["a"]
+        assert json.loads((tmp_path / "calls.json").read_text(encoding="utf-8")) == {"calls": 2}
+    finally:
+        client.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("provider", None, "provider"),
+        ("provider", "unknown", "provider"),
+        ("provider", "anthropic", "provider"),
+        ("provider", "gemini", "provider"),
+        ("thinking", True, "thinking"),
+        ("call_budget", None, "budget"),
+        ("key_file", None, "key file"),
+    ],
+)
+def test_judge_refuses_unsupported_or_missing_settings(
+    tmp_path: Path, key: str, value: Any, message: str
+) -> None:
+    profile = json.loads(Path(__file__).with_name("profile.example.json").read_text(encoding="utf-8"))[
+        "qjudger"
+    ]
+    if value is None:
+        del profile[key]
+    else:
+        profile[key] = value
+    with pytest.raises(ValueError, match=message):
+        QJudgerClient(profile, tmp_path, secret=Secret("owned-test-key"))

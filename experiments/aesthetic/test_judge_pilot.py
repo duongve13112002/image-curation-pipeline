@@ -1,0 +1,284 @@
+"""CPU-only judge pilot tests; every client is an explicitly labelled double, never a live backend."""
+
+import json
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from PIL import Image
+
+import experiments.aesthetic.judge_pilot as pilot_module
+from experiments.aesthetic.__main__ import main
+from experiments.aesthetic.judge_pilot import judge_pilot
+from experiments.aesthetic.locking import StaleLockWarning
+from experiments.aesthetic.profile import load_profile
+from experiments.aesthetic.qjudger_client import JudgeResult
+from experiments.aesthetic.test_profile import _ready_profile
+
+
+def _setup(
+    tmp_path: Path, *, items: int = 2, repeats: int = 3, **runtime: int
+) -> tuple[Path, dict[str, Any]]:
+    data = _ready_profile()
+    data["qjudger"].update(pilot_items=items, pilot_repeats=repeats)
+    data["runtime"].update(runtime)
+    root = tmp_path / "data/datasets/TAD66K/images"
+    root.mkdir(parents=True)
+    records = []
+    for index in range(items):
+        Image.new("RGB", (2 + index, 2)).save(root / f"{index}.png")
+        records.append(
+            {
+                "identity": str(index),
+                "relative_path": f"{index}.png",
+                "score": float(index),
+                "split": "test",
+                "group": "synthetic",
+            }
+        )
+    dataset = tmp_path / data["paths"]["dataset_table"]
+    dataset.parent.mkdir(parents=True)
+    pq.write_table(pa.Table.from_pylist(records), dataset)
+    (tmp_path / data["paths"]["evidence_report"]).parent.mkdir(parents=True)
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps(data), encoding="utf-8")
+    return profile, data
+
+
+class Double:
+    """Labelled test double of the judge client: score equals the item index unless told otherwise."""
+
+    def __init__(
+        self,
+        fail_after: int | None = None,
+        parse_fail: set[str] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.keys: list[str] = []
+        self.batches: list[int] = []
+        self.fail_after, self.parse_fail = fail_after, parse_fail or set()
+        self.error = error or TimeoutError("double timeout")
+
+    def score(
+        self, images: dict[str, Any], *, on_result: Callable[[str, JudgeResult], None]
+    ) -> dict[str, JudgeResult]:
+        self.batches.append(len(images))
+        results = {}
+        for key in images:
+            if self.fail_after is not None and len(self.keys) >= self.fail_after:
+                raise self.error
+            self.keys.append(key)
+            failed = key in self.parse_fail
+            results[key] = JudgeResult(None if failed else float(key.split(":")[0]), failed, (), 1)
+            on_result(key, results[key])
+        return results
+
+    def close(self) -> None:
+        raise AssertionError("an injected client is never closed by the pilot")
+
+
+def _run(tmp_path: Path, profile: Path, client: Any) -> dict[str, Any]:
+    return judge_pilot(load_profile(profile, tmp_path), profile, tmp_path, client=client)
+
+
+def _paths(tmp_path: Path, data: dict[str, Any]) -> tuple[Path, Path, Path]:
+    table = tmp_path / data["paths"]["score_table"]
+    return table, table.with_name(table.name + ".journal"), tmp_path / data["paths"]["evidence_report"]
+
+
+def test_judge_pilot_cli_with_synthetic_client_double(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    profile, data = _setup(tmp_path)
+
+    class CliDouble(Double):
+        def __init__(self, *_args: Any) -> None:
+            super().__init__()
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr("experiments.aesthetic.judge_pilot.QJudgerClient", CliDouble)
+    monkeypatch.setattr(
+        sys, "argv", ["aesthetic", "--project-root", str(tmp_path), "--profile", str(profile), "judge-pilot"]
+    )
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert (report["items"], report["repeats"], report["parse_rate"], report["repeat_consistency"]) == (
+        2,
+        3,
+        1,
+        1,
+    )
+    assert (report["attempts"], report["resumed_units"]) == (6, 0)
+    assert report["rank_correlation"] == pytest.approx(1)
+    table, _, output = _paths(tmp_path, data)
+    assert json.loads(output.read_text(encoding="utf-8")) == report
+    assert pq.read_table(table).num_rows == 6
+    with pytest.raises(ValueError, match="outputs"):
+        main()
+
+
+def test_malformed_answer_is_a_finished_unit_and_is_not_retried_on_resume(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    table, journal, output = _paths(tmp_path, data)
+    first = Double(fail_after=3, parse_fail={"0:1"})
+    with pytest.raises(TimeoutError):
+        _run(tmp_path, profile, first)
+    assert not table.exists() and not output.exists()
+    assert len(list(journal.glob("u*.json"))) == 3
+    second = Double(parse_fail={"0:1"})
+    report = _run(tmp_path, profile, second)
+    assert second.keys == ["1:1"]
+    assert (report["resumed_units"], report["attempts"]) == (3, 4)
+    assert report["parse_rate"] == pytest.approx(0.75)
+    rows = pq.read_table(table).to_pylist()
+    assert [row["parse_failed"] for row in rows] == [False, True, False, False]
+    assert [row["score"] for row in rows] == [0.0, None, 1.0, 1.0]
+    # The unscored repeat keeps item 0 out of the consistency count; item 1 is consistent.
+    assert report["repeat_consistency"] == pytest.approx(0.5)
+
+
+def test_resumed_result_equals_uninterrupted_result(tmp_path: Path) -> None:
+    whole, whole_data = _setup(tmp_path / "whole", items=3, repeats=2, shard_size=2)
+    resumed, resumed_data = _setup(tmp_path / "resumed", items=3, repeats=2, shard_size=2)
+    _run(tmp_path / "whole", whole, Double())
+    killed = Double(fail_after=4, error=RuntimeError("killed between rows"))
+    with pytest.raises(RuntimeError, match="between rows"):
+        _run(tmp_path / "resumed", resumed, killed)
+    _run(tmp_path / "resumed", resumed, Double())
+    left = pq.read_table(_paths(tmp_path / "whole", whole_data)[0]).to_pylist()
+    right = pq.read_table(_paths(tmp_path / "resumed", resumed_data)[0]).to_pylist()
+    assert left == right
+
+
+def test_kill_leftovers_are_recovered_or_refused(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    table, journal, output = _paths(tmp_path, data)
+    with pytest.raises(TimeoutError):
+        _run(tmp_path, profile, Double(fail_after=1))
+    # A write killed before its rename leaves a temporary file; a kill after the table leaves a table.
+    # The leftover names a finished unit, so only the loader (not a later rewrite) can remove it.
+    (journal / "u00000000-0000.json.tmp").write_text("{", encoding="utf-8")
+    table.write_bytes(b"stale")
+    lock = journal.with_name(journal.name + ".lock")
+    lock.write_text('{"pid": 1}', encoding="utf-8")  # a dead owner's record; no process holds the lock
+    double = Double()
+    with pytest.warns(StaleLockWarning, match="dead process"):
+        report = _run(tmp_path, profile, double)
+    assert any("recovered stale lock" in warning for warning in report["warnings"])
+    assert double.keys == ["0:1", "1:0", "1:1"]
+    assert not list(journal.glob("*.tmp")) and report["resumed_units"] == 1
+    assert pq.read_table(table).num_rows == 4 and output.is_file()
+    with pytest.raises(ValueError, match="outputs"):
+        _run(tmp_path, profile, Double())
+
+
+@pytest.mark.parametrize("damage", ["torn", "foreign", "other-run", "unknown-name", "no-identity"])
+def test_damaged_journal_is_refused_not_silently_discarded(tmp_path: Path, damage: str) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    _, journal, _ = _paths(tmp_path, data)
+    with pytest.raises(TimeoutError):
+        _run(tmp_path, profile, Double(fail_after=2))
+    unit = journal / "u00000000-0000.json"
+    record = json.loads(unit.read_text(encoding="utf-8"))
+    if damage == "torn":
+        unit.write_text(unit.read_text(encoding="utf-8")[:10], encoding="utf-8")
+    elif damage == "foreign":
+        unit.write_text(json.dumps({**record, "identity_sha256": "0" * 64}), encoding="utf-8")
+    elif damage == "other-run":
+        unit.write_text(json.dumps({**record, "repeat": 1}), encoding="utf-8")
+    elif damage == "unknown-name":
+        (journal / "notes.txt").write_text("x", encoding="utf-8")
+    else:
+        (journal / "identity.json").unlink()
+    with pytest.raises(ValueError, match="journal"):
+        _run(tmp_path, profile, Double())
+
+
+def test_changed_image_or_profile_refuses_resume(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    with pytest.raises(TimeoutError):
+        _run(tmp_path, profile, Double(fail_after=1))
+    Image.new("RGB", (9, 9)).save(tmp_path / "data/datasets/TAD66K/images/0.png")
+    with pytest.raises(ValueError, match="different inputs"):
+        _run(tmp_path, profile, Double())
+    Image.new("RGB", (2, 2)).save(tmp_path / "data/datasets/TAD66K/images/0.png")
+    data["qjudger"]["pilot_repeats"] = 3
+    profile.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="different inputs"):
+        _run(tmp_path, profile, Double())
+
+
+def test_finished_journal_needs_no_client(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    table, _, output = _paths(tmp_path, data)
+    _run(tmp_path, profile, Double())
+    table.unlink()
+    output.unlink()
+    report = _run(tmp_path, profile, Double())
+    assert report["resumed_units"] == 4 and report["attempts"] == 4
+
+
+def test_memory_and_decode_concurrency_follow_the_profile(tmp_path: Path, monkeypatch: Any) -> None:
+    profile, _ = _setup(tmp_path, items=5, repeats=2, shard_size=2, decode_workers=2)
+    live = peak = 0
+    lock = threading.Lock()
+    real = pilot_module._decode
+
+    def counted(path: Path, digest: str) -> Image.Image:
+        nonlocal live, peak
+        with lock:
+            live += 1
+            peak = max(peak, live)
+        time.sleep(0.05)
+        try:
+            return real(path, digest)
+        finally:
+            with lock:
+                live -= 1
+
+    monkeypatch.setattr(pilot_module, "_decode", counted)
+    double = Double()
+    _run(tmp_path, profile, double)
+    assert peak == 2
+    assert double.batches == [4, 4, 2]  # shard_size items per call, each with `repeats` units
+    profile2, _ = _setup(tmp_path / "single", items=3, repeats=2, shard_size=3, decode_workers=1)
+    peak = 0
+    double = Double()
+    _run(tmp_path / "single", profile2, double)
+    assert peak == 1 and double.batches == [6]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("big_image", "pixel limit"),
+        ("escape", "escapes"),
+        ("linked_report", "outputs"),
+    ],
+)
+def test_pilot_refusals(tmp_path: Path, change: str, message: str) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    table, _, output = _paths(tmp_path, data)
+    if change == "big_image":
+        data["runtime"]["max_image_pixels"] = 4
+        profile.write_text(json.dumps(data), encoding="utf-8")
+    elif change == "escape":
+        dataset = tmp_path / data["paths"]["dataset_table"]
+        rows = pq.read_table(dataset).to_pylist()
+        rows[0]["relative_path"] = "../x.png"
+        pq.write_table(pa.Table.from_pylist(rows), dataset)
+        Image.new("RGB", (2, 2)).save(tmp_path / "data/datasets/TAD66K/x.png")
+    else:
+        try:
+            output.symlink_to(tmp_path / "profile.json")
+        except OSError:
+            pytest.skip("symbolic links are unavailable")
+    with pytest.raises(ValueError, match=message):
+        _run(tmp_path, profile, Double())
+    assert not table.exists()
