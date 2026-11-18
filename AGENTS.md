@@ -18,7 +18,7 @@ Release 0.2, 2026-11-10. **This file is the single rule source** for Claude Code
 
 - Analyse behaviour, inputs/outputs, constraints, acceptance criteria, risks and missing information first; give a short analysis and a plan with reasons.
 - Never silently guess product semantics, edit permissions, model identity, API behaviour or deployment settings; ask, and meanwhile do only independent, clear work.
-- **Step 0:** every task not marked `trivial` starts with the template's Step 0 (unknowns, at most 5 ranked questions, a plan with a checkable finish line). A file-changing task then stops until its plan is read; read-only roles continue.
+- **Step 0:** every task not marked `trivial` starts with the template's Step 0 (unknowns, at most 5 ranked questions, a plan with a checkable finish line). A file-changing task then stops until its plan is read; read-only roles, lite-lane tasks and user-approved scopes continue (decision 329).
 - **User away (the default, decision 78): never block.** Take the conservative reversible choice, log it in `tasks/STATUS.md` as "PM decision pending user review", ask in chat, continue. Only a plan the user must read waits.
 - **Check settled points first:** before asking, search `tasks/DECISIONS_INDEX.md`, `tasks/STATUS.md` and `recall.py search`; never re-ask a settled point.
 
