@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from PIL import Image
 
 from .embed_cli import file_digest, shard_lock
 from .metrics import _correlation, _ranks
-from .qjudger_client import JudgeResult, QJudgerClient
+from .qjudger_client import JudgeResult, QJudgerClient, read_ledger_calls
 
 _UNIT = re.compile(r"u(\d{8})-(\d{4})\.json")
 _UNIT_KEYS = {"identity_sha256", "item", "repeat", "score", "parse_failed", "warnings", "attempts"}
@@ -133,7 +134,14 @@ def judge_pilot(
     paths = profile["paths"]
     source, table_path, report_path = paths["dataset_table"], paths["score_table"], paths["evidence_report"]
     journal = table_path.with_name(table_path.name + ".journal")
-    if report_path.is_symlink() or report_path.exists() or table_path.is_symlink() or journal.is_symlink():
+    staging = journal.with_name(journal.name + ".new")
+    if (
+        report_path.is_symlink()
+        or report_path.exists()
+        or table_path.is_symlink()
+        or journal.is_symlink()
+        or staging.is_symlink()
+    ):
         raise ValueError("pilot outputs must not exist or be links")
     if table_path.exists() and not journal.exists():
         raise ValueError("pilot outputs must not exist or be links")
@@ -190,17 +198,23 @@ def _judge_pilot(
     }
     identity_sha256 = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     identity_path = journal / "identity.json"
+    staging = journal.with_name(journal.name + ".new")
     if journal.exists():
         if identity_path.is_symlink() or not identity_path.is_file():
             raise ValueError("pilot journal has no identity")
         if json.loads(identity_path.read_text(encoding="utf-8")) != {"sha256": identity_sha256, **identity}:
             raise ValueError("pilot journal belongs to different inputs")
     else:
-        journal.mkdir()
+        # Publish the journal whole: a kill before the final rename leaves only a staging directory, which the
+        # next run (it holds the lock) discards, so no kill point leaves a journal without its identity.
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir()
         _atomic_write(
-            identity_path,
+            staging / "identity.json",
             lambda stream: json.dump({"sha256": identity_sha256, **identity}, stream, sort_keys=True),
         )
+        os.replace(staging, journal)
     done = _load_units(journal, identity_sha256, len(rows), repeats)
     resumed = len(done)
 
@@ -221,6 +235,7 @@ def _judge_pilot(
         done[(item, repeat)] = result
 
     pending = [i for i in range(len(rows)) if any((i, r) not in done for r in range(repeats))]
+    ledger_before = read_ledger_calls(cfg["ledger"])
     owned = client is None and bool(pending)
     if owned:
         client = QJudgerClient(cfg, root)
@@ -245,6 +260,7 @@ def _judge_pilot(
     finally:
         if owned:
             client.close()
+    ledger_after = read_ledger_calls(cfg["ledger"])
     records: list[dict[str, Any]] = []
     human: list[float] = []
     predicted: list[float] = []
@@ -285,7 +301,11 @@ def _judge_pilot(
         "items": len(rows),
         "repeats": repeats,
         "resumed_units": resumed,
-        "attempts": sum(result.attempts for result in done.values()),
+        # Calls of finished, journaled units over all resumes. A call charged and then lost to a kill is in
+        # the ledger figures below (this run's own spend is after minus before) but in no journal entry.
+        "journaled_attempts": sum(result.attempts for result in done.values()),
+        "ledger_calls_before": ledger_before,
+        "ledger_calls_after": ledger_after,
         "warnings": sorted(
             {warning for result in done.values() for warning in result.warnings}
             | ({recovered_lock} if recovered_lock else set())

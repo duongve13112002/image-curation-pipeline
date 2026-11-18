@@ -114,7 +114,11 @@ def test_judge_pilot_cli_with_synthetic_client_double(tmp_path: Path, monkeypatc
         1,
         1,
     )
-    assert (report["attempts"], report["resumed_units"]) == (6, 0)
+    assert (report["journaled_attempts"], report["resumed_units"]) == (6, 0)
+    assert "attempts" not in report and (report["ledger_calls_before"], report["ledger_calls_after"]) == (
+        0,
+        0,
+    )
     assert report["rank_correlation"] == pytest.approx(1)
     table, _, output = _paths(tmp_path, data)
     assert json.loads(output.read_text(encoding="utf-8")) == report
@@ -134,7 +138,7 @@ def test_malformed_answer_is_a_finished_unit_and_is_not_retried_on_resume(tmp_pa
     second = Double(parse_fail={"0:1"})
     report = _run(tmp_path, profile, second)
     assert second.keys == ["1:1"]
-    assert (report["resumed_units"], report["attempts"]) == (3, 4)
+    assert (report["resumed_units"], report["journaled_attempts"]) == (3, 4)
     assert report["parse_rate"] == pytest.approx(0.75)
     rows = pq.read_table(table).to_pylist()
     assert [row["parse_failed"] for row in rows] == [False, True, False, False]
@@ -200,6 +204,55 @@ def test_damaged_journal_is_refused_not_silently_discarded(tmp_path: Path, damag
         _run(tmp_path, profile, Double())
 
 
+@pytest.mark.parametrize("kill_point", ["staging-created", "identity-write", "before-publish"])
+def test_a_kill_while_creating_the_journal_leaves_nothing_to_clean_by_hand(
+    tmp_path: Path, monkeypatch: Any, kill_point: str
+) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    table, journal, output = _paths(tmp_path, data)
+    staging = journal.with_name(journal.name + ".new")
+    real_write, real_replace = pilot_module._atomic_write, pilot_module.os.replace
+
+    def killed_write(path: Path, write: Any, *, binary: bool = False) -> None:
+        if path.name == "identity.json" and kill_point == "staging-created":
+            raise KeyboardInterrupt  # killed after mkdir, before any identity byte
+        if path.name == "identity.json" and kill_point == "identity-write":
+            path.with_name(path.name + ".tmp").write_text("{", encoding="utf-8")  # torn temporary
+            raise KeyboardInterrupt
+        real_write(path, write, binary=binary)
+
+    def killed_replace(source: Any, target: Any) -> None:
+        if Path(source) == staging and kill_point == "before-publish":
+            raise KeyboardInterrupt  # identity complete, final rename not done
+        real_replace(source, target)
+
+    monkeypatch.setattr(pilot_module, "_atomic_write", killed_write)
+    monkeypatch.setattr(pilot_module.os, "replace", killed_replace)
+    with pytest.raises(KeyboardInterrupt):
+        _run(tmp_path, profile, Double())
+    monkeypatch.undo()
+    assert not journal.exists() and staging.is_dir()  # no journal that a rerun would have to refuse
+    double = Double()
+    report = _run(tmp_path, profile, double)  # the same command, no manual cleanup
+    assert not staging.exists() and report["resumed_units"] == 0 and len(double.keys) == 4
+    assert pq.read_table(table).num_rows == 4 and output.is_file()
+
+
+def test_report_separates_journaled_attempts_from_ledger_spend(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    ledger = tmp_path / data["qjudger"]["ledger"]
+    ledger.write_text(json.dumps({"calls": 7}), encoding="utf-8")  # spend of an earlier, killed run
+
+    class Charging(Double):
+        def score(self, images: dict[str, Any], **kw: Any) -> dict[str, JudgeResult]:
+            ledger.write_text(json.dumps({"calls": 12}), encoding="utf-8")  # 5 charged, 4 journaled
+            return super().score(images, **kw)
+
+    report = _run(tmp_path, profile, Charging())
+    assert report["journaled_attempts"] == 4
+    assert (report["ledger_calls_before"], report["ledger_calls_after"]) == (7, 12)
+
+
 def test_changed_image_or_profile_refuses_resume(tmp_path: Path) -> None:
     profile, data = _setup(tmp_path, items=2, repeats=2)
     with pytest.raises(TimeoutError):
@@ -221,7 +274,7 @@ def test_finished_journal_needs_no_client(tmp_path: Path) -> None:
     table.unlink()
     output.unlink()
     report = _run(tmp_path, profile, Double())
-    assert report["resumed_units"] == 4 and report["attempts"] == 4
+    assert report["resumed_units"] == 4 and report["journaled_attempts"] == 4
 
 
 def test_memory_and_decode_concurrency_follow_the_profile(tmp_path: Path, monkeypatch: Any) -> None:

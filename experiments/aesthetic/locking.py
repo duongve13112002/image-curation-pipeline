@@ -6,10 +6,16 @@ Windows `msvcrt.locking` (a byte-range lock the system releases when the process
 `fcntl.flock` (released when the last descriptor closes, also at process end). The file is never deleted,
 which avoids the unlink race; a clean exit empties it, so non-empty content at acquisition marks a previous
 owner that died without cleaning up.
+
+Sources and classes: docs/note/N197-os-file-lock-semantics.md. Win32 documents that the system releases
+a terminated process's locks only after a time that "depends upon available system resources", so a resume
+right after a kill can be refused for a moment: the refusal says so, and a caller with a short critical
+section may pass `wait_seconds` to wait for the lock instead.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -20,8 +26,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-# The Windows byte-range lock sits far beyond the owner record so the record stays readable.
+# protocol-bound: the Windows byte-range lock sits far beyond the owner record so the record stays readable.
 _LOCK_OFFSET = 1 << 30
+# implementation-bound: a wait polls this many times per `wait_seconds`; it never changes the outcome.
+_POLLS_PER_WAIT = 50
+# protocol-bound: the owner record is a small JSON object.
+_RECORD_BYTES = 4096
 
 
 class StaleLockWarning(UserWarning):
@@ -33,6 +43,13 @@ class LockInfo:
     recovered: str | None
 
 
+def _held_errnos() -> frozenset[int]:
+    """Errors that mean "another owner holds it" (N197); every other error is a real failure."""
+    if sys.platform == "win32":
+        return frozenset({errno.EACCES, getattr(errno, "EDEADLOCK", errno.EACCES)})
+    return frozenset({errno.EWOULDBLOCK, errno.EAGAIN})
+
+
 def _try_lock(fd: int) -> bool:
     if sys.platform == "win32":
         import msvcrt
@@ -40,15 +57,19 @@ def _try_lock(fd: int) -> bool:
         os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+        except OSError as error:
+            if error.errno in _held_errnos():
+                return False
+            raise
         return True
     import fcntl
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
+    except OSError as error:
+        if error.errno in _held_errnos():
+            return False
+        raise
     return True
 
 
@@ -64,17 +85,34 @@ def _unlock(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+def _acquire(fd: int, name: str, wait_seconds: float) -> None:
+    deadline = time.monotonic() + wait_seconds
+    pause = wait_seconds / _POLLS_PER_WAIT
+    while not _try_lock(fd):
+        if time.monotonic() >= deadline:
+            raise FileExistsError(
+                f"{name} is held by a running process (one that has just ended can still hold it for a "
+                "moment while the operating system releases it): rerun the same command; never delete "
+                "the lock file"
+            )
+        time.sleep(pause)
+
+
 @contextmanager
-def owned_lock(path: Path) -> Iterator[LockInfo]:
-    """Hold `path` for the block; refuse while another live process holds it; recover a dead owner's."""
+def owned_lock(path: Path, *, wait_seconds: float = 0.0) -> Iterator[LockInfo]:
+    """Hold `path` for the block; refuse while another live process holds it; recover a dead owner's.
+
+    `wait_seconds` is how long to keep trying while another owner holds it (0 refuses at once)."""
+    if wait_seconds < 0:
+        raise ValueError("lock wait must not be negative")
     if path.is_symlink():
         raise ValueError("lock path is a link")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     try:
-        if not _try_lock(fd):
-            raise FileExistsError(f"{path.name} is held by a running process")
-        with path.open("rb") as stream:
-            previous = stream.read(4096).strip()
+        _acquire(fd, path.name, wait_seconds)
+        os.lseek(fd, 0, os.SEEK_SET)
+        previous = os.read(fd, _RECORD_BYTES).strip()  # through the held descriptor, not a second open
         recovered = None
         if previous:
             recovered = (

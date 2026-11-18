@@ -8,6 +8,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N197 | [OS file locks: Win32 LockFileEx and _locking, flock(2), Python msvcrt and fcntl](N197-os-file-lock-semantics.md) | source-verified, experiment | T-AESTHETIC run and ledger locks |
 | N196 | [Qwen-Image-Bench judge script contract](N196-qwen-image-bench-judge-contract.md) | documented | T-AESTHETIC candidate 5 (Q-Judger client) |
 | N195 | [Public aesthetic heads on SigLIP and SigLIP 2](N195-siglip-aesthetic-heads.md) | documented | T-AESTHETIC candidate 1 |
 | N194 | [Q-Align / OneAlign aesthetic scorer](N194-q-align-one-align.md) | documented | T-AESTHETIC leak reference |

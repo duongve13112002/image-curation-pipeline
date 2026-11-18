@@ -46,6 +46,14 @@ def count_results(results: Mapping[str, JudgeResult]) -> dict[str, int]:
     }
 
 
+def read_ledger_calls(ledger: Path) -> int:
+    """Calls charged so far (0 without a ledger file); the file is replaced atomically, so a read is whole."""
+    data = json.loads(ledger.read_text(encoding="utf-8")) if ledger.exists() else {"calls": 0}
+    if set(data) != {"calls"} or type(data["calls"]) is not int or data["calls"] < 0:
+        raise ValueError("invalid Q-Judger call ledger")
+    return int(data["calls"])
+
+
 class QJudgerClient:
     """Use a validated experiment profile and count every network attempt against its budget."""
 
@@ -91,18 +99,17 @@ class QJudgerClient:
             if not ledger.parent.is_dir() or ledger.is_symlink() or ledger.parent.is_symlink():
                 raise ValueError("Q-Judger ledger requires a regular project state path")
             lock = ledger.with_name(ledger.name + ".lock")
-            with owned_lock(lock):
-                data = json.loads(ledger.read_text(encoding="utf-8")) if ledger.exists() else {"calls": 0}
-                if set(data) != {"calls"} or type(data["calls"]) is not int or data["calls"] < 0:
-                    raise ValueError("invalid Q-Judger call ledger")
-                if data["calls"] >= self.profile["call_budget"]:
+            # Another run may share this ledger: wait up to the request timeout for its short critical section.
+            with owned_lock(lock, wait_seconds=self.profile["timeout_seconds"]):
+                calls = read_ledger_calls(ledger)
+                if calls >= self.profile["call_budget"]:
                     raise ValueError("Q-Judger call budget exhausted")
                 temporary = ledger.with_name(ledger.name + ".new")
                 if temporary.is_symlink():
                     raise ValueError("Q-Judger ledger temporary path is a link")
                 temporary.unlink(missing_ok=True)  # only a dead owner leaves one; this lock is ours
                 with temporary.open("x", encoding="utf-8") as stream:
-                    json.dump({"calls": data["calls"] + 1}, stream)
+                    json.dump({"calls": calls + 1}, stream)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temporary, ledger)

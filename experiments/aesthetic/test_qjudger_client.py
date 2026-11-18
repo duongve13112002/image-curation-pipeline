@@ -12,6 +12,7 @@ from PIL import Image
 
 from curation.vlm.errors import TransportError
 from curation.vlm.secret import Secret
+from experiments.aesthetic.locking import owned_lock
 from experiments.aesthetic.qjudger_client import QJudgerClient, count_results
 
 
@@ -147,6 +148,50 @@ def test_timeout_stops_the_batch_and_keeps_finished_results(tmp_path: Path) -> N
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def _admission_client(tmp_path: Path, timeout_seconds: float) -> QJudgerClient:
+    profile = json.loads(Path(__file__).with_name("profile.example.json").read_text(encoding="utf-8"))[
+        "qjudger"
+    ]
+    profile.update(
+        timeout_seconds=timeout_seconds,
+        call_budget=10,
+        prompt_data=Path(__file__).with_name("qjudger_prompts.json"),
+        ledger=tmp_path / "calls.json",
+    )
+    return QJudgerClient(profile, tmp_path, secret=Secret("owned-test-key"))
+
+
+@pytest.mark.parametrize(("timeout_seconds", "admitted"), [(20.0, True), (0.2, False)])
+def test_admission_waits_for_another_process_sharing_the_ledger_up_to_the_request_timeout(
+    tmp_path: Path, timeout_seconds: float, admitted: bool
+) -> None:
+    """A second run (the other stage, or a second process) holds the ledger lock briefly: wait, then refuse."""
+    client = _admission_client(tmp_path, timeout_seconds)
+    held, release = threading.Event(), threading.Event()
+
+    def other_run() -> None:  # a separate descriptor, as another process would hold
+        with owned_lock(tmp_path / "calls.json.lock"):
+            held.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=other_run)
+    holder.start()
+    try:
+        assert held.wait(30)
+        threading.Timer(0.5, release.set).start()
+        if admitted:
+            client._admit()
+            assert json.loads((tmp_path / "calls.json").read_text(encoding="utf-8")) == {"calls": 1}
+        else:
+            with pytest.raises(FileExistsError, match="held by a running process"):
+                client._admit()
+            assert not (tmp_path / "calls.json").exists()  # a refused admission charges nothing
+    finally:
+        release.set()
+        holder.join()
+        client.close()
 
 
 @pytest.mark.parametrize(
