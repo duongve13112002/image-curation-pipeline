@@ -7,11 +7,12 @@ requests BEFORE `make_double` are torn down AFTER it: that order lets a test obs
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Iterator
 
 import pytest
 
-from doubles import Double, Reply
+from doubles import Double, Reply, stop_all
 
 
 @pytest.fixture
@@ -69,6 +70,64 @@ def test_vlm_double_stop_reports_its_own_thread_when_it_does_not_end(monkeypatch
     finally:
         real_thread.join(timeout=10)  # the real server did shut down inside `stop`
     assert not real_thread.is_alive()
+
+
+def test_vlm_double_a_stalled_serving_loop_is_bounded_end_to_end_and_never_delays_another_double(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The REAL `server.shutdown()` of a loop that stalls (CPython waits for it without a timeout): the teardown of two
+    doubles stays inside one budget, names only the stalled double and still stops the other one."""
+    stalled, other = Double().start(), Double().start()
+    entered, release = threading.Event(), threading.Event()
+
+    def stall() -> None:  # runs inside the stalled double's serving loop, once per loop pass
+        entered.set()
+        release.wait(30)  # test-only ceiling: the `finally` below always releases it
+
+    monkeypatch.setattr(stalled.server, "service_actions", stall)
+    try:
+        assert entered.wait(10), "the stalled loop never ran"
+        budget = 0.5
+        started = time.monotonic()
+        leaked = stop_all([stalled, other], budget)
+        elapsed = time.monotonic() - started
+        assert len(leaked) == 1 and stalled.url in leaked[0] and other.url not in leaked[0], leaked
+        assert elapsed < budget + 2.0, elapsed  # the whole teardown, not only its last wait, is bounded
+        assert not other.thread.is_alive()  # cleaned up although the first double failed
+        assert stalled.thread.is_alive()  # still stalled: the leak report is true
+    finally:
+        release.set()
+        stalled.thread.join(timeout=10)
+        other.thread.join(timeout=10)
+    assert not stalled.thread.is_alive() and not other.thread.is_alive()
+
+
+def test_vlm_double_the_fixture_teardown_reports_every_double_that_outlives_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two stalled doubles: both are named (the first failure does not hide the second one)."""
+    first, second = Double().start(), Double().start()
+    release = threading.Event()
+    entered = {id(d): threading.Event() for d in (first, second)}
+
+    def stall_in(d: Double) -> Callable[[], None]:
+        def stall() -> None:
+            entered[id(d)].set()
+            release.wait(30)  # test-only ceiling: the `finally` below always releases it
+
+        return stall
+
+    for d in (first, second):
+        monkeypatch.setattr(d.server, "service_actions", stall_in(d))
+    try:
+        assert all(e.wait(10) for e in entered.values()), "a stalled loop never ran"
+        leaked = stop_all([first, second], 0.3)
+        assert len(leaked) == 2 and first.url in leaked[0] and second.url in leaked[1], leaked
+    finally:
+        release.set()
+        first.thread.join(timeout=10)
+        second.thread.join(timeout=10)
+    assert not first.thread.is_alive() and not second.thread.is_alive()
 
 
 def test_vlm_double_stop_ends_the_thread_and_a_second_stop_does_not_raise(double: Double) -> None:

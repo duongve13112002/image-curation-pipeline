@@ -443,6 +443,35 @@ CALIBRATION_KEYS = [
 ]
 
 
+VLM_ARTIFACT = "vlm_fitted.json"  # the artifact the base commit writes (`vlm.stage.calibration_artifact` of the test profile)
+CALIBRATION_TABLES = ["reliability_vlm_test", "vlm_calibration_keys", "vlm_kind_balance"]
+REQUEST_KINDS = ["candidate", "keyword", "own"]  # one calibration entry per request kind of the seeded world
+
+
+def calibration_json(results: list[FitResult]) -> dict[str, Any]:
+    return {r.name: r for r in results}[CALIBRATION].to_json(full=True)
+
+
+def assert_base_calibration_schema(cal: Mapping[str, Any]) -> None:
+    """The artifact schema the base commit writes, without a computed number (those differ per platform): the artifact name,
+    its versioned schema, one non-empty entry per request kind and the three non-empty evidence tables."""
+    assert cal["status"] == FITTED and sorted(cal) == CALIBRATION_KEYS
+    assert cal["values"] == {"vlm.stage.calibration_artifact": VLM_ARTIFACT}
+    assert list(cal["artifacts"]) == [VLM_ARTIFACT]
+    artifact = cal["artifacts"][VLM_ARTIFACT]
+    assert artifact["schema"] == "vlm_calibration.v1" and set(artifact["identity"]) == {
+        "fit_id",
+        "evidence_report",
+    }
+    entries = artifact["entries"]
+    assert sorted(e["key"]["request_kind"] for e in entries) == REQUEST_KINDS
+    for e in entries:  # a fitted curve: the method and equally long, non-empty knots
+        assert e["method"] and e["x"] and len(e["x"]) == len(e["y"])
+    assert sorted(cal["tables"]) == CALIBRATION_TABLES
+    assert all(cal["tables"][name] for name in CALIBRATION_TABLES)
+    assert {row["key"] for row in cal["tables"]["vlm_calibration_keys"]} == set(cal["counts"]["keys"])
+
+
 def serial_digest(obj: object) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -497,11 +526,31 @@ def test_with_nothing_held_every_result_and_the_report_are_byte_equal_to_the_bas
         got = {r.name: serial_digest(r.to_json(full=True)) for r in results if r.name != CALIBRATION}
         assert got == BASE_SERIAL[scenario]["results"]
         assert report_digest(results) == BASE_SERIAL[scenario]["report"]
-        cal = {r.name: r for r in results}[CALIBRATION].to_json(full=True)
-        assert cal["status"] == FITTED and sorted(cal) == CALIBRATION_KEYS
+        cal = calibration_json(results)
+        assert_base_calibration_schema(cal)
         unheld_calibration = unheld_calibration or serial_digest(cal)
         # numbers differ per platform, never between held variants
         assert serial_digest(cal) == unheld_calibration
+
+
+# every held band cut the overlay can carry, as a number: own and candidate, present and absent direction
+NUMERIC_HELD = [(OWN[3], 0.1), (OWN[4], 0.9), (CANDIDATE[3], 0.1), (CANDIDATE[4], 0.9)]
+
+
+@pytest.mark.parametrize("scenario", ["success", "unconfirmed", "no_cut"])
+@pytest.mark.parametrize(
+    "key,value", NUMERIC_HELD, ids=[k.removeprefix("decision.") for k, _ in NUMERIC_HELD]
+)
+def test_a_numeric_held_band_cut_never_moves_the_calibration_result(
+    scenario: str, key: str, value: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The calibration reads no band bound (the pin comment above): the whole result of a run with a NUMERIC held value
+    equals the unheld run on this platform, in every scenario, independent of the five band pins."""
+    reference = calibration_json(serialized(scenario, monkeypatch))
+    assert_base_calibration_schema(reference)  # a vacuous reference would make the equality below empty
+    held = calibration_json(serialized(scenario, monkeypatch, holding(**{key: value})))
+    assert_base_calibration_schema(held)
+    assert serial_digest(held) == serial_digest(reference)
 
 
 def test_the_unconfirmed_and_no_cut_branches_keep_the_base_text_target_and_notes(

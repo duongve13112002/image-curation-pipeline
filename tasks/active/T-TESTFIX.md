@@ -96,3 +96,53 @@ CI: `gh run list` and logs, read only, for the transport tests (Q1).
 - `tests/concepts/conftest.py:81` has the same global `vlm-test-double` thread scan as the old `tests/vlm/conftest.py` (same defect class; outside `tests/fit`/`tests/vlm`).
 
 - `tests/router/test_s6_refann.py:46-51` and `tests/dedup/test_crop_off_path_pins.py:22-24`: pins outside `tests/fit` and `tests/vlm`; platform risk not yet judged.
+
+## Fix round 1
+
+### Step 0
+
+- RCA known and approved: F1 teardown wait not bounded end to end (blocking `server.shutdown()`), F2 numeric held values never reach the calibration equality, F3 the structural check accepts an empty fitted calibration.
+- Plan: bound and parallelise the stop in `doubles.py`/`conftest.py`; add numeric-held calibration equality and a base-schema assertion in `test_fit_vlmheld.py`; reproductions before and after on scratch copies.
+- Finish line: three reproductions fail before and pass after, 2 own mutants killed, ruff clean, suites green. Test-only, no source change.
+
+### Steps
+
+1. **F1 confirmed and fixed.** CPython `socketserver.BaseServer.shutdown` waits on an `Event` with no timeout. `tests/vlm/doubles.py`: `Double.begin_stop()` signals and runs `server.shutdown()` on a daemon helper thread; `finish_stop(deadline)` bounds both the loop wait and the thread join by ONE monotonic deadline, always closes the listening socket, and raises naming the double's URL; `stop(timeout)` = both; new `stop_all(doubles, budget)` signals every loop before the first wait, shares one budget, cleans every double after a failure and returns one message per leaked double; `POLL_S = 0.05` (test-only, was the 0.5 s default) so a healthy stop fits a small budget. `tests/vlm/conftest.py` `make_double` teardown calls `stop_all(made, doubles.STOP_WAIT_S)`. New tests in `test_vlm_double_lifecycle.py`: a real stalled loop (via `service_actions`) with two doubles stays inside the budget, names only the stalled one, and the other is stopped; two stalled doubles are both named.
+2. **F2 fixed.** `test_a_numeric_held_band_cut_never_moves_the_calibration_result`: 3 scenarios x 4 numeric held cuts (own and candidate, present and absent); the whole calibration JSON digest equals the unheld run of the same scenario.
+3. **F3 fixed.** `assert_base_calibration_schema` (used by the byte-equality test and the new test, on reference and held runs): status FITTED, `values` = the artifact name, the one artifact `vlm_fitted.json`, schema `vlm_calibration.v1`, identity fields, one entry per request kind (`candidate`, `keyword`, `own`) each with a method and equal-length non-empty `x`/`y`, the three tables `reliability_vlm_test`, `vlm_calibration_keys`, `vlm_kind_balance` non-empty, `counts.keys` equal to the key table. Structure read from the current code (the review's base replay showed the same three entries and tables); no float is pinned.
+4. **Bug class audit.** `seen_after_teardown` already asserts a non-empty list; `test_nothing_held_leaves_the_absent_result_notes_as_they_were:190` is negative-only but byte-pinned by the digests (left, not a defect); `not got.target and not got.notes` (unconfirmed branch) is what the base writes and is byte-pinned. No further change.
+
+### Evidence (before and after)
+
+| Finding | Before the fix | After the fix |
+| --- | --- | --- |
+| F1 | `.tmp/testfix/fr1/f1_probe.py old` (HEAD `doubles.py` and the fixture's loop): teardown with a 0.5 s budget still blocked after 2.0 s, second double alive, elapsed 2.03 s, no error named | `f1_probe.py new`: not blocked after 2.0 s, elapsed 0.5 s, second double stopped, one message naming the stalled URL; all threads ended |
+| F2 | M1 (calibration changes only for a numeric held own-present cut) SURVIVED on the old test (4 passed) | KILLED, 3 failed (digest differs) |
+| F3 | M2 (empty FITTED calibration) SURVIVED on the old test (4 passed) | KILLED, 15 failed (`{} == {'vlm.stage.calibration_artifact': ...}`) |
+| M3 sentinel (reviewer) | KILLED 3 of 3 | KILLED 3 of 3 |
+| own M4 (calibration loses `vlm_kind_balance`) | SURVIVED | KILLED, 15 failed |
+| own M5 (changes only for a numeric held candidate-absent cut) | SURVIVED | KILLED, 3 failed |
+
+Unmutated sanity: old 4 passed, new 16 passed. Scripts: `.tmp/testfix/fr1/mutants_fr1.py` (scratch copies in `mut`, removed) and `f1_probe.py`.
+
+### Checks
+
+- `tests/fit/test_fit_vlmheld.py`, `tests/vlm/test_vlm_double_lifecycle.py`, `tests/vlm/test_vlm_transport.py` (`-n 2`): 95 passed in 10.77 s (before the formatter).
+- Final, after the formatter: `tests/vlm` + `tests/concepts/test_s3t_review.py` + `tests/concepts/test_s3t_stage.py` + `tests/fit/test_fit_vlmheld.py` (`-n 2`, through `test_slot.py`): **1013 passed, 1 skipped in 385.27 s**.
+- `ruff check` on the four files: `All checks passed!`; `ruff format --check`: `4 files already formatted`.
+- Not applicable (no source or config change): configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest-pin suites. `not_run`: Ubuntu and remote CI, the transport flake stress loop (still unconfirmed), live models.
+
+### Configuration audit
+
+No runtime setting is affected. Literals in the changed path: `STOP_WAIT_S`, `POLL_S`, scenario inputs, `NUMERIC_HELD` values = `test-only`; the schema name `vlm_calibration.v1`, the artifact name and the table names = `artifact-bound` to the code that writes them. No `defect`.
+
+### Handoff
+
+- **Current status:** F1 to F3 fixed and checked; nothing committed. Changed: `tests/fit/test_fit_vlmheld.py`, `tests/vlm/doubles.py`, `tests/vlm/conftest.py`, `tests/vlm/test_vlm_double_lifecycle.py`, this file. No source change. Scratch kept: `.tmp/testfix/fr1/{mutants_fr1.py,f1_probe.py,suite.txt}`; `.tmp/testfix/fr1/bt2` was not removed (a test created a `models` directory inside it that `purge_tmp.py` protects), left for the PM.
+- **What was already done:** all of the above, with before and after reproductions.
+- **What the next agent must do:** review the delta only (the three test files and the new test groups); CI on both platforms is still `not_run`.
+- **What must not be repeated:** do not call `server.shutdown()` on the teardown's own thread; do not pin calibration floats; do not check held independence only with sentinels.
+
+### Noticed, not done
+
+- `tests/concepts/conftest.py:80` still calls `d.stop()` per double in turn (out of scope); it works with the new `stop(timeout)` default but keeps a per-double 10 s budget.

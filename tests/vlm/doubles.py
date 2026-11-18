@@ -12,14 +12,18 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 LOOPBACK = "127.0.0.1"  # the double never binds to another address
-STOP_WAIT_S = 10.0  # test-only: how long `stop` waits for the serving thread before it reports a leak
+STOP_WAIT_S = (
+    10.0  # test-only: one budget for the whole teardown of a test's doubles before a leak is reported
+)
+POLL_S = 0.05  # test-only: how often the serving loop looks for a stop request (the library default is 0.5 s)
 
 
 @dataclass
@@ -106,7 +110,13 @@ class Double:
 
         self.server = ThreadingHTTPServer((LOOPBACK, 0), Handler)
         self.server.daemon_threads = True
-        self.thread = threading.Thread(target=self.server.serve_forever, name="vlm-test-double", daemon=True)
+        self._stopper: threading.Thread | None = None
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": POLL_S},
+            name="vlm-test-double",
+            daemon=True,
+        )
 
     @property
     def url(self) -> str:
@@ -117,20 +127,56 @@ class Double:
         self.thread.start()
         return self
 
-    def stop(self) -> None:
-        """Stops the server and waits for its own thread; a thread that outlives the wait is an error of THIS double (the
-        fixture used to scan every thread of the process by name, which made one test fail for another test's leftovers)."""
+    def begin_stop(self) -> None:
+        """Signals the stop without waiting. `server.shutdown()` blocks (an `Event.wait()` without a timeout, CPython
+        `socketserver`) until the serving loop leaves, so it runs on a helper thread that the later wait can bound."""
         self.stop_event.set()
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=STOP_WAIT_S)
-        if self.thread.is_alive():
-            raise RuntimeError(f"the double on {self.url} did not stop within {STOP_WAIT_S} s")
+        if self._stopper is None:
+            self._stopper = threading.Thread(
+                target=self.server.shutdown, name="vlm-test-double-stop", daemon=True
+            )
+            self._stopper.start()
+
+    def finish_stop(self, deadline: float) -> None:
+        """Waits, until the monotonic `deadline`, for the serving loop and its own thread; a loop that outlives it is an
+        error of THIS double and names it (the fixture used to scan every thread of the process by name, which made one
+        test fail for another test's leftovers). The listening socket is closed in every case."""
+        self.begin_stop()  # no-op when already signalled
+        assert self._stopper is not None
+        try:
+            self._stopper.join(timeout=max(0.0, deadline - time.monotonic()))
+            if not self._stopper.is_alive():  # the loop left, so the serving thread ends at once
+                self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if self._stopper.is_alive() or self.thread.is_alive():
+                raise RuntimeError(f"the double on {self.url} did not stop within its wait budget")
+        finally:
+            self.server.server_close()
+
+    def stop(self, timeout: float | None = None) -> None:
+        """Stops this double within `timeout` seconds (default `STOP_WAIT_S`)."""
+        self.begin_stop()
+        self.finish_stop(time.monotonic() + (STOP_WAIT_S if timeout is None else timeout))
 
     @property
     def count(self) -> int:
         with self._lock:
             return len(self.received)
+
+
+def stop_all(doubles: Sequence[Double], budget_s: float) -> list[str]:
+    """Stops every double inside ONE end-to-end budget and returns one message per double that outlived it. Every loop is
+    signalled before the first wait, so a stalled double cannot delay the stop of another, and every double is cleaned up
+    even when an earlier one failed."""
+    deadline = time.monotonic() + budget_s
+    for d in doubles:
+        d.begin_stop()
+    leaked: list[str] = []
+    for d in doubles:
+        try:
+            d.finish_stop(deadline)
+        except RuntimeError as exc:
+            leaked.append(str(exc))
+    return leaked
 
 
 def _encode(body: Any) -> bytes:

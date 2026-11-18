@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from hypothesis import HealthCheck, settings
 
+import doubles
 import vlm_helpers  # noqa: F401  (puts tests/profile and tests/storage on the import path first)
 from curation.storage import Storage
 from doubles import Double, Received, Reply
@@ -51,12 +52,7 @@ def make_double() -> Iterator[Callable[..., Double]]:
         return d
 
     yield factory
-    leaked: list[str] = []
-    for d in made:  # every double is stopped even when an earlier one reports a leak
-        try:
-            d.stop()
-        except RuntimeError as exc:
-            leaked.append(str(exc))
+    leaked = doubles.stop_all(made, doubles.STOP_WAIT_S)  # one budget for all; each leak names its double
     assert not leaked, leaked  # only this test's own doubles are checked, never the threads of other tests
 
 
