@@ -11,6 +11,8 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+
+pytest.importorskip("torch")  # absent from the CPU CI profile
 import torch
 from PIL import Image
 

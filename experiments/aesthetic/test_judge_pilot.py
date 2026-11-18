@@ -1,6 +1,7 @@
 """CPU-only judge pilot tests; every client is an explicitly labelled double, never a live backend."""
 
 import json
+import os
 import sys
 import threading
 import time
@@ -211,7 +212,7 @@ def test_a_kill_while_creating_the_journal_leaves_nothing_to_clean_by_hand(
     profile, data = _setup(tmp_path, items=2, repeats=2)
     table, journal, output = _paths(tmp_path, data)
     staging = journal.with_name(journal.name + ".new")
-    real_write, real_replace = pilot_module._atomic_write, pilot_module.os.replace
+    real_write, real_replace = pilot_module._atomic_write, os.replace
 
     def killed_write(path: Path, write: Any, *, binary: bool = False) -> None:
         if path.name == "identity.json" and kill_point == "staging-created":
@@ -227,7 +228,7 @@ def test_a_kill_while_creating_the_journal_leaves_nothing_to_clean_by_hand(
         real_replace(source, target)
 
     monkeypatch.setattr(pilot_module, "_atomic_write", killed_write)
-    monkeypatch.setattr(pilot_module.os, "replace", killed_replace)
+    monkeypatch.setattr(os, "replace", killed_replace)
     with pytest.raises(KeyboardInterrupt):
         _run(tmp_path, profile, Double())
     monkeypatch.undo()

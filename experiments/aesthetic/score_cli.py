@@ -18,8 +18,9 @@ import pyarrow.parquet as pq
 import torch
 from PIL import Image
 
-from .embed_cli import embed_profile, file_digest, shard_lock
+from .embed_cli import embed_profile
 from .local_models import load_laion_head, load_v25_head, verify_local_files
+from .locking import file_digest, shard_lock
 from .qjudger_client import QJudgerClient
 from .towers import enforce_vram_budget
 from .vlm_scorer import score_vlm

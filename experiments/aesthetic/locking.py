@@ -16,6 +16,7 @@ section may pass `wait_seconds` to wait for the lock instead.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import sys
@@ -129,3 +130,19 @@ def owned_lock(path: Path, *, wait_seconds: float = 0.0) -> Iterator[LockInfo]:
             _unlock(fd)
     finally:
         os.close(fd)
+
+
+def file_digest(path: Path, chunk: int) -> str:
+    """SHA-256 of a file read in `chunk`-byte blocks (light module: importable without torch)."""
+    value = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(chunk), b""):
+            value.update(block)
+    return value.hexdigest()
+
+
+@contextmanager
+def shard_lock(directory: Path) -> Iterator[LockInfo]:
+    """Refuse a live concurrent writer; recover, with a warning, the lock of a dead one."""
+    with owned_lock(directory.with_name(directory.name + ".lock")) as info:
+        yield info

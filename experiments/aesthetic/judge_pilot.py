@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image
 
-from .embed_cli import file_digest, shard_lock
+from .locking import file_digest, shard_lock
 from .metrics import _correlation, _ranks
 from .qjudger_client import JudgeResult, QJudgerClient, read_ledger_calls
 

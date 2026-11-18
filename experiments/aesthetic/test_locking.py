@@ -252,7 +252,7 @@ def test_only_a_held_error_means_held_and_any_other_error_is_raised(
         (errno.EINVAL, False),
     ):
         monkeypatch.setattr(msvcrt, "locking", fail(code))
-        fd = os.open(tmp_path / "w.lock", os.O_CREAT | os.O_RDWR | os.O_BINARY)
+        fd = os.open(tmp_path / "w.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0))
         try:
             if held:
                 assert _try_lock(fd) is False
