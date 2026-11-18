@@ -15,6 +15,7 @@ import re
 from typing import Any
 
 from ..errors import MalformedResponse, VlmConfigError
+from ..images import PreparedImage
 from ..scoring import valid_logprob
 from ..settings import BackendSettings
 from ..transport import AuthScheme
@@ -46,6 +47,16 @@ THINKING_LEVELS = {"minimal": "MINIMAL", "low": "LOW", "medium": "MEDIUM", "high
 UNSUPPORTED_SCHEMA_KEYWORDS = frozenset({"$schema", "$id", "$comment"})
 
 
+def _inline_part(image: PreparedImage) -> dict[str, Any]:
+    """One `inlineData` part (N128)."""
+    return {
+        "inlineData": {
+            "mimeType": image.mime,
+            "data": base64.b64encode(image.data).decode("ascii"),
+        }
+    }
+
+
 class GeminiAdapter:
     provider = "gemini"
     supports_logprobs = True  # the API has them; whether this model returns them is for the probe to find out
@@ -66,14 +77,10 @@ class GeminiAdapter:
         m = Mapper(inp.dropped)
         parts: list[dict[str, Any]] = []
         if inp.image is not None:
-            parts.append(
-                {
-                    "inlineData": {
-                        "mimeType": inp.image.mime,
-                        "data": base64.b64encode(inp.image.data).decode("ascii"),
-                    }
-                }
-            )
+            parts.append(_inline_part(inp.image))
+        for item in inp.images:  # T-CTXGEN: label text part, then inline image part, in order (N198)
+            parts.append({"text": item.label})
+            parts.append(_inline_part(item.image))
         parts.append({"text": inp.prompt_text})
         gen: dict[str, Any] = {}
         if m.use(

@@ -37,6 +37,11 @@ class ImageError(VlmError):
     """The image cannot be prepared (undecodable, unsupported format or size)."""
 
 
+class RequestTooLarge(VlmError):
+    """The prepared images of one request sum to more bytes than `vlm.backends.<name>.max_request_image_bytes`; the
+    request was neither counted nor sent (T-CTXGEN)."""
+
+
 class ImageTransportUnsupported(VlmError):
     """The role asks for an image transport the provider or the request cannot honour (for example `file_url`)."""
 

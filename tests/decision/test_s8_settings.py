@@ -21,6 +21,9 @@ class _InputsDouble:
     def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]:
         return {("a", 0): ("cat",)}
 
+    def generated_concepts(self) -> frozenset[tuple[str, int]]:
+        return frozenset()
+
 
 @pytest.mark.parametrize("switch", [True, False])
 def test_the_policy_carries_the_keyword_switch_and_the_candidate_strong_cut(switch: bool) -> None:
@@ -273,7 +276,10 @@ def test_numeric_stage_hash_matches_94a11e0() -> None:
     # re-pinned by T-NOREVIEW: the policy salt is v6 (doubt may be kept with the `uncertain` flag; was v5)
     # re-pinned by T-ROOTFREE: the policy salt is v7 (a file directly in a folder-mode root is free-style, decision 307;
     # was v6 `sha256:c1ba6843fe2f1a814227e1a5b1f8924d0c3f1543329ea5b4af979b31840ca81a`), so a v6 decision never resumes
-    assert settings().stage_hash == "sha256:ed72a29c1bcf9791ae9ca8e838f9e62b9eee76d2257e674b755fe8ed4a9aefb7"
+    # re-pinned by T-CTXGEN: the policy salt is v8 (the decisions table gains `generated_tags`; was v7
+    # `sha256:ed72a29c1bcf9791ae9ca8e838f9e62b9eee76d2257e674b755fe8ed4a9aefb7`), so a v7 decision never resumes. This
+    # move is deliberate: the salt alone changed, no S8 setting did.
+    assert settings().stage_hash == "sha256:d68d957a7f755df2eb199cfc22f5e611bf1c361c750b56c91d601b5f0019c7f2"
 
 
 def test_unfitted_router_absent_cut_loads() -> None:

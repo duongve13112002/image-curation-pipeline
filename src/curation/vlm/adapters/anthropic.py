@@ -14,6 +14,7 @@ import base64
 from typing import Any
 
 from ..errors import MalformedResponse
+from ..images import PreparedImage
 from ..settings import BackendSettings
 from ..transport import AuthScheme
 from ..types import TokenUsage
@@ -59,6 +60,18 @@ UNSUPPORTED_SCHEMA_KEYWORDS = frozenset(
 )
 
 
+def _image_block(image: PreparedImage) -> dict[str, Any]:
+    """One base64 image content block (N127)."""
+    return {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": image.mime,
+            "data": base64.b64encode(image.data).decode("ascii"),
+        },
+    }
+
+
 class AnthropicAdapter:
     provider = "anthropic"
     supports_logprobs = False
@@ -75,16 +88,12 @@ class AnthropicAdapter:
         m = Mapper(inp.dropped)
         content: list[dict[str, Any]] = []
         if inp.image is not None:
-            content.append(
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": inp.image.mime,
-                        "data": base64.b64encode(inp.image.data).decode("ascii"),
-                    },
-                }
-            )
+            content.append(_image_block(inp.image))
+        for (
+            item
+        ) in inp.images:  # T-CTXGEN: an `Image N:` text block before each image (N198, Anthropic advice)
+            content.append({"type": "text", "text": item.label})
+            content.append(_image_block(item.image))
         content.append({"type": "text", "text": inp.prompt_text})
         body: dict[str, Any] = {
             "model": backend.model_id,

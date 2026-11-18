@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from PIL import Image
 
 from curation.profile.enums import IMAGE_FORMAT_NAMES, SAMPLING_NAMES
+from curation.profile.reads import DEFAULT_ROLE_BACKEND
 from curation.profile.sentinels import SENTINEL_HINTS, Sentinel
 from curation.profile.waits import sleep_limit_s, wait_problem
 
@@ -42,6 +43,9 @@ BACKOFF_SHAPES = ("linear", "exponential")  # protocol-bound: the shapes `retry_
 # refused), `unsupported` (the structured answer from the first request, no call spent to find out), `probe` (the first
 # real request finds out and the finding is stored).
 LOGPROBS_SUPPORT = ("supported", "unsupported", "probe")
+# protocol-bound (user decision 327): the backend a role binds when its `backend` key is absent or null, defined once
+# with the profile rules. The default is reported (`VlmSettings.role_backends`); a profile without it is refused.
+DEFAULT_BACKEND = DEFAULT_ROLE_BACKEND
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +111,9 @@ class BackendSettings:
     ]  # sorted names the backend takes unchanged; any other format is re-encoded
     budget: int | None  # None: the profile holds a sentinel, every request is refused
     budget_sentinel: str | None
+    # T-CTXGEN: the largest sum of prepared image bytes one request may carry (a provider's request-size limit, N198);
+    # a request above it is refused before any call is counted. A limit, not what an answer means: not in any hash.
+    max_request_image_bytes: int
 
     def retry_backoff(self, retry_no: int) -> float:
         """The base wait before retry number `retry_no` (1, 2, ...), before `Retry-After` and the jitter.
@@ -133,6 +140,28 @@ class VlmSettings:
     image_memo_bytes: (
         int  # bound of the prepared-image memo (sum of prepared byte lengths); 0 = off (T-RESOPT-VLM)
     )
+    # decision 327: the roles whose `backend` key was absent or null, so they bind `DEFAULT_BACKEND`. Kept here and not
+    # on `RoleSettings`: the S7 stage hash and answer key walk every role field, and a defaulted `main` asks the same
+    # thing as a written `main`.
+    defaulted_roles: frozenset[str]
+
+    def role_backends(self) -> list[dict[str, Any]]:
+        """One report line per role: the backend it used and whether that was the decision-327 default."""
+        return [
+            {
+                "role": name,
+                "backend": role.backend,
+                "backend_defaulted": name in self.defaulted_roles,
+            }
+            for name, role in sorted(self.roles.items())
+        ]
+
+    @staticmethod
+    def role_backend_line(entry: Mapping[str, Any]) -> str:
+        """The one wording of a `role_backends()` entry in every run report (S7, tree, concept_context)."""
+        return f"role {entry['role']}: backend {entry['backend']}" + (
+            " (no backend set: vlm.backends.main, decision 327)" if entry["backend_defaulted"] else ""
+        )
 
     @classmethod
     def from_config(cls, config: Any, project_root: Path, roles: Sequence[str]) -> VlmSettings:
@@ -140,8 +169,17 @@ class VlmSettings:
         if not roles:
             raise VlmConfigError("vlm.roles: name at least one role to build the client for")
         role_settings: dict[str, RoleSettings] = {}
+        defaulted: set[str] = set()
         for name in roles:
-            role_settings[name] = _role(config, name)
+            role_settings[name], was_defaulted = _role(config, name)
+            if was_defaulted:
+                defaulted.add(name)
+                if not _has(config, f"vlm.backends.{DEFAULT_BACKEND}"):
+                    raise VlmConfigError(
+                        f"vlm.roles.{name}.backend: absent or null binds vlm.backends.{DEFAULT_BACKEND} "
+                        f"(decision 327), which the profile does not define; name a backend or add "
+                        f"vlm.backends.{DEFAULT_BACKEND}"
+                    )
         backends: dict[str, BackendSettings] = {}
         for role in role_settings.values():
             if role.backend not in backends:
@@ -165,6 +203,7 @@ class VlmSettings:
             ledger_folder=folder,
             project_root=Path(project_root),
             image_memo_bytes=_int(config, "vlm.image_memo_bytes", 0),
+            defaulted_roles=frozenset(defaulted),
         )
 
 
@@ -442,6 +481,7 @@ def _backend(config: Any, name: str) -> BackendSettings:
         accepted_image_formats=_image_formats(config, f"{base}.accepted_image_formats"),
         budget=budget,
         budget_sentinel=sentinel,
+        max_request_image_bytes=_int(config, f"{base}.max_request_image_bytes", 1),
     )
     _check_longest_wait(backend, f"{base}.retries")
     _check_settle_wait(backend, f"{base}.admission")
@@ -586,8 +626,17 @@ def _has(config: Any, path: str) -> bool:
     return True
 
 
-def _role(config: Any, name: str) -> RoleSettings:
+def _role_backend(config: Any, base: str) -> tuple[str, bool]:
+    """The backend a role binds and whether it is the decision-327 default (the key absent, or null)."""
+    path = f"{base}.backend"
+    if not _has(config, path) or _get(config, path) is None:
+        return DEFAULT_BACKEND, True
+    return _text(config, path), False
+
+
+def _role(config: Any, name: str) -> tuple[RoleSettings, bool]:
     base = f"vlm.roles.{name}"
+    backend, defaulted = _role_backend(config, base)
     mode = _text(config, f"{base}.mode")
     if mode not in MODES:
         raise VlmConfigError(f"{base}.mode: expected one of {', '.join(MODES)}, got {mode!r}")
@@ -630,9 +679,9 @@ def _role(config: Any, name: str) -> RoleSettings:
             f"{base}.max_tokens: a structured_answer role takes its limit from the backend's structured_max_tokens; "
             f"use 1 here, got {max_tokens!r}"
         )
-    return RoleSettings(
+    role = RoleSettings(
         name=name,
-        backend=_text(config, f"{base}.backend"),
+        backend=backend,
         mode=mode,
         prompt_id=_text(config, f"{base}.prompt_id"),
         image=image,
@@ -642,6 +691,7 @@ def _role(config: Any, name: str) -> RoleSettings:
         reasoning=blocks["reasoning"],
         output=output,
     )
+    return role, defaulted
 
 
 def _same_model_same_budget(backends: Mapping[str, BackendSettings]) -> None:

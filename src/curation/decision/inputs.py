@@ -15,6 +15,7 @@ from typing import Any, Protocol, cast
 import pyarrow as pa
 
 from curation.concepts import ConceptsSettings, ConceptsStale, open_chain
+from curation.concepts.discover import GENERATED
 from curation.concepts.errors import ConceptsError
 from curation.concepts.inputs import read_listed_table
 from curation.concepts.reader import read_concepts
@@ -105,6 +106,10 @@ class DecisionInputs(Protocol):
         ...
 
     def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]: ...
+
+    def generated_concepts(self) -> frozenset[tuple[str, int]]:
+        """The concepts whose S3 row has `keywords_source: generated` (T-CTXGEN, VLM-written keyword text)."""
+        ...
 
     def concept_folders(self) -> dict[tuple[str, int], tuple[str, str | None]]:
         """(source_id, ordinal) -> (folder, description), for the review batches."""
@@ -364,6 +369,9 @@ class StorageDecisionInputs:
 
     def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]:
         return {k: tuple(r["keywords"]) for k, r in self._concept_rows().items()}
+
+    def generated_concepts(self) -> frozenset[tuple[str, int]]:
+        return frozenset(k for k, r in self._concept_rows().items() if r["keywords_source"] == GENERATED)
 
     def concept_folders(self) -> dict[tuple[str, int], tuple[str, str | None]]:
         return {k: (r["folder"], r.get("description")) for k, r in self._concept_rows().items()}

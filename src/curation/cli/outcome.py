@@ -172,6 +172,53 @@ def from_router(summary: Any) -> Outcome:
     )
 
 
+def role_backend_lines(summary: Any) -> tuple[str, ...]:
+    """Decision 327: one line per role naming the backend it used, marked when it was the `vlm.backends.main` default."""
+    from curation.vlm.settings import VlmSettings  # local: this module imports no pipeline package at load
+
+    return tuple(VlmSettings.role_backend_line(r) for r in getattr(summary, "role_backends", ()))
+
+
+def from_context(report: Any) -> Outcome:
+    """T-CTXGEN `concept_context`: `not_run` when a budget or backend stop left folders unasked (S3 then refuses
+    with the pending count), `resumed` when every block was committed before, else `done`. The lines carry the
+    decision 327 backend of every role and one line per generated folder."""
+    stage = "S3 concept_context"
+    lines = tuple(report.lines())
+    if report.stopped:
+        why = "; ".join(f"{r.source_id}: {r.stopped}" for r in report.sources.values() if r.stopped)
+        return Outcome(
+            stage, NOT_RUN, f"stopped ({why}); rerun after raising the budget or fixing the backend", lines
+        )
+    ran = sum(r.blocks_ran for r in report.sources.values())
+    generated = sum(r.n_generated for r in report.sources.values())
+    failed_n = sum(r.n_failed for r in report.sources.values())
+    detail = f"{generated} generated, {failed_n} failed (folder name used)"
+    return Outcome(stage, DONE if ran else RESUMED, detail, lines)
+
+
+def from_context_export(report: Any) -> Outcome:
+    """T-CTXGEN export or in-place write: a refused target (a link or junction on the path, or no hard links) counts as
+    a `not_run` item; a target that already has a concept text file is skipped and listed (never overwritten)."""
+    lines = [f"skipped (a concept text file exists): {w}" for w in report.skipped]
+    lines += [
+        f"superseded (a text file or mapping-CSV row gives this concept now; not written): {w}"
+        for w in getattr(report, "superseded", ())
+    ]
+    lines += [
+        f"removed (a superseded mirror file of an earlier export): {w}"
+        for w in getattr(report, "removed", ())
+    ]
+    reasons = getattr(report, "reasons", {})
+    lines += [f"refused ({reasons.get(w, 'a link or junction on the path')}): {w}" for w in report.refused]
+    detail = (
+        f"{report.output}: {len(report.written)} written, {len(report.unchanged)} unchanged, "
+        f"{len(report.skipped)} skipped, {len(report.refused)} refused"
+    )
+    status = DONE if report.written else RESUMED
+    return Outcome("concept_context export", status, detail, tuple(lines), sub_not_run=len(report.refused))
+
+
 def from_adjudication(summary: Any) -> Outcome:
     unreadable = (
         f"; {summary.n_unreadable} original(s) unreadable (retryable; check input.sources: "
@@ -191,20 +238,23 @@ def from_adjudication(summary: Any) -> Outcome:
             f"stopped: {summary.stopped}; {summary.chunks_not_run} chunk(s) not run, {summary.n_sent} request(s) sent"
             + unreadable
             + rejected,
+            role_backend_lines(summary),
         )
     if summary.n_unreadable:  # finished, but rows remain that a resume must ask: never reported as done
         return Outcome(
             "S7 vlm",
             NOT_RUN,
             f"{summary.n_queued} queued, {summary.n_sent} request(s) sent" + unreadable + rejected,
-            tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
+            role_backend_lines(summary)
+            + tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
         )
     resumed = sum(1 for c in summary.chunks if c.status == RESUMED)
     return Outcome(
         "S7 vlm",
         _done_or_resumed(len(summary.chunks), resumed),
         f"{summary.n_queued} queued, {summary.n_sent} request(s) sent" + rejected,
-        tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
+        role_backend_lines(summary)
+        + tuple(f"warning: {k} x{v}" for k, v in sorted(summary.warnings.items())),
     )
 
 

@@ -128,6 +128,8 @@ class TreeSourceReport:
 @dataclass
 class TreeReport:
     sources: dict[str, TreeSourceReport] = field(default_factory=dict)
+    # decision 327: the backend of every role of the client, marked when it is the `vlm.backends.main` default
+    role_backends: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def stopped(self) -> bool:
@@ -163,7 +165,7 @@ def concept_vectors(store: Storage, inputs: TreeInputs, src: TreeSource) -> np.n
 def run_concept_tree(store: Storage, inputs: TreeInputs, client: VlmClient, *, run_id: str) -> TreeReport:
     """The concept tree of every folder-mode source. `client` is an S7 client built for `inputs.vlm`. The refusals of
     the inputs (S3 not current, a role the tree cannot use) come before any request is sent."""
-    report = TreeReport()
+    report = TreeReport(role_backends=inputs.vlm.role_backends())
     located = [(s, locate(store, inputs, s)) for s in inputs.settings.sources]
     check_paths(store, [s.id for s, _ in located], run_id)  # before any request is paid
     # One proof for the run: the backend and the role are the same for every source, so an answer any source got is an

@@ -50,11 +50,21 @@ def _flat(arr: pa.ChunkedArray) -> pa.Array:
     return pc.list_flatten(arr.combine_chunks())
 
 
-def source_report(mode: str, decisions: pa.Table, remove: pa.Array, uncertain: pa.Array) -> dict[str, Any]:
-    """Counts of one source: `decisions` holds the source's rows in manifest order, `remove` and `uncertain` the manifest
-    columns."""
+def source_report(
+    mode: str,
+    decisions: pa.Table,
+    remove: pa.Array,
+    uncertain: pa.Array,
+    generated_tags: pa.Array,
+    *,
+    generated_concepts: int,
+) -> dict[str, Any]:
+    """Counts of one source: `decisions` holds the source's rows in manifest order, `remove`, `uncertain` and
+    `generated_tags` the manifest columns; `generated_concepts` the S3 concepts of the source with VLM-written keyword
+    text (T-CTXGEN)."""
     kept_mask = pc.invert(remove)
     kept = decisions.filter(kept_mask)
+    kept_generated = generated_tags.filter(kept_mask)
     tag_len = pc.list_value_length(kept["tags"])
     out: dict[str, Any] = {
         "mode": mode,
@@ -68,6 +78,12 @@ def source_report(mode: str, decisions: pa.Table, remove: pa.Array, uncertain: p
         "kept_untagged_rows": int(pc.sum(pc.equal(tag_len, 0)).as_py() or 0),
         # T-NOREVIEW: rows S8 kept in doubt (the manifest column `uncertain`), whatever `remove` says
         "uncertain": int(pc.sum(uncertain).as_py() or 0),
+        # T-CTXGEN: concepts whose keyword text the VLM wrote, and the kept rows carrying such tags
+        "generated_concepts": generated_concepts,
+        "kept_rows_per_generated_tag": _counts(pc.list_flatten(kept_generated)),
+        "kept_rows_with_generated_tags": int(
+            pc.sum(pc.greater(pc.list_value_length(kept_generated), 0)).as_py() or 0
+        ),
         "folder_health": None,
         "recrawl": None,
     }

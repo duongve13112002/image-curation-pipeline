@@ -8,6 +8,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N198 | [Several images in one VLM request: Anthropic, OpenAI-style chat, Gemini, llama-server b12329](N198-multi-image-requests.md) | source-verified (Anthropic page lines, adapters), documented (OpenAI, Gemini, llama-server summaries), assumption (Gemini limits for `generateContent`) | T-CTXGEN design, `src/curation/vlm/adapters/*.py` |
 | N197 | [OS file locks: Win32 LockFileEx and _locking, flock(2), Python msvcrt and fcntl](N197-os-file-lock-semantics.md) | source-verified, experiment | T-AESTHETIC run and ledger locks |
 | N196 | [Qwen-Image-Bench judge script contract](N196-qwen-image-bench-judge-contract.md) | documented | T-AESTHETIC candidate 5 (Q-Judger client) |
 | N195 | [Public aesthetic heads on SigLIP and SigLIP 2](N195-siglip-aesthetic-heads.md) | documented | T-AESTHETIC candidate 1 |

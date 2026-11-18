@@ -49,6 +49,7 @@ def main() -> None:
         logprobs="supported",
         budget=budget,
         budget_sentinel=None,
+        max_request_image_bytes=1_000_000,
     )
     ledger = CallLedger(StorageLedgerStore(store), "vlm-budget")
     lease = None if block is None else Lease(ledger, backend)

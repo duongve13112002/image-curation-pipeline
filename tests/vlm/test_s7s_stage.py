@@ -52,6 +52,7 @@ from curation.vlm import (
     VlmError,
     VlmRequest,
 )
+from curation.vlm.errors import RequestTooLarge
 from curation.vlm.stage import (
     BACKEND_DOWN,
     StorageStageInputs,
@@ -573,6 +574,8 @@ def test_s7s_a_failed_read_is_retryable_and_an_undecodable_image_is_final(
         (CredentialError("x"), ("unadjudicated", "CLIENT_CONFIG", True, "CLIENT_CONFIG")),
         (ImageTransportUnsupported("x"), ("unadjudicated", "CLIENT_CONFIG", True, "CLIENT_CONFIG")),
         (VlmConfigError("x"), ("unadjudicated", "CLIENT_CONFIG", True, "CLIENT_CONFIG")),
+        # T-CTXGEN fix round 1: the byte cap is in no S7 hash, so a too-large image is never stored as a failure
+        (RequestTooLarge("x"), ("unadjudicated", "CLIENT_CONFIG", True, None)),
         (MalformedResponse("x"), ("failed", "MALFORMED_RESPONSE", False, None)),
         (UnexpectedFailure("x"), ("failed", "UNEXPECTED_FAILURE", False, None)),
         (VlmError("x"), ("failed", "CLIENT_ERROR", False, None)),

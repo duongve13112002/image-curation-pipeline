@@ -116,6 +116,7 @@ def _build(
         by_source[ref.source_id].append((_key(st, DECISIONS_FILE), dec))
     manifests: dict[str, pa.Table] = {}
     sources: dict[str, dict[str, Any]] = {}
+    generated = inputs.generated_concepts()
     for s in dsettings.sources:
         parts = by_source[s.id]
         manifest = build_manifest(s.id, [t for _, t in parts], settings, where=[k for k, _ in parts])
@@ -127,7 +128,12 @@ def _build(
         )
         manifests[s.id] = manifest
         sources[s.id] = source_report(
-            s.mode, decisions, manifest["remove"].combine_chunks(), manifest["uncertain"].combine_chunks()
+            s.mode,
+            decisions,
+            manifest["remove"].combine_chunks(),
+            manifest["uncertain"].combine_chunks(),
+            manifest["generated_tags"].combine_chunks(),
+            generated_concepts=sum(1 for sid, _ in generated if sid == s.id),
         )
     warnings = warnings_of(inputs.vlm_rows(), [c for _, c, _ in loaded], [q for _, _, q in loaded])
     report = build_report(

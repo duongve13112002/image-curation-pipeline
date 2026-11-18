@@ -217,6 +217,7 @@ class MemInputs:
         self.routing_tables: list[pa.Table] = []
         self.vlm: list[dict[str, Any]] = []
         self.keywords: dict[tuple[str, int], tuple[str, ...]] = {}
+        self.generated: set[tuple[str, int]] = set()  # concepts with `keywords_source: generated` (T-CTXGEN)
         self.folders: dict[tuple[str, int], tuple[str, str | None]] = {}
         self.rel: Mapping[str, SourceRelations] | None = None
         self.verdict_rows: list[dict[str, Any]] = []
@@ -257,6 +258,9 @@ class MemInputs:
 
     def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]:
         return dict(self.keywords)
+
+    def generated_concepts(self) -> frozenset[tuple[str, int]]:
+        return frozenset(self.generated)
 
     def concept_folders(self) -> dict[tuple[str, int], tuple[str, str | None]]:
         return dict(self.folders)

@@ -22,7 +22,7 @@ from typing import Any, NoReturn
 
 from . import scoring
 from .adapters import get_adapter
-from .adapters.base import Adapter, BuildInput, BuiltRequest, named_field
+from .adapters.base import Adapter, BuildInput, BuiltRequest, LabelledImage, named_field
 from .answer_modes import expected_modes_of
 from .errors import (
     BudgetExhausted,
@@ -34,6 +34,7 @@ from .errors import (
     ProviderRejected,
     ProviderUnavailable,
     QuotaExhausted,
+    RequestTooLarge,
     TransportError,
     UnexpectedFailure,
     VlmConfigError,
@@ -559,14 +560,68 @@ class VlmClient:
         }
 
     # ---- one request: prepare, build, admit, send, retry, parse ---------------------------------------------------
+    def _check_images(self, request: VlmRequest, role: RoleSettings) -> None:
+        """The ordered `images` form (T-CTXGEN): only for a `generate` role that sends images, never together with
+        `image`, one non-empty label per image and no or one path per image. A scoring request keeps the one-image
+        form, so a calibrated `request_hash` never depends on the images (contracts/vlm-request.md rule 5)."""
+        rid = request.request_id
+        if not request.images:
+            if request.image_labels or request.image_paths:
+                raise VlmConfigError(f"request {rid!r}: image_labels and image_paths need the images form")
+            return
+        if role.image is None:
+            raise VlmConfigError(f"role {role.name!r} is text only; the request carries images")
+        if role.mode != MODE_GENERATE:
+            raise VlmConfigError(
+                f"request {rid!r}: several images go only in a generate request; role {role.name!r} is "
+                f"{role.mode}, whose calibration is bound to the one-image request"
+            )
+        if request.image is not None or request.image_path is not None:
+            raise VlmConfigError(f"request {rid!r}: carries both image and images; use one form")
+        n = len(request.images)
+        if len(request.image_labels) != n or not all(
+            isinstance(label, str) and label.strip() for label in request.image_labels
+        ):
+            raise VlmConfigError(f"request {rid!r}: needs one non-empty label per image ({n} image(s))")
+        if request.image_paths and len(request.image_paths) != n:
+            raise VlmConfigError(
+                f"request {rid!r}: image_paths needs one entry per image ({n} image(s)) or none"
+            )
+
+    def _prepare_many(
+        self, request: VlmRequest, role: RoleSettings, adapter: Adapter
+    ) -> tuple[LabelledImage, ...]:
+        paths = request.image_paths or (None,) * len(request.images)
+        return tuple(
+            LabelledImage(label, self._prepare_data(data, role, adapter), path)
+            for data, label, path in zip(request.images, request.image_labels, paths, strict=True)
+        )
+
+    @staticmethod
+    def _check_size(request: VlmRequest, backend: BackendSettings, prepared: Sequence[PreparedImage]) -> None:
+        """Refuse, before anything is counted or sent, a request whose prepared images sum to more bytes than the
+        backend takes (N198: the providers' limits are request sizes; the bytes are counted before base64)."""
+        total = sum(len(p.data) for p in prepared)
+        if total > backend.max_request_image_bytes:
+            raise RequestTooLarge(
+                f"request {request.request_id!r}: {len(prepared)} image(s) of {total} bytes exceed "
+                f"vlm.backends.{backend.name}.max_request_image_bytes ({backend.max_request_image_bytes})"
+            )
+
     def _prepare(self, request: VlmRequest, role: RoleSettings, adapter: Adapter) -> PreparedImage | None:
         if role.image is None:
             if request.image is not None:
                 raise VlmConfigError(f"role {role.name!r} is text only; the request carries an image")
             return None
         if request.image is None:
+            if request.images:  # the ordered form, prepared by `_prepare_many`
+                return None
             raise VlmConfigError(f"role {role.name!r} sends an image; the request carries none")
-        data, image = request.image, role.image
+        return self._prepare_data(request.image, role, adapter)
+
+    def _prepare_data(self, data: bytes, role: RoleSettings, adapter: Adapter) -> PreparedImage:
+        image = role.image
+        assert image is not None
         accepted = tuple(sorted(self.settings.backends[role.backend].accepted_image_formats))
         s = self.settings
         # the memo key holds every argument below, so a hit is what this call would build (T-RESOPT-VLM)
@@ -602,7 +657,10 @@ class VlmClient:
             raise VlmConfigError(
                 f"request {request.request_id!r}: answer_letters are needed for the {plan.mode} mode"
             )
+        self._check_images(request, role)
         image = self._prepare(request, role, adapter)
+        many = self._prepare_many(request, role, adapter)
+        self._check_size(request, backend, [image] if image is not None else [m.image for m in many])
         schema, schema_hash = self._schemas.get(role.output["schema_id"], ({}, ""))
         if plan.mode == MODE_FIRST_TOKEN:
             output_format, max_tokens, want_logprobs, schema_use = "none", role.max_tokens, True, None
@@ -643,6 +701,7 @@ class VlmClient:
                 schema=schema_use,
                 schema_name=role.output["schema_id"],
                 dropped=dropped_now,
+                images=many,
             )
             built = adapter.build(inp)
             if first_fields is None:
@@ -748,6 +807,7 @@ class VlmClient:
             latency_ms,
             probe,
             schema_hash=schema_hash,
+            many=many,
         )
 
     # ---- result -------------------------------------------------------------------------------------------------
@@ -768,6 +828,7 @@ class VlmClient:
         probe: bool,
         *,
         schema_hash: str,
+        many: tuple[LabelledImage, ...] = (),
     ) -> VlmResult:
         secret = self._secrets[backend.name]
         doc = self._json_or_none(resp)
@@ -792,6 +853,8 @@ class VlmClient:
         )
         if image is not None:
             warnings.extend(image.warnings)
+        for item in many:
+            warnings.extend(item.image.warnings)
         if plan.fallback:
             warnings.append(
                 ClientWarning(
@@ -839,9 +902,13 @@ class VlmClient:
         for w in warnings:
             self._warn_once(backend.name, w)
         effective_max = backend.structured_max_tokens if plan.mode == MODE_STRUCTURED else role.max_tokens
-        request_hash = hashlib.sha256(
-            _canonical(self._hash_doc(role, backend, plan.mode, effective_max, built.dropped))
-        ).hexdigest()
+        hash_doc = self._hash_doc(role, backend, plan.mode, effective_max, built.dropped)
+        # the ordered form only (a generate request, never calibrated): the one-image hash is unchanged
+        if many:
+            hash_doc["images"] = [
+                {"label": m.label, "sha256": hashlib.sha256(m.image.data).hexdigest()} for m in many
+            ]
+        request_hash = hashlib.sha256(_canonical(hash_doc)).hexdigest()
         try:
             raw = scrub(doc, secret)
             parsed_clean = scrub(parsed_json, secret)
@@ -872,6 +939,9 @@ class VlmClient:
             image_sent=None
             if image is None
             else SentImage(image.mime, image.width, image.height, len(image.data), image.resized),
+            images_sent=tuple(
+                SentImage(p.mime, p.width, p.height, len(p.data), p.resized) for p in (m.image for m in many)
+            ),
         )
 
     def _no_logprobs(self, probe: bool, backend: BackendSettings, why: str) -> None:

@@ -199,8 +199,15 @@ def prepare_source(store: Storage, settings: ConceptsSettings, source: SourceInp
     info_view = None
     if source.info_root is not None:
         info_view = store.input_view(source.info_root, what=f"input.sources[{source.id}].info_root")
+    generated = None
+    ctx = settings.create_context
+    if ctx is not None and ctx.enabled:
+        # T-CTXGEN (decision 330 Q2): refused while a target folder has no committed generated text
+        from .context import generated_texts
+
+        generated = generated_texts(store, settings, ctx, source)
     discovery = discover(
-        view, source, settings.rules, counts, reference_files(store, settings, source), info_view
+        view, source, settings.rules, counts, reference_files(store, settings, source), info_view, generated
     )
     queries = tuple(build_queries(discovery.concepts, settings.queries, settings.query_text))
     # S3's image population: the embedded contents of the concept folders (decision 307: root files are free-style)

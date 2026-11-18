@@ -11,6 +11,7 @@ from pathlib import PurePath
 from typing import Any
 
 from ..errors import ImageTransportUnsupported, MalformedResponse
+from ..images import PreparedImage
 from ..scoring import valid_logprob
 from ..settings import BackendSettings
 from ..transport import AuthScheme
@@ -121,19 +122,26 @@ class OpenAICompatibleAdapter:
     def _message(self, inp: BuildInput) -> dict[str, Any]:
         parts: list[dict[str, Any]] = []
         if inp.image is not None:
-            assert inp.role.image is not None
-            if inp.role.image.transport == "file_url":
-                if inp.image.resized or inp.image_path is None or not PurePath(inp.image_path).is_absolute():
-                    raise ImageTransportUnsupported(
-                        f"vlm.roles.{inp.role.name}.image.transport is file_url, which sends the path of the "
-                        "original file; it cannot carry a resized copy or a request without an absolute image_path"
-                    )
-                url = PurePath(inp.image_path).as_uri()
-            else:
-                url = f"data:{inp.image.mime};base64,{base64.b64encode(inp.image.data).decode('ascii')}"
-            parts.append({"type": "image_url", "image_url": {"url": url}})
+            parts.append(self._image_part(inp, inp.image, inp.image_path))
+        for item in inp.images:  # T-CTXGEN: label, then image, in order (N198: one image_url part per image)
+            parts.append({"type": "text", "text": item.label})
+            parts.append(self._image_part(inp, item.image, item.path))
         parts.append({"type": "text", "text": inp.prompt_text})
         return {"role": "user", "content": parts}
+
+    @staticmethod
+    def _image_part(inp: BuildInput, image: PreparedImage, path: str | None) -> dict[str, Any]:
+        assert inp.role.image is not None
+        if inp.role.image.transport == "file_url":
+            if image.resized or path is None or not PurePath(path).is_absolute():
+                raise ImageTransportUnsupported(
+                    f"vlm.roles.{inp.role.name}.image.transport is file_url, which sends the path of the "
+                    "original file; it cannot carry a resized copy or a request without an absolute image_path"
+                )
+            url = PurePath(path).as_uri()
+        else:
+            url = f"data:{image.mime};base64,{base64.b64encode(image.data).decode('ascii')}"
+        return {"type": "image_url", "image_url": {"url": url}}
 
     def _logprobs(self, m: Mapper, inp: BuildInput, body: dict[str, Any], dialect: str) -> None:
         lp = inp.role.logprobs

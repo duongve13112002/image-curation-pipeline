@@ -60,9 +60,11 @@ def test_empty_command_line_and_help(capsys: pytest.CaptureFixture[str]) -> None
     with pytest.raises(SystemExit) as helped:
         main(["--help"])
     out = capsys.readouterr().out
-    assert helped.value.code == 0 and "score, route, decide, review-export, review-import, fit".replace(
-        " ", ""
-    ) in out.replace("\n", "").replace(" ", "")
+    assert (
+        helped.value.code == 0
+        and "score, route, decide, review-export, review-import, context-export, fit".replace(" ", "")
+        in out.replace("\n", "").replace(" ", "")
+    )
     with pytest.raises(SystemExit) as mode_help:
         main(["score", "--help"])
     assert mode_help.value.code == 0 and "--run-id" in capsys.readouterr().out

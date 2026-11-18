@@ -711,3 +711,69 @@ def test_a_verdict_never_changes_a_decision_that_is_not_in_review() -> None:
     assert apply_verdict(queued(), None, policy())[1] == "none"
     with pytest.raises(DecisionInputError):
         apply_verdict(queued(), Verdict("maybe"), policy())
+
+
+# ---- T-CTXGEN: tags whose keyword text the VLM wrote (design change a) ----------------------------------------------
+GEN_BOOK = TagBook(
+    {CAT: ("Cat", "Feline"), DOG: ("Dog",), BIRD: ("Bird", "cat"), FISH: ("Fish",)},
+    Compare("NFC", True),
+    generated=(BIRD,),
+)
+
+
+def test_a_tag_is_generated_only_when_every_concept_that_gave_it_here_is_generated() -> None:
+    alone = decide(facts(route("present", own=2)), policy(book=GEN_BOOK))
+    assert alone.tags == ("Bird", "Cat") and alone.generated_tags == ("Bird", "Cat")
+    # CAT (a real text) also gives `Cat` to this occurrence, so only `Bird` stays generated
+    r = route(
+        "present",
+        own=2,
+        candidates=(CandidateFact("a", 0, 0.9, "topk"),),
+        asked=frozenset({ask("candidate", CAT)}),
+        answers={ask("candidate", CAT): ok(0.9)},
+    )
+    both = decide(facts(r), policy(book=GEN_BOOK))
+    assert both.tags == ("Bird", "Cat", "Feline") and both.generated_tags == ("Bird",)
+    # the same occurrence with no generated concept in the run: nothing is generated
+    assert decide(facts(r), policy()).generated_tags == ()
+
+
+def test_generated_tags_follow_the_max_tags_cut_and_a_parent_tag() -> None:
+    cut = decide(facts(route("present", own=2)), policy(book=GEN_BOOK, max_tags=1))
+    assert cut.tags == ("Bird",) and cut.generated_tags == ("Bird",)
+    child = TagBook({CAT: ("Cat",), DOG: ("Dog",)}, Compare("NFC", True), generated=(DOG,))
+    d = decide(
+        facts(route("present", own=1)),
+        policy(book=child, add_parent_tag=True, relations=Related()),
+    )
+    assert d.tags == ("Dog", "Cat") and d.generated_tags == ("Dog",)  # the real parent's tag is not generated
+
+
+def test_a_doubt_kept_flagged_carries_the_generated_tags_of_the_later_rules() -> None:
+    f = facts(route("present", own=2), flags=(FlagFact("blur", "review"),))
+    d = decide(f, policy(book=GEN_BOOK, uncertain_action={"filter": "keep_flagged"}))
+    assert d.uncertain and d.generated_tags == ("Bird", "Cat")
+
+
+def test_a_keep_verdict_marks_a_tag_generated_by_the_q3_definition() -> None:
+    """Decision 330 Q3 (fix round 1, F3): a held tag keeps its mark; a tag the decision did not hold is generated when
+    every concept of the run holding its keyword is generated."""
+    held = Decision("keep", ("Bird", "Cat"), uncertain=True, generated_tags=("Bird", "Cat"))
+    d, state = apply_verdict(held, Verdict("keep", ("bird", "Dog")), policy(book=GEN_BOOK))
+    assert state == "applied" and d.tags == ("Bird", "Dog") and d.generated_tags == ("Bird",)
+    # a review decision holds no tag: `Bird` only the generated BIRD holds is marked; `Cat` (also the real CAT's) and
+    # `Dog` (the real DOG's) are not
+    review, _ = apply_verdict(queued(), Verdict("keep", ("Bird", "Dog", "cat")), policy(book=GEN_BOOK))
+    assert review.tags == ("Bird", "Dog", "Cat") and review.generated_tags == ("Bird",)
+    # a held tag a real concept gave to this occurrence stays unmarked, even though only BIRD holds it in the book
+    real, _ = apply_verdict(
+        Decision("keep", ("Bird",), uncertain=True), Verdict("keep", ("Bird",)), policy(book=GEN_BOOK)
+    )
+    assert real.generated_tags == ()
+    assert GEN_BOOK.only_generated("bird") and not GEN_BOOK.only_generated("cat")
+    assert not GEN_BOOK.only_generated("zebra")  # not a keyword of the run
+
+
+def test_a_generated_concept_the_run_does_not_have_is_refused() -> None:
+    with pytest.raises(DecisionInputError, match="not concepts of the run"):
+        TagBook({CAT: ("Cat",)}, Compare("NFC", True), generated=(DOG,))

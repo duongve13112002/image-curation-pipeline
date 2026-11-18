@@ -52,6 +52,7 @@ def decision_row(
     flags: Sequence[str] = (),
     reasons: Sequence[str] = (),
     content: str | None = "sha256:" + "0" * 64,
+    generated: Sequence[str] = (),
 ) -> dict[str, Any]:
     return {
         "occurrence_id": {"source_id": source, "relative_path": path},
@@ -65,6 +66,7 @@ def decision_row(
         "model_ids": [],
         "config_hash": "sha256:" + "1" * 64,
         "stage_hash": "sha256:s8",
+        "generated_tags": list(generated),
     }
 
 

@@ -149,7 +149,26 @@ def make_runners(calls: Calls, **override: Callable[..., Any]) -> Runners:
             n_new=0 if calls.resumed else 5,
         )
 
+    def concept_context(*a: Any, **k: Any) -> Any:
+        """TEST DOUBLE: T-CTXGEN `concept_context` (the real stage has its own tests, tests/concepts)."""
+        from curation.concepts.context import ContextReport, ContextSourceReport
+
+        calls.hit("concept_context", a, k)
+        src = ContextSourceReport("main", n_targets=1, n_blocks=1, n_generated=1)
+        src.blocks_ran, src.blocks_done_before = (0, 1) if calls.resumed else (1, 0)
+        return ContextReport(
+            {"main": src}, [{"role": "context_writer", "backend": "main", "backend_defaulted": True}]
+        )
+
+    def context_export(*a: Any, **k: Any) -> Any:
+        from curation.concepts.context import ExportReport
+
+        calls.hit("context_export", a, k)
+        return ExportReport("export", written=[] if calls.resumed else ["main/x/info.txt"])
+
     base: dict[str, Callable[..., Any]] = {
+        "concept_context": concept_context,
+        "context_export": context_export,
         "decode": decode,
         "gpu_pass": gpu_pass,
         "concepts": concepts,

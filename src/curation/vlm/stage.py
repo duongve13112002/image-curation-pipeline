@@ -46,6 +46,7 @@ from .errors import (
     ProviderRejected,
     ProviderUnavailable,
     QuotaExhausted,
+    RequestTooLarge,
     TransportError,
     UnexpectedFailure,
     VlmConfigError,
@@ -541,6 +542,11 @@ def classify(err: Exception) -> Verdict:
         return Verdict(ST_UNADJUDICATED, CAPABILITY_MISMATCH, True, CAPABILITY_MISMATCH)
     if isinstance(err, ImageTransportUnsupported | CredentialError | VlmConfigError):
         return Verdict(ST_UNADJUDICATED, CLIENT_CONFIG, True, CLIENT_CONFIG)
+    if isinstance(err, RequestTooLarge):
+        # T-CTXGEN fix round 1: refused before any call by `max_request_image_bytes`, a profile value in no S7 hash; a
+        # stored failure would never be asked again after the cap is raised, so it stays retryable (free while refused)
+        # and stops nothing (only this image is too large)
+        return Verdict(ST_UNADJUDICATED, CLIENT_CONFIG, True)
     if isinstance(err, ImageError):
         return Verdict(ST_FAILED, IMAGE_UNDECODABLE, False)
     if isinstance(err, MalformedResponse):
@@ -739,6 +745,8 @@ class StageSummary:
     # slot while requests were still to come (`Dispatch.peak`, `Dispatch.idle_waits`)
     peak_in_flight: dict[str, int] = field(default_factory=dict)
     idle_waits: int = 0
+    # decision 327: the backend each role of this run used, and whether it was the `vlm.backends.main` default
+    role_backends: list[dict[str, Any]] = field(default_factory=list)
 
     def status_counts(self) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
@@ -855,6 +863,7 @@ def run_adjudication(
         run.n_rejected,
         dict(run.peak),
         run.idle_waits,
+        settings.vlm.role_backends(),
     )
 
 

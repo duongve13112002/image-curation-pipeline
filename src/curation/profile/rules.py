@@ -16,6 +16,8 @@ from typing import Any
 from . import paths as P
 from .adopt import adopt_problems
 from .enums import (
+    CONTEXT_PROMPT_ID,
+    CONTEXT_SCHEMA_ID,
     EMBEDDING_FITTED_PREFIXES,
     EMBEDDING_TEXT_PAIRS,
     GPU_PROMPTED_ADAPTERS,
@@ -26,6 +28,7 @@ from .enums import (
     TEXT_DETECTOR_ADAPTERS,
 )
 from .problems import Ctx
+from .reads import DEFAULT_ROLE_BACKEND, role_backend_name
 from .sentinels import Sentinel
 from .spec import INVALID
 from .waits import WAIT_KEYS, retry_wait_problem, wait_problem
@@ -87,19 +90,108 @@ def _pvc(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
-    "roles_bound_to_backends", "every vlm.roles.<role>.backend and concepts.tree.role names an existing entry"
+    "roles_bound_to_backends",
+    "every vlm.roles.<role>.backend and concepts.tree.role names an existing entry; a role backend absent or null "
+    "binds vlm.backends.main, which must then exist (decision 327)",
 )
 def _roles(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     backends = g(v, "vlm.backends")
     roles = g(v, "vlm.roles")
     if isinstance(backends, dict) and isinstance(roles, dict):
         for name, role in roles.items():
-            b = role.get("backend") if isinstance(role, dict) else None
+            if not isinstance(role, dict):
+                continue
+            b = role_backend_name(role)
             if isinstance(b, str) and b not in backends:
-                _err(ctx, "cross", f"vlm.roles.{name}.backend", f"{b!r} is not a key of vlm.backends")
+                why = (
+                    f"absent or null binds vlm.backends.{DEFAULT_ROLE_BACKEND} (decision 327), which is not a key "
+                    "of vlm.backends; name a backend or add that one"
+                    if role.get("backend") is None
+                    else f"{b!r} is not a key of vlm.backends"
+                )
+                _err(ctx, "cross", f"vlm.roles.{name}.backend", why)
     tree_role = g(v, "concepts.tree.role")
     if isinstance(tree_role, str) and isinstance(roles, dict) and tree_role not in roles:
         _err(ctx, "cross", "concepts.tree.role", f"{tree_role!r} is not a key of vlm.roles")
+
+
+@rule(
+    "context_writer_role",
+    "while input.folder_mode.create_context.enabled is true, vlm.roles.context_writer is a generate role that sends "
+    f"images, with reasoning off, output json_schema, schema {CONTEXT_SCHEMA_ID} and prompt {CONTEXT_PROMPT_ID} "
+    "(decision 326, T-CTXGEN)",
+)
+def _context_writer(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    if g(v, "input.folder_mode.create_context.enabled") is not True:
+        return
+    role = g(v, "vlm.roles.context_writer")
+    if not isinstance(role, dict):
+        return  # the role spec reports a missing or malformed role
+    checks: tuple[tuple[str, Any, str], ...] = (
+        ("mode", "generate", "the concept text is a generated answer"),
+        ("reasoning.mode", "off", "thinking stays off for every VLM role (R-006)"),
+        ("output.format", "json_schema", "the answer is checked against its schema"),
+        ("output.schema_id", CONTEXT_SCHEMA_ID, "the one answer schema the step implements"),
+        ("prompt_id", CONTEXT_PROMPT_ID, "the one prompt the step implements"),
+    )
+    for key, wanted, why in checks:
+        value = g(v, f"vlm.roles.context_writer.{key}")
+        if isinstance(value, Sentinel) or value == wanted:
+            continue  # a sentinel is refused by the run mode that reads it
+        _err(ctx, "cross", f"vlm.roles.context_writer.{key}", f"must be {wanted!r} ({why}), got {value!r}")
+    if "image" in role and role.get("image") is None:
+        _err(
+            ctx,
+            "cross",
+            "vlm.roles.context_writer.image",
+            "the concept text is written from the folder's images: the role must send images, not null",
+        )
+
+
+@rule(
+    "context_precedence_folder_name_last",
+    "while input.folder_mode.create_context.enabled is true, folder_name is the last entry of "
+    "input.folder_mode.precedence: the step writes texts only for folders with no text file and no CSV row, and it "
+    "finds them as the folders discovery names after their folder (T-CTXGEN fix round 1)",
+)
+def _context_precedence(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    if g(v, "input.folder_mode.create_context.enabled") is not True:
+        return
+    order = g(v, "input.folder_mode.precedence")
+    if isinstance(order, list) and order and order[-1] != "folder_name":
+        _err(
+            ctx,
+            "cross",
+            "input.folder_mode.precedence",
+            f"must end with 'folder_name' while create_context.enabled is true (a folder with a text file or a "
+            f"CSV row would otherwise get a generated text), got {order!r}",
+        )
+
+
+@rule(
+    "context_in_place_on_paths",
+    "input.folder_mode.create_context.output in_place (with enabled true) needs every folder-mode source root and "
+    "info_root to be a filesystem path: an object store has no exclusive create, so a file could be overwritten "
+    "(decision 326)",
+)
+def _context_in_place(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    cc = g(v, "input.folder_mode.create_context")
+    if not isinstance(cc, dict) or cc.get("enabled") is not True or cc.get("output") != "in_place":
+        return
+    sources = g(v, "input.sources")
+    for i, src in enumerate(sources if isinstance(sources, list) else []):
+        if not isinstance(src, dict) or src.get("mode") != "folder":
+            continue
+        for key in ("root", "info_root"):
+            text = src.get(key)
+            if isinstance(text, str) and P.uri_parts(text) is not None:
+                _err(
+                    ctx,
+                    "cross",
+                    f"input.sources[{i}].{key}",
+                    "is an object-store URI; create_context.output in_place writes only into a filesystem tree "
+                    "(use output: export)",
+                )
 
 
 @rule(
@@ -204,7 +296,7 @@ def _role_sampling(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     for role_name, role in roles.items():
         if not isinstance(role, dict) or not isinstance(role.get("sampling"), dict):
             continue
-        name = role.get("backend")  # a non-text name is another check's finding
+        name = role_backend_name(role)  # a non-text name is another check's finding
         backend = backends.get(name) if isinstance(name, str) else None
         allowed = backend.get("sampling_fields") if isinstance(backend, dict) else None
         if not isinstance(allowed, list):
@@ -217,7 +309,7 @@ def _role_sampling(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 ctx,
                 "cross",
                 f"vlm.roles.{role_name}.sampling.{key}",
-                f"backend {role['backend']!r} does not take {key} (vlm.backends.{role['backend']}.sampling_fields "
+                f"backend {name!r} does not take {key} (vlm.backends.{name}.sampling_fields "
                 f"lists {allowed}): set it to null",
             )
 
@@ -234,7 +326,7 @@ def _generate_role_logprobs(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         if not isinstance(role, dict) or role.get("mode") != "generate":
             continue
         logprobs = role.get("logprobs")
-        name = role.get("backend")
+        name = role_backend_name(role)
         backend = backends.get(name) if isinstance(name, str) else None
         if (
             isinstance(logprobs, dict)

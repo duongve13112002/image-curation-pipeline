@@ -29,8 +29,9 @@ _NOT_IN_OUTCOMES: dict[str, str] = {
 }
 # artifact-bound: bumped when the manifest layout or the remove rule changes, so every committed S9 shard is rebuilt
 # v2 (T-NOREVIEW): the `uncertain` column and report counts; v3 (T-ROOTFREE, decision 307): the report's folder health
-# leaves out the files directly in a folder-mode root (no concept folder)
-CODE_VERSION = b"export.v3"
+# leaves out the files directly in a folder-mode root (no concept folder); v4 (T-CTXGEN): the `generated_tags` column
+# and the generated concept and tag counts of the report
+CODE_VERSION = b"export.v4"
 _KEYS = frozenset({"format", "untagged_folder", "extra_columns", "remove"})
 _REMOVE_KEYS = frozenset({"outcomes", "no_match", "unresolved_review", "flags"})
 
