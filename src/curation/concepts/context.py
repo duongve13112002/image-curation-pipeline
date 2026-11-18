@@ -849,7 +849,7 @@ def export_concept_context(
         for folder in sorted(texts, key=lambda f: f.encode("utf-8", errors="surrogatepass")):
             g = texts[folder]
             if g.status != STATUS_OK or g.raw is None:
-                continue
+                continue  # export: the index drops it, and `_sweep_mirror` below removes its mirror file
             where = f"{source.id}/{folder}/{name}"
             if folder not in read_as_generated:
                 rep.superseded.append(where)  # never written nor indexed
@@ -881,6 +881,8 @@ def export_concept_context(
                 )
             else:
                 _write_in_place(store, settings, source, folder, g.raw, rep, where)
+        if mode == "export":
+            _sweep_mirror(store, ctx, source.id, name, {e["file"] for e in index}, rep)
     if mode == "export":
         body = json.dumps({"files": index}, ensure_ascii=False, indent=1, sort_keys=True).encode("utf-8")
         writer = store.open_writer(f"{ctx.export_dir}/{EXPORT_INDEX}")
@@ -912,6 +914,23 @@ def _remove_stale_mirror(store: Storage, key: str, rep: ExportReport, where: str
         return
     store.delete(key)
     rep.removed.append(where)
+
+
+def _sweep_mirror(
+    store: Storage, ctx: ContextSettings, source_id: str, name: str, kept: set[str], rep: ExportReport
+) -> None:
+    """Remove every listed mirror file of this source that the new index does not hold: a folder with no current stored
+    text (its images changed, or it left the dataset). The listing never follows or lists links, and each removal goes
+    through `_remove_stale_mirror`, so the same containment rules apply."""
+    top = f"{ctx.export_dir}/"
+    stale = [
+        item.key
+        for page in store.list_pages(f"{top}{source_id}")
+        for item in page.items
+        if item.key.rsplit("/", 1)[-1] == name and item.key not in kept
+    ]
+    for key in sorted(stale, key=lambda k: k.encode("utf-8", errors="surrogatepass")):
+        _remove_stale_mirror(store, key, rep, key[len(top) :])
 
 
 def _local_root(store: Storage, location: str, what: str) -> Path:
@@ -949,7 +968,11 @@ def _write_in_place(
         rep.refused.append(where)
         return
     if source.info_root is not None and not target_dir.is_dir():
-        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:  # a read-only info root or share: nothing was created
+            _refuse(rep, where, "the info folder cannot be created", exc)
+            return
     if any(os.path.lexists(target_dir / n) for n in fm.text_names):
         rep.skipped.append(where)
         return

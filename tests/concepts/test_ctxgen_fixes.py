@@ -5,6 +5,7 @@ DOUBLE, never live evidence of a model."""
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -379,3 +380,60 @@ def test_a_temporary_file_that_cannot_be_created_is_refused_with_its_reason_and_
     assert "EACCES" in reason and "cannot be created" in reason
     assert _temps(rig) == [] and not (rig.p.root / "in/x/info.txt").exists()
     assert from_context_export(rep).sub_not_run == 2
+
+
+# ---- T-P3BATCH3 items 1 and 2 (T-CTXGEN residuals A and B) ------------------------------------------------------------
+def test_a_mirror_file_whose_stored_text_is_no_longer_ok_is_removed_and_a_listed_orphan_too(
+    root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    mode = {"bad": False}
+
+    def handler(rec: Received) -> Reply:
+        f = folder_of(rec)
+        return _answer(f, [f"a|{f}"] if mode["bad"] and f == "x" else [f"kw-{f}"])  # "|" is unserializable
+
+    rig = Rig(build_project(root, files()), make_double(handler), tmp_path_factory.mktemp("v"))
+    rig.run()
+    s, _ = rig.parts(output="export")
+    ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    data = rig.p.store.local_root()
+    assert data is not None
+    mirror = data / "context-export/main"
+    assert (mirror / "x/info.txt").is_file() and (mirror / "zz/info.txt").is_file()
+    orphan = mirror / "gone/info.txt"  # a folder that left the dataset: no concept, no stored text
+    orphan.parent.mkdir()
+    orphan.write_bytes(b"old")
+    tpl = rig.p.root / "prompts" / "concept_context_v0.md"
+    tpl.write_bytes(tpl.read_bytes() + b"\n")  # a new stage hash; x is now answered unserializable
+    mode["bad"] = True
+    rig.run()
+    rep = ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    assert sorted(rep.removed) == ["main/gone/info.txt", "main/x/info.txt"]
+    assert not (mirror / "x/info.txt").exists() and not orphan.exists() and (mirror / "zz/info.txt").is_file()
+    index = json.loads((data / "context-export/context_export.json").read_text("utf-8"))
+    assert {f["folder"] for f in index["files"]} == {"zz"}
+    assert any("removed" in ln and "main/x/info.txt" in ln for ln in from_context_export(rep).lines)
+    rep2 = ctxmod.export_concept_context(rig.p.store, s, s.create_context)
+    assert rep2.removed == []  # idempotent
+
+
+def test_an_info_folder_that_cannot_be_created_is_refused_with_its_reason_never_raw(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.run()
+    s, _ = rig.parts(output="in_place")
+    source = dataclasses.replace(s.sources[0], info_root="info")
+    real_mkdir = Path.mkdir
+
+    def read_only(self: Path, *a: Any, **k: Any) -> None:
+        if self.name in ("x", "zz") and self.parent.name == "info":
+            raise PermissionError(13, "Permission denied (test double)")
+        real_mkdir(self, *a, **k)
+
+    monkeypatch.setattr(Path, "mkdir", read_only)
+    rep = ctxmod.ExportReport("in_place")
+    ctxmod._write_in_place(rig.p.store, s, source, "x", b"raw", rep, "main/x/info.txt")  # no raw exception
+    assert rep.refused == ["main/x/info.txt"] and rep.written == []
+    reason = rep.reasons["main/x/info.txt"]
+    assert "EACCES" in reason and "info folder cannot be created" in reason
+    assert not (rig.p.root / "info/x").exists()

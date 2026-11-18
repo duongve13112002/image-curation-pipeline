@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pyarrow as pa
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -57,7 +58,7 @@ from curation.ground_truth.silver_prompt import (
     render_prompt,
 )
 from curation.ground_truth.silver_review import SILVER_BATCH_FILE, export_silver_review
-from curation.ground_truth.silver_tables import CHECK_FILE, RUN_FILE
+from curation.ground_truth.silver_tables import CHECK_FILE, CHECK_SCHEMA, RUN_FILE
 from curation.review.export import BATCH_FILE, read_parquet
 from curation.review.settings import ReviewSettings
 from curation.storage import Storage
@@ -128,6 +129,13 @@ def test_settings_read_the_profile_values() -> None:
         ("fit.false_flag_budget.silver", -0.1),
         ("fit.false_flag_budget.silver", True),
         ("fit.false_flag_budget.silver", "0.05"),
+        (
+            "fit.false_flag_budget.silver",
+            10**400,
+        ),  # beyond float range: a keyed refusal, never an OverflowError
+        ("fit.false_flag_budget.silver", -(10**400)),
+        ("decision.recall_target", 10**400),
+        ("ground_truth.intervals.confidence", 10**400),
         ("ground_truth.silver.max_images", 0),
         ("ground_truth.silver.chunk_images", 0),
         ("ground_truth.silver.chunk_images", True),
@@ -395,10 +403,27 @@ def test_a_finished_silver_2_run_stays_readable_and_a_new_run_asks_again(
     `silver-2` (the old budget key) is still read by its consumers, so its labels are never asked for again."""
     import curation.ground_truth.silver as silver_module
 
+    # the silver-2 check schema (CD3): the budget column was `review_budget_fraction` there, `false_flag_budget` now
+    old_schema = pa.schema(
+        [f.with_name("review_budget_fraction") if f.name == "false_flag_budget" else f for f in CHECK_SCHEMA]
+    )
+    current_row = silver_module._check_row
+
+    def silver_2_row(*a: Any, **k: Any) -> dict[str, Any]:
+        row = current_row(*a, **k)
+        row["review_budget_fraction"] = row.pop("false_flag_budget")
+        return row
+
     with monkeypatch.context() as m:
         m.setattr(silver_module, "FORMAT_VERSION", "silver-2")
+        m.setattr(silver_module, "CHECK_SCHEMA", old_schema)
+        m.setattr(silver_module, "_check_row", silver_2_row)
         old = run(store, ScriptedClient(agree))
     assert old.accepted
+    old_check = committed_check(store, "s1")
+    assert (
+        old_check["review_budget_fraction"] == 0.2 and "false_flag_budget" not in old_check
+    )  # the old schema
     tables = read_silver(store, "s1")  # no version check on the read side
     assert len(tables.labels) == old.labels and tables.labels
     own = {"model-a": "fam-a", "other-model": "fam-b"}
