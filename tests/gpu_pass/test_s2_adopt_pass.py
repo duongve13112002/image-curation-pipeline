@@ -20,7 +20,7 @@ from curation.gpu_pass.stagehash import stage_hash_of
 from curation.storage import Storage
 from curation.storage.adopt import AdoptRefused
 from gp_doubles import FaultPlan, reset_counters
-from gp_helpers import ThreadLauncher, build_decoded, gp_values, run_pass, write_model_files
+from gp_helpers import MODELS_DIR, ThreadLauncher, build_decoded, gp_values, run_pass, write_model_files
 
 ADOPT = "runtime.adopt_stale_config"
 DET = "nudenet-test"
@@ -37,7 +37,7 @@ GATE = {"mode": "nsfw_level_at_least", "min_nsfw_level": 1.5}
 def _entry(root: Path) -> dict[str, Any]:
     data = b"detector weights"
     refuse_checkout_target(root)
-    path = root / "models" / DET / "weights.bin"
+    path = root / MODELS_DIR / DET / "weights.bin"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return {

@@ -42,7 +42,7 @@ from gp_doubles import (
     probs_of,
     reset_counters,
 )
-from gp_helpers import build_decoded, deleted, gp_values, run_pass, write_model_files
+from gp_helpers import MODELS_DIR, build_decoded, deleted, gp_values, run_pass, write_model_files
 
 DET = "nudenet-test"
 LEVELS = {
@@ -58,7 +58,7 @@ assert tuple(LEVELS) == DETECTOR_LABELS  # the mapping names exactly the double'
 def _entry(root: Path) -> dict[str, Any]:
     data = b"detector weights"
     refuse_checkout_target(root)  # T-012e: never the repository's own `models/`
-    path = root / "models" / DET / "weights.bin"
+    path = root / MODELS_DIR / DET / "weights.bin"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return {
