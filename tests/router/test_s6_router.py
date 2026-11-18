@@ -13,6 +13,7 @@ import pyarrow as pa
 import pytest
 from s6_helpers import (
     FREE,
+    SRC,
     S6Inputs,
     s6_calibrator_doc,
     s6_keyword_row,
@@ -92,7 +93,7 @@ def route(
 
 
 def rows_of(store: Storage) -> dict[str, dict[str, Any]]:
-    tables, _ = read_routing(store)
+    tables, _ = read_routing(store, [SRC, FREE])
     out = {r["cluster_id"]: r for t in tables for r in t.to_pylist()}
     assert sum(t.num_rows for t in tables) == len(out)  # one row per cluster
     return out
@@ -335,7 +336,7 @@ def test_s6_a_null_health_value_is_refused_not_guessed() -> None:
 
 def test_s6_without_a_committed_index_the_reader_refuses(store: Storage) -> None:
     with pytest.raises(RouterInputError, match="no committed index"):
-        read_routing(store)
+        read_routing(store, [SRC, FREE])
 
 
 def test_s6_a_shard_replaced_after_the_index_is_stale(store: Storage) -> None:
@@ -350,7 +351,7 @@ def test_s6_a_shard_replaced_after_the_index_is_stale(store: Storage) -> None:
     with store.shard_writer(STAGE, shard, old.stage_hash, "other-digest") as w:  # another writer, same shard
         w.write_parquet(ROUTING_FILE, pa.table({"x": [1]}))
     with pytest.raises(RouterInputError, match="not the attempt the index lists"):
-        read_routing(store)
+        read_routing(store, [SRC, FREE])
 
 
 def test_s6_a_free_style_profile_needs_no_calibrator(store: Storage) -> None:

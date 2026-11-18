@@ -4,7 +4,13 @@ Importing this package needs no GPU library and sends nothing."""
 
 from __future__ import annotations
 
-from .errors import DecisionConfigError, DecisionError, DecisionInputError, DecisionNotRun
+from .errors import (
+    DecisionConfigError,
+    DecisionError,
+    DecisionInputError,
+    DecisionNotRun,
+    DecisionPopulationError,
+)
 from .inputs import DecisionInputs, ShardData, ShardRef, SourceRelations, StorageDecisionInputs
 from .policy import Decision, Facts, Policy, RouteFact, Verdict, apply_verdict, decide
 from .run import DecideSummary, ShardResult, build_policy, run_decisions
@@ -25,6 +31,7 @@ __all__ = [
     "DecisionInputError",
     "DecisionInputs",
     "DecisionNotRun",
+    "DecisionPopulationError",
     "DecisionSettings",
     "Facts",
     "Policy",

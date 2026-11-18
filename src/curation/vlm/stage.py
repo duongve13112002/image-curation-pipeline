@@ -128,7 +128,8 @@ class ConceptInfo:
 
 class StageInputs(Protocol):
     def routing(self) -> tuple[list[pa.Table], str]:
-        """The current `routing` tables and a digest of the attempts they come from (`curation.router.read_routing`)."""
+        """The current `routing` tables and a digest of the attempts they come from (`curation.router.RoutingReader`: it refuses an index built for other
+        sources than the profile's and pins the attempt it checked)."""
         ...
 
     def concept(self, source_id: str, ordinal: int) -> ConceptInfo:

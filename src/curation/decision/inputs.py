@@ -28,7 +28,7 @@ from curation.flags.tables import FLAGS_STAGE as S5_FLAGS_STAGE
 from curation.flags.tables import REP_FILE as S5_REP_FILE
 from curation.flags.tables import REP_STAGE as S5_REP_STAGE
 from curation.flags.tables import rep_shard_id
-from curation.router import RouterInputError, read_routing
+from curation.router import RouterInputError, RouterPopulationError, RoutingReader
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
 from curation.vlm.stage import build_queue
@@ -36,7 +36,7 @@ from curation.vlm.stage_settings import TOP_CANDIDATE, CalibrationProbes
 from curation.vlm.stage_tables import CALLS_FILE
 from curation.vlm.stage_tables import STAGE as VLM_STAGE
 
-from .errors import DecisionInputError, DecisionNotRun
+from .errors import DecisionInputError, DecisionNotRun, DecisionPopulationError
 from .tables import occurrence
 
 # protocol-bound: stages and files of the earlier stages (contracts/README.md)
@@ -181,10 +181,17 @@ class StorageDecisionInputs:
         relations: Callable[[str], SourceRelations] | None = None,
         *,
         chunk_set: str | None,
+        rep_stage_hash: str,
     ) -> None:
+        """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
+        `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031)."""
         self.store, self.source_ids, self.concepts = store, tuple(source_ids), concepts
         self.chunk_set = chunk_set  # `vlm.stage.chunk_set`: required (no default), None is the unnamed layout
+        self.rep_stage_hash = rep_stage_hash
         self._relations = relations
+        # one reader per run: the first read of the router index is checked and pinned, later reads must be that attempt
+        self._routing = RoutingReader(store, self.source_ids)
+        self._rep_pinned: ShardState | None = None
         self._chains: dict[str, Any] = {}
         self._index: dict[str, list[Any]] = {}
         self._rel_cache: dict[str, SourceRelations] | None = None
@@ -205,10 +212,44 @@ class StorageDecisionInputs:
         return state
 
     def _rep_state(self) -> ShardState:
+        """The representative state of this run: the first call reads the committed state, refuses it unless it was built
+        for this profile and PINS it; later calls re-read and accept only that attempt (as `StorageInputs._rep_state` of
+        S6), so the digest and `clusters()` come from the one checked attempt."""
         state = self.store.read_state(REP_STAGE, rep_shard_id())
         if state is None:
             raise DecisionNotRun("the `dedup_rep` (the representatives) stage has not committed")
+        pinned = self._rep_pinned
+        if pinned is not None and state.attempt_id == pinned.attempt_id:
+            return pinned
+        if state.stage_hash != self.rep_stage_hash:
+            raise DecisionPopulationError(self._population_message(state))
+        if pinned is not None:
+            raise DecisionInputError(
+                f"the representative table changed during this run (attempt {pinned.attempt_id} was read first, "
+                f"{state.attempt_id} is committed now); run the stage again"
+            )
+        self._rep_pinned = state
         return state
+
+    def _population_message(self, state: ShardState) -> str:
+        """The profile's sources and the table's (clusters per source), so the operator sees which side differs; the
+        refusal itself rests on the recorded stage hash."""
+        table = read_listed_table(self.store, state, REP_FILE, ["occurrence_id", "cluster_id"])
+        clusters: dict[str, set[str]] = {}
+        for occ, cid in zip(table["occurrence_id"].to_pylist(), table["cluster_id"].to_pylist(), strict=True):
+            clusters.setdefault(occ["source_id"], set()).add(cid)
+        found = ", ".join(f"{sid} ({len(c)} clusters)" for sid, c in sorted(clusters.items())) or "none"
+        profile = sorted(self.source_ids)
+        cause = (
+            "the sources match, so the S5 representative order, library versions or code version differ"
+            if sorted(clusters) == profile
+            else "it was written for other sources"
+        )
+        return (
+            f"the representative table (stage {REP_STAGE!r}) was not built for this profile: {cause}; "
+            f"profile sources: {', '.join(profile)}; sources in the table: {found}. "
+            "Run S5 again for this profile (`python -m curation score`, which resumes finished stages), then decide again"
+        )
 
     def _chain(self, source_id: str) -> Any:
         if source_id not in self._chains:
@@ -237,11 +278,7 @@ class StorageDecisionInputs:
             parts += [sid, index_digest(self._entries(sid))]
         parts.append(self._state(FLAGS_STAGE, ALL, "`flags`").attempt_id)
         parts.append(self._rep_state().attempt_id)
-        try:
-            _, routing_digest = read_routing(self.store)
-        except RouterInputError as exc:
-            raise DecisionNotRun(str(exc)) from exc
-        parts.append(routing_digest)
+        parts.append(self._read_routing()[1])
         parts += [s.attempt_id for s in self._chunk_states()]
         for sid in self._folder_sources():
             chain = self._chain(sid)
@@ -286,11 +323,18 @@ class StorageDecisionInputs:
                 raise DecisionInputError(f"{REP_FILE} lacks the column {col!r} of its contract")
         return table
 
-    def routing(self) -> list[pa.Table]:
+    def _read_routing(self) -> tuple[list[pa.Table], str]:
+        """The checked and pinned router index (`RoutingReader`). A population refusal is a failure of the step, never a
+        `not_run`: the router did run, for another population."""
         try:
-            return read_routing(self.store)[0]
+            return self._routing()
+        except RouterPopulationError as exc:
+            raise DecisionPopulationError(str(exc)) from exc
         except RouterInputError as exc:
             raise DecisionNotRun(str(exc)) from exc
+
+    def routing(self) -> list[pa.Table]:
+        return self._read_routing()[0]
 
     def require_chunk_set(self) -> None:
         """A named set needs its marker or chunk 0 (a set written before markers existed has chunk 0). The unnamed layout

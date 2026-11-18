@@ -15,7 +15,7 @@ import pytest
 from c_helpers import s3_settings
 from curation.decision import DecisionInputError, DecisionNotRun
 from curation.decision.inputs import StorageDecisionInputs
-from curation.flags import run_s5
+from curation.flags import rep_hash, run_s5
 from curation.flags.tables import FLAGS_STAGE, REP_STAGE
 from curation.storage import Storage, shard_id_for
 from s5_helpers import S5Image, S5Memory, s5_inputs, s5_settings
@@ -42,7 +42,7 @@ def reader(store: Storage, root: Path, chunk_set: str | None = None) -> StorageD
         "input.sources": [{"id": "main", "root": str(root / "in"), "mode": "free_style", "info_root": None}]
     }
     return StorageDecisionInputs(
-        store, [], s3_settings(root, **free), chunk_set=chunk_set
+        store, [], s3_settings(root, **free), chunk_set=chunk_set, rep_stage_hash=rep_hash(s5_settings(root))
     )  # no folder source: no S3 chain is read; the default is the unnamed chunk layout
 
 
@@ -83,7 +83,7 @@ def test_s8_the_global_digest_binds_the_verdicts_and_every_vlm_chunk(
     from curation.decision.verdicts import REVIEWS_SCHEMA
     from curation.vlm.stage_tables import STAGE as VLM_STAGE
 
-    monkeypatch.setattr(decision_inputs, "read_routing", lambda store: ([], "sha256:routing"))
+    monkeypatch.setattr(decision_inputs, "RoutingReader", lambda store, ids: lambda: ([], "sha256:routing"))
     store = committed_store(root)
     digests = [reader(store, root).global_digest()]
     commit(store, VLM_STAGE, shard_id_for("vlm", "0"))

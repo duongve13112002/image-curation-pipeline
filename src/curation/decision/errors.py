@@ -17,3 +17,8 @@ class DecisionNotRun(DecisionError):
 
 class DecisionInputError(DecisionError):
     """An input table is stale, inconsistent or holds a value S8 may not guess (R-001: never a placeholder)."""
+
+
+class DecisionPopulationError(DecisionInputError):
+    """The committed representative table was built for other sources or another S5 profile than this run's (R-031). It is
+    not a `DecisionNotRun`: the stage did run, for another population, so the step fails instead of reporting `not_run`."""

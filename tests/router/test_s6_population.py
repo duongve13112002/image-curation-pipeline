@@ -144,7 +144,7 @@ def test_a_table_built_for_the_profile_is_routed_and_every_cluster_has_a_row(
     only_a = route(root, ["a"])
     assert only_a.unrouted == [] and "REPRESENTATIVE_UNROUTED" not in only_a.warnings
     store = open_store(root)
-    assert sorted(r["cluster_id"] for t in read_routing(store)[0] for r in t.to_pylist()) == [
+    assert sorted(r["cluster_id"] for t in read_routing(store, ["a"])[0] for r in t.to_pylist()) == [
         "sha256:a1",
         "sha256:a2",
     ]

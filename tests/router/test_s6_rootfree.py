@@ -40,8 +40,8 @@ def _route(store: Storage, inputs: S6Inputs, **overrides: Any) -> Any:
     return run_router(store, s, inputs, relations=None)
 
 
-def _rows(store: Storage) -> dict[str, dict[str, Any]]:
-    tables, _ = read_routing(store)
+def _rows(store: Storage, sources: list[str] | None = None) -> dict[str, dict[str, Any]]:
+    tables, _ = read_routing(store, [SRC, FREE] if sources is None else sources)
     return {r["cluster_id"]: r for t in tables for r in t.to_pylist()}
 
 
@@ -115,7 +115,7 @@ def test_a_folder_source_without_a_concept_is_routed_as_free_style_without_a_cal
     ]
     s = s6_settings(**{"input.sources": [{"id": "e", "mode": "folder"}]})
     summary = run_router(store, s, NoConceptInputs(reps, []), relations=None)  # no calibrator file written
-    rows = _rows(store)
+    rows = _rows(store, ["e"])
     assert {k: r["band"] for k, r in rows.items()} == {"e1": "general_only", "e2": "general_only"}
     assert summary.band_counts() == {"general_only": 2} and "REPRESENTATIVE_UNROUTED" not in summary.warnings
 

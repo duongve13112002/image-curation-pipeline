@@ -349,20 +349,22 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
 
 def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.concepts import ConceptsSettings
-    from curation.flags import FlagsSettings, rep_hash
-    from curation.router import RouterSettings, StorageInputs, read_routing
+    from curation.router import RouterSettings, RoutingReader, StorageInputs
     from curation.vlm.stage import StorageStageInputs
     from curation.vlm.stage_settings import StageSettings
 
     router, stage = RouterSettings.from_config(config), StageSettings.from_config(config, root)
     concepts = ConceptsSettings.from_config(config)
     # the hash S5 commits the representative table under for this profile: S6 refuses a table written for other sources
-    rep_stage_hash = rep_hash(FlagsSettings.from_config(config))
+    rep_stage_hash = _rep_stage_hash(config)
 
     def steps(store: Any) -> list[Step]:
         # `relations` stays None: the concept tree has no mode yet
         inputs = StorageInputs(store, concepts, rep_stage_hash)
-        s7_inputs = StorageStageInputs(store, stage, lambda: read_routing(store), inputs.concepts)
+        # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
+        s7_inputs = StorageStageInputs(
+            store, stage, RoutingReader(store, concepts.gpu.source_ids), inputs.concepts
+        )
         from curation.router.tables import STAGE as ROUTER
         from curation.vlm.stage_answers import STAGE as VLM_ANSWERS
         from curation.vlm.stage_tables import STAGE as VLM_CALLS
@@ -387,17 +389,27 @@ def _decision_parts(config: Any) -> tuple[Any, Any]:
     return DecisionSettings.from_config(config), ConceptsSettings.from_config(config)
 
 
+def _rep_stage_hash(config: Any) -> str:
+    """The hash S5 commits the representative table under for this profile: S8 refuses a table written for other sources."""
+    from curation.flags import FlagsSettings, rep_hash
+
+    return rep_hash(FlagsSettings.from_config(config))
+
+
 def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.export import ExportSettings
 
     ds, concepts = _decision_parts(config)
     export = ExportSettings.from_config(config)
+    rep_stage_hash = _rep_stage_hash(config)
 
     def steps(store: Any) -> list[Step]:
         from curation.decision import StorageDecisionInputs
         from curation.decision.tables import STAGE as DECISIONS
 
-        inputs = StorageDecisionInputs(store, [s.id for s in ds.sources], concepts, chunk_set=ds.chunk_set)
+        inputs = StorageDecisionInputs(
+            store, [s.id for s in ds.sources], concepts, chunk_set=ds.chunk_set, rep_stage_hash=rep_stage_hash
+        )
 
         def export_step() -> list[Any]:
             extra: dict[str, Any] = {}
@@ -432,12 +444,17 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
 
         ds, concepts = _decision_parts(config)
         rs = ReviewSettings.from_config(config)
+        rep_stage_hash = _rep_stage_hash(config)
 
         def steps(store: Any) -> list[Step]:
             from curation.decision import DecisionNotRun, StorageDecisionInputs
 
             inputs = StorageDecisionInputs(
-                store, [s.id for s in ds.sources], concepts, chunk_set=ds.chunk_set
+                store,
+                [s.id for s in ds.sources],
+                concepts,
+                chunk_set=ds.chunk_set,
+                rep_stage_hash=rep_stage_hash,
             )
 
             def run() -> list[Outcome]:

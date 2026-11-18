@@ -134,12 +134,12 @@ def _chain(p: Project) -> Chain:
     rs = s6_settings(**{"input.sources": [{"id": SRC, "mode": mode}]})
     _calibrator(p, rs)
     s6 = run_router(p.store, rs, StorageInputs(p.store, p.settings(), rep_hash(fs)), relations=None)
-    tables = read_routing(p.store)[0]
+    tables = read_routing(p.store, [SRC])[0]
     queue = rebuild_queue(4, SCORER, KEYWORD, True, tables)
     dv = values()
     dv["input"]["sources"] = [{"id": SRC, "mode": mode}]
     ds = settings(dv)
-    di = StorageDecisionInputs(p.store, [SRC], p.settings(), chunk_set=None)
+    di = StorageDecisionInputs(p.store, [SRC], p.settings(), chunk_set=None, rep_stage_hash=rep_hash(fs))
     s8 = run_decisions(p.store, ds, di, run_id=RUN)
     s9 = run_export(p.store, export_settings(), ds, di, run_id=RUN)
     manifest = read_manifest(p.root / "data" / "exports" / RUN / SRC / "manifest.parquet").to_pylist()
