@@ -141,7 +141,9 @@ def _check_generated(table: pa.Table, where: str) -> None:
     if not _is_string_list(col.type):
         raise ManifestError(f"{where}: column {GENERATED_TAGS!r} has type {col.type}, expected list<string>")
     if col.null_count:
-        raise ManifestError(f"{where}: column {GENERATED_TAGS!r} has {col.null_count} null rows; `[]` is the only empty value")
+        raise ManifestError(
+            f"{where}: column {GENERATED_TAGS!r} has {col.null_count} null rows; `[]` is the only empty value"
+        )
     arr = col.combine_chunks()
     if pc.list_flatten(arr).null_count:
         raise ManifestError(f"{where}: column {GENERATED_TAGS!r} holds null elements")

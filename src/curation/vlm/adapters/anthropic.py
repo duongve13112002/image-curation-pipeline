@@ -91,7 +91,7 @@ class AnthropicAdapter:
             content.append(_image_block(inp.image))
         for (
             item
-        ) in inp.images:  # T-CTXGEN: an `Image N:` text block before each image (N189, Anthropic advice)
+        ) in inp.images:  # T-CTXGEN: an `Image N:` text block before each image (N198, Anthropic advice)
             content.append({"type": "text", "text": item.label})
             content.append(_image_block(item.image))
         content.append({"type": "text", "text": inp.prompt_text})

@@ -147,7 +147,10 @@ def test_extra_columns_follow_contract_order_and_none_gives_three_columns() -> N
 
 def test_generated_tags_are_copied_from_the_decisions_and_must_be_a_subset_of_tags() -> None:
     """T-CTXGEN: the S8 column reaches the manifest unchanged; a builder and the reader refuse a broken one."""
-    rows = [decision_row("1.jpg", "keep", ["Cat", "Bird"], generated=["Bird"]), decision_row("2.jpg", "keep", ["Cat"])]
+    rows = [
+        decision_row("1.jpg", "keep", ["Cat", "Bird"], generated=["Bird"]),
+        decision_row("2.jpg", "keep", ["Cat"]),
+    ]
     m = build_manifest("a", [decisions_table(rows)], export_settings())
     assert m["generated_tags"].to_pylist() == [["Bird"], []]
     assert check_manifest(m, name="m") is m

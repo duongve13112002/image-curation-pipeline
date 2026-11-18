@@ -46,7 +46,8 @@ def test_exit_codes_are_distinct() -> None:
 # ---- the mode table -----------------------------------------------------------------------------------------------------
 def test_every_profile_mode_named_by_a_command_mode_exists_in_the_profile_table() -> None:
     for mode, profile_modes in PROFILE_MODES.items():
-        assert profile_modes and set(profile_modes) <= set(MODES), mode
+        # `context-export` reads no profile-mode table: it is gated by `create_context.enabled` (T-CTXGEN)
+        assert (profile_modes or mode == "context-export") and set(profile_modes) <= set(MODES), mode
     assert compose.MODES == (*PROFILE_MODES, "fit") and "apply" not in compose.MODES
 
 
@@ -150,9 +151,11 @@ def test_python_dash_m_curation_prints_help_and_exits_zero() -> None:
         check=False,
         env=_child_env(),
     )
-    assert run.returncode == 0 and "score,route,decide,review-export,review-import,fit" in run.stdout.replace(
-        "\n", ""
-    ).replace(" ", "")
+    assert (
+        run.returncode == 0
+        and "score,route,decide,review-export,review-import,context-export,fit"
+        in run.stdout.replace("\n", "").replace(" ", "")
+    )
 
 
 def test_make_runners_override_replaces_one_double() -> None:

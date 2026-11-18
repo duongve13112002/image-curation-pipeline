@@ -217,13 +217,13 @@ def _backend() -> Obj:
         # request on `probe`, and refuses a response without logprobs on `supported`
         logprobs=enum("supported", "unsupported", "probe"),
         # T-CTXGEN: the largest sum of prepared image bytes (before base64) one request may carry; the client refuses a
-        # larger request before it is counted. The providers state request-size limits (N189), so a deployment value
+        # larger request before it is counted. The providers state request-size limits (N198), so a deployment value
         max_request_image_bytes=integer(DEP, min=1),
         scoring_fallback=text(),
         unsupported_param_policy=text(),
         _added={
             "max_request_image_bytes": "add the largest sum of image bytes one request to this backend may carry "
-            "(T-CTXGEN, N189)"
+            "(T-CTXGEN, N198)"
         },
     )
 

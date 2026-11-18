@@ -233,7 +233,62 @@ Runs 1 and 2 ran on bytes that differ from the final ones only by that comment m
 
 **Checks (turn 2).** `tests/concepts/test_ctxgen_stage.py` 23 passed; `tests/concepts tests/profile/test_config_key_effect.py tests/cli/test_decide_population.py` on the final bytes: **542 passed** (393 s). `ruff check src tests tools`: clean after `--fix` on the two new files (3 fixes: import order, 2 x UP012); `ruff format`: 3 files reformatted, then clean. `mypy` / `mypy --platform linux`: `Success: no issues found in 583 source files`. Mutants: `not_run` (step budget spent).
 
+### Finish turn (turn 4, worker finish)
+
+**Progress (turn 4).** (1) The 5 failures fixed: S8 pin moved on purpose (policy salt v7 -> v8, `sha256:ed72a29c...` -> `sha256:d68d957a...`, nothing else changed it), 2 help tests and the profile-mode test (`context-export` has an empty profile-mode tuple, allowed by name), the disabled-mode CLI test was wrong (exit 4, the labelled S4/S5 doubles report unfitted phases `not_run`, as in the sibling test; no code change). (2) ruff, format, mypy (both platforms) clean. (3) End-to-end CLI test `tests/concepts/test_ctxgen_cli_e2e.py`: real S0/S1 decode, real S2 with the labelled adapter doubles (tiny local model files), real `concept_context` and `context-export`, loopback VLM double. Code change found by it: the step is listed after S2 in `cli/compose.py` (report order = run order). (4) N189 -> N198 done in the 11 files that cite the multi-image note (`gemini.py` and `adapters/openai_compatible.py` too); the three N189 mentions left in this file describe the rename; the TAD66K N189 is untouched. (8) Docs: S3 doc, `contracts/README.md` (3 rows), `docs/execution.md`, `docs/implementation-notes.md`.
+
+**Plan (3 lines).** (1) Fix the 5 known failures (S8 hash pin moved on purpose by salt v7 -> v8, two help tests, profile-mode test, disabled-mode CLI test), then ruff/format/mypy. (2) End-to-end CLI test with the labelled S2 factory and a labelled VLM double; N189 -> N198 renumber in the listed files only. (3) Remaining test sets one command at a time, Configuration audit, 5-10 mutants on a scratch copy, docs at acceptance, Handoff.
+
+**Checks (turn 4, final bytes; pytest through `test_slot.py`, `-n 2`, basetemp `.tmp/cg4/bt`).**
+
+| Command (test paths) | Result |
+| --- | --- |
+| `tests/decision tests/export tests/apply tests/cli tests/concepts tests/review tests/router tests/flags tests/fit tests/ground_truth` | 4049 passed, 5 skipped |
+| `tests/vlm` | 918 passed, 1 skipped |
+| `tests/profile` (includes `test_config_key_effect.py`, the configs sweep, `test_ctxgen_profile.py`) | 2247 passed, 2 skipped |
+| `tests/dedup tests/embedding_eval tests/gpu_pass tests/stages tests/storage tests/flags` (digest-pin suites) | 2222 passed, 19 skipped |
+| `ruff check src tests tools` / `ruff format --check src tests tools` | `All checks passed!` / `792 files already formatted` |
+| `mypy` / `mypy --platform linux` | `Success: no issues found in 583 source files` (both) |
+
+The new end-to-end test `tests/concepts/test_ctxgen_cli_e2e.py` ran inside the concepts set (also alone: 1 passed). Not run: the full suite (PM group run), live multi-image smoke, a manifest built from a CLI run (the S8/S9 `generated_tags` tests are unit tests on labelled tables: `test_s8_policy.py` x4, `test_s9_manifest.py`, `test_s9_stage.py`).
+
+**Mutants** (`.tmp/cg4/mut.py`: scratch copy of `src`, `-o pythonpath=<scratch>`; the first run, before the pythonpath fix, loaded the worktree source and survived everything, so it was discarded):
+
+| # | Mutation | Result |
+| --- | --- | --- |
+| m1 | `_compose`: a generated giver marks the tag real (inverted) | killed: `test_a_tag_is_generated_only_when_every_concept_that_gave_it_here_is_generated` |
+| m2 | `apply_verdict`: keep the mark of the tags NOT held | killed: `test_a_keep_verdict_keeps_the_generated_mark_of_a_held_tag_and_never_marks_an_added_one` |
+| m3 | `max_calls`: `room < len(ask)` -> `<=` | killed: `test_max_calls_stops_cleanly_and_ask_user_refuses_every_call` |
+| m4 | in-place realpath-equals check inverted | killed: `test_in_place_writes_never_overwrites_and_keeps_generated_provenance` |
+| m5 | manifest subset check off | killed: `test_generated_tags_are_copied_from_the_decisions_and_must_be_a_subset_of_tags` |
+| m6 | `_check_generated` null-row check off | survived, equivalent: every path reaches `check_manifest`'s own null-row check (`manifest.py:198,214,297`) first; the redundant guard is defence in depth |
+| m7 | byte-equal text file becomes `text_file` | killed: same in-place test |
+| m8 | `failed_reasks`: `<` -> `<=` | killed: `test_an_unserializable_answer_is_reasked...[1-4]` |
+| m9 | `_flagged` drops `generated_tags` | killed: `test_a_doubt_kept_flagged_carries_the_generated_tags_of_the_later_rules` |
+
+8 killed, 1 equivalent survivor.
+
+**Configuration audit (turn 4).** Every Configuration-impact row has its override and refusal tests as listed in the turn 1 audit table (profile keys, role, backend default, byte cap) and in turn 2 (effect tests in `test_ctxgen_stage.py`: k/m `test_image_counts_k_and_m...`, `output`/`export_dir` `test_export_mirrors...` and `test_in_place...`, `block_folders` and sampling `test_a_changed_prompt_id_or_sampling...`, `max_calls` `test_max_calls_stops_cleanly...`, `failed_reasks` `test_an_unserializable_answer...`, `enabled` `test_s3_refuses_while_a_target_waits_and_disabled_changes_nothing`; refusals `test_bad_create_context_values_are_refused`, `test_a_missing_create_context_key_is_refused`, `test_in_place_refuses_an_object_store_root`). New rows:
+
+| Key or constant | Validated config | Example / dev | Override test | Refusal test | Class |
+| --- | --- | --- | --- | --- | --- |
+| manifest and S8 `generated_tags` | `DECISIONS_SCHEMA` last column; `manifest_schema`; reader `_check_generated` | n/a (not a user value) | `test_generated_tags_are_copied_from_the_decisions...`, `test_s9_stage` report counts, `test_a_tag_is_generated_only_when...` | null row, missing column, non-subset: `test_generated_tags_are_copied...`; unknown generated concept: `test_a_generated_concept_the_run_does_not_have_is_refused` | protocol-bound (contract) |
+| mode `context-export` | `PROFILE_MODES` `()`; gate `create_context.enabled` | n/a | `test_ctxgen_cli_e2e.py` (export mirror, `in_place`, rerun), `test_ctxgen_cli.py` | disabled: both files (`create_context.enabled is false`, exit 1) | protocol-bound |
+| step `S3 concept_context` (label), `decisions.policy.v8`, `export.v4` | code constants | n/a | pin `test_numeric_stage_hash_matches_94a11e0`, `test_s9_stage` code-version test | n/a | artifact-bound |
+| `.ctxgen.tmp` temp-file suffix, `context_export.json`, `concept_context.parquet` | file names | n/a | in-place and export tests | n/a | protocol-bound |
+
+No retained literal in the changed path is a `defect`. The `NAME`, tiny-model sizes and vector widths in the e2e test are `test-only`.
+
 ## Handoff
+
+**Turn 4 (finish turn), worker build 4. Uncommitted; everything the brief listed is done.**
+
+- **Current status:** all five known failures fixed; lint, format, mypy (both platforms) clean; end-to-end CLI test passes; every test set above has 0 failures; mutants 8 killed + 1 equivalent; docs updated (S3, contracts, execution, implementation-notes); N198 renumber done.
+- **What was already done (turn 4):** see `Progress (turn 4)`. One code change besides tests and docs: `cli/compose.py` lists the `S3 concept_context` step after S2 (report order only; `needs` unchanged).
+- **What the next agent (PM / reviewer) must do:** review once (high-risk: architecture and request hashing: two reviewers, pre-mortem above); log in STATUS "PM decision pending user review": (a) a verdict keeps a held tag's generated mark and never marks a tag it adds, (b) k and m out of the stage hash, (c) the byte cap applies to the one-image S7 form; commit; run the PM group suite.
+- **What must not be repeated:** do not run mutants without `-o pythonpath=<scratch src>` (pytest's `pythonpath = ["src"]` loads the worktree source otherwise); do not build the e2e on the S2 double of `cli_doubles.py`; everything in the turn 1-3 lists.
+
+**Noticed, not done:** two wordings of the decision 327 line (`ContextReport.lines` vs `outcome.role_backend_lines`); a `score` run with `create_context.enabled: true` on the smoke profile is refused only deep in the VLM client for `vlm.image_resample: design_required` (a correct refusal, not named upfront by `check_mode`); `contracts/README.md` `decisions` row lists `generated_tags[]` next to `tags[]` though it is the last column.
 
 **Turn 3 (S8/S9 `generated_tags`, CLI wiring), worker build 3. Stopped at the step budget; uncommitted.**
 

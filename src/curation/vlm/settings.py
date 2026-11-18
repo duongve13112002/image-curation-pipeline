@@ -111,7 +111,7 @@ class BackendSettings:
     ]  # sorted names the backend takes unchanged; any other format is re-encoded
     budget: int | None  # None: the profile holds a sentinel, every request is refused
     budget_sentinel: str | None
-    # T-CTXGEN: the largest sum of prepared image bytes one request may carry (a provider's request-size limit, N189);
+    # T-CTXGEN: the largest sum of prepared image bytes one request may carry (a provider's request-size limit, N198);
     # a request above it is refused before any call is counted. A limit, not what an answer means: not in any hash.
     max_request_image_bytes: int
 

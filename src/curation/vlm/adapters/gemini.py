@@ -78,7 +78,7 @@ class GeminiAdapter:
         parts: list[dict[str, Any]] = []
         if inp.image is not None:
             parts.append(_inline_part(inp.image))
-        for item in inp.images:  # T-CTXGEN: label text part, then inline image part, in order (N189)
+        for item in inp.images:  # T-CTXGEN: label text part, then inline image part, in order (N198)
             parts.append({"text": item.label})
             parts.append(_inline_part(item.image))
         parts.append({"text": inp.prompt_text})

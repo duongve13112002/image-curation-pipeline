@@ -475,7 +475,7 @@ vlm:
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
       logprobs: probe                    # supported | unsupported | probe: does the model behind this backend return token logprobs (T-LOGPROBFB). The user's own model is not known here, so the first request finds out and the finding is stored; set unsupported to skip that request, supported to refuse a response without logprobs
-      max_request_image_bytes: deploy_required   # T-CTXGEN: the largest sum of prepared image bytes (before base64) one request may carry; a larger request is refused before it is counted. llama-server states no byte limit, its context size binds first (N189)
+      max_request_image_bytes: deploy_required   # T-CTXGEN: the largest sum of prepared image bytes (before base64) one request may carry; a larger request is refused before it is counted. llama-server states no byte limit, its context size binds first (N198)
       scoring_fallback: structured_answer   # decision 53
       unsupported_param_policy: warn     # decision 54
     cloud_claude:
@@ -498,7 +498,7 @@ vlm:
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
       logprobs: unsupported              # documented (N127): the Messages API has no token logprobs field, so a first-token role goes straight to the structured answer; the loader refuses any other value for an anthropic backend
-      max_request_image_bytes: 90000000  # EXAMPLE derived from the documented 128 MB request limit (N189): base64 sends 4 bytes per 3, so at most 96 000 000 image bytes, less a margin for the text
+      max_request_image_bytes: 90000000  # EXAMPLE derived from the documented 128 MB request limit (N198): base64 sends 4 bytes per 3, so at most 96 000 000 image bytes, less a margin for the text
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
     cloud_gemini:
@@ -520,7 +520,7 @@ vlm:
       structured_max_tokens: design_required   # token limit of every structured-answer request, direct or fallback (a first-token or structured-answer role has max_tokens 1)
       capability_probe: true
       logprobs: probe                    # N128: the API has the fields but names no model that returns logprobs, and one model answered 400 "Logprobs is not enabled for this model" (experiment, T-ROW8B row8g-route-1); the dev example sets unsupported for this model. Here the first request finds out
-      max_request_image_bytes: 14000000  # EXAMPLE derived from the 20 MB inline-data figure (N189; that it applies to generateContent is an assumption): base64 sends 4 bytes per 3, so at most 15 000 000 image bytes, less a margin
+      max_request_image_bytes: 14000000  # EXAMPLE derived from the 20 MB inline-data figure (N198; that it applies to generateContent is an assumption): base64 sends 4 bytes per 3, so at most 15 000 000 image bytes, less a margin
       scoring_fallback: structured_answer
       unsupported_param_policy: warn
   image_max_side: null                   # decision 89: null sends the original image untouched; N sends it unchanged when its longest side is at most N, else a copy downscaled to longest side N, aspect kept, never upscaled; every provider and request form; null or a positive integer; part of the S7 config hash

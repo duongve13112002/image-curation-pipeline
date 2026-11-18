@@ -156,7 +156,9 @@ def make_runners(calls: Calls, **override: Callable[..., Any]) -> Runners:
         calls.hit("concept_context", a, k)
         src = ContextSourceReport("main", n_targets=1, n_blocks=1, n_generated=1)
         src.blocks_ran, src.blocks_done_before = (0, 1) if calls.resumed else (1, 0)
-        return ContextReport({"main": src}, [{"role": "context_writer", "backend": "main", "backend_defaulted": True}])
+        return ContextReport(
+            {"main": src}, [{"role": "context_writer", "backend": "main", "backend_defaulted": True}]
+        )
 
     def context_export(*a: Any, **k: Any) -> Any:
         from curation.concepts.context import ExportReport

@@ -470,7 +470,9 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
         if len(idx) < p.book.n_keywords(own):
             if weak and not _keeps(p, Q_UNCERTAIN):
                 return _review(UNCERTAIN_CONCEPT, Q_UNCERTAIN)
-            tags, added, gen = _compose(p, own, idx, retag)  # a retag needs strong evidence besides the VLM yes
+            tags, added, gen = _compose(
+                p, own, idx, retag
+            )  # a retag needs strong evidence besides the VLM yes
             reasons.append("KEYWORD_SUBSET")
             if added:
                 reasons.append("RETAGGED")

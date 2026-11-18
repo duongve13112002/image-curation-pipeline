@@ -600,7 +600,7 @@ class VlmClient:
     @staticmethod
     def _check_size(request: VlmRequest, backend: BackendSettings, prepared: Sequence[PreparedImage]) -> None:
         """Refuse, before anything is counted or sent, a request whose prepared images sum to more bytes than the
-        backend takes (N189: the providers' limits are request sizes; the bytes are counted before base64)."""
+        backend takes (N198: the providers' limits are request sizes; the bytes are counted before base64)."""
         total = sum(len(p.data) for p in prepared)
         if total > backend.max_request_image_bytes:
             raise RequestTooLarge(

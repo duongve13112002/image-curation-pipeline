@@ -123,7 +123,7 @@ class OpenAICompatibleAdapter:
         parts: list[dict[str, Any]] = []
         if inp.image is not None:
             parts.append(self._image_part(inp, inp.image, inp.image_path))
-        for item in inp.images:  # T-CTXGEN: label, then image, in order (N189: one image_url part per image)
+        for item in inp.images:  # T-CTXGEN: label, then image, in order (N198: one image_url part per image)
             parts.append({"type": "text", "text": item.label})
             parts.append(self._image_part(inp, item.image, item.path))
         parts.append({"type": "text", "text": inp.prompt_text})

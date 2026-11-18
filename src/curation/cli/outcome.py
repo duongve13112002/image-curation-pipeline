@@ -189,7 +189,9 @@ def from_context(report: Any) -> Outcome:
     lines = tuple(report.lines())
     if report.stopped:
         why = "; ".join(f"{r.source_id}: {r.stopped}" for r in report.sources.values() if r.stopped)
-        return Outcome(stage, NOT_RUN, f"stopped ({why}); rerun after raising the budget or fixing the backend", lines)
+        return Outcome(
+            stage, NOT_RUN, f"stopped ({why}); rerun after raising the budget or fixing the backend", lines
+        )
     ran = sum(r.blocks_ran for r in report.sources.values())
     generated = sum(r.n_generated for r in report.sources.values())
     failed_n = sum(r.n_failed for r in report.sources.values())

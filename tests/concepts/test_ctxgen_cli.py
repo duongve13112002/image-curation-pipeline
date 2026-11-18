@@ -15,13 +15,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))
 
+from c_helpers import tinted_jpeg  # noqa: E402
 from cli_doubles import Calls, make_runners  # noqa: E402
 from cli_helpers import write_ready  # noqa: E402
+from curation.cli import main  # noqa: E402
 from doubles import Received, Reply, openai_reply  # noqa: E402
 from profile_helpers import make_root  # noqa: E402
-from c_helpers import tinted_jpeg  # noqa: E402
-
-from curation.cli import main  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 ARTIFACTS = ("prompts/concept_context_v0.md", "contracts/schemas/concept_context.v0.schema.json")
@@ -98,7 +97,8 @@ def test_disabled_score_has_no_concept_context_step_and_context_export_is_refuse
     profile = _profile(project, double.url, False)
     calls = Calls()
     runners = make_runners(calls)
-    assert main(_argv("score", profile, project), runners=runners) == 0
+    # exit 4, as above: the labelled S4/S5 doubles report their unfitted phases `not_run`
+    assert main(_argv("score", profile, project), runners=runners) == 4
     out = capsys.readouterr().out
     assert "concept_context" not in out and double.count == 0
     assert "concept_context" not in [name for name, _, _ in calls.log]

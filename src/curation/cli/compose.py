@@ -353,7 +353,6 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
             s3_needs = ("S2 gpu_pass", CONTEXT_STEP)
         return [
             Step("S0/S1 decode", lambda: [oc.from_decode(r.decode(store, decode))], stages=(DECODE,)),
-            *context,
             Step(
                 "S2 gpu_pass",
                 lambda: [
@@ -363,6 +362,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                 (GPU_PASS,),
                 reference_sources=gpu.source_ids,
             ),
+            *context,  # after S2 in the report, as it runs
             # S3 and S4 read only S2 outputs and write different stages: they run together when the profile allows it
             Step(
                 "S3 concepts",
@@ -530,10 +530,17 @@ def _context_export(config: Any, root: Path, run_id: str, r: Runners) -> Callabl
     concepts = ConceptsSettings.from_config(config)
     ctx = concepts.create_context
     if ctx is None or not ctx.enabled:
-        raise Refused("input.folder_mode.create_context.enabled is false: there is no generated concept text to export")
+        raise Refused(
+            "input.folder_mode.create_context.enabled is false: there is no generated concept text to export"
+        )
 
     def steps(store: Any) -> list[Step]:
-        return [Step("concept_context export", lambda: [oc.from_context_export(r.context_export(store, concepts, ctx))])]
+        return [
+            Step(
+                "concept_context export",
+                lambda: [oc.from_context_export(r.context_export(store, concepts, ctx))],
+            )
+        ]
 
     return steps
 
