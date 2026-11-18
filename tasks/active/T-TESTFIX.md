@@ -194,3 +194,50 @@ No runtime setting affected. `STOP_WAIT_S`, `POLL_S`, the 0.05/0.3/0.5 s budgets
 ### Noticed, not done
 
 - `tests/concepts/conftest.py:80` (already listed in round 1).
+
+## Fix round 3
+
+### Step 0
+
+- RCA known and approved: F6 (an idle `handle_request` poll cannot be woken, so a healthy double's exit time depends on `POLL_S`), F7 (`_started = True` recorded before `Thread.start()` succeeds). Test-only, no source or config change.
+- Plan: `begin_stop` sets the event and opens one loopback connection to the double's own address (ignoring `OSError`); an inner `Server.verify_request` drops it (no handler thread; checked in installed CPython 3.12.10 `_handle_request_noblock`: a refused request is only `shutdown_request`ed). `start()` marks started after `Thread.start()`; a failed launch closes the socket and re-raises.
+- Finish line: two reproductions as tests that fail before and pass after; 3-5 mutants; ruff clean; suite on the final bytes.
+
+### Steps
+
+1. `tests/vlm/doubles.py`: `import socket`; `WAKE_TIMEOUT_S`; inner `Server(ThreadingHTTPServer).verify_request`; `start()` (a second call raises `already started` without touching the running socket; `_started` set after the launch; `except BaseException: server_close(); raise`); `begin_stop()` wakes the loop only on the first call and only when the thread is alive (a connect to a closed port is slow on Windows).
+2. `tests/vlm/test_vlm_double_lifecycle.py`: the F4 test no longer stops the healthy peer first (it stays RUNNING at the 0.05 s budget, only the stalled double is named). New: F6 `..._an_idle_loop_in_a_long_poll_stops_at_once_...` (deterministic: `POLL_S` patched to 5 s, budget 1 s); F7 `..._a_rejected_thread_launch_closes_the_socket_...` (fails only this double's thread at `threading._start_new_thread`, the reviewer's injection); `..._a_second_start_fails_and_leaves_the_running_double_alone`.
+3. Bug-class audit (state recorded before its operation succeeds; exit timing that depends on a poll): `doubles.py` handler (`in_flight += 1` then `try/finally` decrement: balanced), `make_double` in `conftest.py` (`made.append(d)` after `start()` returned; a failed start now cleans itself), `stop_all`/`finish_stop` (no state). Hang/delay replies wait on `stop_event`, a signal, not a poll. No further defect.
+
+### Evidence (before and after)
+
+| Finding | Old `doubles.py` (HEAD copy in a scratch dir with a mini conftest) | New |
+| --- | --- | --- |
+| F6 | FAILED: `leaked == ['the double on http://127.0.0.1:56363 did not stop within its wait budget']` | passed |
+| F7 | FAILED: `assert d.server.socket.fileno() == -1` was `932` (socket left open) | passed |
+| second start | message differs only (`threads can only be started once` vs `already started`); not a finding | passed |
+
+F6 stability on the final bytes: the F6 test and the F4 test together, 20 runs: 20 times `2 passed` (1.9-2.3 s each).
+
+Mutants (scratch copy, `.tmp/fr3/mutants.py`, test file + mini conftest): M1 no wake-up connection: KILLED. M2 `_started` set before the launch: KILLED. M3 failed launch does not close the socket: KILLED. M4 a second start closes the socket: KILLED. M5 never-started double not closed by stop: KILLED.
+
+### Checks
+
+- `ruff check tests/vlm tests/fit/test_fit_vlmheld.py`: `All checks passed!`; `ruff format --check`: `28 files already formatted`; `eol_check.py`: clean.
+- Suite on the FINAL bytes (`tests/vlm`, `tests/concepts/test_s3t_review.py`, `tests/concepts/test_s3t_stage.py`, `tests/fit/test_fit_vlmheld.py`, `-n 2`, `test_slot.py`): **1019 passed, 1 skipped in 403.64 s** (1016 before plus the 3 new tests). Importers of `tests/vlm/doubles.py` under `tests/concepts/`: `conftest.py`, `s3t_helpers.py`, `test_s3t_review.py`, `test_s3t_stage.py`; the two helpers run through those tests. `tests/stages/test_process_state.py` only names VLM tests by id; `not_run`.
+- Not applicable (no source or config change): configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest-pin suites. `not_run`: Ubuntu and remote CI, live models.
+
+### Configuration audit
+
+No runtime setting affected. `WAKE_TIMEOUT_S`, `POLL_S`, `STOP_WAIT_S` and the 0.05/0.3/0.5/1.0 s budgets = `test-only`; `LOOPBACK` = `safety-bound`. No `defect`.
+
+### Handoff
+
+- **Current status:** F6 and F7 fixed with before and after evidence; nothing committed. Changed: `tests/vlm/doubles.py`, `tests/vlm/test_vlm_double_lifecycle.py`, this file. Scratch left: `.tmp/fr3/{mkmini.py,mutants.py,suite.txt}` (small) and `.tmp/fr3/bt`: `purge_tmp.py` refused it because a test creates a `models` directory inside; for the PM to remove. Written: about 0.37 GB logical (369 MB, nearly all in `bt`); physical SSD writes unmeasured.
+- **What was already done:** F1 to F5 kept; F6 and F7 fixed; stop wakes the idle loop at once and the serving thread still alone closes the socket.
+- **What the next agent must do:** delta re-review of `doubles.py` and the lifecycle test file only; CI on both platforms still `not_run`.
+- **What must not be repeated:** do not mark state before the operation that makes it true; do not let an exit depend on a poll interval; do not close the socket from the teardown thread while the serving thread is alive.
+
+### Noticed, not done
+
+- `tests/concepts/conftest.py:80` (listed in rounds 1 and 2). The F4 regression keeps a 0.05 s timing budget with a running peer, so it stays sensitive to a heavily loaded machine; the F6 test is the deterministic one.

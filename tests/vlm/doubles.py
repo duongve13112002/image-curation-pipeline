@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import socket
 import threading
 import time
 from collections import deque
@@ -23,7 +24,8 @@ LOOPBACK = "127.0.0.1"  # the double never binds to another address
 STOP_WAIT_S = (
     10.0  # test-only: one budget for the whole teardown of a test's doubles before a leak is reported
 )
-POLL_S = 0.05  # test-only: how often the serving loop looks for a stop request (the library default is 0.5 s)
+POLL_S = 0.05  # test-only: idle poll of the serving loop; the stop wake-up frees the exit of it
+WAKE_TIMEOUT_S = 1.0  # test-only: bound of the loopback connection that wakes an idle serving loop
 
 
 @dataclass
@@ -108,7 +110,13 @@ class Double:
                     with double._lock:
                         double.in_flight -= 1
 
-        self.server = ThreadingHTTPServer((LOOPBACK, 0), Handler)
+        class Server(ThreadingHTTPServer):
+            def verify_request(self, request: Any, client_address: Any) -> bool:
+                # a connection that arrives after the stop request (the wake-up of `begin_stop`) is dropped at once,
+                # so it never starts a handler thread
+                return not double.stop_event.is_set()
+
+        self.server = Server((LOOPBACK, 0), Handler)
         self.server.daemon_threads = True
         # `handle_request` returns after this long, so the serving loop sees the stop request
         self.server.timeout = POLL_S
@@ -134,13 +142,31 @@ class Double:
             self.server.server_close()
 
     def start(self) -> Double:
+        """Starts the serving thread. `_started` is recorded only once the launch succeeded; a rejected launch (for
+        example `RuntimeError: can't start new thread`) closes the socket here (nobody else would) and re-raises, so a
+        later stop of this double is a safe no-op. A second call fails without touching the running thread's socket."""
+        if self._started:
+            raise RuntimeError(f"the double on {self.url} was already started")
+        try:
+            self.thread.start()
+        except BaseException:
+            self.server.server_close()
+            raise
         self._started = True
-        self.thread.start()
         return self
 
     def begin_stop(self) -> None:
-        """Signals the stop without waiting and without any helper thread."""
+        """Signals the stop without waiting and without any helper thread, and wakes an idle serving loop at once: the
+        loop sleeps in a selector that an event cannot interrupt, so one loopback connection to the double's own address
+        makes it return (`verify_request` drops that connection). The serving thread still owns the socket close."""
+        already = self.stop_event.is_set()
         self.stop_event.set()
+        if already or not (self._started and self.thread.is_alive()):
+            return  # nothing to wake: a repeated call, or no running loop (a closed port would refuse slowly)
+        try:
+            socket.create_connection(self.server.server_address[:2], timeout=WAKE_TIMEOUT_S).close()
+        except OSError:
+            pass  # the loop is gone or busy: its next pass sees the event anyway
 
     def finish_stop(self, deadline: float) -> None:
         """Waits, until the monotonic `deadline`, for the serving thread; one that outlives it is an error of THIS double

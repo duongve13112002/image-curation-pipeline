@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
+import doubles
 from doubles import Double, Reply, stop_all
 
 
@@ -135,8 +136,9 @@ def test_vlm_double_the_fixture_teardown_reports_every_double_that_outlives_the_
 def test_vlm_double_a_stalled_loop_leaves_no_helper_thread_behind_and_ends_cleanly_after_release(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """F4: with a stalled loop, a healthy peer and a 0.05 s budget the only thread of the stalled double that is alive
-    after the teardown is its serving thread (no helper blocked on the stalled loop); once released, none is alive."""
+    """F4 and F6: with a stalled loop, a healthy peer that keeps RUNNING and a 0.05 s budget, only the stalled double is
+    named and the only thread alive after the teardown is its serving thread (no helper blocked on the stalled loop);
+    once released, none is alive."""
     before = set(threading.enumerate())
     stalled, other = Double().start(), Double().start()
     entered, release = threading.Event(), threading.Event()
@@ -148,7 +150,6 @@ def test_vlm_double_a_stalled_loop_leaves_no_helper_thread_behind_and_ends_clean
     monkeypatch.setattr(stalled.server, "handle_request", stall)
     try:
         assert entered.wait(10), "the stalled loop never ran"
-        other.stop()  # the healthy peer is already down, so a 0.05 s budget cannot misname it on a loaded machine
         leaked = stop_all([stalled, other], 0.05)
         assert len(leaked) == 1 and stalled.url in leaked[0], leaked
         alive = {t for t in threading.enumerate() if t.is_alive()} - before
@@ -199,3 +200,54 @@ def test_vlm_double_a_double_that_never_started_is_closed_by_its_stop() -> None:
 def test_vlm_double_stop_ends_the_thread_and_a_second_stop_does_not_raise(double: Double) -> None:
     double.stop()
     assert not double.thread.is_alive()  # the fixture stops it again after this body
+
+
+def test_vlm_double_an_idle_loop_in_a_long_poll_stops_at_once_so_a_short_budget_never_names_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F6: the exit of a healthy double must not depend on its idle poll. The poll is 5 s here (deterministic: it is far
+    above the budget), so only the stop wake-up can end the loop inside the 1 s budget."""
+    monkeypatch.setattr(doubles, "POLL_S", 5.0)
+    d = Double().start()
+    time.sleep(0.2)  # let the loop reach its idle `select`
+    started = time.monotonic()
+    leaked = stop_all([d], 1.0)
+    assert leaked == [], leaked
+    assert time.monotonic() - started < 1.0
+    assert not d.thread.is_alive()
+    assert d.server.socket.fileno() == -1  # still closed by the serving thread
+
+
+def test_vlm_double_a_rejected_thread_launch_closes_the_socket_and_a_later_stop_is_a_no_op(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F7: `Thread.start()` fails (the operating system refuses a thread): the start re-raises that error, the socket is
+    closed and a later stop neither raises nor joins a thread that never ran."""
+    d = Double()
+    real_launch = threading._start_new_thread  # type: ignore[attr-defined]
+
+    def refuse_this_thread(function: Callable[..., object], args: tuple[object, ...]) -> int:
+        if getattr(function, "__self__", None) is d.thread:  # only this double's thread
+            raise RuntimeError("can't start new thread")
+        result: int = real_launch(function, args)
+        return result
+
+    monkeypatch.setattr(threading, "_start_new_thread", refuse_this_thread)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        d.start()
+    monkeypatch.undo()
+    assert d.server.socket.fileno() == -1  # closed by the failed start
+    d.stop(0.05)
+    d.stop(0.05)
+    assert not d.thread.is_alive()
+
+
+def test_vlm_double_a_second_start_fails_and_leaves_the_running_double_alone() -> None:
+    d = Double().start()
+    try:
+        with pytest.raises(RuntimeError, match="already started"):
+            d.start()
+        assert d.thread.is_alive() and d.server.socket.fileno() != -1
+    finally:
+        d.stop()
+    assert not d.thread.is_alive()
