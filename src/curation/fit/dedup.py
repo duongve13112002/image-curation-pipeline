@@ -45,8 +45,8 @@ All four fits are confirmed on the `test` split by `fit.confirm`: the two guard 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -54,10 +54,12 @@ import numpy as np
 from curation.dedup.clusters import crop_mask, signal_masks
 from curation.flags.filters import in_band
 
+from .held_pairs import BAND_COSINE, BAND_HAMMING, CROP_COSINE, HeldCuts
 from .result import (
     DEV,
     EPS,
     FITTED,
+    NOT_RUN,
     TEST,
     UNCONFIRMED,
     FitResult,
@@ -788,7 +790,75 @@ def fit_medoid_cut(
     return FitResult(MEDOID, FITTED, detail, values={MEDOID: cut}, **shared)
 
 
-def fit_dedup(data: DupData, settings: FitSettings, info: Mapping[str, Any]) -> list[FitResult]:
+def keep_near_ordered(results: list[FitResult], held: HeldCuts | None) -> list[FitResult]:
+    """T-HELDPAIRS (decision 314): the near cut is not adopted next to a held band it would be looser than. The band
+    (`possible_dup_band_bounds`: hamming bound not below the near's, cosine bound not above it) and the crop band
+    (`crop_copies_band_bounds`: SSCD cut not above the near's cosine) are fitted against this run's near; a partner this run
+    does not adopt stays in the merged overlay, where the reload checks it against the new near. Both rules accept equality.
+    A near that cannot sit on the right side of a held partner (or a partner that cannot be read) is `not_run` naming both
+    keys, with no clamp; a band or crop of this run fitted for that near is then `not_run` too (the old near would stay).
+    Nothing held, or nothing that clashes: `results` comes back unchanged, but for a note on the near naming what held."""
+    near = next((r for r in results if r.name == NEAR), None)
+    if held is None or near is None or not near.adopted:
+        return results
+    taken = {r.name for r in results if r.adopted}
+    h_n, c_n = int(near.values[KEY_NEAR_H]), float(near.values[KEY_NEAR_C])
+    # (held partner key, near key, near value, the held value is on the wrong side of it)
+    checks: list[tuple[str, str, float, Callable[[float], bool]]] = []
+    if BAND not in taken:
+        checks.append((BAND_HAMMING, KEY_NEAR_H, h_n, lambda v: v < h_n))
+        checks.append((BAND_COSINE, KEY_NEAR_C, c_n, lambda v: v > c_n))
+    if CROP not in taken:
+        checks.append((CROP_COSINE, KEY_NEAR_C, c_n, lambda v: v > c_n))
+    clashes: list[str] = []
+    checked: list[str] = []
+    for key, near_key, near_value, wrong in checks:
+        if (problem := held.problem(key)) is not None:
+            clashes.append(f"{key} cannot be read from the overlay ({problem})")
+        elif (value := held.value(key)) is not None:
+            text = f"the held {key} {value:.9g} against the new {near_key} {near_value:.9g}"
+            (clashes if wrong(value) else checked).append(text)
+    if not clashes:
+        if not checked:
+            return results
+        note = "checked against the held partner (the overlay keeps it): " + "; ".join(checked)
+        return [replace(r, notes=(*r.notes, note)) if r.name == NEAR else r for r in results]
+    why = "; ".join(clashes)
+    out: list[FitResult] = []
+    for r in results:
+        if r.name == NEAR:
+            out.append(
+                replace(
+                    r,
+                    status=NOT_RUN,
+                    values={},
+                    reason=(
+                        f"{why}: the profile rules possible_dup_band_bounds and crop_copies_band_bounds refuse a near cut "
+                        f"looser than a held partner, so dedup.near_dup is not adopted (fitted: {r.reason})"
+                    ),
+                )
+            )
+        elif r.name in (BAND, CROP) and r.adopted:
+            out.append(
+                replace(
+                    r,
+                    status=NOT_RUN,
+                    values={},
+                    reason=(
+                        f"{NEAR} is not adopted ({why}); {r.name} was fitted for that near and the overlay would keep the "
+                        f"old one, so it is not adopted either (fitted: {r.reason})"
+                    ),
+                )
+            )
+        else:
+            out.append(r)
+    return out
+
+
+def fit_dedup(
+    data: DupData, settings: FitSettings, info: Mapping[str, Any], held: HeldCuts | None = None
+) -> list[FitResult]:
+    """`held`: the dedup cuts the overlay holds (`held_pairs.held_dedup`); `None` holds nothing."""
     near = fit_near(data, settings, info)
     band = fit_band(data, settings, near, info)
     results = [
@@ -799,7 +869,7 @@ def fit_dedup(data: DupData, settings: FitSettings, info: Mapping[str, Any]) -> 
     ]
     if data.semantic:  # the crop band exists only for an audit that carries the semantic cosine (option on)
         results.append(fit_crop(data, settings, near, info))
-    return results
+    return keep_near_ordered(results, held)
 
 
 __all__ = [
@@ -813,4 +883,5 @@ __all__ = [
     "fit_dedup",
     "fit_medoid_cut",
     "fit_near",
+    "keep_near_ordered",
 ]

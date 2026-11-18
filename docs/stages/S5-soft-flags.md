@@ -36,4 +36,6 @@
 
 **Experiments.** A9, A12, A13.
 
+**Held partner of a lone NudeNet cut (T-HELDPAIRS, decision 314).** `fit_nsfw_nudenet` adopts each of `filters.nsfw.nudenet_cuts.suggestive` and `.explicit` on its own evidence, so one can be adopted while the other is not, and the overlay then keeps the old partner for the reload (`nudenet_cuts`: suggestive at most explicit). A lone cut is checked against the held partner read from the overlay view the reload checks (`fit/held_pairs.py`, never `--profile`; a sentinel or absent key is not held): a suggestive cut above the held explicit cut, or an explicit cut below the held suggestive cut, makes the result `not_run` with a reason naming both keys (equality is accepted by the rule; nothing is clamped). With both cuts adopted the in-run order check decides and a held value is not read. The held value enters the stage hash of the `soft.nsfw` shard only when held. The merge releases a held key whose experiment re-ran on the same scenarios without adopting it, so the bound can be stricter than the merged profile needs.
+
 **References.** N004 to N007, N023 to N043.

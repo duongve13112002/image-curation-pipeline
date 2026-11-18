@@ -35,6 +35,7 @@ from .dedup import fit_dedup
 from .errors import FitConfigError, FitError
 from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
 from .health import fit_health
+from .held_pairs import held_dedup, held_nudenet, holds_any
 from .inputs import FitInputs, load_inputs
 from .label_sources import DEFECTS, NSFW, LabelSources
 from .operating import apply_operating_points
@@ -168,12 +169,15 @@ def run_experiments(
     cv_settings: CvSettings | None = None,
     router_only: bool = False,
     label_settings: LabelSources | None = None,
+    held: Mapping[str, Any] | str | None = None,
 ) -> tuple[list[FitResult], list[str]]:
     """Run (or resume) the experiments; results come back in the order technical, health, dedup and, when the inputs
     carry silver data, blur, compression, watermark, the NSFW label map and the NudeNet cuts (T-022a piece 2), then the
     router and VLM calibration fits (T-022b). `cv_settings` (T-FITCV) is the router fit's confirmation scope and
     replicated-row rule (`None`: the defaults); `router_only` runs the router shard alone, which `fit.confirm_scope: folds`
-    needs whenever the other fits would run, because only the router fit has a fold builder."""
+    needs whenever the other fits would run, because only the router fit has a fold builder. `held` (T-HELDPAIRS) is the
+    overlay view the reload checks (`overlay_view`; `None`: nothing held): the NudeNet and dedup fits read the partner of
+    a cut they adopt alone from it."""
     info = inputs.info
     cv = cv_settings if cv_settings is not None else CvSettings("test_split", None, None, "every", 0)
     if cv.by_folds:
@@ -190,6 +194,10 @@ def run_experiments(
                 "fit.confirm_scope: 'folds' is supported by the router fit only, but this run would also fit "
                 f"{'health' if inputs.folder_items is not None else 'dedup'}: add --router-only"
             )
+    # T-HELDPAIRS: the NudeNet and dedup partners the overlay holds; a held value enters the stage hash of the job that reads
+    # it, and only when held (`HeldCuts.view` is empty otherwise), so an unheld profile resumes as before
+    held_nude, held_dd = held_nudenet(held), held_dedup(held)
+    held_views: dict[str, dict[str, Any]] = {}
     jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
     soft_jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
     cal_jobs: list[tuple[str, Any, Callable[[], list[FitResult]]]] = []
@@ -274,9 +282,13 @@ def run_experiments(
                 (
                     "nsfw",
                     nsfw_digest,
-                    lambda: [fit_nsfw_level_map(ss, silver, info), fit_nsfw_nudenet(ss, silver, info)],
+                    lambda: [
+                        fit_nsfw_level_map(ss, silver, info),
+                        fit_nsfw_nudenet(ss, silver, info, held_nude),
+                    ],
                 )
             )
+            held_views["soft.nsfw"] = held_nude.view("held_nudenet")
     elif inputs.soft is not None and soft_settings is not None:
         soft, ss = inputs.soft, soft_settings
         silver_id = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
@@ -291,8 +303,13 @@ def run_experiments(
             ("blur", digest, lambda: [fit_blur(ss, soft, info)]),
             ("compression", digest, lambda: [fit_compression(ss, soft, info)]),
             ("watermark", digest, lambda: [fit_watermark(ss, soft, info)]),
-            ("nsfw", digest, lambda: [fit_nsfw_level_map(ss, soft, info), fit_nsfw_nudenet(ss, soft, info)]),
+            (
+                "nsfw",
+                digest,
+                lambda: [fit_nsfw_level_map(ss, soft, info), fit_nsfw_nudenet(ss, soft, info, held_nude)],
+            ),
         ]
+        held_views["soft.nsfw"] = held_nude.view("held_nudenet")
     fixed: dict[str, list[FitResult]] = {}
     if router_only:
         pass  # the technical, health and dedup shards are not part of this run (no result, no overlay change)
@@ -318,7 +335,8 @@ def run_experiments(
         fixed["dedup"] = _missing(DEDUP_NAMES, "no near_duplicates scenario was given")
     else:
         dup = inputs.dup
-        jobs.append(("dedup", asdict(dup), lambda: fit_dedup(dup, settings, info)))
+        jobs.append(("dedup", asdict(dup), lambda: fit_dedup(dup, settings, info, held_dd)))
+        held_views["dedup"] = held_dd.view("held_dedup")
     done: dict[str, list[FitResult]] = dict(fixed)
     resumed: list[str] = []
     views: dict[str, Mapping[str, Any]] = {name: settings.view() for name, _, _ in jobs}
@@ -338,6 +356,9 @@ def run_experiments(
         )
     if cal_settings is not None:
         views.update({name: {**cal_settings.view(), **cv.view()} for name, _, _ in cal_jobs})
+    for name, extra_view in held_views.items():
+        if extra_view and name in views:
+            views[name] = {**views[name], **extra_view}
     all_jobs = [*jobs, *((f"soft.{n}", d, c) for n, d, c in soft_jobs), *cal_jobs]
     with ThreadPoolExecutor(max_workers=max(1, len(all_jobs))) as pool:
         futures = {
@@ -401,16 +422,12 @@ def run_fit(
             "min_confirming_folds": cv.min_confirming_folds,
             "seed": cv.seed,
         }
+    # the held cuts are the values the overlay reload checks, not the `--profile` chain's (it need not extend it): the router
+    # and VLM fits (T-VLMHELD) and the NudeNet and dedup fits (T-HELDPAIRS) read them from this one overlay view
+    held_view = overlay_view(overlay, project_root)
     cal_settings: CalSettings | None = None
     if router or vlm_calls:
-        # the held router and VLM band cuts are the values the overlay reload checks, not the `--profile` chain's (it need
-        # not extend it): both fits read them from the overlay view (T-VLMHELD)
-        cal_settings = CalSettings.from_config(
-            config,
-            router=router,
-            vlm=vlm_calls,
-            held=overlay_view(overlay, project_root),
-        )
+        cal_settings = CalSettings.from_config(config, router=router, vlm=vlm_calls, held=held_view)
         inputs.cal = load_cal_inputs(
             store,
             config,
@@ -480,6 +497,10 @@ def run_fit(
         extra["router_only"] = True
     if label_settings is not None:  # T-SYNTH: passed only when the profile has the block
         extra["label_settings"] = label_settings
+    if holds_any(
+        held_view
+    ):  # T-HELDPAIRS: passed only when the overlay holds a NudeNet or dedup cut (or cannot be read)
+        extra["held"] = held_view
     results, resumed = run_experiments(
         store,
         settings,
