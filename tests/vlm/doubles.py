@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 LOOPBACK = "127.0.0.1"  # the double never binds to another address
+STOP_WAIT_S = 10.0  # test-only: how long `stop` waits for the serving thread before it reports a leak
 
 
 @dataclass
@@ -117,10 +118,14 @@ class Double:
         return self
 
     def stop(self) -> None:
+        """Stops the server and waits for its own thread; a thread that outlives the wait is an error of THIS double (the
+        fixture used to scan every thread of the process by name, which made one test fail for another test's leftovers)."""
         self.stop_event.set()
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(timeout=10)
+        self.thread.join(timeout=STOP_WAIT_S)
+        if self.thread.is_alive():
+            raise RuntimeError(f"the double on {self.url} did not stop within {STOP_WAIT_S} s")
 
     @property
     def count(self) -> int:

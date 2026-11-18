@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import threading
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -52,9 +51,13 @@ def make_double() -> Iterator[Callable[..., Double]]:
         return d
 
     yield factory
-    for d in made:
-        d.stop()
-    assert not any(t.name == "vlm-test-double" and t.is_alive() for t in threading.enumerate())
+    leaked: list[str] = []
+    for d in made:  # every double is stopped even when an earlier one reports a leak
+        try:
+            d.stop()
+        except RuntimeError as exc:
+            leaked.append(str(exc))
+    assert not leaked, leaked  # only this test's own doubles are checked, never the threads of other tests
 
 
 @pytest.fixture

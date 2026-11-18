@@ -1,0 +1,98 @@
+# T-TESTFIX: platform-numeric pin in the VLMHELD test and the VLM transport flake
+
+Kind: code (test-only). R-IDs: R-031, R-008. Decisions 75, 77, 297. Brief: `.tmp/pm-briefs/testfix.md` in the main checkout.
+
+## Task brief
+
+- **Task name:** T-TESTFIX. **Role:** dev (test-only). **Model:** Sonnet 5.5 (set by the host; effort not set by me).
+- **Current status:** Step 0 written; waiting for PM approval. No file other than this one changed.
+- **What was already done:** read `tests/fit/test_fit_vlmheld.py` 377-484, `tests/vlm/{conftest,doubles,test_vlm_transport}.py`, `src/curation/fit/vlm.py` calibration path, `tests/fit/report_pin.py`; audited all 64-hex pins and `hexdigest()` users under `tests/`.
+- **Expected output:** goals 1-3 of the brief; done check: ruff clean, quoted counts, stress runs before/after, `## Handoff`.
+- **Constraints:** no source change (stop and report if a fix needs one), no commit, no CI dispatch, `-n` at most 2, scratch under `.tmp/testfix/`.
+- **What must not be repeated:** do not re-pin on this platform's current output; do not add retries or timeout bumps.
+- **Ignored evidence paths:** None (no review brief).
+
+### Research required before code
+
+None external. Primary sources are the repository files above; the CI log of run 44204313452 is read only through `gh` (not yet read: see Q1).
+
+### Configuration impact
+
+None. Test-only change: no model, provider, path, device, concurrency, inference, timeout or lifecycle setting of the product is read or changed. Test literals stay `test-only`.
+
+## Step 0
+
+### 1. Defect 1: platform-numeric pin (cause: source-verified class, number not yet reproduced)
+
+- `vlm.calibration` comes from `choose_method` (Platt fit with L2, `max_iter`, `tolerance`; isotonic; K-fold Brier) and `brier_difference` (seeded bootstrap), `src/curation/fit/vlm.py:190-205`. These are iterative float computations (optimizer, BLAS, numpy RNG), so the last bits, or a convergence step, differ across OS and library builds. The pin is a SHA-256 of the exact JSON text, so one differing bit changes it. The five band results do not read the calibration numbers, which matches the CI log (only `vlm.calibration` differs).
+- Calibration does not read the held bounds (T-VLMHELD adds them to the band keys), so its bytes are not what this test must prove.
+- Unknown: whether the report digest (line 468) also moves on CI. The RCA says "likely"; I will check by computing the report text with and without the calibration result.
+
+**Chosen fix.** Keep the base-commit byte pins for the five band results (they are platform-stable: they matched on all CI legs). Drop `vlm.calibration` from the base pin, with a comment saying why. Replace it with two platform-independent checks computed in the same run: (a) the calibration result of each held variant is byte-equal to the unheld run's (`held=None`) on the same platform, so a held value cannot change it; (b) a coarse structural check of the calibration result (name, status, method, keys) from the base. The report digest is recomputed on the base sources (`git show d7f93c5:src/curation/fit/{cal_settings,vlm,run}.py` into `.tmp/testfix/base/`, the scenario code run against them) over the report **without** the calibration section if calibration numbers are printed in it; the method is written in the test comment. If the report turns out not to contain calibration numbers, its pin stays untouched.
+
+**Rejected alternative:** rounding the calibration JSON to 7 digits (the `report_pin.py` approach). It still straddles a rounding boundary on some platform and cannot absorb an optimizer that stops one iteration earlier, so it can only move the flake. It also pins numbers this test does not need.
+
+### 2. Audit list (pins of computed floats under `tests/`)
+
+| File:line | What is pinned | Platform risk | Action |
+|---|---|---|---|
+| `tests/fit/test_fit_vlmheld.py:382-416` | SHA-256 of `to_json(full=True)` per result and of the report | `vlm.calibration` varies (confirmed on CI); five band results stable | fix as above |
+| `tests/fit/test_noise_concept_pairs.py:75-80` | SHA-256 of JSON of per-row scores (z, margin, cosine) | numpy float math in principle; not seen failing on CI | to read the code path at Step 1; fix with the same method if it uses BLAS or an optimizer, else keep and record |
+| `tests/router/test_s6_refann.py:46-51` (`MAIN_PIN`) | feature, routing and state bytes | same as above | outside `tests/fit` and `tests/vlm`: list under `Noticed, not done` |
+| `tests/fit/test_fit_cv_evidence.py:117-120`, `tests/fit/test_noise_other_pins.py:39-40` | `report_hash` of Parquet files, floats rounded to 7 digits | already tolerant (rounding boundary risk only) | keep |
+| `tests/dedup/test_crop_off_path_pins.py:22-24` | table and stage hashes of the dedup path | integer or hash data, not numeric floats (to confirm) | outside scope: list |
+| `tests/profile/test_t_qwen8b_profile.py:31-39` | hub file SHA-256 and size | artifact identity, not computed | keep |
+| `tests/vlm/*` `body_sha256`, `hexdigest()` | digests of test-made files and bodies | computed from test-owned text, not floats | keep |
+
+### 3. Defect 2: transport flake (cause NOT confirmed yet)
+
+Facts: the two errors are in the last two tests of the file, both with fixtures `transport` then `double`; they are errors, not failures; the file alone passes 24/24; T-022d recorded the same kind of single error (`...error_statuses_are_returned_not_raised`, "a transport fixture error under -n 2") in a wide run. I have not seen the error text and the group-suite log is not in the repository.
+
+Hypotheses from the fixtures, ranked:
+1. **Teardown assertion reads process-global state.** `make_double` (`tests/vlm/conftest.py:57`) fails the teardown of any test if any thread named `vlm-test-double` is alive, and `Double.stop()` (`tests/vlm/doubles.py:119-123`) ends with `thread.join(timeout=10)` without checking the result. A double that is slow to stop in one test (or one from `tests/concepts/conftest.py:81`, which uses the same name in the same worker) turns the next teardown into an error. This fits "adjacent tests, teardown error, file alone clean".
+2. **Setup bind or connect under load.** `ThreadingHTTPServer((LOOPBACK, 0), ...)` runs `socket.getfqdn` in `server_bind`, and a busy machine can exhaust ephemeral ports. This fits a setup error under a wide run.
+3. `Transport.close()` in the `transport` fixture teardown raising on a pooled connection that the double closed first (fixture order: double is torn down first).
+
+**Plan:** reproduce before fixing, to get the exact error text (`--tb=long -rE`). Run `tests/vlm/test_vlm_transport.py` plus a neighbour file under `-n 2` in a loop with a loopback connection churner as extra load, at least 20 runs, record how many error. Then pick the fix by evidence: for H1, make `stop()` return only when the thread is gone and make the fixture assert on **its own** doubles (the thread objects it made), not on a global name scan; for H2/H3 the fix follows what the log shows. If 20 runs do not reproduce it, I stop and report that the cause stays unconfirmed, with the hypotheses and the fix for H1 as a proposal rather than claim it fixed.
+
+CI: `gh run list` and logs, read only, for the transport tests (Q1).
+
+**Stress method:** a script in `.tmp/testfix/stress.py` that starts the churner (PID recorded, stopped by PID), runs the file N times through `test_slot.py` with `-n 2`, counts errors, prints one line per run. Same script before and after the fix, same N (at least 20).
+
+### Questions (ranked)
+
+1. May I read CI logs with `gh run view --log` for run 44204313452 and the earlier runs to see whether the transport tests ever errored there? (Proposed: yes, read only.)
+2. If I cannot reproduce the flake in 20 stress runs, accept the H1 hardening as a proposed fix marked "not reproduced" rather than keep hunting? (Proposed: yes.)
+3. For `tests/fit/test_noise_concept_pairs.py`, which is inside `tests/fit/`: fix now if its path uses BLAS/optimizer, else leave it. (Proposed: as stated in the audit table.)
+
+### Plan and finish line
+
+1. Read CI logs (read only); compute base-source digests of the three scenarios into `.tmp/testfix/`; check whether the report moves with calibration.
+2. Edit the VLMHELD test (comment with the method). Run `tests/fit/test_fit_vlmheld.py`; 3 mutants on a scratch copy (a changed band result, a changed held-variant calibration, a changed report line) must fail.
+3. Fix the other `tests/fit/` pin if the audit says so.
+4. Reproduce the flake, fix, stress run after; mutant: reintroduce the global thread scan (or the unchecked join) and show the stress run fails.
+5. `ruff check`, `ruff format --check` on changed files; the two test files plus any changed in the audit; fill `Handoff`.
+
+## Steps
+
+1. CI (read only, `gh run view --log`, runs 44204313452, 44173868572, 44151183234, 44112460991, 43947612635, 43937749461): no pytest error or failure of a `test_vlm_transport` test in any; the only "1 error" lines are mypy (43937749461). Every `tests/vlm` leg of 44204313452 passed 875. So CI has not shown the flake. The three `tests/fit` failures of 44204313452 are the VLMHELD test only.
+2. Defect 1 built. Base pins made by `.tmp/testfix/make_base.py` (scratch copy of `src/curation`, 3 files replaced by `git show d7f93c5:...`) and `.tmp/testfix/pins.py`: on base the old pins reproduce (report and all six results), so the method is sound. The report prints calibration numbers (180 floats, about 100 appear in the text), so the report pin was recomputed without the calibration result (3 new digests). `vlm.calibration` removed from the byte pins; replaced by status/keys check and same-platform equality to the unheld run. `tests/fit/test_fit_vlmheld.py`: 53 passed (`-n 2`).
+3. `tests/fit/test_noise_concept_pairs.py:75-80`: read the path (`router_pairs` -> `router/run.py::_feature_row`): plain Python `rank / n` and pass-through of literal inputs, no numpy, BLAS or optimizer, so IEEE-deterministic on every platform. Kept as is.
+4. Stress "before" (20 runs of `tests/vlm/test_vlm_transport.py`, `-n 2`, with 2 loopback churners and 2 CPU burners) started in the background: `.tmp/testfix/stress_before.txt`.
+
+5. Defect 1 mutants (scratch copies, `.tmp/testfix/mutants_vlmheld.py`), all KILLED for the intended reason: M1 a band pin changed; M2 report pin changed; M3 report includes the calibration result; M4 a held variant shifts the calibration (`brier_difference`); M5 the success scenario runs the no-cut branch.
+6. Defect 2: stress "before" (`tests/vlm/test_vlm_transport.py`, `-n 2`, 2 loopback churners + 2 CPU burners, per-run 300 s limit): 20 runs, 0 bad. NOT REPRODUCED (an earlier attempt died at its time limit after 7 clean runs, probably waiting for a test slot; the loop got a per-run limit and was redone). Landed the approved H1 hardening, marked "not reproduced": `Doubles.stop()` raises if its own thread outlives the wait; the `make_double` teardown stops every own double and asserts on those only (the global name scan is gone). New `tests/vlm/test_vlm_double_lifecycle.py` (4 tests). Mutants (`mutants_double.py`) KILLED: D1 old global scan restored (foreign same-name thread breaks the teardown); D2 `stop()` silent on a surviving thread; D3 teardown stops no double. Stress "after" (transport file + the new file): 20 runs, 0 bad.
+7. Tests: `tests/fit/test_fit_vlmheld.py` + `tests/vlm/test_vlm_double_lifecycle.py` + `tests/vlm/test_vlm_transport.py`: 81 passed. Importers of the changed `doubles.py`: `tests/vlm` + `tests/concepts/test_s3t_review.py` + `test_s3t_stage.py`: 945 passed, 1 skipped in 476.9 s (before the last comment-only and rename edits). `ruff check`: All checks passed! `ruff format --check`: 4 files already formatted.
+
+## Handoff
+
+- **Current status:** done and checked; nothing committed. Changed: `tests/fit/test_fit_vlmheld.py`, `tests/vlm/conftest.py`, `tests/vlm/doubles.py`; new `tests/vlm/test_vlm_double_lifecycle.py`; this file. No source change. Scratch reports kept in `.tmp/testfix/` (`pins_base.txt`, `stress_before.txt`, `stress_after.txt`, scripts).
+- **What was already done:** defect 1 fixed (five band results and the report stay byte-pinned to base `d7f93c5`; `vlm.calibration` out of the byte pins, checked by status/keys and same-platform equality to the unheld run; report pins recomputed without the calibration result because the report prints about 100 of its numbers). Defect 2: cause NOT confirmed, not reproduced in 20 + 20 stress runs; CI has not shown it in the 6 runs read; H1 hardening landed as approved.
+- **What the next agent must do:** the PM reviews the diff and commits. The flake can only be confirmed by seeing its error text in a future group-suite run; if it recurs after this change, read that text (it now names the double that did not stop). CI check of the VLMHELD fix needs a CI run (not dispatched by me): `not_run` on ubuntu and windows 3.12; verified only on the dev machine (Windows, 3.11).
+- **What must not be repeated:** do not re-pin `vlm.calibration` bytes from one platform's output; do not add retries or timeout bumps to the transport tests; do not claim the flake fixed.
+
+## Noticed, not done
+
+- `tests/concepts/conftest.py:81` has the same global `vlm-test-double` thread scan as the old `tests/vlm/conftest.py` (same defect class; outside `tests/fit`/`tests/vlm`).
+
+- `tests/router/test_s6_refann.py:46-51` and `tests/dedup/test_crop_off_path_pins.py:22-24`: pins outside `tests/fit` and `tests/vlm`; platform risk not yet judged.
