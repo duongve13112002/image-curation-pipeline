@@ -1165,8 +1165,9 @@ def build_profile_spec() -> Obj:
             dup_merge_precision_min=fraction(lo_open=True),
             # T-FFBUDGET (decision 298): one budget per fit, never `decision.review_budget_fraction` (the doubt rate).
             # `possible_dup_band`: the share of contents the flagged `possible` edges send to review; `folder_health`:
-            # the share of clean folders the health gate flags. Required, no sentinel (R-001, R-004)
-            false_flag_budget=obj(possible_dup_band=fraction(), folder_health=fraction()),
+            # the share of clean folders the health gate flags. T-SILVERKEY (decision 313): `silver`: the share of valid
+            # gold pairs whose teacher `concept` answers may differ (silver gold check). Required, no sentinel (R-001, R-004)
+            false_flag_budget=obj(possible_dup_band=fraction(), folder_health=fraction(), silver=fraction()),
             min_folders_per_class=integer(DES, min=1),
             confirm=enum("point_estimate", "ci_lower"),
             # where `confirm` is applied: `test_split` = fit on dev, confirm on test (the default); `folds` = the router

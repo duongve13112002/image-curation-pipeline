@@ -12,8 +12,8 @@ Flow (R-007, R-006, R-031):
 4. Gold check (pure function of the committed answers): among the images whose two `concept` answers agree, the share
    that says `yes` meets `decision.recall_target` by the `fit.confirm` rule (a gold image the teacher cannot see is a
    correct image it would lose, R-001), with at least `ground_truth.min_items_per_class` such images; and the share of
-   valid pairs whose `concept` answers differ is at most `decision.review_budget_fraction` (every difference costs
-   agent review, which is what that budget bounds). Either failing raises `TeacherRejected`: the check is written, no
+   valid pairs whose `concept` answers differ is at most `fit.false_flag_budget.silver` (every difference costs
+   agent review, which is what that budget bounds; decision 313). Either failing raises `TeacherRejected`: the check is written, no
    silver label is.
 5. A fit never scores a scorer on silver labels of its own family (`silver_for_scorer`).
 
@@ -70,8 +70,10 @@ from .silver_tables import (
 
 STAGE = "silver"  # protocol-bound: the stage name in storage keys and state files
 # artifact-bound: changes when a stored layout or a rule of this step changes (silver-2: the `request_fingerprint` column of
-# the label and check tables; the fingerprint also sits in the teacher identity, so a run of silver-1 never resumes)
-FORMAT_VERSION = "silver-2"
+# the label and check tables; the fingerprint also sits in the teacher identity, so a run of silver-1 never resumes;
+# silver-3, decision 313: the check's budget is `fit.false_flag_budget.silver`, column `false_flag_budget`, so a chunk of
+# silver-2 is asked again; a finished silver-2 run stays readable, `read_silver` never looks at the version)
+FORMAT_VERSION = "silver-3"
 SPLITS = ("dev", "test")  # protocol-bound: `labels_gt.split` values
 CONFIRM_RULES = ("point_estimate", "ci_lower")  # protocol-bound: the two rules `fit.confirm` names
 METHODS = ("wilson", "normal")  # protocol-bound: `ground_truth.intervals.method`
@@ -103,7 +105,8 @@ class SilverSettings:
     """Every value of the silver step; each comes from the profile and a missing or sentinel value is refused."""
 
     recall_target: float
-    review_budget_fraction: float
+    # `fit.false_flag_budget.silver`, never the doubt rate `decision.review_budget_fraction`
+    false_flag_budget: float
     interval_method: str
     confidence: float
     confirm: str
@@ -129,11 +132,11 @@ class SilverSettings:
         silver = _get(truth, "ground_truth", "silver")
         intervals = _get(truth, "ground_truth", "intervals")
         recall = _get(decision, "decision", "recall_target")
-        budget = _get(decision, "decision", "review_budget_fraction")
+        budget = _get(_get(fit, "fit", "false_flag_budget"), "fit.false_flag_budget", "silver")
         if not _is_number(recall) or not 0 < recall <= 1:
             raise _bad("decision.recall_target", f"must be a number in (0, 1], got {recall!r}")
         if not _is_number(budget) or not 0 <= budget <= 1:
-            raise _bad("decision.review_budget_fraction", f"must be a number in [0, 1], got {budget!r}")
+            raise _bad("fit.false_flag_budget.silver", f"must be a number in [0, 1], got {budget!r}")
         method = _get(intervals, "ground_truth.intervals", "method")
         if method not in METHODS:
             raise _bad("ground_truth.intervals.method", f"must be one of {list(METHODS)}, got {method!r}")
@@ -183,7 +186,7 @@ class SilverSettings:
         """Every value that changes the labels or the check (hashed into the stage hash of the final shard)."""
         return {
             "recall_target": self.recall_target,
-            "review_budget_fraction": self.review_budget_fraction,
+            "false_flag_budget": self.false_flag_budget,
             "interval": [self.interval_method, self.confidence],
             "confirm": self.confirm,
             "min_items_per_class": self.min_items_per_class,
@@ -493,7 +496,7 @@ def gold_check(pairs: Sequence[Pair], settings: SilverSettings) -> CheckResult:
         f"(target {settings.recall_target} from decision.recall_target, rule {settings.confirm}: losing a correct "
         "gold image is the worse error, R-001)",
         f"order disagreement on gold: {disagree} of {len(valid)} valid pairs differ on the concept "
-        f"(at most {settings.review_budget_fraction} from decision.review_budget_fraction: each difference costs "
+        f"(at most {settings.false_flag_budget} from fit.false_flag_budget.silver: each difference costs "
         "agent review, which that budget bounds)",
         f"rows needed: at least {settings.min_items_per_class} agreed images (ground_truth.min_items_per_class), "
         f"have {len(agreed)}",
@@ -508,11 +511,11 @@ def gold_check(pairs: Sequence[Pair], settings: SilverSettings) -> CheckResult:
             f"by the {settings.confirm} rule"
         )
     if not valid or not meets(
-        len(valid) - disagree, len(valid), 1 - settings.review_budget_fraction, settings.confirm, m, c
+        len(valid) - disagree, len(valid), 1 - settings.false_flag_budget, settings.confirm, m, c
     ):
         problems.append(
-            f"order disagreement {disagree}/{len(valid)} exceeds decision.review_budget_fraction "
-            f"{settings.review_budget_fraction} by the {settings.confirm} rule"
+            f"order disagreement {disagree}/{len(valid)} exceeds fit.false_flag_budget.silver "
+            f"{settings.false_flag_budget} by the {settings.confirm} rule"
         )
     return CheckResult(
         not problems,
@@ -642,7 +645,7 @@ def _check_row(
         "concept_disagree": check.concept_disagree,
         "concept_disagree_share": share,
         "recall_target": settings.recall_target,
-        "review_budget_fraction": settings.review_budget_fraction,
+        "false_flag_budget": settings.false_flag_budget,
         "min_items_per_class": settings.min_items_per_class,
         "confirm": settings.confirm,
         "interval": f"{settings.interval_method} {settings.confidence}",

@@ -111,8 +111,11 @@ def test_an_answer_needs_every_field_set_to_one_of_its_options() -> None:
 # ---- settings ------------------------------------------------------------------------------------------------------
 def test_settings_read_the_profile_values() -> None:
     s = silver_settings()
-    assert (s.recall_target, s.review_budget_fraction, s.chunk_images, s.max_images) == (0.9, 0.2, 4, None)
-    assert s.view() != silver_settings(**{"decision.review_budget_fraction": 0.3}).view()
+    assert (s.recall_target, s.false_flag_budget, s.chunk_images, s.max_images) == (0.9, 0.2, 4, None)
+    assert s.view() != silver_settings(**{"fit.false_flag_budget.silver": 0.3}).view()
+    # decision 313: the doubt rate is not silver's budget, so changing it alone changes nothing
+    other = silver_settings(**{"decision.review_budget_fraction": 0.9})
+    assert other == s and other.view() == s.view()
     assert silver_settings(**{"ground_truth.silver.max_images": 9}).max_images == 9
     assert silver_settings(**{"ground_truth.silver.families": {"a": "f"}}).families == {"a": "f"}
 
@@ -121,7 +124,10 @@ def test_settings_read_the_profile_values() -> None:
     ("dotted", "bad"),
     [
         ("decision.recall_target", 0),
-        ("decision.review_budget_fraction", 1.5),
+        ("fit.false_flag_budget.silver", 1.5),
+        ("fit.false_flag_budget.silver", -0.1),
+        ("fit.false_flag_budget.silver", True),
+        ("fit.false_flag_budget.silver", "0.05"),
         ("ground_truth.silver.max_images", 0),
         ("ground_truth.silver.chunk_images", 0),
         ("ground_truth.silver.chunk_images", True),
@@ -137,7 +143,16 @@ def test_a_bad_value_is_refused_with_its_key(dotted: str, bad: Any) -> None:
         SilverSettings.from_values(silver_values(**{dotted: bad}))
 
 
-@pytest.mark.parametrize("dotted", ["ground_truth.silver", "ground_truth.silver.chunk_images", "fit.confirm"])
+@pytest.mark.parametrize(
+    "dotted",
+    [
+        "ground_truth.silver",
+        "ground_truth.silver.chunk_images",
+        "fit.confirm",
+        "fit.false_flag_budget",
+        "fit.false_flag_budget.silver",
+    ],
+)
 def test_a_missing_value_is_refused(dotted: str) -> None:
     values = silver_values()
     cur = values
@@ -373,6 +388,33 @@ def test_a_rerun_resumes_every_chunk_and_asks_nothing(store: Storage) -> None:
     assert read_silver(store, "s1").labels == read_silver(store, "s1").labels
 
 
+def test_a_finished_silver_2_run_stays_readable_and_a_new_run_asks_again(
+    store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision 313: the version bump stops a chunk resuming across the key change, but a finished run built under
+    `silver-2` (the old budget key) is still read by its consumers, so its labels are never asked for again."""
+    import curation.ground_truth.silver as silver_module
+
+    with monkeypatch.context() as m:
+        m.setattr(silver_module, "FORMAT_VERSION", "silver-2")
+        old = run(store, ScriptedClient(agree))
+    assert old.accepted
+    tables = read_silver(store, "s1")  # no version check on the read side
+    assert len(tables.labels) == old.labels and tables.labels
+    own = {"model-a": "fam-a", "other-model": "fam-b"}
+    assert silver_for_scorer(tables, ["other-model"], own) == tables.labels
+    again = ScriptedClient(agree)
+    new = run(store, again)  # the same run id under silver-3 asks every chunk again
+    assert new.resumed_chunks == 0 and len(again.requests) == planned_calls(12)
+
+
+def test_the_check_row_carries_the_silver_budget_under_its_new_name(store: Storage) -> None:
+    run(store, ScriptedClient(agree))
+    row = committed_check(store, "s1")
+    assert row["false_flag_budget"] == 0.2 and "review_budget_fraction" not in row
+    assert "review_budget_fraction" not in silver_settings().view()
+
+
 def test_a_changed_request_configuration_asks_again_instead_of_resuming_old_answers(store: Storage) -> None:
     run(store, ScriptedClient(agree))
     # the same backend, model and revision, but another token cap or seed: the old answers are not this teacher's
@@ -470,10 +512,10 @@ def test_too_many_order_disagreements_reject_the_teacher_by_the_review_budget(st
         flip = int(path[2:5]) % 2 == 1  # six of twelve concepts differ with the order
         return answer(concept=("yes" if order == ORDER_FORWARD else "no") if flip else "yes")
 
-    with pytest.raises(TeacherRejected, match="review_budget_fraction"):
+    with pytest.raises(TeacherRejected, match="fit.false_flag_budget.silver"):
         run(store, ScriptedClient(script))
     assert run(
-        store, ScriptedClient(script), run_id="wide", over={"decision.review_budget_fraction": 0.6}
+        store, ScriptedClient(script), run_id="wide", over={"fit.false_flag_budget.silver": 0.6}
     ).accepted
 
 
