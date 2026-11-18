@@ -127,3 +127,9 @@ No new key, threshold, path, model or hard-wired route was added; the checks key
 - **What was already done:** RCA and Step 0 (approved), `RoutingReader` and the S8 reader, CLI wiring, 31 new tests, 10 callers updated, docs, class run, 11/11 mutants, ruff, mypy.
 - **What the next agent must do:** the PM reviews the delta (`router/run.py` reader, `decision/inputs.py` reader, `cli/compose.py`) and commits; decides on goal 3 (option B first) and on the `StorageKeyError` note.
 - **What must not be repeated:** do not run mutants with the project's `pythonpath = ["src"]` unoverridden (use `-o pythonpath=<scratch src>`); do not use a deep base temp (`.tmp/pc/b`); do not read the index with the default sources of a test helper (pass the profile's ids); do not map a population error to `not_run`; no code-version bump and no S5/S4 report change was made.
+
+## PM integration (2026-11-18)
+
+- Reviews: Claude Opus `high` PASS (3 P3), Gemini 3.8 Flash PASS (3 P3); reports `.tmp/popcheck2-cl-review.md` (this worktree, kept in the PM archive) and `.tmp/agy-work/_results/popcheck2-gem2.json` (main checkout).
+- Fixed at integration (docs only): S8-policy and implementation notes now say a same-sources index replaced mid-run is `not_run` in the review chains and `failed` (exit 3) in `decide`; S6-router names both source lists. Correction to Step 0 and Checks: `tests/cli/test_route_population.py` was not extended; the S7 CLI test lives in `tests/cli/test_decide_population.py`.
+- Residual (P3, not fixed): no end-to-end S8 test through `main()`; no `review-import` CLI refusal test (it shares `_review` with `review-export`, which is tested). mypy on both platforms: 578 files, no issues (reviewer run). Goal 3 (S5 reads S4 clusters by attempt id) stays open, PM decision.
