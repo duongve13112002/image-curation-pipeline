@@ -125,7 +125,7 @@ def test_an_export_only_change_rebuilds_without_touching_s8_state(root: Path) ->
     assert summary.status == "done"
     assert _state_bytes(root, "decisions") == s8_state and w.shard_reads == reads  # no stage before S9 ran
     a = read_manifest(_data(root) / "exports/r2/a/manifest.parquet")
-    assert a.column_names == ["relative_path", "remove", "tags", "uncertain"]
+    assert a.column_names == ["relative_path", "remove", "tags", "uncertain", "generated_tags"]
     assert a["remove"].to_pylist()[got_index(a, "cats/2.jpg")] is True  # no_match now removed
     assert _latest(root)["run_id"] == "r2"
 
@@ -212,20 +212,41 @@ def test_folder_health_and_recrawl_list_come_from_folder_unhealthy_reasons() -> 
     ]
     table = decisions_table(rows)
     remove = pa.array([False, False, False, False])
-    rep = source_report("folder", table, remove, pa.array([False, True, False, False]))
+    none = pa.array([[]] * 4, pa.list_(pa.string()))
+    rep = source_report(
+        "folder", table, remove, pa.array([False, True, False, False]), none, generated_concepts=0
+    )
     assert rep["recrawl"] == ["bad"] and rep["uncertain"] == 1  # T-NOREVIEW: the manifest column, counted
     assert rep["folder_health"] == [  # `top.jpg` sits in the root: free-style, no folder row (decision 307)
         {"folder": "bad", "rows": 2, "kept": 2, "unhealthy_rows": 1, "outcomes": {"keep": 1, "review": 1}},
         {"folder": "good", "rows": 1, "kept": 1, "unhealthy_rows": 0, "outcomes": {"keep": 1}},
     ]
-    assert source_report("free_style", table, remove, remove)["recrawl"] is None
+    assert source_report("free_style", table, remove, remove, none, generated_concepts=0)["recrawl"] is None
+
+
+def test_the_report_counts_generated_concepts_and_the_kept_rows_with_generated_tags() -> None:
+    """T-CTXGEN: `generated_concepts` as given; per-tag and per-row counts only over kept rows."""
+    rows = [decision_row("a/1.jpg", "keep", ["Cat", "Pet"]), decision_row("a/2.jpg", "keep", ["Cat"])]
+    rows.append(decision_row("b/1.jpg", "keep", ["Dog"]))
+    gen = pa.array([["Cat"], ["Cat"], []], pa.list_(pa.string()))
+    rep = source_report(
+        "folder",
+        decisions_table(rows),
+        pa.array([False, True, False]),
+        pa.array([False] * 3),
+        gen,
+        generated_concepts=2,
+    )
+    assert rep["generated_concepts"] == 2
+    assert rep["kept_rows_per_generated_tag"] == {"Cat": 1} and rep["kept_rows_with_generated_tags"] == 1
 
 
 def test_the_decision_307_export_code_version_changes_the_stage_hash(monkeypatch: pytest.MonkeyPatch) -> None:
-    """T-ROOTFREE: an `export.v2` shard (the root listed as a folder in the report) never resumes under `export.v3`."""
+    """T-ROOTFREE: an `export.v2` shard (the root listed as a folder in the report) never resumes under `export.v3`;
+    T-CTXGEN: nor an `export.v3` shard (no `generated_tags` column) under `export.v4`."""
     from curation.export import settings as export_settings_module
 
-    assert export_settings_module.CODE_VERSION == b"export.v3"
+    assert export_settings_module.CODE_VERSION == b"export.v4"
     now = export_settings().stage_hash
-    monkeypatch.setattr(export_settings_module, "CODE_VERSION", b"export.v2")
+    monkeypatch.setattr(export_settings_module, "CODE_VERSION", b"export.v3")
     assert export_settings().stage_hash != now

@@ -1,6 +1,7 @@
 """Tag text of the run (contracts/README.md `Tags`): a tag is one keyword, verbatim. Keywords equal after the configured
 Unicode normalisation and case folding are one tag; the text written is the most frequent spelling among the concept
-files of the run, ties broken by the first in sorted order. Pure: no I/O."""
+files of the run, ties broken by the first in sorted order. The book also knows which concepts have VLM-written keyword
+text (`keywords_source: generated`, T-CTXGEN), so S8 can mark the tags only such concepts gave. Pure: no I/O."""
 
 from __future__ import annotations
 
@@ -8,6 +9,8 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 
 from curation.ground_truth.keywords import Compare
+
+from .errors import DecisionInputError
 
 Concept = tuple[str, int]  # (source_id, concept_ordinal)
 
@@ -19,9 +22,19 @@ def _commonest(spellings: Counter[str]) -> str:
 class TagBook:
     """The keywords of every concept of the run and the canonical spelling of each folded keyword."""
 
-    def __init__(self, keywords: Mapping[Concept, Sequence[str]], compare: Compare) -> None:
+    def __init__(
+        self,
+        keywords: Mapping[Concept, Sequence[str]],
+        compare: Compare,
+        generated: Iterable[Concept] = (),
+    ) -> None:
         self._compare = compare
         self._keywords: dict[Concept, tuple[str, ...]] = {c: tuple(k) for c, k in keywords.items()}
+        # concepts whose keyword text the VLM wrote (decision 326); naming a concept the run does not have is refused
+        self._generated = frozenset(generated)
+        unknown = sorted(self._generated - self._keywords.keys())
+        if unknown:
+            raise DecisionInputError(f"generated concepts {unknown} are not concepts of the run")
         counts: dict[str, Counter[str]] = defaultdict(Counter)
         for words in self._keywords.values():
             for word in words:
@@ -31,6 +44,9 @@ class TagBook:
 
     def has(self, concept: Concept) -> bool:
         return concept in self._keywords
+
+    def is_generated(self, concept: Concept) -> bool:
+        return concept in self._generated
 
     def n_keywords(self, concept: Concept) -> int:
         return len(self._keywords[concept])

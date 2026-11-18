@@ -21,6 +21,9 @@ class _InputsDouble:
     def concept_keywords(self) -> dict[tuple[str, int], tuple[str, ...]]:
         return {("a", 0): ("cat",)}
 
+    def generated_concepts(self) -> frozenset[tuple[str, int]]:
+        return frozenset()
+
 
 @pytest.mark.parametrize("switch", [True, False])
 def test_the_policy_carries_the_keyword_switch_and_the_candidate_strong_cut(switch: bool) -> None:

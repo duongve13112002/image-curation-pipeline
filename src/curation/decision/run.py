@@ -127,7 +127,7 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         keyword_auto_accept=settings.keyword_auto_accept,
         max_tags=settings.max_tags,
         add_parent_tag=settings.add_parent_tag,
-        book=TagBook(inputs.concept_keywords(), settings.compare),
+        book=TagBook(inputs.concept_keywords(), settings.compare, inputs.generated_concepts()),
         relations=relations,
         signal_weights=settings.signal_weights,
         uncertain_action=settings.uncertain_action,
@@ -306,6 +306,7 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
                 "model_ids": [] if route is None else list(route.model_ids),
                 "config_hash": ctx.settings.config_hash,
                 "stage_hash": ctx.settings.stage_hash,
+                "generated_tags": list(d.generated_tags),
             }
         )
     return table_of(DECISIONS_SCHEMA, decisions), table_of(QUEUE_SCHEMA, queue), dict(counts)

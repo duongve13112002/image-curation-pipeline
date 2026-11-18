@@ -30,6 +30,9 @@ PROFILE_MODES: dict[str, tuple[str, ...]] = {
     "decide": ("decide",),
     "review-export": ("review-export", "decide"),
     "review-import": ("decide",),
+    # T-CTXGEN: writes the stored generated concept texts out (mirror or in place); it reads only the S3 settings, which
+    # refuse what they read, so no mode's sentinels are refused (a `score` refusal of an unfitted S5 key would block it)
+    "context-export": (),
 }
 MODES: tuple[str, ...] = (*PROFILE_MODES, "fit")
 
@@ -51,10 +54,25 @@ class Runners:
     export: Callable[..., Any]
     review_export: Callable[..., Any]
     review_import: Callable[..., Any]
+    concept_context: Callable[..., Any]  # T-CTXGEN: (store, settings, ctx, vlm, *, run_id) -> ContextReport
+    context_export: Callable[..., Any]  # T-CTXGEN: (store, settings, ctx) -> ExportReport
+
+
+def run_context_stage(store: Any, settings: Any, ctx: Any, vlm: Any, *, run_id: str) -> Any:
+    """`concept_context` with a client owned here: built for the run and closed after any outcome (lifecycle rule)."""
+    from curation.concepts.context import run_concept_context
+    from curation.vlm import VlmClient
+
+    client = VlmClient(vlm, store)
+    try:
+        return run_concept_context(store, settings, ctx, vlm, client, run_id=run_id)
+    finally:
+        client.close()
 
 
 def default_runners() -> Runners:
     from curation.concepts import run_concepts
+    from curation.concepts.context import export_concept_context
     from curation.decision import run_decisions
     from curation.decode import run_decode_pass
     from curation.dedup import run_dedup
@@ -77,6 +95,8 @@ def default_runners() -> Runners:
         export=run_export,
         review_export=export_review,
         review_import=import_verdicts,
+        concept_context=run_context_stage,
+        context_export=export_concept_context,
     )
 
 
@@ -102,6 +122,7 @@ class Plan:
     parallel: bool  # `runtime.parallel_stages`
 
 
+CONTEXT_STEP = "S3 concept_context"  # protocol-bound: the step label of the T-CTXGEN stage in the run report
 INTERRUPTED = "interrupted"  # protocol-bound: the word of the outcome detail the run guide documents
 RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to the whole run
 
@@ -295,16 +316,44 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     decode, gpu = DecodeSettings.from_config(config), GpuPassSettings.from_config(config)
     concepts, dedup = ConceptsSettings.from_config(config), DedupSettings.from_config(config)
     flags = FlagsSettings.from_config(config)
+    # T-CTXGEN: the `concept_context` step runs only when enabled; its client settings are built here, so a bad role or
+    # backend is refused before any data is written
+    ctx = concepts.create_context
+    ctx_vlm: Any = None
+    if ctx is not None and ctx.enabled:
+        from curation.concepts.context import ROLE
+        from curation.vlm.settings import VlmSettings
+
+        ctx_vlm = VlmSettings.from_config(config, root, (ROLE,))
 
     def steps(store: Any) -> list[Step]:
         from curation.concepts import tables as ct
+        from curation.concepts.context import STAGE_CONTEXT
         from curation.decode.shard import STAGE as DECODE
         from curation.dedup import tables as dt
         from curation.flags import tables as ft
         from curation.gpu_pass.plan import STAGE as GPU_PASS
 
+        context: list[Step] = []
+        s3_needs: tuple[str, ...] = ("S2 gpu_pass",)
+        if ctx_vlm is not None:
+            # it reads the decode index and the S2 reference shards (discovery refuses a source whose S2 is not
+            # current); S3 reads its texts, so S3 waits for it (S3 itself refuses while a target is still pending,
+            # never falling back to the folder name)
+            context = [
+                Step(
+                    CONTEXT_STEP,
+                    lambda: [
+                        oc.from_context(r.concept_context(store, concepts, ctx, ctx_vlm, run_id=run_id))
+                    ],
+                    ("S2 gpu_pass",),
+                    (STAGE_CONTEXT,),
+                )
+            ]
+            s3_needs = ("S2 gpu_pass", CONTEXT_STEP)
         return [
             Step("S0/S1 decode", lambda: [oc.from_decode(r.decode(store, decode))], stages=(DECODE,)),
+            *context,
             Step(
                 "S2 gpu_pass",
                 lambda: [
@@ -318,7 +367,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
             Step(
                 "S3 concepts",
                 lambda: [oc.from_concepts(r.concepts(store, concepts, run_id=run_id))],
-                ("S2 gpu_pass",),
+                s3_needs,
                 (
                     ct.STAGE_TEXT,
                     ct.STAGE_CONCEPTS,
@@ -474,10 +523,26 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
     return chain
 
 
+def _context_export(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
+    """T-CTXGEN: one step writing the stored `ok` texts out per `create_context.output`; refused while disabled."""
+    from curation.concepts import ConceptsSettings
+
+    concepts = ConceptsSettings.from_config(config)
+    ctx = concepts.create_context
+    if ctx is None or not ctx.enabled:
+        raise Refused("input.folder_mode.create_context.enabled is false: there is no generated concept text to export")
+
+    def steps(store: Any) -> list[Step]:
+        return [Step("concept_context export", lambda: [oc.from_context_export(r.context_export(store, concepts, ctx))])]
+
+    return steps
+
+
 _CHAINS: dict[str, Callable[[Any, Path, str, Runners], Callable[[Any], list[Step]]]] = {
     "score": _score,
     "route": _route,
     "decide": _decide,
     "review-export": _review("review-export"),
     "review-import": _review("review-import"),
+    "context-export": _context_export,
 }

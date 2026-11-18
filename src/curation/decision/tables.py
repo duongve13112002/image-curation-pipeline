@@ -31,6 +31,9 @@ DECISIONS_SCHEMA = pa.schema(
         pa.field("flags", STR_LIST, nullable=False),
         pa.field("reasons", STR_LIST, nullable=False),
         pa.field("model_ids", STR_LIST, nullable=False),  # the model revisions behind the decision
+        # T-CTXGEN: the subset of `tags` whose every giving concept has VLM-written keyword text; always written, `[]`
+        # when none (last column, so the earlier columns keep their positions)
+        pa.field("generated_tags", STR_LIST, nullable=False),
         pa.field("config_hash", S, nullable=False),
         pa.field("stage_hash", S, nullable=False),
     ]

@@ -36,6 +36,8 @@ TAGS_TYPE = pa.list_(S)
 NO_MATCH, REVIEW = "no_match", "review"
 # protocol-bound: the decision flag and the manifest column of an occurrence kept in doubt
 UNCERTAIN = "uncertain"
+# protocol-bound: the S8 and manifest column of the tags with VLM-written keyword text (T-CTXGEN)
+GENERATED_TAGS = "generated_tags"
 _REBUILD = "rebuild it with S9 (`curation.export.run_export`) from the stored decisions"
 
 # the column types of the manifest (contracts/README.md#manifest-s9); `content_id` is null for a file never decoded
@@ -53,11 +55,14 @@ _REQUIRED_FIELDS = (
     # T-NOREVIEW (decision 291, PM answer 3): always written, so a reader never meets a missing column; true when S8
     # kept the occurrence in doubt (its decision flag `uncertain`), filterable at training time
     pa.field(UNCERTAIN, pa.bool_(), nullable=False),
+    # T-CTXGEN (Step 0 Q3): always written; the subset of `tags` whose keyword text the VLM wrote (S8 `generated_tags`),
+    # `[]` when none, so a consumer can filter or re-check them
+    pa.field(GENERATED_TAGS, TAGS_TYPE, nullable=False),
 )
 
 
 def manifest_schema(extra_columns: Sequence[str] = ()) -> pa.Schema:
-    """The three required columns, then the chosen optional ones in contract order."""
+    """The required columns, then the chosen optional ones in contract order."""
     unknown = [c for c in extra_columns if c not in _EXTRA_FIELDS]
     if unknown:
         raise ManifestError(
@@ -127,6 +132,28 @@ def _check_tags(tags: pa.ChunkedArray | pa.Array, where: str) -> None:
             raise ManifestError(f"{where}: column 'tags' row {int(i)} repeats an element: {row!r}")
 
 
+def _check_generated(table: pa.Table, where: str) -> None:
+    """Refuse a `generated_tags` column that is not list<string>, has a null row or element, or holds in some row a tag
+    that row's `tags` does not hold (it is a subset by definition; a mismatch means the file was edited or mis-built)."""
+    if GENERATED_TAGS not in table.column_names:
+        raise ManifestError(f"{where}: no column {GENERATED_TAGS!r}")
+    col = table[GENERATED_TAGS]
+    if not _is_string_list(col.type):
+        raise ManifestError(f"{where}: column {GENERATED_TAGS!r} has type {col.type}, expected list<string>")
+    if col.null_count:
+        raise ManifestError(f"{where}: column {GENERATED_TAGS!r} has {col.null_count} null rows; `[]` is the only empty value")
+    arr = col.combine_chunks()
+    if pc.list_flatten(arr).null_count:
+        raise ManifestError(f"{where}: column {GENERATED_TAGS!r} holds null elements")
+    tags = table["tags"].combine_chunks()
+    for i in np.flatnonzero(pc.list_value_length(arr).to_numpy(zero_copy_only=False) > 0):
+        extra = set(arr[int(i)].as_py()) - set(tags[int(i)].as_py())
+        if extra:
+            raise ManifestError(
+                f"{where}: column {GENERATED_TAGS!r} row {int(i)} holds {sorted(extra)} that column 'tags' does not"
+            )
+
+
 def build_manifest(
     source_id: str, decisions: Sequence[pa.Table], settings: ExportSettings, *, where: Sequence[str] = ()
 ) -> pa.Table:
@@ -152,6 +179,7 @@ def _manifest_part(
     if not _is_string_list(tags_type):
         raise ManifestError(f"{name}: column 'tags' has type {tags_type}, expected list<string>")
     _check_tags(table["tags"], name)
+    _check_generated(table, name)
     occ = table["occurrence_id"]
     sources = pc.struct_field(occ, "source_id")
     if len(table) and (sources.null_count or not pc.all(pc.equal(sources, source_id)).as_py()):
@@ -175,6 +203,7 @@ def _manifest_part(
         "remove": _remove_column(outcome, table["flags"], settings),
         "tags": table["tags"].cast(TAGS_TYPE),
         UNCERTAIN: _has_flag(table["flags"], UNCERTAIN),
+        GENERATED_TAGS: table[GENERATED_TAGS].cast(TAGS_TYPE),
     }
     for col in settings.extra_columns:
         field = _EXTRA_FIELDS[col]
@@ -233,6 +262,7 @@ _READ_TYPES: Mapping[str, Any] = {
     "remove": pa.types.is_boolean,
     "tags": _is_string_list,
     UNCERTAIN: pa.types.is_boolean,
+    GENERATED_TAGS: _is_string_list,
     "outcome": pa.types.is_string,
     "reasons": _is_string_list,
     "content_id": pa.types.is_string,
@@ -244,13 +274,14 @@ _EXPECTED = {
     "remove": "bool",
     "tags": "list<string>",
     UNCERTAIN: "bool",
+    GENERATED_TAGS: "list<string>",
     "reasons": "list<string>",
 }
 
 
 def check_manifest(table: pa.Table, *, name: str) -> pa.Table:
     """Validate a manifest table read from `name`; returns it unchanged or raises `ManifestError`."""
-    for col in ("relative_path", "remove", "tags", UNCERTAIN):
+    for col in ("relative_path", "remove", "tags", UNCERTAIN, GENERATED_TAGS):
         if col not in table.column_names:
             raise ManifestError(f"{name}: the manifest has no column {col!r}; {_REBUILD}")
     for col in table.column_names:
@@ -263,6 +294,7 @@ def check_manifest(table: pa.Table, *, name: str) -> pa.Table:
         if col not in ("content_id",) and table[col].null_count:
             raise ManifestError(f"{name}: column {col!r} has {table[col].null_count} null rows; {_REBUILD}")
     _check_tags(table["tags"], name)
+    _check_generated(table, name)
     return table
 
 

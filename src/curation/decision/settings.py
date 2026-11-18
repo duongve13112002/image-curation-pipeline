@@ -18,7 +18,7 @@ from curation.source_mode import effective_mode, folder_of
 from .errors import DecisionConfigError
 
 POLICY_SALT = (
-    b"decisions.policy.v7"  # protocol-bound: the policy version in the S8 stage hash (see `from_values`)
+    b"decisions.policy.v8"  # protocol-bound: the policy version in the S8 stage hash (see `from_values`)
 )
 
 FOLDER, FREE_STYLE = "folder", "free_style"  # protocol-bound: `input.sources[].mode`
@@ -119,7 +119,8 @@ class DecisionSettings:
         # only a new salt makes a resumed run recompute the cached decisions.
         # v5 = the candidate kind has its own VLM cuts (T-VLMKINDS); v6 = doubt may be kept with the `uncertain` flag
         # (`decision.uncertain_action`, T-NOREVIEW) and a verdict also resolves such an occurrence; v7 = a file directly
-        # in a folder-mode root is decided as free-style (decision 307, T-ROOTFREE)
+        # in a folder-mode root is decided as free-style (decision 307, T-ROOTFREE); v8 = the `generated_tags` column
+        # (T-CTXGEN), so a shard committed without it is recomputed instead of failing at S9
         stage_hash = "sha256:" + hashlib.sha256(POLICY_SALT + b"\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,

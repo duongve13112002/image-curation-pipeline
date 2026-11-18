@@ -181,6 +181,35 @@ def role_backend_lines(summary: Any) -> tuple[str, ...]:
     )
 
 
+def from_context(report: Any) -> Outcome:
+    """T-CTXGEN `concept_context`: `not_run` when a budget or backend stop left a block uncommitted (S3 then refuses
+    with the pending count), `resumed` when every block was committed before, else `done`. The lines carry the
+    decision 327 backend of every role and one line per generated folder."""
+    stage = "S3 concept_context"
+    lines = tuple(report.lines())
+    if report.stopped:
+        why = "; ".join(f"{r.source_id}: {r.stopped}" for r in report.sources.values() if r.stopped)
+        return Outcome(stage, NOT_RUN, f"stopped ({why}); rerun after raising the budget or fixing the backend", lines)
+    ran = sum(r.blocks_ran for r in report.sources.values())
+    generated = sum(r.n_generated for r in report.sources.values())
+    failed_n = sum(r.n_failed for r in report.sources.values())
+    detail = f"{generated} generated, {failed_n} failed (folder name used)"
+    return Outcome(stage, DONE if ran else RESUMED, detail, lines)
+
+
+def from_context_export(report: Any) -> Outcome:
+    """T-CTXGEN export or in-place write: a refused target (a link or junction on the path) counts as a `not_run`
+    item; a target that already has a concept text file is skipped and listed (never overwritten)."""
+    lines = [f"skipped (a concept text file exists): {w}" for w in report.skipped]
+    lines += [f"refused (a link or junction on the path): {w}" for w in report.refused]
+    detail = (
+        f"{report.output}: {len(report.written)} written, {len(report.unchanged)} unchanged, "
+        f"{len(report.skipped)} skipped, {len(report.refused)} refused"
+    )
+    status = DONE if report.written else RESUMED
+    return Outcome("concept_context export", status, detail, tuple(lines), sub_not_run=len(report.refused))
+
+
 def from_adjudication(summary: Any) -> Outcome:
     unreadable = (
         f"; {summary.n_unreadable} original(s) unreadable (retryable; check input.sources: "

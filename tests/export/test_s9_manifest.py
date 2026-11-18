@@ -125,8 +125,9 @@ def test_manifest_columns_types_and_verbatim_tags() -> None:
     ]
     m = build_manifest("a", [decisions_table(rows)], export_settings())
     assert m.schema == manifest_schema(EXTRAS)
-    assert m.column_names == ["relative_path", "remove", "tags", "uncertain", *EXTRAS]
+    assert m.column_names == ["relative_path", "remove", "tags", "uncertain", "generated_tags", *EXTRAS]
     assert m["tags"].to_pylist() == [tags, [], []]
+    assert m["generated_tags"].to_pylist() == [[], [], []]  # T-CTXGEN: always written
     # T-NOREVIEW: the decision flag, always a column
     assert m["uncertain"].to_pylist() == [False, False, True]
     assert m["remove"].to_pylist() == [False, True, False]
@@ -138,9 +139,31 @@ def test_extra_columns_follow_contract_order_and_none_gives_three_columns() -> N
     rows = [decision_row("1.jpg", "keep")]
     s = export_settings(extra_columns=["config_hash", "outcome"])
     m = build_manifest("a", [decisions_table(rows)], s)
-    assert m.column_names == ["relative_path", "remove", "tags", "uncertain", "outcome", "config_hash"]
+    required = ["relative_path", "remove", "tags", "uncertain", "generated_tags"]
+    assert m.column_names == [*required, "outcome", "config_hash"]
     m = build_manifest("a", [decisions_table(rows)], export_settings(extra_columns=[]))
-    assert m.column_names == ["relative_path", "remove", "tags", "uncertain"]
+    assert m.column_names == required
+
+
+def test_generated_tags_are_copied_from_the_decisions_and_must_be_a_subset_of_tags() -> None:
+    """T-CTXGEN: the S8 column reaches the manifest unchanged; a builder and the reader refuse a broken one."""
+    rows = [decision_row("1.jpg", "keep", ["Cat", "Bird"], generated=["Bird"]), decision_row("2.jpg", "keep", ["Cat"])]
+    m = build_manifest("a", [decisions_table(rows)], export_settings())
+    assert m["generated_tags"].to_pylist() == [["Bird"], []]
+    assert check_manifest(m, name="m") is m
+    bad = decisions_table([decision_row("1.jpg", "keep", ["Cat"], generated=["Dog"])])
+    with pytest.raises(ManifestError, match=r"generated_tags.*\['Dog'\]"):
+        build_manifest("a", [bad], export_settings())
+    with pytest.raises(ManifestError, match="no column 'generated_tags'"):
+        build_manifest("a", [decisions_table(rows).drop_columns(["generated_tags"])], export_settings())
+    with pytest.raises(ManifestError, match="no column 'generated_tags'"):
+        check_manifest(m.drop_columns(["generated_tags"]), name="m")
+    nulls = m.set_column(4, "generated_tags", pa.array([None, []], TAGS_TYPE))
+    with pytest.raises(ManifestError, match="'generated_tags' has 1 null rows"):
+        check_manifest(nulls, name="m")
+    text = m.set_column(4, "generated_tags", pa.array(["Bird", ""]))
+    with pytest.raises(ManifestError, match="'generated_tags' has type string"):
+        check_manifest(text, name="m")
 
 
 def test_an_uncertain_row_is_kept_unless_the_flag_is_listed_for_removal() -> None:
@@ -218,6 +241,7 @@ def _with_tags(tags: pa.Array) -> pa.Table:
             "remove": [False] * n,
             "tags": tags,
             "uncertain": [False] * n,
+            "generated_tags": pa.array([[]] * n, TAGS_TYPE),  # T-CTXGEN: required, always written
         }
     )
 
@@ -284,6 +308,8 @@ def _table(rows: list[Any], schema: pa.Schema) -> pa.Table:
             "remove": [False] * n,
             "tags": rows,
             "uncertain": [False] * n,
+            # T-CTXGEN: a subset of each row's tags (its first one), so the reader's subset check passes
+            "generated_tags": [[] if r is None else r[:1] for r in rows],
         },
         schema=schema,
     )
@@ -297,6 +323,7 @@ def test_reader_round_trips_every_valid_tags_column(rows: list[list[str]], fmt: 
     table = _table(rows, manifest_schema(()))
     back = read_manifest(encode(table, fmt), name="m")
     assert back["tags"].to_pylist() == rows
+    assert back["generated_tags"].to_pylist() == [r[:1] for r in rows]
 
 
 @given(
@@ -310,6 +337,7 @@ def test_reader_refuses_every_column_that_holds_a_null_row(rows: list[list[str] 
         ("remove", pa.bool_()),
         ("tags", TAGS_TYPE),
         ("uncertain", pa.bool_()),
+        ("generated_tags", TAGS_TYPE),
     ]
     table = _table(rows, pa.schema([pa.field(n, t) for n, t in fields]))
     if any(r is None for r in rows):

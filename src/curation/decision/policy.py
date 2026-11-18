@@ -207,6 +207,8 @@ class Decision:
     # set exactly when the outcome is `review` or the occurrence is kept in doubt (`uncertain`)
     queue_reason: str | None = None
     uncertain: bool = False  # kept in doubt: `decide` adds the flag `uncertain`
+    # T-CTXGEN: the subset of `tags` (same order) every giving concept of which has VLM-written keyword text
+    generated_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,7 +235,14 @@ def _flagged(doubt: Decision, rest: Decision) -> Decision:
     reasons = tuple(dict.fromkeys((*doubt.reasons, *rest.reasons)))
     if rest.outcome == REVIEW:
         return Decision(REVIEW, reasons=reasons, queue_reason=rest.queue_reason)
-    return Decision(rest.outcome, rest.tags, reasons=reasons, queue_reason=doubt.queue_reason, uncertain=True)
+    return Decision(
+        rest.outcome,
+        rest.tags,
+        reasons=reasons,
+        queue_reason=doubt.queue_reason,
+        uncertain=True,
+        generated_tags=rest.generated_tags,
+    )
 
 
 def _decide(f: Facts, p: Policy) -> Decision:
@@ -364,15 +373,25 @@ def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, .
 
 def _compose(
     p: Policy, own: Concept | None, own_indices: Sequence[int] | None, extras: Sequence[CandidateFact]
-) -> tuple[tuple[str, ...], int]:
-    """(tags, number of other concepts added). Tags of the own concept (all keywords, or the given ones), then those of the
-    other present concepts, highest probability first, each only while it may stand with every tag already kept: a pair
-    labelled parent-child or related constrains tags, an unlabelled one does not (decision 136, direct pairs only)."""
+) -> tuple[tuple[str, ...], int, tuple[str, ...]]:
+    """(tags, number of other concepts added, generated tags). Tags of the own concept (all keywords, or the given ones),
+    then those of the other present concepts, highest probability first, each only while it may stand with every tag
+    already kept: a pair labelled parent-child or related constrains tags, an unlabelled one does not (decision 136,
+    direct pairs only). A kept tag is generated when every concept that gave it here has VLM-written keyword text
+    (T-CTXGEN, design change a): one concept with a real text file, CSV row or folder name giving it makes it real."""
     kept: list[Concept] = []
     tags: list[str] = []
+    real: set[str] = set()  # folded tags given by at least one concept whose keyword text is not generated
+
+    def give(c: Concept, indices: Sequence[int] | None = None) -> None:
+        got = p.book.tags_of(c, indices)
+        tags.extend(got)
+        if not p.book.is_generated(c):
+            real.update(p.book.fold(t) for t in got)
+
     if own is not None:
         kept.append(own)
-        tags += p.book.tags_of(own, own_indices)
+        give(own, own_indices)
     added = 0
     for c in extras:
         cc = (c.source_id, c.ordinal)
@@ -380,17 +399,17 @@ def _compose(
             continue
         if all(p.relations.allowed_together(cc, k) for k in kept):
             kept.append(cc)
-            tags += p.book.tags_of(cc)
+            give(cc)
             added += 1
     if p.add_parent_tag:
         for k in list(kept):
             for parent in p.relations.parents(k):
                 if p.book.has(parent):
-                    tags += p.book.tags_of(parent)
+                    give(parent)
     out = p.book.distinct(tags)
     if p.max_tags is not None:
         out = out[: p.max_tags]
-    return tuple(out), added
+    return tuple(out), added, tuple(t for t in out if p.book.fold(t) not in real)
 
 
 def _concept(f: Facts, p: Policy) -> Decision:
@@ -401,8 +420,18 @@ def _concept(f: Facts, p: Policy) -> Decision:
             return _review(UNCERTAIN_CONCEPT, Q_UNROUTED)
         # kept in doubt with the folder's own tags when the route names its concept (the user's label, R-001)
         known: Concept | None = None if r is None or r.ordinal is None else (r.source_id, r.ordinal)
-        tags = () if known is None or not p.book.has(known) else _compose(p, known, None, ())[0]
-        return Decision(KEEP, tags, reasons=(UNCERTAIN_CONCEPT,), queue_reason=Q_UNROUTED, uncertain=True)
+        tags: tuple[str, ...] = ()
+        gen: tuple[str, ...] = ()
+        if known is not None and p.book.has(known):
+            tags, _, gen = _compose(p, known, None, ())
+        return Decision(
+            KEEP,
+            tags,
+            reasons=(UNCERTAIN_CONCEPT,),
+            queue_reason=Q_UNROUTED,
+            uncertain=True,
+            generated_tags=gen,
+        )
     if r.folder_review:
         unhealthy = _review(FOLDER_UNHEALTHY, Q_FOLDER)
         if not _keeps(p, Q_FOLDER):
@@ -433,30 +462,37 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
     else:
         state, idx = _own_state(r, p, own)
     if state == PRESENT:
-        tags, added = _compose(p, own, None, present)
-        return Decision(KEEP, tags, reasons=("MULTI_CONCEPT",) if added else ())
+        tags, added, gen = _compose(p, own, None, present)
+        return Decision(KEEP, tags, reasons=("MULTI_CONCEPT",) if added else (), generated_tags=gen)
     if state == PARTIAL and idx:
         assert own is not None
         reasons: list[str] = []
         if len(idx) < p.book.n_keywords(own):
             if weak and not _keeps(p, Q_UNCERTAIN):
                 return _review(UNCERTAIN_CONCEPT, Q_UNCERTAIN)
-            tags, added = _compose(p, own, idx, retag)  # a retag needs strong evidence besides the VLM yes
+            tags, added, gen = _compose(p, own, idx, retag)  # a retag needs strong evidence besides the VLM yes
             reasons.append("KEYWORD_SUBSET")
             if added:
                 reasons.append("RETAGGED")
             if weak:  # kept in doubt: the weak candidate is left out with its reason code
                 reasons.append(UNCERTAIN_CONCEPT)
-                return Decision(KEEP, tags, reasons=tuple(reasons), queue_reason=Q_UNCERTAIN, uncertain=True)
+                return Decision(
+                    KEEP,
+                    tags,
+                    reasons=tuple(reasons),
+                    queue_reason=Q_UNCERTAIN,
+                    uncertain=True,
+                    generated_tags=gen,
+                )
         else:
-            tags, added = _compose(p, own, idx, present)
+            tags, added, gen = _compose(p, own, idx, present)
             if added:
                 reasons.append("MULTI_CONCEPT")
-        return Decision(KEEP, tags, reasons=tuple(reasons))
+        return Decision(KEEP, tags, reasons=tuple(reasons), generated_tags=gen)
     if state in (ABSENT, PARTIAL):
         if retag and not weak:
-            tags, _ = _compose(p, None, None, retag)
-            return Decision(KEEP, tags, reasons=("RETAGGED",))
+            tags, _, gen = _compose(p, None, None, retag)
+            return Decision(KEEP, tags, reasons=("RETAGGED",), generated_tags=gen)
         # a candidate with a VLM yes but no strong evidence is doubt, never a no match (R-001)
         if state == ABSENT and own is not None and not doubtful and not present:
             return Decision(NO_MATCH, reasons=("NO_MATCH",))
@@ -468,9 +504,16 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
     # one, R-001); a candidate still needs its strong evidence, so a weak or unadjudicated one adds nothing. An own
     # concept found absent (two signals) keeps none, as `no_match` does
     keep_own = own if state in (UNCERTAIN, PARTIAL) else None
-    tags, added = _compose(p, keep_own, None, retag)
+    tags, added, gen = _compose(p, keep_own, None, retag)
     extra = () if not added else ("MULTI_CONCEPT",) if keep_own is not None else ("RETAGGED",)
-    return Decision(KEEP, tags, reasons=(UNCERTAIN_CONCEPT, *extra), queue_reason=Q_UNCERTAIN, uncertain=True)
+    return Decision(
+        KEEP,
+        tags,
+        reasons=(UNCERTAIN_CONCEPT, *extra),
+        queue_reason=Q_UNCERTAIN,
+        uncertain=True,
+        generated_tags=gen,
+    )
 
 
 def apply_verdict(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, str]:
@@ -487,7 +530,12 @@ def apply_verdict(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, 
         if any(m is None for m in mapped):
             return d, "stale"
         tags = p.book.distinct([m for m in mapped if m is not None])
-        return Decision(KEEP, tuple(tags), resolved, ()), "applied"
+        # T-CTXGEN (PM decision pending user review): a verdict says whether the image shows a tag, not where its keyword
+        # text came from, so a tag the decision already held keeps its generated mark and a tag the verdict adds, which
+        # no concept gave to this occurrence, is not generated
+        was = {p.book.fold(t) for t in d.generated_tags}
+        gen = tuple(t for t in tags if p.book.fold(t) in was)
+        return Decision(KEEP, tuple(tags), resolved, (), generated_tags=gen), "applied"
     if v.verdict == "reject":
         return Decision(REJECT, (), resolved, ("REVIEW_REJECT",)), "applied"
     if v.verdict in ("unsure", "refused"):
