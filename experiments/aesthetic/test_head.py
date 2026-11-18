@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
 
+pytest.importorskip("torch")  # fit_head trains with torch, absent from the CPU CI profile
+
 from experiments.aesthetic.head import HeadSettings, fit_head, score_head
 
 

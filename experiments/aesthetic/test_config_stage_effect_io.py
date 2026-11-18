@@ -11,6 +11,9 @@ from typing import Any
 
 import pytest
 
+pytest.importorskip("torch")  # absent from the CPU CI profile
+pytest.importorskip("transformers")
+
 from experiments.aesthetic.dataset_fetch import fetch_datasets
 from experiments.aesthetic.evaluate_cli import evaluate_profile
 from experiments.aesthetic.profile import load_profile

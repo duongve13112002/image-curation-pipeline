@@ -1,5 +1,8 @@
 import numpy as np
 import pytest
+
+pytest.importorskip("torch")  # absent from the CPU CI profile
+pytest.importorskip("transformers")
 import torch
 from PIL import Image
 from transformers import (

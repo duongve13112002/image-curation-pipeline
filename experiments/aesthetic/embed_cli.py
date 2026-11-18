@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -16,23 +14,8 @@ import pyarrow.parquet as pq
 from PIL import Image
 
 from .local_models import load_local_tower, verify_local_files
-from .locking import LockInfo, owned_lock
+from .locking import file_digest, shard_lock  # re-exported: tests patch `embed_cli.file_digest`
 from .towers import enforce_vram_budget, image_features
-
-
-def file_digest(path: Path, chunk: int) -> str:
-    value = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(chunk), b""):
-            value.update(block)
-    return value.hexdigest()
-
-
-@contextmanager
-def shard_lock(directory: Path) -> Iterator[LockInfo]:
-    """Refuse a live concurrent writer; recover, with a warning, the lock of a dead one."""
-    with owned_lock(directory.with_name(directory.name + ".lock")) as info:
-        yield info
 
 
 def embed_profile(

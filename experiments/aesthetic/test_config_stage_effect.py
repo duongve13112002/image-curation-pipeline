@@ -16,15 +16,18 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+
+pytest.importorskip("torch")  # absent from the CPU CI profile
+pytest.importorskip("transformers")
 import torch
 from PIL import Image as PILImage
 
-import experiments.aesthetic.embed_cli as embed_mod
 import experiments.aesthetic.score_cli as score_mod
 from experiments.aesthetic import head as head_mod
 from experiments.aesthetic import local_models, towers
 from experiments.aesthetic.embed_cli import embed_profile
 from experiments.aesthetic.fit_cli import fit_profile_head
+from experiments.aesthetic.locking import file_digest
 from experiments.aesthetic.qjudger_client import JudgeResult
 from experiments.aesthetic.score_cli import require_matching_vlm, score_profile
 from experiments.aesthetic.stage_harness import (
@@ -49,7 +52,7 @@ _REAL = SimpleNamespace(
     enforce=towers.enforce_vram_budget,
     load=local_models.load_local_tower,
     features=towers.image_features,
-    digest=embed_mod.file_digest,
+    digest=file_digest,
     open=PILImage.open,
     as_tensor=torch.as_tensor,
     read_bytes=Path.read_bytes,

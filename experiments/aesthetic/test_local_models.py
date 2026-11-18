@@ -3,6 +3,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+pytest.importorskip("torch")  # absent from the CPU CI profile
+pytest.importorskip("transformers")
 import torch
 from transformers import (
     CLIPConfig,

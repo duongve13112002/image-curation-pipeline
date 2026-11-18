@@ -2,6 +2,8 @@ import hashlib
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("torch")  # absent from the CPU CI profile
 import torch
 
 from experiments.aesthetic.local_models import load_v25_head

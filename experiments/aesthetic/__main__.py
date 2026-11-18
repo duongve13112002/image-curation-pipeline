@@ -11,13 +11,11 @@ from .check_profile import check_profile
 from .dataset_fetch import fetch_datasets
 from .dataset_profile import load_dataset_profile
 from .datasets import read_tad66k
-from .embed_cli import embed_profile
 from .evaluate_cli import evaluate_profile
 from .fetch import open_http
 from .fit_cli import fit_profile_head
 from .judge_pilot import judge_pilot
 from .profile import load_profile
-from .score_cli import score_with_profile
 
 
 def main() -> None:
@@ -57,6 +55,8 @@ def main() -> None:
     if args.command == "score":
         if args.profile is None:
             parser.error("score requires --profile")
+        from .score_cli import score_with_profile  # lazy: imports torch, absent from the CPU CI profile
+
         result = score_with_profile(
             load_profile(args.profile, args.project_root), args.profile, args.project_root
         )
@@ -65,6 +65,8 @@ def main() -> None:
     if args.command == "embed":
         if args.profile is None:
             parser.error("embed requires --profile")
+        from .embed_cli import embed_profile  # lazy: imports torch, absent from the CPU CI profile
+
         result = embed_profile(load_profile(args.profile, args.project_root), args.profile)
         print(json.dumps({"embeddings": str(result)}))
         return

@@ -4,6 +4,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+pytest.importorskip("torch")  # the head fit trains with torch, absent from the CPU CI profile
+
 from experiments.aesthetic.fit_cli import fit_profile_head
 
 
