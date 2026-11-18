@@ -98,7 +98,7 @@ CHECK_SCHEMA = pa.schema(
         pa.field("concept_disagree", pa.int64(), nullable=False),
         pa.field("concept_disagree_share", pa.float64()),
         pa.field("recall_target", pa.float64(), nullable=False),
-        pa.field("review_budget_fraction", pa.float64(), nullable=False),
+        pa.field("false_flag_budget", pa.float64(), nullable=False),
         pa.field("min_items_per_class", pa.int64(), nullable=False),
         pa.field("confirm", _S, nullable=False),
         pa.field("interval", _S, nullable=False),

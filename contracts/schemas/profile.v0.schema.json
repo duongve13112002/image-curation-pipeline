@@ -1887,10 +1887,11 @@
         "false_flag_budget": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["possible_dup_band", "folder_health"],
+          "required": ["possible_dup_band", "folder_health", "silver"],
           "properties": {
             "possible_dup_band": {"type": "number", "minimum": 0, "maximum": 1},
-            "folder_health": {"type": "number", "minimum": 0, "maximum": 1}
+            "folder_health": {"type": "number", "minimum": 0, "maximum": 1},
+            "silver": {"type": "number", "minimum": 0, "maximum": 1}
           }
         },
         "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},

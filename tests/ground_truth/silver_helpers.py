@@ -32,7 +32,7 @@ def silver_values(**overrides: Any) -> dict[str, Any]:
             "seed": 7,
             "silver": {"max_images": None, "chunk_images": 4, "families": {}},
         },
-        "fit": {"confirm": "point_estimate"},
+        "fit": {"confirm": "point_estimate", "false_flag_budget": {"silver": 0.2}},
     }
     for dotted, value in overrides.items():
         cur: Any = values
