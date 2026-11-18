@@ -16,8 +16,9 @@ Resume: per source, blocks of `block_folders` targets in concept order, one shar
 stage hash, block digest). A row is reused, in any block, when its per-folder key (folder, leaf name, image origin,
 ordered content ids of the chosen images) and the stage hash (the role values, the prompt template and schema bytes,
 the backend's model id and revision, the image settings, the separator and the keyword fold) match, so adding a
-folder never pays again for the others. A stage-wide error (budget, `max_calls`, outage, key) leaves the block
-uncommitted and the report `stopped`.
+folder never pays again for the others. A stage-wide error (budget, `max_calls`, outage, key) stops the stage and
+reports `stopped`; the block is committed when it already holds a paid answer (its unsettled rows wait for the next
+run, `settled`), else nothing is written.
 
 `export_concept_context` is the separate idempotent step that writes the stored texts out: `export` (default) a
 mirrored tree under `<data_root>/<export_dir>` plus `context_export.json`; `in_place` into the info tree (or the
@@ -29,6 +30,7 @@ import hashlib
 import json
 import os
 import unicodedata
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,8 +45,9 @@ from curation.profile.reads import DEFAULT_ROLE_BACKEND
 from curation.profile.sentinels import Sentinel
 from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
-from curation.vlm import MalformedResponse, Outcome, ProviderRejected, VlmClient, VlmRequest
+from curation.vlm import ImageError, MalformedResponse, Outcome, ProviderRejected, VlmClient, VlmRequest
 from curation.vlm.client import BACKEND_STOP_STATUSES
+from curation.vlm.errors import RequestTooLarge
 from curation.vlm.settings import RoleSettings, VlmSettings
 from curation.vlm.types import OK as VLM_OK
 
@@ -79,6 +82,31 @@ STATUS_REJECTED = "provider_rejected"
 STATUS_UNSERIALIZABLE = "unserializable"
 STATUS_NO_KEYWORD = "no_keyword"
 STATUS_NO_IMAGE = "no_usable_image"
+# Fix round 1 (F2): refused by the client before any request (the folder's own images): never paid, so every stage run
+# checks them again (a raised `max_request_image_bytes` then gets an answer); S3 reads them as failed for good.
+STATUS_TOO_LARGE = "request_too_large"
+STATUS_IMAGE_ERROR = "image_error"
+CLIENT_SIDE = frozenset({STATUS_TOO_LARGE, STATUS_IMAGE_ERROR})
+# A folder of a block committed after a stage-wide stop (budget, outage) that never got its answer: S3 waits for it.
+STATUS_NOT_ASKED = "not_asked"
+
+
+def settled(row: Mapping[str, Any], failed_reasks: int) -> bool:
+    """A committed row a stage run keeps as it is: an answer, a folder with no image, or a paid failure whose re-asks
+    are spent under the current `failed_reasks` (so raising it asks those folders again). A client-side refusal and a
+    folder that was never asked are not settled: the next stage run asks them (only the unsettled rows of a block)."""
+    status = row["status"]
+    if status in (STATUS_OK, STATUS_NO_IMAGE):
+        return True
+    if status in CLIENT_SIDE or status == STATUS_NOT_ASKED:
+        return False
+    return bool(row["reasks"] >= failed_reasks)
+
+
+def waits(row: Mapping[str, Any] | None, failed_reasks: int) -> bool:
+    """Whether S3 must wait for the stage: no row, or an unsettled row other than a client-side refusal."""
+    return row is None or (row["status"] not in CLIENT_SIDE and not settled(row, failed_reasks))
+
 
 S = pa.string()
 CONTEXT_SCHEMA = pa.schema(
@@ -321,19 +349,32 @@ def _files_rows(store: Storage, refs: Sequence[ShardRef]) -> dict[str, list[tupl
     return out
 
 
-def plan_source(
-    store: Storage, settings: ConceptsSettings, ctx: ContextSettings, source: SourceInput
-) -> SourcePlan:
-    """Discovery without generated texts, its targets and the images every concept folder would be written from."""
+def _discover(
+    store: Storage,
+    settings: ConceptsSettings,
+    source: SourceInput,
+    refs: Sequence[ShardRef],
+    generated: Mapping[str, GeneratedText] | None = None,
+) -> Discovery:
+    """S3's own discovery of one source (the one implementation of `precedence`), with or without generated texts."""
     from .run import reference_files  # the S3 module imports this one
 
-    refs = plan_s2(store, settings, source.id)
     counts = folder_counts(store, refs)
     view = store.input_view(source.root, what=f"input.sources[{source.id}].root")
     info_view = None
     if source.info_root is not None:
         info_view = store.input_view(source.info_root, what=f"input.sources[{source.id}].info_root")
-    disc = discover(view, source, settings.rules, counts, reference_files(store, settings, source), info_view)
+    return discover(
+        view, source, settings.rules, counts, reference_files(store, settings, source), info_view, generated
+    )
+
+
+def plan_source(
+    store: Storage, settings: ConceptsSettings, ctx: ContextSettings, source: SourceInput
+) -> SourcePlan:
+    """Discovery without generated texts, its targets and the images every concept folder would be written from."""
+    refs = plan_s2(store, settings, source.id)
+    disc = _discover(store, settings, source, refs)
     stills = _files_rows(store, refs)
     by_ref = {r.folder: r for r in disc.references}
     chosen: dict[str, Chosen] = {}
@@ -399,8 +440,10 @@ def generated_texts(
     enc = settings.rules.folder_mode.text_encoding
     for c in plan.discovery.concepts:
         row = rows.get(plan.chosen[c.folder].key(c.folder, c.folder_name))
+        if c.folder in targets and waits(row, ctx.failed_reasks):
+            pending += 1
+            continue
         if row is None:
-            pending += c.folder in targets
             continue
         raw = None if row["text"] is None else row["text"].encode(enc)
         out[c.folder] = GeneratedText(row["status"], tuple(row["keywords"]), row["description"] or "", raw)
@@ -423,6 +466,9 @@ class ContextSourceReport:
     n_reused: int = 0  # rows taken from committed blocks
     n_generated: int = 0  # `ok` rows of the targets (reused or new)
     n_failed: int = 0
+    n_waiting: int = (
+        0  # committed rows a later stage run asks again (`settled` false), counted apart from n_failed
+    )
     calls_sent: int = 0
     stopped: str | None = None
     generated: list[dict[str, Any]] = field(default_factory=list)  # per `ok` target: the concept report line
@@ -441,15 +487,12 @@ class ContextReport:
         return any(r.stopped for r in self.sources.values())
 
     def lines(self) -> list[str]:
-        out = [
-            f"role {r['role']}: backend {r['backend']}"
-            + (" (no backend set: vlm.backends.main, decision 327)" if r["backend_defaulted"] else "")
-            for r in self.role_backends
-        ]
+        out = [VlmSettings.role_backend_line(r) for r in self.role_backends]
         for rep in self.sources.values():
             out.append(
                 f"source {rep.source_id}: {rep.n_targets} target(s), {rep.n_generated} generated, {rep.n_failed} "
                 f"failed, {rep.n_reused} reused, {rep.calls_sent} call(s)"
+                + (f", {rep.n_waiting} waiting for the next run" if rep.n_waiting else "")
                 + (f", stopped: {rep.stopped}" if rep.stopped else "")
             )
             for g in rep.generated:
@@ -534,14 +577,18 @@ def _run_source(
         digest = digest_of("context.block.v1", *keys)
         verdict = store.resume_check(STAGE_CONTEXT, shard, hash_, digest)
         if verdict.done and verdict.state is not None:
-            rep.blocks_done_before += 1
-            _count(rep, _read_rows(store, verdict.state), reused=True)
-            continue
+            done = _read_rows(store, verdict.state)
+            if all(settled(r, ctx.failed_reasks) for r in done):
+                rep.blocks_done_before += 1
+                _count(rep, done, ctx, reused=True)
+                continue
+            # a committed block with unsettled rows (a stop after paid answers, a client-side refusal, a raised
+            # failed_reasks): run it again; its settled rows come from `pool` and are never asked again
         try:
-            rows = _block_rows(
+            rows, stopped = _block_rows(
                 store, settings, ctx, role, client, plan, block, keys, pool, hash_, template, budget, rep
             )
-        except _Stop as stop:
+        except _Stop as stop:  # nothing was paid in this block: there is nothing to keep
             rep.stopped = str(stop)
             return
         commit_shard(
@@ -553,6 +600,11 @@ def _run_source(
             {FILE_CONTEXT: pa.Table.from_pylist(rows, schema=CONTEXT_SCHEMA)},
         )
         rep.blocks_ran += 1
+        if (
+            stopped is not None
+        ):  # the paid answers are committed above; the unsettled rows wait for the next run
+            rep.stopped = stopped
+            return
 
 
 def _read_rows(store: Storage, state: ShardState) -> list[dict[str, Any]]:
@@ -561,12 +613,16 @@ def _read_rows(store: Storage, state: ShardState) -> list[dict[str, Any]]:
     return rows
 
 
-def _count(rep: ContextSourceReport, rows: Sequence[dict[str, Any]], *, reused: bool) -> None:
+def _count(
+    rep: ContextSourceReport, rows: Sequence[dict[str, Any]], ctx: ContextSettings, *, reused: bool
+) -> None:
     for row in rows:
         rep.n_reused += reused
         if row["status"] == STATUS_OK:
             rep.n_generated += 1
             rep.generated.append(row)
+        elif waits(row, ctx.failed_reasks):
+            rep.n_waiting += 1
         else:
             rep.n_failed += 1
 
@@ -585,35 +641,54 @@ def _block_rows(
     template: str,
     budget: _Budget,
     rep: ContextSourceReport,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The rows of one block and the stop that ended it early (None when every row is final for this run). Raises
+    `_Stop` only while nothing was paid in the block; after a paid answer a stop returns the rows to commit, so a paid
+    answer is never thrown away (fix round 1, F2), and the unsettled rows wait for the next run."""
     fm = settings.rules.folder_mode
     rows: dict[int, dict[str, Any]] = {}
     ask: dict[int, VlmRequest] = {}
+    reasks: dict[int, int] = {}
     for i, (c, key) in enumerate(zip(block, keys, strict=True)):
-        if key in pool:
-            rows[i] = {**pool[key], "folder": c.folder}
+        prev = pool.get(key)
+        if prev is not None and settled(prev, ctx.failed_reasks):
+            rows[i] = {**prev, "folder": c.folder}
             rep.n_reused += 1
             continue
         chosen = plan.chosen[c.folder]
-        base = _row(c.folder, key, hash_, chosen, role)
+        base = {**_row(c.folder, key, hash_, chosen, role), "status": STATUS_NOT_ASKED}
         if not chosen.files:
             rows[i] = {**base, "status": STATUS_NO_IMAGE, "error": "the folder has no decodable still image"}
             continue
         ask[i] = _request(store, plan.source, c, chosen, fm.separator, template)
+        reasks[i] = -1
+        if prev is not None and prev["status"] not in CLIENT_SIDE and prev["status"] != STATUS_NOT_ASKED:
+            # a paid failure with re-asks left: carry its answer, re-ask count and attempts on
+            base, reasks[i] = {**prev, "folder": c.folder}, int(prev["reasks"])
         rows[i] = base
-    reasks = dict.fromkeys(ask, -1)
+    paid = False
+    stopped: str | None = None
     while ask:
         room = budget.room()
         if room < len(ask):
-            raise _Stop(f"input.folder_mode.create_context.max_calls {budget.cap} reached")
+            stopped = f"input.folder_mode.create_context.max_calls {budget.cap} reached"
+            break
         order = sorted(ask)
         got = client.run([ask[i] for i in order])
-        budget.sent += len(order)
+        sent = sum(1 for o in got if o.attempts_sent >= 1)
+        budget.sent += sent  # `max_calls` counts requests that reached the provider, not transport attempts
+        paid = paid or sent > 0
         rep.calls_sent += sum(o.attempts_sent for o in got)
         again: dict[int, VlmRequest] = {}
         for i, outcome in zip(order, got, strict=True):
+            try:
+                status, filled = _classify(outcome, fm)
+            except (
+                _Stop
+            ) as stop:  # stage-wide: this folder keeps its last state (never asked, or its paid failure)
+                stopped = stopped or str(stop)
+                continue
             reasks[i] += 1
-            status, filled = _classify(outcome, fm)
             rows[i] = {
                 **rows[i],
                 **filled,
@@ -621,12 +696,14 @@ def _block_rows(
                 "reasks": reasks[i],
                 "attempts": rows[i]["attempts"] + outcome.attempts_sent,
             }
-            if status != STATUS_OK and reasks[i] < ctx.failed_reasks:
+            if status != STATUS_OK and status not in CLIENT_SIDE and reasks[i] < ctx.failed_reasks:
                 again[i] = ask[i]
-        ask = again
+        ask = {} if stopped else again
+    if stopped is not None and not paid:
+        raise _Stop(stopped)
     out = [rows[i] for i in range(len(block))]
-    _count(rep, out, reused=False)  # the reused rows were counted as reused in the loop above
-    return out
+    _count(rep, out, ctx, reused=False)  # the reused rows were counted as reused in the loop above
+    return out, stopped
 
 
 def _row(folder: str, key: str, hash_: str, chosen: Chosen, role: RoleSettings) -> dict[str, Any]:
@@ -675,9 +752,13 @@ def _request(
 
 
 def _classify(outcome: Outcome, fm: Any) -> tuple[str, dict[str, Any]]:
-    """(status, row fields) of one answer. A stage-wide error raises `_Stop` (the block is not committed)."""
+    """(status, row fields) of one answer. A stage-wide error raises `_Stop` (the folder waits for the next run)."""
     error = outcome.error
     if error is not None:
+        # this folder's own images, refused by the client before any request (fix round 1, F2b)
+        if isinstance(error, RequestTooLarge | ImageError):
+            status = STATUS_TOO_LARGE if isinstance(error, RequestTooLarge) else STATUS_IMAGE_ERROR
+            return status, {"error": f"{type(error).__name__}: {error}"}
         if isinstance(error, MalformedResponse) and outcome.attempts_sent >= 1:
             return STATUS_SCHEMA_INVALID, {"error": f"{type(error).__name__}: {error}"}
         if (
@@ -733,7 +814,12 @@ class ExportReport:
     written: list[str] = field(default_factory=list)
     unchanged: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)  # in place: a concept text file already exists
-    refused: list[str] = field(default_factory=list)  # in place: a link or junction on the path
+    # a stored text S3 no longer reads as `generated`: a user's text file or a mapping-CSV row gives the concept now
+    superseded: list[str] = field(default_factory=list)
+    refused: list[str] = field(
+        default_factory=list
+    )  # in place: a link or junction on the path, or no hard links
+    reasons: dict[str, str] = field(default_factory=dict)  # refused target -> why
 
 
 def export_concept_context(
@@ -748,11 +834,18 @@ def export_concept_context(
     index: list[dict[str, str]] = []
     for source in settings.sources:
         texts = generated_texts(store, settings, ctx, source)
+        # fix round 1 (F1): only what S3 reads as `generated` (the current targets and byte-equal files, decision 330
+        # Q4), decided by S3's own discovery, so a CSV row or a user's file that came later always wins
+        disc = _discover(store, settings, source, plan_s2(store, settings, source.id), texts)
+        read_as_generated = {c.folder for c in disc.concepts if c.keywords_source == SOURCE_GENERATED}
         for folder in sorted(texts, key=lambda f: f.encode("utf-8", errors="surrogatepass")):
             g = texts[folder]
             if g.status != STATUS_OK or g.raw is None:
                 continue
             where = f"{source.id}/{folder}/{name}"
+            if folder not in read_as_generated:
+                rep.superseded.append(where)  # never written nor indexed
+                continue
             if mode == "export":
                 key = f"{ctx.export_dir}/{source.id}/{folder}/{name}"
                 local = store.local_root()
@@ -830,14 +923,26 @@ def _write_in_place(
         rep.skipped.append(where)
         return
     final = target_dir / fm.text_names[0]
-    temp = target_dir / f".{fm.text_names[0]}.{os.getpid()}.ctxgen.tmp"
-    with open(temp, "xb") as fh:
-        fh.write(raw)
+    # pid and a random token: a stale temporary file of an earlier run never collides (fix round 1, F4)
+    temp = target_dir / f".{fm.text_names[0]}.{os.getpid()}.{uuid.uuid4().hex}.ctxgen.tmp"
+    created = False
     try:
-        os.link(temp, final)
-    except FileExistsError:
-        rep.skipped.append(where)
-    else:
+        with open(temp, "xb") as fh:
+            created = True  # from here the file is ours to remove, whatever happens
+            fh.write(raw)
+        try:
+            os.link(temp, final)
+        except FileExistsError:
+            rep.skipped.append(where)
+            return
+        except OSError as exc:
+            # no hard links on this filesystem (exFAT, FAT, some SMB shares): nothing written
+            rep.refused.append(where)
+            rep.reasons[where] = (
+                f"no hard link here, so no write that cannot overwrite ({type(exc).__name__}: {exc})"
+            )
+            return
         rep.written.append(where)
     finally:
-        os.unlink(temp)
+        if created:
+            temp.unlink(missing_ok=True)

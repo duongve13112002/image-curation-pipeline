@@ -156,6 +156,13 @@ class VlmSettings:
             for name, role in sorted(self.roles.items())
         ]
 
+    @staticmethod
+    def role_backend_line(entry: Mapping[str, Any]) -> str:
+        """The one wording of a `role_backends()` entry in every run report (S7, tree, concept_context)."""
+        return f"role {entry['role']}: backend {entry['backend']}" + (
+            " (no backend set: vlm.backends.main, decision 327)" if entry["backend_defaulted"] else ""
+        )
+
     @classmethod
     def from_config(cls, config: Any, project_root: Path, roles: Sequence[str]) -> VlmSettings:
         """Validate `vlm.*` for the named roles. `config` is a `curation.profile.Config` (or anything with `.get`)."""

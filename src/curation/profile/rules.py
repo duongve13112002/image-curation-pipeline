@@ -149,6 +149,26 @@ def _context_writer(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "context_precedence_folder_name_last",
+    "while input.folder_mode.create_context.enabled is true, folder_name is the last entry of "
+    "input.folder_mode.precedence: the step writes texts only for folders with no text file and no CSV row, and it "
+    "finds them as the folders discovery names after their folder (T-CTXGEN fix round 1)",
+)
+def _context_precedence(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    if g(v, "input.folder_mode.create_context.enabled") is not True:
+        return
+    order = g(v, "input.folder_mode.precedence")
+    if isinstance(order, list) and order and order[-1] != "folder_name":
+        _err(
+            ctx,
+            "cross",
+            "input.folder_mode.precedence",
+            f"must end with 'folder_name' while create_context.enabled is true (a folder with a text file or a "
+            f"CSV row would otherwise get a generated text), got {order!r}",
+        )
+
+
+@rule(
     "context_in_place_on_paths",
     "input.folder_mode.create_context.output in_place (with enabled true) needs every folder-mode source root and "
     "info_root to be a filesystem path: an object store has no exclusive create, so a file could be overwritten "

@@ -755,14 +755,23 @@ def test_a_doubt_kept_flagged_carries_the_generated_tags_of_the_later_rules() ->
     assert d.uncertain and d.generated_tags == ("Bird", "Cat")
 
 
-def test_a_keep_verdict_keeps_the_generated_mark_of_a_held_tag_and_never_marks_an_added_one() -> None:
-    """PM decision pending user review: a verdict says whether the image shows a tag, not where its text came from."""
+def test_a_keep_verdict_marks_a_tag_generated_by_the_q3_definition() -> None:
+    """Decision 330 Q3 (fix round 1, F3): a held tag keeps its mark; a tag the decision did not hold is generated when
+    every concept of the run holding its keyword is generated."""
     held = Decision("keep", ("Bird", "Cat"), uncertain=True, generated_tags=("Bird", "Cat"))
     d, state = apply_verdict(held, Verdict("keep", ("bird", "Dog")), policy(book=GEN_BOOK))
     assert state == "applied" and d.tags == ("Bird", "Dog") and d.generated_tags == ("Bird",)
-    # a review decision holds no tag, so a `keep` verdict naming the generated concept's keyword marks nothing
-    review, _ = apply_verdict(queued(), Verdict("keep", ("Bird",)), policy(book=GEN_BOOK))
-    assert review.tags == ("Bird",) and review.generated_tags == ()
+    # a review decision holds no tag: `Bird` only the generated BIRD holds is marked; `Cat` (also the real CAT's) and
+    # `Dog` (the real DOG's) are not
+    review, _ = apply_verdict(queued(), Verdict("keep", ("Bird", "Dog", "cat")), policy(book=GEN_BOOK))
+    assert review.tags == ("Bird", "Dog", "Cat") and review.generated_tags == ("Bird",)
+    # a held tag a real concept gave to this occurrence stays unmarked, even though only BIRD holds it in the book
+    real, _ = apply_verdict(
+        Decision("keep", ("Bird",), uncertain=True), Verdict("keep", ("Bird",)), policy(book=GEN_BOOK)
+    )
+    assert real.generated_tags == ()
+    assert GEN_BOOK.only_generated("bird") and not GEN_BOOK.only_generated("cat")
+    assert not GEN_BOOK.only_generated("zebra")  # not a keyword of the run
 
 
 def test_a_generated_concept_the_run_does_not_have_is_refused() -> None:

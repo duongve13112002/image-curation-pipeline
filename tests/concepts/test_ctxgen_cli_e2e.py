@@ -220,12 +220,16 @@ def test_generate_rerun_recompute_export_and_in_place_through_the_command(
     os.rmdir(link)
     shutil.move(str(moved), str(link))
 
-    # 6. in place: an existing file is never overwritten, the other folder is written
+    # 6. in place: an existing file is never overwritten, the other folder is written; the user's file gives qz9's
+    # concept now, so its stored text is superseded, never written (fix round 1, F1)
     (project / "in" / "qz9" / NAME).write_bytes(b"Mine\n")
     assert _run("context-export", place, project, runners) == 0
     out = capsys.readouterr().out
-    assert "in_place: 1 written, 0 unchanged, 1 skipped, 0 refused" in out
-    assert f"skipped (a concept text file exists): crawl/qz9/{NAME}" in out
+    assert "in_place: 1 written, 0 unchanged, 0 skipped, 0 refused" in out
+    assert (
+        f"superseded (a text file or mapping-CSV row gives this concept now; not written): crawl/qz9/{NAME}"
+        in out
+    )
     assert (project / "in" / "qz9" / NAME).read_bytes() == b"Mine\n"
     assert (project / "in" / "qx7" / NAME).read_bytes() == TEXT
     assert double.count == 5

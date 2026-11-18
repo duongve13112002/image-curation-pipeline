@@ -174,15 +174,13 @@ def from_router(summary: Any) -> Outcome:
 
 def role_backend_lines(summary: Any) -> tuple[str, ...]:
     """Decision 327: one line per role naming the backend it used, marked when it was the `vlm.backends.main` default."""
-    return tuple(
-        f"role {r['role']}: backend {r['backend']}"
-        + (" (default: no backend named, decision 327)" if r["backend_defaulted"] else "")
-        for r in getattr(summary, "role_backends", ())
-    )
+    from curation.vlm.settings import VlmSettings  # local: this module imports no pipeline package at load
+
+    return tuple(VlmSettings.role_backend_line(r) for r in getattr(summary, "role_backends", ()))
 
 
 def from_context(report: Any) -> Outcome:
-    """T-CTXGEN `concept_context`: `not_run` when a budget or backend stop left a block uncommitted (S3 then refuses
+    """T-CTXGEN `concept_context`: `not_run` when a budget or backend stop left folders unasked (S3 then refuses
     with the pending count), `resumed` when every block was committed before, else `done`. The lines carry the
     decision 327 backend of every role and one line per generated folder."""
     stage = "S3 concept_context"
@@ -200,10 +198,15 @@ def from_context(report: Any) -> Outcome:
 
 
 def from_context_export(report: Any) -> Outcome:
-    """T-CTXGEN export or in-place write: a refused target (a link or junction on the path) counts as a `not_run`
-    item; a target that already has a concept text file is skipped and listed (never overwritten)."""
+    """T-CTXGEN export or in-place write: a refused target (a link or junction on the path, or no hard links) counts as
+    a `not_run` item; a target that already has a concept text file is skipped and listed (never overwritten)."""
     lines = [f"skipped (a concept text file exists): {w}" for w in report.skipped]
-    lines += [f"refused (a link or junction on the path): {w}" for w in report.refused]
+    lines += [
+        f"superseded (a text file or mapping-CSV row gives this concept now; not written): {w}"
+        for w in getattr(report, "superseded", ())
+    ]
+    reasons = getattr(report, "reasons", {})
+    lines += [f"refused ({reasons.get(w, 'a link or junction on the path')}): {w}" for w in report.refused]
     detail = (
         f"{report.output}: {len(report.written)} written, {len(report.unchanged)} unchanged, "
         f"{len(report.skipped)} skipped, {len(report.refused)} refused"

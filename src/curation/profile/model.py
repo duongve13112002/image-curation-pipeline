@@ -557,7 +557,7 @@ def build_profile_spec() -> Obj:
                 # row gets a text written by `vlm.roles.context_writer` from its first `reference_images` references
                 # (with a reference folder) or its first `folder_images` images; `output` export (a mirrored tree
                 # under the data root, `export_dir`) or in_place (never overwriting); `block_folders` folders per
-                # resumable block; `max_calls` this step's own call cap (besides vlm.budget_calls); `failed_reasks`
+                # resumable block; `max_calls` this step's own cap on requests sent (besides vlm.budget_calls); `failed_reasks`
                 # re-asks of a folder whose answer was unusable
                 create_context=obj(
                     enabled=Bool(),

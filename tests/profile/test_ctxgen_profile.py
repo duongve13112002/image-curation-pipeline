@@ -125,6 +125,25 @@ def test_ctxgen_in_place_is_refused_on_an_object_store_input(root: Path, ready: 
     assert has_problem(probs, "input.sources[0].root", "cross") and "object-store URI" in text_of(probs)
 
 
+def test_ctxgen_folder_name_must_be_last_in_precedence_while_enabled(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """Fix round 1 (F5): with folder_name earlier, a folder with a text file or CSV row would become a target."""
+    set_path(ready, "input.folder_mode.precedence", ["folder_name", "text_file", "csv"])
+    assert not has_problem(
+        problems_of(root, ready), "input.folder_mode.precedence", "cross"
+    )  # disabled: any order
+    set_path(ready, f"{CC}.enabled", True)
+    probs = problems_of(root, ready)
+    assert has_problem(
+        probs, "input.folder_mode.precedence", "cross"
+    ) and "must end with 'folder_name'" in text_of(probs)
+    set_path(
+        ready, "input.folder_mode.precedence", ["csv", "text_file", "folder_name"]
+    )  # other order, name last
+    assert not has_problem(problems_of(root, ready), "input.folder_mode.precedence", "cross")
+
+
 # ---- the per-backend byte cap and decision 327 ---------------------------------------------------------------------------
 
 

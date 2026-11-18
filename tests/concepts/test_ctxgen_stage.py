@@ -234,14 +234,16 @@ def test_in_place_writes_never_overwrites_and_keeps_generated_provenance(rig: Ri
     (rig.p.root / "in/zz/info.txt").write_bytes(b"Mine\n")  # the user's file: skipped, never overwritten
     s, _ = rig.parts(output="in_place")
     rep = export_concept_context(rig.p.store, s, s.create_context)
-    assert rep.written == ["main/x/info.txt"] and rep.skipped == ["main/zz/info.txt"]
+    # fix round 1 (F1): zz's own file gives the concept now, so its stored text is superseded, never written
+    assert rep.written == ["main/x/info.txt"] and rep.superseded == ["main/zz/info.txt"] and rep.skipped == []
     assert (rig.p.root / "in/zz/info.txt").read_bytes() == b"Mine\n"
     assert not any(p.name.endswith(".ctxgen.tmp") for p in (rig.p.root / "in/x").iterdir())
     concepts = rig.concepts(output="in_place")
     assert concepts["x"].keywords_source == "generated"  # byte-equal file keeps its provenance (Q4)
     assert concepts["zz"].keywords_source == "text_file"
     again = export_concept_context(rig.p.store, s, s.create_context)
-    assert again.written == [] and sorted(again.skipped) == ["main/x/info.txt", "main/zz/info.txt"]
+    assert again.written == [] and again.skipped == ["main/x/info.txt"]
+    assert again.superseded == ["main/zz/info.txt"]
 
 
 def test_in_place_refuses_a_link_on_the_path(rig: Rig) -> None:

@@ -279,7 +279,87 @@ The new end-to-end test `tests/concepts/test_ctxgen_cli_e2e.py` ran inside the c
 
 No retained literal in the changed path is a `defect`. The `NAME`, tiny-model sizes and vector widths in the e2e test are `test-only`.
 
+### Fix round 1 (review snapshot `63fb767`, findings F1-F6, G2, G3, doc note 5; fresh worker)
+
+**Plan (Step 0, approved scope).** (1) RCA and class audit below, then the code fixes F1 (export set = what S3 reads as `generated`), F2 (settled-row rule: paid answers committed, unsettled rows re-asked on the next run; client-side size/image errors are per-folder statuses), F3 (`TagBook.only_generated`), F4 (temp handling), F5 (profile rule), S7 size-cap row retryable. (2) Probes P1-P4 reversed into `tests/concepts/test_ctxgen_fixes.py`, F3/F5/S7 tests, docs (F6, G2, G3, notes 5 and 6). (3) Test sets one at a time, lint, mypy, 3-10 mutants, audit rows, Handoff.
+
+**RCA (one root cause per finding).**
+- F1: the export step selected rows by "committed and key current" (`generated_texts`), a set built for the Q4 byte-equal lookup, not by "what S3 reads as `generated`"; nothing re-applied CSV precedence before writing. Fix: export exactly the folders whose discovery with the generated texts gives `keywords_source: generated` (current targets, plus byte-equal files at the `text_file` slot), so precedence has one implementation (`discover`). A CSV row added later wins at discovery, so the folder is neither written nor indexed.
+- F2: the block was the only commit unit and every error path inside it was `_Stop` (no commit), so answers paid in the block before a stop were lost; `RequestTooLarge`/`ImageError` come from one folder's own images but were classed as stage-wide. Fix: a row is *settled* when `ok`, `no_usable_image`, or a paid failure with `reasks >= failed_reasks`; when `max_calls` cannot cover a re-ask round after something was paid, the block is committed with its current rows and the stage reports `stopped`; on the next run a committed block holding unsettled rows is run again, reusing the settled rows and re-asking only the rest (stored `reasks` and `attempts` carried on). `RequestTooLarge` and `ImageError` become per-folder statuses `request_too_large` / `image_error`, committed; they cost no paid request (the cap is checked before the ledger draw), so a stage run re-checks them (a raised cap gets an answer), while S3 treats them as failed for good (folder name with `generated:<status>`). `max_calls` counts requests that reached the provider. This also makes `failed_reasks` effective without a stage-hash entry: raising it turns exhausted failures unsettled, S3 refuses until the stage re-asks.
+- F3: the turn-3 worker could not decide where a verdict tag "came from" and chose the narrow "held tags only" rule (PM-pending); the approved Q3 definition was not applied to added tags. Fix: `TagBook.only_generated(fold)`; a verdict tag is generated when held and marked, or not held and every book concept holding its fold is generated. The PM-pending verdict rule is removed.
+- F4: the temp open/write sat outside the `try/finally`, the temp name was pid-only, and only `FileExistsError` of `os.link` was handled. Fix: write inside the `try`, `unlink(missing_ok=True)` in `finally`, pid + random token, other `OSError` of `os.link` -> `refused` with the reason.
+- F5: the profile schema checks `precedence` values, not order; `is_target` assumes `folder_name` is last. Fix: a profile rule refusing `create_context.enabled: true` unless `folder_name` is last (any other order would make a folder with a text file or CSV row a target).
+- F6/G2/G3/note 5: documentation not aligned with the code (wording, column order, slot of `generated`).
+
+**Class audit.**
+1. Per-item failure paths in this task's changes: `_block_rows` budget stop before the first round (nothing paid: no commit, correct); budget stop before a re-ask round (paid: was discarded -> now committed, F2a); `_classify` `RequestTooLarge`/`ImageError` (was stage stop, re-paid every run -> per-folder status, F2b); shared-ledger `BudgetExhausted`, outage, provider stop status mid-block (stage-wide, block not committed, bounded by `block_folders`: kept, tree-stage pattern, documented as a design choice in implementation-notes); `MalformedResponse`/4xx (per-folder, committed). Config changes that should re-ask: `failed_reasks` (now re-asks via the settled rule, verified by test), `max_request_image_bytes` (context: re-checked each run; **S7: verified** `classify` mapped `RequestTooLarge` to `ST_FAILED/CLIENT_ERROR` (final, stored, `vlm/stage.py:550`), and the cap is in no S7 hash (`backend_identity`, `stage.py:397-413`); this task introduced the cap for S7 (turn-1 deviation 2), so it is fixed: retryable `ST_UNADJUDICATED/CLIENT_CONFIG`, never stored, no stage stop; a resume re-checks it for free).
+2. Writers of generated text: the stage writes only under the data root (no precedence concern); `export` and `in_place` both go through the F1 selection; the in-place writer also skips any existing text-file name. Discovery's Q4 branch only reads.
+3. Setters of `generated_tags`: `_compose` (every giver generated: matches Q3), `_flagged` (carries the later rule's set), cluster propagation (same `decide`), `apply_verdict` (F3, now Q3), `_review`/reject (`()`, no tags). S9 copies.
+
+**Progress.** (1) Code fixes done: F1-F5, S7 retryable cap, G2 (`VlmSettings.role_backend_line`, one wording), stage-wide stop after a paid answer also commits (closes the reviewer's "not a finding" risk). Deviation from the minimal F1 fix: a stored text that S3 no longer reads as `generated` is listed in a new `ExportReport.superseded` (and the CLI lines) instead of vanishing silently; the in-place test's `zz` (user file) moved from `skipped` to `superseded`. (2) Tests `tests/concepts/test_ctxgen_fixes.py` (P1-P4 reversed + stop-after-paid, client-side statuses, stale temp, no-hard-link), F3/F5/S7 rows; first run 188 passed + S7 52 passed; ruff, format, mypy both platforms clean; `profile.v0.schema.json` regenerated in scratch and applied (byte-equal). Docs: S3, contracts (column order, statuses, Q3 wording), notes 2, 4, 5, 6, both example profiles. Next: test sets, mutants, audit, Handoff.
+
+**Configuration audit (fix round 1, rows touched).**
+
+| Key or rule | Validated config | Example / dev | Override test | Refusal test | Class |
+| --- | --- | --- | --- | --- | --- |
+| `create_context.failed_reasks` (now also decides which committed failures are settled) | unchanged schema | both, comment unchanged | `test_a_reask_round_out_of_max_calls...` (1 -> 2 re-asks a spent failure, S3 waits meanwhile) | existing negative refusal | configurable |
+| `create_context.max_calls` (counts requests that reached the provider) | unchanged | both, comments say "requests" | same test (cap 2 commits the paid block; cap 3 asks only the rest), `test_max_calls_stops_cleanly...` | existing (`ask_user`, -1) | configurable |
+| `vlm.backends.<n>.max_request_image_bytes` (context: per-folder `request_too_large`; S7: retryable) | unchanged | unchanged | `test_one_oversized_folder_gets_its_own_status...` (cap raised -> answered), S7 `classify` row | existing (0, missing) | configurable |
+| rule `context_precedence_folder_name_last` | `profile/rules.py`, listed in `profile.v0.schema.json` | shipped `precedence` ends with `folder_name` | `test_ctxgen_folder_name_must_be_last_in_precedence_while_enabled` (other order with name last loads) | same test (`folder_name` first refused while enabled) | safety-bound (spec item 2) |
+| statuses `request_too_large`, `image_error`, `not_asked`; `ExportReport.superseded`, `reasons`; temp suffix `.<pid>.<uuid4 hex>.ctxgen.tmp` | code constants | n/a | `test_ctxgen_fixes.py` | n/a | protocol-bound |
+
+No retained literal in the changed path is a `defect`; the sizes and handler states in `test_ctxgen_fixes.py` are `test-only`.
+
+**Checks (fix round 1; `test_slot.py`, `-n 2`, basetemp `.tmp/cf1/bt`; import origin asserted: worktree `src`).**
+
+| Command (test paths) | Result |
+| --- | --- |
+| `tests/concepts tests/decision tests/export tests/cli tests/review tests/apply tests/router tests/fit tests/ground_truth tests/flags` | 4058 passed, 5 skipped, **1 failed** (`test_ctxgen_cli_e2e.py`: expected `skipped` for a user file, now `superseded` by F1, an intended change); test updated, rerun 1 passed |
+| `tests/vlm` | 919 passed, 1 skipped |
+| `tests/profile` (`test_config_key_effect.py`, configs sweep, schema export) | 2248 passed, 2 skipped |
+| `tests/dedup tests/embedding_eval tests/gpu_pass tests/stages tests/storage` | 1970 passed, 19 skipped |
+| final bytes (after a comment-only move in `context.py`): `test_ctxgen_fixes.py test_ctxgen_stage.py test_ctxgen_cli.py test_ctxgen_cli_e2e.py` | 36 passed |
+| `ruff check src tests tools` / `ruff format --check src tests tools` | `All checks passed!` / `793 files already formatted` |
+| `mypy` / `mypy --platform linux` | `Success: no issues found in 583 source files` (both) |
+
+No hash, salt or code version moved (S8 stays `decisions.policy.v8`, unmerged), so the digest pins did not need to change; they ran inside the sets above. `not_run`: the full suite (PM group run), and anything live (no GPU or provider call allowed).
+
+**Mutants** (`.tmp/cf1/mut.py`, scratch copy of `src` (about 5 MB), `-o pythonpath=<scratch src>`): 10/10 killed; control (no mutation) 30 passed.
+
+| # | Mutation | Killed by |
+| --- | --- | --- |
+| m1 | export ignores the S3 reading (`if False`) | `test_a_csv_row_added_later_is_never_overridden_by_the_export_step` |
+| m2 | a stop after a paid answer raises (no commit) | `test_a_reask_round_out_of_max_calls_commits_the_paid_answers...` |
+| m3 | a paid failure is always settled | same |
+| m4 | `RequestTooLarge`/`ImageError` stop the stage | `test_one_oversized_folder_gets_its_own_status...` |
+| m5 | S3 waits for a client-side refusal | same |
+| m6 | an unheld verdict tag is never generated | `test_a_keep_verdict_marks_a_tag_generated_by_the_q3_definition` |
+| m7 | temp file not removed | `test_an_in_place_write_failure_leaves_no_file_in_the_input_root` |
+| m8 | link `OSError` not caught | `test_a_filesystem_without_hard_links_is_reported_as_refused` |
+| m9 | precedence rule inverted | `test_ctxgen_folder_name_must_be_last_in_precedence_while_enabled` |
+| m10 | S7 too-large stored as `CLIENT_ERROR` | `test_s7s_every_error_class_has_one_recorded_verdict` |
+
 ## Handoff
+
+**Fix round 1 (fresh worker; findings of review snapshot `63fb767`). Uncommitted.**
+
+| Finding | Fix | Regression test (fails with the fix reverted: mutant) |
+| --- | --- | --- |
+| F1 | export/in-place write and index only folders S3's discovery (with stored texts) reads as `generated`; others listed `superseded` | `test_ctxgen_fixes.py::test_a_csv_row_added_later_is_never_overridden_by_the_export_step[in_place/export]` (m1) |
+| F2a | settled-row rule; a stop after a paid answer commits the block, next run asks only unsettled rows; `failed_reasks` raise re-asks | `::test_a_reask_round_out_of_max_calls_commits_the_paid_answers...` (m2, m3), `::test_a_stage_wide_stop_after_a_paid_answer_commits_it` |
+| F2b | `RequestTooLarge`/`ImageError` -> per-folder `request_too_large`/`image_error`, re-checked free each run, S3 reads failed for good | `::test_one_oversized_folder_gets_its_own_status...` (m4, m5), `::test_a_client_side_refusal_is_a_per_folder_status...` |
+| F3 | `TagBook.only_generated`; Q3 rule in `apply_verdict` (PM-pending verdict rule removed) | `test_s8_policy.py::test_a_keep_verdict_marks_a_tag_generated_by_the_q3_definition` (m6) |
+| F4 | write inside `try`, unlink own temp in `finally`, pid + uuid token, other `os.link` `OSError` -> `refused` with reason (CLI line) | `::test_an_in_place_write_failure_leaves_no_file...` (m7), `::test_a_stale_temporary_file...`, `::test_a_filesystem_without_hard_links...` (m8) |
+| F5 | profile rule `context_precedence_folder_name_last` | `test_ctxgen_profile.py::test_ctxgen_folder_name_must_be_last_in_precedence_while_enabled` (m9) |
+| F6 | "requests, not transport attempts" in both profiles, model comment, S3 doc, notes | docs |
+| G2 | one wording `VlmSettings.role_backend_line` (S7, context) | `test_ctxgen_client.py` line updated, context tests |
+| G3, note 5, note 6 | contracts column order and Q3 wording; notes 2, 4, 5, 6 | docs |
+| Class audit lead (S7 cap) | S7 `classify`: `RequestTooLarge` -> retryable `unadjudicated/CLIENT_CONFIG`, no stop | `test_s7s_stage.py::test_s7s_every_error_class_has_one_recorded_verdict` (m10) |
+
+- **Current status:** every finding fixed with a regression test; RCA and class audit above; test sets, lint, mypy and mutants below (`Checks (fix round 1)`).
+- **What was already done:** see `Fix round 1` RCA, class audit and Progress; deviation: `superseded` list (reason in Progress); the reviewer's "not a finding" (stage-wide stop mid-block discards paid answers) is fixed too by the same settled-row rule.
+- **What the next agent must do:** re-review the delta only (`context.py`, `discover` untouched, `policy.py`/`tags.py`, `rules.py`, `vlm/stage.py`, `vlm/settings.py`, `cli/outcome.py`, tests, docs); log in STATUS that the turn-3 PM-pending verdict rule is replaced by decision 330 Q3 (F3) and that S7 too-large rows are now retryable; commit.
+- **What must not be repeated:** do not commit a block on a stop when nothing in it was paid; do not hash `failed_reasks` or the byte cap into the stage hash (the settled rule covers them without repaying); do not delete a temp file the writer did not create; everything in the turn 1-4 lists.
 
 **Turn 4 (finish turn), worker build 4. Uncommitted; everything the brief listed is done.**
 

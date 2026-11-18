@@ -46,6 +46,7 @@ from .errors import (
     ProviderRejected,
     ProviderUnavailable,
     QuotaExhausted,
+    RequestTooLarge,
     TransportError,
     UnexpectedFailure,
     VlmConfigError,
@@ -541,6 +542,11 @@ def classify(err: Exception) -> Verdict:
         return Verdict(ST_UNADJUDICATED, CAPABILITY_MISMATCH, True, CAPABILITY_MISMATCH)
     if isinstance(err, ImageTransportUnsupported | CredentialError | VlmConfigError):
         return Verdict(ST_UNADJUDICATED, CLIENT_CONFIG, True, CLIENT_CONFIG)
+    if isinstance(err, RequestTooLarge):
+        # T-CTXGEN fix round 1: refused before any call by `max_request_image_bytes`, a profile value in no S7 hash; a
+        # stored failure would never be asked again after the cap is raised, so it stays retryable (free while refused)
+        # and stops nothing (only this image is too large)
+        return Verdict(ST_UNADJUDICATED, CLIENT_CONFIG, True)
     if isinstance(err, ImageError):
         return Verdict(ST_FAILED, IMAGE_UNDECODABLE, False)
     if isinstance(err, MalformedResponse):

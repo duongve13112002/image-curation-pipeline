@@ -532,11 +532,14 @@ def apply_verdict(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, 
         if any(m is None for m in mapped):
             return d, "stale"
         tags = p.book.distinct([m for m in mapped if m is not None])
-        # T-CTXGEN (PM decision pending user review): a verdict says whether the image shows a tag, not where its keyword
-        # text came from, so a tag the decision already held keeps its generated mark and a tag the verdict adds, which
-        # no concept gave to this occurrence, is not generated
+        # T-CTXGEN, decision 330 Q3 (fix round 1, F3): a verdict says whether the image shows a tag, not where its
+        # keyword text came from. A held tag keeps its mark; a tag the decision did not hold (a `review` decision holds
+        # none) is generated when every concept of the run holding its keyword is generated
+        held = {p.book.fold(t) for t in d.tags}
         was = {p.book.fold(t) for t in d.generated_tags}
-        gen = tuple(t for t in tags if p.book.fold(t) in was)
+        gen = tuple(
+            t for t in tags if (f := p.book.fold(t)) in was or (f not in held and p.book.only_generated(f))
+        )
         return Decision(KEEP, tuple(tags), resolved, (), generated_tags=gen), "applied"
     if v.verdict == "reject":
         return Decision(REJECT, (), resolved, ("REVIEW_REJECT",)), "applied"

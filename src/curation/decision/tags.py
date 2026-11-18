@@ -41,12 +41,20 @@ class TagBook:
                 counts[compare.fold(word)][word] += 1
         # most frequent spelling; a tie goes to the first in sorted (code point) order
         self._spelling: dict[str, str] = {folded: _commonest(c) for folded, c in counts.items()}
+        # folded keywords some non-generated concept holds (decision 330 Q3: such a keyword is never generated)
+        self._real: frozenset[str] = frozenset(
+            compare.fold(w) for c, words in self._keywords.items() if c not in self._generated for w in words
+        )
 
     def has(self, concept: Concept) -> bool:
         return concept in self._keywords
 
     def is_generated(self, concept: Concept) -> bool:
         return concept in self._generated
+
+    def only_generated(self, folded: str) -> bool:
+        """True when the run has this folded keyword and every concept holding it is generated (decision 330 Q3)."""
+        return folded in self._spelling and folded not in self._real
 
     def n_keywords(self, concept: Concept) -> int:
         return len(self._keywords[concept])

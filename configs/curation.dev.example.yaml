@@ -11,7 +11,7 @@ input:
   sources:
     - {id: dataset, root: dataset/real_dataset, mode: folder, concept_csv: auto, info_root: null}   # the user's gold subset (read only; decisions 80, 90); scenarios are copies under data/
   folder_mode:
-    create_context: {max_calls: 20}      # T-CTXGEN: the step's own call cap on the dev machine, EXAMPLE value (PM decision pending user review); enabled stays false as in the base profile
+    create_context: {max_calls: 20}      # T-CTXGEN: the step's own cap on requests sent (not transport attempts) on the dev machine, EXAMPLE value (PM decision pending user review); enabled stays false as in the base profile
 
 deployment:
   where: local

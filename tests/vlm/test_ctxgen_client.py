@@ -145,7 +145,7 @@ def test_ctxgen_the_s7_outcome_names_each_role_backend_and_the_default() -> None
     lines = from_adjudication(summary).lines
     assert lines[:2] == (
         "role keyword_scorer: backend cloud_claude",
-        "role scorer: backend main (default: no backend named, decision 327)",
+        "role scorer: backend main (no backend set: vlm.backends.main, decision 327)",
     )
     stopped = dataclasses.replace(summary, stopped="budget_exhausted", chunks_not_run=1)
     assert from_adjudication(stopped).lines == role_backend_lines(summary)

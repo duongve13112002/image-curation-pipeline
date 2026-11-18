@@ -2940,6 +2940,10 @@
       "rule": "while input.folder_mode.create_context.enabled is true, vlm.roles.context_writer is a generate role that sends images, with reasoning off, output json_schema, schema concept_context.v0 and prompt concept_context_v0 (decision 326, T-CTXGEN)"
     },
     {
+      "id": "context_precedence_folder_name_last",
+      "rule": "while input.folder_mode.create_context.enabled is true, folder_name is the last entry of input.folder_mode.precedence: the step writes texts only for folders with no text file and no CSV row, and it finds them as the folders discovery names after their folder (T-CTXGEN fix round 1)"
+    },
+    {
       "id": "context_in_place_on_paths",
       "rule": "input.folder_mode.create_context.output in_place (with enabled true) needs every folder-mode source root and info_root to be a filesystem path: an object store has no exclusive create, so a file could be overwritten (decision 326)"
     },
