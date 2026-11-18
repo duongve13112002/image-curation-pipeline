@@ -135,3 +135,8 @@ Done check met (counts above). Not run: GPU, models, hard-kill of a worker, sepa
 
 - The shell `cd` to the main checkout in two read-only `find` calls moved the harness working directory; further commands use the worktree.
 - `purge_tmp.py` protects only the exact name `.venv`, not `.venv*` as the brief assumed (documented here; the guard is out of scope).
+
+## PM integration (2026-11-19)
+
+- Review: Gemini 3.8 Flash PASS (lite lane, decision 329), two P3, not fixed: (1) in `tests/conftest.py` the sweep fixture is defined before `_checkout_is_left_untouched` (Step 0 risk 5 said after); its teardown therefore runs last; harmless because the sweep only touches the session's own base temp, recorded as a deviation; (2) the "guard of another checkout" refusal (`tests/protected_names.py:77`) has no dedicated test. Report `.tmp/agy-work/_results/purgemodels-gem1.json` (main checkout).
+- The five `tests/concepts` path-length failures are rechecked in the wave's group run from the main checkout (shorter paths).
