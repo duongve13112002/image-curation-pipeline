@@ -376,15 +376,20 @@ def test_a_router_fit_does_not_read_the_vlm_band_keys() -> None:
 
 # ---- CDX-01: with nothing held every branch serializes exactly as the base commit (R-031: the stage hash is unchanged) --------
 # Serialized results (`FitResult.to_json(full=True)`, sha256 of the canonical JSON) and the rendered report of three unheld
-# scenarios, computed once on the sources of `d7f93c5` (`git show d7f93c5:src/curation/fit/{cal_settings,vlm,run}.py`).
+# scenarios, computed once on the sources of `d7f93c5` (`git show d7f93c5:src/curation/fit/{cal_settings,vlm,run}.py` copied
+# over a scratch copy of `src/curation`, the scenario code of this file run against it).
 # `unconfirmed`: confirm `ci_lower` and both precision targets 1.0, so every present cut is unconfirmed and every absent cut has
 # no present bound; `no_cut`: a labelled `recall_cut` double that finds no value below its limit (no live model).
+# The calibration result (`vlm.calibration`) is NOT in the byte pins: its Platt, isotonic and bootstrap floats differ in the last
+# bits across operating systems and library builds (CI run 44204313452: ubuntu 3.11/3.12 and windows 3.12 differ from the
+# pins, the five band results are equal), and it never reads the held band bounds. The report prints about 100 of its numbers,
+# so the report pins below are the base report of the other five results (`render_markdown` without the calibration result).
+# The calibration is instead checked on the same platform against the unheld run (`CALIBRATION_KEYS`, `unheld_calibration`).
 BASE_SERIAL: dict[str, dict[str, Any]] = {
     "success": {
-        "report": "5e471297c372e05980a5643d82797190951c23608953a57cb767a22d72b146a9",
+        "report": "18fd2d29d24c05de435df5845933d0d9d0b22eee0033c03dae41d55bd60222e3",
         "results": {
             "vlm.absent": "ce60b02545c4eada3224bacd0489b16b060cf4ef3b5ae0e557314a0f453ae879",
-            "vlm.calibration": "f360f7d954216413d95e6387d82cfac4bb38b2c1b3e3de8733baad90cdd74697",
             "vlm.candidate_absent": "add1374676977f7ffe8ba2d5d0be3af1f2b2d9c142a343a9f3a8415c5631d7c4",
             "vlm.candidate_present": "aa625cb6e9466d9268ba42d812adf9f0fed412610cfa78fd140f699189ff5fb1",
             "vlm.keyword": "c3d23770d7fe8bbae9c16d3fcf10b2a80ab8303e8fc7b92ea6d8e60402681659",
@@ -392,10 +397,9 @@ BASE_SERIAL: dict[str, dict[str, Any]] = {
         },
     },
     "unconfirmed": {
-        "report": "ca11ef3081ec562ba80d80a41104b424d008490abac9059a380f624186d20194",
+        "report": "98dbee03ce5fc46bf6c03d0cf7d40b80ba6c8c3f6e6811c6ced147137ec31295",
         "results": {
             "vlm.absent": "3aa01111f448ef0cc4c0d2cbc672abc0f6f6b1dbf47d1e6cf784d49eb42df1ac",
-            "vlm.calibration": "139674f010d27b87fcc28430759d31eaa0b56b65a11e15ea76133cfdec4a1e4d",
             "vlm.candidate_absent": "183a4c7b3a95d1f7550b8b80d137931213db329328fbb36e85e5254557857190",
             "vlm.candidate_present": "992325efc14a743a4b09aeefdb666cef5ece355d621a45ae654de0412cacd142",
             "vlm.keyword": "3830c7c992d2f53d369e418cda1369423695560232c4f20ec49d97e5c47a4dbe",
@@ -403,10 +407,9 @@ BASE_SERIAL: dict[str, dict[str, Any]] = {
         },
     },
     "no_cut": {
-        "report": "78aeb20fe3dabf5cb324ef71c3a15580c61130d4fffe19e52a286aa8462ef090",
+        "report": "246e8980c820e2286e8af2e355a813da786c42947c627ee689e4f086b842be1c",
         "results": {
             "vlm.absent": "dff72a07ce323d889ca0a0d8c155ddc56c3b7de1b9aee42fce1fe21f947cb5da",
-            "vlm.calibration": "f360f7d954216413d95e6387d82cfac4bb38b2c1b3e3de8733baad90cdd74697",
             "vlm.candidate_absent": "521de3ac1b739d22631f93ed86f6d8b5d27ca6857e625457c0a5b9691c956ba0",
             "vlm.candidate_present": "aa625cb6e9466d9268ba42d812adf9f0fed412610cfa78fd140f699189ff5fb1",
             "vlm.keyword": "c3d23770d7fe8bbae9c16d3fcf10b2a80ab8303e8fc7b92ea6d8e60402681659",
@@ -419,6 +422,54 @@ UNCONFIRMING = {
     "fit.vlm_precision_min.present": 1.0,
     "fit.vlm_precision_min.candidate": 1.0,
 }
+
+
+CALIBRATION = "vlm.calibration"
+# platform-stable shape of the calibration result on the base commit (read from `d7f93c5` by the same scratch run as the pins)
+CALIBRATION_KEYS = [
+    "artifacts",
+    "counts",
+    "curve",
+    "curve_rows",
+    "data",
+    "metrics",
+    "name",
+    "notes",
+    "reason",
+    "status",
+    "tables",
+    "target",
+    "values",
+]
+
+
+VLM_ARTIFACT = "vlm_fitted.json"  # the artifact the base commit writes (`vlm.stage.calibration_artifact` of the test profile)
+CALIBRATION_TABLES = ["reliability_vlm_test", "vlm_calibration_keys", "vlm_kind_balance"]
+REQUEST_KINDS = ["candidate", "keyword", "own"]  # one calibration entry per request kind of the seeded world
+
+
+def calibration_json(results: list[FitResult]) -> dict[str, Any]:
+    return {r.name: r for r in results}[CALIBRATION].to_json(full=True)
+
+
+def assert_base_calibration_schema(cal: Mapping[str, Any]) -> None:
+    """The artifact schema the base commit writes, without a computed number (those differ per platform): the artifact name,
+    its versioned schema, one non-empty entry per request kind and the three non-empty evidence tables."""
+    assert cal["status"] == FITTED and sorted(cal) == CALIBRATION_KEYS
+    assert cal["values"] == {"vlm.stage.calibration_artifact": VLM_ARTIFACT}
+    assert list(cal["artifacts"]) == [VLM_ARTIFACT]
+    artifact = cal["artifacts"][VLM_ARTIFACT]
+    assert artifact["schema"] == "vlm_calibration.v1" and set(artifact["identity"]) == {
+        "fit_id",
+        "evidence_report",
+    }
+    entries = artifact["entries"]
+    assert sorted(e["key"]["request_kind"] for e in entries) == REQUEST_KINDS
+    for e in entries:  # a fitted curve: the method and equally long, non-empty knots
+        assert e["method"] and e["x"] and len(e["x"]) == len(e["y"])
+    assert sorted(cal["tables"]) == CALIBRATION_TABLES
+    assert all(cal["tables"][name] for name in CALIBRATION_TABLES)
+    assert {row["key"] for row in cal["tables"]["vlm_calibration_keys"]} == set(cal["counts"]["keys"])
 
 
 def serial_digest(obj: object) -> str:
@@ -439,7 +490,14 @@ def report_digest(results: list[FitResult]) -> str:
         review_budget_fraction=0.2,
     )
     text = render_markdown(
-        results, run_id="pin", config_hash="owned-dummy", settings=s, info={}, overlay="o.yaml", bulk="b"
+        # the report prints calibration numbers: see the pin comment
+        [r for r in results if r.name != CALIBRATION],
+        run_id="pin",
+        config_hash="owned-dummy",
+        settings=s,
+        info={},
+        overlay="o.yaml",
+        bulk="b",
     )
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -457,15 +515,42 @@ def serialized(
 def test_with_nothing_held_every_result_and_the_report_are_byte_equal_to_the_base_commit(
     scenario: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # the first variant (nothing held at all) is the same-platform reference of the others
+    unheld_calibration = ""
     for held in (
         None,
         holding(),
         holding(**{OWN[3]: Sentinel("fit_from_gt"), CANDIDATE[4]: Sentinel("fit_from_gt")}),
     ):
         results = serialized(scenario, monkeypatch, held)
-        got = {r.name: serial_digest(r.to_json(full=True)) for r in results}
+        got = {r.name: serial_digest(r.to_json(full=True)) for r in results if r.name != CALIBRATION}
         assert got == BASE_SERIAL[scenario]["results"]
         assert report_digest(results) == BASE_SERIAL[scenario]["report"]
+        cal = calibration_json(results)
+        assert_base_calibration_schema(cal)
+        unheld_calibration = unheld_calibration or serial_digest(cal)
+        # numbers differ per platform, never between held variants
+        assert serial_digest(cal) == unheld_calibration
+
+
+# every held band cut the overlay can carry, as a number: own and candidate, present and absent direction
+NUMERIC_HELD = [(OWN[3], 0.1), (OWN[4], 0.9), (CANDIDATE[3], 0.1), (CANDIDATE[4], 0.9)]
+
+
+@pytest.mark.parametrize("scenario", ["success", "unconfirmed", "no_cut"])
+@pytest.mark.parametrize(
+    "key,value", NUMERIC_HELD, ids=[k.removeprefix("decision.") for k, _ in NUMERIC_HELD]
+)
+def test_a_numeric_held_band_cut_never_moves_the_calibration_result(
+    scenario: str, key: str, value: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The calibration reads no band bound (the pin comment above): the whole result of a run with a NUMERIC held value
+    equals the unheld run on this platform, in every scenario, independent of the five band pins."""
+    reference = calibration_json(serialized(scenario, monkeypatch))
+    assert_base_calibration_schema(reference)  # a vacuous reference would make the equality below empty
+    held = calibration_json(serialized(scenario, monkeypatch, holding(**{key: value})))
+    assert_base_calibration_schema(held)
+    assert serial_digest(held) == serial_digest(reference)
 
 
 def test_the_unconfirmed_and_no_cut_branches_keep_the_base_text_target_and_notes(

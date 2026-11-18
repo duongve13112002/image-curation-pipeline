@@ -11,14 +11,21 @@ from __future__ import annotations
 
 import json
 import math
+import socket
 import threading
+import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 LOOPBACK = "127.0.0.1"  # the double never binds to another address
+STOP_WAIT_S = (
+    10.0  # test-only: one budget for the whole teardown of a test's doubles before a leak is reported
+)
+POLL_S = 0.05  # test-only: idle poll of the serving loop; the stop wake-up frees the exit of it
+WAKE_TIMEOUT_S = 1.0  # test-only: bound of the loopback connection that wakes an idle serving loop
 
 
 @dataclass
@@ -103,29 +110,116 @@ class Double:
                     with double._lock:
                         double.in_flight -= 1
 
-        self.server = ThreadingHTTPServer((LOOPBACK, 0), Handler)
+        class Server(ThreadingHTTPServer):
+            def verify_request(self, request: Any, client_address: Any) -> bool:
+                # a connection that arrives after the stop request (the wake-up of `wake`) is dropped at once,
+                # so it never starts a handler thread
+                return not double.stop_event.is_set()
+
+        self.server = Server((LOOPBACK, 0), Handler)
         self.server.daemon_threads = True
-        self.thread = threading.Thread(target=self.server.serve_forever, name="vlm-test-double", daemon=True)
+        # `handle_request` returns after this long, so the serving loop sees the stop request
+        self.server.timeout = POLL_S
+        self._started = False
+        self.thread = threading.Thread(target=self._serve, name="vlm-test-double", daemon=True)
+
+    def _address(self) -> tuple[str, int]:
+        host, port = self.server.server_address[:2]
+        return str(host), int(port)
 
     @property
     def url(self) -> str:
-        host, port = self.server.server_address[:2]
-        return f"http://{host!s}:{port}"
+        host, port = self._address()
+        return f"http://{host}:{port}"
+
+    def _serve(self) -> None:
+        """The serving thread: one request at a time until the stop request, then it closes the listening socket itself.
+        The loop is the double's own (not `serve_forever` and `shutdown()`: CPython's `shutdown()` waits without a timeout
+        for the loop to leave, so no wait on it can be bounded), and this thread is the ONLY owner of the close: the
+        socket is registered with the selector inside `handle_request`, so a close from another thread could land
+        before that registration and fail it. A thread released late (after the wait gave up) sees the stop request
+        before its first pass, closes and ends without raising."""
+        try:
+            while not self.stop_event.is_set():
+                self.server.handle_request()
+        finally:
+            self.server.server_close()
 
     def start(self) -> Double:
-        self.thread.start()
+        """Starts the serving thread. `_started` is recorded only once the launch succeeded; a rejected launch (for
+        example `RuntimeError: can't start new thread`) closes the socket here (nobody else would) and re-raises, so a
+        later stop of this double is a safe no-op. A second call fails without touching the running thread's socket."""
+        if self._started:
+            raise RuntimeError(f"the double on {self.url} was already started")
+        try:
+            self.thread.start()
+        except BaseException:
+            self.server.server_close()
+            raise
+        self._started = True
         return self
 
-    def stop(self) -> None:
+    def signal_stop(self) -> bool:
+        """Sets the stop event and does nothing else (no I/O, so it never blocks). Returns True when the caller should
+        `wake` this double: the first signal of a running loop. A repeated call, or a double without a running loop,
+        needs no wake (a connect to a closed port would refuse slowly)."""
+        already = self.stop_event.is_set()
         self.stop_event.set()
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=10)
+        return not already and self._started and self.thread.is_alive()
+
+    def wake(self, deadline: float) -> None:
+        """Wakes an idle serving loop at once: the loop sleeps in a selector that an event cannot interrupt, so one
+        loopback connection to the double's own address makes it return (`verify_request` drops that connection). The
+        connect is bounded by `min(WAKE_TIMEOUT_S, time left to the monotonic deadline)` and skipped when no time is
+        left, so a saturated accept queue never makes the wakes outlast the shared budget. The serving thread still owns
+        the socket close."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return  # the loop sees the event on its next pass anyway
+        try:
+            socket.create_connection(self._address(), timeout=min(WAKE_TIMEOUT_S, remaining)).close()
+        except OSError:
+            pass  # the loop is gone or busy: its next pass sees the event anyway
+
+    def finish_stop(self, deadline: float) -> None:
+        """Waits, until the monotonic `deadline`, for the serving thread; one that outlives it is an error of THIS double
+        and names it (the fixture used to scan every thread of the process by name, which made one test fail for
+        another test's leftovers). That thread closes the listening socket in its own `finally`, now or later; this
+        method closes it only for a double whose thread never started (nobody else would)."""
+        if self.signal_stop():  # no-op when already signalled
+            self.wake(deadline)
+        if not self._started:
+            self.server.server_close()
+            return
+        self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self.thread.is_alive():
+            raise RuntimeError(f"the double on {self.url} did not stop within its wait budget")
+
+    def stop(self, timeout: float | None = None) -> None:
+        """Stops this double within `timeout` seconds (default `STOP_WAIT_S`)."""
+        self.finish_stop(time.monotonic() + (STOP_WAIT_S if timeout is None else timeout))
 
     @property
     def count(self) -> int:
         with self._lock:
             return len(self.received)
+
+
+def stop_all(doubles: Sequence[Double], budget_s: float) -> list[str]:
+    """Stops every double inside ONE end-to-end budget and returns one message per double that outlived it. Every stop
+    event is set before any blocking I/O, then the wakes share the deadline (each connect is bounded by the time left), so
+    a stalled double cannot delay the stop of another, and every double is cleaned up even when an earlier one failed."""
+    deadline = time.monotonic() + budget_s
+    to_wake = [d for d in doubles if d.signal_stop()]
+    for d in to_wake:
+        d.wake(deadline)
+    leaked: list[str] = []
+    for d in doubles:
+        try:
+            d.finish_stop(deadline)
+        except RuntimeError as exc:
+            leaked.append(str(exc))
+    return leaked
 
 
 def _encode(body: Any) -> bytes:
