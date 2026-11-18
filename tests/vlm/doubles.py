@@ -121,6 +121,7 @@ class Double:
         # `handle_request` returns after this long, so the serving loop sees the stop request
         self.server.timeout = POLL_S
         self._started = False
+        self._serving = threading.Event()  # set by the serving thread as its first action
         self.thread = threading.Thread(target=self._serve, name="vlm-test-double", daemon=True)
 
     def _address(self) -> tuple[str, int]:
@@ -139,6 +140,7 @@ class Double:
         socket is registered with the selector inside `handle_request`, so a close from another thread could land
         before that registration and fail it. A thread released late (after the wait gave up) sees the stop request
         before its first pass, closes and ends without raising."""
+        self._serving.set()  # first action: `start` reads it to tell a serving thread from one that never ran
         try:
             while not self.stop_event.is_set():
                 self.server.handle_request()
@@ -146,15 +148,25 @@ class Double:
             self.server.server_close()
 
     def start(self) -> Double:
-        """Starts the serving thread. `_started` is recorded only once the launch succeeded; a rejected launch (for
-        example `RuntimeError: can't start new thread`) closes the socket here (nobody else would) and re-raises, so a
-        later stop of this double is a safe no-op. A second call fails without touching the running thread's socket."""
+        """Starts the serving thread. `_started` is recorded once the launch succeeded. A failed `Thread.start()` is
+        either a rejected launch (for example `RuntimeError: can't start new thread`: nobody else would close the
+        socket) or an interruption that landed AFTER the native launch (CPython waits on the thread's `_started` event
+        once it is launched): the thread may already be inside `handle_request`, and a close from here would fail its
+        selector registration with `ValueError: Invalid file descriptor: -1`. So the failure path first sets the stop
+        event, then closes the socket only when the thread has not begun serving: such a thread, whenever it runs,
+        sees the event before its loop (it sets `_serving` before it reads the event, this path sets the event before
+        it reads `_serving`) and closes the socket itself. A thread that lives is recorded as started, so a later stop
+        waits for it. A second call fails without touching the running thread's socket."""
         if self._started:
             raise RuntimeError(f"the double on {self.url} was already started")
         try:
             self.thread.start()
         except BaseException:
-            self.server.server_close()
+            self.stop_event.set()
+            if self._serving.is_set() or self.thread.is_alive():
+                self._started = True  # a live thread owns the close; a later stop signals, wakes and joins it
+            if not self._serving.is_set():
+                self.server.server_close()  # idempotent; the thread, if it ever runs, skips the loop and closes again
             raise
         self._started = True
         return self

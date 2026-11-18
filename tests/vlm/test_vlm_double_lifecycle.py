@@ -244,6 +244,89 @@ def test_vlm_double_a_rejected_thread_launch_closes_the_socket_and_a_later_stop_
     assert not d.thread.is_alive()
 
 
+def _interrupt_after_the_real_launch(
+    monkeypatch: pytest.MonkeyPatch, d: Double, before_raise: Callable[[], object] = lambda: None
+) -> list[BaseException]:
+    """Test-only injection of F9: `Thread.start()` of this double launches the real OS thread and then raises
+    `KeyboardInterrupt` (an interruption delivered while `start` waits for the thread). Returns the list that collects
+    what a serving thread raises."""
+    raised: list[BaseException] = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args.exc_value))
+    real_start = d.thread.start
+
+    def start_then_interrupt() -> None:
+        real_start()
+        before_raise()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(d.thread, "start", start_then_interrupt)
+    return raised
+
+
+def test_vlm_double_an_interruption_after_the_real_launch_leaves_the_close_to_the_serving_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F9: the serving thread is inside `handle_request` when the interruption surfaces from `start`. The failed start
+    must not close the socket under it (that raised `ValueError: Invalid file descriptor: -1` in the serving thread);
+    the thread ends quietly, closes the socket itself, and a later stop joins it."""
+    d = Double()
+    entered, release = threading.Event(), threading.Event()
+    real_handle = d.server.handle_request
+
+    def held_handle_request() -> None:
+        entered.set()
+        release.wait(30)  # test-only ceiling: the `finally` below always releases it
+        real_handle()
+
+    monkeypatch.setattr(d.server, "handle_request", held_handle_request)
+    raised = _interrupt_after_the_real_launch(monkeypatch, d, lambda: entered.wait(10))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            d.start()
+        assert entered.is_set(), "the serving loop never ran"
+        assert d.server.socket.fileno() != -1  # the failed start did not close it under the serving thread
+    finally:
+        release.set()
+        d.thread.join(timeout=10)
+    assert not d.thread.is_alive()
+    assert raised == [], raised
+    assert d.server.socket.fileno() == -1  # closed by the serving thread on its way out
+    d.stop(0.5)
+    d.stop(0.5)
+    with pytest.raises(RuntimeError, match="already started"):  # a live thread counts as started
+        d.start()
+
+
+def test_vlm_double_an_interruption_after_the_launch_but_before_the_first_serving_step_ends_quietly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F9, the other side: the thread is launched but held back before it serves. The failed start may close the
+    socket (nothing serves yet); the released thread sees the stop event before its loop, raises nothing and a later
+    stop is safe."""
+    gate = threading.Event()
+    real_run = threading.Thread.run
+
+    def gated_run(self: threading.Thread) -> None:
+        if self.name == "vlm-test-double":
+            gate.wait(30)  # test-only ceiling: the `finally` below always opens the gate
+        real_run(self)
+
+    monkeypatch.setattr(threading.Thread, "run", gated_run)
+    d = Double()
+    raised = _interrupt_after_the_real_launch(monkeypatch, d)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            d.start()
+        assert d.server.socket.fileno() == -1  # nothing was serving: closed by the failed start
+    finally:
+        gate.set()
+        d.thread.join(timeout=10)
+    assert not d.thread.is_alive()
+    assert raised == [], raised
+    d.stop(0.5)
+    d.stop(0.5)
+
+
 def test_vlm_double_a_second_start_fails_and_leaves_the_running_double_alone() -> None:
     d = Double().start()
     try:

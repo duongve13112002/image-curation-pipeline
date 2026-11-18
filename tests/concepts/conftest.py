@@ -8,7 +8,6 @@ and the workers are threads (`c_helpers.ThreadLauncher`) except in `test_s3_spaw
 from __future__ import annotations
 
 import sys
-import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -65,7 +64,10 @@ def temp_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def make_double() -> Iterator[Callable[..., Any]]:
     """Factory of started loopback doubles of an OpenAI-compatible backend (`tests/vlm/doubles.py`, a labelled TEST
-    DOUBLE); every one is stopped after the test and its thread must be gone."""
+    DOUBLE); every one is stopped after the test inside ONE budget and its thread must be gone. Only this test's own
+    doubles are checked, each leak names its double, and no thread of another test is ever looked at (same as
+    `tests/vlm/conftest.py`)."""
+    import doubles
     from doubles import Double
 
     made: list[Double] = []
@@ -76,6 +78,5 @@ def make_double() -> Iterator[Callable[..., Any]]:
         return d
 
     yield factory
-    for d in made:
-        d.stop()
-    assert not any(t.name == "vlm-test-double" and t.is_alive() for t in threading.enumerate())
+    leaked = doubles.stop_all(made, doubles.STOP_WAIT_S)
+    assert not leaked, leaked
