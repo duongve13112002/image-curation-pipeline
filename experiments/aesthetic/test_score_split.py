@@ -221,6 +221,43 @@ def test_interrupted_tune_score_resumes_and_a_state_without_the_split_is_refused
         world.score("tune")
 
 
+def test_a_state_of_the_other_split_copied_into_a_shard_directory_is_refused_af_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AF-1. A tune state plus its table copied into the test directory (or the reverse) is refused: the test identity
+    has no `split` key, so the key loop alone never saw it. A genuine test shard, with no key, stays valid."""
+    world = World(tmp_path, monkeypatch)
+    world.score("tune")
+    test_table = world.score("test")
+    test_state = (world.shards / "00000000.json").read_bytes()
+    test_table.unlink()
+    assert world.score("test") == test_table  # the genuine, key-less test shards are reused as before
+    assert (world.shards / "00000000.json").read_bytes() == test_state
+    shard = {
+        directory: {s: (directory / f"00000000{s}").read_bytes() for s in (".json", ".parquet")}
+        for directory in (world.shards, world.tune_shards)
+    }
+    for suffix, content in shard[world.tune_shards].items():  # a tune shard dropped over the test shard 0
+        (world.shards / f"00000000{suffix}").write_bytes(content)
+    test_table.unlink()
+    with pytest.raises(ValueError, match="state does not match"):
+        world.score("test")
+    assert not test_table.exists()
+    for suffix, content in shard[world.shards].items():  # the genuine test shard is back: valid again
+        (world.shards / f"00000000{suffix}").write_bytes(content)
+    assert world.score("test") == test_table
+    assert (world.shards / "00000000.json").read_bytes() == test_state
+    tune_table = tune_score_table(world.profile["paths"]["score_table"])
+    tune_table.unlink()
+    for suffix, content in shard[
+        world.shards
+    ].items():  # the reverse: a test shard dropped over the tune shard 0
+        (world.tune_shards / f"00000000{suffix}").write_bytes(content)
+    with pytest.raises(ValueError, match="state does not match"):
+        world.score("tune")
+    assert not tune_table.exists()
+
+
 def test_candidate_4_vlm_route_scores_the_tune_sample_with_a_double(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

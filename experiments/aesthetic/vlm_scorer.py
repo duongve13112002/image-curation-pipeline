@@ -89,13 +89,22 @@ class StageStopped(VlmStop):
 class RejectionRunStopped(StageStopped):
     """`rejection_stop_after` consecutive requests were rejected by the provider with the same error class: the backend
     refuses everything (a retired model, a changed schema), so asking on only pays for more rejections. `answered`
-    keeps every answer except the rejected run, which a rerun asks again once the cause is fixed."""
+    keeps every answer except the rejected run, which a rerun asks again once the cause is fixed. `run` holds the keys
+    of the first rejected run in request order: the message names its first `limit` keys (the calls just paid for) and
+    the remedy for the other cause, items the provider rejects for themselves (a run longer than the limit stops every
+    rerun, so the limit must exceed it)."""
 
-    def __init__(self, error_class: str, count: int, limit: int, answered: dict[str, LetterVector]) -> None:
+    def __init__(
+        self, error_class: str, limit: int, run: Sequence[str], answered: dict[str, LetterVector]
+    ) -> None:
         super().__init__(error_class, answered)
+        self.run = tuple(run)
         self.args = (
-            f"VLM stage stopped: {count} consecutive requests were rejected by the provider with {error_class} "
-            f"(vlm.rejection_stop_after={limit}); fix the model, endpoint or request schema, then rerun",
+            f"VLM stage stopped: {len(self.run)} consecutive requests were rejected by the provider with "
+            f"{error_class} (vlm.rejection_stop_after={limit}); the rejected items start with "
+            f"{', '.join(self.run[:limit])}. If the backend or request is at fault, fix the model, endpoint or "
+            f"request schema, then rerun. If only those items are bad, raise vlm.rejection_stop_after above "
+            f"{len(self.run)} to get past them (a rerun asks the whole run again and stops at the same limit)",
         )
 
 
@@ -123,21 +132,23 @@ def _is_stop(outcome: Any, copied: bool) -> bool:
     return not is_request_failure(outcome.error, bool(getattr(outcome, "sent", False)), copied)
 
 
-def _rejected_runs(kinds: Sequence[tuple[str, str | None]], limit: int) -> tuple[set[str], str | None, int]:
+def _rejected_runs(
+    kinds: Sequence[tuple[str, str | None]], limit: int
+) -> tuple[set[str], str | None, list[str]]:
     """The keys of every maximal run of at least `limit` consecutive provider rejections of one error class, the class
-    of the first such run and its length. `kinds` is (key, `_run_kind`) in request order."""
+    of the first such run and its keys. `kinds` is (key, `_run_kind`) in request order."""
     withheld: set[str] = set()
     first_class: str | None = None
-    first_length = 0
+    first_run: list[str] = []
     run: list[str] = []
     current: str | None = None
 
     def close() -> None:
-        nonlocal first_class, first_length
+        nonlocal first_class, first_run
         if current is not None and len(run) >= limit:
             withheld.update(run)
             if first_class is None:
-                first_class, first_length = current, len(run)
+                first_class, first_run = current, list(run)
 
     for key, kind in kinds:
         if kind == _NEUTRAL:
@@ -148,7 +159,7 @@ def _rejected_runs(kinds: Sequence[tuple[str, str | None]], limit: int) -> tuple
         close()
         current, run = kind, [key] if kind is not None else []
     close()
-    return withheld, first_class, first_length
+    return withheld, first_class, first_run
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,7 +170,7 @@ class _Asked:
     copied: frozenset[str]
     withheld: frozenset[str]  # keys of the rejection runs that reached the limit
     error_class: str | None
-    count: int
+    run: tuple[str, ...]  # the keys of the first rejection run, in request order
 
 
 def _ask(client: Client, requests: list[VlmRequest], limit: int) -> _Asked:
@@ -171,16 +182,16 @@ def _ask(client: Client, requests: list[VlmRequest], limit: int) -> _Asked:
     received = _outcomes(client, requests[:head])
     copied = copied_refusals(keys[:head], received)
     kinds = [(key, _run_kind(received[key], key in copied)) for key in keys[:head]]
-    withheld, error_class, count = _rejected_runs(kinds, limit)
+    withheld, error_class, run = _rejected_runs(kinds, limit)
     stopped = any(_is_stop(received[key], key in copied) for key in keys[:head])
     if head < len(keys) and not withheld and not stopped:
         rest = _outcomes(client, requests[head:])
         copied |= copied_refusals(keys[head:], rest)
         received.update(rest)
         kinds = [(key, _run_kind(received[key], key in copied)) for key in keys]
-        withheld, error_class, count = _rejected_runs(kinds, limit)
+        withheld, error_class, run = _rejected_runs(kinds, limit)
     ordered = {key: received[key] for key in keys if key in received}
-    return _Asked(ordered, frozenset(copied), frozenset(withheld), error_class, count)
+    return _Asked(ordered, frozenset(copied), frozenset(withheld), error_class, tuple(run))
 
 
 def _read_all(
@@ -222,7 +233,7 @@ def ask_vectors(
     if stop is not None:  # a stop of the backend outranks a rejection run
         raise StageStopped(stop.cause, kept)
     if asked.error_class is not None:
-        raise RejectionRunStopped(asked.error_class, asked.count, rejection_stop_after, kept)
+        raise RejectionRunStopped(asked.error_class, rejection_stop_after, asked.run, kept)
     return vectors
 
 
@@ -271,7 +282,7 @@ def score_vlm(
                 raise ValueError("VLM score must be finite")
             scores[key] = float(value)
         if asked.error_class is not None:
-            raise RejectionRunStopped(asked.error_class, asked.count, rejection_stop_after, {})
+            raise RejectionRunStopped(asked.error_class, rejection_stop_after, asked.run, {})
         return Scored(scores, [], ())
     if artifact is None:
         raise ValueError("fitted choice scores are required for a letter mode")

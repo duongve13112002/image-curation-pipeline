@@ -236,6 +236,9 @@ def _score_profile(
                 if (
                     not table_path.is_file()
                     or any(state.get(key) != value for key, value in identity.items())
+                    # `split` is absent from a test identity, so the loop above never looks at it: a tune state
+                    # copied into the test directory must not pass as a test shard (and the reverse).
+                    or state.get("split") != identity.get("split")
                     or state.get("output_sha256") != file_digest(table_path, chunk)
                 ):
                     raise ValueError("score shard state does not match current inputs")

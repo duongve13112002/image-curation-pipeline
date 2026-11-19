@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from experiments.aesthetic.__main__ import main
+from experiments.aesthetic.evaluate_cli import assert_scores_in_test_split
 from experiments.aesthetic.flag_fit_cli import assert_scores_cover_tune_split, tune_score_table
 from experiments.aesthetic.profile import load_profile
 from experiments.aesthetic.test_profile import _ready_profile
@@ -238,6 +239,66 @@ def test_evaluate_refuses_missing_or_mismatching_report(
     )
     with pytest.raises(ValueError, match="not valid JSON"):
         project.run("evaluate", monkeypatch, capsys)
+
+
+def test_evaluate_counts_an_unscored_test_row_out_of_the_fit_from_tune_figures_af_4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """AF-4. An unscored test row is counted by the evidence and left out of the held-out recall and flag rate (a
+    mutant that kept the `predicted is not None` filter out failed no test)."""
+    project = Project(tmp_path)
+    project.run("fit-flag", monkeypatch, capsys)
+    rows = [(n, h, None if n == "e1" else p) for n, h, p in _TEST]  # e1 is a low row with no score
+    project.write_scores(project.profile["paths"]["score_table"], rows)
+    report = json.loads(Path(project.run("evaluate", monkeypatch, capsys)["evidence"]).read_text("utf-8"))
+    test = report["flag_fit"]["test"]  # cut 4.0: only e0 (3.0) is low and scored; e2 (4.0) is flagged too
+    assert (test["scored"], test["low_count"], test["caught_low"], test["flagged"]) == (3, 1, 1, 2)
+    assert test["recall"] == 1.0 and test["flag_rate"] == pytest.approx(2 / 3) and test["precision"] == 0.5
+    assert report["reported_unscored_images"] == 1 and report["unscored_count"] == 1
+
+
+def test_evaluate_refuses_a_table_that_is_not_the_test_split_af_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """AF-2. A tune table copied over `paths.score_table` carries valid provenance but in-sample rows: `evaluate` must
+    refuse it instead of reporting tune figures as held-out test figures."""
+    project = Project(tmp_path)
+    project.run("fit-flag", monkeypatch, capsys)
+    score_path = project.profile["paths"]["score_table"]
+    for rows, message in (
+        (project.tune_rows, "not all in the test split"),  # the tune table copied over the test table
+        (project.tune_rows[:3] + _TEST, "not all in the test split"),  # one tune row among test rows
+        ([("r0", 3.0, 3.0)] + _TEST, "not all in the test split"),  # a train row
+        ([(n, h + 1 if n == "e0" else h, p) for n, h, p in _TEST], "differ from the dataset"),
+        (_TEST + [_TEST[0]], "unique and nonempty"),
+        ([], "unique and nonempty"),
+    ):
+        project.write_scores(score_path, rows)
+        with pytest.raises(ValueError, match=message):
+            project.run("evaluate", monkeypatch, capsys)
+    project.write_scores(score_path, _TEST[1:3])  # a sampled subset of the test split is a valid input
+    assert json.loads(Path(project.run("evaluate", monkeypatch, capsys)["evidence"]).read_text("utf-8"))
+    project.write_scores(score_path, _TEST)
+    project.write_dataset(extra=[("x0", 1.0, "train")])  # the dataset changed after the fit: the cut is stale
+    with pytest.raises(ValueError, match="different dataset table"):
+        project.run("evaluate", monkeypatch, capsys)
+
+
+def test_scored_test_split_check_is_one_isolated_function() -> None:
+    dataset = [
+        {"identity": "a", "score": 1.0, "split": "tune"},
+        {"identity": "b", "score": 2.0, "split": "test"},
+        {"identity": "c", "score": 3.0, "split": "test"},
+    ]
+    assert_scores_in_test_split([{"identity": "b", "human": 2.0}], dataset)
+    for rows in (
+        [],
+        [{"identity": "a", "human": 1.0}],
+        [{"identity": "b", "human": 9.0}],
+        [{"identity": "b", "human": 2.0}] * 2,
+    ):
+        with pytest.raises(ValueError):
+            assert_scores_in_test_split(rows, dataset)
 
 
 def test_coverage_check_is_one_isolated_function() -> None:

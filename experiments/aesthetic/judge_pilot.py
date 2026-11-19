@@ -117,6 +117,11 @@ def _load_units(
             or data["attempts"] < 1
             or not all(data[k] is None or isinstance(data[k], str) for k in ("raw_text", "checklist_json"))
             or not _valid_size(data["image_size"])
+            # The writer (`QJudgerClient.judge`) always records the size of the image it sent, and a checklist
+            # exists exactly when the answer parsed, which needs the assistant text.
+            or data["image_size"] is None
+            or (data["checklist_json"] is None) != data["parse_failed"]
+            or (data["raw_text"] is None and not data["parse_failed"])
         ):
             raise ValueError(f"pilot journal entry does not match this run: {entry.name}")
         done[(item, repeat)] = JudgeResult(
