@@ -364,11 +364,16 @@ def test_the_folds_scope_refuses_the_fits_that_have_no_fold_builder_and_router_o
     items = health_world("dev", 10, 4) + health_world("test", 10, 4)
     with_health = FitInputs(None, items, None, dict(INFO), cal=CalData(pairs=grouped_world(), info={}))
     s = cal_settings(vlm=False)
-    with pytest.raises(FitConfigError, match=r"fit\.confirm_scope: 'folds'.*health.*--router-only"):
+    with pytest.raises(FitConfigError, match=r"fit\.confirm_scope: 'folds'.*health.*--calibration-only"):
         run_experiments(NO_STORE, base_settings(), with_health, cal_settings=s, cv_settings=cv_settings())
     seen = capture(monkeypatch)
     run_experiments(
-        NO_STORE, base_settings(), with_health, cal_settings=s, cv_settings=cv_settings(), router_only=True
+        NO_STORE,
+        base_settings(),
+        with_health,
+        cal_settings=s,
+        cv_settings=cv_settings(),
+        calibration_only=True,
     )
     assert [x[0] for x in seen] == ["router"]  # no technical, health or dedup shard
     vlm_inputs = FitInputs(None, None, None, dict(INFO), cal=CalData(pairs=grouped_world(), vlm=[], roles={}))
@@ -379,7 +384,7 @@ def test_the_folds_scope_refuses_the_fits_that_have_no_fold_builder_and_router_o
             vlm_inputs,
             cal_settings=cal_settings(),
             cv_settings=cv_settings(),
-            router_only=True,
+            calibration_only=True,
         )
 
 
@@ -388,10 +393,23 @@ def test_run_fit_refuses_folds_without_the_router_and_router_only_without_its_ne
     args: dict[str, Any] = {"project_root": project, "run_id": "r", "overlay": project / "o.yaml"}
     with pytest.raises(FitConfigError, match=r"fit\.confirm_scope: 'folds'.*add --router"):
         run_fit(NO_STORE, None, folds, [], **args)
-    with pytest.raises(FitError, match="--router-only runs the router fit alone"):
-        run_fit(NO_STORE, None, base_settings(), [], router_only=True, **args)
-    with pytest.raises(FitError, match="--router-only runs the router fit alone"):
-        run_fit(NO_STORE, None, base_settings(), [], router=True, router_only=True, vlm_calls=True, **args)
+    with pytest.raises(FitError, match="--calibration-only runs the router and VLM fits alone"):
+        run_fit(NO_STORE, None, base_settings(), [], calibration_only=True, **args)
+    with pytest.raises(FitError, match="takes no --silver-run or --benchmark-source"):
+        run_fit(
+            NO_STORE, None, base_settings(), [], router=True, calibration_only=True, silver_run="s1", **args
+        )
+    with pytest.raises(FitError, match="takes no --silver-run or --benchmark-source"):
+        run_fit(
+            NO_STORE,
+            None,
+            base_settings(),
+            [],
+            vlm_calls=True,
+            calibration_only=True,
+            benchmark_sources=("b",),
+            **args,
+        )
 
 
 def test_the_store_is_untouched_by_the_refusals(project: Path) -> None:

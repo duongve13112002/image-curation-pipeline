@@ -167,15 +167,16 @@ def run_experiments(
     *,
     cal_settings: CalSettings | None = None,
     cv_settings: CvSettings | None = None,
-    router_only: bool = False,
+    calibration_only: bool = False,
     label_settings: LabelSources | None = None,
     held: Mapping[str, Any] | str | None = None,
 ) -> tuple[list[FitResult], list[str]]:
     """Run (or resume) the experiments; results come back in the order technical, health, dedup and, when the inputs
     carry silver data, blur, compression, watermark, the NSFW label map and the NudeNet cuts (T-022a piece 2), then the
     router and VLM calibration fits (T-022b). `cv_settings` (T-FITCV) is the router fit's confirmation scope and
-    replicated-row rule (`None`: the defaults); `router_only` runs the router shard alone, which `fit.confirm_scope: folds`
-    needs whenever the other fits would run, because only the router fit has a fold builder. `held` (T-HELDPAIRS) is the
+    replicated-row rule (`None`: the defaults); `calibration_only` runs the calibration shards (router, VLM) alone and
+    none of the technical, health and dedup shards, which `fit.confirm_scope: folds` needs whenever the other fits
+    would run, because only the router fit has a fold builder. `held` (T-HELDPAIRS) is the
     overlay view the reload checks (`overlay_view`; `None`: nothing held): the NudeNet and dedup fits read the partner of
     a cut they adopt alone from it."""
     info = inputs.info
@@ -189,10 +190,10 @@ def run_experiments(
             raise FitConfigError(
                 "fit.confirm_scope: 'folds' is supported by the router fit only, not the VLM fit"
             )
-        if not router_only and (inputs.folder_items is not None or inputs.dup is not None):
+        if not calibration_only and (inputs.folder_items is not None or inputs.dup is not None):
             raise FitConfigError(
                 "fit.confirm_scope: 'folds' is supported by the router fit only, but this run would also fit "
-                f"{'health' if inputs.folder_items is not None else 'dedup'}: add --router-only"
+                f"{'health' if inputs.folder_items is not None else 'dedup'}: add --calibration-only"
             )
     # T-HELDPAIRS: the NudeNet and dedup partners the overlay holds; a held value enters the stage hash of the job that reads
     # it, and only when held (`HeldCuts.view` is empty otherwise), so an unheld profile resumes as before
@@ -311,14 +312,14 @@ def run_experiments(
         ]
         held_views["soft.nsfw"] = held_nude.view("held_nudenet")
     fixed: dict[str, list[FitResult]] = {}
-    if router_only:
+    if calibration_only:
         pass  # the technical, health and dedup shards are not part of this run (no result, no overlay change)
     elif inputs.gold_images is None:
         fixed["technical"] = _missing(TECHNICAL_NAMES, "no gold_baseline scenario was given")
     else:
         images = inputs.gold_images
         jobs.append(("technical", [asdict(i) for i in images], lambda: fit_technical(images, settings, info)))
-    if router_only:
+    if calibration_only:
         pass
     elif inputs.folder_items is None:
         fixed["health"] = _missing(
@@ -329,7 +330,7 @@ def run_experiments(
         # the embedding model is part of what the health fit read (T-020b): another model's ranks never resume here
         health_data = {"items": [asdict(i) for i in items], "embedding_model": info.get("embedding_model")}
         jobs.append(("health", health_data, lambda: [fit_health(items, settings, info)]))
-    if router_only:
+    if calibration_only:
         pass
     elif inputs.dup is None:
         fixed["dedup"] = _missing(DEDUP_NAMES, "no near_duplicates scenario was given")
@@ -396,7 +397,7 @@ def run_fit(
     vlm_calls: bool = False,
     keyword_labels: str | None = None,
     concept_labels: str | None = None,
-    router_only: bool = False,
+    calibration_only: bool = False,
     benchmark_sources: Sequence[str] = (),
 ) -> RunReport:
     if concept_labels is not None and not router:
@@ -405,14 +406,21 @@ def run_fit(
         raise FitError(
             "--keyword-labels joins agent keyword labels into the router keyword head: it needs --router"
         )
-    if router_only and (not router or silver_run is not None or vlm_calls):
+    if calibration_only and not (router or vlm_calls):
         raise FitError(
-            "--router-only runs the router fit alone: it needs --router and no --silver-run or --vlm-calls"
+            "--calibration-only runs the router and VLM fits alone: it needs --router or --vlm-calls"
+        )
+    if calibration_only and (silver_run is not None or benchmark_sources):
+        raise FitError(
+            "--calibration-only runs no silver or label-source fit: it takes no --silver-run or --benchmark-source"
         )
     if settings.confirm_scope == "folds" and not router:
         raise FitConfigError("fit.confirm_scope: 'folds' is supported by the router fit only: add --router")
     cv = CvSettings.from_config(config) if router else CvSettings("test_split", None, None, "every", 0)
-    inputs = load_inputs(store, config, scenario_ids)
+    # a calibration-only run builds none of the technical, health and dedup inputs: `load_cal_inputs` reads and checks
+    # what the router and VLM fits use, and the gold fits it skips must not refuse its scenarios
+    # (passed only when restricted, like the other optional arguments below: a default run calls it as before)
+    inputs = load_inputs(store, config, scenario_ids, **({"families": ()} if calibration_only else {}))
     if (
         cv.by_folds
     ):  # what the evidence report says about the scope (absent at the default, so its text is unchanged)
@@ -449,8 +457,15 @@ def run_fit(
                 inputs.info.setdefault(key, value)
             else:
                 inputs.info[key] = value
+    if (
+        calibration_only
+    ):  # what the report says about the restriction (absent otherwise, so its text is unchanged)
+        inputs.info["calibration_only"] = {
+            "fits": [name for name, on in (("router", router), ("vlm", vlm_calls)) if on],
+            "not_run": ["technical", "health", "dedup", "soft"],
+        }
     soft_settings: SoftSettings | None = None
-    label_settings = settings.label_sources
+    label_settings = None if calibration_only else settings.label_sources  # no label-source fit in this run
     if label_settings is None and benchmark_sources:
         raise FitError("--benchmark-source needs the profile block fit.label_sources")
     if label_settings is not None:
@@ -493,8 +508,8 @@ def run_fit(
     extra: dict[str, Any] = {}
     if cv.by_folds or cv.replicated_rows != "every":
         extra["cv_settings"] = cv
-    if router_only:
-        extra["router_only"] = True
+    if calibration_only:
+        extra["calibration_only"] = True
     if label_settings is not None:  # T-SYNTH: passed only when the profile has the block
         extra["label_settings"] = label_settings
     if holds_any(

@@ -31,7 +31,7 @@ def refuse_folds(fit: Mapping[str, Any], what: str) -> None:
         raise _bad(
             "fit.confirm_scope",
             f"{fit.get('confirm_scope')!r} is supported by the router fit only; the {what} fit confirms on the test "
-            f"split, so set fit.confirm_scope to {SCOPE_TEST!r} or run `--router --router-only`",
+            f"split, so set fit.confirm_scope to {SCOPE_TEST!r} or run `--router --calibration-only`",
         )
 
 

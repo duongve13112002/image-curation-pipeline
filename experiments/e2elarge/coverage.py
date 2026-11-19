@@ -37,9 +37,14 @@ class Fit:
 
 # protocol-bound: the fits the run procedure runs, with the readers' scenario kinds (fit/cal_inputs.py, fit/inputs.py)
 FITS: tuple[Fit, ...] = (
-    Fit("router cuts (--router --router-only)", "3.4", CAL_KINDS, "truth"),
-    Fit("Haiku calibration, own and candidate requests (--vlm-calls)", "3.7", CAL_KINDS, "truth"),
-    Fit("Haiku calibration, keyword requests (--vlm-calls)", "3.7", CAL_KINDS, "keyword"),
+    Fit("router cuts (--router --calibration-only)", "3.4", CAL_KINDS, "truth"),
+    Fit(
+        "Haiku calibration, own and candidate requests (--vlm-calls --calibration-only)",
+        "3.7",
+        CAL_KINDS,
+        "truth",
+    ),
+    Fit("Haiku calibration, keyword requests (--vlm-calls --calibration-only)", "3.7", CAL_KINDS, "keyword"),
     Fit("decision cuts decision.vlm_* (adopted by 3.7 from the Haiku fits)", "3.7", CAL_KINDS, "truth"),
     Fit("technical fit (min side, aspect, size)", "not run", TECHNICAL_KINDS, "gold_images"),
     Fit("folder health fit", "not run", HEALTH_KINDS, "none"),

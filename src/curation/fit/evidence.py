@@ -234,6 +234,15 @@ def render_markdown(
             "The shipped head and cuts are refit on all pooled rows, so **no untouched split remains**: the confirmation "
             "covers the procedure that made the values, not a split the values never saw"
         )
+    restricted = info.get("calibration_only")
+    if isinstance(
+        restricted, Mapping
+    ):  # a restricted run says which fits it did not run (their values are untouched)
+        out.append(
+            f"- Calibration-only run: only the {', '.join(f'`{f}`' for f in restricted.get('fits', []))} calibration "
+            f"fit(s) ran; the {', '.join(f'`{f}`' for f in restricted.get('not_run', []))} fits did not run and their "
+            "inputs were not built or checked, so this record says nothing about them and the overlay keeps their values"
+        )
     emb = info.get("embedding_model")
     if isinstance(emb, Mapping):  # T-020b: the model the S3 scores (and the values fitted on them) belong to
         out.append(
