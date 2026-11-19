@@ -145,3 +145,51 @@ Noticed, not done: `score_cli` loads all 66,327 embedding rows with `to_pylist` 
 - The sample mode for candidate 4 replaces only `assert_scores_cover_tune_split`; the rule and report schema stay (the report already carries `scored`).
 
 Noticed, not done: `experiments/aesthetic` has no registered Hypothesis `ci` profile (tests set `derandomize=True` each); `score_cli` still loads all embedding rows with `to_pylist` (part 2 or later); `profile.py` and `flag_fit.py` each hold a small share validator (kept apart to avoid a circular import).
+
+## Build part 2 (`score --split {test,tune}`)
+
+### Research evidence
+| Claim | Class | Source |
+|---|---|---|
+| Rows are selected in one place; candidate 4 samples through `split_sample(profile, rows, split)`, which already accepts `tune` (`tune_items`) | source-verified | `score_cli.py` selection; `vlm_pipeline.py:191-198` |
+| Shard identity is a dict compared to `pending` and `state`; a key added only for tune leaves test shards and provenance untouched (run provenance has no split key, none added) | source-verified | `score_cli.py` identity block |
+| `tune_score_table` is `<stem>.tune<suffix>` (`flag_fit_cli.py:47-48`); `fit-flag` reads exactly it (`flag_fit_cli.py:88`) | source-verified | current bytes |
+| `shard_lock(dir)` locks `<name>.lock` beside the directory (`locking.py:145-148`), so the tune directory needs its own lock | source-verified | `locking.py` |
+| `splits.py` only builds and validates splits; unchanged | source-verified | `splits.py:1-35` |
+| The Gemini P3 filter is at `evaluate_cli.py:49` on current bytes (line 144 does not exist; the file has 64 lines) | source-verified | `evaluate_cli.py` |
+
+### Steps
+- Step 1: `score_cli.py`: `SPLITS`, `_shard_root`, `split` argument on `score_profile`, `_score_profile`, `score_with_profile` (default `test`; other values refused before locking). Selection, `split_sample`, error text, shard root, output table (`tune_score_table`) and lock follow the split; `"split": "tune"` joins the identity only when not test; VLM diagnostics and partial files are `<split>-<shard>.parquet` (test keeps `test-`); tune paths colliding with another stage path are refused. `__main__.py`: `--split {test,tune}`, default `test`; argparse refuses `train`.
+- Step 2: `evaluate_cli.py`: one pass builds `(human, predicted)` pairs, so the redundant `is not None` filter is gone (Gemini P3).
+- Step 3: `test_score_split.py` (11 tests), whole-directory run, ruff, mypy, 10 mutants.
+
+### Tests (exact)
+- New `test_score_split.py` (11 collected): default split keeps shard identity unchanged; tune writes the `.tune` table and shard dir and `fit_flag_profile` reads it (real candidate 2 synthetic head); `train`, `TEST`, empty and `all` refused (4 cases); CLI passes the split and refuses `train`; linked tune shard dir, linked tune table (labelled `is_symlink` double, since Windows cannot create links unprivileged) and path collision refused; interrupted tune score resumes and a state without `split` is refused; candidate 4 VLM route with `--split tune` on a test double (and test split after it); diagnostics and lock names follow the split (labelled doubles).
+- Whole `experiments/aesthetic` once on final bytes through `test_slot.py`, `-n 2` (free RAM 17.2 GB, free virtual memory 28.2 GB before): **653 passed, 5 skipped, 1 warning in 95.62 s**. It covers `test_score_cli` (untouched, passes: `--split test` behaviour unchanged), `test_splits`, `test_flag_fit_cli`, `test_evaluate_cli`, `test_vlm_score_stage`, `test_config_audit`, `test_config_effect`.
+- `ruff check`: `All checks passed!`; `ruff format --check`: `4 files already formatted`; `mypy` on the 4 changed files: 2 errors, `score_cli.py:387` and `:451` (`stream` typed as text and binary), in lines I did not change; no new error.
+- Mutants (10, scratch copy of `experiments/`, deleted afterwards): selection ignores split, `split_sample` fixed to test, identity key dropped, shard root ignores split, output table ignores split, `train` accepted, collision check off, partial name fixed to `test-`, empty split accepted, lock on the test directory: **10/10 killed**. Two survived the first run (partial names, lock); I added `test_vlm_diagnostics_and_locks_follow_the_split` and re-ran all 10.
+- `not_run`: configs sweep, `tests/profile/test_config_key_effect.py`, digest-pin suites (no pipeline key or pinned digest changed: confirmed; no profile key added), any real-table run, GPU, network, paid call.
+
+### Configuration audit delta
+| Value | Validation | Example | Override test | Refusal test | Literal class |
+|---|---|---|---|---|---|
+| `score --split` (CLI) | `choices=("test","tune")` and `SPLITS` check in `score_profile` | default `test` (omitted) | CLI test (`tune`), tune scoring tests | `train`, `TEST`, empty, `all`; CLI `train` | configurable CLI value; `SPLITS` protocol-bound (train is never scored: leak rule) |
+| tune shard dir `<score_shards>.tune`, table `tune_score_table(score_table)` | derived from validated `paths`; same parent and link checks; collision with another stage path refused | none new (derived) | tune tests | linked dir, linked table, collision | protocol-bound (`.tune` shared with `fit-flag`) |
+| `"split"` identity key | only when not test | n/a | resume test | state without `split` refused | protocol-bound |
+| `flag_fit.target_recall` 0.90, `max_flag_rate` 0.60 | unchanged (part 1) | decision 344: example values only | part 1 tests | part 1 tests | configurable |
+No new profile key, hidden default or unclassified literal; `vlm.sample.tune_items` stays the tune sample size.
+
+### Pre-mortem (own code)
+- Test and tune runs share `vlm.work_dir` and its lock, so they run one after the other; partial and diagnostic files cannot collide (`test-` vs `tune-`).
+- A candidate 4 tune table from a sample covers fewer rows than the tune split, so `fit-flag` refuses it (`assert_scores_cover_tune_split`, the one place a sample mode changes); until then set `vlm.sample.tune_items` to the tune row count.
+- Candidates 1-3 need embedding rows for the tune identities: the existing coverage check refuses missing ones.
+- An existing `.tune` table that differs makes the run refuse (`existing score output differs`), as for test.
+- Run provenance has no split marker (unchanged); a test table copied to the `.tune` path is still refused by `fit-flag`'s identity check.
+
+### Handoff report
+**Current status:** part 2 built and green; no real-table run, no GPU, no network; nothing committed.
+**What was already done:** `score --split {test,tune}` (default `test`, shard state and table unchanged for test), `.tune` table and shard dir with their own lock and checks, `split` in the identity for tune only, VLM route for both splits, Gemini P3 folded, 11 new tests, 10/10 mutants.
+**What the next agent must do:** the candidate 1-3 run plan of Step 0 section 3 as its own job: profiles with `fit_from_tune`, `device: cpu`, `score --split tune`, `fit-flag`, test `score`, `evaluate`. Candidate 1 needs its head refit first.
+**What must not be repeated:** no new embedding run (decision 340); no typed cut; do not store the fitted cut in the profile; do not rewrite part 1.
+
+Noticed, not done: the two pre-existing `mypy` errors in `score_cli.py` (`stream` typed twice); `score_cli` still reads all embedding rows with `to_pylist`.

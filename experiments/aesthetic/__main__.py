@@ -25,6 +25,7 @@ def main() -> None:
     parser.add_argument("--dataset-profile", type=Path)
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--sha256")
+    parser.add_argument("--split", choices=("test", "tune"), default="test", help="rows `score` scores")
     parser.add_argument(
         "command",
         choices=(
@@ -75,7 +76,10 @@ def main() -> None:
         from .score_cli import score_with_profile  # lazy: imports torch, absent from the CPU CI profile
 
         result = score_with_profile(
-            load_profile(args.profile, args.project_root), args.profile, args.project_root
+            load_profile(args.profile, args.project_root),
+            args.profile,
+            args.project_root,
+            split=args.split,
         )
         print(json.dumps({"scores": str(result)}))
         return

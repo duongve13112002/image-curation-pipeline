@@ -41,12 +41,9 @@ def evaluate_profile(profile: dict[str, Any], project_root: Path, profile_path: 
     if not unchanged(source, profile_path, loaded, chunk_bytes):
         raise ValueError("evaluation input changed while reading")
     if fit_report is not None:
-        scored = [row for row in rows if row.predicted is not None]
+        scored = [(row.human, row.predicted) for row in rows if row.predicted is not None]
         report["flag_fit"] = flag_fit_section(
-            fit_report[0],
-            fit_report[1],
-            [row.human for row in scored],
-            [row.predicted for row in scored if row.predicted is not None],
+            fit_report[0], fit_report[1], [human for human, _ in scored], [value for _, value in scored]
         )
     report["score_table_sha256"] = loaded.source_sha256
     report["score_input_sha256"] = run["input_sha256"]

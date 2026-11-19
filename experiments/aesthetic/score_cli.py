@@ -19,6 +19,7 @@ import torch
 from PIL import Image
 
 from .embed_cli import embed_profile
+from .flag_fit_cli import tune_score_table
 from .local_models import load_laion_head, load_v25_head, verify_local_files
 from .locking import file_digest, shard_lock
 from .qjudger_client import QJudgerClient
@@ -38,6 +39,14 @@ from .vlm_pipeline import (
 )
 from .vlm_scorer import MODE_GENERATE, Scored, score_vectors, score_vlm
 
+SPLITS = ("test", "tune")  # protocol-bound: `train` is never scored (the leak rule of decision 342)
+
+
+def _shard_root(profile: dict[str, Any], split: str) -> Path:
+    """Test shards keep their configured directory; tune shards use a `.tune` sibling of it."""
+    root: Path = profile["paths"]["score_shards"]
+    return root if split == "test" else root.with_name(f"{root.name}.tune")
+
 
 def score_profile(
     profile: dict[str, Any],
@@ -46,15 +55,20 @@ def score_profile(
     *,
     vlm: PipelineVlm | None = None,
     judge_client: Any = None,
+    split: str = "test",
 ) -> Path:
+    if split not in SPLITS:
+        raise ValueError(f"score split must be one of {list(SPLITS)}")
     with ExitStack() as stack:
-        stack.enter_context(shard_lock(profile["paths"]["score_shards"]))
+        stack.enter_context(shard_lock(_shard_root(profile, split)))
         if (
             profile["scoring"]["candidate"] == 4
         ):  # the test-vector diagnostics and partial answers live in work_dir
             profile["vlm"]["work_dir"].mkdir(exist_ok=True)
             stack.enter_context(shard_lock(profile["vlm"]["work_dir"]))
-        return _score_profile(profile, profile_path, project_root, vlm=vlm, judge_client=judge_client)
+        return _score_profile(
+            profile, profile_path, project_root, vlm=vlm, judge_client=judge_client, split=split
+        )
 
 
 def _score_profile(
@@ -64,8 +78,9 @@ def _score_profile(
     *,
     vlm: PipelineVlm | None = None,
     judge_client: Any = None,
+    split: str = "test",
 ) -> Path:
-    """Score test rows and commit each shard with its input and artifact identities."""
+    """Score the rows of one split (test or tune) and commit each shard with its input and artifact identities."""
     paths, runtime, selection = profile["paths"], profile["runtime"], profile["scoring"]
     candidate, chunk = selection["candidate"], profile["download"]["chunk_bytes"]
     source, embedding = paths["dataset_table"], paths["embedding_table"]
@@ -84,11 +99,11 @@ def _score_profile(
         raise ValueError("dataset identities must be unique and nonempty")
     if any(row["split"] not in {"train", "tune", "test"} for row in rows):
         raise ValueError("dataset split is invalid")
-    selected = [row for row in rows if row["split"] == "test"]
+    selected = [row for row in rows if row["split"] == split]
     if candidate == 4 and selected:
-        selected = split_sample(profile, rows, "test")  # the seeded nested sample (vlm.sample)
+        selected = split_sample(profile, rows, split)  # the seeded nested sample (vlm.sample)
     if not selected or any(not isinstance(row["group"], str) or not row["group"] for row in selected):
-        raise ValueError("test rows and their group labels are required")
+        raise ValueError(f"{split} rows and their group labels are required")
     profile_hash, dataset_hash = file_digest(profile_path, chunk), file_digest(source, chunk)
     artifacts = {f"{item['category']}:{item['id']}": item["sha256"] for item in profile["artifacts"]}
     details: dict[str, str] = {"dataset": dataset_hash}
@@ -178,7 +193,16 @@ def _score_profile(
             details["pipeline_settings"] = vlm.key.pipeline_profile_sha256
             details["choice_scores"] = file_digest(section["choice_scores_artifact"], chunk)
     owned_judge = candidate == 5 and judge_client is None
-    shard_root = paths["score_shards"]
+    shard_root = _shard_root(profile, split)
+    target = Path(paths["score_table"]) if split == "test" else tune_score_table(Path(paths["score_table"]))
+    if split != "test":
+        others = {
+            paths[key]
+            for key in ("dataset_table", "embedding_table", "head_artifact", "score_table")
+            if key in paths
+        } | {paths["score_shards"]}
+        if shard_root in others or target in others:
+            raise ValueError("tune score paths collide with another stage path")
     if shard_root.is_symlink() or not shard_root.parent.is_dir():
         raise ValueError("score shard directory has an invalid parent")
     shard_root.mkdir(exist_ok=True)
@@ -199,6 +223,8 @@ def _score_profile(
                 "input": details,
                 "images": images_hash,
             }
+            if split != "test":
+                identity["split"] = split  # absent for test, so existing shards and provenance stay valid
             state_path, table_path = shard_root / f"{shard:08d}.json", shard_root / f"{shard:08d}.parquet"
             pending = shard_root / f"{shard:08d}.pending.json"
             if state_path.is_symlink() or table_path.is_symlink() or pending.is_symlink():
@@ -219,8 +245,8 @@ def _score_profile(
                 if table_path.exists() and not pending.exists():
                     raise ValueError("uncommitted score shard exists")
                 if not pending.exists():
-                    with pending.open("x", encoding="utf-8") as stream:
-                        json.dump(identity, stream, sort_keys=True)
+                    with pending.open("x", encoding="utf-8") as pending_stream:
+                        json.dump(identity, pending_stream, sort_keys=True)
                 elif table_path.exists():
                     table_path.unlink()
                 for leftover in (table_path.with_suffix(".parquet.tmp"), state_path.with_suffix(".json.tmp")):
@@ -293,7 +319,7 @@ def _score_profile(
                             vlm,
                             group,
                             payloads,
-                            table_path=section["work_dir"] / f"test-{shard:08d}.parquet",
+                            table_path=section["work_dir"] / f"{split}-{shard:08d}.parquet",
                             identity=identity,
                             chunk=chunk,
                             prompt=section["prompt"],
@@ -309,10 +335,10 @@ def _score_profile(
                     ):  # diagnostics of this shard (outside mass, status, tokens), not scored data
                         section["work_dir"].mkdir(exist_ok=True)
                         write_atomic(
-                            section["work_dir"] / f"test-{shard:08d}.parquet",
+                            section["work_dir"] / f"{split}-{shard:08d}.parquet",
                             vectors_table(
                                 [
-                                    (v, "test", float(row["score"]))
+                                    (v, split, float(row["score"]))
                                     for v, row in zip(answered.vectors, group, strict=True)
                                 ]
                             ),
@@ -373,12 +399,12 @@ def _score_profile(
                     "warnings": warnings,
                 }
                 temporary_state = state_path.with_suffix(".json.tmp")
-                with temporary_state.open("x", encoding="utf-8") as stream:
-                    json.dump(state, stream, sort_keys=True)
+                with temporary_state.open("x", encoding="utf-8") as state_stream:
+                    json.dump(state, state_stream, sort_keys=True)
                 os.replace(temporary_state, state_path)
                 pending.unlink()
                 if candidate == 4:
-                    drop_partial(section["work_dir"] / f"test-{shard:08d}.parquet")
+                    drop_partial(section["work_dir"] / f"{split}-{shard:08d}.parquet")
             tables.append(pq.read_table(table_path))
         if file_digest(source, chunk) != dataset_hash or file_digest(profile_path, chunk) != profile_hash:
             raise ValueError("score input changed during run")
@@ -416,7 +442,6 @@ def _score_profile(
         result = pa.concat_tables(tables).replace_schema_metadata(
             {b"aesthetic_run": json.dumps(run, sort_keys=True).encode()}
         )
-        target = Path(paths["score_table"])
         if target.is_symlink():
             raise ValueError("score output is linked")
         if target.exists():
@@ -431,9 +456,11 @@ def _score_profile(
             judge_client.close()
 
 
-def score_with_profile(profile: dict[str, Any], profile_path: Path, project_root: Path) -> Path:
+def score_with_profile(
+    profile: dict[str, Any], profile_path: Path, project_root: Path, *, split: str = "test"
+) -> Path:
     """Construct and close the configured pipeline VLM only for candidate 4."""
     if profile["scoring"]["candidate"] != 4:
-        return score_profile(profile, profile_path, project_root)
+        return score_profile(profile, profile_path, project_root, split=split)
     with pipeline_vlm(profile, project_root) as vlm:
-        return score_profile(profile, profile_path, project_root, vlm=vlm)
+        return score_profile(profile, profile_path, project_root, vlm=vlm, split=split)
