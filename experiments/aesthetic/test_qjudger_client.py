@@ -1,5 +1,7 @@
 """Labelled loopback HTTP double; never contacts a live model."""
 
+import base64
+import io
 import json
 import threading
 import time
@@ -89,6 +91,70 @@ def test_http_double_body_retry_budget_and_parse_failure(tmp_path: Path) -> None
                 replacement.score({"d": (image, "theme")})
         finally:
             replacement.close()
+    finally:
+        client.close()
+        stop_server(server, thread, 30)
+
+
+def test_raw_text_and_sent_size_are_kept_and_keep_ratio_sends_1024x512(tmp_path: Path) -> None:
+    """Loopback double: raw assistant text is returned verbatim; the decoded request image is the sent size."""
+    sent: list[bytes] = []
+    answers = iter(
+        [
+            '  note {"Composition": {"score": 2}} tail é\n',  # not pure JSON: the raw text stays verbatim
+            "no checklist here",
+            None,  # a body without string content
+        ]
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            url = body["messages"][1]["content"][1]["image_url"]["url"]
+            sent.append(base64.b64decode(url.split(",", 1)[1]))
+            encoded = json.dumps({"choices": [{"message": {"content": next(answers)}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    profile = json.loads(Path(__file__).with_name("profile.example.json").read_text(encoding="utf-8"))[
+        "qjudger"
+    ]
+    profile.update(
+        endpoint=f"http://127.0.0.1:{server.server_port}/v1",
+        model="double",
+        concurrency=1,
+        call_budget=5,
+        prompt_data=Path(__file__).with_name("qjudger_prompts.json"),
+        ledger=tmp_path / "calls.json",
+        image_mode="keep_ratio_max_side",
+        image_max_side=1024,
+        image_format="png",
+    )
+    client = QJudgerClient(profile, tmp_path, secret=Secret("owned-test-key"), sleep=lambda _: None)
+    try:
+        image = Image.new("RGB", (2000, 1000))
+        first = client.score({"a": (image, "theme")})["a"]
+        assert first.raw_text == '  note {"Composition": {"score": 2}} tail é\n'
+        assert first.checklist_json == '{"Composition": {"score": 2}}'
+        assert (first.score, first.parse_failed, first.image_size) == (100, False, (1024, 512))
+        with Image.open(io.BytesIO(sent[0])) as decoded:
+            assert decoded.size == (1024, 512)
+        second = client.score({"b": (image, "theme")})["b"]
+        assert (second.raw_text, second.checklist_json, second.parse_failed) == (
+            "no checklist here",
+            None,
+            True,
+        )
+        third = client.score({"c": (image, "theme")})["c"]
+        assert (third.raw_text, third.parse_failed, third.image_size) == (None, True, (1024, 512))
     finally:
         client.close()
         stop_server(server, thread, 30)
