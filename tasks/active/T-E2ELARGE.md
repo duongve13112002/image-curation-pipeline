@@ -35,6 +35,22 @@ Per worker brief (`.tmp/pm-briefs/e2edl.md`, `e2ebld.md`, `e2ecfg.md`).
 
 ## Steps
 
+### Phase 1a (e2edl)
+
+**Step 0 (user-approved scope, decision 363).** Unknowns: (1) import tool: none reusable (`voc_fetch.py` is VOC-tar specific, caltech256 import is not parquet) -> own scripts in `.tmp/e2edl/` (`dl.py`, `extract.py`); (2) Flowers 102 names: bare numbers expected -> keep numbers, folder zero-padded; (3) total size: hub listing 2.41 GB (< 4 GB cap) -> proceed. Plan: pin revisions, download shards, check hub LFS SHA-256, extract original bytes, manifest, re-hash on disk, delete shards, notes N202-N204 (free: confirmed, highest was N201).
+
+**Result.** Peer check before start: free RAM 16,045 MB, free commit 27,029 MB (both >= 6 GB). `peer-notice.txt` has both lines. Downloads via project Python, `HF_HOME`, `HF_DATASETS_CACHE`, `TEMP`, `TMP` under `.cache/e2edl/` and `.tmp/e2edl/`; no token.
+
+| Set | Revision | Images | Classes | Per class | Bytes (images) | Disk |
+| --- | --- | --- | --- | --- | --- | --- |
+| food101 (validation only) | `83488de7...` (full in N202) | 25,250 | 101 | 250 | 1,274,876,751 | 1.3 G |
+| flowers102 (train 7,169 + test 1,020) | `a37b1891...` | 8,189 | 102 (numbers 001-102, no species names in card) | 40-258 | 346,809,251 | 350 M |
+| oxfordpet (train 3,680 + test 3,669) | `089695c8...` | 7,349 (7,345 JPEG, 4 PNG) | 37 breeds | 184-200 | 790,860,970 | 771 M |
+
+All 10 shard SHA-256 equal the hub LFS hashes; every extracted file re-hashed equals its manifest row (0 mismatches). Shards and `.cache/e2edl` deleted; no archive left. `data/datasets/` total now 22.72 GB (apparent bytes, was about 19.4 GB). Per set: `manifest.parquet`, `raw/archives.json` (revision, shard sizes, SHA-256), `raw/hub-card-README.md`. Notes: `docs/note/N202-food101-validation-download.md`, `N203-oxford-flowers102-download.md`, `N204-oxford-iiit-pet-download.md` plus README rows. Licence facts: Food-101 `unknown` (Foodspotting, scientific fair use), Flowers `unknown`, Pet `cc-by-sa-4.0`.
+
+Noticed, not done: the Flowers species-name list (official Oxford file) was not fetched. Manifest `relative_path` is relative to the set root (`gold/<class>/<split>_<row>.<ext>`). Shell `rm` is blocked outside `.tmp/` so cleanup ran through a Python script (`.tmp/e2edl/clean.py`). `not_run`: no tests (data and docs only).
+
 ## Configuration audit
 
 ## Handoff

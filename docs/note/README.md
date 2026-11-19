@@ -8,6 +8,9 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N204 | [Oxford-IIIT Pet (`timm/oxford-iiit-pet`): revision, shard hashes, counts, breed names, licence](N204-oxford-iiit-pet-download.md) | documented (card), experiment (hashes, counts) | large E2E test sources (T-E2ELARGE, decisions 362, 363) |
+| N203 | [Oxford Flowers 102 (`nkirschi/oxford-flowers`): revision, shard hashes, counts, numeric labels, licence](N203-oxford-flowers102-download.md) | documented (card), experiment (hashes, counts) | large E2E test sources (T-E2ELARGE, decisions 362, 363) |
+| N202 | [Food-101 validation split (`ethz/food101`): revision, shard hashes, counts, labels, licence](N202-food101-validation-download.md) | documented (card), experiment (hashes, counts) | large E2E test sources (T-E2ELARGE, decisions 362, 363) |
 | N201 | [PASCAL VOC2012 trainval archive: URL, redirect, size, SHA-256, extraction](N201-voc2012-trainval-download.md) | experiment | T-CANDEXT VOC run (decisions 162, 222, 261, 351) |
 | N200 | [Anthropic Messages request for the aesthetic judge (system, text, image, text)](N200-anthropic-judge-request.md) | source-verified (installed adapter), documented (N127, N172, N198), assumption (image downscale) | T-QJCLOUD (cloud judge route) |
 | N199 | [AADB test set: third-party mirror, official label file, layout](N199-aadb-mirror-and-official-labels.md) | source-verified (Hub API, `AADBinfo.mat` layout), documented (terms), assumption (paper score definition) | T-AESAADB (mirror label: not checked against the official file) |
