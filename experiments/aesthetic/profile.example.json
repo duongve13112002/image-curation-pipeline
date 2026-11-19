@@ -39,7 +39,10 @@
     "image_mode": "upstream_square_1024", "image_max_side": 1024, "image_format": "png", "jpeg_quality": 90, "prompt_data": "experiments/aesthetic/qjudger_prompts.json", "prompt_sha256": "a944a578bf8d15e013baf8ed6be6c76dd2341d0cdd33690fd7b5475e05a5ad7b",
     "score_fail": 0, "score_pass": 60, "score_excel": 100
   },
-  "metrics": {"human_low_cut": "fit_from_gt", "flag_cut": "fit_from_gt"},
+  "metrics": {
+    "human_low_cut": "fit_from_gt", "flag_cut": "fit_from_tune",
+    "flag_fit": {"target_recall": 0.9, "fit_split": "tune", "report": "evidence/aesthetic/flag-fit.json", "max_flag_rate": 0.6, "sensitivity_targets": [0.8, 0.95]}
+  },
   "models": {"siglip2": ["siglip2-model"], "laion": ["laion-head"], "v25": ["v25-head"]},
   "artifacts": [
     {

@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .dataset_profile import _unique_object
+from .flag_fit import FIT_FROM_TUNE
 from .manifest import Artifact
 from .qjudger import QJudgerSettings
 from .storage import WRITE_TYPES
@@ -48,6 +49,46 @@ def _path(root: Path, value: Any, where: str) -> Path:
     if path == root or not path.is_relative_to(root):
         raise ValueError(f"{where} escapes the project")
     return path
+
+
+def _share(value: Any, where: str) -> None:
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 1:
+        raise ValueError(f"{where} must be a finite number in (0, 1]")
+
+
+def _metrics(metrics: Any, root: Path, evidence_report: Path) -> None:
+    """Validate `metrics`: two explicit cuts, or `flag_cut` = `fit_from_tune` with a `flag_fit` block."""
+    cuts = {"human_low_cut", "flag_cut"}
+    fitted = isinstance(metrics, dict) and "flag_fit" in metrics
+    metrics = _object(metrics, cuts | {"flag_fit"} if fitted else cuts, "metrics")
+    for key in cuts - ({"flag_cut"} if fitted else set()):
+        if type(metrics[key]) not in (int, float) or not math.isfinite(metrics[key]):
+            raise ValueError(f"metrics.{key} must be fitted and finite")
+    if not fitted:
+        return
+    if metrics["flag_cut"] != FIT_FROM_TUNE:
+        raise ValueError(f"metrics.flag_cut must be {FIT_FROM_TUNE!r} when metrics.flag_fit is present")
+    block = _object(
+        metrics["flag_fit"],
+        {"target_recall", "fit_split", "report", "max_flag_rate", "sensitivity_targets"},
+        "metrics.flag_fit",
+    )
+    _share(block["target_recall"], "metrics.flag_fit.target_recall")
+    _share(block["max_flag_rate"], "metrics.flag_fit.max_flag_rate")
+    if block["fit_split"] not in {"tune"}:  # the test split must never fit a cut it is later scored with
+        raise ValueError("metrics.flag_fit.fit_split must be tune")
+    extra = block["sensitivity_targets"]
+    if not isinstance(extra, list) or len({repr(v) for v in extra}) != len(extra):
+        raise ValueError("metrics.flag_fit.sensitivity_targets must be a list without duplicates")
+    for value in extra:
+        _share(value, "metrics.flag_fit.sensitivity_targets entry")
+    report = _path(root, block["report"], "metrics.flag_fit.report")
+    if report.parent != root / "evidence" / "aesthetic" or report == evidence_report:
+        raise ValueError(
+            "metrics.flag_fit.report must be directly under evidence/aesthetic and differ from "
+            "paths.evidence_report"
+        )
+    block["report"] = report
 
 
 VLM_PROVIDERS = frozenset(
@@ -432,10 +473,7 @@ def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
                     for key in ("prompt_source", "fixed_prompt", "score_fail", "score_pass", "score_excel")
                 )
             )
-    metrics = _object(data["metrics"], {"human_low_cut", "flag_cut"}, "metrics")
-    for key, value in metrics.items():
-        if type(value) not in (int, float) or not math.isfinite(value):
-            raise ValueError(f"metrics.{key} must be fitted and finite")
+    _metrics(data["metrics"], root, paths["evidence_report"])
     artifacts = data["artifacts"]
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("artifact manifest is required")
