@@ -140,6 +140,13 @@ def _score_profile(
             if len(record) != 1:
                 raise ValueError("fitted head does not match embeddings and profile")
             head = record[0]
+            for key in (
+                "weights",
+                "bias",
+                "embedding_sha256",
+            ):  # read below; a missing one is a named refusal
+                if key not in head:
+                    raise ValueError(f"fitted head record lacks {key}")
             if head["embedding_sha256"] != details["embedding"] or head.get("profile_sha256") != profile_hash:
                 # Not the same table and profile: only a head bound to this tower may score (decision 352).
                 head_binding = cross_binding(
