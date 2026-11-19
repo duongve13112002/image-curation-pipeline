@@ -322,7 +322,14 @@ _SCHEMA: dict[str, Any] = {
         "not_image_bytes": v_range(v_int(1, 100000)),
         "jpeg_quality": v_int(1, 100),
     },
-    "split": {"calibration_share": v_float(0.01, 0.99)},
+    "split": {
+        "calibration_share": v_float(
+            0.01, 0.99
+        ),  # share of units on the calibration side (the rest is held out)
+        # share of the calibration side's units that is `dev` (fit); the rest is its `test` (confirmation of a fit). Every
+        # fit of the procedure fits on dev and confirms on test (`fit.confirm_scope` test_split), so both must exist.
+        "fit_dev_share": v_float(0.01, 0.99),
+    },
     "key_scenarios": v_obj(
         {
             "folder": v_enum(*SOURCE_KINDS),

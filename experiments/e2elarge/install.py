@@ -32,6 +32,35 @@ class InstallError(Exception):
     """A refusal: an outside path, a missing key table, or a different table already installed."""
 
 
+EVIDENCE_README = """# What "gold" means in these evidence files
+
+The fit evidence written under this folder (router cuts, Haiku calibration, decision cuts) says "gold", "hand-sorted"
+and "clean images". In this run those words do NOT mean the user's hand-sorted set. The key tables of the calibration
+data root carry `annotator user` only because the fit readers take nothing else (PM decision pending user review).
+The rows are:
+
+- public-benchmark class labels (a benchmark's own labels, marked `annotator user`), and
+- construction rows made by the corpus builder (off-topic, edited, defect and near-duplicate images, `annotator builder`
+  or `gold_partial`; an off-topic image is a construction negative, an ASSUMPTION), and
+- the gold copy, built from the user's own gold folders (the only rows that are the user's own labels).
+
+The silver, keyword-review and technical fits are NOT run on these data roots (their inputs would treat benchmark
+class labels as the user's hand-sorted gold). The fits run here fit on the calibration side's `dev` rows and confirm
+on its `test` rows; the held-out side is never fitted on.
+"""
+
+
+def write_evidence_readme(path: Path, project_root: Path) -> Path:
+    """Write the fixed statement `EVIDENCE_README` to `path` (inside the project, resolved through links)."""
+    root = resolve(project_root)
+    got = resolve(path if path.is_absolute() else root / path)
+    if not is_under(got, root):
+        raise InstallError(f"{str(path)!r} resolves outside the project root")
+    got.parent.mkdir(parents=True, exist_ok=True)
+    got.write_text(EVIDENCE_README, encoding="utf-8", newline="\n")
+    return got
+
+
 def profile_storage(profile: Path, project_root: Path) -> StorageSettings:
     """The `storage` settings of a run profile (a data root of that profile receives the key)."""
     config = load_profile(profile, project_root=resolve(project_root), mode="score")

@@ -82,6 +82,7 @@ defects:                             # shares raised so that each kind is presen
 
 split:
   calibration_share: 0.2
+  fit_dev_share: 0.6
 
 key_scenarios:
   folder: wrong_folder

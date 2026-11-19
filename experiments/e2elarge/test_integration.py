@@ -372,6 +372,7 @@ def _label(path: str, group: str | None = None, **kw: Any) -> dict[str, Any]:
         "source_id": "web-folders", "relative_path_in_source": path, "near_dup_group": group, "edit_ops": [],
         "edit_count": 0, "pool_defect": "none", "defect": "none", "is_gold_copy": False, "off_topic": False,
         "folder_correct": True, "split": "held_out", "width": 64, "height": 64,
+        "folder_concept_tags": ["x"], "known_present_tags": ["x"],
     }  # fmt: skip
     return {**base, **kw}
 
@@ -436,7 +437,7 @@ def test_separation_uses_only_the_right_rows_and_says_when_it_cannot() -> None:
 
 def test_s7_score_bands_status_auc_cut_and_spend() -> None:
     labels = [_label(f"p{i}") for i in range(6)] + [
-        _label(f"n{i}", off_topic=True, folder_correct=False) for i in range(6)
+        _label(f"n{i}", off_topic=True, folder_correct=False, known_present_tags=["y"]) for i in range(6)
     ]
     calls = [
         {"source_id": "web-folders", "relative_path": f"p{i}", "cluster_id": f"c{i}", "request_kind": "own", "status": "ok", "raw_p_present": 0.9 - i * 0.01}

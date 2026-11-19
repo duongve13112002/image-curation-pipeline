@@ -8,6 +8,7 @@ and possibly files that are not images (filtered by extension). A defect pool is
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,11 @@ class SrcItem:
     @property
     def key(self) -> tuple[str, str]:
         return (self.dataset, self.cls)
+
+
+def fold(text: str) -> str:
+    """Keyword comparison as the pipeline folds it (NFC, casefold, NFC)."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
 
 
 def humanize(cls: str) -> str:

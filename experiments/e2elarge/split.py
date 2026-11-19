@@ -17,10 +17,24 @@ from curation.ground_truth.rng import Stream
 CALIBRATION, HELD_OUT = "calibration", "held_out"
 
 
+FIT_LABEL = (
+    "fit-split"  # seed label of the second split (calibration side -> dev/test); `split` is the side split's
+)
+SIDE_LABEL = "split"
+DEV, TEST = "dev", "test"
+
+
 def assign_split(
-    units: Sequence[tuple[str, str, tuple[str, ...]]], share: float, seed: int
+    units: Sequence[tuple[str, str, tuple[str, ...]]],
+    share: float,
+    seed: int,
+    label: str = SIDE_LABEL,
+    names: tuple[str, str] = (CALIBRATION, HELD_OUT),
 ) -> dict[str, str]:
-    """`units` = (unit id, stratum, sort key). Returns unit id -> `calibration` | `held_out`."""
+    """`units` = (unit id, stratum, sort key). Returns unit id -> `names[0]` (`share` of each stratum) | `names[1]`.
+
+    `label` separates the random streams of two splits of the same units (side split, then the calibration side's
+    own dev/test split)."""
     if not 0.0 < share < 1.0:
         raise ValueError(f"calibration share must be in (0, 1), got {share}")
     ids = [u[0] for u in units]
@@ -31,12 +45,12 @@ def assign_split(
         strata[stratum].append((uid, key))
     out: dict[str, str] = {}
     for stratum in sorted(strata):
-        rng = Stream(seed, "split", stratum)
+        rng = Stream(seed, label, stratum)
         tie = {uid: rng.child("tie", uid).u64() for uid, _ in strata[stratum]}
         ordered = sorted(strata[stratum], key=lambda t: (t[1], tie[t[0]]))
         acc = rng.child("offset").below(1_000_000) / 1_000_000
         for uid, _ in ordered:
             before = math.floor(acc + 1e-12)
             acc += share
-            out[uid] = CALIBRATION if math.floor(acc + 1e-12) > before else HELD_OUT
+            out[uid] = names[0] if math.floor(acc + 1e-12) > before else names[1]
     return out

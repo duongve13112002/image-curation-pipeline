@@ -48,6 +48,12 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--side", choices=SIDES, required=True)
     c.add_argument("--profile", type=Path, required=True)
     c.add_argument("--project-root", type=Path, required=True)
+    w = sub.add_parser(
+        "evidence-readme",
+        help="write the fixed statement of what 'gold' means in the fit evidence of this corpus",
+    )
+    w.add_argument("--project-root", type=Path, required=True)
+    w.add_argument("--out", type=Path, required=True, help="e.g. runs/e2elarge/evidence/README.md")
     e = sub.add_parser(
         "export-run", help="export a finished run's S1/S2/S5/S6/S7 tables and ledger count to Parquet"
     )
@@ -120,11 +126,22 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 print(row)
         elif args.cmd == "fit-coverage":
-            from .coverage import key_coverage, markdown
+            from .coverage import coverage_problems, key_coverage, markdown, min_items_per_class
             from .install import profile_storage
 
             settings = profile_storage(args.profile, args.project_root)
-            print(markdown(key_coverage(args.built, args.side, settings, args.project_root)))
+            table = key_coverage(args.built, args.side, settings, args.project_root)
+            # the fits read only the calibration side's key; the held-out key (all `test`) is never a fit input
+            floor = (
+                min_items_per_class(args.profile, args.project_root) if args.side == "calibration" else None
+            )
+            print(markdown(table, floor))
+            if floor is not None and coverage_problems(table, floor):
+                return 3  # a fit that cannot reach the floor on dev and on test cannot confirm any value: stop (3.1b)
+        elif args.cmd == "evidence-readme":
+            from .install import write_evidence_readme
+
+            print(write_evidence_readme(args.out, args.project_root))
         elif args.cmd == "export-run":
             from .run_score import export_run
 

@@ -59,6 +59,23 @@ def fold(text: str) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
 
 
+CONSTRUCTION_NEGATIVE_NOTE = (
+    "off-topic images are construction negatives (assumption): the builder placed an image of another class in the "
+    "folder; the key never says the folder concept is absent. Rows whose folder keywords (folded) intersect the tags the "
+    "key knows to be present are left out of every negative or off-topic metric and counted"
+)
+
+
+def key_says_folder_present(r: Mapping[str, Any]) -> bool:
+    """True when the key knows a folder keyword to be present in the image (the folded keyword sets intersect)."""
+    return bool({fold(k) for k in r["folder_concept_tags"]} & {fold(t) for t in r["known_present_tags"]})
+
+
+def construction_negative(r: Mapping[str, Any]) -> bool:
+    """An off-topic row the scorers may treat as a negative of its folder concept (not contradicted by the key)."""
+    return bool(r["off_topic"]) and not key_says_folder_present(r)
+
+
 def norm(path: str) -> str:
     return path.replace("\\", "/").lstrip("/")
 
@@ -179,13 +196,16 @@ def metrics(rows: list[Row]) -> dict[str, tuple[int, int] | tuple[float, int]]:
         if (a := {fold(t) for t in r["m_tags"]}) | (b := {fold(t) for t in r["expected_tags"]})
     ]
     out["tag_jaccard_mean"] = (sum(jac) / len(jac) if jac else 0.0, len(jac))
-    off_kept = lambda r: r["off_topic"] and not r["m_remove"]  # noqa: E731
+    off_kept = lambda r: construction_negative(r) and not r["m_remove"]  # noqa: E731
     out["off_topic_kept_with_folder_tag"] = _ratio(
         rows,
         off_kept,
         lambda r: bool({fold(t) for t in r["m_tags"]} & {fold(t) for t in r["folder_concept_tags"]}),
     )
-    out["off_topic_removed_share"] = _ratio(rows, lambda r: r["off_topic"], lambda r: r["m_remove"])
+    out["off_topic_removed_share"] = _ratio(rows, construction_negative, lambda r: r["m_remove"])
+    out["off_topic_rows_left_out_key_says_present"] = _ratio(
+        rows, lambda r: bool(r["off_topic"]), key_says_folder_present
+    )
     nofolder = lambda r: r["source_mode"] == "free_style" or r["folder_name"] == ""  # noqa: E731
     out["no_concept_tags_empty"] = _ratio(kept, nofolder, lambda r: not r["m_tags"])
     out["soft_edit_removed_share"] = _ratio(rows, lambda r: r["soft_edit"], lambda r: r["m_remove"])
@@ -262,6 +282,12 @@ def _fmt(row: Mapping[str, Any]) -> str:
     return f"{v:.3f} ({row['k']}/{row['n']}, 95% CI {row['ci_low']:.3f}-{row['ci_high']:.3f})"
 
 
+def _names(rows: Sequence[Mapping[str, Any]], seen: bool) -> str:
+    """The datasets (and the gold copy) of the scored rows whose `seen_by_earlier_fits` is `seen`, from the rows."""
+    names = sorted({str(r["source_dataset"]) for r in rows if bool(r["seen_by_earlier_fits"]) is seen})
+    return ", ".join(names) or "none"
+
+
 def report_markdown(
     split: str,
     scored: list[Row],
@@ -282,7 +308,8 @@ def report_markdown(
         f"- Label rows in this split: {n_labels}; scored (joined to a manifest row): {len(scored)}",
         f"- Join: {stats['matched_full']} by full path, {stats['matched_in_source']} by path inside the source",
         f"- Not scored: {len(stats['label_rows_without_manifest_row'])} label rows have no manifest row; {len(stats['manifest_unmatched'])} manifest rows match no label row at all; {stats['manifest_other_split']} manifest rows belong to another split (left out on purpose); {len(stats['manifest_ambiguous'])} ambiguous; {len(stats['manifest_duplicates'])} duplicate",
-        f"- Confidence: Wilson {int(cfg['confidence'] * 100)}%; slices caltech256, voc2012 and the gold copy were seen by earlier fits (optimistic); food101, flowers102, oxfordpet are unseen",
+        f"- Confidence: Wilson {int(cfg['confidence'] * 100)}%; slices seen by earlier fits (optimistic): {_names(scored, True)}; unseen: {_names(scored, False)} (from the label rows' `seen_by_earlier_fits`)",
+        f"- Off-topic metrics: {CONSTRUCTION_NEGATIVE_NOTE}; {sum(1 for r in scored if r['off_topic'] and key_says_folder_present(r))} of {sum(1 for r in scored if r['off_topic'])} scored off-topic rows were left out",
         "",
         "## Metrics below their target",
     ]

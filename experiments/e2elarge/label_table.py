@@ -3,18 +3,23 @@
 Expected outcomes and `certainty` follow `curation.ground_truth.plan` and contracts/README.md; nothing new is invented:
 `keep` for an image whose topic is exactly known; null where the pipeline decides (near-duplicate groups, soft defects,
 foreign images: R-003); `non_image` for files that are no image; `invalid` (a documented decision outcome) for
-truncated, animated, tiny and zero-variance files. Public-set rows are `tier gold`, annotator `benchmark`: their labels
-are a benchmark's own human labels, so user-label consumers (`concept_reference_rows`) never take them; the gold copy
-keeps the rows `build.py` wrote (annotator `user`). Key tables are written per split through the same Storage layer
-`build.py` uses, so `load_scenario` reads them back.
+truncated, animated, tiny and zero-variance files. Public-set rows are `tier gold`, annotator `benchmark` in the LABEL
+table; the KEY tables carry `annotator user` for them (PM decision pending user review: the fit readers take nothing
+else), so "gold" in fit evidence means public-benchmark class labels plus construction rows, NOT the user's hand-sorted
+set (the run procedure writes that statement beside the evidence and forbids the silver, keyword-review and technical
+fits on these data roots). The gold copy keeps the rows `build.py` wrote (annotator `user`, the user's own folders).
+Key tables are written per side through the same Storage layer `build.py` uses, so `load_scenario` reads them back.
+The calibration side has its own dev/test split (`fit_split`), because every fit fits on dev and confirms on test.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -40,10 +45,15 @@ from curation.storage import Storage, StorageSettings, shard_id_for
 
 from .defects import EXPECTED
 from .layout import BASE, COPY, DEFECT, FREE, MODE_FOLDER, OFF, ROOT, Out, Plan
+from .sources import fold
 from .spec import CorpusSpec
-from .split import CALIBRATION, HELD_OUT, assign_split
+from .split import CALIBRATION, DEV, FIT_LABEL, HELD_OUT, TEST, assign_split
 
-KEY_SPLIT = {CALIBRATION: "dev", HELD_OUT: "test"}  # `labels_gt.split` accepts dev and test only
+SIDES = (CALIBRATION, HELD_OUT)
+# `labels_gt.split` accepts dev and test only: the held-out key is all `test`; the calibration key is `dev` or `test`
+# by the calibration side's own split (`fit_split`), so a fit can fit on dev and confirm on test
+HELD_OUT_KEY_SPLIT = TEST
+GOLD_SIDE_SPLIT = {CALIBRATION: "dev", HELD_OUT: "test"}  # the gold builder's own split name of each side
 # The fit readers (`pairs.truth_of`, `hooks.concept_reference_rows`) take only `tier gold`, `annotator user` rows of gold
 # certainty; the key tables therefore say `user` where the label is a human's exact knowledge (a benchmark's class, the
 # user's folder) and `builder` for construction-only rows. The label table keeps `benchmark` and the dataset name.
@@ -89,6 +99,9 @@ LABEL_SCHEMA = pa.schema(
         pa.field("mixed_folder", pa.bool_(), nullable=False),
         pa.field("gold_folder", pa.string(), nullable=False),
         pa.field("split", pa.string(), nullable=False),
+        pa.field(
+            "fit_split", pa.string(), nullable=False
+        ),  # dev | test on the calibration side, "" on the held-out side
         pa.field("split_group", pa.string(), nullable=False),
         pa.field("seed", pa.int64(), nullable=False),
         pa.field("config_hash", pa.string(), nullable=False),
@@ -98,10 +111,6 @@ LABEL_SCHEMA = pa.schema(
         pa.field("height", pa.int64()),
     ]
 )
-
-
-def fold(text: str) -> str:
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
 
 
 def expectation(o: Out, soft_ops: Sequence[str], applied_ops: Sequence[str]) -> dict[str, Any]:
@@ -177,7 +186,7 @@ def build_rows(
                 "expected_tags": list(e["expected"]), "known_present_tags": list(e["known"]),
                 "unknown_tags": list(e["unknown"]), "certainty": e["certainty"], "annotator": "benchmark",
                 "mixed_folder": bool(mixed[(o.source_id, o.folder)]), "gold_folder": "",
-                "split": o.side, "split_group": f"{o.source_id}/{o.folder}" if o.folder else o.src.item_id,
+                "split": o.side, "fit_split": o.fit, "split_group": o.unit or o.group or o.src.item_id,
                 "seed": spec["seed"], "config_hash": spec.digest, "size_bytes": r["size_bytes"],
                 "sha256": r["sha256"], "width": r["width"], "height": r["height"],
             }
@@ -185,21 +194,88 @@ def build_rows(
     return rows
 
 
-def split_units(
-    spec: CorpusSpec, plan: Plan, edit_ops: Mapping[str, Sequence[str]] | None = None
-) -> dict[str, str]:
-    """Unit id (near-duplicate group, else source item) -> side, stratified by source, topic and edit chain.
+def source_hashes(plan: Plan, workers: int) -> dict[str, str]:
+    """Source item id -> SHA-256 of the SOURCE file bytes (read in place, never written), for every item of the plan.
+
+    Public sets hold a few byte-identical images under different names; two such items must land on one side (F7)."""
+    paths = {o.src.item_id: o.src.path for o in plan.outs}
+
+    def one(path: str) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(zip(paths, pool.map(one, paths.values()), strict=True))
+
+
+@dataclass(frozen=True)
+class SplitPlan:
+    side: dict[str, str]  # unit id -> calibration | held_out (every unit of the plan)
+    fit: dict[str, str]  # unit id -> dev | test, calibration-side units only
+    canon: dict[str, str]  # unit id -> its split unit (equal source bytes are merged into one unit)
+    merged: int  # units folded into another unit because their source bytes are equal
+
+
+def split_plan(
+    spec: CorpusSpec,
+    plan: Plan,
+    edit_ops: Mapping[str, Sequence[str]] | None = None,
+    content: Mapping[str, str] | None = None,
+) -> SplitPlan:
+    """Side and calibration-side dev/test of every unit (near-duplicate group, else source item), stratified by source,
+    topic and edit chain; units of equal source bytes (`content`: item id -> hash, from `source_hashes`) are one unit.
 
     The edit signature is the PLANNED chain (known before any file exists, so files are written straight into their
     side's folder); `edit_ops` overrides it per output id (tests)."""
     seen: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+    digest: dict[str, str] = {}
     for o in plan.outs:
         unit = o.group or o.src.item_id
         stratum = f"defect/{o.defect}" if o.kind == DEFECT else f"{o.source_id}/{o.topic}"
         ops = tuple(edit_ops.get(o.out_id, ()) if edit_ops is not None else (c["op"] for c in o.chain))
         if unit not in seen or (o.is_rep and o.group):  # the original represents its group
             seen[unit] = (unit, stratum, (str(len(ops)), ops[0] if ops else ""))
-    return assign_split(sorted(seen.values()), spec["split"]["calibration_share"], spec["seed"])
+        if content is not None:
+            digest[unit] = content[
+                o.src.item_id
+            ]  # a group's members all copy the original: one hash per unit
+    canon = {u: u for u in seen}
+    if content is not None:
+        first: dict[str, str] = {}
+        for u in sorted(seen):
+            canon[u] = first.setdefault(digest[u], u)
+    units = sorted(v for u, v in seen.items() if canon[u] == u)
+    share, seed = spec["split"]["calibration_share"], spec["seed"]
+    by_unit = assign_split(units, share, seed)
+    mine = [u for u in units if by_unit[u[0]] == CALIBRATION]
+    fit = assign_split(mine, spec["split"]["fit_dev_share"], seed, FIT_LABEL, (DEV, TEST))
+    return SplitPlan(
+        {u: by_unit[c] for u, c in canon.items()},
+        {u: fit[c] for u, c in canon.items() if c in fit},
+        canon,
+        sum(1 for u, c in canon.items() if u != c),
+    )
+
+
+def split_units(
+    spec: CorpusSpec,
+    plan: Plan,
+    edit_ops: Mapping[str, Sequence[str]] | None = None,
+    content: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Unit id -> side (`split_plan(...).side`)."""
+    return split_plan(spec, plan, edit_ops, content).side
+
+
+def gold_fit_groups(spec: CorpusSpec, gold: Mapping[str, Any]) -> dict[str, str]:
+    """`split_group` (a keyword component: its folders and their copies stay together) -> dev | test, for the gold
+    copy's calibration-side groups."""
+    groups = sorted({g["split_group"] for g in gold["labels"] if g["split"] == GOLD_SIDE_SPLIT[CALIBRATION]})
+    units = [(g, f"gold/{spec['gold_copy']['name']}", ("",)) for g in groups]
+    return assign_split(units, spec["split"]["fit_dev_share"], spec["seed"], FIT_LABEL, (DEV, TEST))
 
 
 # ---- key tables ----------------------------------------------------------------------------------------------------
@@ -209,6 +285,17 @@ def open_key_store(spec: CorpusSpec, name: str, run_id: str) -> Storage:
     values = {**spec["storage"], "data_root": str(root)}
     values["scratch"] = {**spec["storage"]["scratch"], "path": str(spec.output_root / ".scratch" / name)}
     return Storage.open(StorageSettings.from_values(values, resume=True), spec.project_root, run_id)
+
+
+def key_split(row: Mapping[str, Any]) -> str:
+    """`labels_gt.split` of a label-table row: held-out rows are `test`; calibration rows are their `fit_split`."""
+    if row["split"] == HELD_OUT:
+        return HELD_OUT_KEY_SPLIT
+    if row["fit_split"] not in (DEV, TEST):
+        raise ValueError(
+            f"calibration row {row['relative_path']!r} has no dev/test split ({row['fit_split']!r})"
+        )
+    return str(row["fit_split"])
 
 
 def key_label_row(
@@ -233,7 +320,7 @@ def key_label_row(
         "tier": "gold",
         "annotator": KEY_ANNOTATOR[row["certainty"]],
         "seed": row["seed"],
-        "split": KEY_SPLIT[row["split"]],
+        "split": key_split(row),
         "split_group": row["split_group"],
         "split_strategy": SPLIT_STRATEGY,
     }
@@ -260,7 +347,8 @@ def write_key_tables(
     counts: dict[str, dict[str, int]] = {}
     index: dict[str, Any] = {}
     fingerprint = spec.digest
-    for side, key_split in KEY_SPLIT.items():
+    fit_groups = gold_fit_groups(spec, gold) if gold is not None else {}
+    for side in SIDES:
         store = open_key_store(spec, side, f"key-{side}")
         try:
             counts[side] = {}
@@ -273,9 +361,10 @@ def write_key_tables(
                             **g,
                             "occurrence_id": {**g["occurrence_id"], "source_id": scenario},
                             "scenario_id": scenario,
+                            "split": HELD_OUT_KEY_SPLIT if side == HELD_OUT else fit_groups[g["split_group"]],
                         }
                         for g in gold["labels"]
-                        if g["split"] == key_split
+                        if g["split"] == GOLD_SIDE_SPLIT[side]
                     ]
                     files = [
                         f
@@ -338,9 +427,17 @@ def gold_rows(spec: CorpusSpec, gold: Mapping[str, Any], seed_hash: str) -> list
     files = {f["relative_path"]: f for f in gold["files"]}
     steps = {s["dest"]: s for s in gold["steps"] if "dest" in s}
     out: list[dict[str, Any]] = []
+    fit_groups = gold_fit_groups(spec, gold)
+    # a folder's own keywords: the expected tags of its exactly-labelled own images (a foreign image's expected tags are
+    # its SOURCE folder's, so the folder concept of a foreign row is the destination's, not `expected + unknown`)
+    dest_keywords: dict[str, list[str]] = {}
     for g in gold["labels"]:
         rel = g["occurrence_id"]["relative_path"]
-        side = CALIBRATION if g["split"] == "dev" else HELD_OUT
+        if "/" in rel and g["label_certainty"] == GOLD_EXACT:
+            dest_keywords.setdefault(rel.split("/")[0], list(g["expected_tags"]))
+    for g in gold["labels"]:
+        rel = g["occurrence_id"]["relative_path"]
+        side = CALIBRATION if g["split"] == GOLD_SIDE_SPLIT[CALIBRATION] else HELD_OUT
         f = files[rel]
         st = steps.get(rel, {})
         chain = (
@@ -357,7 +454,9 @@ def gold_rows(spec: CorpusSpec, gold: Mapping[str, Any], seed_hash: str) -> list
                 "seen_by_earlier_fits": bool(spec["gold_copy"]["seen_by_earlier_fits"]), "true_topic": g["source_occurrence_id"]["relative_path"].split("/")[0],
                 "true_tags": known, "folder_name": "" if folderless else rel.split("/")[0],
                 "folder_name_kind": "gold", "keyword_origin": "gold",
-                "folder_concept_tags": list(dict.fromkeys([*g["expected_tags"], *g["unknown_tags"]])),
+                "folder_concept_tags": dest_keywords.get(rel.split("/")[0], [])
+                if not folderless and rel.split("/")[0] in dest_keywords
+                else list(dict.fromkeys([*g["expected_tags"], *g["unknown_tags"]])),
                 "folder_correct": g["label_certainty"] == GOLD_EXACT, "off_topic": g["label_certainty"] == GOLD_PARTIAL and not folderless,
                 "is_gold_copy": True, "near_dup_group": g["near_dup_group"], "is_dup_representative": False,
                 "edit_chain": json.dumps(chain, ensure_ascii=False, sort_keys=True), "edit_ops": [c["op"] for c in chain],
@@ -367,7 +466,8 @@ def gold_rows(spec: CorpusSpec, gold: Mapping[str, Any], seed_hash: str) -> list
                 "known_present_tags": known, "unknown_tags": list(g["unknown_tags"]), "certainty": g["label_certainty"],
                 "annotator": g["annotator"], "mixed_folder": bool(g["mixed_folder"]),
                 "gold_folder": g["source_occurrence_id"]["relative_path"].split("/")[0],
-                "split": side, "split_group": g["split_group"],
+                "split": side, "fit_split": fit_groups.get(g["split_group"], "") if side == CALIBRATION else "",
+                "split_group": g["split_group"],
                 "seed": spec["seed"], "config_hash": seed_hash, "size_bytes": f["size"], "sha256": f["sha256"],
                 "width": None, "height": None,
             }

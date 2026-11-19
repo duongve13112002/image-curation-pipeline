@@ -250,7 +250,10 @@ def test_key_tables_load_in_the_existing_reader_per_split(built: dict[str, Any])
                         )
                         for r in loaded.labels
                     )
-                assert {split_of(r) for r in loaded.labels} <= {key_split}
+                # held-out: all test; calibration: its own dev/test split (every fit fits on dev, confirms on test)
+                assert {split_of(r) for r in loaded.labels} <= {key_split, "test"}
+                if side == "held_out":
+                    assert {split_of(r) for r in loaded.labels} <= {"test"}
                 assert all(r["occurrence_id"]["source_id"] == scenario for r in loaded.labels)
                 seen_ids.setdefault(side, set()).update(
                     r["occurrence_id"]["relative_path"] + scenario for r in loaded.labels

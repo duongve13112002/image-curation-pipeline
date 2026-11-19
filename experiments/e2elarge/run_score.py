@@ -30,7 +30,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 
-from .score import wilson
+from .score import CONSTRUCTION_NEGATIVE_NOTE, construction_negative, key_says_folder_present, wilson
 from .spec import SpecError, v_float, v_int, v_list, v_obj, v_str
 
 SCHEMA = {
@@ -163,13 +163,23 @@ def s7_score(
         if c["request_kind"] == "own" and c["status"] == "ok" and c["raw_p_present"] is not None
     ]
     pos = [c["raw_p_present"] for c in own if key[(c["source_id"], c["relative_path"])]["folder_correct"]]
-    neg = [c["raw_p_present"] for c in own if key[(c["source_id"], c["relative_path"])]["off_topic"]]
+    neg = [
+        c["raw_p_present"] for c in own if construction_negative(key[(c["source_id"], c["relative_path"])])
+    ]
+    left_out = sum(
+        1
+        for c in own
+        if key[(c["source_id"], c["relative_path"])]["off_topic"]
+        and key_says_folder_present(key[(c["source_id"], c["relative_path"])])
+    )
     out: dict[str, Any] = {
         "calls_rows_in_scope": len(mine),
         "calls_rows_outside_scope": len(calls) - len(mine),
         "calls_per_band_and_kind": {f"{b}/{k}": n for (b, k), n in sorted(per_band.items())},
         "status_per_kind": {f"{k}/{s}": n for (k, s), n in sorted(status.items())},
         "own_requests_scored": {"in_own_folder": len(pos), "off_topic": len(neg)},
+        "off_topic_own_requests_left_out_key_says_present": left_out,
+        "off_topic_negatives": CONSTRUCTION_NEGATIVE_NOTE,
         "candidate_and_keyword": "counted only: the key has no per-candidate or per-keyword truth, correctness not scored",
     }
     if len(pos) >= min_rows and len(neg) >= min_rows:
@@ -193,7 +203,11 @@ def s7_score(
     out["spend"] = {
         "ledger_counted_calls": ledger.get("counted"),
         "budget_calls": ledger.get("budget"),
-        "budget_used_share": (ledger["counted"] / ledger["budget"]) if ledger.get("budget") else None,
+        "budget_used_share": (
+            ledger["counted"] / ledger["budget"]
+            if ledger.get("budget") and ledger.get("counted") is not None
+            else None
+        ),
         "vlm_calls_rows": len(calls),
         "answers": len(answers),
         "attempts_sent_sum_over_answers": sum(int(a["attempts_sent"]) for a in answers),
@@ -225,14 +239,18 @@ def separation_score(
                 v = value.get((r["source_id"], r["relative_path_in_source"], signal))
                 return None if v is None or v != v else float(v)
 
-            pos = [v for r in base if hit(r) and (v := val(r)) is not None]
-            neg = [v for r in base if not hit(r) and r["edit_count"] == 0 and r["pool_defect"] == "none" and not r["off_topic"]
-                   and (v := val(r)) is not None]  # fmt: skip
+            pos_rows = [r for r in base if hit(r)]
+            neg_rows = [r for r in base if not hit(r) and r["edit_count"] == 0 and r["pool_defect"] == "none" and not r["off_topic"]]  # fmt: skip
+            pos = [v for r in pos_rows if (v := val(r)) is not None]
+            neg = [v for r in neg_rows if (v := val(r)) is not None]
             row: dict[str, Any] = {
                 "filter": name,
                 "signal": signal,
                 "positives": len(pos),
                 "clean": len(neg),
+                "positives_without_value": len(pos_rows)
+                - len(pos),  # dropped: the export has no value for the signal
+                "clean_without_value": len(neg_rows) - len(neg),
                 "label": LABEL_ONLY,
             }
             if len(pos) >= cfg["min_rows"] and len(neg) >= cfg["min_rows"]:
@@ -290,13 +308,14 @@ def report_markdown(split: str, parts: Mapping[str, Any]) -> str:
     lines += [
         f"## Soft-signal separation ({LABEL_ONLY})",
         "",
-        "| filter | signal | positives | clean | AUC | interval | note |",
-        "|---|---|---|---|---|---|---|",
+        "| filter | signal | positives | clean | without value (pos / clean) | AUC | interval | note |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for r in parts["separation"]:
         ci = f"{r['ci_low']:.3f} to {r['ci_high']:.3f}" if r["auc"] is not None else ""
         lines.append(
-            f"| {r['filter']} | {r['signal']} | {r['positives']} | {r['clean']} | {_fmt(r['auc'])} | {ci} | {r['note']} |"
+            f"| {r['filter']} | {r['signal']} | {r['positives']} | {r['clean']} | "
+            f"{r['positives_without_value']} / {r['clean_without_value']} | {_fmt(r['auc'])} | {ci} | {r['note']} |"
         )
     return "\n".join(lines) + "\n"
 

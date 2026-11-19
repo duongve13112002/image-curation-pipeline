@@ -28,7 +28,8 @@ from .label_table import (
     build_rows,
     gold_rows,
     open_key_store,
-    split_units,
+    source_hashes,
+    split_plan,
     write_key_tables,
     write_label_table,
 )
@@ -137,9 +138,11 @@ def build_corpus(spec: CorpusSpec, log: Callable[[str], None] = print) -> dict[s
 
     names = load_names(spec.names_file)
     plan = plan_corpus(spec, names)
-    units = split_units(spec, plan)  # before any file exists: every file is written into its side's folder
+    # before any file exists: every file is written into its side's folder. Source items of equal bytes are one unit (F7)
+    sp = split_plan(spec, plan, content=source_hashes(plan, spec["parallel"]["workers"]))
     for o in plan.outs:
-        o.side = units[o.group or o.src.item_id]
+        raw = o.group or o.src.item_id
+        o.side, o.unit, o.fit = sp.side[raw], sp.canon[raw], sp.fit.get(raw, "")
     ident = "|".join(
         f"{o.out_id}:{o.src.item_id}:{o.kind}:{o.group}:{o.side}:{json.dumps(o.chain, sort_keys=True)}"
         for o in plan.outs
@@ -198,6 +201,11 @@ def build_corpus(spec: CorpusSpec, log: Callable[[str], None] = print) -> dict[s
         "workers": spec["parallel"]["workers"],
         "by_source": dict(Counter(r["source_id"] for r in rows)),
         "by_split": dict(Counter(r["split"] for r in rows)),
+        "by_split_and_fit_split": {
+            f"{k[0]}/{k[1] or '-'}": n
+            for k, n in sorted(Counter((r["split"], r["fit_split"]) for r in rows).items())
+        },
+        "units_merged_by_equal_source_bytes": sp.merged,
         "by_defect": dict(Counter(r["defect"] for r in rows)),
         "by_edit_count": dict(
             sorted(Counter(r["edit_count"] for r in rows if not r["is_gold_copy"]).items())

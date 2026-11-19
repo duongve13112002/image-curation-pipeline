@@ -21,7 +21,7 @@ import yaml
 from curation.ground_truth.rng import Stream
 
 from .augment import plan_chain
-from .sources import POOL, SrcItem, discover_pool, discover_set, humanize
+from .sources import POOL, SrcItem, discover_pool, discover_set, fold, humanize
 from .spec import CorpusSpec, SpecError
 
 BASE, OFF, COPY, DEFECT, FREE, ROOT = "base", "off_topic", "near_dup_copy", "defect", "free_style", "root"
@@ -63,6 +63,10 @@ class Out:
     off_topic: bool = False
     folder_correct: bool = False
     side: str = ""  # calibration | held_out, set by the build before any file is written
+    unit: str = (
+        ""  # the split unit (near-duplicate group, source item, or the content-merged unit containing it)
+    )
+    fit: str = ""  # dev | test on the calibration side (its own split), "" on the held-out side
 
 
 @dataclass
@@ -201,9 +205,12 @@ def plan_corpus(spec: CorpusSpec, names: dict[str, dict[str, Any]]) -> Plan:
         leftover.extend(classes[key])
     leftover = Stream(seed, "leftover").shuffled(leftover)
 
-    def take_item(avoid: tuple[str, str] | None) -> SrcItem:
+    def take_item(folder: Folder | None) -> SrcItem:
+        """The next unused image; for an off-topic image of `folder`, one whose class keyword (folded) is none of the
+        folder's keywords, so the key never has to say that the folder concept is present in a foreign image (F2)."""
+        words = {fold(k) for k in folder.keywords} | {fold(humanize(folder.cls_key[1]))} if folder else set()
         for i, it in enumerate(leftover):
-            if avoid is None or it.key != avoid:
+            if folder is None or (it.key != folder.cls_key and fold(humanize(it.cls)) not in words):
                 return leftover.pop(i)
         raise SpecError("the public sets do not hold enough unused images for the planned counts")
 
@@ -215,7 +222,7 @@ def plan_corpus(spec: CorpusSpec, names: dict[str, dict[str, Any]]) -> Plan:
             from_pool = (
                 pool_items and st.child("pool", str(j)).below(1_000_000) / 1_000_000 < ot["pool_share"]
             )
-            src = pool_items.pop(0) if from_pool else take_item(f.cls_key)
+            src = pool_items.pop(0) if from_pool else take_item(f)
             by_folder[f.name].append(make(src, fs["name"], MODE_FOLDER, f.name, OFF, f, off_topic=True))
     n_folder_images = sum(len(v) for v in by_folder.values())
 

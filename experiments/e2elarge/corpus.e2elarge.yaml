@@ -123,6 +123,7 @@ defects:                             # technical defects, shares of the folder i
 
 split:
   calibration_share: 0.35            # the calibration pass fits here; every reported metric uses the held-out side
+  fit_dev_share: 0.6                 # of the calibration side: dev (fit) share; the rest is its test (confirmation). PM decision pending user review
 
 key_scenarios:                       # the `kind` of each source's key table (fits use only kinds they know: fit/cal_inputs.py CAL_KINDS)
   folder: wrong_folder

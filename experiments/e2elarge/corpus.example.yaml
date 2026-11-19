@@ -122,6 +122,7 @@ defects:                             # technical defects, shares of the folder i
 
 split:
   calibration_share: 0.2             # calibration pass fits here; every reported metric uses held_out
+  fit_dev_share: 0.6                 # of the calibration side: dev (fit) share; the rest is its test (confirmation)
 
 key_scenarios:                       # the `kind` of each source's key table (fits use only kinds they know)
   folder: wrong_folder

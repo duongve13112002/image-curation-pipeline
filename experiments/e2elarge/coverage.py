@@ -16,8 +16,10 @@ from typing import Any
 
 from curation.fit.cal_inputs import CAL_KINDS
 from curation.fit.inputs import HEALTH_KINDS, KIND_NEAR_DUP, TECHNICAL_KINDS, gold_images
-from curation.fit.pairs import truth_of
+from curation.fit.pairs import label_concept, label_keyword, truth_of
+from curation.fspath import resolve
 from curation.ground_truth import LoadedScenario, load_scenario
+from curation.profile import load_profile
 from curation.storage import StorageSettings
 
 from .install import open_store, read_index
@@ -62,39 +64,84 @@ def synth_files(loaded: LoadedScenario) -> list[dict[str, Any]]:
     ]
 
 
-def _count(fit: Fit, loaded: LoadedScenario) -> int:
+SPLIT_NAMES = ("dev", "test")
+CLASS_KEYS = tuple(f"{s}_{c}" for s in SPLIT_NAMES for c in ("present", "absent"))
+
+
+def _count(fit: Fit, loaded: LoadedScenario) -> dict[str, int]:
+    """`rows` plus, per split, the two classes a fit needs (`<split>_present`, `<split>_absent`).
+
+    Classes come from the fit's own labelling function on the key alone: `present` = (image, concept) pairs the key says
+    are true, `absent` = pairs the key says are false (a concept is a distinct keyword set of a fully known image; for
+    the keyword reader, a keyword of such a set). S3 proposes only some candidates, so both are UPPER BOUNDS. An
+    off-topic image whose folder keywords the key cannot judge gives neither class (it is `unknown`, never `absent`)."""
     files = synth_files(loaded)
     sid = str(loaded.scenario["scenario_id"])
-    if fit.reader == "truth":
-        return len(truth_of(sid, loaded.labels, files)[0])
-    if (
-        fit.reader == "keyword"
-    ):  # images whose folder keywords are not all known present: the partial-band keyword asks
-        truth = truth_of(sid, loaded.labels, files)[0]
-        return sum(1 for t in truth.values() if t.unknown or len(t.present) > 1)
+    counts = dict.fromkeys(("rows", *CLASS_KEYS), 0)
     if fit.reader == "gold_images":
-        return len(gold_images(loaded.labels, files)[0])
-    return 0
+        counts["rows"] = len(gold_images(loaded.labels, files)[0])
+        return counts
+    if fit.reader not in ("truth", "keyword"):
+        return counts
+    truth = truth_of(sid, loaded.labels, files)[0]
+    if fit.reader == "truth":
+        counts["rows"] = len(truth)
+        concepts = {tuple(sorted(t.present)) for t in truth.values() if not t.unknown and t.present}
+        for t in truth.values():
+            for c in concepts:
+                lab = label_concept(c, t)
+                if lab is not None and t.split in SPLIT_NAMES:
+                    counts[f"{t.split}_{'present' if lab else 'absent'}"] += 1
+        return counts
+    # images whose folder keywords are not all known present: the partial-band keyword asks
+    chosen = [t for t in truth.values() if t.unknown or len(t.present) > 1]
+    counts["rows"] = len(chosen)
+    words = sorted({k for t in truth.values() if not t.unknown for k in t.present})
+    for t in chosen:
+        for k in words:
+            lab = label_keyword(k, t)
+            if lab is not None and t.split in SPLIT_NAMES:
+                counts[f"{t.split}_{'present' if lab else 'absent'}"] += 1
+    return counts
 
 
 def coverage_table(
     loaded: Mapping[str, LoadedScenario],
     fits: Sequence[Fit] = FITS,
-    count: Callable[[Fit, LoadedScenario], int] = _count,
+    count: Callable[[Fit, LoadedScenario], Mapping[str, int]] = _count,
 ) -> list[dict[str, Any]]:
-    """One row per (fit, scenario): the scenario's kind, whether the fit accepts it, and the rows its reader reads."""
+    """One row per (fit, scenario): the scenario's kind, whether the fit accepts it, the rows its reader reads and the
+    per-split class counts."""
     out: list[dict[str, Any]] = []
     for fit in fits:
         for sid, sc in sorted(loaded.items()):
             kind = str(sc.scenario["kind"])
             ok = kind in fit.kinds
+            got = count(fit, sc) if ok else {}
             out.append(
                 {
                     "fit": fit.name, "step": fit.step, "scenario": sid, "kind": kind, "accepted": ok,
-                    "rows": count(fit, sc) if ok else 0,
+                    "rows": got.get("rows", 0), **{k: got.get(k, 0) for k in CLASS_KEYS},
                 }
             )  # fmt: skip
     return out
+
+
+def coverage_problems(rows: Sequence[Mapping[str, Any]], min_items: int) -> list[str]:
+    """The fits the procedure RUNS whose pooled classes fall below `min_items` (`ground_truth.min_items_per_class`) on
+    `dev` or on `test`: such a fit cannot confirm any value and would end `not_run`, so the run must stop (step 3.1b)."""
+    pooled: dict[str, dict[str, int]] = {}
+    for r in rows:
+        if r["accepted"] and r["step"] != "not run":
+            acc = pooled.setdefault(str(r["fit"]), dict.fromkeys(CLASS_KEYS, 0))
+            for k in CLASS_KEYS:
+                acc[k] += int(r[k])
+    return [
+        f"{fit} (step {next(r['step'] for r in rows if r['fit'] == fit)}): {k} = {n}, minimum {min_items}"
+        for fit, acc in pooled.items()
+        for k, n in acc.items()
+        if n < min_items
+    ]
 
 
 def key_coverage(
@@ -115,13 +162,27 @@ def key_coverage(
     return coverage_table(loaded)
 
 
-def markdown(rows: Sequence[Mapping[str, Any]]) -> str:
+def min_items_per_class(profile: Path, project_root: Path) -> int:
+    """`ground_truth.min_items_per_class` of a run profile (the floor every fit applies to each class of each split)."""
+    config = load_profile(profile, project_root=resolve(project_root), mode="score")
+    return int(config.values["ground_truth"]["min_items_per_class"])
+
+
+def markdown(rows: Sequence[Mapping[str, Any]], min_items: int | None = None) -> str:
     lines = [
-        "| fit | step | scenario | kind | accepted | rows read (upper bound) |",
-        "|---|---|---|---|---|---|",
+        "| fit | step | scenario | kind | accepted | rows read (upper bound) | dev present | dev absent | test present | test absent |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     lines += [
-        f"| {r['fit']} | {r['step']} | {r['scenario']} | {r['kind']} | {'yes' if r['accepted'] else 'no'} | {r['rows']} |"
+        f"| {r['fit']} | {r['step']} | {r['scenario']} | {r['kind']} | {'yes' if r['accepted'] else 'no'} | {r['rows']} | "
+        + " | ".join(str(r[k]) for k in CLASS_KEYS)
+        + " |"
         for r in rows
     ]
+    if min_items is not None:
+        bad = coverage_problems(rows, min_items)
+        lines += ["", f"Floor per class and split: {min_items} (`ground_truth.min_items_per_class`)."]
+        lines += [f"STOP: {b}" for b in bad] or [
+            "Every fit the procedure runs reaches the floor on dev and on test."
+        ]
     return "\n".join(lines)
