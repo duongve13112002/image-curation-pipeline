@@ -156,6 +156,78 @@ def test_score_refuses_train_and_unknown_splits(
     assert not world.shards.exists() and not world.tune_shards.exists()
 
 
+def _rewrite_dataset(world: "World", change: Any) -> None:
+    path = world.profile["paths"]["dataset_table"]
+    rows = pq.read_table(path).to_pylist()
+    pq.write_table(pa.Table.from_pylist(change(rows)), path)
+
+
+def _clone_into_other_split(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    test = next(r for r in rows if r["split"] == "test")
+    return [*rows, {**test, "split": "tune"}]  # a tune row passing as the test row of the same image
+
+
+def _clone_in_same_split(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [*rows, dict(rows[0])]
+
+
+def _blank_identity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{**rows[0], "identity": ""}, *rows[1:]]
+
+
+def _unknown_split(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{**rows[0], "split": "holdout"}, *rows[1:]]
+
+
+def _blank_group(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{**r, "group": ""} for r in rows]
+
+
+def _extra_column(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{**r, "extra": 1} for r in rows]
+
+
+@pytest.mark.parametrize("split", ["test", "tune"])
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (_clone_into_other_split, "dataset identities must be unique"),
+        (_clone_in_same_split, "dataset identities must be unique"),
+        (_blank_identity, "dataset identities must be unique"),
+        (_unknown_split, "dataset split is invalid"),
+        (_blank_group, "group labels are required"),
+        (_extra_column, "dataset table columns are invalid"),
+    ],
+    ids=["dup-across-splits", "dup-in-split", "blank-identity", "unknown-split", "blank-group", "columns"],
+)
+def test_score_refuses_an_invalid_dataset_table_before_any_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: str, change: Any, message: str
+) -> None:
+    """F-3: the duplicate-identity check must fire first (`group` and `split` checks would not catch it)."""
+    world = World(tmp_path, monkeypatch)
+    _rewrite_dataset(world, change)
+    with pytest.raises(ValueError, match=message):
+        world.score(split)
+    assert not any(world.shards.glob("*")) and not any(world.tune_shards.glob("*"))
+
+
+def test_score_refuses_a_missing_or_linked_dataset_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World(tmp_path, monkeypatch)
+    source: Path = world.profile["paths"]["dataset_table"]
+    real = Path.is_symlink
+    monkeypatch.setattr(
+        Path, "is_symlink", lambda self: self == source or real(self)
+    )  # privilege-free link double
+    with pytest.raises(ValueError, match="missing or linked"):
+        world.score("test")
+    monkeypatch.setattr(Path, "is_symlink", real)
+    source.unlink()
+    with pytest.raises(ValueError, match="missing or linked"):
+        world.score("test")
+
+
 def test_cli_passes_the_split_and_refuses_train(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
