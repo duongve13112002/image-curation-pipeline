@@ -152,6 +152,22 @@ Written 2026-11-19 (Sonnet 5.5 worker; read-only on code; note N200 and its inde
 - **What the next agent must do:** reviewers (Gemini, Opus gate) re-run the suite and add at most 3 mutants; the PM commits, confirms the key file exists, then runs the smoke and the pilot per the run guide above and states the call count in chat; `Q_JUDGER.md` and N200 are updated at acceptance (R9-R11 settled by the first live call).
 - **What must not be repeated:** do not edit a profile between smoke and pilot; do not add `ledger_calls_after` figures across runs; do not read `.secrets/`; do not score a unit whose `stop_reason` is not `end_turn`.
 
+## Live smoke (2026-11-19, 4 paid calls)
+
+- Profiles (Git-ignored): `runs/t-aesthetic/profiles/cloud-smoke.json` sha256 `1a5c22920637bd01024debbf857a2007c897ca550a5427e0ec5082b50916c62e`; `cloud-pilot.json` sha256 `e4b0af59fdf9cb65e307f62998b49ba67f0bf9fcf6d98c9330920c9764ddf656`. Both pass `check-profile`. Deployment values as briefed; `image_mode` `keep_ratio_max_side`; ledger `runs/t-aesthetic/state/cloud/qjudger-calls.json`, budget 80. Deviations forced by `load_profile`: `dataset_table` and `vlm` paths must sit under `paths.state` (a byte-identical copy of the pilot `dataset.parquet`, sha256 `1da6faab...cce`, is in `state/cloud/`), and `evidence_report` must be in `evidence/aesthetic/` (`cloud-smoke.json`, `cloud-pilot.json`).
+- Ledger before 0, after 4, delta 4. 4/4 `end_turn`, `parse_rate` 1.0, `usage_totals` 5336 in / 573 out, no warnings. **Smoke PASS.** Pilot not started.
+- Units (1 attempt each; text/image/text order accepted: every unit answered and parsed): u0-0 image 800x536, in 1305/out 117, score 60; u0-1 800x536, 1305/120, 60; u1-0 800x600, 1363/168, 60; u1-1 800x600, 1363/168, 80.
+- Observation: answer shape differs by item (item 0 flat `Aesthetics.<criterion>.score`; item 1 nested group/criterion with `Anatomical Portraiture` and `Lighting` group names). The parser accepted both (parse rate 1.0); the PM may check the nested form scores the same criteria. Raw text is in the journal.
+- Pilot command: `.venv/Scripts/python.exe -B -m experiments.aesthetic --project-root . --profile runs/t-aesthetic/profiles/cloud-pilot.json judge-pilot` (60 calls; ledger then 64 of 80).
+
+## Live pilot (2026-11-19, 60 paid calls)
+
+- Pre-run: hash `e4b0af59...f656` matched, `check-profile` ok, ledger 4. One run, exit 0, no resume.
+- Ledger 4 -> 64, delta 60 (of 80). 60/60 units, `stop_reasons` `{"end_turn": 60}`, `parse_rate` 1.0, no warnings, usage 74757 in / 9257 out. Evidence `evidence/aesthetic/cloud-pilot.json`; table `runs/t-aesthetic/state/cloud/pilot-scores.parquet`; stdout `pilot-run.out`.
+- Decision 320 inputs: `rank_correlation` (cloud judge mean vs human, 20 items) 0.086; `repeat_rank_correlation` (mean Spearman over repeat pairs) 0.748; `repeat_consistency` 0.35 (7/20 items with equal scores across 3 repeats).
+- Heads on the same 20 items (read-only `.tmp/pm-scripts/pilot_vs_heads.py`; tables cand1 `scores-e100`, cand2 `scores-reuse`, cand3 `scores-reuse`, my choice of files): head rho vs human 0.723 / 0.386 / 0.526; judge 0.086. Judge-vs-head Spearman not computed (the script does not give it).
+- N/A: 91 `"N/A"` criterion answers over 60 units; 58 of 60 units have at least one. Score values range 60-100 (11 units at 100, 9 at 60).
+
 ## Pre-mortem (Opus)
 
 Written 2026-11-19 by Opus 5.5, read-only. Lines re-read: `qjudger_client.py:73-235`, `judge_pilot.py:29-131,143-354`, `profile.py:405-475`, `qjudger.py:74-108`, `anthropic.py:35-232`, `client.py:69-74`, `transport.py:209-293`, `settings.py:31-33,411-420`, `errors.py:82`, N200, N127 (thinking, usage). **`.secrets/README.md` was refused by permission and not retried**, so the PM confirms the key-file name `.secrets/qjudger-anthropic.key` against it. Premise: the build matches the plan exactly and still failed. L = likelihood, I = impact (H/M/L); "Plan" says whether the plan already covers the failure.
