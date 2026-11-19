@@ -129,6 +129,11 @@ def test_fit_refuses_mixed_modes_too_few_rows_and_unknown_modes() -> None:
     other = [(vec(f"x{n}", "generate", (1.0, 0.0, 0.0, 0.0)), 5.0) for n in range(40)]
     with pytest.raises(ValueError, match="one supported answer mode"):
         fit_choice_scores(other, other, letters=LETTERS, lambda_grid=GRID, min_items=30)
+    with pytest.raises(
+        ValueError, match="no scored train or tune answer"
+    ) as none_scored:  # P3-c: its own message
+        fit_choice_scores(unscored, unscored, letters=LETTERS, lambda_grid=GRID, min_items=30)
+    assert "modes never mix" not in str(none_scored.value)
 
 
 def test_lambda_is_chosen_on_tune_not_on_train() -> None:

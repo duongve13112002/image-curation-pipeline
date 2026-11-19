@@ -13,6 +13,8 @@ from curation.vlm.errors import (
     ProviderRejected,
     ProviderUnavailable,
     QuotaExhausted,
+    RequestTooLarge,
+    TransportError,
     UnexpectedFailure,
 )
 from curation.vlm.types import VlmRequest
@@ -173,8 +175,8 @@ def test_one_failed_request_is_an_unscored_item_and_a_stop_raises_with_the_answe
     ok = _first_token({"A": 0.25, "B": 0.75})
 
     class Mixed:
-        def __init__(self, error: Any) -> None:
-            self.error = error
+        def __init__(self, error: Any, sent: bool = True) -> None:
+            self.error, self.sent = error, sent
 
         def run(self, requests: Sequence[VlmRequest]) -> Sequence[Any]:
             return [
@@ -182,20 +184,21 @@ def test_one_failed_request_is_an_unscored_item_and_a_stop_raises_with_the_answe
                     request_id=r.request_id,
                     error=self.error if r.request_id == "bad" else None,
                     result=None if r.request_id == "bad" else ok,
-                    sent=True,
+                    sent=self.sent or r.request_id != "bad",
+                    attempts_sent=1 if self.sent or r.request_id != "bad" else 0,
                 )
                 for r in requests
             ]
 
     images = {"a": b"x", "bad": b"y", "c": b"z"}
-    per_request: list[Any] = [
+    answered: list[
+        Any
+    ] = [  # the provider received the request and answered it with a rejection (fix round 2)
         ProviderRejected("400", status=400),
-        ProviderUnavailable("5xx", status=503, attempts=3),
+        ProviderRejected("404", status=404),
         MalformedResponse("shape"),
-        UnexpectedFailure("bug"),
-        ImageError("undecodable"),
     ]
-    for error in per_request:
+    for error in answered:
         got = ask_vectors(Mixed(error), images, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)
         assert got["bad"].vector is None and got["bad"].status == f"request_failed:{type(error).__name__}"
         assert got["bad"].attempts == 1 and got["a"].vector == (0.25, 0.75)
@@ -203,13 +206,98 @@ def test_one_failed_request_is_an_unscored_item_and_a_stop_raises_with_the_answe
         BudgetExhausted("spent"),
         QuotaExhausted("429", status=429, attempts=3),
         ProviderRejected("401", status=401),
+        ProviderRejected("402", status=402),
         ProviderRejected("403", status=403),
+        ProviderUnavailable("5xx", status=503, attempts=3),  # transient by nature: the item was not served
+        TransportError("refused", "connection refused"),
+        UnexpectedFailure("bug"),  # a bug says nothing about the item
+        ImageError("undecodable"),
+        RequestTooLarge("too big"),
         "not a client error",
     ]
     for stop in stops:
         with pytest.raises(StageStopped, match="VLM request failed") as caught:
             ask_vectors(Mixed(stop), images, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)
         assert caught.value.cause is stop and set(caught.value.answered) == {"a", "c"}
+    for error in answered:  # a rejection that never reached the provider (a failed role probe) is no answer
+        with pytest.raises(StageStopped) as unsent:
+            ask_vectors(
+                Mixed(error, sent=False), images, role="r", prompt="p", fallback_prompt="f", letters=LETTERS
+            )
+        assert unsent.value.cause is error and set(unsent.value.answered) == {"a", "c"}
+
+
+def test_a_client_refusal_of_one_item_is_unscored_but_a_role_wide_one_is_a_stop() -> None:
+    """Fix round 2 addendum: ImageError / RequestTooLarge before the send are answers about their item, unless the
+    refusal is not tied to one item (the same error on every request, or one object copied from a failed probe)."""
+    ok = _first_token({"A": 0.25, "B": 0.75})
+
+    def outcome(key: str, error: Any = None, sent: bool = False) -> Any:
+        return SimpleNamespace(
+            request_id=key,
+            error=error,
+            result=None if error is not None else ok,
+            sent=sent or error is None,
+            attempts_sent=0 if error is not None and not sent else 1,
+        )
+
+    class Scripted:
+        def __init__(self, make: Any) -> None:
+            self.make = make
+
+        def run(self, requests: Sequence[VlmRequest]) -> Sequence[Any]:
+            return [self.make(r.request_id) for r in requests]
+
+    images = {"a": b"x", "bad": b"y", "c": b"z"}
+    call: dict[str, Any] = {"role": "r", "prompt": "p", "fallback_prompt": "f", "letters": LETTERS}
+    for error in (ImageError("undecodable"), RequestTooLarge("too big")):
+        got = ask_vectors(
+            Scripted(lambda k, e=error: outcome(k, e) if k == "bad" else outcome(k)), images, **call
+        )
+        assert got["bad"].status == f"request_failed:{type(error).__name__}" and got["bad"].vector is None
+        assert got["bad"].attempts == 0 and got["a"].vector == (0.25, 0.75)  # nothing was drawn for it
+        with pytest.raises(StageStopped):  # a refusal after the ledger drew a unit is not that case: a stop
+            ask_vectors(
+                Scripted(lambda k, e=error: outcome(k, e, sent=True) if k == "bad" else outcome(k)),
+                images,
+                **call,
+            )
+        with pytest.raises(
+            StageStopped
+        ) as every:  # every request refused: a fault of the role, not of an item
+            ask_vectors(Scripted(lambda k, e=error: outcome(k, type(e)("same"))), images, **call)
+        assert not every.value.answered
+    shared = ImageError(
+        "failed probe"
+    )  # one object on every outcome: the probe's error copied to unsent requests
+    with pytest.raises(StageStopped) as copied:
+        ask_vectors(Scripted(lambda k: outcome(k, shared)), {**images, "d": b"w"}, **call)
+    assert not copied.value.answered
+    mixed = {"first": b"1", "a": b"x", "b": b"y"}
+    with pytest.raises(StageStopped) as probe:  # the probe's own request is the bad item; the copies are not
+        ask_vectors(Scripted(lambda k: outcome(k, shared) if k != "b" else outcome(k)), mixed, **call)
+    assert set(probe.value.answered) == {"first", "b"}
+    assert probe.value.answered["first"].status == "request_failed:ImageError"
+
+
+def test_a_failed_probe_makes_only_its_own_request_an_answer() -> None:
+    """The probe is the first request; its rejection is that item's answer, the same error on the unsent ones is not."""
+    error = ProviderRejected("400", status=400)
+
+    class ProbeFails:
+        def run(self, requests: Sequence[VlmRequest]) -> Sequence[Any]:
+            return [
+                SimpleNamespace(
+                    request_id=r.request_id, error=error, result=None, sent=n == 0, attempts_sent=int(n == 0)
+                )
+                for n, r in enumerate(requests)
+            ]
+
+    images = {"first": b"x", "second": b"y", "third": b"z"}
+    with pytest.raises(StageStopped) as caught:
+        ask_vectors(ProbeFails(), images, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)
+    assert set(caught.value.answered) == {"first"}
+    assert caught.value.answered["first"].status == "request_failed:ProviderRejected"
 
 
 def test_generate_mode_records_a_failed_request_as_unscored_and_raises_on_a_stop() -> None:
@@ -221,7 +309,7 @@ def test_generate_mode_records_a_failed_request_as_unscored_and_raises_on_a_stop
 
         def patched(requests: Sequence[VlmRequest]) -> Sequence[Any]:
             return [
-                SimpleNamespace(request_id=o.request_id, error=error, result=None)
+                SimpleNamespace(request_id=o.request_id, error=error, result=None, sent=True, attempts_sent=1)
                 if o.request_id == "bad"
                 else o
                 for o in run(requests)

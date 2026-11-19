@@ -9,7 +9,7 @@ from typing import Any, Protocol
 
 from curation.vlm.types import VlmRequest
 
-from .vlm_fit import LetterVector, VlmStop, is_request_failure, predict, read_vector
+from .vlm_fit import LetterVector, VlmStop, is_item_refusal, is_request_failure, predict, read_vector
 
 MODE_GENERATE = "generate"  # protocol-bound: the pipeline's role mode that returns a parsed object
 
@@ -61,6 +61,28 @@ def _outcomes(client: Client, requests: list[VlmRequest]) -> dict[str, Any]:
     return out
 
 
+def role_wide_refusals(keys: Sequence[str], outcomes: Mapping[str, Any]) -> set[str]:
+    """Keys whose client-side refusal (`is_item_refusal`) is NOT tied to that item, so it stays a stop. `keys` is the
+    request order. (1) One error object on several outcomes is the failed role probe copied to the requests that were
+    never taken (`client.py:1188-1190`, `:1245-1255`): only the first, the probe's own request, is that item's;
+    (2) a dispatch of two or more requests that are ALL refused is a configuration or schema fault of the role
+    (`client.py:649`, `images.py:96-98`, `:146`), not a bad item."""
+    refused = [
+        (key, outcomes[key].error)
+        for key in keys
+        if outcomes[key].error is not None
+        and is_item_refusal(outcomes[key].error, bool(getattr(outcomes[key], "sent", False)))
+    ]
+    wide: set[str] = set()
+    first: dict[int, str] = {}
+    for key, error in refused:
+        if first.setdefault(id(error), key) != key:
+            wide.add(key)
+    if len(keys) >= 2 and len(refused) == len(keys):
+        wide.update(keys)
+    return wide
+
+
 class StageStopped(VlmStop):
     """The backend stopped (budget, quota, refused key) while a batch was in flight. `answered` holds the vector of every
     request that did get an outcome (a recorded failure of one request included): the caller saves them before it
@@ -85,9 +107,10 @@ def ask_vectors(
     outcomes = _outcomes(client, _requests(images, role, prompt, fallback_prompt, letters))
     vectors: dict[str, LetterVector] = {}
     stop: VlmStop | None = None
+    wide = role_wide_refusals(list(images), outcomes)
     for key in images:
         try:
-            vectors[key] = read_vector(key, outcomes[key], letters)
+            vectors[key] = read_vector(key, outcomes[key], letters, key in wide)
         except VlmStop as exc:
             stop = stop or exc
     if stop is not None:
@@ -118,9 +141,12 @@ def score_vlm(
     if mode == MODE_GENERATE:
         outcomes = _outcomes(client, _requests(images, role, prompt, fallback_prompt, letters))
         scores: dict[str, float | None] = {}
+        wide = role_wide_refusals(list(images), outcomes)
         for key, outcome in outcomes.items():
             result = outcome.result
-            if outcome.error is not None and is_request_failure(outcome.error):
+            if outcome.error is not None and is_request_failure(
+                outcome.error, bool(getattr(outcome, "sent", False)), key in wide
+            ):
                 scores[key] = None  # one request failed (counted by the caller), never scored 0
                 continue
             if outcome.error is not None:

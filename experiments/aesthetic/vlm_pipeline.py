@@ -231,6 +231,7 @@ VECTOR_SCHEMA = pa.schema(
         ("input_tokens", pa.int64()),
         ("output_tokens", pa.int64()),
         ("warnings", pa.list_(pa.string())),
+        ("confidence_complete", pa.bool_()),
     ]
 )
 
@@ -251,6 +252,7 @@ def vectors_table(items: Sequence[tuple[LetterVector, str, float]]) -> pa.Table:
             "input_tokens": v.input_tokens,
             "output_tokens": v.output_tokens,
             "warnings": list(v.warnings),
+            "confidence_complete": v.confidence_complete,
         }
         for v, split, human in items
     ]
@@ -259,7 +261,12 @@ def vectors_table(items: Sequence[tuple[LetterVector, str, float]]) -> pa.Table:
 
 def read_vectors(path: Path) -> list[tuple[LetterVector, str, float]]:
     out = []
-    for row in pq.read_table(path).to_pylist():
+    table = pq.read_table(path)
+    if (
+        table.schema.names != VECTOR_SCHEMA.names
+    ):  # a shard of an older layout is never read with a guessed flag
+        raise ValueError(f"vector shard {path.name} has another column layout; remove it to ask again")
+    for row in table.to_pylist():
         vector = None if row["vector"] is None else tuple(row["vector"])
         item = LetterVector(
             row["identity"],
@@ -273,6 +280,7 @@ def read_vectors(path: Path) -> list[tuple[LetterVector, str, float]]:
             row["input_tokens"],
             row["output_tokens"],
             tuple(row["warnings"]),
+            confidence_complete=row["confidence_complete"],
         )
         out.append((item, row["split"], row["human"]))
     return out
@@ -308,30 +316,66 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
-def _partial_paths(table_path: Path) -> tuple[Path, Path]:
-    return table_path.with_suffix(".partial.parquet"), table_path.with_suffix(".partial.json")
+# A partial shard is a pair: the data file `<shard>.partial.<digest16>.parquet` (named by its own content) and the state
+# file `<shard>.partial.json` (identity and the full digest). The state is the commit point and is written LAST, and
+# a save never overwrites the data file the committed state names, so a kill at any point leaves either the previous
+# committed pair or the new one; data files the state does not name are orphans (ignored by a load, removed by the
+# next save or by `drop_partial`).
+_PARTIAL_DIGEST_CHARS = 16  # protocol-bound: the length of the digest in a partial data file name
+
+
+def _partial_state(table_path: Path) -> Path:
+    return table_path.with_suffix(".partial.json")
+
+
+def _partial_data(table_path: Path, digest: str) -> Path:
+    return table_path.with_suffix(f".partial.{digest[:_PARTIAL_DIGEST_CHARS]}.parquet")
+
+
+def _partial_data_files(table_path: Path) -> list[Path]:
+    return sorted(table_path.parent.glob(f"{table_path.stem}.partial.*.parquet"))
+
+
+def _remove_partial_data(table_path: Path, keep: Path | None) -> None:
+    for path in _partial_data_files(table_path):
+        if path.is_symlink():
+            raise ValueError(f"partial vector path {path.name} is linked")
+        if path != keep:
+            path.unlink(missing_ok=True)
 
 
 def drop_partial(table_path: Path) -> None:
-    for path in _partial_paths(table_path):
-        if path.is_symlink():
-            raise ValueError("partial vector path is linked")
-        path.unlink(missing_ok=True)
+    state = _partial_state(table_path)
+    if state.is_symlink():
+        raise ValueError(f"partial vector path {state.name} is linked")
+    state.unlink(
+        missing_ok=True
+    )  # the commit point first: a kill after it leaves orphan data, which is absent
+    state.with_suffix(".json.tmp").unlink(missing_ok=True)
+    _remove_partial_data(table_path, None)
 
 
 def _load_partial(table_path: Path, identity: dict[str, Any], chunk: int) -> dict[str, LetterVector]:
-    data, state = _partial_paths(table_path)
-    if data.is_symlink() or state.is_symlink():
-        raise ValueError("partial vector path is linked")
-    if not state.exists():  # data without its state is an interrupted write: ignored, then overwritten
+    state = _partial_state(table_path)
+    if state.is_symlink():
+        raise ValueError(f"partial vector path {state.name} is linked")
+    if not state.exists():  # data without its state is an interrupted first save: absent
         return {}
     meta = json.loads(state.read_text(encoding="utf-8"))
+    digest = meta.get("output_sha256")
+    data = _partial_data(table_path, digest) if isinstance(digest, str) else None
+    if data is not None and data.is_symlink():
+        raise ValueError(f"partial vector path {data.name} is linked")
     if (
         meta.get("identity") != identity
+        or data is None
         or not data.is_file()
-        or meta.get("output_sha256") != file_digest(data, chunk)
+        or digest != file_digest(data, chunk)
     ):
-        raise ValueError("partial vector shard does not match the current inputs")
+        raise ValueError(
+            f"partial vector shard {state.name} does not match the current inputs; remove it (and its "
+            f"{table_path.stem}.partial.*.parquet files) to ask those items again"
+        )
     return {item.identity: item for item, _, _ in read_vectors(data)}
 
 
@@ -342,16 +386,21 @@ def _save_partial(
     done: dict[str, LetterVector],
     chunk: int,
 ) -> None:
-    data, state = _partial_paths(table_path)
+    state = _partial_state(table_path)
     kept = [
         (done[row["identity"]], row["split"], float(row["score"])) for row in group if row["identity"] in done
     ]
-    write_atomic(data, vectors_table(kept))
+    staging = table_path.with_suffix(".partial.new.parquet")
+    write_atomic(staging, vectors_table(kept))
+    digest = file_digest(staging, chunk)
+    data = _partial_data(table_path, digest)
+    os.replace(staging, data)
     temporary = state.with_suffix(".json.tmp")
     temporary.unlink(missing_ok=True)
     with temporary.open("x", encoding="utf-8") as stream:
-        json.dump({"identity": identity, "output_sha256": file_digest(data, chunk)}, stream, sort_keys=True)
-    os.replace(temporary, state)
+        json.dump({"identity": identity, "output_sha256": digest}, stream, sort_keys=True)
+    os.replace(temporary, state)  # the commit point
+    _remove_partial_data(table_path, data)
 
 
 def ask_resumable(
@@ -393,6 +442,9 @@ def ask_resumable(
             if done:
                 _save_partial(table_path, identity, group, done, chunk)
             raise
+        # The shard is answered but not committed yet: keep the answers until the caller's commit (which calls
+        # `drop_partial`), so a kill in that window does not make the rerun pay for the shard again.
+        _save_partial(table_path, identity, group, done, chunk)
     return {row["identity"]: done[row["identity"]] for row in group}
 
 
@@ -452,16 +504,20 @@ def collect(
                 table_path,
                 vectors_table([(asked[row["identity"]], row["split"], float(row["score"])) for row in group]),
             )
-            state_path.write_text(
-                json.dumps(
+            temporary = state_path.with_suffix(
+                ".json.tmp"
+            )  # atomic: a torn state would be refused by every rerun
+            temporary.unlink(missing_ok=True)
+            with temporary.open("x", encoding="utf-8") as stream:
+                json.dump(
                     {
                         "identity": identity,
                         "output_sha256": file_digest(table_path, profile["download"]["chunk_bytes"]),
                     },
+                    stream,
                     sort_keys=True,
-                ),
-                encoding="utf-8",
-            )
+                )
+            os.replace(temporary, state_path)  # the commit point of the shard
             drop_partial(table_path)
         out.extend((item, human) for item, _, human in read_vectors(table_path))
     return out

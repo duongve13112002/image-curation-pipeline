@@ -18,49 +18,53 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from curation.vlm.client import BACKEND_STOP_STATUSES
-from curation.vlm.errors import (
-    ImageError,
-    MalformedResponse,
-    ProviderRejected,
-    ProviderUnavailable,
-    QuotaExhausted,
-    RequestTooLarge,
-    TransportError,
-    UnexpectedFailure,
-)
+from curation.vlm.errors import ImageError, MalformedResponse, ProviderRejected, RequestTooLarge
 
 from .metrics import _correlation, _ranks
 
-# Errors that end ONE request only (client.py `run` docstring, `_maybe_stop`): the answer is recorded as an unscored
-# item with its reason and never asked again. Everything else (a spent budget, a final 429, a refused key, a ledger,
-# credential, capability or configuration error, or a result that is not a VlmError) stops the stage.
-_PER_REQUEST_ERRORS = (
+# The only errors that are an ANSWER about one item (T-AESCAND4 fix round 2): the provider received the request and
+# rejected it (a 4xx other than the stop statuses) or returned a body that is not the documented shape. An outcome is
+# classified by whether the item was served, not by its class alone: anything else (unsent, transport failure, 5xx or
+# 429 after the retries, a failed role probe, an image the client could not prepare, a bug, a spent budget, a refused
+# key, a ledger, credential or configuration error, a result that is not a VlmError) is a stop. Table: the
+# implementation notes, "classification of client outcomes".
+_ANSWERED_REJECTIONS = (
     ProviderRejected,
-    ProviderUnavailable,
     MalformedResponse,
-    UnexpectedFailure,
-    ImageError,
-    RequestTooLarge,
-    TransportError,
 )  # protocol-bound: the pipeline client's error classes
+# PM decision (fix round 2 addendum): the client's own refusal of one item before the ledger draws a unit is also an
+# answer about that item (unscored, with its reason code), unless it is not tied to one item (`role_wide`).
+_ITEM_REFUSALS = (ImageError, RequestTooLarge)  # protocol-bound: the pipeline client's error classes
 
 
 class VlmStop(ValueError):
-    """A stop of the whole backend (budget, quota, refused key, configuration): the stage saves what was answered and
-    raises. `cause` is the client's error."""
+    """A stop of the whole backend or of this dispatch (budget, quota, refused key, outage, unsent request,
+    configuration): the stage saves what was answered and raises, so a rerun asks the rest again. `cause` is the
+    client's error."""
 
     def __init__(self, cause: object) -> None:
         super().__init__(f"VLM request failed: {type(cause).__name__}")
         self.cause = cause
 
 
-def is_request_failure(error: object) -> bool:
-    """True when `error` ended one request only (recorded as unscored); False for a stop of the backend."""
-    if isinstance(error, QuotaExhausted):
-        return False
-    if isinstance(error, ProviderRejected) and error.status in BACKEND_STOP_STATUSES:
-        return False
-    return isinstance(error, _PER_REQUEST_ERRORS)
+def is_item_refusal(error: object, sent: bool) -> bool:
+    """A refusal of the client itself that is a property of one item and costs nothing: the image cannot be prepared
+    or the prepared images are too large, raised before the ledger draws a unit (`client.py:606`, `:649`; the
+    preparation `images.py:105-138`), so the request is never sent. It is deterministic: asking again fails again."""
+    return not sent and isinstance(error, _ITEM_REFUSALS)
+
+
+def is_request_failure(error: object, sent: bool, role_wide: bool = False) -> bool:
+    """True when `error` is an answer about THIS request (the provider's rejection, or the client's own refusal of
+    this item; recorded as an unscored item, never asked again); False for everything that says nothing about the item
+    (a stop). `role_wide`: the refusal is not tied to this item (see `vlm_scorer.role_wide_refusals`)."""
+    if (
+        not sent
+    ):  # never reached the transport: a down backend, a failed role probe, or a refusal before the send
+        return is_item_refusal(error, sent) and not role_wide
+    if isinstance(error, ProviderRejected):
+        return error.status not in BACKEND_STOP_STATUSES
+    return isinstance(error, MalformedResponse)
 
 
 # Answer modes of a result (curation.vlm.types.MODE_*); the strings are the pipeline's wire constants.
@@ -93,20 +97,22 @@ class LetterVector:
     output_tokens: int | None
     warnings: tuple[str, ...]
     # False when a structured answer named a valid choice but not every letter's confidence: the choice form can use
-    # it, the confidence form cannot (the vector then holds 0.0 for a missing letter and is not a feature row).
+    # it, the confidence form cannot. The vector then holds 0.0 for every letter and is not a feature row. The flag is
+    # stored in the shard and partial files (`VECTOR_SCHEMA`), so a vector read back keeps it.
     confidence_complete: bool = True
 
 
-def read_vector(identity: str, outcome: Any, letters: Sequence[str]) -> LetterVector:
+def read_vector(identity: str, outcome: Any, letters: Sequence[str], role_wide: bool = False) -> LetterVector:
     """Turn one client outcome into a letter vector. A failure of that one request is an unscored vector whose status
-    names the error class (`request_failed:<class>`); a stop of the backend (budget, quota, refused key) raises
-    `VlmStop`."""
+    names the error class (`request_failed:<class>`) and whose `attempts` is what reached the transport (0 for a
+    refusal before the send); a stop of the backend (budget, quota, refused key) raises `VlmStop`."""
     result = outcome.result
     if outcome.error is not None or result is None:
-        if outcome.error is not None and is_request_failure(outcome.error):
+        sent = bool(getattr(outcome, "sent", False))
+        if outcome.error is not None and is_request_failure(outcome.error, sent, role_wide):
             return LetterVector(
                 identity, "", f"request_failed:{type(outcome.error).__name__}", None, None, None, 0.0,
-                1 if getattr(outcome, "sent", False) else 0, None, None, (),
+                int(getattr(outcome, "attempts_sent", 1 if sent else 0)), None, None, (),
             )  # fmt: skip
         raise VlmStop(outcome.error)
     base: dict[str, Any] = {
@@ -259,6 +265,11 @@ def fit_choice_scores(
     form can score, so a form is never preferred for dropping its hard rows. A form with fewer than `min_items` train
     or tune rows is not eligible."""
     modes = {item.mode for item, _ in (*train, *tune) if item.vector is not None}
+    if not modes:
+        raise ValueError(
+            "no scored train or tune answer to fit: every answer is unscored (see the status column of the "
+            "vlm.work_dir vector shards)"
+        )
     if len(modes) != 1 or next(iter(modes)) not in FORMS_OF_MODE:
         raise ValueError("train and tune answers must come from one supported answer mode (modes never mix)")
     mode = next(iter(modes))

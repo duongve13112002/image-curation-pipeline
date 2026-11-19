@@ -13,9 +13,10 @@ import pytest
 
 pytest.importorskip("torch")  # score_cli imports torch; absent from the CPU CI profile
 
+from curation.vlm.errors import ImageError, RequestTooLarge, TransportError
 from experiments.aesthetic.locking import shard_lock
 from experiments.aesthetic.score_cli import score_profile
-from experiments.aesthetic.test_vlm_resume import FlakyClient
+from experiments.aesthetic.test_vlm_resume import DownClient, FlakyClient
 from experiments.aesthetic.test_vlm_stages import KEY, LETTERS, ImageClient, make_profile
 from experiments.aesthetic.vlm_pipeline import PipelineVlm, fit_vlm_profile
 from experiments.aesthetic.vlm_scorer import StageStopped
@@ -89,6 +90,54 @@ def test_score_stop_keeps_the_answered_items_and_the_rerun_asks_only_the_rest(
     assert len(first.asked) + len(second.asked) == 6 and not set(first.asked) & set(second.asked)
     assert all(value is not None for value in rows_of(result).values())
     assert not list((tmp_path / "state/work").glob("test-*.partial.*"))
+
+
+def test_score_records_a_client_refusal_of_one_image_as_unscored_and_asks_it_no_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round 2 addendum: an undecodable image and an oversized request do not block the score stage."""
+    profile, profile_path = score_world(tmp_path, monkeypatch)
+    refusals: dict[str, Exception] = {
+        "test1.png": ImageError("the image cannot be read (UnidentifiedImageError)"),
+        "test4.png": RequestTooLarge("1 image(s) of 99999 bytes exceed the limit"),
+    }
+    client = FlakyClient(refuse=refusals)
+    result = score_profile(profile, profile_path, tmp_path, vlm=PipelineVlm(client, "scorer", KEY))
+    predicted = rows_of(result)
+    assert {key for key, value in predicted.items() if value is None} == set(refusals) and len(predicted) == 6
+    assert len(client.asked) == 4 and not set(refusals) & set(client.asked)
+    states = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted((tmp_path / "state/shards").glob("0*.json"))
+        if not p.name.endswith(".pending.json")
+    ]
+    assert sum(state["unscored_images"] for state in states) == 2  # counted, never scored 0
+    again = FlakyClient(refuse=refusals)
+    assert score_profile(profile, profile_path, tmp_path, vlm=PipelineVlm(again, "scorer", KEY)) == result
+    assert again.asked == []
+
+
+@pytest.mark.parametrize("up_for", [0, 4])
+def test_score_with_a_down_backend_writes_no_finished_table_and_the_rerun_asks_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, up_for: int
+) -> None:
+    """P2-A: never-served items are not scored None for good; the rerun asks them."""
+    profile, profile_path = score_world(tmp_path, monkeypatch)
+    down = DownClient(TransportError("refused", "connection refused"), sent=False, up_for=up_for)
+    with pytest.raises(StageStopped, match="TransportError"):
+        score_profile(profile, profile_path, tmp_path, vlm=PipelineVlm(down, "scorer", KEY))
+    assert len(down.asked) == up_for
+    shards = tmp_path / "state/shards"
+    committed = [p.name for p in shards.glob("0*.json") if not p.name.endswith(".pending.json")]
+    assert (
+        not (tmp_path / "state/score.parquet").exists()
+        and not committed
+        and not list(shards.glob("*.parquet"))
+    )
+    rerun = FlakyClient()
+    result = score_profile(profile, profile_path, tmp_path, vlm=PipelineVlm(rerun, "scorer", KEY))
+    assert len(down.asked) + len(rerun.asked) == 6 and not set(down.asked) & set(rerun.asked)
+    assert all(value is not None for value in rows_of(result).values())
 
 
 def test_score_takes_the_work_dir_lock_and_checks_the_fit_sample(

@@ -5,6 +5,8 @@ ones `tests/vlm/doubles.py` owns). openai_compatible, anthropic and gemini each 
 
 from __future__ import annotations
 
+import io
+import os
 import sys
 import uuid
 from collections.abc import Callable, Iterator
@@ -12,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image
 
 _TESTS = Path(__file__).resolve().parents[2] / "tests"
 for _sub in ("vlm", "storage", "profile"):
@@ -123,6 +126,34 @@ def test_openai_compatible_first_token_vector_and_expected_score(
     assert SCORING_FALLBACK not in scored.warnings
     sent = double.received[-1].json
     assert sent["logprobs"] is True and sent["max_tokens"] == 1
+
+
+def test_the_real_client_refuses_an_undecodable_and_an_oversized_image_without_any_call(
+    made: Callable[..., Double], client_for: Callable[..., VlmClient]
+) -> None:
+    """Fix round 2 addendum, on the real client: both refusals come before the ledger draws, so nothing is sent for
+    them; the other items are scored and the two are unscored items with their reason codes."""
+    noise = Image.frombytes("RGB", (48, 48), os.urandom(48 * 48 * 3))
+    buffer = io.BytesIO()
+    noise.save(buffer, format="PNG")
+    images = {**IMAGES, "broken": b"not an image", "huge": buffer.getvalue()}
+    double = made(lambda r: Reply(200, openai_reply(vlm_helpers.FOUR)))
+    got = ask_vectors(client_for("main", double.url, max_request_image_bytes=2000), images, **CALL)
+    assert {k: v.status for k, v in got.items() if k in IMAGES} == dict.fromkeys(IMAGES, "ok")
+    assert got["broken"].status == "request_failed:ImageError"
+    assert got["huge"].status == "request_failed:RequestTooLarge"
+    assert got["broken"].attempts == 0 and got["huge"].attempts == 0
+    assert got["broken"].vector is None and got["huge"].vector is None  # never scored 0
+    clean = made(lambda r: Reply(200, openai_reply(vlm_helpers.FOUR)))
+    ask_vectors(client_for("main", clean.url, max_request_image_bytes=2000), IMAGES, **CALL)
+    assert len(double.received) == len(clean.received)  # nothing was sent for the two refused items
+    first = made(lambda r: Reply(200, openai_reply(vlm_helpers.FOUR)))
+    fresh = client_for("main", first.url, max_request_image_bytes=2000)
+    # the bad item first, on a client with no stored probe record: the refusal comes before any probe call, so the
+    # others are not poisoned (measured with this double; the poisoned case is covered by the scripted test)
+    again = ask_vectors(fresh, {"broken": b"not an image", **IMAGES}, **CALL)
+    assert again["broken"].status == "request_failed:ImageError" and again["broken"].attempts == 0
+    assert all(again[key].status == "ok" for key in IMAGES)
 
 
 def test_openai_compatible_without_logprobs_falls_back_to_the_structured_answer_with_a_warning(
