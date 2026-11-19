@@ -157,15 +157,26 @@ def s7_score(
         (band.get(c["cluster_id"], "unknown"), c["request_kind"]) for c in mine
     )
     status = Counter((c["request_kind"], c["status"]) for c in mine)
-    own = [
-        c
-        for c in mine
-        if c["request_kind"] == "own" and c["status"] == "ok" and c["raw_p_present"] is not None
-    ]
+    # T-E2EX defect 4: a row is scored by the data it carries, not by its status. An `unadjudicated` row (no calibration
+    # entry, budget, ...) still holds the raw answer; selecting `status == ok` dropped every row of a run whose calibration
+    # file lacked a kind (0 own rows scored). The raw AUC needs no calibration; a fitted cut applies to calibrated rows only.
+    answered = [c for c in mine if c["raw_p_present"] is not None]
+    own = [c for c in answered if c["request_kind"] == "own"]
     pos = [c["raw_p_present"] for c in own if key[(c["source_id"], c["relative_path"])]["folder_correct"]]
     neg = [
         c["raw_p_present"] for c in own if construction_negative(key[(c["source_id"], c["relative_path"])])
     ]
+    calibrated = [c for c in own if c.get("p_present") is not None]
+    cal_pos = [
+        c["p_present"] for c in calibrated if key[(c["source_id"], c["relative_path"])]["folder_correct"]
+    ]
+    cal_neg = [
+        c["p_present"] for c in calibrated if construction_negative(key[(c["source_id"], c["relative_path"])])
+    ]
+    unadjudicated: Counter[tuple[str, str, str]] = Counter(
+        (c["request_kind"], c["status"], str(c.get("reason"))) for c in mine if c["status"] != "ok"
+    )
+    no_answer: Counter[str] = Counter(c["request_kind"] for c in mine if c["raw_p_present"] is None)
     left_out = sum(
         1
         for c in own
@@ -178,6 +189,13 @@ def s7_score(
         "calls_per_band_and_kind": {f"{b}/{k}": n for (b, k), n in sorted(per_band.items())},
         "status_per_kind": {f"{k}/{s}": n for (k, s), n in sorted(status.items())},
         "own_requests_scored": {"in_own_folder": len(pos), "off_topic": len(neg)},
+        "own_rows_answered": len(own),  # every own row that carries a raw answer, whatever its status
+        "own_rows_calibrated": len(calibrated),
+        "own_rows_answered_not_calibrated": len(own) - len(calibrated),
+        "rows_without_answer_per_kind": dict(sorted(no_answer.items())),
+        "unadjudicated_rows_per_kind_status_reason": {
+            f"{k}/{s}/{r}": n for (k, s, r), n in sorted(unadjudicated.items())
+        },
         "off_topic_own_requests_left_out_key_says_present": left_out,
         "off_topic_negatives": CONSTRUCTION_NEGATIVE_NOTE,
         "candidate_and_keyword": "counted only: the key has no per-candidate or per-keyword truth, correctness not scored",
@@ -188,10 +206,14 @@ def s7_score(
         out["own_raw_p_present_auc"] = (
             f"not computed: {len(pos)} in-folder and {len(neg)} off-topic rows, need {min_rows}"
         )
-    if p_cut is not None:
-        ok = sum(1 for p in pos if p >= p_cut) + sum(1 for p in neg if p < p_cut)
-        out["own_accuracy_at_cut"] = {"cut": p_cut, "correct": ok, "n": len(pos) + len(neg),
-                                      "wilson": wilson(ok, len(pos) + len(neg), confidence) if pos or neg else None}  # fmt: skip
+    if (
+        p_cut is not None
+    ):  # the fitted cut is on the CALIBRATED probability: only calibrated rows are measured against it
+        n_cal = len(cal_pos) + len(cal_neg)
+        ok = sum(1 for p in cal_pos if p >= p_cut) + sum(1 for p in cal_neg if p < p_cut)
+        out["own_accuracy_at_cut"] = {"cut": p_cut, "correct": ok, "n": n_cal,
+                                      "wilson": wilson(ok, n_cal, confidence) if n_cal else None,
+                                      "answered_rows_not_calibrated_left_out": len(own) - len(calibrated)}  # fmt: skip
     else:
         out["own_accuracy_at_cut"] = (
             "no cut given (a 0.5 threshold is never used; pass the fitted decision.vlm_present_p_min)"

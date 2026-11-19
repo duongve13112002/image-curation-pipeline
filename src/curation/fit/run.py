@@ -399,16 +399,23 @@ def run_fit(
     concept_labels: str | None = None,
     calibration_only: bool = False,
     benchmark_sources: Sequence[str] = (),
+    soft_labels: bool = False,
 ) -> RunReport:
+    if soft_labels and not calibration_only:
+        raise FitError(
+            "--soft-labels extends --calibration-only (the restricted run); a full run already reads the "
+            "`defect_positives` scenarios it is given"
+        )
     if concept_labels is not None and not router:
         raise FitError("--concept-labels needs --router")
     if keyword_labels is not None and not router:
         raise FitError(
             "--keyword-labels joins agent keyword labels into the router keyword head: it needs --router"
         )
-    if calibration_only and not (router or vlm_calls):
+    if calibration_only and not (router or vlm_calls or soft_labels):
         raise FitError(
-            "--calibration-only runs the router and VLM fits alone: it needs --router or --vlm-calls"
+            "--calibration-only runs the router and VLM fits alone: it needs --router or --vlm-calls "
+            "(or --soft-labels for the blur, compression and watermark fits on constructed labels)"
         )
     if calibration_only and (silver_run is not None or benchmark_sources):
         raise FitError(
@@ -461,11 +468,22 @@ def run_fit(
         calibration_only
     ):  # what the report says about the restriction (absent otherwise, so its text is unchanged)
         inputs.info["calibration_only"] = {
-            "fits": [name for name, on in (("router", router), ("vlm", vlm_calls)) if on],
-            "not_run": ["technical", "health", "dedup", "soft"],
+            "fits": [
+                name
+                for name, on in (
+                    ("router", router),
+                    ("vlm", vlm_calls),
+                    ("soft (constructed labels)", soft_labels),
+                )
+                if on
+            ],
+            "not_run": ["technical", "health", "dedup", *([] if soft_labels else ["soft"])],
         }
     soft_settings: SoftSettings | None = None
-    label_settings = None if calibration_only else settings.label_sources  # no label-source fit in this run
+    # no label-source fit in a restricted run, except the constructed-label soft fits it was asked for (T-E2EX)
+    label_settings = None if calibration_only and not soft_labels else settings.label_sources
+    if soft_labels and label_settings is None:
+        raise FitError("--soft-labels needs the profile block fit.label_sources")
     if label_settings is None and benchmark_sources:
         raise FitError("--benchmark-source needs the profile block fit.label_sources")
     if label_settings is not None:
@@ -489,6 +507,11 @@ def run_fit(
             inputs.defect, defect_info = load_defect_inputs(store, config, by_class, label_settings.sources)
             inputs.info["label_sources"] = defect_info
             soft_settings = SoftSettings.from_config(config)
+        elif soft_labels:
+            raise FitError(
+                "--soft-labels found no `defect_positives` scenario among the --scenario ids (or it holds no rows): "
+                "build the soft-edit labels first (`python -m experiments.e2elarge soft-labels`) and install the key"
+            )
         elif silver_run is not None:
             inputs.defect = {}  # the silver labels are the only class of this run
         else:

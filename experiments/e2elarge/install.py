@@ -13,14 +13,28 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from curation.fspath import is_under, resolve
 from curation.ground_truth import LoadedScenario, load_scenario
-from curation.ground_truth.build import FILES_FILE, LABELS_FILE, REPORT_FILE, SCENARIOS_FILE, STAGE
-from curation.ground_truth.tables import FILES_SCHEMA, LABELS_SCHEMA, SCENARIOS_SCHEMA, make_table
+from curation.ground_truth.build import (
+    DEFECT_FILE,
+    FILES_FILE,
+    LABELS_FILE,
+    REPORT_FILE,
+    SCENARIOS_FILE,
+    STAGE,
+)
+from curation.ground_truth.hooks import load_defect_rows
+from curation.ground_truth.tables import (
+    DEFECT_SCHEMA,
+    FILES_SCHEMA,
+    LABELS_SCHEMA,
+    SCENARIOS_SCHEMA,
+    make_table,
+)
 from curation.profile import load_profile
 from curation.storage import Storage, StorageSettings, shard_id_for
 
@@ -97,18 +111,27 @@ def read_index(built: Path, side: str, project_root: Path) -> tuple[Path, dict[s
     return built_dir / index[side]["root"], dict(index[side]["scenarios"])
 
 
-def digest(loaded: LoadedScenario) -> str:
-    """Content digest of a scenario's key (rows, files, scenario row, report), independent of attempt ids."""
-    parts = {
+def digest(loaded: LoadedScenario, defect: Sequence[Mapping[str, Any]] = ()) -> str:
+    """Content digest of a scenario's key (rows, files, scenario row, report, and the `labels_defect` rows of a
+    `defect_positives` scenario), independent of attempt ids. The defect part is added only when there are rows, so the
+    digest of every other scenario is unchanged."""
+    parts: dict[str, Any] = {
         "labels": sorted(loaded.labels, key=lambda r: r["occurrence_id"]["relative_path"]),
         "files": sorted(loaded.files, key=lambda r: r["relative_path"]),
         "scenario": loaded.scenario,
         "report": loaded.report,
     }
+    if defect:
+        parts["defect"] = sorted(
+            defect,
+            key=lambda r: (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"], r["field"]),
+        )
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
-def _write(store: Storage, loaded: LoadedScenario, stage_hash: str) -> None:
+def _write(
+    store: Storage, loaded: LoadedScenario, stage_hash: str, defect: Sequence[Mapping[str, Any]] = ()
+) -> None:
     sid = str(loaded.scenario["scenario_id"])
     with store.shard_writer(
         STAGE, shard_id_for(sid), stage_hash, str(loaded.scenario["gold_fingerprint"])
@@ -116,6 +139,8 @@ def _write(store: Storage, loaded: LoadedScenario, stage_hash: str) -> None:
         w.write_parquet(LABELS_FILE, make_table(list(loaded.labels), LABELS_SCHEMA))
         w.write_parquet(FILES_FILE, make_table(list(loaded.files), FILES_SCHEMA))
         w.write_parquet(SCENARIOS_FILE, make_table([dict(loaded.scenario)], SCENARIOS_SCHEMA))
+        if defect:
+            w.write_parquet(DEFECT_FILE, make_table([dict(r) for r in defect], DEFECT_SCHEMA))
         w.write_bytes(REPORT_FILE, json.dumps(loaded.report, sort_keys=True).encode("utf-8"))
 
 
@@ -136,6 +161,9 @@ def install_key_tables(
     src = open_store(settings, project_root, f"{run_id}-src", data_root=src_root)
     try:
         loaded = {sid: load_scenario(src, sid) for sid in sorted(scenarios)}
+        defects = {
+            sid: load_defect_rows(src, sid) for sid in sorted(scenarios)
+        }  # [] unless `defect_positives`
         states = {sid: src.read_state(STAGE, shard_id_for(sid)) for sid in loaded}
     finally:
         src.close(f"{run_id}-src")
@@ -149,7 +177,7 @@ def install_key_tables(
             assert sc is not None and states[sid] is not None
             have = load_scenario(dst, sid)
             if have is not None:
-                if digest(have) != digest(sc):
+                if digest(have, load_defect_rows(dst, sid)) != digest(sc, defects[sid]):
                     raise InstallError(
                         f"scenario {sid!r} is already installed in this data root with a different key table; "
                         "refusing to overwrite it (use a new data root or remove the old key deliberately)"
@@ -158,7 +186,7 @@ def install_key_tables(
             elif dry_run:
                 status = "would_install"
             else:
-                _write(dst, sc, states[sid].stage_hash)  # type: ignore[union-attr]
+                _write(dst, sc, states[sid].stage_hash, defects[sid])  # type: ignore[union-attr]
                 status = "installed"
             out.append({"scenario_id": sid, "kind": scenarios[sid], "rows": len(sc.labels), "status": status})
     finally:

@@ -83,6 +83,14 @@ def main(argv: list[str] | None = None) -> int:
         "--benchmark-source",
     )
     parser.add_argument(
+        "--soft-labels",
+        action="store_true",
+        dest="soft_labels",
+        help="with --calibration-only: also run the blur, compression and watermark fits on the constructed labels of the "
+        "`defect_positives` scenarios among --scenario (fit.label_sources must list `synthetic`); the technical, health "
+        "and dedup fits stay out, and no silver or benchmark source is read",
+    )
+    parser.add_argument(
         "--keyword-labels",
         default=None,
         metavar="KEYWORD_RUN",
@@ -136,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             concept_labels=args.concept_labels,
             calibration_only=args.calibration_only,
             benchmark_sources=tuple(args.benchmark_sources),
+            soft_labels=args.soft_labels,
         )
     except (FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)

@@ -1,0 +1,15 @@
+# T-E2EX calibration-only extras for the e2elarge corpus (decisions 365, 367; PM decision pending user review). Every key is required.
+# A separate build: the main corpus spec and its output are untouched. The numbers are PROPOSED sizes, not measured yields:
+# run `python -m experiments.e2elarge plan-extras` first and size the paid run from its expected-pair table.
+base_spec: corpus.e2elarge.yaml      # the main corpus (public sets, names, storage, layout); must be built already
+output_root: data/e2elarge-x         # short on purpose (Windows path limit); never inside the main corpus's output_root
+seed: 20261120
+workers: 2                           # AGENTS.md 8: the dev machine allows at most 2 workers
+source:
+  name: calx                         # the run source ids are calx-cal (suffix of the main spec); short on purpose
+  key_kind: wrong_folder             # the key's scenario kind (a kind the calibration fits read: fit/cal_inputs.py CAL_KINDS)
+folders: {numbered: 10, plain: 12, translated: 11, ambiguous: 11}   # translated and ambiguous folders carry several keywords
+keyword_origin_shares: {text_file: 0.5, csv: 0.25, folder_name: 0.25}
+own_per_folder: 3                    # unused images of a folder's own class kept in it (own-present requests; not the binding cell)
+misplaced_per_folder: 5              # images of OTHER folders' classes placed in each folder: the yield-bearing items
+dev_share: 0.5                       # test is the binding side of the floor, so dev and test are balanced, not 60/40

@@ -1,0 +1,14 @@
+# T-E2EX map of the corpus's edit operations to the soft filter each one tests (decision 367; PM decision pending user review).
+# Every key is required. An edit operation that is not listed (resize, crop, border, caption, screenshot_frame, color_shift,
+# rotate, format_change) is REPORTED by `soft-labels`, never forced onto a filter: it is neither positive nor negative.
+# The LEVELS are assumptions (the corpus records an operation's parameters, not a measured strength); a `gate` leaves an edit
+# whose recorded parameter fails it out of both classes. No gate is set here: choosing a bound is the PM's decision (R-004).
+#   text_heavy (caption edit) and ai_detected have no soft fit in curation.fit, so nothing is mapped for them.
+scenario_id: softedits-cal
+ops:
+  blur: {field: blur, level: severe, gate: null}
+  watermark: {field: watermark, level: medium, gate: null}
+  reencode: {field: compression, level: severe, gate: null}
+pools:                                # a defect pool's provenance: the pita-watermark and kwentar-blur sets of the main spec
+  watermark: {field: watermark, level: medium, gate: null}
+  blur: {field: blur, level: severe, gate: null}
