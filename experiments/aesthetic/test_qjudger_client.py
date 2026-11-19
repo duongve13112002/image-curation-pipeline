@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,12 @@ from curation.vlm.errors import TransportError
 from curation.vlm.secret import Secret
 from experiments.aesthetic.bounded import stop_server
 from experiments.aesthetic.locking import owned_lock
-from experiments.aesthetic.qjudger_client import QJudgerClient, count_results
+from experiments.aesthetic.qjudger_client import (
+    QJudgerClient,
+    count_results,
+    read_ledger_calls,
+    read_ledger_calls_locked,
+)
 
 
 def test_http_double_body_retry_budget_and_parse_failure(tmp_path: Path) -> None:
@@ -256,6 +262,56 @@ def test_admission_waits_for_another_process_sharing_the_ledger_up_to_the_reques
         holder.join(60)
         client.close()
         assert not holder.is_alive(), "the lock holder thread did not finish"
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows refuses to replace a file that is open for reading"
+)
+def test_an_open_read_handle_makes_the_admission_replace_fail_on_windows(tmp_path: Path) -> None:
+    """T-CIFIX5 mechanism (CI run 44479574318): why every ledger reader must hold the ledger lock."""
+    client = _admission_client(tmp_path, 1.0)
+    (tmp_path / "calls.json").write_text('{"calls": 1}', encoding="utf-8")
+    try:
+        with (tmp_path / "calls.json").open("rb"), pytest.raises(PermissionError):
+            client._admit()
+        client._admit()  # the handle is closed: the same admission now succeeds
+        assert read_ledger_calls(tmp_path / "calls.json") == 2
+    finally:
+        client.close()
+
+
+def test_locked_ledger_read_waits_for_a_writer_inside_its_critical_section(tmp_path: Path) -> None:
+    ledger = tmp_path / "calls.json"
+    ledger.write_text('{"calls": 1}', encoding="utf-8")
+    held, release = threading.Event(), threading.Event()
+
+    def writer() -> None:  # an admitting run: holds the lock, replaces the ledger, then lets go
+        with owned_lock(tmp_path / "calls.json.lock"):
+            held.set()
+            release.wait(30)
+            ledger.write_text('{"calls": 2}', encoding="utf-8")
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert held.wait(30)
+        threading.Timer(0.3, release.set).start()
+        assert read_ledger_calls_locked(ledger, wait_seconds=20) == 2  # after the writer, never the stale 1
+        assert release.is_set()
+    finally:
+        release.set()
+        thread.join(60)
+        assert not thread.is_alive(), "the lock holder thread did not finish"
+
+
+def test_locked_ledger_read_refuses_after_the_wait_and_reads_zero_without_a_ledger(tmp_path: Path) -> None:
+    ledger = tmp_path / "calls.json"
+    assert read_ledger_calls_locked(ledger, wait_seconds=1.0) == 0 and not ledger.exists()
+    ledger.write_text('{"calls": 5}', encoding="utf-8")
+    with owned_lock(tmp_path / "calls.json.lock"):
+        with pytest.raises(FileExistsError, match="held by a running process"):
+            read_ledger_calls_locked(ledger, wait_seconds=0.2)
+    assert read_ledger_calls_locked(ledger, wait_seconds=0.2) == 5
 
 
 @pytest.mark.parametrize(

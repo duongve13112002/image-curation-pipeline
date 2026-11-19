@@ -20,8 +20,9 @@ from PIL import Image
 
 from curation.vlm.secret import Secret
 from experiments.aesthetic.bounded import stop_server
+from experiments.aesthetic.locking import owned_lock
 from experiments.aesthetic.qjudger import QJudgerSettings, judge_prompt_parts, load_prompt_data
-from experiments.aesthetic.qjudger_client import QJudgerClient, read_ledger_calls
+from experiments.aesthetic.qjudger_client import QJudgerClient, read_ledger_calls, read_ledger_calls_locked
 
 HERE = Path(__file__).parent
 SENTINEL = "sk-test-SENTINEL-0123456789"
@@ -52,12 +53,24 @@ class Double:
 
 
 def _ledger_now(path: Path) -> int:
-    for _ in range(50):  # a reader may meet the atomic replace on Windows; the writer is quick
-        try:
-            return read_ledger_calls(path)
-        except OSError:
-            time.sleep(0.01)
-    raise AssertionError("ledger unreadable")
+    # Under the ledger lock, like any reader beside a live writer: an open read handle makes the writer's
+    # `os.replace` fail on Windows (T-CIFIX5). The wait is test-only and far above one admission.
+    return read_ledger_calls_locked(path, wait_seconds=20)
+
+
+def test_double_reads_the_ledger_only_while_no_admission_is_in_progress(tmp_path: Path) -> None:
+    """T-CIFIX5: the double's read must wait for the ledger lock, or it races the client's replace on Windows."""
+    ledger = tmp_path / "calls.json"
+    ledger.write_text('{"calls": 1}', encoding="utf-8")
+    answers: list[int] = []
+    with owned_lock(tmp_path / "calls.json.lock"):  # an admission is in progress
+        reader = threading.Thread(target=lambda: answers.append(_ledger_now(ledger)))
+        reader.start()
+        reader.join(0.5)
+        assert reader.is_alive() and answers == []  # the read waits
+        ledger.write_text('{"calls": 2}', encoding="utf-8")
+    reader.join(30)
+    assert answers == [2]
 
 
 @contextmanager

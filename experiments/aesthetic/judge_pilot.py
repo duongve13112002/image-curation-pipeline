@@ -25,7 +25,7 @@ from PIL import Image
 from .locking import file_digest, shard_lock
 from .metrics import _correlation, _ranks
 from .qjudger_anthropic import USAGE_KEYS
-from .qjudger_client import JudgeResult, QJudgerClient, read_ledger_calls
+from .qjudger_client import JudgeResult, QJudgerClient, read_ledger_calls_locked
 
 _UNIT = re.compile(r"u(\d{8})-(\d{4})\.json")
 _UNIT_KEYS = {"identity_sha256", "item", "repeat", "score", "parse_failed", "warnings", "attempts"}
@@ -273,7 +273,7 @@ def _judge_pilot(
         done[(item, repeat)] = result
 
     pending = [i for i in range(len(rows)) if any((i, r) not in done for r in range(repeats))]
-    ledger_before = read_ledger_calls(cfg["ledger"])
+    ledger_before = read_ledger_calls_locked(cfg["ledger"], wait_seconds=cfg["timeout_seconds"])
     owned = client is None and bool(pending)
     if owned:
         client = QJudgerClient(cfg, root)
@@ -298,7 +298,7 @@ def _judge_pilot(
     finally:
         if owned:
             client.close()
-    ledger_after = read_ledger_calls(cfg["ledger"])
+    ledger_after = read_ledger_calls_locked(cfg["ledger"], wait_seconds=cfg["timeout_seconds"])
     records: list[dict[str, Any]] = []
     human: list[float] = []
     predicted: list[float] = []
