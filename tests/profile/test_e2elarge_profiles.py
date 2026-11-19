@@ -184,11 +184,14 @@ def test_chunk_sets_differ_and_the_fit_reads_the_calibration_set() -> None:
 
 def test_source_ids_follow_the_split_and_modes_follow_the_corpus_plan() -> None:
     ids = {n: [s["id"] for s in _values(n)["input"]["sources"]] for n in PROFILES}
-    assert ids[BASE] == ["web-folders", "mixed-crawl", "root-files"]
-    assert ids[CAL] == ["web-folders-cal", "mixed-crawl-cal", "root-files-cal"]
+    # the gold copy is a fourth source of the split profiles; the smoke spec has none (experiments/e2elarge/test_integration.py
+    # checks every id and root against the builder's layout)
+    assert ids[BASE] == ["web-folders", "mixed-crawl", "root-files", "gold-copy"]
+    assert ids[CAL] == ["web-folders-cal", "mixed-crawl-cal", "root-files-cal", "gold-copy-cal"]
     assert ids[SMOKE] == ["web-folders-smoke", "mixed-crawl-smoke", "root-files-smoke"]
     for n in PROFILES:
-        assert [s["mode"] for s in _values(n)["input"]["sources"]] == ["folder", "free_style", "folder"]
+        modes = [s["mode"] for s in _values(n)["input"]["sources"]]
+        assert modes == ["folder", "free_style", "folder"] + (["folder"] if n != SMOKE else [])
 
 
 def test_a_fit_overlay_that_adopts_nothing_changes_no_value(scratch: Path) -> None:

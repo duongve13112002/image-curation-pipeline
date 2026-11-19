@@ -35,6 +35,7 @@ from .label_table import (
 from .layout import load_names, metadata_files, plan_corpus
 from .realize import atomic_write, run_shard, shard_done, shard_file
 from .spec import CorpusSpec, SpecError
+from .split import CALIBRATION, HELD_OUT
 
 LABEL_FILE, REPORT = "label_table.parquet", "build_report.json"
 
@@ -57,19 +58,48 @@ def _gold_copy(spec: CorpusSpec, corpus: Path, log: Callable[[str], None]) -> di
         if loaded is None or local is None:
             raise SpecError("the gold build left no readable scenario in a local store")
         crawl = local / res.root
+        placed = gold_placement(loaded.labels, loaded.files)
         for f in loaded.files:
-            dest = corpus / gold["name"] / f["relative_path"]
-            src = crawl / f["relative_path"]
-            if not (dest.is_file() and dest.stat().st_size == f["size"]):
-                atomic_write(dest, src.read_bytes())
+            for side in placed[f["relative_path"]]:
+                dest = corpus / (spec.prefix(gold["name"], side) + f["relative_path"])
+                if not (dest.is_file() and dest.stat().st_size == f["size"]):
+                    atomic_write(dest, (crawl / f["relative_path"]).read_bytes())
         return {
             "labels": loaded.labels,
             "files": loaded.files,
             "steps": json.loads(loaded.scenario["steps"]),
             "scenario_id": res.scenario_id,
+            "placed": {rel: sorted(sides) for rel, sides in placed.items()},
         }
     finally:
         store.close("gold-build")
+
+
+def gold_placement(labels: list[dict[str, Any]], files: list[dict[str, Any]]) -> dict[str, set[str]]:
+    """File of the gold copy -> the sides whose source root holds it. A labelled file goes to its label's side; a file
+    without a label (a concept text file, a mapping CSV) goes to every side that has a labelled file in the same
+    top-level folder, and to both sides at the source root (a side root never lacks its concept files)."""
+    label_side = {
+        g["occurrence_id"]["relative_path"]: (CALIBRATION if g["split"] == "dev" else HELD_OUT)
+        for g in labels
+    }
+    folder_sides: dict[str, set[str]] = {}
+    for rel, side in label_side.items():
+        if "/" in rel:
+            folder_sides.setdefault(rel.split("/", 1)[0], set()).add(side)
+    both = {CALIBRATION, HELD_OUT}
+    out: dict[str, set[str]] = {}
+    for f in files:
+        rel = f["relative_path"]
+        if rel in label_side:
+            out[rel] = {label_side[rel]}
+        elif "/" in rel:
+            out[rel] = set(
+                folder_sides.get(rel.split("/", 1)[0], ())
+            )  # a folder with no labelled file: dropped
+        else:
+            out[rel] = set(both)
+    return out
 
 
 def verify_disk(corpus: Path, rows: list[dict[str, Any]], extra: set[str]) -> dict[str, int]:
@@ -98,7 +128,7 @@ def verify_disk(corpus: Path, rows: list[dict[str, Any]], extra: set[str]) -> di
 def build_corpus(spec: CorpusSpec, log: Callable[[str], None] = print) -> dict[str, Any]:
     t0 = time.time()
     out = spec.output_root
-    corpus, shards = out / "corpus", out / ".shards"
+    corpus, shards = spec.crawl_root, out / ".shards"
     state = out / "build_state.json"
     if state.is_file() and json.loads(state.read_text(encoding="utf-8"))["spec_digest"] != spec.digest:
         raise SpecError(f"{str(out)!r} holds a build of another specification; use another output_root")
@@ -107,8 +137,11 @@ def build_corpus(spec: CorpusSpec, log: Callable[[str], None] = print) -> dict[s
 
     names = load_names(spec.names_file)
     plan = plan_corpus(spec, names)
+    units = split_units(spec, plan)  # before any file exists: every file is written into its side's folder
+    for o in plan.outs:
+        o.side = units[o.group or o.src.item_id]
     ident = "|".join(
-        f"{o.out_id}:{o.src.item_id}:{o.kind}:{o.group}:{json.dumps(o.chain, sort_keys=True)}"
+        f"{o.out_id}:{o.src.item_id}:{o.kind}:{o.group}:{o.side}:{json.dumps(o.chain, sort_keys=True)}"
         for o in plan.outs
     )
     plan_digest = hashlib.sha256((spec.digest + ident).encode("utf-8")).hexdigest()
@@ -136,11 +169,7 @@ def build_corpus(spec: CorpusSpec, log: Callable[[str], None] = print) -> dict[s
     for i in range(len(chunks)):
         for r in pq.read_table(shard_file(shards, i)).to_pylist():
             realized[r["out_id"]] = r
-    edit_ops = {
-        oid: [a["op"] for a in json.loads(r["applied_chain"]) if a["applied"]] for oid, r in realized.items()
-    }
-    units = split_units(spec, plan, edit_ops)
-    rows = build_rows(spec, plan, realized, units)
+    rows = build_rows(spec, plan, realized)
 
     gold: dict[str, Any] | None = None
     extra = set(meta)
@@ -148,7 +177,10 @@ def build_corpus(spec: CorpusSpec, log: Callable[[str], None] = print) -> dict[s
         gold = _gold_copy(spec, corpus, log)
         rows += gold_rows(spec, gold, spec.digest)
         extra |= {
-            f"{spec['gold_copy']['name']}/{f['relative_path']}" for f in gold["files"] if f["role"] != "image"
+            spec.prefix(spec["gold_copy"]["name"], side) + f["relative_path"]
+            for f in gold["files"]
+            if f["role"] != "image"
+            for side in gold["placed"][f["relative_path"]]
         }
     rows.sort(key=lambda r: r["relative_path"])
     write_label_table(rows, out / LABEL_FILE)

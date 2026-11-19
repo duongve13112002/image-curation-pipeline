@@ -80,6 +80,9 @@ layout:
   free_style_source: {name: mixed-crawl, images: 4000, subfolders: 12}   # source B, free-style: folder names carry no meaning
   root_source: {name: root-files, images: 300}                          # source C: files directly at a source root
   names_file: names.example.yaml
+  crawl_dir: crawl                   # `<output_root>/crawl/<split dir>/<source>` is what the run profiles read
+  split_dirs: {calibration: calibration, held_out: heldout}   # null: one flat tree (the smoke spec)
+  source_id_suffix: {calibration: "-cal", held_out: ""}       # run source id = source name + suffix (profile input.sources ids)
 
 off_topic: {share_per_folder: 0.12, pool_share: 0.25}   # images in a folder that belong to another topic or a pool
 near_duplicates:
@@ -124,7 +127,7 @@ key_scenarios:                       # the `kind` of each source's key table (fi
   folder: wrong_folder
   free_style: free_style_mix
   root: free_style_mix
-  gold_copy: composed_crawl
+  gold_copy: wrong_folder            # `composed_crawl` is no kind the router and Haiku fits read (fit/cal_inputs.py CAL_KINDS); the kind selects the reader, the labels describe the final tree
 
 storage:                             # the `storage` block of a profile; data_root and scratch.path are set per key store
   backend: posix

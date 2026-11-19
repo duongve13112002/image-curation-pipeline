@@ -26,6 +26,7 @@ from curation.ground_truth.transforms import TransformSkip, apply_transform
 from .augment import apply_chain
 from .defects import make_defect
 from .layout import COPY, DEFECT, Out
+from .spec import source_prefix
 
 SHARD_SCHEMA = pa.schema(
     [
@@ -42,9 +43,10 @@ SHARD_SCHEMA = pa.schema(
 )
 
 
-def out_path(corpus: Path, o: Out, ext: str) -> str:
-    parts = [o.source_id, *([o.folder] if o.folder else []), o.stem + ext]
-    return "/".join(parts)
+def out_path(split_dirs: Mapping[str, str] | None, o: Out, ext: str) -> str:
+    """Path below the crawl root: `<split dir>/<source>/<folder>/<stem><ext>` (no split dir in a flat tree)."""
+    parts = [*([o.folder] if o.folder else []), o.stem + ext]
+    return source_prefix(split_dirs, o.source_id, o.side) + "/".join(parts)
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -106,7 +108,7 @@ def realize_one(o: Out, values: Mapping[str, Any], corpus: Path) -> dict[str, An
     elif o.chain:
         data, ext, applied = apply_chain(o.chain, data, ext, st)
     width, height = _dims(data)
-    rel = out_path(corpus, o, ext)
+    rel = out_path(values["layout"]["split_dirs"], o, ext)
     atomic_write(corpus / rel, data)
     return {
         "out_id": o.out_id,

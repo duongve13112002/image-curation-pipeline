@@ -62,6 +62,7 @@ class Out:
     is_rep: bool = False
     off_topic: bool = False
     folder_correct: bool = False
+    side: str = ""  # calibration | held_out, set by the build before any file is written
 
 
 @dataclass
@@ -138,7 +139,8 @@ def plan_corpus(spec: CorpusSpec, names: dict[str, dict[str, Any]]) -> Plan:
     eligible = {
         "translated": [k for k in keys_all if f"{k[0]}/{k[1]}" in names["translated"]],
         "ambiguous": [k for k in keys_all if f"{k[0]}/{k[1]}" in names["ambiguous"]],
-        "numbered": [k for k in keys_all if re.match(r"^\d+\.", k[1])],
+        # a caltech-style `001.name` or a bare number (Flowers 102 has numbers only: deliberately ambiguous folders)
+        "numbered": [k for k in keys_all if re.match(r"^\d+(\.|$)", k[1])],
         "plain": keys_all,
     }
     for kind in ("translated", "ambiguous", "numbered", "plain"):
@@ -297,22 +299,31 @@ def plan_corpus(spec: CorpusSpec, names: dict[str, dict[str, Any]]) -> Plan:
 
 
 def metadata_files(spec: CorpusSpec, plan: Plan) -> dict[str, bytes]:
-    """Concept text files and the mapping CSV of the folder source: relative path (below the corpus root) -> bytes."""
+    """Concept text files and the mapping CSV of the folder source: relative path (below the crawl root) -> bytes.
+
+    Written per side for the folders that hold at least one image on that side (a side's source root must not name a
+    folder it does not contain). Needs `Out.side` set."""
     fs = spec["layout"]["folder_source"]
     sep = fs["keyword_separator"]
     files: dict[str, bytes] = {}
-    rows: list[list[str]] = []
-    for f in sorted(plan.folders, key=lambda x: x.name):
-        if f.origin == "text_file":
-            files[f"{fs['name']}/{f.name}/{fs['text_file_name']}"] = (
-                sep.join(f.keywords) + "\n" + f.description
-            ).encode("utf-8")
-        elif f.origin == "csv":
-            rows.append([f.name, sep.join(f.keywords), f.description])
-    if rows:
-        buf = io.StringIO(newline="")
-        w = csv.writer(buf, lineterminator="\n")
-        w.writerow(["folder", "keywords", "description"])
-        w.writerows(rows)
-        files[f"{fs['name']}/{fs['csv_name']}"] = buf.getvalue().encode("utf-8")
+    sides = sorted({o.side for o in plan.outs})
+    present = {(o.side, o.folder) for o in plan.outs if o.source_id == fs["name"]}
+    for side in sides:
+        base = spec.prefix(fs["name"], side)
+        rows: list[list[str]] = []
+        for f in sorted(plan.folders, key=lambda x: x.name):
+            if (side, f.name) not in present:
+                continue
+            if f.origin == "text_file":
+                files[f"{base}{f.name}/{fs['text_file_name']}"] = (
+                    sep.join(f.keywords) + "\n" + f.description
+                ).encode("utf-8")
+            elif f.origin == "csv":
+                rows.append([f.name, sep.join(f.keywords), f.description])
+        if rows:
+            buf = io.StringIO(newline="")
+            w = csv.writer(buf, lineterminator="\n")
+            w.writerow(["folder", "keywords", "description"])
+            w.writerows(rows)
+            files[f"{base}{fs['csv_name']}"] = buf.getvalue().encode("utf-8")
     return files

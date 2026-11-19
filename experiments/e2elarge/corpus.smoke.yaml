@@ -1,0 +1,98 @@
+# T-E2ELARGE smoke corpus specification (decisions 359, 363; PM decision pending user review): about 300 files with every edit
+# operation and every technical defect present at least once, for the one-job smoke (S1-S9, at most 200 paid calls).
+# One flat tree `<output_root>/crawl/<source>/` (the smoke is one run, no calibration/held-out folders); the key tables still
+# carry a calibration and a held-out side so the fit readers can be checked. No gold copy here (the user's gold set is 1,400+
+# files); the real specification has it.
+project_root: ../..
+output_root: data/e2elarge-smoke
+seed: 20261119
+parallel:
+  workers: 2
+  shard_size: 100
+
+public_sets:
+  - {name: caltech256, root: data/datasets/caltech256/gold, seen_by_earlier_fits: true, max_classes: 256, take_per_class: 6, extensions: [.jpg, .jpeg, .png]}
+  - {name: voc2012, root: data/datasets/voc2012/gold, seen_by_earlier_fits: true, max_classes: 15, take_per_class: 8, extensions: [.jpg, .jpeg, .png]}
+  - {name: food101, root: data/datasets/food101/gold, seen_by_earlier_fits: false, max_classes: 20, take_per_class: 6, extensions: [.jpg, .jpeg, .png]}
+  - {name: flowers102, root: data/datasets/flowers102/gold, seen_by_earlier_fits: false, max_classes: 20, take_per_class: 5, extensions: [.jpg, .jpeg, .png]}
+  - {name: oxfordpet, root: data/datasets/oxfordpet/gold, seen_by_earlier_fits: false, max_classes: 20, take_per_class: 4, extensions: [.jpg, .jpeg, .png]}
+defect_pools:
+  - {name: pita-watermark, root: data/datasets/pita-dea5711/default, extensions: [.jpg, .jpeg, .png], take: 40, defect: watermark, max_side_px: 1024}
+  - {name: kwentar-blur, root: data/datasets/kwentar-blur/extracted, extensions: [.jpg, .jpeg, .png], take: 12, defect: blur, max_side_px: 1024}
+  - {name: t008b-text, root: data/datasets/t008b/funsd, extensions: [.jpg, .jpeg, .png], take: 24, defect: text_document, max_side_px: 1024}
+
+gold_copy:
+  enabled: false
+  name: gold-copy
+  seen_by_earlier_fits: true
+  ground_truth: {unused: gold copy is disabled in the smoke specification}
+  folder_mode: {unused: gold copy is disabled in the smoke specification}
+
+layout:
+  folder_source:
+    name: web-folders
+    folders: {numbered: 3, plain: 3, translated: 3, ambiguous: 2}
+    keyword_origin_shares: {text_file: 0.5, csv: 0.25, folder_name: 0.25}
+    keyword_separator: "|"
+    text_file_name: info.txt
+    csv_name: mapping.csv
+    description_template: "{dataset}: {keywords}"
+  free_style_source: {name: mixed-crawl, images: 170, subfolders: 6}
+  root_source: {name: root-files, images: 30}
+  names_file: names.example.yaml
+  crawl_dir: crawl
+  split_dirs: null                   # one flat tree: the smoke run reads one source root per source
+  source_id_suffix: {calibration: "-smoke", held_out: "-smoke"}
+
+off_topic: {share_per_folder: 0.15, pool_share: 0.25}
+near_duplicates:
+  share: 0.06
+  group_size: [2, 3]
+  transforms:
+    - {op: resize, scale: 0.6, resample: LANCZOS}
+    - {op: reencode, format: jpeg, quality: 55}
+
+augment:
+  share: 0.40
+  ops_per_image_weights: {"1": 0.5, "2": 0.35, "3": 0.15}
+  soft_ops: [blur, watermark, caption]
+  ops:
+    resize: {weight: 8, long_side: [96, 400], resample: LANCZOS}
+    reencode: {weight: 12, format: JPEG, quality: [30, 85], generations: [1, 3]}
+    crop: {weight: 6, keep_fraction: [0.55, 0.90]}
+    blur: {weight: 4, kinds: [gaussian, motion], radius: [1.0, 3.0], length_px: [5, 15], angle_degrees: [0, 180]}
+    watermark: {weight: 5, font_size_fraction: [0.05, 0.12], opacity: [0.35, 0.8], position: [random, center, bottom_right], color: [255, 255, 255], rotation_degrees: [0, 30]}
+    border: {weight: 5, fraction: [0.03, 0.12], styles: [solid, blurred]}
+    caption: {weight: 6, strip_fraction: [0.08, 0.16], font_size_fraction: 0.6, position: [bottom, top]}
+    screenshot_frame: {weight: 4, bar_fraction: [0.05, 0.10], styles: [browser, phone]}
+    color_shift: {weight: 6, modes: [shift, contrast, grayscale], shift: [-40, 40], contrast: [0.6, 1.6]}
+    rotate: {weight: 4, right_angles: ["90", "180"], tilt_degrees: [-8, 8], tilt_share: 0.5}
+    format_change: {weight: 6, formats: [PNG, WEBP, BMP, GIF], quality: [70, 95]}
+
+defects:                             # shares raised so that each kind is present at least once in 300 files
+  shares: {truncated: 0.04, zero_byte: 0.03, not_image: 0.03, animated: 0.04, tiny: 0.04, zero_variance: 0.03}
+  truncate_keep: [0.40, 0.90]
+  animated_frames: [2, 6]
+  animated_formats: [GIF, PNG, WEBP]
+  tiny_max_side_px: 32
+  tiny_min_side_px: 8
+  solid_size: [64, 256]
+  not_image_bytes: [64, 2048]
+  jpeg_quality: 90
+
+split:
+  calibration_share: 0.2
+
+key_scenarios:
+  folder: wrong_folder
+  free_style: free_style_mix
+  root: free_style_mix
+  gold_copy: wrong_folder
+
+storage:
+  backend: posix
+  capabilities: probed_at_start
+  posix: {replace_retries: {max: 3, backoff_s: 0.0}}
+  scratch: {tier: node_local, max_gb: 1, evict: lru, one_writer_per_file: true, claim_stale_s: 5, claim_poll_s: 1}
+  read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 1, cache: scratch}
+  write: {commit: manifest_last, shard_target_mb: 64, key_prefix_spread: shard_id, parallel_writes: 4, orphan_min_age_s: 60}

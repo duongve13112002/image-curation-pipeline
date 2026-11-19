@@ -1,0 +1,7 @@
+confidence: 0.95
+min_rows: 30                   # fewest rows in each class before an AUC is printed
+separation:                    # which scores and edits stand for each soft filter (the five soft filters are off in the run: decision 357)
+  blur: {signals: [blur_lap, lap_fixed], ops: [blur], pool_defects: [blur]}
+  compression: {signals: [bytes_per_pixel], ops: [reencode], pool_defects: []}
+  watermark: {signals: [watermark_p], ops: [watermark], pool_defects: [watermark]}
+  text: {signals: [text_area_ratio], ops: [caption, watermark], pool_defects: [text_document]}

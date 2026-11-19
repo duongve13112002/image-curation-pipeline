@@ -107,6 +107,27 @@ def v_any_mapping(value: Any, path: str) -> dict[str, Any]:
     return value
 
 
+def v_suffix(value: Any, path: str) -> str:
+    """A source-id suffix: a string, possibly empty; source ids are path-safe names (no separator, no space)."""
+    if not isinstance(value, str) or any(c in value for c in "/\\ \t\n"):
+        raise _bad(path, f"must be a string without separators or blanks, got {value!r}")
+    return value
+
+
+def v_split_dirs(value: Any, path: str) -> dict[str, str] | None:
+    """null (flat tree) or {calibration: dir, held_out: dir} with two different single-component names."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"calibration", "held_out"}:
+        raise _bad(path, "must be null or a mapping with exactly the keys calibration and held_out")
+    names = {k: v_str(v, f"{path}.{k}") for k, v in value.items()}
+    if any(c in n for n in names.values() for c in "/\\"):
+        raise _bad(path, "folder names must be single path components")
+    if names["calibration"] == names["held_out"]:
+        raise _bad(path, "the two sides need different folders")
+    return names
+
+
 def v_obj(schema: Mapping[str, Any]) -> Check:
     """A mapping with exactly the keys of `schema`; each value is a Check or a nested schema mapping."""
 
@@ -212,6 +233,9 @@ _SCHEMA: dict[str, Any] = {
         "free_style_source": {"name": v_str, "images": v_int(0), "subfolders": v_int(1)},
         "root_source": {"name": v_str, "images": v_int(0)},
         "names_file": v_str,
+        "crawl_dir": v_str,  # below output_root: the tree the run profiles read (`<crawl_dir>/<split dir>/<source>`)
+        "split_dirs": v_split_dirs,  # side -> folder name below crawl_dir; null: one flat tree for both sides
+        "source_id_suffix": {"calibration": v_suffix, "held_out": v_suffix},  # run source id = name + suffix
     },
     "off_topic": {"share_per_folder": v_share, "pool_share": v_share},
     "near_duplicates": {
@@ -323,6 +347,22 @@ class CorpusSpec:
     def __getitem__(self, key: str) -> Any:
         return self.values[key]
 
+    @property
+    def crawl_root(self) -> Path:
+        return self.output_root / str(self.values["layout"]["crawl_dir"])
+
+    def source_id(self, name: str, side: str) -> str:
+        """The id a run profile gives the source of `name` on `side` (the key table's scenario id)."""
+        return name + str(self.values["layout"]["source_id_suffix"][side])
+
+    def prefix(self, name: str, side: str) -> str:
+        """The path of a source's root below the crawl root, with a trailing slash (`<split dir>/<name>/`)."""
+        return source_prefix(self.values["layout"]["split_dirs"], name, side)
+
+
+def source_prefix(split_dirs: Mapping[str, str] | None, name: str, side: str) -> str:
+    return f"{split_dirs[side]}/{name}/" if split_dirs else f"{name}/"
+
 
 def inside(project_root: Path, raw: str, what: str, *, must_exist: bool) -> Path:
     """`raw` (absolute, or relative to the project root) resolved through links; it must lie inside the project."""
@@ -346,6 +386,15 @@ def validate_values(raw: Mapping[str, Any]) -> dict[str, Any]:
         srcs.append(out["gold_copy"]["name"])
     if len(set(srcs)) != len(srcs):
         raise SpecError("the corpus source names must be unique")
+    suffix = out["layout"]["source_id_suffix"]
+    if out["layout"]["split_dirs"] is None and suffix["calibration"] != suffix["held_out"]:
+        raise SpecError(
+            "layout.source_id_suffix: a flat tree (split_dirs null) holds both sides in one source, so the suffixes must be equal"
+        )
+    if out["layout"]["split_dirs"] is not None and suffix["calibration"] == suffix["held_out"]:
+        raise SpecError(
+            "layout.source_id_suffix: two split trees are two sources of a run, so their ids need different suffixes"
+        )
     if out["defects"]["tiny_min_side_px"] > out["defects"]["tiny_max_side_px"]:
         raise SpecError("defects.tiny_min_side_px exceeds defects.tiny_max_side_px")
     # the gold copy settings are checked by the ground-truth validator itself, before anything is written

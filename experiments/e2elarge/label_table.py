@@ -44,12 +44,18 @@ from .spec import CorpusSpec
 from .split import CALIBRATION, HELD_OUT, assign_split
 
 KEY_SPLIT = {CALIBRATION: "dev", HELD_OUT: "test"}  # `labels_gt.split` accepts dev and test only
+# The fit readers (`pairs.truth_of`, `hooks.concept_reference_rows`) take only `tier gold`, `annotator user` rows of gold
+# certainty; the key tables therefore say `user` where the label is a human's exact knowledge (a benchmark's class, the
+# user's folder) and `builder` for construction-only rows. The label table keeps `benchmark` and the dataset name.
+KEY_ANNOTATOR = {GOLD_EXACT: "user", GOLD_PARTIAL: "user", CONSTRUCTION_ONLY: "builder"}
+KEY_INDEX = "key_index.json"
 SPLIT_STRATEGY = "per_source_item_stratified"
 _L = pa.list_(pa.string())
 LABEL_SCHEMA = pa.schema(
     [
         pa.field("relative_path", pa.string(), nullable=False),
         pa.field("source_id", pa.string(), nullable=False),
+        pa.field("source_name", pa.string(), nullable=False),
         pa.field("source_mode", pa.string(), nullable=False),
         pa.field("relative_path_in_source", pa.string(), nullable=False),
         pa.field("source_dataset", pa.string(), nullable=False),
@@ -137,7 +143,6 @@ def build_rows(
     spec: CorpusSpec,
     plan: Plan,
     realized: Mapping[str, Mapping[str, Any]],
-    split_of_unit: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     soft_ops = spec["augment"]["soft_ops"]
     by_sha: Counter[tuple[str, str]] = Counter((o.source_id, realized[o.out_id]["sha256"]) for o in plan.outs)
@@ -152,13 +157,13 @@ def build_rows(
         applied = json.loads(r["applied_chain"])
         ops = [a["op"] for a in applied if a["applied"]]
         e = expectation(o, soft_ops, ops)
-        in_src = r["relative_path"].split("/", 1)[1]
+        in_src = r["relative_path"][len(spec.prefix(o.source_id, o.side)) :]
         dup = by_sha[(o.source_id, r["sha256"])] > 1
         outcome = None if dup and e["expected_outcome"] == KEEP else e["expected_outcome"]
-        unit = o.group or o.src.item_id
         rows.append(
             {
-                "relative_path": r["relative_path"], "source_id": o.source_id, "source_mode": o.source_mode,
+                "relative_path": r["relative_path"], "source_id": spec.source_id(o.source_id, o.side),
+                "source_name": o.source_id, "source_mode": o.source_mode,
                 "relative_path_in_source": in_src, "source_dataset": o.src.dataset, "source_item_id": o.src.item_id,
                 "seen_by_earlier_fits": bool(seen.get(o.src.dataset, False)), "true_topic": o.topic,
                 "true_tags": list(o.true_tags), "folder_name": o.folder if o.source_mode == MODE_FOLDER else "",
@@ -172,7 +177,7 @@ def build_rows(
                 "expected_tags": list(e["expected"]), "known_present_tags": list(e["known"]),
                 "unknown_tags": list(e["unknown"]), "certainty": e["certainty"], "annotator": "benchmark",
                 "mixed_folder": bool(mixed[(o.source_id, o.folder)]), "gold_folder": "",
-                "split": split_of_unit[unit], "split_group": f"{o.source_id}/{o.folder}" if o.folder else o.src.item_id,
+                "split": o.side, "split_group": f"{o.source_id}/{o.folder}" if o.folder else o.src.item_id,
                 "seed": spec["seed"], "config_hash": spec.digest, "size_bytes": r["size_bytes"],
                 "sha256": r["sha256"], "width": r["width"], "height": r["height"],
             }
@@ -180,13 +185,18 @@ def build_rows(
     return rows
 
 
-def split_units(spec: CorpusSpec, plan: Plan, edit_ops: Mapping[str, Sequence[str]]) -> dict[str, str]:
-    """Unit id (near-duplicate group, else source item) -> side, stratified by source, topic and edit chain."""
+def split_units(
+    spec: CorpusSpec, plan: Plan, edit_ops: Mapping[str, Sequence[str]] | None = None
+) -> dict[str, str]:
+    """Unit id (near-duplicate group, else source item) -> side, stratified by source, topic and edit chain.
+
+    The edit signature is the PLANNED chain (known before any file exists, so files are written straight into their
+    side's folder); `edit_ops` overrides it per output id (tests)."""
     seen: dict[str, tuple[str, str, tuple[str, ...]]] = {}
     for o in plan.outs:
         unit = o.group or o.src.item_id
         stratum = f"defect/{o.defect}" if o.kind == DEFECT else f"{o.source_id}/{o.topic}"
-        ops = tuple(edit_ops.get(o.out_id, ()))
+        ops = tuple(edit_ops.get(o.out_id, ()) if edit_ops is not None else (c["op"] for c in o.chain))
         if unit not in seen or (o.is_rep and o.group):  # the original represents its group
             seen[unit] = (unit, stratum, (str(len(ops)), ops[0] if ops else ""))
     return assign_split(sorted(seen.values()), spec["split"]["calibration_share"], spec["seed"])
@@ -221,7 +231,7 @@ def key_label_row(
         "mixed_folder": row["mixed_folder"],
         "label": None,
         "tier": "gold",
-        "annotator": row["annotator"],
+        "annotator": KEY_ANNOTATOR[row["certainty"]],
         "seed": row["seed"],
         "split": KEY_SPLIT[row["split"]],
         "split_group": row["split_group"],
@@ -248,13 +258,16 @@ def write_key_tables(
     if gold is not None:
         kinds[gold_name] = spec["key_scenarios"]["gold_copy"]
     counts: dict[str, dict[str, int]] = {}
+    index: dict[str, Any] = {}
     fingerprint = spec.digest
     for side, key_split in KEY_SPLIT.items():
         store = open_key_store(spec, side, f"key-{side}")
         try:
             counts[side] = {}
-            for scenario, kind in sorted(kinds.items()):
-                if scenario == gold_name and gold is not None:
+            index[side] = {"root": f"key/{side}", "scenarios": {}}
+            for name, kind in sorted(kinds.items()):
+                scenario = spec.source_id(name, side)  # the id the run profile gives this source
+                if name == gold_name and gold is not None:
                     labels = [
                         {
                             **g,
@@ -270,7 +283,7 @@ def write_key_tables(
                         if f["relative_path"] in {g["occurrence_id"]["relative_path"] for g in labels}
                     ]
                 else:
-                    mine = [r for r in rows if r["source_id"] == scenario and r["split"] == side]
+                    mine = [r for r in rows if r["source_name"] == name and r["split"] == side]
                     sha_count = Counter(r["sha256"] for r in mine)
                     labels = [
                         key_label_row(
@@ -291,7 +304,8 @@ def write_key_tables(
                     "scenario_id": scenario, "kind": kind, "instance_index": 0, "seed": spec["seed"],
                     "config_hash": spec.digest, "gold_fingerprint": fingerprint,
                     "steps": json.dumps([{"op": "e2elarge_corpus", "split": side}]), "materialise": "copies",
-                    "root": f"{spec['output_root']}/corpus/{scenario}", "n_rows": len(labels), "skipped_reason": None,
+                    "root": f"{spec.crawl_root}/{spec.prefix(name, side)}".rstrip("/"), "n_rows": len(labels),
+                    "skipped_reason": None,
                 }  # fmt: skip
                 report = {
                     "kind": kind,
@@ -306,10 +320,15 @@ def write_key_tables(
                     writer.write_parquet(SCENARIOS_FILE, make_table([scenario_row], SCENARIOS_SCHEMA))
                     writer.write_bytes(REPORT_FILE, json.dumps(report, sort_keys=True).encode("utf-8"))
                 counts[side][scenario] = len(labels)
+                index[side]["scenarios"][scenario] = kind
                 if log:
                     log(f"key[{side}] {scenario}: {len(labels)} rows")
         finally:
             store.close(f"key-{side}")
+    data = json.dumps(index, sort_keys=True, indent=1).encode("utf-8")
+    tmp = spec.output_root / (KEY_INDEX + ".part")
+    tmp.write_bytes(data)
+    tmp.replace(spec.output_root / KEY_INDEX)
     return counts
 
 
@@ -321,6 +340,7 @@ def gold_rows(spec: CorpusSpec, gold: Mapping[str, Any], seed_hash: str) -> list
     out: list[dict[str, Any]] = []
     for g in gold["labels"]:
         rel = g["occurrence_id"]["relative_path"]
+        side = CALIBRATION if g["split"] == "dev" else HELD_OUT
         f = files[rel]
         st = steps.get(rel, {})
         chain = (
@@ -330,7 +350,8 @@ def gold_rows(spec: CorpusSpec, gold: Mapping[str, Any], seed_hash: str) -> list
         known = list(g["known_present_tags"])
         out.append(
             {
-                "relative_path": f"{name}/{rel}", "source_id": name, "source_mode": MODE_FOLDER,
+                "relative_path": f"{spec.prefix(name, side)}{rel}", "source_id": spec.source_id(name, side),
+                "source_name": name, "source_mode": MODE_FOLDER,
                 "relative_path_in_source": rel, "source_dataset": name,
                 "source_item_id": g["source_occurrence_id"]["relative_path"],
                 "seen_by_earlier_fits": bool(spec["gold_copy"]["seen_by_earlier_fits"]), "true_topic": g["source_occurrence_id"]["relative_path"].split("/")[0],
@@ -346,7 +367,7 @@ def gold_rows(spec: CorpusSpec, gold: Mapping[str, Any], seed_hash: str) -> list
                 "known_present_tags": known, "unknown_tags": list(g["unknown_tags"]), "certainty": g["label_certainty"],
                 "annotator": g["annotator"], "mixed_folder": bool(g["mixed_folder"]),
                 "gold_folder": g["source_occurrence_id"]["relative_path"].split("/")[0],
-                "split": CALIBRATION if g["split"] == "dev" else HELD_OUT, "split_group": g["split_group"],
+                "split": side, "split_group": g["split_group"],
                 "seed": spec["seed"], "config_hash": seed_hash, "size_bytes": f["size"], "sha256": f["sha256"],
                 "width": None, "height": None,
             }

@@ -20,6 +20,7 @@ input:
     - {id: web-folders, root: data/e2elarge/crawl/heldout/web-folders, mode: folder, concept_csv: auto, info_root: null}   # concept folders: names as a crawler leaves them; text file, mapping CSV or folder name gives the keywords
     - {id: mixed-crawl, root: data/e2elarge/crawl/heldout/mixed-crawl, mode: free_style, concept_csv: null, info_root: null}   # free-style: folder names ignored
     - {id: root-files, root: data/e2elarge/crawl/heldout/root-files, mode: folder, concept_csv: null, info_root: null}   # images directly at a folder-mode root: free-style, no tag (decision 307)
+    - {id: gold-copy, root: data/e2elarge/crawl/heldout/gold-copy, mode: folder, concept_csv: auto, info_root: null}   # the user's gold set as a composed crawl (merged, split, mis-filed, flattened folders, near-duplicate copies); concept text files inside the folders
 
 storage:
   data_root: data/e2elarge-run          # [E2E] held-out run root; its own S7 ledger lives here (`vlm.budget_ledger`)

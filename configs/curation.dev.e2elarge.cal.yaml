@@ -14,6 +14,7 @@ input:
     - {id: web-folders-cal, root: data/e2elarge/crawl/calibration/web-folders, mode: folder, concept_csv: auto, info_root: null}
     - {id: mixed-crawl-cal, root: data/e2elarge/crawl/calibration/mixed-crawl, mode: free_style, concept_csv: null, info_root: null}
     - {id: root-files-cal, root: data/e2elarge/crawl/calibration/root-files, mode: folder, concept_csv: null, info_root: null}
+    - {id: gold-copy-cal, root: data/e2elarge/crawl/calibration/gold-copy, mode: folder, concept_csv: auto, info_root: null}
 
 storage:
   data_root: data/e2elarge-cal          # [E2E] calibration root: S0-S7 stage state, the fitted artifacts and this root's S7 ledger

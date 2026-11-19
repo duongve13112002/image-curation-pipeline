@@ -141,14 +141,30 @@ def test_too_few_classes_for_a_naming_kind_is_refused(tmp_path: Path) -> None:
 # ---- the build --------------------------------------------------------------------------------------------------
 def test_counts_in_the_label_table_equal_files_on_disk(built: dict[str, Any]) -> None:
     spec, rows, report = built["spec"], built["rows"], built["report"]
-    corpus = spec.output_root / "corpus"
+    corpus = spec.crawl_root
     on_disk = {p.relative_to(corpus).as_posix() for p in corpus.rglob("*") if p.is_file()}
     assert {r["relative_path"] for r in rows} <= on_disk
     assert report["disk"]["label_rows"] == len(rows) and report["disk"]["files_on_disk"] == len(on_disk)
     assert not [p for p in on_disk if ".part" in p]
     assert all((corpus / r["relative_path"]).stat().st_size == r["size_bytes"] for r in rows)
-    assert {r["source_id"] for r in rows} == {"web-folders", "mixed-crawl", "root-files", "gold-copy"}
+    assert {r["source_name"] for r in rows} == {"web-folders", "mixed-crawl", "root-files", "gold-copy"}
     assert len(rows) <= 30000
+
+
+def test_every_file_lies_in_its_sides_source_root_with_the_run_source_id(built: dict[str, Any]) -> None:
+    spec, rows = built["spec"], built["rows"]
+    dirs = {"calibration": "calibration", "held_out": "heldout"}
+    for r in rows:
+        side = r["split"]
+        assert r["relative_path"].startswith(f"{dirs[side]}/{r['source_name']}/"), r["relative_path"]
+        assert r["relative_path"] == f"{dirs[side]}/{r['source_name']}/{r['relative_path_in_source']}"
+        assert r["source_id"] == r["source_name"] + {"calibration": "-cal", "held_out": ""}[side]
+    # a side's folder-source root holds the concept files of exactly the folders it has images in
+    for side in dirs:
+        root = spec.crawl_root / dirs[side] / "web-folders"
+        folders = {p.name for p in root.iterdir() if p.is_dir()}
+        have = {r["folder_name"] for r in rows if r["split"] == side and r["source_name"] == "web-folders"}
+        assert folders == have, (side, folders ^ have)
 
 
 def test_split_keeps_items_and_groups_whole_and_is_stratified(built: dict[str, Any]) -> None:
@@ -165,7 +181,7 @@ def test_defects_and_expectations_follow_the_documented_semantics(built: dict[st
     rows = built["rows"]
     by_defect = {k: [r for r in rows if r["defect"] == k] for k in EXPECTED}
     assert all(by_defect[k] for k in EXPECTED), {k: len(v) for k, v in by_defect.items()}
-    corpus = built["spec"].output_root / "corpus"
+    corpus = built["spec"].crawl_root
     for k, rs in by_defect.items():
         for r in rs:
             assert (r["hard_reason_expected"], r["expected_outcome"]) == EXPECTED[k]
@@ -210,17 +226,30 @@ def test_key_tables_load_in_the_existing_reader_per_split(built: dict[str, Any])
     for side, key_split in (("calibration", "dev"), ("held_out", "test")):
         store = open_key_store(spec, side, f"read-{side}")
         try:
-            for scenario, kind in (
+            suffix = {"calibration": "-cal", "held_out": ""}[side]
+            for name, kind in (
                 ("web-folders", "wrong_folder"),
                 ("mixed-crawl", "free_style_mix"),
                 ("root-files", "free_style_mix"),
-                ("gold-copy", "composed_crawl"),
+                ("gold-copy", "wrong_folder"),
             ):
+                scenario = name + suffix
                 loaded = load_scenario(store, scenario)
                 assert loaded is not None, (side, scenario)
                 assert loaded.scenario["kind"] == kind and loaded.scenario["scenario_id"] == scenario
                 want = [r for r in rows if r["source_id"] == scenario and r["split"] == side]
                 assert len(loaded.labels) == len(want) == loaded.scenario["n_rows"]
+                # the fit readers take only user/gold rows of gold certainty; construction rows are the builder's
+                if name != "gold-copy":  # the gold copy keeps build.py's own rows
+                    assert all(
+                        (r["annotator"], r["tier"])
+                        == (
+                            ("user", "gold")
+                            if r["label_certainty"].startswith("gold")
+                            else ("builder", "gold")
+                        )
+                        for r in loaded.labels
+                    )
                 assert {split_of(r) for r in loaded.labels} <= {key_split}
                 assert all(r["occurrence_id"]["source_id"] == scenario for r in loaded.labels)
                 seen_ids.setdefault(side, set()).update(
