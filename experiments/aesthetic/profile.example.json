@@ -32,6 +32,7 @@
   },
   "qjudger": {
     "provider": "openai_chat",
+    "sampling_fields": ["temperature", "top_k", "top_p", "repetition_penalty", "seed"], "extra_headers": {}, "thinking_off_wire": null,
     "pilot_items": 10, "pilot_repeats": 2,
     "endpoint": "deploy_required", "model": "deploy_required", "timeout_seconds": 120,
     "concurrency": 1, "retries": 1, "backoff_seconds": 1.0, "call_budget": 1000, "ledger": "data/aesthetic/state/qjudger-calls.json", "key_file": ".secrets/qjudger.key", "max_tokens": 4096, "temperature": 0,

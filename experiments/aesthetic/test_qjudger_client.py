@@ -263,7 +263,11 @@ def test_admission_waits_for_another_process_sharing_the_ledger_up_to_the_reques
     [
         ("provider", None, "provider"),
         ("provider", "unknown", "provider"),
-        ("provider", "anthropic", "provider"),
+        (
+            "provider",
+            "anthropic",
+            "repetition_penalty",
+        ),  # the cloud route needs its own fields (test_qjudger_anthropic)
         ("provider", "gemini", "provider"),
         ("thinking", True, "thinking"),
         ("call_budget", None, "budget"),

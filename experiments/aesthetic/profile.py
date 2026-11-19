@@ -14,6 +14,7 @@ from .dataset_profile import _unique_object
 from .flag_fit import FIT_FROM_TUNE
 from .manifest import Artifact
 from .qjudger import QJudgerSettings
+from .qjudger_anthropic import validate_route
 from .storage import WRITE_TYPES
 
 
@@ -418,23 +419,32 @@ def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
             "key_file",
             "backoff_seconds",
             "ledger",
+            "sampling_fields",
+            "extra_headers",
+            "thinking_off_wire",
         }
         section = _object(data[name], common | extra, name)
         _endpoint(section["endpoint"], f"{name}.endpoint")
         _text(section["model"], f"{name}.model")
-        for key in ("concurrency", "call_budget", "max_tokens", "top_k"):
+        validate_route(
+            section
+        )  # provider, sampling_fields, headers, thinking fragment, cloud endpoint (F3, F4, F9, F10)
+        listed = set(section["sampling_fields"])
+        for key in ("concurrency", "call_budget", "max_tokens"):
             _int(section[key], f"{name}.{key}", minimum=1)
-        for key in ("retries", "seed"):
-            _int(section[key], f"{name}.{key}", minimum=0)
+        _int(section["retries"], f"{name}.retries", minimum=0)
+        if "top_k" in listed:
+            _int(section["top_k"], f"{name}.top_k", minimum=1)
+        if "seed" in listed:
+            _int(section["seed"], f"{name}.seed", minimum=0)
         _number(section["timeout_seconds"], f"{name}.timeout_seconds", positive=True)
-        _number(section["temperature"], f"{name}.temperature", positive=False)
+        if "temperature" in listed:
+            _number(section["temperature"], f"{name}.temperature", positive=False)
         if type(section["thinking"]) is not bool:
             raise ValueError(f"{name}.thinking must be boolean")
         if section["thinking"]:
             raise ValueError(f"{name}.thinking must be disabled for judge scoring")
         if name == "qjudger":
-            if section["provider"] not in {"openai_chat", "anthropic", "gemini"}:
-                raise ValueError("qjudger.provider is unsupported")
             for key in ("pilot_items", "pilot_repeats"):
                 _int(section[key], f"qjudger.{key}", minimum=2)
             if section["pilot_items"] * section["pilot_repeats"] > section["call_budget"]:
@@ -451,10 +461,12 @@ def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
             section["ledger"] = _path(root, section["ledger"], "qjudger.ledger")
             if not section["ledger"].is_relative_to(paths["state"]):
                 raise ValueError("qjudger.ledger must be under paths.state")
-            _number(section["top_p"], "qjudger.top_p", positive=True)
-            if section["top_p"] > 1:
-                raise ValueError("qjudger.top_p must be at most one")
-            _number(section["repetition_penalty"], "qjudger.repetition_penalty", positive=True)
+            if "top_p" in listed:
+                _number(section["top_p"], "qjudger.top_p", positive=True)
+                if section["top_p"] > 1:
+                    raise ValueError("qjudger.top_p must be at most one")
+            if "repetition_penalty" in listed:
+                _number(section["repetition_penalty"], "qjudger.repetition_penalty", positive=True)
             if section["image_mode"] not in {"upstream_square_1024", "keep_ratio_max_side"}:
                 raise ValueError("unsupported Q-Judger image mode")
             _int(section["image_max_side"], "qjudger.image_max_side", minimum=1)
