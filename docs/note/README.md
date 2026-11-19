@@ -8,6 +8,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N199 | [AADB test set: third-party mirror, official label file, layout](N199-aadb-mirror-and-official-labels.md) | source-verified (Hub API, `AADBinfo.mat` layout), documented (terms), assumption (paper score definition) | T-AESAADB (mirror label: not checked against the official file) |
 | N198 | [Several images in one VLM request: Anthropic, OpenAI-style chat, Gemini, llama-server b12329](N198-multi-image-requests.md) | source-verified (Anthropic page lines, adapters), documented (OpenAI, Gemini, llama-server summaries), assumption (Gemini limits for `generateContent`) | T-CTXGEN design, `src/curation/vlm/adapters/*.py` |
 | N197 | [OS file locks: Win32 LockFileEx and _locking, flock(2), Python msvcrt and fcntl](N197-os-file-lock-semantics.md) | source-verified, experiment | T-AESTHETIC run and ledger locks |
 | N196 | [Qwen-Image-Bench judge script contract](N196-qwen-image-bench-judge-contract.md) | documented | T-AESTHETIC candidate 5 (Q-Judger client) |

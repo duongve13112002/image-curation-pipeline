@@ -315,6 +315,8 @@ def test_state_models_and_evidence_paths_bound_the_other_paths(tmp_path: Path) -
     ):
         moved["paths"][key] = moved["paths"][key].replace("state/", "other/")
     moved["qjudger"]["ledger"] = "data/aesthetic/other/qjudger-calls.json"
+    for key in ("choice_scores_artifact", "work_dir"):
+        moved["vlm"][key] = moved["vlm"][key].replace("state/", "other/")
     assert _load(tmp_path, moved)["paths"]["state"] == (tmp_path / "data/aesthetic/other").resolve()
     models = _ready_profile()
     models["paths"]["models"] = "models/other"
@@ -351,8 +353,11 @@ def test_models_lists_must_match_the_selected_candidate(tmp_path: Path) -> None:
 
 
 def _set_path(data: dict[str, Any], dotted: str, value: Any) -> None:
-    section, key = dotted.split(".")
-    (data["artifacts"][0] if section == "artifacts" else data[section])[key] = value
+    section, *middle, key = dotted.split(".")
+    target = data["artifacts"][0] if section == "artifacts" else data[section]
+    for name in middle:  # `vlm.fit.min_items`: one nested object
+        target = target[name]
+    target[key] = value
 
 
 _PATHS = (
@@ -406,13 +411,43 @@ _BAD: list[tuple[str, Any]] = [
     ("vlm.retries", -1),
     ("vlm.call_budget", 0),
     ("vlm.max_tokens", 0),
+    ("vlm.structured_max_tokens", 0),
     ("vlm.temperature", -1),
     ("vlm.top_k", 0),
     ("vlm.seed", -1),
     ("vlm.thinking", True),
     ("vlm.score_key", ""),
     ("vlm.fallback_prompt", ""),
-    ("vlm.choice_scores", {}),
+    ("vlm.provider", "other"),
+    ("vlm.mode", "other"),
+    ("vlm.endpoint", "http://host.example/v1"),
+    ("vlm.prompt_id", ""),
+    ("vlm.swap_prompt", ""),
+    ("vlm.swap_fallback_prompt", "deploy_required"),
+    ("vlm.image_max_side", 0),
+    ("vlm.choice_letters", ["A"]),
+    ("vlm.choice_letters", ["A", "A"]),
+    ("vlm.choice_letters", ["A", " B"]),
+    ("vlm.choice_scores_artifact", "data/elsewhere/x.parquet"),
+    ("vlm.work_dir", "/absolute/x"),
+    ("vlm.work_dir", "data/aesthetic/state/vlm-choice-scores.parquet"),
+    ("vlm.fit.lambda_grid", []),
+    ("vlm.fit.lambda_grid", [1.0, 0.5]),
+    ("vlm.fit.lambda_grid", [0]),
+    ("vlm.fit.min_items", 1),
+    ("vlm.sample.fit_items", 0),
+    ("vlm.sample.tune_items", 29),
+    ("vlm.sample.test_items", 0),
+    ("vlm.sample.seed", -1),
+    ("vlm.sample.strata", 0),
+    ("vlm.smoke_items", 0),
+    ("vlm.smoke_items", 141),
+    ("vlm.retry_reserve", -1),
+    ("vlm.rejection_stop_after", 0),
+    ("vlm.swap_items", -1),
+    ("vlm.swap_items", 151),
+    ("vlm.time_budget_seconds", 0),
+    ("vlm.call_budget", 424),
     ("metrics.human_low_cut", "fit_from_gt"),
     ("metrics.flag_cut", "fit_from_gt"),
     ("models.siglip2", []),

@@ -87,20 +87,36 @@ OVERRIDES: dict[str, dict[str, Any]] = {
         "run_id": "alternate",
     },
     "vlm": {
+        "provider": "gemini",
+        "mode": "structured_answer",
         "endpoint": "http://localhost:4321/v1",
         "model": "alternate",
+        "prompt_id": "alternate",
         "prompt": "alternate",
         "timeout_seconds": 121,
         "concurrency": 2,
         "retries": 2,
         "call_budget": 999,
         "max_tokens": 129,
+        "structured_max_tokens": 129,
         "temperature": 0.2,
         "top_k": 2,
         "seed": 43,
+        "image_max_side": 512,
         "score_key": "alternate",
         "fallback_prompt": "alternate",
-        "choice_scores": {"A": 4, "B": 2},
+        "choice_letters": ["A", "B", "C"],
+        "choice_scores_artifact": "data/aesthetic/state/alternate-choice-scores.parquet",
+        "work_dir": "data/aesthetic/state/alternate-vlm-work",
+        "fit": {"lambda_grid": [0.5, 5.0], "min_items": 31},
+        "sample": {"fit_items": 141, "tune_items": 61, "test_items": 151, "seed": 43, "strata": 5},
+        "smoke_items": 6,
+        "retry_reserve": 21,
+        "rejection_stop_after": 6,
+        "time_budget_seconds": 99.0,
+        "swap_items": 51,
+        "swap_prompt": "alternate",
+        "swap_fallback_prompt": "alternate",
     },
     "qjudger": {
         "provider": "anthropic",
@@ -162,6 +178,8 @@ def _apply_override(data: dict[str, Any], section: str, key: str, value: Any) ->
             row["path"] = "models/aesthetic/dataset-extra/x.bin"
     else:
         data[section][key] = copy.deepcopy(value)
+    if (section, key) == ("vlm", "provider"):
+        data["vlm"]["endpoint"] = None  # a cloud provider owns its endpoint
     if (section, key) == ("paths", "models"):
         for row in data["artifacts"]:
             if row["category"] == "model":
@@ -177,6 +195,8 @@ def _apply_override(data: dict[str, Any], section: str, key: str, value: Any) ->
         ):
             data["paths"][name] = data["paths"][name].replace("data/aesthetic/state/", value + "/")
         data["qjudger"]["ledger"] = value + "/qjudger-calls.json"
+        for name in ("choice_scores_artifact", "work_dir"):
+            data["vlm"][name] = data["vlm"][name].replace("data/aesthetic/state/", value + "/")
     if (section, key) in {("embedding", "artifact_ids"), ("models", "siglip2")}:
         data["embedding"]["artifact_ids"] = ["siglip2-extra", "siglip2"]
         data["models"]["siglip2"] = ["siglip2-extra", "siglip2"]

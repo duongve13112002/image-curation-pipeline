@@ -55,6 +55,62 @@ def read_aadb(path: Path) -> list[Label]:
     return read_aadb_normalized(labels)
 
 
+def aadb_name(cell: object) -> str:
+    """One image name from a MAT cell (a one-element string array) or a plain string."""
+    value = cell
+    if hasattr(cell, "ravel"):
+        items = cell.ravel().tolist()
+        if len(items) != 1:
+            raise ValueError("AADB name cell must hold exactly one string")
+        value = items[0]
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError("AADB image name must be a nonempty string")
+    if "/" in value or "\\" in value or ":" in value or value in {".", ".."}:
+        raise ValueError(f"AADB image name is not a plain file name: {value!r}")
+    return value
+
+
+def aadb_score(value: object, score_min: float, score_max: float) -> float:
+    """One score from the file, checked against the range the profile declares."""
+    if not math.isfinite(score_min) or not math.isfinite(score_max) or score_min >= score_max:
+        raise ValueError("AADB score range must be finite with min below max")
+    if hasattr(value, "ravel"):
+        items = value.ravel().tolist()
+        if len(items) != 1:
+            raise ValueError("AADB score must be one number")
+        value = items[0]
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("AADB score must be a number")
+    score = float(value)
+    if not math.isfinite(score) or not score_min <= score <= score_max:
+        raise ValueError(f"AADB score outside the declared range: {value!r}")
+    return score
+
+
+def read_aadb_official(path: Path, *, group: str, score_min: float, score_max: float) -> list[Label]:
+    """Read the test list of the official AADBinfo.mat (MAT v5: `testNameList`, `testScore`, 1 x N each).
+
+    The file holds no attributes, so every row carries the profile's `group`; the split is `test`.
+    """
+    from scipy.io import loadmat  # lazy: only the AADB reader needs it
+
+    if not isinstance(group, str) or not group:
+        raise ValueError("AADB group must be a nonempty string")
+    data = loadmat(path, squeeze_me=False)
+    for key in ("testNameList", "testScore"):
+        if key not in data:
+            raise ValueError(f"AADB label file lacks {key}")
+    names, scores = data["testNameList"].ravel().tolist(), data["testScore"].ravel().tolist()
+    if len(names) != len(scores):
+        raise ValueError("AADB name and score counts differ")
+    return read_aadb_normalized(
+        [
+            Label(aadb_name(name), aadb_score(score, score_min, score_max), (group,), "test")
+            for name, score in zip(names, scores, strict=True)
+        ]
+    )
+
+
 def _read_csv(path: Path) -> dict[str, float]:
     rows: dict[str, float] = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:

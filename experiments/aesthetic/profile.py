@@ -91,6 +91,150 @@ def _metrics(metrics: Any, root: Path, evidence_report: Path) -> None:
     block["report"] = report
 
 
+VLM_PROVIDERS = frozenset(
+    {"openai_compatible", "anthropic", "gemini"}
+)  # protocol-bound: the pipeline's providers
+VLM_MODES = frozenset(
+    {"generate", "score_first_token", "structured_answer"}
+)  # protocol-bound: its role modes
+_VLM_KEYS = {
+    "provider",
+    "mode",
+    "endpoint",
+    "model",
+    "timeout_seconds",
+    "concurrency",
+    "retries",
+    "call_budget",
+    "max_tokens",
+    "structured_max_tokens",
+    "temperature",
+    "top_k",
+    "seed",
+    "thinking",
+    "image_max_side",
+    "prompt_id",
+    "prompt",
+    "fallback_prompt",
+    "score_key",
+    "choice_letters",
+    "choice_scores_artifact",
+    "work_dir",
+    "fit",
+    "sample",
+    "smoke_items",
+    "retry_reserve",
+    "rejection_stop_after",
+    "time_budget_seconds",
+    "swap_items",
+    "swap_prompt",
+    "swap_fallback_prompt",
+}
+
+
+def _endpoint(value: Any, where: str) -> None:
+    endpoint = urlsplit(_text(value, where))
+    if (
+        endpoint.scheme not in {"http", "https"}
+        or not endpoint.netloc
+        or endpoint.username
+        or endpoint.password
+    ):
+        raise ValueError(f"{where} is invalid")
+    if endpoint.scheme == "http":
+        host = endpoint.hostname or ""
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host.lower() == "localhost"
+        if not loopback:
+            raise ValueError(f"{where} requires HTTPS outside loopback")
+
+
+def _vlm_section(raw: Any, root: Path, paths: dict[str, Path]) -> None:
+    """Validate `vlm` (candidate 4) and resolve its two paths. Every value is a profile value; none is defaulted."""
+    section = _object(raw, _VLM_KEYS, "vlm")
+    if section["provider"] not in VLM_PROVIDERS:
+        raise ValueError("vlm.provider is unsupported")
+    if section["mode"] not in VLM_MODES:
+        raise ValueError("vlm.mode is unsupported")
+    if section["provider"] == "openai_compatible":
+        _endpoint(section["endpoint"], "vlm.endpoint")
+    elif section["endpoint"] is not None:
+        raise ValueError("vlm.endpoint must be null for a cloud provider (the adapter owns its endpoint)")
+    for key in ("model", "prompt_id", "prompt", "fallback_prompt", "score_key", "swap_prompt"):
+        _text(section[key], f"vlm.{key}")
+    _text(section["swap_fallback_prompt"], "vlm.swap_fallback_prompt")
+    for key in ("concurrency", "call_budget", "max_tokens", "structured_max_tokens", "rejection_stop_after"):
+        _int(section[key], f"vlm.{key}", minimum=1)
+    _int(section["retries"], "vlm.retries", minimum=0)
+    _number(section["timeout_seconds"], "vlm.timeout_seconds", positive=True)
+    _number(section["time_budget_seconds"], "vlm.time_budget_seconds", positive=True)
+    # a null sampling value means the provider takes no such field (the pipeline role holds null too)
+    if section["temperature"] is not None:
+        _number(section["temperature"], "vlm.temperature", positive=False)
+    if section["top_k"] is not None:
+        _int(section["top_k"], "vlm.top_k", minimum=1)
+    if section["seed"] is not None:
+        _int(section["seed"], "vlm.seed", minimum=0)
+    if type(section["thinking"]) is not bool:
+        raise ValueError("vlm.thinking must be boolean")
+    if section["thinking"]:
+        raise ValueError("vlm.thinking must be disabled for judge scoring")
+    if section["image_max_side"] is not None:
+        _int(section["image_max_side"], "vlm.image_max_side", minimum=1)
+    letters = section["choice_letters"]
+    if (
+        not isinstance(letters, list)
+        or len(letters) < 2
+        or any(not isinstance(x, str) or not x or x != x.strip() for x in letters)
+        or len(set(letters)) != len(letters)
+    ):
+        raise ValueError("vlm.choice_letters must be at least two unique, unpadded, ordered letters")
+    for key in ("choice_scores_artifact", "work_dir"):
+        section[key] = _path(root, section[key], f"vlm.{key}")
+        if not section[key].is_relative_to(paths["state"]) or section[key] == paths["state"]:
+            raise ValueError(f"vlm.{key} must be under paths.state")
+    work, artifact = section["work_dir"], section["choice_scores_artifact"]
+    if artifact == work or artifact.is_relative_to(work) or work.is_relative_to(artifact):
+        raise ValueError("vlm.choice_scores_artifact and vlm.work_dir must be distinct and not nested")
+    fit = _object(section["fit"], {"lambda_grid", "min_items"}, "vlm.fit")
+    grid = fit["lambda_grid"]
+    if (
+        not isinstance(grid, list)
+        or not grid
+        or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in grid)
+        or any(b <= a for a, b in zip(grid, grid[1:], strict=False))
+    ):
+        raise ValueError(
+            "vlm.fit.lambda_grid must be a nonempty, strictly increasing list of positive numbers"
+        )
+    _int(fit["min_items"], "vlm.fit.min_items", minimum=len(letters))
+    sample = _object(
+        section["sample"], {"fit_items", "tune_items", "test_items", "seed", "strata"}, "vlm.sample"
+    )
+    for key in ("fit_items", "tune_items", "test_items", "strata"):
+        _int(sample[key], f"vlm.sample.{key}", minimum=1)
+    _int(sample["seed"], "vlm.sample.seed", minimum=0)
+    if sample["fit_items"] < fit["min_items"] or sample["tune_items"] < fit["min_items"]:
+        raise ValueError("vlm.sample fit_items and tune_items must reach vlm.fit.min_items")
+    _int(section["smoke_items"], "vlm.smoke_items", minimum=1)
+    _int(section["retry_reserve"], "vlm.retry_reserve", minimum=0)
+    _int(section["swap_items"], "vlm.swap_items", minimum=0)
+    if section["smoke_items"] > sample["fit_items"] or section["swap_items"] > sample["test_items"]:
+        raise ValueError("vlm.smoke_items and vlm.swap_items must fit inside their samples")
+    planned = (
+        sample["fit_items"]
+        + sample["tune_items"]
+        + sample["test_items"]
+        + section["smoke_items"]
+        + section["swap_items"]
+        + section["retry_reserve"]
+    )
+    if planned > section["call_budget"]:
+        raise ValueError("vlm sample, smoke, swap and retry reserve exceed vlm.call_budget")
+
+
 def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
     """Validate a complete declarative profile before a run; return resolved paths."""
     root = project_root.resolve(strict=True)
@@ -252,51 +396,32 @@ def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
         "seed",
         "thinking",
     }
-    for name in ("vlm", "qjudger"):
-        extra = (
-            {"prompt", "score_key", "fallback_prompt", "choice_scores"}
-            if name == "vlm"
-            else {
-                "provider",
-                "pilot_items",
-                "pilot_repeats",
-                "prompt_source",
-                "fixed_prompt",
-                "score_fail",
-                "score_pass",
-                "score_excel",
-                "top_p",
-                "repetition_penalty",
-                "image_mode",
-                "image_max_side",
-                "image_format",
-                "jpeg_quality",
-                "prompt_data",
-                "prompt_sha256",
-                "key_file",
-                "backoff_seconds",
-                "ledger",
-            }
-        )
+    _vlm_section(data["vlm"], root, paths)
+    for name in ("qjudger",):
+        extra = {
+            "provider",
+            "pilot_items",
+            "pilot_repeats",
+            "prompt_source",
+            "fixed_prompt",
+            "score_fail",
+            "score_pass",
+            "score_excel",
+            "top_p",
+            "repetition_penalty",
+            "image_mode",
+            "image_max_side",
+            "image_format",
+            "jpeg_quality",
+            "prompt_data",
+            "prompt_sha256",
+            "key_file",
+            "backoff_seconds",
+            "ledger",
+        }
         section = _object(data[name], common | extra, name)
-        endpoint = urlsplit(_text(section["endpoint"], f"{name}.endpoint"))
-        if (
-            endpoint.scheme not in {"http", "https"}
-            or not endpoint.netloc
-            or endpoint.username
-            or endpoint.password
-        ):
-            raise ValueError(f"{name}.endpoint is invalid")
-        if endpoint.scheme == "http":
-            host = endpoint.hostname or ""
-            try:
-                loopback = ipaddress.ip_address(host).is_loopback
-            except ValueError:
-                loopback = host.lower() == "localhost"
-            if not loopback:
-                raise ValueError(f"{name}.endpoint requires HTTPS outside loopback")
-        for key in ("model", "prompt") if name == "vlm" else ("model",):
-            _text(section[key], f"{name}.{key}")
+        _endpoint(section["endpoint"], f"{name}.endpoint")
+        _text(section["model"], f"{name}.model")
         for key in ("concurrency", "call_budget", "max_tokens", "top_k"):
             _int(section[key], f"{name}.{key}", minimum=1)
         for key in ("retries", "seed"):
@@ -348,16 +473,6 @@ def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
                     for key in ("prompt_source", "fixed_prompt", "score_fail", "score_pass", "score_excel")
                 )
             )
-        else:
-            _text(section["score_key"], "vlm.score_key")
-            _text(section["fallback_prompt"], "vlm.fallback_prompt")
-            choices = section["choice_scores"]
-            if not isinstance(choices, dict) or not choices:
-                raise ValueError("vlm.choice_scores must be nonempty")
-            for key, value in choices.items():
-                _text(key, "vlm.choice_scores key")
-                if type(value) not in (int, float) or not math.isfinite(value):
-                    raise ValueError("vlm.choice_scores values must be finite")
     _metrics(data["metrics"], root, paths["evidence_report"])
     artifacts = data["artifacts"]
     if not isinstance(artifacts, list) or not artifacts:

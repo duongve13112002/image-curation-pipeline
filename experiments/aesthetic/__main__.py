@@ -37,9 +37,24 @@ def main() -> None:
             "score",
             "evaluate",
             "judge-pilot",
+            "fit-vlm",
+            "vlm-smoke",
+            "vlm-swap",
         ),
     )
     args = parser.parse_args()
+    if args.command in {"fit-vlm", "vlm-smoke", "vlm-swap"}:
+        if args.profile is None:
+            parser.error(f"{args.command} requires --profile")
+        from .vlm_pipeline import fit_vlm_profile, pipeline_vlm, smoke_vlm_profile, swap_vlm_profile
+
+        stage = {"fit-vlm": fit_vlm_profile, "vlm-smoke": smoke_vlm_profile, "vlm-swap": swap_vlm_profile}
+        full = load_profile(args.profile, args.project_root)
+        if full["scoring"]["candidate"] != 4 or full["vlm"]["mode"] == "generate":
+            parser.error(f"{args.command} needs candidate 4 in a letter mode")
+        with pipeline_vlm(full, args.project_root) as vlm:
+            print(json.dumps({args.command: str(stage[args.command](full, vlm))}))
+        return
     if args.command == "judge-pilot":
         if args.profile is None:
             parser.error("judge-pilot requires --profile")

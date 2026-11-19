@@ -139,10 +139,18 @@ def make_world(base: Path, tower: Path) -> World:
             "run_id": "r1",
         },
         "vlm": {
+            "provider": "openai_compatible",
+            "mode": "generate",  # the letter modes have their own tests (test_vlm_candidate.py)
+            "prompt_id": "p0",
             "prompt": "rate it",
             "score_key": "quality",
             "fallback_prompt": "pick one",
-            "choice_scores": {"A": 2.0, "B": 7.0},
+            "choice_letters": ["A", "B"],
+            "choice_scores_artifact": state / "vlm-choice-scores.parquet",
+            "work_dir": state / "vlm-work",
+            "rejection_stop_after": 5,
+            "time_budget_seconds": 3600.0,
+            "sample": {"fit_items": 1, "tune_items": 1, "test_items": 3, "seed": 0, "strata": 1},
         },
         "metrics": {"human_low_cut": 5.5, "flag_cut": 100.0},
     }
