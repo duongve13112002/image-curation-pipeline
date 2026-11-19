@@ -32,7 +32,17 @@ def workflow() -> dict[Any, Any]:
 
 
 def steps(workflow: dict[Any, Any]) -> list[dict[str, Any]]:
+    """Steps of the `checks` job (lint, mypy, drift)."""
     return workflow["jobs"]["checks"]["steps"]
+
+
+def all_steps(workflow: dict[Any, Any]) -> list[dict[str, Any]]:
+    return [step for job in workflow["jobs"].values() for step in job["steps"]]
+
+
+def shard_steps(workflow: dict[Any, Any]) -> list[dict[str, Any]]:
+    """Steps of the `tests` job (the parallel shards)."""
+    return workflow["jobs"]["tests"]["steps"]
 
 
 def test_manual_dispatch_is_the_only_trigger(workflow: dict[Any, Any]) -> None:
@@ -51,77 +61,103 @@ def test_read_only_permissions_and_no_secrets(workflow: dict[Any, Any]) -> None:
 
 
 def test_matrix_covers_both_runners_and_python_versions(workflow: dict[Any, Any]) -> None:
-    job = workflow["jobs"]["checks"]
+    """Every shard of the suite runs on both runners and both Python versions; lint runs once per runner."""
     project = json.loads((REPO_ROOT / ".agents" / "project.json").read_text(encoding="utf-8"))
-    assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["matrix"]["os"] == LABELS
-    assert job["strategy"]["matrix"]["python"] == [project["python"]["min_version"], "3.12"]
-    assert WORKFLOW.read_text(encoding="utf-8").count("timeout-minutes") == 1
+    assert set(workflow["jobs"]) == {"checks", "tests"}
+    for job in workflow["jobs"].values():
+        assert job["strategy"]["fail-fast"] is False  # one run reports everything
+        assert job["strategy"]["matrix"]["os"] == LABELS
+    assert set(workflow["jobs"]["checks"]["strategy"]["matrix"]) == {"os"}
+    tests = workflow["jobs"]["tests"]["strategy"]["matrix"]
+    assert tests["python"] == [project["python"]["min_version"], "3.12"]
+    names = [shard["name"] for shard in tests["shard"]]
+    assert len(names) == len(set(names)) > 1 and all(shard["trees"].split() for shard in tests["shard"])
+
+
+def test_every_hang_is_bounded_without_pytest_faulthandler_timeout(workflow: dict[Any, Any]) -> None:
+    """Job limit and a shorter step limit keep the log of a hung step; `-X faulthandler` only (footer rule 6)."""
+    config = json.loads((CI_DIR / "ci_config.json").read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    limits = [job["timeout-minutes"] for job in jobs.values()]
+    assert all(type(limit) is int and limit > 0 for limit in limits)
+    assert config["run_wait_timeout_seconds"] > 60 * max(limits)  # the host tool outwaits every job
+    step = next(s for s in shard_steps(workflow) if "pytest" in s.get("run", ""))
+    assert 0 < step["timeout-minutes"] < jobs["tests"]["timeout-minutes"]
+    assert [s["name"] for s in all_steps(workflow) if "timeout-minutes" in s] == [step["name"]]
+    # Footer rule 6: the timer-based dump of pytest is refused anywhere in the workflow, comments and env included.
+    text = WORKFLOW.read_text(encoding="utf-8").lower()
+    assert "faulthandler_timeout" not in text and "dump_traceback_later" not in text
+    # Only the plain faulthandler of the interpreter: a crash dumps its stacks, no timer runs.
+    assert "-- python -X faulthandler -m pytest " in step["run"]
+    assert "-o faulthandler" not in step["run"]
 
 
 def test_actions_are_pinned_to_researched_shas(workflow: dict[Any, Any]) -> None:
-    uses = [s["uses"] for s in steps(workflow) if "uses" in s]
+    uses = [s["uses"] for s in all_steps(workflow) if "uses" in s]
     assert uses and {u.split("@")[0]: u.split("@")[1] for u in uses} == PINNED
     assert all(re.fullmatch(r"[0-9a-f]{40}", u.split("@")[1]) for u in uses)
 
 
 def test_visibility_check_runs_before_every_check(workflow: dict[Any, Any]) -> None:
-    names = [s.get("id") for s in steps(workflow)]
-    public = names.index("public")
-    assert all("uses" in s for s in steps(workflow)[:public])  # only checkout and setup come first
-    assert "assert_public.py" in steps(workflow)[public]["run"]
-    for step in steps(workflow)[public + 1 :]:
-        condition = step["if"]
-        assert "!cancelled()" in condition and ("steps.public" in condition or "steps.install" in condition)
+    for job in workflow["jobs"].values():
+        job_steps = job["steps"]
+        names = [s.get("id") for s in job_steps]
+        public = names.index("public")
+        assert all("uses" in s for s in job_steps[:public])  # only checkout and setup come first
+        assert "assert_public.py" in job_steps[public]["run"]
+        for step in job_steps[public + 1 :]:
+            condition = step["if"]
+            assert "!cancelled()" in condition and (
+                "steps.public" in condition or "steps.install" in condition
+            )
 
 
 def test_every_run_step_names_its_shell(workflow: dict[Any, Any]) -> None:
-    for step in steps(workflow):
+    for step in all_steps(workflow):
         if "run" in step:
             assert step.get("shell") == "bash", step.get("name")
 
 
-def test_tests_run_through_the_slot_limiter(workflow: dict[Any, Any]) -> None:
-    runs = [s.get("run", "") for s in steps(workflow)]
+def test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(workflow: dict[Any, Any]) -> None:
+    job = workflow["jobs"]["tests"]
+    runs = [s.get("run", "") for s in job["steps"]]
     pytest_steps = [r for r in runs if "pytest" in r]
-    assert all(r.startswith("python -B tools/agent-workflow/test_slot.py -- ") for r in pytest_steps)
-    # The whole suite (decision 77): each test tree once, the last argument of its step.
-    trees = sorted(r.split()[-1] for r in pytest_steps)
-    # Every directory under tests/ that holds a test module has its step: a new tree cannot be left out of CI.
+    assert len(pytest_steps) == 1 and "pytest" not in "".join(s.get("run", "") for s in steps(workflow))
+    command = pytest_steps[0]
+    # One session per tree through the limiter, `-n 2`, a basetemp per tree, and every tree still run after a failure.
+    assert (
+        "for tree in $SHARD_TREES; do" in command and "|| status=1" in command and "exit $status" in command
+    )
+    assert (
+        "python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q "
+        "-p no:cacheprovider -n 2 --basetemp" in command
+    )
+    assert r'--basetemp ".tmp/ci/${tree//\//-}" "$tree"' in command
+    step = next(s for s in job["steps"] if "pytest" in s.get("run", ""))
+    shards = job["strategy"]["matrix"]["shard"]
+    assert step["env"]["SHARD_TREES"] == "${{ matrix.shard.trees }}"
+    # The whole suite (decision 77): each test tree in exactly one shard.
+    trees = sorted(tree for shard in shards for tree in shard["trees"].split())
+    assert trees == sorted(set(trees)), "a tree is run by two shards"
+    # Every directory under tests/ that holds a test module is in a shard: a new tree cannot be left out of CI.
     found = sorted(
         {p.parent.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests").glob("*/test_*.py")}
     )
     assert [t for t in trees if t.startswith("tests/")] == found
-    assert trees == [
+    assert [t for t in trees if not t.startswith("tests/")] == [
         "experiments/aesthetic",
-        "tests/apply",
-        "tests/cli",
-        "tests/concepts",
-        "tests/decision",
-        "tests/dedup",
-        "tests/embedding_eval",
-        "tests/export",
-        "tests/fit",
-        "tests/flags",
-        "tests/gpu_pass",
-        "tests/ground_truth",
-        "tests/profile",
-        "tests/review",
-        "tests/router",
-        "tests/stages",
-        "tests/storage",
-        "tests/vlm",
         "tools/agent-workflow/tests",
         "tools/ci/tests",
     ]
-    basetemps = [r.split("--basetemp ", 1)[1].split()[0] for r in pytest_steps]
-    assert len(set(basetemps)) == len(basetemps) and all(b.startswith(".tmp/ci/") for b in basetemps)
+    assert all((REPO_ROOT / tree).is_dir() for tree in trees)
     # pytest creates --basetemp but not its parents, and .tmp/ is not in a fresh checkout.
-    assert runs.index("mkdir -p .tmp/ci") < runs.index(pytest_steps[0])
+    assert runs.index("mkdir -p .tmp/ci") < runs.index(command)
 
 
 def test_pipeline_checks_use_the_root_settings(workflow: dict[Any, Any]) -> None:
     by_run = {s.get("run", ""): s for s in steps(workflow)}
+    for job in workflow["jobs"].values():  # both jobs install the same single list before any check
+        assert any(s.get("run") == "python -m pip install -r requirements-cpu.txt" for s in job["steps"])
     for command in ("ruff check src tests", "ruff format --check src tests", "python -m mypy"):
         assert command in by_run, command
     drift = by_run["python -B -m curation.profile.export --dir contracts/schemas --check"]
@@ -147,6 +183,21 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+def _stop_server(server: HTTPServer, thread: threading.Thread, timeout: float) -> None:
+    """Stop the double; `shutdown` blocks forever unless `serve_forever` runs, so it runs in a daemon (T-CISHARD).
+
+    Local to tools/ci/tests, which must not import from experiments/."""
+    stopper = threading.Thread(target=server.shutdown, daemon=True)
+    stopper.start()
+    stopper.join(timeout)
+    stuck = stopper.is_alive()
+    server.server_close()
+    if not stuck:
+        thread.join(timeout)
+    if stuck or thread.is_alive():
+        raise TimeoutError(f"the loopback server did not stop within {timeout:g} s")
+
+
 @pytest.fixture
 def api() -> Iterator[str]:
     server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -156,9 +207,7 @@ def api() -> Iterator[str]:
     try:
         yield f"http://127.0.0.1:{server.server_port}"
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+        _stop_server(server, thread, timeout=10)
 
 
 def check(api_url: str | None, *args: str) -> subprocess.CompletedProcess[str]:

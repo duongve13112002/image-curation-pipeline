@@ -21,6 +21,7 @@ from typing import Any
 import pyarrow.parquet as pq
 import pytest
 
+from experiments.aesthetic.bounded import read_line, stop_server
 from experiments.aesthetic.locking import StaleLockWarning, _try_lock, owned_lock
 from experiments.aesthetic.test_judge_pilot import _paths, _setup
 
@@ -71,7 +72,7 @@ def test_lock_held_by_another_process_is_refused_until_that_process_exits(tmp_pa
         text=True,
     )
     try:
-        assert child.stdout is not None and child.stdout.readline().strip() == "held"
+        assert child.stdout is not None and read_line(child.stdout, 60).strip() == "held"
         with pytest.raises(FileExistsError):
             with owned_lock(lock):
                 raise AssertionError("a live owner's lock was taken")
@@ -175,9 +176,7 @@ def test_a_killed_pilot_is_resumed_without_manual_lock_removal(tmp_path: Path) -
         if first.poll() is None:
             first.kill()
             first.communicate(timeout=60)
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        stop_server(server, thread, 30)
     assert resumed.returncode == 0, resumed.stderr[-2000:]
     assert "recovered stale lock" in resumed.stderr
     report = json.loads(resumed.stdout)
@@ -214,7 +213,8 @@ def test_a_waiting_owner_gets_the_lock_when_the_holder_releases_and_is_refused_a
             assert info.recovered is None
     finally:
         release.set()
-        holder.join()
+        holder.join(60)
+        assert not holder.is_alive(), "the lock holder thread did not finish"
     with pytest.raises(ValueError, match="negative"):
         with owned_lock(lock, wait_seconds=-1):
             raise AssertionError("a negative wait is refused")

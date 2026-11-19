@@ -1,8 +1,17 @@
-# Repository checks on the latest Linux and Windows runners (decisions 75-77, 80).
+# Repository checks on the latest Linux and Windows runners (decisions 75-77, 80, 338).
 # Started only by the PM host tool `python tools/ci/gh_ci.py run`, which makes the repository public for the run
 # and private again afterwards, green or red. Manual dispatch is the only trigger, so no push or pull request can
-# start a run while the repository is private. Every check step runs even when an earlier one failed, so one run
+# start a run while the repository is private. Every check runs even when an earlier one failed, so one run
 # reports everything. Action references are pinned to full commit SHAs (docs/note/N099-github-actions-ci.md).
+#
+# Two jobs. `checks` (one per OS) holds lint, mypy and the drift checks. `tests` runs the whole suite as parallel
+# shards, one job per (OS, Python version, shard): a shard is a group of test directories, each run as its own pytest
+# session. Every directory under tests/ must appear in exactly one shard (tools/ci/tests/test_workflow_and_assert.py).
+#
+# A hang fails instead of cancelling the job (T-CISHARD): the step-level `timeout-minutes` ends a step that never
+# finishes, so its log is kept; the job limits are the last resort. Every pytest interpreter runs with `-X faulthandler`
+# (a crash dumps its stacks); the hang itself is bounded by the test helpers (experiments/aesthetic/bounded.py), never
+# by pytest's dump-after-timeout option (standing rule: AGENT_BRIEF_FOOTER rule 6).
 name: CI
 run-name: CI ${{ inputs.correlation_id }}
 
@@ -19,16 +28,14 @@ permissions:
 
 jobs:
   checks:
-    name: checks (${{ matrix.os }}, Python ${{ matrix.python }})
+    name: checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # The only job time limit; tools/ci/ci_config.json run_wait_timeout_seconds must stay above it.
-    timeout-minutes: 45
+    # Job limit; tools/ci/ci_config.json run_wait_timeout_seconds must stay above every job limit.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        # python.min_version of .agents/project.json and the newest version the dev machine uses.
-        python: ["3.11", "3.12"]
     env:
       PYTHONNOUSERSITE: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -39,10 +46,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python ${{ matrix.python }}
+      # The newest version the dev machine uses; the tests job covers both versions.
+      - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.12"
 
       - name: Require a public repository
         id: public
@@ -59,116 +67,10 @@ jobs:
         run: python -m pip install -r requirements-cpu.txt
 
       # pytest creates --basetemp but not its missing parents, and .tmp/ is not part of the checkout.
-      - name: Create the test scratch directory
+      - name: Create the scratch directory
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
         run: mkdir -p .tmp/ci
-
-      - name: Tests of tools/agent-workflow
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/agent-workflow tools/agent-workflow/tests
-
-      - name: Tests of tools/ci
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/ci tools/ci/tests
-
-      # The package is not installed: pytest finds src/ through `pythonpath` in pyproject.toml, mypy through its
-      # `mypy_path`, and the module entry point through PYTHONPATH=src (as tests/profile runs it).
-      - name: Tests of tests/profile
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/profile tests/profile
-
-      - name: Tests of tests/storage
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/storage tests/storage
-
-      - name: Tests of tests/ground_truth
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/ground_truth tests/ground_truth
-
-      - name: Tests of tests/stages
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/stages tests/stages
-
-      - name: Tests of tests/vlm
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/vlm tests/vlm
-
-      # CPU profile only: the GPU libraries are not installed, so the torch tests skip with a reason.
-      - name: Tests of tests/gpu_pass
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/gpu_pass tests/gpu_pass
-
-      # faiss-cpu comes from requirements-cpu.txt in the install step above: a missing wheel fails that step (and the job),
-      # the tests do not skip. Their importorskip("faiss") only serves a developer machine without the CPU profile.
-      - name: Tests of tests/dedup
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/dedup tests/dedup
-
-      - name: Tests of tests/concepts
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/concepts tests/concepts
-
-      - name: Tests of tests/flags
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/flags tests/flags
-
-      - name: Tests of tests/fit
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/fit tests/fit
-
-      - name: Tests of tests/router
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/router tests/router
-
-      - name: Tests of tests/decision
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/decision tests/decision
-
-      - name: Tests of tests/review
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/review tests/review
-
-      - name: Tests of tests/export
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/export tests/export
-
-      - name: Tests of tests/apply
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/apply tests/apply
-
-      - name: Tests of tests/cli
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/cli tests/cli
-
-      - name: Tests of tests/embedding_eval
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/embedding_eval tests/embedding_eval
-
-      # T-AESTHETIC: the experiment's OS lock has a POSIX `flock` branch that only this Linux job runs.
-      - name: Tests of experiments/aesthetic
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
-        run: python -B tools/agent-workflow/test_slot.py -- python -m pytest -q -p no:cacheprovider -n 2 --basetemp .tmp/ci/aesthetic experiments/aesthetic
 
       - name: ruff check src tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
@@ -180,6 +82,7 @@ jobs:
         shell: bash
         run: ruff format --check src tests
 
+      # The package is not installed: mypy finds src/ through its `mypy_path` in pyproject.toml.
       - name: mypy (settings of pyproject.toml)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
@@ -236,3 +139,81 @@ jobs:
         if: ${{ !cancelled() && steps.public.outcome == 'success' }}
         shell: bash
         run: python -B -I tools/agent-workflow/doc_id_unique.py
+
+  tests:
+    name: tests (${{ matrix.os }}, Python ${{ matrix.python }}, ${{ matrix.shard.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # python.min_version of .agents/project.json and the newest version the dev machine uses.
+        python: ["3.11", "3.12"]
+        # Test directories grouped so that the shards have about the same number of tests (about 2.2k to 2.8k each;
+        # the counts are the balancing measure, per-step durations were not recorded). `trees` is split on spaces;
+        # each tree is its own pytest session (their conftest files differ, tools/ci/tests cannot share one).
+        shard:
+          - name: profile
+            trees: tests/profile tests/embedding_eval tests/apply
+          - name: agent-workflow
+            trees: tools/agent-workflow/tests
+          - name: fit-vlm
+            trees: tests/fit tests/vlm tools/ci/tests
+          - name: data
+            trees: tests/ground_truth tests/gpu_pass tests/storage tests/decision
+          - name: pipeline
+            trees: tests/concepts tests/review tests/dedup tests/flags tests/router tests/stages tests/export tests/cli experiments/aesthetic
+    env:
+      PYTHONNOUSERSITE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check out the dispatched commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Require a public repository
+        id: public
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python tools/ci/assert_public.py --timeout 30
+
+      # requirements-cpu.txt includes requirements-tooling.txt: one install step, one list.
+      - name: Install the CPU test profile
+        id: install
+        if: ${{ !cancelled() && steps.public.outcome == 'success' }}
+        shell: bash
+        run: python -m pip install -r requirements-cpu.txt
+
+      # pytest creates --basetemp but not its missing parents, and .tmp/ is not part of the checkout.
+      - name: Create the test scratch directory
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        run: mkdir -p .tmp/ci
+
+      # The package is not installed: pytest finds src/ through `pythonpath` in pyproject.toml and the module entry
+      # point through PYTHONPATH=src (as tests/profile runs it). CPU profile only: the GPU libraries are not installed,
+      # so the torch tests skip with a reason; faiss-cpu comes from requirements-cpu.txt, so a missing wheel fails the
+      # install step and the tests do not skip. A failing tree does not stop the next one: the step reports all of
+      # them and fails at the end. `timeout-minutes` ends a step that never finishes, with its log kept.
+      - name: Tests of ${{ matrix.shard.name }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 20
+        env:
+          SHARD_TREES: ${{ matrix.shard.trees }}
+        run: |
+          status=0
+          for tree in $SHARD_TREES; do
+            echo "=== pytest $tree ==="
+            python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q -p no:cacheprovider -n 2 --basetemp ".tmp/ci/${tree//\//-}" "$tree" || status=1
+          done
+          exit $status

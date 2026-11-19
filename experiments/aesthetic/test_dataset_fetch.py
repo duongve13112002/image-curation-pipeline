@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from experiments.aesthetic.bounded import stop_server
 from experiments.aesthetic.dataset_fetch import _extract_zip, fetch_datasets
 
 
@@ -76,9 +77,7 @@ def test_download_extract_budget_and_server_double(tmp_path: Path) -> None:
             fetch_datasets(tmp_path, [entry], settings, ledger, opener=opener)
         assert seen == ["/fixture"]
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        stop_server(server, thread, 30)
 
 
 @pytest.mark.parametrize("entry", ["../escape", "/absolute", "dir/../../escape"])
