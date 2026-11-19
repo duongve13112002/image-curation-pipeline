@@ -268,3 +268,6 @@ Evidence: `evidence/aesthetic/aadb-cand2.json`, `aadb-cand3.json` (1,000 scored,
 - **Current status:** candidates 2 and 3 evaluated on AADB; candidate 1 embedded but blocked at scoring.
 - **What the next agent must do:** PM decides (a) or (b); commit nothing under `runs/`.
 - **What must not be repeated:** the embedding passes (tables are pinned by digest).
+
+### Candidate 1 resolved (T-HEADBIND step 8, decision 352; code `45f7f39`)
+Candidate 1 now scores on AADB: SigLIP 2 + own head (refit on CPU, weights and bias exactly equal to the `f471f45e` head; bound to the tower and head digest) gives **AADB Spearman 0.5088** (1,000 scored, 0 unscored), against cand2 0.4856 and cand3 0.3778. Evidence: `evidence/aesthetic/aadb-cand1.json`, `head_binding.fit_binding_source "declared"`, `fit_embedding_sha256 c0b447c9...`, `scored_embedding_sha256 0ac0554c...`. The TAD66K leak status stays `unknown` (N195); label caveat unchanged (third-party mirror). Details: `tasks/active/T-HEADBIND.md`.

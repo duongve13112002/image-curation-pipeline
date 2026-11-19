@@ -1,0 +1,59 @@
+{
+  "candidate": "1",
+  "leak": "unknown",
+  "leak_source": "N195: head fitted on TAD66K train; SigLIP 2 pretraining data undisclosed, so overlap is unknown",
+  "image_count": 1000,
+  "scored_count": 1000,
+  "unscored_count": 0,
+  "wall_seconds_per_image": 0.00017200000000593718,
+  "peak_vram_bytes": 0,
+  "metrics": {
+    "pearson": 0.5290152257316534,
+    "spearman": 0.5087869080378545,
+    "pairwise_agreement": 0.6885264445189063,
+    "comparable_pairs": 468547
+  },
+  "group_metrics": {
+    "aadb-test": {
+      "pearson": 0.5290152257316534,
+      "spearman": 0.5087869080378545,
+      "pairwise_agreement": 0.6885264445189063,
+      "comparable_pairs": 468547
+    }
+  },
+  "group_audit_method": "per supplied attribute or theme; descriptive, not a demographic inference",
+  "cut_metrics": "not_applicable",
+  "evidence_label": "third-party mirror, not checked against the official file",
+  "label_source_commit": "fe81f56770c59cc09eb4b9359c90c55fe5eca74c",
+  "score_table_sha256": "be25c87353ccd0bd77fd4d5b880edfd03b6076eadcff0c9b69c57cb715d42698",
+  "score_input_sha256": "26e3d5a4314cec0c8268158fefddae5523d986d9c4715ef7ab1b4fd590edde0e",
+  "parse_failures": 0,
+  "reported_unscored_images": 0,
+  "warnings": [],
+  "head_binding": {
+    "binding_sha256": "046fee6f2ba5fbcfacf698470e8795162db412ebd2d281f35212d445db2e3015",
+    "fit_binding_source": "declared",
+    "fit_dataset_sha256": "1da6faab244f70ec2d3dbd22559669dbc8e70561cdffdc0dacfc65d23c7b2cce",
+    "fit_embedding_sha256": "c0b447c9ca5a56fdcc58b233ad4507af4caceded36f8b3c51c6b98d2b1a6dc29",
+    "fit_profile_sha256": "6ee0bbfc3cde8ecd08c652c1520041d45016eeeac4d5227741db4b0e29f0bd45",
+    "head_sha256": "957f6647d48b044ea69dd31132215953016491a7b6a14eacf5b79080a2e3a517",
+    "scored_dataset_sha256": "88e96aeae60d5cdb3dbf66bb7dd525998c6733318d442948400a41a4e7b2705c",
+    "scored_embedding_sha256": "0ac0554c7025cdf2bb887a379b140df5efaad94e769feeb8314aa37b6a1a14fc"
+  },
+  "artifact_hash_scope": "declared manifest pins; artifact files not verified by evaluation",
+  "profile_sha256": "213ec1a6b42ec4cf8f2fa729587da3ae91d366e2aba5798c58960b68fa97c417",
+  "artifact_sha256": {
+    "dataset:tad66k-images": "fb1b3eb3304f80aec5a18313b05611c3cd6a0adb83ea4a6eceecb91646894895",
+    "model:siglip2-config": "73477b47ae9a395f008f993ebd8fb5c16ce0b5e8419ffdf2f5b2183b260f9cff",
+    "model:siglip2-preprocessor": "fb2817d3523ca3b666c859f15320c7138416bc38ffc515e2963f78c868c51c90",
+    "model:siglip2-model": "9f4f4a49f908ef0c979bce8ff5a5c0e88882dc6c5dc4304387cbbd152558e2c2",
+    "model:siglip1-config": "adc04928d8fd19a61822584fe0cf2e813e5ebac17f3e49fb1ea096860ae6457b",
+    "model:siglip1-preprocessor": "f59da2f87c3cd079bd4f8f3037e81b277c60c498e279a8020331f67a5a3157e8",
+    "model:siglip1-model": "ea2abad2b7f8a9c1aa5e49a244d5d57ffa71c56f720c94bc5d240ef4d6e1d94a",
+    "model:clip-config": "8a09b467700c58138c29d53c605b34ebc69beaadd13274a8a2af8ad2c2f4032a",
+    "model:clip-preprocessor": "910e70b3956ac9879ebc90b22fb3bc8a75b6a0677814500101a4c072bd7857bd",
+    "model:clip-model": "a2bf730a0c7debf160f7a6b50b3aaf3703e7e88ac73de7a314903141db026dcb",
+    "model:laion-head": "21dd590f3ccdc646f0d53120778b296013b096a035a2718c9cb0d511bff0f1e0",
+    "model:v25-head": "a6caf256b3dc434273c98dcb12f6bf17c5d4fc647d8df11f038386923dd06220"
+  }
+}
