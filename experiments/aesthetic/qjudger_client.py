@@ -28,6 +28,14 @@ from .qjudger import (
     prepare_judge_image,
     reduce_checklist,
 )
+from .qjudger_anthropic import (
+    AUTH,
+    TRANSIENT_STATUSES,
+    build_request,
+    parse_response,
+    score_answer,
+    validate_route,
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +49,9 @@ class JudgeResult:
     raw_text: str | None = None
     checklist_json: str | None = None
     image_size: tuple[int, int] | None = None
+    # Cloud route only (T-QJCLOUD): the provider's stop reason and billing counts of the answer; None on the local route.
+    stop_reason: str | None = None
+    usage: dict[str, int] | None = None
 
 
 def count_results(results: Mapping[str, JudgeResult]) -> dict[str, int]:
@@ -70,8 +81,7 @@ class QJudgerClient:
         secret: Secret | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        if profile.get("provider") != "openai_chat":
-            raise ValueError("judge provider cannot preserve the pinned prompt contract")
+        validate_route(profile)  # before any key read, ledger change or request (F9, F10)
         if profile.get("thinking") is not False:
             raise ValueError("judge thinking must be disabled")
         if type(profile.get("call_budget")) is not int or profile["call_budget"] < 1:
@@ -138,7 +148,9 @@ class QJudgerClient:
             if stop.is_set():
                 return None
             try:
-                result = self._one(*item)
+                result = self._one(*item, stop=stop)
+                if result is None:  # abandoned in a retry wait after another unit stopped the run
+                    return None
                 if on_result is not None:
                     on_result(key, result)
             except BaseException:
@@ -154,16 +166,70 @@ class QJudgerClient:
         results = {key: future.result() for key, future in futures.items()}
         return {key: result for key, result in results.items() if result is not None}
 
-    def _one(self, image: Image.Image, label: str) -> JudgeResult:
+    def _encoded(self, prepared: Image.Image) -> bytes:
+        buffer = io.BytesIO()
+        if self.profile["image_format"] == "jpeg":
+            prepared.save(buffer, format="JPEG", quality=self.profile["jpeg_quality"])
+        else:
+            prepared.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    def _one(self, image: Image.Image, label: str, stop: threading.Event | None = None) -> JudgeResult | None:
+        provider = self.profile["provider"]
+        if provider == "openai_chat":
+            return self._one_openai(image, label)
+        if provider == "anthropic":
+            return self._one_cloud(image, label, stop or threading.Event())
+        raise ValueError("qjudger.provider is unsupported")
+
+    def _one_cloud(self, image: Image.Image, label: str, stop: threading.Event) -> JudgeResult | None:
+        """One paid unit: every attempt is admitted (counted) before it is sent, a paid answer of any shape becomes a
+        result, and any other outcome stops the run (never a score)."""
         p = self.profile
         system, before, after = judge_prompt_parts(self.prompts, self.settings.prompt(label))
         prepared = prepare_judge_image(image, mode=p["image_mode"], max_side=p["image_max_side"])
-        buffer = io.BytesIO()
-        if p["image_format"] == "jpeg":
-            prepared.save(buffer, format="JPEG", quality=p["jpeg_quality"])
-        else:
-            prepared.save(buffer, format="PNG")
-        url = f"data:image/{p['image_format']};base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+        request = build_request(p, system, before, after, self._encoded(prepared))
+        attempts = transient = 0
+        while True:
+            if stop.is_set():  # another unit ended the run: no further attempt may be charged (F13)
+                return None
+            self._admit()
+            attempts += 1
+            response = self.transport.post(
+                request.url,
+                request.headers,
+                request.body,
+                timeout_s=p["timeout_seconds"],
+                secret=self.secret,
+                auth=AUTH,
+            )
+            if response.status in TRANSIENT_STATUSES and transient < p["retries"]:
+                transient += 1
+                self.sleep(p["backoff_seconds"] * transient)
+                continue
+            if response.status != 200:
+                raise ValueError(f"Q-Judger backend returned HTTP {response.status}")
+            answer = parse_response(response.body)
+            score, failed, checklist = score_answer(answer, self.settings)
+            return JudgeResult(
+                score,
+                failed,
+                (),
+                attempts,
+                answer.text,
+                checklist,
+                (prepared.width, prepared.height),
+                answer.stop_reason,
+                answer.usage,
+            )
+
+    def _one_openai(self, image: Image.Image, label: str) -> JudgeResult:
+        p = self.profile
+        system, before, after = judge_prompt_parts(self.prompts, self.settings.prompt(label))
+        prepared = prepare_judge_image(image, mode=p["image_mode"], max_side=p["image_max_side"])
+        url = f"data:image/{p['image_format']};base64," + base64.b64encode(self._encoded(prepared)).decode(
+            "ascii"
+        )
         body: dict[str, Any] = {
             "model": p["model"],
             "messages": [

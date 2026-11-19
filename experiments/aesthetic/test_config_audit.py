@@ -120,6 +120,9 @@ OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "qjudger": {
         "provider": "anthropic",
+        "sampling_fields": ["seed", "top_p", "top_k", "temperature", "repetition_penalty"],
+        "extra_headers": {"anthropic-version": "2026-10-21"},
+        "thinking_off_wire": {"thinking": {"type": "disabled"}},
         "pilot_items": 9,
         "pilot_repeats": 3,
         "endpoint": "http://localhost:4321/v1",
@@ -180,6 +183,23 @@ def _apply_override(data: dict[str, Any], section: str, key: str, value: Any) ->
         data[section][key] = copy.deepcopy(value)
     if (section, key) == ("vlm", "provider"):
         data["vlm"]["endpoint"] = None  # a cloud provider owns its endpoint
+    if section == "qjudger" and key in {"provider", "extra_headers", "thinking_off_wire"}:
+        # The cloud-only fields are valid only together with the cloud provider (T-QJCLOUD): switch the whole route.
+        route = data["qjudger"]
+        route.update(
+            provider="anthropic",
+            sampling_fields=[],
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            repetition_penalty=None,
+            seed=None,
+            endpoint="http://localhost:4321",
+        )
+        if key != "extra_headers":
+            route["extra_headers"] = {"anthropic-version": "2026-10-21"}
+        if key != "thinking_off_wire":
+            route["thinking_off_wire"] = {"thinking": {"type": "disabled"}}
     if (section, key) == ("paths", "models"):
         for row in data["artifacts"]:
             if row["category"] == "model":

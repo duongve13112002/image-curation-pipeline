@@ -24,12 +24,23 @@ from PIL import Image
 
 from .locking import file_digest, shard_lock
 from .metrics import _correlation, _ranks
+from .qjudger_anthropic import USAGE_KEYS
 from .qjudger_client import JudgeResult, QJudgerClient, read_ledger_calls
 
 _UNIT = re.compile(r"u(\d{8})-(\d{4})\.json")
 _UNIT_KEYS = {"identity_sha256", "item", "repeat", "score", "parse_failed", "warnings", "attempts"}
 # Decision 345: per-call evidence, stored in the same file as the score.
 _EVIDENCE_KEYS = {"raw_text", "checklist_json", "image_size"}
+# T-QJCLOUD: written together by every run, absent from journals of earlier runs (those still load).
+_CLOUD_KEYS = {"usage", "stop_reason"}
+
+
+def _valid_usage(usage: Any) -> bool:
+    return usage is None or (
+        isinstance(usage, dict)
+        and set(usage) == set(USAGE_KEYS)
+        and all(type(count) is int and count >= 0 for count in usage.values())
+    )
 
 
 def _unit_name(item: int, repeat: int) -> str:
@@ -104,7 +115,9 @@ def _load_units(
         score = data.get("score") if isinstance(data, dict) else None
         if (
             not isinstance(data, dict)
-            or set(data) != _UNIT_KEYS | _EVIDENCE_KEYS
+            or set(data) not in (_UNIT_KEYS | _EVIDENCE_KEYS, _UNIT_KEYS | _EVIDENCE_KEYS | _CLOUD_KEYS)
+            or not _valid_usage(data.get("usage"))
+            or not (data.get("stop_reason") is None or isinstance(data["stop_reason"], str))
             or data["identity_sha256"] != identity_sha256
             or (data["item"], data["repeat"]) != (item, repeat)
             or not (item < items and repeat < repeats)
@@ -127,6 +140,8 @@ def _load_units(
             data["raw_text"],
             data["checklist_json"],
             None if data["image_size"] is None else (data["image_size"][0], data["image_size"][1]),
+            data.get("stop_reason"),
+            data.get("usage"),
         )
     return done
 
@@ -244,6 +259,8 @@ def _judge_pilot(
             "raw_text": result.raw_text,
             "checklist_json": result.checklist_json,
             "image_size": None if result.image_size is None else list(result.image_size),
+            "usage": result.usage,
+            "stop_reason": result.stop_reason,
         }
         _atomic_write(
             journal / _unit_name(item, repeat), lambda stream: json.dump(record, stream, allow_nan=False)
@@ -307,6 +324,24 @@ def _judge_pilot(
             human.append(float(row["score"]))
             predicted.append(sum(scores) / len(scores))
     ranked = _correlation(_ranks(human), _ranks(predicted)) if len(human) >= 2 else None
+    # Decision 320 criterion 2: Spearman between two repeat runs, averaged over every pair of repeats.
+    pair_ranks: list[float] = []
+    for first in range(repeats):
+        for second in range(first + 1, repeats):
+            both: list[tuple[float, float]] = []
+            for i in range(len(rows)):
+                a, b = done[(i, first)].score, done[(i, second)].score
+                if a is not None and b is not None:
+                    both.append((a, b))
+            if len(both) >= 2:
+                pair = _correlation(_ranks([a for a, _ in both]), _ranks([b for _, b in both]))
+                if pair is not None:
+                    pair_ranks.append(pair)
+    usages = [result.usage for result in done.values() if result.usage is not None]
+    stop_reasons: dict[str, int] = {}
+    for result in done.values():
+        if result.stop_reason is not None:
+            stop_reasons[result.stop_reason] = stop_reasons.get(result.stop_reason, 0) + 1
     if file_digest(profile_path, chunk) != profile_hash or file_digest(source, chunk) != dataset_hash:
         raise ValueError("pilot inputs changed during scoring")
     _atomic_write(
@@ -339,6 +374,12 @@ def _judge_pilot(
         "journaled_attempts": sum(result.attempts for result in done.values()),
         "ledger_calls_before": ledger_before,
         "ledger_calls_after": ledger_after,
+        # This run's own charge (F7): add this figure per run to the decision 259 total, never the cumulative one.
+        "ledger_calls_delta": ledger_after - ledger_before,
+        "usage_totals": {key: sum(usage[key] for usage in usages) for key in USAGE_KEYS},
+        "usage_units": len(usages),
+        "stop_reasons": stop_reasons,
+        "repeat_rank_correlation": sum(pair_ranks) / len(pair_ranks) if pair_ranks else None,
         "warnings": sorted(
             {warning for result in done.values() for warning in result.warnings}
             | ({recovered_lock} if recovered_lock else set())
