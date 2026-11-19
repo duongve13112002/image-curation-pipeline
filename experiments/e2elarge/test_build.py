@@ -22,7 +22,13 @@ from experiments.e2elarge.defects import EXPECTED, make_defect
 from experiments.e2elarge.label_table import open_key_store, split_units
 from experiments.e2elarge.layout import EDITABLE, load_names, plan_corpus
 from experiments.e2elarge.spec import OP_NAMES, SpecError, spec_from_mapping, validate_values
-from experiments.e2elarge.tiny_corpus import EXAMPLE, make_project, noise_image, tiny_values
+from experiments.e2elarge.tiny_corpus import (
+    EXAMPLE,
+    make_project,
+    noise_image,
+    short_project_root,
+    tiny_values,
+)
 
 
 def example_values() -> dict[str, Any]:
@@ -30,8 +36,8 @@ def example_values() -> dict[str, Any]:
 
 
 @pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    root = tmp_path_factory.mktemp("p")
+def built() -> dict[str, Any]:
+    root = short_project_root()
     make_project(root)
     spec = spec_from_mapping(tiny_values(root), root)
     report = build_corpus(spec, log=lambda s: None)

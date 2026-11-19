@@ -283,9 +283,31 @@ def test_the_image_resample_override_reaches_the_client_and_a_bad_filter_is_refu
         settings("NOT_A_FILTER")
 
 
-@pytest.mark.parametrize("bad", ["/", "../outside-the-project"])
-def test_a_data_root_outside_the_project_is_refused(scratch: Path, bad: str) -> None:
-    assert _child(scratch, BASE, {"storage.data_root": bad}), bad
+def test_a_relative_data_root_outside_the_project_is_refused(scratch: Path) -> None:
+    assert _child(scratch, BASE, {"storage.data_root": "../outside-the-project"})
+
+
+def test_an_absolute_data_root_elsewhere_is_accepted_by_design(scratch: Path) -> None:
+    """Decision 56: a data root may be any absolute location; only a relative one is held inside the project. Host-native
+    absolute path, so the result is the same on Windows and Linux."""
+    assert _child(scratch, BASE, {"storage.data_root": str(REPO.parent / "e2e-outside-data")}) == []
+
+
+def test_a_rooted_data_root_follows_the_path_flavour_of_the_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Why `/` was refused on Windows only (CI run 44593822473): `/` is absolute on POSIX, so decision 56 accepts it
+    there, and a drive-less rooted path of another operating system on Windows. The flavour is simulated, so this
+    runs the same on every host."""
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    from curation.profile import paths
+
+    monkeypatch.setattr(paths, "Path", PurePosixPath)
+    assert paths.check_data_path(REPO, "/") is None
+    assert paths.check_data_path(REPO, "/srv/data") is None
+    assert paths.check_data_path(REPO, "C:\\data") is not None  # a drive path is foreign on POSIX
+    monkeypatch.setattr(paths, "Path", PureWindowsPath)
+    assert "another operating system" in (paths.check_data_path(REPO, "/") or "")
+    assert paths.check_data_path(REPO, "C:\\data") is None
 
 
 def test_a_data_root_inside_an_input_root_is_refused(scratch: Path) -> None:

@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import copy
 import random
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +17,37 @@ import yaml
 from PIL import Image
 
 EXAMPLE = Path(__file__).with_name("corpus.example.yaml")
-_GT_TESTS = Path(__file__).resolve().parents[2] / "tests" / "ground_truth"
+REPO = Path(__file__).resolve().parents[2]
+_GT_TESTS = REPO / "tests" / "ground_truth"
 if str(_GT_TESTS) not in sys.path:
     sys.path.insert(0, str(_GT_TESTS))
+
+# One short project-local base for every fixture that builds a corpus. A key store path is about 173 characters
+# below the project root (`o/key/calibration/shards/<32 hex>/ground_truth/<32 hex>/<name>.parquet` plus the
+# temporary suffix), and the Windows limit is 259, so the root may hold about 86: pytest's own base on the CI
+# runner (`<checkout>/.tmp/ci/<tree>/popen-gwN/<name>`) is 93 and overflowed (run 44593822473).
+SHORT_BASE = REPO / ".tmp" / "e2e"
+SHORT_ROOTS: list[Path] = []
+
+
+def short_project_root() -> Path:
+    """A fresh, empty project root `<repo>/.tmp/e2e/<8 characters>`; removed at the end of the session (conftest)."""
+    SHORT_BASE.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="", dir=SHORT_BASE))
+    SHORT_ROOTS.append(root)
+    return root
+
+
+def remove_short_roots(roots: list[Path] | None = None) -> None:
+    """Delete `roots` (default: every root this process made; never a folder found by name) and the base when empty."""
+    for root in list(SHORT_ROOTS if roots is None else roots):
+        shutil.rmtree(root, ignore_errors=True)
+        if root in SHORT_ROOTS:
+            SHORT_ROOTS.remove(root)
+    try:
+        SHORT_BASE.rmdir()  # only when empty: another worker may still hold a root
+    except OSError:
+        pass
 
 
 def noise_image(path: Path, seed: str, size: int = 48) -> None:
