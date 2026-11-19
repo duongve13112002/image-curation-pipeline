@@ -3,7 +3,7 @@
 # the user's; decision 52: no production VLM is named in the repository. This file types no value for any of them.
 #
 # Use: copy it to `configs/curation.server.local.yaml` (`*.local.yaml` stays out of Git), keep `extends:` pointing at
-# curation.server.proposal.yaml, replace each placeholder below with the value of your machine, and add the values the benchmark
+# curation.server.fitted.yaml (the proposal with the dev-tested values), replace each placeholder below with the value of your machine, and add the values the benchmark
 # and the production fit produce (docs/run-guide.md, "Production server run (proposal)"). The registry refuses a run mode that reads
 # a placeholder, so this example loads at inspect level only: `python -m curation.profile configs/curation.server.deploy.example.yaml --project-root .`
 #
@@ -11,7 +11,7 @@
 # `runtime.cpu_workers`, `runtime.parallel_stages`, `storage.data_root` (default `data/` under the project root; set a path under it or an
 # object-store URI with `storage.backend: object`), `deployment.agent_runs_kubectl: false` (decision 57).
 schema_version: 1
-extends: curation.server.proposal.yaml
+extends: curation.server.fitted.yaml
 status: template
 purpose: production
 

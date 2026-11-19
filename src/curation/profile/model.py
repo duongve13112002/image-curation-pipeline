@@ -1303,7 +1303,7 @@ def build_profile_spec() -> Obj:
         # T-FITMERGE: `records` binds each key to the evidence report of the run that fitted it (a file without it names one
         # report for all its keys); `evidence` and `keys` stay as the unions
         fitted=obj(
-            _optional=("records",),
+            _optional=("records", "production_use"),
             origin=enum("dev", "production"),
             evidence=ListOf(item=Str(kind="relative"), min_items=1, unique=True),
             keys=ListOf(item=Str(), min_items=1, unique=True),
@@ -1314,6 +1314,9 @@ def build_profile_spec() -> Obj:
                 ),
                 min_items=1,
             ),
+            # T-DEVPROV (decision 355): present = "dev-tested values, refit on the real crawl"; the overlay is the dev-fitted
+            # file that holds the current bindings (rules.py `fitted_origin` checks every binding against it)
+            production_use=obj(source_overlay=Str(kind="relative")),
         ),
         export=obj(
             _retired={

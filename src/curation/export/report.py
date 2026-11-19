@@ -19,6 +19,7 @@ import pyarrow.compute as pc
 from curation.source_mode import folder_of, is_concept_folder
 
 from .adopted import REPORT_KEY
+from .settings import PROVENANCE_KEY
 
 # protocol-bound: layout name of the report document (bumped on any change of its keys)
 LAYOUT = "export_report.v2"  # v2 (T-NOREVIEW): the `uncertain` counts and fractions
@@ -146,6 +147,7 @@ def build_report(
     warnings: dict[str, dict[str, int]],
     review_budget_fraction: float,
     adopted: Mapping[str, Mapping[str, Any]] | None = None,
+    provenance: str | None = None,
 ) -> dict[str, Any]:
     rows = sum(s["rows"] for s in sources.values())
     queued = sum(s["outcomes"].get(REVIEW, 0) for s in sources.values())
@@ -180,6 +182,10 @@ def build_report(
         adopted
     ):  # only a profile that lists stages in `runtime.adopt_stale_config`; else the bytes carry no such key
         report[REPORT_KEY] = {stage: dict(counts) for stage, counts in sorted(adopted.items())}
+    if (
+        provenance is not None
+    ):  # T-DEVPROV: the profile declared dev-tested values; absent, the bytes are unchanged
+        report[PROVENANCE_KEY] = json.loads(provenance)
     return report
 
 

@@ -35,7 +35,7 @@ from .adopted import REPORT_KEY, StageStates, provenance
 from .errors import ExportPublishError
 from .manifest import build_manifest
 from .report import build_report, report_bytes, report_text, source_report, warnings_of
-from .settings import ExportSettings
+from .settings import PROVENANCE_KEY, ExportSettings
 
 # protocol-bound: stage, shard, file and key names (contracts/README.md#manifest-s9) and the pointer's layout name
 STAGE, SHARD = "export", "all"
@@ -120,6 +120,10 @@ def _build(
     for s in dsettings.sources:
         parts = by_source[s.id]
         manifest = build_manifest(s.id, [t for _, t in parts], settings, where=[k for k, _ in parts])
+        if settings.provenance is not None:  # schema metadata only: no column changes (T-DEVPROV)
+            manifest = manifest.replace_schema_metadata(
+                {**(manifest.schema.metadata or {}), PROVENANCE_KEY.encode(): settings.provenance.encode()}
+            )
         cols = ("occurrence_id", "outcome", "reasons", "tags")
         decisions = (
             pa.concat_tables([t.select(cols) for _, t in parts])
@@ -145,6 +149,7 @@ def _build(
         warnings=warnings,
         review_budget_fraction=dsettings.review_budget_fraction,
         adopted=adopted,
+        provenance=settings.provenance,
     )
     with store.shard_writer(STAGE, SHARD, settings.stage_hash, digest) as w:
         for sid, table in manifests.items():

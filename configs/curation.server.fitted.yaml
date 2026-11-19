@@ -1,0 +1,67 @@
+# DEV-TESTED VALUES IN A PRODUCTION PROFILE (T-DEVPROV, decisions 354, 355, 356): the values the fit mode fitted on the dev machine,
+# the best configuration on the sets the PM tested (gold, 1417 files, and the benchmarks run). Nothing here is a production fit:
+# `fitted.production_use` records that, and the loader checks every binding below against the dev-fitted overlay
+# `configs/curation.dev.fitted.yaml` and the fit record beside each evidence report (rules.py `fitted_origin`, docs/note/N151).
+#
+# Not approved yet: PM proposal pending user review (decisions 218, 279). It is a template (`status: template`): `route` and `decide`
+# still refuse it while sentinels remain, by design.
+#
+# - `origin: dev` stays: the fit record says dev, and the record check compares the two. The block is not relabelled.
+# - It extends curation.server.proposal.yaml and never a dev profile: a chain file with purpose smoke is refused.
+# - A cut whose experiment did not reach its target is NOT here (decision 356): it stays a sentinel in the proposal, with its best
+#   measured operating point in evidence/final-config/proposal.md.
+# - Refit on the real crawl when labelled data exists (docs/run-guide.md). When curation.dev.fitted.yaml is refit, this file fails
+#   to load (a binding or a value no longer equals the overlay's) until the changed values are copied here again.
+# - Known limits (proposal.md): the record of the router calibrator names no artifact hash (a `router_calibrator.json` of another
+#   fit is not detected by the profile), and the dedup records bind no SSCD model (only the registry identity is compared).
+schema_version: 1
+extends: curation.server.proposal.yaml
+status: template
+purpose: production
+
+dedup:                                   # `fitted`, evidence/fit/t022b-clrun-fit-1 (synthetic near_duplicates scenarios)
+  max_cluster_size: 11
+  medoid_cosine_min: 0.783653199672699
+  near_dup:
+    phash_hamming_max: 6
+    sscd_cosine_min: 0.9932936429977417
+filters:
+  # `start_retained`, not a fit result: not contradicted by gold (flagged on dev 0/2/0 of 468 files, on test 0/1/0 of 458). Each only flags.
+  min_side: {flag_below: 256}
+  aspect: {flag_above: 3.0}
+  file_bytes: {flag_below: 5120}
+  nsfw:
+    level_map: {high: review, low: review, medium: review, neutral: none}   # `fitted` on silver teacher labels (t022b-A-fit-1): routes to review only
+router:
+  calibrator: {artifact: router_calibrator.json, kind: logistic}   # `fitted`, routerv1-fit-4 (test ECE 0.0184); the artifact file is not shipped with the repository
+  candidate_p_min: 0.008943302036629075   # `fitted`, routerv1-fit-4: test recall 424/433 = 0.9792 (target 0.975)
+
+fitted:
+  origin: dev
+  production_use: {source_overlay: configs/curation.dev.fitted.yaml}   # decision 355: dev-tested values, refit on the real crawl
+  evidence:
+    - evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
+    - evidence/fit/routerv1-fit-4/fit_evidence.md
+    - evidence/fit/t022b-A-fit-1/fit_evidence.md
+    - evidence/fit/t022b-clrun-fit-1/fit_evidence.md
+  keys:
+    - dedup.max_cluster_size
+    - dedup.medoid_cosine_min
+    - dedup.near_dup.phash_hamming_max
+    - dedup.near_dup.sscd_cosine_min
+    - filters.aspect.flag_above
+    - filters.file_bytes.flag_below
+    - filters.min_side.flag_below
+    - filters.nsfw.level_map
+    - router.calibrator.artifact
+    - router.calibrator.kind
+    - router.candidate_p_min
+  records:
+    - evidence: evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
+      keys: [filters.aspect.flag_above, filters.file_bytes.flag_below, filters.min_side.flag_below]
+    - evidence: evidence/fit/routerv1-fit-4/fit_evidence.md
+      keys: [router.calibrator.artifact, router.calibrator.kind, router.candidate_p_min]
+    - evidence: evidence/fit/t022b-A-fit-1/fit_evidence.md
+      keys: [filters.nsfw.level_map]
+    - evidence: evidence/fit/t022b-clrun-fit-1/fit_evidence.md
+      keys: [dedup.max_cluster_size, dedup.medoid_cosine_min, dedup.near_dup.phash_hamming_max, dedup.near_dup.sscd_cosine_min]

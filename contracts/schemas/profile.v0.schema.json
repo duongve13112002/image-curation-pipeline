@@ -2152,6 +2152,12 @@
             }
           },
           "minItems": 1
+        },
+        "production_use": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source_overlay"],
+          "properties": {"source_overlay": {"type": "string", "minLength": 1, "x-curation-kind": "relative"}}
         }
       }
     },
@@ -3049,7 +3055,7 @@
     },
     {
       "id": "fitted_origin",
-      "rule": "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b)"
+      "rule": "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b); `production_use` (T-DEVPROV, decision 355) lets a purpose-production profile carry dev-fitted values only when exactly one chain file (none of purpose smoke) sets `fitted` and declares it, `records` bind every key to an adopting result (fitted or start_retained), and each binding and value equals the dev-fitted overlay `source_overlay` and its models agree in repository and revision"
     },
     {
       "id": "dedup_search_limits",

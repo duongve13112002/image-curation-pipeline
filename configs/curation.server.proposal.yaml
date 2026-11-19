@@ -1,17 +1,20 @@
 # PROPOSAL, PENDING USER REVIEW (T-FINALCFG, decisions 218 and 279): the production server profile. Nothing here is approved until
-# the user says so. It is a template: `python -m curation.profile configs/curation.server.proposal.yaml --project-root .` accepts it
+# the user says so (decision 354: the best configuration on the tested sets, not a template of sentinels). It is a template: `python -m curation.profile configs/curation.server.proposal.yaml --project-root .` accepts it
 # at inspect level and lists what is still open; `--mode route` and `--mode decide` refuse it while sentinels remain, by design.
 # Evidence and the row-by-row table: evidence/final-config/proposal.md. Run order: docs/run-guide.md, "Production server run (proposal)".
 #
 # Rules this file keeps:
-# - It extends the production example, never curation.dev.fitted.yaml: the loader refuses a production profile built on dev
-#   fits ("a production run never reads values fitted on the dev machine", docs/note/N151). No dev-fitted value is copied here.
-# - A line with a value holds only a value that a user decision fixed, the user's own operating point (decision 245), or a
-#   labelled PM recommendation for the open questions Q1-Q4 ("PM recommendation pending user review: T-FINALCFG Qn").
+# - It extends the production example, never a dev profile or curation.dev.fitted.yaml (a chain file with purpose smoke is refused).
+#   The dev-tested values are in curation.server.fitted.yaml, which extends this file and records them under
+#   `fitted.production_use` (decision 355, docs/note/N151); none is copied here by hand.
+# - A line with a value holds only a value that a user decision fixed, the user's own operating point (decision 245), a
+#   labelled PM recommendation for the open questions Q1-Q4 ("PM recommendation pending user review: T-FINALCFG Qn"), or a
+#   value tested on the dev machine and labelled "dev-tested, DE line" (timeouts, retries, role sampling; T-DEVPROV Q2).
 # - A line with a sentinel restates it unchanged, with the gap letter (A-J) of evidence/final-config/proposal.md that names the
-#   experiment that fits it. No sentinel gets a typed value (R-004, decision 71). Sentinels not restated here (design_required
+#   experiment that fits it, or the best measured operating point (decision 356). No sentinel gets a typed value (R-004, decision 71). Sentinels not restated here (design_required
 #   resource bounds, retries and timeouts, role sampling, concepts.tree.*, concepts.references.ann.*, cloud backend timeouts)
-#   stay inherited and are listed in proposal.md row 35: no gap letter covers them, each needs a design value (Q5).
+#   stay inherited and are listed in proposal.md row 35: no gap letter covers them, each needs a design value (Q5). Memory, VRAM and
+#   shard bounds stay `design_required` / `fit_from_bench`.
 # - The VLM is never named (decision 52); machine values and the VLM URL are in curation.server.deploy.example.yaml (decision 231).
 schema_version: 1
 extends: curation.example.yaml
@@ -40,7 +43,16 @@ models:                                  # gap H: batch size and VRAM of every m
   ppocrv6-medium-det: {batch_size: fit_from_bench, vram_gb: fit_from_bench}
 
 paths: {thumb_long_side: fit_from_bench, thumb_jpeg_quality: fit_from_bench}   # gap H
-runtime: {shard_size: fit_from_bench}    # gap H
+runtime:
+  shard_size: fit_from_bench    # gap H
+  retry_limit: 1                         # dev-tested, DE line 23: one more attempt of a failed shard
+  vram_check: {wait_timeout_s: 600, poll_s: 10, query_timeout_s: 30}   # dev-tested, DE line 22; `tolerance_mb` (a VRAM bound) stays design_required
+gpu_pass: {shard_timeout_s: 900, worker_stop_s: 30}   # dev-tested, DE lines 59-60
+model_store:
+  download:                             # dev-tested, DE lines 53-55 (`max_total_gb` is deploy_required, in the deploy example)
+    timeouts: {connect_s: 15, read_s: 60}
+    retries: {max: 3, backoff_s: 2}
+    claim: {stale_s: 120, poll_s: 2, wait_timeout_s: 3600}
 storage:                                 # gap H: storage benchmark on the server
   object: {multipart: {part_mb: fit_from_bench}}
   scratch: {tier: fit_from_bench}
@@ -48,6 +60,7 @@ storage:                                 # gap H: storage benchmark on the serve
   write: {shard_target_mb: fit_from_bench, parallel_writes: fit_from_bench}
 
 concepts:
+  run: {shard_timeout_s: 900, worker_stop_s: 30}   # dev-tested, DE line 67
   # Decision 245 (user answer "Q3: Ok nha"): a USER-CHOSEN OPERATING POINT on the dev gold set, not a fitted value. Proposed for
   # production as PM recommendation pending user review: T-FINALCFG Q2. Bound to the main model above and to 43 gold folders:
   # refit when labelled real-crawl data exists.
@@ -57,9 +70,7 @@ concepts:
   references: {outlier_z: fit_from_reference_outliers}   # not needed while router.reference stays absent (decision 292); no gap letter
 
 dedup:
-  near_dup: {phash_hamming_max: fit_from_audit, sscd_cosine_min: fit_from_audit}   # gap B: A7 (`near_duplicates` scenario) on production-origin data; the dev fit 6 / 0.99329 is not adopted
-  max_cluster_size: fit_from_audit       # gap B
-  medoid_cosine_min: fit_from_audit      # gap B
+  # near_dup, max_cluster_size, medoid_cosine_min: dev-tested, in curation.server.fitted.yaml (gap B stays: refit on production data)
   possible_dup_band: fit_from_audit      # gap B: A7 reported not_run in every run
   crop_copies: {band: fit_from_audit}    # gap E: T-CROPFIT unconfirmed (40/41 = 0.9756 < 0.99, decision 217); `enabled: false` of the example stays
   candidate_search:                      # gap H: S4 index benchmark on the server GPU
@@ -71,27 +82,21 @@ dedup:
     index: {nprobe: fit_from_bench, train_rows: fit_from_bench}
 
 filters:
-  # PM recommendation pending user review: T-FINALCFG Q3. START VALUES RETAINED, NOT CONTRADICTED BY GOLD: not fit results.
-  # evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md:14-16 says `start_retained` (flagged on dev 0/2/0 of 468 files, on test
-  # 0/1/0 of 458); N005, N028, N029, N030 give the starts. Each only flags (low_quality: flag), never rejects (R-003).
-  min_side: {flag_below: 256}
-  aspect: {flag_above: 3.0}
-  file_bytes: {flag_below: 5120}
+  # min_side, aspect, file_bytes (start values retained, not contradicted by gold) and nsfw.level_map (silver teacher labels): dev-tested,
+  # in curation.server.fitted.yaml. Each only flags or routes to review, never rejects (R-003).
   blur: {threshold: fit_from_gt}         # gap G: needs a measured crawl prevalence (fit.label_sources.assumed_prevalence); T-SOFTSWEEP adopted nothing (decision 224)
   compression: {threshold: fit_from_gt}  # gap G: no cut reaches the precision target (AUC 0.94); needs another signal or design
   watermark: {slight_min: fit_from_gt, medium_min: fit_from_gt, obvious_min: fit_from_gt}   # gap G: rank AUC 0.70/0.76 synthetic, 0.63 PITA; needs a stronger signal
   text_heavy: {threshold: fit_from_gt}   # gap G: fit not_run
   ai_detected: {threshold: fit_from_gt}  # gap G: fit not_run
   nsfw:
-    level_map: fit_from_gt               # gap G: the dev map was fitted on teacher labels (silver) and is not adopted
     nudenet_cuts: {suggestive: fit_from_gt, explicit: fit_from_gt}   # gap G: unconfirmed / not_run; needs a code change to read nsfw_level (evidence/nsfwfit/summary.md)
 
 router:
-  calibrator: {kind: fit_from_gt}        # gap B: refit on production data and the main model
-  present_p_min: fit_from_gt             # gap F
+  # calibrator and candidate_p_min: dev-tested, in curation.server.fitted.yaml (gap B stays: refit on production data and the main model)
+  present_p_min: fit_from_gt             # gap F: unconfirmed, best cut 0.605836 reaches test 6151/6282 = 0.9792 of 0.99 (decision 356)
   absent_p_max: fit_from_gt              # gap F
   absent_proto_cos_max: fit_from_gt      # gap F
-  candidate_p_min: fit_from_gt           # gap B: the dev cut 0.00894 is not adopted
   candidate_strong_p_min: fit_from_gt    # gap A: VOC2012 external cut (decisions 256, 263)
   keyword_present_p_min: fit_from_gt     # gap F
   precision_target: 0.99                 # PM recommendation pending user review: T-FINALCFG Q1 (the dev value of curation.dev.example.yaml)
@@ -100,6 +105,10 @@ router:
   keyword_auto_accept: false             # decision 210 (user): every keyword goes to S7
 
 vlm:
+  roles:                                 # dev-tested, DE lines 203-212: greedy decoding, thinking off (R-006); the token limits are estimates
+    teacher: {max_tokens: 256, sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: 0, stop: []}, reasoning: {mode: "off", effort: backend_default, budget_tokens: null}}
+    context_writer: {max_tokens: 256, sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: 0, stop: []}, reasoning: {mode: "off", effort: backend_default, budget_tokens: null}}
+    relation_labeler: {max_tokens: 32, sampling: {temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: 0, stop: []}, reasoning: {mode: "off", effort: backend_default, budget_tokens: null}}
   image_max_side: null                   # decision 89 (user): null sends the original image
   max_calls_per_cluster: fit_from_pilot  # no gap letter: a pilot on your backend (gap C collection)
   keyword_verification: {form: fit_from_gt, p_min: fit_from_gt}   # gap C: the local keyword calibration failed ece_max; keywords stay review-only (decision 287)
