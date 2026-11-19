@@ -1064,8 +1064,8 @@ def _source_values(ctx: Ctx, root: Path, use: Any) -> dict[str, Any] | None:
         return None  # the schema check reports it
     path = fspath.resolve(root / rel)
     if not P.is_under(path, fspath.resolve(root)):
-        # defensive: the schema's `relative` path check (paths.check_relative) refuses a link out of the root first, with
-        # the same text; this keeps the read below inside the root even if that check changes
+        # reachable: the schema's `relative` check (paths.check_relative) reports the same text under its own code but does
+        # not stop this read; this rule's own `cross` problem keeps the read below inside the root
         _err(ctx, "cross", key, f"{rel!r} resolves (links included) to a location outside the project root")
         return None
     try:
