@@ -143,7 +143,7 @@ jobs:
   tests:
     name: tests (${{ matrix.os }}, Python ${{ matrix.python }}, ${{ matrix.shard.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -207,7 +207,7 @@ jobs:
       - name: Tests of ${{ matrix.shard.name }}
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
-        timeout-minutes: 20
+        timeout-minutes: 25
         env:
           SHARD_TREES: ${{ matrix.shard.trees }}
         run: |

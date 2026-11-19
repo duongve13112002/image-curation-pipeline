@@ -17,7 +17,7 @@ from PIL import Image
 import experiments.aesthetic.judge_pilot as pilot_module
 from experiments.aesthetic.__main__ import main
 from experiments.aesthetic.judge_pilot import judge_pilot
-from experiments.aesthetic.locking import StaleLockWarning
+from experiments.aesthetic.locking import StaleLockWarning, owned_lock
 from experiments.aesthetic.profile import load_profile
 from experiments.aesthetic.qjudger_client import JudgeResult
 from experiments.aesthetic.test_profile import _ready_profile
@@ -349,6 +349,68 @@ def test_report_separates_journaled_attempts_from_ledger_spend(tmp_path: Path) -
     report = _run(tmp_path, profile, Charging())
     assert report["journaled_attempts"] == 4
     assert (report["ledger_calls_before"], report["ledger_calls_after"]) == (7, 12)
+
+
+def test_pilot_reads_the_ledger_under_its_lock_and_refuses_while_another_run_holds_it(
+    tmp_path: Path,
+) -> None:
+    """T-CIFIX5: an unlocked read beside another run's replace fails that run on Windows; the read waits its turn."""
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    data["qjudger"]["timeout_seconds"] = 1.0  # the wait for the ledger lock is the profile's request timeout
+    profile.write_text(json.dumps(data), encoding="utf-8")
+    ledger = tmp_path / data["qjudger"]["ledger"]
+    ledger.write_text(json.dumps({"calls": 7}), encoding="utf-8")
+    client = Double()
+    with owned_lock(ledger.with_name(ledger.name + ".lock")):  # another run is mid-admission
+        with pytest.raises(FileExistsError, match="held by a running process"):
+            _run(tmp_path, profile, client)
+    assert client.keys == []  # refused before any call
+    held = threading.Event()
+
+    def other_run() -> None:  # holds the lock briefly, well inside the wait
+        with owned_lock(ledger.with_name(ledger.name + ".lock")):
+            held.set()
+            time.sleep(0.2)
+
+    holder = threading.Thread(target=other_run)
+    holder.start()
+    assert held.wait(30)
+    report = _run(tmp_path, profile, client)  # waits for the lock, then reads
+    holder.join(30)
+    assert not holder.is_alive() and report["ledger_calls_before"] == 7
+
+
+def test_pilot_reads_the_final_ledger_after_a_sharing_run_finishes_its_admission(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    ledger = tmp_path / data["qjudger"]["ledger"]
+    ledger.write_text(json.dumps({"calls": 7}), encoding="utf-8")
+    lock_path = ledger.with_name(ledger.name + ".lock")
+    threads: list[threading.Thread] = []
+
+    class Sharing(Double):
+        def score(self, images: dict[str, Any], **kw: Any) -> dict[str, JudgeResult]:
+            held, release = threading.Event(), threading.Event()
+
+            def other_run() -> None:  # another run charges the shared ledger inside its critical section
+                with owned_lock(lock_path):
+                    held.set()
+                    release.wait(30)
+                    ledger.write_text(json.dumps({"calls": 9}), encoding="utf-8")
+
+            thread = threading.Thread(target=other_run)
+            thread.start()
+            threads.append(thread)
+            assert held.wait(30)
+            threading.Timer(0.3, release.set).start()
+            return super().score(images, **kw)
+
+    report = _run(tmp_path, profile, Sharing())
+    threads[0].join(30)
+    assert not threads[0].is_alive()
+    assert (report["ledger_calls_before"], report["ledger_calls_after"]) == (
+        7,
+        9,
+    )  # the read waited for the write
 
 
 def test_changed_image_or_profile_refuses_resume(tmp_path: Path) -> None:

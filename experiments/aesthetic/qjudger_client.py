@@ -71,6 +71,15 @@ def read_ledger_calls(ledger: Path) -> int:
     return int(data["calls"])
 
 
+def read_ledger_calls_locked(ledger: Path, *, wait_seconds: float) -> int:
+    """`read_ledger_calls` under the ledger's own lock, for any reader that is not the admitting writer.
+
+    A reader holding the file open makes a concurrent `os.replace` of it fail on Windows (no delete sharing),
+    so an unlocked read can stop another run's paid call; the lock makes the read and the replace take turns."""
+    with owned_lock(ledger.with_name(ledger.name + ".lock"), wait_seconds=wait_seconds):
+        return read_ledger_calls(ledger)
+
+
 class QJudgerClient:
     """Use a validated experiment profile and count every network attempt against its budget."""
 
