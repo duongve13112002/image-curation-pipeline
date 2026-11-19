@@ -1,0 +1,135 @@
+# T-E2ELARGE run profile (decisions 357, 359, 362, 363; PM decision pending user review): the accepted final configuration
+# (curation.dev.fitted.yaml, decision 357) on a crawl-like corpus, with S7 on the Anthropic backend. It is the HELD-OUT run base:
+# `curation.dev.e2elarge.cal.yaml` extends it for the calibration split and the generated fit overlay extends that one (procedure:
+# tasks/active/T-E2ELARGE-cfg.md). Values fitted by this E2E are DEV EVIDENCE for this run only (decision 362); purpose: smoke
+# keeps them out of production (rules.py `fitted_origin`). No key of curation.dev.fitted.yaml's `fitted.keys` is set here: the
+# loader checks those against their evidence records.
+#
+# Value classes: [E2E] a value of this run (path, budget, run size); [HAIKU] copied from an earlier Haiku run (source cited);
+# [SMOKE] a resource value copied from curation.dev.smoke.yaml, not measured; [SAFE] a typed value that cannot remove an image
+# (R-001, R-004): a cut at its inert extreme, replaced only when the calibration pass fits and confirms the key.
+schema_version: 1
+extends: curation.dev.fitted.yaml
+status: ready
+purpose: smoke
+
+input:
+  # [E2E] three sources, plan 2.1 (tasks/active/T-E2ELARGE.md; corpus layout of `python -m experiments.e2elarge build`): the HELD-OUT
+  # split of the corpus (about 80%); ids are the scenario ids the scorer and the fit join the answer key on
+  sources:
+    - {id: web-folders, root: data/e2elarge/crawl/heldout/web-folders, mode: folder, concept_csv: auto, info_root: null}   # concept folders: names as a crawler leaves them; text file, mapping CSV or folder name gives the keywords
+    - {id: mixed-crawl, root: data/e2elarge/crawl/heldout/mixed-crawl, mode: free_style, concept_csv: null, info_root: null}   # free-style: folder names ignored
+    - {id: root-files, root: data/e2elarge/crawl/heldout/root-files, mode: folder, concept_csv: null, info_root: null}   # images directly at a folder-mode root: free-style, no tag (decision 307)
+
+storage:
+  data_root: data/e2elarge-run          # [E2E] held-out run root; its own S7 ledger lives here (`vlm.budget_ledger`)
+  posix:
+    replace_retries: {max: 5, backoff_s: 0.05}   # [SMOKE] curation.dev.smoke.yaml:20
+  scratch:
+    tier: node_local                    # [SMOKE] curation.dev.smoke.yaml:22
+    path: .tmp/e2elarge-scratch         # [E2E] under the project root, outside the data root (the storage layer refuses nesting)
+    max_gb: 20                          # [SMOKE]
+    claim_stale_s: 600                  # [SMOKE]
+    claim_poll_s: 5                     # [SMOKE]
+  read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 8}                  # [SMOKE]
+  write: {shard_target_mb: 64, parallel_writes: 4, orphan_min_age_s: 3600}         # [SMOKE]
+
+paths:
+  thumb_long_side: 256                  # [SMOKE] curation.dev.smoke.yaml:31; the T-008 GPU smoke used 256
+  thumb_jpeg_quality: 85                # [SMOKE]
+
+features:
+  working_size_long_side: 512           # [SMOKE] decision 147; no fit exists for it (proposal row 6)
+
+integrity:
+  min_side_px: 1                        # [SAFE] no fit exists (proposal row 6); 1 rejects only an empty image, so a tiny image is kept (recall first, R-001); the report states that "too small" is not tested
+
+runtime:
+  shard_size: 2000                      # [E2E] about 8 shards at the 15.9k corpus (plan 5: S2 in 4-8 shards); not measured
+
+dedup:
+  possible_dup_band: fit_from_audit     # stays a sentinel: `possible_dup` is not_run in score, no later mode reads it (T-E2E-SMOKE-4 e4.yaml)
+  candidate_search:
+    compute: cpu                        # decision 147: the pinned faiss is the CPU build
+    k: 10                               # [SMOKE]
+    hash_k: 10                          # [SMOKE]
+    exact_below_occurrences: 1000       # [SMOKE]
+    block_rows: 256                     # [SMOKE]
+    hash_chunks: 8                      # [SMOKE]
+    index: {factory: "IVF16,Flat", nprobe: 4, train_rows: 1000}   # [SMOKE] nprobe 4 of 16 lists may miss near-duplicates; the scorer measures it
+    max_resident_gb: 4.0                # [SMOKE]
+
+filters:                                # [SAFE] the five unfitted filters stay off with inert typed values (S8 still requires a value; the soft fits need silver labels from a model family other than the scorer, out of scope)
+  blur: {enabled: false, threshold: 0.001}
+  compression: {enabled: false, threshold: 0.001}
+  watermark: {enabled: false, slight_min: 0.97, medium_min: 0.98, obvious_min: 0.99}
+  text_heavy: {enabled: false, threshold: 1.0}
+  ai_detected: {enabled: false, threshold: 1.0}
+  nsfw: {nudenet_cuts: {suggestive: 1.0, explicit: 1.0}}   # the second NSFW model never fires
+
+router:
+  # [SAFE] the router cuts the calibration pass fits (`fit --router --router-only`); the fit overlay overrides them only for a
+  # confirmed key. At these extremes nothing is auto-accepted and nothing auto-rejected.
+  present_p_min: 1.0
+  absent_p_max: 0.0
+  absent_proto_cos_max: -1.0            # the second absent signal can never agree
+  keyword_present_p_min: 1.0            # keyword_auto_accept is false (decision 210): every keyword goes to S7
+  candidate_strong_p_min: 1.0           # no candidate is strong, so S8 sends every candidate that needs score evidence to review (curation.example.yaml:452)
+
+decision:
+  # [SAFE] the S7 cuts the Haiku calibration fits; extreme values mean an S7 answer cannot change a decision (E2E-3 smoke values)
+  vlm_present_p_min: 1.0
+  vlm_absent_p_max: 0.0
+  vlm_candidate_present_p_min: 1.0
+  vlm_candidate_absent_p_max: 0.0
+
+review:
+  batch_size: 8                         # [SMOKE] export only in this task; no agent judging
+  contact_sheet: {grid: [2, 4], thumb_long_side: 256}   # [SMOKE]
+  cross_family_check_fraction: 0.0      # [SMOKE]
+  monitor_sample_max: 500               # decision 291 / proposal row 31: bounded monitoring sample (the dev example holds 20)
+
+fit:
+  # [E2E] decision 362: the fitted values of this run are evidence under runs/, never production thresholds
+  report_root: runs/e2elarge/fit
+  evidence_root: runs/e2elarge/evidence
+  vlm_artifact: vlm_calibration_fitted.json   # written by `fit --vlm-calls`; differs from vlm.stage.calibration_artifact (the identity map)
+  vlm_runs: [{id: cal, data_root: null, chunk_set: e2e-cal}]   # the calibration run's own data root and chunk set (the cal profile)
+
+vlm:
+  image_resample: LANCZOS               # [HAIKU] T-ROW8B row8b.yaml and the aesthetic Claude profile (experiments/aesthetic/pipeline.claude.example.yaml:18); an EXAMPLE value, not measured
+  max_calls_per_cluster: 3              # [SAFE] a cap on calls, never on images: own concept plus at most two candidates (docs/stages/S7-vlm.md:57); the pilot measures the real mean
+  keyword_verification: {form: per_keyword_calls, p_min: 1.0}   # [SAFE] p_min 1.0 is inert: no keyword passes it until the VLM fit confirms a value
+  budget_ledger: vlm-budget-e2elarge    # [E2E] a ledger folder of this task under its own data root: earlier Haiku calls (decisions 188, 278, 319) are in other roots and never count here
+  budget_calls: {main: 0, cloud_claude: 36000, cloud_gemini: 0}   # [E2E] held-out run cap; the caps of the three roots sum below decision 364's 50,000 (cal 10,000 + smoke 200 + this = 46,200: tasks/active/T-E2ELARGE-cfg.md); no local or Gemini call is possible
+  stage:
+    chunk_set: e2e-held                 # [E2E] named S7 chunk set of this run
+    calibration_artifact: vlm_collect_haiku_e2e.json   # [E2E] identity map from `fit collect-artifact` (raw answers, no probability) until the fit overlay points at the fitted file
+  backends:
+    main:                               # load-only: S3 reads the backend of the relation labeler; no local server runs (decision 362), so `RELATIONS_ABSENT` is tolerated (T-E2E-SMOKE-4)
+      base_urls: ["http://127.0.0.1:8080/v1"]
+      model: {revision: rev-test}
+      timeout_s: 60
+      retries: {max: 2, backoff_s: 1.0, max_retry_after_s: 30, jitter: 0.25}
+    cloud_claude:                       # model id claude-haiku-5-5: inherited from curation.example.yaml:485; the earlier Haiku runs used it (T-VLMCAL, fit key of vlmcal-fit-3)
+      max_concurrency: 4                # [HAIKU] experiments/aesthetic/pipeline.claude.example.yaml:13 and the T-VLMCAL full-run proposal; EXAMPLE value, the rate limit of the key is unknown (the pilot checks)
+      timeout_s: 120                    # [HAIKU] aesthetic Claude profile :14
+      retries: {max: 2, backoff_s: 2.0, max_retry_after_s: 30, jitter: 0.1}   # [HAIKU] aesthetic Claude profile :15; every attempt is a counted ledger object
+      thinking_off_wire: {thinking: {type: disabled}}   # [HAIKU] N127: the fragment Haiku 5.5 takes (T-ROW8B row8b.yaml:75)
+      structured_max_tokens: 128        # [HAIKU] aesthetic Claude profile :17; T-ROW8B (the answer object is about 60 tokens)
+  roles:
+    scorer:
+      backend: cloud_claude
+      sampling: {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null, seed: null, stop: []}   # N127: cloud_claude sampling_fields is [stop], every other key is null (T-ANTHFIX)
+    keyword_scorer:
+      backend: cloud_claude
+      sampling: {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null, seed: null, stop: []}
+    relation_labeler:                   # load-only values of curation.dev.smoke.yaml:60-64; the role is never called without a server
+      max_tokens: 256
+      sampling: {temperature: 0.2, top_p: 0.9, top_k: 40, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0, seed: 1}
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null}
+
+apply:
+  output_root: data/e2elarge-apply/output          # [E2E] dry run only (no --execute without the user's separate approval, decision 357)
+  quarantine_root: data/e2elarge-apply/quarantine
+  journal: data/e2elarge-apply/journal

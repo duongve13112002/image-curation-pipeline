@@ -1,0 +1,39 @@
+# T-E2ELARGE one-job smoke (decisions 359, 363; PM decision pending user review): a 300-image corpus through S1-S9 with the
+# same chain as curation.dev.e2elarge.yaml, a separate data root and a 200-call Haiku budget. SMOKE ONLY, UNCALIBRATED: the S7
+# answers stay raw (identity map), every cut stays at its safe extreme, nothing from this run enters a fit or a threshold.
+schema_version: 1
+extends: curation.dev.e2elarge.yaml
+status: ready
+purpose: smoke
+
+input:
+  sources:                              # [E2E] the smoke corpus (`python -m experiments.e2elarge build` smoke output; same three kinds of source)
+    - {id: web-folders-smoke, root: data/e2elarge-smoke/crawl/web-folders, mode: folder, concept_csv: auto, info_root: null}
+    - {id: mixed-crawl-smoke, root: data/e2elarge-smoke/crawl/mixed-crawl, mode: free_style, concept_csv: null, info_root: null}
+    - {id: root-files-smoke, root: data/e2elarge-smoke/crawl/root-files, mode: folder, concept_csv: null, info_root: null}
+
+storage:
+  data_root: data/e2elarge-smoke/work   # [E2E] separate root: its own S7 ledger, nothing resumes from another run
+  scratch:
+    path: .tmp/e2elarge-smoke-scratch
+
+runtime:
+  shard_size: 200                       # [E2E] two shards for 300 images, so resume is exercised
+
+fit:
+  vlm_runs: [{id: smoke, data_root: null, chunk_set: e2e-smoke}]   # only `collect-artifact` loads the profile in fit mode here
+
+vlm:
+  budget_calls: {main: 0, cloud_claude: 200, cloud_gemini: 0}   # [E2E] decision 359 smoke allowance (200 of the 50,000 of decision 364)
+  stage:
+    chunk_set: e2e-smoke
+  backends:
+    cloud_claude:                       # [HAIKU] the T-ROW8B smoke values (row8b.yaml:72-74; T-VLMCAL.md:23: 18 requests in 29.2 s at concurrency 1): one request at a time, so the ledger stops at exactly the cap
+      max_concurrency: 1
+      timeout_s: 60
+      retries: {max: 1, backoff_s: 1.0, max_retry_after_s: 30, jitter: 0.25}
+
+apply:
+  output_root: data/e2elarge-smoke/apply-output
+  quarantine_root: data/e2elarge-smoke/quarantine
+  journal: data/e2elarge-smoke/apply-journal
