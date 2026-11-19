@@ -4,6 +4,11 @@ A head fitted on one dataset's embeddings may score another dataset's embeddings
 the same tower artifacts and the same vector-changing settings, the identity the embed stage already uses
 (`embedding_stage_config` and the pinned artifacts). The scored side is proven by its embedding shard states, never
 by a declaration. Key names below are protocol-bound (the head record, the shard state and the run metadata).
+
+Trust boundary: `binding_sha256` covers only `tower_binding`. `fit_binding_source` and `fit_dataset_sha256` are
+fit-time claims recorded by `fit_cli`; scoring checks their shape (a known source, a 64-hex digest) but cannot prove
+them, so a head file edited by hand would carry the edited values into the evidence. The digest lives in the same
+file and is no defence against whoever edits it.
 """
 
 from __future__ import annotations
@@ -139,12 +144,18 @@ def shard_mismatch(
     return None
 
 
+def _shard_root(profile: dict[str, Any]) -> Path:
+    """The configured embedding shard directory; a profile without it is refused (no default, no fallback)."""
+    paths = profile.get("paths")
+    if not isinstance(paths, dict) or "embedding_shards" not in paths:
+        raise ValueError("profile paths.embedding_shards is missing")
+    return Path(paths["embedding_shards"])
+
+
 def fit_columns(profile: dict[str, Any], table: pa.Table, dataset_sha256: str, chunk: int) -> dict[str, str]:
     """The binding columns a new head record carries; `shards` only when the fit table is proven (see module doc)."""
     binding = tower_binding(profile, table)
-    proven = (
-        shard_mismatch(profile["paths"]["embedding_shards"], table, binding, dataset_sha256, chunk) is None
-    )
+    proven = shard_mismatch(_shard_root(profile), table, binding, dataset_sha256, chunk) is None
     return {
         "tower_binding": canonical(binding).decode("utf-8"),
         "binding_sha256": binding_digest(binding),
@@ -169,6 +180,9 @@ def cross_binding(
     """
     if any(column not in record for column in BINDING_COLUMNS):
         raise ValueError("fitted head does not match embeddings and profile; head predates tower binding")
+    for key in ("weights", "embedding_sha256", "profile_sha256", *_HEAD_SETTINGS):
+        if key not in record:
+            raise ValueError(f"fitted head record lacks {key}")
     text, digest = record["tower_binding"], record["binding_sha256"]
     try:
         fit = json.loads(text)
@@ -193,7 +207,7 @@ def cross_binding(
     head = profile["head"]
     if any(record[key] != head[key] for key in _HEAD_SETTINGS):
         raise ValueError("fitted head settings differ from the profile's head section")
-    reason = shard_mismatch(profile["paths"]["embedding_shards"], table, scored, dataset_sha256, chunk)
+    reason = shard_mismatch(_shard_root(profile), table, scored, dataset_sha256, chunk)
     if reason is not None:
         raise ValueError(f"scored embedding table is not proven by its shards: {reason}")
     block = {

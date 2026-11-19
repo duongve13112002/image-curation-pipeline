@@ -288,6 +288,79 @@ def test_cross_refuses_tampered_shards(tmp_path: Path, tamper: Any, reason: str)
         run_score(scored, scored_path, tmp_path)
 
 
+def _edit_state(part: Path, **changes: Any) -> None:
+    path = part.with_suffix(".json")
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state.update(changes)
+    path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+
+
+def _other_stage(shard: Path) -> None:
+    _edit_state(shard, stage="score")
+
+
+def _other_shard_index(shard: Path) -> None:
+    _edit_state(shard, shard=7)
+
+
+def _other_stored_type(shard: Path) -> None:
+    # Config and top-level stored type agree with each other but not with the tower binding's stored type.
+    state = json.loads(shard.with_suffix(".json").read_text(encoding="utf-8"))
+    other = "float16" if state["storage_dtype"] != "float16" else "float32"
+    state["config"]["storage_dtype"] = other
+    _edit_state(shard, config=state["config"], storage_dtype=other)
+
+
+@pytest.mark.parametrize(
+    ("tamper", "reason"),
+    [
+        (_other_stage, "not the embed stage's shard"),
+        (_other_shard_index, "not the embed stage's shard"),
+        (_other_stored_type, "stored type differs"),
+    ],
+)
+def test_cross_refuses_shard_identity_and_stored_type(tmp_path: Path, tamper: Any, reason: str) -> None:
+    """Each shard-proof check refuses on its own: the stage, the shard index and the stored type."""
+    _, _, scored, scored_path = scenario(tmp_path)
+    tamper(scored["paths"]["embedding_shards"] / "00000000.parquet")
+    with pytest.raises(ValueError, match=reason):
+        run_score(scored, scored_path, tmp_path)
+
+
+def test_scoring_does_not_prove_fit_time_claims(tmp_path: Path) -> None:
+    """Pins today's behaviour (F-1): `fit_binding_source` and `fit_dataset_sha256` are fit-time claims, carried as is."""
+    fit, _, scored, scored_path = scenario(tmp_path)
+    _rewrite_head(fit["paths"]["head_artifact"], fit_binding_source="shards", fit_dataset_sha256="a" * 64)
+    table = run_score(scored, scored_path, tmp_path)
+    block = json.loads(pq.read_table(table).schema.metadata[b"aesthetic_run"])["head_binding"]
+    assert block["fit_binding_source"] == "shards"
+    assert block["fit_dataset_sha256"] == "a" * 64
+
+
+def test_missing_embedding_shards_path_is_a_named_refusal(tmp_path: Path) -> None:
+    fit, fit_path, scored, scored_path = scenario(tmp_path)
+    del scored["paths"]["embedding_shards"]
+    with pytest.raises(ValueError, match=r"paths\.embedding_shards is missing"):
+        run_score(scored, scored_path, tmp_path)
+    del fit["paths"]["embedding_shards"]
+    with pytest.raises(ValueError, match=r"paths\.embedding_shards is missing"):
+        fit_profile_head(fit, fit_path)
+
+
+@pytest.mark.parametrize(
+    "key", ["weights", "bias", "embedding_sha256", "profile_sha256", "seed", "batch_size"]
+)
+def test_cross_refuses_a_head_record_lacking_a_field(tmp_path: Path, key: str) -> None:
+    fit, _, scored, scored_path = scenario(tmp_path)
+    head = fit["paths"]["head_artifact"]
+    record = pq.read_table(head).to_pylist()[0]
+    del record[key]
+    head.unlink()
+    pq.write_table(pa.Table.from_pylist([record]), head)
+    with pytest.raises(ValueError, match=f"lacks {key}"):
+        run_score(scored, scored_path, tmp_path)
+
+
 def test_cross_refuses_a_table_that_the_shards_do_not_concatenate_to(tmp_path: Path) -> None:
     _, _, scored, scored_path = scenario(tmp_path)
     table = pq.read_table(scored["paths"]["embedding_table"])
