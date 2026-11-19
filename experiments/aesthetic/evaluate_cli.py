@@ -53,7 +53,11 @@ def evaluate_profile(profile: dict[str, Any], project_root: Path, profile_path: 
     ]
     metrics = profile["metrics"]
     fit_report: tuple[dict[str, Any], str] | None = None
-    flag_cut = metrics["flag_cut"]
+    rank_only = (
+        "rank_only" in metrics
+    )  # validated by `load_profile`: no cut, no flag_fit, a label and a commit
+    human_low_cut = None if rank_only else metrics["human_low_cut"]
+    flag_cut = None if rank_only else metrics["flag_cut"]
     if flag_cut == FIT_FROM_TUNE:
         fit_report = read_flag_fit_report(profile, loaded.profile_sha256, artifacts, run["candidate"])
         if fit_report[0]["dataset_sha256"] != dataset_hash:  # the cut was fitted on another dataset table
@@ -65,9 +69,13 @@ def evaluate_profile(profile: dict[str, Any], project_root: Path, profile_path: 
             key: run[key]
             for key in ("candidate", "leak", "leak_source", "elapsed_seconds", "peak_vram_bytes")
         },
-        human_low_cut=metrics["human_low_cut"],
+        human_low_cut=human_low_cut,
         flag_cut=flag_cut,
     )
+    if rank_only:
+        report["cut_metrics"] = "not_applicable"
+        report["evidence_label"] = metrics["evidence_label"]
+        report["label_source_commit"] = metrics["label_source_commit"]
     if run["unscored_images"] != report["unscored_count"] or run["parse_failures"] > run["unscored_images"]:
         raise ValueError("score table counters do not match its rows")
     if (

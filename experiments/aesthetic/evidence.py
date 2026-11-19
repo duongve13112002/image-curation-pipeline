@@ -9,8 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .bias import group_metrics
-from .metrics import evaluate, mean_cost_per_image
+from .bias import group_metrics, group_rank_metrics
+from .metrics import evaluate, mean_cost_per_image, rank_metrics
 
 
 @dataclass(frozen=True)
@@ -29,9 +29,12 @@ def build_evidence(
     leak_source: str,
     elapsed_seconds: float,
     peak_vram_bytes: int,
-    human_low_cut: float,
-    flag_cut: float,
+    human_low_cut: float | None,
+    flag_cut: float | None,
 ) -> dict[str, Any]:
+    """Both cuts give the cut metrics; both `None` is rank-only (no cut keys, no placeholder numbers)."""
+    if (human_low_cut is None) != (flag_cut is None):
+        raise ValueError("both cuts or neither (rank-only) are required")
     if not rows or not candidate or not leak_source or leak not in {"yes", "no", "unknown"}:
         raise ValueError("candidate, provenance and image rows are required")
     if type(peak_vram_bytes) is not int or peak_vram_bytes < 0:
@@ -49,7 +52,17 @@ def build_evidence(
     groups = [row.group for row in scored]
     metrics = None
     breakdown: dict[str, Any] = {}
-    if len(scored) >= 2:
+    if human_low_cut is None or flag_cut is None:
+        if len(scored) >= 2:
+            metrics = asdict(rank_metrics(human, predicted))
+            breakdown = {
+                name: asdict(result) if result is not None else None
+                for name, result in group_rank_metrics(human, predicted, groups).items()
+            }
+        elif scored:
+            group_rank_metrics(human, predicted, groups)
+            breakdown = {groups[0]: None}
+    elif len(scored) >= 2:
         metrics = asdict(evaluate(human, predicted, human_low_cut=human_low_cut, flag_cut=flag_cut))
         breakdown = {
             name: asdict(result) if result is not None else None
