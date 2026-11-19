@@ -2,7 +2,7 @@
 
 A blocking `readline()` on a child's pipe or a `server.shutdown()` that never returns would hang a CI job until its
 time limit cancels it and the log is lost. These helpers turn such a wait into an error that names what was awaited,
-so the step fails with the stack dumps of pytest's `faulthandler_timeout` in its log.
+so the step fails with a `TimeoutError` in its log before the step's `timeout-minutes` ends it.
 """
 
 from __future__ import annotations
