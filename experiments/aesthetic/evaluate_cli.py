@@ -5,10 +5,31 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
+
 from .evidence import ImageScore, build_evidence, write_run_evidence
 from .flag_fit import FIT_FROM_TUNE
 from .flag_fit_cli import flag_fit_section, read_flag_fit_report
+from .locking import file_digest
 from .score_table import read_score_table, unchanged
+
+
+def assert_scores_in_test_split(score_rows: list[dict[str, Any]], dataset_rows: list[dict[str, Any]]) -> None:
+    """The evaluated identities must be test rows with the dataset's own human scores, so a tune table (or a train
+    one) copied over `paths.score_table` can never be reported as held-out test figures. A subset, not equality: the
+    VLM route scores the seeded `vlm.sample` of the test split."""
+    test = {row["identity"]: row["score"] for row in dataset_rows if row["split"] == "test"}
+    scored = [row["identity"] for row in score_rows]
+    if (
+        not scored
+        or any(not isinstance(name, str) or not name for name in scored)
+        or len(set(scored)) != len(scored)
+    ):
+        raise ValueError("score identities must be unique and nonempty")
+    if any(name not in test for name in scored):
+        raise ValueError("scored identities are not all in the test split")
+    if any(row["human"] != test[row["identity"]] for row in score_rows):
+        raise ValueError("score table human scores differ from the dataset table")
 
 
 def evaluate_profile(profile: dict[str, Any], project_root: Path, profile_path: Path) -> Path:
@@ -17,6 +38,14 @@ def evaluate_profile(profile: dict[str, Any], project_root: Path, profile_path: 
     chunk_bytes = profile["download"]["chunk_bytes"]
     loaded = read_score_table(profile, profile_path, source)
     run, artifacts = loaded.run, loaded.artifact_sha256
+    dataset_path = Path(profile["paths"]["dataset_table"])
+    if dataset_path.is_symlink() or not dataset_path.is_file():
+        raise ValueError("dataset table is missing or linked")
+    dataset_hash = file_digest(dataset_path, chunk_bytes)
+    dataset = pq.read_table(dataset_path)
+    if set(dataset.column_names) != {"identity", "relative_path", "score", "split", "group"}:
+        raise ValueError("dataset table columns are invalid")
+    assert_scores_in_test_split(loaded.table.to_pylist(), dataset.to_pylist())
     rows = [
         ImageScore(row["identity"], row["human"], row["predicted"], row["group"])
         for row in loaded.table.to_pylist()
@@ -26,6 +55,8 @@ def evaluate_profile(profile: dict[str, Any], project_root: Path, profile_path: 
     flag_cut = metrics["flag_cut"]
     if flag_cut == FIT_FROM_TUNE:
         fit_report = read_flag_fit_report(profile, loaded.profile_sha256, artifacts, run["candidate"])
+        if fit_report[0]["dataset_sha256"] != dataset_hash:  # the cut was fitted on another dataset table
+            raise ValueError("flag_fit report was fitted on a different dataset table; run fit-flag again")
         flag_cut = fit_report[0]["flag_cut"]
     report = build_evidence(
         rows,
@@ -38,7 +69,10 @@ def evaluate_profile(profile: dict[str, Any], project_root: Path, profile_path: 
     )
     if run["unscored_images"] != report["unscored_count"] or run["parse_failures"] > run["unscored_images"]:
         raise ValueError("score table counters do not match its rows")
-    if not unchanged(source, profile_path, loaded, chunk_bytes):
+    if (
+        not unchanged(source, profile_path, loaded, chunk_bytes)
+        or file_digest(dataset_path, chunk_bytes) != dataset_hash
+    ):
         raise ValueError("evaluation input changed while reading")
     if fit_report is not None:
         scored = [(row.human, row.predicted) for row in rows if row.predicted is not None]

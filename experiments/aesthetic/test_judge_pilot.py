@@ -207,6 +207,44 @@ def test_journal_entry_without_evidence_fields_or_with_bad_size_is_refused(tmp_p
         _run(tmp_path, profile, Double())
 
 
+def test_journal_entry_with_inconsistent_evidence_is_refused_not_repaired_qj_1(tmp_path: Path) -> None:
+    """QJ-1. The writer always records the sent image size, and a checklist exists exactly when the answer parsed (which
+    needs the assistant text). A hand-edited unit breaking one of those is refused on resume, and nothing is rewritten."""
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    table, journal, output = _paths(tmp_path, data)
+    with pytest.raises(TimeoutError):
+        _run(tmp_path, profile, Double(fail_after=1, parse_fail={"0:0"}))
+    unit = journal / "u00000000-0000.json"
+    failed = json.loads(unit.read_text(encoding="utf-8"))  # the genuine unit of a malformed answer
+    assert (failed["parse_failed"], failed["checklist_json"]) == (True, None)
+    genuine = {**failed, "parse_failed": False, "score": 3.0, "checklist_json": '{"k": 1}'}
+    for bad in (
+        {**genuine, "image_size": None, "checklist_json": None},  # the review probe
+        {**genuine, "image_size": None},  # a scored answer with no sent size
+        {**genuine, "checklist_json": None},  # parsed, but no checklist
+        {**genuine, "raw_text": None},  # parsed, but no assistant text
+        {**failed, "checklist_json": '{"k": 1}'},  # malformed, but with a checklist
+        {**failed, "image_size": None},  # malformed, with no sent size
+    ):
+        unit.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError, match="does not match"):
+            _run(tmp_path, profile, Double())
+        assert json.loads(unit.read_text(encoding="utf-8")) == bad  # refused, never repaired
+    for good in (
+        genuine,
+        failed,
+        {**failed, "raw_text": None},
+    ):  # a body without text is a legal malformed unit
+        unit.write_text(json.dumps(good), encoding="utf-8")
+        second = Double(parse_fail={"0:0"})
+        _run(tmp_path, profile, second)
+        assert "0:0" not in second.keys  # a valid finished unit is resumed, not asked again
+        output.unlink()
+        table.unlink()
+        for name in ("u00000000-0001.json", "u00000001-0000.json", "u00000001-0001.json"):
+            (journal / name).unlink(missing_ok=True)
+
+
 def test_resumed_result_equals_uninterrupted_result(tmp_path: Path) -> None:
     whole, whole_data = _setup(tmp_path / "whole", items=3, repeats=2, shard_size=2)
     resumed, resumed_data = _setup(tmp_path / "resumed", items=3, repeats=2, shard_size=2)
