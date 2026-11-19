@@ -29,7 +29,7 @@ from experiments.e2elarge.run_score import (
     too_small_statement,
 )
 from experiments.e2elarge.spec import spec_from_mapping, validate_values
-from experiments.e2elarge.tiny_corpus import make_project, tiny_values
+from experiments.e2elarge.tiny_corpus import make_project, short_project_root, tiny_values
 
 HERE = Path(__file__).parent
 CONFIGS = HERE.parents[1] / "configs"
@@ -43,8 +43,8 @@ def settings_for(spec: Any, name: str) -> StorageSettings:
 
 
 @pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    root = tmp_path_factory.mktemp("i")
+def built() -> dict[str, Any]:
+    root = short_project_root()
     make_project(root)
     spec = spec_from_mapping(tiny_values(root), root)
     build_corpus(spec, log=lambda s: None)
@@ -159,10 +159,8 @@ def test_coverage_counts_only_accepted_kinds() -> None:
 
 
 # ---- split folders and run ids ---------------------------------------------------------------------------------------
-def test_a_flat_tree_has_one_source_root_and_both_sides_install(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> None:
-    tmp_path = tmp_path_factory.mktemp("f")  # short path: the Windows 259-character limit of the key store
+def test_a_flat_tree_has_one_source_root_and_both_sides_install() -> None:
+    tmp_path = short_project_root()  # short path: the Windows 259-character limit of the key store
     make_project(tmp_path)
     values = tiny_values(tmp_path, gold=False)
     values["output_root"] = "s"

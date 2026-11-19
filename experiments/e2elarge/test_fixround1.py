@@ -43,12 +43,12 @@ from experiments.e2elarge.score import (
 from experiments.e2elarge.sources import fold, humanize
 from experiments.e2elarge.spec import SpecError, spec_from_mapping, validate_values
 from experiments.e2elarge.test_integration import settings_for
-from experiments.e2elarge.tiny_corpus import make_project, tiny_values
+from experiments.e2elarge.tiny_corpus import make_project, short_project_root, tiny_values
 
 
 @pytest.fixture(scope="module")
-def fit_built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    root = tmp_path_factory.mktemp("f1")
+def fit_built() -> dict[str, Any]:
+    root = short_project_root()
     make_project(root)
     values = tiny_values(root)
     values["split"]["calibration_share"] = (

@@ -19,7 +19,7 @@ from curation.storage import StorageSettings
 from experiments.e2elarge.build import build_corpus
 from experiments.e2elarge.install import install_key_tables, open_store
 from experiments.e2elarge.spec import spec_from_mapping
-from experiments.e2elarge.tiny_corpus import make_project, tiny_values
+from experiments.e2elarge.tiny_corpus import make_project, short_project_root, tiny_values
 
 SCENARIOS = ["web-folders-cal", "mixed-crawl-cal", "root-files-cal", "gold-copy-cal"]
 
@@ -38,8 +38,8 @@ def cal_storage(spec: Any) -> StorageSettings:
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    root = tmp_path_factory.mktemp("f")
+def installed() -> dict[str, Any]:
+    root = short_project_root()
     make_project(root)
     spec = spec_from_mapping(tiny_values(root), root)
     build_corpus(spec, log=lambda s: None)
