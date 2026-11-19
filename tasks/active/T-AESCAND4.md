@@ -471,6 +471,17 @@ Read-only review; Step 0 not applicable. No model, GPU, network or paid call. No
 ## Noticed, not done
 - None beyond the builder's list.
 
+## Local run (2026-11-19, decision 349, main checkout 6d7a642)
+
+- **Files:** `runs/t-aesthetic/profiles/cand4-local.json` (schema of `pilot.json` + example `qjudger` keys; `scoring.candidate` 4, `run_id` `aesthetic-cand4-local`, state `runs/t-aesthetic/state/cand4-local/`, `call_budget` 500, `rejection_stop_after` 5) and its pipeline overlay `cand4-local.pipeline.yaml` (extends `pipeline.local.example.yaml`; `image_resample: lanczos`; model revision `e87f1764...` from `models/README.md`). `check-profile` OK, profile sha256 `803de8c52d410844fa844842c5cd933feec303511b8060198fca007ba384d187`.
+- **PM decision pending user review:** (a) the four-level prompts (A poor .. D excellent; swap reverses the order) are my wording, no prompt text existed in the repository; (b) the overlay copies the storage values of `configs/curation.dev.smoke.yaml` (smoke values, not measured), because the base example holds `design_required` there and the first smoke failed on it before any request; (c) `dataset.parquet` copied from the pilot state (the profile requires it under `paths.state`).
+- **Preflight (stands in for the non-existent `gpu_preflight`):** `nvidia-smi` before: RTX 5070 Laptop, 0 MiB used, no compute process. Server loaded: 3232 MiB. After: 0 MiB, no process, port 8089 not listening. Server PID recorded in `.tmp/T-AESCAND4/server.pid`, stopped by PID in `finally`.
+- **Server:** the N171 flags plus `--alias Qwen3.5-4B-UD-Q2_K_XL` (as the judge pilot), `models/qwen3.5-4b-gguf/Qwen3.5-4B-UD-Q2_K_XL.gguf` + `mmproj-F16.gguf`, loopback 8089.
+- **Order:** `vlm-smoke`, `fit-vlm`, `score --split test`, `evaluate`, `vlm-swap`. Smoke: 5 of 5 `score_first_token` ok, 0 unscored, median latency 0.281 s, mean outside mass 0.0107. Fit: exit 0 (62 s), artifact `vlm-choice-scores.parquet` sha256 `845cadcca661d7cfbbd30535c39994f8ca602bcf3ecdf8d222079f8fb0673065`. Score: 150 of 150 scored, 0 unscored, 0 parse failures, 0.31 s per image (53 s). Swap: 50 pairs, 0 unscored, mean shift 0.152, Spearman original vs swapped 0.835. Total attempts 405 (5 + 200 + 150 + 50; the fit count is the sample size, the stage prints none), within 20 min.
+- **Result:** test Spearman **0.2198** (Pearson 0.2511, pairwise agreement 0.5737, n = 150) in `evidence/aesthetic/cand4-local.json`; the report holds no interval. Context only: heads 0.4752, 0.3703, 0.3291. The low flag fired for no test item (flagged 0 of 31 human-low), with `flag_cut` 4.12 taken from the pilot profile.
+- **Image size sent:** configured, not measured per request: longest side at most 1024 px (`image_max_side`), JPEG quality 90 data URI, `lanczos`.
+- Scratch removed; kept: stage logs, `stages*.txt`, `run.ps1`, `mk.py`, VRAM files. Two aborted launches (storage sentinel; a script bug that skipped later stages after the smoke) paid no extra request beyond the 5 smoke ones.
+
 ## AUTO PROGRESS [cand4] 2026-11-19T11:52:41+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (.):
