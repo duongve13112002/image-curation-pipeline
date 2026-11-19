@@ -57,8 +57,27 @@ def _share(value: Any, where: str) -> None:
         raise ValueError(f"{where} must be a finite number in (0, 1]")
 
 
+RANK_ONLY_KEYS = frozenset({"rank_only", "evidence_label", "label_source_commit"})
+
+
+def _rank_only(metrics: dict[str, Any]) -> None:
+    """Rank-only evaluation: no cut exists on this scale, so any cut, `flag_fit` block or sentinel is refused."""
+    if {"human_low_cut", "flag_cut", "flag_fit"} & set(metrics):
+        raise ValueError("metrics.rank_only refuses human_low_cut, flag_cut and flag_fit")
+    _object(metrics, set(RANK_ONLY_KEYS), "metrics")
+    if metrics["rank_only"] is not True:
+        raise ValueError("metrics.rank_only must be true; use two explicit cuts or flag_fit otherwise")
+    _text(metrics["evidence_label"], "metrics.evidence_label")
+    commit = metrics["label_source_commit"]
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("metrics.label_source_commit must be a lowercase 40-hex commit")
+
+
 def _metrics(metrics: Any, root: Path, evidence_report: Path) -> None:
-    """Validate `metrics`: two explicit cuts, or `flag_cut` = `fit_from_tune` with a `flag_fit` block."""
+    """Validate `metrics`: rank-only with its label, two explicit cuts, or `fit_from_tune` with `flag_fit`."""
+    if isinstance(metrics, dict) and "rank_only" in metrics:
+        _rank_only(metrics)
+        return
     cuts = {"human_low_cut", "flag_cut"}
     fitted = isinstance(metrics, dict) and "flag_fit" in metrics
     metrics = _object(metrics, cuts | {"flag_fit"} if fitted else cuts, "metrics")

@@ -163,3 +163,80 @@ PM decisions (pending user review): Step 0 accepted; scipy via requirements, MAT
 
 - `runs/t-aesthetic/profiles/dataset.json` is stale (no `storage_dtype`); the AADB profile derives from `cand2-reuse.json`.
 - The shell write guard blocked `mkdir` under `data/`; the data folders were created through the Write tool with provenance files.
+
+## Build part 2 (rank-only evaluation switch)
+
+PM decisions (pending user review): Q2/Q3 default of Step 0 applied (decisions 331, 342, 344); no `configs/` key, pinned digest or model touched; nothing committed.
+
+### Design
+
+- **Switch:** `metrics` = exactly `{rank_only: true, evidence_label: <text>, label_source_commit: <40 lowercase hex>}` (`profile.py` `_rank_only`). It replaces the two cuts, never adds to them: any `human_low_cut`, `flag_cut` (also a `fit_from_*` sentinel), `flag_fit` block, extra key, `rank_only` other than the boolean `true`, a blank or sentinel label or a malformed commit is refused. A label or commit without the switch is refused by the unchanged two-cut key set (the switch is the only way to drop the cuts).
+- **Metrics:** `metrics.rank_metrics` (Pearson, Spearman, pair-order accuracy, comparable pairs) shares `_rank_metrics` with `evaluate`; `bias.group_rank_metrics` shares `_grouped` with `group_metrics`; `build_evidence` takes both cuts or both `None` (one only is refused). Rank-only evidence carries no cut key at all: `metrics` and every group hold the four rank fields; the report adds `cut_metrics: "not_applicable"`, `evidence_label`, `label_source_commit`. No placeholder number.
+- **Unchanged paths:** the two-cut and `fit_from_tune` branches of `_metrics` and `evaluate_profile` are the same code; evidence adds no key on them. The test-split subset check (`assert_scores_in_test_split`) runs for both (AADB rows are all `split=test`). `fit-flag` refuses a rank-only profile with its existing message (`.get("flag_cut")`, was a `KeyError`).
+
+### Research evidence
+
+| Question | Source | Read | Finding | Class |
+|---|---|---|---|---|
+| Rank metrics and cut requirements | `metrics.py` (this tree, a10d84e) | source | `evaluate` needs both finite cuts; Pearson, Spearman, pair order and `comparable_pairs` do not use them; `statistics.correlation` raises `StatisticsError` on denormal inputs (existing, see Noticed) | source-verified |
+| Where cuts are read | `evaluate_cli.py`, `flag_fit_cli.py`, grep of `experiments/` | source | readers of `profile["metrics"]`: `evaluate_profile`, `flag_fit_cli` (`_fit_block`, line 86 and 175), test harness only | source-verified |
+| `_metrics` and `load_profile` | `profile.py` | source | exact key sets; `fit_from_tune` branch with `flag_fit` block; `_text` refuses blank and `pin_required`/`deploy_required` | source-verified |
+| Part 1 handoff, N199 | this file, `docs/note/N199-...` | read | AADB scores 0.05..1.0 (test), 1,000 rows, all `split=test`, label commit `fe81f567...`, mirror label text | documented, source-verified |
+
+### Tests and checks
+
+- New `experiments/aesthetic/test_rank_only.py` (34 tests, one derandomized Hypothesis property): example entry loads unchanged, non-default override, 17 refusal cases (cut, both cuts, sentinel, `flag_fit` block, false/text/int switch, missing/blank/sentinel label, missing/short/upper/non-hex/number commit, extra key), label-or-nothing without the switch (4), `fit-flag` refusal, rank fields equal `evaluate`'s, evidence has no cut figure, one cut refused, cut evidence keeps its figures, `evaluate_profile` rank-only end to end, test-split check kept, and the **two-cut evidence bytes golden** (JSON produced by the base code at `a10d84e` on a scratch copy with the six changed files restored from git, then pinned; only `score_table_sha256` is excluded because it is a pyarrow file digest).
+- Full `experiments/aesthetic` set through `test_slot.py` (`-n 2`, free RAM about 16 GB and commit about 25 GB before): **804 passed, 5 skipped** (the skips are existing ones, not identified one by one). After a test-message edit and `ruff format`, `test_rank_only.py`, `test_profile.py`, `test_evaluate_cli.py` rerun: 61 passed.
+- ruff check `All checks passed!`; ruff format `7 files already formatted` (3 were reformatted first); mypy `Success: no issues found in 7 source files` (7 = 6 changed modules + the new test).
+- Mutants (scratch copy of `experiments/`, `--noconftest` because the package conftest needs the repository's purge tool; control run with no change survived as required): 11 killed, 0 survived: switch check, flag_fit named, commit length, label check, cut label text, commit source, one-cut guard, Pearson source, `fit-flag` `.get`, rank-only reading cuts, pairs source. (One more than the 3-10 asked; all cheap.)
+- Not run: configs sweep, `test_config_key_effect.py` (no `configs/` key), digest-pin suites (no pinned digest input), GPU, network.
+
+### Configuration audit
+
+| Value | Validated path | Validation | Example/profile | Override and refusal tests | Class |
+|---|---|---|---|---|---|
+| `metrics.rank_only` | `profile.py` `_rank_only` | exactly boolean `true`; excludes cuts, sentinel, `flag_fit` | `profile.rank-only.example.json` | `test_rank_only_refusals` (false, text, int, cuts, block) | configurable |
+| `metrics.evidence_label` | same | nonempty text, not a sentinel | same | override test; blank, sentinel, missing refusals; end-to-end label in report | configurable |
+| `metrics.label_source_commit` | same | 40 lowercase hex | same (the AADB labels commit from part 1) | override test; four malformed refusals; end-to-end value in report | artifact-bound |
+| `cut_metrics: "not_applicable"` marker | `evaluate_cli.py` | written only when the switch is set | n/a | end-to-end test | protocol-bound (evidence schema) |
+| Two cuts, `fit_from_tune`, `flag_fit` block | unchanged | unchanged | `profile.example.json` | golden bytes test, existing suites | configurable (unchanged) |
+
+No hidden default: without the switch the cuts stay required; with it nothing falls back to a cut.
+
+### Pre-mortem (own, 5 lines)
+
+1. A rank-only report is read as a full report: mitigated by the missing cut keys and the explicit `cut_metrics` marker; a downstream reader that indexes `metrics["flagged"]` fails loudly, never with a zero.
+2. The label commit drifts from the commit actually used for the labels: it is a hand-set profile value, not cross-checked with the dataset profile's artifact (open; part 3 builds both from one place in `make_aadb_profiles.py`).
+3. A tune table copied over the AADB score table: still caught by the unchanged test-split subset check (AADB table has only test rows, so the identities must match it).
+4. Someone sets `rank_only` on a TAD66K profile to skip the cuts: allowed by design (a rank-only TAD66K report is valid and labelled); the TAD66K two-cut reports stay byte-identical.
+5. Pearson/Spearman on constant predictions is `None` (existing semantics); a degenerate head gives a report with null correlations, not an error.
+
+### Run plan for part 3 (shape of the three AADB candidate profiles; no files created here)
+
+Derive each from its candidate's TAD66K reuse profile (`cand2-reuse.json` style) by `make_aadb_profiles.py`, changing only:
+
+| Key | Value |
+|---|---|
+| `paths.images` | `data/datasets/AADB/AADB_newtest_originalSize` |
+| `paths.dataset_table` | `data/datasets/AADB-table/dataset.parquet` (SHA-256 `88e96aea...705c`, 1000 rows, all `test`) |
+| `paths.state`, `embedding_table`, `embedding_shards`, `score_table`, `score_shards` | fresh under `runs/t-aesthetic/state/aadb-cand{n}/` (TAD66K shards and tables untouched) |
+| `paths.head_artifact` | the candidate's existing trained head file (same SHA-256; part 3 first checks that `score_cli` accepts a head from another state dir) |
+| `paths.evidence_report` | `evidence/aesthetic/aadb-cand{n}.json` (new run id; the writer opens with `x`, so no overwrite) |
+| `scoring` | same candidate, `leak`/`leak_source` as that candidate's TAD66K profile, new `run_id`, `embedding_table_sha256` pinned after the embedding pass |
+| `metrics` | the example entry: `rank_only: true`, label `third-party mirror, not checked against the official file`, `label_source_commit` `fe81f56770c59cc09eb4b9359c90c55fe5eca74c` |
+| `artifacts`, `models`, `runtime`, `download` | unchanged (tower and head pins; phase A runtime, `max_image_pixels` checked against the original-size photos) |
+
+Order: cand 1 (SigLIP 2), 2 (LAION CLIP L/14), 3 (v2.5, SigLIP 1); one tower per pass over 1,000 images; `gpu-live-run` authorization and nvidia-smi before/after per pass; then `evaluate` per profile. Not part of the run: candidate 4, the Q-Judger, `fit`, `fit-flag`, the training zip.
+
+### Handoff
+
+- **Current status:** part 2 done and verified on this tree; nothing committed, nothing running, no GPU, no network.
+- **What was already done:** the switch, cut-free metrics and evidence, example entry, tests, golden, mutants, lint/type checks, run plan.
+- **What the next agent must do:** part 3 per the run plan (profiles, authorization, embedding, scoring, evaluate); PM: commit the 6 changed modules (`bias`, `evaluate_cli`, `evidence`, `flag_fit_cli`, `metrics`, `profile`), the 2 new files (`test_rank_only.py`, `profile.rank-only.example.json`) and this task file; docs once at acceptance (implementation-notes line on the rank-only switch).
+- **What must not be repeated:** the golden derivation (pinned in the test), the conftest-less mutant harness set-up.
+
+### Noticed, not done
+
+- `metrics._correlation` lets `statistics.correlation` raise `StatisticsError` when values are distinct but denormal (squares underflow), found by Hypothesis (`human=[0, 1]`, `predicted=[0, 3e-169]`); a real score table cannot hold such values, so left alone.
+- `label_source_commit` is not cross-checked with the dataset profile's label artifact pin.
+- `__main__.py` has no mention of the two cuts in its `evaluate` path (grep: none).
