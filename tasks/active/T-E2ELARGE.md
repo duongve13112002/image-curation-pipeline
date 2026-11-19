@@ -8,7 +8,7 @@
 - **Current status:** IMPLEMENTING (phase 1: downloads, builder, profile in parallel).
 - **What was already done:** Step 0 scout plan `.tmp/e2elarge/plan.md` (main checkout; copied into this file at acceptance). User choices: decisions 361 and 362.
 - **Expected output:** a crawl-like corpus of about 15,900 files (at most 30,000) with a per-image ground-truth table; a calibration pass on a labelled split, then a run of the full chain S0-S9 with the fitted values on the held-out split; an honest effectiveness report against R-001 (decision 363: no glossing over failures, weak metrics or untested parts).
-- **Constraints and security cautions:** never open `.secrets/`; Haiku calls at most 30,000 in total for this task (decision 359), counted in the run record; no local Qwen (decision 362); `apply` dry run only; GPU jobs follow the VRAM check and the peer notices (S07); everything under the project root; spare the SSD (S41).
+- **Constraints and security cautions:** never open `.secrets/`; Haiku calls at most 50,000 in total for this task (decision 364, raised from 30,000 of decision 359; the `e2ecfg` brief still says 30,000: the PM sets 50,000 at integration), counted in the run record; no local Qwen (decision 362); `apply` dry run only; GPU jobs follow the VRAM check and the peer notices (S07); everything under the project root; spare the SSD (S41).
 - **What must not be repeated:** the scout's reading (the plan holds it).
 - **Ignored evidence paths:** `.tmp/e2elarge/plan.md`, `data/datasets/`, `data/e2elarge/`, `runs/` (Git-ignored).
 
