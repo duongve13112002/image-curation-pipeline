@@ -193,3 +193,8 @@ No new profile key, hidden default or unclassified literal; `vlm.sample.tune_ite
 **What must not be repeated:** no new embedding run (decision 340); no typed cut; do not store the fitted cut in the profile; do not rewrite part 1.
 
 Noticed, not done: the two pre-existing `mypy` errors in `score_cli.py` (`stream` typed twice); `score_cli` still reads all embedding rows with `to_pylist`.
+
+## Docs at acceptance
+- `docs/implementation-notes.md`: one T-AESFLAG paragraph (rule, ties, refusals, report binding, sentinel path, `--split`, rejected alternatives, caveats, the four open Opus P3s with their minimal fixes). `docs/test-plan.md`: one short paragraph (commands, the four test modules; it had no aesthetic section). Facts stated once; details link here.
+- Budget check: `tools/agent-workflow/doc_budgets.py` does not exist (only `doc_budgets.json`, checked by session hooks); neither edited file has an entry in it, so no budget applies. Sizes: `implementation-notes.md` about 273 KB before, +about 3.4 KB. `not_run`: the hook check.
+- No code changed; nothing committed.
