@@ -71,9 +71,14 @@ OVERRIDES: dict[str, dict[str, Any]] = {
         "vram_budget_bytes": 3_000_000_000,
         "max_image_pixels": 49_000_000,
     },
-    "embedding": {"tower_kind": "clip", "artifact_ids": ["siglip2-extra", "siglip2"]},
+    "embedding": {
+        "tower_kind": "clip",
+        "artifact_ids": ["siglip2-extra", "siglip2"],
+        "storage_dtype": "float32",
+    },
     "scoring": {
         "candidate": 5,
+        "embedding_table_sha256": "c" * 64,
         "head_artifact_id": "laion-extra",
         "leak": "yes",
         "leak_source": "alternate",
@@ -175,9 +180,13 @@ def _apply_override(data: dict[str, Any], section: str, key: str, value: Any) ->
     if (section, key) in {("embedding", "artifact_ids"), ("models", "siglip2")}:
         data["embedding"]["artifact_ids"] = ["siglip2-extra", "siglip2"]
         data["models"]["siglip2"] = ["siglip2-extra", "siglip2"]
-    if (section, key) in {("embedding", "tower_kind"), ("scoring", "head_artifact_id")}:
+    if (section, key) in {
+        ("embedding", "tower_kind"),
+        ("scoring", "head_artifact_id"),
+        ("scoring", "embedding_table_sha256"),
+    }:
         data["scoring"].update(candidate=2, head_artifact_id="laion-extra")
-        data["embedding"] = {"tower_kind": "clip", "artifact_ids": ["laion"]}
+        data["embedding"].update(tower_kind="clip", artifact_ids=["laion"])
 
 
 def test_override_matrix_covers_all_profile_fields() -> None:

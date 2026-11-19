@@ -24,9 +24,11 @@ from experiments.aesthetic.score_cli import score_profile
 from experiments.aesthetic.v25_head import V25Head
 
 
+# float64 is the legacy table of candidates 1-3; float16 is the default stored dtype (decision 333).
+@pytest.mark.parametrize("value_type", [pa.float64(), pa.float32(), pa.float16()], ids=str)
 @pytest.mark.parametrize("candidate", [2, 3, 4, 5])
 def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, candidate: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, candidate: int, value_type: pa.DataType
 ) -> None:
     model_dir, image_root, state = tmp_path / "model", tmp_path / "images", tmp_path / "state"
     for directory in (model_dir, image_root, state):
@@ -53,7 +55,10 @@ def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
     pq.write_table(pa.Table.from_pylist(rows), source)
     width = 1152 if candidate == 3 else 8
     pq.write_table(
-        pa.Table.from_pylist([{"identity": row["identity"], "embedding": [1.0] * width} for row in rows]),
+        pa.Table.from_pylist(
+            [{"identity": row["identity"], "embedding": [1.0] * width} for row in rows],
+            schema=pa.schema([("identity", pa.string()), ("embedding", pa.list_(value_type))]),
+        ),
         embeddings,
     )
     artifact = model_dir / "head.pth"
@@ -90,6 +95,7 @@ def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
         "artifacts": [entry],
         "scoring": {
             "candidate": candidate,
+            "embedding_table_sha256": None,
             "head_artifact_id": "head",
             "leak": "unknown",
             "leak_source": "fixture",

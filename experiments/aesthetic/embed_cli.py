@@ -9,13 +9,40 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image
 
 from .local_models import load_local_tower, verify_local_files
 from .locking import file_digest, shard_lock  # re-exported: tests patch `embed_cli.file_digest`
+from .storage import embedding_list_type
 from .towers import enforce_vram_budget, image_features
+
+
+def _require_recorded_dtype(path: Path, expected: str, what: str) -> None:
+    """Refuse a shard record written with another storage dtype instead of mixing the two."""
+    recorded = json.loads(path.read_text(encoding="utf-8")).get("storage_dtype")
+    if recorded != expected:
+        raise ValueError(f"{what} was written with storage dtype {recorded!r}, not {expected!r}")
+
+
+def embedding_stage_config(profile: dict[str, Any]) -> dict[str, Any]:
+    """The profile values that change the stored vectors; only these enter the shard identity (R-031).
+
+    Not listed on purpose: `head.*`, `scoring.*`, `metrics.*`, `vlm.*`, `qjudger.*`, `download.*` and the paths of
+    later stages (they cannot change a vector), and `runtime.device`, `batch_size`, `decode_workers`, `shard_size`,
+    `vram_budget_bytes` (placement and scheduling: the same pinned tower and precision give the same vectors up to
+    kernel rounding, and a head refit on CPU must reuse vectors made on a GPU; the shard layout is bound by the
+    image hashes in the identity).
+    """
+    runtime, cfg = profile["runtime"], profile["embedding"]
+    return {
+        "tower_kind": cfg["tower_kind"],  # selects the pooling path of the tower
+        "precision": runtime["precision"],  # the tower computes in this dtype
+        "max_image_pixels": runtime["max_image_pixels"],  # decides which images are accepted
+        "storage_dtype": cfg["storage_dtype"],  # the stored column type
+    }
 
 
 def embed_profile(
@@ -28,7 +55,11 @@ def embed_profile(
 def _embed_profile(
     profile: dict[str, Any], profile_path: Path, *, on_shard: Callable[[int], None] | None = None
 ) -> Path:
-    """Compute missing shards; reject stale state and reassemble their Parquet rows."""
+    """Compute missing shards; reject stale state and reassemble their Parquet rows.
+
+    `profile_path` stays in the signature shared by the stages; the identity hashes the stage's own inputs
+    (`embedding_stage_config`), not the whole profile file.
+    """
     paths, runtime, cfg = profile["paths"], profile["runtime"], profile["embedding"]
     source, image_root, shard_root = (
         Path(paths[key]) for key in ("dataset_table", "images", "embedding_shards")
@@ -73,8 +104,17 @@ def _embed_profile(
         return path
 
     source_hash = file_digest(source, chunk)
-    profile_hash = file_digest(profile_path, chunk)
+    stage_config = embedding_stage_config(profile)
     artifact_identity = [{"id": x["id"], "revision": x["revision"], "sha256": x["sha256"]} for x in entries]
+    dtype_name = cfg["storage_dtype"]
+    schema = pa.schema(
+        [
+            table.schema.field("identity"),
+            table.schema.field("score"),
+            table.schema.field("split"),
+            pa.field("embedding", embedding_list_type(dtype_name)),
+        ]
+    )
     model: Any = None
     processor: Any = None
     tables: list[pa.Table] = []
@@ -86,16 +126,21 @@ def _embed_profile(
             identity = {
                 "stage": "embed",
                 "shard": shard,
-                "profile_sha256": profile_hash,
+                "config": stage_config,
                 "dataset_sha256": source_hash,
                 "artifacts": artifact_identity,
                 "image_sha256": image_hashes,
+                "storage_dtype": dtype_name,
             }
             state_path = shard_root / f"{shard:08d}.json"
             table_path = shard_root / f"{shard:08d}.parquet"
             pending = shard_root / f"{shard:08d}.pending.json"
             if state_path.is_symlink() or table_path.is_symlink() or pending.is_symlink():
                 raise ValueError("shard path is a link")
+            if pending.exists():
+                _require_recorded_dtype(pending, dtype_name, "pending embedding shard")
+            if state_path.exists():
+                _require_recorded_dtype(state_path, dtype_name, "embedding shard")
             if pending.exists() and json.loads(pending.read_text(encoding="utf-8")) != identity:
                 raise ValueError("pending embedding shard has different inputs")
             if state_path.exists():
@@ -152,6 +197,9 @@ def _embed_profile(
                             image.close()
                 if [file_digest(path, chunk) for path in image_paths] != image_hashes:
                     raise ValueError("image changed during embedding")
+                stored = np.asarray(vectors, dtype=np.dtype(dtype_name))
+                if not np.isfinite(stored).all():
+                    raise ValueError("embedding is not finite in the configured storage dtype")
                 output = pa.Table.from_pylist(
                     [
                         {
@@ -160,8 +208,9 @@ def _embed_profile(
                             "split": row["split"],
                             "embedding": vector,
                         }
-                        for row, vector in zip(group, vectors, strict=True)
-                    ]
+                        for row, vector in zip(group, stored.tolist(), strict=True)
+                    ],
+                    schema=schema,
                 )
                 temp_table = table_path.with_suffix(".parquet.tmp")
                 with temp_table.open("xb") as binary_stream:
@@ -175,8 +224,11 @@ def _embed_profile(
                 pending.unlink()
                 if on_shard is not None:
                     on_shard(shard)
-            tables.append(pq.read_table(table_path))
-    if file_digest(source, chunk) != source_hash or file_digest(profile_path, chunk) != profile_hash:
+            shard_table = pq.read_table(table_path)
+            if shard_table.schema.field("embedding").type != schema.field("embedding").type:
+                raise ValueError("embedding shard stored type differs from embedding.storage_dtype")
+            tables.append(shard_table)
+    if file_digest(source, chunk) != source_hash:
         raise ValueError("embedding input changed during run")
     merged = pa.concat_tables(tables)
     target = Path(paths["embedding_table"])

@@ -79,7 +79,11 @@ def test_tiny_tower_interrupted_shards_resume(tmp_path: Path) -> None:
             "vram_budget_bytes": 4096,
         },
         "download": {"chunk_bytes": 128},
-        "embedding": {"tower_kind": "siglip", "artifact_ids": [entry["id"] for entry in entries]},
+        "embedding": {
+            "tower_kind": "siglip",
+            "artifact_ids": [entry["id"] for entry in entries],
+            "storage_dtype": "float16",
+        },
         "artifacts": entries,
     }
 
@@ -114,6 +118,7 @@ def test_tiny_tower_interrupted_shards_resume(tmp_path: Path) -> None:
         "candidate": 1,
         "leak": "unknown",
         "leak_source": "fixture",
+        "embedding_table_sha256": None,
         "head_artifact_id": None,
     }
     fit_profile_head(profile, profile_path)
@@ -121,6 +126,8 @@ def test_tiny_tower_interrupted_shards_resume(tmp_path: Path) -> None:
     assert pq.read_table(scored).num_rows == 1
     assert score_profile(profile, profile_path, tmp_path) == scored
     profile_path.write_text('{"changed":true}', encoding="utf-8")
+    assert embed_profile(profile, profile_path) == result  # the whole profile file is not the identity
+    profile["runtime"]["precision"] = "float16"  # a field of the embedding stage is
     with pytest.raises(ValueError, match="state"):
         embed_profile(profile, profile_path)
     profile_path.write_text("{}", encoding="utf-8")

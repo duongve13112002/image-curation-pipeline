@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from .dataset_profile import _unique_object
 from .manifest import Artifact
 from .qjudger import QJudgerSettings
+from .storage import WRITE_TYPES
 
 
 def _object(value: Any, keys: set[str], where: str) -> dict[str, Any]:
@@ -164,13 +165,16 @@ def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
         raise ValueError("runtime.precision is unsupported")
     for key in ("batch_size", "decode_workers", "shard_size", "vram_budget_bytes", "max_image_pixels"):
         _int(runtime[key], f"runtime.{key}", minimum=1)
-    embedding = _object(data["embedding"], {"tower_kind", "artifact_ids"}, "embedding")
+    embedding = _object(data["embedding"], {"tower_kind", "artifact_ids", "storage_dtype"}, "embedding")
     if embedding["tower_kind"] not in {"clip", "siglip"}:
         raise ValueError("embedding.tower_kind must be clip or siglip")
+    if not isinstance(embedding["storage_dtype"], str) or embedding["storage_dtype"] not in WRITE_TYPES:
+        raise ValueError(f"embedding.storage_dtype must be one of {sorted(WRITE_TYPES)}")
     scoring = _object(
         data["scoring"],
         {
             "candidate",
+            "embedding_table_sha256",
             "head_artifact_id",
             "leak",
             "leak_source",
@@ -182,6 +186,13 @@ def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
     )
     if type(scoring["candidate"]) is not int or scoring["candidate"] not in {1, 2, 3, 4, 5}:
         raise ValueError("scoring.candidate must be one of the five candidates")
+    table_digest = scoring["embedding_table_sha256"]
+    if table_digest is not None and (
+        not isinstance(table_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", table_digest)
+    ):
+        raise ValueError("scoring.embedding_table_sha256 must be null or a lowercase SHA-256")
+    if table_digest is not None and scoring["candidate"] not in {1, 2, 3}:
+        raise ValueError("scoring.embedding_table_sha256 must be null for a candidate without embeddings")
     if scoring["leak"] not in {"yes", "no", "unknown"}:
         raise ValueError("scoring.leak is invalid")
     for key in ("leak_source", "pipeline_role", "run_id"):
