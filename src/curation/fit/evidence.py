@@ -241,7 +241,7 @@ def render_markdown(
         out.append(
             f"- Calibration-only run: only the {', '.join(f'`{f}`' for f in restricted.get('fits', []))} calibration "
             f"fit(s) ran; the {', '.join(f'`{f}`' for f in restricted.get('not_run', []))} fits did not run and their "
-            "inputs were not read, so this record says nothing about them and the overlay keeps their values"
+            "inputs were not built or checked, so this record says nothing about them and the overlay keeps their values"
         )
     emb = info.get("embedding_model")
     if isinstance(emb, Mapping):  # T-020b: the model the S3 scores (and the values fitted on them) belong to
