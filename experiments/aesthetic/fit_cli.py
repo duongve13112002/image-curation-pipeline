@@ -11,6 +11,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .head import HeadSettings, fit_head
+from .head_binding import fit_columns
+from .locking import file_digest
 from .storage import check_readable_embedding
 
 
@@ -31,12 +33,19 @@ def fit_profile_head(profile: dict[str, Any], profile_path: Path) -> Path:
                 digest.update(block)
         return digest.hexdigest()
 
+    dataset_source = Path(paths["dataset_table"])
+    if dataset_source.is_symlink() or not dataset_source.is_file():
+        raise ValueError("dataset table is missing or linked")
+    dataset_before = file_digest(dataset_source, chunk_bytes)
     before = input_hash()
     profile_hash = hashlib.sha256(profile_path.read_bytes()).hexdigest()
     table = pq.read_table(source)
     if set(table.column_names) != {"identity", "split", "score", "embedding"}:
         raise ValueError("embedding table columns are invalid")
     check_readable_embedding(table)  # float16, float32 or legacy float64; rows are cast to float32 below
+    binding = fit_columns(
+        profile, table, dataset_before, chunk_bytes
+    )  # tower, settings, fit dataset (decision 352)
     rows = table.to_pylist()
     identities = [row["identity"] for row in rows]
     if any(not isinstance(item, str) or not item for item in identities) or len(set(identities)) != len(rows):
@@ -64,6 +73,8 @@ def fit_profile_head(profile: dict[str, Any], profile_path: Path) -> Path:
     result = fit_head(arrays[0], arrays[1], arrays[2], arrays[3], settings)
     if input_hash() != before:
         raise ValueError("embedding input changed while fitting")
+    if file_digest(dataset_source, chunk_bytes) != dataset_before:
+        raise ValueError("dataset table changed while fitting")
     if hashlib.sha256(profile_path.read_bytes()).hexdigest() != profile_hash:
         raise ValueError("profile changed while fitting")
     record = pa.Table.from_pylist(
@@ -80,6 +91,7 @@ def fit_profile_head(profile: dict[str, Any], profile_path: Path) -> Path:
                 "learning_rate": settings.learning_rate,
                 "batch_size": settings.batch_size,
                 "device": settings.device,
+                **binding,
             }
         ]
     )

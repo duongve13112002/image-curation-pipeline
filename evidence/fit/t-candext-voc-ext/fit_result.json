@@ -1,0 +1,223 @@
+{
+ "config_hash": "sha256:590668c50e705f1052e8b9ccf919a0ca110d61153fb868102c9536ea600bae34",
+ "embedding_model": null,
+ "info": {
+  "calibration": {
+   "router_pairs": {
+    "sc-04c15171e089f243": {
+     "candidate_unknown_or_partial": 187,
+     "pairs": 24588
+    }
+   },
+   "truth": {
+    "sc-04c15171e089f243": {
+     "images": 2250
+    }
+   }
+  },
+  "confirm_scope": {
+   "folds": 5,
+   "min_confirming_folds": 4,
+   "scope": "folds",
+   "seed": 0
+  },
+  "construction_negatives": true,
+  "embedding_model": {
+   "model": "siglip2-so400m",
+   "repository": "google/siglip2-so400m-patch14-384",
+   "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+  },
+  "embedding_model_id": "google/siglip2-so400m-patch14-384@e8e487298228002f3d8a82e0cd5c8ea9c567f57f:34b59800a51e01b9",
+  "external_validation": {
+   "calibrator": "router_calibrator.json",
+   "fit_id": "routerv1-fit-4",
+   "sha256": "sha256:27e07b1aa5293fa8d26bb2b3dd55ebcea894f9b7863b1b6a1df4f597c8174f6b"
+  },
+  "gold_fingerprints": [
+   "sha256:b6c4358831e411b4e3f2ed5466f40cd410974a9d54a0969c6ad0f8cbd4503c51"
+  ],
+  "ignored_scenarios": [],
+  "scenarios": {
+   "sc-04c15171e089f243": "gold_baseline"
+  },
+  "split_strategies": [
+   "keyword_components"
+  ]
+ },
+ "origin": "dev",
+ "results": [
+  {
+   "counts": {
+    "external": {
+     "candidate_absent": 18505,
+     "candidate_present": 1583,
+     "candidate_rows": 20088,
+     "concept_pairs": 209,
+     "confusable_pairs_above_cut": 0,
+     "folds": {
+      "assignment_digest": "sha256:78655207d4e30c4cad37abb1605c493b23ca4a37a5ba9cee4f92db59230afc2c",
+      "confirm_scope": "folds",
+      "confirming_folds": 1,
+      "folds": 5,
+      "groups_per_fold": [
+       3,
+       3,
+       3,
+       3,
+       3
+      ],
+      "min_confirming_folds": 4,
+      "pooled": {
+       "confirmed": false,
+       "folds_without_counts": 0,
+       "k": 12,
+       "n": 14
+      },
+      "seed": 0,
+      "table": [
+       {
+        "ece_concept": null,
+        "ece_keyword": null,
+        "fold": 0,
+        "k": 2,
+        "lower": 0.3423802275066532,
+        "n": 2,
+        "name": "external.candidate_strong",
+        "rate": 1.0,
+        "reason": "loosest dev cut with precision >= 0.99, confirmed on test (2/2)",
+        "status": "confirmed",
+        "upper": 1.0
+       },
+       {
+        "ece_concept": null,
+        "ece_keyword": null,
+        "fold": 1,
+        "k": 0,
+        "lower": 0.0,
+        "n": 0,
+        "name": "external.candidate_strong",
+        "rate": null,
+        "reason": "cut 0.858588 reaches precision 0.99 on dev (3/3) but not on test (0/0) by the `point_estimate` rule",
+        "status": "unconfirmed",
+        "upper": 1.0
+       },
+       {
+        "ece_concept": null,
+        "ece_keyword": null,
+        "fold": 2,
+        "k": 0,
+        "lower": 0.0,
+        "n": 0,
+        "name": "external.candidate_strong",
+        "rate": null,
+        "reason": "cut 0.858588 reaches precision 0.99 on dev (3/3) but not on test (0/0) by the `point_estimate` rule",
+        "status": "unconfirmed",
+        "upper": 1.0
+       },
+       {
+        "ece_concept": null,
+        "ece_keyword": null,
+        "fold": 3,
+        "k": 10,
+        "lower": 0.5519691377470267,
+        "n": 12,
+        "name": "external.candidate_strong",
+        "rate": 0.8333333333333334,
+        "reason": "cut 0.640891 reaches precision 0.99 on dev (26/26) but not on test (10/12) by the `point_estimate` rule",
+        "status": "unconfirmed",
+        "upper": 0.9530348578161462
+       },
+       {
+        "ece_concept": null,
+        "ece_keyword": null,
+        "fold": 4,
+        "k": 0,
+        "lower": 0.0,
+        "n": 0,
+        "name": "external.candidate_strong",
+        "rate": null,
+        "reason": "cut 0.858588 reaches precision 0.99 on dev (3/3) but not on test (0/0) by the `point_estimate` rule",
+        "status": "unconfirmed",
+        "upper": 1.0
+       }
+      ]
+     },
+     "frozen_calibrator": {
+      "artifact": "router_calibrator.json",
+      "embedding_model_id": "google/siglip2-so400m-patch14-384@e8e487298228002f3d8a82e0cd5c8ea9c567f57f:34b59800a51e01b9",
+      "evidence_report": "evidence/fit/routerv1-fit-4/fit_evidence.md",
+      "fit_id": "routerv1-fit-4",
+      "sha256": "sha256:27e07b1aa5293fa8d26bb2b3dd55ebcea894f9b7863b1b6a1df4f597c8174f6b"
+     },
+     "replicated_rows": {
+      "examples": [],
+      "pairs": 22338,
+      "pairs_with_differing_features": 0,
+      "rows_after": 22338,
+      "rows_before": 22338
+     },
+     "scale_shift": {
+      "ece_all_concept_rows": {
+       "ece": 0.06907730911862209,
+       "lower": 0.06602224258391956,
+       "upper": 0.0725290028740627,
+       "within_ece_max": false
+      },
+      "ece_candidate_rows": {
+       "ece": 0.06861088685129295,
+       "lower": 0.06526401513899772,
+       "upper": 0.0721656671276205,
+       "within_ece_max": false
+      },
+      "mean_features_candidate": {
+       "is_own": 0.0,
+       "margin": 0.006103488490018487,
+       "proto_cos": null,
+       "rank_fraction": 0.3971624850657109,
+       "z": 0.4054692040348197
+      },
+      "mean_features_own": {
+       "is_own": 1.0,
+       "margin": 0.039891673606411084,
+       "proto_cos": 0.7645353325340483,
+       "rank_fraction": 0.10918518518518518,
+       "z": 4.02782431675266
+      },
+      "mean_p_candidate": 0.010199545460168777,
+      "observed_rate_candidate": 0.07880326563122263
+     }
+    }
+   },
+   "curve_rows": 20087,
+   "data": {},
+   "metrics": [
+    {
+     "k": 12,
+     "lower": 0.6005862050302966,
+     "n": 14,
+     "name": "external_candidate_strong_out_of_fold",
+     "rate": 0.8571428571428571,
+     "split": "out_of_fold",
+     "upper": 0.9599060787285352
+    }
+   ],
+   "name": "external.candidate_strong",
+   "notes": [
+    "external validation (T-CANDEXT, decision 253): the adopted calibrator is applied frozen, never refitted, so this cut is on the production probability scale; labels are the dataset's human labels (1 present, -1 absent as labelled, 0 unknown and excluded). A -1 means 'not labelled present', so a positive the dataset did not annotate counts as absent and makes the measured precision, hence the cut, conservative"
+   ],
+   "reason": "the external cut is not confirmed: 1 of 5 folds confirm it at their own cut (needs 4); pooled held-out counts 12/14 against 0.99 by the `point_estimate` rule",
+   "status": "unconfirmed",
+   "target": {
+    "confirm": "point_estimate",
+    "confirm_scope": "folds",
+    "folds": 5,
+    "min_confirming_folds": 4,
+    "min_items_per_class": 30,
+    "precision_min": 0.99
+   },
+   "values": {}
+  }
+ ],
+ "run_id": "t-candext-voc-ext",
+ "values": {}
+}
