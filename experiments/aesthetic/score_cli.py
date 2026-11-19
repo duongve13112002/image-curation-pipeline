@@ -20,6 +20,7 @@ from PIL import Image
 
 from .embed_cli import embed_profile
 from .flag_fit_cli import tune_score_table
+from .head_binding import cross_binding
 from .local_models import load_laion_head, load_v25_head, verify_local_files
 from .locking import file_digest, shard_lock
 from .qjudger_client import QJudgerClient
@@ -105,6 +106,7 @@ def _score_profile(
     details: dict[str, str] = {"dataset": dataset_hash}
     features: dict[str, Any] = {}
     head: Any = None
+    head_binding: dict[str, str] | None = None  # set only when a head fitted elsewhere scores this table
     budget_set = False
     entry: Any = None
     entries: list[dict[str, Any]] = []
@@ -135,13 +137,22 @@ def _score_profile(
                 raise ValueError("fitted head is missing or linked")
             details["head"] = file_digest(path, chunk)
             record = pq.read_table(path).to_pylist()
-            if (
-                len(record) != 1
-                or record[0]["embedding_sha256"] != details["embedding"]
-                or record[0].get("profile_sha256") != profile_hash
-            ):
+            if len(record) != 1:
                 raise ValueError("fitted head does not match embeddings and profile")
             head = record[0]
+            if head["embedding_sha256"] != details["embedding"] or head.get("profile_sha256") != profile_hash:
+                # Not the same table and profile: only a head bound to this tower may score (decision 352).
+                head_binding = cross_binding(
+                    head,
+                    profile,
+                    embedded_table,
+                    head_sha256=details["head"],
+                    embedding_sha256=details["embedding"],
+                    dataset_sha256=dataset_hash,
+                    chunk=chunk,
+                )
+                details["head_fit_embedding"] = head["embedding_sha256"]
+                details["head_binding"] = head_binding["binding_sha256"]
         else:
             entry = next(
                 (
@@ -438,6 +449,8 @@ def _score_profile(
             "unscored_images": sum(item["unscored_images"] for item in states),
             "warnings": sorted({warning for item in states for warning in item["warnings"]}),
         }
+        if head_binding is not None:
+            run["head_binding"] = head_binding  # absent for a same-table score, so its bytes stay as before
         result = pa.concat_tables(tables).replace_schema_metadata(
             {b"aesthetic_run": json.dumps(run, sort_keys=True).encode()}
         )
