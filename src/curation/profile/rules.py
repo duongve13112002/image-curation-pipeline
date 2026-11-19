@@ -14,6 +14,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from .. import fspath
 from . import paths as P
 from .adopt import adopt_problems
@@ -771,6 +773,9 @@ def _crop_band(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 FIT_RECORD = "fit_result.json"
 # protocol-bound: a bounded parser limit for that record (it holds a few dozen values and counts)
 FIT_RECORD_MAX_BYTES = 4 * 1024 * 1024
+# protocol-bound: splits the dev-fitted file into its hand-written header and the region the fit mode writes
+# (the one definition: `curation.fit.overlay.MARKER` is this value)
+FIT_OVERLAY_MARKER = "# --- below this line: written by `python -m curation.fit` ---"
 
 
 def _value_at(v: dict[str, Any], dotted: str) -> tuple[bool, Any]:
@@ -1043,14 +1048,9 @@ def _chain_problems(ctx: Ctx, key: str) -> None:
             )
     holders = [f for f in chain if f.sets_fitted]
     if len(holders) != 1:
+        # a file that declares `production_use` also sets `fitted` (it sits inside that block), so with one holder the
+        # holder is the declaring file: no separate "declared elsewhere" case exists (F4, branch dropped)
         _err(ctx, "cross", key, f"exactly one file of the chain sets `fitted`, found {len(holders)}")
-    elif not holders[0].production_use:
-        _err(
-            ctx,
-            "cross",
-            key,
-            f"{holders[0].name} sets `fitted` but another file declares `production_use`: one file holds both",
-        )
 
 
 def _source_values(ctx: Ctx, root: Path, use: Any) -> dict[str, Any] | None:
@@ -1064,6 +1064,8 @@ def _source_values(ctx: Ctx, root: Path, use: Any) -> dict[str, Any] | None:
         return None  # the schema check reports it
     path = fspath.resolve(root / rel)
     if not P.is_under(path, fspath.resolve(root)):
+        # defensive: the schema's `relative` path check (paths.check_relative) refuses a link out of the root first, with
+        # the same text; this keeps the read below inside the root even if that check changes
         _err(ctx, "cross", key, f"{rel!r} resolves (links included) to a location outside the project root")
         return None
     try:
@@ -1092,8 +1094,32 @@ def _source_values(ctx: Ctx, root: Path, use: Any) -> dict[str, Any] | None:
             f"{rel!r} is not a dev-fitted overlay (a `fitted` block with origin 'dev' and `records`)",
         )
         return None
+    if (why := _fit_written_problem(path.read_text(encoding="utf-8"), held)) is not None:
+        _err(ctx, "cross", key, f"{rel!r} {why}")
+        return None
     out: dict[str, Any] = values
     return out
+
+
+def _fit_written_problem(text: str, held: dict[str, Any]) -> str | None:
+    """Why `text` is not a fit-written overlay, or None. The fit mode writes the `fitted` block only below the marker and the
+    hand-written header never carries one (the invariant tests/fit/conftest.py asserts for the dev-fitted file), so a smoke
+    profile someone bound to an old record is refused (T-DEVPROV fix round 1, F1). The block must equal the loaded one, so
+    a parent file cannot contribute it. A forged generated region still passes: that stays in the hand-copy class (N151)."""
+    if FIT_OVERLAY_MARKER not in text:
+        return "has no fit overlay marker: a source overlay is the file the fit mode wrote, not a hand-made profile"
+    head, region = text.split(FIT_OVERLAY_MARKER, 1)
+    try:
+        above, below = yaml.safe_load(head) or {}, yaml.safe_load(region) or {}
+    except yaml.YAMLError:
+        return "has a header or generated region that is not YAML"
+    if not isinstance(above, dict) or not isinstance(below, dict):
+        return "has a header or generated region that is not a mapping"
+    if "fitted" in above:
+        return "sets `fitted` above the fit overlay marker: only the fit mode writes it, below the marker"
+    if below.get("fitted") != held:
+        return "does not hold its `fitted` block in the generated region below the fit overlay marker"
+    return None
 
 
 def _bindings(block: Mapping[str, Any]) -> dict[str, Any]:

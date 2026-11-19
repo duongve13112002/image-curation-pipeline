@@ -12,7 +12,9 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from curation.fit.overlay import MARKER
 from curation.profile import ProfileError, load_profile, thaw
+from curation.profile import rules as profile_rules
 
 SERVER = "curation.server.fitted.yaml"
 DEV = "curation.dev.fitted.yaml"
@@ -43,10 +45,12 @@ def real(project: Path) -> dict[str, Any]:
 # the live generated region (tests/fit/test_fit_region_ownership.py: a running fit rewrites it). The evidence it cites is
 # committed and immutable. `test_the_real_server_fitted_profile_*` below reads the real files and is the test that fails,
 # by design, when the overlay is refit and `curation.server.fitted.yaml` is not updated.
-MIRROR = """schema_version: 1
+MIRROR = f"""schema_version: 1
 extends: curation.dev.example.yaml
 status: ready
 purpose: smoke
+
+{MARKER}
 dedup:
   max_cluster_size: 11
   medoid_cosine_min: 0.783653199672699
@@ -243,6 +247,107 @@ def test_a_model_of_another_revision_than_the_source_registry_is_refused(
         ("schema_version: 1\n", f"schema_version: 1\nmodels: {{sscd-disc-mixup: {{revision: {other}}}}}\n"),
     )
     assert "models.sscd-disc-mixup.revision" in refusal(project, ok)
+    # F3: the repository alone differs (same revision): identity is the pair, so this is refused too
+    repo_only = variant(
+        devconfigs,
+        "repo.yaml",
+        (
+            "schema_version: 1\n",
+            "schema_version: 1\nmodels: {sscd-disc-mixup: {repository: example/other-repository}}\n",
+        ),
+    )
+    text = refusal(project, repo_only)
+    assert "models.sscd-disc-mixup.repository" in text and "models.sscd-disc-mixup.revision" not in text
+
+
+# ---- F1: the source overlay is the file the fit mode wrote, not any profile that carries a record-checked block ----------------
+# TEST DOUBLE: a hand-made smoke overlay bound to the superseded record `t022b-A-fit-1` (the near_dup cut it adopted, which a
+# later fit released), the reviewer's reproduction of F1.
+STALE_BLOCK = """fitted:
+  origin: dev
+  evidence: [evidence/fit/t022b-A-fit-1/fit_evidence.md]
+  keys: [dedup.near_dup.phash_hamming_max, dedup.near_dup.sscd_cosine_min]
+  records:
+    - evidence: evidence/fit/t022b-A-fit-1/fit_evidence.md
+      keys: [dedup.near_dup.phash_hamming_max, dedup.near_dup.sscd_cosine_min]
+"""
+STALE_VALUES = "dedup:\n  near_dup: {phash_hamming_max: 4, sscd_cosine_min: 0.9980688095092773}\n"
+STALE_HEAD = "schema_version: 1\nextends: curation.dev.example.yaml\nstatus: ready\npurpose: smoke\n"
+
+
+def stale_server(configs: Path, overlay: str) -> str:
+    """A production profile binding the stale near_dup cut through `configs/<overlay>`; returns its path."""
+    block = STALE_BLOCK.replace(
+        "fitted:\n  origin: dev\n",
+        f"fitted:\n  origin: dev\n  production_use: {{source_overlay: configs/{overlay}}}\n",
+    )
+    (configs / "stale.server.yaml").write_text(
+        f"schema_version: 1\nextends: curation.server.proposal.yaml\nstatus: template\npurpose: production\n{STALE_VALUES}{block}",
+        encoding="utf-8",
+    )
+    return "configs/stale.server.yaml"
+
+
+def test_a_hand_made_overlay_bound_to_a_superseded_record_is_refused(project: Path, configs: Path) -> None:
+    (configs / "stale.dev.yaml").write_text(STALE_HEAD + STALE_VALUES + STALE_BLOCK, encoding="utf-8")
+    text = refusal(project, stale_server(configs, "stale.dev.yaml"))
+    assert "fitted.production_use.source_overlay" in text and "has no fit overlay marker" in text
+    # control: the same bytes below the marker load (a forged generated region stays in the hand-copy class, N151), so
+    # the marker is what the refusal above rests on
+    (configs / "forged.dev.yaml").write_text(
+        STALE_HEAD + f"\n{MARKER}\n" + STALE_VALUES + STALE_BLOCK, encoding="utf-8"
+    )
+    assert load_profile(stale_server(configs, "forged.dev.yaml"), project_root=project)
+
+
+def test_a_fitted_block_above_the_marker_or_from_a_parent_file_is_not_fit_written(
+    project: Path, configs: Path
+) -> None:
+    (configs / "above.dev.yaml").write_text(
+        STALE_HEAD + STALE_VALUES + STALE_BLOCK + f"\n{MARKER}\n", encoding="utf-8"
+    )
+    assert "above the fit overlay marker" in refusal(project, stale_server(configs, "above.dev.yaml"))
+    (configs / "parent.dev.yaml").write_text(STALE_HEAD + STALE_VALUES + STALE_BLOCK, encoding="utf-8")
+    (configs / "child.dev.yaml").write_text(
+        f"schema_version: 1\nextends: parent.dev.yaml\n\n{MARKER}\n", encoding="utf-8"
+    )
+    assert "generated region below the fit overlay marker" in refusal(
+        project, stale_server(configs, "child.dev.yaml")
+    )
+
+
+def test_the_marker_is_one_definition_shared_by_the_fit_writer_and_the_loader() -> None:
+    assert MARKER is profile_rules.FIT_OVERLAY_MARKER
+
+
+# ---- F3: the containment of the source overlay (resolved links included) ------------------------------------------------------
+def test_a_source_overlay_linked_outside_the_project_root_is_refused(project: Path, devconfigs: Path) -> None:
+    outside = project.parent / "outside.dev.yaml"
+    outside.write_text(MIRROR, encoding="utf-8", newline="\n")
+    try:
+        (devconfigs / "linked.dev.yaml").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links are unavailable here; the patched-resolver test covers the same branch")
+    linked = variant(devconfigs, "link.yaml", (f"configs/{DEV}", "configs/linked.dev.yaml"))
+    assert "resolves (links included) to a location outside the project root" in refusal(project, linked)
+
+
+def test_a_source_overlay_that_resolves_outside_the_root_is_refused_without_links(
+    project: Path, devconfigs: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = project.parent / "outside2.dev.yaml"
+    outside.write_text(MIRROR, encoding="utf-8", newline="\n")
+    real_resolve = profile_rules.fspath.resolve
+
+    def resolve(path: Path) -> Path:  # TEST DOUBLE: the overlay's path resolves to a file outside the root
+        done = real_resolve(path)
+        return outside if done.name == DEV else done
+
+    monkeypatch.setattr(profile_rules.fspath, "resolve", resolve)
+    # the rule's own message, not the loader's (a loader would also refuse a profile file outside the root)
+    assert "resolves (links included) to a location outside the project root" in refusal(
+        project, f"configs/{SERVER}"
+    )
 
 
 def test_a_refit_overlay_makes_the_server_profile_fail_until_updated(

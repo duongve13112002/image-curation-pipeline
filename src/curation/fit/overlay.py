@@ -25,7 +25,7 @@ from typing import Any
 import yaml
 
 from curation.profile import ProfileError, load_profile, thaw
-from curation.profile.rules import FIT_RECORD, FIT_RECORD_MAX_BYTES
+from curation.profile.rules import FIT_OVERLAY_MARKER, FIT_RECORD, FIT_RECORD_MAX_BYTES
 
 from .artifacts import CALIBRATOR_ARTIFACTS
 from .errors import FitError
@@ -33,7 +33,7 @@ from .operating import ineligible_reason
 from .owned import OWNED_KEYS, SCALE_BOUND
 from .result import FitResult
 
-MARKER = "# --- below this line: written by `python -m curation.fit` ---"  # protocol-bound: splits the file
+MARKER = FIT_OVERLAY_MARKER  # protocol-bound: splits the file; defined once in curation.profile.rules (the loader checks it)
 ORIGIN = "dev"  # protocol-bound: value of `fitted.origin` this mode writes (it refuses any non-smoke profile)
 FIT_WRITTEN_SENTINELS = (
     "fit_from_gt",
