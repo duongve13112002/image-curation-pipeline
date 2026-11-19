@@ -1,0 +1,27 @@
+# T-E2ELARGE calibration-split profile (decisions 362, 363; PM decision pending user review): the run profile of
+# curation.dev.e2elarge.yaml on the CALIBRATION split (about 20% of the corpus), used for S0-S5, `fit --router --router-only`,
+# the S6/S7 collection and `fit --vlm-calls`. It sets only what differs: the three source roots, the data root with its own
+# ledger, the call cap and the named chunk set. Every value fitted from this split is DEV EVIDENCE for this run (decision 362).
+# The fit overlay (`runs/e2elarge/overlay.yaml`, created by the procedure in tasks/active/T-E2ELARGE-cfg.md) extends THIS file,
+# so the collection route reads the fitted router cuts; the held-out run profile extends that overlay.
+schema_version: 1
+extends: curation.dev.e2elarge.yaml
+status: ready
+purpose: smoke
+
+input:
+  sources:                              # [E2E] the CALIBRATION split of the same three sources; ids carry the suffix the scorer and the fit join on
+    - {id: web-folders-cal, root: data/e2elarge/crawl/calibration/web-folders, mode: folder, concept_csv: auto, info_root: null}
+    - {id: mixed-crawl-cal, root: data/e2elarge/crawl/calibration/mixed-crawl, mode: free_style, concept_csv: null, info_root: null}
+    - {id: root-files-cal, root: data/e2elarge/crawl/calibration/root-files, mode: folder, concept_csv: null, info_root: null}
+    - {id: gold-copy-cal, root: data/e2elarge/crawl/calibration/gold-copy, mode: folder, concept_csv: auto, info_root: null}
+
+storage:
+  data_root: data/e2elarge-cal          # [E2E] calibration root: S0-S7 stage state, the fitted artifacts and this root's S7 ledger
+  scratch:
+    path: .tmp/e2elarge-cal-scratch     # [E2E] outside the data root
+
+vlm:
+  budget_calls: {main: 0, cloud_claude: 10000, cloud_gemini: 0}   # [E2E] calibration cap, pilot of 64 included (the cap counts the ledger objects present); the full arithmetic is in tasks/active/T-E2ELARGE-cfg.md
+  stage:
+    chunk_set: e2e-cal                  # [E2E] equals fit.vlm_runs[0].chunk_set of curation.dev.e2elarge.yaml

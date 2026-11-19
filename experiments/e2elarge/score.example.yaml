@@ -1,0 +1,7 @@
+# Scorer settings. A target is stated only where the project rules give one; every other metric is reported
+# without a target (status no_target) and never judged here.
+confidence: 0.95          # Wilson interval (N149)
+max_listed: 200           # wrong rejects printed in the Markdown report; the Parquet file always holds all of them
+targets:
+  kept_correct_recall: 1.0       # R-001 and plan section 6: every correct image is kept
+  hard_defect_removed_any: 1.0   # R-003: a technical fact is removed

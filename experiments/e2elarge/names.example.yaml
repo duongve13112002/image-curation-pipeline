@@ -1,0 +1,51 @@
+# Test data for the corpus builder: how a crawler could have named some topic folders. Names are verbatim data in
+# the language shown (never translated, never logic): the builder only looks a class up here by its key
+# "<public set>/<class folder>" and uses the entry as the folder name and keywords. A key naming no class on disk is
+# reported in the build report, never silently ignored.
+translated:  # folder name in another language; the English class name stays the true tag
+  caltech256/056.dog: {language: vi, name: "chó"}
+  caltech256/105.horse: {language: vi, name: "ngựa"}
+  caltech256/124.killer-whale: {language: vi, name: "cá voi sát thủ"}
+  caltech256/241.waterfall: {language: vi, name: "thác nước"}
+  caltech256/154.palm-tree: {language: vi, name: "cây cọ"}
+  caltech256/084.giraffe: {language: es, name: "jirafa"}
+  caltech256/250.zebra: {language: es, name: "cebra"}
+  caltech256/158.penguin: {language: es, name: "pingüino"}
+  caltech256/196.spaghetti: {language: es, name: "espaguetis"}
+  caltech256/062.eiffel-tower: {language: de, name: "Eiffelturm"}
+  caltech256/090.gorilla: {language: de, name: "Gorilla"}
+  caltech256/212.teapot: {language: de, name: "Teekanne"}
+  caltech256/132.light-house: {language: de, name: "Leuchtturm"}
+  caltech256/245.windmill: {language: de, name: "Windmühle"}
+  caltech256/152.owl: {language: ja, name: "フクロウ"}
+  caltech256/207.swan: {language: ja, name: "白鳥"}
+  caltech256/122.kayak: {language: ja, name: "カヤック"}
+  caltech256/113.hummingbird: {language: ja, name: "ハチドリ"}
+  caltech256/073.fireworks: {language: ja, name: "花火"}
+  caltech256/060.duck: {language: ru, name: "утка"}
+  caltech256/174.rotary-phone: {language: ru, name: "дисковый телефон"}
+  caltech256/187.skyscraper: {language: ru, name: "небоскрёб"}
+  caltech256/242.watermelon: {language: ru, name: "арбуз"}
+  caltech256/213.teddy-bear: {language: ru, name: "плюшевый мишка"}
+  voc2012/cat: {language: vi, name: "mèo"}
+  voc2012/bicycle: {language: de, name: "Fahrrad"}
+  voc2012/boat: {language: es, name: "barco"}
+  voc2012/bottle: {language: ru, name: "бутылка"}
+ambiguous:  # a folder name or keyword set a crawler or user may leave ambiguous or multi-keyword
+  caltech256/007.bat: {folder: "bat", keywords: ["bat"]}
+  caltech256/100.hawksbill-101: {folder: "turtle", keywords: ["turtle", "sea turtle"]}
+  caltech256/177.saturn: {folder: "saturn", keywords: ["saturn"]}
+  caltech256/137.mars: {folder: "mars", keywords: ["mars"]}
+  caltech256/111.house-fly: {folder: "fly", keywords: ["fly", "insect"]}
+  caltech256/095.hamburger: {folder: "burger", keywords: ["burger", "food"]}
+  caltech256/221.tomato: {folder: "tomato", keywords: ["tomato", "fruit", "vegetable"]}
+  caltech256/086.golden-gate-bridge: {folder: "cầu", keywords: ["cầu", "bridge"]}
+  caltech256/009.bear: {folder: "bear", keywords: ["bear", "animal"]}
+  caltech256/080.frog: {folder: "frog", keywords: ["frog", "toad"]}
+  caltech256/164.porcupine: {folder: "hedgehog", keywords: ["hedgehog", "porcupine"]}
+  caltech256/117.ipod: {folder: "player", keywords: ["mp3 player", "ipod"]}
+  caltech256/101.head-phones: {folder: "headset", keywords: ["headset", "headphones"]}
+  caltech256/143.minaret: {folder: "tower", keywords: ["tower", "minaret"]}
+  voc2012/diningtable: {folder: "table", keywords: ["table", "dining table"]}
+  voc2012/tvmonitor: {folder: "monitor", keywords: ["monitor", "tv", "screen"]}
+  voc2012/pottedplant: {folder: "plant", keywords: ["plant", "pot plant"]}

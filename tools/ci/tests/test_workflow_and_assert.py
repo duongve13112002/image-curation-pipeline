@@ -146,6 +146,7 @@ def test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(workflow
     assert [t for t in trees if t.startswith("tests/")] == found
     assert [t for t in trees if not t.startswith("tests/")] == [
         "experiments/aesthetic",
+        "experiments/e2elarge",
         "tools/agent-workflow/tests",
         "tools/ci/tests",
     ]
