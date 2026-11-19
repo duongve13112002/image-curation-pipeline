@@ -13,7 +13,7 @@ Scenario kinds the fits use (docs/stages/G-ground-truth.md, "Feeds"): technical 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any
@@ -36,6 +36,17 @@ KIND_NEAR_DUP = "near_duplicates"
 TECHNICAL_KINDS = (KIND_BASELINE,)
 HEALTH_KINDS = (KIND_BASELINE, KIND_MERGED, KIND_WRONG)
 USED_KINDS = (KIND_BASELINE, KIND_MERGED, KIND_WRONG, KIND_NEAR_DUP)
+FAMILY_TECHNICAL = (
+    "technical"  # protocol-bound: the input families of the gold fits, named by `load_inputs(families=...)`
+)
+FAMILY_HEALTH = "health"
+FAMILY_DEDUP = "dedup"
+FAMILIES = (FAMILY_TECHNICAL, FAMILY_HEALTH, FAMILY_DEDUP)
+KINDS_OF_FAMILY = {
+    FAMILY_TECHNICAL: TECHNICAL_KINDS,
+    FAMILY_HEALTH: HEALTH_KINDS,
+    FAMILY_DEDUP: (KIND_NEAR_DUP,),
+}
 KEEP = "keep"  # protocol-bound: `labels_gt.expected_outcome` value
 STATUS_OK = "ok"  # protocol-bound: `files.status` value (contracts/README.md)
 SPLITS = (DEV, TEST)
@@ -409,8 +420,17 @@ def _group_cosines(store: Any, config: Any) -> GroupCosines:
         raise FitInputError(f"stage S4 (dedup center): the group descriptors are unusable: {exc}") from exc
 
 
-def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInputs:
-    """Read every scenario the fits use; a missing stage output is a `FitInputError` naming the stage."""
+def load_inputs(
+    store: Any, config: Any, scenario_ids: Sequence[str], *, families: Collection[str] = FAMILIES
+) -> FitInputs:
+    """Read the scenarios of the input `families` the run will fit; a missing stage output is a `FitInputError` naming
+    the stage. A family not named is not built, and a scenario of a kind only that family reads is neither listed nor
+    checked nor read (a calibration-only run names none: its own loader `cal_inputs.load_cal_inputs` reads and checks the
+    scenarios the router and VLM fits use). The default builds every family."""
+    unknown = sorted(set(families) - set(FAMILIES))
+    if unknown:
+        raise FitInputError(f"unknown input families {unknown}: known are {list(FAMILIES)}")
+    wanted = {kind for family in families for kind in KINDS_OF_FAMILY[family]}
     if not scenario_ids:
         raise FitInputError("no scenario id given: name the finished ground-truth scenarios to fit on")
     if len(set(scenario_ids)) != len(scenario_ids):
@@ -424,11 +444,13 @@ def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInpu
             )
         loaded[sid] = sc
     kinds = {sid: str(sc.scenario["kind"]) for sid, sc in loaded.items()}
-    ignored = sorted(sid for sid, k in kinds.items() if k not in USED_KINDS)  # scenario ids of unused kinds
+    ignored = sorted(
+        sid for sid, k in kinds.items() if k not in wanted
+    )  # scenario ids of kinds no wanted fit reads
     skipped = sorted(
-        sid for sid, sc in loaded.items() if sc.scenario["skipped_reason"] and kinds[sid] in USED_KINDS
+        sid for sid, sc in loaded.items() if sc.scenario["skipped_reason"] and kinds[sid] in wanted
     )
-    live = [sid for sid in scenario_ids if kinds[sid] in USED_KINDS and sid not in skipped]
+    live = [sid for sid in scenario_ids if kinds[sid] in wanted and sid not in skipped]
     one_build({sid: loaded[sid].scenario for sid in live})
     files = {sid: _read_files(store, sid) for sid in live}
     rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
@@ -440,7 +462,7 @@ def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInpu
         "gold_fingerprints": sorted({str(loaded[sid].scenario["gold_fingerprint"]) for sid in scenario_ids}),
         "split_strategies": sorted({str(r["split_strategy"]) for sid in live for r in loaded[sid].labels}),
     }
-    technical = [sid for sid in live if kinds[sid] in TECHNICAL_KINDS]
+    technical = [sid for sid in live if FAMILY_TECHNICAL in families and kinds[sid] in TECHNICAL_KINDS]
     images: list[GoldImage] | None = None
     if technical:
         images = []
@@ -449,7 +471,7 @@ def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInpu
             images.extend(got)
             info.setdefault("technical", {})[sid] = counts
     items: list[FolderItem] | None = None
-    health = [sid for sid in live if kinds[sid] in HEALTH_KINDS]
+    health = [sid for sid in live if FAMILY_HEALTH in families and kinds[sid] in HEALTH_KINDS]
     if health:
         items = []
         info["embedding_model"] = embedding_identity(config)
@@ -459,6 +481,8 @@ def load_inputs(store: Any, config: Any, scenario_ids: Sequence[str]) -> FitInpu
             items.extend(got_items)
             info.setdefault("health", {})[sid] = counts
     dup: DupData | None = None
-    if any(kinds[sid] == KIND_NEAR_DUP for sid in live):
+    if any(
+        kinds[sid] == KIND_NEAR_DUP for sid in live
+    ):  # live holds near-dup scenarios only for the dedup family
         dup = dup_data(rows, _read_audit(store, config), _group_cosines(store, config))
     return FitInputs(images, items, dup, info)

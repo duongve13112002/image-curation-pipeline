@@ -72,10 +72,15 @@ def main(argv: list[str] | None = None) -> int:
         "labels); needs router.precision_target in the profile",
     )
     parser.add_argument(
-        "--router-only",
+        "--calibration-only",
+        "--router-only",  # the earlier spelling, same flag
+        dest="calibration_only",
         action="store_true",
-        help="with --router: run the router fit alone (no technical, health or dedup shard); needed when "
-        "fit.confirm_scope is folds and the scenarios would also feed the health or dedup fits (T-FITCV)",
+        help="with --router and/or --vlm-calls: run those calibration fits alone (no technical, health, dedup or "
+        "silver fit, and none of their inputs read or checked); needed when fit.confirm_scope is folds and the "
+        "scenarios would also feed the health or dedup fits (T-FITCV), and on a calibration key whose dev/test split is "
+        "by item (a folder may then hold both sides, which the health fit refuses); no --silver-run or "
+        "--benchmark-source",
     )
     parser.add_argument(
         "--keyword-labels",
@@ -129,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
             vlm_calls=args.vlm_calls,
             keyword_labels=args.keyword_labels,
             concept_labels=args.concept_labels,
-            router_only=args.router_only,
+            calibration_only=args.calibration_only,
             benchmark_sources=tuple(args.benchmark_sources),
         )
     except (FitError, GroundTruthError, StorageError, OSError) as exc:
