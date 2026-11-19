@@ -46,7 +46,7 @@ Release 0.2, 2026-11-10. **This file is the single rule source** for Claude Code
 
 ## 6. Artifacts, storage and secrets
 
-- **Everything stays under the project root** (`models/`, `.cache/`, `.tmp/`, `.venv/`, `wheelhouse/`, build and output directories); never the user home, OS temp or a global cache. Working data (thumbnails, embeddings, tables, manifests) lives under `data_root`, by default `data/` in the repository (Git-ignored) and configurable to any path or object-store URI (decision 56), with the same containment validation; input roots are read only.
+- **Everything stays under the project root** (`models/`, `.cache/`, `.tmp/`, `.venv/`, `wheelhouse/`, build and output directories); never the user home, OS temp or a global cache. Working data (thumbnails, embeddings, tables, manifests) lives under `data_root`: default `data/` (Git-ignored); a relative path must resolve inside the project, an absolute path or object-store URI is the user's choice (decisions 56, 366); input roots are read only.
 - Validate configurable paths after resolving links; an outside path fails clearly. Configure every library and subprocess so it cannot fill global caches.
 - **Models:** configured local artifacts first, verified by repository, revision, file, size, hash and platform; acquire only from the pinned source when policy permits; never substitute ([docs/model-storage.md](docs/model-storage.md)).
 - **Finished agents (decision 73):** when an agent is done and unneeded, the orchestrator deletes its worktree and branch, its scratch and junk files and its chat history in its CLI (Claude Code, Codex, Antigravity), per [ORCHESTRATION](.agents/ORCHESTRATION.md) section 4.
