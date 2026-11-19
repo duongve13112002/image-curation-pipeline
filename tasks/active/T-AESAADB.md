@@ -240,3 +240,31 @@ Order: cand 1 (SigLIP 2), 2 (LAION CLIP L/14), 3 (v2.5, SigLIP 1); one tower per
 - `metrics._correlation` lets `statistics.correlation` raise `StatisticsError` when values are distinct but denormal (squares underflow), found by Hypothesis (`human=[0, 1]`, `predicted=[0, 3e-169]`); a real score table cannot hold such values, so left alone.
 - `label_source_commit` is not cross-checked with the dataset profile's label artifact pin.
 - `__main__.py` has no mention of the two cuts in its `evaluate` path (grep: none).
+
+## Part 3 run (AADB embedding on the dev GPU, rank-only evaluation)
+
+PM decision pending user review: candidate 1 left unscored (blocker below); generator named `make_aadb_cand_profiles.py` because `make_aadb_profiles.py` already holds the part 1 generator (not overwritten). Nothing committed; no network; `.secrets/` not opened.
+
+### Result (AADB test, 1,000 images, rank-only, label: third-party mirror, not checked against the official file, commit `fe81f567...` taken from the `aadb-labels` artifact in `aadb-dataset.json`)
+
+| Cand | Tower and head | AADB Spearman | AADB Pearson | Pair order | TAD66K test Spearman | Embed s (1,000 img) | Peak VRAM sampled | Embedding table |
+|---|---|---|---|---|---|---|---|---|
+| 1 | SigLIP 2 + own head (e100) | not scored (blocked) | - | - | 0.4736 | 151.6 | 2468 MiB | 4.7 MB |
+| 2 | LAION CLIP L/14 + LAION head | 0.4856 | 0.5073 | 0.6795 | 0.3703 | 56.4 | 2040 MiB | 3.2 MB |
+| 3 | SigLIP 1 + v2.5 head | 0.3778 | 0.4054 | 0.6387 | 0.3291 | 151.2 | 2468 MiB | 4.7 MB |
+
+Evidence: `evidence/aesthetic/aadb-cand2.json`, `aadb-cand3.json` (1,000 scored, 0 unscored, `cut_metrics: not_applicable`). Candidate 1 has no report. Peak VRAM in the report (36 MB) is the scoring stage; the table above is the embedding peak (nvidia-smi sampling, budget 4,000,000,000 B, within it).
+
+### Blocker: candidate 1 cannot score on AADB
+`score_cli.py:136-147`: a candidate 1 head record must carry `embedding_sha256` equal to the digest of the embedding table being scored and `profile_sha256` equal to the scoring profile, so the TAD66K head (fitted on TAD66K embeddings) is refused on another state dir: `ValueError: fitted head does not match embeddings and profile` (run once). Candidates 2 and 3 use pinned head artifacts, so no head file moves. Fixes need a decision: (a) a code change to let a head bind to its tower and not to the table (touches the evidence binding; high-risk); (b) none: report candidates 2 and 3 only. The candidate 1 AADB embedding is kept (reusable after (a)). A refit on AADB would leak and was not done.
+
+### Run record
+- Profiles: `runs/t-aesthetic/profiles/aadb-cand{1,2,3}.json` from `make_aadb_cand_profiles.py` (path `runs/t-aesthetic/make_aadb_cand_profiles.py`, run twice: embedding digest null, then pinned from the table). Unlike the brief: the TAD66K candidate profiles fail `load_profile` on current bytes (`vlm`/`qjudger` schema moved on), so those two sections (unused by candidates 1-3) come from `cand4-local.json` with the state dir rewritten; `runtime.device` set to `cuda:0` (the sources say `cpu`); candidate 1 head copied to `aadb-cand1/head-e100.parquet`; dataset table copied to each state dir (53,673 B, SHA-256 `88e96aea...705c` verified).
+- Final profile SHA-256 (all three `check-profile` passed): cand1 `52dd6d86b493...af2`, cand2 `a5e2e7272e44...f46`, cand3 `995c1ff4e93b...329`. Embedding table SHA-256: cand1 `0ac0554c...fc`, cand2 `4a29bcbf...bcb`, cand3 `d174d1fa...e`.
+- GPU: `gpu_preflight` does not exist, so `nvidia-smi` preflight stood in (0 MiB used, no compute processes) before each pass, order cand 2 (smoke: 1,000 rows, 1,000 unique, dim 768, float16), cand 1, cand 3 (1,152-dim); after the last pass 0 MiB and no GPU process. Driver `run3-scripts/drive3.py` (stopped by recorded PID; each exited rc=0). Logs: `runs/t-aesthetic/run3-aadb-c{1,2,3}-embed/`. GB written: state dirs 4.7 + 3.2 + 4.7 MB (about 0.013 GB); images read only.
+- Not run: `run_approval_gate.py check` (n/a), tests, candidate 1 score and evaluate (blocker).
+
+### Handoff
+- **Current status:** candidates 2 and 3 evaluated on AADB; candidate 1 embedded but blocked at scoring.
+- **What the next agent must do:** PM decides (a) or (b); commit nothing under `runs/`.
+- **What must not be repeated:** the embedding passes (tables are pinned by digest).

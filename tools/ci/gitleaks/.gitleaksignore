@@ -25,3 +25,5 @@ c2fcdd214bbf0e2c9dd58db0215b30d14ba223a8:tests/fit/test_noise_other_pins.py:gene
 d063caab365fa743ad8e7288f7a0531e75bd596c:tests/fit/test_noise_other_pins.py:generic-api-key:84
 # audit-table text naming a sampling "key salt" next to artifact version names (T-NOREVIEW)
 f214e704a8a483144842079a65806dc23dfc8b00:tasks/active/T-NOREVIEW.md:generic-api-key:96
+# dummy test key with the word DUMMY in it, of the candidate 4 VLM adapter tests (T-AESCAND4)
+2dc018eda4ebcf10eceb368f1b37311e58a97869:experiments/aesthetic/test_vlm_adapters.py:generic-api-key:32
