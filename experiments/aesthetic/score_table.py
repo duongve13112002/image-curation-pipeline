@@ -36,6 +36,13 @@ class ScoreTable:
     artifact_sha256: dict[str, str]
 
 
+def assert_dataset_identities_unique(dataset_rows: list[dict[str, Any]]) -> None:
+    """One identity names one dataset row, so it sits in exactly one split (a tune row cannot pass as a test row)."""
+    names = [row["identity"] for row in dataset_rows]
+    if not names or any(not isinstance(n, str) or not n for n in names) or len(set(names)) != len(names):
+        raise ValueError("dataset identities must be unique and nonempty")
+
+
 def read_score_table(profile: dict[str, Any], profile_path: Path, source: Path) -> ScoreTable:
     """Return the table with its provenance after lineage, digest and counter checks."""
     if source.is_symlink() or not source.is_file():

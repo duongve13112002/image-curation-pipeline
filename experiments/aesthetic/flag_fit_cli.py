@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 from .evidence import write_run_evidence
 from .flag_fit import FIT_FROM_TUNE, FlagFit, FlagFitRefused, fit_flag_cut, wilson_interval
 from .locking import file_digest
-from .score_table import read_score_table, unchanged
+from .score_table import assert_dataset_identities_unique, read_score_table, unchanged
 
 REPORT_KEYS = {
     "kind",
@@ -66,6 +66,7 @@ def assert_scores_cover_tune_split(
     Kept in one function: a later sample mode (a tune subset scored inside a call budget) replaces only this
     check, never the fit rule.
     """
+    assert_dataset_identities_unique(dataset_rows)
     tune = {row["identity"]: row["score"] for row in dataset_rows if row["split"] == "tune"}
     scored = [row["identity"] for row in score_rows]
     if any(not isinstance(name, str) or not name for name in scored) or len(set(scored)) != len(scored):

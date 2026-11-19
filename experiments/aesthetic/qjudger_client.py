@@ -44,8 +44,9 @@ class JudgeResult:
     parse_failed: bool
     warnings: tuple[str, ...]
     attempts: int
-    # Evidence of the call (decision 345): the assistant message content as returned (None when the body had no
-    # string content), the parsed checklist as JSON text, and the size of the image actually sent.
+    # Evidence of the call (decision 345): the assistant message content as returned (None when the local body had no
+    # string content; the cloud route keeps the whole paid 200 body text instead), the parsed checklist as JSON text,
+    # and the size of the image actually sent.
     raw_text: str | None = None
     checklist_json: str | None = None
     image_size: tuple[int, int] | None = None
@@ -216,7 +217,7 @@ class QJudgerClient:
                 failed,
                 (),
                 attempts,
-                answer.text,
+                answer.text if answer.text is not None else answer.body_text,
                 checklist,
                 (prepared.width, prepared.height),
                 answer.stop_reason,

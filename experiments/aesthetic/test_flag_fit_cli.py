@@ -310,3 +310,15 @@ def test_coverage_check_is_one_isolated_function() -> None:
     for rows in ([], [{"identity": "b", "human": 2.0}], [{"identity": "a", "human": 1.0}] * 2):
         with pytest.raises(ValueError):
             assert_scores_cover_tune_split(rows, dataset)
+
+
+def test_both_split_checks_refuse_an_identity_in_two_splits_e2() -> None:
+    dataset = [
+        {"identity": "a", "score": 1.0, "split": "tune"},
+        {"identity": "a", "score": 1.0, "split": "test"},
+        {"identity": "b", "score": 2.0, "split": "test"},
+    ]
+    with pytest.raises(ValueError, match="dataset identities must be unique"):
+        assert_scores_in_test_split([{"identity": "a", "human": 1.0}], dataset)
+    with pytest.raises(ValueError, match="dataset identities must be unique"):
+        assert_scores_cover_tune_split([{"identity": "a", "human": 1.0}], dataset)

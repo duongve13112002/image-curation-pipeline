@@ -287,6 +287,8 @@ BAD_HEADERS: list[Any] = [
     {"bad name": "x", "anthropic-version": VERSION}, {"anthropic-version": VERSION, "Anthropic-Version": VERSION},
     {"anthropic-version": "v\r\nx-api-key: z"}, {"anthropic-version": ""}, {"anthropic-version": "deploy_required"},
     {"anthropic-version": 5}, {"anthropic-version\n": VERSION},
+    {"anthropic-version": VERSION, "x-note": "café €"},  # Q-4: not latin-1, so not sendable
+    {"anthropic-version": VERSION, "x-note": "日本"}, {"anthropic-version": VERSION, "x-note": "Ā"},
 ]  # fmt: skip
 
 
@@ -340,6 +342,15 @@ def test_openai_route_refuses_cloud_fields_and_unlisted_sampling_keys(
     with pytest.raises(ValueError):
         QJudgerClient(openai_profile(tmp_path, 1, **changes), tmp_path, secret=Secret(SENTINEL))
     assert not (tmp_path / "calls.json").exists()
+
+
+def test_a_latin1_header_value_up_to_the_last_code_point_is_still_accepted_q4() -> None:
+    from experiments.aesthetic.qjudger_anthropic import _checked_headers
+
+    assert _checked_headers({"anthropic-version": VERSION, "x-note": "café ÿ"}) == {
+        "anthropic-version",
+        "x-note",
+    }
 
 
 def test_header_name_case_is_accepted_and_sent_once(tmp_path: Path) -> None:
@@ -443,7 +454,36 @@ def test_only_end_turn_may_score_even_when_the_checklist_text_parses(
     )
 
 
-@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 413])
+@pytest.mark.parametrize(
+    ("bad", "raw"),
+    [
+        (b"not json", "not json"),
+        (b"\xff\xfe", "��"),
+        ({"content": "x"}, '{"content": "x"}'),
+        ({}, "{}"),
+        ([], "[]"),
+    ],
+)
+def test_a_paid_body_without_assistant_text_is_kept_in_the_result_q3(
+    tmp_path: Path, bad: Any, raw: str
+) -> None:
+    """Q-3: a parse-failed 200 keeps its whole body text (bounded by the transport limit), never discards it."""
+    double = Double(answering(bad), ledger=tmp_path / "calls.json")
+    with serving(double):
+        client = cloud_client(tmp_path, cloud_profile(tmp_path, double.port))
+        try:
+            result = client.score({"a": (IMG, "theme")})["a"]
+        finally:
+            client.close()
+    assert (result.score, result.parse_failed, result.checklist_json, result.raw_text) == (
+        None,
+        True,
+        None,
+        raw,
+    )
+
+
+@pytest.mark.parametrize("status", [204, 302, 400, 401, 402, 403, 404, 413])
 def test_non_transient_status_stops_the_run_without_a_score_a_retry_or_a_key_leak(
     tmp_path: Path, status: int
 ) -> None:
@@ -460,6 +500,22 @@ def test_non_transient_status_stops_the_run_without_a_score_a_retry_or_a_key_lea
             client.close()
     assert SENTINEL not in str(error.value) and delivered == {} and len(double.seen) == 1
     assert read_ledger_calls(tmp_path / "calls.json") == 1
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_a_transient_status_that_never_clears_stops_after_exactly_retries_plus_one_attempts_q1(
+    tmp_path: Path, retries: int
+) -> None:
+    """Q-1: `retries` bounds the paid retries; one more would be one extra charged call per unit."""
+    double = Double(lambda i, s: (529, {}), ledger=tmp_path / "calls.json")
+    with serving(double):
+        client = cloud_client(tmp_path, cloud_profile(tmp_path, double.port, retries=retries), lambda s: None)
+        try:
+            with pytest.raises(ValueError, match="HTTP 529"):
+                client.score({"a": (IMG, "theme")})
+        finally:
+            client.close()
+    assert len(double.seen) == retries + 1 and read_ledger_calls(tmp_path / "calls.json") == retries + 1
 
 
 def test_transport_failure_after_a_counted_send_is_never_a_score(tmp_path: Path) -> None:
@@ -669,7 +725,7 @@ def test_cloud_pilot_journals_every_paid_answer_resumes_without_reasking_and_rep
         assert (unit["score"], unit["parse_failed"], unit["raw_text"], unit["stop_reason"]) == (
             None,
             True,
-            None,
+            "{}",  # Q-3: the paid body with no assistant text is kept
             None,
         )
         mode["first"] = False
