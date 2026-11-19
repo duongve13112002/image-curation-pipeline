@@ -138,6 +138,22 @@ def test_reuse_refuses_a_table_missing_a_dataset_identity(
         score_profile(w.p, w.profile_path, w.base)
 
 
+@pytest.mark.parametrize("missing", ["split", "score"])
+def test_reuse_refuses_a_table_missing_a_required_column_even_with_the_right_digest(
+    tower: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    w = make_world(tmp_path / "w", tower)
+    full = pq.read_table(embed_profile(w.p, w.profile_path))
+    narrow = tmp_path / f"no-{missing}.parquet"
+    pq.write_table(full.drop_columns([missing]), narrow)
+    _fresh_outputs(w, "r")
+    _use_table(w, narrow)  # the digest is the file's own, so only the column check can refuse
+    calls = _forbid_embedder(monkeypatch)
+    with pytest.raises(ValueError, match="reused embedding table columns are invalid"):
+        score_profile(w.p, w.profile_path, w.base)
+    assert calls == []
+
+
 def _legacy_float64(source: Path, destination: Path) -> None:
     table = pq.read_table(source)
     index = table.schema.get_field_index("embedding")
@@ -193,3 +209,40 @@ def test_cast_refuses_a_value_that_overflows_half_precision(tmp_path: Path) -> N
         cast_embedding_table(source, tmp_path / "out.parquet", "float16", chunk_bytes=64)
     assert not (tmp_path / "out.parquet").exists()
     assert len(cast_embedding_table(source, tmp_path / "out32.parquet", "float32", chunk_bytes=64)) == 64
+
+
+def _legacy_source(tmp_path: Path) -> Path:
+    source = tmp_path / "legacy.parquet"
+    pq.write_table(
+        pa.table({"identity": ["a"], "embedding": pa.array([[0.5, 1.0]], type=pa.list_(pa.float64()))}),
+        source,
+    )
+    return source
+
+
+def test_interrupted_cast_leaves_no_temporary_and_the_rerun_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, out = _legacy_source(tmp_path), tmp_path / "out.parquet"
+    real = pq.write_table
+
+    def interrupted(table: pa.Table, stream: Any) -> None:
+        stream.write(b"partial")  # bytes reach the temporary before the failure
+        raise RuntimeError("simulated interruption")
+
+    monkeypatch.setattr(pq, "write_table", interrupted)
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        cast_embedding_table(source, out, "float16", chunk_bytes=64)
+    assert not out.exists() and not out.with_suffix(".parquet.tmp").exists()
+    monkeypatch.setattr(pq, "write_table", real)
+    digest = cast_embedding_table(source, out, "float16", chunk_bytes=64)
+    assert digest == file_digest(out, 64)
+
+
+def test_cast_refuses_a_stale_temporary_and_leaves_it_alone(tmp_path: Path) -> None:
+    source, out = _legacy_source(tmp_path), tmp_path / "out.parquet"
+    stale = out.with_suffix(".parquet.tmp")
+    stale.write_bytes(b"someone else")
+    with pytest.raises(ValueError, match=r"out\.parquet\.tmp already exists"):
+        cast_embedding_table(source, out, "float16", chunk_bytes=64)
+    assert stale.read_bytes() == b"someone else" and not out.exists()

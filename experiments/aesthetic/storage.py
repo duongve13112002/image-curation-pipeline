@@ -40,6 +40,10 @@ def cast_embedding_table(source: Path, destination: Path, dtype: str, *, chunk_b
     target_type = embedding_list_type(dtype)
     if source.is_symlink() or not source.is_file() or destination.is_symlink() or destination.exists():
         raise ValueError("cast needs a regular source file and a new destination path")
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    if temporary.is_symlink() or temporary.exists():
+        # Nothing proves who wrote it (an interrupted run of ours or another writer), so it is never replaced.
+        raise ValueError(f"temporary file {temporary} already exists; remove it and rerun")
     table = pq.read_table(source)
     check_readable_embedding(table)
     column = table.column("embedding").cast(target_type)
@@ -48,10 +52,13 @@ def cast_embedding_table(source: Path, destination: Path, dtype: str, *, chunk_b
         raise ValueError("embedding is not finite in the requested storage dtype")
     index = table.schema.get_field_index("embedding")
     cast = table.set_column(index, pa.field("embedding", target_type), column)
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
-    with temporary.open("xb") as stream:
-        pq.write_table(cast, stream)
-    os.replace(temporary, destination)
+    try:
+        with temporary.open("xb") as stream:
+            pq.write_table(cast, stream)
+        os.replace(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)  # an interrupted write must not block the next run
+        raise
     digest = hashlib.sha256()
     with destination.open("rb") as stream:
         for block in iter(lambda: stream.read(chunk_bytes), b""):
