@@ -50,7 +50,9 @@ def tune_score_table(score_table: Path) -> Path:
 
 def _fit_block(profile: dict[str, Any]) -> dict[str, Any]:
     metrics = profile["metrics"]
-    if metrics["flag_cut"] != FIT_FROM_TUNE or "flag_fit" not in metrics:
+    if (
+        metrics.get("flag_cut") != FIT_FROM_TUNE or "flag_fit" not in metrics
+    ):  # a rank-only profile has no cut
         raise ValueError(f"profile metrics.flag_cut must be {FIT_FROM_TUNE!r} with a flag_fit block")
     block: dict[str, Any] = metrics["flag_fit"]
     return block

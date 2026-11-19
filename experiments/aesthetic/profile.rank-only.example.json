@@ -1,0 +1,8 @@
+{
+  "_comment": "The `metrics` entry for a rank-only evaluation (no cut exists on the scale); replaces `metrics` in a full profile. Refused together with human_low_cut, flag_cut or flag_fit.",
+  "metrics": {
+    "rank_only": true,
+    "evidence_label": "third-party mirror, not checked against the official file",
+    "label_source_commit": "fe81f56770c59cc09eb4b9359c90c55fe5eca74c"
+  }
+}

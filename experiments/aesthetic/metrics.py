@@ -73,6 +73,14 @@ def _ordered_pairs(pairs: list[tuple[float, float]]) -> tuple[int, int]:
 
 
 @dataclass(frozen=True)
+class RankMetrics:
+    pearson: float | None
+    spearman: float | None
+    pairwise_agreement: float | None
+    comparable_pairs: int
+
+
+@dataclass(frozen=True)
 class Metrics:
     pearson: float | None
     spearman: float | None
@@ -84,6 +92,23 @@ class Metrics:
     human_low: int
 
 
+def _rank_metrics(
+    human: Sequence[float], predicted: Sequence[float], pairs: list[tuple[float, float]]
+) -> RankMetrics:
+    concordant, comparable = _ordered_pairs(pairs)
+    return RankMetrics(
+        pearson=_correlation(human, predicted),
+        spearman=_correlation(_ranks(human), _ranks(predicted)),
+        pairwise_agreement=concordant / comparable if comparable else None,
+        comparable_pairs=comparable,
+    )
+
+
+def rank_metrics(human: Sequence[float], predicted: Sequence[float]) -> RankMetrics:
+    """Cut-free metrics for a scale with no low-quality or flag cut; ties are excluded from pairs."""
+    return _rank_metrics(human, predicted, _pairs(human, predicted))
+
+
 def evaluate(
     human: Sequence[float], predicted: Sequence[float], *, human_low_cut: float, flag_cut: float
 ) -> Metrics:
@@ -91,15 +116,15 @@ def evaluate(
     pairs = _pairs(human, predicted)
     if not math.isfinite(human_low_cut) or not math.isfinite(flag_cut):
         raise ValueError("cutoffs must be finite")
-    concordant, comparable = _ordered_pairs(pairs)
+    rank = _rank_metrics(human, predicted, pairs)
     flagged = sum(y <= flag_cut for _, y in pairs)
     human_low = sum(x <= human_low_cut for x, _ in pairs)
     true_positive = sum(x <= human_low_cut and y <= flag_cut for x, y in pairs)
     return Metrics(
-        pearson=_correlation(human, predicted),
-        spearman=_correlation(_ranks(human), _ranks(predicted)),
-        pairwise_agreement=concordant / comparable if comparable else None,
-        comparable_pairs=comparable,
+        pearson=rank.pearson,
+        spearman=rank.spearman,
+        pairwise_agreement=rank.pairwise_agreement,
+        comparable_pairs=rank.comparable_pairs,
         low_flag_precision=true_positive / flagged if flagged else None,
         low_flag_recall=true_positive / human_low if human_low else None,
         flagged=flagged,
