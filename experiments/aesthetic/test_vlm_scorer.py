@@ -1,3 +1,5 @@
+"""`score_vlm` and `ask_vectors` against labelled client doubles (the real adapter paths are in test_vlm_adapters)."""
+
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
@@ -5,86 +7,200 @@ from typing import Any
 import pytest
 
 from curation.vlm.types import VlmRequest
-from experiments.aesthetic.vlm_scorer import score_vlm
+from experiments.aesthetic.vlm_fit import MODE_FIRST_TOKEN, MODE_STRUCTURED
+from experiments.aesthetic.vlm_scorer import MODE_GENERATE, ask_vectors, score_vlm
+
+LETTERS = ("A", "B")
+COMMON: dict[str, Any] = {
+    "role": "r",
+    "prompt": "p",
+    "fallback_prompt": "f",
+    "letters": LETTERS,
+    "score_key": "q",
+}
+ARTIFACT = {"mode": MODE_FIRST_TOKEN, "form": "expected", "letters": list(LETTERS), "scores": [2.0, 8.0]}
 
 
-class LabelledClientDouble:
-    def __init__(self, score: Any) -> None:
-        self.score = score
+def _result(mode: str, **fields: Any) -> Any:
+    base: dict[str, Any] = {
+        "status": "ok",
+        "scoring_mode": mode,
+        "parsed": None,
+        "first_token": None,
+        "structured": None,
+        "latency_ms": 5.0,
+        "attempts": 1,
+        "tokens": SimpleNamespace(input=3, output=1),
+        "warnings": (),
+    }
+    return SimpleNamespace(**{**base, **fields})
+
+
+class ClientDouble:
+    """Labelled double: answers every request with one prepared result (a test double, never live evidence)."""
+
+    def __init__(self, result: Any = None, error: Any = None) -> None:
+        self.result, self.error = result, error
+        self.seen: list[VlmRequest] = []
 
     def run(self, requests: Sequence[VlmRequest]) -> Sequence[Any]:
+        self.seen = list(requests)
         return [
-            SimpleNamespace(
-                request_id=request.request_id,
-                error=None,
-                result=SimpleNamespace(status="ok", parsed={"quality": self.score}, structured=None),
-            )
-            for request in requests
+            SimpleNamespace(request_id=r.request_id, error=self.error, result=self.result) for r in requests
         ]
 
 
-def test_vlm_client_double_and_refusal() -> None:
-    images = {"a": b"image-a", "b": b"image-b"}
-    settings = {
-        "role": "judge",
-        "prompt": "score",
-        "score_key": "quality",
-        "fallback_prompt": "pick",
-        "choice_scores": {"A": 2.0},
-    }
-    assert score_vlm(LabelledClientDouble(7), images, **settings) == {  # type: ignore[arg-type]
-        "a": 7,
-        "b": 7,
-    }
-    with pytest.raises(ValueError, match="finite"):
+def _first_token(p: dict[str, float] | None, outside: float = 0.0) -> Any:
+    return _result(MODE_FIRST_TOKEN, first_token=SimpleNamespace(p=p, outside_mass=outside))
+
+
+def test_generate_mode_reads_the_parsed_score_and_refuses_bad_values() -> None:
+    images = {"a": b"x", "b": b"y"}
+    ok = ClientDouble(_result("generate", parsed={"q": 7}))
+    scored = score_vlm(ok, images, mode=MODE_GENERATE, artifact=None, **COMMON)
+    assert scored.scores == {"a": 7.0, "b": 7.0} and scored.vectors == []
+    for parsed, message in (
+        ({"q": float("nan")}, "finite"),
+        ({"other": 1}, "lacks"),
+        ({"q": True}, "finite"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            score_vlm(
+                ClientDouble(_result("generate", parsed=parsed)),
+                images,
+                mode=MODE_GENERATE,
+                artifact=None,
+                **COMMON,
+            )
+    with pytest.raises(ValueError, match="failed"):
         score_vlm(
-            LabelledClientDouble(float("nan")),
+            ClientDouble(_result("generate", status="parse_failed")),
             images,
-            **settings,  # type: ignore[arg-type]
+            mode=MODE_GENERATE,
+            artifact=None,
+            **COMMON,
         )
 
 
-def test_vlm_refuses_incomplete_and_wrong_field() -> None:
-    class MissingClientDouble:
+def test_letter_mode_scores_the_expected_value_and_counts_unscored_as_none() -> None:
+    images = {"a": b"x"}
+    scored = score_vlm(
+        ClientDouble(_first_token({"A": 0.25, "B": 0.75})),
+        images,
+        mode=MODE_FIRST_TOKEN,
+        artifact=ARTIFACT,
+        **COMMON,
+    )
+    assert scored.scores == {"a": pytest.approx(0.25 * 2.0 + 0.75 * 8.0)}
+    assert scored.vectors[0].vector == (0.25, 0.75)
+    missing = score_vlm(
+        ClientDouble(_first_token(None, 0.4)), images, mode=MODE_FIRST_TOKEN, artifact=ARTIFACT, **COMMON
+    )
+    assert missing.scores == {"a": None}  # never scored 0
+    assert missing.vectors[0].status == "incomplete_letters" and missing.vectors[0].outside_mass == 0.4
+
+
+def test_letter_mode_requires_an_artifact_and_the_matching_mode() -> None:
+    images = {"a": b"x"}
+    with pytest.raises(ValueError, match="required"):
+        score_vlm(
+            ClientDouble(_first_token({"A": 1.0, "B": 0.0})),
+            images,
+            mode=MODE_FIRST_TOKEN,
+            artifact=None,
+            **COMMON,
+        )
+    structured = _result(
+        MODE_STRUCTURED, structured=SimpleNamespace(choice="A", verbal_confidence={"A": 0.9, "B": 0.1})
+    )
+    with pytest.raises(ValueError, match="modes never mix"):
+        score_vlm(ClientDouble(structured), images, mode=MODE_FIRST_TOKEN, artifact=ARTIFACT, **COMMON)
+
+
+def test_structured_vectors_and_warning_codes_are_reported() -> None:
+    warning = SimpleNamespace(code="SCORING_FALLBACK")
+    answer = SimpleNamespace(choice="B", verbal_confidence={"A": 0.2, "B": 0.8})
+    client = ClientDouble(_result(MODE_STRUCTURED, structured=answer, warnings=(warning,)))
+    vectors = ask_vectors(client, {"a": b"x"}, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)
+    assert vectors["a"].vector == (0.2, 0.8) and vectors["a"].choice == "B"
+    assert vectors["a"].warnings == ("SCORING_FALLBACK",)
+    assert client.seen[0].answer_letters == LETTERS and client.seen[0].fallback_prompt_text == "f"
+    artifact = {"mode": MODE_STRUCTURED, "form": "choice", "letters": list(LETTERS), "scores": [1.0, 9.0]}
+    scored = score_vlm(client, {"a": b"x"}, mode=MODE_STRUCTURED, artifact=artifact, **COMMON)
+    assert scored.scores == {"a": 9.0} and scored.warnings == ("SCORING_FALLBACK",)
+
+
+@pytest.mark.parametrize(
+    "answer,status",
+    [
+        (None, "no_structured_answer"),
+        (SimpleNamespace(choice="Z", verbal_confidence={"A": 1.0, "B": 0.0}), "incomplete_confidence"),
+        (SimpleNamespace(choice="A", verbal_confidence={"A": 1.0}), "incomplete_confidence"),
+    ],
+)
+def test_unusable_structured_answer_is_an_unscored_vector(answer: Any, status: str) -> None:
+    client = ClientDouble(_result(MODE_STRUCTURED, structured=answer))
+    vector = ask_vectors(client, {"a": b"x"}, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)["a"]
+    assert vector.vector is None and vector.status == status
+
+
+def test_request_failure_and_bad_inputs_are_refused() -> None:
+    images = {"a": b"x"}
+    for client in (ClientDouble(error="quota"), ClientDouble(None)):
+        with pytest.raises(ValueError, match="VLM request failed"):
+            ask_vectors(client, images, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)
+
+    class Empty:
         def run(self, requests: Sequence[VlmRequest]) -> Sequence[Any]:
             return []
 
-    with pytest.raises(ValueError, match="incomplete"):
-        score_vlm(
-            MissingClientDouble(),
-            {"a": b"x"},
-            role="r",
-            prompt="p",
-            score_key="s",
-            fallback_prompt="f",
-            choice_scores={"A": 1},
-        )
-    with pytest.raises(ValueError, match="lacks"):
-        score_vlm(
-            LabelledClientDouble(1),
-            {"a": b"x"},
-            role="r",
-            prompt="p",
-            score_key="s",
-            fallback_prompt="f",
-            choice_scores={"A": 1},
-        )
-
-
-def test_vlm_structured_fallback_uses_configured_choice_score() -> None:
-    class FallbackClientDouble:
+    class Duplicate:
         def run(self, requests: Sequence[VlmRequest]) -> Sequence[Any]:
-            assert requests[0].fallback_prompt_text == "fallback"
-            assert requests[0].answer_letters == ("A", "B")
-            result = SimpleNamespace(status="ok", parsed=None, structured=SimpleNamespace(choice="B"))
-            return [SimpleNamespace(request_id=requests[0].request_id, error=None, result=result)]
+            return [SimpleNamespace(request_id="a", error=None, result=None)] * 2
 
-    assert score_vlm(
-        FallbackClientDouble(),
-        {"a": b"x"},
-        role="r",
-        prompt="p",
-        score_key="score",
-        fallback_prompt="fallback",
-        choice_scores={"A": 2, "B": 7},
-    ) == {"a": 7}
+    class Foreign:
+        def run(self, requests: Sequence[VlmRequest]) -> Sequence[Any]:
+            return [SimpleNamespace(request_id="zzz", error=None, result=None)]
+
+    broken: list[tuple[Any, str]] = [
+        (Empty(), "incomplete"),
+        (Duplicate(), "duplicate"),
+        (Foreign(), "unexpected"),
+    ]
+    for client, message in broken:
+        with pytest.raises(ValueError, match=message):
+            ask_vectors(client, images, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)
+    bad: list[dict[str, Any]] = [
+        {"images": {}},
+        {"role": ""},
+        {"prompt": ""},
+        {"fallback_prompt": ""},
+        {"letters": ()},
+        {"letters": ("A", "A")},
+        {"letters": ("A", " B")},
+        {"images": {"": b"x"}},
+        {"images": {"a": b""}},
+    ]
+    for change in bad:
+        args: dict[str, Any] = {
+            "images": images,
+            "role": "r",
+            "prompt": "p",
+            "fallback_prompt": "f",
+            "letters": LETTERS,
+        }
+        args.update(change)
+        with pytest.raises(ValueError):
+            ask_vectors(ClientDouble(_first_token({"A": 1.0, "B": 0.0})), **args)
+
+
+def test_unsupported_answer_mode_is_refused() -> None:
+    with pytest.raises(ValueError, match="unsupported answer mode"):
+        ask_vectors(
+            ClientDouble(_result("other")),
+            {"a": b"x"},
+            role="r",
+            prompt="p",
+            fallback_prompt="f",
+            letters=LETTERS,
+        )

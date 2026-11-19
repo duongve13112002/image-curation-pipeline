@@ -7,7 +7,6 @@ import json
 import math
 import os
 import time
-from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -24,7 +23,16 @@ from .locking import file_digest, shard_lock
 from .qjudger_client import QJudgerClient
 from .storage import check_readable_embedding
 from .towers import enforce_vram_budget
-from .vlm_scorer import score_vlm
+from .vlm_fit import identities_digest, load_artifact
+from .vlm_pipeline import (
+    Deadline,
+    PipelineVlm,
+    pipeline_vlm,
+    split_sample,
+    vectors_table,
+    write_atomic,
+)
+from .vlm_scorer import MODE_GENERATE, score_vlm
 
 
 def score_profile(
@@ -32,13 +40,11 @@ def score_profile(
     profile_path: Path,
     project_root: Path,
     *,
-    vlm_client: Any = None,
+    vlm: PipelineVlm | None = None,
     judge_client: Any = None,
 ) -> Path:
     with shard_lock(profile["paths"]["score_shards"]):
-        return _score_profile(
-            profile, profile_path, project_root, vlm_client=vlm_client, judge_client=judge_client
-        )
+        return _score_profile(profile, profile_path, project_root, vlm=vlm, judge_client=judge_client)
 
 
 def _score_profile(
@@ -46,7 +52,7 @@ def _score_profile(
     profile_path: Path,
     project_root: Path,
     *,
-    vlm_client: Any = None,
+    vlm: PipelineVlm | None = None,
     judge_client: Any = None,
 ) -> Path:
     """Score test rows and commit each shard with its input and artifact identities."""
@@ -69,6 +75,8 @@ def _score_profile(
     if any(row["split"] not in {"train", "tune", "test"} for row in rows):
         raise ValueError("dataset split is invalid")
     selected = [row for row in rows if row["split"] == "test"]
+    if candidate == 4 and selected:
+        selected = split_sample(profile, rows, "test")  # the seeded nested sample (vlm.sample)
     if not selected or any(not isinstance(row["group"], str) or not row["group"] for row in selected):
         raise ValueError("test rows and their group labels are required")
     profile_hash, dataset_hash = file_digest(profile_path, chunk), file_digest(source, chunk)
@@ -142,10 +150,19 @@ def _score_profile(
             raise ValueError("image path escapes image root")
         return path
 
-    if candidate == 4 and vlm_client is None:
+    section: dict[str, Any] = (
+        profile["vlm"] if candidate == 4 else {}
+    )  # the other candidates need no VLM profile
+    fitted: dict[str, Any] | None = None
+    deadline = Deadline(section["time_budget_seconds"]) if candidate == 4 else None
+    if candidate == 4 and vlm is None:
         raise ValueError("candidate 4 requires a configured pipeline VLM client")
-    if candidate == 4:
+    if candidate == 4 and vlm is not None:
         details["pipeline_profile"] = file_digest(selection["pipeline_profile"], chunk)
+        details["sample"] = identities_digest([row["identity"] for row in selected])
+        if section["mode"] != MODE_GENERATE:  # a letter mode scores only through its own fitted artifact
+            fitted = load_artifact(section["choice_scores_artifact"], vlm.key)
+            details["choice_scores"] = file_digest(section["choice_scores_artifact"], chunk)
     owned_judge = candidate == 5 and judge_client is None
     shard_root = paths["score_shards"]
     if shard_root.is_symlink() or not shard_root.parent.is_dir():
@@ -237,19 +254,37 @@ def _score_profile(
                                 result = head(tensor)
                             predicted.extend(result.float().cpu().reshape(-1).tolist())
                 elif candidate == 4:
-                    section = profile["vlm"]
+                    assert vlm is not None and deadline is not None
+                    deadline.check()  # between shards only: a finished shard is never lost
                     with ThreadPoolExecutor(max_workers=runtime["decode_workers"]) as pool:
                         payloads = list(pool.map(Path.read_bytes, image_paths))
-                    scores = score_vlm(
-                        vlm_client,
+                    answered = score_vlm(
+                        vlm.client,
                         {row["identity"]: payload for row, payload in zip(group, payloads, strict=True)},
-                        role=selection["pipeline_role"],
+                        mode=section["mode"],
+                        role=vlm.role,
                         prompt=section["prompt"],
-                        score_key=section["score_key"],
                         fallback_prompt=section["fallback_prompt"],
-                        choice_scores=section["choice_scores"],
+                        letters=list(vlm.key.letters),
+                        score_key=section["score_key"],
+                        artifact=fitted,
                     )
-                    predicted = [scores[row["identity"]] for row in group]
+                    predicted = [answered.scores[row["identity"]] for row in group]
+                    parse_failures = sum(value is None for value in predicted)  # unscored, never scored 0
+                    warnings = list(answered.warnings)
+                    if (
+                        answered.vectors
+                    ):  # diagnostics of this shard (outside mass, status, tokens), not scored data
+                        section["work_dir"].mkdir(exist_ok=True)
+                        write_atomic(
+                            section["work_dir"] / f"test-{shard:08d}.parquet",
+                            vectors_table(
+                                [
+                                    (v, "test", float(row["score"]))
+                                    for v, row in zip(answered.vectors, group, strict=True)
+                                ]
+                            ),
+                        )
                 else:
 
                     def decode(path: Path) -> Image.Image:
@@ -362,52 +397,9 @@ def _score_profile(
             judge_client.close()
 
 
-def require_matching_vlm(
-    role: Any, backend: Any, effective_max_tokens: int, requested: Mapping[str, Any]
-) -> None:
-    """Refuse a candidate-4 run whose pipeline VLM differs from the experiment's `vlm` section."""
-    if (
-        backend.provider != "openai_compatible"
-        or backend.base_urls != (requested["endpoint"],)
-        or backend.model_id != requested["model"]
-        or backend.timeout_s != requested["timeout_seconds"]
-        or backend.retries_max != requested["retries"]
-        or backend.max_concurrency != requested["concurrency"]
-        or backend.budget != requested["call_budget"]
-        or effective_max_tokens != requested["max_tokens"]
-        or any(role.sampling.get(key) != requested[key] for key in ("temperature", "top_k", "seed"))
-        or (role.reasoning.get("mode") != "off") != requested["thinking"]
-    ):
-        raise ValueError("pipeline VLM settings differ from the experiment profile")
-
-
 def score_with_profile(profile: dict[str, Any], profile_path: Path, project_root: Path) -> Path:
     """Construct and close the configured pipeline VLM only for candidate 4."""
     if profile["scoring"]["candidate"] != 4:
         return score_profile(profile, profile_path, project_root)
-    from curation.profile import load_profile as load_pipeline_profile
-    from curation.storage import Storage, StorageSettings
-    from curation.vlm.client import VlmClient
-    from curation.vlm.settings import VlmSettings
-
-    selection = profile["scoring"]
-    config = load_pipeline_profile(selection["pipeline_profile"], project_root=project_root)
-    settings = VlmSettings.from_config(config, project_root, [selection["pipeline_role"]])
-    role = settings.roles[selection["pipeline_role"]]
-    backend = settings.backends[role.backend]
-    requested = profile["vlm"]
-    if role.mode not in {"generate", "structured_answer"}:
-        raise ValueError("candidate 4 requires a generate or structured-answer VLM role")
-    effective_max_tokens = (
-        backend.structured_max_tokens if role.mode == "structured_answer" else role.max_tokens
-    )
-    require_matching_vlm(role, backend, effective_max_tokens, requested)
-    store = Storage.open(StorageSettings.from_config(config), project_root, selection["run_id"])
-    try:
-        client = VlmClient(settings, store)
-        try:
-            return score_profile(profile, profile_path, project_root, vlm_client=client)
-        finally:
-            client.close()
-    finally:
-        store.close()
+    with pipeline_vlm(profile, project_root) as vlm:
+        return score_profile(profile, profile_path, project_root, vlm=vlm)

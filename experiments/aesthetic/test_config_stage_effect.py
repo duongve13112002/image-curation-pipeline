@@ -29,7 +29,7 @@ from experiments.aesthetic.embed_cli import embed_profile
 from experiments.aesthetic.fit_cli import fit_profile_head
 from experiments.aesthetic.locking import file_digest
 from experiments.aesthetic.qjudger_client import JudgeResult
-from experiments.aesthetic.score_cli import require_matching_vlm, score_profile
+from experiments.aesthetic.score_cli import score_profile
 from experiments.aesthetic.stage_harness import (
     Concurrency,
     Stop,
@@ -38,6 +38,8 @@ from experiments.aesthetic.stage_harness import (
     make_world,
     read_sizes,
 )
+from experiments.aesthetic.vlm_fit import ScoreKey
+from experiments.aesthetic.vlm_pipeline import PipelineVlm, require_matching_vlm
 
 
 @pytest.fixture(scope="module")
@@ -355,11 +357,10 @@ def _pipeline(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class VlmDouble:
-    """Labelled double of the pipeline VLM client."""
+    """Labelled double of the pipeline VLM client (generate mode: a parsed object with the score)."""
 
-    def __init__(self, structured: bool = False) -> None:
+    def __init__(self) -> None:
         self.requests: list[Any] = []
-        self.structured = structured
 
     def run(self, requests: Any) -> list[Any]:
         self.requests.extend(requests)
@@ -367,14 +368,18 @@ class VlmDouble:
             SimpleNamespace(
                 request_id=request.request_id,
                 error=None,
-                result=SimpleNamespace(
-                    status="ok",
-                    parsed=None if self.structured else {"quality": 3.0, "alt": 9.0},
-                    structured=SimpleNamespace(choice="A") if self.structured else None,
-                ),
+                result=SimpleNamespace(status="ok", parsed={"quality": 3.0, "alt": 9.0}),
             )
             for request in requests
         ]
+
+
+def _pipeline_vlm(w: World, client: Any) -> PipelineVlm | None:
+    """The client with the identity the pipeline construction would give it (labelled double)."""
+    if client is None:
+        return None
+    key = ScoreKey(tuple(w.p["vlm"]["choice_letters"]), "openai_compatible", "m", "p0", "0" * 64, None)
+    return PipelineVlm(client, w.p["scoring"]["pipeline_role"], key)
 
 
 class JudgeDouble:
@@ -428,7 +433,7 @@ def _score(
     monkeypatch.setattr(PILImage, "open", pool.wrap(real_open))
     monkeypatch.setattr(Path, "read_bytes", pool.wrap(real_read, lambda self: self.suffix == ".png"))
     try:
-        result = score_profile(w.p, w.profile_path, w.base, vlm_client=vlm, judge_client=judge)
+        result = score_profile(w.p, w.profile_path, w.base, vlm=_pipeline_vlm(w, vlm), judge_client=judge)
         table = pq.read_table(result)
         rec["result"] = result
         rec["rows"] = table.to_pylist()
@@ -538,14 +543,12 @@ def test_score_decode_workers_and_pixel_limit_with_judge_double(
 def test_candidate_selection_and_vlm_fields_reach_the_requests(
     tmp_path: Path, tower: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def run(
-        name: str, mutate: Mutation | None = None, structured: bool = False
-    ) -> tuple[dict[str, Any], Any]:
+    def run(name: str, mutate: Mutation | None = None) -> tuple[dict[str, Any], Any]:
         w = make_world(tmp_path / name, tower)
         w.p["scoring"]["candidate"] = 4
         if mutate is not None:
             mutate(w)
-        client = VlmDouble(structured)
+        client = VlmDouble()
         return _score(w, monkeypatch, vlm=client, prepare=False), client
 
     base, base_client = run("base")
@@ -579,13 +582,8 @@ def test_candidate_selection_and_vlm_fields_reach_the_requests(
         over, client = run(field, mutate)
         assert "error" not in over, (field, over.get("error"))
         check(over, client)
-    structured_base, _ = run("sbase", structured=True)
-    structured_over, over_client = run(
-        "sover", lambda w: w.p["vlm"].update(choice_scores={"A": 5.0, "C": 1.0}), structured=True
-    )
-    assert [r["predicted"] for r in structured_base["rows"]] == [2.0] * 3
-    assert [r["predicted"] for r in structured_over["rows"]] == [5.0] * 3
-    assert over_client.requests[0].answer_letters == ("A", "C")
+    _, letters_client = run("letters", lambda w: w.p["vlm"].update(choice_letters=["A", "C"]))
+    assert letters_client.requests[0].answer_letters == ("A", "C")
     # Workers reading the image files: peak concurrency follows runtime.decode_workers.
     w = make_world(tmp_path / "workers", tower)
     w.p["scoring"]["candidate"] = 4
@@ -662,23 +660,14 @@ def test_score_with_profile_uses_the_configured_pipeline_profile_and_run_id(
     def run(name: str, mutate: Mutation | None) -> list[Any]:
         w = make_world(tmp_path / name, tower)
         w.p["scoring"]["candidate"] = 4
-        w.p["vlm"].update(
-            endpoint="http://127.0.0.1:1/v1",
-            model="m",
-            timeout_seconds=7,
-            retries=1,
-            concurrency=1,
-            call_budget=10,
-            max_tokens=64,
-            temperature=0.0,
-            top_k=1,
-            seed=3,
-            thinking=False,
-        )
+        w.p["vlm"].update(_MATCHING)
         if mutate is not None:
             mutate(w)
+        (w.base / "other.yaml").write_text("pipeline: other\n", encoding="utf-8")
         role = SimpleNamespace(
+            name="scorer",
             mode="generate",
+            prompt_id="p0",
             max_tokens=64,
             sampling={"temperature": 0.0, "top_k": 1, "seed": 3},
             reasoning={"mode": "off"},
@@ -699,12 +688,14 @@ def test_score_with_profile_uses_the_configured_pipeline_profile_and_run_id(
             seen.append(("profile", Path(path).name))
             return "cfg"
 
-        monkeypatch.setattr("curation.profile.load_profile", fake_load)
+        monkeypatch.setattr("experiments.aesthetic.vlm_pipeline.load_pipeline_profile", fake_load)
         monkeypatch.setattr(
             VlmSettings,
             "from_config",
             staticmethod(
-                lambda config, root, roles: SimpleNamespace(roles={roles[0]: role}, backends={"b": backend})
+                lambda config, root, roles: SimpleNamespace(
+                    roles={roles[0]: role}, backends={"b": backend}, image_max_side=1024
+                )
             ),
         )
         monkeypatch.setattr(StorageSettings, "from_config", staticmethod(lambda config: "storage-settings"))
@@ -727,7 +718,26 @@ def test_score_with_profile_uses_the_configured_pipeline_profile_and_run_id(
     assert other == [("profile", "other.yaml"), ("run_id", "r2")]
 
 
-_VLM_MATCH = {
+_MATCHING: dict[str, Any] = {
+    "provider": "openai_compatible",
+    "mode": "generate",
+    "endpoint": "http://127.0.0.1:1/v1",
+    "model": "m",
+    "timeout_seconds": 7,
+    "retries": 1,
+    "concurrency": 1,
+    "call_budget": 10,
+    "max_tokens": 64,
+    "temperature": 0.0,
+    "top_k": 1,
+    "seed": 3,
+    "thinking": False,
+    "image_max_side": 1024,
+    "prompt_id": "p0",
+}
+_MISMATCH: dict[str, Any] = {
+    "provider": "anthropic",
+    "mode": "structured_answer",
     "endpoint": "http://127.0.0.1:2/v1",
     "model": "other",
     "timeout_seconds": 8,
@@ -739,35 +749,54 @@ _VLM_MATCH = {
     "top_k": 2,
     "seed": 4,
     "thinking": True,
+    "image_max_side": 512,
+    "prompt_id": "p1",
 }
 
 
-@pytest.mark.parametrize("field", sorted(_VLM_MATCH))
-def test_pipeline_vlm_must_match_each_vlm_field(field: str) -> None:
+def _matching_pair(provider: str = "openai_compatible") -> tuple[Any, Any, dict[str, Any]]:
+    cloud = provider != "openai_compatible"
     backend = SimpleNamespace(
-        provider="openai_compatible",
-        base_urls=("http://127.0.0.1:1/v1",),
+        provider=provider,
+        base_urls=() if cloud else ("http://127.0.0.1:1/v1",),
         model_id="m",
         timeout_s=7,
         retries_max=1,
         max_concurrency=1,
         budget=10,
     )
-    role = SimpleNamespace(sampling={"temperature": 0.0, "top_k": 1, "seed": 3}, reasoning={"mode": "off"})
-    requested: dict[str, Any] = {
-        "endpoint": "http://127.0.0.1:1/v1",
-        "model": "m",
-        "timeout_seconds": 7,
-        "retries": 1,
-        "concurrency": 1,
-        "call_budget": 10,
-        "max_tokens": 64,
-        "temperature": 0.0,
-        "top_k": 1,
-        "seed": 3,
-        "thinking": False,
-    }
-    require_matching_vlm(role, backend, 64, requested)  # the baseline agrees
-    requested[field] = _VLM_MATCH[field]
-    with pytest.raises(ValueError, match="differ from the experiment profile"):
-        require_matching_vlm(role, backend, 64, requested)
+    sampling = (
+        {"temperature": None, "top_k": None, "seed": None}
+        if cloud
+        else {"temperature": 0.0, "top_k": 1, "seed": 3}
+    )
+    role = SimpleNamespace(mode="generate", prompt_id="p0", sampling=sampling, reasoning={"mode": "off"})
+    requested = {**_MATCHING, "provider": provider, **sampling}
+    if cloud:
+        requested["endpoint"] = None
+    return role, backend, requested
+
+
+@pytest.mark.parametrize("field", sorted(_MISMATCH))
+def test_pipeline_vlm_must_match_each_vlm_field(field: str) -> None:
+    role, backend, requested = _matching_pair()
+    require_matching_vlm(role, backend, 64, requested, 1024)  # the baseline agrees
+    requested[field] = _MISMATCH[field]
+    with pytest.raises(ValueError, match=rf"differ from the experiment profile: .*\b{field}\b"):
+        require_matching_vlm(role, backend, 64, requested, 1024)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "gemini"])
+def test_pipeline_vlm_match_holds_for_cloud_providers(provider: str) -> None:
+    role, backend, requested = _matching_pair(provider)
+    require_matching_vlm(role, backend, 64, requested, 1024)
+    with pytest.raises(
+        ValueError, match="endpoint"
+    ):  # a cloud backend owns its endpoint: a URL is a difference
+        require_matching_vlm(role, backend, 64, {**requested, "endpoint": "https://example.org/v1"}, 1024)
+    with pytest.raises(
+        ValueError, match="provider"
+    ):  # the profile's provider must be the backend's, whichever it is
+        require_matching_vlm(role, backend, 64, {**requested, "provider": "openai_compatible"}, 1024)
+    with pytest.raises(ValueError, match="image_max_side"):
+        require_matching_vlm(role, backend, 64, requested, None)

@@ -1,0 +1,32 @@
+# Candidate 4, Gemini route: code and profile only; no live call is allowed for it (decision 339), so it is covered by
+# labelled doubles through the real adapter. Experiment-owned like pipeline.local.example.yaml; every number is an EXAMPLE
+# value, not measured. `logprobs: unsupported` is inherited from the dev example (N128: the model named in decision 88
+# answered 400 "Logprobs is not enabled for this model"), so a first-token role uses the structured answer; a model that
+# returns logprobs needs `logprobs: probe` and gets first-token scoring.
+schema_version: 1
+extends: ../../configs/curation.dev.example.yaml
+status: template
+purpose: smoke
+
+vlm:
+  backends:
+    cloud_gemini:
+      max_concurrency: 2
+      timeout_s: 120
+      retries: {max: 2, backoff_s: 2.0, max_retry_after_s: 30, jitter: 0.1}
+      thinking_off_wire: {generationConfig: {thinkingConfig: {thinkingBudget: 0}}}   # N128 does not document the field per model: an example
+      structured_max_tokens: 128
+  image_resample: lanczos                                # EXAMPLE, not measured; PM decision pending user review
+  budget_calls: {cloud_gemini: 5}                        # decision 88: the Gemini total of 5 (kept; no live use here)
+  budget_ledger: vlm-budget-aesthetic-gemini
+  roles:
+    scorer:
+      backend: cloud_gemini
+      mode: score_first_token
+      prompt_id: aesthetic_abcd_v0
+      image: {format: jpeg, jpeg_quality: 90, transport: data_uri}
+      max_tokens: 1
+      sampling: {temperature: 0.0, top_p: 1.0, top_k: 1, min_p: null, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: null, seed: 42, stop: []}   # min_p and repetition_penalty have no Gemini field (N128)
+      logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: false}
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}
+      output: {format: none, schema_id: structured_answer.v0, strict: true, transport: response_format, validate_response: true}
