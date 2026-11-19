@@ -22,6 +22,7 @@ from .embed_cli import embed_profile
 from .local_models import load_laion_head, load_v25_head, verify_local_files
 from .locking import file_digest, shard_lock
 from .qjudger_client import QJudgerClient
+from .storage import check_readable_embedding
 from .towers import enforce_vram_budget
 from .vlm_scorer import score_vlm
 
@@ -79,11 +80,23 @@ def _score_profile(
     entry: Any = None
     entries: list[dict[str, Any]] = []
     if candidate in {1, 2, 3}:
-        embed_profile(profile, profile_path)
+        reuse = selection["embedding_table_sha256"]
+        if reuse is None:
+            embed_profile(profile, profile_path)
         if embedding.is_symlink() or not embedding.is_file():
             raise ValueError("embedding table is missing or linked")
         details["embedding"] = file_digest(embedding, chunk)
-        embedded = pq.read_table(embedding).to_pylist()
+        embedded_table = pq.read_table(embedding)
+        if reuse is not None:
+            # A finished table is trusted only through its digest, never through an inferred dtype.
+            if details["embedding"] != reuse:
+                raise ValueError("embedding table does not match scoring.embedding_table_sha256")
+            if set(embedded_table.column_names) != {"identity", "split", "score", "embedding"}:
+                raise ValueError("reused embedding table columns are invalid")
+            if set(embedded_table.column("identity").to_pylist()) != set(names):
+                raise ValueError("reused embedding table identities differ from the dataset table")
+        check_readable_embedding(embedded_table)  # features are cast to float32 before scoring
+        embedded = embedded_table.to_pylist()
         features = {row["identity"]: row["embedding"] for row in embedded}
         if len(features) != len(embedded) or any(row["identity"] not in features for row in selected):
             raise ValueError("embedding identities are incomplete or duplicated")

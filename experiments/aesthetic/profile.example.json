@@ -16,8 +16,8 @@
   "download": {"budget_bytes": 20000000000, "extract_budget_bytes": 40000000000, "workers": 2, "timeout_seconds": 60, "chunk_bytes": 1048576, "retries": 2},
   "head": {"seed": 42, "epochs": 20, "learning_rate": 0.001, "batch_size": 32},
   "runtime": {"device": "cuda:0", "precision": "float32", "batch_size": 8, "decode_workers": 2, "shard_size": 128, "vram_budget_bytes": 4000000000, "max_image_pixels": 50000000},
-  "embedding": {"tower_kind": "siglip", "artifact_ids": ["siglip2-model"]},
-  "scoring": {"candidate": 1, "head_artifact_id": null, "leak": "unknown", "leak_source": "deploy_required", "pipeline_profile": "configs/curation.example.yaml", "pipeline_role": "scorer", "run_id": "aesthetic"},
+  "embedding": {"tower_kind": "siglip", "artifact_ids": ["siglip2-model"], "storage_dtype": "float16"},
+  "scoring": {"candidate": 1, "embedding_table_sha256": null, "head_artifact_id": null, "leak": "unknown", "leak_source": "deploy_required", "pipeline_profile": "configs/curation.example.yaml", "pipeline_role": "scorer", "run_id": "aesthetic"},
   "vlm": {
     "endpoint": "deploy_required", "model": "deploy_required", "prompt": "deploy_required", "timeout_seconds": 120,
     "concurrency": 1, "retries": 1, "call_budget": 1000, "max_tokens": 128, "temperature": 0,

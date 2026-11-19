@@ -7,6 +7,70 @@ import pytest
 from experiments.aesthetic.profile import load_profile
 
 
+@pytest.mark.parametrize("value", ["float32", "float16"])
+def test_storage_dtype_accepts_each_arrow_native_value(tmp_path: Path, value: str) -> None:
+    data = _ready_profile()
+    data["embedding"]["storage_dtype"] = value
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert load_profile(path, tmp_path)["embedding"]["storage_dtype"] == value
+
+
+@pytest.mark.parametrize("value", ["float64", "bfloat16", "FLOAT16", "", 16, None, ["float16"]])
+def test_storage_dtype_refuses_unknown_values(tmp_path: Path, value: object) -> None:
+    data = _ready_profile()
+    data["embedding"]["storage_dtype"] = value
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="storage_dtype"):
+        load_profile(path, tmp_path)
+
+
+def test_storage_dtype_has_no_silent_default(tmp_path: Path) -> None:
+    data = _ready_profile()
+    del data["embedding"]["storage_dtype"]
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="storage_dtype"):
+        load_profile(path, tmp_path)
+
+
+def _load_scoring(tmp_path: Path, **changes: object) -> dict[str, Any]:
+    data = _ready_profile()
+    data["scoring"].update(changes)
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return load_profile(path, tmp_path)
+
+
+def test_embedding_table_sha256_accepts_null_and_a_digest_for_embedding_candidates(tmp_path: Path) -> None:
+    assert _load_scoring(tmp_path)["scoring"]["embedding_table_sha256"] is None
+    assert (
+        _load_scoring(tmp_path, embedding_table_sha256="a" * 64)["scoring"]["embedding_table_sha256"]
+        == "a" * 64
+    )
+
+
+@pytest.mark.parametrize("value", ["A" * 64, "a" * 63, "a" * 65, "", 5, ["a" * 64], "sha256:" + "a" * 64])
+def test_embedding_table_sha256_refuses_malformed_values(tmp_path: Path, value: object) -> None:
+    with pytest.raises(ValueError, match="embedding_table_sha256"):
+        _load_scoring(tmp_path, embedding_table_sha256=value)
+
+
+def test_embedding_table_sha256_must_be_null_without_embeddings(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="without embeddings"):
+        _load_scoring(tmp_path, candidate=4, embedding_table_sha256="a" * 64)
+
+
+def test_embedding_table_sha256_has_no_silent_default(tmp_path: Path) -> None:
+    data = _ready_profile()
+    del data["scoring"]["embedding_table_sha256"]
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="embedding_table_sha256"):
+        load_profile(path, tmp_path)
+
+
 def test_profile_rejects_unpinned_example(tmp_path: Path) -> None:
     example = Path(__file__).with_name("profile.example.json")
     path = tmp_path / "profile.json"
@@ -88,7 +152,7 @@ def test_candidate_bindings_override_and_refusals(tmp_path: Path) -> None:
     head.update(id="head", path="models/aesthetic/head/x.bin")
     data["artifacts"].append(head)
     data["models"]["laion"] = ["laion", "head"]
-    data["embedding"] = {"tower_kind": "clip", "artifact_ids": ["laion"]}
+    data["embedding"].update(tower_kind="clip", artifact_ids=["laion"])
     data["scoring"].update(candidate=2, head_artifact_id="head")
     path = tmp_path / "profile.json"
     path.write_text(json.dumps(data), encoding="utf-8")

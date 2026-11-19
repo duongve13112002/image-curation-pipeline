@@ -332,7 +332,7 @@ def test_models_lists_must_match_the_selected_candidate(tmp_path: Path) -> None:
         head = dict(data["artifacts"][1], id="head", path="models/aesthetic/head/x.bin")
         data["artifacts"].append(head)
         if candidate == 2:
-            data["embedding"] = {"tower_kind": "clip", "artifact_ids": ["laion"]}
+            data["embedding"].update(tower_kind="clip", artifact_ids=["laion"])
             data["models"]["laion"] = ["laion", "head"]
         elif candidate == 3:
             data["models"]["v25"] = ["siglip2", "head"]

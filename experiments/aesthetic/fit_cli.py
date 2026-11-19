@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .head import HeadSettings, fit_head
+from .storage import check_readable_embedding
 
 
 def fit_profile_head(profile: dict[str, Any], profile_path: Path) -> Path:
@@ -35,6 +36,7 @@ def fit_profile_head(profile: dict[str, Any], profile_path: Path) -> Path:
     table = pq.read_table(source)
     if set(table.column_names) != {"identity", "split", "score", "embedding"}:
         raise ValueError("embedding table columns are invalid")
+    check_readable_embedding(table)  # float16, float32 or legacy float64; rows are cast to float32 below
     rows = table.to_pylist()
     identities = [row["identity"] for row in rows]
     if any(not isinstance(item, str) or not item for item in identities) or len(set(identities)) != len(rows):
