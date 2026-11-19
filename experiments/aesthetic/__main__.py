@@ -14,6 +14,7 @@ from .datasets import read_tad66k
 from .evaluate_cli import evaluate_profile
 from .fetch import open_http
 from .fit_cli import fit_profile_head
+from .flag_fit_cli import fit_flag_profile
 from .judge_pilot import judge_pilot
 from .profile import load_profile
 
@@ -32,6 +33,7 @@ def main() -> None:
             "fetch",
             "embed",
             "fit-head",
+            "fit-flag",
             "score",
             "evaluate",
             "judge-pilot",
@@ -77,6 +79,14 @@ def main() -> None:
             load_profile(args.profile, args.project_root), args.project_root, args.profile
         )
         print(json.dumps({"evidence": str(result)}))
+        return
+    if args.command == "fit-flag":
+        if args.profile is None:
+            parser.error("fit-flag requires --profile")
+        result = fit_flag_profile(
+            load_profile(args.profile, args.project_root), args.project_root, args.profile
+        )
+        print(json.dumps({"flag_fit": str(result)}))
         return
     if args.command == "fit-head":
         if args.profile is None:
