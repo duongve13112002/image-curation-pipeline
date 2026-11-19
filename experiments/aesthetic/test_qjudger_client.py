@@ -12,6 +12,7 @@ from PIL import Image
 
 from curation.vlm.errors import TransportError
 from curation.vlm.secret import Secret
+from experiments.aesthetic.bounded import stop_server
 from experiments.aesthetic.locking import owned_lock
 from experiments.aesthetic.qjudger_client import QJudgerClient, count_results
 
@@ -90,9 +91,7 @@ def test_http_double_body_retry_budget_and_parse_failure(tmp_path: Path) -> None
             replacement.close()
     finally:
         client.close()
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        stop_server(server, thread, 30)
 
 
 def test_timeout_stops_the_batch_and_keeps_finished_results(tmp_path: Path) -> None:
@@ -145,9 +144,7 @@ def test_timeout_stops_the_batch_and_keeps_finished_results(tmp_path: Path) -> N
         assert json.loads((tmp_path / "calls.json").read_text(encoding="utf-8")) == {"calls": 2}
     finally:
         client.close()
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        stop_server(server, thread, 30)
 
 
 def _admission_client(tmp_path: Path, timeout_seconds: float) -> QJudgerClient:
@@ -190,8 +187,9 @@ def test_admission_waits_for_another_process_sharing_the_ledger_up_to_the_reques
             assert not (tmp_path / "calls.json").exists()  # a refused admission charges nothing
     finally:
         release.set()
-        holder.join()
+        holder.join(60)
         client.close()
+        assert not holder.is_alive(), "the lock holder thread did not finish"
 
 
 @pytest.mark.parametrize(

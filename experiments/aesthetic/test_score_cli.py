@@ -17,6 +17,7 @@ import torch
 from PIL import Image
 
 from curation.vlm.secret import Secret
+from experiments.aesthetic.bounded import stop_server
 from experiments.aesthetic.laion_head import LaionHead
 from experiments.aesthetic.qjudger_client import JudgeResult, QJudgerClient
 from experiments.aesthetic.score_cli import score_profile
@@ -187,6 +188,4 @@ def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
         if candidate == 5:
             judge.close()
             assert server is not None and thread is not None
-            server.shutdown()
-            server.server_close()
-            thread.join()
+            stop_server(server, thread, 30)

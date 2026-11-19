@@ -20,6 +20,7 @@ from PIL import Image
 
 from curation.vlm.errors import CredentialError
 from curation.vlm.secret import Secret
+from experiments.aesthetic.bounded import stop_server
 from experiments.aesthetic.qjudger_client import QJudgerClient
 
 _HERE = Path(__file__).parent
@@ -103,9 +104,7 @@ def _observe(tmp_path: Path, scenario: str, answer: int, overrides: dict[str, An
         outcome = f"{type(error).__name__}: {error}"
     finally:
         client.close()
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        stop_server(server, thread, 30)
     return {
         "outcome": outcome,
         "requests": len(seen),
