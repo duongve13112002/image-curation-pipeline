@@ -33,8 +33,28 @@ def test_evaluate_profile_binds_scores_and_refuses_missing_provenance(tmp_path: 
     }
     table = pa.Table.from_pylist(rows).replace_schema_metadata({b"aesthetic_run": json.dumps(run).encode()})
     pq.write_table(table, source)
+    dataset = tmp_path / "dataset.parquet"  # the scored rows must be test rows of the dataset (AF-2)
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "identity": r["identity"],
+                    "relative_path": f"{r['identity']}.jpg",
+                    "score": r["human"],
+                    "group": "x",
+                    "split": "test",
+                }
+                for r in rows
+            ]
+        ),
+        dataset,
+    )
     profile: dict[str, Any] = {
-        "paths": {"score_table": source, "evidence_report": tmp_path / "evidence/aesthetic/out.json"},
+        "paths": {
+            "score_table": source,
+            "dataset_table": dataset,
+            "evidence_report": tmp_path / "evidence/aesthetic/out.json",
+        },
         "download": {"chunk_bytes": 19},
         "metrics": {"human_low_cut": 1.0, "flag_cut": 2.0},
         "artifacts": [{"category": "model", "id": "m", "sha256": "a" * 64}],
@@ -57,4 +77,21 @@ def test_evaluate_profile_binds_scores_and_refuses_missing_provenance(tmp_path: 
         evaluate_profile(profile, tmp_path, profile_path)
     pq.write_table(table.replace_schema_metadata({}), source)
     with pytest.raises(ValueError, match="provenance"):
+        evaluate_profile(profile, tmp_path, profile_path)
+    pq.write_table(table, source)
+    profile["artifacts"][0]["sha256"] = "a" * 64
+    other = pa.Table.from_pylist(  # the same rows, but the dataset calls them tune rows: refused (AF-2)
+        [
+            {
+                "identity": r["identity"],
+                "relative_path": "p",
+                "score": r["human"],
+                "group": "x",
+                "split": "tune",
+            }
+            for r in rows
+        ]
+    )
+    pq.write_table(other, dataset)
+    with pytest.raises(ValueError, match="not all in the test split"):
         evaluate_profile(profile, tmp_path, profile_path)

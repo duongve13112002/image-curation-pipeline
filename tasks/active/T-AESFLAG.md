@@ -198,3 +198,52 @@ Noticed, not done: the two pre-existing `mypy` errors in `score_cli.py` (`stream
 - `docs/implementation-notes.md`: one T-AESFLAG paragraph (rule, ties, refusals, report binding, sentinel path, `--split`, rejected alternatives, caveats, the four open Opus P3s with their minimal fixes). `docs/test-plan.md`: one short paragraph (commands, the four test modules; it had no aesthetic section). Facts stated once; details link here.
 - Budget check: `tools/agent-workflow/doc_budgets.py` does not exist (only `doc_budgets.json`, checked by session hooks); neither edited file has an entry in it, so no budget applies. Sizes: `implementation-notes.md` about 273 KB before, +about 3.4 KB. `not_run`: the hook check.
 - No code changed; nothing committed.
+
+## Run (candidates 1-3)
+
+**Stage A (prepare and check only), 2026-11-19.** Nothing scored, fitted or evaluated. No source edit, GPU, network or paid call; `nvidia-smi` lists no compute process.
+
+- Profiles: `runs/t-aesthetic/profiles/flag-cand{1,2,3}.json`, copies of `cand1-e100`, `cand2-reuse`, `cand3-reuse`: `device: cpu`, `metrics.flag_cut: fit_from_tune`, `flag_fit` (target 0.90, `max_flag_rate` 0.60, sensitivity 0.80/0.95, tune split, report `evidence/aesthetic/flagfit-candN.json`), `vlm` block copied from `pilot.json` (unused values, paths under the new state dir), new state dirs `runs/t-aesthetic/state/flag-candN/`, new head/score/evidence names (`head-flag`, `scores-flag`, `flag-candN.json`). `embedding.storage_dtype` (float16) and `scoring.embedding_table_sha256` were already present in the sources; no other schema change was needed.
+- The embedding table and `dataset.parquet` are inputs under `paths.state`, so each was copied (about 0.8 GB per candidate at most) into the new state dir and re-hashed there.
+- `check-profile` OK (prints the hash) with `--sha256`:
+  - cand1 `875b10099fd24f99b8ff50f26fb31866c38770edac9ca1ec362ce8e6bc22f10f`
+  - cand2 `902d1afee4618894caf8805dbca915c3776532819118ca23122fc4c63a724e51`
+  - cand3 `932cdd11502191f1b069dd84d07e12af5d4976549bf73f82a085146aced3412c`
+- Digests: embedding tables cand1 `9786430c...585e6d`, cand2 `564812657a...ecc0`, cand3 `085d4029...a358eb` match `T-AESF16.md` (originals and copies). `dataset.parquet` is `1da6faab244f70ec2d3dbd22559669dbc8e70561cdffdc0dacfc65d23c7b2cce` in all three (matches `T-AESTHETIC.md`).
+- Tune human-low rows (`flag_fit` uses `human <= human_low_cut` 4.12): **211** of 1,000 (204 with strict `<`). Train 51,248; test 14,079 (2,947 `<=`).
+- `run_approval_gate.py check`: not applicable; it takes `--run`/`--profile` and loads pipeline runtime settings (`load_runtime_settings`), not experiment JSON profiles. `gpu_preflight`: not applicable (CPU).
+
+**Stage B commands** (project root, `$env:PYTHONPATH='src'`, one pass at a time; `python -B -m experiments.aesthetic --project-root . <sub> --profile runs/t-aesthetic/profiles/flag-candN.json --sha256 <hash above>`; `--split` only on `score`). Minutes and RSS are estimates, not measurements:
+1. `score --split tune` cand2 alone (one-job smoke; 1-3 min, about 4-6 GB).
+2. `score --split tune` cand3.
+3. `score` (test) cand2, then cand3 (1-10 min each, about 6 GB).
+4. cand1: `fit-head` (51,248 x 768, 100 epochs; unmeasured, expect 2-15 min), then `score --split tune`, then `score`.
+5. `fit-flag` cand2, cand3, cand1 (seconds each).
+6. `evaluate` cand2, cand3, cand1 (seconds to 1 min each).
+Then `evidence/aesthetic/flagfit-summary.md`. Whole plan about 30-60 min wall. Nothing adopted (decision 301).
+
+**Stage B result (2026-11-19): stopped at the first failure, step 5 (`fit-flag` cand2).** Driver `.tmp/T-AESFLAG/driver.py` (log `runs/t-aesthetic/state/flag-stageB-log.jsonl`); `check-profile` re-run with the recorded hashes: OK for all three. Free memory before each pass 24.7-26.1 GB virtual, 15.9-16.3 GB physical (gate 6 GB, no wait). All passes were far faster than estimated; peak RSS is the process peak working set.
+
+| Pass | Wall s | Peak RSS GB | Output SHA-256 |
+|---|---|---|---|
+| cand2 score tune (smoke) | 6.5 | 3.93 | `7d06619c...724516` (`scores-flag.tune.parquet`) |
+| cand3 score tune | 8.2 | 5.73 | `c069fcf5...780ba8` |
+| cand2 score test | 9.4 | 3.93 | `a828d7b5...9a02ede` |
+| cand3 score test | 13.0 | 5.74 | `5234bc4f...e3eeac` |
+| cand1 fit-head | 45.6 | 6.04 | `05247035...363bee` (`head-flag.parquet`) |
+| cand1 score tune | 7.5 | 5.72 | `2726c4b9...afc4a` |
+| cand1 score test | 11.3 | 5.71 | `3a5a92ad...c1dd3cf9` (full digests in the log) |
+| cand2 fit-flag | 0.7 | 0.12 | FAILED, no report |
+
+Failure (exact): `FlagFitRefused: cut 5.737001419067383 for target recall 0.9 flags 802 of 1000 rows, above max_flag_rate 0.6`. This is the pre-registered refusal (decision 344), not a defect: cand2 cannot reach tune recall 0.90 within a 60% flag rate. Per the brief, `fit-flag` cand3 and cand1, all `evaluate` runs and the summary were not run (`not_run`). No profile or source edited.
+
+**Continuation (PM call: refusal is a valid outcome, cap unchanged).** Driver `.tmp/T-AESFLAG/driver2.py`, same gate and records, log `flag-stageB-log.jsonl`.
+
+| Pass | Wall s | Peak RSS GB | Result |
+|---|---|---|---|
+| cand3 fit-flag | 0.7 | 0.12 | refused: cut 6.28125 flags 792 of 1000 (cap 600) |
+| cand3 evaluate | - | - | skipped (no report) |
+| cand1 fit-flag | 0.6 | 0.12 | refused: cut 5.863307952880859 flags 749 of 1000 |
+| cand1 evaluate | - | - | skipped (no report) |
+
+All three candidates are refused at 0.90 target / 0.60 cap; no `fit-flag` or `evaluate` evidence file exists. Summary: `evidence/aesthetic/flagfit-summary.md` (Spearman computed read-only from the score tables: cand1 0.4752, cand2 0.3703, cand3 0.3291; cand1 vs earlier 0.4736: +0.0016). Written: about 1.2 GB under `flag-cand*/` (input copies) plus under 2 MB outputs. `nvidia-smi`: no compute process.

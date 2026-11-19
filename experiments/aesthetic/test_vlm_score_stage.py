@@ -14,12 +14,13 @@ import pytest
 pytest.importorskip("torch")  # score_cli imports torch; absent from the CPU CI profile
 
 from curation.vlm.errors import ImageError, RequestTooLarge, TransportError
+from experiments.aesthetic.flag_fit_cli import tune_score_table
 from experiments.aesthetic.locking import shard_lock
 from experiments.aesthetic.score_cli import score_profile
 from experiments.aesthetic.test_vlm_resume import DownClient, FlakyClient
 from experiments.aesthetic.test_vlm_stages import KEY, LETTERS, ImageClient, make_profile
 from experiments.aesthetic.vlm_pipeline import PipelineVlm, fit_vlm_profile
-from experiments.aesthetic.vlm_scorer import StageStopped
+from experiments.aesthetic.vlm_scorer import RejectionRunStopped, StageStopped
 
 
 def score_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], Path]:
@@ -138,6 +139,50 @@ def test_score_with_a_down_backend_writes_no_finished_table_and_the_rerun_asks_t
     result = score_profile(profile, profile_path, tmp_path, vlm=PipelineVlm(rerun, "scorer", KEY))
     assert len(down.asked) + len(rerun.asked) == 6 and not set(down.asked) & set(rerun.asked)
     assert all(value is not None for value in rows_of(result).values())
+
+
+@pytest.mark.parametrize("limit", [3, 5])
+def test_score_stage_stops_at_the_profile_rejection_limit_c4_h(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    """C4-h. The score stage hands `vlm.rejection_stop_after` to the scorer: a backend that rejects every request is
+    asked exactly that many times (a mutant passing a huge limit asked the whole shard), and nothing is committed."""
+    profile, profile_path = score_world(tmp_path, monkeypatch)
+    profile["vlm"]["rejection_stop_after"] = limit
+    dead = FlakyClient(bad=tuple(f"test{i}.png" for i in range(6)))
+    with pytest.raises(RejectionRunStopped, match=rf"{limit} consecutive.*rejection_stop_after={limit}"):
+        score_profile(profile, profile_path, tmp_path, vlm=PipelineVlm(dead, "scorer", KEY))
+    assert len(dead.asked) == limit
+    shards = tmp_path / "state/shards"
+    assert not (tmp_path / "state/score.parquet").exists() and not list(shards.glob("*.parquet"))
+    assert not [p for p in shards.glob("0*.json") if not p.name.endswith(".pending.json")]
+    rerun = FlakyClient()  # the cause is fixed: every rejected item is asked again, none was lost
+    result = score_profile(profile, profile_path, tmp_path, vlm=PipelineVlm(rerun, "scorer", KEY))
+    assert sorted(rerun.asked) == sorted(rows_of(result)) and len(rerun.asked) == 6
+
+
+def test_tune_split_in_a_letter_mode_keeps_a_tune_partial_and_drops_it_on_commit_af_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AF-3. `score --split tune` in `score_first_token` mode: a stop saves `tune-*.partial.json` (never a test one),
+    the rerun asks only the rest, and the commit removes the tune partial files."""
+    profile, profile_path = score_world(tmp_path, monkeypatch)
+    work = tmp_path / "state/work"
+    first = FlakyClient(stop_after=4)
+    with pytest.raises(StageStopped, match="BudgetExhausted"):
+        score_profile(profile, profile_path, tmp_path, vlm=PipelineVlm(first, "scorer", KEY), split="tune")
+    assert len(first.asked) == 4 and list(work.glob("tune-00000000.partial.json"))
+    assert not list(work.glob("test-*")) and not (tmp_path / "state/shards").exists()
+    second = FlakyClient()
+    result = score_profile(
+        profile, profile_path, tmp_path, vlm=PipelineVlm(second, "scorer", KEY), split="tune"
+    )
+    assert result == tune_score_table(profile["paths"]["score_table"])
+    assert len(first.asked) + len(second.asked) == 12 and not set(first.asked) & set(second.asked)
+    predicted = rows_of(result)
+    assert len(predicted) == 12 and all(value is not None for value in predicted.values())
+    assert not list(work.glob("tune-*.partial.*")) and not (tmp_path / "state/score.parquet").exists()
+    assert list((tmp_path / "state/shards.tune").glob("0*.parquet"))
 
 
 def test_score_takes_the_work_dir_lock_and_checks_the_fit_sample(

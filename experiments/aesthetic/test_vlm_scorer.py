@@ -485,6 +485,57 @@ def test_a_rejection_run_shorter_than_the_limit_or_broken_is_kept_as_unscored_an
     assert len(ask_vectors(Scripted(varied), images, **{**CALL, "rejection_stop_after": 7})) == 12
 
 
+def test_the_stop_message_names_the_rejected_keys_and_the_way_past_them_c4_g() -> None:
+    """C4-g. Items the provider rejects for themselves (a run of 5 in a shard of 10) stopped every rerun after five paid
+    calls; the message now names the rejected keys and `vlm.rejection_stop_after` as the way past them."""
+    images = {f"i{n}": b"x" for n in range(10)}
+    bad = {"i2", "i3", "i4", "i5", "i6"}
+    with pytest.raises(RejectionRunStopped) as caught:
+        ask_vectors(Scripted(lambda k: _rejected(k) if k in bad else _outcome(k)), images, **CALL)
+    assert caught.value.run == ("i2", "i3", "i4", "i5", "i6")
+    message = str(caught.value)
+    assert "i2, i3, i4, i5, i6" in message and "raise vlm.rejection_stop_after above 5" in message
+    assert "fix the model, endpoint or request schema" in message  # the other cause keeps its remedy
+    assert set(caught.value.answered) == set(images) - bad
+    # The remedy works: a limit above the run length keeps the rejected items as unscored answers.
+    got = ask_vectors(
+        Scripted(lambda k: _rejected(k) if k in bad else _outcome(k)),
+        images,
+        **{**CALL, "rejection_stop_after": 6},
+    )
+    assert {k for k, v in got.items() if v.vector is None} == bad
+    # A run longer than the limit lists only the `limit` keys already paid for, but reports the whole length.
+    with pytest.raises(RejectionRunStopped) as long:
+        ask_vectors(Scripted(_rejected), images, **{**CALL, "rejection_stop_after": 3})
+    assert len(long.value.run) == 3 and "i0, i1, i2" in str(long.value) and "i3" not in str(long.value)
+    with pytest.raises(RejectionRunStopped) as whole:
+        ask_vectors(Scripted(lambda k: _outcome(k) if k == "i0" else _rejected(k)), images, **CALL)
+    assert len(whole.value.run) == 9 and "above 9" in str(whole.value)
+    assert "i1, i2, i3, i4, i5" in str(whole.value) and "i6" not in str(whole.value)
+
+
+def test_a_stop_and_a_rejection_run_in_one_call_commit_the_stop_but_not_the_run_c4_i() -> None:
+    """C4-i. A backend stop outranks a rejection run, and the withheld run is not among the answers the caller saves."""
+    images = {f"i{n}": b"x" for n in range(8)}
+
+    def make(key: str) -> Any:
+        if key in {"i3", "i4", "i5"}:
+            return _rejected(key)
+        return _outcome(key, BudgetExhausted("spent")) if key == "i6" else _outcome(key)
+
+    client = Scripted(make)
+    with pytest.raises(StageStopped) as caught:
+        ask_vectors(client, images, **{**CALL, "rejection_stop_after": 3})
+    assert not isinstance(caught.value, RejectionRunStopped) and caught.value.cause is not None
+    assert len(client.calls) == 2  # the first 3 had no run and no stop, the rest went out as one batch
+    assert set(caught.value.answered) == {
+        "i0",
+        "i1",
+        "i2",
+        "i7",
+    }  # the run i3-i5 and the unsent i6 are asked again
+
+
 def test_a_client_refusal_neither_extends_nor_breaks_a_rejection_run() -> None:
     images = {f"i{n}": b"x" for n in range(8)}
     client = Scripted(lambda k: _outcome(k, ImageError("bad")) if k == "i2" else _rejected(k))
