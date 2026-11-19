@@ -42,7 +42,7 @@ No `configs/` key and no profile key is added or changed, so the configs sweep a
 ### 2. 20-minute timeout of Windows 3.12 `profile`
 - Not a hang: the log shows a progress line of 72 tests about every 30 s up to 99% (07:55:06) and 13 more tests at the cut (07:55:43). Same tree, same count in every run: `tests/profile` = 2247 passed, 3 skipped.
 - pytest-reported durations of that tree: this run win3.12 cut at >1200 s, win3.11 1008 s, ubuntu3.11 1173 s, ubuntu3.12 875 s; run 44445801895: win3.12 443 s, win3.11 791 s, ubuntu3.11 729 s, ubuntu3.12 795 s; run 44436824327: win3.12 677 s, win3.11 695 s, ubuntu3.11 459 s, ubuntu3.12 785 s. The same unchanged tree spans 443-1173 s (2.6x); `git diff --stat 31a0147 e1b9f8d -- tests/profile` is empty.
-- Verdict (hang vs slowness): slowness; see the proposal below. Runner slowness, not this repository's tests growing. The step cap (`ci.yml` line 210, 20 min) leaves ubuntu3.11 at 19m33 of 20. Proposal, not applied (workflow untouched, PM call): raise the step `timeout-minutes` to 25 (the job cap at line 146 is 30 and covers install) or split `tests/profile` into two shards.
+- Verdict (hang vs slowness): slowness; see the proposal below. Runner slowness, not this repository's tests growing. The step cap (`ci.yml` line 210, 20 min) leaves ubuntu3.11 at 19m33 of 20. Applied by the PM (PM decision pending user review): the shard step `timeout-minutes` 20 to 25 and the tests job 30 to 35 (install headroom); the alternative was splitting `tests/profile` into two shards.
 
 ### 3. Sibling sweep (same race class, ledger and journal code of `experiments/aesthetic/`)
 - `dataset_fetch.py` download ledger: read once and replaced only inside one `owned_lock` held for the whole run, no other reader: clean.
@@ -70,7 +70,8 @@ No user value is added; the one reused value is audited in the Configuration imp
 
 ## Not run / not done
 - CI itself was not re-run (forbidden). Whether the Windows CI runner turns green is `not_run` until the PM's next CI run.
-- `.github/workflows/ci.yml` not edited; the timeout proposal is open.
+- `.github/workflows/ci.yml` edited by the PM after the worker's handoff: step cap 25 min, job cap 35 min (`tools/ci/tests/test_workflow_and_assert.py` 15 passed).
+- Reviews: Gemini Flash PASS (P3: this file contradicted the diff, fixed here); Opus PASS (`.tmp/pm-state/reviews/cifix-rv.md`), open P3: a missing ledger directory now raises a bare `FileNotFoundError` from the lock at `experiments/aesthetic/qjudger_client.py:79` instead of reading 0.
 - The 3.12 Windows ordering failures were reasoned from the log plus the mechanism test, not reproduced on this Windows machine before the fix (the local run does not hit the race on its own).
 
 ## Noticed, not done
