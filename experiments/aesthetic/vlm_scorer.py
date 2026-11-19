@@ -61,26 +61,19 @@ def _outcomes(client: Client, requests: list[VlmRequest]) -> dict[str, Any]:
     return out
 
 
-def role_wide_refusals(keys: Sequence[str], outcomes: Mapping[str, Any]) -> set[str]:
-    """Keys whose client-side refusal (`is_item_refusal`) is NOT tied to that item, so it stays a stop. `keys` is the
-    request order. (1) One error object on several outcomes is the failed role probe copied to the requests that were
-    never taken (`client.py:1188-1190`, `:1245-1255`): only the first, the probe's own request, is that item's;
-    (2) a dispatch of two or more requests that are ALL refused is a configuration or schema fault of the role
-    (`client.py:649`, `images.py:96-98`, `:146`), not a bad item."""
-    refused = [
-        (key, outcomes[key].error)
-        for key in keys
-        if outcomes[key].error is not None
-        and is_item_refusal(outcomes[key].error, bool(getattr(outcomes[key], "sent", False)))
-    ]
-    wide: set[str] = set()
-    first: dict[int, str] = {}
-    for key, error in refused:
-        if first.setdefault(id(error), key) != key:
-            wide.add(key)
-    if len(keys) >= 2 and len(refused) == len(keys):
-        wide.update(keys)
-    return wide
+def copied_refusals(keys: Sequence[str], outcomes: Mapping[str, Any]) -> set[str]:
+    """Keys whose client-side refusal (`is_item_refusal`) is a COPY of another item's error, so it says nothing about
+    that item and stays a stop (asked again by a rerun). Classified by error provenance, never by batch shape: one
+    error OBJECT shared by several outcomes is the failed role probe the client copies onto every request it never
+    took (`client.py:1188-1190`, `:1245-1255`); the first key in request order is the probe's own item and keeps the
+    error as its answer, the others are copies. An error object that belongs to one outcome is that item's own refusal
+    however many other items are refused with an error of their own."""
+    groups: dict[int, list[str]] = {}
+    for key in keys:
+        error = outcomes[key].error
+        if error is not None and is_item_refusal(error, bool(getattr(outcomes[key], "sent", False))):
+            groups.setdefault(id(error), []).append(key)
+    return {key for members in groups.values() for key in members[1:]}
 
 
 class StageStopped(VlmStop):
@@ -93,6 +86,116 @@ class StageStopped(VlmStop):
         self.answered = answered
 
 
+class RejectionRunStopped(StageStopped):
+    """`rejection_stop_after` consecutive requests were rejected by the provider with the same error class: the backend
+    refuses everything (a retired model, a changed schema), so asking on only pays for more rejections. `answered`
+    keeps every answer except the rejected run, which a rerun asks again once the cause is fixed."""
+
+    def __init__(self, error_class: str, count: int, limit: int, answered: dict[str, LetterVector]) -> None:
+        super().__init__(error_class, answered)
+        self.args = (
+            f"VLM stage stopped: {count} consecutive requests were rejected by the provider with {error_class} "
+            f"(vlm.rejection_stop_after={limit}); fix the model, endpoint or request schema, then rerun",
+        )
+
+
+_NEUTRAL = (
+    ""  # run kind of the client's own refusal of one item: it neither extends nor breaks a rejection run
+)
+
+
+def _run_kind(outcome: Any, copied: bool) -> str | None:
+    """What an outcome is to a rejection run: the error class name of a PROVIDER rejection (an answered request the
+    provider refused or answered with a malformed body), `_NEUTRAL` for the client's refusal of one item, None for
+    anything else (a scored answer, a stop), which breaks a run."""
+    error = outcome.error
+    if error is None:
+        return None
+    sent = bool(getattr(outcome, "sent", False))
+    if not is_request_failure(error, sent, copied):
+        return None
+    return _NEUTRAL if is_item_refusal(error, sent) else type(error).__name__
+
+
+def _is_stop(outcome: Any, copied: bool) -> bool:
+    if outcome.error is None:
+        return outcome.result is None
+    return not is_request_failure(outcome.error, bool(getattr(outcome, "sent", False)), copied)
+
+
+def _rejected_runs(kinds: Sequence[tuple[str, str | None]], limit: int) -> tuple[set[str], str | None, int]:
+    """The keys of every maximal run of at least `limit` consecutive provider rejections of one error class, the class
+    of the first such run and its length. `kinds` is (key, `_run_kind`) in request order."""
+    withheld: set[str] = set()
+    first_class: str | None = None
+    first_length = 0
+    run: list[str] = []
+    current: str | None = None
+
+    def close() -> None:
+        nonlocal first_class, first_length
+        if current is not None and len(run) >= limit:
+            withheld.update(run)
+            if first_class is None:
+                first_class, first_length = current, len(run)
+
+    for key, kind in kinds:
+        if kind == _NEUTRAL:
+            continue
+        if kind is not None and kind == current:
+            run.append(key)
+            continue
+        close()
+        current, run = kind, [key] if kind is not None else []
+    close()
+    return withheld, first_class, first_length
+
+
+@dataclass(frozen=True, slots=True)
+class _Asked:
+    """Outcomes of one `_ask`, in request order, only for the requests that were sent."""
+
+    outcomes: dict[str, Any]
+    copied: frozenset[str]
+    withheld: frozenset[str]  # keys of the rejection runs that reached the limit
+    error_class: str | None
+    count: int
+
+
+def _ask(client: Client, requests: list[VlmRequest], limit: int) -> _Asked:
+    """Send the requests: the first `limit` as a batch of their own, then, unless that batch already holds a stop or a
+    rejection run of `limit`, the rest as one batch (the client returns only when its batch ends). Copied refusals are
+    found per call, because the failed role probe is copied only within the call that made it."""
+    keys = [request.request_id for request in requests]
+    head = min(limit, len(keys))
+    received = _outcomes(client, requests[:head])
+    copied = copied_refusals(keys[:head], received)
+    kinds = [(key, _run_kind(received[key], key in copied)) for key in keys[:head]]
+    withheld, error_class, count = _rejected_runs(kinds, limit)
+    stopped = any(_is_stop(received[key], key in copied) for key in keys[:head])
+    if head < len(keys) and not withheld and not stopped:
+        rest = _outcomes(client, requests[head:])
+        copied |= copied_refusals(keys[head:], rest)
+        received.update(rest)
+        kinds = [(key, _run_kind(received[key], key in copied)) for key in keys]
+        withheld, error_class, count = _rejected_runs(kinds, limit)
+    ordered = {key: received[key] for key in keys if key in received}
+    return _Asked(ordered, frozenset(copied), frozenset(withheld), error_class, count)
+
+
+def _read_all(
+    keys: Sequence[str], asked: _Asked, letters: Sequence[str]
+) -> tuple[dict[str, LetterVector], VlmStop | None]:
+    vectors: dict[str, LetterVector] = {}
+    stop: VlmStop | None = None
+    for key in keys:
+        try:
+            vectors[key] = read_vector(key, asked.outcomes[key], letters, key in asked.copied)
+        except VlmStop as exc:
+            stop = stop or exc
+    return vectors, stop
+
+
 def ask_vectors(
     client: Client,
     images: Mapping[str, bytes],
@@ -101,20 +204,25 @@ def ask_vectors(
     prompt: str,
     fallback_prompt: str,
     letters: Sequence[str],
+    rejection_stop_after: int,
 ) -> dict[str, LetterVector]:
     """One letter vector per image. An unusable answer or a failure of one request is an unscored vector with a status;
-    a stop of the backend raises `StageStopped` carrying the vectors of the requests that were answered."""
-    outcomes = _outcomes(client, _requests(images, role, prompt, fallback_prompt, letters))
-    vectors: dict[str, LetterVector] = {}
-    stop: VlmStop | None = None
-    wide = role_wide_refusals(list(images), outcomes)
-    for key in images:
-        try:
-            vectors[key] = read_vector(key, outcomes[key], letters, key in wide)
-        except VlmStop as exc:
-            stop = stop or exc
-    if stop is not None:
-        raise StageStopped(stop.cause, vectors)
+    a stop of the backend raises `StageStopped` carrying the vectors of the requests that were answered.
+
+    `rejection_stop_after` consecutive provider rejections of one class (a backend that refuses everything) raise
+    `RejectionRunStopped` and the rejected run is withheld from the answers. The first `rejection_stop_after` items go
+    out as a batch of their own, so a backend that rejects everything costs that many calls; the rest follow as one
+    batch, because the client returns only when its batch ends (a rejection run that starts later costs at most that
+    batch). The run count is per call: it does not carry over from an earlier call."""
+    if rejection_stop_after < 1:
+        raise ValueError("rejection_stop_after must be at least 1")
+    asked = _ask(client, _requests(images, role, prompt, fallback_prompt, letters), rejection_stop_after)
+    vectors, stop = _read_all(list(asked.outcomes), asked, letters)
+    kept = {key: item for key, item in vectors.items() if key not in asked.withheld}
+    if stop is not None:  # a stop of the backend outranks a rejection run
+        raise StageStopped(stop.cause, kept)
+    if asked.error_class is not None:
+        raise RejectionRunStopped(asked.error_class, asked.count, rejection_stop_after, kept)
     return vectors
 
 
@@ -136,16 +244,19 @@ def score_vlm(
     letters: Sequence[str],
     score_key: str,
     artifact: Mapping[str, Any] | None,
+    rejection_stop_after: int,
 ) -> Scored:
-    """Score images. `generate`: the parsed object's `score_key`. Letter modes: the fitted artifact (required)."""
+    """Score images. `generate`: the parsed object's `score_key`. Letter modes: the fitted artifact (required).
+    `rejection_stop_after`: see `ask_vectors` (the same rule in both modes)."""
+    if rejection_stop_after < 1:
+        raise ValueError("rejection_stop_after must be at least 1")
     if mode == MODE_GENERATE:
-        outcomes = _outcomes(client, _requests(images, role, prompt, fallback_prompt, letters))
+        asked = _ask(client, _requests(images, role, prompt, fallback_prompt, letters), rejection_stop_after)
         scores: dict[str, float | None] = {}
-        wide = role_wide_refusals(list(images), outcomes)
-        for key, outcome in outcomes.items():
+        for key, outcome in asked.outcomes.items():
             result = outcome.result
             if outcome.error is not None and is_request_failure(
-                outcome.error, bool(getattr(outcome, "sent", False)), key in wide
+                outcome.error, bool(getattr(outcome, "sent", False)), key in asked.copied
             ):
                 scores[key] = None  # one request failed (counted by the caller), never scored 0
                 continue
@@ -159,10 +270,18 @@ def score_vlm(
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError("VLM score must be finite")
             scores[key] = float(value)
+        if asked.error_class is not None:
+            raise RejectionRunStopped(asked.error_class, asked.count, rejection_stop_after, {})
         return Scored(scores, [], ())
     if artifact is None:
         raise ValueError("fitted choice scores are required for a letter mode")
     vectors = ask_vectors(
-        client, images, role=role, prompt=prompt, fallback_prompt=fallback_prompt, letters=letters
+        client,
+        images,
+        role=role,
+        prompt=prompt,
+        fallback_prompt=fallback_prompt,
+        letters=letters,
+        rejection_stop_after=rejection_stop_after,
     )
     return score_vectors(vectors, artifact)

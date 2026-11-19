@@ -443,6 +443,7 @@ _BAD: list[tuple[str, Any]] = [
     ("vlm.smoke_items", 0),
     ("vlm.smoke_items", 141),
     ("vlm.retry_reserve", -1),
+    ("vlm.rejection_stop_after", 0),
     ("vlm.swap_items", -1),
     ("vlm.swap_items", 151),
     ("vlm.time_budget_seconds", 0),

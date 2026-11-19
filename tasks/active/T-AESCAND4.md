@@ -360,24 +360,127 @@ This answers item (1) of "Noticed, not done" of fix round 2 (the `ImageError`/`R
 
 **Noticed, not done.** A role-wide refusal in a one-request dispatch cannot be told from a bad item, and a failed probe whose own request hit a role-wide `ImageError` records that one item per rerun (both in the notes).
 
-## AUTO PROGRESS [cand4] 2026-11-19T11:10:16+07:00 (PreCompact, trigger=auto)
+## Fix round 3 (QA delta review of snapshot 16534e7: P2-B, P3-e, P3-f and the notes; the review is quoted as Appendix 3; the last counted round)
+
+**Research (current bytes, source-verified).** `src/curation/vlm/client.py:1188-1255`: the capability probe is the first request of a role when no probe record is stored; if it fails, its error OBJECT is copied to every pending request of that role with `attempts_sent` 0 (`:1188-1190`, `:1201-1223`, `:1245-1255`), so one object is shared by several outcomes. A per-request refusal (`ImageError`, `RequestTooLarge`) is raised in `_execute` before the ledger loop (`:661-663`, `:685-715`) with an object of its own. All three example backends set `capability_probe: true`. Exercised only by labelled doubles (a double is never live evidence).
+
+**RCA.** P2-B and P3-e: round 2 classified a client refusal by BATCH SHAPE (rule 2: "a dispatch of two or more requests that are all refused is a role-wide fault") instead of by error PROVENANCE (an object that belongs to one item versus one object shared by several outcomes). Shape is the wrong evidence: a tail shard of corrupt images has the same shape as a configuration fault (P3-e), and a probe whose own item is bad has the shape of "every request refused", so it turned the probe's own item into a stop, saved nothing, and the next rerun probed the same item (P2-B; probe 9 showed answered `[0, 0, 0]` per rerun). Required invariant, now a property test: every rerun makes progress. P3-f: a run of identical paid rejections had no stop rule, so a retired model drained the call budget into unscored answers (probe 8).
+
+**Audit 1: every case of `copied_refusals`, `is_request_failure`, `is_item_refusal` and their callers (fit collect, smoke, swap, letter-mode score, generate-mode score; all share `_ask`, `copied_refusals`, `is_request_failure`).** Outcome before -> after:
+
+| Case | Before (16534e7) | After |
+|---|---|---|
+| Single item, its own refusal | unscored | unscored |
+| One item refused, others answered (probe record present or absent) | unscored | unscored |
+| Two or more items, each with its own error object (tail shard of corrupt images; probe record stored) | stop on every rerun (P3-e) | each unscored |
+| One shared probe error, the first item is the probe's own (probe record absent) | stop, nothing saved (P2-B) | first item unscored and saved, the others stop and are asked again; every rerun gains at least one answer |
+| Shared error mixed with answered items | first and answered saved | same |
+| One shared error in a one-request dispatch | unscored | unscored (the owner is its own item) |
+| Refusal with `sent` or `attempts_sent` > 0 (the ledger drew a unit) | stop | stop |
+| A role-wide configuration `ImageError` with a distinct object per request and a stored probe record (`client.py:649`, `images.py:96-98`, `:146`) | stop when two or more | unscored for every item (documented leak: loud in the fit, "no scored train or tune answer", and counted in the score) |
+| A stop or a rejection run inside the first batch | n/a | the rest of the dispatch is not sent |
+
+No in-call re-ask loop was added: re-asking would silently unscore a role-wide fault.
+
+**Audit 2 (P3-f): where else can a repeated identical outcome drain the budget without progress.** Fit collect, smoke and swap (all `collect` -> `ask_resumable` -> `ask_vectors`) and the letter-mode score: now stopped by `rejection_stop_after`. Generate-mode score (`score_vlm`): it recorded `None` for each rejected request with no stop; now stopped by the same `_ask`. Repeated stops (5xx, transport, quota, refused key) end the dispatch at once (a stop outranks everything) and are not committed. Candidate 5 (`qjudger_client.py`): its own client and ledger (`qjudger.call_budget`) bound it; no rejection-run rule there (Noticed). The embed stage has no client outcomes. Not covered, stated: the run is counted per dispatch (no carry across shards), and the client returns only when a batch ends, so a run that starts mid-batch costs at most `runtime.shard_size` requests.
+
+**Changes and tests.**
+- **P2-B and P3-e** `vlm_scorer.py`: `role_wide_refusals` replaced by `copied_refusals` (groups refusals by `id(error)`; the first key of a group of two or more is the probe's own item, the others are copies), rule (2) removed; `vlm_fit.py`: the flag `role_wide` renamed `copied` in `is_request_failure` and `read_vector`. Tests (`test_vlm_scorer.py`): `test_a_client_refusal_is_classified_by_error_provenance_not_by_batch_shape` (single, distinct on all, one shared, mixed, sent refusals, for both error classes), `test_an_undecodable_probe_item_makes_progress_on_every_rerun_probe_9`, `test_a_tail_of_distinct_client_refusals_is_unscored_not_a_stop_probe_6`, and the Hypothesis property `test_every_rerun_makes_progress_whatever_the_mix_of_good_and_refused_items` (a double that follows the client's probe rule; 80 derandomized examples over batches of good and bad images and limits 1-6: each ask answers all or saves at least one, and an item is unscored exactly when its image is refused). The old test that pinned the all-refused stop was rewritten.
+- **P3-f** `vlm.rejection_stop_after` (required positive integer; example 5): `profile.py` (`_VLM_KEYS`, positive-integer validation), `profile.example.json`, `vlm_scorer.py` (`RejectionRunStopped(StageStopped)`, `_run_kind`, `_rejected_runs`, `_ask`, `ask_vectors` and `score_vlm` with a required keyword and no default), `vlm_pipeline.py` (`ask_resumable` keyword, `collect` passes `profile["vlm"]["rejection_stop_after"]`; a `RejectionRunStopped` is caught as a `StageStopped`, so the answers before the run are saved and the rejected run is not), `score_cli.py` (both score paths pass it). Tests: `test_vlm_scorer.py::test_a_backend_that_rejects_every_request_stops_after_the_configured_run_probe_8`, `::test_a_rejection_run_that_starts_later_withholds_only_the_run`, `::test_a_rejection_run_shorter_than_the_limit_or_broken_is_kept_as_unscored_answers`, `::test_a_client_refusal_neither_extends_nor_breaks_a_rejection_run`, `::test_one_rejection_run_limit_of_one_stops_at_the_first_rejection` (limit 1 and the refusal of 0), `::test_generate_mode_stops_on_a_rejection_run_too`; `test_vlm_resume.py::test_a_rejection_run_stops_the_stage_and_the_rejected_items_are_asked_again` (stage level with `rejection_stop_after=3`: 7 answered and 3 rejected requests were sent, nothing rejected is committed, the two answers before the run stay in the partial pair, the rerun asks exactly the 17 items without a saved answer).
+- **Docs** `docs/implementation-notes.md`: the classification table row for copies and the known-leaks paragraph rewritten for the code after the fix, and a fix round 3 entry.
+- Existing call sites updated for the new required keyword: `test_vlm_adapters.py`, `test_vlm_resume.py`, `test_vlm_scorer.py`, `test_vlm_stages.py`, `test_score_cli.py`, `stage_harness.py`.
+
+**Configuration audit (row for the new field; every other row of the earlier rounds is unchanged).**
+
+| Field | Validated config | Example profile | Non-default override test | Refusal test | Hidden default? |
+|---|---|---|---|---|---|
+| `vlm.rejection_stop_after` | `profile.py` `_VLM_KEYS` (required key) and the positive-integer loop | `profile.example.json`: 5 | `test_config_audit.py` override 6 (hash changes); `test_vlm_resume.py` stage test with 3 and `test_vlm_scorer.py` limits 1, 3, 5, 7 change what the stage does | `test_config_stage_effect_io.py` `_BAD` (`0`), the exact-key schema (a missing key), `ask_vectors` and `score_vlm` with 0 | none: no default in `ask_vectors`, `score_vlm`, `ask_resumable` |
+
+Retained literals in the changed path: `_NEUTRAL = ""` (an internal run-kind sentinel, test-visible only through behaviour: `protocol-bound`), `_ANSWERED_REJECTIONS` and `_ITEM_REFUSALS` (`protocol-bound`: the client's error classes), the statuses 401/402/403 (`protocol-bound`: `BACKEND_STOP_STATUSES`). No `defect` found.
+
+**Result (final bytes, one run).** Free memory before: 16.3 GB RAM, 24.8 GB commit. `experiments/aesthetic` through `test_slot.py`, `-n 2`, basetemp under `.tmp/T-AESCAND4/full`: **573 passed, 5 skipped, 1 warning** (exit 0; the same 5 skips and the same overflow warning of `test_embed_dtype` as before; 561 + 12 new test cases). Lint: ruff check: All checks passed!; ruff format --check: 72 files already formatted; mypy: Success: no issues found in 71 source files; eol_check: eol_check: clean (D:\Project_github\image-curation-pipeline\.tmp\worktrees\cand4).
+
+**Mutants (8, scratch copy, `.tmp/T-AESCAND4/mutants.py`, baseline run first: 46 passed): 8 killed.** The probe's own item not kept; the batch-shape rule restored; the run limit made exclusive; a client refusal breaking a run; the rest sent after a head run; the rest sent after a head stop; the rejected run kept in the answers; the stage ignoring the profile limit.
+
+**not_run.** Live GPU and cloud runs (Step 0 items 5-6), the configs sweep, `tests/profile/test_config_key_effect.py` and the digest-pin suites (not needed this round), adapter tests under `tests/` (no `src/` change), the full repository suite. No mutant of `score_cli.py`'s two new keyword arguments was run (no score-stage test pins the limit, see Noticed).
+
+**Noticed, not done.** (1) PM decision pending: the role-wide configuration `ImageError` with distinct objects (a media type the adapter does not take) is now unscored for every item and does not stop the stage; it is loud in the fit but only counted in the score stage. Provenance cannot tell it from a corrupt tail, which is the case the PM asked to keep unscored. (2) No test pins `rejection_stop_after` through the score stage (`score_cli.py`); it is covered through the shared `ask_vectors`, `score_vlm` and `collect`. (3) Candidate 5 (`qjudger_client.py`) has no rejection-run rule, only its own call budget. (4) The run count is per dispatch and the first batch is `rejection_stop_after` requests, so a very small value lowers the first batch's concurrency. (5) Earlier notes unchanged: the embed stage's table-then-state order, and a kill inside one in-flight batch loses at most `runtime.shard_size` requests.
+
+**Current status.** Fix round 3 complete for the findings P2-B, P3-e, P3-f and the notes; nothing committed (PM commits); counted round 3 of 3. **What was already done.** Provenance classification, the rejection-run stop with its required profile key, tests (probes 9, 6, 8, the progress property, a stage-level run), 8 mutants killed, one full aesthetic run on final bytes, lint, mypy, notes. **What the next agent must do.** Re-review the delta only; any remaining P2 goes to the user as one question; then pin `model.revision` and run the live items under the run-approval gate. **What must not be repeated.** Do not classify an outcome by batch shape; do not let a copy of another item's error become that item's answer; do not commit a rejection run; do not add a default for `vlm.rejection_stop_after`; do not treat a double as evidence.
+
+## Appendix 3: delta review of snapshot 16534e7 (quoted from `.tmp/cand4-rv3/review.md`)
+
+# T-AESCAND4 delta re-review (Claude reviewer), fix round 2 + PM addendum: `git diff 98be131 16534e7`
+
+Read-only review; Step 0 not applicable. No model, GPU, network or paid call. Nothing committed. Worktree HEAD `16534e7`, clean.
+
+**Verdict: FAIL**: 1 proven P2 in the addendum's role-wide rule. P2-A, P3-a, P3-b and P3-c are fixed.
+
+## Research evidence (current bytes, source-verified)
+
+| Claim | Evidence |
+|---|---|
+| Lines cited in the notes table match the code (`_draw` 287, `LedgerError` 451, `RequestTooLarge` 606, media-type `ImageError` 649, `_prepare` 661, ledger loop 685, `TransportError` retry 738, stop statuses 754, `ProviderUnavailable` 766, `ProviderRejected` 791, `MalformedResponse` 836/916, quota/5xx split 983, probe copy 1190/1250) | `src/curation/vlm/client.py` printed line by line |
+| The probe is the role's first real request; `_execute(..., probe=True)` prepares the image and checks its size before the send | `client.py:472-493`, `:652-663` |
+| A failed probe's error OBJECT is copied to every request still pending in the dispatch, `attempts_sent` 0; with `run` all requests are pending (buffer = len) and wait for the probe | `client.py:1188-1190`, `:1201-1223`, `:1245-1254`, `:335-339` |
+| A probe is skipped only when the role's plan is known or a probe record is stored for (backend, shape); a record is saved only after a successful probe | `client.py:416-431`, `:489-492` |
+| All three example backends set `capability_probe: true` | `configs/curation.example.yaml:476`, `:499`, `:521` |
+
+## Earlier findings: status
+
+| Finding | Status | Evidence |
+|---|---|---|
+| P2-A down backend commits unsent items | fixed | My probe 5 re-run: `committed after outage: [] \| rerun asked 24`; classification now uses whether the item was served (`vlm_fit.py:57-67`); builder's 6+2 regression cases |
+| P3-a flag not persisted | fixed | My probe 3 re-run passes (flag False and no feature row after the round trip); old layouts refused (`vlm_pipeline.py:265-268`) |
+| P3-b partial pair write order | fixed | Digest-named data, state written last as the commit point, orphans ignored and removed (`vlm_pipeline.py:319-403`); builder's kill-window test |
+| P3-c message | fixed | `vlm_fit.py:268-272`; seen in probe 8 output |
+
+## Goal 2: outcome classification
+- Paid answer lost: none found. Every answered vector (including a sent 4xx or malformed answer) is in `StageStopped.answered` and saved. A fully answered shard is now kept as a partial until the commit (`vlm_pipeline.py:445-447`).
+- Unsent item never asked again: fixed for every unsent class except the addendum's item refusals, which are intended to be unscored.
+- Stop turned into a score: none. Budget, quota, 401/402/403, 5xx, transport, unexpected, ledger and config errors all raise.
+- 500-attempt cap: no `src/` change; the ledger is untouched; a rerun asks only unanswered items. The cap is intact.
+
+## New findings
+
+### P2-B An item-bound refusal on the probe request blocks the shard for good, against the addendum's own rule
+- Where: `experiments/aesthetic/vlm_scorer.py:64-83` (`role_wide_refusals`). Rule (2) `len(keys) >= 2 and len(refused) == len(keys)` marks every key wide, including the probe's own item that rule (1) meant to keep as an answer.
+- Mechanism: no probe record is stored yet. That is the first live run for a backend and shape: exactly the planned `fit-vlm`/`vlm-smoke` runs. If the first item of the dispatch has an image the client refuses (undecodable or no pixels: `images.py:105`, `:107`; decompression bomb over `max_image_pixels`; resize failure `:138`; or over `max_request_image_bytes`: `client.py:606`), the probe raises before the send. The client then copies that same error object to every other request (`client.py:1245-1254`). All outcomes are item refusals, so rule (2) makes them all wide: `StageStopped` with nothing answered, so no partial is saved. No probe ever succeeds, so no record is stored, and the next run probes the same first item again. The shard can never finish (R-031), at no cost, until the image is removed from the dataset. That changes the fitted sample.
+- Repro: `.tmp/cand4-rv3/test_rv3_probes.py::test_probe9_an_undecodable_first_image_under_a_probe_blocks_the_shard_forever` (labelled double mirroring the client lines above; a fresh client per rerun, because no record is stored). Observed: `per rerun (answered on stop, or finished): [0, 0, 0]`.
+- Expected: per the addendum and the notes table row (`docs/implementation-notes.md:800`: "only the first, the probe's own request, is that item's"), the probe's item is unscored and the rerun probes the next item. The builder's own test pins the opposite (`test_vlm_scorer.py:270-275`: `assert not copied.value.answered`). The "known leaks" text (`docs/implementation-notes.md:804`, "records that one item as unscored per rerun") does not describe the code either. The real-client adapter test takes no probe, so no test covers this path with the client's real copy behaviour (builder's own `not_run` note).
+- Minimal fix (checked on a scratch copy): count distinct error objects in rule (2): `len({id(e) for _, e in refused}) >= 2 and len(refused) == len(keys)`. With it, probe 9 finishes. Only the builder's `not copied.value.answered` assertion fails, and it should then assert the probe item is unscored. The trade-off: a truly role-wide refusal on the probe (media type, `client.py:649`) loses one item per rerun, each with a loud stop. That is the leak the notes already describe.
+
+### P3 (non-blocking)
+- P3-e `vlm_scorer.py:80-81`: a dispatch made only of 2 or more item-refused images is a stop forever. Examples: a tail shard of corrupt images, or the unanswered rest of a shard after a budget stop when only bad items remain. Probe 6: `stops over 3 reruns: 3`, `answered: 0` each time. Rare with `shard_size` 128, but the same "block nothing" rule is broken. A fix needs a second signal; for example, when the dispatch's errors are distinct objects with different messages, treat them as item-bound.
+- P3-f `vlm_fit.py:65-66` (round-1 rule, builder's Noticed (2), not new): once a probe record exists, a backend that rejects every request with the same 4xx is recorded as answers for every item. Examples: a retired model, a renamed served model, or a parameter that is now refused. Each of those items is paid, and the stage is then stuck. Probe 8: fit fails "no scored train or tune answer", and the rerun with a working backend asks 0. Rule (2) could be applied to sent `ProviderRejected` with one status across a dispatch of 2 or more. PM decision.
+- Doc: `docs/implementation-notes.md:800` and `:804` contradict the code (see P2-B); fix them with the code.
+
+## Goal 3: other delta checks
+- Partial data named by digest: a 16-hex prefix (collision risk negligible). The glob `{stem}.partial.*.parquet` also matches the staging file `.partial.new.parquet`, which is removed as an orphan. `write_atomic`'s `.tmp` does not match and is cleared on the next write. Correct.
+- Write order: staging, then digest name, then state temp, then `os.replace` (commit), then orphan removal. `drop_partial` removes the state first, then the data. A kill at any point leaves the old pair or the new pair. Correct.
+- `collect` state is now atomic (temp, `os.replace`). A kill after the commit and before `drop_partial` leaves an orphan pair that is never read. Harmless clutter.
+- Role-wide detection: see P2-B and P3-e. Rule (1) uses object identity; the breaker's shared stop errors are never item refusals, so they cannot hit it.
+
+## Commands and results
+- Free memory before tests: 16.1 GB RAM, 25.8 GB commit.
+- Delta tests (12 files: test_vlm_fit, test_vlm_scorer, test_vlm_resume, test_vlm_score_stage, test_vlm_stages, test_vlm_adapters, test_pipeline_examples, test_config_audit, test_config_stage_effect, test_config_stage_effect_io, test_profile, test_score_cli) via `test_slot.py`, `-n 2`: **421 passed in 55.70s**.
+- Probes (serial): probe 3 and probe 5 pass (fixes hold). Probe 7 passes: a shared role-wide refusal in a dispatch of 6 is a stop. Probe 6 fails (P3-e), probe 8 fails (P3-f), probe 9 fails (P2-B).
+- Fix candidate (1 scratch "mutant", `.tmp/cand4-rv3/m1`, rule (2) on distinct objects), run on test_vlm_scorer, test_vlm_resume, test_vlm_score_stage and the probes: probe 9 passes. Builder test `test_a_client_refusal_of_one_item_is_unscored_but_a_role_wide_one_is_a_stop` fails on its `not copied.value.answered` line. Probe 7 now fails, as expected from the trade-off. 37 passed, 4 failed.
+- not_run: further reviewer mutants (the builder reports 15 killed on the new branches; my step budget went to the probes); the configs sweep, key-effect and digest-pin suites (not needed per brief); live and GPU runs.
+
+## Noticed, not done
+- None beyond the builder's list.
+
+## AUTO PROGRESS [cand4] 2026-11-19T11:52:41+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (.):
   - `## cand4`
   - `M experiments/aesthetic/profile.example.json`
   - `M experiments/aesthetic/profile.py`
-  - `M experiments/aesthetic/score_cli.py`
+  - `M experiments/aesthetic/stage_harness.py`
   - `M experiments/aesthetic/test_config_audit.py`
-  - `M experiments/aesthetic/test_config_stage_effect.py`
   - `M experiments/aesthetic/test_config_stage_effect_io.py`
-  - `M experiments/aesthetic/test_pipeline_examples.py`
   - `M experiments/aesthetic/test_score_cli.py`
-  - `M experiments/aesthetic/test_vlm_fit.py`
-  - `M experiments/aesthetic/test_vlm_scorer.py`
   - `M experiments/aesthetic/test_vlm_stages.py`
-  - `M experiments/aesthetic/vlm_fit.py`
-  - `M experiments/aesthetic/vlm_pipeline.py`
-  - `M experiments/aesthetic/vlm_scorer.py`
-  - `... 3 more lines`
-- last changed files: `.tmp/T-AESCAND4/mutate3.py`; `.tmp/T-AESCAND4/mutate2.py`; `experiments/aesthetic/test_vlm_score_stage.py`; `experiments/aesthetic/test_pipeline_examples.py`; `experiments/aesthetic/test_config_stage_effect.py`; `experiments/aesthetic/test_vlm_fit.py`; `experiments/aesthetic/test_vlm_resume.py`; `experiments/aesthetic/test_vlm_scorer.py`; `experiments/aesthetic/vlm_pipeline.py`; `.tmp/T-AESCAND4/patch_keys.py`
-- last assistant text: Status: 9 of 10 mutants killed; one pattern was reformatted away, so I'm re-running that one alone.
+- last changed files: `experiments/aesthetic/test_config_stage_effect_io.py`; `experiments/aesthetic/test_config_audit.py`; `experiments/aesthetic/test_vlm_stages.py`; `experiments/aesthetic/test_score_cli.py`; `experiments/aesthetic/stage_harness.py`; `experiments/aesthetic/profile.example.json`; `experiments/aesthetic/profile.py`; `tasks/active/T-AESCAND4.md`; `docs/implementation-notes.md`; `.tmp/T-AESCAND4/mutate5.py`
+- last assistant text: Now the core code. First 'vlm_fit.py': rename the flag to 'copied' and add the rejection-class helper.

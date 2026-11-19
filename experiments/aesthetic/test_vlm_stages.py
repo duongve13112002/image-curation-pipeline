@@ -85,6 +85,7 @@ def make_profile(tmp_path: Path, **vlm_changes: Any) -> dict[str, Any]:
         "swap_fallback_prompt": "answer in json, reversed",
         "choice_scores_artifact": state / "scores.parquet",
         "work_dir": state / "work",
+        "rejection_stop_after": 5,
         "time_budget_seconds": 3600.0,
         "fit": {"lambda_grid": [0.1, 1.0], "min_items": 5},
         "sample": {"fit_items": 12, "tune_items": 12, "test_items": 6, "seed": 3, "strata": 4},

@@ -413,6 +413,7 @@ def ask_resumable(
     chunk: int,
     prompt: str,
     fallback_prompt: str,
+    rejection_stop_after: int,
 ) -> dict[str, LetterVector]:
     """Vectors of one shard with no answered request paid twice (R-031). The answers kept by an earlier run of the same
     shard are read back and only the unanswered items are asked. A stop of the backend (budget, quota, refused key)
@@ -435,9 +436,12 @@ def ask_resumable(
                     prompt=prompt,
                     fallback_prompt=fallback_prompt,
                     letters=list(vlm.key.letters),
+                    rejection_stop_after=rejection_stop_after,
                 )
             )
-        except StageStopped as stop:
+        except (
+            StageStopped
+        ) as stop:  # a rejection run too: its answers are kept, the rejected run is asked again
             done.update(stop.answered)
             if done:
                 _save_partial(table_path, identity, group, done, chunk)
@@ -499,6 +503,7 @@ def collect(
                 chunk=profile["download"]["chunk_bytes"],
                 prompt=prompt,
                 fallback_prompt=fallback_prompt,
+                rejection_stop_after=profile["vlm"]["rejection_stop_after"],
             )
             write_atomic(
                 table_path,

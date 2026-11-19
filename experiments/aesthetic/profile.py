@@ -83,6 +83,7 @@ _VLM_KEYS = {
     "sample",
     "smoke_items",
     "retry_reserve",
+    "rejection_stop_after",
     "time_budget_seconds",
     "swap_items",
     "swap_prompt",
@@ -123,7 +124,7 @@ def _vlm_section(raw: Any, root: Path, paths: dict[str, Path]) -> None:
     for key in ("model", "prompt_id", "prompt", "fallback_prompt", "score_key", "swap_prompt"):
         _text(section[key], f"vlm.{key}")
     _text(section["swap_fallback_prompt"], "vlm.swap_fallback_prompt")
-    for key in ("concurrency", "call_budget", "max_tokens", "structured_max_tokens"):
+    for key in ("concurrency", "call_budget", "max_tokens", "structured_max_tokens", "rejection_stop_after"):
         _int(section[key], f"vlm.{key}", minimum=1)
     _int(section["retries"], "vlm.retries", minimum=0)
     _number(section["timeout_seconds"], "vlm.timeout_seconds", positive=True)

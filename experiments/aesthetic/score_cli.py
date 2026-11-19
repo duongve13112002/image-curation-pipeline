@@ -284,6 +284,7 @@ def _score_profile(
                             letters=list(vlm.key.letters),
                             score_key=section["score_key"],
                             artifact=fitted,
+                            rejection_stop_after=section["rejection_stop_after"],
                         )
                     else:
                         assert fitted is not None
@@ -297,6 +298,7 @@ def _score_profile(
                             chunk=chunk,
                             prompt=section["prompt"],
                             fallback_prompt=section["fallback_prompt"],
+                            rejection_stop_after=section["rejection_stop_after"],
                         )
                         answered = score_vectors(vectors, fitted)
                     predicted = [answered.scores[row["identity"]] for row in group]

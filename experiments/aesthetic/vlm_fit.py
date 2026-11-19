@@ -33,7 +33,7 @@ _ANSWERED_REJECTIONS = (
     MalformedResponse,
 )  # protocol-bound: the pipeline client's error classes
 # PM decision (fix round 2 addendum): the client's own refusal of one item before the ledger draws a unit is also an
-# answer about that item (unscored, with its reason code), unless it is not tied to one item (`role_wide`).
+# answer about that item (unscored, with its reason code), unless the error object is a COPY of another item's (`copied`).
 _ITEM_REFUSALS = (ImageError, RequestTooLarge)  # protocol-bound: the pipeline client's error classes
 
 
@@ -54,14 +54,15 @@ def is_item_refusal(error: object, sent: bool) -> bool:
     return not sent and isinstance(error, _ITEM_REFUSALS)
 
 
-def is_request_failure(error: object, sent: bool, role_wide: bool = False) -> bool:
+def is_request_failure(error: object, sent: bool, copied: bool = False) -> bool:
     """True when `error` is an answer about THIS request (the provider's rejection, or the client's own refusal of
     this item; recorded as an unscored item, never asked again); False for everything that says nothing about the item
-    (a stop). `role_wide`: the refusal is not tied to this item (see `vlm_scorer.role_wide_refusals`)."""
+    (a stop). `copied`: the error object is a copy of another item's, the failed role probe the client copied onto
+    requests it never took (see `vlm_scorer.copied_refusals`), so it says nothing about this item."""
     if (
         not sent
     ):  # never reached the transport: a down backend, a failed role probe, or a refusal before the send
-        return is_item_refusal(error, sent) and not role_wide
+        return is_item_refusal(error, sent) and not copied
     if isinstance(error, ProviderRejected):
         return error.status not in BACKEND_STOP_STATUSES
     return isinstance(error, MalformedResponse)
@@ -102,14 +103,14 @@ class LetterVector:
     confidence_complete: bool = True
 
 
-def read_vector(identity: str, outcome: Any, letters: Sequence[str], role_wide: bool = False) -> LetterVector:
+def read_vector(identity: str, outcome: Any, letters: Sequence[str], copied: bool = False) -> LetterVector:
     """Turn one client outcome into a letter vector. A failure of that one request is an unscored vector whose status
     names the error class (`request_failed:<class>`) and whose `attempts` is what reached the transport (0 for a
     refusal before the send); a stop of the backend (budget, quota, refused key) raises `VlmStop`."""
     result = outcome.result
     if outcome.error is not None or result is None:
         sent = bool(getattr(outcome, "sent", False))
-        if outcome.error is not None and is_request_failure(outcome.error, sent, role_wide):
+        if outcome.error is not None and is_request_failure(outcome.error, sent, copied):
             return LetterVector(
                 identity, "", f"request_failed:{type(outcome.error).__name__}", None, None, None, 0.0,
                 int(getattr(outcome, "attempts_sent", 1 if sent else 0)), None, None, (),

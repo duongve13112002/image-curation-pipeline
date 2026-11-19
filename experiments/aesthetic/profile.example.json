@@ -27,7 +27,7 @@
     "top_k": 1, "seed": 42, "thinking": false, "image_max_side": 1024,
     "fit": {"lambda_grid": [0.01, 0.1, 1.0, 10.0], "min_items": 30},
     "sample": {"fit_items": 140, "tune_items": 60, "test_items": 150, "seed": 42, "strata": 10},
-    "smoke_items": 5, "retry_reserve": 20, "time_budget_seconds": 1200,
+    "smoke_items": 5, "retry_reserve": 20, "rejection_stop_after": 5,"time_budget_seconds": 1200,
     "swap_items": 50, "swap_prompt": "deploy_required", "swap_fallback_prompt": "deploy_required"
   },
   "qjudger": {

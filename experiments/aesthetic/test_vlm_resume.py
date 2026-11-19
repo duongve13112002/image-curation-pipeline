@@ -52,7 +52,7 @@ from experiments.aesthetic.vlm_pipeline import (
     vectors_table,
     write_atomic,
 )
-from experiments.aesthetic.vlm_scorer import StageStopped
+from experiments.aesthetic.vlm_scorer import RejectionRunStopped, StageStopped
 
 
 class FlakyClient(ImageClient):
@@ -151,7 +151,12 @@ def test_a_partial_shard_is_bound_to_its_identity_and_its_bytes(tmp_path: Path) 
     images = [(tmp_path / "images" / row["relative_path"]).read_bytes() for row in group]
     table = tmp_path / "shard-00000001.parquet"
     identity = {"shard": 1, "prompt": "p"}
-    kwargs: dict[str, Any] = {"chunk": 1 << 16, "prompt": "p", "fallback_prompt": "f"}
+    kwargs: dict[str, Any] = {
+        "chunk": 1 << 16,
+        "prompt": "p",
+        "fallback_prompt": "f",
+        "rejection_stop_after": 5,
+    }
     first = FlakyClient(stop_after=3)
     with pytest.raises(StageStopped, match="BudgetExhausted"):
         ask_resumable(
@@ -293,6 +298,49 @@ def test_a_down_backend_is_a_stop_and_the_rerun_asks_every_unanswered_item(
     assert load_artifact(artifact, KEY)["unscored_train"] == 0
 
 
+class RejectingClient(ImageClient):
+    """Labelled double of a retired model: answers `ok_for` requests, then rejects every one with the same 4xx."""
+
+    def __init__(self, ok_for: int) -> None:
+        super().__init__()
+        self.ok_for, self.rejected = ok_for, 0
+
+    def run(self, requests: Any) -> list[Any]:
+        out: list[Any] = []
+        for request in requests:
+            if len(self.asked) < self.ok_for:
+                out.extend(super().run([request]))
+                continue
+            self.rejected += 1
+            error = ProviderRejected("model retired", status=404)
+            out.append(SimpleNamespace(request_id=request.request_id, error=error, result=None, sent=True))
+        return out
+
+
+def test_a_rejection_run_stops_the_stage_and_the_rejected_items_are_asked_again(tmp_path: Path) -> None:
+    """P3-f (probe 8) through the stage: earlier answers stay saved, the rejected run is not committed, and a rerun
+    after the cause is fixed asks only the items that have no saved answer."""
+    profile = make_profile(tmp_path, rejection_stop_after=3)
+    first = RejectingClient(ok_for=7)
+    with pytest.raises(RejectionRunStopped, match=r"3 consecutive.*ProviderRejected.*rejection_stop_after=3"):
+        fit_vlm_profile(profile, PipelineVlm(first, "scorer", KEY))
+    work = profile["vlm"]["work_dir"]
+    assert len(first.asked) == 7 and first.rejected == 3  # the run was cut at its limit, not the whole sample
+    assert not profile["vlm"]["choice_scores_artifact"].exists()
+    committed = {
+        row["status"]
+        for path in work.glob("fit-*-0*.parquet")
+        if ".partial" not in path.name
+        for row in pq.read_table(path).to_pylist()
+    }
+    assert committed == {"ok"}  # no rejected answer was committed
+    assert list(work.glob("*.partial.json"))  # the two answers before the run are kept
+    second = ImageClient()
+    artifact = fit_vlm_profile(profile, PipelineVlm(second, "scorer", KEY))
+    assert len(second.asked) == 24 - 7 and not set(first.asked) & set(second.asked)
+    assert load_artifact(artifact, KEY)["unscored_train"] == 0
+
+
 def test_an_undecodable_image_and_an_oversized_request_are_unscored_items_that_block_nothing(
     tmp_path: Path,
 ) -> None:
@@ -394,7 +442,12 @@ def test_a_kill_between_the_two_partial_writes_leaves_a_recoverable_pair(
     images = [(tmp_path / "images" / row["relative_path"]).read_bytes() for row in group]
     table = tmp_path / "shard-00000002.parquet"
     identity = {"shard": 2}
-    kwargs: dict[str, Any] = {"chunk": 1 << 16, "prompt": "p", "fallback_prompt": "f"}
+    kwargs: dict[str, Any] = {
+        "chunk": 1 << 16,
+        "prompt": "p",
+        "fallback_prompt": "f",
+        "rejection_stop_after": 5,
+    }
 
     def ask(client: ImageClient) -> dict[str, LetterVector]:
         return ask_resumable(

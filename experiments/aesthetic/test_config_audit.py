@@ -112,6 +112,7 @@ OVERRIDES: dict[str, dict[str, Any]] = {
         "sample": {"fit_items": 141, "tune_items": 61, "test_items": 151, "seed": 43, "strata": 5},
         "smoke_items": 6,
         "retry_reserve": 21,
+        "rejection_stop_after": 6,
         "time_budget_seconds": 99.0,
         "swap_items": 51,
         "swap_prompt": "alternate",

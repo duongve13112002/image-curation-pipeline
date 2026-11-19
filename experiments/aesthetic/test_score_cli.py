@@ -112,6 +112,7 @@ def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
             "choice_letters": ["A"],
             "choice_scores_artifact": state / "vlm.parquet",
             "work_dir": state / "vlm-work",
+            "rejection_stop_after": 5,
             "time_budget_seconds": 3600.0,
             "sample": {"fit_items": 1, "tune_items": 1, "test_items": 2, "seed": 0, "strata": 1},
         },

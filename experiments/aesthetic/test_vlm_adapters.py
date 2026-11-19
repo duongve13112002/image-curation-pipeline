@@ -39,6 +39,7 @@ CALL: dict[str, Any] = {
     "prompt": "Pick a letter.",
     "fallback_prompt": "Answer in JSON.",
     "letters": LETTERS,
+    "rejection_stop_after": 5,
 }
 EXPECTED: dict[str, Any] = {
     "mode": MODE_FIRST_TOKEN,
@@ -208,7 +209,7 @@ def test_a_letter_missing_from_the_returned_logprobs_is_unscored_never_zero(
     short = {"C": 0.7, "A": 0.05, "B": 0.1}  # no D: the normaliser over the four letters is unknown
     double = made(lambda r: Reply(200, openai_reply(short)))
     client = client_for("main", double.url)
-    vectors = ask_vectors(client, IMAGES, role="scorer", prompt="p", fallback_prompt="f", letters=LETTERS)
+    vectors = ask_vectors(client, IMAGES, **{**CALL, "prompt": "p", "fallback_prompt": "f"})
     assert all(v.vector is None for v in vectors.values())
     scored = score_vlm(client, IMAGES, mode=MODE_FIRST_TOKEN, artifact=EXPECTED, score_key="x", **CALL)
     assert set(scored.scores.values()) == {None}
