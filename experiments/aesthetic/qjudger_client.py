@@ -36,6 +36,11 @@ class JudgeResult:
     parse_failed: bool
     warnings: tuple[str, ...]
     attempts: int
+    # Evidence of the call (decision 345): the assistant message content as returned (None when the body had no
+    # string content), the parsed checklist as JSON text, and the size of the image actually sent.
+    raw_text: str | None = None
+    checklist_json: str | None = None
+    image_size: tuple[int, int] | None = None
 
 
 def count_results(results: Mapping[str, JudgeResult]) -> dict[str, int]:
@@ -211,10 +216,12 @@ class QJudgerClient:
                     continue
             if response.status != 200:
                 raise ValueError(f"Q-Judger backend returned HTTP {response.status}")
+            text: str | None = None
             try:
                 document = json.loads(response.body)
-                text = document["choices"][0]["message"]["content"]
-                parsed = parse_checklist(text) if isinstance(text, str) else None
+                content = document["choices"][0]["message"]["content"]
+                text = content if isinstance(content, str) else None
+                parsed = parse_checklist(text) if text is not None else None
             except (ValueError, KeyError, IndexError, TypeError):
                 parsed = None
             return JudgeResult(
@@ -222,4 +229,7 @@ class QJudgerClient:
                 parsed is None,
                 tuple(warnings),
                 attempts,
+                text,
+                None if parsed is None else json.dumps(parsed, ensure_ascii=False, sort_keys=True),
+                (prepared.width, prepared.height),
             )

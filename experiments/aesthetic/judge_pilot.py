@@ -28,6 +28,8 @@ from .qjudger_client import JudgeResult, QJudgerClient, read_ledger_calls
 
 _UNIT = re.compile(r"u(\d{8})-(\d{4})\.json")
 _UNIT_KEYS = {"identity_sha256", "item", "repeat", "score", "parse_failed", "warnings", "attempts"}
+# Decision 345: per-call evidence, stored in the same file as the score.
+_EVIDENCE_KEYS = {"raw_text", "checklist_json", "image_size"}
 
 
 def _unit_name(item: int, repeat: int) -> str:
@@ -72,6 +74,12 @@ def _image_path(image_root: Path, relative: str) -> Path:
     return path
 
 
+def _valid_size(size: Any) -> bool:
+    return size is None or (
+        isinstance(size, list) and len(size) == 2 and all(type(v) is int and v > 0 for v in size)
+    )
+
+
 def _load_units(
     journal: Path, identity_sha256: str, items: int, repeats: int
 ) -> dict[tuple[int, int], JudgeResult]:
@@ -96,7 +104,7 @@ def _load_units(
         score = data.get("score") if isinstance(data, dict) else None
         if (
             not isinstance(data, dict)
-            or set(data) != _UNIT_KEYS
+            or set(data) != _UNIT_KEYS | _EVIDENCE_KEYS
             or data["identity_sha256"] != identity_sha256
             or (data["item"], data["repeat"]) != (item, repeat)
             or not (item < items and repeat < repeats)
@@ -107,6 +115,8 @@ def _load_units(
             or not all(isinstance(w, str) for w in data["warnings"])
             or type(data["attempts"]) is not int
             or data["attempts"] < 1
+            or not all(data[k] is None or isinstance(data[k], str) for k in ("raw_text", "checklist_json"))
+            or not _valid_size(data["image_size"])
         ):
             raise ValueError(f"pilot journal entry does not match this run: {entry.name}")
         done[(item, repeat)] = JudgeResult(
@@ -114,6 +124,9 @@ def _load_units(
             data["parse_failed"],
             tuple(data["warnings"]),
             data["attempts"],
+            data["raw_text"],
+            data["checklist_json"],
+            None if data["image_size"] is None else (data["image_size"][0], data["image_size"][1]),
         )
     return done
 
@@ -228,6 +241,9 @@ def _judge_pilot(
             "parse_failed": result.parse_failed,
             "warnings": list(result.warnings),
             "attempts": result.attempts,
+            "raw_text": result.raw_text,
+            "checklist_json": result.checklist_json,
+            "image_size": None if result.image_size is None else list(result.image_size),
         }
         _atomic_write(
             journal / _unit_name(item, repeat), lambda stream: json.dump(record, stream, allow_nan=False)
@@ -272,10 +288,15 @@ def _judge_pilot(
             records.append(
                 {
                     "identity": row["identity"],
+                    "image_key": row["relative_path"],
                     "repeat": repeat,
                     "human": row["score"],
                     "score": result.score,
                     "parse_failed": result.parse_failed,
+                    "prepared_width": None if result.image_size is None else result.image_size[0],
+                    "prepared_height": None if result.image_size is None else result.image_size[1],
+                    "raw_text": result.raw_text,
+                    "checklist_json": result.checklist_json,
                 }
             )
             if result.score is not None:
@@ -296,6 +317,18 @@ def _judge_pilot(
         "dataset_sha256": dataset_hash,
         "journal_identity_sha256": identity_sha256,
         "table_sha256": file_digest(table_path, chunk),
+        # One row per (item, repeat): image key, prepared size, raw judge text, parsed checklist and score.
+        "per_item_table": table_path.name,
+        "per_item_columns": [
+            "identity",
+            "image_key",
+            "repeat",
+            "prepared_width",
+            "prepared_height",
+            "raw_text",
+            "checklist_json",
+            "score",
+        ],
         "provider": cfg["provider"],
         "model": cfg["model"],
         "items": len(rows),

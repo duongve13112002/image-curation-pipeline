@@ -76,7 +76,15 @@ class Double:
                 raise self.error
             self.keys.append(key)
             failed = key in self.parse_fail
-            results[key] = JudgeResult(None if failed else float(key.split(":")[0]), failed, (), 1)
+            results[key] = JudgeResult(
+                None if failed else float(key.split(":")[0]),
+                failed,
+                (),
+                1,
+                f"raw<{key}>é",  # unique per call so a lost or duplicated text is visible
+                None if failed else '{"k": 1}',
+                (4 + int(key.split(":")[0]), 3),
+            )
             on_result(key, results[key])
         return results
 
@@ -146,6 +154,57 @@ def test_malformed_answer_is_a_finished_unit_and_is_not_retried_on_resume(tmp_pa
     assert [row["score"] for row in rows] == [0.0, None, 1.0, 1.0]
     # The unscored repeat keeps item 0 out of the consistency count; item 1 is consistent.
     assert report["repeat_consistency"] == pytest.approx(0.5)
+
+
+def test_report_links_every_item_and_repeat_to_its_raw_text_and_sent_size(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    table, journal, _ = _paths(tmp_path, data)
+    report = _run(tmp_path, profile, Double(parse_fail={"1:0"}))
+    assert report["per_item_table"] == table.name
+    rows = pq.read_table(table).to_pylist()
+    assert set(report["per_item_columns"]) <= set(rows[0])
+    assert [(r["image_key"], r["repeat"], r["raw_text"]) for r in rows] == [
+        ("0.png", 0, "raw<0:0>é"),
+        ("0.png", 1, "raw<0:1>é"),
+        ("1.png", 0, "raw<1:0>é"),
+        ("1.png", 1, "raw<1:1>é"),
+    ]
+    assert [(r["prepared_width"], r["prepared_height"]) for r in rows] == [(4, 3), (4, 3), (5, 3), (5, 3)]
+    assert [r["checklist_json"] for r in rows] == ['{"k": 1}', '{"k": 1}', None, '{"k": 1}']
+    # The same text sits in the journal file of its unit (the resume source).
+    unit = json.loads((journal / "u00000001-0000.json").read_text(encoding="utf-8"))
+    assert (unit["raw_text"], unit["image_size"]) == ("raw<1:0>é", [5, 3])
+
+
+def test_resume_after_interruption_keeps_each_raw_text_exactly_once(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    table, journal, _ = _paths(tmp_path, data)
+    with pytest.raises(TimeoutError):
+        _run(tmp_path, profile, Double(fail_after=3))
+    before = {p.name: p.read_text(encoding="utf-8") for p in journal.glob("u*.json")}
+    second = Double()
+    _run(tmp_path, profile, second)
+    assert second.keys == ["1:1"]  # finished units are not called again
+    assert all((journal / name).read_text(encoding="utf-8") == text for name, text in before.items())
+    texts = [r["raw_text"] for r in pq.read_table(table).to_pylist()]
+    assert sorted(texts) == sorted(f"raw<{i}:{r}>é" for i in range(2) for r in range(2))
+
+
+def test_journal_entry_without_evidence_fields_or_with_bad_size_is_refused(tmp_path: Path) -> None:
+    profile, data = _setup(tmp_path, items=2, repeats=2)
+    _, journal, _ = _paths(tmp_path, data)
+    with pytest.raises(TimeoutError):
+        _run(tmp_path, profile, Double(fail_after=1))
+    unit = journal / "u00000000-0000.json"
+    record = json.loads(unit.read_text(encoding="utf-8"))
+    for bad in ({"image_size": [0, 3]}, {"raw_text": 5}):
+        unit.write_text(json.dumps({**record, **bad}), encoding="utf-8")
+        with pytest.raises(ValueError, match="does not match"):
+            _run(tmp_path, profile, Double())
+    del record["raw_text"]
+    unit.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match"):
+        _run(tmp_path, profile, Double())
 
 
 def test_resumed_result_equals_uninterrupted_result(tmp_path: Path) -> None:
