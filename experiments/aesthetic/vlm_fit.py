@@ -17,7 +17,51 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.vlm.client import BACKEND_STOP_STATUSES
+from curation.vlm.errors import (
+    ImageError,
+    MalformedResponse,
+    ProviderRejected,
+    ProviderUnavailable,
+    QuotaExhausted,
+    RequestTooLarge,
+    TransportError,
+    UnexpectedFailure,
+)
+
 from .metrics import _correlation, _ranks
+
+# Errors that end ONE request only (client.py `run` docstring, `_maybe_stop`): the answer is recorded as an unscored
+# item with its reason and never asked again. Everything else (a spent budget, a final 429, a refused key, a ledger,
+# credential, capability or configuration error, or a result that is not a VlmError) stops the stage.
+_PER_REQUEST_ERRORS = (
+    ProviderRejected,
+    ProviderUnavailable,
+    MalformedResponse,
+    UnexpectedFailure,
+    ImageError,
+    RequestTooLarge,
+    TransportError,
+)  # protocol-bound: the pipeline client's error classes
+
+
+class VlmStop(ValueError):
+    """A stop of the whole backend (budget, quota, refused key, configuration): the stage saves what was answered and
+    raises. `cause` is the client's error."""
+
+    def __init__(self, cause: object) -> None:
+        super().__init__(f"VLM request failed: {type(cause).__name__}")
+        self.cause = cause
+
+
+def is_request_failure(error: object) -> bool:
+    """True when `error` ended one request only (recorded as unscored); False for a stop of the backend."""
+    if isinstance(error, QuotaExhausted):
+        return False
+    if isinstance(error, ProviderRejected) and error.status in BACKEND_STOP_STATUSES:
+        return False
+    return isinstance(error, _PER_REQUEST_ERRORS)
+
 
 # Answer modes of a result (curation.vlm.types.MODE_*); the strings are the pipeline's wire constants.
 MODE_FIRST_TOKEN = "score_first_token"
@@ -48,13 +92,23 @@ class LetterVector:
     input_tokens: int | None
     output_tokens: int | None
     warnings: tuple[str, ...]
+    # False when a structured answer named a valid choice but not every letter's confidence: the choice form can use
+    # it, the confidence form cannot (the vector then holds 0.0 for a missing letter and is not a feature row).
+    confidence_complete: bool = True
 
 
 def read_vector(identity: str, outcome: Any, letters: Sequence[str]) -> LetterVector:
-    """Turn one client outcome into a letter vector; a failed request (budget, quota, refused key) raises."""
+    """Turn one client outcome into a letter vector. A failure of that one request is an unscored vector whose status
+    names the error class (`request_failed:<class>`); a stop of the backend (budget, quota, refused key) raises
+    `VlmStop`."""
     result = outcome.result
     if outcome.error is not None or result is None:
-        raise ValueError("VLM request failed")
+        if outcome.error is not None and is_request_failure(outcome.error):
+            return LetterVector(
+                identity, "", f"request_failed:{type(outcome.error).__name__}", None, None, None, 0.0,
+                1 if getattr(outcome, "sent", False) else 0, None, None, (),
+            )  # fmt: skip
+        raise VlmStop(outcome.error)
     base: dict[str, Any] = {
         "identity": identity,
         "mode": result.scoring_mode,
@@ -83,11 +137,13 @@ def read_vector(identity: str, outcome: Any, letters: Sequence[str]) -> LetterVe
         answer = result.structured
         if answer is None:
             return LetterVector(status="no_structured_answer", **unscored)
+        if answer.choice not in letters:
+            return LetterVector(status="invalid_choice", **unscored)
         confidence = answer.verbal_confidence
-        if answer.choice not in letters or set(confidence) != set(letters):
-            return LetterVector(status="incomplete_confidence", **unscored)
+        complete = set(confidence) == set(letters)
         base["choice"] = answer.choice
-        return LetterVector(status="ok", vector=tuple(float(confidence[x]) for x in letters), **base)
+        values = tuple(float(confidence[x]) if complete else 0.0 for x in letters)
+        return LetterVector(status="ok", vector=values, confidence_complete=complete, **base)
     raise ValueError(f"unsupported answer mode {result.scoring_mode!r}")
 
 
@@ -102,6 +158,8 @@ def features(item: LetterVector, form: str, letters: Sequence[str]) -> np.ndarra
         row[list(letters).index(str(item.choice))] = 1.0
         return row
     if form == FORM_CONFIDENCE:
+        if not item.confidence_complete:
+            return None
         values = np.asarray(item.vector, dtype=np.float64)
         total = float(values.sum())
         return values / total if total > 0 and np.all(values >= 0) else None
@@ -194,17 +252,33 @@ def fit_choice_scores(
     min_items: int,
 ) -> tuple[str, Fit]:
     """Fit on train, choose form and lambda on tune Spearman, force the letter scores non-decreasing along the letter
-    order. Returns the answer mode and the winning fit. Refuses a mixed mode and too few scored rows."""
-    modes = {item.mode for item, _ in (*train, *tune)}
+    order. Returns the answer mode and the winning fit. Refuses a mixed mode and too few scored rows.
+
+    Form rule (P3-4): every form is fitted on the train rows it can use (the choice form needs only a valid choice, the
+    confidence form a full confidence map), but the forms are COMPARED on the same tune rows, the ones every eligible
+    form can score, so a form is never preferred for dropping its hard rows. A form with fewer than `min_items` train
+    or tune rows is not eligible."""
+    modes = {item.mode for item, _ in (*train, *tune) if item.vector is not None}
     if len(modes) != 1 or next(iter(modes)) not in FORMS_OF_MODE:
         raise ValueError("train and tune answers must come from one supported answer mode (modes never mix)")
     mode = next(iter(modes))
+    eligible = [
+        form
+        for form in FORMS_OF_MODE[mode]
+        if len(_matrix(train, form, letters)[1]) >= min_items
+        and len(_matrix(tune, form, letters)[1]) >= min_items
+    ]
+    shared = [
+        (item, human)
+        for item, human in tune
+        if all(features(item, form, letters) is not None for form in eligible)
+    ]
     best: tuple[float, Fit] | None = None
-    for form in FORMS_OF_MODE[mode]:
+    for form in eligible:
         x_train, y_train = _matrix(train, form, letters)
-        x_tune, y_tune = _matrix(tune, form, letters)
-        if len(y_train) < min_items or len(y_tune) < min_items:
-            raise ValueError("too few scored train or tune answers for the fit")
+        x_tune, y_tune = _matrix(shared, form, letters)
+        if len(y_tune) < min_items:
+            break
         for lam in (None,) if form == FORM_CHOICE else tuple(lambda_grid):
             raw = _class_means(x_train, y_train) if lam is None else _ridge(x_train, y_train, lam)
             scores = pool_adjacent(raw, x_train.sum(axis=0))
@@ -220,12 +294,15 @@ def fit_choice_scores(
             rank = -math.inf if tune_rho is None else tune_rho
             if best is None or rank > best[0]:  # strict: a tie keeps the earlier form and the smaller lambda
                 best = (rank, fit)
-    assert best is not None
+    if best is None:
+        raise ValueError("too few scored train or tune answers for the fit")
     return mode, best[1]
 
 
 def predict(artifact: Mapping[str, Any], item: LetterVector) -> float | None:
-    """The score of one answer under a fitted artifact; None for an unscored answer."""
+    """The score of one answer under a fitted artifact; None for an unscored answer (never 0)."""
+    if item.vector is None:
+        return None
     if item.mode != artifact["mode"]:
         raise ValueError("answer mode differs from the fitted choice scores (modes never mix)")
     row = features(item, artifact["form"], artifact["letters"])
@@ -247,7 +324,10 @@ class ScoreKey:
     provider: str
     model_id: str
     prompt_id: str
-    pipeline_profile_sha256: str
+    prompts_sha256: str  # digest of the text sent (`vlm.prompt`, `vlm.fallback_prompt`), not only its label
+    pipeline_profile_sha256: (
+        str  # digest of the RESOLVED `vlm` settings of the pipeline profile (extends included)
+    )
     image_max_side: int | None
 
 
@@ -271,6 +351,7 @@ def write_artifact(
         "provider": key.provider,
         "model_id": key.model_id,
         "prompt_id": key.prompt_id,
+        "prompts_sha256": key.prompts_sha256,
         "pipeline_profile_sha256": key.pipeline_profile_sha256,
         "image_max_side": key.image_max_side,
         "mode": mode,
@@ -280,10 +361,10 @@ def write_artifact(
         "raw_scores": list(fit.raw_scores),
         "monotone_adjusted": fit.monotone_adjusted,
         "tune_spearman": fit.tune_spearman,
-        "n_train": sum(item.vector is not None for item, _ in train),
-        "n_tune": sum(item.vector is not None for item, _ in tune),
-        "unscored_train": sum(item.vector is None for item, _ in train),
-        "unscored_tune": sum(item.vector is None for item, _ in tune),
+        "n_train": sum(features(item, fit.form, key.letters) is not None for item, _ in train),
+        "n_tune": sum(features(item, fit.form, key.letters) is not None for item, _ in tune),
+        "unscored_train": sum(features(item, fit.form, key.letters) is None for item, _ in train),
+        "unscored_tune": sum(features(item, fit.form, key.letters) is None for item, _ in tune),
         "train_items_sha256": identities_digest([item.identity for item, _ in train]),
         "tune_items_sha256": identities_digest([item.identity for item, _ in tune]),
         "outside_mass_mean": float(np.mean([item.outside_mass for item in scored])) if scored else None,
@@ -314,12 +395,13 @@ def load_artifact(path: Path, key: ScoreKey) -> dict[str, Any]:
         "provider": key.provider,
         "model_id": key.model_id,
         "prompt_id": key.prompt_id,
+        "prompts_sha256": key.prompts_sha256,
         "pipeline_profile_sha256": key.pipeline_profile_sha256,
         "image_max_side": key.image_max_side,
     }
     if any(record.get(name) != value for name, value in bound.items()):
         raise ValueError(
-            "fitted choice scores belong to another provider, model, prompt, letters or pipeline profile"
+            "fitted choice scores belong to another provider, model, prompt text, letters or pipeline settings"
         )
     if (
         record.get("mode") not in FORMS_OF_MODE

@@ -27,7 +27,7 @@ from experiments.aesthetic.vlm_pipeline import (
 )
 
 LETTERS = ("A", "B", "C", "D")
-KEY = ScoreKey(LETTERS, "openai_compatible", "m", "p0", "a" * 64, None)
+KEY = ScoreKey(LETTERS, "openai_compatible", "m", "p0", "p" * 64, "a" * 64, None)
 SWAP = "reversed-order prompt"
 PER_SPLIT = {"train": 12, "tune": 12, "test": 6}
 
@@ -151,8 +151,8 @@ def test_a_finished_shard_refuses_a_changed_prompt_key_or_image(tmp_path: Path) 
     profile["vlm"]["choice_scores_artifact"] = tmp_path / "state" / "other.parquet"
     for changed_profile, key in (
         (dict(profile, vlm={**profile["vlm"], "prompt": "another prompt"}), KEY),
-        (profile, ScoreKey(LETTERS, "gemini", "m", "p0", "a" * 64, None)),
-        (profile, ScoreKey(LETTERS, "openai_compatible", "m", "p0", "b" * 64, None)),
+        (profile, ScoreKey(LETTERS, "gemini", "m", "p0", "p" * 64, "a" * 64, None)),
+        (profile, ScoreKey(LETTERS, "openai_compatible", "m", "p0", "p" * 64, "b" * 64, None)),
     ):
         with pytest.raises(ValueError, match="does not match the current inputs"):
             fit_vlm_profile(changed_profile, PipelineVlm(ImageClient(), "scorer", key))
@@ -221,5 +221,7 @@ def test_swap_needs_the_fitted_artifact_and_a_key_that_matches_it(tmp_path: Path
     with pytest.raises(ValueError, match="belong to another"):
         swap_vlm_profile(
             profile,
-            PipelineVlm(ImageClient(), "scorer", ScoreKey(LETTERS, "gemini", "m", "p0", "a" * 64, None)),
+            PipelineVlm(
+                ImageClient(), "scorer", ScoreKey(LETTERS, "gemini", "m", "p0", "p" * 64, "a" * 64, None)
+            ),
         )

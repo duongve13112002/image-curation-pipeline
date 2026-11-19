@@ -23,6 +23,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from curation.profile import load_profile as load_pipeline_profile
+from curation.profile.config import thaw
 from curation.storage import Storage, StorageSettings
 from curation.vlm.client import VlmClient
 from curation.vlm.settings import VlmSettings
@@ -34,13 +35,14 @@ from .vlm_fit import (
     LetterVector,
     ScoreKey,
     fit_choice_scores,
+    identities_digest,
     load_artifact,
     predict,
     sample_rows,
     spearman,
     write_artifact,
 )
-from .vlm_scorer import Client, ask_vectors
+from .vlm_scorer import Client, StageStopped, ask_vectors
 
 ROLE_MODES = frozenset(
     {MODE_GENERATE, MODE_FIRST_TOKEN, MODE_STRUCTURED}
@@ -67,6 +69,13 @@ class PipelineVlm:
     key: ScoreKey
 
 
+def effective_max_tokens(role: Any, backend: Any) -> int:
+    """The token limit the client really sends for the role's own request: a structured-answer role sends the backend's
+    `structured_max_tokens`, every other mode the role's `max_tokens`. (A first-token role that falls back to a
+    structured answer sends `structured_max_tokens` for that request; it is compared separately.)"""
+    return int(backend.structured_max_tokens if role.mode == MODE_STRUCTURED else role.max_tokens)
+
+
 def require_matching_vlm(
     role: Any,
     backend: Any,
@@ -85,6 +94,7 @@ def require_matching_vlm(
         "concurrency": backend.max_concurrency == requested["concurrency"],
         "call_budget": backend.budget == requested["call_budget"],
         "max_tokens": effective_max_tokens == requested["max_tokens"],
+        "structured_max_tokens": backend.structured_max_tokens == requested["structured_max_tokens"],
         "mode": role.mode == requested["mode"],
         "prompt_id": role.prompt_id == requested["prompt_id"],
         "image_max_side": image_max_side == requested["image_max_side"],
@@ -106,18 +116,12 @@ def pipeline_vlm(profile: dict[str, Any], project_root: Path) -> Iterator[Pipeli
     backend = settings.backends[role.backend]
     if role.mode not in ROLE_MODES:
         raise ValueError("candidate 4 requires a generate, first-token or structured-answer VLM role")
-    effective = backend.structured_max_tokens if role.mode == MODE_STRUCTURED else role.max_tokens
-    require_matching_vlm(role, backend, effective, requested, settings.image_max_side)
-    key = ScoreKey(
-        tuple(requested["choice_letters"]),
-        backend.provider,
-        backend.model_id,
-        role.prompt_id,
-        file_digest(selection["pipeline_profile"], profile["download"]["chunk_bytes"]),
-        settings.image_max_side,
+    require_matching_vlm(
+        role, backend, effective_max_tokens(role, backend), requested, settings.image_max_side
     )
     store = Storage.open(StorageSettings.from_config(config), project_root, selection["run_id"])
     try:
+        key = build_score_key(requested, backend, role, config, settings.image_max_side)
         client = VlmClient(settings, store)
         try:
             yield PipelineVlm(client, role.name, key)
@@ -125,6 +129,44 @@ def pipeline_vlm(profile: dict[str, Any], project_root: Path) -> Iterator[Pipeli
             client.close()
     finally:
         store.close()
+
+
+def resolved_settings_digest(config: Any) -> str:
+    """Digest of the RESOLVED pipeline `vlm` section (the `extends` chain included), so a change in a base profile that
+    alters admission, image limits, backends or roles invalidates a fitted artifact. Only the budget counters are left
+    out: they bound cost, never a fitted value."""
+    section = dict(thaw(config.get("vlm")))
+    for name in ("budget_calls", "budget_ledger"):
+        section.pop(name, None)
+    return hashlib.sha256(json.dumps(section, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def build_score_key(
+    requested: dict[str, Any], backend: Any, role: Any, config: Any, image_max_side: int | None
+) -> ScoreKey:
+    """What a fitted artifact is bound to: letters, provider, model, prompt label AND text, resolved settings, image
+    side. Identity by content, not by label (an edit of `vlm.prompt` or of a base profile changes it)."""
+    return ScoreKey(
+        tuple(requested["choice_letters"]),
+        backend.provider,
+        backend.model_id,
+        role.prompt_id,
+        _digest(requested["prompt"], requested["fallback_prompt"]),
+        resolved_settings_digest(config),
+        image_max_side,
+    )
+
+
+def check_fit_sample(profile: dict[str, Any], record: dict[str, Any], rows: Sequence[dict[str, Any]]) -> None:
+    """Refuse an artifact fitted on another train or tune sample than `vlm.sample` selects now (R-004 binding)."""
+    for split, field in (("train", "train_items_sha256"), ("tune", "tune_items_sha256")):
+        if (
+            identities_digest([row["identity"] for row in split_sample(profile, rows, split)])
+            != record[field]
+        ):
+            raise ValueError(
+                f"fitted choice scores were fitted on another {split} sample than vlm.sample selects"
+            )
 
 
 # ---- dataset and image access ----------------------------------------------------------------------------------
@@ -266,6 +308,94 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
+def _partial_paths(table_path: Path) -> tuple[Path, Path]:
+    return table_path.with_suffix(".partial.parquet"), table_path.with_suffix(".partial.json")
+
+
+def drop_partial(table_path: Path) -> None:
+    for path in _partial_paths(table_path):
+        if path.is_symlink():
+            raise ValueError("partial vector path is linked")
+        path.unlink(missing_ok=True)
+
+
+def _load_partial(table_path: Path, identity: dict[str, Any], chunk: int) -> dict[str, LetterVector]:
+    data, state = _partial_paths(table_path)
+    if data.is_symlink() or state.is_symlink():
+        raise ValueError("partial vector path is linked")
+    if not state.exists():  # data without its state is an interrupted write: ignored, then overwritten
+        return {}
+    meta = json.loads(state.read_text(encoding="utf-8"))
+    if (
+        meta.get("identity") != identity
+        or not data.is_file()
+        or meta.get("output_sha256") != file_digest(data, chunk)
+    ):
+        raise ValueError("partial vector shard does not match the current inputs")
+    return {item.identity: item for item, _, _ in read_vectors(data)}
+
+
+def _save_partial(
+    table_path: Path,
+    identity: dict[str, Any],
+    group: Sequence[dict[str, Any]],
+    done: dict[str, LetterVector],
+    chunk: int,
+) -> None:
+    data, state = _partial_paths(table_path)
+    kept = [
+        (done[row["identity"]], row["split"], float(row["score"])) for row in group if row["identity"] in done
+    ]
+    write_atomic(data, vectors_table(kept))
+    temporary = state.with_suffix(".json.tmp")
+    temporary.unlink(missing_ok=True)
+    with temporary.open("x", encoding="utf-8") as stream:
+        json.dump({"identity": identity, "output_sha256": file_digest(data, chunk)}, stream, sort_keys=True)
+    os.replace(temporary, state)
+
+
+def ask_resumable(
+    vlm: PipelineVlm,
+    group: Sequence[dict[str, Any]],
+    images: Sequence[bytes],
+    *,
+    table_path: Path,
+    identity: dict[str, Any],
+    chunk: int,
+    prompt: str,
+    fallback_prompt: str,
+) -> dict[str, LetterVector]:
+    """Vectors of one shard with no answered request paid twice (R-031). The answers kept by an earlier run of the same
+    shard are read back and only the unanswered items are asked. A stop of the backend (budget, quota, refused key)
+    saves what was answered into the shard's partial file before it re-raises; a failure of one request is already an
+    unscored vector and is kept like any answer. A kill in the middle of one batch loses at most that batch (the shard,
+    `runtime.shard_size`): the client returns outcomes only when the batch ends."""
+    done = _load_partial(table_path, identity, chunk)
+    todo = {
+        row["identity"]: image
+        for row, image in zip(group, images, strict=True)
+        if row["identity"] not in done
+    }
+    if todo:
+        try:
+            done.update(
+                ask_vectors(
+                    vlm.client,
+                    todo,
+                    role=vlm.role,
+                    prompt=prompt,
+                    fallback_prompt=fallback_prompt,
+                    letters=list(vlm.key.letters),
+                )
+            )
+        except StageStopped as stop:
+            done.update(stop.answered)
+            if done:
+                _save_partial(table_path, identity, group, done, chunk)
+            raise
+    return {row["identity"]: done[row["identity"]] for row in group}
+
+
 def collect(
     profile: dict[str, Any],
     vlm: PipelineVlm,
@@ -280,7 +410,7 @@ def collect(
     """Ask the VLM about `rows` shard by shard; a finished shard is read back, not asked again. A shard is bound to
     its images, prompts, letters and pipeline profile, so a changed input refuses instead of reusing."""
     directory.mkdir(exist_ok=True)
-    size, letters = profile["runtime"]["shard_size"], list(vlm.key.letters)
+    size = profile["runtime"]["shard_size"]
     out: list[tuple[LetterVector, float]] = []
     for shard, start in enumerate(range(0, len(rows), size)):
         group = list(rows[start : start + size])
@@ -308,13 +438,15 @@ def collect(
                 raise ValueError("vector shard state does not match the current inputs")
         else:
             deadline.check()
-            asked = ask_vectors(
-                vlm.client,
-                {row["identity"]: image for row, image in zip(group, images, strict=True)},
-                role=vlm.role,
+            asked = ask_resumable(
+                vlm,
+                group,
+                images,
+                table_path=table_path,
+                identity=identity,
+                chunk=profile["download"]["chunk_bytes"],
                 prompt=prompt,
                 fallback_prompt=fallback_prompt,
-                letters=letters,
             )
             write_atomic(
                 table_path,
@@ -330,6 +462,7 @@ def collect(
                 ),
                 encoding="utf-8",
             )
+            drop_partial(table_path)
         out.extend((item, human) for item, _, human in read_vectors(table_path))
     return out
 
@@ -425,6 +558,7 @@ def swap_vlm_profile(
     vector is flipped back before it is scored. Evidence only: it never enters the score table."""
     section = profile["vlm"]
     artifact = load_artifact(section["choice_scores_artifact"], vlm.key)
+    check_fit_sample(profile, artifact, read_dataset(profile))
     scores = {
         row["identity"]: row["predicted"]
         for row in pq.read_table(profile["paths"]["score_table"]).to_pylist()

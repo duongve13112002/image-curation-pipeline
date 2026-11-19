@@ -6,9 +6,18 @@ from typing import Any
 
 import pytest
 
+from curation.vlm.errors import (
+    BudgetExhausted,
+    ImageError,
+    MalformedResponse,
+    ProviderRejected,
+    ProviderUnavailable,
+    QuotaExhausted,
+    UnexpectedFailure,
+)
 from curation.vlm.types import VlmRequest
-from experiments.aesthetic.vlm_fit import MODE_FIRST_TOKEN, MODE_STRUCTURED
-from experiments.aesthetic.vlm_scorer import MODE_GENERATE, ask_vectors, score_vlm
+from experiments.aesthetic.vlm_fit import MODE_FIRST_TOKEN, MODE_STRUCTURED, VlmStop
+from experiments.aesthetic.vlm_scorer import MODE_GENERATE, StageStopped, ask_vectors, score_vlm
 
 LETTERS = ("A", "B")
 COMMON: dict[str, Any] = {
@@ -134,14 +143,100 @@ def test_structured_vectors_and_warning_codes_are_reported() -> None:
     "answer,status",
     [
         (None, "no_structured_answer"),
-        (SimpleNamespace(choice="Z", verbal_confidence={"A": 1.0, "B": 0.0}), "incomplete_confidence"),
-        (SimpleNamespace(choice="A", verbal_confidence={"A": 1.0}), "incomplete_confidence"),
+        (SimpleNamespace(choice="Z", verbal_confidence={"A": 1.0, "B": 0.0}), "invalid_choice"),
     ],
 )
 def test_unusable_structured_answer_is_an_unscored_vector(answer: Any, status: str) -> None:
     client = ClientDouble(_result(MODE_STRUCTURED, structured=answer))
     vector = ask_vectors(client, {"a": b"x"}, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)["a"]
     assert vector.vector is None and vector.status == status
+
+
+def test_a_valid_choice_with_partial_confidences_is_scored_by_the_choice_form_only() -> None:
+    """P3-4: the choice form needs only a valid choice; the confidence form needs the full map."""
+    answer = SimpleNamespace(choice="B", verbal_confidence={"A": 0.4})
+    client = ClientDouble(_result(MODE_STRUCTURED, structured=answer))
+    vector = ask_vectors(client, {"a": b"x"}, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)["a"]
+    assert vector.status == "ok" and vector.choice == "B" and vector.confidence_complete is False
+    choice = {"mode": MODE_STRUCTURED, "form": "choice", "letters": list(LETTERS), "scores": [1.0, 9.0]}
+    confidence = {**choice, "form": "confidence"}
+    assert score_vlm(client, {"a": b"x"}, mode=MODE_STRUCTURED, artifact=choice, **COMMON).scores == {
+        "a": 9.0
+    }
+    assert score_vlm(client, {"a": b"x"}, mode=MODE_STRUCTURED, artifact=confidence, **COMMON).scores == {
+        "a": None
+    }  # unscored under the confidence form, never 0
+
+
+def test_one_failed_request_is_an_unscored_item_and_a_stop_raises_with_the_answered_vectors() -> None:
+    """P2-1: errors that end one request are recorded; a stop of the backend keeps the answered items."""
+    ok = _first_token({"A": 0.25, "B": 0.75})
+
+    class Mixed:
+        def __init__(self, error: Any) -> None:
+            self.error = error
+
+        def run(self, requests: Sequence[VlmRequest]) -> Sequence[Any]:
+            return [
+                SimpleNamespace(
+                    request_id=r.request_id,
+                    error=self.error if r.request_id == "bad" else None,
+                    result=None if r.request_id == "bad" else ok,
+                    sent=True,
+                )
+                for r in requests
+            ]
+
+    images = {"a": b"x", "bad": b"y", "c": b"z"}
+    per_request: list[Any] = [
+        ProviderRejected("400", status=400),
+        ProviderUnavailable("5xx", status=503, attempts=3),
+        MalformedResponse("shape"),
+        UnexpectedFailure("bug"),
+        ImageError("undecodable"),
+    ]
+    for error in per_request:
+        got = ask_vectors(Mixed(error), images, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)
+        assert got["bad"].vector is None and got["bad"].status == f"request_failed:{type(error).__name__}"
+        assert got["bad"].attempts == 1 and got["a"].vector == (0.25, 0.75)
+    stops: list[Any] = [
+        BudgetExhausted("spent"),
+        QuotaExhausted("429", status=429, attempts=3),
+        ProviderRejected("401", status=401),
+        ProviderRejected("403", status=403),
+        "not a client error",
+    ]
+    for stop in stops:
+        with pytest.raises(StageStopped, match="VLM request failed") as caught:
+            ask_vectors(Mixed(stop), images, role="r", prompt="p", fallback_prompt="f", letters=LETTERS)
+        assert caught.value.cause is stop and set(caught.value.answered) == {"a", "c"}
+
+
+def test_generate_mode_records_a_failed_request_as_unscored_and_raises_on_a_stop() -> None:
+    parsed = _result("generate", parsed={"q": 7})
+
+    def client(error: Any) -> ClientDouble:
+        double = ClientDouble(parsed)
+        run = double.run
+
+        def patched(requests: Sequence[VlmRequest]) -> Sequence[Any]:
+            return [
+                SimpleNamespace(request_id=o.request_id, error=error, result=None)
+                if o.request_id == "bad"
+                else o
+                for o in run(requests)
+            ]
+
+        double.run = patched  # type: ignore[method-assign]
+        return double
+
+    images = {"a": b"x", "bad": b"y"}
+    got = score_vlm(
+        client(ProviderRejected("400", status=400)), images, mode=MODE_GENERATE, artifact=None, **COMMON
+    )
+    assert got.scores == {"a": 7.0, "bad": None}
+    with pytest.raises(VlmStop):
+        score_vlm(client(BudgetExhausted("spent")), images, mode=MODE_GENERATE, artifact=None, **COMMON)
 
 
 def test_request_failure_and_bad_inputs_are_refused() -> None:

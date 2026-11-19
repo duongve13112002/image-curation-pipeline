@@ -32,7 +32,7 @@ from experiments.aesthetic.vlm_fit import (
 )
 
 LETTERS = ("A", "B", "C", "D")
-KEY = ScoreKey(LETTERS, "openai_compatible", "m", "p0", "a" * 64, 1024)
+KEY = ScoreKey(LETTERS, "openai_compatible", "m", "p0", "p" * 64, "a" * 64, 1024)
 GRID = (0.01, 0.1, 1.0, 10.0)
 
 
@@ -175,6 +175,35 @@ def test_the_winning_lambda_is_the_best_on_tune_even_where_train_prefers_another
     assert found > 0  # the check is only meaningful where the two criteria differ
 
 
+def test_forms_are_compared_on_the_tune_rows_both_can_score_and_unusable_rows_are_counted_out() -> None:
+    """P3-4 rule: choice needs a valid choice; confidence needs the full map; forms compete on shared tune rows."""
+    train, tune = structured_rows(60, "t"), structured_rows(40, "u")
+    partial = [
+        (replace(item, confidence_complete=False, vector=(0.0, 0.0, 0.0, 0.0)), human)
+        for item, human in train[:20]
+    ]
+    failed = [
+        (vec(f"f{n}", "", None), 5.0) for n in range(5)
+    ]  # request_failed vectors carry no mode and no vector
+    mixed_train = partial + train[20:] + failed
+    mode, fit = fit_choice_scores(mixed_train, tune, letters=LETTERS, lambda_grid=GRID, min_items=30)
+    assert mode == MODE_STRUCTURED and fit.form in {"choice", "confidence"}
+    assert features(partial[0][0], "confidence", LETTERS) is None  # not a confidence row ...
+    assert features(partial[0][0], "choice", LETTERS) is not None  # ... but a choice row
+    only_choice = [(replace(i, confidence_complete=False), h) for i, h in train]
+    _, choice_fit = fit_choice_scores(only_choice, tune, letters=LETTERS, lambda_grid=GRID, min_items=30)
+    assert choice_fit.form == "choice"  # a form with too few usable train rows is not eligible
+    path_scores = {
+        "mode": MODE_STRUCTURED,
+        "form": "confidence",
+        "letters": list(LETTERS),
+        "scores": [1, 2, 3, 4],
+    }
+    assert (
+        predict(path_scores, failed[0][0]) is None
+    )  # an unscored request is None whatever the artifact says
+
+
 def test_all_zero_confidence_has_no_feature_row() -> None:
     item = vec("z", MODE_STRUCTURED, (0.0, 0.0, 0.0, 0.0), "A")
     assert features(item, "confidence", LETTERS) is None
@@ -224,6 +253,7 @@ def test_artifact_round_trips_and_binds_every_key_field(tmp_path: Path) -> None:
         {"provider": "gemini"},
         {"model_id": "other"},
         {"prompt_id": "p1"},
+        {"prompts_sha256": "q" * 64},  # same label, other prompt text (P2-2)
         {"pipeline_profile_sha256": "b" * 64},
         {"image_max_side": 512},
         {"image_max_side": None},

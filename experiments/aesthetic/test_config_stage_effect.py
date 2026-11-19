@@ -39,7 +39,7 @@ from experiments.aesthetic.stage_harness import (
     read_sizes,
 )
 from experiments.aesthetic.vlm_fit import ScoreKey
-from experiments.aesthetic.vlm_pipeline import PipelineVlm, require_matching_vlm
+from experiments.aesthetic.vlm_pipeline import PipelineVlm, effective_max_tokens, require_matching_vlm
 
 
 @pytest.fixture(scope="module")
@@ -378,7 +378,9 @@ def _pipeline_vlm(w: World, client: Any) -> PipelineVlm | None:
     """The client with the identity the pipeline construction would give it (labelled double)."""
     if client is None:
         return None
-    key = ScoreKey(tuple(w.p["vlm"]["choice_letters"]), "openai_compatible", "m", "p0", "0" * 64, None)
+    key = ScoreKey(
+        tuple(w.p["vlm"]["choice_letters"]), "openai_compatible", "m", "p0", "p" * 64, "0" * 64, None
+    )
     return PipelineVlm(client, w.p["scoring"]["pipeline_role"], key)
 
 
@@ -681,6 +683,7 @@ def test_score_with_profile_uses_the_configured_pipeline_profile_and_run_id(
             retries_max=1,
             max_concurrency=1,
             budget=10,
+            structured_max_tokens=128,
         )
         seen.clear()
 
@@ -728,6 +731,7 @@ _MATCHING: dict[str, Any] = {
     "concurrency": 1,
     "call_budget": 10,
     "max_tokens": 64,
+    "structured_max_tokens": 128,
     "temperature": 0.0,
     "top_k": 1,
     "seed": 3,
@@ -745,6 +749,7 @@ _MISMATCH: dict[str, Any] = {
     "concurrency": 2,
     "call_budget": 11,
     "max_tokens": 65,
+    "structured_max_tokens": 129,
     "temperature": 0.5,
     "top_k": 2,
     "seed": 4,
@@ -764,6 +769,7 @@ def _matching_pair(provider: str = "openai_compatible") -> tuple[Any, Any, dict[
         retries_max=1,
         max_concurrency=1,
         budget=10,
+        structured_max_tokens=128,
     )
     sampling = (
         {"temperature": None, "top_k": None, "seed": None}
@@ -783,6 +789,25 @@ def test_pipeline_vlm_must_match_each_vlm_field(field: str) -> None:
     require_matching_vlm(role, backend, 64, requested, 1024)  # the baseline agrees
     requested[field] = _MISMATCH[field]
     with pytest.raises(ValueError, match=rf"differ from the experiment profile: .*\b{field}\b"):
+        require_matching_vlm(role, backend, 64, requested, 1024)
+
+
+def test_effective_max_tokens_follows_the_role_mode() -> None:
+    """P3-3 (m1): a structured-answer role sends `structured_max_tokens`; any other mode sends the role's `max_tokens`."""
+    backend = SimpleNamespace(structured_max_tokens=128)
+    assert effective_max_tokens(SimpleNamespace(mode="structured_answer", max_tokens=1), backend) == 128
+    assert effective_max_tokens(SimpleNamespace(mode="score_first_token", max_tokens=1), backend) == 1
+    assert effective_max_tokens(SimpleNamespace(mode="generate", max_tokens=64), backend) == 64
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "gemini"])
+def test_a_cloud_backend_with_configured_base_urls_is_refused_when_the_profile_endpoint_is_null(
+    provider: str,
+) -> None:
+    """P3-3 (m2): null endpoint means the adapter owns it, so a pipeline backend that carries URLs differs."""
+    role, backend, requested = _matching_pair(provider)
+    backend.base_urls = ("https://configured.example/v1",)
+    with pytest.raises(ValueError, match="endpoint"):
         require_matching_vlm(role, backend, 64, requested, 1024)
 
 

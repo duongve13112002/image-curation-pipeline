@@ -411,6 +411,7 @@ _BAD: list[tuple[str, Any]] = [
     ("vlm.retries", -1),
     ("vlm.call_budget", 0),
     ("vlm.max_tokens", 0),
+    ("vlm.structured_max_tokens", 0),
     ("vlm.temperature", -1),
     ("vlm.top_k", 0),
     ("vlm.seed", -1),

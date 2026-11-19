@@ -8,6 +8,7 @@ import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -27,12 +28,15 @@ from .vlm_fit import identities_digest, load_artifact
 from .vlm_pipeline import (
     Deadline,
     PipelineVlm,
+    ask_resumable,
+    check_fit_sample,
+    drop_partial,
     pipeline_vlm,
     split_sample,
     vectors_table,
     write_atomic,
 )
-from .vlm_scorer import MODE_GENERATE, score_vlm
+from .vlm_scorer import MODE_GENERATE, Scored, score_vectors, score_vlm
 
 
 def score_profile(
@@ -43,7 +47,13 @@ def score_profile(
     vlm: PipelineVlm | None = None,
     judge_client: Any = None,
 ) -> Path:
-    with shard_lock(profile["paths"]["score_shards"]):
+    with ExitStack() as stack:
+        stack.enter_context(shard_lock(profile["paths"]["score_shards"]))
+        if (
+            profile["scoring"]["candidate"] == 4
+        ):  # the test-vector diagnostics and partial answers live in work_dir
+            profile["vlm"]["work_dir"].mkdir(exist_ok=True)
+            stack.enter_context(shard_lock(profile["vlm"]["work_dir"]))
         return _score_profile(profile, profile_path, project_root, vlm=vlm, judge_client=judge_client)
 
 
@@ -162,6 +172,10 @@ def _score_profile(
         details["sample"] = identities_digest([row["identity"] for row in selected])
         if section["mode"] != MODE_GENERATE:  # a letter mode scores only through its own fitted artifact
             fitted = load_artifact(section["choice_scores_artifact"], vlm.key)
+            check_fit_sample(
+                profile, fitted, rows
+            )  # the artifact was fitted on the sample vlm.sample selects now
+            details["pipeline_settings"] = vlm.key.pipeline_profile_sha256
             details["choice_scores"] = file_digest(section["choice_scores_artifact"], chunk)
     owned_judge = candidate == 5 and judge_client is None
     shard_root = paths["score_shards"]
@@ -258,17 +272,33 @@ def _score_profile(
                     deadline.check()  # between shards only: a finished shard is never lost
                     with ThreadPoolExecutor(max_workers=runtime["decode_workers"]) as pool:
                         payloads = list(pool.map(Path.read_bytes, image_paths))
-                    answered = score_vlm(
-                        vlm.client,
-                        {row["identity"]: payload for row, payload in zip(group, payloads, strict=True)},
-                        mode=section["mode"],
-                        role=vlm.role,
-                        prompt=section["prompt"],
-                        fallback_prompt=section["fallback_prompt"],
-                        letters=list(vlm.key.letters),
-                        score_key=section["score_key"],
-                        artifact=fitted,
-                    )
+                    answered: Scored
+                    if section["mode"] == MODE_GENERATE:
+                        answered = score_vlm(
+                            vlm.client,
+                            {row["identity"]: payload for row, payload in zip(group, payloads, strict=True)},
+                            mode=section["mode"],
+                            role=vlm.role,
+                            prompt=section["prompt"],
+                            fallback_prompt=section["fallback_prompt"],
+                            letters=list(vlm.key.letters),
+                            score_key=section["score_key"],
+                            artifact=fitted,
+                        )
+                    else:
+                        assert fitted is not None
+                        # no answered request is paid twice: a stop keeps its answers in the shard's partial file
+                        vectors = ask_resumable(
+                            vlm,
+                            group,
+                            payloads,
+                            table_path=section["work_dir"] / f"test-{shard:08d}.parquet",
+                            identity=identity,
+                            chunk=chunk,
+                            prompt=section["prompt"],
+                            fallback_prompt=section["fallback_prompt"],
+                        )
+                        answered = score_vectors(vectors, fitted)
                     predicted = [answered.scores[row["identity"]] for row in group]
                     parse_failures = sum(value is None for value in predicted)  # unscored, never scored 0
                     warnings = list(answered.warnings)
@@ -345,6 +375,8 @@ def _score_profile(
                     json.dump(state, stream, sort_keys=True)
                 os.replace(temporary_state, state_path)
                 pending.unlink()
+                if candidate == 4:
+                    drop_partial(section["work_dir"] / f"test-{shard:08d}.parquet")
             tables.append(pq.read_table(table_path))
         if file_digest(source, chunk) != dataset_hash or file_digest(profile_path, chunk) != profile_hash:
             raise ValueError("score input changed during run")

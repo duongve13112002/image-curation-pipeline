@@ -116,7 +116,7 @@ def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
             "sample": {"fit_items": 1, "tune_items": 1, "test_items": 2, "seed": 0, "strata": 1},
         },
     }
-    pipeline_double = ScoreKey(("A",), "openai_compatible", "m", "p0", "0" * 64, None)
+    pipeline_double = ScoreKey(("A",), "openai_compatible", "m", "p0", "p" * 64, "0" * 64, None)
     monkeypatch.setattr("experiments.aesthetic.score_cli.embed_profile", lambda *args: embeddings)
 
     class VlmDouble:

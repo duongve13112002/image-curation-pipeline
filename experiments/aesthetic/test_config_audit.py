@@ -98,6 +98,7 @@ OVERRIDES: dict[str, dict[str, Any]] = {
         "retries": 2,
         "call_budget": 999,
         "max_tokens": 129,
+        "structured_max_tokens": 129,
         "temperature": 0.2,
         "top_k": 2,
         "seed": 43,

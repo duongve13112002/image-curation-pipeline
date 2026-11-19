@@ -9,7 +9,7 @@ from typing import Any, Protocol
 
 from curation.vlm.types import VlmRequest
 
-from .vlm_fit import LetterVector, predict, read_vector
+from .vlm_fit import LetterVector, VlmStop, is_request_failure, predict, read_vector
 
 MODE_GENERATE = "generate"  # protocol-bound: the pipeline's role mode that returns a parsed object
 
@@ -61,6 +61,16 @@ def _outcomes(client: Client, requests: list[VlmRequest]) -> dict[str, Any]:
     return out
 
 
+class StageStopped(VlmStop):
+    """The backend stopped (budget, quota, refused key) while a batch was in flight. `answered` holds the vector of every
+    request that did get an outcome (a recorded failure of one request included): the caller saves them before it
+    re-raises, so a rerun asks only the items that were never answered."""
+
+    def __init__(self, cause: object, answered: dict[str, LetterVector]) -> None:
+        super().__init__(cause)
+        self.answered = answered
+
+
 def ask_vectors(
     client: Client,
     images: Mapping[str, bytes],
@@ -70,9 +80,26 @@ def ask_vectors(
     fallback_prompt: str,
     letters: Sequence[str],
 ) -> dict[str, LetterVector]:
-    """One letter vector per image; a request that failed outright raises, an unusable answer is an unscored vector."""
+    """One letter vector per image. An unusable answer or a failure of one request is an unscored vector with a status;
+    a stop of the backend raises `StageStopped` carrying the vectors of the requests that were answered."""
     outcomes = _outcomes(client, _requests(images, role, prompt, fallback_prompt, letters))
-    return {key: read_vector(key, outcomes[key], letters) for key in images}
+    vectors: dict[str, LetterVector] = {}
+    stop: VlmStop | None = None
+    for key in images:
+        try:
+            vectors[key] = read_vector(key, outcomes[key], letters)
+        except VlmStop as exc:
+            stop = stop or exc
+    if stop is not None:
+        raise StageStopped(stop.cause, vectors)
+    return vectors
+
+
+def score_vectors(vectors: Mapping[str, LetterVector], artifact: Mapping[str, Any]) -> Scored:
+    """Scores of already asked vectors under a fitted artifact (None for an unscored vector)."""
+    scored = {key: predict(artifact, item) for key, item in vectors.items()}
+    codes = sorted({code for item in vectors.values() for code in item.warnings})
+    return Scored(scored, list(vectors.values()), tuple(codes))
 
 
 def score_vlm(
@@ -93,7 +120,12 @@ def score_vlm(
         scores: dict[str, float | None] = {}
         for key, outcome in outcomes.items():
             result = outcome.result
-            if outcome.error is not None or result is None or result.status != "ok":
+            if outcome.error is not None and is_request_failure(outcome.error):
+                scores[key] = None  # one request failed (counted by the caller), never scored 0
+                continue
+            if outcome.error is not None:
+                raise VlmStop(outcome.error)
+            if result is None or result.status != "ok":
                 raise ValueError("VLM request failed")
             if not isinstance(result.parsed, dict) or score_key not in result.parsed:
                 raise ValueError("VLM response lacks configured score")
@@ -107,6 +139,4 @@ def score_vlm(
     vectors = ask_vectors(
         client, images, role=role, prompt=prompt, fallback_prompt=fallback_prompt, letters=letters
     )
-    scored = {key: predict(artifact, item) for key, item in vectors.items()}
-    codes = sorted({code for item in vectors.values() for code in item.warnings})
-    return Scored(scored, list(vectors.values()), tuple(codes))
+    return score_vectors(vectors, artifact)

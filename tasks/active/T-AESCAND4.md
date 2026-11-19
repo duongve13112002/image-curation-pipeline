@@ -140,24 +140,127 @@ Plan: (1) code, (2) profile + example + pipeline overlays, (3) tests (doubles th
 
 **Noticed, not done.** `flag_cut` fit stays with decision 342.
 
-## AUTO PROGRESS [cand4] 2026-11-19T10:32:56+07:00 (PreCompact, trigger=auto)
+## Fix round 1 (QA feedback: 2 P2, 6 P3; review copied as an appendix at the end)
+
+**Research (current bytes).** `src/curation/vlm/client.py:319-405`: only `BudgetExhausted`, `QuotaExhausted` (final 429) and `ProviderRejected` with status in `BACKEND_STOP_STATUSES` (401, 402, 403) trip the breaker (`_maybe_stop`); every other `VlmError` and any `Exception` (`UnexpectedFailure`) is that request's outcome only. `errors.py`: ProviderRejected, ProviderUnavailable, MalformedResponse, UnexpectedFailure, ImageError, RequestTooLarge, TransportError are per request.
+
+**Design choice (P2-1): combination of (a) and (b).** (a) A per-request failure becomes an unscored vector `status=request_failed:<ErrorClass>` (counted as unscored, never 0, never asked again). (b) On a backend stop `ask_vectors` raises `StageStopped` carrying every answered vector; `ask_resumable` saves them into `<shard>.partial.parquet` + `.partial.json` (identity-bound, hash-checked), re-raises, and the rerun asks only the unanswered items. Reason: (a) alone loses answered items on a budget stop (the reviewer's repro was an error, but a stop is the other way to lose a shard); (b) alone would re-ask a permanently rejected image on every rerun. Applied to fit/smoke/swap (`collect`) and the score stage. Not covered: a kill or Ctrl-C inside one in-flight batch (the client returns outcomes only when its batch ends; bounded by `runtime.shard_size`, stated in the docstring and notes). Generate mode (legacy parsed-object route) keeps a per-request failure as None and a stop raises without a partial file (it has no letter vector to persist).
+
+**Audit "work paid per item but committed per batch".** `collect` (fit train/tune): bug, fixed. smoke: same `collect`, fixed. swap: same `collect`, fixed. score candidate 4: own loop, fixed through `ask_resumable`. score candidate 5 (Q-Judger, `qjudger_client.py`, pre-existing, not part of this build): same pattern (a failure of `judge_client.score` loses the shard's paid calls; the client has an `on_result` hook that score_cli does not use); NOT changed (outside this task's candidate), listed under Noticed, not done. Embed stage (`embed_cli.py`): GPU work per shard, no per-call cost and every error is a defect, not a per-item condition; verdict: not the bug class.
+
+**Audit "identity by label" (keys and what they cover, before -> after).** Artifact key: letters, provider, model, prompt_id, overlay FILE digest, image_max_side -> adds `prompts_sha256` (text of `vlm.prompt` + `vlm.fallback_prompt`) and `pipeline_profile_sha256` now hashes the RESOLVED `vlm` section of the pipeline config (extends chain included, budget counters excluded). Artifact record train/tune item hashes: written, never compared -> compared with the recomputed sample in `score` and `swap` (`check_fit_sample`). Fit-stage shard identity (`collect`): items, image bytes, prompts digest, key fields -> key now also carries the new fields. Score shard identity: profile hash, artifacts, input details (overlay file digest, sample digest, choice_scores file digest, which embeds the key) -> adds `pipeline_settings` (resolved digest). Swap uses the fit key plus its own prompts digest in the shard identity. Run provenance `details` in score_cli: as above.
+
+**RCA.** P2-1 root cause: persistence at shard granularity while the paid request is the unit of cost ("work paid per item but committed per batch"); the audit above lists every stage with a verdict. P2-2, P3-1, P3-2 root cause: "identity by label" (a label such as `prompt_id` or an overlay file digest stood for the content that produced the scores); the audit above lists every key before and after. P3-3 to P3-6: test gaps and two missing guards (lock, form comparison), each fixed below.
+
+**Changes and tests (per finding; all under `experiments/aesthetic/`).**
+- **P2-1** `vlm_fit.py` (`VlmStop`, `is_request_failure`, `read_vector` returns `request_failed:<Class>` unscored vectors), `vlm_scorer.py` (`StageStopped` with the answered vectors, `score_vectors`), `vlm_pipeline.py` (`ask_resumable`, partial store `_load_partial`/`_save_partial`/`drop_partial`; `collect` and the score stage use it), `score_cli.py`. Tests: `test_vlm_resume.py::test_a_rejected_image_is_recorded_unscored_and_never_paid_again` (the reviewer's probe as a regression test: 24 attempts, each item once, rerun asks nothing), `::test_a_budget_stop_keeps_the_answered_items_and_the_rerun_asks_only_the_rest`, `::test_a_partial_shard_is_bound_to_its_identity_and_its_bytes`; `test_vlm_scorer.py` (per-request errors recorded, stops raise `StageStopped`, generate mode); `test_vlm_score_stage.py::test_score_records_a_failed_request_as_unscored_and_never_asks_a_finished_shard_again`, `::test_score_stop_keeps_the_answered_items_and_the_rerun_asks_only_the_rest`.
+- **P2-2** `ScoreKey.prompts_sha256`, written and compared by `write_artifact`/`load_artifact`; refusal text now names the prompt text. Tests: `test_vlm_fit.py` key-mismatch cases (`prompts_sha256`), `test_pipeline_examples.py::test_the_score_key_covers_the_resolved_settings_and_the_prompt_text` (the second reviewer probe as a regression test).
+- **P3-1** `resolved_settings_digest(config)`; same test (identical overlay bytes, different base content, different digest).
+- **P3-2** `check_fit_sample`, called by `score` (`score_cli.py`) and `swap_vlm_profile`; the score shard identity also holds `pipeline_settings`. Tests: `test_vlm_resume.py::test_the_artifact_is_bound_to_the_fit_sample`, `test_vlm_score_stage.py::test_score_takes_the_work_dir_lock_and_checks_the_fit_sample`.
+- **P3-3** `test_config_stage_effect.py::test_effective_max_tokens_follows_the_role_mode` (m1), `::test_a_cloud_backend_with_configured_base_urls_is_refused_when_the_profile_endpoint_is_null` (m2, anthropic and gemini), `test_vlm_resume.py::test_structured_swap_flips_the_choice_back` (m3).
+- **P3-4** Rule stated in `docs/implementation-notes.md` (fix round 1, item 4): forms fitted on the rows each can use, compared on the tune rows every eligible form can score. Test: `test_vlm_fit.py::test_forms_are_compared_on_the_tune_rows_both_can_score_and_unusable_rows_are_counted_out`; `test_vlm_scorer.py` (partial confidences scored by the choice form only).
+- **P3-5** New required key `vlm.structured_max_tokens` (positive int, example 128): `profile.py`, `profile.example.json`, `effective_max_tokens`, `require_matching_vlm`. Tests: `test_config_stage_effect.py` (match and mismatch rows), `test_pipeline_examples.py` (the overlay value equals the example profile's).
+- **P3-6** `score_profile` takes `shard_lock(work_dir)` for candidate 4. Test: `test_vlm_score_stage.py::test_score_takes_the_work_dir_lock_and_checks_the_fit_sample`.
+
+**Result (final bytes, one run).** `experiments/aesthetic` through `test_slot.py`, `-n 2`, basetemp under `.tmp/T-AESCAND4/pt`: **544 passed, 5 skipped** (exit 0; the same skips as before). Free memory before: 17.4 GB RAM, 28.2 GB commit. `ruff check experiments/aesthetic`: `All checks passed!`. `ruff format --check experiments/aesthetic`: `72 files already formatted` (after one `ruff format` of `test_vlm_resume.py`, applied before the run). `mypy experiments/aesthetic`: `Success: no issues found in 71 source files`. `eol_check.py`: clean.
+
+**Mutants (10, scratch copy, `.tmp/T-AESCAND4/mutate2.py` and `mutate3.py`): 10 killed.** Quota counted as one request; partial never saved; fit sample unchecked; prompt text not in the key; structured tokens ignored; cloud endpoint check relaxed; swap keeps the choice; partial confidence counted complete; score stage without the work lock; partial identity unchecked. The last one survived the first time (the existing test was refused earlier by the committed-shard check with the same message), so `test_a_partial_shard_is_bound_to_its_identity_and_its_bytes` was added (direct on `ask_resumable`, also covers a flipped byte) and the rerun killed it.
+
+**Configuration audit, new row.** `vlm.structured_max_tokens`: validated in `profile.py` (`_VLM_KEYS`, positive int; a missing key is refused by the exact-key schema), example `profile.example.json` (128), non-default override `test_config_audit.py` (129), refusal `test_config_stage_effect_io.py::_BAD` (0), effect `test_config_stage_effect.py` (backend mismatch 129 vs 128 refused, effective value follows the role mode). Literals in the changed path: `_PER_REQUEST_ERRORS`, `BACKEND_STOP_STATUSES` use: protocol-bound (the client's own breaker classes, imported, not retyped); partial suffixes `.partial.parquet`/`.partial.json`: protocol-bound (artifact names); `request_failed:`/`invalid_choice` status strings: protocol-bound. No defect found. All other rows of the build audit are unchanged.
+
+**Research evidence.** Client breaker classes and status set re-read on current bytes (`client.py:74`, `:319-405`, `errors.py`), source-verified; exercised only by labelled doubles, never live evidence. No new external claim, so no new `docs/note/` entry.
+
+**Flake report (`test_vlm_adapters`, `-n 2`).** Not reproduced: every `test_vlm_adapters` run in this round (targeted and inside the full `-n 2` run) passed. The reviewer's failure was seen once, in a scratch copy under `.tmp/cand4-rv/`, and was unconfirmed; its cause is not established (no failing output is available). In my first full run one pytest-xdist teardown error (`OSError: cannot send (already closed?)` from `pytest_sessionfinish`) appeared when the run was piped to `tail`; the rerun with the output in a file was clean (exit 0, no error), so I treat it as a controller-pipe teardown artifact, also not established.
+
+**not_run.** Local GPU and cloud runs (items 5-6 of Step 0), the configs sweep and `tests/profile/test_config_key_effect.py` (no pipeline key changed), digest-pin suites (no pinned digest changed), adapter tests under `tests/` (no `src/` change), the full repository suite.
+
+**Noticed, not done.** (1) Candidate 5 (`qjudger_client.py`, score stage) has the same paid-per-item, committed-per-shard pattern; its client has an `on_result` hook that `score_cli` does not use. (2) Generate mode keeps no partial file on a stop. (3) A kill inside one in-flight batch loses at most `runtime.shard_size` requests (stated in the `ask_resumable` docstring and the notes).
+
+**Current status.** Fix round 1 complete for all 8 findings; nothing committed (PM commits). **What was already done.** Code, tests, 10 mutants killed, full aesthetic suite once on final bytes, lint, mypy, notes entry. **What the next agent must do.** Re-review the delta only; then pin `model.revision`, run `fit-vlm`, `vlm-smoke`, `score`, `vlm-swap` under the run-approval gate (items 5-6). **What must not be repeated.** Do not re-fit over an existing artifact (refused); do not read test rows in the fit; do not treat a double as evidence; do not re-ask answered items (the partial files carry them).
+
+## Appendix: review of snapshot 2dc018e (quoted from `.tmp/cand4-rv/review.md`)
+
+> # T-AESCAND4 review (Claude reviewer), snapshot 2dc018e vs base 8f6e382
+>
+> Read-only review; Step 0 not applicable. No model, GPU, network or paid call. Nothing committed.
+>
+> **Verdict: FAIL** (2 proven P2 findings; P3 items do not block).
+>
+> ## Research evidence (current bytes, source-verified)
+>
+> | Claim | Evidence |
+> |---|---|
+> | Every attempt (request, retry, probe) is counted in the ledger before it is sent | `src/curation/vlm/client.py:287-294`, `:713-720` |
+> | The ledger is durable and shared per `<budget_ledger>/calls/<provider>/<model hash>`, so the cap holds across processes, resumes and concurrency; there are no refunds of drawn units; with leases a killed process can only over-count | `src/curation/vlm/ledger.py:1-78` |
+> | A spent budget, quota or refused key trips the circuit breaker and returns `Outcome.error`; a per-request HTTP error (400 etc.), a transport give-up or `MalformedResponse` is an error for that request only | `client.py:322-330`, `:391-405`, `:916`, `:985-996`, `:1199` |
+> | `SCHEMA_INVALID`, `REFUSED`, `NON_LETTER_FIRST_TOKEN` are result statuses (not errors) | `client.py:885-901`; `types.py:21-23` |
+> | A sampled non-letter first token while letters are in top-n gives `status ok` with p normalised over the letters (pipeline semantics, shared with S7) | `scoring.py:60-99` |
+> | `structured_answer` accepts a confidence subset; candidate 4 requires the full set | `scoring.py:156`; `vlm_fit.py:87` |
+>
+> ## Budget (goal 1): answered
+>
+> - Hard cap: `require_matching_vlm` forces `vlm.call_budget == backend.budget` (`vlm_pipeline.py:86`); the Claude overlay uses a dedicated ledger `vlm-budget-aesthetic-claude` with `budget_calls {cloud_claude: 500}`. Attempts, not answers, are counted. Retries, smoke, swap, resume and concurrency cannot exceed 500 attempts on this ledger.
+> - A spent budget raises through `read_vector` (`vlm_fit.py:56-57`) and `score_vlm` (`vlm_scorer.py:96`): a stop, never a silent reject or score.
+> - The planned-size check (`profile.py`, `planned > call_budget`) counts one attempt per item and applies to every provider (stricter than "non-loopback only"); it does not multiply by `retries`. That is acceptable only because the ledger is the hard cap; worst case the run stops before it finishes.
+> - Inherited `admission.block_calls: 16` (dev example comment): a killed process can strand up to 15 units per lease (over-count, never under-count).
+>
+> ## Findings
+>
+> ### P2-1 One failed request discards a whole paid shard, and every rerun pays for it again
+> - Where: `experiments/aesthetic/vlm_pipeline.py:311-322` (collect), `vlm_fit.py:56-57` (read_vector raises), `vlm_scorer.py:96` and `score_cli.py:261-272` (score stage, same pattern).
+> - Repro: `.tmp/cand4-rv/test_rv_probes.py::test_probe_one_failed_request_discards_the_paid_shard_and_resume_pays_again` (labelled double; one identity always fails with an error, as with an image the provider answers HTTP 400). Observed: `PAID ATTEMPTS OVER 3 RERUNS: 15 persisted train shards: []` with shard_size 5.
+> - Observed vs expected: the other items of the shard were answered (paid), but nothing of the shard is persisted, and each rerun asks them again. With the example `runtime.shard_size: 128` and a 500-attempt cap (retry reserve 20-30), one image that keeps failing burns about 127 attempts per rerun, so about 4 reruns use up the cloud budget and the fit can never finish. A kill or Ctrl-C in the middle of a shard also loses its answered calls. Expected: resume at the first unanswered item (R-031), with no answered request paid twice.
+> - Minimal fix: keep the answered items of a shard before raising. Either (a) record a per-request failure that is not a breaker stop as an unscored vector with status `request_failed` (counted the way the other unusable answers already are) and raise only on `BudgetExhausted`/quota/auth errors after writing the answered items, or (b) persist per-item answers (a small per-item part file) and skip them on resume. Add a test with the probe above.
+>
+> ### P2-2 The fitted artifact is not bound to the prompt text, only to the `prompt_id` label
+> - Where: `experiments/aesthetic/vlm_fit.py:241-251` (ScoreKey), `:312-319` (load_artifact), `vlm_pipeline.py:111-118`.
+> - Repro: `.tmp/cand4-rv/test_rv_probes.py::test_probe_artifact_accepts_a_different_prompt_text_with_the_same_prompt_id` (passes: the record holds no prompt digest, and `load_artifact` accepts it for a profile whose `vlm.prompt` and `vlm.fallback_prompt` changed).
+> - Observed vs expected: `prompt_id` lives in the pipeline overlay, while the text sent (`vlm.prompt` and, on the Claude/Gemini structured route, `vlm.fallback_prompt`, which is the real question there) lives in the experiment profile. Nothing links the two. A text edit without bumping the id changes the score shards (the experiment profile hash) but `score` still applies letter scores that were fitted on answers to the old prompt, with no error (R-004/R-006 binding). `collect` already hashes the prompts into its shard identity (`vlm_pipeline.py:293`); the artifact does not. Expected: an artifact fitted under other prompt text is refused.
+> - Minimal fix: add `prompts_sha256 = _digest(prompt, fallback_prompt)` to `ScoreKey`, write it and compare it in `load_artifact`. Swap uses its own prompts, so keep the fit-prompt digest in the key there too. Add one refusal test.
+>
+> ### P3 (non-blocking)
+> - P3-1 `vlm_pipeline.py:116`: `pipeline_profile_sha256` hashes only the overlay file, not its `extends` chain (`configs/curation.dev.example.yaml` -> `configs/curation.example.yaml`: admission, accepted image formats, request byte limit, cloud backend fields). Fix: hash the resolved VLM settings or config.
+> - P3-2 `vlm_fit.py:287-288` vs `:304-332`: the train/tune item hashes are written but never checked by `load_artifact`/`score`, so a changed `vlm.sample` (seed, strata, fit_items) still loads the old artifact. Fix: compare them with the recomputed sample in `pipeline_vlm`/`score`.
+> - P3-3 Test gaps (reviewer mutants, all survived the relevant tests): m1 `effective = role.max_tokens` (structured-role max_tokens choice, `vlm_pipeline.py:109`); m2 cloud endpoint check relaxed when `vlm.endpoint` is null (`:81`; no test of a cloud backend with configured `base_urls`); m3 swap does not flip `choice` (`:475`; only first-token swap is tested, so the Claude choice-form swap evidence is untested).
+> - P3-4 `vlm_fit.py:87`, `:107`, `:204-211`: a structured answer with a valid choice but a partial confidence map is unscored even when the choice form wins; the choice and confidence forms are compared by tune Spearman on different row subsets (the confidence form drops zero-sum rows).
+> - P3-5 `vlm_pipeline.py:109`: on the Claude/Gemini routes the role mode is `score_first_token`, so `vlm.max_tokens` is matched to `role.max_tokens` (1) while `structured_max_tokens` (128) is what gets sent. The experiment profile cannot state the effective structured budget (it is covered only by the overlay digest). Document it or also compare `structured_max_tokens`.
+> - P3-6 `score_cli.py:278-287`: the score stage writes `work_dir/test-*.parquet` without `shard_lock(work_dir)`, unlike fit, smoke and swap.
+>
+> ## Deviations (judged)
+> - Role `scorer` instead of `aesthetic`: acceptable. The overlay is its own file with its own `prompt_id`, a dedicated ledger, and `VlmSettings.from_config(..., [role])` loads only that role; the experiment never runs S7 or reads S7 calibration (the score comes from the artifact). Sharing would happen only if someone ran S7 with this overlay (`status: template`, `purpose: smoke`).
+> - Letters A-D: acceptable (bound to `structured_answer.v0`); a 5-level prompt needs a schema.
+> - `choice_scores_artifact` replacing `choice_scores` plus the refusal text: acceptable (no single-value literal).
+> - `image_resample: lanczos` example, PM decision pending: acceptable as labelled.
+> - `model.revision: pin_required`: correct, conservative; live runs stay blocked until it is pinned.
+>
+> ## Configuration audit (goal 4)
+> The rows cover all 29 `_VLM_KEYS`, including the nested `fit.*` and `sample.*`. Literal classes are reasonable. Unlisted but protocol-bound: `"off"` (`vlm_pipeline.py:91`) and `"generate"` (`__main__.py`). The overlay keys (`budget_ledger`, `budget_calls`, `image_resample`, `structured_max_tokens`) are validated by the pipeline schema; that is fine.
+>
+> ## Commands and results
+> - Free memory before the tests: 17.4 GB RAM and 28.4 GB commit free.
+> - Delta tests (10 files: test_vlm_fit, test_vlm_scorer, test_vlm_adapters, test_vlm_stages, test_pipeline_examples, test_config_audit, test_config_stage_effect, test_config_stage_effect_io, test_profile, test_score_cli) via `test_slot.py`, `-n 2`: **386 passed in 45.76s**.
+> - Probes: `.tmp/cand4-rv/test_rv_probes.py`: 2 passed (both demonstrate the defects).
+> - Mutants (copies under `.tmp/cand4-rv/mN/`): m1 survived (7 adapter tests + 62 stage-effect tests passed); m2 survived (serial run, 7 passed; one `-n 2` run of the copy showed 3 adapter-test failures that did not repeat, a possible flake in loopback doubles, unconfirmed); m3 survived (69 passed: test_vlm_stages and test_config_stage_effect).
+> - not_run: configs sweep, `tests/profile/test_config_key_effect.py` and digest-pin suites (no pipeline key or pinned digest changed: the overlays are new experiment-owned files and `src/` is untouched); `test_pipeline_examples` under mutants (its overlay `extends` path does not resolve from a copy); live and GPU runs (out of scope).
+
+## AUTO PROGRESS [cand4] 2026-11-19T11:10:16+07:00 (PreCompact, trigger=auto)
 Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
 - git status (.):
   - `## cand4`
-  - `M experiments/aesthetic/__main__.py`
   - `M experiments/aesthetic/profile.example.json`
   - `M experiments/aesthetic/profile.py`
   - `M experiments/aesthetic/score_cli.py`
-  - `M experiments/aesthetic/stage_harness.py`
   - `M experiments/aesthetic/test_config_audit.py`
   - `M experiments/aesthetic/test_config_stage_effect.py`
   - `M experiments/aesthetic/test_config_stage_effect_io.py`
-  - `M experiments/aesthetic/test_profile.py`
+  - `M experiments/aesthetic/test_pipeline_examples.py`
   - `M experiments/aesthetic/test_score_cli.py`
+  - `M experiments/aesthetic/test_vlm_fit.py`
+  - `M experiments/aesthetic/test_vlm_scorer.py`
+  - `M experiments/aesthetic/test_vlm_stages.py`
+  - `M experiments/aesthetic/vlm_fit.py`
+  - `M experiments/aesthetic/vlm_pipeline.py`
   - `M experiments/aesthetic/vlm_scorer.py`
-  - `?? experiments/aesthetic/pipeline.claude.example.yaml`
-  - `?? experiments/aesthetic/pipeline.gemini.example.yaml`
-  - `?? experiments/aesthetic/pipeline.local.example.yaml`
   - `... 3 more lines`
-- last changed files: `experiments/aesthetic/test_config_stage_effect_io.py`; `experiments/aesthetic/test_score_cli.py`; `experiments/aesthetic/test_config_audit.py`; `experiments/aesthetic/test_profile.py`; `experiments/aesthetic/test_config_stage_effect.py`; `experiments/aesthetic/stage_harness.py`; `experiments/aesthetic/profile.example.json`; `experiments/aesthetic/pipeline.gemini.example.yaml`; `.tmp/T-AESCAND4/gemini.yaml`; `.tmp/T-AESCAND4/claude.yaml`
-- last assistant text: Needs three-part paths; I'll extend '_set_path' and the list.
+- last changed files: `.tmp/T-AESCAND4/mutate3.py`; `.tmp/T-AESCAND4/mutate2.py`; `experiments/aesthetic/test_vlm_score_stage.py`; `experiments/aesthetic/test_pipeline_examples.py`; `experiments/aesthetic/test_config_stage_effect.py`; `experiments/aesthetic/test_vlm_fit.py`; `experiments/aesthetic/test_vlm_resume.py`; `experiments/aesthetic/test_vlm_scorer.py`; `experiments/aesthetic/vlm_pipeline.py`; `.tmp/T-AESCAND4/patch_keys.py`
+- last assistant text: Status: 9 of 10 mutants killed; one pattern was reformatted away, so I'm re-running that one alone.
