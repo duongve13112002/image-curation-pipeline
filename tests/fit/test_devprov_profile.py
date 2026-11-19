@@ -12,6 +12,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from curation import fspath
 from curation.fit.overlay import MARKER
 from curation.profile import ProfileError, load_profile, thaw
 from curation.profile import rules as profile_rules
@@ -19,12 +20,26 @@ from curation.profile import rules as profile_rules
 SERVER = "curation.server.fitted.yaml"
 DEV = "curation.dev.fitted.yaml"
 REC = "evidence/fit"
+OUTSIDE = "resolves (links included) to a location outside the project root"
 
 
 def refusal(project: Path, path: str) -> str:
     with pytest.raises(ProfileError) as info:
         load_profile(path, project_root=project)
     return str(info.value)
+
+
+def problems(project: Path, path: str) -> list[str]:
+    """Every refusal as `message [code]`, so a test can name the check (the code) that produced a text, not only the text."""
+    with pytest.raises(ProfileError) as info:
+        load_profile(path, project_root=project)
+    return [p.format() for p in info.value.problems]
+
+
+def is_rule_containment(line: str) -> bool:
+    """The `_source_values` containment problem itself: code `cross`, and not the `does not load` wrapper, whose text quotes the
+    loader's own (also containment) refusal of the outside file and so passes even with the rule's check removed."""
+    return OUTSIDE in line and line.endswith("[cross]") and "does not load" not in line
 
 
 def variant(configs: Path, name: str, *edits: tuple[str, str], source: str = SERVER) -> str:
@@ -188,7 +203,8 @@ def test_a_missing_source_overlay_a_non_overlay_and_a_source_with_production_use
     loop = variant(devconfigs, "l.yaml", (f"configs/{DEV}", f"configs/{SERVER}"))  # no recursion, one refusal
     assert "never declares `production_use` itself" in refusal(project, loop)
     outside = variant(devconfigs, "o.yaml", (f"configs/{DEV}", "../elsewhere.yaml"))
-    assert "fitted.production_use" in refusal(project, outside)
+    # the schema's path check refuses it (a rule's problem would not name the segment)
+    assert "must not contain a '..' segment" in refusal(project, outside)
 
 
 def test_origin_production_and_a_smoke_purpose_are_refused_with_production_use(
@@ -329,7 +345,7 @@ def test_a_source_overlay_linked_outside_the_project_root_is_refused(project: Pa
     except (OSError, NotImplementedError):
         pytest.skip("symbolic links are unavailable here; the patched-resolver test covers the same branch")
     linked = variant(devconfigs, "link.yaml", (f"configs/{DEV}", "configs/linked.dev.yaml"))
-    assert "resolves (links included) to a location outside the project root" in refusal(project, linked)
+    assert any(is_rule_containment(line) for line in problems(project, linked))
 
 
 def test_a_source_overlay_that_resolves_outside_the_root_is_refused_without_links(
@@ -337,17 +353,16 @@ def test_a_source_overlay_that_resolves_outside_the_root_is_refused_without_link
 ) -> None:
     outside = project.parent / "outside2.dev.yaml"
     outside.write_text(MIRROR, encoding="utf-8", newline="\n")
-    real_resolve = profile_rules.fspath.resolve
+    real_resolve = fspath.resolve
 
     def resolve(path: Path) -> Path:  # TEST DOUBLE: the overlay's path resolves to a file outside the root
         done = real_resolve(path)
         return outside if done.name == DEV else done
 
-    monkeypatch.setattr(profile_rules.fspath, "resolve", resolve)
-    # the rule's own message, not the loader's (a loader would also refuse a profile file outside the root)
-    assert "resolves (links included) to a location outside the project root" in refusal(
-        project, f"configs/{SERVER}"
-    )
+    monkeypatch.setattr(fspath, "resolve", resolve)  # the one module object `rules.py` calls
+    # the rule's own problem (code `cross`): the schema path check carries the same text under another code, so text alone
+    # would still pass with the rule's containment check in `_source_values` removed
+    assert any(is_rule_containment(line) for line in problems(project, f"configs/{SERVER}"))
 
 
 def test_a_refit_overlay_makes_the_server_profile_fail_until_updated(
