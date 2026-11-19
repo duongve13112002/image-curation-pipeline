@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -7,6 +8,27 @@ import pytest
 pytest.importorskip("torch")  # the head fit trains with torch, absent from the CPU CI profile
 
 from experiments.aesthetic.fit_cli import fit_profile_head
+
+
+def _profile(tmp_path: Path, source: Path, target: Path) -> dict[str, Any]:
+    """Fit-stage profile with the tower identity a head record now binds (decision 352); the shards are absent."""
+    dataset = tmp_path / "dataset.parquet"
+    if not dataset.exists():
+        pq.write_table(pa.table({"identity": ["a", "b", "c"]}), dataset)
+    entry = {"id": "tower", "category": "model", "revision": "a" * 40, "sha256": "b" * 64}
+    return {
+        "paths": {
+            "embedding_table": source,
+            "head_artifact": target,
+            "dataset_table": dataset,
+            "embedding_shards": tmp_path / "no-shards",
+        },
+        "head": {"seed": 4, "epochs": 3, "learning_rate": 0.1, "batch_size": 2},
+        "runtime": {"device": "cpu", "precision": "float32", "max_image_pixels": 1000},
+        "download": {"chunk_bytes": 32},
+        "embedding": {"tower_kind": "siglip", "artifact_ids": ["tower"], "storage_dtype": "float16"},
+        "artifacts": [entry],
+    }
 
 
 def _fit(tmp_path: Path, name: str, embedding_type: pa.DataType) -> dict[str, object]:
@@ -30,12 +52,7 @@ def _fit(tmp_path: Path, name: str, embedding_type: pa.DataType) -> dict[str, ob
         ]
     )
     pq.write_table(pa.Table.from_pylist(rows, schema=schema), source)
-    profile = {
-        "paths": {"embedding_table": source, "head_artifact": target},
-        "head": {"seed": 4, "epochs": 3, "learning_rate": 0.1, "batch_size": 2},
-        "runtime": {"device": "cpu"},
-        "download": {"chunk_bytes": 32},
-    }
+    profile = _profile(tmp_path, source, target)
     fit_profile_head(profile, profile_path)
     result: dict[str, object] = pq.read_table(target).to_pylist()[0]
     return result
@@ -65,12 +82,7 @@ def test_fit_profile_head_cpu_fixture_and_refusal(tmp_path: Path) -> None:
         {"identity": "c", "split": "tune", "score": 1.5, "embedding": [0.5, 0.5]},
     ]
     pq.write_table(pa.Table.from_pylist(rows), source)
-    profile = {
-        "paths": {"embedding_table": source, "head_artifact": target},
-        "head": {"seed": 4, "epochs": 3, "learning_rate": 0.1, "batch_size": 2},
-        "runtime": {"device": "cpu"},
-        "download": {"chunk_bytes": 32},
-    }
+    profile = _profile(tmp_path, source, target)
     assert fit_profile_head(profile, profile_path) == target
     result = pq.read_table(target).to_pylist()[0]
     assert result["seed"] == 4 and len(result["weights"]) == 2 and len(result["embedding_sha256"]) == 64

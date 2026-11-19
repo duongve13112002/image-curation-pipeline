@@ -93,6 +93,8 @@ def evaluate_profile(profile: dict[str, Any], project_root: Path, profile_path: 
     report["parse_failures"] = run["parse_failures"]
     report["reported_unscored_images"] = run["unscored_images"]
     report["warnings"] = run["warnings"]
+    if "head_binding" in run:  # a head fitted on another dataset: name both sides (decision 352)
+        report["head_binding"] = run["head_binding"]
     report["artifact_hash_scope"] = "declared manifest pins; artifact files not verified by evaluation"
     return write_run_evidence(
         project_root,

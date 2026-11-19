@@ -10,6 +10,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .head_binding import check_evidence_block
 from .locking import file_digest
 
 RUN_KEYS = {
@@ -57,8 +58,10 @@ def read_score_table(profile: dict[str, Any], profile_path: Path, source: Path) 
         run = json.loads(metadata[b"aesthetic_run"].decode("utf-8"))
     except (KeyError, ValueError, UnicodeDecodeError):
         raise ValueError("score table lacks valid run provenance") from None
-    if not isinstance(run, dict) or set(run) != RUN_KEYS:
+    if not isinstance(run, dict) or set(run) not in (RUN_KEYS, RUN_KEYS | {"head_binding"}):
         raise ValueError("score table run provenance is invalid")
+    if "head_binding" in run:  # written only when a head fitted on another dataset scored this table
+        check_evidence_block(run["head_binding"])
     artifacts = {f"{item['category']}:{item['id']}": item["sha256"] for item in profile["artifacts"]}
     if run["profile_sha256"] != profile_hash or run["artifact_sha256"] != artifacts:
         raise ValueError("score table lineage does not match current profile and artifact pins")
