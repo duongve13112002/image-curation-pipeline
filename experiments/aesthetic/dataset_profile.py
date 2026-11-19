@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,50 @@ class DatasetProfile:
     labels: Path
     seed: int
     tune_count: int
+
+
+@dataclass(frozen=True)
+class AadbProfile:
+    labels: Path
+    group: str
+    score_min: float
+    score_max: float
+
+
+def load_aadb_profile(profile_path: Path, project_root: Path) -> AadbProfile:
+    """Strict AADB label settings: the official file, the group name and the declared score range."""
+    root = project_root.resolve(strict=True)
+    profile = profile_path.resolve(strict=True)
+    if not profile.is_relative_to(root):
+        raise ValueError("dataset profile escapes project root")
+    with profile.open(encoding="utf-8") as stream:
+        data = json.load(stream, object_pairs_hook=_unique_object)
+    if not isinstance(data, dict) or set(data) != {"labels", "group", "score_min", "score_max"}:
+        raise ValueError("AADB profile needs exactly labels, group, score_min and score_max")
+    labels, group = data["labels"], data["group"]
+    low, high = data["score_min"], data["score_max"]
+    if (
+        not isinstance(labels, str)
+        or not labels
+        or "\\" in labels
+        or ":" in labels
+        or Path(labels).is_absolute()
+    ):
+        raise ValueError("labels must be a nonempty project-relative path")
+    target = (root / labels).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError("label path escapes project root")
+    if not isinstance(group, str) or not group:
+        raise ValueError("group must be a nonempty string")
+    if (
+        type(low) not in (int, float)
+        or type(high) not in (int, float)
+        or not math.isfinite(low)
+        or not math.isfinite(high)
+        or low >= high
+    ):
+        raise ValueError("score_min and score_max must be finite numbers with min below max")
+    return AadbProfile(target, group, float(low), float(high))
 
 
 def load_dataset_profile(profile_path: Path, project_root: Path) -> DatasetProfile:

@@ -87,9 +87,11 @@ def fetch_datasets(
                 raise ValueError("dataset target and existing directory are required")
             output = target.with_suffix("")
             marker = output / ".aesthetic-artifact.json"
+            # A non-ZIP artifact (a label file) stays as one verified file; only a .zip is extracted.
+            plain = target.suffix.lower() != ".zip"
             if output.is_symlink():
                 raise ValueError("extraction destination is a link")
-            if output.exists():
+            if output.exists() and not plain:
                 if marker.is_symlink() or not marker.is_file():
                     raise ValueError("existing extraction has no completion marker")
                 done = json.loads(marker.read_text(encoding="utf-8"))
@@ -135,6 +137,8 @@ def fetch_datasets(
                             raise
                 else:
                     raise RuntimeError("fetch retry loop exhausted")
+            if plain:
+                return archive
             _extract_zip(
                 archive,
                 output,

@@ -68,7 +68,7 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 # pillow-heif and OpenCV ship no usable inline types (decode pass, T-006/T-007); Pillow and numpy are typed.
-module = ["pillow_heif", "pillow_heif.*", "cv2", "cv2.*"]
+module = ["pillow_heif", "pillow_heif.*", "cv2", "cv2.*", "scipy", "scipy.*"]  # scipy.io only: the AADB label reader (T-AESAADB)
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
