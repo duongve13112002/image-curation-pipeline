@@ -128,3 +128,41 @@ Questions for the user, ranked, each with a recommendation:
 Noticed, not done: (i) `docs/run-guide.md` says `integrity.min_side_px` has no fit while DF's `filters.min_side.flag_below` is fitted-by-retention: two different keys, easy to confuse; (ii) rows 5 and 10 look like fitted values in DF but row 5 is a retained start value and row 10 maps no label to a reject or flag.
 
 Scratch `.tmp/fcfg/` removed at the end (see the final line).
+
+## Build report (2026-11-19, worktree `fcfgb`, code `f706f81`, section (6) implemented)
+
+Progress: (1) read the loader, example, DE/DF, run guide; (2) wrote `configs/curation.server.proposal.yaml` and loaded it; (3) wrote the deploy example and loaded it; (4) wrote `evidence/final-config/proposal.md` and `docs/run-guide.md` section; (5) ran the profile sweeps (below).
+
+**Behaviour.** Four deliverables, all marked proposal pending user review (decision 279):
+- `configs/curation.server.proposal.yaml`: `extends: curation.example.yaml`, `status: template`, `purpose: production`. Typed values: only decided (decisions 89, 166, 210, 214, 244/246/254, 291, 298; R-036), the user's operating point (decision 245) with `fit.operating_points`, and PM recommendations for Q1-Q4, each commented with its source. Every other fit-owned key is restated as its own sentinel with a gap letter. Kept as sentinels by choice: `vlm.budget_calls.main` (the user's number), `cloud_claude`/`cloud_gemini` (`ask_user`, comment names the recommendation 0), `fit.min_folders_per_class`.
+- `configs/curation.server.deploy.example.yaml`: `extends` the proposal; the 22 `deploy_required` placeholders (machine values, VLM URL, `apply` roots), no typed value.
+- `evidence/final-config/proposal.md`: all 35 inventory rows (value, status, evidence path and commit, gap), gaps A-J, Q1-Q5 with recommendations, aesthetic findings, R-009 statement.
+- `docs/run-guide.md`: "Production server run (proposal)", items (a)-(h) and the run order; states honestly that no benchmark command exists (gap H) and that `fit` writes only the dev overlay (gap B).
+
+**Loader commands (own output, `PYTHONPATH=src`, project `.venv`).**
+- `python -m curation.profile configs/curation.server.proposal.yaml --project-root .`: exit 0, "accepted at inspect level: template profile, hash sha256:01b20d2f..." 214 sentinels (3 `ask_user`, 22 `deploy_required`, 102 `design_required`, 6 `fit_from_audit`, 44 `fit_from_bench`, 25 `fit_from_gt`, 10 `fit_from_pilot`, 1 `fit_from_reference_outliers`); example had 225 lines.
+- `... --mode route`: exit 1, "profile refused: 35 problem(s)"; `--mode decide`: exit 1, "profile refused: 23 problem(s)"; every problem is the `template` status or a `[sentinel]` read by the mode.
+- `python -m curation.profile configs/curation.server.deploy.example.yaml --project-root .`: exit 0; all 22 `deploy_required` originate in the deploy example.
+
+**Tests.** No source change. No test enumerates `configs/*.yaml` except `tests/fit/test_fit_header.py` (files holding the fit marker; the new files hold none). The qwen8b example is registered only by its own test; no sweep needed a registration, so none was added. No digest-pinned input changed (config files only; no stage hash input or pinned digest file touched). Run through `tools/agent-workflow/test_slot.py`, `-n 2`, `TEMP`/`TMP`/`--basetemp` under the worktree `.tmp/`, free RAM 19 GB and free commit 30.1 GB before; started only after `peer-heavy.flag` was gone. Run 1: `tests/profile tests/fit/test_fit_header.py tests/fit/test_fit_profile.py`: 1681 passed, 2 skipped, **620 errors**, all at fixture setup in `tests/tracked_copy.py:49` ("git ls-files failed", empty stderr) in six files (`test_validation.py`, `test_wait_limits.py`, `test_yaml_strict.py`, `test_t022c_profile.py`, `test_fit_profile.py`, `test_fit_header.py`); the same `git ls-files` command run by hand returned 0 and listed the files; cause not found (assumption: a transient git failure while the PM or a peer used git; not proven). Run 2, only those six files: 826 passed, 0 errors. `test_examples_and_modes.py` alone: 76 passed. No failing assertion in either run; the two runs together cover the whole requested set. `test_config_key_effect.py` is in `tests/profile` and passed in run 1.
+
+**Configuration audit.** No new schema key and no new default: every key in the proposal already exists in `curation.example.yaml` with its own validated config. Rows per typed value group:
+
+| Value | Validated config | Example profile | Non-default override test | Refusal test | Literal class |
+|---|---|---|---|---|---|
+| `embedding.main_model.chosen` siglip2 | schema, `main_text_pair` rule | proposal | existing profile tests (`tests/profile`), no new | existing sentinel refusal; loader command above | configurable (Q4) |
+| `concepts.health.*` 0.4878/0.90 + `fit.operating_points` | `fit_operating_points` rule | proposal | existing operating-point tests; no new | loader refuses an operating point that is a sentinel; no new | configurable (decision 245) |
+| `fit.*` targets (`precision_min`, `false_flag_budget`, `dup_merge_precision_min`, `calibration.ece_max`, `vlm_precision_min`) | schema | proposal | none added | `route`/`decide` refusal shown for the remaining sentinels | configurable |
+| `router.precision_target`, `candidate_recall_target`, `*_auto_accept` | schema | proposal | none added | same | configurable |
+| `filters.min_side/aspect/file_bytes` 256/3.0/5120 | schema | proposal | none added | same | configurable, `start retained` |
+| `review.monitor_sample_max`, `decision.*`, `vlm.image_max_side` | schema | proposal | none added | same | configurable |
+| every sentinel and `deploy_required` placeholder | registry refuses by mode | proposal, deploy example | n/a | `route` and `decide` exits 1 (above) | defect-free: sentinel, no literal |
+
+Gap in the audit: no new non-default override or refusal tests were written (no source change, brief expected none); the audit relies on existing tests and the loader commands above. Not a hidden default: nothing is read from code defaults.
+
+**Current status.** Four proposal files written and loader-checked; tests per the line above; nothing committed (the PM commits).
+**What was already done.** Step 0 inventory (rows 1-35, gaps A-J, Q1-Q5) by the scout; this build only implements section (6).
+**What the next agent must do.** PM: review and commit the four files and this task file; ask the user Q1-Q5. If the user accepts, a code task for gap B (production fit and `origin: production`) and the run on the user's server for gaps A, H, I; a code task for gap G (`nsfw_level`).
+**What must not be repeated.** Do not copy `curation.dev.fitted.yaml` values or extend it; do not type a value for a sentinel; do not run `apply --execute`; do not name a production VLM; do not rebuild the inventory.
+
+**Noticed, not done.** (iii) No benchmark command exists for the `fit_from_bench` keys (`docs/storage-backends.md:172`); a task would be needed. (iv) `fit.min_folders_per_class` has no recommendation in Q1; the user must give a number.

@@ -1,0 +1,58 @@
+# PROPOSAL, PENDING USER REVIEW (T-FINALCFG, decisions 218, 231, 279): the machine and deployment values of the production server
+# profile, as `deploy_required` placeholders. Decision 231: machine values (GPUs, VRAM, CPU, RAM, data location) and the VLM URL are
+# the user's; decision 52: no production VLM is named in the repository. This file types no value for any of them.
+#
+# Use: copy it to `configs/curation.server.local.yaml` (`*.local.yaml` stays out of Git), keep `extends:` pointing at
+# curation.server.fitted.yaml (the proposal with the dev-tested values), replace each placeholder below with the value of your machine, and add the values the benchmark
+# and the production fit produce (docs/run-guide.md, "Production server run (proposal)"). The registry refuses a run mode that reads
+# a placeholder, so this example loads at inspect level only: `python -m curation.profile configs/curation.server.deploy.example.yaml --project-root .`
+#
+# Not repeated here (inherited, with their defaults, from curation.example.yaml): `runtime.gpus` (auto-discovery unless you list ids),
+# `runtime.cpu_workers`, `runtime.parallel_stages`, `storage.data_root` (default `data/` under the project root; set a path under it or an
+# object-store URI with `storage.backend: object`), `deployment.agent_runs_kubectl: false` (decision 57).
+schema_version: 1
+extends: curation.server.fitted.yaml
+status: template
+purpose: production
+
+deployment:
+  where: deploy_required                 # k8s_job | server | local: the same code runs in all three
+  gpu_pods: deploy_required              # how GPU pods are provided (the Kubernetes overlay sets separate_jobs)
+
+input:
+  sources:
+    - {id: main, root: deploy_required, mode: folder, concept_csv: auto, info_root: null}   # your crawl, read only; free_style or folder mode per source (R-011, R-013)
+
+runtime:
+  vram_budget_gb: deploy_required        # per GPU, under the GPU's total memory (AGENTS.md section 8: record nvidia-smi before and after each GPU job)
+
+storage:
+  object:                                # only when storage.backend is `object` (an object store)
+    endpoint_url: deploy_required
+    region: deploy_required
+    url_style: deploy_required
+    credentials: {key_file: deploy_required}   # a file under .secrets/, read only by project Python
+  scratch:
+    path: deploy_required                # not inside data_root and not the reverse
+    max_gb: deploy_required
+
+model_store:
+  download: {max_total_gb: deploy_required}   # your download budget; the dev machine's 40 GB is decision 87 and does not apply to your server
+
+dedup:
+  candidate_search: {max_resident_gb: deploy_required}   # host memory the S4 index may hold
+
+vlm:
+  backends:
+    main:                                # your backend; the model is never named in the repository (decision 52)
+      base_urls: [deploy_required]       # one or several endpoints, requests are spread over them (the VLM URL, decision 231)
+      dialect: deploy_required           # llama_server | vllm | openai_generic
+      model: {id: deploy_required, revision: deploy_required}
+      accepted_image_formats: deploy_required   # the formats your engine decodes
+      max_request_image_bytes: deploy_required
+    cloud_claude: {thinking_off_wire: deploy_required}   # only if a profile role binds this cloud backend (paid calls are a user decision, decisions 88 and 259)
+    cloud_gemini: {thinking_off_wire: deploy_required}   # same
+
+apply:
+  output_root: deploy_required           # where `apply` copies or moves the kept files (a dry run writes only its journal)
+  quarantine_root: deploy_required       # where removed files are quarantined

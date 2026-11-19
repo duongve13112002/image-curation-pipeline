@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from .. import fspath
 from . import paths as P
 from .adopt import adopt_problems
 from .enums import (
@@ -27,7 +31,7 @@ from .enums import (
     STORAGE_BACKENDS,
     TEXT_DETECTOR_ADAPTERS,
 )
-from .problems import Ctx
+from .problems import Ctx, ProfileError
 from .reads import DEFAULT_ROLE_BACKEND, role_backend_name
 from .sentinels import Sentinel
 from .spec import INVALID
@@ -769,6 +773,9 @@ def _crop_band(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 FIT_RECORD = "fit_result.json"
 # protocol-bound: a bounded parser limit for that record (it holds a few dozen values and counts)
 FIT_RECORD_MAX_BYTES = 4 * 1024 * 1024
+# protocol-bound: splits the dev-fitted file into its hand-written header and the region the fit mode writes
+# (the one definition: `curation.fit.overlay.MARKER` is this value)
+FIT_OVERLAY_MARKER = "# --- below this line: written by `python -m curation.fit` ---"
 
 
 def _value_at(v: dict[str, Any], dotted: str) -> tuple[bool, Any]:
@@ -825,6 +832,7 @@ def _fitted_record_problems(
     record_file: Path,
     all_keys: list[Any] | None = None,
     inherited: Mapping[str, Any] | None = None,
+    adopted_only: bool = False,
 ) -> list[str]:
     """The record of a fit run against this profile: same origin, and every value it adopted is in the profile
     unchanged and listed in `fitted.keys` (so a hand-edited value, a relabelled origin or a key dropped from the list
@@ -852,12 +860,38 @@ def _fitted_record_problems(
         if exists:
             present[key] = got
     problems.extend(record_value_problems(values, present, keys, all_keys, inherited))
+    if adopted_only:
+        problems.extend(_status_problems(record, [k for k in keys if isinstance(k, str)]))
     bound = values if all_keys is None else [k for k in keys if isinstance(k, str)]
     problem = _embedding_binding_problem(
         v, record, sorted(k for k in bound if k.startswith(EMBEDDING_FITTED_PREFIXES))
     )
     if problem is not None:
         problems.append(problem)
+    return problems
+
+
+# protocol-bound: the statuses of a fit record's result (fit/result.py) that adopt a value; an `unconfirmed` or `not_run` result
+# adopts none (decision 356: an unconfirmed fit never becomes a value)
+ADOPTING_STATUSES = ("fitted", "start_retained")
+
+
+def _status_problems(record: dict[str, Any], keys: list[str]) -> list[str]:
+    """T-DEVPROV: each bound key is adopted by a result of the record whose status adopts a value."""
+    results = record.get("results")
+    problems: list[str] = []
+    for key in keys:
+        statuses = [
+            r.get("status")
+            for r in (results if isinstance(results, list) else [])
+            if isinstance(r, dict) and isinstance(r.get("values"), dict) and key in r["values"]
+        ]
+        if not statuses:
+            problems.append(f"{key!r} is adopted by no result of the fit record")
+        elif any(s not in ADOPTING_STATUSES for s in statuses):
+            problems.append(
+                f"{key!r} has status {statuses!r} in the fit record: only {' or '.join(ADOPTING_STATUSES)} results are used (decision 356)"
+            )
     return problems
 
 
@@ -913,7 +947,7 @@ def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
 
 @rule(
     "fitted_origin",
-    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b)",
+    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b); `production_use` (T-DEVPROV, decision 355) lets a purpose-production profile carry dev-fitted values only when exactly one chain file (none of purpose smoke) sets `fitted` and declares it, `records` bind every key to an adopting result (fitted or start_retained), and each binding and value equals the dev-fitted overlay `source_overlay` and its models agree in repository and revision",
 )
 def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     block = v.get("fitted")
@@ -921,6 +955,11 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         return
     origin, purpose = block.get("origin"), v.get("purpose")
     needed = {"dev": "smoke", "production": "production"}.get(origin) if isinstance(origin, str) else None
+    use = block.get("production_use")
+    if "production_use" in block and origin == "dev":
+        # T-DEVPROV (decision 355): dev-tested values in a production profile keep origin `dev`, so the fit record check
+        # stays exact; `_production_use` checks the purpose and every other path is unchanged
+        needed = None
     if needed is not None and isinstance(purpose, str) and purpose != needed:
         _err(
             ctx,
@@ -943,12 +982,186 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         if isinstance(key, str) and (problem := _fitted_key_problem(v, key)) is not None:
             _err(ctx, "cross", f"fitted.keys[{i}]", f"{key!r} {problem}")
     records = block.get("records")
+    if "production_use" in block:
+        _production_use(v, ctx, root, block, use)
     if isinstance(records, list):
-        _fitted_records(v, ctx, root, origin, keys, block.get("evidence"), records)
+        _fitted_records(v, ctx, root, origin, keys, block.get("evidence"), records, "production_use" in block)
         return
     for i, rel in enumerate(block.get("evidence") or []):
         for problem in _evidence_problems(v, origin, keys, root, rel, None, ctx.inherited):
             _err(ctx, "cross", f"fitted.evidence[{i}]", problem)
+
+
+# protocol-bound: a bounded parser limit for the dev-fitted overlay a `production_use` block names (a small YAML file)
+SOURCE_OVERLAY_MAX_BYTES = 1024 * 1024
+# safety-bound: a source overlay is loaded to compare bindings; one that itself declares `production_use` would recurse
+_SOURCE_LOAD: ContextVar[bool] = ContextVar("curation_profile_source_overlay_load", default=False)
+
+
+def _production_use(v: dict[str, Any], ctx: Ctx, root: Path, block: dict[str, Any], use: Any) -> None:
+    """T-DEVPROV (decision 355, N151): a production profile may carry values fitted on the dev machine only when it declares
+    `fitted.production_use` and every one of them is bound to the dev-fitted overlay `source_overlay` and its fit record."""
+    key = "fitted.production_use"
+    if block.get("origin") != "dev":
+        return  # origin `production` is refused by the caller; no second message
+    if v.get("purpose") != "production":
+        _err(
+            ctx,
+            "cross",
+            key,
+            "dev-tested values in a profile need purpose 'production': a smoke profile is a dev profile",
+        )
+    if not isinstance(block.get("records"), list):
+        _err(
+            ctx,
+            "cross",
+            key,
+            "needs `fitted.records`: every dev-tested value is bound to the evidence report that fitted it",
+        )
+    if _SOURCE_LOAD.get():
+        _err(
+            ctx,
+            "cross",
+            key,
+            "a source overlay never declares `production_use` itself (it is the dev-fitted file)",
+        )
+        return
+    _chain_problems(ctx, key)
+    source = _source_values(ctx, root, use)
+    if source is not None:
+        _source_problems(v, ctx, block, source)
+
+
+def _chain_problems(ctx: Ctx, key: str) -> None:
+    chain = ctx.fitted_chain
+    if chain is None:
+        _err(ctx, "cross", key, "the file chain is unknown, so the dev-tested values cannot be checked")
+        return
+    for f in chain:
+        if f.purpose == "smoke":
+            _err(
+                ctx,
+                "cross",
+                key,
+                f"{f.name} has purpose 'smoke': a production profile never extends a dev profile or the dev-fitted overlay; "
+                "the dev-tested values are bound through `source_overlay` instead",
+            )
+    holders = [f for f in chain if f.sets_fitted]
+    if len(holders) != 1:
+        # a file that declares `production_use` also sets `fitted` (it sits inside that block), so with one holder the
+        # holder is the declaring file: no separate "declared elsewhere" case exists (F4, branch dropped)
+        _err(ctx, "cross", key, f"exactly one file of the chain sets `fitted`, found {len(holders)}")
+
+
+def _source_values(ctx: Ctx, root: Path, use: Any) -> dict[str, Any] | None:
+    """The validated values of the dev-fitted overlay named by `source_overlay`, or None after reporting why not."""
+    from .config import thaw
+    from .load import load_profile  # a load of the source overlay, so its own chain and rules are checked too
+
+    key = "fitted.production_use.source_overlay"
+    rel = use.get("source_overlay") if isinstance(use, dict) else None
+    if not (isinstance(rel, str) and not P.has_parent_segment(rel) and not P.looks_absolute(rel)):
+        return None  # the schema check reports it
+    path = fspath.resolve(root / rel)
+    if not P.is_under(path, fspath.resolve(root)):
+        # defensive: the schema's `relative` path check (paths.check_relative) refuses a link out of the root first, with
+        # the same text; this keeps the read below inside the root even if that check changes
+        _err(ctx, "cross", key, f"{rel!r} resolves (links included) to a location outside the project root")
+        return None
+    try:
+        size = path.stat().st_size
+    except OSError:
+        _err(ctx, "cross", key, f"the source overlay {rel!r} does not exist")
+        return None
+    if not path.is_file() or size > SOURCE_OVERLAY_MAX_BYTES:
+        _err(ctx, "cross", key, f"{rel!r} is not a profile file of at most {SOURCE_OVERLAY_MAX_BYTES} bytes")
+        return None
+    token = _SOURCE_LOAD.set(True)
+    try:
+        loaded = load_profile(path, project_root=root)
+    except ProfileError as exc:
+        _err(ctx, "cross", key, f"the source overlay {rel!r} does not load: {exc.problems[0].format()}")
+        return None
+    finally:
+        _SOURCE_LOAD.reset(token)
+    values = thaw(loaded.values)
+    held = values.get("fitted") if isinstance(values, dict) else None
+    if not (isinstance(held, dict) and held.get("origin") == "dev" and isinstance(held.get("records"), list)):
+        _err(
+            ctx,
+            "cross",
+            key,
+            f"{rel!r} is not a dev-fitted overlay (a `fitted` block with origin 'dev' and `records`)",
+        )
+        return None
+    if (why := _fit_written_problem(path.read_text(encoding="utf-8"), held)) is not None:
+        _err(ctx, "cross", key, f"{rel!r} {why}")
+        return None
+    out: dict[str, Any] = values
+    return out
+
+
+def _fit_written_problem(text: str, held: dict[str, Any]) -> str | None:
+    """Why `text` is not a fit-written overlay, or None. The fit mode writes the `fitted` block only below the marker and the
+    hand-written header never carries one (the invariant tests/fit/conftest.py asserts for the dev-fitted file), so a smoke
+    profile someone bound to an old record is refused (T-DEVPROV fix round 1, F1). The block must equal the loaded one, so
+    a parent file cannot contribute it. A forged generated region still passes: that stays in the hand-copy class (N151)."""
+    if FIT_OVERLAY_MARKER not in text:
+        return "has no fit overlay marker: a source overlay is the file the fit mode wrote, not a hand-made profile"
+    head, region = text.split(FIT_OVERLAY_MARKER, 1)
+    try:
+        above, below = yaml.safe_load(head) or {}, yaml.safe_load(region) or {}
+    except yaml.YAMLError:
+        return "has a header or generated region that is not YAML"
+    if not isinstance(above, dict) or not isinstance(below, dict):
+        return "has a header or generated region that is not a mapping"
+    if "fitted" in above:
+        return "sets `fitted` above the fit overlay marker: only the fit mode writes it, below the marker"
+    if below.get("fitted") != held:
+        return "does not hold its `fitted` block in the generated region below the fit overlay marker"
+    return None
+
+
+def _bindings(block: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for entry in block.get("records") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("keys"), list):
+            out.update({k: entry.get("evidence") for k in entry["keys"] if isinstance(k, str)})
+    return out
+
+
+def _source_problems(v: dict[str, Any], ctx: Ctx, block: dict[str, Any], source: dict[str, Any]) -> None:
+    """Every key of this profile's block is a key of the source overlay with the same evidence report and the same value
+    (P6: a refit of the overlay makes this profile fail until it is updated), and the models both registries name are one
+    repository at one revision (P5: the fit records of the dedup cuts bind no model, so this is the check that exists)."""
+    held = _bindings(source["fitted"])
+    for key, evidence in _bindings(block).items():
+        if key not in held:
+            _err(ctx, "cross", "fitted.records", f"{key!r} is not a key the source overlay fitted")
+        elif held[key] != evidence:
+            _err(
+                ctx,
+                "cross",
+                "fitted.records",
+                f"{key!r} is bound to {evidence!r} but the source overlay binds it to {held[key]!r}: "
+                "the overlay was refitted, update this profile",
+            )
+        else:
+            here, there = _value_at(v, key), _value_at(source, key)
+            if here != there:
+                _err(ctx, "cross", key, f"is {here[1]!r} here but {there[1]!r} in the source overlay")
+    ours, theirs = v.get("models"), source.get("models")
+    if isinstance(ours, dict) and isinstance(theirs, dict):
+        for name in sorted(set(ours) & set(theirs)):
+            a, b = ours[name], theirs[name]
+            for field in ("repository", "revision"):
+                if isinstance(a, dict) and isinstance(b, dict) and a.get(field) != b.get(field):
+                    _err(
+                        ctx,
+                        "cross",
+                        f"models.{name}.{field}",
+                        f"is {a.get(field)!r} here but {b.get(field)!r} in the source overlay the dev-tested values were fitted with",
+                    )
 
 
 def _evidence_problems(
@@ -959,17 +1172,27 @@ def _evidence_problems(
     rel: Any,
     all_keys: list[Any] | None = None,
     inherited: Mapping[str, Any] | None = None,
+    adopted_only: bool = False,
 ) -> list[str]:
     """Problems of one cited evidence report: it exists, and its fit record agrees with the profile for `keys`."""
     if not (isinstance(rel, str) and not P.has_parent_segment(rel) and not P.looks_absolute(rel)):
         return []  # the schema check reports it
     if not (root / rel).is_file():
         return [f"the evidence report {rel!r} does not exist (R-004)"]
-    return _fitted_record_problems(v, origin, keys, (root / rel).with_name(FIT_RECORD), all_keys, inherited)
+    return _fitted_record_problems(
+        v, origin, keys, (root / rel).with_name(FIT_RECORD), all_keys, inherited, adopted_only
+    )
 
 
 def _fitted_records(
-    v: dict[str, Any], ctx: Ctx, root: Path, origin: Any, keys: list[Any], evidence: Any, records: list[Any]
+    v: dict[str, Any],
+    ctx: Ctx,
+    root: Path,
+    origin: Any,
+    keys: list[Any],
+    evidence: Any,
+    records: list[Any],
+    adopted_only: bool = False,
 ) -> None:
     """T-FITMERGE: each key is bound to the evidence report of the run that fitted it, and is checked against that
     report's record alone. The bindings must cover `fitted.keys` exactly, once each, and `fitted.evidence` must name
@@ -995,6 +1218,7 @@ def _fitted_records(
             entry.get("evidence"),
             keys,
             ctx.inherited,
+            adopted_only,
         ):
             _err(ctx, "cross", f"fitted.records[{i}].evidence", problem)
 

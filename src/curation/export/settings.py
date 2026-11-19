@@ -8,6 +8,7 @@ every profile key and table S8 read. A storage, runtime or model key therefore n
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -32,6 +33,9 @@ _NOT_IN_OUTCOMES: dict[str, str] = {
 # leaves out the files directly in a folder-mode root (no concept folder); v4 (T-CTXGEN): the `generated_tags` column
 # and the generated concept and tag counts of the report
 CODE_VERSION = b"export.v4"
+# protocol-bound: the key of the report and of the manifest's Parquet / Arrow schema metadata that names dev-tested values
+# (T-DEVPROV, decision 355); present only when the profile declares `fitted.production_use`
+PROVENANCE_KEY = "fitted_provenance"
 _KEYS = frozenset({"format", "untagged_folder", "extra_columns", "remove"})
 _REMOVE_KEYS = frozenset({"outcomes", "no_match", "unresolved_review", "flags"})
 
@@ -46,6 +50,9 @@ class ExportSettings:
     remove_unresolved_review: bool
     remove_flags: frozenset[str]
     stage_hash: str
+    # canonical JSON of {fitted_origin, production_use, evidence} when the profile declares `fitted.production_use`, else None
+    # (the report and the manifest then carry no key and every byte equals that of a profile without `fitted`)
+    provenance: str | None = None
 
     @property
     def manifest_file(self) -> str:
@@ -73,7 +80,11 @@ class ExportSettings:
         flags = _names(remove, "export.remove", "flags", FLAGS)
         no_match = _bool(remove, "export.remove", "no_match")
         unresolved = _bool(remove, "export.remove", "unresolved_review")
-        stage_hash = "sha256:" + hashlib.sha256(CODE_VERSION + b"\0" + canonical_bytes(block)).hexdigest()
+        provenance = _provenance(values)
+        bound = CODE_VERSION + b"\0" + canonical_bytes(block)
+        if provenance is not None:  # bound only when present, so a profile without it keeps its stage hash
+            bound += b"\0" + provenance.encode("utf-8")
+        stage_hash = "sha256:" + hashlib.sha256(bound).hexdigest()
         return cls(
             format=fmt,
             untagged_folder=untagged,
@@ -83,6 +94,7 @@ class ExportSettings:
             remove_unresolved_review=unresolved,
             remove_flags=frozenset(flags),
             stage_hash=stage_hash,
+            provenance=provenance,
         )
 
     @classmethod
@@ -90,6 +102,20 @@ class ExportSettings:
         from curation.profile import thaw
 
         return cls.from_values(thaw(config.values))
+
+
+def _provenance(values: Mapping[str, Any]) -> str | None:
+    """The provenance of dev-tested values a profile declares (`fitted.production_use`), as canonical JSON, else None."""
+    fitted = values.get("fitted")
+    if not isinstance(fitted, Mapping) or not isinstance(fitted.get("production_use"), Mapping):
+        return None
+    evidence = fitted.get("evidence")
+    doc = {
+        "fitted_origin": fitted.get("origin"),
+        "production_use": dict(fitted["production_use"]),
+        "evidence": list(evidence) if isinstance(evidence, list | tuple) else [],
+    }
+    return json.dumps(doc, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
 
 def _block(values: Mapping[str, Any], where: str, key: str) -> Mapping[str, Any]:

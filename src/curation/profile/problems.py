@@ -44,6 +44,17 @@ class PathUse:
     mark: Mark
 
 
+@dataclass(frozen=True, slots=True)
+class ChainFile:
+    """What one file of the `extends` chain says about itself (T-DEVPROV): its display name, its own `purpose` text (None when it
+    sets none), whether it sets a `fitted` block and whether that block declares `production_use`."""
+
+    name: str
+    purpose: str | None
+    sets_fitted: bool
+    production_use: bool
+
+
 @dataclass
 class Ctx:
     """Collects problems, sentinel positions, value origins and path uses during one validation."""
@@ -57,6 +68,9 @@ class Ctx:
     # stays a `Sentinel`); filled by the loader, None = unknown, so the fit record rule stays strict. A key whose value
     # equals its inherited default is no fitted claim; a fit-written key is a sentinel there (T-REFITFIX)
     inherited: dict[str, Any] | None = None
+    # the files of the chain, root-most first (T-DEVPROV); filled by the loader, None = unknown, which refuses a
+    # `fitted.production_use` block because the chain cannot be checked
+    fitted_chain: tuple[ChainFile, ...] | None = None
 
     def error(self, code: str, path: str, mark: Mark | None, message: str) -> None:
         self.problems.append(Problem(code, path, message, mark))

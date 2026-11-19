@@ -20,7 +20,7 @@ from . import paths as P
 from .config import Config, FrozenDict, SourceFile
 from .model import PROFILE_SPEC
 from .paths import schema_dir
-from .problems import Ctx, Problem, ProfileError
+from .problems import ChainFile, Ctx, Problem, ProfileError
 from .rules import run_rules
 from .spec import INVALID
 from .yamlio import Entry, MapNode, Mark, Node, Scalar, YamlProblem, parse_yaml
@@ -215,6 +215,23 @@ def inherited_values(chain: list[_File], root: Path) -> dict[str, Any] | None:
     return flat_values(checked) if isinstance(checked, dict) else None
 
 
+def chain_facts(chain: list[_File]) -> tuple[ChainFile, ...]:
+    """T-DEVPROV: per file of the chain, its own `purpose`, whether it sets `fitted` and whether that block declares
+    `production_use`. Read from the parsed nodes before merging, because a merge hides which file wrote what."""
+    out: list[ChainFile] = []
+    for f in chain:
+        purpose = f.node.entries.get("purpose")
+        fitted = f.node.entries.get("fitted")
+        declares = (
+            isinstance(fitted.value, MapNode) and "production_use" in fitted.value.entries
+            if fitted
+            else False
+        )
+        text = purpose.value.text if purpose is not None and isinstance(purpose.value, Scalar) else None
+        out.append(ChainFile(f.name, text, fitted is not None, declares))
+    return tuple(out)
+
+
 def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None = None) -> Config:
     """Load `path` (relative paths are relative to `project_root`) into one validated, immutable `Config`.
 
@@ -236,7 +253,9 @@ def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None
     merged: Node = chain[0].node
     for later in chain[1:]:
         merged = merge_nodes(merged, later.node)
-    ctx = Ctx(schema_dir=schema_dir(root), inherited=inherited_values(chain, root))
+    ctx = Ctx(
+        schema_dir=schema_dir(root), inherited=inherited_values(chain, root), fitted_chain=chain_facts(chain)
+    )
     values: Any = PROFILE_SPEC.check(merged, "", ctx)
     if isinstance(values, dict):
         run_rules(values, ctx, root)
