@@ -22,6 +22,8 @@ from experiments.aesthetic.laion_head import LaionHead
 from experiments.aesthetic.qjudger_client import JudgeResult, QJudgerClient
 from experiments.aesthetic.score_cli import score_profile
 from experiments.aesthetic.v25_head import V25Head
+from experiments.aesthetic.vlm_fit import ScoreKey
+from experiments.aesthetic.vlm_pipeline import PipelineVlm
 
 
 # float64 is the legacy table of candidates 1-3; float16 is the default stored dtype (decision 333).
@@ -103,12 +105,19 @@ def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
             "pipeline_role": "scorer",
         },
         "vlm": {
+            "mode": "generate",
             "prompt": "judge",
             "score_key": "score",
             "fallback_prompt": "choose",
-            "choice_scores": {"A": 2.0},
+            "choice_letters": ["A"],
+            "choice_scores_artifact": state / "vlm.parquet",
+            "work_dir": state / "vlm-work",
+            "rejection_stop_after": 5,
+            "time_budget_seconds": 3600.0,
+            "sample": {"fit_items": 1, "tune_items": 1, "test_items": 2, "seed": 0, "strata": 1},
         },
     }
+    pipeline_double = ScoreKey(("A",), "openai_compatible", "m", "p0", "p" * 64, "0" * 64, None)
     monkeypatch.setattr("experiments.aesthetic.score_cli.embed_profile", lambda *args: embeddings)
 
     class VlmDouble:
@@ -162,12 +171,24 @@ def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
         )
         judge = QJudgerClient(settings, tmp_path, secret=Secret("owned-test-key"))
     try:
-        result = score_profile(profile, profile_path, tmp_path, vlm_client=VlmDouble(), judge_client=judge)
+        result = score_profile(
+            profile,
+            profile_path,
+            tmp_path,
+            vlm=PipelineVlm(VlmDouble(), "scorer", pipeline_double),
+            judge_client=judge,
+        )
         table = pq.read_table(result)
         assert table.num_rows == 2
         assert all(row["predicted"] is not None for row in table.to_pylist())
         assert (
-            score_profile(profile, profile_path, tmp_path, vlm_client=VlmDouble(), judge_client=judge)
+            score_profile(
+                profile,
+                profile_path,
+                tmp_path,
+                vlm=PipelineVlm(VlmDouble(), "scorer", pipeline_double),
+                judge_client=judge,
+            )
             == result
         )
         if candidate == 5:
@@ -183,13 +204,25 @@ def test_score_candidates_with_synthetic_heads_and_labelled_doubles(
             result.unlink()
             second_state = (state / "shards/00000001.json").read_bytes()
             assert (
-                score_profile(profile, profile_path, tmp_path, vlm_client=VlmDouble(), judge_client=judge)
+                score_profile(
+                    profile,
+                    profile_path,
+                    tmp_path,
+                    vlm=PipelineVlm(VlmDouble(), "scorer", pipeline_double),
+                    judge_client=judge,
+                )
                 == result
             )
             assert (state / "shards/00000001.json").read_bytes() == second_state
         profile_path.write_text('{"changed":true}', encoding="utf-8")
         with pytest.raises(ValueError, match="state"):
-            score_profile(profile, profile_path, tmp_path, vlm_client=VlmDouble(), judge_client=judge)
+            score_profile(
+                profile,
+                profile_path,
+                tmp_path,
+                vlm=PipelineVlm(VlmDouble(), "scorer", pipeline_double),
+                judge_client=judge,
+            )
     finally:
         if candidate == 5:
             judge.close()

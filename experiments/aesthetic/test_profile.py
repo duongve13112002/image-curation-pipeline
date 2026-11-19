@@ -84,9 +84,12 @@ def _ready_profile() -> dict[str, Any]:
     data = json.loads(example.read_text(encoding="utf-8"))
     for name in ("vlm", "qjudger"):
         data[name].update(endpoint="http://localhost:1234/v1", model="local")
-    data["vlm"]["prompt"] = "score"
-    data["vlm"]["fallback_prompt"] = "choose"
-    data["vlm"]["choice_scores"] = {"A": 1, "B": 2}
+    data["vlm"].update(
+        prompt="score",
+        fallback_prompt="choose",
+        swap_prompt="score, reversed order",
+        swap_fallback_prompt="choose, reversed order",
+    )
     data["metrics"] = {"human_low_cut": 2.0, "flag_cut": 3.0}
     data["artifacts"] = [
         {

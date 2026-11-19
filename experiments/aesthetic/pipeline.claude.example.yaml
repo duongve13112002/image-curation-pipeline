@@ -1,0 +1,31 @@
+# Candidate 4, Claude route: the pipeline VLM client against the Anthropic provider (structured-answer route, since the
+# Messages API has no token logprobs: N127, adapters/anthropic.py). Experiment-owned like pipeline.local.example.yaml.
+# Every number is an EXAMPLE value, not measured; the experiment profile's `vlm.*` must repeat the same values. The key
+# file `.secrets/claude.api-key` is named by the dev example and read only by project Python, never by an agent.
+schema_version: 1
+extends: ../../configs/curation.dev.example.yaml
+status: template
+purpose: smoke
+
+vlm:
+  backends:
+    cloud_claude:
+      max_concurrency: 4
+      timeout_s: 120
+      retries: {max: 2, backoff_s: 2.0, max_retry_after_s: 30, jitter: 0.1}
+      thinking_off_wire: {thinking: {type: disabled}}   # N127: the fragment the model named in decision 88 takes; it depends on the model
+      structured_max_tokens: 128                         # the answer object {choice, confidence per letter} is about 60 tokens (an estimate)
+  image_resample: lanczos                                # EXAMPLE, not measured; PM decision pending user review
+  budget_calls: {cloud_claude: 500}                      # decision 339 (500 calls, counted in decision 278's 5000) and decision 341 Q5: a dedicated ledger
+  budget_ledger: vlm-budget-aesthetic-claude
+  roles:
+    scorer:                                              # this profile file is its own run: nothing is shared with S7
+      backend: cloud_claude
+      mode: score_first_token                            # the adapter has no logprobs: the role goes straight to structured_answer with SCORING_FALLBACK
+      prompt_id: aesthetic_abcd_v0
+      image: {format: jpeg, jpeg_quality: 90, transport: data_uri}
+      max_tokens: 1
+      sampling: {temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null, seed: null, stop: []}   # the API takes only stop (N127), so the others are null
+      logprobs: {enabled: true, top_n: 20, mode: raw, answer_tokens_only: false}   # dropped with a recorded warning
+      reasoning: {mode: "off", effort: backend_default, budget_tokens: null, template_kwargs_key: enable_thinking}
+      output: {format: none, schema_id: structured_answer.v0, strict: true, transport: response_format, validate_response: true}

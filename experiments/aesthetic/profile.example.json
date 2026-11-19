@@ -19,10 +19,16 @@
   "embedding": {"tower_kind": "siglip", "artifact_ids": ["siglip2-model"], "storage_dtype": "float16"},
   "scoring": {"candidate": 1, "embedding_table_sha256": null, "head_artifact_id": null, "leak": "unknown", "leak_source": "deploy_required", "pipeline_profile": "configs/curation.example.yaml", "pipeline_role": "scorer", "run_id": "aesthetic"},
   "vlm": {
-    "endpoint": "deploy_required", "model": "deploy_required", "prompt": "deploy_required", "timeout_seconds": 120,
-    "concurrency": 1, "retries": 1, "call_budget": 1000, "max_tokens": 128, "temperature": 0,
-    "top_k": 1, "seed": 42, "thinking": false, "score_key": "score", "fallback_prompt": "deploy_required",
-    "choice_scores": {"A": "fit_from_gt", "B": "fit_from_gt"}
+    "provider": "openai_compatible", "mode": "score_first_token", "endpoint": "deploy_required", "model": "deploy_required",
+    "prompt_id": "aesthetic_abcd_v0", "prompt": "deploy_required", "fallback_prompt": "deploy_required", "score_key": "score",
+    "choice_letters": ["A", "B", "C", "D"],
+    "choice_scores_artifact": "data/aesthetic/state/vlm-choice-scores.parquet", "work_dir": "data/aesthetic/state/vlm-work",
+    "timeout_seconds": 120, "concurrency": 1, "retries": 1, "call_budget": 500, "max_tokens": 1, "structured_max_tokens": 128, "temperature": 0,
+    "top_k": 1, "seed": 42, "thinking": false, "image_max_side": 1024,
+    "fit": {"lambda_grid": [0.01, 0.1, 1.0, 10.0], "min_items": 30},
+    "sample": {"fit_items": 140, "tune_items": 60, "test_items": 150, "seed": 42, "strata": 10},
+    "smoke_items": 5, "retry_reserve": 20, "rejection_stop_after": 5,"time_budget_seconds": 1200,
+    "swap_items": 50, "swap_prompt": "deploy_required", "swap_fallback_prompt": "deploy_required"
   },
   "qjudger": {
     "provider": "openai_chat",
