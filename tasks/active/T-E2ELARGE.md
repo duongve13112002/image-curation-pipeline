@@ -53,4 +53,53 @@ Noticed, not done: the Flowers species-name list (official Oxford file) was not 
 
 ## Configuration audit
 
+No runtime code changed in phase 2 (the code fix is audited in [T-E2ELARGE-fit](T-E2ELARGE-fit.md)). Run-time layers (Git-ignored, hashes in `runs/e2elarge/approval.md`): `router.candidate_p_min` 0.0 (route-layer, held-layer; PM decision pending user review), `vlm.budget_calls.cloud_claude` 64 / 10,000 / 36,000 (pilot, cal, held), held-out VLM keys left at the pre-VLM-fit identity map (PM decision pending user review). Every other value is the accepted profile `configs/curation.dev.e2elarge*.yaml` plus the fit overlay.
+
 ## Handoff
+
+### Result (phase 2 live run, 2026-11-19/20; decision 363: nothing hidden)
+
+What "gold" means here: see `runs/e2elarge/evidence/README.md`. The fit rows are public-benchmark class labels and construction rows (off-topic, edited, defect, near-duplicate), plus a copy of the user's gold folders; an off-topic image is a construction negative (assumption). The held-out split (10,045 label rows, 4 sources) was never fitted on; slices `seen_by_earlier_fits` (caltech256, voc2012, gold copy: optimistic) and `unseen` (flowers102, food101, oxfordpet, kwentar-blur) are reported apart.
+
+Headline (manifest score, `runs/e2elarge/score/score_report.md`, Wilson 95%):
+
+| Measure | Value | Reading |
+|---|---|---|
+| kept_correct_recall | 7,791/7,791 = 1.000 (CI 1.000-1.000); seen 5,082/5,082, unseen 2,709/2,709 | met, but only because almost nothing is removed |
+| wrong_reject_rate | 0/7,791 | met |
+| off_topic_removed_share | **0/436** (CI 0.000-0.009); all 436 kept WITH the wrong folder tag | the pipeline does not clean off-topic images in this configuration |
+| uncertain_share_of_kept | 4,743/9,806 = **0.484** | about half the kept images carry `uncertain`; only a 500-item sample went to review |
+| hard_defect_removed_any | 100/140 = 0.714, **below target 1.0** | the 40 misses are all `tiny`: TOO_SMALL is NOT TESTED (`integrity.min_side_px` 1) |
+| hard reasons NON_IMAGE, TRUNCATED, ANIMATED, ZERO_VARIANCE | 16/16, 40/40, 32/32, 12/12, precision 1.000 each | met |
+| soft_edit_removed_share | 0/1,203 | soft filters are off (blur, compression, watermark, text not fitted) |
+| tag_exact_match | 3,382/3,382 | the folder-keyword tags are copied correctly |
+| near-dup pair recall / precision (run score) | 164/505 = 0.325 / 164/168 = 0.976 | crop copies are expected missed (`dedup.crop_copies.enabled` false); 4 foreign pairs |
+
+Removals: duplicate 139, invalid 84, non_image 16 (quarantine 239 in the apply dry run; copy 9,806). Wrong rejects 0.
+
+S7 (Haiku `claude-haiku-5-5`, `structured_answer` fallback, image side 1024):
+
+- Paid calls: **14,118 of 50,000** (smoke 49, calibration 4,817 incl. pilot 64, held-out 9,252); 0 errors, every attempt 1. Held-out tokens: input 8,294,089, output 444,016. USD not computed (no verified price).
+- Held-out kinds: candidate 5,240 (57%, because `router.candidate_p_min` 0.0), own 2,242, keyword 1,770; bands uncertain 6,726, partial 2,526.
+- **Every held-out call is `unadjudicated` CALIBRATION_MISSING**: the run used the identity map from before the VLM fit, which has no `structured_answer` entry, so no Haiku answer reached S8. Haiku changed no decision; the 9,252 calls are a measurement only.
+- The fitted own calibration (isotonic, test ECE 0.008; `vlm_present_p_min` 0.85, test precision 435/439; `vlm_absent_p_max` 0.167, test recall 436/437) could not be used: candidate (29 present pairs) and keyword (24 absent pairs) are under the floor of 30, and S7 needs every kind (`stage.py:777-791`); the keyword prompt differs, so sharing the own map through `vlm.stage.calibration_kinds` is not possible either.
+- Measured offline (label join, `.tmp/pm-scripts/e2e-own-auc.py`; no decision used it): own raw p_present AUC **0.995** (1,959 in-folder vs 184 off-topic). At raw 0.85: 1,900/1,959 in-folder pass, 3/184 off-topic pass. At raw 0.167: 35/1,959 in-folder and 174/184 off-topic fall below (S8 would still need the router's second signal to reject, R-001). Only 184 of 436 off-topic images got an own request.
+
+Wall time and resources: held-out score 988 s (S2 916 s), route 3,272 s (S7 3,250 s, about 2.8 calls/s), decide 2.5 s; calibration score 555 s, calibration S7 1,686 s. VRAM 0 -> 0 MiB baseline on every GPU step; GPU released to the peer after each. On-disk size after the run: corpus 1.95 GB, run roots 0.34 GB, scratch 0.17 GB (apparent bytes, not an SSD counter).
+
+### Defects and weak points found live
+
+1. Fixed: the fit refused the item-level calibration split (folder on both sides) through the health input guard; fixed by `--calibration-only` (T-E2ELARGE-fit, merged `50f637e`). The phase-1 review missed it.
+2. Procedure design: a run overlay re-inherits a value the fit released (the gold `router.candidate_p_min` came back through `curation.dev.fitted.yaml`), and a child profile may not override a fit-adopted key; worked around with run-time layers.
+3. The VLM fit adopts a calibration file that S7 refuses (kinds without an entry); the fit should say so as not adopted, or the corpus must give each kind 30 pairs per class.
+4. Open, P3: `experiments/e2elarge/run_score.py:160-164` scores only `status == ok` rows, so an all-unadjudicated run reports 0 own rows although `raw_p_present` is present; the metric is named raw.
+5. Open: apply dry run check `d_decisions_current` is `not_run` (the CLI passes no S8 settings).
+6. Not verified: the router calibrator hash in the fit message (bfeab3db...49a1) differs from the copied file bytes (9f5b578e...8857), probably a canonical-form hash.
+7. Not covered: TOO_SMALL, soft filters, router absent cut (unconfirmed 761/779), candidate cuts (not_run, 10 present test pairs), agent review of the 500 exported items (not run).
+
+### Labels
+
+- **Current status:** phase 2 done; numbers above are final for this configuration.
+- **What was already done:** corpus, smoke, calibration fits (router, VLM own), held-out score/route/decide/review-export/apply dry run/score/score-run.
+- **What the next agent must do:** decide with the user whether to fix defects 3-5, grow candidate/keyword calibration pairs to 30, fit soft filters and rerun S8 from the stored answers (no new calls for stored requests).
+- **What must not be repeated:** do not spend calls on a held-out S7 whose calibration cannot adjudicate; check the pilot's `status` column first.
