@@ -1,0 +1,38 @@
+# Fit evidence, run t-candext-voc-ext
+
+Fits on gold only (no silver labels, no model call); fitted on `dev`, confirmed on `test`; origin `dev`: values serve dev runs only (decisions 55, 61, 71).
+
+- Profile hash: `sha256:590668c50e705f1052e8b9ccf919a0ca110d61153fb868102c9536ea600bae34`; overlay target: `none: the external validation never writes the overlay (combine_cuts does, decision 256)`; bulky tables: `runs/fit/t-candext-voc-ext/` (Git-ignored)
+- Interval: wilson, confidence 0.95; confirmation rule `point_estimate`; recall target 0.98; false-flag budgets (fit.false_flag_budget): possible_dup_band 0.05, folder_health 0.05; S8/S9 doubt-rate budget (decision.review_budget_fraction) 0.05
+- Gold fingerprint(s): `sha256:b6c4358831e411b4e3f2ed5466f40cd410974a9d54a0969c6ad0f8cbd4503c51`; split strategy: keyword_components
+- Scenarios: `sc-04c15171e089f243` (gold_baseline)
+- Router confirmation scope `folds` (T-FITCV): the `router.*` results are NOT fitted on `dev` and confirmed on `test`. The pooled `dev` and `test` rows are cut into 5 folds of whole split groups (seed `ground_truth.seed` 0); each fold is refit on the others and scored at its own cut, and a value needs 4 confirming folds and the pooled out-of-fold counts. The shipped head and cuts are refit on all pooled rows, so **no untouched split remains**: the confirmation covers the procedure that made the values, not a split the values never saw
+- Embedding model of the S3 scores: `siglip2-so400m` (google/siglip2-so400m-patch14-384@e8e487298228002f3d8a82e0cd5c8ea9c567f57f)
+
+| Experiment | Status | Values |
+|---|---|---|
+| `external.candidate_strong` | unconfirmed | sentinel stays |
+
+## `external.candidate_strong`
+
+- Status: **unconfirmed**
+- Reason: the external cut is not confirmed: 1 of 5 folds confirm it at their own cut (needs 4); pooled held-out counts 12/14 against 0.99 by the `point_estimate` rule
+- Targets (from the profile): {"confirm": "point_estimate", "confirm_scope": "folds", "folds": 5, "min_confirming_folds": 4, "min_items_per_class": 30, "precision_min": 0.99}
+- Counts: {"external": {"candidate_absent": 18505, "candidate_present": 1583, "candidate_rows": 20088, "concept_pairs": 209, "confusable_pairs_above_cut": 0, "folds": {"assignment_digest": "sha256:78655207d4e30c4cad37abb1605c493b23ca4a37a5ba9cee4f92db59230afc2c", "confirm_scope": "folds", "confirming_folds": 1, "folds": 5, "groups_per_fold": [3, 3, 3, 3, 3], "min_confirming_folds": 4, "pooled": {"confirmed": false, "folds_without_counts": 0, "k": 12, "n": 14}, "seed": 0, "table": [{"ece_concept": null, "ece_keyword": null, "fold": 0, "k": 2, "lower": 0.3423802275066532, "n": 2, "name": "external.candidate_strong", "rate": 1.0, "reason": "loosest dev cut with precision >= 0.99, confirmed on test (2/2)", "status": "confirmed", "upper": 1.0}, {"ece_concept": null, "ece_keyword": null, "fold": 1, "k": 0, "lower": 0.0, "n": 0, "name": "external.candidate_strong", "rate": null, "reason": "cut 0.858588 reaches precision 0.99 on dev (3/3) but not on test (0/0) by the `point_estimate` rule", "status": "unconfirmed", "upper": 1.0}, {"ece_concept": null, "ece_keyword": null, "fold": 2, "k": 0, "lower": 0.0, "n": 0, "name": "external.candidate_strong", "rate": null, "reason": "cut 0.858588 reaches precision 0.99 on dev (3/3) but not on test (0/0) by the `point_estimate` rule", "status": "unconfirmed", "upper": 1.0}, {"ece_concept": null, "ece_keyword": null, "fold": 3, "k": 10, "lower": 0.5519691377470267, "n": 12, "name": "external.candidate_strong", "rate": 0.8333333333333334, "reason": "cut 0.640891 reaches precision 0.99 on dev (26/26) but not on test (10/12) by the `point_estimate` rule", "status": "unconfirmed", "upper": 0.9530348578161462}, {"ece_concept": null, "ece_keyword": null, "fold": 4, "k": 0, "lower": 0.0, "n": 0, "name": "external.candidate_strong", "rate": null, "reason": "cut 0.858588 reaches precision 0.99 on dev (3/3) but not on test (0/0) by the `point_estimate` rule", "status": "unconfirmed", "upper": 1.0}]}, "frozen_calibrator": {"artifact": "router_calibrator.json", "embedding_model_id": "google/siglip2-so400m-patch14-384@e8e487298228002f3d8a82e0cd5c8ea9c567f57f:34b59800a51e01b9", "evidence_report": "evidence/fit/routerv1-fit-4/fit_evidence.md", "fit_id": "routerv1-fit-4", "sha256": "sha256:27e07b1aa5293fa8d26bb2b3dd55ebcea894f9b7863b1b6a1df4f597c8174f6b"}, "replicated_rows": {"examples": [], "pairs": 22338, "pairs_with_differing_features": 0, "rows_after": 22338, "rows_before": 22338}, "scale_shift": {"ece_all_concept_rows": {"ece": 0.06907730911862209, "lower": 0.06602224258391956, "upper": 0.0725290028740627, "within_ece_max": false}, "ece_candidate_rows": {"ece": 0.06861088685129295, "lower": 0.06526401513899772, "upper": 0.0721656671276205, "within_ece_max": false}, "mean_features_candidate": {"is_own": 0.0, "margin": 0.006103488490018487, "proto_cos": null, "rank_fraction": 0.3971624850657109, "z": 0.4054692040348197}, "mean_features_own": {"is_own": 1.0, "margin": 0.039891673606411084, "proto_cos": 0.7645353325340483, "rank_fraction": 0.10918518518518518, "z": 4.02782431675266}, "mean_p_candidate": 0.010199545460168777, "observed_rate_candidate": 0.07880326563122263}}}
+
+| Metric | Split | k / n | Rate | wilson 95% interval |
+|---|---|---|---|---|
+| external_candidate_strong_out_of_fold | out_of_fold | 12 / 14 | 0.8571 | [0.6006, 0.9599] |
+- Note: external validation (T-CANDEXT, decision 253): the adopted calibrator is applied frozen, never refitted, so this cut is on the production probability scale; labels are the dataset's human labels (1 present, -1 absent as labelled, 0 unknown and excluded). A -1 means 'not labelled present', so a positive the dataset did not annotate counts as absent and makes the measured precision, hence the cut, conservative
+- Candidate curve: `curve_external.candidate_strong.parquet` (20087 rows)
+- Table `external_pairs_candidate_strong.parquet` (209 rows)
+- Table `cv_folds_router_external.parquet` (5 rows)
+
+## Limits
+
+- Gold holds clean, hand-sorted images only: technical cuts are bounded, not proven right; `start_retained` means not contradicted by gold.
+- Unlabelled audit pairs count as false merges (conservative); pairs across split sides or with a content the key does not name are excluded and counted.
+- Class sizes are small: read each interval before trusting a value outside the dev machine.
+- `dedup.max_cluster_size` and `dedup.medoid_cosine_min` come from legitimate construction groups only. The cap is a lower bound (the largest group on dev): the tightest guard the data allows, safe under R-001 only because a dissolved component keeps all its images as singletons. The cut is the smallest cosine between two members of one legitimate group: it keeps every member while the medoid of a suspect component is a member of its group; a component chained to strangers can have its medoid outside the group, and gold cannot bound that case.
+- S6 and S7 fits (T-022b): present labels are gold; absent labels are construction negatives, an ASSUMPTION (a concept or keyword of another gold folder that the answer key neither supports nor cannot judge for the image): gold never says 'absent', so a visible-but-unlabelled sibling topic counts as a negative and that share is unmeasured. No teacher or silver label is used (R-007); the VLM fit reads the raw answers of the dev backend only, per answer mode, and the limits hold for that backend, prompt and image size alone.
+- Calibrators are checked on the test split by reliability bins and an expected calibration error with a seeded bootstrap interval against the design bound `fit.calibration.ece_max` (a design value, not a measurement).

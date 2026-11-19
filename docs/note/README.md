@@ -8,6 +8,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N201 | [PASCAL VOC2012 trainval archive: URL, redirect, size, SHA-256, extraction](N201-voc2012-trainval-download.md) | experiment | T-CANDEXT VOC run (decisions 162, 222, 261, 351) |
 | N200 | [Anthropic Messages request for the aesthetic judge (system, text, image, text)](N200-anthropic-judge-request.md) | source-verified (installed adapter), documented (N127, N172, N198), assumption (image downscale) | T-QJCLOUD (cloud judge route) |
 | N199 | [AADB test set: third-party mirror, official label file, layout](N199-aadb-mirror-and-official-labels.md) | source-verified (Hub API, `AADBinfo.mat` layout), documented (terms), assumption (paper score definition) | T-AESAADB (mirror label: not checked against the official file) |
 | N198 | [Several images in one VLM request: Anthropic, OpenAI-style chat, Gemini, llama-server b12329](N198-multi-image-requests.md) | source-verified (Anthropic page lines, adapters), documented (OpenAI, Gemini, llama-server summaries), assumption (Gemini limits for `generateContent`) | T-CTXGEN design, `src/curation/vlm/adapters/*.py` |
@@ -197,4 +198,4 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N182 | [Kwentar blur dataset: Drive zip, 350 triplets, per-file hashes](N182-kwentar-blur-dataset-download.md) | documented (README), experiment (hashes, counts, decode) | blur fit (decisions 162, 222) |
 | N183 | [Pillow 13.0.0 blur, convolution kernel (3x3 or 5x5 only) and text overlay API](N183-pillow-blur-and-text-overlay-api.md) | source-verified (installed signatures) | `defect_positives` ops (decision 221) |
 | N186 | [Windows error mode (SetErrorMode) and child inheritance](N186-windows-error-mode.md) | documented, source-verified, experiment | `test_slot.py` child error mode (T-SEMODE) |
-| N187 | [PASCAL VOC devkit layout and label codes](N187-voc-devkit-format.md) | documented (planner reading, not re-verified by the build), assumption | `import-voc` and the external validation (T-CANDEXT) |
+| N187 | [PASCAL VOC devkit layout and label codes](N187-voc-devkit-format.md) | experiment (layout, label values, trainval count re-read on the extraction 2026-11-19), documented (label meanings), assumption | `import-voc` and the external validation (T-CANDEXT) |

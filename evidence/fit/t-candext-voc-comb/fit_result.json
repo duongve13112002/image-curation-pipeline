@@ -1,0 +1,47 @@
+{
+ "config_hash": "sha256:590668c50e705f1052e8b9ccf919a0ca110d61153fb868102c9536ea600bae34",
+ "embedding_model": null,
+ "info": {
+  "combine": {
+   "combined": null,
+   "decision": 256,
+   "external": {
+    "evidence": "evidence/fit/t-candext-voc-ext/fit_result.json",
+    "reason": "external.candidate_strong is 'unconfirmed' in evidence/fit/t-candext-voc-ext/fit_result.json: the external cut is not confirmed: 1 of 5 folds confirm it at their own cut (needs 4); pooled held-out counts 12/14 against 0.99 by the `point_estimate` rule",
+    "run": "t-candext-voc-ext",
+    "value": null
+   },
+   "gold": {
+    "evidence": "evidence/fit/routerv1-fit-4/fit_result.json",
+    "reason": "router.candidate_strong is 'unconfirmed' in evidence/fit/routerv1-fit-4/fit_result.json: cut 0.445756 reaches precision 0.99 on dev (109/110) but not on test (214/379) by the `point_estimate` rule",
+    "run": "routerv1-fit-4",
+    "value": null
+   }
+  },
+  "embedding_model": {
+   "model": "siglip2-so400m",
+   "repository": "google/siglip2-so400m-patch14-384",
+   "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+  },
+  "scenarios": {}
+ },
+ "origin": "dev",
+ "results": [
+  {
+   "counts": {},
+   "curve_rows": 0,
+   "data": {},
+   "metrics": [],
+   "name": "combine.candidate_strong",
+   "notes": [
+    "router.candidate_strong_p_min keeps its sentinel (decision 256 needs both cuts)"
+   ],
+   "reason": "no combined cut: router.candidate_strong is 'unconfirmed' in evidence/fit/routerv1-fit-4/fit_result.json: cut 0.445756 reaches precision 0.99 on dev (109/110) but not on test (214/379) by the `point_estimate` rule; external.candidate_strong is 'unconfirmed' in evidence/fit/t-candext-voc-ext/fit_result.json: the external cut is not confirmed: 1 of 5 folds confirm it at their own cut (needs 4); pooled held-out counts 12/14 against 0.99 by the `point_estimate` rule",
+   "status": "not_run",
+   "target": {},
+   "values": {}
+  }
+ ],
+ "run_id": "t-candext-voc-comb",
+ "values": {}
+}
