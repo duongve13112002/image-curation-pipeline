@@ -11,13 +11,14 @@ from .evidence import ImageScore, build_evidence, write_run_evidence
 from .flag_fit import FIT_FROM_TUNE
 from .flag_fit_cli import flag_fit_section, read_flag_fit_report
 from .locking import file_digest
-from .score_table import read_score_table, unchanged
+from .score_table import assert_dataset_identities_unique, read_score_table, unchanged
 
 
 def assert_scores_in_test_split(score_rows: list[dict[str, Any]], dataset_rows: list[dict[str, Any]]) -> None:
     """The evaluated identities must be test rows with the dataset's own human scores, so a tune table (or a train
     one) copied over `paths.score_table` can never be reported as held-out test figures. A subset, not equality: the
     VLM route scores the seeded `vlm.sample` of the test split."""
+    assert_dataset_identities_unique(dataset_rows)
     test = {row["identity"]: row["score"] for row in dataset_rows if row["split"] == "test"}
     scored = [row["identity"] for row in score_rows]
     if (

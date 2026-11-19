@@ -23,6 +23,7 @@ from .flag_fit_cli import tune_score_table
 from .local_models import load_laion_head, load_v25_head, verify_local_files
 from .locking import file_digest, shard_lock
 from .qjudger_client import QJudgerClient
+from .score_table import assert_dataset_identities_unique
 from .storage import check_readable_embedding
 from .towers import enforce_vram_budget
 from .vlm_fit import identities_digest, load_artifact
@@ -90,13 +91,8 @@ def _score_profile(
     if set(dataset.column_names) != {"identity", "relative_path", "score", "split", "group"}:
         raise ValueError("dataset table columns are invalid")
     rows = dataset.to_pylist()
+    assert_dataset_identities_unique(rows)
     names = [row["identity"] for row in rows]
-    if (
-        not rows
-        or any(not isinstance(name, str) or not name for name in names)
-        or len(set(names)) != len(names)
-    ):
-        raise ValueError("dataset identities must be unique and nonempty")
     if any(row["split"] not in {"train", "tune", "test"} for row in rows):
         raise ValueError("dataset split is invalid")
     selected = [row for row in rows if row["split"] == split]

@@ -117,7 +117,7 @@ def _checked_headers(headers: Any) -> set[str]:
             or not value
             or value != value.strip()
             or value in {"deploy_required", "pin_required"}
-            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)
+            or any(ord(c) < 0x20 or ord(c) == 0x7F or ord(c) > 0xFF for c in value)  # HTTP/1.1 sends latin-1
         ):
             raise ValueError(f"qjudger.extra_headers: the value of {name!r} is not a plain header value")
         names.add(lower)
@@ -172,6 +172,13 @@ class CloudAnswer:
     text: str | None
     stop_reason: str | None
     usage: dict[str, int] | None
+    # The body as text, kept only when no assistant text could be read from it (the paid answer stays inspectable);
+    # its size is bounded by the transport's response limit, not by a new one.
+    body_text: str | None = None
+
+
+def body_as_text(body: bytes) -> str:
+    return body.decode("utf-8", errors="replace")
 
 
 def parse_response(body: bytes) -> CloudAnswer:
@@ -179,7 +186,7 @@ def parse_response(body: bytes) -> CloudAnswer:
     try:
         doc = json.loads(body)
     except (ValueError, RecursionError):
-        return CloudAnswer(None, None, None)
+        return CloudAnswer(None, None, None, body_as_text(body))
     stop = doc.get("stop_reason") if isinstance(doc, dict) else None
     usage = doc.get("usage") if isinstance(doc, dict) else None
     counts = (
@@ -192,7 +199,9 @@ def parse_response(body: bytes) -> CloudAnswer:
         text: str | None = _ADAPTER.parse(doc).text
     except Exception:  # noqa: BLE001 - a paid answer is never lost to a parser failure, whatever its type
         text = None
-    return CloudAnswer(text, stop if isinstance(stop, str) else None, counts)
+    return CloudAnswer(
+        text, stop if isinstance(stop, str) else None, counts, body_as_text(body) if text is None else None
+    )
 
 
 def score_answer(answer: CloudAnswer, settings: QJudgerSettings) -> tuple[float | None, bool, str | None]:
