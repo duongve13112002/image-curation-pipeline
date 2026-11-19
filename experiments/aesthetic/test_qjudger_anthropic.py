@@ -496,6 +496,43 @@ def test_a_paid_body_without_assistant_text_is_kept_in_the_result_q3(
     )
 
 
+@pytest.mark.parametrize(
+    "content",
+    [[{"type": "text", "text": ""}], [], [{"type": "tool_use", "id": "t", "name": "n", "input": {}}]],
+    ids=["empty-text", "no-blocks", "non-text-block"],
+)
+def test_a_paid_answer_with_empty_assistant_text_is_counted_kept_and_never_scored(
+    tmp_path: Path, content: list[dict[str, Any]]
+) -> None:
+    """F-2 (pinned, T-P3BATCH6): the adapter reads such a body as text `""`, so it is a parse failure, not a score.
+
+    The attempt is counted before the send, the result reaches `on_result` (the journal), the stop reason and billing
+    counts are kept, and `raw_text` is `""` (not the body: the body is kept only when no text could be read)."""
+    ledger = tmp_path / "calls.json"
+    double = Double(answering({**ok_body(), "content": content}), ledger=ledger)
+    delivered: dict[str, Any] = {}
+    with serving(double):
+        client = cloud_client(tmp_path, cloud_profile(tmp_path, double.port))
+        try:
+            results = client.score({"a": (IMG, "theme")}, on_result=delivered.__setitem__)
+        finally:
+            client.close()
+    result = results["a"]
+    assert (result.score, result.parse_failed, result.checklist_json, result.attempts) == (
+        None,
+        True,
+        None,
+        1,
+    )
+    assert (result.raw_text, result.stop_reason, result.usage) == (
+        "",
+        "end_turn",
+        {"input_tokens": 11, "output_tokens": 7},
+    )
+    assert delivered == {"a": result} and len(double.seen) == 1
+    assert read_ledger_calls(ledger) == 1 and double.seen[0].ledger_calls == 1  # counted before it was sent
+
+
 @pytest.mark.parametrize("status", [204, 302, 400, 401, 402, 403, 404, 413])
 def test_non_transient_status_stops_the_run_without_a_score_a_retry_or_a_key_leak(
     tmp_path: Path, status: int

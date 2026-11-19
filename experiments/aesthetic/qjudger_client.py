@@ -75,7 +75,12 @@ def read_ledger_calls_locked(ledger: Path, *, wait_seconds: float) -> int:
     """`read_ledger_calls` under the ledger's own lock, for any reader that is not the admitting writer.
 
     A reader holding the file open makes a concurrent `os.replace` of it fail on Windows (no delete sharing),
-    so an unlocked read can stop another run's paid call; the lock makes the read and the replace take turns."""
+    so an unlocked read can stop another run's paid call; the lock makes the read and the replace take turns.
+
+    Without the ledger's directory there is nothing to read and no admission can be running (`_admit` refuses
+    that path), so the answer is 0 and the reader creates nothing; a lock held past `wait_seconds` still raises."""
+    if not ledger.parent.is_dir():
+        return 0
     with owned_lock(ledger.with_name(ledger.name + ".lock"), wait_seconds=wait_seconds):
         return read_ledger_calls(ledger)
 

@@ -314,6 +314,52 @@ def test_locked_ledger_read_refuses_after_the_wait_and_reads_zero_without_a_ledg
     assert read_ledger_calls_locked(ledger, wait_seconds=0.2) == 5
 
 
+def test_locked_ledger_read_of_a_missing_directory_is_zero_and_creates_nothing(tmp_path: Path) -> None:
+    """F-1: a resumed run with nothing pending reads 0 before and after; a reader never creates a directory."""
+    ledger = tmp_path / "absent" / "calls.json"
+    assert read_ledger_calls_locked(ledger, wait_seconds=0.2) == 0
+    assert not (tmp_path / "absent").exists() and list(tmp_path.iterdir()) == []
+    blocker = tmp_path / "file"
+    blocker.write_text("x", encoding="utf-8")
+    assert (
+        read_ledger_calls_locked(blocker / "calls.json", wait_seconds=0.2) == 0
+    )  # parent is not a directory
+    assert blocker.read_text(encoding="utf-8") == "x" and sorted(p.name for p in tmp_path.iterdir()) == [
+        "file"
+    ]
+    present = (
+        tmp_path / "state"
+    )  # the directory exists, the ledger file does not yet: the first admission may run
+    present.mkdir()
+    with owned_lock(present / "calls.json.lock"):
+        with pytest.raises(
+            FileExistsError, match="held by a running process"
+        ):  # a timeout raises, never reads 0
+            read_ledger_calls_locked(present / "calls.json", wait_seconds=0.2)
+
+
+def test_admission_still_refuses_a_missing_ledger_directory_before_any_request(tmp_path: Path) -> None:
+    """F-1: the reader's 0 does not weaken the writer: no call is admitted without the ledger directory."""
+    profile = json.loads(Path(__file__).with_name("profile.example.json").read_text(encoding="utf-8"))[
+        "qjudger"
+    ]
+    profile.update(
+        endpoint="http://127.0.0.1:1/v1",
+        model="double",
+        concurrency=1,
+        call_budget=4,
+        prompt_data=Path(__file__).with_name("qjudger_prompts.json"),
+        ledger=tmp_path / "absent" / "calls.json",
+    )
+    client = QJudgerClient(profile, tmp_path, secret=Secret("owned-test-key"), sleep=lambda _: None)
+    try:
+        with pytest.raises(ValueError, match="regular project state path"):
+            client.score({"a": (Image.new("RGB", (3, 2)), "theme")})
+    finally:
+        client.close()
+    assert not (tmp_path / "absent").exists()
+
+
 @pytest.mark.parametrize(
     ("key", "value", "message"),
     [
