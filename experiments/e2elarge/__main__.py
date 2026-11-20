@@ -138,6 +138,12 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="the fitted decision.vlm_present_p_min, for an accuracy at that cut",
     )
+    a = sub.add_parser(
+        "al",
+        help="active-learning simulation over the corpus (scratch roots, unchanged fit/route/decide, held-out scoring)",
+    )
+    a.add_argument("--config", type=Path, default=HERE / "al.example.yaml")
+    a.add_argument("--project-root", type=Path, required=True)
     return ap
 
 
@@ -210,6 +216,26 @@ def main(argv: list[str] | None = None) -> int:
                 args.built, args.side, settings, args.project_root, dry_run=args.dry_run, replace=args.replace
             ):
                 print(row)
+        elif args.cmd == "al":
+            from .active_learning import (
+                AlError,
+                CommandStages,
+                build_pool,
+                label_index,
+                load_config,
+                run_simulation,
+                start_report,
+            )
+
+            try:
+                cfg = load_config(args.config, args.project_root)
+                labels = label_index(cfg.label_tables)
+                pool, stats = build_pool(cfg.s7_exports, labels, cfg.side, cfg.fit_split, cfg.kinds)
+                print(start_report(stats, pool, labels))
+                run_simulation(cfg, CommandStages(cfg, args.project_root), pool, labels)
+            except AlError as exc:
+                raise SpecError(str(exc)) from exc
+            print(f"report: {cfg.output_dir / 'report.md'}")
         elif args.cmd == "fit-coverage":
             from .coverage import coverage_problems, key_coverage, markdown, min_items_per_class
             from .install import profile_storage
