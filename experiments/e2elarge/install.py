@@ -152,9 +152,16 @@ def install_key_tables(
     *,
     run_id: str = "e2e-install-key",
     dry_run: bool = False,
+    replace: bool = False,
 ) -> list[Mapping[str, Any]]:
     """Copy every scenario key of `side` into the data root of `settings` (a run profile's storage). Returns one row per scenario:
-    `scenario_id`, `kind`, `rows`, `status` (`installed`, `already_installed`, `would_install`)."""
+    `scenario_id`, `kind`, `rows`, `status` (`installed`, `already_installed`, `would_install`, and with `replace`:
+    `replaced`, `would_replace`).
+
+    `replace` (explicit, never a default) lets an installed scenario whose key table differs be rewritten from the build:
+    one new `ground_truth` shard attempt for that scenario and nothing else. Only the fit readers load that shard (the
+    pipeline stages S0-S7 keep their own stage state), so no stage state is invalidated; an identical table is still
+    left as it is."""
     if side not in (CALIBRATION, HELD_OUT):
         raise InstallError(f"side must be {CALIBRATION!r} or {HELD_OUT!r}, got {side!r}")
     src_root, scenarios = read_index(built, side, project_root)
@@ -177,12 +184,18 @@ def install_key_tables(
             assert sc is not None and states[sid] is not None
             have = load_scenario(dst, sid)
             if have is not None:
-                if digest(have, load_defect_rows(dst, sid)) != digest(sc, defects[sid]):
+                if digest(have, load_defect_rows(dst, sid)) == digest(sc, defects[sid]):
+                    status = "already_installed"
+                elif not replace:
                     raise InstallError(
                         f"scenario {sid!r} is already installed in this data root with a different key table; "
-                        "refusing to overwrite it (use a new data root or remove the old key deliberately)"
+                        "refusing to overwrite it (use a new data root, or `--replace` to rewrite this key from the build)"
                     )
-                status = "already_installed"
+                elif dry_run:
+                    status = "would_replace"
+                else:
+                    _write(dst, sc, states[sid].stage_hash, defects[sid])  # type: ignore[union-attr]
+                    status = "replaced"
             elif dry_run:
                 status = "would_install"
             else:

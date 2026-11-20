@@ -59,6 +59,12 @@ def _parser() -> argparse.ArgumentParser:
     xb.add_argument(
         "--out", type=Path, required=True, help="output root; must equal the extras spec's output_root"
     )
+    xb.add_argument(
+        "--rekey",
+        action="store_true",
+        help="only rewrite the calibration key (gold_fingerprint = the base corpus digest) of a finished build, after "
+        "re-verifying its files; no image or public set is read",
+    )
     sl = sub.add_parser(
         "soft-labels",
         help="write the calibration side's soft-edit labels (`defect_positives` key scenario) beside the corpus key",
@@ -78,6 +84,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     k.add_argument("--project-root", type=Path, required=True)
     k.add_argument("--dry-run", action="store_true")
+    k.add_argument(
+        "--replace",
+        action="store_true",
+        help="rewrite an installed scenario whose key table differs from the build (default: refuse)",
+    )
     c = sub.add_parser(
         "fit-coverage", help="rows each fit of the run procedure reads from one side's key tables"
     )
@@ -176,23 +187,27 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "build-extras":
             from curation.fspath import resolve
 
-            from .extras import build_extras, load_extras_spec
+            from .extras import build_extras, load_extras_spec, rekey_extras
 
             xs = load_extras_spec(args.spec)
             if resolve(args.out) != xs.output_root:
                 raise SpecError(
                     f"--out {str(args.out)!r} is not the extras spec's output_root {str(xs.output_root)!r}"
                 )
-            report = build_extras(xs)
-            print(
-                f"built {report['label_rows']} rows; content checked against {report['content_checked_against']}"
-            )
+            if args.rekey:
+                rekeyed = rekey_extras(xs)
+                print(f"re-keyed {rekeyed['rows']} rows; gold_fingerprint {rekeyed['gold_fingerprint']}")
+            else:
+                report = build_extras(xs)
+                print(
+                    f"built {report['label_rows']} rows; content checked against {report['content_checked_against']}"
+                )
         elif args.cmd == "install-key":
             from .install import install_key_tables, profile_storage
 
             settings = profile_storage(args.profile, args.project_root)
             for row in install_key_tables(
-                args.built, args.side, settings, args.project_root, dry_run=args.dry_run
+                args.built, args.side, settings, args.project_root, dry_run=args.dry_run, replace=args.replace
             ):
                 print(row)
         elif args.cmd == "fit-coverage":

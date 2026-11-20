@@ -572,20 +572,61 @@ def build_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
     return report
 
 
+def rekey_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
+    """Rewrite ONLY the calibration key (and its index) of a finished extras build from its own label table, after
+    re-verifying the files: the output root must hold a build of this very spec (`build_state.json`), every label row's
+    file must exist under the crawl root with the recorded size and sha256, and the row count must equal the build
+    report's. Nothing else is touched (no image, no label table, no report), and no public-set source is read. Use it for
+    a build whose key carries another `gold_fingerprint` than the base corpus's (the build of T-E2EX did)."""
+    out = xs.output_root
+    state, table, report_path = out / "build_state.json", out / LABEL_FILE, out / REPORT
+    if not (state.is_file() and table.is_file() and report_path.is_file()):
+        raise SpecError(
+            f"{str(out)!r} holds no finished extras build (needs build_state.json, {LABEL_FILE}, {REPORT})"
+        )
+    if json.loads(state.read_text(encoding="utf-8"))["spec_digest"] != xs.digest:
+        raise SpecError(f"{str(out)!r} holds a build of another specification; refusing to re-key it")
+    rows = pq.read_table(table).to_pylist()
+    built = json.loads(report_path.read_text(encoding="utf-8"))["label_rows"]
+    if len(rows) != built:
+        raise SpecError(
+            f"the label table has {len(rows)} rows, the build report {built}: rebuild with `build-extras`"
+        )
+    crawl = xs.view.crawl_root
+    bad: list[str] = []
+    for r in rows:
+        path = crawl / r["relative_path"]
+        data = path.read_bytes() if path.is_file() else None
+        if data is None or len(data) != r["size_bytes"] or hashlib.sha256(data).hexdigest() != r["sha256"]:
+            bad.append(r["relative_path"])
+    if bad:
+        raise SpecError(
+            f"{len(bad)} extras files are missing or changed ({bad[:3]}): rebuild with `build-extras`"
+        )
+    _write_key(xs, rows)
+    log(f"re-keyed {len(rows)} rows of {xs.scenario_id!r}; gold_fingerprint {xs.base.digest[:12]}")
+    return {"scenario_id": xs.scenario_id, "rows": len(rows), "gold_fingerprint": xs.base.digest}
+
+
 def _write_key(xs: ExtrasSpec, rows: Sequence[Mapping[str, Any]]) -> None:
-    """The calibration key only (one scenario); no held-out key exists, so `install-key --side held_out` is refused."""
+    """The calibration key only (one scenario); no held-out key exists, so `install-key --side held_out` is refused.
+
+    `gold_fingerprint` is the BASE corpus's spec digest, as in the main key (`label_table.write_key_tables`) and the soft
+    labels: the extras extend that one build, and `fit.inputs.one_build` refuses scenarios whose fingerprints differ, so
+    an extras fingerprint of its own would split every pooled calibration fit. `config_hash` stays the extras digest."""
     sid, view = xs.scenario_id, xs.view
     labels, files = key_rows(xs, rows)
+    fingerprint = xs.base.digest
     scenario = {
         "scenario_id": sid, "kind": xs["source"]["key_kind"], "instance_index": 0, "seed": xs["seed"],
-        "config_hash": xs.digest, "gold_fingerprint": xs.digest,
+        "config_hash": xs.digest, "gold_fingerprint": fingerprint,
         "steps": json.dumps([{"op": "e2elarge_extras", "split": CALIBRATION}]), "materialise": "copies",
         "root": f"{view.crawl_root}/{view.prefix(xs['source']['name'], CALIBRATION)}".rstrip("/"),
         "n_rows": len(labels), "skipped_reason": None,
     }  # fmt: skip
     store = open_key_store(view, CALIBRATION, "extras-key")
     try:
-        with store.shard_writer(STAGE, shard_id_for(sid), f"{xs.digest}:{sid}", xs.digest) as w:
+        with store.shard_writer(STAGE, shard_id_for(sid), f"{xs.digest}:{sid}", fingerprint) as w:
             w.write_parquet(LABELS_FILE, make_table(labels, LABELS_SCHEMA))
             w.write_parquet(FILES_FILE, make_table(files, FILES_SCHEMA))
             w.write_parquet(SCENARIOS_FILE, make_table([scenario], SCENARIOS_SCHEMA))
