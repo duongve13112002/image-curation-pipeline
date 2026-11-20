@@ -740,6 +740,23 @@ export:                                  # contracts/README.md#manifest
     unresolved_review: false             # decision 65
     flags: []                            # extra flags that set remove even when kept
 
+# T-AESSCORE phase B (decision 379): the optional `aesthetic_score` ranking column of the manifest. Ranking only: never a
+# reject, flag or reason (decisions 342, 344). The block may be left out (= off). `head`: a linear head fitted on THIS profile's
+# S2 vectors (experiments/aesthetic `fit-head` with `embedding.vector_source`); it is refused when its recorded model,
+# revision, thumbnail size and quality or any other S2 vector value differs from this profile. `vlm`: the configured VLM
+# rates each image through the S7 client (own stage `aesthetic_vlm`, budgeted and resumable, S9 only reads the answers).
+aesthetic:
+  enabled: false                         # off: no column, every hash and byte unchanged
+  source: head                           # head | vlm
+  # head:                                # required when enabled with source: head
+  #   path: models/aesthetic/head.parquet   # project-relative; fitted by the user, never downloaded
+  #   sha256: <64 hex digits of that file>
+  # vlm:                                 # required when enabled with source: vlm
+  #   role: aesthetic_scorer             # a role of vlm.roles (mode score_first_token or structured_answer, prompt_id
+  #                                      #   aesthetic_abcd_anchored_v1), bound to the backend and model you choose
+  #   prompt: {path: prompts/aesthetic_abcd_anchored_v1.md, sha256: <64 hex digits of that file>}
+  #   scores: {path: <fitted letter scores, Parquet>, sha256: <64 hex digits>}   # `fit-vlm` on THIS role, prompt and image side
+
 apply:                                   # separate script, docs/execution.md
   mode: copy                             # copy | move for kept rows
   output_root: deploy_required

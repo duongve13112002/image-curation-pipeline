@@ -74,6 +74,9 @@ class ReadRule:
     `when`: (key path, value) the rule applies only when that key has that value.
     `tolerant_in`: modes that tolerate a `fit_from_*` sentinel here although a stage of the mode reads the key.
     `pending`: a stage document and docs/execution.md disagree; the row follows execution.md until the PM decides.
+    `aesthetic`: `head` or `vlm`: the row applies only while `aesthetic.enabled` is true with that `aesthetic.source`
+    (T-AESSCORE fix round 1: the keys the column's source reads, so a resumed run never reuses a score made under others).
+    `own_role`: the key sits under `vlm.roles.<name>` and the row applies to the role `aesthetic.vlm.role` names only.
     """
 
     pattern: str
@@ -82,6 +85,8 @@ class ReadRule:
     when: tuple[str, str] | None = None
     tolerant_in: tuple[str, ...] = ()
     pending: str = ""
+    aesthetic: str = ""
+    own_role: bool = False
 
 
 _P = "PENDING (PM): docs/stages/{doc} applies this value in a stage of `score`, docs/execution.md says `score` tolerates fit_from_* thresholds"
@@ -308,6 +313,31 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("export.format", ("S9", "APPLY")),
     ReadRule("export.extra_columns", ("S9", "APPLY")),
     ReadRule("export.remove.**", ("S9", "APPLY")),
+    # T-AESSCORE (decision 379): the ranking column is built by S9 only; S8 never reads it (decision 301); APPLY compares
+    # the S9 stage hash, which binds the block when enabled
+    ReadRule("aesthetic.**", ("S9", "APPLY")),
+    # source `head`: the S2 vector values and the model identity the head is bound to (`aesthetic.head.active_vector_settings`,
+    # `model_ref_of`): the thumbnail settings, the chosen main model and its registry entry
+    ReadRule("paths.thumb_long_side", ("S9",), aesthetic="head"),
+    ReadRule("paths.thumb_jpeg_quality", ("S9",), aesthetic="head"),
+    ReadRule("paths.thumb_color.**", ("S9",), aesthetic="head"),
+    ReadRule("paths.thumb_resample", ("S9",), aesthetic="head"),
+    ReadRule("paths.thumb_jpeg_subsampling", ("S9",), aesthetic="head"),
+    ReadRule("embedding.main_model.chosen", ("S9",), aesthetic="head"),
+    ReadRule("models.**", ("S9",), aesthetic="head"),
+    # source `vlm`: what the `aesthetic_vlm` stage reads through `VlmSettings.from_config` (role, backend, image preparation,
+    # ledger), the original reader (`input.sources[].root`, `storage.read.**`) and the request stream sizes; the backend keys
+    # (`vlm.backends.*`, `vlm.budget_calls.*`) bind through `_bound_stages`
+    ReadRule("vlm.roles.*.**", ("S9",), aesthetic="vlm", own_role=True),
+    ReadRule("vlm.budget_ledger", ("S9",), aesthetic="vlm"),
+    ReadRule("vlm.image_max_side", ("S9",), aesthetic="vlm"),
+    ReadRule("vlm.image_resample", ("S9",), aesthetic="vlm"),
+    ReadRule("vlm.image_memo_bytes", ("S9",), aesthetic="vlm"),
+    ReadRule("vlm.stage.prefetch_requests", ("S9",), aesthetic="vlm"),
+    ReadRule("vlm.stage.commit_answers", ("S9",), aesthetic="vlm"),
+    ReadRule("integrity.max_image_pixels", ("S9",), aesthetic="vlm"),
+    ReadRule("input.sources[].root", ("S9",), aesthetic="vlm"),
+    ReadRule("storage.read.**", ("S9",), aesthetic="vlm"),
     ReadRule("apply.**", ("APPLY",)),
     ReadRule("ground_truth.**", ("G", "FIT")),
     ReadRule("ground_truth.silver.families.**", ("SJ", "KJ")),
@@ -359,11 +389,34 @@ def _bound_stages(norm_path: str, values: Mapping[str, Any]) -> set[str]:
     """Stages of the roles bound to the backend named in `vlm.backends.<name>...` or `vlm.budget_calls.<name>`."""
     name = norm_path.split(".")[2]
     roles = get_path(values, "vlm.roles") or {}
-    return {
+    stages = {
         ROLE_STAGE[r]
         for r, body in roles.items()
         if r in ROLE_STAGE and isinstance(body, Mapping) and role_backend_name(body) == name
     }
+    own = aesthetic_role(values)  # the `aesthetic_vlm` stage reads the backend of its own role (S9)
+    body = roles.get(own) if own is not None else None
+    if isinstance(body, Mapping) and role_backend_name(body) == name:
+        stages.add("S9")
+    return stages
+
+
+def aesthetic_source(values: Mapping[str, Any]) -> str | None:
+    """`aesthetic.source` while the column is on (`aesthetic.enabled` true), else None."""
+    block = values.get("aesthetic")
+    if isinstance(block, Mapping) and block.get("enabled") is True:
+        source = block.get("source")
+        return source if isinstance(source, str) else None
+    return None
+
+
+def aesthetic_role(values: Mapping[str, Any]) -> str | None:
+    """The role `aesthetic.vlm.role` names while the column is on with source `vlm`, else None."""
+    if aesthetic_source(values) != "vlm":
+        return None
+    block = values["aesthetic"].get("vlm")
+    role = block.get("role") if isinstance(block, Mapping) else None
+    return role if isinstance(role, str) else None
 
 
 def role_backend_name(role: Mapping[str, Any]) -> Any:
@@ -380,6 +433,10 @@ def matching_rules(path: str, values: Mapping[str, Any]) -> list[ReadRule]:
         if not _matches(rule.pattern, norm):
             continue
         if rule.when is not None and get_path(values, rule.when[0]) != rule.when[1]:
+            continue
+        if rule.aesthetic and aesthetic_source(values) != rule.aesthetic:
+            continue
+        if rule.own_role and norm.split(".")[2] != aesthetic_role(values):
             continue
         out.append(rule)
     return out

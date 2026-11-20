@@ -24,6 +24,36 @@ def _object(value: Any, keys: set[str], where: str) -> dict[str, Any]:
     return value
 
 
+VECTOR_SOURCE_KINDS = frozenset(
+    {"pipeline_s2"}
+)  # protocol-bound: the one producer besides the experiment's own tower
+
+
+def check_vector_source(value: Any) -> dict[str, Any]:
+    """`embedding.vector_source`: where the vectors came from when the experiment did not embed them itself.
+
+    `{kind: pipeline_s2, settings: {...}}`; `settings` holds the S2 values that change a stored vector (written by
+    `pipeline_vectors.vector_source`), so a head fitted on pipeline vectors binds to them and a head fitted on the
+    experiment's raw vectors (no `vector_source`) differs from it (decisions 352, 377)."""
+    source = _object(value, {"kind", "settings"}, "embedding.vector_source")
+    if source["kind"] not in VECTOR_SOURCE_KINDS:
+        raise ValueError(f"embedding.vector_source.kind must be one of {sorted(VECTOR_SOURCE_KINDS)}")
+    settings = source["settings"]
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError("embedding.vector_source.settings must be a non-empty object")
+    for key, item in settings.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(item, (str, int, float, bool, list))
+            or item is None
+        ):
+            raise ValueError(
+                f"embedding.vector_source.settings.{key} must be a string, number, boolean or list"
+            )
+    return source
+
+
 def _text(value: Any, where: str) -> str:
     if not isinstance(value, str) or not value.strip() or value in {"pin_required", "deploy_required"}:
         raise ValueError(f"{where} is required")
@@ -370,7 +400,12 @@ def load_profile(path: Path, project_root: Path) -> dict[str, Any]:
         raise ValueError("runtime.precision is unsupported")
     for key in ("batch_size", "decode_workers", "shard_size", "vram_budget_bytes", "max_image_pixels"):
         _int(runtime[key], f"runtime.{key}", minimum=1)
-    embedding = _object(data["embedding"], {"tower_kind", "artifact_ids", "storage_dtype"}, "embedding")
+    embedding_keys = {"tower_kind", "artifact_ids", "storage_dtype"}
+    if isinstance(data["embedding"], dict) and "vector_source" in data["embedding"]:
+        embedding_keys = embedding_keys | {"vector_source"}  # optional: vectors made by the pipeline's own S2
+    embedding = _object(data["embedding"], embedding_keys, "embedding")
+    if "vector_source" in embedding:
+        check_vector_source(embedding["vector_source"])
     if embedding["tower_kind"] not in {"clip", "siglip"}:
         raise ValueError("embedding.tower_kind must be clip or siglip")
     if not isinstance(embedding["storage_dtype"], str) or embedding["storage_dtype"] not in WRITE_TYPES:

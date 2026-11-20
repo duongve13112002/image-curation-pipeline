@@ -1,0 +1,215 @@
+{
+ "label": "dev-machine experiment (T-AESSCORE part 1, decisions 377, 383); nothing adopted",
+ "sample": "TAD66K train 5,000 / tune 1,000 / test 3,000 (seed 42, strata 10, vlm_fit.sample_rows); AADB test 1,000",
+ "pipeline_vectors": "pipeline S0-S2 (src/curation decode + gpu_pass), siglip2-so400m fp16, thumbnails 640 px q95 (PM decision pending user review), L2-normalised, float16",
+ "spearman_method": "scipy.stats.spearmanr on score tables (evaluate needs a fit-flag report; the flag fit refused); AADB scores from part1/score_aadb.py (binding check, head.score_head)",
+ "interval_method": "NEW: seeded percentile bootstrap, 2,000 paired resamples, seed 42",
+ "flag_fit": {
+  "control": "refused: cut 5.936350345611572 for target recall 0.9 flags 775 of 1000 rows, above max_flag_rate 0.6",
+  "pipe": "refused: cut 5.568081378936768 for target recall 0.9 flags 750 of 1000 rows, above max_flag_rate 0.6"
+ },
+ "heads": {
+  "pipe": {
+   "best_epoch": 100,
+   "epochs": 100,
+   "tune_mse": 1.9676381349563599,
+   "binding_sha256": "03d7ab1a8b238c47d9c1a44b8f926cb143ded75491370c595cd53e89f02af914",
+   "learning_rate": 0.001,
+   "seed": 42,
+   "path": "runs/t-aesthetic/aesscore/part1/pipe/state/head-flag.parquet",
+   "sha256": "9d097c589f5f494ab07d8efb876a05723a183a3481f949ad06aa93a0f181fcc7"
+  },
+  "control": {
+   "best_epoch": 31,
+   "epochs": 100,
+   "tune_mse": 1.7128806114196777,
+   "binding_sha256": "046fee6f2ba5fbcfacf698470e8795162db412ebd2d281f35212d445db2e3015",
+   "learning_rate": 0.001,
+   "seed": 42,
+   "path": "runs/t-aesthetic/aesscore/part1/control/state/head-flag.parquet",
+   "sha256": "2ca4241e1bd069cbf4710266bffa943f5f715d5300660eac39bfe136924cacf4"
+  }
+ },
+ "fetch": {
+  "cap_bytes": 2000000000,
+  "sources": {
+   "tad66k": {
+    "dataset_table_sha256": "1da6faab244f70ec2d3dbd22559669dbc8e70561cdffdc0dacfc65d23c7b2cce",
+    "counts": {
+     "train": 5000,
+     "tune": 1000,
+     "test": 3000
+    },
+    "already_present": 400,
+    "to_fetch": 8600,
+    "planned_bytes": 1379986252
+   },
+   "aadb": {
+    "dataset_table_sha256": "88e96aeae60d5cdb3dbf66bb7dd525998c6733318d442948400a41a4e7b2705c",
+    "counts": {
+     "test": 1000
+    },
+    "already_present": 0,
+    "to_fetch": 1000,
+    "planned_bytes": 223777588
+   }
+  },
+  "central_directory_bytes": 7877033,
+  "planned_total_bytes": 1611640873,
+  "fetched_files": 9600,
+  "written_bytes": 1584267055,
+  "network_bytes": 1611640873,
+  "requests": 9607,
+  "seconds": 851.9
+ },
+ "gpu": {
+  "aadb": {
+   "before": {
+    "time": "12:47:46",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU, 0 MiB, 8151 MiB",
+    "processes": ""
+   },
+   "pid": 23024,
+   "exit": 0,
+   "seconds": 205.1,
+   "after": {
+    "time": "12:51:16",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU, 0 MiB, 8151 MiB",
+    "processes": ""
+   }
+  },
+  "tad": {
+   "before": {
+    "time": "12:51:31",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU, 0 MiB, 8151 MiB",
+    "processes": ""
+   },
+   "pid": 23820,
+   "exit": 0,
+   "seconds": 915.1,
+   "after": {
+    "time": "13:06:53",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU, 0 MiB, 8151 MiB",
+    "processes": ""
+   }
+  }
+ },
+ "v3_items_inside_test_sample": 150,
+ "v3_items": 150,
+ "tad_test": {
+  "items": 3000,
+  "spearman": {
+   "pipeline_head": 0.3232284232017454,
+   "control_head": 0.44758882922051557,
+   "full_train_cand1_head": 0.4788214730992345
+  },
+  "ci95": {
+   "pipeline_head": [
+    0.2909069506857784,
+    0.355233849684387
+   ],
+   "control_head": [
+    0.41596183527586383,
+    0.47704034730438166
+   ],
+   "full_train_cand1_head": [
+    0.4500291559949522,
+    0.5062146579916547
+   ]
+  },
+  "differences": {
+   "pipeline_head - control_head": {
+    "point": -0.12436040601877019,
+    "ci95": [
+     -0.1505423805794212,
+     -0.098419829853198
+    ]
+   },
+   "control_head - full_train_cand1_head": {
+    "point": -0.031232643878718935,
+    "ci95": [
+     -0.04612244894975174,
+     -0.01708315791664093
+    ]
+   }
+  }
+ },
+ "tad_test_v3_150": {
+  "items": 150,
+  "spearman": {
+   "pipeline_head": 0.2822273169732043,
+   "control_head": 0.5334800694561844,
+   "full_train_cand1_head": 0.5068222448685126,
+   "vlm_v3": 0.2965897233517646
+  },
+  "ci95": {
+   "pipeline_head": [
+    0.12284263380714437,
+    0.4231359004520754
+   ],
+   "control_head": [
+    0.41117293757020085,
+    0.6421635211993345
+   ],
+   "full_train_cand1_head": [
+    0.38482476493492007,
+    0.6169698133783844
+   ],
+   "vlm_v3": [
+    0.13023090593412517,
+    0.44358427290450403
+   ]
+  },
+  "differences": {
+   "pipeline_head - vlm_v3": {
+    "point": -0.014362406378560288,
+    "ci95": [
+     -0.17681540866164389,
+     0.1483706646134916
+    ]
+   }
+  }
+ },
+ "aadb": {
+  "items": 1000,
+  "spearman": {
+   "pipeline_head": 0.4095903366361728,
+   "control_head": 0.44509844678152166,
+   "full_train_cand1_head": 0.5087869080378545
+  },
+  "ci95": {
+   "pipeline_head": [
+    0.35021257217838825,
+    0.4624127340465014
+   ],
+   "control_head": [
+    0.39142144530725,
+    0.4937226220322079
+   ],
+   "full_train_cand1_head": [
+    0.4564896215230017,
+    0.5559623751992085
+   ]
+  },
+  "differences": {
+   "pipeline_head - control_head": {
+    "point": -0.03550811014534888,
+    "ci95": [
+     -0.0817554037897135,
+     0.008173896990103041
+    ]
+   }
+  }
+ },
+ "pipeline_head_test_quantiles": {
+  "0.0": 4.634654998779297,
+  "0.01": 4.900006618499756,
+  "0.05": 5.084909343719483,
+  "0.25": 5.3127970695495605,
+  "0.5": 5.442835092544556,
+  "0.75": 5.572164177894592,
+  "0.95": 5.749714803695679,
+  "0.99": 5.851396803855896,
+  "1.0": 5.981704235076904
+ }
+}

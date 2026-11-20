@@ -59,6 +59,15 @@ class Runners:
     review_run: Callable[..., Any]  # T-REVRUN: (store, ds, ags, inputs, run_id, *, project_root) -> RunReport
     concept_context: Callable[..., Any]  # T-CTXGEN: (store, settings, ctx, vlm, *, run_id) -> ContextReport
     context_export: Callable[..., Any]  # T-CTXGEN: (store, settings, ctx) -> ExportReport
+    # T-AESSCORE B2: (store, config, export settings, committed decision shards, project root) -> StageSummary; the stage of
+    # `aesthetic.source: vlm`, run between S8 and S9 only when the profile selects it
+    aesthetic_vlm: Callable[..., Any] | None = None
+
+
+def run_aesthetic_vlm_stage(store: Any, config: Any, settings: Any, shards: Any, root: Path) -> Any:
+    from curation.aesthetic.vlm_stage import run_from_profile
+
+    return run_from_profile(store, config, settings, shards, root)
 
 
 def run_context_stage(store: Any, settings: Any, ctx: Any, vlm: Any, *, run_id: str) -> Any:
@@ -101,6 +110,7 @@ def default_runners() -> Runners:
         review_run=run_review,
         concept_context=run_context_stage,
         context_export=export_concept_context,
+        aesthetic_vlm=run_aesthetic_vlm_stage,
     )
 
 
@@ -126,6 +136,7 @@ class Plan:
     parallel: bool  # `runtime.parallel_stages`
 
 
+AESTHETIC_STEP = "S9 aesthetic_vlm"  # protocol-bound: the step label of the `aesthetic.source: vlm` stage in the run report
 CONTEXT_STEP = "S3 concept_context"  # protocol-bound: the step label of the T-CTXGEN stage in the run report
 INTERRUPTED = "interrupted"  # protocol-bound: the word of the outcome detail the run guide documents
 RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to the whole run
@@ -504,18 +515,34 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
                 extra["adopted"] = adopted
             return [oc.from_export(r.export(store, export, ds, inputs, run_id=run_id, **extra))]
 
-        return [
+        def aesthetic_step() -> list[Any]:
+            """The VLM answers of the `aesthetic_score` column (decision 379): paid, resumable, budgeted; S9 only reads them."""
+            from curation.decision.errors import DecisionNotRun
+            from curation.decision.run import committed_shards
+
+            if r.aesthetic_vlm is None:
+                raise Refused("aesthetic.source 'vlm' needs the aesthetic_vlm runner")
+            try:
+                shards = committed_shards(store, ds, inputs)
+            except DecisionNotRun as exc:
+                return [oc.Outcome(AESTHETIC_STEP, oc.NOT_RUN, str(exc))]
+            summary = r.aesthetic_vlm(store, config, export, shards, root)
+            status = oc.DONE if summary.done else oc.NOT_RUN
+            return [oc.Outcome(AESTHETIC_STEP, status, "", summary.lines())]
+
+        chain = [
             Step(
                 "S8 decisions",
                 lambda: [oc.from_decisions(r.decisions(store, ds, inputs, run_id=run_id))],
                 stages=(DECISIONS,),
-            ),
-            Step(
-                "S9 export",
-                export_step,
-                ("S8 decisions",),
-            ),
+            )
         ]
+        needs = ("S8 decisions",)
+        if export.aesthetic is not None and export.aesthetic.vlm is not None:
+            chain.append(Step(AESTHETIC_STEP, aesthetic_step, needs))
+            needs = (AESTHETIC_STEP,)
+        chain.append(Step("S9 export", export_step, needs))
+        return chain
 
     return steps
 

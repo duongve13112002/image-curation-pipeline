@@ -28,8 +28,15 @@ from curation.decision import DecisionError, DecisionInputs, DecisionSettings
 from curation.decision.run import committed_shards
 from curation.export import LATEST_KEY, read_manifest
 from curation.export.adopted import StageStates
-from curation.export.errors import ManifestError
-from curation.export.run import LATEST_LAYOUT, SHARD, STAGE, expected_latest, input_digest
+from curation.export.errors import ExportConfigError, ManifestError
+from curation.export.run import (
+    LATEST_LAYOUT,
+    SHARD,
+    STAGE,
+    aesthetic_parts,
+    expected_latest,
+    input_digest,
+)
 from curation.storage import ObjectInfo, ShardState, Storage
 from curation.storage.errors import StorageError
 
@@ -124,10 +131,12 @@ def check_current(
         if not isinstance(store, Storage):
             raise ApplyRefused("check (d) needs the storage layer (`Storage`), not a read-only view")
         try:
-            digest = input_digest(committed_shards(store, s8.settings, s8.inputs), s8.adopted)
+            shards = committed_shards(store, s8.settings, s8.inputs)
+            digest = input_digest(shards, s8.adopted, aesthetic_parts(store, settings.export, shards))
         except (
             DecisionError,
             StorageError,
+            ExportConfigError,
         ) as exc:  # not run, other inputs, a population or state file that cannot be read
             raise ApplyRefused(f"the S8 decisions are not current ({exc}); {_REBUILD}") from exc
         if digest != latest.get("input_digest"):
