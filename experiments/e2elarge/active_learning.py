@@ -41,11 +41,16 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 
+from curation.export import LATEST_KEY, ExportSettings, read_manifest
+from curation.export.run import SHARD as S9_SHARD
+from curation.export.run import STAGE as S9_STAGE
+from curation.export.run import expected_latest
 from curation.fspath import is_under, resolve
 from curation.ground_truth import load_scenario
 from curation.ground_truth.build import STAGE
 from curation.ground_truth.hooks import load_defect_rows
 from curation.ground_truth.rng import Stream
+from curation.profile import load_profile
 from curation.review.monitor import Candidate, choose_sample, item_key, strata_of
 from curation.storage import StorageSettings
 from curation.vlm.ledger import count_names
@@ -714,6 +719,12 @@ class CommandStages:
         shutil.copy2(artifact, round_dir / ARTIFACT_FILE)
         return FitOutput(overlay, hashlib.sha256(artifact.read_bytes()).hexdigest())
 
+    def _export_view(self, profile: Path, tag: str) -> tuple[Any, str]:
+        """(a Storage on the held scratch root, the profile's S9 stage hash); a seam, replaced by a double in tests."""
+        config = load_profile(profile, project_root=self.root, mode="decide")
+        store = open_store(StorageSettings.from_config(config), self.root, f"{tag}-s9")
+        return store, ExportSettings.from_config(config).stage_hash
+
     def evaluate(self, fit: FitOutput, round_dir: Path, tag: str) -> Evaluation:
         overlay = yaml.safe_load(fit.overlay.read_text(encoding="utf-8")) or {}
         name = (overlay.get("vlm") or {}).get("stage", {}).get("calibration_artifact")
@@ -728,13 +739,49 @@ class CommandStages:
                 "the route output has no S7 `request(s) sent` line: the spend cannot be read, refusing to go on"
             )
         self._exec(["-m", "curation", "decide", *common, "--run-id", f"{tag}-decide"])
-        files = sorted((self.cfg.held.scratch / "exports" / f"{tag}-decide").glob("*/manifest.parquet"))
-        if not files:
-            raise AlError(f"no manifest under {str(self.cfg.held.scratch / 'exports' / (tag + '-decide'))!r}")
-        manifest = pa.concat_tables([pq.read_table(f) for f in files], promote_options="default").to_pylist()
+        # S9 writes a folder under this run id only when its inputs changed; a resumed `decide` (an unchanged profile,
+        # e.g. a fit that adopted nothing) publishes nothing new, so the manifests are read as `latest.json` names them
+        store, export_hash = self._export_view(profile, tag)
+        try:
+            manifest = published_rows(store, export_hash)
+        finally:
+            store.close(f"{tag}-s9")
         labels = [v["_row"] for v in label_index(self.cfg.label_tables).values()]
         scored, _ = scorer.join(labels, manifest, HELD_OUT)
         return score_counts(scored, self.cfg.metrics, int(sum(int(s) for s in sent)))
+
+
+def published_rows(store: Any, export_stage_hash: str) -> list[dict[str, Any]]:
+    """The manifest rows S9 published (`exports/latest.json`, layout `exports_latest.v1`), proven current for THIS profile:
+    the committed `export/all` shard carries the profile's S9 stage hash, `latest.json` equals the document that shard
+    derives (attempt, hashes, every file's size and sha256), and each listed manifest has the listed size and sha256.
+    Anything else (no commit, another profile's export block, an altered or partial publish) is refused, never read."""
+    state = store.read_state(S9_STAGE, S9_SHARD)
+    if state is None:
+        raise AlError(
+            "there is no committed S9 shard in the held scratch root: `decide` did not finish an export"
+        )
+    if state.stage_hash != export_stage_hash:
+        raise AlError(
+            f"the committed S9 shard is of another export block (stage hash {state.stage_hash!r}, "
+            f"profile {export_stage_hash!r}): its manifests are not this round's"
+        )
+    if store.stat(LATEST_KEY) is None:
+        raise AlError(f"{LATEST_KEY} is missing: S9 published nothing")
+    try:
+        latest = json.loads(store.backend.read(LATEST_KEY))
+    except ValueError as exc:
+        raise AlError(f"{LATEST_KEY} is not valid JSON: {exc}") from exc
+    if latest != expected_latest(store, state):
+        raise AlError(f"{LATEST_KEY} does not name the committed S9 shard exactly: refusing to score it")
+    rows: list[dict[str, Any]] = []
+    for sid, key in sorted(latest["manifests"].items()):
+        entry = latest["files"][key]
+        data = store.backend.read(key) if store.stat(key) is not None else None
+        if data is None or len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise AlError(f"the manifest {key} of source {sid!r} is missing or not the published one")
+        rows += read_manifest(data, name=key).to_pylist()
+    return rows
 
 
 def score_counts(scored: list[dict[str, Any]], names: Sequence[str], sent: int) -> Evaluation:
@@ -778,14 +825,16 @@ def read_state(rd: Path) -> RoundState | None:
 
 
 def metric_rows(
-    cfg: AlConfig, rule: str, seed: int, round_no: int, labelled: int, ev: Evaluation
+    cfg: AlConfig, rule: str, seed: int, round_no: int, labelled: int, ev: Evaluation, adopted: bool
 ) -> list[dict[str, Any]]:
+    """`adopted` False: the fit adopted no calibration at this label count, so the metric is the uncalibrated one
+    (a result of a too-small label set, not an error)."""
     rows = []
     for name, (hits, total) in sorted(ev.counts.items()):
         lo, hi = scorer.wilson(hits, total, cfg.confidence)
         rows.append({"rule": rule, "seed": seed, "round": round_no, "labelled_dev": labelled, "metric": name,
                      "hits": hits, "total": total, "value": hits / total if total else 0.0, "lo": lo, "hi": hi,
-                     "wrong_rejects": ev.wrong_rejects})  # fmt: skip
+                     "wrong_rejects": ev.wrong_rejects, "calibration_adopted": adopted})  # fmt: skip
     return rows
 
 
@@ -831,7 +880,10 @@ def run_simulation(
                     and (rd / OVERLAY_FILE).is_file()
                 ):
                     log(f"{tag}: resumed")
-                    rows = pq.read_table(rd / "metrics.parquet").to_pylist()
+                    rows = [
+                        {**row, "calibration_adopted": st.calibration_sha256 != NO_CALIBRATION}
+                        for row in pq.read_table(rd / "metrics.parquet").to_pylist()
+                    ]  # rows written before this column existed get it from the state
                     fit_out = FitOutput(rd / OVERLAY_FILE, st.calibration_sha256)
                 else:
                     asks = stages.new_asks()
@@ -840,7 +892,9 @@ def run_simulation(
                     fit_out = stages.fit(now, rd, tag)
                     ev = stages.evaluate(fit_out, rd, tag)
                     check_spend(spent + ev.requests_sent, 0, cfg.paid_call_cap)
-                    rows = metric_rows(cfg, rule, seed, r, len(now), ev)
+                    rows = metric_rows(
+                        cfg, rule, seed, r, len(now), ev, fit_out.calibration_sha256 != NO_CALIBRATION
+                    )
                     pq.write_table(pa.Table.from_pylist(rows), rd / "metrics.parquet")
                     pq.write_table(
                         pa.Table.from_pylist([{"round": r, "source_id": i[0], "relative_path": i[1]} for i in new],
@@ -902,6 +956,12 @@ def report_markdown(cfg: AlConfig, rows: Sequence[Mapping[str, Any]], spent: int
         lines.append("")
     unsafe = sorted({(r["rule"], r["labelled_dev"]) for r in rows if r["wrong_rejects"] > 0})
     lines += [f"Wrong rejects above 0 (unsafe at that budget, R-001): {unsafe if unsafe else 'none'}", ""]
+    plain = sorted({(r["rule"], r["labelled_dev"]) for r in rows if not r["calibration_adopted"]})
+    lines += [
+        "Points where the fit adopted no calibration (the metric is the uncalibrated one, a result of a too-small "
+        f"label set, not an error): {plain if plain else 'none'}",
+        "",
+    ]
     if cfg.reference_uncertain_share is not None:
         reach = {rule: labels_to_reach(rows, rule, cfg.reference_uncertain_share) for rule in cfg.rules}
         lines += [
