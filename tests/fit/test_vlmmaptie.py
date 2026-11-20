@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from cal_helpers import ROLES, cal_settings
+from cal_helpers import ROLES, cal_settings, vlm_world
 from test_vlmfit2_identity import CALIBRATED_TEST, KEY, SHIFTED_DEV, WRONG_TEST, rows
 
 from curation.fit.calibration import (
@@ -281,14 +281,20 @@ def test_the_shared_bootstrap_leaves_the_ece_interval_on_its_old_stream() -> Non
 
 
 def test_the_fit_result_names_the_rule_and_the_interval_in_the_table_and_the_summary() -> None:
-    result = fit_vlm(cal_settings(router=False, **ISOTONIC), rows(NEAR_DEV, CALIBRATED_TEST), ROLES, {})
-    table = result[0].tables["vlm_calibration_keys"]
+    # the other kinds are covered so the file is adopted (T-E2ESRC); their keys are not the subject here
+    others = vlm_world(kinds=("candidate", "keyword"))
+    result = fit_vlm(
+        cal_settings(router=False, **ISOTONIC), rows(NEAR_DEV, CALIBRATED_TEST) + others, ROLES, {}
+    )
+    table = [r for r in result[0].tables["vlm_calibration_keys"] if r["key"].endswith("| own")]
     assert [r["rule"] for r in table] == ["map"] and table[0]["brier_diff"] > 0
     assert "none significantly worse than the raw probability" in result[0].reason
     assert (
         "use the raw probability as is" not in result[0].reason
     )  # the map, not the identity, is in the artifact
-    entry = result[0].artifacts["vlm_fitted.json"]["entries"][0]
+    (entry,) = [
+        e for e in result[0].artifacts["vlm_fitted.json"]["entries"] if e["key"]["request_kind"] == "own"
+    ]
     assert entry["method"] == "isotonic" and entry["x"] != [0.0, 1.0]
     dev_map = fit_isotonic(
         np.array([r.raw for r in rows(NEAR_DEV, [])]), np.array([r.label for r in rows(NEAR_DEV, [])])

@@ -15,6 +15,7 @@ from cal_helpers import GROUPS, ROLES, cal_settings, cal_values, router_world, v
 from hypothesis import given
 from hypothesis import strategies as st
 
+import curation.fit.overlay as fit_overlay
 import curation.fit.run as fit_run
 from curation.fit.artifacts import (
     CALIBRATOR_ARTIFACTS,
@@ -47,7 +48,7 @@ from curation.fit.router import NAMES as ROUTER_NAMES
 from curation.fit.router import fit_router
 from curation.fit.run import run_experiments
 from curation.fit.vlm import NAMES as VLM_NAMES
-from curation.fit.vlm import fit_vlm
+from curation.fit.vlm import _short_cells, fit_vlm
 from curation.router.calibrator import load_calibrator
 from curation.router.errors import CalibratorError
 from curation.storage import ObjectNotFound
@@ -428,33 +429,65 @@ def test_no_kind_degrades_another_a_kinds_map_and_cuts_ignore_the_other_kinds_ro
     s = cal_settings(router=False)
     base = by_name(fit_vlm(s, vlm_world(), ROLES, {}))
     moved = by_name(fit_vlm(s, vlm_world(shift={"candidate": -0.3}), ROLES, {}))  # candidate answers drift
-    dropped = by_name(fit_vlm(s, vlm_world(kinds=("own", "keyword")), ROLES, {}))  # no candidate rows at all
-    for other in (moved, dropped):
-        for kind in ("own", "keyword"):
-            assert _entry_of(other["vlm.calibration"], kind) == _entry_of(base["vlm.calibration"], kind), kind
-        assert other["vlm.present"].values == base["vlm.present"].values
-        assert other["vlm.absent"].values == base["vlm.absent"].values
-        assert other["vlm.keyword"].values == base["vlm.keyword"].values
+    for kind in ("own", "keyword"):
+        assert _entry_of(moved["vlm.calibration"], kind) == _entry_of(base["vlm.calibration"], kind), kind
+    assert moved["vlm.present"].values == base["vlm.present"].values
+    assert moved["vlm.absent"].values == base["vlm.absent"].values
+    assert moved["vlm.keyword"].values == base["vlm.keyword"].values
     # and the moved kind's own map did change, so the test can fail
     assert _entry_of(moved["vlm.calibration"], "candidate") != _entry_of(base["vlm.calibration"], "candidate")
+    # no candidate rows at all: S7 refuses such a file, so nothing is adopted (T-E2ESRC), but the fitted numbers of the
+    # other kinds in the table (the evidence) are those of the full run
+    dropped = by_name(fit_vlm(s, vlm_world(kinds=("own", "keyword")), ROLES, {}))["vlm.calibration"]
+    assert dropped.status == NOT_RUN and not dropped.values
+    shown = {k: v for k, v in dropped.counts["keys"].items() if not k.endswith("| candidate")}
+    assert shown and shown == {
+        k: v for k, v in base["vlm.calibration"].counts["keys"].items() if not k.endswith("| candidate")
+    }
 
 
-def test_a_kind_without_enough_rows_is_named_and_the_others_are_still_fitted() -> None:
-    """Per-kind refusal: the artifact lists the kind that blocks S7's start, the other kinds keep their entries and cuts."""
+def test_a_kind_without_enough_rows_adopts_nothing_because_s7_refuses_the_file() -> None:
+    """T-E2ESRC (defect 3, F2 and F3): S7 refuses a file without an entry for every configured kind, so the fit adopts neither
+    the file name nor any cut standing on its maps; each VLM result is `not_run` with the kind and its short cells."""
     rows = [r for r in vlm_world() if r.kind != "candidate"] + [
         r for r in vlm_world(per_class=2) if r.kind == "candidate"
     ]
     res = by_name(fit_vlm(cal_settings(router=False), rows, ROLES, {}))
     cal = res["vlm.calibration"]
     assert set(cal.counts["kinds_without_entry"]) == {"candidate"}
-    assert "request kind(s) candidate have no entry" in cal.reason
-    assert {e["key"]["request_kind"] for e in cal.artifacts["vlm_fitted.json"]["entries"]} == {
-        "own",
-        "keyword",
-    }
-    assert res["vlm.present"].status == FITTED and res["vlm.keyword"].status == FITTED
-    assert res["vlm.candidate_present"].status == NOT_RUN and res["vlm.candidate_absent"].status == NOT_RUN
-    assert "candidate" in res["vlm.candidate_present"].reason  # the refusal names the kind
+    assert cal.status == NOT_RUN and not cal.values and not cal.artifacts and cal.tables["vlm_kind_balance"]
+    assert "kind 'candidate': no entry" in cal.reason and "dev present 2, dev absent 2" in cal.reason
+    assert "'vlm_fitted.json' is not adopted" in cal.reason
+    assert list(res) == list(VLM_NAMES)
+    for name in VLM_NAMES:  # the own and keyword cuts have entries, but they stand on the unadopted file
+        r = res[name]
+        assert r.status == NOT_RUN and not r.values and not r.artifacts and not r.adopted, name
+        assert r.reason == cal.reason, name
+    assert planned_artifact_hashes(list(res.values()), "run-9", "evidence/fit/run-9/fit_evidence.md") == {}
+    merged = fit_overlay.merge(
+        fit_overlay.Previous(), list(res.values()), ["evidence/fit/run-9/fit_evidence.md"], ["sc"], None, {}
+    )
+    assert not merged.adopted and not merged.values  # nothing reaches the overlay
+
+
+def test_a_cell_exactly_at_the_minimum_is_not_short() -> None:
+    s = cal_settings(router=False)
+    at_floor = vlm_world(per_class=s.min_items_per_class, kinds=("candidate",))
+    assert _short_cells(at_floor, "candidate", s) == "none"
+    below = [r for r in at_floor if not (r.split == "dev" and r.label)][:-1]
+    assert _short_cells(below, "candidate", s).startswith("dev present 0")
+
+
+def test_a_short_cell_in_one_split_blocks_the_kind_and_names_that_cell_only() -> None:
+    """F3: the kind has rows on both splits, only the test present cell is below the minimum."""
+    full = [r for r in vlm_world() if r.kind != "candidate"]
+    cand = vlm_world(kinds=("candidate",))
+    test_present = [r for r in cand if r.split == "test" and r.label]
+    thin = [r for r in cand if r not in test_present] + test_present[:4]
+    res = by_name(fit_vlm(cal_settings(router=False), full + thin, ROLES, {}))
+    reason = res["vlm.calibration"].reason
+    assert res["vlm.calibration"].status == NOT_RUN
+    assert "test present 4" in reason and "dev present" not in reason.split("cells below")[1]
 
 
 def test_two_kinds_named_one_group_pool_their_rows_on_purpose() -> None:
@@ -478,8 +511,10 @@ def test_a_vlm_world_with_no_usable_key_is_not_run_with_the_reasons() -> None:
 def test_a_mode_other_than_the_configured_one_never_receives_a_limit() -> None:
     rows = vlm_world(mode="structured_answer")
     res = by_name(fit_vlm(cal_settings(router=False), rows, ROLES, {}))
+    # every kind lacks an entry in the configured mode, so S7 would refuse the file: nothing is adopted (T-E2ESRC)
     assert (
-        res["vlm.calibration"].status == FITTED
+        res["vlm.calibration"].status == NOT_RUN
+        and not res["vlm.calibration"].artifacts
         and res["vlm.present"].status == NOT_RUN
         and "configured mode" in res["vlm.present"].reason
     )
