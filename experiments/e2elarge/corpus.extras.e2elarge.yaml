@@ -11,5 +11,5 @@ source:
 folders: {numbered: 10, plain: 12, translated: 11, ambiguous: 11}   # translated and ambiguous folders carry several keywords
 keyword_origin_shares: {text_file: 0.5, csv: 0.25, folder_name: 0.25}
 own_per_folder: 3                    # unused images of a folder's own class kept in it (own-present requests; not the binding cell)
-misplaced_per_folder: 5              # images of OTHER folders' classes placed in each folder: the yield-bearing items
+misplaced_per_folder: 10             # images of OTHER folders' classes placed in each folder: the yield-bearing items; 5 -> 10 by the PM after the first dry plan (candidate present test needed yield 0.236 of the upper bound; 10 halves it, about 2,600 calls)
 dev_share: 0.5                       # test is the binding side of the floor, so dev and test are balanced, not 60/40

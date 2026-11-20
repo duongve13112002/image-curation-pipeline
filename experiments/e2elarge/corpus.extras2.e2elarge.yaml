@@ -1,0 +1,19 @@
+# T-E2ELARGE follow-up, second calibration-only extras build (decisions 365, 367; PM decision pending user review). Every key is required.
+# Why a second build: in the first one (corpus.extras.e2elarge.yaml, 10 misplaced of 13 per folder) 36 of 44 folders failed
+# S3 folder health (concepts.health.min_coherence 0.90, coherence_rank_fraction 0.4878), and S7 asks nothing about a
+# folder_review row (src/curation/vlm/stage.py:342), so only 104 of 572 rows were asked (runs/e2elarge/run-record.md).
+# A foreign image still ranks its folder's concept within the fraction about half the time, so a folder stays healthy
+# only while the misplaced share stays near 0.10: 3 of 30 here. The binding cells are on the test side (candidate present
+# short 26, keyword absent short 20; dev short 1 and 6), so most items go to test. Sizes are PROPOSED, not measured yields.
+base_spec: corpus.e2elarge.yaml      # the main corpus; must be built already
+output_root: data/e2elarge-x2        # short on purpose (Windows path limit); separate from the first extras build
+seed: 20261121
+workers: 2                           # AGENTS.md 8: the dev machine allows at most 2 workers
+source:
+  name: calxb                        # run source id calxb-cal; short on purpose
+  key_kind: wrong_folder             # a kind the calibration fits read (fit/cal_inputs.py CAL_KINDS)
+folders: {numbered: 20, plain: 22, translated: 20, ambiguous: 15}   # ambiguous: only 15 classes have 20 unused images   # translated and ambiguous folders carry several keywords
+keyword_origin_shares: {text_file: 0.5, csv: 0.25, folder_name: 0.25}
+own_per_folder: 18                   # keeps the folder healthy (misplaced share 0.10); 27 + 3 found only 6 translated classes with 30 unused images
+misplaced_per_folder: 2              # the yield-bearing items
+dev_share: 0.25                     # test is the binding side of the floor
