@@ -14,6 +14,10 @@ later, explicit decision.
 - **Sampler:** the keyed, streaming `SampleBuilder` of the monitoring sample (`monitor.py`, decision 291), one list per stratum
   (`per_stratum`): `choose_sample` caps the TOTAL and lets strata take turns, so it cannot give each reason its own quota.
   Deterministic (SHA-256 of seed, run, item), memory bounded by quota times strata, never the pool.
+- **Auditable by image (decision 395):** a row whose decode status is not `ok` has no thumbnail (`files.status`: `animated`,
+  `truncated`, `non_image`, `corrupt`, `too_large`, `unprocessed`), so an image judge could only answer `unsure`. It is decided
+  from the data, not from a list of reasons: such a row is not sampled, and the report lists its reasons as "not auditable by
+  image, decided by file checks" with their counts (`audit-unauditable.parquet`, written by the export).
 - **Duplicates:** a removed duplicate is judged against its cluster representative: both thumbnails go on the sheet, the
   representative in the cell after it, labelled `<n>R`.
 
@@ -48,6 +52,12 @@ AUDIT_STAGE, AUDIT_FILE = (
     "audit_reviews",
     "audit_reviews.parquet",
 )  # protocol-bound: stage and file of the audit verdicts
+UNAUDITABLE_FILE = (
+    "audit-unauditable.parquet"  # protocol-bound: file under review/<run>/ (reasons with no thumbnail)
+)
+UNAUDITABLE_TITLE = (
+    "Not auditable by image, decided by file checks"  # protocol-bound: heading of the report section
+)
 REPORT_PARQUET, REPORT_MARKDOWN = (
     "audit-report.parquet",
     "audit-report.md",
@@ -79,6 +89,25 @@ REPORT_SCHEMA = pa.schema(
         pa.field("wilson_high_95", pa.float64()),
     ]
 )
+UNAUDITABLE_SCHEMA = pa.schema(
+    [
+        pa.field(
+            "reason", S, nullable=False
+        ),  # a stratum with at least one removed row that has no thumbnail
+        pa.field("removed", pa.int64(), nullable=False),  # removed rows that carry the reason
+        pa.field("without_thumbnail", pa.int64(), nullable=False),  # of them, not auditable by image
+    ]
+)
+
+
+def unauditable_rows(removed: Mapping[str, int], without: Mapping[str, int]) -> list[dict[str, Any]]:
+    """One row per reason that has a removed row without a thumbnail, sorted: `removed` is the removed rows per reason,
+    `without` the ones with no thumbnail (a reason is listed whatever share of its rows has none)."""
+    return [
+        {"reason": r, "removed": removed.get(r, 0), "without_thumbnail": n}
+        for r, n in sorted(without.items())
+        if n > 0
+    ]
 
 
 def audit_key(seed: int, run_id: str, item: ItemKey) -> str:
@@ -216,7 +245,9 @@ def report_table(rows: Sequence[Mapping[str, Any]]) -> pa.Table:
     return pa.Table.from_pylist(list(rows), schema=REPORT_SCHEMA)
 
 
-def report_markdown(run_id: str, rows: Sequence[Mapping[str, Any]]) -> str:
+def report_markdown(
+    run_id: str, rows: Sequence[Mapping[str, Any]], unauditable: Sequence[Mapping[str, Any]] = ()
+) -> str:
     """The short summary. Agreement is `agree / judged`, so an `unsure` answer counts against it (R-001: doubt is not
     agreement); `disagree` is the judge saying the image should have been kept. Measurement only: no decision changes."""
 
@@ -243,6 +274,18 @@ def report_markdown(run_id: str, rows: Sequence[Mapping[str, Any]]) -> str:
             f"| {r['reason']} | {r['count']} | {r['judged']} | {r['agree']} | {r['disagree']} | {r['unsure']} | "
             f"{r['refused']} | {r['pending']} | {pct(r['agree_rate'])} | {span} |"
         )
+    if unauditable:
+        lines += [
+            "",
+            f"## {UNAUDITABLE_TITLE}",
+            "",
+            "Removed rows with no thumbnail (their decode status is not `ok`) are never sampled: an image judge could only "
+            "answer `unsure`. Their removal is a file fact, checked when the file was decoded.",
+            "",
+            "| reason | removed rows | without a thumbnail |",
+            "|---|---:|---:|",
+            *(f"| {u['reason']} | {u['removed']} | {u['without_thumbnail']} |" for u in unauditable),
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -250,6 +293,8 @@ __all__ = [
     "AUDIT",
     "AUDIT_COLUMN",
     "REPORT_SCHEMA",
+    "UNAUDITABLE_FILE",
+    "UNAUDITABLE_SCHEMA",
     "AuditSample",
     "audit_key",
     "is_audit_batch",
@@ -259,4 +304,5 @@ __all__ = [
     "report_rows",
     "report_table",
     "sample_audit",
+    "unauditable_rows",
 ]

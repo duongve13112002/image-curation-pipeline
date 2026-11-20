@@ -191,7 +191,9 @@ def load_assets(project_root: Path, ref: VlmRef) -> VlmAssets:
         raise AestheticConfigError(
             f"the fitted letter scores were fitted on another {IDENTITY_FIELD} ({fitted_identity!r}) than this "
             f"profile's role, backend and image preparation give ({wanted!r}); a missing value means the artifact "
-            f"was fitted before the digest existed; refit it (`python -m experiments.aesthetic fit-vlm` with a new "
+            f"was fitted before the digest existed, or the fit profile names the role or the backend differently "
+            f"(the digest includes the role and backend labels, so a fit profile and a production profile must use "
+            f"the same label names); refit it (`python -m experiments.aesthetic fit-vlm` with a new "
             f"artifact path) and pin the new file"
         )
     return VlmAssets(prompt, scores)

@@ -20,6 +20,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.agent_family import barred as family_barred
 from curation.decision.errors import DecisionInputError
 from curation.decision.inputs import REVIEWS_FILE, REVIEWS_STAGE, DecisionInputs, digest_parts
 from curation.decision.settings import DecisionSettings
@@ -44,6 +45,7 @@ from .audit import (
     AUDIT_STAGE,
     REPORT_MARKDOWN,
     REPORT_PARQUET,
+    UNAUDITABLE_FILE,
     is_audit_batch,
     report_markdown,
     report_rows,
@@ -104,7 +106,7 @@ def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str)
         if row["source"] == AGENT:
             if row["agent"] is None:
                 raise DecisionInputError(f"{name}: occurrence {k}: an agent verdict names its `agent`")
-            if row["agent"] in excluded:
+            if family_barred([row["agent"]], excluded):
                 raise DecisionInputError(
                     f"{name}: occurrence {k}: agent {row['agent']!r} wrote the answer key of this item (R-007)"
                 )
@@ -160,8 +162,11 @@ def _import_audit(
     mine = [r for r in rows_all if r["run_id"] == run_id]
     rows = report_rows(batch_rows, effective(mine, key=bound_key))
     prefix = review_prefix(run_id)
+    # decision 395: the reasons whose removed rows have no thumbnail, written by the export of the run (none: no section)
+    ukey = f"{prefix}/{UNAUDITABLE_FILE}"
+    unauditable = read_parquet(store, ukey).to_pylist() if store.stat(ukey) is not None else []
     _put_table(store, f"{prefix}/{REPORT_PARQUET}", report_table(rows))
-    _put(store, f"{prefix}/{REPORT_MARKDOWN}", report_markdown(run_id, rows).encode("utf-8"))
+    _put(store, f"{prefix}/{REPORT_MARKDOWN}", report_markdown(run_id, rows, unauditable).encode("utf-8"))
     report.notes.append(f"audit report: {prefix}/{REPORT_MARKDOWN} ({len(rows)} reason(s))")
 
 

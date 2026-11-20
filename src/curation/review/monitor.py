@@ -4,8 +4,10 @@ With `decision.uncertain_action: keep_flagged` an occurrence still in doubt is k
 `review_queue` row of status `flagged`; it is never sent to review as a whole. `review-export` draws from those rows at
 most `review.monitor_sample_max` items per run, so the judges watch the quality of what was kept:
 
-- **deterministic:** an item's key is SHA-256 of the profile's `review.monitor_sample_seed`, the run id and the item
-  (occurrence and content id); no random state, so the same pool, seed and run give the same sample;
+- **deterministic, fixed by the data (decision 394):** an item's key is SHA-256 of the profile's
+  `review.monitor_sample_seed` and the item (occurrence and content id); no random state and no run id, so the same pool
+  and seed give the same sample under every run id and a rerun never draws a fresh one (the export also does not send an
+  item that already has a verdict, so it never asks again about it);
 - **stratified:** an item belongs to one stratum per reason code it carries and to `queue:<queue_reason>`; the strata
   take turns in sorted order (`choose(covered)` can serve uncovered strata first; the export does not use it), each
   taking its smallest-key item not yet chosen, so every stratum is seen as soon as the cap allows;
@@ -30,18 +32,18 @@ from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
 
-SALT = "review.monitor.v1"  # artifact-bound: bumping it changes every monitoring key
+SALT = "review.monitor.v2"  # artifact-bound: bumping it changes every monitoring key (v2: the run id left the key)
 QUEUE_STRATUM = "queue:"  # protocol-bound: prefix of the queue-reason strata (reason codes are upper case)
 KEEP, REJECT = "keep", "reject"  # protocol-bound: `agent_reviews.verdict`
 
 ItemKey = tuple[str, str, str | None]  # source id, relative path, content id
 
 
-def item_key(seed: int, run_id: str, item: ItemKey) -> str:
-    """The sampling key of one item: a pure function of the seed, the run and the item (NUL-separated, so no path or
-    id can collide with another split of the fields)."""
+def item_key(seed: int, item: ItemKey) -> str:
+    """The sampling key of one item: a pure function of the seed and the item (NUL-separated, so no path or id can
+    collide with another split of the fields). The review run id is not part of it (decision 394)."""
     source, path, content = item
-    raw = "\0".join((SALT, str(seed), run_id, source, path, content or "")).encode("utf-8")
+    raw = "\0".join((SALT, str(seed), source, path, content or "")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 

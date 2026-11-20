@@ -39,6 +39,7 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation.agent_family import barred as family_barred
 from curation.decision.inputs import DecisionInputs
 from curation.decision.settings import DecisionSettings
 from curation.decision.tags import TagBook
@@ -338,7 +339,7 @@ class _Runner(ABC):
     def _eligible(self, n: int) -> list[ProviderSettings]:
         """The providers that may judge batch `n` (R-007: none whose agent or alias is in its `exclude_agents`)."""
         barred = self.batches[n].barred
-        return [p for p in self.ags.providers if not (barred & p.barred_names())]
+        return [p for p in self.ags.providers if not family_barred(p.barred_names(), barred)]
 
     @abstractmethod
     def _complete(self, n: int) -> bool:
@@ -430,7 +431,7 @@ class _Runner(ABC):
         return (
             b.number not in self.inflight
             and b.number not in self.stuck
-            and not (b.barred & p.barred_names())
+            and not family_barred(p.barred_names(), b.barred)
             and self._tag(p) not in self.answered_by[b.number]
             and self.failures[(b.number, p.name)] < p.retries + 1
             and self.spent[p.name] < p.call_budget

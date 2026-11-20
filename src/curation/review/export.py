@@ -35,6 +35,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from PIL import Image, ImageDraw, ImageFont
 
+from curation.agent_family import family_key
 from curation.decision.errors import DecisionInputError
 from curation.decision.inputs import DecisionInputs, digest_parts
 from curation.decision.run import STALE_VERDICT, committed_shards
@@ -53,11 +54,14 @@ from .audit import (
     DUPLICATE_OUTCOME,
     REMOVED_QUEUE,
     REP_SUFFIX,
+    UNAUDITABLE_FILE,
+    UNAUDITABLE_SCHEMA,
     audit_key,
     is_audit_batch,
     plan_cells,
     removal_strata,
     sample_audit,
+    unauditable_rows,
 )
 from .monitor import Candidate, SampleBuilder, item_key, quality_summary, strata_of
 from .settings import ReviewSettings
@@ -102,6 +106,7 @@ BATCH_SCHEMA = pa.schema(
     ]
 )
 PENDING, FLAGGED = "pending", "flagged"  # protocol-bound: `review_queue.status`
+DECODED = "ok"  # protocol-bound: `files.status` of a decoded file, the only one with a thumbnail
 SECOND_JUDGE = "second_judge"  # protocol-bound: `review_queue.status` of an unconfirmed reject (decision 375)
 MONITOR_COLUMN = "monitor_sample"
 BATCH_FILE = re.compile(r"batch-([0-9]+)\.parquet")
@@ -211,9 +216,14 @@ class ExportReport:
     monitor_items: int = 0
     monitor_sent_before: int = 0
     monitor_quality: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # T-024: removed occurrences seen, the pool size per removal reason, the audit items sent now and before
+    monitor_reviewed: int = (
+        0  # decision 394: chosen items that already have a verdict (any run), so are not sent again
+    )
+    # T-024: removed occurrences seen (auditable or not), the auditable pool size per removal reason, the audit items sent
+    # now and before; decision 395: the removed rows with no thumbnail per reason, never sampled
     audit_pool: int = 0
     audit_strata: dict[str, int] = field(default_factory=dict)
+    audit_unauditable: dict[str, int] = field(default_factory=dict)
     audit_items: int = 0
     audit_sent_before: int = 0
 
@@ -250,7 +260,6 @@ def _pending(
     monitor: SampleBuilder,
     in_batch: set[tuple[str, str, str | None]],
     rs: ReviewSettings,
-    run_id: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The `pending` rows and the `second_judge` rows (an unconfirmed reject waiting for another judge, decision 375), each
     sorted; every `flagged` row not yet in a batch goes to the monitoring pool instead."""
@@ -266,7 +275,7 @@ def _pending(
             elif r["status"] == FLAGGED:
                 item = _item(r)
                 if item not in in_batch:
-                    key_ = item_key(rs.monitor_sample_seed, run_id, item)
+                    key_ = item_key(rs.monitor_sample_seed, item)
                     monitor.add(Candidate(key_, item, strata_of(r["queue_reason"], r["reasons"]), r))
             else:
                 report.skipped_unresolved += 1
@@ -296,7 +305,7 @@ def _thumb_refs(inputs: DecisionInputs, todo: Sequence[dict[str, Any]]) -> list[
     for r in todo:
         key = (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"])
         thumb = found.get(r["content_id"]) if r["content_id"] is not None else None
-        if thumb is None and status.get(key, "ok") == "ok":
+        if thumb is None and status.get(key, DECODED) == DECODED:
             raise DecisionInputError(
                 f"{r['content_id'] or key} has no `features` row with a thumbnail (stale decode tables)"
             )
@@ -334,6 +343,26 @@ def _own_folder_concept(
     }
 
 
+@dataclass(slots=True)
+class Unauditable:
+    """The removed rows with no thumbnail (decision 395): how many rows, and how many per removal reason."""
+
+    rows: int = 0
+    by_stratum: dict[str, int] = field(default_factory=dict)
+
+    def add(self, strata: Sequence[str]) -> None:
+        self.rows += 1
+        for s in strata:
+            self.by_stratum[s] = self.by_stratum.get(s, 0) + 1
+
+
+def _judged_families(
+    judged: dict[tuple[str, str, str | None], set[str]], row: dict[str, Any]
+) -> tuple[str, ...]:
+    """The agent families that already judged the row, in the one comparison form (`agent_family.family_key`)."""
+    return tuple(sorted({family_key(a) for a in judged.get(_item(row), ())}))
+
+
 def _removed_candidates(
     store: Storage,
     dsettings: DecisionSettings,
@@ -341,11 +370,14 @@ def _removed_candidates(
     export: ExportSettings,
     run_id: str,
     seed: int,
+    without: Unauditable,
 ) -> Iterator[Candidate]:
-    """The audit pool, streamed shard by shard: every `decisions` row the export profile removes (see `audit.py`), keyed for
-    the sampler. `Candidate.row` is the decisions row."""
-    for _ref, state in committed_shards(store, dsettings, inputs):
+    """The audit pool, streamed shard by shard: every `decisions` row the export profile removes (see `audit.py`) that an
+    image judge can see, keyed for the sampler. `Candidate.row` is the decisions row. A removed row whose decode status is
+    not `ok` has no thumbnail (decision 395): it is not yielded and `without` counts it."""
+    for ref, state in committed_shards(store, dsettings, inputs):
         key = next(f.key for f in state.files if f.key.rpartition("/")[2] == DECISIONS_FILE)
+        status: dict[tuple[str, str], str] | None = None
         for r in store.read_table(state, key).to_pylist():
             strata = removal_strata(
                 r["outcome"],
@@ -354,9 +386,29 @@ def _removed_candidates(
                 removed_outcome=remove_of(r["outcome"], (), export),
                 remove_flags=export.remove_flags,
             )
-            if strata:
-                item = _item(r)
-                yield Candidate(audit_key(seed, run_id, item), item, strata, r)
+            if not strata:
+                continue
+            if status is None:  # the decode shard is read once, and only when the shard has a removed row
+                status = {(f["source_id"], f["relative_path"]): f["status"] for f in inputs.shard(ref).files}
+            item = _item(r)
+            if status.get((item[0], item[1]), DECODED) != DECODED:
+                without.add(strata)
+                continue
+            yield Candidate(audit_key(seed, run_id, item), item, strata, r)
+
+
+def _audit_plan(
+    paired: Sequence[bool], families: Sequence[tuple[str, ...]], max_items: int, max_cells: int
+) -> list[list[int]]:
+    """The audit batches: `plan_cells` within each run of consecutive rows judged by the same families (the rows are sorted
+    by them), so no batch bars a family that judged only some of its items."""
+    out: list[list[int]] = []
+    start = 0
+    for end in range(1, len(families) + 1):
+        if end == len(families) or families[end] != families[start]:
+            out += [[start + j for j in b] for b in plan_cells(paired[start:end], max_items, max_cells)]
+            start = end
+    return out
 
 
 def _representatives(inputs: DecisionInputs, cluster_ids: set[str]) -> dict[str, dict[str, Any]]:
@@ -429,24 +481,25 @@ def export_review(
     # earlier item unchosen: it still counts)
     monitor = SampleBuilder(cap)
     for item, strata in earlier.items():
-        monitor.add(Candidate(item_key(rs.monitor_sample_seed, run_id, item), item, tuple(strata)))
-    pending, again = _pending(store, dsettings, inputs, report, monitor, sent | outstanding, rs, run_id)
+        monitor.add(Candidate(item_key(rs.monitor_sample_seed, item), item, tuple(strata)))
+    pending, again = _pending(store, dsettings, inputs, report, monitor, sent | outstanding, rs)
+    verdict_rows = inputs.verdicts()
+    # decision 394: the monitoring sample is a function of the data and the seed, so an item chosen under another run id
+    # that already has a verdict (any judge, any run) keeps its slot in the sample but is never sent again
+    reviewed = {bound_key(v) for v in verdict_rows}
     # decision 375: an unconfirmed reject goes to another judge unless a batch holding it is still unanswered. The agents
     # that already judged the item (any verdict, any run) are barred from its new batch through `exclude_agents`, the
     # column the runner and the import already enforce (R-007), so the second judge is never the first judge again
     second = [r for r in again if _item(r) not in outstanding]
-    judged: dict[tuple[str, str, str | None], set[str]] = defaultdict(set)
-    if second:
-        want = {_item(r) for r in second}
-        for v in inputs.verdicts():
-            if v["source"] == AGENT and v["agent"] is not None and bound_key(v) in want:
-                judged[bound_key(v)].add(v["agent"])
-    fresh = [c for c in monitor.choose() if c.item not in earlier]
+    chosen = [c for c in monitor.choose() if c.item not in earlier]
+    done_elsewhere = [c for c in chosen if c.item in reviewed]
+    fresh = [c for c in chosen if c.item not in reviewed]
     sample = fresh if cap is None else fresh[: max(0, cap - len(earlier))]
     report.monitor_pool = monitor.pool - len(earlier)
-    if earlier:
-        mine = [v for v in inputs.verdicts() if v.get("run_id") == run_id]
-        report.monitor_quality = quality_summary(list(earlier.items()), effective(mine, key=bound_key))
+    report.monitor_reviewed = len(done_elsewhere)
+    if earlier or done_elsewhere:
+        counted = [*earlier.items(), *((c.item, list(c.strata)) for c in done_elsewhere)]
+        report.monitor_quality = quality_summary(counted, effective(verdict_rows, key=bound_key))
     todo: list[dict[str, Any]] = []
     for r in pending:
         k = _item(r)
@@ -462,14 +515,35 @@ def export_review(
     audit_drawn: dict[tuple[str, str, str | None], tuple[str, ...]] = {}
     if rs.audit_enabled:
         assert export is not None
+        without = Unauditable()
         picked = sample_audit(
-            _removed_candidates(store, dsettings, inputs, export, run_id, rs.audit_seed),
+            _removed_candidates(store, dsettings, inputs, export, run_id, rs.audit_seed, without),
             rs.audit_per_reason_max,
         )
-        report.audit_pool, report.audit_strata = picked.total, picked.pool
+        report.audit_strata, report.audit_unauditable = picked.pool, dict(sorted(without.by_stratum.items()))
+        report.audit_pool = picked.total + without.rows
         report.audit_sent_before = len(audit_sent & {c.item for c in picked.chosen})
         audit_drawn = picked.drawn
         audit_rows = [c.row for c in picked.chosen if c.item not in audit_sent]
+        # decision 395: the reasons with no thumbnail are written for the report (the same bytes on every export)
+        removed = {s: picked.pool.get(s, 0) + n for s, n in without.by_stratum.items()}
+        _put_table(
+            store,
+            f"{prefix}/{UNAUDITABLE_FILE}",
+            pa.Table.from_pylist(unauditable_rows(removed, without.by_stratum), schema=UNAUDITABLE_SCHEMA),
+        )
+    # decision 375 and R-007: the agents that already judged an item (any verdict, any run) are barred from its new batch
+    # through `exclude_agents`, the column the runner and the import already enforce, so a second judge is never the first
+    # judge again and the audit judge of a removed row is never a family that judged the row
+    judged: dict[tuple[str, str, str | None], set[str]] = defaultdict(set)
+    want = {_item(r) for r in [*second, *audit_rows]}
+    if want:
+        for v in verdict_rows:
+            if v["source"] == AGENT and v["agent"] is not None and bound_key(v) in want:
+                judged[bound_key(v)].add(v["agent"])
+    # an audit batch bars the families of ALL its items, so rows with the same judged families share batches (a batch of
+    # rows judged by different families would bar every provider)
+    audit_rows.sort(key=lambda r: _judged_families(judged, r))
     if not todo and not second and not audit_rows:
         return report
     # the second-judge items fill batches of their own, so the agents barred for them never bar a first-line item
@@ -491,13 +565,19 @@ def export_review(
     reps = _representatives(
         inputs, {r["cluster_id"] for r in audit_rows if r["outcome"] == DUPLICATE_OUTCOME and r["cluster_id"]}
     )
+    # a duplicate is shown with its representative only when the sheet has room for the pair (two cells); with a one-cell
+    # grid it is judged alone and the representative's thumbnail is never resolved (T-024 P3)
+    paired = [
+        r["cluster_id"] in reps and r["outcome"] == DUPLICATE_OUTCOME and rs.rows * rs.cols >= 2
+        for r in audit_rows
+    ]
     rep_rows = [
         {
             "occurrence_id": reps[r["cluster_id"]]["occurrence_id"],
             "content_id": reps[r["cluster_id"]]["content_id"],
         }
-        for r in audit_rows
-        if r["cluster_id"] in reps and r["outcome"] == DUPLICATE_OUTCOME
+        for r, pair in zip(audit_rows, paired, strict=True)
+        if pair
     ]
     all_refs = _thumb_refs(inputs, [*todo, *audit_rows, *rep_rows])
     thumbs = all_refs[: len(todo)]
@@ -625,11 +705,8 @@ def export_review(
             images.clear()  # fix round 1 (RC2): this batch is gone before the next window is read
         # T-024: the audit batches, one batch in memory at a time. A removed duplicate takes two cells (the item, then its
         # cluster representative labelled `<n>R`) when the sheet has room for the pair.
-        paired = [
-            r["cluster_id"] in reps and r["outcome"] == DUPLICATE_OUTCOME and rs.rows * rs.cols >= 2
-            for r in audit_rows
-        ]
-        for members in plan_cells(paired, rs.batch_size, rs.rows * rs.cols):
+        families = [_judged_families(judged, r) for r in audit_rows]
+        for members in _audit_plan(paired, families, rs.batch_size, rs.rows * rs.cols):
             chunk, cell_refs, labels = [], [], []
             for slot, i in enumerate(members, start=1):
                 r = audit_rows[i]
