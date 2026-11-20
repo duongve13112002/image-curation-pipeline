@@ -153,7 +153,7 @@ def test_python_dash_m_curation_prints_help_and_exits_zero() -> None:
     )
     assert (
         run.returncode == 0
-        and "score,route,decide,review-export,review-import,context-export,fit"
+        and "score,route,decide,review-export,review-import,review-run,context-export,fit"
         in run.stdout.replace("\n", "").replace(" ", "")
     )
 

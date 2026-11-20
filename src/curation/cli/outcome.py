@@ -290,6 +290,28 @@ def from_review_export(report: Any) -> Outcome:
     )
 
 
+def from_review_run(report: Any) -> Outcome:
+    """T-REVRUN: a batch the runner could not get an answer for is `failed` (every eligible provider tried and failed) or
+    `not_run` (no eligible provider, budget spent, cancelled); a failure beats a `not_run`, as in `exit_code`."""
+    lines = [f"calls {name}: {n}" for name, n in sorted(report.calls.items())]
+    lines += [f"skipped provider (call_budget 0): {name}" for name in report.skipped_providers]
+    lines += [f"batch {n} failed: {code}" for n, code in sorted(report.failed.items())]
+    lines += [f"not_run {why}: batches {sorted(ns)}" for why, ns in sorted(report.not_run.items())]
+    lines += [f"recovered: {note}" for note in report.recovered]
+    lines += [f"warning: {w}" for w in report.warnings]
+    counts = (
+        f"{len(report.answered)} batch(es) answered, {len(report.already_answered)} already answered, "
+        f"{len(report.failed)} failed, {sum(len(ns) for ns in report.not_run.values())} not run"
+    )
+    if report.failed:
+        status = FAILED
+    elif report.not_run:
+        status = NOT_RUN
+    else:
+        status = DONE if report.answered else RESUMED
+    return Outcome("review-run", status, counts, tuple(lines))
+
+
 def from_review_import(report: Any) -> Outcome:
     status = DONE if report.committed else RESUMED
     return Outcome(

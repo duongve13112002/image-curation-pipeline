@@ -15,9 +15,22 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from curation.decision.verdicts import JUDGE_COLUMNS, VERDICTS
-from curation.review.agent_settings import ProviderSettings
-from curation.review.answer import AnswerError, extract, judge_rows, pick, validator_for
+from curation.review.agent_settings import Envelope, ProviderSettings
+from curation.review.answer import AnswerError, check_envelope, judge_rows, validator_for
+from curation.review.answer import extract as _extract
+from curation.review.answer import pick as _pick
 from curation.review.export import BATCH_SCHEMA
+
+
+def pick(out: bytes, key: str | None, validator: Any, envelope: Envelope | None = None) -> dict[str, Any]:
+    """TEST HELPER: `answer.pick` with no envelope check unless a test passes one (the production signature has no default)."""
+    return _pick(out, key, validator, envelope)
+
+
+def extract(out: bytes, key: str | None, envelope: Envelope | None = None) -> dict[str, Any]:
+    """TEST HELPER: see `pick`."""
+    return _extract(out, key, envelope)
+
 
 SCHEMA = json.loads(
     (Path(__file__).resolve().parents[2] / "contracts" / "schemas" / "agent_review.v0.schema.json").read_text(
@@ -32,6 +45,7 @@ P = ProviderSettings(
     command=("x",),
     stdin="none",
     answer_key=None,
+    envelope=None,
     model="m",
     effort=None,
     timeout_s=1.0,
@@ -314,3 +328,71 @@ def test_an_answer_must_cover_exactly_the_numbers_of_its_batch(answer: dict[str,
     with pytest.raises(AnswerError, match=re.escape(needle)) as exc:
         judge_rows(answer, batch_table([1, 2]), P, prompt_id="pid", reviewed_at=WHEN)
     assert exc.value.code == "answer_mismatch"
+
+
+# ---- T-REVRUN: the envelope of the CLI is read before its answer -------------------------------------------------------------
+ENV = Envelope(status_key="status", ok_values=("SUCCESS", "PARTIAL_OK"), denied_key="denied_actions")
+GOOD = {"batch_id": "1", "verdicts": [{"sheet_index": 1, "verdict": "keep", "tags": []}]}
+
+
+def enveloped(**fields: Any) -> bytes:
+    return json.dumps(
+        {"response": json.dumps(GOOD), "status": "SUCCESS", "denied_actions": [], **fields}
+    ).encode()
+
+
+def code_of(out: bytes, envelope: Envelope | None = ENV) -> str:
+    with pytest.raises(AnswerError) as exc:
+        pick(out, "response", V, envelope)
+    return exc.value.code
+
+
+def test_an_envelope_with_success_and_nothing_denied_gives_the_answer() -> None:
+    assert pick(enveloped(), "response", V, ENV) == GOOD
+    assert pick(enveloped(status="PARTIAL_OK"), "response", V, ENV) == GOOD  # every listed value is taken
+    only_status = Envelope("status", ("SUCCESS",), None)
+    assert (
+        pick(enveloped(denied_actions=["read sheet"]), "response", V, only_status) == GOOD
+    )  # no denied key set
+    no_denied_listed = json.dumps({"response": json.dumps(GOOD), "status": "SUCCESS"}).encode()
+    assert pick(no_denied_listed, "response", V, ENV) == GOOD  # an absent denied key lists no refusal
+    assert pick(enveloped(denied_actions=None), "response", V, ENV) == GOOD
+
+
+def test_an_envelope_status_that_is_absent_or_not_listed_fails_before_the_answer_is_read() -> None:
+    assert code_of(enveloped(status="ERROR")) == "envelope_status"
+    assert code_of(enveloped(status="success")) == "envelope_status"  # compared as written, never case-folded
+    assert code_of(enveloped(status=True)) == "envelope_status"
+    assert code_of(enveloped(status=None)) == "envelope_status"
+    gone = json.loads(enveloped())
+    del gone["status"]
+    assert code_of(json.dumps(gone).encode()) == "envelope_status"
+    garbled = json.dumps({"response": "no json here", "status": "ERROR"}).encode()
+    assert code_of(garbled) == "envelope_status"  # the envelope outranks a broken answer
+
+
+@pytest.mark.parametrize("denied", [["read sheet.jpg"], [""], {"a": 1}, "denied", 1, True, [None]])
+def test_a_refused_tool_call_fails_even_with_a_valid_answer(denied: Any) -> None:
+    assert code_of(enveloped(denied_actions=denied)) == "envelope_denied"
+
+
+def test_no_envelope_setting_reads_the_answer_without_the_check() -> None:
+    assert pick(enveloped(status="ERROR", denied_actions=["x"]), "response", V, None) == GOOD
+    assert pick(json.dumps(GOOD).encode(), None, V, None) == GOOD  # no answer key: stdout is the answer
+
+
+@given(status=st.text(max_size=12), denied=st.lists(st.text(min_size=1, max_size=5), min_size=1, max_size=3))
+def test_property_only_a_listed_status_with_nothing_denied_is_ever_read(
+    status: str, denied: list[str]
+) -> None:
+    ok = status in ENV.ok_values
+    assert (code_of(enveloped(status=status, denied_actions=denied)) == "envelope_denied") is ok
+    if not ok:
+        assert code_of(enveloped(status=status)) == "envelope_status"
+        assert code_of(enveloped(status=status, denied_actions=[])) == "envelope_status"
+
+
+def test_check_envelope_is_the_one_place_that_decides() -> None:
+    check_envelope({"status": "SUCCESS"}, ENV)  # does not raise
+    with pytest.raises(AnswerError):
+        check_envelope({}, ENV)

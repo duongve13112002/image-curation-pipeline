@@ -83,6 +83,67 @@ def test_a_non_default_value_loads_and_reaches_the_runner_settings(
     AgentSettings.from_config(config, root)  # and the stage accepts what the loader accepted
 
 
+AGY = "review.agents.providers.agy_example"
+
+
+def test_the_example_checks_the_agy_envelope_and_the_other_entries_check_none(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    settings = AgentSettings.from_config(load_data(root, ready, "review-run"), root)
+    agy = settings.provider("agy_example")
+    assert agy.answer_key == "response" and agy.envelope is not None
+    assert (agy.envelope.status_key, agy.envelope.ok_values, agy.envelope.denied_key) == (
+        "status",
+        ("SUCCESS",),
+        "denied_actions",
+    )
+    assert (
+        settings.provider("claude_example").envelope is None
+        and settings.provider("codex_example").envelope is None
+    )
+
+
+def test_a_non_default_envelope_loads_and_reaches_the_runner_settings(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    set_path(
+        ready, f"{AGY}.envelope", {"status_key": "state", "ok_values": ["OK", "DONE"], "denied_key": None}
+    )
+    config = load_data(root, ready, "review-run")
+    envelope = AgentSettings.from_config(config, root).provider("agy_example").envelope
+    assert envelope is not None and (envelope.status_key, envelope.ok_values, envelope.denied_key) == (
+        "state",
+        ("OK", "DONE"),
+        None,
+    )
+    set_path(ready, f"{AGY}.envelope", None)
+    assert (
+        AgentSettings.from_config(load_data(root, ready, "review-run"), root).provider("agy_example").envelope
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (f"{AGY}.envelope", "SUCCESS"),
+        (f"{AGY}.envelope.status_key", ""),
+        (f"{AGY}.envelope.ok_values", []),
+        (f"{AGY}.envelope.ok_values", [""]),
+        (f"{AGY}.envelope.denied_key", ""),
+        (f"{AGY}.envelope.unknown_key", 1),
+    ],
+)
+def test_a_bad_envelope_is_refused_naming_the_key(
+    root: Path, ready: dict[str, Any], path: str, value: Any
+) -> None:
+    set_path(ready, path, value)
+    problems = problems_of(root, ready, "review-run")
+    assert has_problem(problems, path) or any(p.path.startswith(path) for p in problems), [
+        (p.path, p.code) for p in problems
+    ]
+
+
 @pytest.mark.parametrize(("path", "value"), REFUSED)
 def test_a_bad_value_is_refused_naming_the_key(
     root: Path, ready: dict[str, Any], path: str, value: Any
@@ -111,6 +172,7 @@ def test_a_bad_value_is_refused_naming_the_key(
                 "command",
                 "stdin",
                 "answer_key",
+                "envelope",
                 "model",
                 "effort",
                 "timeout_s",

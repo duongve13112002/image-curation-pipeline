@@ -63,6 +63,14 @@ def main() -> int:
     if args.mode == "no_json":
         print("I cannot decide")
         return 0
+    if args.mode in (
+        "env_denied",
+        "env_ok",
+    ):  # an agy-shaped envelope: a valid reply, with or without a refused tool call
+        reply = json.dumps(answer(batch, "ok", args.pick))
+        denied = ["read sheet"] if args.mode == "env_denied" else []
+        print(json.dumps({"response": reply, "status": "SUCCESS", "denied_actions": denied}))
+        return 0
     print(json.dumps(answer(batch, args.mode, args.pick)))
     return 0
 

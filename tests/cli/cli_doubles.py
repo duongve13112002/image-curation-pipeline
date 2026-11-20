@@ -149,6 +149,13 @@ def make_runners(calls: Calls, **override: Callable[..., Any]) -> Runners:
             n_new=0 if calls.resumed else 5,
         )
 
+    def review_run(*a: Any, **k: Any) -> Any:
+        """TEST DOUBLE: T-REVRUN `run_review` (the real runner has its own tests, tests/review)."""
+        from curation.review import RunReport
+
+        calls.hit("review_run", a, k)
+        return RunReport(answered=[] if calls.resumed else [1], already_answered=[1] if calls.resumed else [])
+
     def concept_context(*a: Any, **k: Any) -> Any:
         """TEST DOUBLE: T-CTXGEN `concept_context` (the real stage has its own tests, tests/concepts)."""
         from curation.concepts.context import ContextReport, ContextSourceReport
@@ -180,6 +187,7 @@ def make_runners(calls: Calls, **override: Callable[..., Any]) -> Runners:
         "export": export,
         "review_export": review_export,
         "review_import": review_import,
+        "review_run": review_run,
     }
     base.update(override)
     return Runners(**base)

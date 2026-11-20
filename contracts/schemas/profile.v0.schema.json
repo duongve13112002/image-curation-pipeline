@@ -1776,6 +1776,7 @@
                   "command",
                   "stdin",
                   "answer_key",
+                  "envelope",
                   "model",
                   "effort",
                   "timeout_s",
@@ -1789,6 +1790,21 @@
                   "command": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
                   "stdin": {"enum": ["prompt", "none"]},
                   "answer_key": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+                  "envelope": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["status_key", "ok_values", "denied_key"],
+                        "properties": {
+                          "status_key": {"type": "string", "minLength": 1},
+                          "ok_values": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+                          "denied_key": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+                        }
+                      },
+                      {"type": "null"}
+                    ]
+                  },
                   "model": {"type": "string", "minLength": 1},
                   "effort": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
                   "timeout_s": {"type": "number", "exclusiveMinimum": 0},

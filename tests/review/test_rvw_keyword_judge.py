@@ -92,6 +92,7 @@ def provider(
         "command": [*command, "--prompt-file", "{prompt_file}"],
         "stdin": "none",
         "answer_key": None,
+        "envelope": None,
         "model": f"model-{who}",
         "effort": "low",
         "timeout_s": 60,
@@ -950,3 +951,14 @@ def test_the_resolution_rule(given_values: list[str], minimum: int) -> None:
         assert got == REASON_DISAGREE
     else:
         assert got is None and len(set(given_values)) == 1
+
+
+def test_a_denied_tool_call_fails_the_sheet_through_the_configured_envelope(root: Path) -> None:
+    """T-REVRUN: the keyword judge reads through the same `pick`, so the provider's `envelope` applies to it too."""
+    store, log = exported(root), root / "calls.log"
+    envelope = {"status_key": "status", "ok_values": ["SUCCESS"], "denied_key": "denied_actions"}
+    guarded = provider("A", "env_denied", log, answer_key="response", envelope=envelope)
+    report = judge(store, root, {"A": guarded})
+    assert set(report.failed.values()) == {"envelope_denied"} and judgment_files(store, PREFIX) == {}
+    unguarded = provider("A", "env_denied", log, answer_key="response")  # no envelope configured: not checked
+    assert judge(store, root, {"A": unguarded}).failed == {}

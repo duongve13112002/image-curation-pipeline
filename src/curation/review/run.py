@@ -128,6 +128,9 @@ class RunReport:
         default_factory=list
     )  # calls of this run whose child tree could not be shown to be gone: left open, the next run stops them
     warnings: list[str] = field(default_factory=list)
+    skipped_providers: list[str] = field(
+        default_factory=list
+    )  # providers with `call_budget` 0: never called, their executable was not looked for
 
 
 @dataclass(slots=True)
@@ -267,7 +270,12 @@ class _Runner(ABC):
 
     # ---- start ---------------------------------------------------------------------------------------------------
     def resolve_executables(self) -> None:
+        """Find the executable of every provider that may be called. A provider with `call_budget` 0 can never be called
+        (`_may_take`), so its CLI need not be installed: it is listed under `RunReport.skipped_providers` instead."""
         for p in self.ags.providers:
+            if p.call_budget == 0:
+                self.report.skipped_providers.append(p.name)
+                continue
             found = shutil.which(p.command[0])
             if found is None:
                 raise ReviewRunError(
@@ -488,6 +496,12 @@ class _Runner(ABC):
     # ---- one call --------------------------------------------------------------------------------------------------
     def _argv(self, p: ProviderSettings, values: Mapping[str, str]) -> list[str]:
         """The provider's command expanded (`expand_command`), its executable resolved on PATH."""
+        if (
+            p.name not in self.exe
+        ):  # a budget-0 provider reached here would be a scheduling defect: refuse, never guess
+            raise ReviewRunError(
+                f"review.agents.providers.{p.name}: no executable was resolved (call_budget {p.call_budget}); it must not be called"
+            )
         if Path(self.exe[p.name]).suffix.lower() in SHELL_SCRIPTS:
             for name in sorted(
                 placeholders_of(p.command)
@@ -724,7 +738,7 @@ class _S8Runner(_Runner):
             return OUTPUT_TRUNCATED, f"standard output is longer than {self.ags.max_capture_bytes} bytes"
         n = batch.number
         try:
-            answer = pick(result.stdout, p.answer_key, self.validator)
+            answer = pick(result.stdout, p.answer_key, self.validator, p.envelope)
             rows = judge_rows(answer, batch.table, p, prompt_id=self.ags.prompt_id, reviewed_at=self.now())
             key = f"{self.prefix}/verdicts-{n}.parquet"
             table = checked_table(rows, batch.table, name=key, book=self.book, run_id=self.run_id)

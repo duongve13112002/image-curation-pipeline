@@ -411,3 +411,87 @@ def test_fit_is_passed_through_to_the_existing_entry(
     monkeypatch.setattr("curation.fit.__main__.main", fit_main)
     assert main(["fit", "--profile", "p.yaml", "--run-id", "x", "--scenario", "s1"]) == expected
     assert seen == [["--profile", "p.yaml", "--run-id", "x", "--scenario", "s1"]]
+
+
+# ---- review-run (T-REVRUN: the agent runner is a real mode with the same refusal and exit-code rules) ----------------------
+def _report(**kw: Any) -> Any:
+    from curation.review import RunReport
+
+    return RunReport(**kw)
+
+
+def test_review_run_calls_the_runner_with_the_profile_settings(
+    ready: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from curation.review import AgentSettings
+
+    calls = Calls()
+    code, out, err = run(root, "review-run", ready, calls, capsys, run_id="rv")
+    assert code == 0 and err == "" and "review-run: done: 1 batch(es) answered" in out
+    store, dsettings, ags, inputs, run_id = calls.args_of("review_run")
+    assert isinstance(dsettings, DecisionSettings) and isinstance(ags, AgentSettings) and run_id == "rv"
+    assert [p.name for p in ags.providers] == ["claude_example", "codex_example", "agy_example"]
+    kwargs = next(k for n, _, k in calls.log if n == "review_run")
+    assert kwargs["project_root"] == root.resolve()
+    calls = Calls(resumed=True)
+    code, out, _ = run(root, "review-run", ready, calls, capsys, run_id="rv")
+    assert code == 0 and "review-run: resumed: 0 batch(es) answered, 1 already answered" in out
+
+
+@pytest.mark.parametrize(
+    ("report", "code", "needle"),
+    [
+        (_report(failed={2: "envelope_denied"}, answered=[1]), 3, "review-run: failed: 1 batch(es) answered"),
+        (_report(not_run={"budget_spent": [3]}), 4, "review-run: not_run:"),
+        # a failure beats a not_run, as everywhere in the exit-code rule
+        (_report(failed={2: "x"}, not_run={"budget_spent": [3]}), 3, "not_run budget_spent: batches [3]"),
+        (_report(skipped_providers=["z"]), 0, "skipped provider (call_budget 0): z"),
+    ],
+)
+def test_review_run_exit_code_follows_the_report(
+    ready: Path, root: Path, capsys: pytest.CaptureFixture[str], report: Any, code: int, needle: str
+) -> None:
+    got, out, _ = run(root, "review-run", ready, Calls(), capsys, over={"review_run": lambda *a, **k: report})
+    assert got == code and needle in out and f"exit {code}" in out
+
+
+def test_review_run_without_current_decisions_is_not_run_and_an_exception_is_a_failed_stage(
+    ready: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_decisions(*a: Any, **k: Any) -> Any:
+        raise DecisionNotRun("run `decide` first")
+
+    code, out, _ = run(root, "review-run", ready, Calls(), capsys, over={"review_run": no_decisions})
+    assert code == 4 and "review-run: not_run: run `decide` first" in out
+
+    def broken(*a: Any, **k: Any) -> Any:
+        raise RuntimeError("a damaged record")
+
+    code, out, _ = run(root, "review-run", ready, Calls(), capsys, over={"review_run": broken})
+    assert code == 3 and "review-run: failed: RuntimeError: a damaged record" in out
+
+
+def test_review_run_refuses_the_smoke_profile_like_the_other_modes_and_never_calls_the_runner(
+    smoke: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = Calls()
+    code, _, err = run(root, "review-run", smoke, calls, capsys)
+    assert code == 1 and calls.log == [] and "filters.blur.threshold" in err  # the S8 keys it reads
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "needle"),
+    [
+        ("review.agents.providers.agy_example.envelope.ok_values", [], "ok_values"),
+        ("review.agents.providers.agy_example.envelope.status_key", "", "status_key"),
+        ("review.agents.providers.agy_example.envelope.denied_key", "status", "must be different keys"),
+        ("review.agents.providers.agy_example.answer_key", None, "answer_key is null"),
+    ],
+)
+def test_review_run_refuses_a_bad_envelope_naming_the_key_before_anything_runs(
+    root: Path, capsys: pytest.CaptureFixture[str], key: str, value: Any, needle: str
+) -> None:
+    profile = write_ready(root, {key: value}, "bad-envelope.yaml")
+    calls = Calls()
+    code, _, err = run(root, "review-run", profile, calls, capsys)
+    assert code == 1 and calls.log == [] and needle in err

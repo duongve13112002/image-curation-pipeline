@@ -631,6 +631,7 @@ review:                                  # R-034, decision 72: batches reviewed 
         command: [claude, -p, --model, "{model}", --effort, "{effort}", --tools, Read, --permission-mode, dontAsk, --add-dir, "{work_dir}", --output-format, json]
         stdin: prompt                    # prompt | none
         answer_key: result               # null: stdout is the answer; else the key of the JSON object on stdout that holds it
+        envelope: null                   # null: the CLI's own status is not checked; else {status_key, ok_values, denied_key}, see agy_example (no envelope status of this CLI has been verified here)
         model: sonnet
         effort: medium
         timeout_s: 600
@@ -643,7 +644,8 @@ review:                                  # R-034, decision 72: batches reviewed 
         command: [codex, exec, --image, "{sheet}", --model, "{model}", -c, "model_reasoning_effort=\"{effort}\"", --sandbox, read-only, --skip-git-repo-check, --ephemeral]
         stdin: prompt
         answer_key: null
-        model: gpt-6.2-sol               # the Codex review row of .agents/policy/PM_POLICY.md section 2 (an example; confirm it with `codex` /model before a run)
+        envelope: null                   # needs an answer_key: this CLI's stdout is the answer itself
+        model: gpt-6.2-sol              # the Codex review row of .agents/policy/PM_POLICY.md section 2 (an example; confirm it with `codex` /model before a run)
         effort: medium
         timeout_s: 600
         concurrency: 1
@@ -652,12 +654,13 @@ review:                                  # R-034, decision 72: batches reviewed 
       agy_example:
         agent: agy_example
         annotator_aliases: []
-        command: [agy, -p, "{prompt}", --model, "{model}", --output-format, json]  # {prompt} is dataset text on the command line: the runner refuses it when `agy` resolves to a .cmd/.bat shim (Windows runs those through cmd.exe); use `stdin: prompt` or {prompt_file} there
+        command: [agy, -p, "Read the file {prompt_file} and follow its instructions exactly. Your whole reply must be the one JSON object it asks for.", --model, "{model}", --output-format, json, --print-timeout, 10m]  # the live form of T-E2EREV: agy reads files inside its cwd (the job folder) and the multi-line JSON prompt is not passed on the command line ({prompt} would be dataset text there; the runner refuses it when `agy` resolves to a .cmd/.bat shim). Keep --print-timeout below timeout_s
         stdin: none
-        answer_key: null
+        answer_key: response             # the agy JSON envelope holds the reply in `response`
+        envelope: {status_key: status, ok_values: [SUCCESS], denied_key: denied_actions}   # agy's own verdict on its run (tools/agent-workflow/gemini-review.ps1): a status other than SUCCESS or a refused tool call (a sheet read denied, then a guessed answer) is a failed attempt, retried per `retries`, never a verdict; an absent denied key means none was listed
         model: gemini-3.8-flash-high
         effort: null
-        timeout_s: 600
+        timeout_s: 660                   # above --print-timeout (10m)
         concurrency: 1
         call_budget: 0
         retries: 1
