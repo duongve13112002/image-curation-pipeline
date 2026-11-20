@@ -24,7 +24,7 @@ from typing import Any, Protocol
 
 import pyarrow as pa
 
-from curation.decision import DecisionInputs, DecisionNotRun, DecisionSettings
+from curation.decision import DecisionError, DecisionInputs, DecisionSettings
 from curation.decision.run import committed_shards
 from curation.export import LATEST_KEY, read_manifest
 from curation.export.adopted import StageStates
@@ -125,7 +125,10 @@ def check_current(
             raise ApplyRefused("check (d) needs the storage layer (`Storage`), not a read-only view")
         try:
             digest = input_digest(committed_shards(store, s8.settings, s8.inputs), s8.adopted)
-        except DecisionNotRun as exc:
+        except (
+            DecisionError,
+            StorageError,
+        ) as exc:  # not run, other inputs, a population or state file that cannot be read
             raise ApplyRefused(f"the S8 decisions are not current ({exc}); {_REBUILD}") from exc
         if digest != latest.get("input_digest"):
             raise ApplyRefused(

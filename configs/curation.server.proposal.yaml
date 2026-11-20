@@ -21,8 +21,8 @@ extends: curation.example.yaml
 status: template
 purpose: production
 
-integrity: {min_side_px: fit_from_gt}      # gap J: a design value or a fit mode that does not exist (the start 32 is not adopted)
-features: {working_size_long_side: fit_from_gt}   # gap J: same
+integrity: {min_side_px: 32}               # decision 374: the user's DESIGN value (below 32 px on the short side = TOO_SMALL, invalid); not fitted on any answer key and never a fit result (no fit mode exists for it, docs/run-guide.md)
+features: {working_size_long_side: fit_from_gt}   # gap J: a design value or a fit mode that does not exist (stays open)
 
 embedding:
   main_model: {chosen: siglip2-so400m}   # PM recommendation pending user review: T-FINALCFG Q4. SigLIP 2 is the model of record (decisions 158, 159; evidence/a4/closing-report.md); the 8B arm (decision 232) has no result and decision 306 forbids a silent switch: it stays an optional server arm (gap I)

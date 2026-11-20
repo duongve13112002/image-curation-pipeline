@@ -99,8 +99,10 @@ def test_the_read_only_view_plans_like_the_storage_layer_and_refuses_other_data_
     settings = apply_settings(root)
     view = ReadOnlyExport(w.store.settings, root)
     assert run_apply(view, settings).plan.plan_id == run_apply(w.store, settings).plan.plan_id
-    with pytest.raises(ApplyRefused, match="check \\(d\\) needs the storage layer"):
-        run_apply(view, settings, s8=w.s8_check())
+    # T-E2EAPPLY: the view is a `Storage` reader, so check (d) runs through it and gives the same plan
+    with_d = run_apply(view, settings, s8=w.s8_check())
+    assert with_d.plan.current.checks["d_decisions_current"] == "passed"
+    assert with_d.plan.plan_id == run_apply(w.store, settings, s8=w.s8_check()).plan.plan_id
     object_store = SimpleNamespace(backend="object", posix=None, data_root="s3://bucket/data")  # TEST DOUBLE
     with pytest.raises(ApplyRefused, match="posix data root only"):
         ReadOnlyExport(object_store, root)  # type: ignore[arg-type]

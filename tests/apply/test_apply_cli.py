@@ -1,37 +1,58 @@
-"""`python -m curation.apply` (T-013b) on a ready profile built from the shipped examples (`profile_helpers.ready_data`)
-whose input sources point at the synthetic tree of `apply_helpers`: dry run, execute, undo, and the refusals."""
+"""`python -m curation.apply` (T-013b) on a ready child of the shipped dev smoke profile (`cli_helpers.write_ready`) whose
+input sources point at the synthetic tree of `apply_helpers`: dry run, execute, undo, and the refusals."""
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
-from apply_helpers import make_world, snapshot
-from test_apply_run import _expected_out
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cli"))  # `write_ready`
+from apply_helpers import World, file_bytes, make_world, snapshot
+from test_apply_run import _expected_out, _suffixed
+
+from cli_helpers import write_ready
 from curation.apply import ApplySettings
 from curation.apply.__main__ import main
+from curation.decision import DecisionSettings
+from curation.export import ExportSettings
 from curation.profile import load_profile
-from profile_helpers import make_root, ready_data, set_path, write_profile
+from profile_helpers import make_root
 
 
 def _profile(root: Path, **changes: object) -> Path:
-    data = ready_data(root)
-    set_path(
-        data,
-        "input.sources",
-        [
+    """A ready child of the shipped dev smoke profile (its model pins are real, so the S3 and S8 settings the command builds
+    for check (d) are valid) whose sources point at the synthetic tree of `apply_helpers`."""
+    for source in ("a", "f"):
+        (root / "in" / source).mkdir(
+            parents=True, exist_ok=True
+        )  # the loader checks the roots; `make_world` fills them
+    over: dict[str, object] = {
+        "input.sources": [
             {"id": "a", "root": "in/a", "mode": "folder", "concept_csv": "auto", "info_root": None},
             {"id": "f", "root": "in/f", "mode": "free_style", "concept_csv": None, "info_root": None},
         ],
+        "storage.data_root": "data",  # where `make_world` published the export
+        "storage.scratch.path": "scratch",  # test-only: the storage layer refuses scratch inside data_root
+        **changes,
+    }
+    return write_ready(root, over)
+
+
+def _world(root: Path, profile: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    """S8 and S9 committed under the settings the profile yields (the settings the command builds for check (d)). The
+    labelled double `MemInputs` stands in for `StorageDecisionInputs`, which would need S0 to S7 shards; the real reader is
+    exercised by `test_apply_currency_d`."""
+    root_r = root.resolve()
+    config = load_profile(profile, project_root=root_r, mode="apply")
+    w = make_world(
+        root,
+        s8=DecisionSettings.from_config(config),
+        export_settings=ExportSettings.from_config(config),
     )
-    set_path(data, "storage.data_root", "data")  # where `make_world` published the export
-    set_path(
-        data, "storage.scratch.path", "scratch"
-    )  # test-only: the storage layer refuses scratch inside data_root
-    for dotted, value in changes.items():
-        set_path(data, dotted, value)
-    return write_profile(root, data)
+    monkeypatch.setattr("curation.decision.StorageDecisionInputs", lambda *a, **k: w.inputs)
+    return w
 
 
 def _args(root: Path, profile: Path, *rest: str) -> list[str]:
@@ -49,13 +70,13 @@ def _tree(base: Path, skip: Path) -> dict[str, bytes | None]:
 
 @pytest.mark.parametrize("execute", [False, True])
 def test_the_command_writes_nothing_under_the_data_root_but_the_journal_and_its_outputs(
-    root: Path, execute: bool, capsys: pytest.CaptureFixture[str]
+    root: Path, execute: bool, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # F5: the command reads the export through `ReadOnlyExport`; it never opens the storage layer, so no probe,
+    # F5: the command reads the export through `ReadOnlyExport`; it never calls `Storage.open`, so no probe,
     # registry or run record is written (round 0 called `Storage.open`, which wrote them even on a dry run)
     make_root(root)
-    make_world(root)
     profile = _profile(root)
+    _world(root, profile, monkeypatch)
     root_r = root.resolve()
     settings = ApplySettings.from_config(
         load_profile(profile, project_root=root_r, mode="apply"), project_root=root_r
@@ -77,10 +98,12 @@ def test_the_command_writes_nothing_under_the_data_root_but_the_journal_and_its_
         assert not settings.output_root.exists() and not settings.quarantine_root.exists()
 
 
-def test_the_command_plans_executes_and_undoes(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_command_plans_executes_and_undoes(
+    root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     make_root(root)
-    make_world(root)
     profile = _profile(root)
+    _world(root, profile, monkeypatch)
     before = snapshot(root / "in")
     assert main(["run", *_args(root, profile)]) == 0
     out = capsys.readouterr().out
@@ -91,18 +114,20 @@ def test_the_command_plans_executes_and_undoes(root: Path, capsys: pytest.Captur
     assert main(["run", *_args(root, profile, "--execute")]) == 0
     out_root = str(root / "data" / "apply-output")  # the dev example's apply.output_root
     want = {k.replace(str(root / "out"), out_root): v for k, v in _expected_out(root).items()}
+    # the smoke profile's S8 settings (which the command now builds for check (d)) decide `dogs/2.jpg` as a Dog, where the
+    # helper settings of `make_world` left it untagged
+    want.pop(next(k for k in want if "_untagged" in k and k.endswith(_suffixed("a", "dogs/2.jpg"))))
+    want[str(root / "data" / "apply-output" / "Dog" / "2.jpg")] = file_bytes("a", "dogs/2.jpg")
     assert snapshot(root / "data" / "apply-output") == want
     assert main(["undo", *_args(root, profile, "--plan", plan_id, "--execute")]) == 0
     assert snapshot(root / "in") == before
 
 
-def test_the_command_refuses_delete_mode_and_a_stale_manifest(
-    root: Path, capsys: pytest.CaptureFixture[str]
+def test_the_command_refuses_a_stale_manifest_and_a_foreign_file(
+    root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     make_root(root)
-    make_world(root)
-    assert main(["run", *_args(root, _profile(root, **{"apply.remove_mode": "delete"}))]) == 2
-    assert "check (d)" in capsys.readouterr().err
+    _world(root, _profile(root), monkeypatch)
     stale = _profile(root, **{"export.remove.no_match": True})
     assert main(["run", *_args(root, stale)]) == 2
     assert "export block of the profile changed" in capsys.readouterr().err
