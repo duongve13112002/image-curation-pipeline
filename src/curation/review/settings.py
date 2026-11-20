@@ -34,6 +34,10 @@ class ReviewSettings:
     # T-NOREVIEW (decision 291): the monitoring sample of the occurrences S8 kept in doubt, per run (None: no cap)
     monitor_sample_max: int | None
     monitor_sample_seed: int
+    # T-024: the audit sample of the REMOVED occurrences, per removal reason (`review.audit.*`); measurement only
+    audit_enabled: bool
+    audit_per_reason_max: int
+    audit_seed: int
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> ReviewSettings:
@@ -72,6 +76,10 @@ class ReviewSettings:
             raise DecisionConfigError(f"{where}.background_rgb must be three integers 0 to 255, got {rgb!r}")
         seed = int_at(review, "review", "cross_family_seed", 0)
         run = block_at(review, "review.run", name="run")
+        audit = block_at(review, "review.audit", name="audit")
+        enabled = value_at(audit, "review.audit", "enabled")
+        if not isinstance(enabled, bool):
+            raise DecisionConfigError(f"review.audit.enabled must be true or false, got {enabled!r}")
         return cls(
             batch_size=batch,
             rows=int(grid[0]),
@@ -88,6 +96,9 @@ class ReviewSettings:
             verdict_schema=text_at(review, "review", "verdict_schema"),
             monitor_sample_max=_cap(review),
             monitor_sample_seed=int_at(review, "review", "monitor_sample_seed", 0),
+            audit_enabled=enabled,
+            audit_per_reason_max=int_at(audit, "review.audit", "per_reason_max", 0),
+            audit_seed=int_at(audit, "review.audit", "seed", 0),
         )
 
     @classmethod

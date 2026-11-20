@@ -281,11 +281,17 @@ def from_export(summary: Any) -> Outcome:
 
 def from_review_export(report: Any) -> Outcome:
     status = DONE if report.written else RESUMED
+    audit = ""
+    if report.audit_pool:  # T-024: removed occurrences seen; the audit sample is part of the items sent
+        audit = (
+            f", audit: {report.audit_items} item(s) of {report.audit_pool} removed in "
+            f"{len(report.audit_strata)} reason(s), {report.audit_sent_before} sent before"
+        )
     return Outcome(
         "review-export",
         status,
         f"{len(report.written)} batch file(s) written, {report.items} item(s) sent, "
-        f"{report.skipped_in_batch} already in a batch, {report.skipped_unresolved} unresolved",
+        f"{report.skipped_in_batch} already in a batch, {report.skipped_unresolved} unresolved{audit}",
         tuple(f"warning: {w}" for w in report.warnings),
     )
 
@@ -318,6 +324,11 @@ def from_review_import(report: Any) -> Outcome:
         "review-import",
         status,
         f"{len(report.files)} verdict file(s), {report.n_rows} row(s), {report.n_new} new or changed, "
-        f"{report.n_unsure} unsure",
+        f"{report.n_unsure} unsure"
+        + (
+            f", audit (measurement only): {len(report.audit_files)} file(s), {report.audit_rows} row(s)"
+            if report.audit_files
+            else ""
+        ),
         tuple(report.notes),
     )

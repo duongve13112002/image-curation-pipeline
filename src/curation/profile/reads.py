@@ -284,6 +284,12 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("review.cross_family_seed", ("RX",)),
     ReadRule("review.monitor_sample_max", ("RX",)),  # T-NOREVIEW: drawn at export, so S8 never reruns for it
     ReadRule("review.monitor_sample_seed", ("RX",)),
+    ReadRule("review.audit.enabled", ("RX",)),  # T-024: drawn at export, so S8 never reruns for it
+    ReadRule("review.audit.per_reason_max", ("RX",)),
+    ReadRule("review.audit.seed", ("RX",)),
+    ReadRule(
+        "review.audit.prompt_id", ("RV",)
+    ),  # the audit prompt of the runner; recorded in every audit verdict
     ReadRule("review.run.workers", ("RX",)),
     ReadRule("review.run.read_ahead_batches", ("RX",)),  # T-RESOPT-CONCEPTS: export thumbnail read-ahead
     ReadRule("review.agents.prompt_id", ("RV",)),  # the S8 prompt; the silver judge has its own
@@ -307,7 +313,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     # APPLY compares the S9 stage hash (the whole export block) with `exports/latest.json` (T-013b check b)
     ReadRule("export.format", ("S9", "APPLY")),
     ReadRule("export.extra_columns", ("S9", "APPLY")),
-    ReadRule("export.remove.**", ("S9", "APPLY")),
+    # T-024: `review-export` reads the removal rules (what the audit calls removed); unconditional, as `when` compares text
+    ReadRule("export.remove.**", ("S9", "APPLY", "RX")),
     ReadRule("apply.**", ("APPLY",)),
     ReadRule("ground_truth.**", ("G", "FIT")),
     ReadRule("ground_truth.silver.families.**", ("SJ", "KJ")),

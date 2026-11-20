@@ -618,6 +618,12 @@ review:                                  # R-034, decision 72: batches reviewed 
   # T-NOREVIEW (decision 291): of the images S8 kept in doubt (`decision.uncertain_action: keep_flagged`), at most this many per run go to review to watch quality, stratified by reason code (null: no cap). A review budget, not a fitted threshold (PM decision pending user review)
   monitor_sample_max: 500
   monitor_sample_seed: 0                 # decides which kept-in-doubt images the monitoring sample takes (example value)
+  # T-024: the removal audit (PM decision pending user review): of the images the export profile REMOVES, `review-export` sends at most `per_reason_max` per removal reason (reason code, `outcome:<o>` without one, `flag:<f>` for `export.remove.flags`) to the judge, which says whether the removal is correct. MEASUREMENT ONLY: the verdicts go to `audit_reviews`, no stage reads them, no image is restored or removed by them
+  audit:
+    enabled: true                        # false: no audit batch is exported
+    per_reason_max: 25                   # items per removal reason, a review budget (example value; 0 sends none)
+    seed: 0                              # decides which removed images each reason takes (example value)
+    prompt_id: review_audit_v0           # prompts/review_audit_v0.md; recorded in every audit verdict
   run: {workers: 4, read_ahead_batches: 1}   # threads that read the thumbnails; batches read while one renders, 0 = none (resource bounds, example values)
   agents:                                # T-013c, `review-run` mode: agent CLI jobs on the exported batches. EXAMPLE VALUES, live behaviour of the commands not_run (PM decision pending user review); no account, key or secret path belongs here
     prompt_id: review_batch_v0           # prompts/review_batch_v0.md; recorded in every verdict

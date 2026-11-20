@@ -527,6 +527,12 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
         ds, concepts = _decision_parts(config)
         rs = ReviewSettings.from_config(config)
         rep_stage_hash = _rep_stage_hash(config)  # composition time: a refusal precedes `Storage.open`
+        extra: dict[str, Any] = {}
+        if which == "review-export" and rs.audit_enabled:
+            # T-024: the audit sample is of what the manifest removes, so it reads the S9 `export.remove.*` rules
+            from curation.export import ExportSettings
+
+            extra["export"] = ExportSettings.from_config(config)
 
         def steps(store: Any) -> list[Step]:
             from curation.decision import DecisionNotRun
@@ -536,7 +542,9 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
             def run() -> list[Outcome]:
                 try:
                     if which == "review-export":
-                        return [oc.from_review_export(r.review_export(store, ds, rs, inputs, run_id))]
+                        return [
+                            oc.from_review_export(r.review_export(store, ds, rs, inputs, run_id, **extra))
+                        ]
                     return [oc.from_review_import(r.review_import(store, ds, rs, inputs, run_id))]
                 except (
                     DecisionNotRun
